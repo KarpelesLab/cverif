@@ -4,9 +4,10 @@
 
 use super::*;
 
-// Stop at a top-level parameter boundary, preserving commas in
-// associated type equalities on another parameter.
-fn skip_bound(c: &mut Cursor<'_>) -> Result<()> {
+// Keep commas in nested types and associated type equalities inside
+// their parameter. Leave the delimiter for the enclosing list.
+pub(super) fn take_type<'a>(c: &mut Cursor<'a>) -> Result<Cursor<'a>> {
+    let start = c.t;
     let mut depth = 0usize;
     while !c.t.is_empty() {
         match c.peek() {
@@ -25,7 +26,7 @@ fn skip_bound(c: &mut Cursor<'_>) -> Result<()> {
     if depth != 0 {
         return Err("incomplete Rust trait bound".into());
     }
-    Ok(())
+    Ok(Cursor::new(&start[..start.len() - c.t.len()], c.file))
 }
 
 pub(super) fn interfaces(
@@ -97,7 +98,7 @@ pub(super) fn interfaces(
         if head.eat(parameter) {
             bound(&mut head)?;
         } else {
-            skip_bound(&mut head)?;
+            take_type(&mut head)?;
         }
         if !head.eat(",") {
             head.expect(">")?;
@@ -110,7 +111,7 @@ pub(super) fn interfaces(
             if head.eat(parameter) {
                 bound(&mut head)?;
             } else {
-                skip_bound(&mut head)?;
+                take_type(&mut head)?;
             }
             if !head.eat(",") {
                 head.done()?;
@@ -194,11 +195,9 @@ pub(super) fn desugar<'a>(d: &Decl<'a>, names: &'a [String]) -> Option<Vec<Token
             parameters.push(name);
             parameters.push(at(":"));
             args.next().ok()?;
-            let bound = args;
-            skip_bound(&mut args).ok()?;
-            parameters.extend_from_slice(&bound.t[..bound.t.len() - args.t.len()]);
+            parameters.extend_from_slice(take_type(&mut args).ok()?.t);
         } else {
-            skip_bound(&mut args).ok()?;
+            take_type(&mut args).ok()?;
             signature.extend_from_slice(&start.t[..start.t.len() - args.t.len()]);
         }
         if let Some(comma) = args.t.first() {

@@ -120,6 +120,62 @@ fn nested_instances_propagate_the_type_and_const_arguments() {
 }
 
 #[test]
+fn generic_parameters_follow_the_nested_type_in_the_callers_module() {
+    let src = r#"
+        mod model { #[repr(C)] pub struct Block<T,const N:usize>(pub [T;N]); }
+        mod ops {
+            use crate::model::Block as Data;
+            pub fn block<T:Copy,const N:usize,U>(b:&Data<T,N>, x:U)->U { x }
+            pub fn pair<A,B,C>(p:(A,B),x:C)->C { x }
+            pub fn choice<A,B>(p:Result<A,B>)->Result<A,B> { p }
+            pub fn opt<A>(v:Option<A>)->Option<A> { v }
+            pub fn read<T:Copy>(p:*const T)->T { unsafe { *p } }
+        }
+        use model::Block;
+        type Index=usize;
+        #[no_mangle] pub fn f(b:&Block<Index,3>, x:u32)->u32 { ops::block(b,x) }
+        #[no_mangle] pub fn g(p:(Index,u32),x:isize)->isize { ops::pair(p,x) }
+        #[no_mangle] pub fn h(p:Result<u32,Index>)->Result<u32,Index> { ops::choice(p) }
+        #[no_mangle] pub fn i(p:Option<Index>)->Option<Index> { ops::opt(p) }
+        #[no_mangle] pub fn j(p:*const Index)->Index { ops::read(p) }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    for name in [
+        "app::ops::block::<usize,3usize,u32>",
+        "app::ops::pair::<usize,u32,isize>",
+        "app::ops::choice::<u32,usize>",
+        "app::ops::opt::<usize>",
+        "app::ops::read::<usize>",
+    ] {
+        assert!(p.funcs.iter().any(|f| &*f.name == name), "{name}");
+    }
+    for f in &p.funcs {
+        assert!(f.unsupported.is_none(), "{} {:?}", f.name, f.unsupported);
+    }
+}
+
+#[test]
+fn repeated_parameters_must_agree_even_for_equal_width_arguments() {
+    let src = r#"
+        #[repr(C)] struct Block<T,const N:usize>([T;N]);
+        #[repr(C)] struct Other<T,const N:usize>([T;N]);
+        fn first<T:Copy,const N:usize>(a:&Block<T,N>,b:&Block<T,N>)->T { a.0[0] }
+        #[no_mangle] pub fn f(a:&Block<usize,3>,b:&Block<usize,3>)->usize { first(a,b) }
+    "#;
+    let code = &[0, 0x68, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    for ty in ["Block<u32,3>", "Block<usize,4>", "Other<usize,3>"] {
+        let bad = src.replace("b:&Block<usize,3>", &format!("b:&{ty}"));
+        let p = cverif::rust::parse_text("app.rs", &bad).unwrap();
+        assert!(
+            p.funcs.iter().any(|f| &*f.name == "f" && f.unsupported.is_some()),
+            "{bad}"
+        );
+        assert!(!p.funcs.iter().any(|f| f.name.contains("first::<")), "{bad}");
+    }
+}
+
+#[test]
 fn lifetimes_alone_do_not_require_instantiation() {
     let src = r#"
         pub fn read<'a, 'b>(x:&'a u32, y:&'b u32)->u32 where 'a: 'b { *x ^ *y }
@@ -285,6 +341,14 @@ fn rustc_v0_instantiations_and_changed_source() {
         impl<T:Copy,const M:usize> Array<T,M> {
             #[inline(never)] pub fn first(&self)->T { self.0[0] }
         }
+        #[inline(never)] fn block_last<T:Copy,const N:usize>(b:&Array<T,N>)->T { b.0[N-1] }
+        #[inline(never)] fn flip<T,U>(x:(T,U))->(U,T) { (x.1,x.0) }
+        #[inline(never)] fn fallback<T>(x:Option<T>,d:T)->T { match x { Some(v)=>v, None=>d } }
+        #[inline(never)] unsafe fn raw<T:Copy>(p:*const T)->T { unsafe { *p } }
+        #[unsafe(no_mangle)] pub fn block(x:&Array<usize,3>)->usize { block_last(x) }
+        #[unsafe(no_mangle)] pub fn pair(x:(u32,usize))->(usize,u32) { flip(x) }
+        #[unsafe(no_mangle)] pub fn choose(x:Option<u32>,d:u32)->u32 { fallback(x,d) }
+        #[unsafe(no_mangle)] pub unsafe fn load(p:*const usize)->usize { unsafe { raw(p) } }
         pub const LEN:usize = 4;
         #[unsafe(no_mangle)] pub extern "C" fn last4(x:&Buffer<LEN>)->u32 { x.last() }
         #[unsafe(no_mangle)] pub extern "C" fn last8(x:&Buffer<8>)->u32 { x.last() }
@@ -356,6 +420,12 @@ fn rustc_v0_instantiations_and_changed_source() {
         "last8",
         "head",
         "local",
+        "block",
+        "pair",
+        "choose",
+        "load",
+        "basic::flip::<u32,usize>",
+        "basic::fallback::<u32>",
         "basic::Buffer<4usize>::last",
         "basic::Buffer<8usize>::last",
         "basic::Array<u32,2usize>::first",
@@ -397,6 +467,8 @@ fn rustc_v0_instantiations_and_changed_source() {
             .replace("BitXor", "BitAnd")
             .replace("a ^ b", "a & b")
             .replace("old ^ a[0]", "old & a[0]")
+            .replace("b.0[N-1]", "b.0[0]")
+            .replace("Some(v)=>v", "Some(v)=>d")
             .replace("self.bytes[WIDTH - 1]", "self.bytes[0]"),
     )
     .unwrap();
@@ -409,6 +481,8 @@ fn rustc_v0_instantiations_and_changed_source() {
         "basic::ops::blend::<data::Word,data::Cell<u32>>",
         "Pair<usize>::read",
         "Pair<u32>::read",
+        "block",
+        "basic::fallback::<u32>",
         "Buffer<4usize>::last",
         "Buffer<8usize>::last",
         "basic::lib::head_or::<usize>",

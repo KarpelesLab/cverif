@@ -10,7 +10,7 @@ pub(super) struct Templates<'a> {
     by_path: HashMap<String, Template<'a>>,
     // Rust usize/u32 and isize/i32 have equal layouts on this target.
     // Keep a direct parameter's declared spelling for symbol matching.
-    spellings: HashMap<u32, Vec<String>>,
+    spellings: HashMap<u32, Vec<Cursor<'a>>>,
 }
 
 struct Template<'a> {
@@ -175,38 +175,15 @@ impl<'a> Templates<'a> {
         let Ok(mut args) = head.group("(") else { return };
         let mut spellings = Vec::new();
         while !args.t.is_empty() {
-            // Only a type after the colon carries this information. A
-            // parameter name is allowed to coincide with a primitive.
-            let mut ty = String::new();
-            while !matches!(args.peek(), "," | "" | ":") {
-                if args.next().is_err() {
-                    return;
-                }
+            let Ok(mut param) = bounds::take_type(&mut args) else {
+                return;
+            };
+            // A receiver without a colon still occupies a local slot.
+            param.t = param.t.splitn(2, |t| t.text == ":").nth(1).unwrap_or_default();
+            spellings.push(param);
+            if !args.eat(",") && !args.t.is_empty() {
+                return;
             }
-            if args.eat(":") {
-                if args.eat("&") {
-                    if args.peek().starts_with('\'') && args.next().is_err() {
-                        return;
-                    }
-                    args.eat("mut");
-                }
-                args.eat("[");
-                if let Ok(first) = args.ident() {
-                    ty.push_str(first);
-                    while args.eat("::") {
-                        let Ok(segment) = args.ident() else { return };
-                        ty.push_str("::");
-                        ty.push_str(segment);
-                    }
-                }
-                while !matches!(args.peek(), "," | "") {
-                    if args.next().is_err() {
-                        return;
-                    }
-                }
-            }
-            spellings.push(ty);
-            args.eat(",");
         }
         self.spellings.insert(id, spellings);
     }
@@ -360,88 +337,215 @@ pub(super) fn constant_arg(ty: &str, n: u64) -> Result<Argument> {
     })
 }
 
-impl Template<'_> {
-    /// Unify direct scalar, borrowed record, slice and array arguments. The typed
-    /// signature is checked again after substitution. In particular, an
-    /// untyped literal never determines a type on its own.
-    fn infer(
-        &self,
-        prog: &Program,
-        names: &Names,
-        values: &[(Expr, String)],
-        args: &mut [Option<Argument>],
-    ) -> Result<()> {
-        let mut sig = self.signature;
-        let mut params = sig.group("(")?;
-        for (value, spelling) in values {
-            params.eat("mut");
-            params.ident()?;
-            params.expect(":")?;
-            let mut ty = value.ty;
-            let mut slice = None;
-            if params.eat("&") {
-                if params.peek().starts_with('\'') {
-                    params.next()?;
-                }
-                params.eat("mut");
-                if params.peek() == "[" && !memory::is_str(prog, ty) {
-                    slice = memory::slice_elem(prog, ty);
-                }
-                if memory::is_ref(prog, ty) {
-                    ty = prog.pointee(ty).ok_or("expected borrowed generic argument")?;
-                } else if slice.is_none() {
-                    return Err("expected borrowed generic argument".into());
-                }
-            }
-            let name = if params.peek() == "[" {
-                let mut arr = params.group("[")?;
-                let name = arr.ident()?;
-                if let Some(elem) = slice {
-                    // A fat pointer supplies the element type only. Its
-                    // length is a runtime value, never a const argument.
-                    ty = elem;
-                } else {
-                    let (elem, n) = memory::fixed(prog, ty).ok_or("cannot infer generic array length")?;
-                    ty = elem;
-                    if arr.eat(";") {
-                        let len = arr.next()?;
-                        if let Some(i) = self
-                            .params
-                            .iter()
-                            .position(|p| p.name == len && p.constant == Some("usize"))
-                        {
-                            args[i].get_or_insert(constant_arg("usize", u64::from(n))?);
-                        }
-                    }
-                }
-                arr.done()?;
-                name
-            } else {
-                params.ident()?
-            };
-            if let Some(i) = self.params.iter().position(|p| p.name == name && p.constant.is_none())
-                && args[i].is_none()
-                && (ty as usize) < prog.types.len()
-            {
-                args[i] = Some(argument(names, ty, spelling)?);
-            }
-            if !params.eat(",") {
-                params.done()?;
-            }
-        }
-        params.done()
+/// The type ID describes the layout, and a directly passed parameter
+/// also retains the spelling from the caller's signature.
+#[derive(Clone, Copy)]
+struct Actual<'a> {
+    ty: TypeId,
+    spelling: Option<Cursor<'a>>,
+}
+
+fn borrow(c: &mut Cursor<'_>) -> Result<bool> {
+    c.expect("&")?;
+    if c.peek().starts_with('\'') {
+        c.next()?;
+    }
+    Ok(c.eat("mut"))
+}
+
+fn pointer(c: &mut Cursor<'_>) -> Result<bool> {
+    c.expect("*")?;
+    if c.eat("mut") {
+        Ok(true)
+    } else {
+        c.expect("const")?;
+        Ok(false)
     }
 }
 
-impl Calls<'_, '_> {
-    pub(super) fn receiver(&self, value: &Expr) -> Option<&str> {
+fn array_parts<'a>(mut c: Cursor<'a>) -> Option<(Cursor<'a>, Cursor<'a>)> {
+    let array = c.group("[").ok()?;
+    let sep = array.t.iter().position(|t| t.text == ";")?;
+    Some((
+        Cursor::new(&array.t[..sep], c.file),
+        Cursor::new(&array.t[sep + 1..], c.file),
+    ))
+}
+
+struct Inference<'p, 'a> {
+    prog: &'p Program,
+    caller: &'p Names,
+    module: &'p str,
+    root: &'p Names,
+    def: &'p Template<'a>,
+    args: &'p mut [Option<Argument>],
+}
+
+impl Inference<'_, '_> {
+    fn bind(&mut self, param: &str, arg: Argument) -> Result<()> {
+        let Some(i) = self.def.params.iter().position(|p| p.name == param) else {
+            return Ok(());
+        };
+        let constant = self.def.params[i].constant;
+        // Fixed array lengths and local record const parameters are usize.
+        if constant != arg.value.map(|_| "usize") {
+            return Err("wrong kind of Rust generic argument".into());
+        }
+        if let Some(old) = &self.args[i] {
+            if old.ty != arg.ty || old.value != arg.value {
+                return Err("conflicting Rust generic arguments".into());
+            }
+            // A typed expression may have lost its source spelling. A
+            // second argument can still determine the exact word name.
+            if old.text == arg.text || arg.text.contains('|') {
+                return Ok(());
+            }
+            if !old.text.contains('|') {
+                return Err("conflicting Rust generic types".into());
+            }
+        }
+        self.args[i] = Some(arg);
+        Ok(())
+    }
+
+    /// Walk the parameter syntax against the actual type. The concrete
+    /// signature and every operand are checked again after substitution.
+    fn infer(&mut self, mut formal: Cursor<'_>, mut actual: Actual<'_>) -> Result<()> {
+        if (actual.ty as usize) >= self.prog.types.len() {
+            // An untyped literal never determines a type on its own.
+            return Ok(());
+        }
+        if !formal
+            .t
+            .iter()
+            .any(|t| self.def.params.iter().any(|p| p.name == t.text))
+        {
+            return Ok(());
+        }
+        if formal.peek() == "&" {
+            borrow(&mut formal)?;
+            actual.spelling = actual.spelling.and_then(|mut c| borrow(&mut c).ok().map(|_| c));
+            if formal.peek() == "["
+                && !memory::is_str(self.prog, actual.ty)
+                && let Some(elem) = memory::slice_elem(self.prog, actual.ty)
+            {
+                // A slice never supplies a const length.
+                let inner = formal.group("[")?;
+                if inner.t.iter().any(|t| t.text == ";") {
+                    return Err("cannot infer generic array length from a slice".into());
+                }
+                actual.ty = elem;
+                actual.spelling = actual.spelling.and_then(|mut c| c.group("[").ok());
+                return self.infer(inner, actual);
+            }
+            if !memory::is_ref(self.prog, actual.ty) {
+                return Err("expected borrowed generic argument".into());
+            }
+            actual.ty = self.prog.pointee(actual.ty).unwrap();
+        } else if formal.peek() == "*" {
+            pointer(&mut formal)?;
+            if memory::is_ref(self.prog, actual.ty) {
+                return Err("expected a Rust raw pointer".into());
+            }
+            actual.ty = self.prog.pointee(actual.ty).ok_or("expected a Rust raw pointer")?;
+            actual.spelling = actual.spelling.and_then(|mut c| pointer(&mut c).ok().map(|_| c));
+        }
+        if formal.peek() == "[" {
+            let (elem, n) = memory::fixed(self.prog, actual.ty).ok_or("expected a fixed Rust array")?;
+            let (element, length) = array_parts(formal).ok_or("expected a fixed Rust array")?;
+            if length.t.len() == 1 {
+                self.bind(length.peek(), constant_arg("usize", u64::from(n))?)?;
+            }
+            formal = element;
+            actual.ty = elem;
+            actual.spelling = actual.spelling.and_then(array_parts).map(|(element, _)| element);
+        }
+        if formal.peek() == "(" && types::is_tuple(self.prog, actual.ty) {
+            let Type::Record(id) = *self.prog.ty(actual.ty) else {
+                unreachable!()
+            };
+            let fields = &self.prog.records[id as usize].fields;
+            let spelled = actual.spelling.and_then(|mut c| c.group("(").ok());
+            return self.fields(formal.group("(")?, spelled, fields.iter().map(|f| f.ty));
+        }
+        if matches!(formal.peek(), "Option" | "Result") && formal.t.get(1).is_some_and(|t| t.text == "<") {
+            let name = formal.next()?;
+            formal.expect("<")?;
+            let spelled = actual
+                .spelling
+                .and_then(|mut c| (c.eat(name) && c.eat("<")).then_some(c));
+            if name == "Option" {
+                let inner = option::payload(self.prog, actual.ty).ok_or("expected a Rust Option")?;
+                return self.fields(formal, spelled, [inner].into_iter());
+            }
+            let &(ok, err) = self.prog.rust_results.get(&actual.ty).ok_or("expected a Rust Result")?;
+            return self.fields(formal, spelled, [ok, err].into_iter());
+        }
+        if formal.t.len() == 1
+            && self
+                .def
+                .params
+                .iter()
+                .any(|p| p.constant.is_none() && p.name == formal.peek())
+        {
+            let spelling = actual
+                .spelling
+                .and_then(|c| associated::primitive_target(self.caller, self.module, c));
+            let arg = argument(self.caller, actual.ty, spelling.as_deref().unwrap_or(""))?;
+            self.bind(formal.peek(), arg)?;
+        } else if self.root.types.is_struct(actual.ty) && formal.t.iter().any(|t| t.text == "<") {
+            let base = methods::qualified(&mut formal, self.root, &self.def.module)?;
+            let params = impls::arguments(&mut formal, false)?;
+            let (args, _) = self
+                .root
+                .types
+                .instances
+                .get(&base)
+                .and_then(|instances| instances.iter().find(|(_, ty)| *ty == actual.ty))
+                .ok_or("wrong generic Rust record")?;
+            if params.len() != args.len() {
+                return Err("wrong number of Rust record arguments".into());
+            }
+            for (param, arg) in params.iter().zip(args) {
+                self.bind(param, arg.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fields(
+        &mut self,
+        mut formal: Cursor<'_>,
+        mut spelled: Option<Cursor<'_>>,
+        fields: impl Iterator<Item = TypeId>,
+    ) -> Result<()> {
+        for ty in fields {
+            let field = bounds::take_type(&mut formal)?;
+            let spelling = spelled.as_mut().and_then(|c| {
+                let field = bounds::take_type(c).ok()?;
+                c.eat(",");
+                Some(field)
+            });
+            self.infer(field, Actual { ty, spelling })?;
+            formal.eat(",");
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Calls<'_, 'a> {
+    fn spelling(&self, value: &Expr) -> Option<Cursor<'a>> {
         let EK::Load(lv) = &value.kind else { return None };
         let EK::Local(id) = lv.kind else { return None };
-        self.templates
-            .spellings
-            .get(&self.caller)?
-            .get(id as usize)
-            .map(String::as_str)
+        self.templates.spellings.get(&self.caller)?.get(id as usize).copied()
+    }
+
+    pub(super) fn receiver(&self, value: &Expr) -> Option<&str> {
+        let mut ty = self.spelling(value)?;
+        if ty.peek() == "&" {
+            borrow(&mut ty).ok()?;
+        }
+        (ty.t.len() == 1).then(|| ty.peek())
     }
 
     fn specialize(&mut self, prog: &mut Program, path: &str, args: Vec<Argument>) -> Result<u32> {
@@ -512,28 +616,38 @@ impl<'a> Parser<'_, 'a> {
                 }
             }
         }
-        let decl = calls.templates.spellings.get(&calls.caller);
         let mut src = c.group("(")?;
         let mut values = Vec::new();
         while !src.t.is_empty() {
-            let value = self.parse_expr(&mut src, 1, depth + 1)?;
-            let spelling = if let EK::Load(lv) = &value.kind
-                && let EK::Local(id) = lv.kind
-            {
-                decl.and_then(|names| names.get(id as usize))
-                    .map(String::as_str)
-                    .unwrap_or("")
-            } else {
-                ""
-            };
-            let spelling = self.names.primitive_name(self.module, spelling).unwrap_or("");
-            values.push((value, spelling.to_owned()));
+            values.push(self.parse_expr(&mut src, 1, depth + 1)?);
             if !src.eat(",") {
                 src.done()?;
             }
         }
         if args.iter().any(Option::is_none) {
-            def.infer(self.prog, &self.names, &values, &mut args)?;
+            let calls = self.generics.as_ref().unwrap();
+            let mut inference = Inference {
+                prog: self.prog,
+                caller: &self.names,
+                module: self.module,
+                root: calls.names,
+                def,
+                args: &mut args,
+            };
+            let mut signature = def.signature;
+            let mut params = signature.group("(")?;
+            for value in &values {
+                params.eat("mut");
+                params.ident()?;
+                params.expect(":")?;
+                let actual = Actual {
+                    ty: value.ty,
+                    spelling: calls.spelling(value),
+                };
+                inference.infer(bounds::take_type(&mut params)?, actual)?;
+                params.eat(",");
+            }
+            params.done()?;
         }
         let args = args
             .into_iter()
@@ -545,7 +659,7 @@ impl<'a> Parser<'_, 'a> {
             return Err("generic argument count mismatch".into());
         }
         let mut resolved = Vec::new();
-        for ((value, _), ty) in values.into_iter().zip(&ft.params) {
+        for (value, ty) in values.into_iter().zip(&ft.params) {
             resolved.push(self.resolve(value, *ty)?);
         }
         Ok(self.call(loc, id, ft, resolved))

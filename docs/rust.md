@@ -461,8 +461,11 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   The verifier compares both the call target and its arguments. The same
   argument and result restrictions apply to dynamic methods after `self`.
 - Generic free functions are specialized at source call sites. The front
-  end handles primitive types and scalar const arguments, with limited
-  inference from typed arguments. Shared and mutable slice arguments
+  end can infer types and scalar const arguments from typed operands.
+  For example, passing a `&Buffer<usize, 4>` to a parameter declared as
+  `&Buffer<T, N>` determines both `T` and `N`. Inference also follows raw
+  pointers, tuple fields and the payloads of supported `Option<T>` and
+  `Result<T, E>` types. Shared and mutable slice arguments
   can supply the element type in `&[T]` and `&mut [T]`. Generic bodies
   can use `len()` and `is_empty()` on these slices. Only fixed arrays
   supply a compile-time length. For example, use `fold::<u32, 4>(a)`
