@@ -67,7 +67,7 @@ impl<'a> Parser<'_, 'a> {
     /// A placeholder is never a Rust reference. Initialize both words
     /// even though the inactive view is inaccessible to the source.
     pub(super) fn absent_payload(&mut self, loc: Loc, inner: TypeId) -> Expr {
-        if self.prog.rust_results.contains_key(&inner) {
+        if self.prog.rust_results.contains_key(&inner) && !self.prog.is_scalar(inner) {
             return self.inactive_record(loc, inner);
         }
         if let Some(elem) = memory::slice_elem(self.prog, inner) {
@@ -210,6 +210,17 @@ impl<'a> Parser<'_, 'a> {
             })
             .ok_or("expected Option, Poll or Result")?;
         let (save, local) = self.save("<receiver>", x);
+        if tagged::bool_niche(self.prog, local.ty) {
+            // The flag is positive for Some, Ready and Err. In
+            // Result<bool, ()> it is the empty arm that denotes Err.
+            let empty_error = self.prog.rust_results.get(&local.ty).is_some_and(|&(ok, _)| ok == BOOL);
+            let flag = self.binary(
+                if empty_error { "==" } else { "!=" },
+                expr::cast(local.clone(), UCHAR),
+                expr(loc, UCHAR, EK::Const(tagged::EMPTY_BOOL)),
+            )?;
+            return Ok((save, expr::cast(local, BOOL), flag));
+        }
         if let Some(raw) = nonzero::base(inner)
             && nonzero::niche(self.prog, local.ty)
         {
@@ -259,14 +270,19 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn wrap_option(&mut self, value: Expr, present: Expr) -> Result<Expr> {
         let ty = option_type(self.prog, value.ty)?;
-        if nonzero::base(value.ty).is_some() {
+        if nonzero::base(value.ty).is_some() || value.ty == BOOL {
+            let empty = if value.ty == BOOL { tagged::EMPTY_BOOL } else { 0 };
             // The value may initialize the receiver referenced by present.
             let loc = value.loc;
             let (init, word) = self.save("<optional word>", expr::cast(value, ty));
             let encoded = expr(
                 loc,
                 ty,
-                EK::Cond(Box::new(present), Box::new(word), Box::new(expr(loc, ty, EK::Const(0)))),
+                EK::Cond(
+                    Box::new(present),
+                    Box::new(word),
+                    Box::new(expr(loc, ty, EK::Const(empty))),
+                ),
             );
             return Ok(then(init, encoded));
         }
@@ -396,14 +412,31 @@ impl Pattern<'_> {
         }
     }
 
+    fn boolean_literal(&self) -> Option<bool> {
+        match self {
+            Self::Some(name, false) | Self::Ready(name, false) | Self::Ok(name) | Self::Err(name) => match *name {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     // Each level distinguishes one absent variant from all the cases
     // inside the present variant. The deepest supported pattern is
     // Ready(Some(Ok(v))) or Ready(Some(Err(e))).
-    fn cover(&self, cases: &mut [bool]) {
+    // Track false and true separately. An irrefutable binding covers both.
+    fn cover(&self, cases: &mut [u8]) {
+        let mask = self.boolean_literal().map_or(3, |b| 1 << u8::from(b));
         match self {
-            Self::Wildcard => cases.fill(true),
-            Self::None | Self::Pending | Self::Ok(..) => cases[0] = true,
-            Self::Some(..) | Self::Ready(..) | Self::Err(..) => cases[1..].fill(true),
+            Self::Wildcard => cases.fill(3),
+            Self::None | Self::Pending | Self::Ok(..) => cases[0] |= mask,
+            Self::Some(..) | Self::Ready(..) | Self::Err(..) => {
+                for case in &mut cases[1..] {
+                    *case |= mask;
+                }
+            }
             Self::Nested { inner, .. } => inner.cover(&mut cases[1..]),
         }
     }
@@ -443,8 +476,10 @@ impl<'a> Parser<'_, 'a> {
                     });
                 }
                 let copy = inner.eat("&");
-                inner.eat("mut");
-                let binding = if inner.eat("..") {
+                let mutable = inner.eat("mut");
+                let binding = if !copy && !mutable && matches!(inner.peek(), "true" | "false") {
+                    inner.next()?
+                } else if inner.eat("..") {
                     "_"
                 } else if inner.peek() == "(" {
                     inner.group("(")?.done()?;
@@ -456,6 +491,7 @@ impl<'a> Parser<'_, 'a> {
                 inner.done()?;
                 if self.names.may_be_pattern(self.module, binding)
                     || matches!(macros::spelling(binding), "true" | "false")
+                        && (copy || mutable || binding != macros::spelling(binding))
                 {
                     return Err(format!("unsupported constant pattern '{binding}'"));
                 }
@@ -498,7 +534,11 @@ impl<'a> Parser<'_, 'a> {
             (Pattern::None, None) | (Pattern::Wildcard, _) => return Ok((save, None)),
             _ => return Err("pattern and scrutinee types differ".into()),
         };
-        if name == "()" {
+        if pat.boolean_literal().is_some() {
+            if value.ty != BOOL {
+                return Err("expected a Rust bool payload".into());
+            }
+        } else if name == "()" {
             if value.ty != VOID || copy {
                 return Err("expected Rust unit payload".into());
             }
@@ -559,8 +599,19 @@ impl<'a> Parser<'_, 'a> {
             let cond = self.binary("&&", flag.clone(), matches)?;
             return Ok((then(save, guarded), binding, cond));
         }
+        let predicate = pat.test(flag.clone());
+        if let Some(literal) = pat.boolean_literal() {
+            let (save, _) = self.bind_option(ty, pat, save, value.clone(), flag)?;
+            let value = self.resolve(value, BOOL)?;
+            let matches = if literal {
+                value
+            } else {
+                Self::boolean(value.loc, EK::LogNot(Box::new(value)))
+            };
+            return Ok((save, None, self.binary("&&", predicate, matches)?));
+        }
         let (save, binding) = self.bind_option(ty, pat, save, value, flag)?;
-        Ok((save, binding, pat.test(flag.clone())))
+        Ok((save, binding, predicate))
     }
 
     /// Read the condition after `if` or `while`. A let pattern can
@@ -588,7 +639,7 @@ impl<'a> Parser<'_, 'a> {
         let loc = test.loc;
         let ty = test.ty;
         let (mut save, value, flag) = self.unpack(test)?;
-        let mut covered = [false; 4];
+        let mut covered = [0; 4];
         let mut branches = Vec::new();
         let result = loop {
             if branches.len() + depth > 64 || arms.t.is_empty() {
@@ -614,7 +665,7 @@ impl<'a> Parser<'_, 'a> {
             if !arms.eat(",") && !block {
                 arms.done()?;
             }
-            if covered.iter().all(|&case| case) {
+            if covered.iter().all(|&case| case == 3) {
                 arms.done()?;
                 break body;
             }

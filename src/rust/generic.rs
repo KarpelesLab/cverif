@@ -414,7 +414,11 @@ impl Actual<'_> {
             }
             scalar(ty, spelling)
         };
-        let text = if tagged::pair(prog, ty) || tagged::tag_only(prog, ty) || tagged::native_tagged(prog, ty) {
+        let text = if tagged::pair(prog, ty)
+            || tagged::tag_only(prog, ty)
+            || tagged::native_tagged(prog, ty)
+            || tagged::bool_niche(prog, ty)
+        {
             let mut payloads = spelling.and_then(|mut c| {
                 if prog.rust_polls.contains_key(&ty) {
                     poll_arguments(c, names, module)

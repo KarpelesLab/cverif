@@ -156,6 +156,20 @@ fn integer_layout(prog: &mut Program, name: &str, arms: [TypeId; 2]) -> Result<T
     Ok(ty)
 }
 
+/// A boolean and a unit alternative fit in one byte. Only the low
+/// byte travels across the native ABI, with 2 for the empty arm.
+pub(crate) const EMPTY_BOOL: u64 = 2;
+
+fn bool_arms(prog: &Program, a: TypeId, b: TypeId) -> bool {
+    a == BOOL && unit(prog, b) || b == BOOL && unit(prog, a)
+}
+
+pub(crate) fn bool_niche(prog: &Program, ty: TypeId) -> bool {
+    prog.rust_options.get(&ty) == Some(&BOOL)
+        || prog.rust_polls.get(&ty) == Some(&BOOL)
+        || prog.rust_results.get(&ty).is_some_and(|&(a, b)| bool_arms(prog, a, b))
+}
+
 fn integer_arms(prog: &Program, a: TypeId, b: TypeId) -> bool {
     [a, b].iter().all(|&t| unit(prog, t) || expr::integer(t))
 }
@@ -169,6 +183,9 @@ pub(super) fn native_tagged(prog: &Program, ty: TypeId) -> bool {
 
 pub(super) fn layout(prog: &mut Program, name: &str, arms: [TypeId; 2], tag: &str) -> Result<TypeId> {
     let [a, b] = arms;
+    if bool_arms(prog, a, b) {
+        return Ok(prog.distinct_copy(UCHAR));
+    }
     if integer_arms(prog, a, b) && !compatible(prog, a, b) {
         return integer_layout(prog, name, arms);
     }
@@ -323,7 +340,10 @@ pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Fi
 /// Its payload slot must preserve all bits of either variant.
 pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
     if [ok, err].iter().any(|&t| prog.types.get(t as usize).is_none())
-        || ok != err && !integer_arms(prog, ok, err) && slice_result(prog, ok, err).is_none()
+        || ok != err
+            && !integer_arms(prog, ok, err)
+            && !bool_arms(prog, ok, err)
+            && slice_result(prog, ok, err).is_none()
     {
         return Err("unsupported Rust Result payload types".into());
     }
@@ -351,7 +371,7 @@ pub(super) fn signature_type(
         let inner = payload_type(&mut path, prog, names, module)?;
         path.eat(",");
         path.expect(">")?;
-        if !expr::integer(inner) && !unit(prog, inner) {
+        if !expr::integer(inner) && !unit(prog, inner) && inner != BOOL {
             return Err("unsupported Rust Poll calling convention".into());
         }
         *c = path;
@@ -394,7 +414,10 @@ pub(super) fn signature_type(
             let err = payload_type(c, prog, names, module)?;
             c.eat(",");
             c.expect(">")?;
-            if !integer_arms(prog, inner, err) && slice_result(prog, inner, err).is_none() {
+            if !integer_arms(prog, inner, err)
+                && !bool_arms(prog, inner, err)
+                && slice_result(prog, inner, err).is_none()
+            {
                 return Err("unsupported Rust Result representation".into());
             }
             return result_type(prog, inner, err);
@@ -403,6 +426,7 @@ pub(super) fn signature_type(
         c.expect(">")?;
         let ty = option::option_type(prog, inner)?;
         if !pair(prog, ty)
+            && !bool_niche(prog, ty)
             && !native_tagged(prog, ty)
             && !tag_only(prog, ty)
             && !nonzero::niche(prog, ty)
@@ -488,6 +512,13 @@ impl Parser<'_, '_> {
         let &(ok, err) = self.prog.rust_results.get(&ty).ok_or("expected a Result type")?;
         let loc = x.loc;
         let value = self.resolve(x, if error { err } else { ok })?;
+        if bool_niche(self.prog, ty) {
+            return Ok(if value.ty == BOOL {
+                cast(value, ty)
+            } else {
+                block_expr::sequence(value, expr(loc, ty, EK::Const(EMPTY_BOOL)))
+            });
+        }
         let flag = expr(loc, BOOL, EK::Const(u64::from(error)));
         if let Some(layout) = self.prog.rust_data_enums.get(&ty) {
             let flag = cast(flag, layout.tag_ty);

@@ -787,6 +787,13 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Each type keeps its own identity, so `?` cannot silently skip a
   user-defined conversion. Custom defaults, destructors and standalone
   arguments of these types remain unsupported.
+- Native `Option<bool>`, `Poll<bool>`, `Result<bool, ()>` and
+  `Result<(), bool>` use one byte. This also applies when a supported
+  unit struct replaces `()`. The verifier assumes that the payload
+  uses zero for false and one for true, and that two denotes the
+  empty arm. It checks all eight bits on return. Patterns such as
+  `Some(false)`, `Poll::Ready(true)` and `Err(false)` test both the
+  variant and the boolean value.
 - Native `Result` also supports integer payloads of different widths.
   On Thumb the verifier assumes an unsigned tag at offset zero as wide
   as the smaller integer. Each variant aligns its field independently.

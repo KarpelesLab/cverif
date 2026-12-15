@@ -213,7 +213,7 @@ fn narrow_tag_and_payload_bits() {
         status(&present.replace("u8", "u16"), identity),
         Status::Mismatch(_)
     ));
-    for ty in ["Result<u16,bool>", "Result<char,u32>", "Option<bool>"] {
+    for ty in ["Result<u16,bool>", "Result<char,u32>", "Option<char>"] {
         let src = format!("#[no_mangle] fn f(x:{ty})->{ty} {{ x }}");
         assert!(matches!(status(&src, identity), Status::Unsupported(_)), "{ty}");
     }
@@ -432,5 +432,73 @@ fn private_result_copy_requires_a_proved_helper_and_valid_extent() {
     for (src, n, store) in [(1, 8, 0x7003), (0, 7, 0x7003), (0, 9, 0x7003), (0, 8, 0x7002)] {
         let f = check(src, n, store);
         assert_ne!(f.status, Status::Proved, "{src} {n} {store} {f:?}");
+    }
+}
+
+#[test]
+fn rustc_boolean_variants() {
+    let mut changed = include_str!("corpus/rust_bool_variants.rs").to_owned();
+    let edits = [
+        ("live.then_some(b)", "live.then_some(!b)"),
+        ("x.unwrap_or(true)", "x.unwrap_or(false)"),
+        ("x.map(|b| !b)", "x.map(|b| b)"),
+        ("Some(true) => 7", "Some(true) => 8"),
+        ("{ Err(b) }", "{ Err(!b) }"),
+        ("{ Ok(b) }", "{ Ok(!b) }"),
+        ("=> 123", "=> 124"),
+        ("x?) ^ 23", "x?) ^ 22"),
+        ("x.map(|n| !n)", "x.map(|n| n)"),
+        ("Poll::Ready(!x)", "Poll::Ready(x)"),
+        ("Poll::Pending => 4", "Poll::Pending => 3"),
+    ];
+    for (old, new) in edits {
+        assert_eq!(changed.matches(old).count(), 1, "{old}");
+        changed = changed.replace(old, new);
+    }
+    let p = cverif::rust::parse_text("bool.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_bool_variants", edits.len(), |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), edits.len());
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
+        }
+    });
+}
+
+#[test]
+fn bool_payloads_distinguish_empty_false_and_true() {
+    let ret = &[0x70, 0x47];
+    for (ty, empty) in [
+        ("Option<bool>", "None"),
+        ("Result<bool,()>", "Err(())"),
+        ("Result<(),bool>", "Ok(())"),
+        ("Poll<bool>", "Poll::Pending"),
+    ] {
+        let src = format!("use core::task::Poll; #[no_mangle] fn f(x:{ty})->{ty}{{x}}");
+        assert_eq!(status(&src, ret), Status::Proved);
+        let src = src.replace("{x}", &format!("{{{empty}}}"));
+        assert_eq!(status(&src, &[2, 0x20, 0x70, 0x47]), Status::Proved);
+        for v in [0, 1, 3, 255] {
+            assert!(
+                matches!(status(&src, &[v, 0x20, 0x70, 0x47]), Status::Mismatch(_)),
+                "{ty} {v}"
+            );
+        }
+    }
+    let src = "#[no_mangle] fn f(x:Option<bool>)->Option<bool>{
+        if let Some(true)=x { Some(true) } else { x }
+    }";
+    assert_eq!(status(src, ret), Status::Proved);
+    assert!(matches!(
+        status(&src.replace("=x { Some(true)", "=x { Some(false)"), ret),
+        Status::Mismatch(_)
+    ));
+    for body in [
+        "match x { Some(false)=>x,None=>None }",
+        "match x { Some(false)=>x, Some(true) if false=>x,None=>None }",
+        "match x { Some(true)=>x, Some(true)=>x, None=>None }",
+    ] {
+        let s = format!("#[no_mangle] fn f(x:Option<bool>)->Option<bool>{{{body}}}");
+        assert!(matches!(status(&s, ret), Status::Unsupported(_)), "{body}");
     }
 }

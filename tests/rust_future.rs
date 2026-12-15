@@ -468,7 +468,7 @@ fn native_poll_requires_an_exact_tag_and_only_compares_a_live_payload() {
     }
     for src in [
         "use other::task::Poll; #[no_mangle] pub fn f(p:Poll<u32>)->u32{0}",
-        "use core::task::Poll; #[no_mangle] pub fn f(p:Poll<bool>)->u32{0}",
+        "use core::task::Poll; #[no_mangle] pub fn f(p:Poll<char>)->u32{0}",
         "use core::task::Poll; #[no_mangle] pub extern \"C\" fn f(p:Poll<u32>)->u32{0}",
     ] {
         let p = cverif::rust::parse_text("app.rs", src).unwrap();

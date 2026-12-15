@@ -11227,6 +11227,10 @@ fn verify_attempt(
             words[0]
         };
         let v = ctx.tm.trunc(raw, w);
+        if crate::rust::tagged::bool_niche(prog, ty) {
+            let max = ctx.tm.konst(8, crate::rust::tagged::EMPTY_BOOL);
+            pre.push(ctx.tm.ule(v, max));
+        }
         // Only a bare NonZero input excludes zero. An optional input
         // with the same bit width uses zero to select the None branch.
         if crate::rust::nonzero::base(ty).is_some() {
@@ -12157,6 +12161,9 @@ fn verify_attempt(
             .assumes
             .push(format!("Rust native f32 and f64 arguments and results use {pcs}"));
     }
+    if ctx.rust.bool_niche_abi {
+        out.report.assumes.push("Rust variants with a bool and an empty arm use byte values 0 for false, 1 for true and 2 for the empty arm".into());
+    }
     if ctx.rust.unit_tag_abi {
         out.report
             .assumes
@@ -12170,7 +12177,7 @@ fn verify_attempt(
     if ctx.rust.poll_abi {
         out.report
             .assumes
-            .push("Rust Poll uses tag 0 for Ready and 1 for Pending".into());
+            .push("Rust Poll with an explicit tag uses tag 0 for Ready and 1 for Pending".into());
     }
     if ctx.rust.pin_poll {
         out.report

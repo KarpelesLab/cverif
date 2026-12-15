@@ -12281,6 +12281,7 @@ impl<'a> CExec<'a> {
                 ctx.rust.poll_abi |= a.poll_abi;
             }
             ctx.rust.unit_tag_abi |= a.unit_tag_abi;
+            ctx.rust.bool_niche_abi |= a.bool_niche_abi;
             ctx.rust.integer_pair_abi |= a.integer_pair_abi;
             ctx.rust.float_pair_abi |= a.float_pair_abi;
             ctx.rust.bool_pair_abi |= a.bool_pair_abi;
