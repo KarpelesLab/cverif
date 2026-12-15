@@ -216,3 +216,105 @@ fn narrow_tag_and_payload_bits() {
         assert!(matches!(status(&src, identity), Status::Unsupported(_)), "{ty}");
     }
 }
+
+const LOCAL_READ: &str = "00001000 t _RNvC3app4read\n";
+
+fn return_options(variant: &str) -> cverif::c::Options {
+    let mut opts = cverif::c::Options::default();
+    opts.rust.add_return(&format!("app::read={variant}")).unwrap();
+    opts
+}
+
+#[test]
+fn local_payload_return_still_checks_the_variant_and_value() {
+    use cverif::c::parse_text;
+    // bx lr returns x in r0. There is no tag, and r1 is unconstrained.
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, LOCAL_READ).unwrap();
+    for (ty, variant, other) in [
+        ("Option<u32>", "Some", "None"),
+        ("Result<u32,u32>", "Ok", "Err(x)"),
+        ("Result<u32,u32>", "Err", "Ok(x)"),
+        ("Poll<u32>", "Ready", "Pending"),
+    ] {
+        let src = format!(
+            "use core::task::Poll; use core::task::Poll::{{Ready,Pending}};
+            pub fn read(x:u32)->{ty} {{ {variant}(x) }}"
+        );
+        let check = |src: &str, opts: &_| {
+            let p = parse_text("app.rs", src, opts).unwrap();
+            verify(&p, &image, &Default::default()).funcs.remove(0)
+        };
+        assert!(matches!(check(&src, &Default::default()).status, Status::Mismatch(_)));
+        let opts = return_options(variant);
+        let r = check(&src, &opts);
+        assert_eq!(r.status, Status::Proved, "{r:?}");
+        assert!(
+            r.assumes
+                .iter()
+                .any(|a| a.contains(&format!("{variant} payload in r0")))
+        );
+        assert!(!r.assumes.iter().any(|a| a.contains("separate tag")));
+        let wrong_value = src.replace("(x)", "(x ^ 1)");
+        assert!(matches!(check(&wrong_value, &opts).status, Status::Mismatch(_)));
+        let wrong_tag = src.replace(
+            &format!("{variant}(x)"),
+            &format!("if x==7 {{ {other} }} else {{ {variant}(x) }}"),
+        );
+        assert!(matches!(check(&wrong_tag, &opts).status, Status::Mismatch(_)));
+    }
+}
+
+#[test]
+fn payload_only_results_require_local_symbols_and_separate_cache_entries() {
+    use std::{fs, path::Path};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-return-cache");
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    let mut opts = cverif::verify::Options::default();
+    opts.cache = Some(dir);
+    let check = |symbols: &str, source: &_| {
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, symbols).unwrap();
+        let p = cverif::c::parse_text("app.rs", "pub fn read(x:u16)->Result<u16,u16>{ Ok(x) }", source).unwrap();
+        verify(&p, &image, &opts).funcs.remove(0)
+    };
+    let correct = return_options("Ok");
+    assert_eq!(check(LOCAL_READ, &correct).status, Status::Proved);
+    assert!(check(LOCAL_READ, &correct).cached);
+    for source in [return_options("Err"), Default::default()] {
+        let wrong = check(LOCAL_READ, &source);
+        assert!(!wrong.cached);
+        assert!(matches!(wrong.status, Status::Mismatch(_)), "{wrong:?}");
+    }
+    let global = check(&LOCAL_READ.replace(" t ", " T "), &correct);
+    assert!(
+        matches!(global.status, Status::Unsupported(ref why) if why.contains("local Rust symbol")),
+        "{global:?}"
+    );
+}
+
+#[test]
+fn payload_facts_require_exact_names_and_native_integer_variants() {
+    for fact in [
+        "read=Some",
+        "app::read",
+        "app::=Some",
+        "app::read=None",
+        "app::read=Pending",
+    ] {
+        assert!(cverif::c::Options::default().rust.add_return(fact).is_err(), "{fact}");
+    }
+    let mut opts = return_options("Some");
+    assert!(opts.rust.add_return("app::read=Ok").is_err());
+    for src in [
+        "pub fn other(x:u32)->Option<u32>{Some(x)}",
+        "#[no_mangle] pub fn read(x:u32)->Option<u32>{Some(x)}",
+        "pub extern \"C\" fn read(x:u32)->Option<u32>{Some(x)}",
+        "pub fn read()->Option<()>{Some(())}",
+        "pub fn read(x:u32)->Result<u32,u32>{Ok(x)}",
+        "pub fn read(x:u64)->Option<u64>{Some(x)}",
+        "pub fn read(x:u32)->u32{x}",
+    ] {
+        assert!(cverif::c::parse_text("app.rs", src, &opts).is_err(), "{src}");
+    }
+}

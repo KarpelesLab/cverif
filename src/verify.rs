@@ -8550,11 +8550,18 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     let bits = bytes * 8;
                     let tag_bits = if bytes == 1 { 1 } else { bits };
                     let tag = ctx.tm.resize(tag, tag_bits, false);
-                    let got_tag = ctx.tm.trunc(m.regs[0], tag_bits);
+                    // Under an explicit payload-only calling convention,
+                    // verify the source tag against the declared variant.
+                    // Never infer a convention by trying both registers.
+                    let variant = p.rust.get(&job.fid).and_then(|a| a.return_variant);
+                    let (got_tag, payload_reg) = match variant {
+                        Some(v) => (ctx.tm.konst(tag_bits, v.tag()), m.regs[0]),
+                        None => (ctx.tm.trunc(m.regs[0], tag_bits), m.regs[1]),
+                    };
                     prove_eq(ctx, tag, got_tag, "Rust return discriminant")?;
                     // On a unit or None path the payload word is unspecified.
                     let value = cx.read_bytes(ctx, v, bytes);
-                    let payload = ctx.tm.trunc(m.regs[1], bits);
+                    let payload = ctx.tm.trunc(payload_reg, bits);
                     let present = ctx.tm.nonzero(tag);
                     let got = match p.rust_results.get(&ret_ty) {
                         None if p.rust_polls.contains_key(&ret_ty) => ctx.tm.ite(present, value, payload),
@@ -10674,6 +10681,16 @@ fn verify_attempt(
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
     };
+    if let Some(variant) = prog.rust.get(&fid).and_then(|a| a.return_variant) {
+        if sym.global {
+            out.report.status = Status::Unsupported("--rust-return requires a local Rust symbol".into());
+            return (out, None);
+        }
+        out.report.assumes.push(format!(
+            "Rust {} returns only the {variant:?} payload in r0, with no tag word",
+            f.name
+        ));
+    }
     if prog.naked.contains(&f.name) && !naked_noreturn_calls(prog, f) {
         verify_naked(prog, image, env, fid, sym, &mut out);
         if out.report.status == Status::Proved && prog.rust.contains_key(&fid) {

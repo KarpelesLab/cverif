@@ -12261,8 +12261,13 @@ impl<'a> CExec<'a> {
             ctx.rust.pin_poll |= a.pin_poll;
             ctx.rust.nonzero_values |= a.nonzero_values;
             ctx.rust.nonzero_option |= a.nonzero_option;
-            ctx.rust.pair_abi |= a.pair_abi;
-            ctx.rust.poll_abi |= a.poll_abi;
+            if a.return_variant.is_some() {
+                ctx.rust.pair_abi |= f.ty.params.iter().any(|&t| crate::rust::tagged::pair(p, t));
+                ctx.rust.poll_abi |= f.ty.params.iter().any(|t| p.rust_polls.contains_key(t));
+            } else {
+                ctx.rust.pair_abi |= a.pair_abi;
+                ctx.rust.poll_abi |= a.poll_abi;
+            }
             ctx.rust.unit_tag_abi |= a.unit_tag_abi;
             ctx.rust.integer_pair_abi |= a.integer_pair_abi;
             ctx.rust.float_pair_abi |= a.float_pair_abi;

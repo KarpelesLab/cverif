@@ -1481,6 +1481,7 @@ fn assemble(
         prog.func_unit.resize(prog.funcs.len(), unit);
         prog.global_unit.resize(prog.globals.len(), unit);
     }
+    opts.rust.apply_returns(&mut prog).map_err(|why| vec![(None, why)])?;
     Ok((prog, decls))
 }
 

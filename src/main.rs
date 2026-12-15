@@ -217,6 +217,8 @@ OPTIONS:
                            default core::ops::Drop::pin_drop method)
     --rust-layout <SPEC>   Struct or async constructor layout for one standalone crate, e.g.
                            'app::Guard size=8 align=4 target@0 len@4' (repeatable)
+    --rust-return <SPEC>   Local Rust symbol returning only a payload in r0, e.g.
+                           'app::read=Some' (Ready, Some, Ok or Err, repeatable)
     --rust-overflow-checks Require overflow checks for standalone Rust files
     --rust-panic-abort     Check panic paths to core imports or linked spin loops,
                            ignoring diagnostics (requires a panic=abort build)
@@ -600,6 +602,10 @@ fn parse_args() -> Result<Option<Args>, String> {
                 .copts
                 .rust
                 .add_layout(&it.next().ok_or("--rust-layout needs a specification")?)?,
+            "--rust-return" => a
+                .copts
+                .rust
+                .add_return(&it.next().ok_or("--rust-return needs a specification")?)?,
             "--rust-overflow-checks" => a.copts.rust.overflow_checks = true,
             "--rust-panic-abort" => a.opts.rust_panic_abort = true,
             "--rust-cfg" => {

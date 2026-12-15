@@ -722,6 +722,19 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Each type keeps its own identity, so `?` cannot silently skip a
   user-defined conversion. Custom defaults, destructors and standalone
   arguments of these types remain unsupported.
+- For a private function that always returns the same variant, rustc can
+  omit the tag and return the integer payload alone in `r0`. Confirm the
+  convention independently from the exact build, for example by inspecting
+  the optimized function signature and its callers. Use the full name in
+  the report, as in `--rust-return 'app::read=Some'` or
+  `--rust-return 'executor::<Counter as core::future::future::Future>::poll=Ready'`.
+  The option is repeatable and applies only to local, mangled native Rust
+  symbols. It accepts `Some`, `Ok`, `Err` and `Ready` with the integer
+  payloads described above. The report lists the convention as an
+  assumption. The verifier still checks that every returning source path
+  produces that variant, compares the payload bits with `r0` and checks
+  memory effects. Argument passing is unchanged. Without this option the
+  verifier expects the usual tag and payload pair.
 - A slice argument is assumed to be a pointer followed by a 32-bit length.
   At the entry to a Rust function under verification, including with the
   C ABI, the data pointer of a slice or string must be non-null even for an

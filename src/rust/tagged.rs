@@ -4,6 +4,80 @@
 use super::expr::{cast, expr};
 use super::*;
 
+/// A private function returning a single variant can have its constant
+/// discriminant removed by the optimizer. This is a build input. The
+/// source must still prove the discriminant on every returning path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReturnVariant {
+    Ready,
+    Some,
+    Ok,
+    Err,
+}
+
+impl ReturnVariant {
+    pub(crate) fn tag(self) -> u64 {
+        u64::from(matches!(self, Self::Some | Self::Err))
+    }
+}
+
+impl Options {
+    /// Declare a local symbol's payload-only result in r0, e.g.
+    /// `app::read=Some`. The path is the full function name in the report.
+    pub fn add_return(&mut self, spec: &str) -> Result<()> {
+        let (name, variant) = spec.rsplit_once('=').ok_or("expected Rust path=variant")?;
+        let variant = match variant {
+            "Some" => ReturnVariant::Some,
+            "Ready" => ReturnVariant::Ready,
+            "Ok" => ReturnVariant::Ok,
+            "Err" => ReturnVariant::Err,
+            _ => return Err("expected a Rust payload variant (Some, Ready, Ok or Err)".into()),
+        };
+        if !name.contains("::") || name.split("::").any(str::is_empty) || self.returns.contains_key(name) {
+            return Err(format!(
+                "expected a unique crate-qualified Rust function name, found '{name}'"
+            ));
+        }
+        self.returns.insert(name.into(), variant);
+        Ok(())
+    }
+
+    pub(crate) fn apply_returns(&self, p: &mut Program) -> Result<()> {
+        for (name, &variant) in &self.returns {
+            let mut ids = p
+                .rust
+                .iter()
+                .filter_map(|(&id, abi)| (abi.mangled && &*p.funcs[id as usize].name == name).then_some(id));
+            let id = ids
+                .next()
+                .ok_or_else(|| format!("unknown Rust function '{name}' for --rust-return"))?;
+            if ids.next().is_some() {
+                return Err(format!("ambiguous Rust function '{name}' for --rust-return"));
+            }
+            let f = &p.funcs[id as usize];
+            let ty = f.ty.ret;
+            let active = match variant {
+                ReturnVariant::Ready => p.rust_polls.get(&ty).copied(),
+                ReturnVariant::Some => option::payload(p, ty),
+                ReturnVariant::Ok => p.rust_results.get(&ty).map(|&(ok, _)| ok),
+                ReturnVariant::Err => p.rust_results.get(&ty).map(|&(_, err)| err),
+            };
+            if !p.rust[&id].native_abi
+                || !pair(p, ty)
+                || !active.is_some_and(word)
+                || f.opaque
+                || f.unsupported.is_some()
+            {
+                return Err(format!(
+                    "--rust-return requires a supported {variant:?} integer payload on '{name}'"
+                ));
+            }
+            p.rust.get_mut(&id).unwrap().return_variant = Some(variant);
+        }
+        Ok(())
+    }
+}
+
 /// Unit and named unit structs share a representation, but a conversion
 /// between different error types can run arbitrary user code.
 pub(crate) fn unit(p: &Program, ty: TypeId) -> bool {
