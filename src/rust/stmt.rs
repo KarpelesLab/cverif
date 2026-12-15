@@ -394,7 +394,12 @@ impl<'a> Parser<'_, 'a> {
             } else {
                 let value = self.parse_expr(c, 1, 0)?;
                 let ty = value.ty;
-                if infer::untyped(ty) || matches!(ty, VOID | expr::INFER_ARRAY | expr::INFER_DEFAULT) {
+                if infer::untyped(ty)
+                    || matches!(
+                        ty,
+                        VOID | expr::INFER_ARRAY | expr::INFER_DEFAULT | expr::INFER_NON_NULL
+                    )
+                {
                     value
                 } else {
                     self.resolve(value, ty)?

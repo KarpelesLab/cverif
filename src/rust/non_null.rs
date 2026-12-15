@@ -2,7 +2,7 @@
 //! validity domain. In particular they need not be aligned, dereferenceable
 //! or backed by an allocation. A zero word encodes Option::None.
 
-use super::expr::{cast, integer};
+use super::expr::{INFER_NON_NULL, cast, expr, integer};
 use super::*;
 
 pub(super) fn niche(prog: &Program, ty: TypeId) -> bool {
@@ -81,6 +81,21 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.builtin("__builtin_rust.non_null".into(), ty, vec![value]))
     }
 
+    // The return type, a local annotation, or a call can determine T.
+    // Keep address operands intact until then, including any effects.
+    pub(super) fn non_null_address(&mut self, loc: Loc, ty: TypeId, address: Option<Expr>) -> Result<Expr> {
+        let Some(&elem) = self.prog.rust_non_null.get(&ty) else {
+            return Err("expected a thin NonNull target".into());
+        };
+        match address {
+            None => {
+                let align = expr(loc, UINT, EK::Const(self.prog.align_of(elem).into()));
+                Ok(self.builtin("__builtin_rust.non_null.dangling".into(), ty, vec![align]))
+            }
+            Some(word) => Ok(cast(word, ty)),
+        }
+    }
+
     pub(super) fn non_null_constructor(
         &mut self,
         method: &str,
@@ -92,6 +107,25 @@ impl<'a> Parser<'_, 'a> {
             self.check_memory_method("from")?;
         }
         let mut args = c.group("(")?;
+        if matches!(method, "dangling" | "without_provenance" | "with_exposed_provenance") {
+            let loc = args.loc();
+            let address = if method == "dangling" {
+                None
+            } else {
+                let word = self.value_at(&mut args, nonzero::path("num::NonZeroUsize"), depth + 1)?;
+                args.eat(",");
+                Some(word)
+            };
+            args.done()?;
+            if let Some(elem) = expected {
+                let ty = pointer(self.prog, &self.names, elem)?;
+                return self.non_null_address(loc, ty, address);
+            }
+            // Zero marks the pending dangling constructor, never an
+            // address. Resolution must replace this before execution.
+            let kind = address.map_or(EK::Const(0), |word| EK::Cast(Box::new(word)));
+            return Ok(expr(loc, INFER_NON_NULL, kind));
+        }
         let value = self.parse_expr(&mut args, 1, depth + 1)?;
         args.eat(",");
         args.done()?;
@@ -134,7 +168,8 @@ impl<'a> Parser<'_, 'a> {
         let raw = cast(value, self.prog.ptr_to(elem));
         match (name, arg) {
             ("as_ptr", None) => Ok(raw),
-            ("addr", None) => Ok(cast(raw, nonzero::path("num::NonZeroUsize").unwrap())),
+            ("addr" | "expose_provenance", None) => Ok(cast(raw, nonzero::path("num::NonZeroUsize").unwrap())),
+            ("cast", None) => Ok(expr(raw.loc, INFER_NON_NULL, EK::Cast(Box::new(raw)))),
             ("with_addr", Some(address)) => {
                 let word = self.resolve(address, nonzero::path("num::NonZeroUsize").unwrap())?;
                 let result = self.pointer_method(raw, elem, name, Some(cast(word, UINT)))?;

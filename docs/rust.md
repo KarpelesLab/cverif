@@ -1116,6 +1116,14 @@ requirements.
   reads and writes use the same element sizes and memory as raw pointer
   operations. Converting a pointer cannot extend the lifetime of the
   storage or grant write access through a shared reference.
+- `NonNull::dangling()` uses the address `align_of::<T>()` in the
+  modeled core implementation. The report names this assumption.
+  `without_provenance` and `with_exposed_provenance` take a
+  `NonZeroUsize`, and `expose_provenance` returns one. A typed
+  assignment, function parameter or result can determine the target.
+  These operations preserve address bits. Proving an address calculation
+  does not establish permission to access memory. As with raw pointers,
+  the validity of any unsafe access is a source requirement.
 - A concrete `impl From<Input> for LocalType` can supply the conversion
   for `LocalType::from`, `From::from`, `.into()` or `?`. The method body
   is checked with its declared argument and return types. A conversion

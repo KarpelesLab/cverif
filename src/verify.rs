@@ -12175,6 +12175,11 @@ fn verify_attempt(
             .assumes
             .push("Rust str values do not start with a UTF-8 continuation byte".into());
     }
+    if ctx.rust.non_null_dangling {
+        out.report
+            .assumes
+            .push("Rust NonNull::<T>::dangling() uses the address align_of::<T>()".into());
+    }
     if ctx.rust.nonzero_values {
         out.report
             .assumes

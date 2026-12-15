@@ -9326,6 +9326,12 @@ impl<'a> CExec<'a> {
             // contain the dot, and asm labels are not Rust expressions.
             name if name.starts_with("__builtin_rust.") && self.rust_body() => {
                 let method = &name["__builtin_rust.".len()..];
+                if method == "non_null.dangling" && vals.len() == 1 && p.rust_non_null.contains_key(&ret_ty) {
+                    // core constructs an address with no allocation using
+                    // Alignment::of::<T>(). Record this build-specific fact.
+                    ctx.rust.non_null_dangling = true;
+                    return Ok(vals[0].0);
+                }
                 if method == "non_null" && vals.len() == 1 && p.rust_non_null.contains_key(&ret_ty) {
                     ctx.rust_layouts.insert(ret_ty);
                     // A reference is non-null, as is the pointer required

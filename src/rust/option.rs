@@ -126,7 +126,10 @@ impl<'a> Parser<'_, 'a> {
         let value = self.parse_expr(&mut args, 1, depth + 1)?;
         args.eat(",");
         args.done()?;
-        if matches!(value.ty, INFER | INFER_FLOAT | expr::INFER_RESULT | expr::INFER_DEFAULT) {
+        if matches!(
+            value.ty,
+            INFER | INFER_FLOAT | expr::INFER_RESULT | expr::INFER_DEFAULT | expr::INFER_NON_NULL
+        ) {
             // Keep the payload until an annotation or the other arm
             // provides its numeric type or the missing Result variant.
             return Ok(expr(loc, INFER_OPTION, EK::Cast(Box::new(value))));

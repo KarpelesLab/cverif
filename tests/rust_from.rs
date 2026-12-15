@@ -274,7 +274,6 @@ fn non_null_word_validity_and_zero_niche() {
 
 #[test]
 fn rustc_non_null_words() {
-    let mut changed = include_str!("corpus/rust_non_null_words.rs").to_owned();
     let edits = [
         ("p.addr().get()", "p.addr().get() ^ 4"),
         ("x.into()", "unsafe { NonNull::from(x).add(1) }"),
@@ -295,12 +294,61 @@ fn rustc_non_null_words() {
         ("x.min(y)", "x.max(y)"),
         ("x.offset_from(y)", "x.byte_offset_from(y)"),
     ];
-    for (from, to) in edits {
+    check_non_null_mutations(
+        "rust_non_null_words",
+        include_str!("corpus/rust_non_null_words.rs"),
+        &edits,
+    );
+}
+
+#[test]
+fn rustc_non_null_addresses() {
+    let edits = [
+        ("dangling_word() -> NonNull<u32>", "dangling_word() -> NonNull<u16>"),
+        ("[u16; 8]", "[u32; 8]"),
+        ("align(16)", "align(8)"),
+        ("NonNull::without_provenance(n)\n}", "NonNull::dangling()\n}"),
+        ("NonNull::with_exposed_provenance(n)", "NonNull::dangling()"),
+        ("p.addr().get() ^ 1", "p.addr().get() ^ 2"),
+        ("if c { p }", "if !c { p }"),
+        ("local() -> NonNull<()>", "local() -> NonNull<u64>"),
+        ("p.cast()", "NonNull::dangling()"),
+        ("q.read()", "q.read() ^ 1"),
+        ("Some(NonNull::dangling())", "None"),
+    ];
+    check_non_null_mutations(
+        "rust_non_null_addresses",
+        include_str!("corpus/rust_non_null_addresses.rs"),
+        &edits,
+    );
+}
+
+#[test]
+fn non_null_address_inference_requires_a_matching_target() {
+    let src = "use core::ptr::NonNull as P; #[no_mangle] fn f(n:usize)->P<u32> { BODY }";
+    for body in [
+        "P::without_provenance(n)",
+        "P::with_exposed_provenance(0)",
+        "P::<u8>::dangling()",
+        "P::dangling(n)",
+        "let _ = P::dangling(); P::dangling()",
+        "let p: usize = P::dangling(); P::dangling()",
+        "let p = P::dangling(); p.cast::<u32>()",
+        "let p: P<u32> = P::dangling(); p.cast::<u8>()",
+    ] {
+        let got = status(&src.replace("BODY", body), &[4, 0x20, 0x70, 0x47]);
+        assert!(matches!(got, Status::Unsupported(_)), "{body}: {got:?}");
+    }
+}
+
+fn check_non_null_mutations(name: &str, source: &str, edits: &[(&str, &str)]) {
+    let mut changed = source.to_owned();
+    for &(from, to) in edits {
         assert_eq!(changed.matches(from).count(), 1, "{from}");
         changed = changed.replace(from, to);
     }
-    let p = parse_text("rust_non_null_words.rs", &changed).unwrap();
-    rust_source::check_fixture_with("rust_non_null_words", edits.len(), |image| {
+    let p = parse_text(&format!("{name}.rs"), &changed).unwrap();
+    rust_source::check_fixture_with(name, edits.len(), |image| {
         let r = verify(&p, image, &Default::default());
         assert_eq!(r.funcs.len(), edits.len());
         for f in r.funcs {

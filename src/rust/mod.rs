@@ -91,6 +91,7 @@ pub(crate) struct Assumptions {
     pub narrow_abi: bool,
     pub char_values: bool,
     pub non_null_values: bool,
+    pub non_null_dangling: bool,
     pub nonzero_values: bool,
     pub nonzero_option: bool,
     pub str_boundary: bool,
@@ -1383,6 +1384,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
                 || poll_abi
                 || enum_core_paths,
             non_null_values,
+            non_null_dangling: false,
             poll_abi,
             return_variant: None,
             nonzero_values,

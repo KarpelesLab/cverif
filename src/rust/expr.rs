@@ -17,6 +17,7 @@ pub(super) const INFER_TRANSMUTE: TypeId = TypeId::MAX - 7;
 pub(super) const INFER_POLL: TypeId = TypeId::MAX - 8;
 pub(super) const INFER_INTO: TypeId = TypeId::MAX - 9;
 pub(super) const INFER_DEFAULT: TypeId = TypeId::MAX - 10;
+pub(super) const INFER_NON_NULL: TypeId = TypeId::MAX - 11;
 
 fn inferred(ty: TypeId) -> bool {
     matches!(
@@ -32,6 +33,7 @@ fn inferred(ty: TypeId) -> bool {
             | INFER_TRANSMUTE
             | INFER_INTO
             | INFER_DEFAULT
+            | INFER_NON_NULL
     )
 }
 
@@ -168,7 +170,7 @@ impl<'a> Parser<'_, 'a> {
             };
             return Ok(x);
         }
-        if matches!(x.ty, INFER_TRANSMUTE | INFER_INTO | INFER_DEFAULT) {
+        if matches!(x.ty, INFER_TRANSMUTE | INFER_INTO | INFER_DEFAULT | INFER_NON_NULL) {
             if inferred(ty) {
                 return Err(if x.ty == INFER_DEFAULT {
                     "Default::default needs a concrete type"
@@ -179,7 +181,9 @@ impl<'a> Parser<'_, 'a> {
             }
             return match x.kind {
                 EK::Const(0) if x.ty == INFER_DEFAULT => self.default_value(x.loc, ty),
-                EK::Load(mut place) if x.ty == INFER_DEFAULT => {
+                EK::Const(0) if x.ty == INFER_NON_NULL => self.non_null_address(x.loc, ty, None),
+                EK::Cast(address) if x.ty == INFER_NON_NULL => self.non_null_address(x.loc, ty, Some(*address)),
+                EK::Load(mut place) if matches!(x.ty, INFER_DEFAULT | INFER_NON_NULL) => {
                     self.constrain(&mut place, ty)?;
                     Ok(expr(x.loc, ty, EK::Load(place)))
                 }
@@ -1454,6 +1458,15 @@ impl<'a> Parser<'_, 'a> {
                     name.push_str(c.ident()?);
                 }
                 let path = self.names.resolve(self.module, &name)?;
+                if c.peek() == "("
+                    && !self.functions.contains_key(&path)
+                    && let Some((owner, method)) = path.rsplit_once("::")
+                    && let Some(ty) = self.names.types.named.get(owner)
+                    && let Some(&elem) = self.prog.rust_non_null.get(ty)
+                {
+                    self.core_paths = true;
+                    return self.non_null_constructor(method, Some(elem), c, depth);
+                }
                 if c.peek() == "("
                     && let Some((interface, method)) = name.split_once("::")
                     && matches!((interface, method), ("Ord", "cmp") | ("PartialOrd", "partial_cmp"))
