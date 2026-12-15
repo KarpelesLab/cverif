@@ -241,7 +241,9 @@ an import block stops at the first unsupported declaration.
 ## Compile-time evaluation
 
 Integer and boolean constants can call non-generic free `const fn` items
-in the same crate. The verifier evaluates the typed source, including
+in the same crate or a resolved Cargo library. Re-exported functions
+use the original crate's helpers and constants, even if the caller has
+items with the same names. The verifier evaluates the typed source, including
 forward calls, local variables, assignment, `if`, `while`, `loop`, early
 returns and recursion. For example, a constant can use a loop to compute
 a divisor before any code runs on the target.

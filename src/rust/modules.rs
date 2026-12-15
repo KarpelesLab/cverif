@@ -171,7 +171,7 @@ impl super::Parser<'_, '_> {
             if !self.names.known_import(&path)
                 && !self.functions.contains_key(&path)
                 && !self.names.constants.contains_key(&path)
-                && !self.names.const_functions.contains_key(&path)
+                && self.names.const_function(&path)?.is_none()
                 && !self.async_fns.is_some_and(|items| items.contains_key(&path))
             {
                 return Err(format!("unresolved Rust block import '{}'", alias.path));
@@ -388,6 +388,15 @@ impl Names {
             .cloned()
             .transpose()
             .map_err(|why| format!("Rust static '{path}': {why}"))
+    }
+
+    /// Each compile-time call resolves its own nested calls against the
+    /// defining crate, including when a dependency re-exports the function.
+    pub(super) fn const_function(&self, path: &str) -> Result<Option<(&Names, &super::constant::Function)>> {
+        if let Some((lib, item)) = self.dependency_item(path)? {
+            return Ok(lib.names.const_functions.get(&item).map(|f| (&lib.names, f)));
+        }
+        Ok(self.const_functions.get(path).map(|f| (self, f)))
     }
 
     pub(super) fn constant(&self, path: &str) -> Result<Option<super::constant::Value>> {

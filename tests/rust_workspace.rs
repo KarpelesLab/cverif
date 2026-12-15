@@ -893,3 +893,78 @@ fn cross_crate_static_references_keep_the_defining_storage() {
         Status::Unsupported(_)
     ));
 }
+
+#[test]
+fn dependency_const_calls_resolve_nested_helpers_in_the_defining_crate() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    use std::fs;
+    let dir = fixture("cargo-const-calls");
+    fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("app.rs");
+    let middle = dir.join("bridge.rs");
+    let lib = dir.join("source.rs");
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"api","pkg":"bridge","dep_kinds":[{"kind":null}]}]},
+        {"id":"bridge","deps":[{"name":"inner","pkg":"math","dep_kinds":[{"kind":null}]}]},
+        {"id":"math","deps":[]}
+    ]}}"#;
+    let stream = [
+        artifact(&app, "firmware", "app", "bin"),
+        artifact(&middle, "bridge", "bridge", "lib"),
+        artifact(&lib, "math", "math", "lib"),
+    ]
+    .join("\n");
+    let mut opts = c::Options::default();
+    opts.rust_targets = parse_with_metadata(&stream, Some(graph), &opts.rust, Some("app")).unwrap();
+    let sources = [app.clone(), middle.clone(), lib.clone()];
+    fs::write(
+        &middle,
+        r#"
+        pub use inner::scale as width;
+        pub const fn compute(n:usize)->usize { width(n) + 1 }
+        const fn helper()->usize { 7 }
+    "#,
+    )
+    .unwrap();
+    let library = r#"
+        pub const fn scale(n:usize)->usize { helper() * n }
+        const fn helper()->usize { core::mem::size_of::<u32>() }
+    "#;
+    let main = r#"
+        const fn helper()->usize { 2 }
+        const COUNT:usize = api::compute(2);
+        #[no_mangle] fn f()->usize {
+            let data=[0u8; api::width(1)];
+            data.len() + COUNT + helper()
+        }
+    "#;
+    let image = Image::from_raw(&[15, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |src: &str, body: &str| {
+        fs::write(&app, src).unwrap();
+        fs::write(&lib, body).unwrap();
+        let p = c::parse_files(&sources, &opts).unwrap();
+        let r = verify(&p, &image, &Default::default());
+        r.funcs.into_iter().find(|f| f.name == "f").unwrap()
+    };
+    let f = check(main, library);
+    assert_eq!(f.status, Status::Proved);
+    assert!(f.assumes.iter().any(|s| s.contains("standard core library")));
+    assert!(matches!(
+        check(main, &library.replace("u32", "u16")).status,
+        Status::Mismatch(_)
+    ));
+    for other in [
+        library.replace("const fn helper", "fn helper"),
+        library.replace("helper() * n", "unknown(n)"),
+    ] {
+        assert!(matches!(check(main, &other).status, Status::Unsupported(_)));
+    }
+    assert!(matches!(
+        check(&main.replace("api::width", "inner::scale"), library).status,
+        Status::Unsupported(_)
+    ));
+}

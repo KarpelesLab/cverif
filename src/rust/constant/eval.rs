@@ -23,6 +23,7 @@ use Flow::Invalid;
 type Eval<T> = std::result::Result<T, Flow>;
 
 struct Frame<'a> {
+    names: Option<&'a Names>,
     control: Option<&'a block_expr::Control>,
     locals: Vec<Option<u64>>,
     prev: Option<u64>,
@@ -30,7 +31,6 @@ struct Frame<'a> {
 
 struct EvalContext<'a> {
     prog: &'a Program,
-    names: Option<&'a Names>,
     core_paths: bool,
     remaining: usize,
 }
@@ -39,13 +39,13 @@ struct EvalContext<'a> {
 /// access any of the containing function's locals or evaluate calls.
 pub(in crate::rust) fn fold(prog: &Program, e: &Expr) -> Option<u64> {
     let mut frame = Frame {
+        names: None,
         control: None,
         locals: Vec::new(),
         prev: None,
     };
     let mut ctx = EvalContext {
         prog,
-        names: None,
         core_paths: false,
         remaining: 65536,
     };
@@ -54,13 +54,13 @@ pub(in crate::rust) fn fold(prog: &Program, e: &Expr) -> Option<u64> {
 
 pub(super) fn evaluate(parser: &Parser<'_, '_>, e: &Expr) -> Result<Value> {
     let mut frame = Frame {
+        names: Some(&parser.names),
         control: Some(&parser.control),
         locals: vec![None; parser.locals.len()],
         prev: None,
     };
     let mut ctx = EvalContext {
         prog: parser.prog,
-        names: Some(&parser.names),
         core_paths: parser.core_paths,
         remaining: 65536,
     };
@@ -207,7 +207,7 @@ impl EvalContext<'_> {
                 match &callee.kind {
                     EK::Local(id) => {
                         let path = f.control.ok_or(Invalid)?.const_calls.get(id).ok_or(Invalid)?;
-                        self.call(path, values, d)?
+                        self.call(f.names.ok_or(Invalid)?, path, values, d)?
                     }
                     EK::Addr(target) => {
                         let EK::Func(id) = target.kind else { return Err(Invalid) };
@@ -222,8 +222,8 @@ impl EvalContext<'_> {
         Ok(if e.ty == VOID { 0 } else { narrow(p, e.ty, n) })
     }
 
-    fn call(&mut self, path: &str, values: Vec<u64>, depth: usize) -> Eval<u64> {
-        let function = self.names.ok_or(Invalid)?.const_functions.get(path).ok_or(Invalid)?;
+    fn call(&mut self, names: &Names, path: &str, values: Vec<u64>, depth: usize) -> Eval<u64> {
+        let (names, function) = names.const_function(path).map_err(|_| Invalid)?.ok_or(Invalid)?;
         let body = function.body.as_ref().ok_or(Invalid)?;
         if values.len() != function.ty.params.len() || values.len() > body.locals {
             return Err(Invalid);
@@ -231,6 +231,7 @@ impl EvalContext<'_> {
         self.remaining = self.remaining.checked_sub(body.locals).ok_or(Invalid)?;
         self.core_paths |= body.core_paths;
         let mut frame = Frame {
+            names: Some(names),
             control: Some(&body.control),
             locals: vec![None; body.locals],
             prev: None,

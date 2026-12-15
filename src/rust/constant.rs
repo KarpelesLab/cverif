@@ -6,7 +6,7 @@ pub(super) use eval::fold;
 
 #[derive(Clone)]
 pub(super) struct Function {
-    ty: Arc<FuncType>,
+    pub ty: Arc<FuncType>,
     body: Option<Arc<Body>>,
 }
 
@@ -92,8 +92,14 @@ impl<'d, 'a> Functions<'d, 'a> {
 impl<'a> Parser<'_, 'a> {
     /// A private designator in an isolated parser. Never allocate a
     /// linker symbol or reuse a runtime function index for a const call.
-    pub(super) fn const_call(&mut self, loc: Loc, path: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
-        let ft = self.names.const_functions[path].ty.clone();
+    pub(super) fn const_call(
+        &mut self,
+        loc: Loc,
+        path: &str,
+        ft: Arc<FuncType>,
+        mut args: Cursor<'a>,
+        depth: usize,
+    ) -> Result<Expr> {
         let mut values = Vec::new();
         for (i, &ty) in ft.params.iter().enumerate() {
             if i != 0 {
