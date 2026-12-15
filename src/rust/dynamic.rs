@@ -10,8 +10,12 @@ const HEADER_WORDS: u32 = 3;
 
 type Slots = HashMap<String, (u32, Arc<FuncType>)>;
 // Preserve Rust identity even when usize and u32 have the same ABI.
-// The order of associated type equalities is immaterial.
-type Bindings = BTreeMap<String, String>;
+// Only the positional arguments have a significant order.
+#[derive(Clone, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct Bindings {
+    args: Vec<String>,
+    associated: BTreeMap<String, String>,
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Objects {
@@ -32,14 +36,30 @@ pub(super) fn is_object(p: &Program, ty: TypeId) -> bool {
     matches!(p.types.get(ty as usize), Some(Type::Record(id)) if p.records[*id as usize].name.as_deref() == Some(OBJECT))
 }
 
-fn word(c: &mut Cursor<'_>, names: &Names, module: &str, associated: &HashMap<&str, TypeId>) -> Result<TypeId> {
+#[derive(Default)]
+struct MethodTypes<'a> {
+    params: HashMap<&'a str, TypeId>,
+    associated: HashMap<&'a str, TypeId>,
+}
+
+fn word(c: &mut Cursor<'_>, names: &Names, module: &str, types: &MethodTypes<'_>) -> Result<TypeId> {
     if c.eat("Self") {
         c.expect("::")?;
         let item = c.ident()?;
-        return associated
+        return types
+            .associated
             .get(item)
             .copied()
             .ok_or_else(|| format!("unknown Rust trait object type 'Self::{item}'"));
+    }
+    if let Some(&ty) = types.params.get(c.peek()) {
+        c.next()?;
+        return Ok(ty);
+    }
+    if !types.params.is_empty() && c.peek() == "<" {
+        // A projection such as <T as Trait>::Word cannot use a module
+        // item named T in place of the trait's generic parameter.
+        return Err("unsupported projection in a generic Rust trait object".into());
     }
     match c.scalar_type(names, module)? {
         ty @ (INT | UINT) => Ok(ty),
@@ -81,7 +101,7 @@ fn method(
     names: &Names,
     module: &str,
     receiver: TypeId,
-    associated: &HashMap<&str, TypeId>,
+    types: &MethodTypes<'_>,
 ) -> Result<Option<Entry>> {
     c.eat("unsafe");
     c.expect("fn")?;
@@ -97,11 +117,11 @@ fn method(
     while args.eat(",") && !args.t.is_empty() {
         args.ident()?;
         args.expect(":")?;
-        params.push(word(&mut args, names, module, associated)?);
+        params.push(word(&mut args, names, module, types)?);
     }
     args.done()?;
     let ret = if c.eat("->") {
-        word(c, names, module, associated)?
+        word(c, names, module, types)?
     } else {
         VOID
     };
@@ -122,16 +142,32 @@ fn method(
 
 struct Interface<'a> {
     module: String,
-    parents: Vec<String>,
+    params: Vec<generic::Param<'a>>,
+    parents: Vec<(String, Vec<String>)>,
     associated: Vec<&'a str>,
     methods: Vec<Cursor<'a>>,
 }
 
-fn interface<'a>(mut head: Cursor<'_>, mut body: Cursor<'a>, names: &Names, module: &str) -> Result<Interface<'a>> {
+fn interface<'a>(mut head: Cursor<'a>, mut body: Cursor<'a>, names: &Names, module: &str) -> Result<Interface<'a>> {
+    let params = if head.peek() == "<" {
+        let params = generic::parameters(&mut head)?;
+        if params.is_empty() || params.iter().any(|p| p.constant.is_some()) {
+            return Err("expected type parameters on a Rust trait object".into());
+        }
+        params
+    } else {
+        Vec::new()
+    };
     let mut parents = Vec::new();
     if head.eat(":") {
         loop {
-            parents.push(methods::qualified(&mut head, names, module)?);
+            let path = methods::qualified(&mut head, names, module)?;
+            let args = if head.peek() == "<" {
+                impls::arguments(&mut head, false)?
+            } else {
+                Vec::new()
+            };
+            parents.push((path, args));
             if !head.eat("+") || head.t.is_empty() {
                 break;
             }
@@ -152,15 +188,22 @@ fn interface<'a>(mut head: Cursor<'_>, mut body: Cursor<'a>, names: &Names, modu
     }
     Ok(Interface {
         module: module.into(),
+        params,
         parents,
         associated,
         methods,
     })
 }
 
+struct Visit<'a> {
+    args: Vec<String>,
+    nonempty: bool,
+    associated: HashMap<&'a str, TypeId>,
+}
+
 #[derive(Default)]
 struct Layout<'a> {
-    visited: HashMap<&'a str, (bool, HashMap<&'a str, TypeId>)>,
+    visited: HashMap<&'a str, Visit<'a>>,
     associated: HashSet<&'a str>,
     slots: Slots,
     words: u32,
@@ -176,20 +219,43 @@ impl<'a> Layout<'a> {
         path: &'a str,
         names: &Names,
         receiver: TypeId,
-        bindings: &Bindings,
+        args: &[String],
+        associated: &BTreeMap<String, String>,
     ) -> Option<bool> {
-        if let Some((nonempty, _)) = self.visited.get(path) {
-            return Some(*nonempty);
+        if let Some(previous) = self.visited.get(path) {
+            // A diamond shares slots only for the same instantiation.
+            // Different arguments can create separate method candidates.
+            return (previous.args == args).then_some(previous.nonempty);
         }
         let item = traits.get(path)?;
+        if item.params.len() != args.len() {
+            return None;
+        }
+        let mut types = MethodTypes::default();
+        for (p, arg) in item.params.iter().zip(args) {
+            let ty = primitive(arg)?;
+            bounds::interfaces(p.declaration, names, &item.module, p.name, ty).ok()?;
+            types.params.insert(p.name, ty);
+        }
         let secondary = self.words != 0;
         let mut nonempty = false;
-        let mut visible = HashMap::new();
-        for parent in &item.parents {
+        for (parent, raw) in &item.parents {
+            // Fixed arguments use the declaring module, while a bare
+            // parameter takes precedence over a same-named local alias.
+            let parent_args = raw
+                .iter()
+                .map(|arg| {
+                    if let Some(i) = item.params.iter().position(|p| p.name == arg) {
+                        Some(args[i].clone())
+                    } else {
+                        word_argument(names, &item.module, arg)
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?;
             // An inherited method counts even if a sibling already
             // contributed its slot. A truly empty trait needs no pointer.
-            nonempty |= self.append(traits, parent, names, receiver, bindings)?;
-            visible.extend(self.visited[parent.as_str()].1.iter());
+            nonempty |= self.append(traits, parent, names, receiver, &parent_args, associated)?;
+            types.associated.extend(self.visited[parent.as_str()].associated.iter());
         }
         // Only an item's own declarations and its ancestors are visible
         // to its methods. A diamond visits the shared declaration once.
@@ -198,10 +264,10 @@ impl<'a> Layout<'a> {
             if !self.associated.insert(name) {
                 return None;
             }
-            visible.insert(name, primitive(bindings.get(name)?)?);
+            types.associated.insert(name, primitive(associated.get(name)?)?);
         }
         for mut header in item.methods.iter().copied() {
-            let Some(entry) = method(&mut header, names, &item.module, receiver, &visible).ok()? else {
+            let Some(entry) = method(&mut header, names, &item.module, receiver, &types).ok()? else {
                 continue;
             };
             nonempty = true;
@@ -213,16 +279,33 @@ impl<'a> Layout<'a> {
         if secondary && nonempty {
             self.words += 1;
         }
-        self.visited.insert(path, (nonempty, visible));
+        self.visited.insert(
+            path,
+            Visit {
+                args: args.to_vec(),
+                nonempty,
+                associated: types.associated,
+            },
+        );
         Some(nonempty)
     }
 }
 
+fn word_argument(names: &Names, module: &str, raw: &str) -> Option<String> {
+    let spelling = names.primitive_name(module, raw)?;
+    matches!(primitive(spelling), Some(INT | UINT)).then(|| spelling.to_owned())
+}
+
 fn object(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<(String, Bindings)> {
     let path = methods::qualified(c, names, module)?;
-    let mut bindings = Bindings::new();
-    if c.eat("<") {
-        loop {
+    let mut bindings = Bindings::default();
+    if c.peek() == "<" {
+        for arg in impls::positional(c)? {
+            bindings
+                .args
+                .push(word_argument(names, module, &arg).ok_or("expected a Rust trait object word argument")?);
+        }
+        while !c.eat(">") {
             let item = c.ident()?;
             c.expect("=")?;
             let before = c.t;
@@ -231,10 +314,10 @@ fn object(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<(String
             let spelling = associated::primitive_target(names, module, target)
                 .filter(|name| matches!(ty, INT | UINT) && primitive(name) == Some(ty))
                 .ok_or("expected a word-sized integer in a Rust trait object")?;
-            if bindings.insert(item.to_owned(), spelling).is_some() {
+            if bindings.associated.insert(item.to_owned(), spelling).is_some() {
                 return Err(format!("duplicate Rust trait object type '{item}'"));
             }
-            if !c.eat(",") || c.peek() == ">" {
+            if !c.eat(",") {
                 c.expect(">")?;
                 break;
             }
@@ -292,18 +375,30 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
             traits.insert(path, item);
         }
     }
-    let mut requested = if traits.values().any(|item| !item.associated.is_empty()) {
+    let mut requested = if traits
+        .values()
+        .any(|item| !item.params.is_empty() || !item.associated.is_empty())
+    {
         requests(krate)
     } else {
         BTreeMap::new()
     };
     for path in traits.keys() {
         let instances = requested.entry(path.clone()).or_default();
-        instances.insert(Bindings::new());
+        instances.insert(Bindings::default());
         for bindings in instances.iter() {
             let mut layout = Layout::default();
-            if layout.append(&traits, path, &krate.names, receiver, bindings).is_none()
-                || layout.associated.len() != bindings.len()
+            if layout
+                .append(
+                    &traits,
+                    path,
+                    &krate.names,
+                    receiver,
+                    &bindings.args,
+                    &bindings.associated,
+                )
+                .is_none()
+                || layout.associated.len() != bindings.associated.len()
                 || layout.slots.is_empty()
             {
                 continue;

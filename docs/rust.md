@@ -757,16 +757,25 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   including generic helpers. A method taking `self` by value occupies a
   slot but cannot be called through the borrowed object. A `use` alias
   can name the object trait or one of its local supertraits.
+  A local trait can take type arguments such as `&dyn Input<u32>`.
+  If `Input<T>` declares `fn read(&self, x: T) -> T`, that object passes
+  and returns a `u32` at the call. Arguments can be `u32`, `i32`, `usize`,
+  `isize` or aliases for those types. Simple bounds such as `T: Copy`
+  are checked for each argument. A supertrait can take fixed arguments
+  or reuse the child's parameters in any order. Two paths to the same
+  ancestor must supply identical Rust types. For example, `Input<u32>`
+  and `Input<usize>` can occupy different slots on a 32-bit target.
   For a trait declaring `type Word;`, a parameter such as
   `&dyn Input<Word = u32>` or `&mut dyn Input<Word = i32>` supplies the
   type for `Self::Word` in method parameters and results. Local
   supertraits can declare these types too. Each associated type needs
-  one unambiguous binding to `u32`, `i32`, `usize`, `isize` or an alias
-  for one of those types. The verifier assumes associated types take
+  one unambiguous binding to one of the same word types. Bindings follow
+  the positional arguments, as in `&dyn Codec<u32, Output = i32>`.
+  The verifier assumes associated types take
   no vtable slots. A parent containing only type declarations contributes
-  no upcast pointer unless it inherits methods. Generic traits, bounded
-  or generic associated types, unresolved ancestors, other generic
-  methods and ambiguous lookups can prevent this check.
+  no upcast pointer unless it inherits methods. Const parameters, unknown
+  bounds, bounded or generic associated types, unresolved ancestors,
+  other generic methods and ambiguous lookups can prevent this check.
 - Function pointers such as `fn(u32) -> u32` and `unsafe extern "C" fn(i32)`
   use 32-bit integer arguments with a 32-bit integer or unit result.
   The verifier compares both the call target and its arguments. The same

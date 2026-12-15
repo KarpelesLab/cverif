@@ -3,9 +3,44 @@ use cverif::verify::{Status, verify};
 #[path = "support/rust_source.rs"]
 mod rust_source;
 
+fn mismatch(image: &Image, src: &str, function: &str, old: &str, new: &str) {
+    assert!(src.contains(old));
+    let p = cverif::rust::parse_text("dynamic.rs", &src.replace(old, new)).unwrap();
+    let mut opts = cverif::verify::Options::default();
+    opts.only.push(function.into());
+    let r = verify(&p, image, &opts).funcs.remove(0);
+    assert!(
+        matches!(r.status, Status::Mismatch(_)),
+        "{function} {new} {:?}",
+        r.status
+    );
+}
+
 #[test]
 fn rustc_dynamic_dispatch() {
     rust_source::check_fixture("rust_dynamic", 6);
+}
+
+#[test]
+fn rustc_dynamic_generic_traits() {
+    rust_source::check_fixture_with("rust_dyn_generic", 9, |image| {
+        let src = include_str!("corpus/rust_dyn_generic.rs");
+        for (function, old, new) in [
+            ("unsigned", "op.get(x)", "op.other(x)"),
+            ("signed", "Reader<i32>, x: i32) -> i32", "Reader<u32>, x: u32) -> u32"),
+            ("mutable", "x ^ 5", "x ^ 6"),
+            ("fixed", "op.other(x)", "op.get(x)"),
+            ("shared", "x ^ 23", "x ^ 21"),
+            ("inherited", "op.frame(x, tag)", "op.frame(x, tag ^ 1)"),
+            ("branch", "op.right(key)", "op.left(key)"),
+            ("branch", "Left<Y, X> + Right<X, Y>", "Right<X, Y> + Left<Y, X>"),
+            ("child", "op.encode(y, x)", "op.encode(x, y)"),
+            ("child", "type Output;", "type Output; fn tag(&self) -> K;"),
+            ("raw", "op.fetch(x ^ 1)", "op.fetch(x ^ 2)"),
+        ] {
+            mismatch(image, src, function, old, new);
+        }
+    });
 }
 
 #[test]
@@ -24,16 +59,7 @@ fn rustc_dynamic_associated_words() {
             // introduces a slot and a secondary vtable pointer.
             ("child", "type Key;", "type Key; fn tag(&self) -> Self::Key;"),
         ] {
-            assert!(src.contains(old));
-            let p = cverif::rust::parse_text("associated.rs", &src.replace(old, new)).unwrap();
-            let mut opts = cverif::verify::Options::default();
-            opts.only.push(function.into());
-            let r = verify(&p, image, &opts).funcs.remove(0);
-            assert!(
-                matches!(r.status, Status::Mismatch(_)),
-                "{function} {new} {:?}",
-                r.status
-            );
+            mismatch(image, src, function, old, new);
         }
     });
 }
@@ -109,6 +135,71 @@ fn object_bindings_must_be_complete_unambiguous_and_in_scope() {
 }
 
 #[test]
+fn generic_objects_require_matching_word_arguments_and_bounds() {
+    let src = "trait Input<T: Copy> { type Word; fn read(&self,x:T)->Self::Word; }
+        trait Codec<A,B>: Input<B> {}
+        #[no_mangle] pub fn f(t:&mut dyn Codec<i32,u32,Word=u32>,x:u32)->u32 { t.read(x) }";
+    assert_eq!(check(src).funcs[0].status, Status::Proved);
+    for arguments in [
+        "",
+        "<i32,u32>",
+        "<i32,Word=u32>",
+        "<i32,u32,u32,Word=u32>",
+        "<u32,i32,Word=u32>",
+        "<i32,u32,Word=i32>",
+        "<i32,Word=u32,u32>",
+        "<i32,u32,Word=u32,Word=u32>",
+        "<i32,u32,T=u32>",
+        "<i64,u32,Word=u32>",
+        "<_,u32,Word=u32>",
+        "<Unknown,u32,Word=u32>",
+    ] {
+        let other = src.replace("<i32,u32,Word=u32>", arguments);
+        assert!(
+            matches!(check(&other).funcs[0].status, Status::Unsupported(_)),
+            "{other}"
+        );
+    }
+    for other in [
+        src.replace("T: Copy", "T: Unknown"),
+        src.replace("Input<B>", "Input<A>"),
+        src.replace("Input<B>", "Input<B::Word>"),
+        src.replace("x:T", "x:T::Word"),
+        src.replace("x:T", "x:&T"),
+        src.replace("fn read", "fn read<U>"),
+        src.replace("fn read", "unsafe extern \"C\" fn read"),
+        src.replace("fn read", "#[track_caller] fn read"),
+        format!("trait Copy {{}} {src}"),
+        format!("trait Other<T> {{ fn read(&self,x:T)->T; }} {src}"),
+        format!("{src} impl<A,B> dyn Codec<A,B,Word=u32> + '_ {{ fn read(&mut self,x:u32)->u32 {{ x ^ 1 }} }}"),
+    ] {
+        assert!(
+            matches!(check(&other).funcs[0].status, Status::Unsupported(_)),
+            "{other}"
+        );
+    }
+}
+
+#[test]
+fn shared_generic_ancestors_require_identical_rust_arguments() {
+    let src = "type T = i32; type P = i32; type Word = u32;
+        trait Input<T> { fn read(&self,x:T)->T; }
+        trait Left<P>: Input<P> {}
+        trait Right: Input<Word> {}
+        trait Codec<X>: Left<X> + Right {}
+        #[no_mangle] pub fn f(t:&dyn Codec<u32>,x:u32)->u32 { t.read(x) }";
+    assert_eq!(check(src).funcs[0].status, Status::Proved);
+    // A second Input<usize> can have its own slot even on a 32-bit target.
+    for word in ["usize", "i32", "isize"] {
+        let other = src.replace("Word = u32", &format!("Word = {word}"));
+        assert!(
+            matches!(check(&other).funcs[0].status, Status::Unsupported(_)),
+            "{word}"
+        );
+    }
+}
+
+#[test]
 fn inherent_methods_can_hide_a_vtable_call() {
     let src = "trait Input { type Word; fn read(&self,x:Self::Word)->Self::Word; }
         #[no_mangle] pub fn f(t:&mut dyn Input<Word=u32>,x:u32)->u32 { t.read(x) }";
@@ -132,11 +223,16 @@ fn inherent_methods_can_hide_a_vtable_call() {
 #[test]
 fn object_identity_preserves_word_spelling_and_ignores_binding_order() {
     let src = "trait Input { type Word; type Key; fn read(&self,x:Self::Word)->Self::Word; }
+        trait Generic<A,B> { fn run(&self,x:A)->A; }
         type Count = usize;
         #[no_mangle] pub fn a(t:&dyn Input<Word=Count,Key=isize>, x:usize)->usize {t.read(x)}
         #[no_mangle] pub fn b(t:&dyn Input<Key=isize,Word=usize,>, x:usize)->usize {t.read(x)}
         #[no_mangle] pub fn c(t:&dyn Input<Word=u32,Key=isize>, x:u32)->u32 {t.read(x)}
-        #[no_mangle] pub fn d(t:&dyn Input<Word=usize,Key=i32>, x:usize)->usize {t.read(x)}";
+        #[no_mangle] pub fn d(t:&dyn Input<Word=usize,Key=i32>, x:usize)->usize {t.read(x)}
+        #[no_mangle] pub fn e(t:&dyn Generic<Count,u32>, x:usize)->usize {t.run(x)}
+        #[no_mangle] pub fn f(t:&dyn Generic<usize,u32,>, x:usize)->usize {t.run(x)}
+        #[no_mangle] pub fn g(t:&dyn Generic<u32,usize>, x:u32)->u32 {t.run(x)}
+        #[no_mangle] pub fn h(t:&dyn Generic<usize,usize>, x:usize)->usize {t.run(x)}";
     let p = cverif::rust::parse_text("object.rs", src).unwrap();
     let object = |name: &str| {
         let f = p.funcs.iter().find(|f| &*f.name == name).unwrap();
@@ -146,6 +242,9 @@ fn object_identity_preserves_word_spelling_and_ignores_binding_order() {
     assert_eq!(object("a"), object("b"));
     assert_ne!(object("a"), object("c"));
     assert_ne!(object("a"), object("d"));
+    assert_eq!(object("e"), object("f"));
+    assert_ne!(object("e"), object("g"));
+    assert_ne!(object("e"), object("h"));
 }
 
 #[test]
@@ -166,15 +265,7 @@ fn rustc_dynamic_supertraits() {
             ),
             ("nested_parent", "op.last(x)", "op.base(x)"),
         ] {
-            let p = cverif::rust::parse_text("parents.rs", &src.replace(old, new)).unwrap();
-            let mut opts = cverif::verify::Options::default();
-            opts.only.push(function.into());
-            let r = verify(&p, image, &opts).funcs.remove(0);
-            assert!(
-                matches!(r.status, Status::Mismatch(_)),
-                "{function} {new} {:?}",
-                r.status
-            );
+            mismatch(image, src, function, old, new);
         }
     });
 }
@@ -185,6 +276,10 @@ fn dynamic_lookup_requires_complete_unambiguous_parents() {
         trait Child: Parent {}
         #[no_mangle] pub fn f(t:&dyn Child,x:u32)->u32 { t.a(x) }";
     assert_eq!(check(src).funcs[0].status, Status::Proved);
+    let generic = src
+        .replace("trait Parent", "trait Parent<T>")
+        .replace("Child: Parent", "Child: Parent<u32>");
+    assert_eq!(check(&generic).funcs[0].status, Status::Proved);
     for other in [
         src.replace("trait Parent {", "trait Parent: Child {"),
         src.replace("trait Parent {", "trait Parent: Missing {"),
@@ -195,8 +290,9 @@ fn dynamic_lookup_requires_complete_unambiguous_parents() {
             "trait Child: Parent",
             "trait B { fn a(&self,x:u32)->u32; } trait Child: Parent + B",
         ),
-        src.replace("trait Parent", "trait Parent<T>")
-            .replace("Child: Parent", "Child: Parent<u32>"),
+        generic.replace("Parent<u32>", "Parent<u8>"),
+        generic.replace("Parent<u32>", "Parent<Other>"),
+        generic.replace("Parent<u32>", "Parent"),
     ] {
         assert!(
             matches!(check(&other).funcs[0].status, Status::Unsupported(_)),
