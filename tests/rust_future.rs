@@ -44,7 +44,7 @@ fn rustc_async() {
     let source = include_str!("corpus/rust_async.rs");
     let changed = source.replace("a ^ b", "a ^ b ^ 1");
     let mutant = cverif::rust::parse_text("rust_async.rs", &changed).unwrap();
-    rust_source::check_fixture_with("rust_async", 16, |image| {
+    rust_source::check_fixture_with("rust_async", 17, |image| {
         let report = verify(&mutant, image, &Default::default());
         let result = report.funcs.iter().find(|f| f.name == "two_pauses").unwrap();
         assert!(matches!(result.status, Status::Mismatch(_)), "{:?}", result.status);
@@ -180,4 +180,32 @@ fn nested_result_checks_each_variant() {
         check(&source.replace("Poll::Ready(Err(e))=>e,", "")),
         Status::Unsupported(_)
     ));
+}
+
+#[test]
+fn deferred_futures_keep_their_capture_scope() {
+    let body = "let f=pin!(async {
+        let one = ready(x);
+        let two = async move {x};
+        x ^= 1;
+        let x=42u32;
+        one.await ^ two.await ^ x
+    });
+    let Poll::Ready(y) = f.poll(&mut cx) else {return 0;};
+    x ^ 1 ^ y ^ 42";
+    assert_eq!(executor(body), Status::Proved);
+    for (a, b) in [("ready(x)", "ready(x^1)"), ("move {x}", "move {x^1}")] {
+        assert!(matches!(executor(&body.replace(a, b)), Status::Mismatch(_)));
+    }
+    assert!(matches!(
+        executor(&body.replace("one.await ^ two.await", "two.await ^ two.await")),
+        Status::Unsupported(_)
+    ));
+}
+
+#[test]
+fn unpolled_async_local_should_not_suspend_parent() {
+    let body = "let f=pin!(async { let _later=async {pending::<u32>().await}; x });
+        match f.poll(&mut cx) {Poll::Ready(v)=>v,_=>0}";
+    assert_eq!(executor(body), Status::Proved);
 }

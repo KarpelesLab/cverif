@@ -971,6 +971,8 @@ requirements.
   Awaiting another such function, block, `ready`, `pending`, or
   `poll_fn(|_| …)` can suspend the outer computation. The next poll
   resumes at that await point and preserves the callback's state.
+  A future stored in a local can be consumed by a later `.await` in the
+  same async body. Local argument values are saved when it is built.
   The verifier follows emitted v0 closure code in the caller and checks
   that completed async blocks and `ready` futures are never polled again.
   A directly pinned `poll_fn` calls its closure on every poll. Separately exported

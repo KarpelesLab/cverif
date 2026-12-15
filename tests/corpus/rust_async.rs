@@ -265,3 +265,25 @@ pub fn nested_option(x: u32) -> u32 {
     };
     if let Poll::Ready(Some(v)) = p { v } else { 0 }
 }
+
+#[unsafe(no_mangle)]
+pub fn deferred(x: u32, cx: &mut Context<'_>) -> u32 {
+    let mut f = pin!(async {
+        let mut value = x;
+        let a = pause(value);
+        value = value.swap_bytes();
+        let b = async move { value.reverse_bits() };
+        let c = ready(value);
+        value = value.wrapping_add(2);
+        let y = a.await;
+        let z = b.await;
+        y ^ z ^ c.await ^ value
+    });
+    if f.as_mut().poll(cx).is_ready() {
+        return 0;
+    }
+    match f.poll(cx) {
+        Poll::Ready(v) => v,
+        _ => 9,
+    }
+}

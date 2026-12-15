@@ -10,6 +10,9 @@ pub(super) struct State {
     pub polls: HashMap<TypeId, TypeId>,
     contexts: std::collections::HashSet<u32>,
     pinned: HashMap<u32, u32>,
+    // A future owned by an async frame can be consumed by a later
+    // await. Keep its expression until that use, preserving its locals.
+    deferred: HashMap<u32, Option<Expr>>,
     machines: std::collections::BTreeMap<u32, Machine>,
     active: Option<Resume>,
 }
@@ -219,7 +222,10 @@ impl State {
     }
 
     pub(super) fn marker(&self, id: u32) -> bool {
-        self.contexts.contains(&id) || self.machines.contains_key(&id) || self.pinned.contains_key(&id)
+        self.contexts.contains(&id)
+            || self.machines.contains_key(&id)
+            || self.pinned.contains_key(&id)
+            || self.deferred.contains_key(&id)
     }
 
     pub(super) fn active(&self) -> bool {
@@ -326,12 +332,43 @@ impl<'a> Parser<'_, 'a> {
                 self.scope.push(id);
                 Ok(Some(SK::Block(setup)))
             }
-            item if !self.futures.active()
-                && (c.peek() == "async"
-                    || matches!(item, Some("future::ready" | "future::pending" | "future::poll_fn"))
-                    || self.async_fns.is_some_and(|functions| functions.contains_key(&path))) =>
+            item if c.peek() == "async"
+                || matches!(item, Some("future::ready" | "future::pending" | "future::poll_fn"))
+                || self.async_fns.is_some_and(|functions| functions.contains_key(&path)) =>
             {
-                let (id, setup) = self.construct_future(name, c, depth)?;
+                // An immediately awaited constructor belongs to the
+                // expression parser. Only intercept a complete initializer.
+                if c.peek() == "async" {
+                    scan.eat("move");
+                    scan.group("{")?;
+                } else {
+                    if scan.eat("::") {
+                        scan.expect("<")?;
+                        let (_, joint) = bounds::type_tokens(&mut scan, true)?;
+                        if !joint {
+                            scan.eat(",");
+                            scan.expect(">")?;
+                        }
+                    }
+                    if scan.peek() != "(" {
+                        return Ok(None);
+                    }
+                    scan.group("(")?;
+                }
+                if scan.peek() != ";" {
+                    return Ok(None);
+                }
+                let (id, setup) = if self.futures.active() {
+                    let mut setup = vec![];
+                    let value = self
+                        .future_operand(c, &mut setup, depth + 1, true)?
+                        .ok_or("unsupported Rust future initializer")?;
+                    let id = self.slot(name, UCHAR);
+                    self.futures.deferred.insert(id, Some(value));
+                    (id, setup)
+                } else {
+                    self.construct_future(name, c, depth)?
+                };
                 c.expect(";")?;
                 self.scope.push(id);
                 Ok(Some(SK::Block(setup)))
@@ -526,6 +563,22 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn await_operand(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Option<Expr>> {
+        if c.t.get(1).is_some_and(|t| t.text == ".")
+            && let Some(id) = self
+                .scope
+                .iter()
+                .rev()
+                .find(|&&id| &*self.locals[id as usize].name == c.local_name())
+            && let Some(deferred) = self.futures.deferred.get_mut(id)
+        {
+            c.next()?;
+            c.expect(".")?;
+            c.expect("await")?;
+            return deferred
+                .take()
+                .map(Some)
+                .ok_or_else(|| "reused Rust future after await".into());
+        }
         let mut setup = vec![];
         let Some(value) = self.future_operand(c, &mut setup, depth, false)? else {
             return Ok(None);
@@ -540,7 +593,7 @@ impl<'a> Parser<'_, 'a> {
         c: &mut Cursor<'a>,
         setup: &mut Vec<Stmt>,
         depth: usize,
-        pinned: bool,
+        stored: bool,
     ) -> Result<Option<Expr>> {
         let loc = c.loc();
         if c.eat("async") {
@@ -606,7 +659,7 @@ impl<'a> Parser<'_, 'a> {
                 let x = self.value_at(&mut args, ty, depth + 1)?;
                 args.eat(",");
                 args.done()?;
-                if !pinned {
+                if !stored {
                     return Ok(Some(x));
                 }
                 if tagged::unit(self.prog, x.ty) {
