@@ -186,3 +186,71 @@ fn same_named_structs_in_other_modules_keep_separate_assumptions() {
         );
     }
 }
+
+#[test]
+fn async_layout_checks_construction_without_executing_the_body() {
+    // lsls r0, r0, #8 ; bx lr
+    let construct = &[0x00, 0x02, 0x70, 0x47];
+    let src = "mod tasks { #[no_mangle] pub async fn load(x:u8)->u8 { x.wrapping_add(3) } }";
+    let fact = "app::tasks::load::<future> size=2 align=1 x@1 <state>@0";
+    let check = |layout: &SourceOptions, source: &str, bytes: &[u8]| {
+        let p = parse_text("app.rs", source, layout).unwrap();
+        let i = Image::from_raw(bytes, 0x1000, SYMBOL).unwrap();
+        verify(&p, &i, &Options::default()).funcs.remove(0)
+    };
+    assert!(matches!(
+        check(&SourceOptions::default(), src, construct).status,
+        Status::Unsupported(_)
+    ));
+    let report = check(&options(fact), src, construct);
+    assert_eq!(report.status, Status::Proved);
+    assert!(
+        report
+            .assumes
+            .iter()
+            .any(|s| s.contains(fact) && s.contains("unresumed state byte 0"))
+    );
+    assert_eq!(
+        check(&options(fact), &src.replace("3)", "7)"), construct).status,
+        Status::Proved
+    );
+    let swapped = options(&fact.replace("x@1 <state>@0", "x@0 <state>@1"));
+    assert!(matches!(check(&swapped, src, construct).status, Status::Mismatch(_)));
+    // Set the state byte to 1 instead of 0.
+    let resumed = &[0x00, 0x02, 0x01, 0x30, 0x70, 0x47];
+    assert!(matches!(
+        check(&options(fact), src, resumed).status,
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn returned_future_checks_each_live_field_in_its_own_buffer() {
+    // movs r2,#0 ; str r1,[r0] ; strb r2,[r0,#4] ; bx lr
+    let construct = [0x00, 0x22, 0x01, 0x60, 0x02, 0x71, 0x70, 0x47];
+    let src = "#[no_mangle] pub async fn load(x:u32)->u32 { x ^ 5 }";
+    let fact = "app::load::<future> size=8 align=4 x@0 <state>@4";
+    let p = parse_text("app.rs", src, &options(fact)).unwrap();
+    let check = |bytes: &[u8]| {
+        let i = Image::from_raw(bytes, 0x1000, SYMBOL).unwrap();
+        verify(&p, &i, &Options::default()).funcs.remove(0).status
+    };
+    assert_eq!(check(&construct), Status::Proved);
+    let mut wrong = construct;
+    wrong[0] = 2;
+    assert!(matches!(check(&wrong), Status::Mismatch(_)));
+    let mut wrong = construct;
+    wrong[2] = 2;
+    assert!(matches!(check(&wrong), Status::Mismatch(_)));
+    for bad in [
+        fact.replace("x@0", "y@0"),
+        fact.replace("x@0", "x@4"),
+        fact.replace(" <state>@4", ""),
+        fact.replace("load", "other"),
+        fact.replace("@4", "@8"),
+        fact.replace("app", "lib"),
+    ] {
+        assert!(parse_text("app.rs", src, &options(&bad)).is_err(), "{bad}");
+    }
+    assert!(parse_text("app.rs", &src.replace("async ", ""), &options(fact)).is_err());
+}

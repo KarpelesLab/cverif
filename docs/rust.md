@@ -103,8 +103,33 @@ returns 1 and the binary returns 0.
 The proof covers the wrapper and the code it executes. Rustc may also
 emit unused helpers or omit the separate constructor for `pause`. Check
 `-v` for unmatched symbols and the coverage of the whole object. A
-constructor retained as a separate entry point has a compiler-private
-return layout and remains unsupported.
+constructor retained as a separate entry point needs its own return
+layout. Without that information the constructor stays `UNSUPPORTED`.
+
+### Checking an async constructor
+
+For a standalone crate, `--rust-layout` can describe the unresumed state
+of a non-generic async function with named scalar parameters. Use the
+defining path followed by `::<future>`. Supply the frame size, alignment,
+one byte offset for each captured argument, and `<state>@offset` for the
+discriminant. The assumed initial state is a single zero byte. Up to four
+bytes return in the low bytes of `r0`. Larger frames use a private result
+buffer passed in `r0`. The verdict lists the layout and ABI assumptions.
+
+For example, adding `#[inline(never)]` to `pause` in the example above
+retained its constructor in an ARMv7E-M build with rustc 1.100.0. The
+following specification describes that build.
+
+```sh
+cverif once.o once.rs \
+    --rust-layout 'once::pause::<future> size=16 align=4 x@0 <state>@12'
+```
+
+Confirm all offsets and the state encoding independently for the exact
+build. The compiler can place storage for a suspended operation between
+the argument and the discriminant. The check compares only the live
+fields of the unresumed variant. A proof of the constructor alone says
+nothing about the result of polling it.
 
 ## Cargo builds
 
@@ -1046,8 +1071,9 @@ requirements.
   same async body. Local argument values are saved when it is built.
   The verifier follows emitted v0 closure code in the caller and checks
   that completed async blocks and `ready` futures are never polled again.
-  A directly pinned `poll_fn` calls its closure on every poll. Separately exported
-  async constructors, escaping futures, cancellation with destructors,
+  A directly pinned `poll_fn` calls its closure on every poll.
+  [Separate constructors](#checking-an-async-constructor) need explicit
+  build facts. Escaping local futures, cancellation with destructors,
   custom wakers and user-defined `Future` implementations are unsupported.
 - Local closures can use their definition scope or capture scalar values
   with `move`. Mutations of captured state persist across direct calls.

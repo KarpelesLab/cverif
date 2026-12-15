@@ -137,8 +137,12 @@ impl<'a> Parser<'_, 'a> {
     }
 }
 
-// Only the source parameter and output types are used. A constructor
-// retained by the compiler has an independent, unsupported ABI.
+pub(super) const SUFFIX: &str = "::<future>";
+pub(super) const STATE: &str = "<state>";
+const FRAME: &str = "<Rust unresumed future>";
+
+// The declared result belongs only to the poll body. Even when the
+// constructor is retained it has a separate, opaque return type.
 pub(super) struct Function<'a> {
     module: String,
     params: Vec<Local>,
@@ -163,6 +167,87 @@ pub(super) fn function<'a>(
         output: f.ty.ret,
         body,
     })
+}
+
+pub(super) fn constructor_result(prog: &Program, ty: TypeId) -> bool {
+    matches!(prog.types.get(ty as usize), Some(Type::Record(id))
+        if prog.records[*id as usize].name.as_deref()==Some(FRAME))
+}
+
+impl Function<'_> {
+    /// Check only creation of the Unresumed variant. Require an independent
+    /// layout for every argument and the state byte. Other variants can
+    /// occupy the remaining bytes, which hold no live value at construction.
+    pub(super) fn constructor(
+        &self,
+        prog: &mut Program,
+        f: &mut Func,
+        layout: &layout::Layout,
+        path: &str,
+    ) -> Result<Stmt> {
+        let loc = f.loc;
+        if layout.size > memory::MAX_ELEMENTS
+            || self
+                .params
+                .iter()
+                .any(|p| !prog.is_scalar(p.ty) || p.name.as_ref() == "_" || p.name.contains('$'))
+        {
+            return Err(format!(
+                "Rust layout '{path}' requires a small frame with named scalar arguments"
+            ));
+        }
+        let mut fields: Vec<_> = self.params.iter().map(|p| (p.name.to_string(), p.ty)).collect();
+        fields.push((STATE.into(), UCHAR));
+        let ty = types::layout(prog, FRAME.into(), fields)?;
+        layout
+            .install(prog, ty, path)
+            .map_err(|why| format!("Rust layout '{path}': {why}"))?;
+        let abi = if layout.size <= 4 {
+            "the low bytes of r0"
+        } else {
+            "a private result buffer passed in r0"
+        };
+        prog.rust_layouts
+            .get_mut(&ty)
+            .unwrap()
+            .push_str(&format!(", unresumed state byte 0, returned in {abi}"));
+        f.locals = self.params.clone();
+        f.nparams = f.locals.len();
+        let signature = Arc::make_mut(&mut f.ty);
+        signature.params = self.params.iter().map(|p| p.ty).collect();
+        signature.ret = ty;
+        let Type::Record(id) = *prog.ty(ty) else { unreachable!() };
+        let record = &prog.records[id as usize];
+        let items = record
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                let value = if i == f.nparams {
+                    expr(loc, UCHAR, EK::Const(0))
+                } else {
+                    read(loc, i as u32, field.ty)
+                };
+                (field.offset, value)
+            })
+            .collect();
+        let var = f.nparams as u32;
+        f.locals.push(Local { name: FRAME.into(), ty });
+        let place = expr(
+            loc,
+            ty,
+            EK::Compound {
+                var,
+                zero: false,
+                items,
+            },
+        );
+        let output = expr(loc, ty, EK::Load(Box::new(place)));
+        Ok(Stmt {
+            loc,
+            kind: SK::Return(Some(output)),
+        })
+    }
 }
 
 // An await point returns Pending to the *current* caller. A later poll

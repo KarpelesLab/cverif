@@ -143,7 +143,9 @@ pub(crate) fn native_copy(prog: &Program, fid: u32, ty: TypeId) -> bool {
 
 /// These native results use the type's own alignment and field layout.
 pub(crate) fn native_result_layout(prog: &Program, fid: u32, ty: TypeId) -> bool {
-    native_copy(prog, fid, ty) || tagged::native_scalar_pair(prog, fid, ty).is_some()
+    native_copy(prog, fid, ty)
+        || tagged::native_scalar_pair(prog, fid, ty).is_some()
+        || future::constructor_result(prog, ty)
 }
 
 /// Read a Rust source file from memory. See docs/rust.md for the supported subset.
@@ -1007,7 +1009,12 @@ enum Abi {
     TrackCaller,
 }
 
-fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a>) -> Result<()> {
+fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a>, opts: &Options) -> Result<()> {
+    let mut layouts = opts
+        .layouts
+        .iter()
+        .filter(|(path, _)| path.ends_with(future::SUFFIX))
+        .collect::<std::collections::BTreeMap<_, _>>();
     for Decl {
         bindings,
         trait_default,
@@ -1081,16 +1088,25 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
         if asynchronous {
             // The declared output is the result of awaiting the function.
             // The exported constructor itself returns a compiler-private future.
+            let mut constructor = None;
             if owner.is_none()
                 && abi == Abi::Native
                 && !export.naked
                 && export.unsupported.is_none()
                 && let Ok(function) = future::function(prog, &krate.names, module, head, body, loc)
-                && krate.async_fns.insert(modules::join(module, name), function).is_some()
             {
-                return Err(format!("ambiguous Rust async function '{name}'"));
+                let path = modules::join(module, name);
+                let full = format!("{}::{}{}", krate.name, path, future::SUFFIX);
+                if let Some(layout) = layouts.remove(&full) {
+                    constructor = Some(function.constructor(prog, &mut f, layout, &full)?);
+                }
+                if krate.async_fns.insert(path, function).is_some() {
+                    return Err(format!("ambiguous Rust async function '{name}'"));
+                }
             }
-            f.unsupported = Some("Rust: private async constructor ABI".into());
+            if constructor.is_none() {
+                f.unsupported = Some("Rust: private async constructor ABI".into());
+            }
             f.body = Some(Body::default());
             let id = if export.symbol.is_some() {
                 externs.function(prog, f)?
@@ -1100,6 +1116,10 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
                 id
             };
             register_function(prog, id, abi, export.symbol.is_none(), owner.is_some(), vec![]);
+            if let Some(tree) = constructor {
+                let cfg = lower::lower(prog, id, &tree).map_err(|e| e.msg)?;
+                prog.funcs[id as usize].body = Some(cfg);
+            }
             prog.unread_names.extend(
                 body.t
                     .iter()
@@ -1162,6 +1182,11 @@ fn functions<'a>(prog: &mut Program, externs: &mut Externs, krate: &mut Crate<'a
             ty: prog.funcs[id as usize].ty.clone(),
             body: Some(body),
         });
+    }
+    if let Some((name, _)) = layouts.first_key_value() {
+        return Err(format!(
+            "Rust layout '{name}' needs a supported async function in this crate"
+        ));
     }
     Ok(())
 }
@@ -1365,7 +1390,7 @@ pub(crate) fn parse_unit(
             incomplete.insert(decl.module.clone());
         }
     }
-    functions(prog, externs, &mut krate)?;
+    functions(prog, externs, &mut krate, opts)?;
     if let (Some(source), Some(core)) = (&opts.rust_src, &core) {
         standard::install(prog, &mut krate, &source.drop_path, core)?;
     }

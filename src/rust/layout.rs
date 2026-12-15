@@ -1,4 +1,4 @@
-//! Explicit build facts for borrowed Rust records. The binary being
+//! Explicit build facts for Rust records and unresumed futures. The binary being
 //! verified supplies neither the choice of record nor any of its offsets.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Layout {
-    size: u32,
+    pub(super) size: u32,
     align: u32,
     fields: BTreeMap<String, u32>,
 }
@@ -25,16 +25,18 @@ fn bytes(s: &str) -> Result<u32> {
 }
 
 impl Options {
-    /// Record a standalone build's layout for a borrowed struct. Supply its
+    /// Record a standalone build's borrowed struct or async constructor layout. Supply its
     /// full Rust path, size, alignment and every field offset in bytes, e.g.
-    /// `app::buf::Guard size=8 align=4 target@0 len@4`.
+    /// `app::buf::Guard size=8 align=4 target@0 len@4` or
+    /// `app::task::<future> size=8 align=4 x@0 <state>@4`.
     pub fn add_layout(&mut self, fact: &str) -> Result<()> {
         if self.cargo {
             return Err("--rust-layout requires a standalone Rust crate".into());
         }
         let mut words = fact.split_ascii_whitespace();
         let path = words.next().ok_or("expected Rust layout path")?;
-        if !path.contains("::") || !path.split("::").all(identifier) {
+        let item = path.strip_suffix(future::SUFFIX).unwrap_or(path);
+        if !item.contains("::") || !item.split("::").all(identifier) {
             return Err(format!("expected a crate-qualified Rust struct path, found '{path}'"));
         }
         let size = bytes(
@@ -55,7 +57,8 @@ impl Options {
         let mut fields = BTreeMap::new();
         for word in words {
             let (field, off) = word.split_once('@').ok_or("expected field@offset")?;
-            if !identifier(field) || fields.insert(field.to_owned(), bytes(off)?).is_some() {
+            let state = path.ends_with(future::SUFFIX) && field == future::STATE;
+            if !(identifier(field) || state) || fields.insert(field.to_owned(), bytes(off)?).is_some() {
                 return Err(format!(
                     "invalid or duplicate field '{field}' in Rust layout for '{path}'"
                 ));
@@ -73,7 +76,7 @@ impl Options {
 }
 
 impl Layout {
-    fn install(&self, prog: &mut Program, ty: TypeId, path: &str) -> Result<()> {
+    pub(super) fn install(&self, prog: &mut Program, ty: TypeId, path: &str) -> Result<()> {
         let Type::Record(id) = *prog.ty(ty) else {
             return Err("expected a Rust record".into());
         };
@@ -122,6 +125,10 @@ impl Layout {
 /// by-value signatures, embedding in another record and layout intrinsics.
 pub(super) fn apply(prog: &mut Program, krate: &Crate<'_>, opts: &Options) -> Result<()> {
     for (full, layout) in &opts.layouts {
+        if full.ends_with(future::SUFFIX) {
+            // Matched when collecting function signatures below.
+            continue;
+        }
         let (root, path) = full.split_once("::").unwrap();
         let (module, name) = path.rsplit_once("::").unwrap_or(("", path));
         let mut matching = krate.decls.iter().filter(|d| {

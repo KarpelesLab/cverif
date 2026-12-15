@@ -215,7 +215,7 @@ OPTIONS:
     --cfg <FLAG>           Add a known Rust configuration flag, e.g. --cfg 'feature=\"fast\"'
     --rust-src <LIBRARY>   Matching rust-src library directory (currently only the
                            default core::ops::Drop::pin_drop method)
-    --rust-layout <SPEC>   Borrowed struct layout for one standalone crate, e.g.
+    --rust-layout <SPEC>   Struct or async constructor layout for one standalone crate, e.g.
                            'app::Guard size=8 align=4 target@0 len@4' (repeatable)
     --rust-overflow-checks Require overflow checks for standalone Rust files
     --rust-panic-abort     Check panic paths to core imports or linked spin loops,
