@@ -27,11 +27,7 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     if let Some((&ty, _)) = prog.rust_options.iter().find(|(_, t)| **t == inner) {
         return Ok(ty);
     }
-    let ty = if let Some(raw) = nonzero::base(inner) {
-        prog.distinct_copy(raw)
-    } else {
-        tagged::layout(prog, OPTION, [VOID, inner], "present")?
-    };
+    let ty = tagged::layout(prog, OPTION, [VOID, inner], "present")?;
     prog.rust_options.insert(ty, inner);
     Ok(ty)
 }
@@ -210,22 +206,20 @@ impl<'a> Parser<'_, 'a> {
             })
             .ok_or("expected Option, Poll or Result")?;
         let (save, local) = self.save("<receiver>", x);
-        if tagged::bool_niche(self.prog, local.ty) {
-            // The flag is positive for Some, Ready and Err. In
-            // Result<bool, ()> it is the empty arm that denotes Err.
-            let empty_error = self.prog.rust_results.get(&local.ty).is_some_and(|&(ok, _)| ok == BOOL);
+        if let Some((raw, empty)) = tagged::niche(self.prog, local.ty) {
+            // The flag is positive for Some, Ready and Err. Only
+            // Result<T, ()> sets it for the empty encoding.
+            let empty_error = self
+                .prog
+                .rust_results
+                .get(&local.ty)
+                .is_some_and(|&(_, err)| tagged::unit(self.prog, err));
             let flag = self.binary(
                 if empty_error { "==" } else { "!=" },
-                expr::cast(local.clone(), UCHAR),
-                expr(loc, UCHAR, EK::Const(tagged::EMPTY_BOOL)),
+                expr::cast(local.clone(), raw),
+                expr(loc, raw, EK::Const(empty)),
             )?;
-            return Ok((save, expr::cast(local, BOOL), flag));
-        }
-        if let Some(raw) = nonzero::base(inner)
-            && nonzero::niche(self.prog, local.ty)
-        {
-            let present = self.binary("!=", expr::cast(local.clone(), raw), expr(loc, raw, EK::Const(0)))?;
-            return Ok((save, expr::cast(local, inner), present));
+            return Ok((save, expr::cast(local, inner), flag));
         }
         let EK::Load(place) = local.kind else { unreachable!() };
         let read = |ty, offset| {
@@ -273,8 +267,7 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn wrap_option(&mut self, value: Expr, present: Expr) -> Result<Expr> {
         let ty = option_type(self.prog, value.ty)?;
-        if nonzero::base(value.ty).is_some() || value.ty == BOOL {
-            let empty = if value.ty == BOOL { tagged::EMPTY_BOOL } else { 0 };
+        if let Some((_, empty)) = tagged::niche(self.prog, ty) {
             // The value may initialize the receiver referenced by present.
             let loc = value.loc;
             let (init, word) = self.save("<optional word>", expr::cast(value, ty));

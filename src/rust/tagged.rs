@@ -163,20 +163,40 @@ fn explicit_tag_layout(prog: &mut Program, name: &str, arms: [TypeId; 2]) -> Res
 /// byte travels across the native ABI, with 2 for the empty arm.
 pub(crate) const EMPTY_BOOL: u64 = 2;
 
-fn bool_arms(prog: &Program, a: TypeId, b: TypeId) -> bool {
-    a == BOOL && unit(prog, b) || b == BOOL && unit(prog, a)
+/// Raw storage and the invalid payload value used for the empty arm.
+/// A second non-unit payload always requires an explicit tag here.
+fn niche_arms(prog: &Program, a: TypeId, b: TypeId) -> Option<(TypeId, u64)> {
+    let field = if unit(prog, a) {
+        b
+    } else if unit(prog, b) {
+        a
+    } else {
+        return None;
+    };
+    if field == BOOL {
+        Some((UCHAR, EMPTY_BOOL))
+    } else {
+        nonzero::base(field).map(|raw| (raw, 0))
+    }
+}
+
+pub(super) fn niche(prog: &Program, ty: TypeId) -> Option<(TypeId, u64)> {
+    if let Some(&inner) = prog.rust_options.get(&ty).or_else(|| prog.rust_polls.get(&ty)) {
+        niche_arms(prog, inner, VOID)
+    } else {
+        let &(a, b) = prog.rust_results.get(&ty)?;
+        niche_arms(prog, a, b)
+    }
 }
 
 pub(crate) fn bool_niche(prog: &Program, ty: TypeId) -> bool {
-    prog.rust_options.get(&ty) == Some(&BOOL)
-        || prog.rust_polls.get(&ty) == Some(&BOOL)
-        || prog.rust_results.get(&ty).is_some_and(|&(a, b)| bool_arms(prog, a, b))
+    niche(prog, ty) == Some((UCHAR, EMPTY_BOOL))
 }
 
 fn explicit_tag_arms(prog: &Program, a: TypeId, b: TypeId) -> bool {
-    let data = |t| numeric_scalar(t) || matches!(t, BOOL | RUST_CHAR);
-    // An empty arm can occupy an invalid bit pattern of a bool or
-    // char. Only the explicit-tag layouts belong on this path.
+    let data = |t| numeric_scalar(t) || matches!(t, BOOL | RUST_CHAR) || nonzero::base(t).is_some();
+    // An empty arm can occupy an invalid bit pattern of a bool,
+    // char or NonZero. Only explicit tags belong on this path.
     if unit(prog, a) || unit(prog, b) {
         [a, b].iter().all(|&t| unit(prog, t) || numeric_scalar(t))
     } else {
@@ -193,8 +213,8 @@ pub(super) fn native_tagged(prog: &Program, ty: TypeId) -> bool {
 
 pub(super) fn layout(prog: &mut Program, name: &str, arms: [TypeId; 2], tag: &str) -> Result<TypeId> {
     let [a, b] = arms;
-    if bool_arms(prog, a, b) {
-        return Ok(prog.distinct_copy(UCHAR));
+    if let Some((raw, _)) = niche_arms(prog, a, b) {
+        return Ok(prog.distinct_copy(raw));
     }
     if explicit_tag_arms(prog, a, b) && !compatible(prog, a, b) {
         return explicit_tag_layout(prog, name, arms);
@@ -233,7 +253,7 @@ pub(super) fn storage(p: &Program, ok: TypeId, err: TypeId) -> TypeId {
     if unit(p, err) || ok == err || !explicit_tag_arms(p, ok, err) {
         return ok;
     }
-    // A bool or char is only valid on its own arm. Keep the common
+    // A bool, char or NonZero is only valid on its own arm. Keep the common
     // slot unconstrained even for equal-width alternatives.
     match p.bits(ok).max(p.bits(err)) {
         8 => UCHAR,
@@ -275,6 +295,18 @@ fn payload_type(c: &mut Cursor<'_>, prog: &mut Program, names: &Names, module: &
     } else {
         c.scalar_type(names, module)
     }
+}
+
+/// Parse the last argument and the enclosing closing angle, including
+/// both closing angles of `Result<(), NonZero<u32>>`.
+fn last_payload(c: &mut Cursor<'_>, prog: &mut Program, names: &Names, module: &str) -> Result<TypeId> {
+    if let Some(inner) = nonzero::word(c, names, module, 1) {
+        return Ok(inner);
+    }
+    let inner = payload_type(c, prog, names, module)?;
+    c.eat(",");
+    c.expect(">")?;
+    Ok(inner)
 }
 
 fn numeric_scalar(ty: TypeId) -> bool {
@@ -351,7 +383,7 @@ pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result
     if [ok, err].iter().any(|&t| prog.types.get(t as usize).is_none())
         || ok != err
             && !explicit_tag_arms(prog, ok, err)
-            && !bool_arms(prog, ok, err)
+            && niche_arms(prog, ok, err).is_none()
             && slice_result(prog, ok, err).is_none()
     {
         return Err("unsupported Rust Result payload types".into());
@@ -377,10 +409,8 @@ pub(super) fn signature_type(
         && names.standard_item(&name) == Some("task::Poll")
     {
         path.expect("<")?;
-        let inner = payload_type(&mut path, prog, names, module)?;
-        path.eat(",");
-        path.expect(">")?;
-        if !numeric_scalar(inner) && !unit(prog, inner) && inner != BOOL {
+        let inner = last_payload(&mut path, prog, names, module)?;
+        if !numeric_scalar(inner) && !unit(prog, inner) && inner != BOOL && nonzero::base(inner).is_none() {
             return Err("unsupported Rust Poll calling convention".into());
         }
         *c = path;
@@ -420,11 +450,9 @@ pub(super) fn signature_type(
         }
         if name == "Result" {
             c.expect(",")?;
-            let err = payload_type(c, prog, names, module)?;
-            c.eat(",");
-            c.expect(">")?;
+            let err = last_payload(c, prog, names, module)?;
             if !explicit_tag_arms(prog, inner, err)
-                && !bool_arms(prog, inner, err)
+                && niche_arms(prog, inner, err).is_none()
                 && slice_result(prog, inner, err).is_none()
             {
                 return Err("unsupported Rust Result representation".into());
@@ -534,11 +562,11 @@ impl Parser<'_, '_> {
         let &(ok, err) = self.prog.rust_results.get(&ty).ok_or("expected a Result type")?;
         let loc = x.loc;
         let value = self.resolve(x, if error { err } else { ok })?;
-        if bool_niche(self.prog, ty) {
-            return Ok(if value.ty == BOOL {
+        if let Some((_, empty)) = niche(self.prog, ty) {
+            return Ok(if !unit(self.prog, value.ty) {
                 cast(value, ty)
             } else {
-                block_expr::sequence(value, expr(loc, ty, EK::Const(EMPTY_BOOL)))
+                block_expr::sequence(value, expr(loc, ty, EK::Const(empty)))
             });
         }
         let flag = expr(loc, BOOL, EK::Const(u64::from(error)));

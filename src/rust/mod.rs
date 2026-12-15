@@ -1289,7 +1289,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
         }
         let stored = nonzero::stored(prog, t);
         nonzero_values |= nonzero::base(stored).is_some();
-        nonzero_option |= nonzero::niche(prog, stored);
+        nonzero_option |= matches!(tagged::niche(prog, stored), Some((_, 0)));
     }
     let mut integer_pair_abi = false;
     let mut float_pair_abi = false;

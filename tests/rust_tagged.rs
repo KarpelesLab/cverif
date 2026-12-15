@@ -584,3 +584,25 @@ fn native_optional_float_registers_follow_the_build() {
         assert!(hard.assumes.iter().any(|s| s.contains("AAPCS-VFP")));
     }
 }
+
+#[test]
+fn nonzero_payloads_and_empty_variants_use_distinct_encodings() {
+    let edits = [
+        ("NonZeroU32::new(x)", "NonZeroU32::new(x ^ 1)"),
+        ("Err(()) => 13", "Err(()) => 14"),
+        ("x.err().map_or(15", "x.err().map_or(16"),
+        ("if fail", "if !fail"),
+        ("Ok(n) => Err(n)", "Ok(n) => Ok(())"),
+        ("e.get() ^ 73", "e.get() ^ 74"),
+        ("Err(e) => e,", "Err(e) => if e == 0 { 5 } else { e },"),
+        ("n.get() as i8 ^ 8", "n.get() as i8 ^ 9"),
+        ("Poll::Pending => 19", "Poll::Pending => 20"),
+        ("if live", "if !live"),
+        ("x? ^ 7", "x? ^ 6"),
+    ];
+    check_mutations(
+        "rust_nonzero_variants",
+        include_str!("corpus/rust_nonzero_variants.rs"),
+        &edits,
+    );
+}

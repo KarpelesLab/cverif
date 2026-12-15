@@ -12098,7 +12098,7 @@ fn verify_attempt(
     if ctx.rust.nonzero_option {
         out.report
             .assumes
-            .push("Rust Option<NonZero> uses the underlying integer with zero for None".into());
+            .push("Rust variants with a NonZero payload and an empty alternative use the underlying integer with zero for None, Pending or the unit arm of Result".into());
     }
     if ctx.rust.char_values {
         out.report

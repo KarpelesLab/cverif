@@ -774,6 +774,13 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Unary methods can be passed directly to supported combinators, for
   example `word.map_or(0, NonZeroU32::get)` or
   `words.iter().copied().filter_map(NonZeroU32::new)`.
+  Native `Poll<NonZeroU32>`, `Result<NonZeroU32, ()>` and
+  `Result<(), NonZeroU32>` use zero for `Pending`, `Err(())` and
+  `Ok(())` respectively. The same rule applies to the other supported
+  signed and unsigned widths and to named unit structs. When both
+  `Result` variants carry data, an explicit tag selects which value
+  must be valid. For example, `Err(0)` is valid in
+  `Result<NonZeroU32, u32>`.
   128-bit `NonZero` types and nested optional layouts remain unsupported.
 - Native `Option<T>`, `Result<T, E>` and `Poll<T>` with 8-, 16- or 32-bit integer
   payloads of a single width use a tag word followed by a payload word.

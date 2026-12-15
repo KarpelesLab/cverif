@@ -187,10 +187,10 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn poll_value(&mut self, loc: Loc, inner: TypeId, value: Option<Expr>) -> Result<Expr> {
         let ty = self.poll_type(inner)?;
-        if inner == BOOL {
+        if let Some((_, empty)) = tagged::niche(self.prog, ty) {
             return Ok(match value {
                 Some(v) => expr::cast(v, ty),
-                None => expr(loc, ty, EK::Const(tagged::EMPTY_BOOL)),
+                None => expr(loc, ty, EK::Const(empty)),
             });
         }
         let flag = expr(loc, BOOL, EK::Const(u64::from(value.is_none())));
