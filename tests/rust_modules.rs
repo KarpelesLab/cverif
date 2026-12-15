@@ -3,6 +3,9 @@ use cverif::c::exec::bind_symbols;
 use cverif::image::Image;
 use cverif::verify::{Status, verify};
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 #[test]
 fn native_symbols_require_every_module_segment() {
     let src = r#"
@@ -535,8 +538,6 @@ fn local_globs_apply_restricted_visibility_to_each_member() {
 
 #[test]
 fn rustc_primitive_modules_and_type_names() {
-    #[path = "support/rust_source.rs"]
-    mod rust_source;
     rust_source::check_fixture("rust_primitive_modules", 3);
 }
 
@@ -631,8 +632,6 @@ fn block_imports_do_not_guess_at_unknown_or_ambiguous_bindings() {
 
 #[test]
 fn rustc_block_aliases_follow_the_defining_scope() {
-    #[path = "support/rust_source.rs"]
-    mod rust_source;
     rust_source::check_fixture_with("rust_block_aliases", 14, |image| {
         let source = include_str!("corpus/rust_block_aliases.rs");
         let changed = source
