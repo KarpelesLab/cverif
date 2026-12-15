@@ -5,10 +5,13 @@ use super::block_expr::sequence;
 use super::expr::{INFER_POLL, expr};
 use super::*;
 
+pub(super) mod custom;
+
 #[derive(Default)]
 pub(super) struct State {
     pub polls: HashMap<TypeId, TypeId>,
     contexts: std::collections::HashSet<u32>,
+    pub receivers: std::collections::HashSet<u32>,
     wakers: std::collections::HashSet<u32>,
     pinned: HashMap<u32, u32>,
     // A future owned by an async frame can be consumed by a later
@@ -375,6 +378,7 @@ impl State {
 
     pub(super) fn marker(&self, id: u32) -> bool {
         self.contexts.contains(&id)
+            || self.receivers.contains(&id)
             || self.wakers.contains(&id)
             || self.machines.contains_key(&id)
             || self.pinned.contains_key(&id)
@@ -598,9 +602,10 @@ impl<'a> Parser<'_, 'a> {
         }
         let loc = operand.loc();
         let mut scan = *operand;
-        let reusable = self
-            .future_path(&mut scan)
-            .is_some_and(|path| self.names.standard_item(&path) == Some("future::poll_fn"));
+        let reusable = self.custom_source(*operand, true).is_some()
+            || self
+                .future_path(&mut scan)
+                .is_some_and(|path| self.names.standard_item(&path) == Some("future::poll_fn"));
         self.core_paths = true;
         let state = self.slot("<future state>", UINT);
         let pending = self.fresh_label();
@@ -809,6 +814,9 @@ impl<'a> Parser<'_, 'a> {
         stored: bool,
     ) -> Result<Option<Expr>> {
         let loc = c.loc();
+        if let Some((owner, local)) = self.custom_source(*c, stored) {
+            return self.custom_poll(c, setup, depth, owner, local).map(Some);
+        }
         if c.eat("async") {
             let moved = c.eat("move");
             let body = c.group("{")?;

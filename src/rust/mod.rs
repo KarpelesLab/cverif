@@ -896,6 +896,7 @@ struct Decl<'a> {
 
 struct Crate<'a> {
     async_fns: HashMap<String, future::Function<'a>>,
+    poll_methods: HashMap<TypeId, future::custom::Implementation<'a>>,
     templates: generic::Templates<'a>,
     decls: Vec<Decl<'a>>,
     name: String,
@@ -1301,6 +1302,7 @@ struct Parser<'p, 'a> {
     control: block_expr::Control,
     futures: future::State,
     async_fns: Option<&'a HashMap<String, future::Function<'a>>>,
+    poll_methods: Option<&'a HashMap<TypeId, future::custom::Implementation<'a>>>,
     closures: HashMap<u32, closure::Closure<'a>>,
     inferred_arrays: HashMap<u32, infer::Array>,
     generics: Option<generic::Calls<'p, 'a>>,
@@ -1330,6 +1332,7 @@ pub(crate) fn parse_unit(
     let core = opts.rust_src.as_ref().map(|s| lex::lex(&s.drop_text)).transpose()?;
     let mut krate = Crate {
         async_fns: HashMap::new(),
+        poll_methods: HashMap::new(),
         templates: generic::Templates::default(),
         name,
         names: Names::default(),
@@ -1390,6 +1393,7 @@ pub(crate) fn parse_unit(
             incomplete.insert(decl.module.clone());
         }
     }
+    future::custom::collect(prog, &mut krate, &incomplete)?;
     functions(prog, externs, &mut krate, opts)?;
     if let (Some(source), Some(core)) = (&opts.rust_src, &core) {
         standard::install(prog, &mut krate, &source.drop_path, core)?;
@@ -1447,6 +1451,7 @@ pub(crate) fn parse_unit(
                 control: Default::default(),
                 futures: future::State::new(&f.locals, names),
                 async_fns: Some(&krate.async_fns),
+                poll_methods: Some(&krate.poll_methods),
                 closures: HashMap::new(),
                 inferred_arrays: HashMap::new(),
                 module: &module,

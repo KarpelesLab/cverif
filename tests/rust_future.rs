@@ -355,3 +355,62 @@ fn stream_results_keep_all_four_outcomes_distinct() {
         Status::Unsupported(_)
     ));
 }
+
+#[test]
+fn rustc_custom_future() {
+    check_mutations(
+        "rust_custom_future",
+        include_str!("corpus/rust_custom_future.rs"),
+        &[
+            ("x ^ 3", "x ^ 4"),
+            ("a ^ b ^ 27", "a ^ b ^ 22"),
+            ("wrapping_add(1)", "wrapping_add(2)"),
+        ],
+    );
+}
+
+#[test]
+fn custom_poll_checks_state_across_calls_and_keeps_context_opaque() {
+    let source = r#"
+        use core::{future::Future, task::{Context, Poll, Waker}, pin::{pin, Pin}};
+        struct Delay { state: u32, first: bool }
+        impl Future for Delay {
+            type Output = u32;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.first {
+                    self.first = false;
+                    self.state ^= 7;
+                    return Poll::Pending;
+                }
+                Poll::Ready(self.state ^ 7)
+            }
+        }
+        #[no_mangle] pub fn f(x:u32) -> u32 {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut f = pin!(Delay {state:x, first:true});
+            if f.as_mut().poll(&mut cx).is_ready() { return 0; }
+            match f.poll(&mut cx) { Poll::Ready(v)=>v, Poll::Pending=>9 }
+        }
+    "#;
+    assert_eq!(check(source), Status::Proved);
+    for (from, to) in [
+        ("self.first = false;", "self.first = true;"),
+        ("self.state ^= 7;", "self.state ^= 3;"),
+        ("state:x", "state:x^1"),
+        ("self.state ^ 7", "self.state ^ 5"),
+    ] {
+        let status = check(&source.replace(from, to));
+        assert!(matches!(status, Status::Mismatch(_)), "{from} {status:?}");
+    }
+    for (from, to) in [
+        ("impl Future", "impl other::future::Future"),
+        ("Pin<&mut Self>", "other::pin::Pin<&mut Self>"),
+        ("self.state ^= 7;", "self.state ^= cx as u32;"),
+        ("self.state ^= 7;", "cx.waker().wake_by_ref();"),
+        ("self.state ^ 7", "self.get_mut().state ^ 7"),
+        ("self.state ^ 7", "self as u32"),
+    ] {
+        let status = check(&source.replace(from, to));
+        assert!(matches!(status, Status::Unsupported(_)), "{from} {status:?}");
+    }
+}

@@ -121,6 +121,7 @@ pub(super) fn evaluate<'a>(
         control: Default::default(),
         futures: Default::default(),
         async_fns: None,
+        poll_methods: None,
         closures: HashMap::new(),
         inferred_arrays: HashMap::new(),
         generics: None,

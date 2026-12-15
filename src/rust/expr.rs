@@ -1190,6 +1190,9 @@ impl<'a> Parser<'_, 'a> {
                         .rev()
                         .find(|&&i| &*self.locals[i as usize].name == local)
                 {
+                    if self.futures.receivers.contains(&id) {
+                        return self.pinned_receiver(loc, id, c);
+                    }
                     if self.futures.marker(id) {
                         return self.poll_local(id, loc, c);
                     }

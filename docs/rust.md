@@ -1109,8 +1109,17 @@ requirements.
   that completed async blocks and `ready` futures are never polled again.
   A directly pinned `poll_fn` calls its closure on every poll.
   [Separate constructors](#checking-an-async-constructor) need explicit
-  build facts. Escaping local futures, cancellation with destructors,
-  custom wakers and user-defined `Future` implementations are unsupported.
+  build facts. Escaping local futures, cancellation with destructors
+  and custom wakers are unsupported.
+- A local struct can implement `core::future::Future` with a concrete
+  `type Output` and a method returning `Poll<Self::Output>`. Pin a direct
+  constructor or an existing local, or consume one with `.await`.
+  The verifier executes the method in the scope of its implementation.
+  Each poll starts the method again with the same pinned fields, including
+  after `Ready` if the caller polls again. The body can access `self.field`
+  and update it through `mut self: Pin<&mut Self>`. Using `self.get_mut()`
+  or `self.as_mut().get_mut()` needs a known record layout. The context
+  stays opaque. Generic implementations and destructors are unsupported.
 - Local closures can use their definition scope or capture scalar values
   with `move`. Mutations of captured state persist across direct calls.
   Passing a named `move` closure by value to an iterator or `Option`
