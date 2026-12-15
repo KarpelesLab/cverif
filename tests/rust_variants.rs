@@ -174,9 +174,13 @@ fn sparse_tags_and_payload_offsets_matter() {
 }
 
 fn check_enum_mutations(image: &Image, src: &str, changes: &[(&str, &str, &str)]) {
+    check_mutations_with(image, src, &Default::default(), changes)
+}
+
+fn check_mutations_with(image: &Image, src: &str, options: &cverif::c::Options, changes: &[(&str, &str, &str)]) {
     for &(function, old, new) in changes {
         assert!(src.contains(old), "{function} missing {old}");
-        let p = cverif::rust::parse_text("abi.rs", &src.replace(old, new)).unwrap();
+        let p = cverif::c::parse_text("abi.rs", &src.replace(old, new), options).unwrap();
         let mut opts = cverif::verify::Options::default();
         opts.only.push(function.into());
         let r = verify(&p, image, &opts).funcs.remove(0);
@@ -609,4 +613,126 @@ fn packed_payload_validity_spans_three_input_words() {
     // instead discards high bits of the unrestricted Bytes variant.
     assert!(matches!(check(0xd1, 0), Status::Mismatch(_)));
     assert!(matches!(check(0xd0, 128), Status::Mismatch(_)));
+}
+
+fn thumb_target() -> cverif::c::Options {
+    let mut options = cverif::c::Options::default();
+    for flag in ["target_arch=\"arm\"", "target_os=\"none\"", "target_abi=\"eabi\""] {
+        options.rust.add_cfg(flag).unwrap();
+    }
+    options
+}
+
+#[test]
+fn rustc_nested_enums() {
+    let options = thumb_target();
+    rust_source::check_fixture_configured("rust_enum_nested", 9, &options, |image| {
+        check_mutations_with(
+            image,
+            include_str!("corpus/rust_enum_nested.rs"),
+            &options,
+            &[
+                ("select", "Choice::Raw(n) => n", "Choice::Raw(n) => n & 1"),
+                ("select", "=> bytes[1]", "=> bytes[0]"),
+                (
+                    "build",
+                    "Tiny::Selected(Choice::Empty)",
+                    "Tiny::Selected(Choice::Flag(false))",
+                ),
+                (
+                    "build",
+                    "Tiny::Selected(Choice::Raw(n))",
+                    "Tiny::Selected(Choice::Raw(n ^ 3))",
+                ),
+                ("write_nested", "n ^ 12", "n ^ 13"),
+                ("adjust_nested", "n ^ 42", "n ^ 43"),
+                ("adjust_nested", "n ^ 13", "n ^ 14"),
+                ("receive_nested", "n ^ salt", "n ^ 0"),
+                ("change_nested", "*n ^= x", "*n ^= 0"),
+                ("shared_code", "=> *n,", "=> *n ^ 1,"),
+                ("three_levels", "*note as u32", "1u32"),
+                ("two_arguments", "Raw(a)", "Raw(a ^ 1)"),
+                ("two_arguments", "[b, 29]", "[b, 28]"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn implicit_c_enum_tags_require_explicit_target_configuration() {
+    let src = "#[repr(C)] enum Item { A, B(u8) }
+        #[repr(u8)] enum Outer { Item(Item), Gone }
+        #[no_mangle] pub fn f(v:Outer)->Outer { v }";
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |options: &cverif::c::Options| {
+        let p = cverif::c::parse_text("implicit.rs", src, options).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0)
+    };
+    assert!(matches!(check(&Default::default()).status, Status::Unsupported(_)));
+    let mut opts = thumb_target();
+    let r = check(&opts);
+    assert_eq!(r.status, Status::Proved);
+    assert!(r.assumes.iter().any(|a| a.contains("short enum tags")));
+    opts.short_enums = Some(false);
+    assert!(matches!(check(&opts).status, Status::Unsupported(_)));
+    opts.short_enums = None;
+    opts.rust.cfg.remove("target_abi=\"eabi\"");
+    assert!(matches!(check(&opts).status, Status::Unsupported(_)));
+    opts.rust.add_cfg("target_abi=\"eabihf\"").unwrap();
+    assert_eq!(check(&opts).status, Status::Proved);
+    opts.rust.add_cfg("target_os=\"linux\"").unwrap();
+    assert!(matches!(check(&opts).status, Status::Unsupported(_)));
+}
+
+#[test]
+fn inner_tag_and_bool_are_restricted_only_in_the_parent_variant() {
+    for abi in ["", "extern \"C\""] {
+        let src = format!(
+            "#[repr(u8)] enum Inner {{ Empty = 4, Flag(bool) = 6 }}
+             #[repr(u8)] enum Outer {{ Wrap(Inner), Bytes([u8; 2]) }}
+             #[no_mangle] pub {abi} fn f(v:Outer)->Outer {{ v }}"
+        );
+        // lsls r2,r0,#31; bmi 1f; movs r1,#mask; lsls r1,r1,#8 or #16;
+        // bics r0,r1; 1: bx lr
+        let clear = |branch, mask, shift| {
+            let code = [0xc2, 7, 2, branch, mask, 0x21, 9, shift, 0x88, 0x43, 0x70, 0x47];
+            report(&src, &code).status
+        };
+        // The inner tag can only be 4 or 6. The byte at offset two
+        // holds a valid bool on the Flag path and is dead on Empty.
+        assert_eq!(clear(0xd4, 1, 2), Status::Proved);
+        assert_eq!(clear(0xd4, 2, 4), Status::Proved);
+        assert!(matches!(clear(0xd4, 2, 2), Status::Mismatch(_)));
+        assert!(matches!(clear(0xd4, 1, 4), Status::Mismatch(_)));
+        // Both bytes are unrestricted in the Bytes variant.
+        assert!(matches!(clear(0xd5, 1, 2), Status::Mismatch(_)));
+        assert!(matches!(clear(0xd5, 2, 4), Status::Mismatch(_)));
+    }
+}
+
+#[test]
+fn nested_assignment_copies_only_live_bytes() {
+    let src = "#[derive(Copy,Clone)] #[repr(u8)] enum I { Empty, Number(u8) }
+        #[derive(Copy,Clone)] #[repr(u8)] enum O { Gone, Wrap(I) }
+        #[no_mangle] pub fn f(dst:&mut O,src:&O) { *dst = *src; }";
+    // Snapshot all three bytes, then write the tag. Write the inner
+    // tag only for Wrap and the payload only for Wrap(Number(_)).
+    let mut code = [
+        0x0a, 0x78, 0x4b, 0x78, 0x89, 0x78, 2, 0x70, 0, 0x2a, 3, 0xd0, 0x43, 0x70, 0, 0x2b, 0, 0xd0, 0x81, 0x70, 0x70,
+        0x47,
+    ];
+    assert_eq!(report(src, &code).status, Status::Proved);
+    code[18] = 0x83;
+    assert!(matches!(report(src, &code).status, Status::Mismatch(_)));
+}
+
+#[test]
+fn unknown_inner_layout_cannot_cross_an_explicit_outer_boundary() {
+    let src = "enum Inner { Empty, Data(u32) }
+        #[repr(C, u16)] enum Outer { Gone, Wrap(Inner) }
+        #[no_mangle] pub fn f(v:&Outer)->u32 { 0 }";
+    assert!(matches!(
+        report(src, &[0, 0x20, 0x70, 0x47]).status,
+        Status::Unsupported(_)
+    ));
 }

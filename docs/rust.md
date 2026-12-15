@@ -892,8 +892,8 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   or `(if flag { a } else { b }).value`. The verifier evaluates the
   expression once and keeps borrowed temporary fields separate from the
   original inputs.
-- Data enums with an explicit integer tag and supported scalar,
-  array or struct fields can be passed and returned by value.
+- Data enums with a known tag and supported scalar, array, struct
+  or data enum fields can be passed and returned by value.
   Under `extern "C"` they use AAPCS aggregate layout. A result larger
   than four bytes uses a private buffer aligned for the enum and
   passed in `r0`.
@@ -910,7 +910,9 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   tags use their full width. A `bool` payload occupies a byte.
   A `repr(transparent)` wrapper around a scalar follows the scalar
   convention. An array or `repr(C)` struct remains an aggregate
-  even when it contains a single scalar.
+  even when it contains a single scalar. A nested data enum also
+  remains an aggregate, including when the inner enum would pass
+  as a pair on its own.
 - Other native data enums, including variants with multiple fields,
   use one core word up to four bytes. Larger values use the same
   private copy and result buffers as native arrays, aligned for the
@@ -1168,15 +1170,27 @@ requirements.
 - Data enums can have unit, tuple and named variants. Fields may be
   scalars, nonempty fixed arrays of scalars, or nested `repr(C)` and
   `repr(transparent)` structs made of these types. Packed fields and
-  struct alignments up to eight bytes are supported. Pointer fields,
-  nested destructors and structs with unspecified layouts remain
-  unsupported. Across all variants cverif expands up to 16,384 scalar
-  fields and array elements.
-  With an explicit integer tag such as `#[repr(u8)]` or `#[repr(C, i16)]`,
+  struct alignments up to eight bytes are supported. A variant field
+  can itself be a data enum with a known representation. For example,
+  when matching `Outer::Item(inner)`, a second match on `inner` can
+  inspect its tag and fields. The verifier checks each inner value
+  only when all enclosing variants are active. Pointer fields, nested
+  destructors and structs with unspecified layouts remain unsupported.
+  Expansion is limited to 16,384 fields, array elements and nested
+  alternatives, with up to 96 alternatives along a nesting path.
+- With an explicit integer tag such as `#[repr(u8)]` or `#[repr(C, i16)]`,
   cverif supports size and alignment queries and passing the enum by
   reference or by value. An integer representation lays out each
   variant with its own tag and fields. Adding `C` places a single
-  payload union after the tag. Patterns on `&E` and `&mut E` bind
+  payload union after the tag. For a plain `#[repr(C)]` data enum
+  with implicit discriminants, the bare-metal ARM EABI short-enum
+  convention gives these variants a one-byte tag before the same
+  payload union. Supply `target_arch="arm"`, `target_os="none"` and
+  `target_abi="eabi"` or `target_abi="eabihf"` through the Rust
+  [build configuration](#conditional-compilation). Conflicting target
+  settings or `-fno-short-enums` disable this assumption. Without
+  a supported representation, a data enum stays local to a function.
+- Patterns on `&E` and `&mut E` bind
   references to the active fields, including for updates through a
   mutable reference. Matching `*e` or using an explicit `&` or `&mut`
   pattern binds fields by value unless `ref` or `ref mut` borrows
@@ -1184,8 +1198,7 @@ requirements.
   the whole enum, as in `*e = Event::Word(n);`. The verifier compares the
   new tag and all active fields, including every array element.
   Padding within nested records and inactive payload bytes may be
-  overwritten or left unchanged. Without a supported integer
-  representation these enums stay local to a function.
+  overwritten or left unchanged.
 - `Option` and `Result` support constructors, `if let`, `while let`,
   `let … else`, `match` and selected methods. An expression can use `?`
   to return early for `None` or `Err`, including in a short-circuited

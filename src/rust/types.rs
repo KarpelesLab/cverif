@@ -290,8 +290,20 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
     Ok(ty)
 }
 
-pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
+pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options) -> Result<()> {
     let names = &mut krate.names;
+    // A plain repr(C) data enum uses the target's C enum width. The
+    // supported bare-metal ARM targets use short tags. Require the
+    // target cfg explicitly and never infer it from the code being checked.
+    let target = |prefix: &str| {
+        let mut values = opts.cfg.iter().filter_map(|arg| arg.strip_prefix(prefix));
+        let unique = values.next()?;
+        values.next().is_none().then_some(unique)
+    };
+    let short_tags = !prog.int_enums
+        && target("target_arch=") == Some("\"arm\"")
+        && target("target_os=") == Some("\"none\"")
+        && matches!(target("target_abi="), Some("\"eabi\"" | "\"eabihf\""));
     names.types.wide = wide::install(prog)?;
     // A polling context can only be passed through as an opaque pointer.
     let pointer = prog.ptr_to(VOID);
@@ -389,10 +401,11 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>) -> Result<()> {
                 if !head.t.is_empty() {
                     return true;
                 }
+                let short_tag = short_tags && d.export.repr == Some("C");
                 if let Ok(ty) = enumeration(prog, names, d, path) {
                     ty
-                } else if let Ok(ty) = variant::collect(prog, names, d, path) {
-                    if d.export.repr.and_then(enum_repr).is_none() {
+                } else if let Ok(ty) = variant::collect(prog, names, d, path, short_tag) {
+                    if !short_tag && d.export.repr.and_then(enum_repr).is_none() {
                         names.types.local_only.insert(ty);
                     }
                     ty

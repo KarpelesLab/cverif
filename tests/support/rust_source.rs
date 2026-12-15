@@ -8,6 +8,10 @@ pub fn check_fixture(fixture: &str, expected: usize) {
 }
 
 pub fn check_fixture_with(fixture: &str, expected: usize, extra: impl Fn(&Image)) {
+    check_fixture_configured(fixture, expected, &Default::default(), extra);
+}
+
+pub fn check_fixture_configured(fixture: &str, expected: usize, options: &cverif::c::Options, extra: impl Fn(&Image)) {
     let target = "thumbv7em-none-eabi";
     let libdir = Command::new("rustc")
         .args(["--target", target, "--print", "target-libdir"])
@@ -22,7 +26,7 @@ pub fn check_fixture_with(fixture: &str, expected: usize, extra: impl Fn(&Image)
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{fixture}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let obj = dir.join(format!("{fixture}.o"));
-    let p = cverif::c::parse_files(std::slice::from_ref(&src), &Default::default()).unwrap();
+    let p = cverif::c::parse_files(std::slice::from_ref(&src), options).unwrap();
     for level in ["opt-level=2", "opt-level=s"] {
         let result = Command::new("rustc")
             .args([

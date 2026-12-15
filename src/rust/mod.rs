@@ -1273,10 +1273,16 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
         if let Some(layout) = prog.rust_data_enums.get(&t) {
             enum_abi = true;
             enum_core_paths |= layout.core_paths;
-            for f in layout.variants.iter().flat_map(|(_, fields)| fields) {
-                nonzero_values |= nonzero::base(f.ty).is_some();
-                nonzero_option |= nonzero::niche(prog, f.ty);
-                char_values |= f.ty == RUST_CHAR;
+            let mut pending = vec![layout];
+            while let Some(layout) = pending.pop() {
+                for f in layout.variants.iter().flat_map(|(_, fields)| fields) {
+                    if let Some(inner) = prog.rust_data_enums.get(&f.ty) {
+                        pending.push(inner);
+                    }
+                    nonzero_values |= nonzero::base(f.ty).is_some();
+                    nonzero_option |= nonzero::niche(prog, f.ty);
+                    char_values |= f.ty == RUST_CHAR;
+                }
             }
         }
         let stored = nonzero::stored(prog, t);
@@ -1470,7 +1476,7 @@ pub(crate) fn parse_unit(
         let item = &mut krate.decls[*i];
         item.head = Cursor::new(sig, item.head.file);
     }
-    types::collect(prog, &mut krate)?;
+    types::collect(prog, &mut krate, opts)?;
     layout::apply(prog, &krate, opts)?;
     dynamic::collect(prog, &mut krate)?;
     statics::collect(prog, externs, &mut krate)?;

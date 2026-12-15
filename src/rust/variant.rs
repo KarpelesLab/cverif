@@ -6,8 +6,9 @@ use crate::term::{T, Terms};
 use std::collections::HashSet;
 
 /// The tag is the only common field of the logical record. Keep all
-/// alternatives in declaration order. Each contains the scalar leaves
-/// of its payload, with absolute offsets in that record. Omit padding.
+/// alternatives in declaration order. Each contains scalar fields and
+/// nested data enums with offsets relative to the enclosing enum. A nested
+/// tag controls its own fields. Padding never appears here.
 #[derive(Clone, Debug)]
 pub(crate) struct Layout {
     pub tag_ty: TypeId,
@@ -37,6 +38,8 @@ fn payload_fields(
     if p.is_arith(ty) {
         *remaining = remaining.checked_sub(1).ok_or("Rust enum payload expansion limit")?;
         out.push(field.clone());
+    } else if p.rust_data_enums.contains_key(&ty) {
+        out.push(field.clone());
     } else if let Some((elem, len)) = memory::fixed(p, ty) {
         if !p.is_arith(elem) || len == 0 || len > *remaining {
             return Err("unsupported Rust enum array field".into());
@@ -62,6 +65,27 @@ fn payload_fields(
         }
     } else {
         return Err("unsupported Rust enum payload".into());
+    }
+    Ok(())
+}
+
+/// A small declaration can describe exponentially many nested fields.
+/// Charge each occurrence, including every branch and nested tag that a
+/// copy through &mut would have to test.
+fn charge_nested(p: &Program, layout: &Layout, remaining: &mut u32, depth: usize) -> Result<()> {
+    let depth = depth + layout.variants.len();
+    if depth > 96 {
+        return Err("Rust enum branch nesting limit".into());
+    }
+    for (_, fields) in &layout.variants {
+        *remaining = remaining
+            .checked_sub(1 + fields.len() as u32)
+            .ok_or("Rust enum payload expansion limit")?;
+        for field in fields {
+            if let Some(inner) = p.rust_data_enums.get(&field.ty) {
+                charge_nested(p, inner, remaining, depth)?;
+            }
+        }
     }
     Ok(())
 }
@@ -110,7 +134,12 @@ pub(crate) fn assume_input(p: &Program, ty: TypeId, tm: &mut Terms, words: &[T],
     let Some(layout) = p.rust_data_enums.get(&ty) else {
         return;
     };
+    pre.push(valid_input(p, layout, tm, words, 0));
+}
+
+fn valid_input(p: &Program, layout: &Layout, tm: &mut Terms, words: &[T], base: u32) -> T {
     let read = |tm: &mut Terms, ty, off: u32| {
+        let off = base + off;
         // A packed payload can straddle words even for a single scalar.
         let mut i = (off / 4) as usize;
         let width = p.bits(ty);
@@ -133,7 +162,11 @@ pub(crate) fn assume_input(p: &Program, ty: TypeId, tm: &mut Terms, words: &[T],
         let mut arm = tm.eq(tag, value);
         for f in fields {
             let field = |tm: &mut Terms| read(tm, f.ty, f.offset);
-            let ok = if f.ty == BOOL {
+            let ok = if let Some(inner) = p.rust_data_enums.get(&f.ty) {
+                // A nested tag need only be valid when its parent
+                // variant is active. Never push it as a global fact.
+                valid_input(p, inner, tm, words, base + f.offset)
+            } else if f.ty == BOOL {
                 let b = field(tm);
                 let one = tm.konst(8, 1);
                 tm.ule(b, one)
@@ -159,7 +192,7 @@ pub(crate) fn assume_input(p: &Program, ty: TypeId, tm: &mut Terms, words: &[T],
         }
         valid = tm.or(valid, arm);
     }
-    pre.push(valid);
+    valid
 }
 
 impl<'s> Tokens<'_, 's> {
@@ -231,9 +264,23 @@ fn member(place: &Expr, ty: TypeId, offset: u32) -> Expr {
     expr(place.loc, ty, EK::Load(Box::new(item)))
 }
 
-pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) -> Result<TypeId> {
+pub(super) fn collect(
+    prog: &mut Program,
+    names: &mut Names,
+    d: &Decl<'_>,
+    path: &str,
+    short_tag: bool,
+) -> Result<TypeId> {
     let mut src = d.body.ok_or("missing Rust enum definition")?;
-    let repr = d.export.repr.and_then(types::enum_repr);
+    // Plain repr(C) data enums have implicit discriminants. The variant
+    // limit below keeps them in 0..=95, fitting one unsigned byte on
+    // targets with the short-enum convention.
+    let repr = if short_tag {
+        Some(UCHAR)
+    } else {
+        d.export.repr.and_then(types::enum_repr)
+    };
+    let shared = short_tag || d.export.repr_c_tag;
     let tag_ty = repr.unwrap_or(UINT);
     let tag_size = prog.size_of(tag_ty).unwrap();
     let max = u64::MAX >> (64 - prog.bits(tag_ty) + u8::from(prog.is_signed(tag_ty)));
@@ -244,7 +291,7 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
     let mut field_count = 0;
     // repr(Int) is a union of structs that each begin with the tag.
     // repr(C, Int) places the tag before one union of payload structs.
-    let start = if d.export.repr_c_tag { 0 } else { tag_size };
+    let start = if shared { 0 } else { tag_size };
     let mut payload_align = 1;
     let mut size = 0;
     while !src.t.is_empty() {
@@ -277,6 +324,9 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
             }
         }
         let tag = if src.eat("=") {
+            if short_tag {
+                return Err("explicit Rust data enum discriminant needs an integer representation".into());
+            }
             let ty = repr.ok_or("expected integer representation on Rust data enum")?;
             let value = constant::evaluate(prog, names, &d.module, ty, &mut src)?;
             core_paths |= value.core_paths;
@@ -299,7 +349,10 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
     if variants.is_empty() || variants.len() > 96 {
         return Err("unsupported number of Rust variants".into());
     }
-    let offset = if d.export.repr_c_tag {
+    if short_tag && field_count == 0 {
+        return Err("expected a Rust data enum with fields".into());
+    }
+    let offset = if shared {
         types::align(tag_size, payload_align)?
     } else {
         0
@@ -313,6 +366,16 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
             payload_fields(prog, &names.types, field, &mut leaves, &mut remaining, 0)?;
         }
         alternatives.push((*tag, leaves));
+    }
+    let mut requires_short_tags = short_tag;
+    for (_, fields) in &alternatives {
+        for field in fields {
+            if let Some(layout) = prog.rust_data_enums.get(&field.ty) {
+                charge_nested(prog, layout, &mut remaining, variants.len())?;
+                core_paths |= layout.core_paths;
+                requires_short_tags |= prog.rust_layouts.contains_key(&field.ty);
+            }
+        }
     }
     let tag_ty = if let Some(repr) = repr {
         let ty = prog.distinct_copy(repr);
@@ -331,6 +394,12 @@ pub(super) fn collect(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path:
     // Empty tuple/record variants with no payload anywhere can instead
     // have a scalar calling convention. Keep those off this path.
     if repr.is_some() && field_count > 0 {
+        if requires_short_tags {
+            prog.rust_layouts.insert(
+                ty,
+                format!("Rust enum {path} assumes bare-metal ARM EABI short enum tags for repr(C) data enums"),
+            );
+        }
         let pair = scalar_pair(prog, tag_field, variants.iter().map(|v| v.3.as_slice()));
         prog.rust_data_enums.insert(
             ty,
@@ -413,6 +482,33 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.aggregate(loc, variant.ty, items))
     }
 
+    /// Copy the selected alternative of a nested enum into a fresh
+    /// temporary. Evaluating a typed load for an inactive alternative
+    /// would incorrectly restrict the value of another variant.
+    fn active_field(&mut self, base: &Expr, ty: TypeId, offset: u32) -> Expr {
+        let Some(layout) = self.prog.rust_data_enums.get(&ty).cloned() else {
+            return member(base, ty, offset);
+        };
+        let loc = base.loc;
+        let (save, tag) = self.save("<nested enum tag>", member(base, layout.tag_ty, offset));
+        let mut result = None;
+        for (k, fields) in layout.variants.into_iter().rev() {
+            let key = expr(loc, layout.tag_ty, EK::Const(k));
+            let mut items = vec![(0, key.clone())];
+            for f in fields {
+                items.push((f.offset, self.active_field(base, f.ty, offset + f.offset)));
+            }
+            let value = self.aggregate(loc, ty, items);
+            result = Some(if let Some(other) = result {
+                let test = Self::boolean(loc, EK::Bin(BinOp::Eq, Box::new(tag.clone()), Box::new(key)));
+                expr(loc, ty, EK::Cond(Box::new(test), Box::new(value), Box::new(other)))
+            } else {
+                value
+            });
+        }
+        sequence(save, result.unwrap())
+    }
+
     /// Assignment through &mut E specifies the new tag and active fields.
     /// Rebuild the selected variant in fresh storage so the ordinary
     /// aggregate copy leaves padding and inactive bytes indeterminate, even
@@ -427,14 +523,17 @@ impl<'a> Parser<'_, 'a> {
         }
         self.names.types.require_layout(ty)?;
         // A direct scalar or array constructor already has fresh storage.
-        // An embedded struct can still contain padding copied from its source.
+        // An embedded struct or enum can still contain copied padding or
+        // inactive fields from its source.
         let fresh = if let EK::Load(place) = &value.kind
             && let EK::Compound { zero: false, items, .. } = &place.kind
             && let Some((0, tag)) = items.first()
         {
             self.prog.rust_enums.contains_key(&tag.ty)
                 && matches!(tag.kind, EK::Const(_))
-                && !items.iter().any(|(_, item)| self.names.types.is_struct(item.ty))
+                && !items.iter().any(|(_, item)| {
+                    self.names.types.is_struct(item.ty) || self.prog.rust_data_enums.contains_key(&item.ty)
+                })
         } else {
             false
         };
@@ -478,9 +577,10 @@ impl<'a> Parser<'_, 'a> {
                 .rust_data_enums
                 .get(&ty)
                 .and_then(|layout| layout.variants.iter().find(|(tag, _)| *tag == variant.tag))
-                .map_or(&variant.fields, |(_, leaves)| leaves);
+                .map_or(&variant.fields, |(_, leaves)| leaves)
+                .clone();
             for f in fields {
-                items.push((f.offset, member(base, f.ty, f.offset)));
+                items.push((f.offset, self.active_field(base, f.ty, f.offset)));
             }
             store(self.aggregate(loc, ty, items))
         };

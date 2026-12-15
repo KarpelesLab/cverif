@@ -2137,27 +2137,40 @@ fn prove_enum_result(
             ctx.tm.extract(m.regs[0], offset as u8 * 8, bits)
         }
     };
-    let bits = p.bits(layout.tag_ty);
-    let tag = cx.read_bytes(ctx, value, bits / 8);
-    let got = binary(ctx, 0, layout.tag_ty);
-    prove_eq(ctx, tag, got, "Rust return discriminant")?;
-    for (k, fields) in &layout.variants {
-        let v = ctx.tm.konst(bits, *k);
-        let active = ctx.tm.eq(tag, v);
-        if ctx.tm.as_const(active) == Some(0) {
-            continue;
-        }
-        for f in fields {
-            let addr = ctx.tm.add_const(value, u64::from(f.offset));
-            let want = cx.read_bytes(ctx, addr, p.bits(f.ty) / 8);
-            let got = binary(ctx, f.offset, f.ty);
-            let actual = ctx.tm.ite(active, got, want);
-            prove_eq(
-                ctx,
-                want,
-                actual,
-                &format!("Rust return payload field {} at offset {}", f.name, f.offset),
-            )?;
+    let mut pending = vec![(layout, 0u32, ctx.tm.tru())];
+    while let Some((layout, base, parent)) = pending.pop() {
+        let bits = p.bits(layout.tag_ty);
+        let addr = ctx.tm.add_const(value, u64::from(base));
+        let tag = cx.read_bytes(ctx, addr, bits / 8);
+        let got = binary(ctx, base, layout.tag_ty);
+        // A nested tag is observable only if its enclosing alternative
+        // is live. Include every outer tag in the guard on each field.
+        let actual = ctx.tm.ite(parent, got, tag);
+        prove_eq(ctx, tag, actual, "Rust return discriminant")?;
+        for (k, fields) in &layout.variants {
+            let v = ctx.tm.konst(bits, *k);
+            let selected = ctx.tm.eq(tag, v);
+            let active = ctx.tm.and(parent, selected);
+            if ctx.tm.as_const(active) == Some(0) {
+                continue;
+            }
+            for f in fields {
+                let offset = base + f.offset;
+                if let Some(inner) = p.rust_data_enums.get(&f.ty) {
+                    pending.push((inner, offset, active));
+                    continue;
+                }
+                let addr = ctx.tm.add_const(value, u64::from(offset));
+                let want = cx.read_bytes(ctx, addr, p.bits(f.ty) / 8);
+                let got = binary(ctx, offset, f.ty);
+                let actual = ctx.tm.ite(active, got, want);
+                prove_eq(
+                    ctx,
+                    want,
+                    actual,
+                    &format!("Rust return payload field {} at offset {offset}", f.name),
+                )?;
+            }
         }
     }
     Ok(())
