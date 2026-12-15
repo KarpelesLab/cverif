@@ -24,7 +24,10 @@ fn rustc_poll() {
 }
 
 fn check_mutations(fixture: &str, source: &str, edits: &[(&str, &str)]) {
-    let mut changed = source.to_owned();
+    // include_str! preserves CRLF from Windows checkouts. Keep multiline
+    // edit patterns independent of the checkout's line endings.
+    let source = source.replace("\r\n", "\n");
+    let mut changed = source.clone();
     for &(from, to) in edits {
         assert_eq!(source.matches(from).count(), 1, "{from}");
         changed = changed.replace(from, to);
