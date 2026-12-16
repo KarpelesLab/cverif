@@ -14580,8 +14580,8 @@ fn library_routine(
             Err(e) => why = Some(e),
         }
     }
-    // Not proved for every block: for blocks aligned to 2, 4 or 8 bytes, the least the code
-    // is proved under (see `qualify::with_align`).  Tried where the proof for every block
+    // If the proof for every block fails, report the first alignment proved among
+    // 2, 4 or 8 bytes (see `qualify::with_align`).  Tried where the proof for every block
     // failed on an access taken misaligned, or where the comparison with the text found a
     // difference (which may be a trap on a misaligned block: `__aeabi_memclr4` storing words).
     // Rust's memmove can exhaust the proof budget on its unaligned paths without
