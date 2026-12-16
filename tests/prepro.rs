@@ -50,6 +50,42 @@ fn gcc() -> cverif::c::Options {
     o
 }
 
+/// An unknown escape must leave the lexer on a UTF-8 boundary (#179).
+#[test]
+fn non_ascii_escape_is_a_source_error() {
+    use cverif::c::lex::{Tok, tokenize};
+
+    for literal in [r#""\é""#, r#"u8"\中""#, r#"L"\🦀""#, r"'\é'", r"U'\中'"] {
+        let error = tokenize(&format!("\n{literal}"), 7).unwrap_err();
+        assert_eq!((error.loc.file, error.loc.line), (7, 2));
+        assert!(error.msg.contains("unsupported escape"), "{error:?}");
+    }
+    // A literal backslash before UTF-8 and a universal character name are both valid.
+    let tokens = tokenize(r#""\\é" "\u00e9""#, 0).unwrap();
+    assert_eq!(tokens[0].tok, Tok::Str("\\é".as_bytes().into()));
+    assert_eq!(tokens[1].tok, Tok::Str("é".as_bytes().into()));
+}
+
+#[test]
+fn non_ascii_escape_skips_only_its_source_file() {
+    let bad = unique("c");
+    let good = unique("c");
+    std::fs::write(&bad, "const char *word(void)\n{\n    return \"\\é\";\n}\n").unwrap();
+    std::fs::write(&good, "int other(void) { return 42; }\n").unwrap();
+    let (prog, skipped) = cverif::c::parse_files_lenient(&[bad.clone(), good.clone()], &gcc()).unwrap();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(skipped[0].0, bad);
+    assert!(
+        skipped[0]
+            .1
+            .contains(&format!("{}:3: unsupported escape", bad.display())),
+        "{skipped:?}"
+    );
+    assert!(prog.funcs.iter().any(|f| &*f.name == "other"));
+    let _ = std::fs::remove_file(bad);
+    let _ = std::fs::remove_file(good);
+}
+
 /// Of a compiler not identified, an `#ifdef`, `defined()` or `#if` value that depends on a
 /// compiler's macro is not_sure: the unit is read both ways (it used to be refused).  One
 /// that does not depend on it (`|| 1`), or a name the source or `-D` / `-U` decided, is read

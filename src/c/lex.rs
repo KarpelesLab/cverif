@@ -432,8 +432,13 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
                             u32::from_str_radix(std::str::from_utf8(d).unwrap_or("0"), 16).unwrap_or(0),
                             true,
                         )
-                    } else {
+                    } else if b[i].is_ascii() {
                         (read_escape(b, &mut i), false)
+                    } else {
+                        // read_escape consumes one byte for an unknown escape.
+                        // That would leave i inside this UTF-8 character (#179).
+                        let ch = src[i..].chars().next().unwrap();
+                        return err(loc, format!("unsupported escape sequence `\\{}`", ch.escape_debug()));
                     }
                 } else if b[i] >= 0x80 {
                     // A wide literal holds code points, not the bytes of their UTF-8 form.
