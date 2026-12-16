@@ -229,6 +229,9 @@ fn scalar_method(name: &str) -> Option<ScalarMethod> {
 
 impl Template<'_> {
     pub fn bind_const(&self, root: &Names, args: &[Argument]) -> Result<Names> {
+        if self.params.iter().any(|p| root.block.constants.contains_key(p.name)) {
+            return Err("ambiguous generic parameter in a Rust block".into());
+        }
         let names = self.bind(root, args)?;
         for (param, arg) in self.params.iter().zip(args) {
             if param.constant.is_none() {

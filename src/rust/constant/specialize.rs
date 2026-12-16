@@ -11,11 +11,13 @@ struct SavedToken {
     local: Option<Arc<str>>,
 }
 
+#[derive(Clone)]
 pub(in crate::rust) struct Template {
+    pub(super) scope: Scope,
     module: String,
     loc: Loc,
     c_abi: bool,
-    tokens: Vec<SavedToken>,
+    tokens: Arc<[SavedToken]>,
     split: usize,
 }
 
@@ -33,6 +35,7 @@ impl Template {
             })
             .collect();
         Self {
+            scope: Scope::default(),
             module: module.into(),
             loc,
             c_abi,
@@ -54,9 +57,9 @@ impl Template {
     }
 }
 
-fn defining_scope(names: &Names) -> Result<Names> {
+fn defining_scope(names: &Names, scope: &Scope) -> Result<Names> {
     let mut root = nested(names)?;
-    root.block = Scope::default();
+    root.block = scope.clone();
     root.current_impl = None;
     root.associated.context = None;
     root.associated.bounds.clear();
@@ -120,7 +123,7 @@ impl<'a> Parser<'_, 'a> {
         let ft = if let Some(f) = root.const_functions.get(&key) {
             f.ty.clone()
         } else {
-            let mut scoped = def.bind_const(&defining_scope(root)?, &args)?;
+            let mut scoped = def.bind_const(&defining_scope(root, &source.scope)?, &args)?;
             let mut functions = Functions::default();
             functions.signatures.push(Source {
                 module: def.module,

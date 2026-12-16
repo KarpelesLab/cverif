@@ -135,6 +135,17 @@ impl<'a> Functions<'a> {
         Ok(())
     }
 
+    // Initializers can depend on later block constants. Refresh the
+    // templates for this block on each pass, then freeze their scope
+    // before entering any nested block that could shadow those items.
+    fn block_scope(&self, names: &mut Names) {
+        for path in &self.seen {
+            if let Some(template) = names.const_templates.get_mut(path) {
+                Arc::make_mut(template).scope = names.block.clone();
+            }
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         2 * self.signatures.len() + self.bodies.len()
     }
@@ -463,7 +474,7 @@ impl<'a> Parser<'_, 'a> {
         let name = head.ident()?;
         let key = modules::join(self.module, name);
         let path = format!("{LOCAL_PREFIX}{scope}>::{name}");
-        if head.peek() != "("
+        if !matches!(head.peek(), "(" | "<")
             || primitive_name(name)
             || matches!(name, "core" | "std" | "Self" | "_")
             || functions.seen.len() >= 256
@@ -485,13 +496,20 @@ impl<'a> Parser<'_, 'a> {
         Arc::make_mut(&mut self.names.to_mut().block)
             .imports
             .insert(key, path.clone());
+        let body = body.ok_or("missing Rust block function body")?;
+        generic::erase_lifetimes(&mut head);
+        if head.peek() == "<" {
+            let template = Template::new(self.module, head, body, loc, false);
+            self.names.to_mut().const_templates.insert(path, Arc::new(template));
+            return Ok(());
+        }
         functions.signatures.push(Source {
             module: self.module.into(),
             owner: None,
             bindings: Vec::new(),
             path,
             head,
-            body: body.ok_or("missing Rust block function body")?,
+            body,
             loc,
             c_abi: false,
         });
@@ -514,7 +532,7 @@ impl<'a> Parser<'_, 'a> {
             return Ok(outer);
         }
         let mut functions = Functions::default();
-        let scope = self.names.const_functions.len();
+        let scope = self.names.const_functions.len() + self.names.const_templates.len();
         let mut pending = Vec::new();
         let mut anonymous = Vec::new();
         while !scan.t.is_empty() {
@@ -555,6 +573,9 @@ impl<'a> Parser<'_, 'a> {
         // type or initializer can itself refer to another local alias.
         for _ in 0..64 {
             let before = pending.len() + types.len() + functions.len();
+            if !functions.seen.is_empty() {
+                functions.block_scope(self.names.to_mut());
+            }
             if functions.len() != 0 {
                 functions.resolve(self.prog, self.names.to_mut());
             }
@@ -571,6 +592,9 @@ impl<'a> Parser<'_, 'a> {
                 false
             });
             if pending.is_empty() && types.is_empty() && functions.len() == 0 {
+                if !functions.seen.is_empty() {
+                    functions.block_scope(self.names.to_mut());
+                }
                 if !self.names.types.aliases.is_empty() {
                     aliases::finish(self.names.to_mut());
                 }

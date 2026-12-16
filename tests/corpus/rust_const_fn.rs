@@ -244,3 +244,18 @@ pub extern "C" fn generic_float() -> u32 {
     const S: f32 = identity(-3.5);
     S.to_bits()
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn local_generic() -> u32 {
+    const EARLY: u32 = offset::<3>(4);
+    const fn offset<const N: u32>(x: Word) -> Word {
+        if x == 0 { BASE + N } else { offset::<N>(x - 1) + 1 }
+    }
+    type Word = u32;
+    const BASE: u32 = 7;
+    let nested = {
+        const BASE: u32 = 11;
+        const { offset::<2>(BASE) }
+    };
+    EARLY + nested + const { crate::offset::<1>(2) }
+}

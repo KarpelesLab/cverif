@@ -100,7 +100,7 @@ fn const_fn_uses_defining_scope_and_propagates_core_assumptions() {
 
 #[test]
 fn rustc_computes_the_same_constants() {
-    rust_source::check_fixture_with("rust_const_fn", 17, |image| {
+    rust_source::check_fixture_with("rust_const_fn", 18, |image| {
         let src = include_str!("corpus/rust_const_fn.rs")
             .replace("gcd(84, 36)", "gcd(81, 36)")
             .replace("gcd(18, 27)", "gcd(18, 30)")
@@ -482,5 +482,42 @@ fn invalid_and_nonterminating_generic_constants_stay_unsupported() {
         "#
         );
         assert!(matches!(result(&src, 0), Status::Unsupported(_)), "{init}");
+    }
+}
+
+#[test]
+fn generic_block_items_keep_their_own_scope_when_called_from_a_nested_block() {
+    let src = r#"
+        const fn add<const N:u32>(x:u32)->u32 { x + N }
+        #[no_mangle] fn f()->u32 {
+            const TOTAL:u32=add::<2>(1);
+            const fn add<const N:u32>(x:Word)->Word { x + N + BASE }
+            type Word=u32;
+            const BASE:Word=3;
+            let inside={
+                const BASE:u32=9;
+                const { add::<4>(BASE) }
+            };
+            let other={
+                const fn add<const N:u32>(x:u32)->u32 { x + N * BASE }
+                const { add::<2>(1) }
+            };
+            TOTAL + inside + other + const { crate::add::<1>(1) }
+        }
+    "#;
+    assert_eq!(result(src, 31), Status::Proved);
+    for changed in [
+        src.replace("BASE:Word=3", "BASE:Word=5"),
+        src.replace("BASE:u32=9", "BASE:u32=10"),
+        src.replace("N * BASE", "N + BASE"),
+    ] {
+        assert!(matches!(result(&changed, 31), Status::Mismatch(_)), "{changed}");
+    }
+    for changed in [
+        src.replace("x + N + BASE", "x + N + TOTAL"),
+        src.replace("x + N * BASE", "x + N * inside"),
+        src.replace("const { add::<2>(1) }", "add::<2>(1)"),
+    ] {
+        assert!(matches!(result(&changed, 31), Status::Unsupported(_)), "{changed}");
     }
 }
