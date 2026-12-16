@@ -194,6 +194,20 @@ impl Options {
             .chain(start.checked_add(self.time_limit))
             .min()
     }
+
+    /// Anchor the per-function limit once. Retries for other build options,
+    /// call boundaries and clone interfaces all spend the same allowance.
+    fn for_function(&self, start: Instant) -> std::borrow::Cow<'_, Self> {
+        let deadline = self.deadline_for(start);
+        if deadline == self.deadline {
+            std::borrow::Cow::Borrowed(self)
+        } else {
+            std::borrow::Cow::Owned(Self {
+                deadline,
+                ..self.clone()
+            })
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9336,7 +9350,8 @@ const CONTRACTION_GUESS: &str = "floating-point contraction allowed";
 /// Verify a function: see `verify_aligned`.  An outcome that a wall-clock deadline may have
 /// decided says `time limit` (see `clock_labelled`).
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
-    clock_labelled(|| verify_aligned(prog, image, env, fid, opts))
+    let budget = opts.for_function(Instant::now());
+    clock_labelled(|| verify_aligned(prog, image, env, fid, &budget))
 }
 
 /// `o` was verified under the reading of an unknown build fact that asks least of the binary
@@ -14962,10 +14977,8 @@ fn library_outcomes(
     run_jobs_with(fids, opts.jobs, permits, |fid| {
         // All reference comparisons and fallback checks of every copy
         // belong to the same routine and share its deadline (#149).
-        let opts = &Options {
-            deadline: opts.deadline_for(Instant::now()),
-            ..opts.clone()
-        };
+        let opts = opts.for_function(Instant::now());
+        let opts = opts.as_ref();
         let outcome = match store.as_ref().and_then(|c| c.get(fid, aliasing)) {
             Some(kept) => kept,
             None => {
@@ -15189,7 +15202,8 @@ fn clone_trial_deadline(now: Instant, end: Instant, trials: usize, functions: us
 fn verify_clone(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     // (Which interface is kept depends on how the trials ended: one a deadline decided
     // makes the choice depend on the clock.)
-    clock_labelled(|| verify_clone_trials(prog, image, env, fid, opts))
+    let budget = opts.for_function(Instant::now());
+    clock_labelled(|| verify_clone_trials(prog, image, env, fid, &budget))
 }
 
 fn verify_clone_trials(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
@@ -17525,6 +17539,25 @@ mod tests {
         opts.deadline = None;
         opts.time_limit = Duration::ZERO;
         assert!(!run(&opts));
+    }
+
+    #[test]
+    fn retries_share_the_function_deadline() {
+        use super::{Duration, Instant, Options};
+        let start = Instant::now();
+        let limit = Duration::from_secs(12);
+        let retry = start + Duration::from_secs(7);
+        let mut opts = Options {
+            time_limit: limit,
+            ..Options::default()
+        };
+        for total in [None, Some(9), Some(20)] {
+            opts.deadline = total.map(|secs| start + Duration::from_secs(secs));
+            let first = opts.for_function(start);
+            let expected = start + Duration::from_secs(total.unwrap_or(12).min(12));
+            assert_eq!(first.deadline_for(retry), Some(expected));
+            assert_eq!(first.for_function(retry).deadline_for(expected), Some(expected));
+        }
     }
 
     #[test]

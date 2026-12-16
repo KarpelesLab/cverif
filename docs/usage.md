@@ -476,7 +476,9 @@ the same input gives the same statuses on a fast machine, a slow one and a
 loaded one. A function that exhausts it is reported `BOUNDED` with the paths
 proved so far (default 500000). `--time-limit` (per function, default 300 s) and
 `--timeout` (whole run; functions not finished are `BOUNDED`) are wall-clock safety
-nets on top. With `--timeout` and no `--only`, the preliminary checks for
+nets on top. Retries within a function share its time limit, including checks
+under different build options and attempts to follow callees.
+With `--timeout` and no `--only`, the preliminary checks for
 compiler-generated clones share the remaining time with the main queue. Each
 check gets one share, with one share reserved per batch of functions that can
 run in parallel. A clone whose preliminary check runs out of time gets another
