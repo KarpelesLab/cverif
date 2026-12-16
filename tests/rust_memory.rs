@@ -3459,7 +3459,12 @@ fn linked_runtime(target: &str, file: &str, flags: &[&str]) -> Option<(String, I
         return None;
     }
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(file);
-    let elf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{file}-{target}.elf"));
+    // rustc drops the suffix after `.rs` in `file.rs-{target}.elf`
+    // when naming its .rcgu.o files. Parallel builds for different
+    // cores must never link each other's intermediate objects.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_memory").join(target);
+    std::fs::create_dir_all(&dir).unwrap();
+    let elf = dir.join(file).with_extension("elf");
     let output = Command::new("rustc")
         .args([
             "--edition=2024",
