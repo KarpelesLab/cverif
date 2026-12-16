@@ -80,8 +80,7 @@ jobs:
       - name: Install ARM cross compiler and QEMU
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi \
+          scripts/ci-install-ubuntu.sh --no-install-recommends gcc-arm-none-eabi binutils-arm-none-eabi \
             libnewlib-arm-none-eabi clang qemu-system-arm
           arm-none-eabi-gcc --version
 
