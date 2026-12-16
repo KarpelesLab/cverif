@@ -481,6 +481,28 @@ pub(super) fn complete_traits(names: &Names, traits: &Traits<'_, '_>) -> HashMap
     known
 }
 
+/// Builtin lookup also runs while resolving constant expressions,
+/// before impl collection can rely on completed record layouts.
+pub(super) fn record_trait_names(krate: &mut Crate<'_>) {
+    for d in &krate.decls {
+        let mut head = d.head;
+        head.eat("unsafe");
+        if !head.eat("trait") {
+            continue;
+        }
+        let Some(body) = d.body else { continue };
+        for pair in body.t.windows(2) {
+            if pair[0].text == "fn" {
+                let name = pair[1].text;
+                krate
+                    .names
+                    .builtin_shadows
+                    .insert(name.strip_prefix("r#").unwrap_or(name).into());
+            }
+        }
+    }
+}
+
 /// Count all trait declarations and record the modules where supertraits,
 /// attributes or unexpanded macros can introduce additional methods.
 pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, HashSet<String>)> {
@@ -530,12 +552,6 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
                         specialize(&mut item, &bindings, &krate.names)?;
                         methods.push(item);
                     }
-                }
-                if is_trait {
-                    krate
-                        .names
-                        .builtin_shadows
-                        .insert(name.strip_prefix("r#").unwrap_or(name).into());
                 }
                 krate.names.trait_methods.insert(name.into());
             }

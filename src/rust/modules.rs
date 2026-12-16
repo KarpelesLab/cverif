@@ -53,7 +53,7 @@ pub(super) fn shadows_root(head: Cursor<'_>, root: &str) -> bool {
 #[derive(Clone, Default)]
 pub(super) struct Names {
     pub constants: HashMap<String, super::constant::Item>,
-    pub const_array_traits: bool,
+    pub trait_count: usize,
     pub const_depth: usize,
     pub const_templates: HashMap<String, Arc<super::constant::Template>>,
     // Installed by generic::bind. A free item called from an impl or

@@ -247,3 +247,33 @@ fn a_mismatched_table_or_bad_index_cannot_supply_an_element() {
         assert!(matches!(result(&source, 1), Status::Unsupported(_)), "{source}");
     }
 }
+
+#[test]
+fn length_queries_require_complete_traits_without_a_competing_method() {
+    let body = r#"
+        const A:[u8;4]=[1,2,3,4];
+        const V:usize=if A.is_empty() { 0 } else { A.len() };
+        #[no_mangle] fn f()->usize { V }
+    "#;
+    for items in [
+        "trait Unrelated { fn other(self); }",
+        "trait A: Copy {} trait B: A { fn read(&self)->u8; }",
+        "trait A<T> { fn read(&self)->T; }",
+    ] {
+        let src = format!("{items} {body}");
+        assert_eq!(result(&src, 4), Status::Proved, "{items}");
+        assert!(matches!(result(&src, 5), Status::Mismatch(_)));
+    }
+    for items in [
+        "trait A { fn r#len(self)->usize; }",
+        "trait A { fn is_empty(self)->bool; }",
+        "trait A: Unknown { fn other(self); }",
+        "trait A { #[cfg(unknown)] fn other(self); }",
+        "trait A { missing!(); }",
+        "fn unrelated(){ trait A { fn len(self)->usize; } }",
+        "use unknown::T as _;",
+    ] {
+        let src = format!("{items} {body}");
+        assert!(matches!(result(&src, 4), Status::Unsupported(_)), "{items}");
+    }
+}

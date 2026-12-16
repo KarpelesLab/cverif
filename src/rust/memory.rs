@@ -1119,7 +1119,9 @@ impl<'a> Parser<'_, 'a> {
         self.check_builtin_method(name)?;
         let const_length = self.generics.is_none()
             && matches!(name, "len" | "is_empty")
-            && !self.names.const_array_traits
+            // Complete declarations have already contributed all their
+            // methods to builtin_shadows, including inherited local ones.
+            && self.names.associated.complete_traits.len() == self.names.trait_count
             && !self.names.may_import_trait(self.module);
         if self.array_traits && !const_length {
             return Err(format!("possible trait method '{name}'"));

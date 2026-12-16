@@ -317,8 +317,8 @@ static WORDS: [u16; 4] = TABLE;
 ```
 
 During constant evaluation, `.len()` and `.is_empty()` on arrays require
-a crate with no local trait declarations and a module with no unresolved
-trait imports. Nested arrays and arrays of pointers, records or 128-bit
+complete local trait declarations, no competing trait method and no
+unresolved trait imports. Nested arrays and arrays of pointers, records or 128-bit
 integers remain unsupported in constants.
 
 For `f32` and `f64`, each arithmetic operation rounds to its own precision.

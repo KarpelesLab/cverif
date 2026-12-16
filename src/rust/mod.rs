@@ -1578,9 +1578,8 @@ pub(crate) fn parse_unit(
     // A trait inside a block or an unreadable module may never reach
     // method collection. Only use individual names for complete declarations.
     let trait_count = tokens.iter().flatten().filter(|t| t.text == "trait").count();
-    // Constants are evaluated before method collection can rule out
-    // competing extension traits on arrays.
-    krate.names.const_array_traits = trait_count != 0;
+    krate.names.trait_count = trait_count;
+    methods::record_trait_names(&mut krate);
     types::collect(prog, &mut krate, opts)?;
     layout::apply(prog, &krate, opts)?;
     dynamic::collect(prog, &mut krate)?;
