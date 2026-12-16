@@ -331,6 +331,55 @@ impl<'s> V0<'s> {
         self.end_of_helper()
     }
 
+    // A string pattern can remain a call to the Pattern trait method,
+    // or to the inherent method on str. Byte slices can delegate their
+    // comparison to SlicePartialEq<u8> for u8.
+    fn strip_helper(mut self) -> Option<()> {
+        let pattern = self.eat("NvX");
+        if !pattern && !self.eat("INvM") {
+            return None;
+        }
+        if self.eat("s") {
+            self.number()?;
+        }
+        if pattern {
+            match self.namespace()?.as_str() {
+                "core::str::pattern"
+                    if (self.eat("Re") || self.eat("c"))
+                        && self.namespace()? == "core::str::pattern::Pattern"
+                        && matches!(self.ident()?, "strip_prefix_of" | "strip_suffix_of") => {}
+                "core::slice::cmp"
+                    if self.eat("hI")
+                        && self.namespace()? == "core::slice::cmp::SlicePartialEq"
+                        && self.eat("hE")
+                        && self.ident()? == "equal_same_length" => {}
+                _ => return None,
+            }
+            return self.end_of_core_helper();
+        }
+        let string = match self.namespace()?.as_str() {
+            "core::str" if self.eat("e") => true,
+            "core::slice" if self.eat("Sh") => false,
+            _ => return None,
+        };
+        if !matches!(self.ident()?, "strip_prefix" | "strip_suffix") {
+            return None;
+        }
+        if string {
+            if !(self.eat("Re") || self.eat("c")) {
+                return None;
+            }
+        } else if self.eat("Ah") {
+            self.scalar(true)?.strip_suffix("usize")?;
+        } else if !self.eat("Sh") {
+            return None;
+        }
+        if !self.eat("E") {
+            return None;
+        }
+        self.end_of_core_helper()
+    }
+
     // An outlined copy_within can itself call core::slice::index::range.
     // Both take a single range argument over usize, referring back to core.
     fn slice_helper(mut self) -> Option<()> {
@@ -359,7 +408,11 @@ impl<'s> V0<'s> {
             }
             self.scalar(false)?;
             match (generic, self.ident()?) {
-                (false, "swap_with_slice" | "copy_from_slice" | "clone_from_slice") => {
+                (
+                    false,
+                    "swap_with_slice" | "copy_from_slice" | "clone_from_slice" | "starts_with" | "ends_with"
+                    | "split_at",
+                ) => {
                     return self.end_of_core_helper();
                 }
                 (true, "copy_within") => {}
@@ -729,6 +782,15 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
 // Legacy mangling erases the concrete types. Check the exact escaped
 // inherent slice owner and hash, but never infer a signature from them.
 fn legacy_slice_helper(symbol: &str) -> bool {
+    if let Some(suffix) =
+        symbol.strip_prefix("_ZN63_$LT$A$u20$as$u20$core..slice..cmp..SlicePartialEq$LT$B$GT$$GT$17equal_same_length")
+    {
+        return legacy_hash(suffix);
+    }
+    if let Some(rest) = symbol.strip_prefix("_ZN4core3str21_$LT$impl$u20$str$GT$") {
+        return ident(rest, false)
+            .is_some_and(|(name, suffix)| matches!(name, "strip_prefix" | "strip_suffix") && legacy_hash(suffix));
+    }
     if let Some(suffix) = symbol.strip_prefix("_ZN4core3ptr25swap_nonoverlapping_bytes26swap_nonoverlapping_chunks") {
         return legacy_hash(suffix);
     }
@@ -745,7 +807,15 @@ fn legacy_slice_helper(symbol: &str) -> bool {
     };
     matches!(
         name,
-        "copy_within" | "swap_with_slice" | "copy_from_slice" | "clone_from_slice"
+        "copy_within"
+            | "swap_with_slice"
+            | "copy_from_slice"
+            | "clone_from_slice"
+            | "strip_prefix"
+            | "strip_suffix"
+            | "starts_with"
+            | "ends_with"
+            | "split_at"
     ) && legacy_hash(suffix)
 }
 
@@ -764,6 +834,7 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
             }))
         || symbol.strip_prefix("_R").is_some_and(|s| {
             V0::new(s).slice_helper().is_some()
+                || V0::new(s).strip_helper().is_some()
                 || V0::new(s).nonzero_helper().is_some()
                 || V0::new(s).variant_helper().is_some()
                 || V0::new(s).align_offset_helper().is_some()
@@ -1065,6 +1136,30 @@ mod tests {
                 assert!(!runtime_helper(&format!("{name}.llvm")));
             }
         }
+    }
+
+    #[test]
+    fn outlined_prefix_and_suffix_helpers() {
+        let string = "_RINvMNtCs77lLW6x7EPN_4core3stre12strip_prefixcEC3app";
+        let pattern = "_RNvXst_NtNtCs77lLW6x7EPN_4core3str7patternReNtB5_7Pattern15strip_prefix_of";
+        let bytes = "_RINvMNtCs77lLW6x7EPN_4core5sliceSh12strip_prefixAhj2_EC3app";
+        let legacy = "_ZN4core3str21_$LT$impl$u20$str$GT$12strip_prefix17h48f9885a9f082700E";
+        for name in [string, pattern, bytes, legacy] {
+            assert!(runtime_helper(name), "{name}");
+            assert!(runtime_helper(&name.replace("prefix", "suffix")));
+            assert!(!runtime_helper(&name.replace("4core", "4user")));
+            assert!(!runtime_helper(&name.replace("strip_", "other_")));
+            assert!(!runtime_helper(&format!("{name}.llvm")));
+        }
+        assert!(runtime_helper(&bytes.replace("Ahj2_", "Sh")));
+        assert!(runtime_helper(&string.replace("prefixc", "prefixRe")));
+        assert!(!runtime_helper(&string.replace("prefixc", "prefixm")));
+        assert!(!runtime_helper(&bytes.replace("Ahj2_", "Amj2_")));
+        assert!(!runtime_helper(&pattern.replace("B5_", "B6_")));
+        let equal = "_RNvXs3_NtNtCs77lLW6x7EPN_4core5slice3cmphINtB5_14SlicePartialEqhE17equal_same_lengthC3app";
+        assert!(runtime_helper(equal));
+        assert!(!runtime_helper(&equal.replace("Eqh", "Eqm")));
+        assert!(!runtime_helper(&equal.replace("4core", "4user")));
     }
 
     #[test]

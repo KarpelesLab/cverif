@@ -270,3 +270,52 @@ fn selecting_the_left_split_also_checks_the_right_boundary() {
     let one = src.replace("=> 1,", "=> 0,").replace(" | \"\"", "");
     assert_eq!(zero(&one), Status::Proved);
 }
+
+#[test]
+fn rustc_string_and_byte_stripping() {
+    for level in ["2", "s", "z"] {
+        let Some((program, image)) = compare_fixture("rust_str_strip", level, 6) else {
+            continue;
+        };
+        let wrong = program
+            .replace("GET ", "PUT ")
+            .replace(".rs", ".ts")
+            .replace('猫', "犬")
+            .replace(r"\x80", r"\x81")
+            .replace("body[1]", "body[0]")
+            .replace(r#""]""#, r#"")""#);
+        let r = run(&wrong, &image);
+        for f in &r.funcs {
+            if f.name != "memcmp" {
+                assert!(matches!(f.status, Status::Mismatch(_)), "{level} {f:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn strip_views_preserve_evaluation_order_and_absence() {
+    for body in [
+        r#"s.strip_prefix("").unwrap().len().wrapping_sub(s.len())"#,
+        r#"s.strip_suffix("").unwrap().len().wrapping_sub(s.len())"#,
+        r#""猫".strip_prefix("猫").unwrap().len()"#,
+        r#""猫".strip_suffix('猫').unwrap().len()"#,
+        r#"b"".strip_prefix(b"\0").is_some() as usize"#,
+        r#""a".strip_suffix("aa").is_some() as usize"#,
+        r#"let mut i = 0usize;
+           let v = { i += 1; "ab" }.strip_prefix({ i *= 2; "a" });
+           i.wrapping_sub(2) | (v.unwrap().as_bytes()[0] as usize ^ 98)"#,
+    ] {
+        let src = format!(r#"#[no_mangle] fn f(s:&str)->usize {{ {body} }}"#);
+        assert_eq!(zero(&src), Status::Proved, "{body}");
+    }
+    for body in [
+        r#"s.strip_prefix("go").unwrap().len()"#,
+        r#""".strip_suffix("x").unwrap().len()"#,
+        r#"s.strip_suffix(t).is_some() as usize"#,
+    ] {
+        let src = format!(r#"#[no_mangle] fn f(s:&str, t:&str)->usize {{ {body} }}"#);
+        let result = zero(&src);
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+    }
+}

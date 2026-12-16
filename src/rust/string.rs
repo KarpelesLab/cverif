@@ -130,6 +130,8 @@ impl<'a> Parser<'_, 'a> {
             | "split_at_checked"
             | "starts_with"
             | "ends_with"
+            | "strip_prefix"
+            | "strip_suffix"
             | "eq_ignore_ascii_case" => self.array_method(x, name, args, depth),
             _ => Err(format!("unsupported Rust str method '{name}'")),
         }
@@ -147,7 +149,10 @@ impl<'a> Parser<'_, 'a> {
         args.done()?;
         // A char pattern matches the corresponding UTF-8 bytes at a
         // boundary. Construct them only for source constants.
-        if memory::is_str(self.prog, x.ty) && matches!(name, "starts_with" | "ends_with") && pattern.ty == RUST_CHAR {
+        if memory::is_str(self.prog, x.ty)
+            && matches!(name, "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix")
+            && pattern.ty == RUST_CHAR
+        {
             let n = constant::fold(self.prog, &pattern).ok_or("expected constant character pattern")?;
             let c = char::from_u32(n as u32).ok_or("invalid character pattern")?;
             pattern = self.string_data(pattern.loc, c.to_string().into_bytes(), false)?;
@@ -162,9 +167,41 @@ impl<'a> Parser<'_, 'a> {
         {
             return Err("expected two strings or two borrowed byte sequences".into());
         }
+        let string = memory::is_str(self.prog, left.ty);
         let (a, len) = self.array_parts(left)?;
         let (b, n) = self.array_parts(right)?;
         self.prog.strict_aliasing_off = true;
+        if matches!(name, "strip_prefix" | "strip_suffix") {
+            // Read both views once in source order. Only the successful
+            // comparison constructs a subview, so its length cannot wrap.
+            // Matching an entire UTF-8 string at either end also guarantees
+            // the new endpoint is a character boundary.
+            let loc = a.loc;
+            let (save_data, a) = self.save("<slice data>", a);
+            let (save_len, len) = self.save("<slice length>", len);
+            let (save_pattern, b) = self.save("<pattern data>", b);
+            let (save_count, n) = self.save("<pattern length>", n);
+            let prefix = name == "strip_prefix";
+            let test = if prefix { "starts_with" } else { "ends_with" };
+            let valid = self.builtin(
+                format!("__builtin_rust.bytes.{test}"),
+                BOOL,
+                vec![a.clone(), len.clone(), b, n.clone()],
+            );
+            let data = if prefix { self.offset(loc, a, n.clone(), 1) } else { a };
+            let count = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(len), Box::new(n)));
+            let view = if string {
+                let ty = memory::str_type(self.prog);
+                self.aggregate(loc, ty, vec![(0, data), (4, count)])
+            } else {
+                self.slice_value(data, count)
+            };
+            let value = self.optional_view(view, valid)?;
+            return Ok([save_data, save_len, save_pattern, save_count]
+                .into_iter()
+                .rev()
+                .fold(value, |last, first| block_expr::sequence(first, last)));
+        }
         Ok(self.builtin(format!("__builtin_rust.bytes.{name}"), BOOL, vec![a, len, b, n]))
     }
 }

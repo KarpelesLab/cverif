@@ -824,7 +824,7 @@ impl<'a> Parser<'_, 'a> {
         ))
     }
 
-    fn optional_view(&mut self, view: Expr, valid: Expr) -> Result<Expr> {
+    pub(super) fn optional_view(&mut self, view: Expr, valid: Expr) -> Result<Expr> {
         let (loc, ty) = (view.loc, view.ty);
         let some = self.make_option(loc, ty, Some(view))?;
         let none = self.make_option(loc, ty, None)?;
@@ -1145,8 +1145,10 @@ impl<'a> Parser<'_, 'a> {
             };
             return Ok(block_expr::sequence(x, expr(loc, ty, EK::Const(bits))));
         }
-        if matches!(name, "is_ascii" | "starts_with" | "ends_with" | "eq_ignore_ascii_case")
-            && string::byte_view(self.prog, x.ty)
+        if matches!(
+            name,
+            "is_ascii" | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "eq_ignore_ascii_case"
+        ) && string::byte_view(self.prog, x.ty)
         {
             return self.bytes_method(x, name, args, depth);
         }

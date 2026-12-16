@@ -1363,7 +1363,12 @@ requirements.
   string literals retain embedded zero bytes and their exact length.
   Methods include `len`, `is_empty`, `as_bytes` and `as_ptr`. Equality,
   prefix and suffix checks on strings and byte slices need a bounded
-  comparison length. A `match` can select string and byte string literals.
+  comparison length. The same limit applies to `strip_prefix` and
+  `strip_suffix`. A match returns the remaining string or byte slice,
+  including an empty view when the pattern consumes the entire input.
+  For example, `s.strip_prefix("GET ")` returns `None` on a shorter input.
+  Strings also accept a constant character pattern such as `'猫'`.
+  A `match` can select string and byte string literals.
   If rustc introduces a `memcmp` call, the verifier
   needs the corresponding library contract. Slicing a string requires
   proof that both endpoints are UTF-8 character boundaries. The checker
