@@ -1363,9 +1363,14 @@ with no more than a few dozen paths) returns with it unchanged. Loops of the
 callee are taken by induction (a state at each loop head that keeps what every
 arrival leaves the same: the entry values of registers, the saved return
 address and registers in the frame), so a callee that polls in a loop keeps
-r3 or `ip` for its caller as ARM Compiler 5 expects; a callee that calls
-another routine keeps what that routine keeps too (two levels down).
-Otherwise the callee is followed on both sides. Vectorised loops (gcc `-O3`
+`r3` or `ip` for its caller as ARM Compiler 5 expects. The analysis follows
+calls to other routines up to two levels deep. For direct recursion, it
+checks which registers survive a call by induction on the depth of the
+recursion. If any return changes a register assumed to survive recursive
+calls, cverif drops that assumption and checks the remaining registers
+again. A branch back to the entry without a link remains a loop.
+When a caller relies on a register the analysis cannot show is preserved,
+cverif can follow the callee on both sides. Vectorised loops (gcc `-O3`
 sums bytes a word at a time), loops replaced by a closed form or a library
 call, and mutual recursion are explored to a bound and
 reported `BOUNDED`; the text after the limit says what stopped the proof by

@@ -6,7 +6,7 @@
 //! correct by itself) must not be proved.  The same holds over the callee's loops, and the
 //! callees it calls in turn (issue #64).
 //!
-//! The tests skip themselves when the cross compiler is not installed.
+//! The tests that build objects skip themselves when the cross compiler is not installed.
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
@@ -453,5 +453,97 @@ fn a_loop_relying_on_a_register_a_looping_callee_changes_is_not_proved() {
             "mutant {i}: blocks must be a mismatch\n{}",
             describe(&r)
         );
+    }
+}
+
+/// #177. GCC 16 at -Os -fno-optimize-sibling-calls on Cortex-M3 leaves
+/// both of compute's other arguments in place across the tree traversal.
+/// Use the emitted halfwords so the test also exercises this calling
+/// sequence on hosts where the installed compiler allocates differently.
+const SUM: &[u16] = &[
+    0xb570, 0x4604, 0xb148, // push {r4,r5,r6,lr}, mov r4,r0, cbz r0,done
+    0xe9d0, 0x6000, // ldrd r6,r0,[r0]
+    0xf7ff, 0xfff9, // bl sum
+    0x4605, 0x68a0, // mov r5,r0, ldr r0,[r4,#8]
+    0xf7ff, 0xfff5, // bl sum
+    0x4405, 0x19a8, // add r5,r0, adds r0,r5,r6
+    0xbd70, // done: pop {r4,r5,r6,pc}
+];
+
+fn tree(sum: &[u16], certify: bool) -> Report {
+    let src = "typedef struct Node Node;
+        struct Node { unsigned value; Node *left, *right; };
+        unsigned sum(Node *t) {
+            if (!t) return 0;
+            return t->value + sum(t->left) + sum(t->right);
+        }
+        unsigned combine(unsigned a, unsigned b, unsigned c) { return (a + b) ^ c; }
+        unsigned compute(Node *t, unsigned y, unsigned z) { return combine(sum(t), y, z); }";
+    let combine = 0x10000 + 2 * sum.len();
+    let names = format!("10000 T sum\n{combine:x} T combine\n{:x} T compute\n", combine + 6);
+    // The first BL returns six halfwords after combine. Adjust its
+    // backward displacement for each variant of sum.
+    let back = 0u16.wrapping_sub(sum.len() as u16 + 6);
+    let tail = [
+        0x4408, 0x4050, 0x4770, // combine: add r0,r1, eors r0,r2, bx lr
+        0xb508, 0xf7ff, back, 0xf7ff, 0xfff8, 0xbd08, // push {r3,lr}, bl sum, bl combine, pop {r3,pc}
+    ];
+    let code: Vec<u8> = sum.iter().chain(&tail).flat_map(|w| w.to_le_bytes()).collect();
+    let mut image = Image::from_raw(&code, 0x10000, &names).unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
+    let mut read = cverif::c::Options::for_image(&image);
+    read.hosted = Some(false);
+    let prog = cverif::c::parse_text("sample.c", src, &read).unwrap();
+    let mut opts = Options::default();
+    opts.jobs = 1;
+    opts.certify = certify;
+    opts.work_limit = 100_000;
+    opts.limits.max_depth = 7;
+    opts.merge = false;
+    opts.joins = false;
+    verify(&prog, &image, &opts)
+}
+
+#[test]
+fn registers_kept_across_recursive_calls() {
+    for certify in [false, true] {
+        let r = tree(SUM, certify);
+        for name in ["sum", "combine", "compute"] {
+            assert_eq!(*status(&r, name), Status::Proved, "{}", describe(&r));
+        }
+        let caller = r.funcs.iter().find(|f| f.name == "compute").unwrap();
+        assert!(caller.unconditional);
+        assert_eq!(caller.paths, 1);
+    }
+}
+
+#[test]
+fn a_recursive_clobber_invalidates_the_caller_even_when_the_callee_proves() {
+    let mut base = SUM.to_vec();
+    base[2] = 0xb150; // cbz r0,base
+    base.extend([0x2100, 0xbd70]); // base: movs r1,#0, pop {r4,r5,r6,pc}
+
+    let mut recursive = SUM.to_vec();
+    recursive[2] = 0xb150;
+    recursive.insert(11, 0x2200); // movs r2,#0 after the second bl
+
+    // Change r1 only if the left child's result differs from its
+    // argument. Assuming r0 survives the call hides this clobber,
+    // so finding that r0 changes must trigger a fresh check of r1.
+    let mut dependent = SUM.to_vec();
+    dependent[2] = 0xb168;
+    dependent.splice(
+        5..7,
+        [
+            0x4605, 0xf7ff, 0xfff8, // mov r5,r0, bl sum
+            0x4285, 0xbf18, 0x2100, // cmp r5,r0, it ne, movne r1,#0
+        ],
+    );
+    dependent[14] = 0xfff1; // second bl sum
+
+    for sum in [base, recursive, dependent] {
+        let r = tree(&sum, false);
+        assert_eq!(*status(&r, "sum"), Status::Proved, "{}", describe(&r));
+        assert!(matches!(status(&r, "compute"), Status::Mismatch(_)), "{}", describe(&r));
     }
 }

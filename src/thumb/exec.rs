@@ -57,6 +57,9 @@ pub enum Exit {
 pub enum Callee {
     Internal,
     External(String),
+    /// Stop at a call with a return address, but follow an ordinary branch
+    /// to the same target as internal code (e.g. a loop at the entry).
+    OnCall(String),
     /// Code of the function `name`, compared as a call, that its code at `entry` jumps to
     /// past a test (GCC's partial inlining: `f` is left as a test and a jump to `f.part.0`,
     /// and a caller that made the test itself calls `f.part.0`).  Where the test at `entry`
@@ -4330,6 +4333,7 @@ impl Machine {
         // (The code a call of a piece is the call of: the function's entry, see below.)
         let mut called = addr;
         let callee = match classify(addr) {
+            Callee::OnCall(_) if ret_to.is_none() => Callee::Internal,
             // A piece of a function compared as a call: where the test the function makes at
             // its entry leads to the piece with the state as it is, calling (or jumping to) the
             // piece does what calling (jumping to) the function does, and so it is that call
@@ -4394,7 +4398,7 @@ impl Machine {
                 }
                 Ok(None)
             }
-            Callee::External(name) => {
+            Callee::External(name) | Callee::OnCall(name) => {
                 match ret_to {
                     Some(next) => {
                         self.pc = next;

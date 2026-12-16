@@ -1329,6 +1329,14 @@ fn nonsecure_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event) -> R<()
 /// function's entry, keeps nothing), keep their values.  Refused when some register or frame
 /// word holds an address in the frame: the callee could store through it.
 ///
+/// A call back to the entry with a return address uses induction on the depth of
+/// a returning execution (#177). Assume a set of registers survives each such call,
+/// and check that every return leaves all of them unchanged, including returns
+/// without a recursive call. If any are lost, repeat with the smaller set: a path
+/// depending on a register a recursive call changes may now be possible. Only a
+/// set that passes this check can be shared with callers. A branch back to the
+/// entry without a link is still a loop, with its usual head state.
+///
 /// With `certify`, the solver's answers on the way are checked like those of a proof: a
 /// rejected one is no answer, and the routine then keeps nothing.
 ///
@@ -1357,7 +1365,15 @@ fn code_keeps_at(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, dept
     if let Some(&k) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return k;
     }
-    let k = code_keeps_run(image, memo, addr, certify, depth);
+    let mut assumed = 0x100f; // r0-r3 and r12
+    let k = loop {
+        let mut recursive = false;
+        let kept = code_keeps_run(image, memo, addr, certify, depth, assumed, &mut recursive);
+        if !recursive || kept == 0 || kept == assumed {
+            break kept;
+        }
+        assumed = kept;
+    };
     if std::env::var_os("CVERIF_DEBUG_KEEPS").is_some() {
         eprintln!("keeps {addr:#x} depth {depth}: {k:#06x}");
     }
@@ -1365,7 +1381,15 @@ fn code_keeps_at(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, dept
     k
 }
 
-fn code_keeps_run(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, depth: u32) -> u16 {
+fn code_keeps_run(
+    image: &Image,
+    memo: &KeepsMemo,
+    addr: u32,
+    certify: bool,
+    depth: u32,
+    assumed: u16,
+    recursive: &mut bool,
+) -> u16 {
     const MAX_PATHS: usize = 64;
     const MAX_HEADS: usize = 8;
     let Some(end) = image.func_at(addr).map(|s| addr.wrapping_add(s.size.max(2))) else {
@@ -1390,7 +1414,7 @@ fn code_keeps_run(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, dep
     regs[14] = ctx.named_sym("LR0", 32);
     regs[15] = ctx.tm.konst(32, 0);
     let sp0 = regs[13];
-    let mut keep: u16 = [0usize, 1, 2, 3, 12].into_iter().fold(0, |mask, i| mask | 1 << i);
+    let mut keep = assumed;
     // A value fixed for the whole run (see above).
     let fixed =
         |ctx: &mut Ctx, v: T| ctx.tm.as_const(v).is_some() || regs.contains(&v) || ctx.tm.const_diff(v, sp0).is_some();
@@ -1433,9 +1457,11 @@ fn code_keeps_run(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, dep
             if let Some((t, r, mem)) = &from_head {
                 m.enter_generalised(&mut ctx, *t, *r, mem.clone(), &tag);
             }
-            // (a branch inside the routine is followed, anything else stops the path)
+            // Follow internal branches, stopping at calls back to the entry.
             let classify = |a: u32| {
-                if a >= addr && a < end {
+                if a == addr {
+                    Callee::OnCall(format!("{a}"))
+                } else if a > addr && a < end {
                     Callee::Internal
                 } else {
                     Callee::External(format!("{a}"))
@@ -1505,8 +1531,11 @@ fn code_keeps_run(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, dep
                         }
                         break;
                     }
-                    Ok(Exit::Call { name }) if depth < KEEPS_DEPTH => {
+                    Ok(Exit::Call { name }) => {
                         let Ok(callee) = name.parse::<u32>() else { return 0 };
+                        if callee != addr && depth >= KEEPS_DEPTH {
+                            return 0;
+                        }
                         let weak = image
                             .func_at(callee)
                             .is_none_or(|s| image.meta.weak_funcs.contains(&s.name));
@@ -1523,7 +1552,12 @@ fn code_keeps_run(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, dep
                         if words.values().any(|&v| frame_addr(&ctx, v)) {
                             return 0;
                         }
-                        let kept = code_keeps_at(image, memo, callee, certify, depth + 1);
+                        let kept = if callee == addr {
+                            *recursive = true;
+                            assumed
+                        } else {
+                            code_keeps_at(image, memo, callee, certify, depth + 1)
+                        };
                         calls += 1;
                         let before = m.regs;
                         m.finish_call(&mut ctx, 5000 + calls, None, None);
@@ -17579,6 +17613,18 @@ fn private_conventions(
 
 #[cfg(test)]
 mod tests {
+    /// A loop can carry a frame address in r3 back to the entry. Treating
+    /// this branch as a recursive call would reject it as an escaping address.
+    #[test]
+    fn branch_back_to_entry_keeps_the_loop_state() {
+        use super::{Image, code_keeps};
+        // mov r3,sp; subs r0,#1; bne 1000; bx lr
+        let code = [0x466b, 0x3801, 0xd1fc, 0x4770];
+        let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+        let image = Image::from_raw(&bytes, 0x1000, "00001000 T loop_fn\n").unwrap();
+        assert_eq!(code_keeps(&image, &Default::default(), 0x1000, false), 0x1006); // r1, r2, r12
+    }
+
     #[test]
     fn verification_thread_stacks_and_names() {
         use super::{MAIN_STACK, WORKER_STACK, main_thread, run_jobs, verification_stack};
