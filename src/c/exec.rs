@@ -9364,6 +9364,15 @@ impl<'a> CExec<'a> {
                 if let Some(op) = method.strip_prefix("bytes.") {
                     return self.rust_bytes_test(ctx, e, op, &vals);
                 }
+                if method == "zip_bound" && vals.len() == 1 {
+                    // An unproved iterator bound leaves the model
+                    // unsupported even with --rust-panic-abort.
+                    let fits = ctx.tm.nonzero(vals[0].0);
+                    if !ctx.implied(fits) {
+                        return self.unsupported("Rust zip callback may run on an unmatched item", e);
+                    }
+                    return Ok(void);
+                }
                 if method == "zip_copy"
                     && let &[(n, _), (dst, _), (src, _), (stride, _), (width, _)] = vals.as_slice()
                 {

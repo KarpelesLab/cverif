@@ -208,7 +208,14 @@ impl<'a> Parser<'_, 'a> {
         let step = range_step(id, ty, loc, inclusive);
 
         let value = if let Some(iter) = collection {
-            let (left, item) = iter.items(self, read(id, ty), first.map(|(_, r)| r), by_ref, &mut body, depth + 1)?;
+            let (left, item) = iter.items(
+                self,
+                read(id, ty),
+                (first.map(|(_, r)| r), by_ref),
+                &mut setup,
+                &mut body,
+                depth + 1,
+            )?;
             if let (Some((name, _)), Some(left)) = (first, left) {
                 body.push(stmt(self.binding(name, left)));
             }

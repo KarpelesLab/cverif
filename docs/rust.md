@@ -1545,8 +1545,19 @@ requirements.
   A callback can consume a pair of scalar values or references from
   `enumerate` or `zip`, as in `a.iter().zip(b).map(|(&x, &y)| x ^ y)`.
   Predicates that borrow the pair need an explicit pattern such as
-  `filter(|&(i, &x)| x > i as u32)`. Nested pairs and callbacks on either
-  input before `zip` remain unsupported.
+  `filter(|&(i, &x)| x > i as u32)`. Nested pairs remain unsupported.
+- Either input to `zip` can use `map` or `inspect`, as in
+  `a.iter().map(|&x| x + 1).zip(b.iter().copied())`. For each pair,
+  callbacks run on the left input first. Unequal lengths work when
+  discarding the extra items has no observable effects. For example,
+  Rust 1.89 can call a left mapper one extra time when a shorter right
+  input ends, while Rust 1.95 and 1.100 stop at the shorter length for
+  mapped slice iterators. If a left callback could panic or change state,
+  the verifier requires proof that the left input is no longer than the
+  right. Reverse traversal can also discard extra items on the right,
+  so a right callback with effects requires proof that the right input
+  is no longer than the left. A filter or a length-changing adapter
+  after a callback and before `zip` remains unsupported.
 - `next`, `nth`, `last` and `find` can return a local optional pair
   from `enumerate` or `zip`. Double-ended iterators also support
   `next_back`, `nth_back` and `rfind`. For example, match

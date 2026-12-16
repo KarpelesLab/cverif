@@ -281,7 +281,13 @@ impl<'a> Parser<'_, 'a> {
         let filtered = iter.stages.iter().any(transform::Transform::filters);
         let mut actions = Vec::new();
         let stages = std::mem::take(&mut iter.stages);
-        let item = self.apply_transforms(stages, pos, item, &mut actions, depth)?;
+        let mut iteration = Iteration {
+            setup,
+            body: &mut actions,
+            depth,
+            reversed: iter.span.reversed,
+        };
+        let item = self.apply_transforms(stages, pos, item, &mut iteration)?;
         let (body, result) = match name {
             "next" | "next_back" | "nth" | "nth_back" | "last" | "find" | "find_map" | "rfind" | "min" | "max"
             | "min_by_key" | "max_by_key" | "reduce" => self.select_item(name, args, item, setup, depth)?,

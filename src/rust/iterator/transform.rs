@@ -5,6 +5,7 @@ use super::{terminal::assign, *};
 
 pub(super) enum Transform<'a> {
     Pair(Box<Pair<'a>>),
+    Zip(Box<zip::Mapped<'a>>),
     Map(closure::Callback<'a>),
     FilterMap(closure::Callback<'a>),
     MapWhile(closure::Callback<'a>),
@@ -28,7 +29,7 @@ impl Transform<'_> {
     pub(super) fn filters(&self) -> bool {
         !matches!(
             self,
-            Self::Pair(_) | Self::Map(_) | Self::Copy(_) | Self::Predicate(Predicate::Inspect, _)
+            Self::Pair(_) | Self::Zip(_) | Self::Map(_) | Self::Copy(_) | Self::Predicate(Predicate::Inspect, _)
         )
     }
 
@@ -52,9 +53,9 @@ impl<'a> Parser<'_, 'a> {
         span: &mut Span,
         mut allow_pair: bool,
         pair: &mut Option<Pair<'a>>,
-    ) -> Result<Vec<Transform<'a>>> {
-        let mut stages = Vec::new();
-        allow_pair &= pair.is_none();
+        stages: &mut Vec<Transform<'a>>,
+    ) -> Result<()> {
+        allow_pair &= pair.is_none() && stages.is_empty();
         while let [dot, name, ..] = suffix.t {
             if dot.text != "."
                 || !matches!(
@@ -65,6 +66,7 @@ impl<'a> Parser<'_, 'a> {
                         | "inspect"
                         | "rev"
                         | "enumerate"
+                        | "zip"
                         | "copied"
                         | "cloned"
                         | "map_while"
@@ -90,6 +92,14 @@ impl<'a> Parser<'_, 'a> {
                 stages.push(Transform::Pair(Box::new(value)));
             }
             let stage = match name {
+                "zip" => {
+                    if !allow_pair {
+                        return Err("unsupported nested iterator pair".into());
+                    }
+                    allow_pair = false;
+                    *pair = self.zip_input(args, setup, span, stages)?;
+                    continue;
+                }
                 "enumerate" => {
                     args.done()?;
                     if !allow_pair {
@@ -164,7 +174,7 @@ impl<'a> Parser<'_, 'a> {
             };
             stages.push(stage);
         }
-        Ok(stages)
+        Ok(())
     }
 
     pub(super) fn copy_item(&mut self, item: Expr, cloned: bool) -> Result<Expr> {
@@ -196,9 +206,9 @@ impl<'a> Parser<'_, 'a> {
         stages: Vec<Transform<'a>>,
         pos: Expr,
         mut item: Expr,
-        body: &mut Vec<Stmt>,
-        depth: usize,
+        iter: &mut Iteration<'_>,
     ) -> Result<Expr> {
+        let depth = iter.depth;
         let loc = item.loc;
         let stmt = |kind| Stmt { loc, kind };
         let unless = |test: Expr, jump: SK| {
@@ -214,15 +224,19 @@ impl<'a> Parser<'_, 'a> {
         for stage in &stages {
             if let Transform::Take(n) = stage {
                 let done = self.binary("==", n.clone(), expr(loc, UINT, EK::Const(0)))?;
-                body.push(stmt(SK::If(done, Box::new(stmt(SK::Break)), None)));
+                iter.body.push(stmt(SK::If(done, Box::new(stmt(SK::Break)), None)));
             }
         }
         for stage in stages {
             let stop = matches!(stage, Transform::MapWhile(_));
             match stage {
+                Transform::Zip(zip) => {
+                    let tuple = zip.tuple(self, pos.clone(), item, iter)?;
+                    item = self.iter_binding(iter.body, "<iterator pair>", tuple);
+                }
                 Transform::Pair(pair) => {
                     let tuple = pair.tuple(self, pos.clone(), item)?;
-                    item = self.iter_binding(body, "<iterator pair>", tuple);
+                    item = self.iter_binding(iter.body, "<iterator pair>", tuple);
                 }
                 Transform::Map(call) => {
                     let value = self.invoke(call, vec![item], depth)?;
@@ -231,13 +245,14 @@ impl<'a> Parser<'_, 'a> {
                     }
                     // Preserve the mapper's effects even if count() or the
                     // body of the loop ignores the value.
-                    item = self.iter_binding(body, "<mapped item>", value);
+                    item = self.iter_binding(iter.body, "<mapped item>", value);
                 }
                 Transform::FilterMap(call) | Transform::MapWhile(call) => {
                     let option = self.invoke(call, vec![item], depth)?;
                     let (save, value, flag) = self.unpack(option)?;
-                    body.push(stmt(SK::Expr(save)));
-                    body.push(unless(flag, if stop { SK::Break } else { SK::Continue }));
+                    iter.body.push(stmt(SK::Expr(save)));
+                    iter.body
+                        .push(unless(flag, if stop { SK::Break } else { SK::Continue }));
                     item = value;
                 }
                 Transform::Predicate(behavior, call) => {
@@ -247,33 +262,34 @@ impl<'a> Parser<'_, 'a> {
                     {
                         return Err("expected a scalar or destructured pair for an iterator predicate".into());
                     }
-                    item = self.iter_binding(body, "<predicate item>", item);
+                    item = self.iter_binding(iter.body, "<predicate item>", item);
                     let arg = self.item_reference(&item);
                     let value = self.invoke(call, vec![arg], depth)?;
                     match behavior {
-                        Predicate::Filter => body.push(unless(self.resolve(value, BOOL)?, SK::Continue)),
-                        Predicate::TakeWhile => body.push(unless(self.resolve(value, BOOL)?, SK::Break)),
+                        Predicate::Filter => iter.body.push(unless(self.resolve(value, BOOL)?, SK::Continue)),
+                        Predicate::TakeWhile => iter.body.push(unless(self.resolve(value, BOOL)?, SK::Break)),
                         Predicate::SkipWhile(skipping) => {
                             let test = self.binary("&&", skipping.clone(), value)?;
-                            body.push(stmt(SK::If(test, Box::new(stmt(SK::Continue)), None)));
-                            body.push(stmt(SK::Expr(assign(&skipping, expr(loc, BOOL, EK::Const(0))))));
+                            iter.body.push(stmt(SK::If(test, Box::new(stmt(SK::Continue)), None)));
+                            iter.body
+                                .push(stmt(SK::Expr(assign(&skipping, expr(loc, BOOL, EK::Const(0))))));
                         }
-                        Predicate::Inspect if value.ty == VOID => body.push(stmt(SK::Expr(value))),
+                        Predicate::Inspect if value.ty == VOID => iter.body.push(stmt(SK::Expr(value))),
                         Predicate::Inspect => return Err("inspect closure must return unit".into()),
                     }
                 }
                 Transform::Copy(cloned) => item = self.copy_item(item, cloned)?,
-                Transform::Take(n) => body.push(decrement(&n)),
+                Transform::Take(n) => iter.body.push(decrement(&n)),
                 Transform::Advance(n) => {
                     let next = offset(n.clone(), BinOp::Add, expr(loc, UINT, EK::Const(1)));
-                    body.push(stmt(SK::Expr(assign(&n, next))));
+                    iter.body.push(stmt(SK::Expr(assign(&n, next))));
                 }
                 Transform::Skip { remaining, repeat } => {
                     let skip = self.binary("!=", remaining.clone(), expr(loc, UINT, EK::Const(0)))?;
                     let next = stmt(SK::Block(vec![decrement(&remaining), stmt(SK::Continue)]));
-                    body.push(stmt(SK::If(skip, Box::new(next), None)));
+                    iter.body.push(stmt(SK::If(skip, Box::new(next), None)));
                     if let Some(n) = repeat {
-                        body.push(stmt(SK::Expr(assign(&remaining, n))));
+                        iter.body.push(stmt(SK::Expr(assign(&remaining, n))));
                     }
                 }
             }

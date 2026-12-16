@@ -3588,3 +3588,120 @@ fn checked_split_bounds_and_tuple_patterns() {
         assert!(matches!(raw(&src, zero), Status::Unsupported(_)), "{method}");
     }
 }
+
+#[test]
+fn thumb_mapped_zip_inputs() {
+    thumb_mutants(
+        "rust_zip_inputs.rs",
+        &[
+            ("mapped_left", "x + 1", "x + 2"),
+            ("mapped_right", "n * 19", "n * 17"),
+            ("mapped_both", "y * 9", "y * 11"),
+            ("mapped_back", ".rfold(7u32", ".fold(7u32"),
+            ("mapped_take", ".take(2)", ".take(1)"),
+            ("mapped_find", "x ^ 47", "x ^ 49"),
+            ("mapped_nth", ".nth(1)", ".nth(2)"),
+            ("mapped_order", "rotate_left(13)", "rotate_left(14)"),
+        ],
+    );
+}
+
+#[test]
+fn mapped_zip_inputs_keep_state_and_do_not_pull_after_a_stop() {
+    let src = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut left = 0u32;
+            let mut right = 0u32;
+            let n = [2u32,3,4].iter()
+                .map(|&x| { left += x; left })
+                .zip([5u32,6,7].iter().map(|&y| { right += y; right }))
+                .skip(1)
+                .take(1)
+                .map(|(x,y)| x + y)
+                .sum::<u32>();
+            left + right + n
+        }
+    "#;
+    let expect = |s: &str, n| assert_eq!(raw(s, &[n, 0x20, 0x70, 0x47]), Status::Proved, "{s}");
+    expect(src, 32);
+    expect(&src.replace(".skip(1)", ""), 14);
+    expect(&src.replace(".take(1)", ".take(0)"), 0);
+    expect(&src.replace(".skip(1)", ".rev().skip(1)"), 40);
+    expect(&src.replace("[2u32,3,4]", "[2u32,3]"), 32);
+    expect(&src.replace(".map(|(x,y)| x + y)", ".map(|(_,_)| 1u32)"), 17);
+    expect(
+        &src.replace(".skip(1)", ".step_by(2)").replace(".take(1)", ".take(2)"),
+        61,
+    );
+}
+
+#[test]
+fn mapped_zip_rejects_unproved_dropped_callbacks_and_filters() {
+    let src = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut n = 0u32;
+            for (_,_) in [1u32,2,3].iter().map(|&x| { n += 1; x })
+                .zip([4u32,5].iter()) {}
+            n
+        }
+    "#;
+    let code = &[2, 0x20, 0x70, 0x47];
+    // This loop calls the mapper three times in Rust 1.89 and twice in
+    // 1.95 and 1.100. Neither possible count should be certified.
+    for n in [2, 3] {
+        assert!(matches!(raw(src, &[n, 0x20, 0x70, 0x47]), Status::Unsupported(_)));
+    }
+    let p = cverif::rust::parse_text("input.rs", src).unwrap();
+    let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+    let mut opts = Options::default();
+    opts.rust_panic_abort = true;
+    let report = verify(&p, &image, &opts);
+    assert!(matches!(&report.funcs[0].status, Status::Unsupported(why) if why.contains("unmatched item")));
+    let equal = src.replace("1u32,2,3", "1u32,2");
+    assert_eq!(raw(&equal, code), Status::Proved);
+    let inspect = equal.replace(".map(|&x| { n += 1; x })", ".inspect(|&&x| { n += 1; })");
+    assert_eq!(raw(&inspect, code), Status::Proved);
+    let checked = src
+        .replace("1u32,2,3", "1u32,2,u32::MAX")
+        .replace("{ n += 1; x }", "x + 1")
+        .replace(" {}", " { n += 1; }");
+    assert_eq!(raw(&checked, code), Status::Proved);
+    let mut source_opts = cverif::c::Options::default();
+    source_opts.rust.overflow_checks = true;
+    let p = cverif::c::parse_text("input.rs", &checked, &source_opts).unwrap();
+    let report = verify(&p, &image, &opts);
+    assert!(matches!(&report.funcs[0].status, Status::Unsupported(why) if why.contains("unmatched item")));
+    for unsupported in [
+        src.replace("n += 1; x", "n = n + x; x"),
+        src.replace("n += 1; x", "assert!(x < 3); x"),
+        src.replace("n += 1; x", "8u32 / (3 - x)"),
+        src.replace("n += 1; x", "if x == 3 {n = 7;} x"),
+        src.replace("[1u32,2,3].iter().map(|&x| { n += 1; x })", "[1u32,2].iter()")
+            .replace("[4u32,5].iter())", "[4u32,5,6].iter().map(|&x| {n+=1; x})).rev()"),
+        equal.replace(".map(", ".filter(|&&x| x!=0).map("),
+        equal.replace("[4u32,5].iter()", "[4u32,5].iter().filter(|&&x| x!=4)"),
+        equal.replace(".zip(", ".skip(1).zip("),
+        equal.replace(".zip(", ".enumerate().zip("),
+        equal.replace(" {}", ".zip([1u32].iter()) {}"),
+        format!("trait Shadow {{ fn zip(self); }} {equal}"),
+    ] {
+        let status = raw(&unsupported, code);
+        assert!(matches!(status, Status::Unsupported(_)), "{unsupported} got {status:?}");
+    }
+}
+
+#[test]
+fn mapped_zip_lengths_can_follow_from_earlier_conditions() {
+    let src = r#"
+        #[no_mangle] fn f(a:&[u32], b:&[u32])->u32 {
+            if a.len() != 1 || b.len() < 1 { return 1; }
+            let mut n = 0u32;
+            for (_,_) in a.iter().map(|&v| { n+=1; v }).zip(b) {}
+            n
+        }
+    "#;
+    let code = &[1, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    let len = src.replace(" || b.len() < 1", "");
+    assert!(matches!(raw(&len, code), Status::Unsupported(_)));
+}

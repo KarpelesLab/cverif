@@ -6,6 +6,7 @@ mod range;
 mod terminal;
 mod transform;
 mod try_fold;
+mod zip;
 
 use super::expr::expr;
 use super::*;
@@ -73,6 +74,13 @@ pub(super) struct Collection<'a> {
     stages: Vec<transform::Transform<'a>>,
 }
 
+struct Iteration<'s> {
+    setup: &'s mut Vec<Stmt>,
+    body: &'s mut Vec<Stmt>,
+    depth: usize,
+    reversed: bool,
+}
+
 enum Item {
     Value,
     Range(TypeId),
@@ -92,22 +100,27 @@ impl Pair<'_> {
     /// Build a private tuple only when a callback or binding consumes
     /// the pair as one value. Direct for-loop destructuring uses fields.
     fn tuple(self, parser: &mut Parser<'_, '_>, pos: Expr, item: Expr) -> Result<Expr> {
-        let loc = item.loc;
-        let fields = match self {
-            Self::Enumerate(before) => vec![before.ordinal(pos), item],
-            Self::Counted(index) => vec![index, item],
+        let (left, right) = match self {
+            Self::Enumerate(before) => (before.ordinal(pos), item),
+            Self::Counted(index) => (index, item),
             Self::Zip(before, right) => {
                 let other = right.span.position(before.ordinal(pos));
-                vec![item, right.element(parser, other, false)?]
+                (item, right.element(parser, other, false)?)
             }
         };
-        if fields
+        parser.iterator_pair(left, right)
+    }
+}
+
+impl Parser<'_, '_> {
+    fn iterator_pair(&mut self, left: Expr, right: Expr) -> Result<Expr> {
+        if [&left, &right]
             .iter()
-            .any(|f| parser.prog.types.get(f.ty as usize).is_none() || !parser.prog.is_scalar(f.ty))
+            .any(|f| self.prog.types.get(f.ty as usize).is_none() || !self.prog.is_scalar(f.ty))
         {
             return Err("expected scalar Rust iterator pair fields".into());
         }
-        parser.tuple(loc, fields)
+        self.tuple(left.loc, vec![left, right])
     }
 }
 
@@ -144,8 +157,8 @@ impl<'a> Collection<'a> {
         mut self,
         parser: &mut Parser<'_, 'a>,
         step: Expr,
-        first: Option<bool>,
-        last: bool,
+        (first, last): (Option<bool>, bool),
+        setup: &mut Vec<Stmt>,
         body: &mut Vec<Stmt>,
         depth: usize,
     ) -> Result<(Option<Expr>, Expr)> {
@@ -170,7 +183,13 @@ impl<'a> Collection<'a> {
             self.element(parser, pos, last)?
         } else {
             let item = self.element(parser, pos.clone(), false)?;
-            let item = parser.apply_transforms(self.stages, pos, item, body, depth)?;
+            let mut iter = Iteration {
+                setup,
+                body,
+                depth,
+                reversed: self.span.reversed,
+            };
+            let item = parser.apply_transforms(self.stages, pos, item, &mut iter)?;
             if let Some(first) = first
                 && ordinal.is_none()
             {
@@ -382,6 +401,7 @@ impl<'a> Parser<'_, 'a> {
             prior: None,
         };
         let mut pair = None;
+        let mut stages = Vec::new();
         let mut count = 0;
         while suffix.peek() == "."
             && suffix.t.get(1).is_some_and(|t| {
@@ -403,18 +423,11 @@ impl<'a> Parser<'_, 'a> {
                 "rev" => span.reversed = !span.reversed,
                 "enumerate" if allow_pair && pair.is_none() => pair = Some(Pair::Enumerate(span.clone())),
                 "zip" if allow_pair && pair.is_none() => {
-                    if let [rest @ .., comma] = args.t
-                        && comma.text == ","
-                    {
-                        args.t = rest;
+                    pair = self.zip_input(args, setup, &mut span, &mut stages)?;
+                    if pair.is_none() {
+                        // Later skips must still visit both callbacks.
+                        break;
                     }
-                    let other = self.iterator(args, setup, false)?;
-                    if !other.stages.is_empty() {
-                        return Err("unsupported iterator callback inside zip".into());
-                    }
-                    let before = span.clone();
-                    self.limit_span(&mut span, other.len(), false, setup)?;
-                    pair = Some(Pair::Zip(before, Box::new(other)));
                     continue;
                 }
                 "copied" | "cloned" if matches!(item, Item::Reference) && pair.is_none() => {
@@ -438,7 +451,7 @@ impl<'a> Parser<'_, 'a> {
             }
             args.done()?;
         }
-        let stages = self.transforms(&mut suffix, setup, &mut span, allow_pair, &mut pair)?;
+        self.transforms(&mut suffix, setup, &mut span, allow_pair, &mut pair, &mut stages)?;
         Ok((
             Collection {
                 source,
