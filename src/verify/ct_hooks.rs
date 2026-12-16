@@ -49,7 +49,12 @@ pub(super) fn ct_helper(
     // a register beyond them, which is no argument).  Another register that may hold a
     // secret has the callee, where its code is checked here, checked with all such
     // registers secret (see `ct::Need::regs`).
-    if let Some(carry) = program_arg_regs(job, name) {
+    if let Some(mut carry) = program_arg_regs(job, name) {
+        // An implicit division passes the ABI operands even if a supplied
+        // prototype omits one. Its arithmetic proof says nothing about timing.
+        if runtime_division(name).is_some() {
+            carry[..crate::ct::helper_words(name)].fill(true);
+        }
         let args: Vec<(T, Arg)> = (0..4).filter(|&i| carry[i]).map(|i| (m.regs[i], Arg::Public)).collect();
         ct.call(ctx, at, name, &args);
         if let Some(nparams) = ct.spec().body(name) {

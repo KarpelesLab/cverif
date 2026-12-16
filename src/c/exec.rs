@@ -4420,7 +4420,7 @@ pub(crate) const DIV_WIDE: u8 = 4;
 pub(crate) const DIV_WIDE_UNSIGNED: u8 = 8;
 pub(crate) const DIV_WIDE_SIGNED: u8 = 16;
 
-fn division_kind(w: u8, signed: bool) -> u8 {
+pub(crate) fn division_kind(w: u8, signed: bool) -> u8 {
     match (w > 32, signed) {
         (true, true) => DIV_WIDE | DIV_WIDE_SIGNED,
         (true, false) => DIV_WIDE | DIV_WIDE_UNSIGNED,

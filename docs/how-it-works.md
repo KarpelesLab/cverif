@@ -1846,6 +1846,11 @@ not proved, the function is `INCONCLUSIVE` naming the routine; and it is a `MISM
 where the routine is shown to compute something else (run on a few dividends and divisors,
 it returns another quotient or stores to memory).
 
+Supplying a C definition of a runtime divider gives it a separate check against its
+source.  When the compiler emits a call for `/` or `%`, cverif independently proves the
+arithmetic contract at the linked address.  An explicit source call still compares as
+a call.  An unresolved helper in an object file supplies no code to check.
+
 ### 64-bit division routines
 
 `__aeabi_uldivmod` and `__aeabi_ldivmod` are proved by their code against the 64-bit division

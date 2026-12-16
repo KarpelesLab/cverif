@@ -5859,6 +5859,22 @@ pub(crate) fn model_math_call(ctx: &mut Ctx, image: &Image, m: &mut Machine, nam
     true
 }
 
+fn divider_target(job: &Job, called: Option<u32>) -> Option<u32> {
+    let at = called? & !1;
+    Some(job.env.veneers.get(&at).copied().unwrap_or(at))
+}
+
+/// Which source division a named runtime helper could implement. Only a proof
+/// of the code at the actual target can establish that it does.
+fn runtime_division(name: &str) -> Option<u8> {
+    use crate::c::exec::division_kind;
+    match qualify::contract(name)? {
+        qualify::Contract::Divide { signed, .. } => Some(division_kind(32, signed)),
+        qualify::Contract::Divide64 { signed } => Some(division_kind(64, signed)),
+        _ => None,
+    }
+}
+
 /// The binary calls the routine at `called` where the source makes no call of it, on a path
 /// where the source divides (`divides`, the kinds of `CExec::divides`): the source's `/` or
 /// `%`, done by a routine, as on a core without a divide instruction (#131).  Ok where the
@@ -5899,7 +5915,7 @@ fn division_call(
     count: &mut usize,
 ) -> Result<(), String> {
     use crate::c::exec::{DIV_SIGNED, DIV_UNSIGNED, DIV_WIDE_SIGNED, DIV_WIDE_UNSIGNED};
-    let Some(at) = called.map(|a| job.env.veneers.get(&(a & !1)).copied().unwrap_or(a & !1)) else {
+    let Some(at) = divider_target(job, called) else {
         return Err("a call through a pointer".into());
     };
     let deadline = ctx.deadline;
@@ -5945,7 +5961,10 @@ fn division_call(
             continue;
         }
         let proved = |rem| proved(qualify::Contract::Divide { signed, rem }, DIVIDE_WORK);
-        if let Err(e) = proved(false) {
+        // For a named divmod entry prove both registers in one pass (#172).
+        // Repeating the long division proof for r0 alone can use up the deadline.
+        let divmod = qualify::contract(name) == Some(qualify::Contract::Divide { signed, rem: true });
+        if let Err(e) = proved(divmod) {
             why = e;
             continue;
         }
@@ -5957,7 +5976,7 @@ fn division_call(
         }
         // (The contract's meaning, by the name of the run-time ABI's routine that has it: a
         // key of `model_runtime_call`'s table, never the name of the routine called.)
-        let rem = proved(true).is_ok();
+        let rem = divmod || proved(true).is_ok();
         if !rem {
             job.partial_division
                 .borrow_mut()
@@ -6007,7 +6026,7 @@ fn stray_division(
 ) -> R<bool> {
     // (A jump back to the function's own entry is the function's own loop, not a routine it
     // divides with: compared as it was.)
-    if divides == 0 || called.is_some_and(|a| a & !1 == job.entry & !1) {
+    if divides == 0 || divider_target(job, called).is_some_and(|a| a & !1 == job.entry & !1) {
         return Ok(false);
     }
     if crate::timing::deadline_reached(ctx.deadline) {
@@ -6035,7 +6054,7 @@ fn stray_division(
 /// the kinds `divides`, see `qualify::refuted_division`)?  Says on what input.
 fn division_refuted(job: &Job, called: Option<u32>, divides: u8) -> Option<String> {
     use crate::c::exec::{DIV_SIGNED, DIV_UNSIGNED, DIV_WIDE};
-    let at = called.map(|a| job.env.veneers.get(&(a & !1)).copied().unwrap_or(a & !1))?;
+    let at = divider_target(job, called)?;
     if divides & DIV_WIDE != 0 {
         return None;
     }
@@ -7954,6 +7973,24 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if folded && model_string_call(ctx, job, &mut m, &name, &mut helper_calls) {
                     note_meaning(job, &name);
                     continue;
+                }
+                // A supplied definition makes this a program function. Its own
+                // verdict compares it with that source, which need not implement
+                // division. For an implicit / or % prove the linked code against
+                // the ABI contract before any runtime model changes registers (#172).
+                if !meaning
+                    && cx.events.get(k).is_none_or(|ev| ev.name != name)
+                    && let Some(kind) = runtime_division(&name)
+                    && let Some(at) = divider_target(job, called).filter(|&a| code_at(job.image, a))
+                {
+                    if division_kinds(&cx, &name) & kind == kind
+                        && stray_division(ctx, job, &mut m, (called, &name), kind, &mut helper_calls)?
+                    {
+                        continue;
+                    }
+                    return Err(Stop::Unsupported(format!(
+                        "binary calls {name} at {at:#x} without a matching source division or call"
+                    )));
                 }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
                     && (model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)?
@@ -14111,7 +14148,8 @@ fn library_verified(job: &Job, name: &str) -> bool {
 /// Nowhere else (no code: an object file; or the program's own definition of another name,
 /// which is verified against its source and not against the name): the call is a call of an
 /// unknown function, compared as a call where the source makes it, and a call the binary
-/// makes for what the source does itself (a division, a copy) is not verified.
+/// makes for what the source does itself needs an independent proof of the code
+/// it reaches (see `stray_division`).
 fn library_meaning(job: &Job, name: &str) -> bool {
     if library_verified(job, name) {
         return true;

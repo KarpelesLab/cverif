@@ -483,6 +483,65 @@ fn division_contract_covers_wrapping_signed_overflow() {
     assert_ne!(func(&r, "weekday").status, Status::Proved, "{}", describe(&r));
 }
 
+/// Issue #172. A C definition is a separate claim about the same machine code.
+/// Neither its presence nor a proof against that source establishes division.
+#[test]
+fn supplied_division_source_does_not_replace_the_contract() {
+    let name = "__aeabi_idivmod";
+    let pair = "typedef unsigned long long pair;";
+    let correct = "pair __aeabi_idivmod(int x,int y) { return ((pair)(unsigned)(x%y)<<32) | (unsigned)(x/y); }";
+    let r = raw_divmod(name, SDIVMOD, &format!("{pair} {correct} {WEEKDAY}"));
+    for f in [name, "weekday"] {
+        assert_eq!(func(&r, f).status, Status::Proved, "{}", describe(&r));
+    }
+    assert!(func(&r, "weekday").unconditional);
+    assert!(func(&r, "weekday").modulo.is_empty());
+
+    // The linked code is right even if the supplied helper source is wrong.
+    let zero = "pair __aeabi_idivmod(int x,int y) { return 0; }";
+    let source = format!("{pair} {zero} {WEEKDAY}");
+    let r = raw_divmod(name, SDIVMOD, &source);
+    assert!(matches!(func(&r, name).status, Status::Mismatch(_)), "{}", describe(&r));
+    assert_eq!(func(&r, "weekday").status, Status::Proved, "{}", describe(&r));
+
+    // movs r0,#0; movs r1,#0; bx lr. Matches its source but cannot implement %.
+    let bad = [0x2000, 0x2100, 0x4770];
+    let r = raw_divmod(name, &bad, &source);
+    assert_eq!(func(&r, name).status, Status::Proved, "{}", describe(&r));
+    assert!(
+        matches!(func(&r, "weekday").status, Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+
+    // A correct quotient by itself is insufficient. Replace MLS with
+    // movs r1,#1; nop, leaving the SDIV and the move to r0 unchanged.
+    let mut wrong_rem = SDIVMOD.to_vec();
+    wrong_rem[2..4].copy_from_slice(&[0x2101, 0xbf00]);
+    let r = raw_divmod(name, &wrong_rem, &source);
+    assert!(
+        matches!(&func(&r, "weekday").status, Status::Inconclusive(s) if s.contains(name)),
+        "{}",
+        describe(&r)
+    );
+
+    // An explicit source call is still compared as a call.
+    let explicit = "int weekday(int x,int y) { return __aeabi_idivmod(x,y) >> 32; }";
+    let r = raw_divmod(name, &bad, &format!("{pair} {zero} {explicit}"));
+    assert_eq!(func(&r, "weekday").status, Status::Proved, "{}", describe(&r));
+}
+
+#[test]
+fn implicit_division_checks_timing_of_both_operands() {
+    let src = "unsigned long long __aeabi_idivmod(int x) { return 0; }
+        __attribute__((cverif_constant_time)) int weekday(int x, __attribute__((cverif_secret)) int y) {
+            return x % y;
+        }";
+    let r = raw_divmod("__aeabi_idivmod", SDIVMOD, src);
+    let ct = func(&r, "weekday").constant_time.as_ref().expect("marked");
+    assert_eq!(ct.claim, "violation", "{ct:?}");
+}
+
 #[test]
 fn conversion_cannot_borrow_an_alias_division_proof() {
     // caller tail-calls the conversion. The routine does exactly unsigned
