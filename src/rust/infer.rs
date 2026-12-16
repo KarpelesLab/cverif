@@ -113,6 +113,11 @@ impl Parser<'_, '_> {
     /// Finish comparison operands that shared an unresolved local type.
     /// Walk only forms built by the Rust parser.
     fn comparisons(&mut self, e: &mut Expr) -> Result<()> {
+        if self.generics.is_some()
+            && let Some(value) = self.table_read(e)
+        {
+            *e = value;
+        }
         if e.ty == expr::INFER_ARRAY
             && let EK::Assign(lv, rhs) = &e.kind
             && let EK::PtrAdd(array, index, 0) = &lv.kind

@@ -1346,8 +1346,8 @@ impl<'a> Parser<'_, 'a> {
                 if !matches!(c.peek(), "::" | "!")
                     && let Some(value) = self.names.block.constants.get(name)
                 {
-                    let (ty, bits) = value.ok_or("unresolved Rust block constant")?;
-                    return Ok(expr(loc, ty, EK::Const(bits)));
+                    let value = value.clone().ok_or("unresolved Rust block constant")?;
+                    return self.constant_expr(loc, value);
                 }
                 if !matches!(c.peek(), "::" | "!")
                     && let Some(&id) = self
@@ -1472,8 +1472,8 @@ impl<'a> Parser<'_, 'a> {
                                 let method =
                                     self.names
                                         .associated_path(self.module, &name, method, associated::Kind::Value)?;
-                                if let Some((ty, n)) = self.named_constant(&method)? {
-                                    return Ok(expr(loc, ty, EK::Const(n)));
+                                if let Some(value) = self.named_constant(loc, &method)? {
+                                    return Ok(value);
                                 }
                                 if self.generics.is_none()
                                     && let Some(def) = self.names.const_template(&method)?
@@ -1645,8 +1645,8 @@ impl<'a> Parser<'_, 'a> {
                 let path = self
                     .names
                     .associated_path(self.module, &name, path, associated::Kind::Value)?;
-                if let Some((ty, v)) = self.named_constant(&path)? {
-                    return Ok(expr(loc, ty, EK::Const(v)));
+                if let Some(value) = self.named_constant(loc, &path)? {
+                    return Ok(value);
                 }
                 if let Some(&ty) = self.names.types.named.get(&path)
                     && tagged::unit(self.prog, ty)

@@ -1,6 +1,7 @@
-//! Evaluate scalar items from the original, typed expression. A valid Rust
+//! Evaluate constants from the original, typed expression. A valid Rust
 //! constant cannot reach a panicking operation. Truncate or sign-extend at
 //! each operand's own width, including when widening a signed value.
+mod array;
 use super::*;
 use crate::fp::{self, Fmt, FpOp};
 
@@ -16,7 +17,7 @@ fn narrow(p: &Program, ty: TypeId, n: u64) -> u64 {
 enum Flow {
     Invalid,
     Assertion,
-    Return(u64),
+    Return(Data),
     Break,
     Continue,
 }
@@ -26,7 +27,7 @@ type Eval<T> = std::result::Result<T, Flow>;
 struct Frame<'a> {
     names: Option<&'a Names>,
     control: Option<&'a block_expr::Control>,
-    locals: Vec<Option<u64>>,
+    locals: Vec<Option<Data>>,
     prev: Option<u64>,
 }
 
@@ -53,7 +54,7 @@ pub(in crate::rust) fn fold(prog: &Program, e: &Expr) -> Option<u64> {
     ctx.expr(&mut frame, e, 0).ok()
 }
 
-pub(super) fn evaluate(parser: &Parser<'_, '_>, e: &Expr) -> Result<Value> {
+pub(super) fn evaluate(parser: &Parser<'_, '_>, e: &Expr) -> Result<Item> {
     let mut frame = Frame {
         names: Some(&parser.names),
         control: Some(&parser.control),
@@ -65,7 +66,7 @@ pub(super) fn evaluate(parser: &Parser<'_, '_>, e: &Expr) -> Result<Value> {
         core_paths: parser.core_paths,
         remaining: 65536,
     };
-    let bits = ctx.expr(&mut frame, e, 0).map_err(|flow| match flow {
+    let bits = ctx.value(&mut frame, e, 0).map_err(|flow| match flow {
         Flow::Assertion => "Rust constant assertion failed",
         _ => "unsupported Rust constant expression",
     })?;
@@ -74,6 +75,13 @@ pub(super) fn evaluate(parser: &Parser<'_, '_>, e: &Expr) -> Result<Value> {
         bits,
         core_paths: ctx.core_paths,
     })
+}
+
+impl Data {
+    fn scalar(self) -> Eval<u64> {
+        let Self::Scalar(n) = self else { return Err(Invalid) };
+        Ok(n)
+    }
 }
 
 fn local(place: &Expr) -> Eval<usize> {
@@ -97,7 +105,7 @@ impl EvalContext<'_> {
         match &s.kind {
             SK::Empty => {}
             SK::Expr(x) => {
-                self.expr(f, x, d)?;
+                self.value(f, x, d)?;
             }
             SK::Init {
                 var,
@@ -107,7 +115,7 @@ impl EvalContext<'_> {
                 let [(0, value)] = items.as_slice() else {
                     return Err(Invalid);
                 };
-                let value = self.expr(f, value, d)?;
+                let value = self.value(f, value, d)?;
                 *f.locals.get_mut(*var as usize).ok_or(Invalid)? = Some(value);
             }
             SK::Block(stmts) => {
@@ -135,8 +143,8 @@ impl EvalContext<'_> {
             SK::Continue => return Err(Flow::Continue),
             SK::Return(x) => {
                 return Err(Flow::Return(match x {
-                    Some(x) => self.expr(f, x, d)?,
-                    None => 0,
+                    Some(x) => self.value(f, x, d)?,
+                    None => Data::Scalar(0),
                 }));
             }
             _ => return Err(Invalid),
@@ -145,13 +153,28 @@ impl EvalContext<'_> {
     }
 
     fn expr(&mut self, f: &mut Frame<'_>, e: &Expr, depth: usize) -> Eval<u64> {
+        self.value(f, e, depth)?.scalar()
+    }
+
+    fn value(&mut self, f: &mut Frame<'_>, e: &Expr, depth: usize) -> Eval<Data> {
         self.step(depth)?;
-        let d = depth + 1;
         let p = self.prog;
         p.types.get(e.ty as usize).ok_or(Invalid)?;
-        if !p.is_integer(e.ty) && !(f.control.is_some() && (e.ty == VOID || p.is_float(e.ty))) {
+        if !p.is_integer(e.ty) && !(f.control.is_some() && (e.ty == VOID || supported(p, e.ty))) {
             return Err(Invalid);
         }
+        match self.operation(f, e, depth + 1)? {
+            Data::Scalar(n) if p.is_arith(e.ty) => Ok(Data::Scalar(narrow(p, e.ty, n))),
+            Data::Scalar(_) if e.ty == VOID => Ok(Data::Scalar(0)),
+            Data::Array(values) if memory::fixed(p, e.ty).is_some_and(|(_, n)| n as usize == values.len()) => {
+                Ok(Data::Array(values))
+            }
+            _ => Err(Invalid),
+        }
+    }
+
+    fn operation(&mut self, f: &mut Frame<'_>, e: &Expr, d: usize) -> Eval<Data> {
+        let p = self.prog;
         let n = match &e.kind {
             EK::Const(n) => *n,
             EK::Cast(x) => cast(p, x.ty, e.ty, self.expr(f, x, d)?)?,
@@ -163,17 +186,29 @@ impl EvalContext<'_> {
             EK::LogOr(a, b) => (self.expr(f, a, d)? != 0 || self.expr(f, b, d)? != 0) as u64,
             EK::Cond(c, a, b) => {
                 let chosen = if self.expr(f, c, d)? != 0 { a } else { b };
-                self.expr(f, chosen, d)?
+                return self.value(f, chosen, d);
             }
             EK::Bin(op, a, b) => {
                 let (x, y) = (self.expr(f, a, d)?, self.expr(f, b, d)?);
                 binary(p, a.ty, *op, x, y).ok_or(Invalid)?
             }
             EK::Comma(a, b) if f.control.is_some() => {
-                self.expr(f, a, d)?;
-                self.expr(f, b, d)?
+                self.value(f, a, d)?;
+                return self.value(f, b, d);
             }
-            EK::Load(place) => {
+            EK::Load(place) if f.control.is_some() => {
+                if let EK::PtrAdd(array, index, 0) = &place.kind {
+                    // For a local, evaluate the index before reading the
+                    // element. The index itself can mutate the array.
+                    if matches!(&array.kind, EK::Load(base) if matches!(base.kind, EK::Local(_))) {
+                        return self.destination(f, place, d)?.read(f);
+                    }
+                    let values = self.value(f, array, d)?;
+                    return values.element(self.expr(f, index, d)? as usize);
+                }
+                if memory::fixed(p, e.ty).is_some() && !matches!(place.kind, EK::Local(_)) {
+                    return self.array(f, place, d);
+                }
                 let id = local(place)?;
                 let pending = &f.control.ok_or(Invalid)?.pending;
                 if let Ok(i) = pending.binary_search_by_key(&id, |(key, _)| *key as usize) {
@@ -182,50 +217,47 @@ impl EvalContext<'_> {
                     }
                     0
                 } else {
-                    f.locals.get(id).copied().flatten().ok_or(Invalid)?
+                    return array::Place::Local(id).read(f);
                 }
             }
-            EK::Assign(place, x) => {
-                let value = self.expr(f, x, d)?;
-                *f.locals.get_mut(local(place)?).ok_or(Invalid)? = Some(value);
-                value
+            EK::Assign(place, x) if f.control.is_some() => {
+                let value = self.value(f, x, d)?;
+                let target = self.destination(f, place, d)?;
+                self.store(f, target, value.clone())?;
+                return Ok(value);
             }
-            EK::AssignOp(place, x, post) => {
-                let id = local(place)?;
-                let old = f.locals.get(id).copied().flatten().ok_or(Invalid)?;
+            EK::AssignOp(place, x, post) if f.control.is_some() => {
+                let target = self.destination(f, place, d)?;
+                let old = target.read(f)?.scalar()?;
                 let outer = f.prev.replace(old);
                 let value = self.expr(f, x, d);
                 f.prev = outer;
                 let value = value?;
-                f.locals[id] = Some(value);
+                self.store(f, target, Data::Scalar(value))?;
                 if *post { old } else { value }
             }
             EK::Prev => f.prev.ok_or(Invalid)?,
-            EK::Call(callee, args) if f.control.is_some() => {
-                let mut values = Vec::new();
-                for arg in args {
-                    values.push(self.expr(f, arg, d)?);
+            EK::Call(callee, args) if f.control.is_some() => match &callee.kind {
+                EK::Local(id) => {
+                    let call = f.control.ok_or(Invalid)?.const_calls.get(id).ok_or(Invalid)?;
+                    let names = call.dependency.as_deref().or(f.names).ok_or(Invalid)?;
+                    let values = args.iter().map(|arg| self.value(f, arg, d)).collect::<Eval<_>>()?;
+                    return self.call(names, &call.path, values, d);
                 }
-                match &callee.kind {
-                    EK::Local(id) => {
-                        let call = f.control.ok_or(Invalid)?.const_calls.get(id).ok_or(Invalid)?;
-                        let names = call.dependency.as_deref().or(f.names).ok_or(Invalid)?;
-                        self.call(names, &call.path, values, d)?
-                    }
-                    EK::Addr(target) => {
-                        let EK::Func(id) = target.kind else { return Err(Invalid) };
-                        let name = &p.funcs.get(id as usize).ok_or(Invalid)?.name;
-                        builtin(p, name, args, &values)?
-                    }
-                    _ => return Err(Invalid),
+                EK::Addr(target) => {
+                    let EK::Func(id) = target.kind else { return Err(Invalid) };
+                    let name = &p.funcs.get(id as usize).ok_or(Invalid)?.name;
+                    let values = args.iter().map(|arg| self.expr(f, arg, d)).collect::<Eval<Vec<_>>>()?;
+                    builtin(p, name, args, &values)?
                 }
-            }
+                _ => return Err(Invalid),
+            },
             _ => return Err(Invalid),
         };
-        Ok(if e.ty == VOID { 0 } else { narrow(p, e.ty, n) })
+        Ok(Data::Scalar(n))
     }
 
-    fn call(&mut self, names: &Names, path: &str, values: Vec<u64>, depth: usize) -> Eval<u64> {
+    fn call(&mut self, names: &Names, path: &str, values: Vec<Data>, depth: usize) -> Eval<Data> {
         let (names, function) = names.const_function(path).map_err(|_| Invalid)?.ok_or(Invalid)?;
         let body = function.body.as_ref().ok_or(Invalid)?;
         if values.len() != function.ty.params.len() || values.len() > body.locals {
@@ -243,7 +275,7 @@ impl EvalContext<'_> {
             *slot = Some(v);
         }
         match self.stmt(&mut frame, &body.tree, depth) {
-            Ok(()) if function.ty.ret == VOID => Ok(0),
+            Ok(()) if function.ty.ret == VOID => Ok(Data::Scalar(0)),
             Err(Flow::Return(value)) => Ok(value),
             Err(Flow::Assertion) => Err(Flow::Assertion),
             _ => Err(Invalid),

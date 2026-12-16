@@ -138,10 +138,15 @@ pub(super) fn simple_length(c: &mut Tokens<'_, '_>, names: &Names, module: &str)
             if c.peek() != "::"
                 && let Some(value) = names.block.constants.get(&name)
             {
-                let Some((UINT, n)) = *value else {
+                let Some(constant::Value {
+                    ty: UINT,
+                    bits: n,
+                    core_paths,
+                }) = value.as_ref().and_then(constant::Item::scalar)
+                else {
                     return Err("expected usize block constant".into());
                 };
-                return Ok((u32::try_from(n).map_err(|_| "array length exceeds usize")?, false));
+                return Ok((u32::try_from(n).map_err(|_| "array length exceeds usize")?, core_paths));
             }
             let path = loop {
                 if !c.eat("::") {
@@ -160,7 +165,7 @@ pub(super) fn simple_length(c: &mut Tokens<'_, '_>, names: &Names, module: &str)
             ty: UINT,
             bits: n,
             core_paths,
-        }) = names.constant(&path)?
+        }) = names.constant(&path)?.and_then(|v| v.scalar())
         else {
             return Err("expected usize constant".into());
         };
@@ -263,6 +268,25 @@ pub(super) fn checked(index: Expr, len: Expr, allow_end: bool) -> Expr {
         UINT,
         EK::Bin(BinOp::CheckedIndex { allow_end }, Box::new(index), Box::new(len)),
     )
+}
+
+// A private array initialized entirely with constants has no observable
+// effects. Only use small tables to bound the size of the conditional tree.
+fn literal_table<'a>(prog: &Program, base: &'a Expr) -> Option<&'a [(u32, Expr)]> {
+    let EK::Cast(address) = &base.kind else { return None };
+    let EK::Addr(array) = &address.kind else { return None };
+    let EK::Compound { items, .. } = &array.kind else {
+        return None;
+    };
+    let (elem, n) = fixed(prog, array.ty)?;
+    let stride = prog.size_of(elem)?;
+    (prog.is_arith(elem)
+        && (1..=256).contains(&n)
+        && items.len() == n as usize
+        && items.iter().enumerate().all(|(i, (offset, item))| {
+            *offset == i as u32 * stride && item.ty == elem && matches!(item.kind, EK::Const(_))
+        }))
+    .then_some(items)
 }
 
 impl<'a> Parser<'_, 'a> {
@@ -650,6 +674,15 @@ impl<'a> Parser<'_, 'a> {
         if !self.is_array(x.ty) {
             return Err("expected an array or slice".into());
         }
+        if self.generics.is_none()
+            && let Some((elem, _)) = fixed(self.prog, x.ty)
+        {
+            // The isolated evaluator works on array values. Keep the
+            // subscript as a place, without forming a machine address.
+            let index = self.resolve(index, UINT)?;
+            let place = expr(loc, elem, EK::PtrAdd(Box::new(x), Box::new(index), 0));
+            return Ok(expr(loc, elem, EK::Load(Box::new(place))));
+        }
         if let Some((elem, len)) = fixed(self.prog, x.ty)
             && drops::needs_drop(self.prog, &self.names, elem)
         {
@@ -678,9 +711,59 @@ impl<'a> Parser<'_, 'a> {
             _ => checked(index, len, false),
         };
         self.prog.strict_aliasing_off = true;
-        let offset = self.offset(loc, base, index, stride);
+        let offset = if literal_table(self.prog, &base).is_some() && !self.effects(&index) {
+            expr(loc, base.ty, EK::PtrAdd(Box::new(base), Box::new(index), stride))
+        } else {
+            self.offset(loc, base, index, stride)
+        };
         let place = expr(loc, ty, EK::Deref(Box::new(offset)));
         Ok(expr(loc, ty, EK::Load(Box::new(place))))
+    }
+
+    /// Select a value from a fully initialized table. A symbolic load
+    /// through a local address can otherwise retain an indeterminate
+    /// fallback even when the index has been checked. Wait until after
+    /// parsing borrows and assignments, which require the actual place.
+    pub(super) fn table_read(&mut self, value: &Expr) -> Option<Expr> {
+        fn select(items: &[(u32, Expr)], start: usize, index: &Expr) -> Expr {
+            if let [(_, item)] = items {
+                return item.clone();
+            }
+            let mid = items.len() / 2;
+            let left = select(&items[..mid], start, index);
+            let right = select(&items[mid..], start + mid, index);
+            let bound = expr(index.loc, UINT, EK::Const((start + mid) as u64));
+            let test = expr(
+                index.loc,
+                BOOL,
+                EK::Bin(BinOp::Lt, Box::new(index.clone()), Box::new(bound)),
+            );
+            expr(
+                index.loc,
+                left.ty,
+                EK::Cond(Box::new(test), Box::new(left), Box::new(right)),
+            )
+        }
+        let EK::Load(place) = &value.kind else { return None };
+        let EK::Deref(offset) = &place.kind else { return None };
+        let EK::PtrAdd(base, index, stride) = &offset.kind else {
+            return None;
+        };
+        let items = literal_table(self.prog, base)?;
+        if items[0].1.ty != value.ty || *stride != self.prog.size_of(value.ty)? {
+            return None;
+        }
+        if let EK::Const(i) = index.kind {
+            return items.get(i as usize).map(|(_, item)| item.clone());
+        }
+        let EK::Bin(BinOp::CheckedIndex { allow_end: false }, _, len) = &index.kind else {
+            return None;
+        };
+        if !matches!(len.kind, EK::Const(n) if n == items.len() as u64) {
+            return None;
+        }
+        let (save, read) = self.save("<table index>", (**index).clone());
+        Some(block_expr::sequence(save, select(items, 0, &read)))
     }
 
     /// Evaluate the receiver before the midpoint. The checked methods
@@ -1034,7 +1117,11 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn check_memory_method(&mut self, name: &str) -> Result<()> {
         self.check_builtin_method(name)?;
-        if self.array_traits {
+        let const_length = self.generics.is_none()
+            && matches!(name, "len" | "is_empty")
+            && !self.names.const_array_traits
+            && !self.names.may_import_trait(self.module);
+        if self.array_traits && !const_length {
             return Err(format!("possible trait method '{name}'"));
         }
         self.core_paths |= self.names.has_imports();
@@ -1043,6 +1130,19 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn array_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         self.check_memory_method(name)?;
+        if self.generics.is_none()
+            && matches!(name, "len" | "is_empty")
+            && let Some((_, n)) = fixed(self.prog, x.ty)
+        {
+            args.done()?;
+            let loc = x.loc;
+            let (ty, bits) = if name == "len" {
+                (UINT, n.into())
+            } else {
+                (BOOL, u64::from(n == 0))
+            };
+            return Ok(block_expr::sequence(x, expr(loc, ty, EK::Const(bits))));
+        }
         if matches!(name, "is_ascii" | "starts_with" | "ends_with" | "eq_ignore_ascii_case")
             && string::byte_view(self.prog, x.ty)
         {

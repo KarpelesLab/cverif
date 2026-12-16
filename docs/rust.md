@@ -189,7 +189,7 @@ direct `--cargo-crate` selection must still name an unambiguous version.
 
 `use my_math::*` and `use my_math::prelude::*` can import public names
 from a resolved dependency. A dependency glob requires a known set of
-ordinary functions, primitive type aliases, scalar constants, statics,
+ordinary functions, primitive type aliases, scalar and array constants, statics,
 declarative macros or modules. Private and `pub(crate)` items stay inside their crate. Multiple
 globs can import the same definition through different re-exports, provided
 they reach the same library and item. An unresolved export, a trait, or
@@ -288,9 +288,35 @@ const DIVISOR: u32 = gcd(84, 36);
 These expressions can supply array lengths and repeat counts such as
 `[0u8; width(3) + 1]`, including in static initializers. Braced arguments
 to a const parameter on a type alias or a slice chunk method can also
-use them. An inline `const { ... }` block can evaluate a scalar result
-or check an assertion. It has no access to surrounding runtime locals.
-Use a suffix or a type annotation when the result type is ambiguous.
+use them. An inline `const { ... }` block can evaluate a scalar or array
+result or check an assertion. It has no access to surrounding runtime
+locals. Use a suffix or a type annotation when the result type is ambiguous.
+
+A constant can hold a fixed array of up to 16,384 scalar elements.
+Initializers include lists, repetitions, byte string copies such as
+`*b"RUST"` and calls to supported `const fn` items. A function can take
+an array by value, update elements of a local copy and return the result.
+Each subscript must be in bounds when evaluated.
+
+```rust
+const fn prefix(mut a: [u16; 4]) -> [u16; 4] {
+    let mut i = 1usize;
+    while i < a.len() {
+        a[i] += a[i - 1];
+        i += 1;
+    }
+    a
+}
+
+const TABLE: [u16; 4] = prefix([2, 3, 5, 7]);
+const TOTAL: u16 = TABLE[TABLE.len() - 1];
+static WORDS: [u16; 4] = TABLE;
+```
+
+During constant evaluation, `.len()` and `.is_empty()` on arrays require
+a crate with no local trait declarations and a module with no unresolved
+trait imports. Nested arrays and arrays of pointers, records or 128-bit
+integers remain unsupported in constants.
 
 For `f32` and `f64`, each arithmetic operation rounds to its own precision.
 Explicit bit conversions preserve signed zeros and NaN payloads.
@@ -732,10 +758,11 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   With `Read::delta(h)` the first argument determines the receiver type.
   Pass an explicit borrow when the method takes `&self` or `&mut self`.
   Associated types such as `Self::Word` and `<H as Read>::Word` can appear
-  in signatures and type aliases. Integer and boolean constants can come
+  in signatures and type aliases. Scalar and array constants can come
   from an inherent impl, a trait impl or a trait default. A default body
   resolves `Self::N` through the trait, even when `H::N` is inherent.
-  Blocks can declare scalar constants and generic or non-generic `const fn` items.
+  Blocks can declare scalar and array constants and `const fn` items,
+  including generic functions.
   Both are visible throughout the block, including before their
   declarations. Constants can appear in array lengths, patterns and
   nested closures. Closures use the constants

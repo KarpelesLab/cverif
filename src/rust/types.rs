@@ -362,7 +362,9 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
     }
     prog.rust_enums.insert(ty, values.iter().map(|(_, v)| v.bits).collect());
     for (variant, value) in values {
-        names.constants.insert(variant, constant::Value { ty, ..value });
+        names
+            .constants
+            .insert(variant, constant::Item::new_scalar(ty, value.bits, value.core_paths));
     }
     Ok(ty)
 }

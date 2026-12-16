@@ -52,7 +52,8 @@ pub(super) fn shadows_root(head: Cursor<'_>, root: &str) -> bool {
 
 #[derive(Clone, Default)]
 pub(super) struct Names {
-    pub constants: HashMap<String, super::constant::Value>,
+    pub constants: HashMap<String, super::constant::Item>,
+    pub const_array_traits: bool,
     pub const_depth: usize,
     pub const_templates: HashMap<String, Arc<super::constant::Template>>,
     // Installed by generic::bind. A free item called from an impl or
@@ -411,7 +412,7 @@ impl Names {
         Ok(self.const_templates.get(path).cloned())
     }
 
-    pub(super) fn constant(&self, path: &str) -> Result<Option<super::constant::Value>> {
+    pub(super) fn constant(&self, path: &str) -> Result<Option<super::constant::Item>> {
         if let Some(item) = self.standard_item(path).and_then(|s| s.strip_prefix("cmp::Ordering::")) {
             let bits = match item {
                 "Less" => u64::MAX,
@@ -419,16 +420,12 @@ impl Names {
                 "Greater" => 1,
                 _ => return Ok(None),
             };
-            return Ok(Some(super::constant::Value {
-                ty: self.types.ordering,
-                bits,
-                core_paths: true,
-            }));
+            return Ok(Some(super::constant::Item::new_scalar(self.types.ordering, bits, true)));
         }
         if let Some((lib, item)) = self.dependency_item(path)? {
-            return Ok(lib.names.constants.get(&item).copied());
+            return Ok(lib.names.constants.get(&item).cloned());
         }
-        Ok(self.constants.get(path).copied())
+        Ok(self.constants.get(path).cloned())
     }
 
     pub(super) fn scalar_type(&self, path: &str) -> Result<Option<super::TypeId>> {

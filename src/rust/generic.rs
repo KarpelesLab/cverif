@@ -293,14 +293,9 @@ pub(super) fn bind<'a>(
         names.generic_bindings.push(path.clone());
         if let Some(n) = arg.value {
             names.const_names.insert(path.clone());
-            names.constants.insert(
-                path,
-                constant::Value {
-                    ty: arg.ty,
-                    bits: n,
-                    core_paths: false,
-                },
-            );
+            names
+                .constants
+                .insert(path, constant::Item::new_scalar(arg.ty, n, false));
         } else {
             if !names.types.is_struct(arg.ty) {
                 names.primitive_params.insert(path.clone());

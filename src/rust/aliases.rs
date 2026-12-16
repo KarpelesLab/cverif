@@ -401,9 +401,10 @@ pub(super) fn instantiate(
                 arg.done()?;
                 n
             };
+            let value = constant::Item::new_scalar(UINT, n.into(), false);
             Arc::make_mut(&mut scoped.block)
                 .constants
-                .insert(param.name.clone(), Some((UINT, n.into())));
+                .insert(param.name.clone(), Some(value));
         } else {
             let spelling = arg;
             let ty = tagged::signature_type(&mut arg, prog, source, origin, false)?;

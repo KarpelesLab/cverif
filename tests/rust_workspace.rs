@@ -983,4 +983,26 @@ fn dependency_const_calls_resolve_nested_helpers_in_the_defining_crate() {
         check(&main.replace("api::width", "inner::scale"), library).status,
         Status::Unsupported(_)
     ));
+
+    fs::write(&middle, "pub use inner::TABLE as DATA;").unwrap();
+    let main = r#"
+        const fn helper()->usize { 2 }
+        const RESULT:usize = api::DATA[1] + api::DATA.len();
+        #[no_mangle] fn f()->usize { RESULT + api::DATA[0] }
+    "#;
+    let library = r#"
+        pub const TABLE:[usize;2]=[helper(),9];
+        const fn helper()->usize { core::mem::size_of::<u32>() }
+    "#;
+    let f = check(main, library);
+    assert_eq!(f.status, Status::Proved);
+    assert!(f.assumes.iter().any(|s| s.contains("standard core library")));
+    assert!(matches!(
+        check(main, &library.replace("u32", "u16")).status,
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(
+        check(main, &library.replace("helper(),9", "helper(),unknown()")).status,
+        Status::Unsupported(_)
+    ));
 }

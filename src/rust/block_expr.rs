@@ -14,6 +14,7 @@ pub(super) struct Control {
     pub named: Vec<labels::Label>,
     pub atomic: bool,
     pub const_calls: HashMap<u32, constant::Call>,
+    pub const_arrays: HashMap<u32, constant::Data>,
     pub pending: Vec<(u32, StmtExpr)>,
     // Preserve lexical scopes until drop elaboration knows which
     // outer bindings are live on the path to the block.

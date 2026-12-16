@@ -1,4 +1,4 @@
-//! Evaluate scalar items directly from the typed Rust source.
+//! Evaluate constants directly from the typed Rust source.
 use super::*;
 mod eval;
 mod specialize;
@@ -171,8 +171,8 @@ impl<'a> Functions<'a> {
             };
             if signature(prog, &mut f, &mut head, d.c_abi, &scoped, &d.module).is_err()
                 || !head.t.is_empty()
-                || f.ty.params.iter().any(|&t| !prog.is_arith(t))
-                || f.ty.ret != VOID && !prog.is_arith(f.ty.ret)
+                || f.ty.params.iter().any(|&t| !supported(prog, t))
+                || f.ty.ret != VOID && !supported(prog, f.ty.ret)
             {
                 self.signatures.push(d);
                 continue;
@@ -285,10 +285,42 @@ fn parser<'p, 'a>(
 /// Preserve the assumptions behind a folded value when it passes through
 /// other constants, an associated item or a dependency re-export.
 #[derive(Clone, Copy)]
-pub(super) struct Value {
+pub(super) struct Value<T = u64> {
     pub ty: TypeId,
-    pub bits: u64,
+    pub bits: T,
     pub core_paths: bool,
+}
+
+#[derive(Clone)]
+pub(super) enum Data {
+    Scalar(u64),
+    Array(Arc<[u64]>),
+}
+
+pub(super) type Item = Value<Data>;
+
+impl Item {
+    pub(super) fn new_scalar(ty: TypeId, bits: u64, core_paths: bool) -> Self {
+        Self {
+            ty,
+            bits: Data::Scalar(bits),
+            core_paths,
+        }
+    }
+
+    pub(super) fn scalar(&self) -> Option<Value> {
+        let Data::Scalar(bits) = self.bits else { return None };
+        Some(Value {
+            ty: self.ty,
+            bits,
+            core_paths: self.core_paths,
+        })
+    }
+}
+
+fn supported(prog: &Program, ty: TypeId) -> bool {
+    prog.is_arith(ty)
+        || memory::fixed(prog, ty).is_some_and(|(elem, n)| prog.is_arith(elem) && n <= memory::MAX_ELEMENTS)
 }
 
 pub(super) fn evaluate<'a>(
@@ -298,15 +330,27 @@ pub(super) fn evaluate<'a>(
     ty: TypeId,
     src: &mut Cursor<'a>,
 ) -> Result<Value> {
-    if !prog.is_arith(ty) && ty != VOID {
-        return Err("expected a scalar Rust constant".into());
+    item(prog, names, module, ty, src)?
+        .scalar()
+        .ok_or_else(|| "expected a scalar Rust constant".into())
+}
+
+pub(super) fn item<'a>(
+    prog: &mut Program,
+    names: &Names,
+    module: &'a str,
+    ty: TypeId,
+    src: &mut Cursor<'a>,
+) -> Result<Item> {
+    if ty != VOID && !supported(prog, ty) {
+        return Err("unsupported Rust constant type".into());
     }
     let mut parser = parser(prog, names, module, ty, vec![]);
     let value = parser.value(src, Some(ty))?;
     finish(parser, value)
 }
 
-fn finish(mut parser: Parser<'_, '_>, value: Expr) -> Result<Value> {
+fn finish(mut parser: Parser<'_, '_>, value: Expr) -> Result<Item> {
     let mut stmt = Stmt {
         loc: value.loc,
         kind: SK::Expr(value),
@@ -351,14 +395,13 @@ impl<'a> Parser<'_, 'a> {
         let value = inner.value_block(body, 0)?;
         // A suffix or a called function can determine the operand's type
         // independently of the enclosing expression's result type.
-        let value = if infer::untyped(value.ty) {
+        let value = if infer::untyped(value.ty) || value.ty == expr::INFER_ARRAY {
             inner.resolve(value, want.ok_or("inline Rust constant needs a type")?)?
         } else {
             value
         };
         let value = finish(inner, value)?;
-        self.core_paths |= value.core_paths;
-        Ok(expr::expr(loc, value.ty, EK::Const(value.bits)))
+        self.constant_expr(loc, value)
     }
 
     pub(super) fn array_length(&mut self, src: Cursor<'a>) -> Result<u32> {
@@ -374,21 +417,21 @@ fn read_definition<'a>(
     module: &'a str,
     mut src: Cursor<'a>,
     anonymous: bool,
-) -> Result<Value> {
+) -> Result<Item> {
     src.expect(":")?;
     let ty = if anonymous && src.peek() == "(" {
         src.group("(")?.done()?;
         VOID
     } else {
-        src.scalar_type(names, module)?
+        src.ty(prog, names, module)?
     };
     src.expect("=")?;
-    let v = evaluate(prog, names, module, ty, &mut src)?;
+    let v = item(prog, names, module, ty, &mut src)?;
     src.done()?;
     Ok(v)
 }
 
-pub(super) fn definition<'a>(prog: &mut Program, names: &Names, module: &'a str, src: Cursor<'a>) -> Result<Value> {
+pub(super) fn definition<'a>(prog: &mut Program, names: &Names, module: &'a str, src: Cursor<'a>) -> Result<Item> {
     read_definition(prog, names, module, src, false)
 }
 
@@ -430,7 +473,7 @@ pub(super) type Scope = Arc<Block>;
 
 #[derive(Default, Clone)]
 pub(super) struct Block {
-    pub constants: HashMap<String, Option<(TypeId, u64)>>,
+    pub constants: HashMap<String, Option<Item>>,
     pub imports: HashMap<String, String>,
 }
 
@@ -457,11 +500,37 @@ pub(super) fn block_item<'a>(c: &mut Cursor<'a>) -> Result<Option<(&'a str, Curs
 }
 
 impl<'a> Parser<'_, 'a> {
-    pub(super) fn named_constant(&mut self, path: &str) -> Result<Option<(TypeId, u64)>> {
-        Ok(self.names.constant(path)?.map(|value| {
-            self.core_paths |= value.core_paths;
-            (value.ty, value.bits)
-        }))
+    pub(super) fn named_constant(&mut self, loc: Loc, path: &str) -> Result<Option<Expr>> {
+        self.names
+            .constant(path)?
+            .map(|value| self.constant_expr(loc, value))
+            .transpose()
+    }
+
+    pub(super) fn constant_expr(&mut self, loc: Loc, value: Item) -> Result<Expr> {
+        self.core_paths |= value.core_paths;
+        match value.bits {
+            Data::Scalar(n) => Ok(expr::expr(loc, value.ty, EK::Const(n))),
+            Data::Array(values) if self.generics.is_none() => {
+                // A loop may index a named table on every iteration. Keep
+                // its evaluated value instead of rebuilding every element.
+                let id = self.locals.len() as u32;
+                self.locals.push(Local {
+                    name: "<const array>".into(),
+                    ty: value.ty,
+                });
+                self.control.const_arrays.insert(id, Data::Array(values));
+                let place = expr::expr(loc, value.ty, EK::Local(id));
+                Ok(expr::expr(loc, value.ty, EK::Load(Box::new(place))))
+            }
+            Data::Array(values) => {
+                // Each use of a constant denotes a fresh value, even if
+                // another local initialized from it has since been mutated.
+                let (elem, _) = memory::fixed(self.prog, value.ty).ok_or("invalid Rust array constant")?;
+                let items = values.iter().map(|&v| expr::expr(loc, elem, EK::Const(v))).collect();
+                self.array_values(loc, elem, items, None)
+            }
+        }
     }
 
     pub(super) fn restore_block_items(&mut self, scope: Scope) {
@@ -599,7 +668,7 @@ impl<'a> Parser<'_, 'a> {
                 self.core_paths |= value.core_paths;
                 Arc::make_mut(&mut self.names.to_mut().block)
                     .constants
-                    .insert(name.into(), Some((value.ty, value.bits)));
+                    .insert(name.into(), Some(value));
                 false
             });
             if pending.is_empty() && types.is_empty() && functions.len() == 0 {

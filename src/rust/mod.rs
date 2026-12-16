@@ -1575,13 +1575,16 @@ pub(crate) fn parse_unit(
         let item = &mut krate.decls[*i];
         item.head = Cursor::new(sig, item.head.file);
     }
+    // A trait inside a block or an unreadable module may never reach
+    // method collection. Only use individual names for complete declarations.
+    let trait_count = tokens.iter().flatten().filter(|t| t.text == "trait").count();
+    // Constants are evaluated before method collection can rule out
+    // competing extension traits on arrays.
+    krate.names.const_array_traits = trait_count != 0;
     types::collect(prog, &mut krate, opts)?;
     layout::apply(prog, &krate, opts)?;
     dynamic::collect(prog, &mut krate)?;
     statics::collect(prog, externs, &mut krate)?;
-    // A trait inside a block or an unreadable module may never reach
-    // method collection. Only use individual names for complete declarations.
-    let trait_count = tokens.iter().flatten().filter(|t| t.text == "trait").count();
     let (declared, mut incomplete) = methods::collect(prog, &mut krate)?;
     conversion::collect(prog, &mut krate)?;
     // Imports only affect method lookup in their own module. If any

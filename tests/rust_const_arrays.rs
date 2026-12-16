@@ -1,0 +1,203 @@
+//! Compare source array constants with independent instructions and data.
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
+use cverif::image::Image;
+use cverif::verify::{Status, verify};
+
+fn result(src: &str, value: u8) -> Status {
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    let image = Image::from_raw(&[value, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let r = verify(&p, &image, &Default::default());
+    r.funcs.into_iter().find(|f| f.name == "f").unwrap().status
+}
+
+#[test]
+fn rustc_builds_the_same_table() {
+    rust_source::check_fixture_with("rust_const_arrays", 6, |image| {
+        let source = include_str!("corpus/rust_const_arrays.rs");
+        for (src, changed) in [
+            (source.to_string(), false),
+            (source.replace("2, 3, 5, 7", "2, 4, 5, 7"), true),
+        ] {
+            let p = cverif::rust::parse_text("rust_const_arrays.rs", &src).unwrap();
+            let r = verify(&p, image, &Default::default());
+            assert!(r.data_unverified.is_empty(), "{:?}", r.data_unverified);
+            if changed {
+                assert!(
+                    r.data_issues.iter().any(|s| s.starts_with("PREFIX")),
+                    "{:?}",
+                    r.data_issues
+                );
+                for name in ["checksum", "copied", "repeated", "at"] {
+                    let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+                    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+                }
+            } else {
+                assert_eq!(r.data_checked, 1);
+                assert!(r.data_issues.is_empty());
+            }
+        }
+    });
+}
+
+#[test]
+fn const_array_uses_have_independent_storage() {
+    for (items, expr, n) in [
+        ("const A:[i8;2]=[-2,3];", "A[0] as i32 + 9", 7),
+        (
+            "const A:[bool;3]=[true,false,true];",
+            "if A[0] && !A[1] { 7 } else { 3 }",
+            7,
+        ),
+        (
+            "const A:[f32;2]=[1.5,-0.0];",
+            "(A[0] * 6.0) as i32 + A[1].is_sign_negative() as i32",
+            10,
+        ),
+        ("const A:[u8;0]=[];", "if A.is_empty() { 7 } else { 3 }", 7),
+        ("", "[7,8].len() as i32", 2),
+        ("", "{let mut n=0i32;let a=[{n+=1;n};0];if a.is_empty(){n}else{7}}", 1),
+        (
+            "const A:[i32;3]=[4;3];",
+            "{let mut a=A;let b=a;a[1]=9;b[1]+a[1]+A[1]}",
+            17,
+        ),
+        ("const A:[i32;2]=[2,4];", "{let mut b=A;b[{b[0]=7;0}]}", 7),
+        ("const A:[i32;2]=[8,4];", "{let mut b=A;b[{b[0]=7;0}]+=b[0];b[0]}", 15),
+        ("const A:[i32;2]=[8,4];", "{let mut b=A;b=[3,5];b[0]+A[0]}", 11),
+        ("const A:[u8;3]=*b\"A\\x02Z\";", "A[1] as i32", 2),
+        (
+            "type Words<const N:usize> = [i32;N]; const A:Words<2> = [2,3];",
+            "A[1]",
+            3,
+        ),
+        ("const A:[usize;2]=[5,2];", "{let b:[i32;A[0]]=[4;A[0]];b[A[1]]}", 4),
+    ] {
+        let src = format!("{items} const V:i32={expr}; #[no_mangle] fn f()->i32 {{ V }}");
+        assert_eq!(result(&src, n), Status::Proved, "{src}");
+        assert!(matches!(result(&src, n ^ 1), Status::Mismatch(_)), "{src}");
+    }
+}
+
+#[test]
+fn forward_references_respect_scope_and_core_assumptions() {
+    let src = r#"
+        const A:[usize;2]=[1,7];
+        struct Header;
+        impl Header {
+            const SIZE: usize = Self::WORDS[1];
+            const WORDS: [usize;2] = [2, core::mem::size_of::<u32>()];
+        }
+        #[no_mangle] fn f()->usize {
+            const COUNT:usize = A[1];
+            const A:[usize;2] = [4, Header::SIZE];
+            let mut b=A;
+            b[1]=5;
+            COUNT + crate::A[1] + b[1] + <Header>::WORDS[0]
+        }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    let image = Image::from_raw(&[18, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let r = verify(&p, &image, &Default::default());
+    assert_eq!(r.funcs[0].status, Status::Proved);
+    assert!(r.funcs[0].assumes.iter().any(|s| s.contains("standard core library")));
+    assert!(matches!(
+        result(&src.replace("size_of::<u32>", "size_of::<u16>"), 18),
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn invalid_array_initializers_and_accesses_fail_closed() {
+    for items in [
+        "const A:[u8;2]=[7];const V:u8=A[0];",
+        "const A:[u8;2]=[7;3];const V:u8=A[0];",
+        "const A:[u8;2]=[7,1/0];const V:u8=A[0];",
+        "const A:[u8;0]=[1/0;0];const V:u8=A.len() as u8;",
+        "const A:[u8;2]=[7,missing()];const V:u8=A[0];",
+        "const A:[u8;2]=B;const B:[u8;2]=A;const V:u8=A[0];",
+        "const A:[u8;2]=[7;2];const V:u8=A[2];",
+        "const A:[u8;2]=[7;2];const V:u8={let i=2usize; A[i]};",
+        "const V:u8={let mut a=[7u8;2];a[2]=8;a[0]};",
+        "const V:u8={let mut a=[7u8;2];a[2]+=8;a[0]};",
+        "const V:u8={let mut a=[255u8;2];a[1]+=1;a[1]};",
+        "const A:[u8;16385]=[7;16385];const V:u8=A[0];",
+        "const A:[u8;2]=[7;2];const V:u8={const A:[u8;2]=A;A[0]};",
+        "const A:[u8;2]=[7;2];trait T {fn len(self)->usize;} const V:u8=A.len() as u8;",
+        "use unknown::T;const A:[u8;2]=[7;2];const V:u8=A.len() as u8;",
+        "const V:u8=[1u8,1/0].len() as u8;",
+    ] {
+        let src = format!("{items} #[no_mangle] fn f()->u32 {{ V as u32 }}");
+        let status = result(&src, 7);
+        assert!(matches!(status, Status::Unsupported(_)), "{items}: {status:?}");
+    }
+}
+
+#[test]
+fn table_lookups_do_not_recompute_constant_elements() {
+    let src = r#"
+        const TABLE:[u8;1024]=[3;1024];
+        const VALUE:u32={
+            let mut sum=0u32;
+            let mut i=0usize;
+            while i<TABLE.len() {
+                sum += TABLE[i] as u32;
+                i+=1;
+            }
+            sum/1024
+        };
+        #[no_mangle] fn f()->u32 { VALUE }
+    "#;
+    assert_eq!(result(src, 3), Status::Proved);
+    assert!(matches!(
+        result(&src.replace("3;1024", "4;1024"), 3),
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn runtime_lookups_require_bounds_and_cannot_assume_a_promotion_address() {
+    let src = "const A:[u8;2]=[7;2]; #[no_mangle] fn f(i:usize)->u32 { A[i & 1] as u32 }";
+    assert_eq!(result(src, 7), Status::Proved);
+    assert!(matches!(result(&src.replace("i & 1", "i"), 7), Status::Unsupported(_)));
+    let pointer = src.replace("A[i & 1] as u32", "(A.as_ptr()==A.as_ptr()) as u32");
+    assert!(matches!(result(&pointer, 1), Status::Unsupported(_)));
+}
+
+#[test]
+fn runtime_index_evaluates_once_and_borrowing_keeps_the_place() {
+    let src = r#"
+        const A:[u8;3]=[2,7,9];
+        #[no_mangle] fn f()->u32 {
+            let mut i=0usize;
+            let v=A[{i+=1;i}];
+            let borrowed=&A[2];
+            v as u32 + i as u32 + *borrowed as u32
+        }
+    "#;
+    assert_eq!(result(src, 17), Status::Proved);
+    assert!(matches!(result(&src.replace("i+=1", "i+=2"), 17), Status::Mismatch(_)));
+}
+
+#[test]
+fn unsupported_array_static_does_not_supply_zeroed_storage() {
+    let src = r#"
+        const A:[u16;2]=[1,missing()];
+        #[no_mangle] static WORDS:[u16;2]=A;
+        #[no_mangle] fn f()->u32 { WORDS[0] as u32 }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    let image = Image::from_raw(
+        &[1, 0x20, 0x70, 0x47, 1, 0, 0, 0],
+        0x1000,
+        "00001000 T f
+00001004 D WORDS
+",
+    )
+    .unwrap();
+    let r = verify(&p, &image, &Default::default());
+    assert_eq!(r.data_checked, 0);
+    assert!(r.data_unverified.iter().any(|s| s.contains("WORDS")));
+    assert!(matches!(r.funcs[0].status, Status::Unsupported(_)));
+}

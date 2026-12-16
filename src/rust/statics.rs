@@ -74,25 +74,13 @@ fn initializer<'a>(
         } else if prog.pointee(ty) != Some(target) {
             return Err("incompatible static reference".into());
         }
-    } else if let Some((elem, n)) = memory::fixed(prog, ty) {
-        if n > memory::MAX_ELEMENTS || !prog.is_arith(elem) {
-            return Err("unsupported static array size or element type".into());
-        }
-        let mut values = src.group("[")?;
+    } else if let Some((elem, _)) = memory::fixed(prog, ty) {
+        let constant::Data::Array(values) = constant::item(prog, names, module, ty, &mut src)?.bits else {
+            return Err("expected a static array initializer".into());
+        };
         let stride = prog.size_of(elem).unwrap() as usize;
-        while !values.t.is_empty() {
-            let value = scalar(prog, names, module, elem, &mut values)?.to_le_bytes();
-            if init.bytes.is_empty() && values.eat(";") {
-                if constant::length(prog, names, module, values)?.0 != n {
-                    return Err("incorrect static array length".into());
-                }
-                init.bytes = value[..stride].repeat(n as usize);
-                break;
-            }
-            init.bytes.extend_from_slice(&value[..stride]);
-            if !values.eat(",") {
-                values.done()?;
-            }
+        for value in values.iter() {
+            init.bytes.extend_from_slice(&value.to_le_bytes()[..stride]);
         }
     } else {
         let value = scalar(prog, names, module, ty, &mut src)?.to_le_bytes();

@@ -703,8 +703,8 @@ impl<'a> Parser<'_, 'a> {
             }
             return self.generic_const_call(loc, &path, &def, c, depth, want);
         }
-        if let Some((ty, n)) = self.named_constant(&path)? {
-            return Ok(expr::expr(loc, ty, EK::Const(n)));
+        if let Some(value) = self.named_constant(loc, &path)? {
+            return Ok(value);
         }
         self.direct_call(loc, &path, None, c.group("(")?, depth)
     }
