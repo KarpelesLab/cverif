@@ -287,3 +287,56 @@ fn option_exchanges_keep_local_place_identity() {
         assert!(matches!(check(body), Status::Unsupported(_)), "{body}");
     }
 }
+
+#[test]
+fn rustc_mutable_option_slots() {
+    rust_source::check_fixture_with("rust_option_slot", 8, |image| {
+        let source = include_str!("corpus/rust_option_slot.rs");
+        check_mutations(
+            image,
+            source,
+            &[
+                ("conditional", "*n ^= 3", "*n ^= 4"),
+                ("conditional", "*n < limit", "*n <= limit"),
+                ("counted", "wrapping_add(1)", "wrapping_add(2)"),
+                ("counted", "*n ^= 7", "*n ^= 6"),
+                ("replace", "*p ^= 31", "*p ^= 32"),
+                ("eager", "x ^= 37", "x ^= 38"),
+                ("lazy", "x ^= 43", "x ^= 44"),
+                ("defaulted", "^= 53", "^= 54"),
+                ("borrowed", "*n ^= 59", "*n ^= 60"),
+                ("borrowed", "unwrap_or(61)", "unwrap_or(62)"),
+                ("niche", "*v = !*v", "*v = *v"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn option_slot_effects_and_local_identity() {
+    for body in [
+        "let mut a=None; *a.insert(x)^=7; a.unwrap()^7",
+        "let mut a=None; *a.get_or_insert_with(|| x)^=7; a.unwrap()^7",
+        "let mut a=None; *a.get_or_insert(x)^=7; a.unwrap()^7",
+        "let mut a=Some(x); a.get_or_insert_with(||1/x); a.unwrap()",
+        "let mut a=Some(x); a.get_or_insert({x^=7; x}); a.unwrap()",
+        "let mut a:Option<u32>=None; a.take_if(|_|1/x==0); a.unwrap_or(x)",
+        "let mut a=Some(x); a.take_if(|n|{*n ^= 1; false}); a.unwrap() ^ 1",
+        "let mut a=Some(x); let b=a.take_if(|n|{*n ^= 2; true}); b.unwrap() ^ 2 ^ (a.is_some() as u32)",
+        "let mut a=Some(x); *a.as_mut().unwrap()^=3; *a.as_ref().unwrap()^3",
+    ] {
+        assert_eq!(check(body), Status::Proved, "{body}");
+    }
+    for body in [
+        "let mut a=Some(x); a.get_or_insert(1/x); x",
+        "let mut a:Option<u32>=None; a.get_or_insert_with(||1/x); x",
+        "let mut a=Some(x); a.take_if(|n|1 / *n==0); x",
+        "let mut a=Some(x); a.take_if(|n|*n); x",
+        "let mut a=Some(x); {a}.take_if(|_|true); x",
+        "let mut a=Some(x); ({a}).insert(3); x",
+        "let mut a=Some(x); a.get_or_insert_with(||5u8); x",
+        "let mut a=Some(x); a.insert(3u8); x",
+    ] {
+        assert!(matches!(check(body), Status::Unsupported(_)), "{body}");
+    }
+}

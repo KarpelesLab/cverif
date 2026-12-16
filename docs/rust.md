@@ -1688,6 +1688,16 @@ requirements.
   and returns the previous option. The replacement can read the old slot.
   These methods require a local binding. Guard payloads have additional
   ownership restrictions described below.
+- On a local option holding a borrowable scalar, `as_ref()` and `as_mut()`
+  lend the payload only when present. `take_if(|n| { *n ^= 1; *n < 10 })`
+  calls the predicate only for `Some`. If the predicate returns true, the
+  updated payload moves to the result and the slot becomes empty. Otherwise
+  the updated payload stays in the slot.
+  `insert(x)` always installs `x`. The methods `get_or_insert(x)`,
+  `get_or_insert_with(|| x)` and `get_or_insert_default()` fill only an
+  empty slot. The first evaluates its argument even for a full slot.
+  All four return a mutable reference to the value in the slot.
+  These borrows exclude nested references and guards.
 - Patterns inside `Some`, `Ok`, `Err` and `Poll::Ready` can test scalar
   literals, named constants, fieldless enum variants and integer or
   character ranges. For example, `Some(Ordering::Less | Ordering::Equal)`

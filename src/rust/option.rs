@@ -7,6 +7,13 @@ use super::*;
 
 const OPTION: &str = "<Rust Option>";
 
+pub(super) fn slot_method(name: &str) -> bool {
+    matches!(
+        name,
+        "as_ref" | "as_mut" | "take_if" | "insert" | "get_or_insert" | "get_or_insert_with" | "get_or_insert_default"
+    )
+}
+
 /// Options usually use private logical records. A NonZero payload
 /// instead uses a single scalar with zero encoding None.
 pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
@@ -79,6 +86,15 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     };
     prog.rust_options.insert(ty, inner);
     Ok(ty)
+}
+
+fn local_place(x: &Expr) -> Result<Expr> {
+    if let EK::Load(place) = &x.kind
+        && matches!(place.kind, EK::Local(_))
+    {
+        return Ok(*place.clone());
+    }
+    Err("expected a Rust option local".into())
 }
 
 fn then(first: Expr, second: Expr) -> Expr {
@@ -448,6 +464,85 @@ impl<'a> Parser<'_, 'a> {
         ))
     }
 
+    /// Borrow in place. Logical pairs put the value first, and a niche uses
+    /// the entire slot. Explicitly tagged options have a separate Some field.
+    fn option_reference(&mut self, x: &Expr, inner: TypeId) -> Result<Expr> {
+        if !self.prog.is_scalar(inner) || drops::needs_drop(self.prog, &self.names, x.ty) {
+            return Err("expected a scalar Rust option payload".into());
+        }
+        let off = match self.prog.rust_data_enums.get(&x.ty) {
+            Some(layout) => layout.variants[1].1[0].offset,
+            None => 0,
+        };
+        let field = expr(x.loc, inner, EK::Member(Box::new(local_place(x)?), off));
+        self.borrow(expr(x.loc, inner, EK::Load(Box::new(field))))
+    }
+
+    pub(super) fn option_slot(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
+        self.check_memory_method(name)?;
+        let loc = x.loc;
+        let inner = payload(self.prog, x.ty);
+        let (setup, value) = match name {
+            "as_ref" | "as_mut" | "take_if" => {
+                let inner = inner.ok_or("expected a typed Rust option")?;
+                let reference = self.option_reference(&x, inner)?;
+                let (read, _, present) = self.unpack(x.clone())?;
+                if name != "take_if" {
+                    args.done()?;
+                    let none = self.make_option(loc, reference.ty, None)?;
+                    let some = self.make_option(loc, reference.ty, Some(reference))?;
+                    return Ok(then(read, self.branch(loc, present, some, none)?));
+                }
+                let mut setup = vec![];
+                let call = self.callback(args, &mut setup)?;
+                let test = self.invoke(call, vec![reference], depth)?;
+                let test = self.resolve(test, BOOL)?;
+                let take = self.binary("&&", present, test)?;
+                // The predicate can modify the payload on either outcome.
+                // Read the value to return only after it succeeds.
+                let none = self.make_option(loc, inner, None)?;
+                let clear = expr(
+                    loc,
+                    x.ty,
+                    EK::Assign(Box::new(local_place(&x)?), Box::new(none.clone())),
+                );
+                let (save, old) = self.save("<taken option>", x);
+                let choice = self.branch(loc, take, then(save, then(clear, old)), none)?;
+                return Self::capture_prefix(setup, then(read, choice));
+            }
+            "insert" | "get_or_insert" => {
+                // An eager argument runs even when the slot is already full.
+                let arg = self.value_at(&mut args, inner, depth + 1)?;
+                args.eat(",");
+                args.done()?;
+                self.save("<insert argument>", arg)
+            }
+            "get_or_insert_with" => self.value_or_call(true, args, depth)?,
+            "get_or_insert_default" => {
+                args.done()?;
+                let inner = inner.ok_or("expected a typed Rust option")?;
+                (expr(loc, VOID, EK::Const(0)), self.default_value(loc, inner)?)
+            }
+            _ => return Err("unsupported Rust option method".into()),
+        };
+        // A typed argument can determine the type of a local initialized to None.
+        let inner = inner.unwrap_or(value.ty);
+        let ty = option_type(self.prog, inner)?;
+        let x = self.resolve(x, ty)?;
+        let reference = self.option_reference(&x, inner)?;
+        let value = self.resolve(value, inner)?;
+        let some = self.make_option(loc, inner, Some(value))?;
+        let put = expr(loc, ty, EK::Assign(Box::new(local_place(&x)?), Box::new(some)));
+        let inserted = then(put, reference.clone());
+        let result = if name == "insert" {
+            inserted
+        } else {
+            let (read, _, present) = self.unpack(x)?;
+            then(read, self.branch(loc, present, reference, inserted)?)
+        };
+        Ok(then(setup, result))
+    }
+
     pub(super) fn option_method(&mut self, x: Expr, name: &str, arg: Option<Expr>) -> Result<Expr> {
         let exchange = matches!((name, &arg), ("take", None) | ("replace", Some(_)));
         let owns_guard = drops::needs_drop(self.prog, &self.names, x.ty);
@@ -456,12 +551,7 @@ impl<'a> Parser<'_, 'a> {
             if owns_guard && name == "unwrap" && arg.is_none() {
                 return self.unwrap_guard(x, inner);
             }
-            let EK::Load(place) = &x.kind else {
-                return Err("expected a Rust option local".into());
-            };
-            if !matches!(place.kind, EK::Local(_)) {
-                return Err("expected a Rust option local".into());
-            }
+            let place = local_place(&x)?;
             if exchange {
                 self.check_memory_method(name)?;
                 if owns_guard {
@@ -472,7 +562,7 @@ impl<'a> Parser<'_, 'a> {
                 let arg = arg.map(|arg| self.resolve(arg, inner)).transpose()?;
                 let replacement = self.make_option(x.loc, inner, arg)?;
                 let (init, next) = self.save("<replacement>", replacement);
-                let install = expr(x.loc, x.ty, EK::Assign(place.clone(), Box::new(next)));
+                let install = expr(x.loc, x.ty, EK::Assign(Box::new(place), Box::new(next)));
                 let (save, old) = self.save("<previous option>", x);
                 return Ok(then(init, then(save, then(install, old))));
             }
@@ -480,7 +570,7 @@ impl<'a> Parser<'_, 'a> {
             if arg.is_some() || !matches!(name, "is_some" | "is_none") {
                 return Err("unsupported optional Rust guard operation".into());
             }
-            let flag = self.guard_present(*place.clone(), inner)?;
+            let flag = self.guard_present(place, inner)?;
             return Ok(if name == "is_some" {
                 flag
             } else {

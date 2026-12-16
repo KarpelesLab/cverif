@@ -644,6 +644,9 @@ impl<'a> Parser<'_, 'a> {
             let receiver = self.resolve(a, ty)?;
             return self.option_method(receiver, name, Some(arg));
         }
+        if option::slot_method(name) && (ty == INFER_OPTION || option::payload(self.prog, ty).is_some()) {
+            return self.option_slot(a, name, args, depth);
+        }
         if inferred(ty) {
             return Err("method on a number of unknown type".into());
         }
@@ -1792,7 +1795,7 @@ impl<'a> Parser<'_, 'a> {
                 }
                 "." => {
                     let name = c.next()?;
-                    if matches!(name, "take" | "replace")
+                    if (matches!(name, "take" | "replace") || option::slot_method(name))
                         && (x.ty == INFER_OPTION || option::payload(self.prog, x.ty).is_some())
                         || matches!(name, "is_some" | "is_none")
                             && option::payload(self.prog, x.ty)
