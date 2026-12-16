@@ -2,7 +2,7 @@
 //! arguments, and declarations of one function that differ between translation units (which
 //! used to end in "ill-formed term: bits 0..32 taken from an 8-bit value").
 //!
-//! Needs `arm-none-eabi-gcc`; skipped without it.
+//! Compiler-based tests skip when `arm-none-eabi-gcc` is absent.
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
@@ -203,4 +203,120 @@ fn declarations_that_differ_between_units() {
             );
         }
     }
+}
+
+/// Issue #173. The same binary and the same caller must get the same
+/// diagnostic regardless of the order of the two external prototypes.
+#[test]
+fn conflicting_external_returns_are_local_to_the_callers() {
+    use std::fs;
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("external-returns-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    // count adds the two words returned by next_pair. discard ignores
+    // them, and unrelated returns without calling anything.
+    let code: Vec<_> = [
+        0xb510u16, 0xf000, 0xf807, 0x1808, 0xbd10, // count
+        0xb510, 0xf000, 0xf802, 0xbd10, // discard
+        0x4770, // unrelated
+        0x2001, 0x2100, 0x4770, // next_pair returns 1 in r1:r0
+    ]
+    .into_iter()
+    .flat_map(u16::to_le_bytes)
+    .collect();
+    let names = "1000 T count\n100a T discard\n1012 T unrelated\n1014 T next_pair\n";
+    let image = Image::from_raw(&code, 0x1000, names).unwrap();
+    fs::write(dir.join("code.bin"), code).unwrap();
+    fs::write(dir.join("symbols.txt"), names).unwrap();
+    let write = |name: &str, src: &str| {
+        let file = dir.join(name);
+        fs::write(&file, src).unwrap();
+        file
+    };
+    let count = write(
+        "count.c",
+        "extern unsigned long long next_pair(void);
+        unsigned count(void) { unsigned long long v = next_pair(); return (unsigned)v + (unsigned)(v >> 32); }
+        void unrelated(void) {}",
+    );
+    let discard = "\nextern void next_pair(void);\nvoid discard(void) { next_pair(); }";
+    let other = write("discard.c", discard);
+    let mut reasons = Vec::new();
+    for sources in [[count.clone(), other.clone()], [other.clone(), count.clone()]] {
+        let r = check(&image, &sources, true);
+        assert_eq!(status(&r, "unrelated"), &Status::Proved, "{}", describe(&r));
+        for name in ["count", "discard"] {
+            let Status::Unsupported(why) = status(&r, name) else {
+                panic!("{}", describe(&r));
+            };
+            for part in [
+                "conflicting return types for next_pair",
+                "count.c:1 returns uint64_t",
+                "discard.c:2 returns void",
+            ] {
+                assert!(why.contains(part), "{why}");
+            }
+            reasons.push(why.clone());
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .current_dir(&dir)
+            .args([
+                "--cpu",
+                "cortex-m0",
+                "--base",
+                "1000",
+                "--symbols",
+                "symbols.txt",
+                "--only",
+                "count",
+                "code.bin",
+            ])
+            .args(&sources)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            output.contains("UNSUPPORTED") && output.contains(&reasons[0]),
+            "{out:?}"
+        );
+    }
+    assert!(reasons.iter().all(|r| r == &reasons[0]));
+
+    let aligned = write(
+        "aligned.c",
+        &discard.replace("extern void", "extern unsigned long long"),
+    );
+    let local = write("local.c", "static void next_pair(void) {}");
+    let defined = write("def.c", "unsigned long long next_pair(void) { return 1; }");
+    let rust = write("pair.rs", r#"unsafe extern "C" { fn next_pair() -> u64; }"#);
+    for mut sources in [
+        vec![count.clone(), aligned],
+        vec![count.clone(), local],
+        vec![count.clone(), rust.clone()],
+        vec![count.clone(), other.clone(), defined],
+    ] {
+        for _ in 0..2 {
+            let r = check(&image, &sources, true);
+            assert_eq!(status(&r, "count"), &Status::Proved, "{}", describe(&r));
+            sources.reverse();
+        }
+    }
+    for sources in [[other.clone(), rust.clone()], [rust, other]] {
+        let r = check(&image, &sources, true);
+        assert!(
+            matches!(status(&r, "discard"), Status::Unsupported(s) if s.contains("pair.rs:1")),
+            "{}",
+            describe(&r)
+        );
+    }
+    let void = write("void.c", "void next_pair(void) {}");
+    for modular in [true, false] {
+        let r = check(&image, &[count.clone(), void.clone()], modular);
+        assert!(
+            matches!(status(&r, "count"), Status::Unsupported(s) if s.contains("returns void")),
+            "{}",
+            describe(&r)
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -233,6 +233,10 @@ pub struct Func {
     /// The body uses something the front end cannot model ("line N: reason"); the function
     /// has an empty stand-in body and must be reported as unsupported, as must its callers.
     pub unsupported: Option<String>,
+    /// Incompatible return types on declarations without a definition.
+    /// Only calls of this symbol are affected. This is separate from an
+    /// unread body, which could call other functions of the same unit.
+    pub(crate) return_conflict: Option<String>,
     /// Number of fixed parameters is `nparams`; this one also takes variable arguments.
     pub variadic_def: bool,
     /// Written in assembly (a `naked` function, or a body that is nothing but inline assembly
@@ -270,6 +274,7 @@ impl Func {
             body: None,
             loc,
             unsupported: None,
+            return_conflict: None,
             variadic_def: false,
             opaque: false,
             asm: None,

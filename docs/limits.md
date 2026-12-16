@@ -46,6 +46,10 @@ types, calling conventions, overflow assumptions and source constructs.
 - A function proved with its calls compared as calls (the default) is right
   provided its callees behave as their source says; see
   [micropython.md](micropython.md#what-the-numbers-say). Termination is not proved, for loops or for recursion.
+- When declarations of an external function disagree on its return type
+  and no definition is supplied, calls to it are `UNSUPPORTED`. The
+  diagnostic identifies both declarations. With a definition, cverif
+  checks the result against the calling convention at each call site.
 - A `static` function fitted to its callers is only recognised when the
   arguments are constants in the source (also passed on unchanged by another
   such function, up to 16 values); a compiler that derives a range from

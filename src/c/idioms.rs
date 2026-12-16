@@ -514,24 +514,8 @@ fn library_function(
         let f = &p.funcs[d];
         return (f.body.is_none() && !f.opaque && ok(p, &f.ty)).then_some(d as u32);
     }
-    p.funcs.push(Func {
-        name: name.into(),
-        ty: Rc::new(ty),
-        is_static: false,
-        is_inline: false,
-        nparams: 0,
-        locals: Vec::new(),
-        body: None,
-        loc,
-        unsupported: None,
-        variadic_def: false,
-        opaque: false,
-        asm: None,
-        asm_blocks: Vec::new(),
-        naked: false,
-        auto_filled: Vec::new(),
-        nested: Vec::new(),
-    });
+    p.funcs
+        .push(Func::declaration(name.into(), Rc::new(ty), false, false, loc));
     p.func_unit.push(unit);
     Some(p.funcs.len() as u32 - 1)
 }

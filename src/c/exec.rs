@@ -9076,9 +9076,26 @@ impl<'a> CExec<'a> {
                 }
             }
         };
+        if let Some(why) = &p.funcs[fid as usize].return_conflict {
+            return Err(Stop::Unsupported(why.clone()));
+        }
         let fid = (self.env.alias_of.get(fid as usize).copied().flatten()).unwrap_or(fid);
         let f = &p.funcs[fid as usize];
         let ret_ty = f.ty.ret;
+        // A void call has a dummy word solely for discarded expressions.
+        // It cannot supply the value a different declaration promised.
+        if ret_ty == VOID && e.ty != VOID {
+            let file = p.files.get(f.loc.file as usize).map_or("?", String::as_str);
+            return self.unsupported(
+                &format!(
+                    "{} returns void at {file}:{} but this call expects {}",
+                    f.name,
+                    f.loc.line,
+                    p.type_name(e.ty)
+                ),
+                e,
+            );
+        }
         if p.register_inputs.contains(&fid) {
             return self.unsupported("call with implicit file-scope register inputs", e);
         }

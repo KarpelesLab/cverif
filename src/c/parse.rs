@@ -615,7 +615,10 @@ impl Externs {
     /// Link a function from another front end with the C declarations already read.
     pub(crate) fn function(&mut self, prog: &mut Program, f: Func) -> Result<u32, String> {
         match self.0.get(&f.name) {
-            Some(Sym::Func(id)) if f.body.is_none() => Ok(*id),
+            Some(Sym::Func(id)) if f.body.is_none() => {
+                check_declared_return(prog, *id, f.ty.ret, f.loc);
+                Ok(*id)
+            }
             Some(Sym::Func(id)) if prog.funcs[*id as usize].body.is_none() => {
                 prog.funcs[*id as usize] = f;
                 Ok(*id)
@@ -629,6 +632,36 @@ impl Externs {
             }
         }
     }
+}
+
+/// Without a definition, no declaration has precedence over the others.
+/// Keep the conflict on the symbol so only callers that reach it are
+/// unsupported, whichever unit we read first (#173). A later definition
+/// supplies its own ABI, checked at each call by `CExec::through_abi`.
+fn check_declared_return(p: &mut Program, id: u32, ret: TypeId, loc: Loc) {
+    let f = &p.funcs[id as usize];
+    let old = f.ty.ret;
+    if f.is_static || f.body.is_some() || f.return_conflict.is_some() || old == ret {
+        return;
+    }
+    // Struct tags in different units can denote the same type. Integer
+    // results also have to agree on their extension and boolean range.
+    if p.may_be_compatible_strict(old, ret, 0)
+        && p.is_signed(old) == p.is_signed(ret)
+        && (p.unqual(old) == BOOL) == (p.unqual(ret) == BOOL)
+    {
+        return;
+    }
+    let describe = |ty, at: Loc| {
+        let file = p.files.get(at.file as usize).map_or("?", String::as_str);
+        format!("{file}:{} returns {}", at.line, p.type_name(ty))
+    };
+    let mut declarations = [describe(old, f.loc), describe(ret, loc)];
+    declarations.sort();
+    p.funcs[id as usize].return_conflict = Some(format!(
+        "conflicting return types for {} ({} and {})",
+        f.name, declarations[0], declarations[1]
+    ));
 }
 
 pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -> Result<(), CError> {
@@ -2750,6 +2783,7 @@ impl<'a> Parser<'a> {
         let seen = ft.clone();
         let id = match existing {
             Some(id) => {
+                check_declared_return(self.prog, id, ft.ret, loc);
                 let f = &mut self.prog.funcs[id as usize];
                 if let Some(l) = label {
                     f.name = l.clone();
@@ -3393,6 +3427,9 @@ impl<'a> Parser<'a> {
         if self.prog.funcs[id as usize].body.is_some() {
             return err(d.loc, format!("redefinition of {}", self.prog.funcs[id as usize].name));
         }
+        // This definition supplies the return type even if earlier
+        // declarations disagreed (see `check_declared_return`).
+        self.prog.funcs[id as usize].return_conflict = None;
         self.prog.funcs[id as usize].variadic_def = ft.variadic;
         self.locals = Vec::new();
         self.auto_filled.clear();
