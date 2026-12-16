@@ -202,7 +202,9 @@ fn link_freestanding(src: &Path, entry: &str) -> Option<PathBuf> {
     toolchain::run_or_skip(
         Command::new(GCC[0])
             .args(["-mcpu=cortex-m3", "-mthumb", "-Os", "-ffreestanding", "-nostdlib"])
-            .arg(format!("-Wl,-e,{entry}"))
+            // Align .text to 64 KiB so linkers with 64 KiB pages keep the
+            // ELF headers out of the executable segment we check for coverage.
+            .arg(format!("-Wl,-e,{entry},-Ttext=0x10000"))
             .arg(src)
             .arg("-o")
             .arg(&elf),
