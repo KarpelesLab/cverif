@@ -203,6 +203,190 @@ fn a_later_escape_does_not_cover_an_earlier_read() {
     }
 }
 
+/// Hand-written call targets keep these second-return tests independent of a
+/// particular compiler, including where the binary deliberately loses a store.
+fn member_run(src: &str, words: &[u16]) -> Report {
+    let bytes: Vec<u8> = words.iter().copied().flat_map(u16::to_le_bytes).collect();
+    let mut image = Image::from_raw(&bytes, 0x10000, "00010000 T run_once").unwrap();
+    for (addr, name) in [(0x10100, "save"), (0x10104, "work"), (0x10108, "report")] {
+        image.externals.insert(addr, name.into());
+    }
+    let prog = cverif::c::parse_text("slot.c", src, &cverif::c::Options::for_image(&image)).unwrap();
+    verify(&prog, &image, &Options::default())
+}
+
+/// #174. GCC 16 for Cortex-M0 at -Os generates exactly this code for
+/// both the single-field object and a standalone volatile word.
+#[test]
+fn volatile_member_across_a_second_return() {
+    let src = "struct box { volatile unsigned value; };
+        unsigned save(unsigned *) __attribute__((returns_twice));
+        void work(void);
+        void report(unsigned);
+        void run_once(void) {
+            unsigned state[4];
+            volatile struct box local;
+            local.value = 0;
+            if (save(state) == 0) {
+                local.value = 7;
+                work();
+            }
+            report(local.value);
+        }";
+    let words = [
+        0xb57f, 0x2300, 0xa802, 0x9301, // save registers, r0 = sp+8, [sp+4] = 0
+        0xf000, 0xf87a, 0x2800, 0xd004, // bl save; cmp r0, #0; beq first
+        0x9801, 0xf000, 0xf879, // ldr r0, [sp, #4]; bl report
+        0xb007, 0xbd00, // add sp, #28; pop {pc}
+        0x2307, 0x9301, 0xf000, 0xf871, 0xe7f5, // first: [sp+4] = 7; bl work; b reload
+    ];
+    for variant in [
+        src.to_owned(),
+        src.replace("volatile struct box local", "struct box local"),
+        src.replace("volatile unsigned value", "unsigned value"),
+        src.replace("volatile struct box local", "volatile unsigned current")
+            .replace("local.value", "current"),
+    ] {
+        let r = member_run(&variant, &words);
+        assert_eq!(*status(&r, "run_once"), Status::Proved, "{variant}\n{}", describe(&r));
+        assert_eq!(r.funcs[0].paths, 2);
+        assert_eq!(r.bin, (36, 36));
+    }
+    // Aliases of any part of the containing object, and unions (even
+    // flattened anonymous ones), cannot use this direct member model.
+    for variant in [
+        src.replace("struct box", "union box"),
+        src.replace(
+            "struct box {",
+            "struct __attribute__((packed)) box { unsigned char prefix;",
+        ),
+        src.replace(
+            "volatile unsigned value;",
+            "union { volatile unsigned value; unsigned other; };",
+        ),
+        src.replace("work();", "(void)&local.value; work();"),
+    ] {
+        let r = member_run(&variant, &words);
+        assert!(
+            matches!(status(&r, "run_once"), Status::Inconclusive(_)),
+            "{variant}\n{}",
+            describe(&r)
+        );
+    }
+}
+
+/// A value stored just before the call must be present in the right slot
+/// even if the ordinary return never reads it. The handler must load it.
+#[test]
+fn second_return_checks_member_stores_and_loads() {
+    let src = "struct inner { volatile unsigned value; };
+        struct box { unsigned prefix; struct inner counter; };
+        unsigned save(void) __attribute__((returns_twice));
+        void work(void);
+        unsigned run_once(void) {
+            struct box local;
+            local.counter.value = 1;
+            if (save()) return local.counter.value;
+            local.counter.value = 7;
+            work();
+            return 0;
+        }";
+    for (store, read) in [(0x9300, 0x9800), (0x9301, 0x9800), (0x9300, 0x2001)] {
+        let words = [
+            0xb510, 0xb082, 0x2301, 0x9300, // push {r4, lr}; sub sp, #8; [sp] = 1
+            0xf000, 0xf87a, 0x2800, 0xd105, // bl save; cmp r0, #0; bne handler
+            0x2307, store, 0xf000, 0xf876, // [sp] = 7 (or [sp+4]); bl work
+            0x2000, 0xe000, // movs r0, #0; b done
+            read,   // handler: ldr r0, [sp] (or movs r0, #1)
+            0xb002, 0xbd10, // done: add sp, #8; pop {r4, pc}
+        ];
+        let r = member_run(src, &words);
+        let s = status(&r, "run_once");
+        if store == 0x9301 {
+            assert!(
+                matches!(s, Status::Inconclusive(d) if d.contains("work") && d.contains("local+4")),
+                "{}",
+                describe(&r)
+            );
+        } else if read == 0x2001 {
+            assert!(matches!(s, Status::Mismatch(_)), "{}", describe(&r));
+            // A bit-field has no independent slot. The old value in a
+            // register must still fail, even with no stack read to check.
+            let r = member_run(&src.replace("unsigned value;", "unsigned value:8;"), &words);
+            assert!(
+                matches!(status(&r, "run_once"), Status::Inconclusive(_)),
+                "{}",
+                describe(&r)
+            );
+        } else {
+            assert_eq!(*s, Status::Proved, "{}", describe(&r));
+        }
+    }
+    // The right value in a slot that work can overwrite through a
+    // different local is no guarantee about the value at the jump.
+    let src = src
+        .replace("void work(void);", "void work(unsigned *);")
+        .replace("work();", "unsigned out; work(&out);");
+    for (arg, overlap) in [(0xa801, false), (0x4668, true)] {
+        let words = [
+            0xb510, 0xb082, 0x2301, 0x9300, 0xf000, 0xf87a, 0x2800, 0xd106, 0x2307, 0x9300, arg, 0xf000,
+            0xf875, // work(sp+4) or work(sp)
+            0x2000, 0xe000, 0x9800, 0xb002, 0xbd10,
+        ];
+        let r = member_run(&src, &words);
+        let s = status(&r, "run_once");
+        if overlap {
+            assert!(
+                matches!(s, Status::Inconclusive(d) if d.contains("work") && d.contains("reach")),
+                "{}",
+                describe(&r)
+            );
+        } else {
+            assert_eq!(*s, Status::Proved, "{}", describe(&r));
+        }
+    }
+}
+
+/// Each field has its own size, offset and unknown. A pop spans the two
+/// smaller ones and one padding byte that must still be checked.
+#[test]
+fn second_return_keeps_narrow_members_separate() {
+    let src = "struct inner { unsigned char a; unsigned short b; };
+        struct outer { unsigned n; struct inner counters; };
+        unsigned save(void) __attribute__((returns_twice));
+        void work(void);
+        unsigned run_once(void) {
+            volatile struct outer local;
+            local.n = 1;
+            local.counters.a = 2;
+            local.counters.b = 3;
+            if (save()) return local.n + local.counters.a * 2 + local.counters.b * 4;
+            local.n += 5;
+            local.counters.a++;
+            local.counters.b = 11;
+            work();
+            return 0;
+        }";
+    let mut words = [
+        0xb513, 0x2301, 0x466a, 0x9300, // push {r0, r1, r4, lr}; [sp] = 1
+        0x18db, 0x7113, 0x3301, 0x80d3, // [sp+4] = 2 (byte); [sp+6] = 3 (halfword)
+        0xf000, 0xf876, 0x1e04, 0x466b, 0x9a00, 0xd007, // save; r4 = r0; r3 = sp; load n; beq first
+        0x88dc, 0x791b, 0x00a4, 0x005b, 0x18e4, 0x18a4, // r4 = 4*b + 2*a + n
+        0x0020, 0xbd16, // done: r0 = r4; pop {r1, r2, r4, pc}
+        0x3205, 0x9200, 0x791a, 0x3201, 0x711a, // first: n += 5; ++a
+        0x220b, 0x80da, 0xbf00, 0xf000, 0xf862, 0xe7f2, // b = 11; nop; bl work; b done
+    ];
+    let r = member_run(src, &words);
+    assert_eq!(*status(&r, "run_once"), Status::Proved, "{}", describe(&r));
+    words[29] = 0x715a; // strb r2, [r3, #5] (clobber the padding)
+    let r = member_run(src, &words);
+    assert!(
+        matches!(status(&r, "run_once"), Status::Inconclusive(d) if d.contains("offset -11")),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// Protected calls: the right binary is proved, and no binary with one change is.  `counted`
 /// keeps a volatile local across the jump back, which the comparison of the first return
 /// cannot vouch for: it is proved only where the value at the second return is modelled (the

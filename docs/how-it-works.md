@@ -2219,8 +2219,17 @@ address of a local later cannot justify an earlier read of the same slot.
 For a local such as a `volatile` counter, cverif can also prove that a
 particular slot holds the local's current value at every call that can jump
 back. It then gives both the local and the slot the same unknown value on
-the second return. A volatile local whose last stored value is needed but
-cannot be tracked this way makes the result `INCONCLUSIVE`.
+the second return. This also works for direct accesses to volatile scalar
+members of local structs, including nested members. The qualifier can be
+on the member or on its containing struct. Each naturally aligned member
+of one, two or four bytes needs a separate frame slot that the callee
+cannot reach. A wider load spanning several slots is checked byte by
+byte.
+
+Taking the address of any part of the struct, accessing it as a whole,
+or using overlapping union members rules out this member tracking. A
+volatile local whose last stored value is needed but cannot be tracked
+this way makes the result `INCONCLUSIVE`.
 
 When the call is in a function the compiler inlined (`nlr_push` called from a
 small wrapper), the same argument is made for the function under verification,

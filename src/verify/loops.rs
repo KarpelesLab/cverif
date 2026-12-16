@@ -6437,11 +6437,12 @@ fn build_cut_in(
     // input the path pins).
     for &(i, size, off) in job.rt_map.borrow().iter().flatten() {
         // (locals of the function under verification, the outermost activation)
-        let Some(base) = local_base(ctx, p, &frames[0], i as usize) else {
+        let (local, member) = job.rt_cands.members.place(i);
+        let Some(base) = local_base(ctx, p, &frames[0], local as usize) else {
             continue;
         };
         let place = |l: &Loc, b: T, o: i64| matches!(l.place, Place::Mem { base, off, size: n } if base == b && off == o && n == size);
-        let Some(j) = c_locs.iter().position(|l| place(l, base, 0)) else {
+        let Some(j) = c_locs.iter().position(|l| place(l, base, i64::from(member))) else {
             continue;
         };
         if let Some(l) = m_locs.iter_mut().find(|l| place(l, job.regs[13], off))

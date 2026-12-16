@@ -621,7 +621,7 @@ struct Job<'a> {
     /// function it calls).
     rt_fn: bool,
     /// Its locals that may be worth modelling at such a call (`CExec::rt_cands`).
-    rt_cands: std::rc::Rc<[(u32, u8)]>,
+    rt_cands: RtCandidates,
     /// Where the binary keeps those it models; None until decided (see `rt_probe`).
     rt_map: std::cell::RefCell<Option<RtMap>>,
     /// Routines of the program the binary calls, by address: the caller-saved registers each
@@ -1725,7 +1725,7 @@ struct RtSite {
 }
 
 /// Where the binary keeps the locals of the source whose value at a second return is modelled
-/// (see `RtPath`): (index among the function's locals, size, offset from the entry stack
+/// (see `RtPath`): (source slot, size, offset from the entry stack
 /// pointer).  Decided once per function, before the paths are explored (`rt_probe`).
 type RtMap = Vec<(u32, u8, i64)>;
 
@@ -1809,8 +1809,8 @@ fn record_rt(
                 }
                 (true, None) => p.writes_unknown |= (a.ev as usize) < k,
                 (false, Some(o)) => {
-                    if reader && let Some(cell) = after.read(o, a.size) {
-                        p.reads.push(cell);
+                    if reader {
+                        p.reads.extend(after.read(o, a.size));
                     }
                 }
                 (false, None) => p.reads_unknown |= reader,
@@ -1840,17 +1840,19 @@ struct RtReader {
 }
 
 impl RtReader {
-    /// The path reads the frame cell `off`..`off + size` at the loop head.
-    fn read(&self, off: i64, size: u8) -> Option<(i64, u8)> {
-        let end = off + size as i64;
-        let covered = |r: &(i64, i64)| off >= r.0 && end <= r.1;
-        let modelled = self.modelled.iter().any(|&(d, n)| off >= d && end <= d + n as i64);
-        (!modelled && !self.written.iter().any(covered) && !self.escaped.iter().any(covered)).then_some((off, size))
+    /// A word load (including a pop) can span several narrow members and
+    /// padding. Check every byte not already accounted for on this path.
+    fn read(&self, off: i64, size: u8) -> impl Iterator<Item = (i64, u8)> + '_ {
+        (off..off + i64::from(size)).filter_map(|at| {
+            let covered = |r: &(i64, i64)| at >= r.0 && at < r.1;
+            let modelled = self.modelled.iter().any(|&(d, n)| at >= d && at < d + i64::from(n));
+            (!modelled && !self.written.iter().any(covered) && !self.escaped.iter().any(covered)).then_some((at, 1))
+        })
     }
 
     /// Record the reads of the frame cells a relation constrains at the loop head.
     fn record(&self, job: &Job, cells: &[(i64, u8)]) {
-        let reads: Vec<(i64, u8)> = cells.iter().filter_map(|&(o, n)| self.read(o, n)).collect();
+        let reads: Vec<(i64, u8)> = cells.iter().flat_map(|&(o, n)| self.read(o, n)).collect();
         if !reads.is_empty() {
             job.rt.borrow_mut().push(RtPath {
                 site: self.site,
@@ -1920,12 +1922,13 @@ fn rt_find(ctx: &mut Ctx, job: &Job, m: &Machine, locals: &[crate::c::exec::RtLo
         }
     }
     let mut found: Vec<(u32, u8, i64)> = Vec::new();
-    let mut claimed: Vec<i64> = Vec::new();
+    let mut claimed: Vec<(i64, u8)> = Vec::new();
     for &(i, size, old, _) in locals {
         if loops::may_point_private(ctx, old) {
             continue;
         }
-        let volatile = f.locals.get(i as usize).is_some_and(|l| job.prog.is_volatile(l.ty));
+        // Additional slots following the locals are volatile members.
+        let volatile = f.locals.get(i as usize).is_none_or(|l| job.prog.is_volatile(l.ty));
         let mut hits = Vec::new();
         for &(o, n) in &cells {
             if n != size {
@@ -1941,12 +1944,15 @@ fn rt_find(ctx: &mut Ctx, job: &Job, m: &Machine, locals: &[crate::c::exec::RtLo
             }
         }
         if let [o] = hits[..] {
-            if claimed.contains(&o) {
-                found.retain(|f| f.2 != o);
+            // A word and a narrower cell starting inside it cannot hold
+            // two independent unknowns on the second return.
+            let overlaps = |d: i64, n: u8| d < o + i64::from(size) && o < d + i64::from(n);
+            if claimed.iter().any(|&(d, n)| overlaps(d, n)) {
+                found.retain(|&(_, n, d)| !overlaps(d, n));
             } else {
                 found.push((i, size, o));
             }
-            claimed.push(o);
+            claimed.push((o, size));
         }
     }
     found
@@ -2013,10 +2019,38 @@ fn rt_check(ctx: &mut Ctx, job: &Job, m: &Machine, map: &RtMap, vals: &[(u32, T)
         let eq = ctx.tm.eq(cell, v);
         if loops::may_point_private(ctx, v) || cell != v && !ctx.implied(eq) {
             let f = &job.prog.funcs[job.fid as usize];
-            let name = f.locals.get(i as usize).map_or("?", |l| &*l.name);
+            let name = job.rt_cands.members.name(f, i);
             return Err(Stop::Inconclusive(format!(
                 "a call may return a second time, and at {what} the binary's frame at offset {off} from the entry stack pointer may not hold the value of `{name}`, which the model of that return assumes"
             )));
+        }
+    }
+    Ok(())
+}
+
+/// A callee can change a slot it can reach before jumping back, even if it
+/// held the right value on entry. Check after matching the call, when the
+/// reachable objects have been placed in the frame.
+fn rt_private(ctx: &mut Ctx, job: &Job, map: &RtMap, esc: &Escapes, ev: &Event) -> R<()> {
+    for &(_, size, off) in map {
+        for obj in &ev.escaped {
+            let separate = if let Some(&(_, d, n)) = esc.map.get(&obj.base) {
+                d >= off + i64::from(size) || off >= d + i64::from(n)
+            } else if let Some(&(b, n)) = esc.dynamic.get(&obj.base) {
+                let pos = ctx.tm.konst(32, (FRAME_SPAN as i64 + off) as u64);
+                let len = ctx.tm.konst(32, u64::from(size));
+                let other = frame_pos(ctx, job, b);
+                let ok = apart(ctx, pos, len, other, n);
+                ctx.implied(ok)
+            } else {
+                false
+            };
+            if !separate {
+                return Err(Stop::Inconclusive(format!(
+                    "a call may return a second time, and {} can reach the modelled frame slot at offset {off}",
+                    ev.name
+                )));
+            }
         }
     }
     Ok(())
@@ -6483,6 +6517,12 @@ fn machine_value(ctx: &mut Ctx, image: &Image, entry: u32, args: &[T], count: &s
     Ok(r0)
 }
 
+#[derive(Default)]
+struct RtCandidates {
+    slots: std::rc::Rc<[(u32, u8)]>,
+    members: crate::c::exec::RtMembers,
+}
+
 /// Does the source of function `fid` (or of a function it calls that is followed rather than
 /// compared as a call, to any depth) mention a function that may return twice?  And, if the
 /// function mentions one itself, which of its own locals are candidates for the model of the
@@ -6491,7 +6531,7 @@ fn machine_value(ctx: &mut Ctx, image: &Image, entry: u32, args: &[T], count: &s
 /// its declaration has that value at the second return as at the first).  (A call compared as
 /// a call runs the callee's activation to its end: a jump back into it afterwards is
 /// undefined, so what it calls does not return twice into this function.)
-fn rt_locals_of(p: &Program, fid: u32, opaque: &[bool]) -> (bool, std::rc::Rc<[(u32, u8)]>) {
+fn rt_locals_of(p: &Program, fid: u32, opaque: &[bool]) -> (bool, RtCandidates) {
     use crate::c::ast::{EK, Expr, OpKind, Term};
     fn walk(e: &Expr, names: &mut Vec<u32>, assigned: &mut HashSet<u32>) {
         match &e.kind {
@@ -6545,8 +6585,11 @@ fn rt_locals_of(p: &Program, fid: u32, opaque: &[bool]) -> (bool, std::rc::Rc<[(
             }
         }
     }
+    if !own {
+        return (any, RtCandidates::default());
+    }
     let f = &p.funcs[fid as usize];
-    let cands: Vec<(u32, u8)> = (f.locals.iter().enumerate())
+    let mut cands: Vec<(u32, u8)> = (f.locals.iter().enumerate())
         .filter_map(|(i, l)| {
             let size = p.size_of(l.ty)?;
             (p.is_scalar(l.ty)
@@ -6555,7 +6598,14 @@ fn rt_locals_of(p: &Program, fid: u32, opaque: &[bool]) -> (bool, std::rc::Rc<[(
             .then_some((i as u32, size as u8))
         })
         .collect();
-    (any, if own { cands.into() } else { std::rc::Rc::from([]) })
+    let members = crate::c::exec::RtMembers::collect(p, f, &mut cands);
+    (
+        any,
+        RtCandidates {
+            slots: cands.into(),
+            members,
+        },
+    )
 }
 
 /// Decide where the binary keeps the candidate locals at a call that may return twice (see
@@ -6564,7 +6614,7 @@ fn rt_locals_of(p: &Program, fid: u32, opaque: &[bool]) -> (bool, std::rc::Rc<[(
 /// by these paths.  A wrong choice costs a proof, never soundness: every call after such a
 /// call must find each modelled local in its cell (`rt_check`).
 fn rt_probe(ctx: &mut Ctx, job: &Job, pre: &[T]) {
-    if !job.rt_fn || job.rt_cands.is_empty() {
+    if !job.rt_fn || job.rt_cands.slots.is_empty() {
         return;
     }
     let saved = ctx.limits.max_depth;
@@ -6588,14 +6638,16 @@ fn rt_probe(ctx: &mut Ctx, job: &Job, pre: &[T]) {
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         let f = &job.prog.funcs[job.fid as usize];
         let show = |list: &[(u32, u8)]| -> Vec<String> {
-            (list.iter())
-                .map(|&(i, _)| f.locals[i as usize].name.to_string())
-                .collect()
+            (list.iter()).map(|&(i, _)| job.rt_cands.members.name(f, i)).collect()
         };
         let map: Vec<String> = (job.rt_map.borrow().iter().flatten())
-            .map(|&(i, _, o)| format!("{} at {o}", f.locals[i as usize].name))
+            .map(|&(i, _, o)| format!("{} at {o}", job.rt_cands.members.name(f, i)))
             .collect();
-        eprintln!("returns twice: candidates {:?}, placed {:?}", show(&job.rt_cands), map);
+        eprintln!(
+            "returns twice: candidates {:?}, placed {:?}",
+            show(&job.rt_cands.slots),
+            map
+        );
     }
     job.rt.borrow_mut().clear();
     job.rt_volatile.borrow_mut().clear();
@@ -6960,7 +7012,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         .map_or(0, |i| 1 + ((i.c_block as u64) << 32 | u64::from(i.m_pc)));
     let rt_map: RtMap = job.rt_map.borrow().clone().unwrap_or_default();
     if job.rt_fn {
-        cx.rt_cands = job.rt_cands.clone();
+        cx.rt_cands = job.rt_cands.slots.clone();
+        cx.rt_members = job.rt_cands.members.clone();
         cx.rt_model = rt_map.iter().map(|x| (x.0, x.1)).collect();
         cx.rt_watch_all = ctl.init.is_some();
         cx.rt_probe = ctl.probe;
@@ -8247,7 +8300,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         .1;
                     prove_eq(ctx, want, got, &format!("target of call #{} through a pointer", k + 1))?;
                 }
-                if let Some((_, vals)) = cx.rt_snaps.iter().find(|s| s.0 == k) {
+                let rt_snap = cx.rt_snaps.iter().find(|s| s.0 == k);
+                if let Some((_, vals)) = rt_snap {
                     rt_check(ctx, job, &m, &rt_map, vals, &format!("call #{} to {name}", k + 1))?;
                 }
                 // The locals the source lists at a call that may return twice: where the binary
@@ -8274,6 +8328,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     }
                 }
                 match_call(ctx, job, &cx, &mut esc, &mut m, ev, k)?;
+                if rt_snap.is_some() || !rt_modelled.is_empty() {
+                    rt_private(ctx, job, &rt_map, &esc, ev)?;
+                }
                 // (A call the source gave a meaning of the library rests on the code it
                 // reaches: the source gives none where there is none, see
                 // `CEnv::library_here`.)

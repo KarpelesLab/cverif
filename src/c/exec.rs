@@ -4408,8 +4408,113 @@ pub(crate) fn covers(ctx: &mut Ctx, plain: &[(T, u32, bool)], addr: T, size: u32
 /// Bounds of the object an lvalue belongs to: (base address, size in bytes).
 type Bounds = Option<(T, u32)>;
 
-/// A local of the function under verification at a call that may return twice: (index among
-/// the function's locals, size in bytes, value at the call, value after the return).
+/// Slot numbers below `first` are the function's own local indices. The remaining
+/// numbers name individual volatile scalar members, even at offset zero. Keep
+/// them distinct both from their enclosing object and from each other.
+#[derive(Clone, Default)]
+pub(crate) struct RtMembers {
+    first: u32,
+    fields: std::rc::Rc<[(u32, u32)]>,
+}
+
+impl RtMembers {
+    /// A direct scalar member of a local structure. A union (including an
+    /// anonymous one flattened by the parser) can have overlapping members.
+    fn member(p: &Program, mut lv: &Expr) -> Option<(u32, u32)> {
+        if !matches!(lv.kind, EK::Member(..)) || !p.is_scalar(lv.ty) {
+            return None;
+        }
+        let size = p.size_of(lv.ty)?;
+        let mut off = 0u32;
+        while let EK::Member(base, at) = &lv.kind {
+            let Type::Record(r) = *p.ty(base.ty) else { return None };
+            let r = &p.records[r as usize];
+            if r.is_union || r.anon.iter().any(|a| a.union) {
+                return None;
+            }
+            off = off.checked_add(*at)?;
+            lv = base;
+        }
+        let EK::Local(i) = lv.kind else { return None };
+        if p.align_of(lv.ty) < size || !off.is_multiple_of(size) || off.checked_add(size)? > p.size_of(lv.ty)? {
+            return None;
+        }
+        Some((i, off))
+    }
+
+    /// Add members only for objects used exclusively through direct scalar
+    /// member accesses. In particular, taking the address of *any* part of the
+    /// object excludes all of it, even if it only escapes after the first return.
+    pub(crate) fn collect(p: &Program, f: &Func, cands: &mut Vec<(u32, u8)>) -> Self {
+        fn walk(p: &Program, e: &Expr, fields: &mut Vec<((u32, u32), u8)>, other: &mut HashSet<u32>) {
+            if let EK::Load(lv) | EK::Assign(lv, _) | EK::AssignOp(lv, ..) = &e.kind
+                && let Some(place) = RtMembers::member(p, lv)
+            {
+                if p.is_volatile(lv.ty)
+                    && let Some(n @ (1 | 2 | 4)) = p.size_of(lv.ty)
+                {
+                    fields.push((place, n as u8));
+                }
+                if let EK::Assign(_, rhs) | EK::AssignOp(_, rhs, _) = &e.kind {
+                    walk(p, rhs, fields, other);
+                }
+                return;
+            }
+            if let EK::Local(i) = e.kind {
+                other.insert(i);
+            }
+            for c in e.children() {
+                walk(p, c, fields, other);
+            }
+        }
+        let mut fields = Vec::new();
+        let mut other = HashSet::new();
+        for e in f.body.iter().flat_map(Body::exprs) {
+            walk(p, e, &mut fields, &mut other);
+        }
+        fields.retain(|&((i, _), _)| !other.contains(&i));
+        fields.sort_unstable();
+        fields.dedup();
+        let first = f.locals.len() as u32;
+        let mut places = Vec::new();
+        for (place, size) in fields {
+            cands.push((first + places.len() as u32, size));
+            places.push(place);
+        }
+        Self {
+            first,
+            fields: places.into(),
+        }
+    }
+
+    /// A slot's source local and byte offset into that local.
+    pub(crate) fn place(&self, slot: u32) -> (u32, u32) {
+        slot.checked_sub(self.first)
+            .and_then(|j| self.fields.get(j as usize).copied())
+            .unwrap_or((slot, 0))
+    }
+
+    fn slot(&self, p: &Program, lv: &Expr) -> Option<u32> {
+        if let EK::Local(i) = lv.kind {
+            return Some(i);
+        }
+        let place = Self::member(p, lv)?;
+        self.fields.binary_search(&place).ok().map(|j| self.first + j as u32)
+    }
+
+    pub(crate) fn name(&self, f: &Func, slot: u32) -> String {
+        let (i, off) = self.place(slot);
+        let name = f.locals.get(i as usize).map_or("?", |l| &*l.name);
+        if i == slot {
+            name.to_string()
+        } else {
+            format!("{name}+{off}")
+        }
+    }
+}
+
+/// A local of the function under verification at a call that may return twice:
+/// (slot, size in bytes, value at the call, value after the return).
 pub type RtLocal = (u32, u8, T, T);
 
 /// Bits of `CExec::divides`.
@@ -4456,18 +4561,16 @@ pub struct CExec<'a> {
     rt_open: Vec<(usize, usize)>,
     /// After such a call the path reads (`false`) or writes (`true`) a volatile local.
     /// Unlike other locals it has, after the second return, the value last stored: not the
-    /// one of the first return.  The local is named by its index among the locals of the
-    /// function under verification when the path models its value at the second return (see
-    /// `rt_model`), None otherwise.
+    /// one of the first return. Some(slot) if modelled (see `rt_model`), None otherwise.
     pub rt_volatile: Vec<(Option<u32>, bool)>,
     /// Locals of the function under verification whose value at a second return is the value
     /// they have when the later call jumps back, on both sides (see `verify::RtPath`):
-    /// (index among the function's locals, size in bytes).  Set by the verifier before the
-    /// path runs.
+    /// (slot, size in bytes). Set by the verifier before the path runs.
     pub rt_model: std::rc::Rc<[(u32, u8)]>,
     /// Locals that may be worth modelling so (volatile, or assigned somewhere besides their
     /// declaration): their values are recorded at the calls that may return twice.
     pub rt_cands: std::rc::Rc<[(u32, u8)]>,
+    pub(crate) rt_members: RtMembers,
     /// The values of the modelled locals are recorded at every call, not only after a call
     /// that may return twice on this path: the path starts inside a loop, after such a call
     /// made in an earlier iteration.
@@ -5401,6 +5504,7 @@ impl<'a> CExec<'a> {
             rt_volatile: Vec::new(),
             rt_model: std::rc::Rc::from([]),
             rt_cands: std::rc::Rc::from([]),
+            rt_members: RtMembers::default(),
             rt_watch_all: false,
             rt_seen: false,
             divides: 0,
@@ -6314,6 +6418,8 @@ impl<'a> CExec<'a> {
     /// pointer can point to a bit-field, so it is recorded as a character member (another
     /// scalar access overlaps it only if the structure has an addressable member of that type).
     fn note_bits(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, bit: u8, width: u8, store: bool) -> R<()> {
+        // A private volatile bit-field is not a separately modelled slot.
+        self.note_rt_volatile(lv, store);
         let size = (bit as u32 + width as u32).div_ceil(8);
         self.note_access(ctx, (addr, size), (access_base(lv), access_offset(lv)), UCHAR, store)
     }
@@ -6567,10 +6673,10 @@ impl<'a> CExec<'a> {
             // (Modelled only where every such call on the path was made by the function
             // under verification, whose locals the model covers.)
             let own = self.frames.len() == 1 && self.rt_ended.is_empty() && self.rt_open.iter().all(|o| o.1 == 1);
-            let local = match lv.kind {
-                EK::Local(i) if own && self.rt_model.iter().any(|m| m.0 == i) => Some(i),
-                _ => None,
-            };
+            let local = self
+                .rt_members
+                .slot(self.prog(), lv)
+                .filter(|&i| own && self.rt_model.iter().any(|m| m.0 == i));
             if !self.rt_volatile.contains(&(local, write)) {
                 self.rt_volatile.push((local, write));
             }
@@ -6593,18 +6699,20 @@ impl<'a> CExec<'a> {
         let Some(frame) = self.frames.first() else {
             return Vec::new();
         };
-        let bases: Vec<(u32, u8, T)> = (which.iter())
-            .filter_map(|&(i, size)| Some((i, size, *frame.locals.get(i as usize)?)))
-            .filter(|(_, _, b)| !self.escaped.contains(b) && !self.mem.exposed.iter().any(|e| e.base == *b))
-            .collect();
         let env = self.env;
         let epoch = self.mem.epoch;
         let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
-        bases
-            .into_iter()
-            .map(|(i, size, b)| {
-                let v = ctx.mem_read(&self.mem, b, size, &mut init);
-                (i, size, ctx.indet_read(v))
+        which
+            .iter()
+            .filter_map(|&(i, size)| {
+                let (local, off) = self.rt_members.place(i);
+                let &base = frame.locals.get(local as usize)?;
+                if self.escaped.contains(&base) || self.mem.exposed.iter().any(|e| e.base == base) {
+                    return None;
+                }
+                let a = ctx.tm.add_const(base, u64::from(off));
+                let v = ctx.mem_read(&self.mem, a, size, &mut init);
+                Some((i, size, ctx.indet_read(v)))
             })
             .collect()
     }
@@ -8122,6 +8230,7 @@ impl<'a> CExec<'a> {
                         return Ok(if *post { old } else { nv });
                     }
                     let addr = ctx.tm.add_const(addr, *off as u64);
+                    self.note_rt_volatile(lv, false);
                     self.note_bits(ctx, lv, addr, *bit, *bw, true)?;
                     let old = self.bf_read(ctx, addr, bounds, *bit, *bw, e.ty)?;
                     self.prev.push(old);
@@ -10281,7 +10390,9 @@ impl<'a> CExec<'a> {
                         let frame = self.frames[0].locals.clone();
                         for (i, size, old) in modelled {
                             let u = ctx.event_sym(&format!("rt{k}.{i}"), size * 8);
-                            ctx.mem_write(&mut self.mem, frame[i as usize], size, u);
+                            let (local, off) = self.rt_members.place(i);
+                            let a = ctx.tm.add_const(frame[local as usize], u64::from(off));
+                            ctx.mem_write(&mut self.mem, a, size, u);
                             list.retain(|c| c.0 != i);
                             list.push((i, size, old, u));
                         }
@@ -11108,8 +11219,11 @@ impl<'a> CExec<'a> {
             // hold the values the modelled locals have now (see `verify::RtPath`).
             let p = self.prog();
             let f = &p.funcs[self.frames[0].func as usize];
+            // Member slots are always volatile and never marked dirty.
             let model: Vec<(u32, u8)> = (self.rt_model.iter().copied())
-                .filter(|&(i, _)| !self.rt_dirty.contains(&i) || p.is_volatile(f.locals[i as usize].ty))
+                .filter(|&(i, _)| {
+                    !self.rt_dirty.contains(&i) || f.locals.get(i as usize).is_none_or(|l| p.is_volatile(l.ty))
+                })
                 .collect();
             let vals = self.rt_values(ctx, &model);
             self.rt_snaps.push((k, vals.into_iter().map(|v| (v.0, v.2)).collect()));
