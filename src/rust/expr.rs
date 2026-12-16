@@ -1199,7 +1199,7 @@ impl<'a> Parser<'_, 'a> {
                     *c = scan;
                     return self.primitive_item(loc, ty, c, depth);
                 }
-                self.trait_call(c, depth)
+                self.trait_call(c, depth, want)
             }
             "match" => self.match_expr(c, depth),
             _ if labels::starts(*c) => self.named_value(c, depth),
@@ -1475,6 +1475,14 @@ impl<'a> Parser<'_, 'a> {
                                 if let Some((ty, n)) = self.named_constant(&method)? {
                                     return Ok(expr(loc, ty, EK::Const(n)));
                                 }
+                                if self.generics.is_none()
+                                    && let Some(def) = self.names.const_template(&method)?
+                                {
+                                    if c.peek() != "(" {
+                                        c.expect("::")?;
+                                    }
+                                    return self.generic_const_call(loc, &method, &def, c, depth, want);
+                                }
                                 if c.peek() != "(" {
                                     return self.function_item(loc, &method);
                                 }
@@ -1491,9 +1499,7 @@ impl<'a> Parser<'_, 'a> {
                             }
                             return self.construct(loc, ty, c, depth);
                         }
-                        if self.generics.is_none()
-                            && let Some(def) = self.names.const_template(&path)?
-                        {
+                        if let Some(def) = self.const_target(&name, &path)? {
                             return self.generic_const_call(loc, &path, &def, c, depth, want);
                         }
                         if !self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
@@ -1516,8 +1522,7 @@ impl<'a> Parser<'_, 'a> {
                 }
                 let path = self.names.resolve(self.module, &name)?;
                 if c.peek() == "("
-                    && self.generics.is_none()
-                    && let Some(def) = self.names.const_template(&path)?
+                    && let Some(def) = self.const_target(&name, &path)?
                 {
                     return self.generic_const_call(loc, &path, &def, c, depth, want);
                 }

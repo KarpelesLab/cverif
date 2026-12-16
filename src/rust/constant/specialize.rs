@@ -1,4 +1,4 @@
-//! Instantiate a free const function in its declaring crate. Keep these
+//! Instantiate a const function in its declaring crate. Keep these
 //! calls separate from runtime monomorphizations and linker symbols.
 use super::*;
 
@@ -14,6 +14,8 @@ struct SavedToken {
 #[derive(Clone)]
 pub(in crate::rust) struct Template {
     pub(super) scope: Scope,
+    pub(super) owner: Option<TypeId>,
+    pub(super) bindings: Vec<(String, generic::Argument)>,
     module: String,
     loc: Loc,
     c_abi: bool,
@@ -36,6 +38,8 @@ impl Template {
             .collect();
         Self {
             scope: Scope::default(),
+            owner: None,
+            bindings: Vec::new(),
             module: module.into(),
             loc,
             c_abi,
@@ -77,6 +81,22 @@ fn defining_scope(names: &Names, scope: &Scope) -> Result<Names> {
 }
 
 impl<'a> Parser<'_, 'a> {
+    pub(in crate::rust) fn const_target(&self, spelling: &str, path: &str) -> Result<Option<Arc<Template>>> {
+        if self.generics.is_some() {
+            return Ok(None);
+        }
+        let def = self.names.const_template(path)?;
+        if def.as_ref().is_some_and(|d| d.owner.is_some())
+            && self
+                .names
+                .associated_path(self.module, spelling, path.into(), associated::Kind::Value)?
+                != path
+        {
+            return Err("unresolved Rust generic associated function".into());
+        }
+        Ok(def)
+    }
+
     pub(in crate::rust) fn generic_const_call(
         &mut self,
         loc: Loc,
@@ -123,7 +143,18 @@ impl<'a> Parser<'_, 'a> {
         let ft = if let Some(f) = root.const_functions.get(&key) {
             f.ty.clone()
         } else {
-            let mut scoped = def.bind_const(&defining_scope(root, &source.scope)?, &args)?;
+            let mut base = defining_scope(root, &source.scope)?;
+            // The impl and function introduce separate lists of parameters.
+            // A concrete owner determines the former before call inference.
+            if !source.bindings.is_empty() {
+                base = generic::bind(
+                    &base,
+                    &source.module,
+                    source.bindings.iter().map(|(name, arg)| (name.as_str(), arg)),
+                )?;
+            }
+            let mut scoped = def.bind_const(&base, &args)?;
+            scoped.current_impl = source.owner;
             let mut functions = Functions::default();
             functions.signatures.push(Source {
                 module: def.module,

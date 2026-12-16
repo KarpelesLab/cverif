@@ -100,7 +100,7 @@ fn const_fn_uses_defining_scope_and_propagates_core_assumptions() {
 
 #[test]
 fn rustc_computes_the_same_constants() {
-    rust_source::check_fixture_with("rust_const_fn", 18, |image| {
+    rust_source::check_fixture_with("rust_const_fn", 19, |image| {
         let src = include_str!("corpus/rust_const_fn.rs")
             .replace("gcd(84, 36)", "gcd(81, 36)")
             .replace("gcd(18, 27)", "gcd(18, 30)")
@@ -519,5 +519,44 @@ fn generic_block_items_keep_their_own_scope_when_called_from_a_nested_block() {
         src.replace("const { add::<2>(1) }", "add::<2>(1)"),
     ] {
         assert!(matches!(result(&changed, 31), Status::Unsupported(_)), "{changed}");
+    }
+}
+
+#[test]
+fn generic_inherent_const_functions_keep_owner_and_call_arguments_separate() {
+    let src = r#"
+        struct Table<const N:usize>;
+        impl<const N:usize> Table<N> {
+            const BASE:usize=N*2;
+            const fn size<T, const K:usize>()->usize {
+                Self::count::<K>() * core::mem::size_of::<T>()
+            }
+            const fn count<const K:usize>()->usize { Self::BASE + K }
+            const fn id<T: Copy>(x:T)->T { x }
+        }
+        type Small=Table<2>;
+        const A:usize=Small::size::<u8,1>();
+        const B:usize=Table::<3>::size::<u16,1>();
+        const C:usize=<Small>::size::<u32,2>();
+        #[no_mangle] fn f()->usize {
+            const EXTRA:usize=Table::<5>::id(3usize);
+            A+B+C+EXTRA
+        }
+    "#;
+    assert_eq!(result(src, 46), Status::Proved);
+    for change in [
+        src.replace("Table<2>", "Table<1>"),
+        src.replace("Table::<3>", "Table::<2>"),
+        src.replace("u32,2", "u16,2"),
+        src.replace("Self::BASE + K", "N + K"),
+    ] {
+        assert!(matches!(result(&change, 46), Status::Mismatch(_)), "{change}");
+    }
+    for change in [
+        src.replace("const fn count", "fn count"),
+        src.replace("Self::count::<K>()", "Self::count::<UNKNOWN>()"),
+        src.replace("const fn id", "#[cfg(missing)] const fn id"),
+    ] {
+        assert!(matches!(result(&change, 46), Status::Unsupported(_)), "{change}");
     }
 }

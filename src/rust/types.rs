@@ -540,9 +540,9 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
             // A projection can unlock a type alias used as an impl
             // owner. Discover those items before allowing implicit
             // trait lookup to select a competing default.
-            let count = functions.len();
+            let count = functions.len() + names.const_templates.len();
             let items = associated::collect(names, &krate.decls, &mut seen, &mut functions)?;
-            if !items.is_empty() || count != functions.len() {
+            if !items.is_empty() || count != functions.len() + names.const_templates.len() {
                 associated.extend(items);
                 continue;
             }

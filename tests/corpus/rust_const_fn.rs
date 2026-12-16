@@ -259,3 +259,20 @@ pub extern "C" fn local_generic() -> u32 {
     };
     EARLY + nested + const { crate::offset::<1>(2) }
 }
+
+impl<const N: usize> Buffer<N> {
+    const fn layout<T, const M: usize>() -> usize {
+        Self::entries::<M>() * core::mem::size_of::<T>()
+    }
+
+    const fn entries<const M: usize>() -> usize {
+        N + M + Self::EXTRA
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn generic_inherent() -> usize {
+    const A: usize = Buffer::<4>::layout::<u16, 2>();
+    const B: usize = Small::layout::<u8, 1>();
+    A + B + const { <Small>::layout::<u32, 5>() }
+}

@@ -95,8 +95,19 @@ impl<'a> Functions<'a> {
             return Ok(());
         }
         generic::erase_lifetimes(&mut head);
-        if head.peek() == "<" && d.owner.is_none() && d.export.symbol.is_none() {
-            let template = Template::new(&d.module, head, body, d.loc, c_abi);
+        if head.peek() == "<" && d.interface.is_none() && d.export.symbol.is_none() {
+            // A record parameter needs the original impl's trait bounds.
+            // Only store scalar substitutions until those are available.
+            if d.bindings.iter().any(|(_, arg)| names.types.is_struct(arg.ty)) {
+                return Ok(());
+            }
+            let mut template = Template::new(&d.module, head, body, d.loc, c_abi);
+            template.owner = d.owner;
+            template.bindings = d
+                .bindings
+                .iter()
+                .map(|(p, arg)| (p.param.name.to_owned(), arg.clone()))
+                .collect();
             names.const_templates.insert(path, Arc::new(template));
         } else if head.peek() == "(" {
             self.signatures.push(Source {

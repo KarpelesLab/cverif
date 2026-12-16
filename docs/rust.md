@@ -263,8 +263,11 @@ const SIZE: usize = bytes::<u16, 3>();
 const TAG: u8 = id(7);
 ```
 
-Generic methods and calls requiring unresolved trait dispatch stay
-unsupported in constant expressions.
+Inherent functions without a receiver can also declare their own
+arguments. In `Buffer::<4>::layout::<u16, 2>()`, the impl supplies the
+buffer length and the function receives `u16` and `2`. An impl parameter
+that needs a record's trait bounds, a method taking `self` or a call
+requiring unresolved trait dispatch can prevent constant evaluation.
 
 The verifier evaluates the typed source, including forward calls, local
 variables, assignment, `if`, `while`, `loop`, early returns and recursion.

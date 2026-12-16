@@ -692,9 +692,17 @@ impl Names {
 }
 
 impl<'a> Parser<'_, 'a> {
-    pub(super) fn trait_call(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+    pub(super) fn trait_call(&mut self, c: &mut Cursor<'a>, depth: usize, want: Option<TypeId>) -> Result<Expr> {
         let loc = c.loc();
         let path = c.qualified_item(&self.names, self.module, associated::Kind::Value)?;
+        if self.generics.is_none()
+            && let Some(def) = self.names.const_template(&path)?
+        {
+            if c.peek() != "(" {
+                c.expect("::")?;
+            }
+            return self.generic_const_call(loc, &path, &def, c, depth, want);
+        }
         if let Some((ty, n)) = self.named_constant(&path)? {
             return Ok(expr::expr(loc, ty, EK::Const(n)));
         }
