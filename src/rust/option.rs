@@ -273,6 +273,16 @@ impl<'a> Parser<'_, 'a> {
             ("add" | "sub" | "mul" | "div" | "rem" | "div_euclid" | "rem_euclid", Some(b)) => {
                 args.push(self.resolve(b, ty)?)
             }
+            ("add_signed" | "sub_signed" | "add_unsigned" | "sub_unsigned", Some(b))
+                if self.prog.is_signed(ty) == op.ends_with("_unsigned") =>
+            {
+                let rhs = self.prog.intern(Type::Int {
+                    size: self.prog.bits(ty) / 8,
+                    signed: !self.prog.is_signed(ty),
+                    long: false,
+                });
+                args.push(self.resolve(b, rhs)?);
+            }
             ("shl" | "shr", Some(b)) => args.push(self.resolve(b, UINT)?),
             ("next_multiple_of", Some(b)) if checked && !self.prog.is_signed(ty) => args.push(self.resolve(b, ty)?),
             ("next_power_of_two", None) if checked && !self.prog.is_signed(ty) => {}

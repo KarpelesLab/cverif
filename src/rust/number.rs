@@ -317,6 +317,15 @@ pub(crate) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> Option<(T
         "div" | "rem" | "div_euclid" | "rem_euclid" | "div_ceil" | "saturating_div" => {
             return Some(divide(tm, op, x, args.get(1)?.0, signed));
         }
+        "add_signed" | "sub_signed" | "add_unsigned" | "sub_unsigned" => {
+            // Reinterpreting a high-bit-set rhs with the opposite sign
+            // changes the exact result by 2^w. Exactly one of those two
+            // results fits the receiver, and their low w bits agree.
+            let y = args.get(1)?.0;
+            let r = sum(tm, x, y, signed, op.starts_with("sub"));
+            let high = tm.extract(y, w - 1, 1);
+            return Some((r.value, tm.eq(r.overflow, high)));
+        }
         "add" | "sub" => sum(tm, x, args.get(1)?.0, signed, op == "sub"),
         "mul" => multiply(tm, x, args.get(1)?.0, signed),
         "neg" | "abs" => {
@@ -534,6 +543,29 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_sign_overflow_matches_full_width_arithmetic() {
+        let mut tm = Terms::new();
+        let cases = [0, 1, 2, i64::MAX as u64, 1 << 63, (1 << 63) + 1, u64::MAX - 1, u64::MAX];
+        for x in cases {
+            for y in cases {
+                let (a, b) = (tm.konst(64, x), tm.konst(64, y));
+                let (i, j) = (x as i64, y as i64);
+                let unsigned = |(n, overflow): (i64, bool)| (n as u64, overflow);
+                for (op, signed, (value, overflow)) in [
+                    ("add_signed", false, x.overflowing_add_signed(j)),
+                    ("sub_signed", false, x.overflowing_sub_signed(j)),
+                    ("add_unsigned", true, unsigned(i.overflowing_add_unsigned(y))),
+                    ("sub_unsigned", true, unsigned(i.overflowing_sub_unsigned(y))),
+                ] {
+                    let (v, ok) = checked(&mut tm, op, &[(a, signed), (b, !signed)]).unwrap();
+                    assert_eq!(tm.as_const(v), Some(value), "{x} {op} {y}");
+                    assert_eq!(tm.as_const(ok), Some((!overflow).into()), "{x} {op} {y}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn rounded_division_and_midpoint_boundaries() {

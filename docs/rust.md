@@ -1389,6 +1389,10 @@ requirements.
   includes 128-bit integers. Shifts require a count below the bit width
   and can discard bits of the shifted value. Through 64 bits, the same
   checks apply to `strict_div_euclid` and `strict_rem_euclid`.
+  Unsigned integers can take a signed operand of the same width with
+  `strict_add_signed` and `strict_sub_signed`. Signed integers accept
+  `strict_add_unsigned` and `strict_sub_unsigned`. The corresponding
+  `checked_*` and `overflowing_*` methods also work through 64 bits.
 - Integers, booleans, characters, supported `NonZero` types and their
   `Option` forms support `min`, `max` and `clamp`.
   This includes `core::cmp::min`, `core::cmp::max` and explicit
