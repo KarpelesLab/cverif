@@ -954,17 +954,17 @@ impl<'a> Parser<'_, 'a> {
                 params.eat(",");
             }
             params.done()?;
-            // A direct return of T can constrain an unsuffixed argument,
-            // e.g. `const K: u8 = id(7)`. A cast or another operator
+            // A return of T or [T; N] can constrain an unsuffixed value
+            // and a repeat count. A cast or another operator
             // after the call can change its type, so stop at that boundary.
             // Only constant expressions supply this hint. Runtime calls
             // also need a precise source spelling for the linker.
             if let Some(ty) = want
                 && expr::precedence(c.peek()) == 0
                 && signature.eat("->")
-                && signature.t.len() == 1
                 && inference.prog.types.get(ty as usize).is_some()
-                && inference.prog.is_arith(ty)
+                && (signature.t.len() == 1 && inference.prog.is_arith(ty)
+                    || signature.peek() == "[" && memory::fixed(inference.prog, ty).is_some())
             {
                 inference.infer(signature, Actual { ty, spelling: None })?;
             }

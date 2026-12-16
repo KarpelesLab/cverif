@@ -201,3 +201,49 @@ fn unsupported_array_static_does_not_supply_zeroed_storage() {
     assert!(r.data_unverified.iter().any(|s| s.contains("WORDS")));
     assert!(matches!(r.funcs[0].status, Status::Unsupported(_)));
 }
+
+#[test]
+fn generic_table_builders_infer_element_types_and_lengths() {
+    rust_source::check_fixture_with("rust_const_generic_arrays", 3, |image| {
+        let src = include_str!("corpus/rust_const_generic_arrays.rs");
+        for (input, expected) in [
+            (src.to_owned(), false),
+            (src.replace("fill(5)", "fill(6)").replace("'A'", "'Z'"), true),
+        ] {
+            let p = cverif::rust::parse_text("tables.rs", &input).unwrap();
+            let r = verify(&p, image, &Default::default());
+            assert!(r.data_unverified.is_empty(), "{:?}", r.data_unverified);
+            assert_eq!(r.data_checked, 1);
+            assert_eq!(r.data_issues.iter().any(|s| s.starts_with("MATRIX")), expected);
+            for name in ["indexes", "ordered", "mixed"] {
+                let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+                if expected {
+                    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+                } else {
+                    assert_eq!(f.status, Status::Proved);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn a_mismatched_table_or_bad_index_cannot_supply_an_element() {
+    for (init, index) in [
+        ("fill::<u16,4>(1)", "1"),
+        ("fill::<u8,3>(1)", "1"),
+        ("fill(1u16)", "1"),
+        ("fill(1)", "4"),
+        ("fill(255 + 1)", "1"),
+    ] {
+        let source = format!(
+            r#"
+          const fn fill<T:Copy, const N:usize>(v:T)->[T;N] {{ [v;N] }}
+          const TABLE:[u8;4]={init};
+          const V:u8=TABLE[{index}];
+          #[no_mangle] fn f()->u32 {{ V as u32 }}
+        "#
+        );
+        assert!(matches!(result(&source, 1), Status::Unsupported(_)), "{source}");
+    }
+}

@@ -296,7 +296,10 @@ A constant can hold a fixed array of up to 16,384 scalar elements.
 Initializers include lists, repetitions, byte string copies such as
 `*b"RUST"` and calls to supported `const fn` items. A function can take
 an array by value, update elements of a local copy and return the result.
-Each subscript must be in bounds when evaluated.
+Each subscript must be in bounds when evaluated. For a return type
+`[T; N]`, the declared array type can determine both arguments. For
+example, `const A: [u8; 4] = fill(7);` can use
+`const fn fill<T: Copy, const N: usize>(x: T) -> [T; N] { [x; N] }`.
 
 ```rust
 const fn prefix(mut a: [u16; 4]) -> [u16; 4] {
