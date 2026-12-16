@@ -340,6 +340,12 @@ fn rustc_strict_integer_methods() {
         #[unsafe(no_mangle)] pub fn below(x:i8)->u16{128u16.strict_sub_signed(x as i16)}
         #[unsafe(no_mangle)] pub fn attempt(x:u32,y:i32)->u32{x.checked_add_signed(y).unwrap_or(71)}
         #[unsafe(no_mangle)] pub fn failed(x:i16,y:u16)->bool{x.overflowing_sub_unsigned(y).1}
+        #[unsafe(no_mangle)] pub fn cube(x:i8)->i32{(x as i32).strict_pow(3)}
+        #[unsafe(no_mangle)] pub fn square(x:u8)->u16{(x as u16).strict_pow(2)}
+        #[unsafe(no_mangle)] pub fn parity(x:u32)->i32{(!0i32).strict_pow(x & 7 | 64)}
+        #[unsafe(no_mangle)] pub fn high(x:u8)->u8{x.checked_pow(3).unwrap_or(89)}
+        #[unsafe(no_mangle)] pub fn zero(x:u32)->u32{x.strict_pow(0)}
+        #[unsafe(no_mangle)] pub fn limit()->i8{const MIN:i8=(-2i8).strict_pow(7); MIN}
         #[unsafe(no_mangle)] pub fn wide(x:u64)->u64{(x as u128).strict_add(1).strict_shr(1) as u64}
         #[unsafe(no_mangle)] pub fn signed(x:i64)->i64{(x as i128).strict_abs().strict_div(2) as i64}
         #[unsafe(no_mangle)] pub fn once(mut x:u8)->u32{(x as u32).strict_sub({x=0; x as u32})}
@@ -368,6 +374,10 @@ fn rustc_strict_integer_methods() {
             ("offset", "strict_add_signed", "strict_sub_signed"),
             ("attempt", "unwrap_or(71)", "unwrap_or(70)"),
             ("failed", "overflowing_sub_unsigned", "overflowing_add_unsigned"),
+            ("cube", "strict_pow(3)", "strict_pow(2)"),
+            ("parity", "x & 7 | 64", "x & 6 | 64"),
+            ("high", "unwrap_or(89)", "unwrap_or(90)"),
+            ("limit", "strict_pow(7)", "strict_pow(6)"),
             ("wide", "strict_shr(1)", "strict_shr(2)"),
         ] {
             changed_function_mismatches(&image, src, name, old, new);
@@ -390,6 +400,9 @@ fn strict_methods_always_check_overflow() {
         "x.strict_sub_signed(i32::MIN)",
         "i32::MAX.strict_add_unsigned(x)",
         "i32::MIN.strict_sub_unsigned(x)",
+        "x.strict_pow(2)",
+        "(-2i8).strict_pow(x)",
+        "2u64.strict_pow(u32::MAX)",
         "x.strict_neg()",
         "(x as i32).strict_abs()",
         "x.strict_shl(x)",
@@ -420,6 +433,7 @@ fn rustc_strict_integer_abort_paths() {
         #[unsafe(no_mangle)] pub fn sub_s(x:u32,y:i32)->u32{x.strict_sub_signed(y)}
         #[unsafe(no_mangle)] pub fn add_u(x:i32,y:u32)->i32{x.strict_add_unsigned(y)}
         #[unsafe(no_mangle)] pub fn sub_u(x:i32,y:u32)->i32{x.strict_sub_unsigned(y)}
+        #[unsafe(no_mangle)] pub fn power(x:u8)->u8{x.strict_pow(3)}
         #[unsafe(no_mangle)] pub fn quotient(x:i32)->i32{x.strict_div(-1)}
         #[unsafe(no_mangle)] pub fn rem(x:i32)->i32{x.strict_rem(-1)}
         #[unsafe(no_mangle)] pub fn neg(x:i32)->i32{x.strict_neg()}

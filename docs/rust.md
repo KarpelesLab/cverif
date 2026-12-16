@@ -1393,6 +1393,9 @@ requirements.
   `strict_add_signed` and `strict_sub_signed`. Signed integers accept
   `strict_add_unsigned` and `strict_sub_unsigned`. The corresponding
   `checked_*` and `overflowing_*` methods also work through 64 bits.
+  The verifier supports `strict_pow` and `checked_pow` through 64 bits
+  with a `u32` exponent. A zero exponent gives one, including for a zero base.
+  A variable exponent can produce a loop that exceeds the verifier's path limit.
 - Integers, booleans, characters, supported `NonZero` types and their
   `Option` forms support `min`, `max` and `clamp`.
   This includes `core::cmp::min`, `core::cmp::max` and explicit

@@ -150,6 +150,35 @@ fn multiply(tm: &mut Terms, x: T, y: T, signed: bool) -> Arithmetic {
     }
 }
 
+/// Checked powers need the value only when it fits. For an exponent at
+/// least w, only 0, 1 and signed -1 can fit. Replacing such an exponent by
+/// w + (exp % w) preserves positivity and parity, and still overflows for
+/// every larger magnitude. Thus even a symbolic u32 exponent needs only
+/// log2(w) squarings. Do not use this reduction for wrapping powers.
+fn checked_power(tm: &mut Terms, x: T, exp: T, signed: bool) -> (T, T) {
+    let w = tm.width(x);
+    let width = tm.konst(32, u64::from(w));
+    let large = tm.ule(width, exp);
+    let one = tm.konst(w, 1);
+    let mut value = tm.ite(large, x, one);
+    let mut overflow = tm.fals();
+    for i in (0..w.ilog2() as u8).rev() {
+        // Extend the exponent prefix k to 2k or 2k+1. If a prefix
+        // overflows, no greater exponent can bring its magnitude back.
+        let square = multiply(tm, value, value, signed);
+        overflow = tm.or(overflow, square.overflow);
+        value = square.value;
+        let bit = tm.extract(exp, i, 1);
+        if tm.as_const(bit) != Some(0) {
+            let product = multiply(tm, value, x, signed);
+            let failed = tm.and(bit, product.overflow);
+            overflow = tm.or(overflow, failed);
+            value = tm.ite(bit, product.value, value);
+        }
+    }
+    (value, tm.not(overflow))
+}
+
 fn sat_mul(tm: &mut Terms, x: T, y: T, signed: bool) -> T {
     multiply(tm, x, y, signed).saturate(tm)
 }
@@ -327,6 +356,7 @@ pub(crate) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> Option<(T
             return Some((r.value, tm.eq(r.overflow, high)));
         }
         "add" | "sub" => sum(tm, x, args.get(1)?.0, signed, op == "sub"),
+        "pow" => return Some(checked_power(tm, x, args.get(1)?.0, signed)),
         "mul" => multiply(tm, x, args.get(1)?.0, signed),
         "neg" | "abs" => {
             let zero = tm.konst(tm.width(x), 0);
@@ -543,6 +573,41 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_power_covers_symbolic_exponents() {
+        use crate::term::{Env, Node};
+        for w in [8, 16, 32, 64] {
+            let mut tm = Terms::new();
+            let a = tm.sym("base", w);
+            let b = tm.sym("exponent", 32);
+            let Node::Sym(base) = *tm.node(a) else { unreachable!() };
+            let Node::Sym(exp) = *tm.node(b) else { unreachable!() };
+            let max = mask(w);
+            let mut env = Env::default();
+            for signed in [true, false] {
+                let (value, ok) = checked_power(&mut tm, a, b, signed);
+                for x in [0, 1, 2, 3, 11, max / 2, max / 2 + 1, max - 2, max - 1, max] {
+                    for y in (0..=65).chain([u32::MAX - 1, u32::MAX]) {
+                        let expected = if signed {
+                            let n = ((x << (64 - w)) as i64) >> (64 - w);
+                            let hi = (max / 2) as i64;
+                            n.checked_pow(y)
+                                .filter(|v| (-hi - 1..=hi).contains(v))
+                                .map(|v| v as u64 & max)
+                        } else {
+                            x.checked_pow(y).filter(|&v| v <= max)
+                        };
+                        env.syms.insert(base, x);
+                        env.syms.insert(exp, u64::from(y));
+                        let mut memo = Default::default();
+                        let result = (tm.eval(ok, &env, &mut memo) == 1).then(|| tm.eval(value, &env, &mut memo));
+                        assert_eq!(result, expected, "{signed} {w} bits, {x} ** {y}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn mixed_sign_overflow_matches_full_width_arithmetic() {
