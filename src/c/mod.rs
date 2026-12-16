@@ -351,6 +351,16 @@ impl Options {
         self.told(&self.target)
     }
 
+    /// Keep the fallback separate from a direct override. The image
+    /// can be supplied to verify after the program has been parsed.
+    fn set_library_mode(&self, prog: &mut ast::Program) {
+        prog.hosted = self.hosted;
+        prog.fallback_hosted = self
+            .command_line
+            .as_ref()
+            .map(|cl| target::hosted_library(cl.iter().map(String::as_str)));
+    }
+
     /// `target` (what the image says of a unit) with what cverif was told of every unit's
     /// options: `--options`, then `-std=`, `-ffreestanding` / `-fhosted`.
     fn told(&self, target: &target::Target) -> target::Target {
@@ -358,6 +368,9 @@ impl Options {
         let mut t = match &self.command_line {
             Some(cl) if target.flags.is_none() => {
                 let mut t = target.with_command_line(cl);
+                // Recorded units can disagree on other flags while the
+                // image-wide library decision is still known.
+                t.hosted = target.hosted.or(t.hosted);
                 given_facts(&mut t, cl);
                 // (The language GCC names, where it records no options, unless they say.)
                 let std_given = cl
@@ -779,6 +792,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         let (name, opts) = (&name_owned, &opts_owned);
         let pre = pres[0];
         let mut prog = ast::Program::new();
+        opts.set_library_mode(&mut prog);
         prog.int_enums = opts.short_enums == Some(false);
         prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
         prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
@@ -1395,7 +1409,7 @@ fn assemble(
     prog.distinct_long = opts.target.compiler != target::Compiler::Unknown;
     prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
     prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
-    prog.hosted = opts.hosted;
+    opts.set_library_mode(&mut prog);
     let mut externs = parse::Externs::default();
     let mut libraries = crate::rust::Libraries::default();
     let mut file_ids: std::collections::HashMap<String, u16> = std::collections::HashMap::new();

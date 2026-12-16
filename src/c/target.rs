@@ -59,7 +59,7 @@ pub struct Target {
     pub optimize_size: bool,
     /// `-std=` recorded in debug info, as a `__STDC_VERSION__` value.
     pub stdc_version: Option<u32>,
-    /// A hosted implementation (no `-ffreestanding` recorded).
+    /// Whether calls may rely on the hosted C library's contracts.
     pub hosted: Option<bool>,
     /// `-std=c..` or `-ansi` recorded (not `-std=gnu..`): `__STRICT_ANSI__`.
     pub strict_ansi: bool,
@@ -322,6 +322,7 @@ impl Target {
         }
         match self.hosted {
             Some(true) => s.push_str(", hosted (library functions keep their standard contracts)"),
+            Some(false) if self.stdc_hosted == Some(true) => s.push_str(", hosted with builtins disabled"),
             Some(false) => s.push_str(", freestanding"),
             None => {}
         }
@@ -977,22 +978,9 @@ impl Target {
             }
         }
         // (One producer string is not known to be the one of the unit being read.)
-        let mut recorded = producers.iter().filter(|p| p.contains(" -"));
         if !flags.is_empty() {
-            // (Of -ffreestanding and -fhosted the last given wins; -fno-builtin stays.)
-            self.hosted = Some(!recorded.all(|p| {
-                let mut free = false;
-                let mut no_builtin = false;
-                for f in p.split_whitespace() {
-                    match f {
-                        "-ffreestanding" => free = true,
-                        "-fhosted" => free = false,
-                        "-fno-builtin" => no_builtin = true,
-                        _ => {}
-                    }
-                }
-                free || no_builtin
-            }));
+            let mut recorded = producers.iter().filter(|p| p.contains(" -"));
+            self.hosted = Some(recorded.any(|p| hosted_library(p.split_whitespace())));
         }
         // What each unit that records its flags stores in its uninitialised locals; with
         // units that differ, nothing is known of any one of them.
@@ -1057,6 +1045,7 @@ impl Target {
         let mut t = self.clone();
         let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
         Reading::of_flags(&args, None, t.compiler).apply(&mut t);
+        t.hosted = Some(hosted_library(args.iter().copied()));
         t.cmse = Some(args.contains(&"-mcmse"));
         t
     }
@@ -1618,6 +1607,27 @@ const FP_MACROS: &[&str] = &[
     "__ARM_FPV5__",
 ];
 
+fn hosted_switch(flag: &str) -> Option<bool> {
+    match flag {
+        "-ffreestanding" | "-fno-hosted" => Some(false),
+        "-fhosted" => Some(true),
+        _ => None,
+    }
+}
+
+/// The last hosted-mode switch wins. Disabling builtins also disables
+/// library assumptions, without changing the value of `__STDC_HOSTED__`.
+pub(super) fn hosted_library<'a>(flags: impl Iterator<Item = &'a str>) -> bool {
+    let mut hosted = true;
+    for flag in flags {
+        if flag == "-fno-builtin" {
+            return false;
+        }
+        hosted = hosted_switch(flag).unwrap_or(hosted);
+    }
+    hosted
+}
+
 /// What one unit's records (or command line) say of the options that decide predefined
 /// macros; the default says nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1657,7 +1667,7 @@ impl Reading {
         let mut r = Reading {
             optimize: Some(false),
             strict_ansi: Some(false),
-            stdc_hosted: Some(true),
+            stdc_hosted: Some(args.iter().rev().find_map(|a| hosted_switch(a)).unwrap_or(true)),
             flags: Some(Flags::parse(args)),
             ..Reading::default()
         };
@@ -1668,8 +1678,6 @@ impl Reading {
                 "-Os" | "-Oz" => (r.optimize, r.optimize_size) = (Some(true), true),
                 "-O" | "-Og" | "-Ofast" => (r.optimize, r.optimize_size) = (Some(true), false),
                 "-ansi" => (std, r.strict_ansi) = (Some(None), Some(true)),
-                "-ffreestanding" | "-fno-hosted" => r.stdc_hosted = Some(false),
-                "-fhosted" => r.stdc_hosted = Some(true),
                 _ => {
                     if let Some(n) = a.strip_prefix("-O").filter(|n| n.bytes().all(|b| b.is_ascii_digit())) {
                         (r.optimize, r.optimize_size) = (Some(n.parse::<u32>().map_or(true, |n| n > 0)), false);

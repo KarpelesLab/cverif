@@ -62,6 +62,132 @@ fn load(obj: &Path) -> Image {
     Image::from_elf(&minilib::read(obj)).expect("load ELF")
 }
 
+/// An image supplied after parsing still takes precedence over --options.
+/// A direct switch overrides both. Library assumptions and the hosted
+/// macro can differ when builtins are disabled (#175).
+#[test]
+fn hosted_library_precedence() {
+    use cverif::c::{Options, exec::CEnv, parse_text};
+    let mut image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for (flags, direct, library, hosted) in [
+        ("-Os", None, true, true),
+        ("-ffreestanding", None, false, false),
+        ("-fno-hosted", None, false, false),
+        ("-ffreestanding -fhosted", None, true, true),
+        ("-fhosted -ffreestanding", None, false, false),
+        ("-fno-builtin -fhosted", None, false, true),
+        ("-ffreestanding", Some(true), true, true),
+        ("-fhosted", Some(false), false, false),
+    ] {
+        let mut opts = Options::default();
+        opts.command_line = Some(flags.split_whitespace().map(String::from).collect());
+        opts.hosted = direct;
+        let read = opts.target_read_as();
+        assert_eq!(read.hosted, Some(library), "{flags}");
+        assert_eq!(read.stdc_hosted, Some(hosted), "{flags}");
+        let prog = parse_text("f.c", "void f(void) {}", &opts).unwrap();
+        assert_eq!(CEnv::new(&prog, &image).hosted, library, "{flags}");
+    }
+    for (recorded, fallback, expect) in [
+        ("-Os", "-ffreestanding", true),
+        ("-Os -ffreestanding", "-fhosted", false),
+        ("-Os -fno-builtin", "-fhosted", false),
+    ] {
+        let mut opts = Options::default();
+        opts.command_line = Some(vec![fallback.into()]);
+        image.producer = Some(format!("GNU C11 16.2.1 {recorded}"));
+        let program = parse_text("f.c", "void f(void) {}", &opts).unwrap();
+        assert_eq!(CEnv::new(&program, &image).hosted, expect, "{recorded}");
+        assert_eq!(opts.with_target(&image).target_read_as().hosted, Some(expect));
+        opts.hosted = Some(!expect);
+        let program = parse_text("f.c", "void f(void) {}", &opts).unwrap();
+        assert_eq!(CEnv::new(&program, &image).hosted, !expect, "{recorded}");
+    }
+    // Even if the per-unit flags disagree, a recorded hosted unit
+    // prevents treating the whole image as freestanding.
+    image.meta.producers.push("GNU C11 16.2.1 -O0 -fhosted".into());
+    let mut opts = Options::for_image(&image);
+    opts.command_line = Some(vec!["-ffreestanding".into()]);
+    assert!(opts.target.flags.is_none());
+    assert_eq!(opts.target_read_as().hosted, Some(true));
+    let prog = parse_text("f.c", "void f(void) {}", &opts).unwrap();
+    assert!(CEnv::new(&prog, &image).hosted);
+}
+
+/// The volatile counter makes this a program-defined operation whose
+/// caller cannot rely on the hosted memset contract.
+#[test]
+fn freestanding_options_prove_calls_to_the_programs_memset() {
+    let src = write(
+        "user_fill.c",
+        r#"
+        #if __STDC_HOSTED__
+        #error "freestanding only"
+        #endif
+        volatile unsigned calls;
+        __attribute__((noinline))
+        void *memset(void *dst, int value, unsigned size) {
+            ++calls;
+            for (unsigned i = 0; i < size; ++i)
+                ((unsigned char *)dst)[i] = value;
+            return dst;
+        }
+        void clear_four(void *p) { memset(p, 0, 4); }
+    "#,
+    );
+    let obj = tmp("user_fill.o");
+    let mut gcc = Command::new(GCC[0]);
+    gcc.args([
+        "-mcpu=cortex-m0",
+        "-mthumb",
+        "-Os",
+        "-std=gnu11",
+        "-ffreestanding",
+        "-c",
+    ])
+    .arg(&src)
+    .arg("-o")
+    .arg(&obj);
+    if toolchain::compile_or_skip(&mut gcc, "user fill").is_none() {
+        return;
+    };
+    let options = "-Os -std=gnu11 -ffreestanding";
+    for direct in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cverif"));
+        cmd.args(["-j", "1", "--options", options]);
+        if direct {
+            cmd.arg("-ffreestanding");
+        }
+        let out = cmd.arg(&obj).arg(&src).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        for name in ["memset", "clear_four"] {
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| l.split_whitespace().take(2).eq(["PROVED", name])),
+                "{stdout}"
+            );
+        }
+        assert!(
+            stdout
+                .lines()
+                .any(|l| l.starts_with("source read as:") && l.contains("freestanding")),
+            "{stdout}"
+        );
+    }
+    let r = check(&obj, &src, Some(options)).unwrap();
+    assert!(func(&r, "clear_four").unconditional, "{}", describe(&r));
+    let changed = std::fs::read_to_string(&src).unwrap().replace("p, 0, 4", "p, 1, 4");
+    let wrong = write("user_fill_changed.c", &changed);
+    let r = check(&obj, &wrong, Some(options)).unwrap();
+    assert!(
+        matches!(func(&r, "clear_four").status, Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// `check` of an image already loaded (whose records a test may have changed), with what
 /// `given` sets of cverif's options (`--options`, `--compiler`, a compilation database);
 /// with the notes of where they say otherwise than the records.

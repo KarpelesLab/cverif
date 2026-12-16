@@ -2766,7 +2766,11 @@ impl<'a> CEnv<'a> {
             veneers: HashMap::new(),
             library_proved: Vec::new(),
             library_differs: Vec::new(),
-            hosted: prog.hosted.or(crate::c::target::Target::for_image(image).hosted) != Some(false),
+            hosted: prog
+                .hosted
+                .or(crate::c::target::Target::for_image(image).hosted)
+                .or(prog.fallback_hosted)
+                != Some(false),
             lib_code: (image.symbols.iter())
                 .filter(|s| {
                     s.kind == crate::image::SymKind::Func

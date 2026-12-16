@@ -145,10 +145,20 @@ headers alone switch on `__STRICT_ANSI__` and `__STDC_VERSION__`). `--options "-
 compiled with (a unit's own records come first; so does a compilation database's
 command line, which gives each of its units its options): how the source is read, as
 `-D` does, which the results name (`assumptions: options`, and in the JSON
-`assumptions`). `-std=<std>` (also `__STRICT_ANSI__`, as the
-compiler's own `-std=c..` / `-std=gnu..`), `-ffreestanding` and `-fhosted` given to
-cverif decide their macros alone, for every file (a compilation database's own `-std=`
-still comes first); `-D` overrides everything. The options also say what the source
+`assumptions`). A direct `-std=<std>` also decides `__STRICT_ANSI__`, as the
+compiler's own `-std=c..` or `-std=gnu..` does. A compilation database's own
+`-std=` still comes first. `-D` overrides the predefined macros.
+
+**Library calls.** Direct `-ffreestanding` and `-fhosted` switches decide both
+`__STDC_HOSTED__` and whether calls can rely on hosted C library contracts.
+For the program-wide library decision, direct switches take priority over
+the image's recorded options, followed by `--options`, then the hosted default.
+For example, `--options "-Os -ffreestanding"` lets a program supply its own
+`memset` when the image records no options. The last hosted-mode switch wins.
+`-fno-builtin` in the build options disables library assumptions without changing
+`__STDC_HOSTED__`.
+
+The options also say what the source
 means: `-fwrapv` (signed overflow wraps around), `-fno-strict-aliasing`,
 `-ffp-contract=` and `-fsigned-char` are read as recorded, and `-ftrapv`,
 `-fwrapv-pointer`, `-fno-strict-overflow` and `-fno-delete-null-pointer-checks` refuse

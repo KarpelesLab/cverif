@@ -188,7 +188,8 @@ OPTIONS:
                            records, else the image's, else C17)
     -ffreestanding, -fhosted
                            Read the sources as a freestanding / hosted compilation
-                           (__STDC_HOSTED__; default: what the image records, else hosted)
+                           (__STDC_HOSTED__ and library contracts). For contracts the
+                           default is what the image records, then --options, else hosted
     -mcmse                 Read the sources as built with -mcmse (__ARM_FEATURE_CMSE is 3).
                            Default: what each unit's debug information records, else 1 on
                            an ARMv8-M core (not defined on an older one)

@@ -1005,6 +1005,9 @@ pub struct Program {
     /// (`-ffreestanding`, `-fhosted`), in place of what the image records: library functions
     /// keep their standard meaning only in a hosted program.
     pub hosted: Option<bool>,
+    /// The library mode from `--options`, used only if the image supplied
+    /// to the verifier has no recorded mode and there is no direct override.
+    pub(crate) fallback_hosted: Option<bool>,
     /// Volatile-qualified variants of types: unqualified id -> qualified id and back.
     volatile: HashMap<TypeId, TypeId>,
     unqualified: HashMap<TypeId, TypeId>,
