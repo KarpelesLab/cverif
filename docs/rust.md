@@ -329,6 +329,9 @@ these operations need not produce a unique bit pattern.
 
 Ordinary constant integer arithmetic checks overflow even in a release build.
 Explicit wrapping and saturating operations keep their own semantics.
+A constant can select either scalar field of an immediate tuple. For
+example, `3u8.overflowing_pow(17).0` gives the wrapped value and
+`3u8.overflowing_pow(17).1` gives the overflow flag.
 Evaluation stops on a reached panic, unsupported operation, uninitialized
 read, or exhaustion of the step or nesting limit. A function depending on
 an unresolved value stays unsupported. Calls outside a constant expression
@@ -1006,7 +1009,8 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   In an `Option`, zero means `None`, and every other bit pattern means
   `Some` of that value. Comparisons order `None` before every `Some`,
   including the signed minimum.
-  Both signs support `checked_mul`, `saturating_mul`, `count_ones`,
+  Both signs support `checked_mul`, `saturating_mul`, `checked_pow`,
+  `saturating_pow`, `count_ones`,
   `leading_zeros`, `trailing_zeros`, `highest_one`, `lowest_one` and
   the two `isolate_*_one` methods. Unsigned values support `checked_add`
   and `saturating_add` with a primitive integer, plus `midpoint`,
@@ -1398,9 +1402,13 @@ requirements.
   `strict_add_signed` and `strict_sub_signed`. Signed integers accept
   `strict_add_unsigned` and `strict_sub_unsigned`. The corresponding
   `checked_*` and `overflowing_*` methods also work through 64 bits.
-  The verifier supports `strict_pow` and `checked_pow` through 64 bits
-  with a `u32` exponent. A zero exponent gives one, including for a zero base.
-  A variable exponent can produce a loop that exceeds the verifier's path limit.
+- Integer powers through 64 bits take a `u32` exponent. A zero exponent
+  gives one, including for a zero base. The ordinary `pow` method follows
+  the build's overflow setting. Explicit methods include `strict_pow`,
+  `checked_pow`, `wrapping_pow`, `overflowing_pow` and `saturating_pow`.
+  For example, `(-3i8).saturating_pow(5)` gives `i8::MIN`, and raising
+  the same base to the sixth power gives `i8::MAX`. Large or variable
+  exponents can exceed the verifier's time or path limits.
 - Integers, booleans, characters, supported `NonZero` types and their
   `Option` forms support `min`, `max` and `clamp`.
   This includes `core::cmp::min`, `core::cmp::max` and explicit

@@ -197,6 +197,22 @@ impl EvalContext<'_> {
                 return self.value(f, b, d);
             }
             EK::Load(place) if f.control.is_some() => {
+                // A scalar field of an immediate tuple, for example
+                // x.overflowing_pow(n).1. Evaluate every item in order,
+                // including operands saved when computing the first field.
+                if let EK::Member(base, offset) = &place.kind
+                    && types::is_tuple(p, base.ty)
+                    && let EK::Compound { zero: false, items, .. } = &base.kind
+                {
+                    let mut result = None;
+                    for (at, value) in items {
+                        let n = self.expr(f, value, d)?;
+                        if at == offset && value.ty == e.ty {
+                            result = Some(Data::Scalar(n));
+                        }
+                    }
+                    return result.ok_or(Invalid);
+                }
                 if let EK::PtrAdd(array, index, 0) = &place.kind {
                     // For a local, evaluate the index before reading the
                     // element. The index itself can mutate the array.
@@ -404,7 +420,12 @@ fn builtin(p: &Program, name: &str, args: &[Expr], values: &[u64]) -> Eval<u64> 
                         return Err(Invalid);
                     }
                 }
-                if method.starts_with("char.") || method.starts_with("wrapped.") && values.get(1) == Some(&0) {
+                if method.starts_with("char.")
+                    || matches!(
+                        method,
+                        "wrapped.div" | "wrapped.rem" | "wrapped.div_euclid" | "wrapped.rem_euclid"
+                    ) && values.get(1) == Some(&0)
+                {
                     return Err(Invalid);
                 }
                 number::eval(&mut tm, method, &terms).ok_or(Invalid)?

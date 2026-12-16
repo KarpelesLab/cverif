@@ -923,6 +923,16 @@ impl<'a> Parser<'_, 'a> {
                 let b = self.resolve(b, ty)?;
                 Ok(self.builtin("__builtin_rust.is_multiple_of".into(), BOOL, vec![a, b]))
             }
+            ("pow" | "wrapping_pow" | "saturating_pow", Some(b)) => {
+                let exp = self.resolve(b, UINT)?;
+                self.unchecked |= name == "pow" && !self.overflow_checks;
+                let op = match name {
+                    "pow" if self.overflow_checks => "checked.pow",
+                    "saturating_pow" => "saturating_pow",
+                    _ => "wrapped.pow",
+                };
+                Ok(self.builtin(format!("__builtin_rust.{op}"), ty, vec![a, exp]))
+            }
             ("next_power_of_two", b @ None) | ("next_multiple_of", b @ Some(_)) if !self.prog.is_signed(ty) => {
                 let mut args = vec![a];
                 if let Some(b) = b {

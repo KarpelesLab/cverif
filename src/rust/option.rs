@@ -283,8 +283,7 @@ impl<'a> Parser<'_, 'a> {
                 });
                 args.push(self.resolve(b, rhs)?);
             }
-            ("pow", Some(b)) if checked || kind == "strict" => args.push(self.resolve(b, UINT)?),
-            ("shl" | "shr", Some(b)) => args.push(self.resolve(b, UINT)?),
+            ("pow" | "shl" | "shr", Some(b)) => args.push(self.resolve(b, UINT)?),
             ("next_multiple_of", Some(b)) if checked && !self.prog.is_signed(ty) => args.push(self.resolve(b, ty)?),
             ("next_power_of_two", None) if checked && !self.prog.is_signed(ty) => {}
             ("ilog2" | "ilog10", None) if checked => {}

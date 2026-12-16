@@ -317,6 +317,7 @@ impl<'a> Method<'a> {
             "isolate_highest_one" | "isolate_lowest_one" => (None, owner),
             "count_ones" => (None, from_raw(UINT)?),
             "checked_mul" | "saturating_mul" => (Some(owner), owner),
+            "checked_pow" | "saturating_pow" => (Some(UINT), owner),
             "checked_add" | "saturating_add" if !signed => (Some(base(owner)?), owner),
             "midpoint" | "div_ceil" if !signed => (Some(owner), owner),
             "is_power_of_two" if !signed => (None, BOOL),
@@ -352,7 +353,7 @@ impl<'a> Parser<'_, 'a> {
         let rhs = if let Some(ty) = method.rhs {
             let x = self.value_at(&mut args, Some(ty), depth + 1)?;
             args.eat(",");
-            Some(cast(x, base(method.owner).unwrap()))
+            Some(cast(x, base(ty).unwrap_or(ty)))
         } else {
             None
         };

@@ -321,6 +321,101 @@ fn panic_paths_are_never_discarded() {
 }
 
 #[test]
+fn rustc_integer_powers() {
+    let src = r#"#![no_std]
+        use core::num::{NonZeroU8,NonZeroI8};
+        #[unsafe(no_mangle)] pub fn square(x:u8)->u16{u16::pow(x as u16,2)}
+        #[unsafe(no_mangle)] pub fn cube(x:&i32)->i32{x.wrapping_pow(3)}
+        #[unsafe(no_mangle)] pub fn wide(x:u64)->u64{<u64>::wrapping_pow(x,2)}
+        #[unsafe(no_mangle)] pub fn wrapped(x:u8)->u8{x.overflowing_pow(17).0}
+        #[unsafe(no_mangle)] pub fn highest(x:u8)->u8{x.wrapping_pow(u32::MAX)}
+        #[unsafe(no_mangle)] pub fn dynamic(x:u8,n:u32)->u8{x.wrapping_pow(n & 7)}
+        #[unsafe(no_mangle)] pub fn strict(x:u8)->u8{(x & 1).strict_pow(u32::MAX)}
+        #[unsafe(no_mangle)] pub fn flag(x:i8)->bool{x.overflowing_pow(3).1}
+        #[unsafe(no_mangle)] pub fn high(x:i8)->i8{x.saturating_pow(2)}
+        #[unsafe(no_mangle)] pub fn signed(x:i8)->i8{x.saturating_pow(3)}
+        #[unsafe(no_mangle)] pub fn cap(x:u8)->u8{x.saturating_pow(3)}
+        #[unsafe(no_mangle)] pub fn once(mut x:u8)->u8{let a=x.overflowing_pow({x=x.wrapping_add(1);3});a.0 ^ x ^ (a.1 as u8)}
+        #[unsafe(no_mangle)] pub fn zero(x:&mut u32)->u32{x.wrapping_pow({*x=13;0})}
+        #[unsafe(no_mangle)] pub fn full()->u64{const N:u64=3u64.wrapping_pow(u32::MAX);N}
+        #[unsafe(no_mangle)] pub fn large()->u8{const V:u8=3u8.overflowing_pow(257).0;V}
+        #[unsafe(no_mangle)] pub fn limited(x:NonZeroI8)->NonZeroI8{x.saturating_pow(3)}
+        #[unsafe(no_mangle)] pub fn present(x:NonZeroU8)->Option<NonZeroU8>{NonZeroU8::checked_pow(x,2)}
+        #[unsafe(no_mangle)] pub fn long(x:NonZeroU8)->Option<NonZeroU8>{x.checked_pow(256)}
+    "#;
+    for checks in [false, true] {
+        let Some(image) = compile("powers", src, "thumbv7em-none-eabi", checks) else {
+            return;
+        };
+        let r = if checks {
+            checked(&image, src)
+        } else {
+            check(&image, src)
+        };
+        for f in &r.funcs {
+            let off = f.assumes.iter().any(|a| a.contains("overflow-checks=off"));
+            assert_eq!(off, !checks && f.name == "square", "{f:?}");
+        }
+        proved(r, src);
+        for (name, old, new) in [
+            ("square", "u16,2", "u16,1"),
+            ("cube", "wrapping_pow(3)", "wrapping_pow(2)"),
+            ("wrapped", "17", "9"),
+            ("dynamic", "n & 7", "n & 3"),
+            ("highest", "u32::MAX", "u32::MAX-1"),
+            ("flag", "pow(3)", "pow(2)"),
+            ("high", "saturating_pow", "wrapping_pow"),
+            ("signed", "pow(3)", "pow(2)"),
+            ("cap", "pow(3)", "pow(2)"),
+            ("once", "wrapping_add(1)", "wrapping_add(2)"),
+            ("zero", "13", "14"),
+            ("full", "u32::MAX", "u32::MAX-1"),
+            ("large", "257", "258"),
+            ("limited", "pow(3)", "pow(2)"),
+            ("long", "256", "0"),
+        ] {
+            changed_function_mismatches(&image, src, name, old, new);
+        }
+    }
+}
+
+#[test]
+fn ordinary_power_uses_the_build_profile() {
+    let src = "#![no_std] #[unsafe(no_mangle)] pub fn f(x:u8)->u8{x.pow(3)}";
+    let Some(image) = compile("pow-plain", src, "thumbv7em-none-eabi", false) else {
+        return;
+    };
+    proved(check(&image, src), src);
+    let f = checked(&image, src).funcs.remove(0);
+    assert!(
+        matches!(&f.status, Status::Unsupported(why)
+        if why.contains("pow may overflow with overflow checks enabled")),
+        "{f:?}"
+    );
+    let mut parse_opts = cverif::c::Options::default();
+    parse_opts.rust.overflow_checks = true;
+    let p = cverif::c::parse_text("numbers.rs", src, &parse_opts).unwrap();
+    let mut opts = Options::default();
+    opts.rust_panic_abort = true;
+    let Some(abort) = compile("pow-abort", src, "thumbv7em-none-eabi", true) else {
+        return;
+    };
+    proved(verify(&p, &abort, &opts), src);
+    let f = verify(&p, &image, &opts).funcs.remove(0);
+    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+}
+
+#[test]
+fn reference_power_does_not_override_a_trait_method() {
+    let src = "#[no_mangle] fn f(x:&u32)->u32{x.wrapping_pow(1)}";
+    let load = Image::from_raw(&[0, 0x68, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    assert_eq!(check(&load, src).funcs[0].status, Status::Proved);
+    let other = "trait T { fn wrapping_pow(self,n:u32)->u32; } impl T for &u32 { fn wrapping_pow(self,n:u32)->u32{0} }";
+    let f = check(&load, &format!("{other} {src}")).funcs.remove(0);
+    assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+}
+
+#[test]
 fn rustc_strict_integer_methods() {
     let src = r#"#![no_std]
         #[unsafe(no_mangle)] pub fn plus(x:u32)->u32{if x<u32::MAX {x.strict_add(1)} else {0}}

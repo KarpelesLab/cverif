@@ -179,6 +179,47 @@ fn checked_power(tm: &mut Terms, x: T, exp: T, signed: bool) -> (T, T) {
     (value, tm.not(overflow))
 }
 
+/// Keep every potentially set bit of the u32 exponent. Even when the
+/// exact result overflows, higher bits can change an odd base's residue.
+fn wrapping_power(tm: &mut Terms, mut x: T, exp: T) -> T {
+    let one = tm.konst(tm.width(x), 1);
+    let mut value = one;
+    let bits = (64 - tm.ubound(exp, 0).leading_zeros()) as u8;
+    for i in 0..bits {
+        let bit = tm.extract(exp, i, 1);
+        if tm.as_const(bit) != Some(0) {
+            let product = if value == one {
+                x
+            } else {
+                crate::sym::mul64(tm, value, x)
+            };
+            value = tm.ite(bit, product, value);
+        }
+        if i + 1 < bits {
+            x = crate::sym::mul64(tm, x, x);
+        }
+    }
+    value
+}
+
+fn saturating_power(tm: &mut Terms, x: T, exp: T, signed: bool) -> T {
+    let w = tm.width(x);
+    let (value, ok) = checked_power(tm, x, exp, signed);
+    // The exact result is negative only for an odd power of a negative
+    // base. Neither the wrapped sign nor the first overflow decides it.
+    let limit = if signed {
+        let negative = tm.extract(x, w - 1, 1);
+        let odd = tm.extract(exp, 0, 1);
+        let negative = tm.and(negative, odd);
+        let min = tm.konst(w, 1 << (w - 1));
+        let max = tm.konst(w, mask(w - 1));
+        tm.ite(negative, min, max)
+    } else {
+        tm.konst(w, mask(w))
+    };
+    tm.ite(ok, value, limit)
+}
+
 fn sat_mul(tm: &mut Terms, x: T, y: T, signed: bool) -> T {
     multiply(tm, x, y, signed).saturate(tm)
 }
@@ -494,6 +535,9 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
             let (lo, hi) = carrying(tm, op, args)?;
             return Some(if field == "low" { lo } else { hi });
         }
+        if name == "wrapped.pow" {
+            return Some(wrapping_power(tm, x, args.get(1)?.0));
+        }
         let (value, valid) = checked(tm, op, args)?;
         return Some(match field {
             "value" | "wrapped" => value,
@@ -535,6 +579,7 @@ pub(crate) fn eval(tm: &mut Terms, name: &str, args: &[(T, bool)]) -> Option<T> 
             tm.ite(negative, neg, x)
         }
         "saturating_mul" => sat_mul(tm, x, args.get(1)?.0, signed),
+        "saturating_pow" => saturating_power(tm, x, args.get(1)?.0, signed),
         "midpoint" => midpoint(tm, x, args.get(1)?.0, signed),
         "abs_diff" => {
             let y = args.get(1)?.0;
@@ -575,7 +620,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checked_power_covers_symbolic_exponents() {
+    fn powers_cover_symbolic_exponents() {
         use crate::term::{Env, Node};
         for w in [8, 16, 32, 64] {
             let mut tm = Terms::new();
@@ -587,8 +632,12 @@ mod tests {
             let mut env = Env::default();
             for signed in [true, false] {
                 let (value, ok) = checked_power(&mut tm, a, b, signed);
+                let inputs = [(a, signed), (b, false)];
+                let wrapped = eval(&mut tm, "wrapped.pow", &inputs).unwrap();
+                let saturated = eval(&mut tm, "saturating_pow", &inputs).unwrap();
+                let overflow = eval(&mut tm, "overflow.pow", &inputs).unwrap();
                 for x in [0, 1, 2, 3, 11, max / 2, max / 2 + 1, max - 2, max - 1, max] {
-                    for y in (0..=65).chain([u32::MAX - 1, u32::MAX]) {
+                    for y in (0..=65).chain([256, 257, 1 << 31, u32::MAX - 1, u32::MAX]) {
                         let expected = if signed {
                             let n = ((x << (64 - w)) as i64) >> (64 - w);
                             let hi = (max / 2) as i64;
@@ -603,7 +652,44 @@ mod tests {
                         let mut memo = Default::default();
                         let result = (tm.eval(ok, &env, &mut memo) == 1).then(|| tm.eval(value, &env, &mut memo));
                         assert_eq!(result, expected, "{signed} {w} bits, {x} ** {y}");
+                        assert_eq!(tm.eval(wrapped, &env, &mut memo), x.wrapping_pow(y) & max);
+                        assert_eq!(tm.eval(overflow, &env, &mut memo), u64::from(expected.is_none()));
+                        let limit = if !signed {
+                            max
+                        } else if x > max / 2 && y % 2 == 1 {
+                            max / 2 + 1
+                        } else {
+                            max / 2
+                        };
+                        assert_eq!(tm.eval(saturated, &env, &mut memo), expected.unwrap_or(limit));
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_exponent_keeps_the_wrapped_value_and_checks_overflow() {
+        use crate::term::{Env, Node};
+        for w in [8, 16, 32, 64] {
+            let mut tm = Terms::new();
+            tm.set_weight_cap(100_000);
+            let a = tm.sym("base", w);
+            let Node::Sym(base) = *tm.node(a) else { unreachable!() };
+            let exp = tm.konst(32, u32::MAX.into());
+            for signed in [true, false] {
+                let (value, ok) = checked_power(&mut tm, a, exp, signed);
+                let wrapped = wrapping_power(&mut tm, a, exp);
+                for x in [0, 1, 3, mask(w)] {
+                    let mut env = Env::default();
+                    env.syms.insert(base, x);
+                    let mut memo = Default::default();
+                    let fits = x <= 1 || signed && x == mask(w);
+                    assert_eq!(tm.eval(ok, &env, &mut memo), u64::from(fits));
+                    if fits {
+                        assert_eq!(tm.eval(value, &env, &mut memo), x);
+                    }
+                    assert_eq!(tm.eval(wrapped, &env, &mut memo), x.wrapping_pow(u32::MAX) & mask(w));
                 }
             }
         }
