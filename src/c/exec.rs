@@ -12433,16 +12433,16 @@ impl<'a> CExec<'a> {
             let v = ctx.tm.resize(v, p.bits(ty), p.is_signed(ty));
             let thin_return = crate::rust::tagged::thin_variant(p, f.ty.ret).is_some();
             if self.frames.is_empty()
+                && p.rust.contains_key(&fid)
                 && let Some(size) = if thin_return {
                     crate::rust::borrow_size(p, ty)
-                } else if crate::rust::tagged::slice_variant(p, f.ty.ret).is_some() {
-                    crate::rust::fixed_borrow_size(p, ty)
                 } else {
-                    None
+                    crate::rust::fixed_borrow_size(p, ty)
                 }
             {
-                // An optional view into this array must not acquire
-                // the null encoding even at its one-past address.
+                // An incoming array reference spans one allocation. A
+                // copy can compare its one-past pointer to the start even
+                // if no reference is returned. Raw pointers are unrestricted.
                 let nonnull = ctx.tm.nonzero(v);
                 ctx.assume(nonnull)?;
                 let end = ctx.tm.add_const(v, size.into());

@@ -331,6 +331,49 @@ impl<'s> V0<'s> {
         self.end_of_helper()
     }
 
+    // An outlined copy_within can itself call core::slice::index::range.
+    // Both take a single range argument over usize, referring back to core.
+    fn slice_helper(mut self) -> Option<()> {
+        let generic = self.eat("I");
+        if !self.eat("Nv") {
+            return None;
+        }
+        if self.eat("M") {
+            if self.eat("s") {
+                self.number()?;
+            }
+            if self.namespace()? != "core::slice" || !self.eat("S") {
+                return None;
+            }
+            self.scalar(false)?;
+            match (generic, self.ident()?) {
+                (false, "swap_with_slice" | "copy_from_slice" | "clone_from_slice") => {
+                    return self.end_of_core_helper();
+                }
+                (true, "copy_within") => {}
+                _ => return None,
+            }
+        } else if !generic || self.namespace()? != "core::slice::index" || self.ident()? != "range" {
+            return None;
+        }
+        if self.eat("I") {
+            let range = self.namespace()?;
+            if !matches!(
+                range.strip_prefix("core::ops::range::")?,
+                "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive"
+            ) || !self.eat("jE")
+            {
+                return None;
+            }
+        } else if self.namespace()? != "core::ops::range::RangeFull" {
+            return None;
+        }
+        if !self.eat("E") {
+            return None;
+        }
+        self.end_of_core_helper()
+    }
+
     // A build of core can leave these scalar operations out of line.
     // Require the complete inherent impl, owner, argument and method.
     fn nonzero_helper(mut self) -> Option<()> {
@@ -640,6 +683,13 @@ impl<'s> V0<'s> {
     }
 }
 
+fn legacy_hash(suffix: &str) -> bool {
+    suffix
+        .strip_prefix("17h")
+        .and_then(|s| s.strip_suffix('E'))
+        .is_some_and(|h| h.len() == 16 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 fn decode(s: &str) -> Option<(String, Option<bool>)> {
     if let Some(rest) = s.strip_prefix("_R") {
         return V0::new(rest).function();
@@ -651,14 +701,29 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
         let (segment, tail) = ident(s, false)?;
         name.push_str("::");
         name.push_str(segment);
-        if let Some(hash) = tail.strip_prefix("17h").and_then(|h| h.strip_suffix('E'))
-            && hash.len() == 16
-            && hash.bytes().all(|c| c.is_ascii_hexdigit())
-        {
+        if legacy_hash(tail) {
             return Some((name, None));
         }
         s = tail;
     }
+}
+
+// Legacy mangling erases the concrete types. Check the exact escaped
+// inherent slice owner and hash, but never infer a signature from them.
+fn legacy_slice_helper(symbol: &str) -> bool {
+    if let Some(suffix) = symbol.strip_prefix("_ZN4core5slice5index5range") {
+        return legacy_hash(suffix);
+    }
+    let Some(rest) = symbol.strip_prefix("_ZN4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$") else {
+        return false;
+    };
+    let Some((name, suffix)) = ident(rest, false) else {
+        return false;
+    };
+    matches!(
+        name,
+        "copy_within" | "swap_with_slice" | "copy_from_slice" | "clone_from_slice"
+    ) && legacy_hash(suffix)
 }
 
 /// Operations modeled by the source frontend can remain out of line
@@ -667,12 +732,20 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
     matches!(
         symbol,
         "__aeabi_uread4" | "__aeabi_uread8" | "__aeabi_uwrite4" | "__aeabi_uwrite8"
-    ) || symbol.strip_prefix("_R").is_some_and(|s| {
-        V0::new(s).nonzero_helper().is_some()
-            || V0::new(s).variant_helper().is_some()
-            || V0::new(s).align_offset_helper().is_some()
-            || V0::new(s).ordering_helper().is_some()
-    })
+    ) || legacy_slice_helper(symbol)
+        // A local Arm memmove wrapper can tail-call this implementation.
+        // Execute its bytes for short copies with concrete lengths.
+        || (symbol.contains("17compiler_builtins")
+            && decode(symbol).is_some_and(|(name, method)| {
+                method != Some(true) && name == "compiler_builtins::mem::memmove"
+            }))
+        || symbol.strip_prefix("_R").is_some_and(|s| {
+            V0::new(s).slice_helper().is_some()
+                || V0::new(s).nonzero_helper().is_some()
+                || V0::new(s).variant_helper().is_some()
+                || V0::new(s).align_offset_helper().is_some()
+                || V0::new(s).ordering_helper().is_some()
+        })
 }
 
 /// A closure, async block or runtime helper can be emitted as a separate piece of
@@ -918,6 +991,61 @@ mod tests {
         assert!(!follow_code(&array.replace("Amj", "Amm")));
         assert!(!follow_code(&ptr.replace("Ph", "Oh")));
         assert!(!follow_code(&local.replace("B2_", "B4_")));
+    }
+
+    #[test]
+    fn follow_the_mangled_memmove_implementation() {
+        for symbol in [
+            "_RNvNtCs1TB6rWNpcUQ_17compiler_builtins3mem7memmove",
+            "_ZN17compiler_builtins3mem7memmove17h4923697c697fde6fE",
+        ] {
+            assert!(runtime_helper(symbol));
+            assert!(!runtime_helper(&symbol.replace("3mem", "3app")));
+            assert!(!runtime_helper(&symbol.replace("17compiler_builtins", "4user")));
+            assert!(!runtime_helper(&format!("{symbol}.llvm")));
+        }
+    }
+
+    #[test]
+    fn outlined_slice_helpers_require_the_complete_core_path() {
+        let legacy = "_ZN4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$11copy_within17h8dfbc86555405703E";
+        let index = "_ZN4core5slice5index5range17h4923697c697fde6fE";
+        let copy = "_RINvMNtCsaFjvQsOnSLx_4core5sliceSm11copy_withinINtNtNtB5_3ops5range5RangejEEC3app";
+        let range = "_RINvNtNtCsaFjvQsOnSLx_4core5slice5index5rangeINtNtNtB6_3ops5range7RangeTojEEC3app";
+        let swap = "_RNvMNtCsaFjvQsOnSLx_4core5sliceSm15swap_with_sliceC3app";
+        for name in [legacy, index, copy, range, swap] {
+            assert!(runtime_helper(name), "{name}");
+            assert!(follow_code(name));
+            assert!(!runtime_helper(&name.replace("4core", "4user")));
+            assert!(!runtime_helper(&name.replace("5slice", "5array")));
+            assert!(!runtime_helper(&name[..name.len() - 1]));
+            assert!(!runtime_helper(&format!("{name}.llvm")));
+        }
+        for method in ["15copy_from_slice", "16clone_from_slice", "15swap_with_slice"] {
+            assert!(runtime_helper(&swap.replace("15swap_with_slice", method)));
+            assert!(runtime_helper(&legacy.replace("11copy_within", method)));
+        }
+        for ty in ["9RangeFrom", "14RangeInclusive", "16RangeToInclusive"] {
+            assert!(runtime_helper(&copy.replace("5Range", ty)));
+        }
+        assert!(runtime_helper(
+            &copy.replace("INtNtNtB5_3ops5range5RangejE", "NtNtNtB5_3ops5range9RangeFull")
+        ));
+        for bad in [
+            legacy.replace("$T$", "$U$"),
+            legacy.replace("17h8", "17hx"),
+            legacy.replace("11copy_within", "4copy"),
+            index.replace("5index", "5other"),
+            copy.replace("Sm", "Rm"),
+            copy.replace("5Rangej", "5Rangem"),
+            copy.replace("B5_", "B6_"),
+            copy.replace("5Range", "5Other"),
+            copy.replace("11copy_within", "15swap_with_slice"),
+            range.replace("5index", "5other"),
+            swap.replace("15swap_with_slice", "11copy_within"),
+        ] {
+            assert!(!runtime_helper(&bad), "{bad}");
+        }
     }
 
     #[test]

@@ -207,8 +207,58 @@ fn pointer_address_operations_require_valid_arguments() {
 }
 
 #[test]
+fn fixed_array_reference_cannot_wrap_but_a_raw_pointer_can() {
+    let code = &[1, 0x20, 0x70, 0x47]; // movs r0, #1; bx lr
+    let src = "#[no_mangle] fn f(a:&[u32;3])->bool {
+        let p=a.as_ptr().addr(); p!=0 && p.wrapping_add(12)>p
+    }";
+    assert_eq!(raw(src, code), Status::Proved);
+    assert_eq!(raw(&src.replace("&[", "&mut ["), code), Status::Proved);
+    assert!(matches!(raw(&src.replace("12", "16"), code), Status::Mismatch(_)));
+    let ptr = src.replace("&[", "*const [").replace("a.as_ptr()", "a");
+    assert!(matches!(raw(&ptr, code), Status::Mismatch(_)));
+    assert!(matches!(raw(&ptr.replace("p!=0 && ", ""), code), Status::Mismatch(_)));
+    assert!(matches!(
+        raw(&ptr.replace(" && p.wrapping_add(12)>p", ""), code),
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn outlined_slice_copy_requires_the_helper_body() {
+    let src = "#[no_mangle] fn f(a:&mut [u32;2]) { a.copy_within(0..1, 1); }";
+    let status = |image: &Image| {
+        memory_report(src, image)
+            .funcs
+            .into_iter()
+            .find(|f| f.name == "f")
+            .unwrap()
+            .status
+    };
+    for symbol in [
+        "_ZN4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$11copy_within17h8dfbc86555405703E",
+        "_RINvMNtCsaFjvQsOnSLx_4core5sliceSm11copy_withinINtNtNtB5_3ops5range5RangejEEC3app",
+        "_RNvNtCs1TB6rWNpcUQ_17compiler_builtins3mem7memmove",
+    ] {
+        // push {r4,lr}; bl 0x1008; pop {r4,pc}
+        let mut code = vec![0x10, 0xb5, 0x00, 0xf0, 0x01, 0xf8, 0x10, 0xbd];
+        let mut missing = Image::from_raw(&code, 0x1000, "00001000 T f\n").unwrap();
+        missing.externals.insert(0x1008, symbol.into());
+        assert!(matches!(status(&missing), Status::Unsupported(why) if why.contains(symbol)));
+        let names = format!("00001000 T f\n00001008 t {symbol}\n");
+        // ldr r1, [r0]; str r1, [r0, #4]; bx lr
+        code.extend([0x01, 0x68, 0x41, 0x60, 0x70, 0x47]);
+        let linked = Image::from_raw(&code, 0x1000, &names).unwrap();
+        assert_eq!(status(&linked), Status::Proved);
+        code[10] = 0x01; // Store back to the original address.
+        let wrong = Image::from_raw(&code, 0x1000, &names).unwrap();
+        assert!(matches!(status(&wrong), Status::Mismatch(_)));
+    }
+}
+
+#[test]
 fn thumb_references_and_arrays() {
-    thumb_fixture("rust_memory.rs", |level, src, image, r| {
+    thumb_fixture("rust_memory.rs", |level, src, image, original| {
         let names = [
             "increment",
             "local",
@@ -296,7 +346,6 @@ fn thumb_references_and_arrays() {
             "copy_pair",
             "clone_pair",
             "copy_halves",
-            "overlap_right",
             "overlap_left",
             "overlap_closed",
             "exchange",
@@ -361,17 +410,17 @@ fn thumb_references_and_arrays() {
             "read_address",
             "write_device",
         ];
-        for f in &r.funcs {
+        for f in &original.funcs {
             if f.status != Status::Proved {
                 eprintln!("{}: {:?}", f.name, f.status);
             }
         }
         for name in names {
-            let f = r
+            let f = original
                 .funcs
                 .iter()
                 .find(|f| f.name == name)
-                .unwrap_or_else(|| panic!("{name}: {:?}", r.absent));
+                .unwrap_or_else(|| panic!("{name}: {:?}", original.absent));
             assert_eq!(f.status, Status::Proved, "{name} at {level}");
             if matches!(name, "packed" | "pair_words" | "two_words") {
                 assert!(f.assumes.iter().any(|s| s.contains("aggregate layout")), "{name}");
@@ -428,6 +477,7 @@ fn thumb_references_and_arrays() {
             .replace("a[1..4][1..=2][1]", "a[1..4][1..=2][0]")
             .replace("l[1] = (x as u16) ^ r[0]", "l[1] = (x as u16) ^ r[1]")
             .replace("copy_within(0..2, 1)", "copy_within(0..1, 1)")
+            .replace("r.swap_with_slice(l)", "r.copy_from_slice(l)")
             .replace("a.swap(i, j)", "a.swap(i, i)")
             .replace("a.fill(v as u8)", "a.fill(!v as u8)")
             .replace("a[..2].copy_from_slice(&b[1..3])", "a[..2].copy_from_slice(&b[0..2])")
@@ -491,7 +541,7 @@ fn thumb_references_and_arrays() {
             "change_few",
             "chained",
             "partition",
-            "overlap_right",
+            "exchange_halves",
             "exchange",
             "fill_bytes",
             "copy_prefix",
@@ -516,6 +566,52 @@ fn thumb_references_and_arrays() {
                 "{name} at {level}: {:?}",
                 f.status
             );
+        }
+        // Rust 1.95 at -Os outlines copy_within and calls __aeabi_memmove4.
+        // Link the original object, retaining the exact instructions under test.
+        let overlap = |r: &Report| {
+            r.funcs
+                .iter()
+                .find(|f| f.name == "overlap_right")
+                .unwrap()
+                .status
+                .clone()
+        };
+        if image.externals.values().any(|name| name == "__aeabi_memmove4") {
+            assert!(matches!(overlap(original), Status::Unsupported(why) if why.contains("__aeabi_memmove4")));
+            let object = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_memory.o");
+            let flags = [
+                "-Clink-arg=--entry=overlap_right",
+                &format!("-Clink-arg={}", object.display()),
+            ];
+            let (_, mut linked) = linked_runtime("thumbv7em-none-eabi", "rust_runtime.rs", &flags).unwrap();
+            // Check this concrete eight-byte copy through the actual runtime,
+            // independently of the general memmove contract for all lengths.
+            let mut opts = Options::default();
+            opts.only.push("overlap_right".into());
+            let source = cverif::rust::parse_text("rust_memory.rs", src).unwrap();
+            let proven = verify(&source, &linked, &opts);
+            assert_eq!(overlap(&proven), Status::Proved);
+            assert!(matches!(overlap(&verify(&p, &linked, &opts)), Status::Mismatch(_)));
+            // Keep the wrapper intact, but return before moving any bytes.
+            let entry = linked
+                .symbols
+                .iter()
+                .find(|s| s.name.ends_with("17compiler_builtins3mem7memmove"))
+                .or_else(|| linked.func("__aeabi_memmove4"))
+                .unwrap()
+                .addr;
+            let seg = linked
+                .segments
+                .iter_mut()
+                .find(|s| s.addr <= entry && entry - s.addr < s.data.len() as u32)
+                .unwrap();
+            let at = (entry - seg.addr) as usize;
+            seg.data[at..at + 2].copy_from_slice(&0x4770u16.to_le_bytes());
+            assert_ne!(overlap(&verify(&source, &linked, &opts)), Status::Proved);
+        } else {
+            assert_eq!(overlap(original), Status::Proved);
+            assert!(matches!(overlap(&r), Status::Mismatch(_)));
         }
     });
 }

@@ -1126,6 +1126,10 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   elements for a slice of `u32` on Thumb. These input assumptions do not
   apply to locally constructed views. C calls to Rust functions taking
   slice references and opaque calls with these arguments remain unsupported.
+- An incoming reference to a fixed array must be non-null and its
+  one-past address must fit in 32 bits. This lets the verifier check
+  copies that compare the current address with the end of the array.
+  Raw pointers to arrays carry neither assumption.
 - When a verified function explicitly takes a `&mut [T]` of primitive
   elements, its byte range must be disjoint from every other explicit
   primitive slice or `&str` argument. This assumption appears in the
@@ -1171,9 +1175,7 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   `Option<&mut [u32]>`, `Result<&str, ()>` and `Result<(), &[u8]>` use
   two words. A null pointer denotes the absent view. Its length word
   is unspecified and may contain any value. A present view must have a
-  non-null pointer even when empty, and its length is checked. Functions
-  returning these variants also assume non-null, non-wrapping fixed
-  array references on entry. An error
+  non-null pointer even when empty, and its length is checked. An error
   value carrying data, such as `Result<&[u8], u32>`, requires a different
   layout and remains unsupported.
 - An array passed by value under the C ABI uses AAPCS aggregate layout.
@@ -1876,6 +1878,13 @@ requirements.
   to borrow a fixed-size array. The mutable variants retain the same
   storage. A zero-length chunk succeeds even on an empty slice.
   Swaps and reversals need provable bounds and small lengths.
+  If rustc emits a separate scalar slice method for `copy_within`,
+  `swap_with_slice`, `copy_from_slice` or `clone_from_slice`, the verifier
+  follows its machine code, including the range calculation for
+  `copy_within`. Even a short copy can then require a linked `memmove`.
+  A localized Arm wrapper can jump to `compiler_builtins::mem::memmove`.
+  For a fixed length, the verifier can execute that code directly without
+  establishing the routine's separate contract for all lengths.
   Short copies are checked byte by byte. For longer or variable-length
   `copy_from_slice`, `clone_from_slice` and `copy_within` operations,
   the verifier can compare the source and destination addresses and byte
