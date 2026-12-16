@@ -101,6 +101,42 @@ struct Watcher {
     blocker: Lit,
 }
 
+impl Watcher {
+    /// Fetch a nonbinary clause and put the watch being processed second.
+    /// Keep the watch and arena offset in the diagnostic if the reference
+    /// is bad, even in a release build with proof logging off.
+    #[inline]
+    fn literals(self, arena: &mut [u32], watched: Lit) -> &mut [u32] {
+        let c = self.cref as usize;
+        let start = c + HDR;
+        let Some(&len) = arena.get(c) else {
+            self.invalid(watched, arena);
+        };
+        let len = len as usize;
+        if len < 3 || len > arena.len().saturating_sub(start) {
+            self.invalid(watched, arena);
+        }
+        if arena[start] == watched.0 {
+            arena.swap(start, start + 1);
+        } else if arena[start + 1] != watched.0 {
+            self.invalid(watched, arena);
+        }
+        &mut arena[start..start + len]
+    }
+
+    #[cold]
+    fn invalid(self, watched: Lit, arena: &[u32]) -> ! {
+        let c = self.cref as usize;
+        let words = arena.get(c..).unwrap_or_default();
+        panic!(
+            "invalid watch of {watched:?} with blocker {:?} at clause {c} in {} words, header and first literals {:?}",
+            self.blocker,
+            arena.len(),
+            &words[..words.len().min(HDR + 2)]
+        )
+    }
+}
+
 /// Watchers a watch list holds without a heap allocation of its own.
 const INLINE_WATCHERS: usize = 3;
 
@@ -1033,13 +1069,8 @@ impl Solver {
                     enqueue!(w.blocker, w.cref & !BIN);
                     continue;
                 }
-                let c = w.cref as usize;
-                let len = arena[c] as usize;
-                let lits = &mut arena[c + HDR..c + HDR + len];
-                if lits[0] == false_lit.0 {
-                    lits.swap(0, 1);
-                }
-                debug_assert_eq!(lits[1], false_lit.0);
+                let lits = w.literals(arena, false_lit);
+                let len = lits.len();
                 let first = Lit(lits[0]);
                 let nw = Watcher {
                     cref: w.cref,
@@ -1126,13 +1157,8 @@ impl Solver {
                     self.enqueue(w.blocker, w.cref & !BIN);
                     continue;
                 }
-                let c = w.cref as usize;
-                let len = self.arena[c] as usize;
-                let lits = &mut self.arena[c + HDR..c + HDR + len];
-                if lits[0] == false_lit.0 {
-                    lits.swap(0, 1);
-                }
-                debug_assert_eq!(lits[1], false_lit.0);
+                let lits = w.literals(&mut self.arena, false_lit);
+                let len = lits.len();
                 let first = Lit(lits[0]);
                 let nw = Watcher {
                     cref: w.cref,
@@ -1899,18 +1925,45 @@ impl Solver {
                 }
             }
         }
+        // Consume exactly one watch per watched literal. Looking up the
+        // two expected watches alone would miss stale extras after a sweep.
+        let mut missing = vec![0u8; self.arena.len()];
         for &cr in self.clauses.iter().chain(&self.learnts) {
             let c = cr as usize;
             if self.arena[c + 1] & F_DELETED != 0 {
                 return Some(format!("deleted clause {cr} is still listed"));
             }
-            let tag = if self.arena[c] == 2 { cr | BIN } else { cr };
-            for k in 0..2 {
-                let l = Lit(self.arena[c + HDR + k]);
-                if !self.watches[(!l).0 as usize].iter().any(|w| w.cref == tag) {
-                    return Some(format!("clause {cr} is not watched by its literal {k}"));
+            missing[c] = 3;
+        }
+        for (i, list) in self.watches.iter().enumerate() {
+            let l = !Lit(i as u32);
+            for w in list.iter() {
+                let c = (w.cref & !BIN) as usize;
+                if missing.get(c).is_none_or(|&m| m == 0) {
+                    return Some(format!("extra watch of {l:?} at clause {c}"));
                 }
+                let len = self.arena[c] as usize;
+                if len < 2 || len > self.arena.len().saturating_sub(c + HDR) || (len == 2) != (w.cref & BIN != 0) {
+                    return Some(format!(
+                        "bad length {len} or binary flag for watch of {l:?} at clause {c}"
+                    ));
+                }
+                let lits = &self.arena[c + HDR..c + HDR + len];
+                let k = usize::from(lits[0] != l.0);
+                if lits[k] != l.0 || missing[c] & (1 << k) == 0 {
+                    return Some(format!("unexpected watch of {l:?} at clause {c}"));
+                }
+                if w.blocker == l || !lits.contains(&w.blocker.0) {
+                    return Some(format!("bad blocker {:?} for watch of {l:?} at clause {c}", w.blocker));
+                }
+                missing[c] &= !(1 << k);
             }
+        }
+        if let Some(c) = missing.iter().position(|&m| m != 0) {
+            return Some(format!(
+                "clause {c} is not watched by its literal {}",
+                missing[c].trailing_zeros()
+            ));
         }
         for (heap, main) in [(&self.heap, true), (&self.focus, false)] {
             for (i, &(act, v)) in heap.heap.iter().enumerate() {
@@ -3620,6 +3673,34 @@ mod tests {
         let what = what.downcast_ref::<String>().expect("a message");
         assert!(what.contains("no reason before the first UIP"), "{what}");
         assert!(what.contains("left: [variable 0 value 0 level 1"), "{what}");
+    }
+
+    #[test]
+    fn stale_watch_is_described_even_if_both_expected_watches_remain() {
+        for logged in [false, true] {
+            let mut s = Solver::new();
+            if logged {
+                s.enable_proof();
+            }
+            s.add_clause(&[pos(0), pos(1), pos(2)]);
+            assert_eq!(s.state_error(true), None);
+            // A watch into the middle of the clause, where an arbitrary
+            // word would be read as a length. The two real watches remain.
+            let extra = Watcher {
+                cref: 4,
+                blocker: pos(1),
+            };
+            s.watches[neg(2).0 as usize].push(extra);
+            assert!(s.state_error(true).unwrap().contains("extra watch"));
+            s.enqueue(neg(2), NO_REF);
+            let what = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.propagate()))
+                .expect_err("bad watch must stop propagation");
+            let what = what.downcast_ref::<String>().unwrap();
+            assert!(
+                what.contains("invalid watch") && what.contains("clause 4 in 6 words"),
+                "{what}"
+            );
+        }
     }
 
     /// A record of the calls made to a solver, replayed, makes the same calls: the same
