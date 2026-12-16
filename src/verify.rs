@@ -7033,6 +7033,19 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     // source must not do after either does not hold for it yet (see `Ctx::ub_held`).
     hold_ub(ctx, job, &cx, 0, 0, 0)?;
     // --- binary side ---
+    // Thumbv6-M can keep a local call-and-return wrapper around
+    // compiler_builtins' memmove, where Thumbv7-M uses a tail jump.
+    // For short, directly modeled moves, follow the actual instructions
+    // in either case. Keep a source memory event matched to its contract.
+    let no_events = cx.events.is_empty();
+    let direct_move = |s: &crate::image::Symbol| {
+        no_events
+            && !s.global
+            && matches!(
+                s.name.as_str(),
+                "__aeabi_memmove" | "__aeabi_memmove4" | "__aeabi_memmove8"
+            )
+    };
     let classify = |addr: u32| -> Callee {
         // (A call to a linker stub is a call to where the stub goes.)
         let addr = job.env.veneers.get(&addr).copied().unwrap_or(addr);
@@ -7106,7 +7119,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     || (p.rust.contains_key(&job.fid)
                         && s.addr & !1 == addr
                         && code_at(job.image, addr)
-                        && crate::rust::symbols::follow_code(&s.name))
+                        && (crate::rust::symbols::follow_code(&s.name) || direct_move(s)))
                     || crate::discover::is_anonymous(&s.name)
                     || (s.addr & !1 == addr && is_nested_out_of_line(p, &s.name))
                 {

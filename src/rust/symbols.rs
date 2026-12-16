@@ -338,6 +338,18 @@ impl<'s> V0<'s> {
         if !self.eat("Nv") {
             return None;
         }
+        if generic && self.eat("Nv") {
+            // swap_with_slice can call a nested helper specialized to
+            // chunks the size of a pointer (four bytes on Thumb).
+            if self.namespace()? != "core::ptr"
+                || self.ident()? != "swap_nonoverlapping_bytes"
+                || self.ident()? != "swap_nonoverlapping_chunks"
+                || !self.eat("Kj4_E")
+            {
+                return None;
+            }
+            return self.end_of_core_helper();
+        }
         if self.eat("M") {
             if self.eat("s") {
                 self.number()?;
@@ -353,8 +365,14 @@ impl<'s> V0<'s> {
                 (true, "copy_within") => {}
                 _ => return None,
             }
-        } else if !generic || self.namespace()? != "core::slice::index" || self.ident()? != "range" {
+        } else if self.namespace()? != "core::slice::index" {
             return None;
+        } else {
+            match (generic, self.ident()?) {
+                (false, "into_slice_range" | "try_into_slice_range") => return self.end_of_core_helper(),
+                (true, "range") => {}
+                _ => return None,
+            }
         }
         if self.eat("I") {
             let range = self.namespace()?;
@@ -711,8 +729,13 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
 // Legacy mangling erases the concrete types. Check the exact escaped
 // inherent slice owner and hash, but never infer a signature from them.
 fn legacy_slice_helper(symbol: &str) -> bool {
-    if let Some(suffix) = symbol.strip_prefix("_ZN4core5slice5index5range") {
+    if let Some(suffix) = symbol.strip_prefix("_ZN4core3ptr25swap_nonoverlapping_bytes26swap_nonoverlapping_chunks") {
         return legacy_hash(suffix);
+    }
+    if let Some(rest) = symbol.strip_prefix("_ZN4core5slice5index") {
+        return ident(rest, false).is_some_and(|(name, suffix)| {
+            matches!(name, "range" | "into_slice_range" | "try_into_slice_range") && legacy_hash(suffix)
+        });
     }
     let Some(rest) = symbol.strip_prefix("_ZN4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$") else {
         return false;
@@ -1003,6 +1026,33 @@ mod tests {
             assert!(!runtime_helper(&symbol.replace("3mem", "3app")));
             assert!(!runtime_helper(&symbol.replace("17compiler_builtins", "4user")));
             assert!(!runtime_helper(&format!("{symbol}.llvm")));
+        }
+    }
+
+    #[test]
+    fn size_optimized_slice_helpers_match_their_enclosing_functions() {
+        let chunks =
+            "_RINvNvNtCs77lLW6x7EPN_4core3ptr25swap_nonoverlapping_bytes26swap_nonoverlapping_chunksKj4_EC3app";
+        let legacy = "_ZN4core3ptr25swap_nonoverlapping_bytes26swap_nonoverlapping_chunks17h9691aa2d3147490cE";
+        for name in [chunks, legacy] {
+            assert!(runtime_helper(name));
+            assert!(!runtime_helper(&name.replace("3ptr", "3mem")));
+            assert!(!runtime_helper(&name.replace("_bytes", "_words")));
+            assert!(!runtime_helper(&name.replace("_chunks", "_arrays")));
+            assert!(!runtime_helper(&format!("{name}.llvm")));
+        }
+        assert!(!runtime_helper(&chunks.replace("Kj4_", "Km4_")));
+        assert!(!runtime_helper(&chunks.replace("Kj4_", "Kj8_")));
+        for method in ["16into_slice_range", "20try_into_slice_range"] {
+            for name in [
+                format!("_RNvNtNtCs77lLW6x7EPN_4core5slice5index{method}"),
+                format!("_ZN4core5slice5index{method}17h4923697c697fde6fE"),
+            ] {
+                assert!(runtime_helper(&name));
+                assert!(!runtime_helper(&name.replace("5index", "5other")));
+                assert!(!runtime_helper(&name.replace("4core", "4user")));
+                assert!(!runtime_helper(&format!("{name}.llvm")));
+            }
         }
     }
 

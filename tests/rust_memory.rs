@@ -46,13 +46,39 @@ fn thumb_fixture(file: &str, check: impl FnMut(&str, &str, &Image, &Report)) {
     thumb_fixture_target(file, "thumbv7em-none-eabi", check);
 }
 
-fn thumb_fixture_target(file: &str, target: &str, mut check: impl FnMut(&str, &str, &Image, &Report)) {
+fn thumb_installed(target: &str) -> bool {
     let libdir = Command::new("rustc")
         .args(["--target", target, "--print", "target-libdir"])
         .output()
         .unwrap();
     if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
         eprintln!("skipping rustc objects: install the {target} target");
+        return false;
+    }
+    true
+}
+
+fn compile_thumb_object(target: &str, level: &str, source: &Path, path: &Path) {
+    let output = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--target",
+            target,
+            "--emit=obj",
+            "-C",
+            &format!("opt-level={level}"),
+        ])
+        .arg(source)
+        .arg("-o")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+fn thumb_fixture_target(file: &str, target: &str, mut check: impl FnMut(&str, &str, &Image, &Report)) {
+    if !thumb_installed(target) {
         return;
     }
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(file);
@@ -61,22 +87,7 @@ fn thumb_fixture_target(file: &str, target: &str, mut check: impl FnMut(&str, &s
     let src = std::fs::read_to_string(&source).unwrap().replace("\r\n", "\n");
     let p = cverif::rust::parse_text(file, &src).unwrap();
     for level in ["2", "s"] {
-        let output = Command::new("rustc")
-            .args([
-                "--edition=2024",
-                "--crate-type=lib",
-                "--target",
-                target,
-                "--emit=obj",
-                "-C",
-                &format!("opt-level={level}"),
-            ])
-            .arg(&source)
-            .arg("-o")
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        compile_thumb_object(target, level, &source, &path);
         let image = Image::from_elf(&std::fs::read(&path).unwrap()).unwrap();
         let r = verify(&p, &image, &Options::default());
         check(level, &src, &image, &r);
@@ -567,40 +578,70 @@ fn thumb_references_and_arrays() {
                 f.status
             );
         }
-        // Rust 1.95 at -Os outlines copy_within and calls __aeabi_memmove4.
-        // Link the original object, retaining the exact instructions under test.
-        let overlap = |r: &Report| {
-            r.funcs
-                .iter()
-                .find(|f| f.name == "overlap_right")
-                .unwrap()
-                .status
-                .clone()
-        };
+        // Rust 1.95 at -Os can leave the move unresolved. The linked
+        // test below checks the original and mutated copy in that case.
         if image.externals.values().any(|name| name == "__aeabi_memmove4") {
-            assert!(matches!(overlap(original), Status::Unsupported(why) if why.contains("__aeabi_memmove4")));
-            let object = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_memory.o");
+            assert!(
+                matches!(slice_status(original, "overlap_right"), Status::Unsupported(why) if why.contains("__aeabi_memmove4"))
+            );
+        } else {
+            assert_eq!(slice_status(original, "overlap_right"), Status::Proved);
+            assert!(matches!(slice_status(&r, "overlap_right"), Status::Mismatch(_)));
+        }
+    });
+}
+
+fn slice_status(report: &Report, name: &str) -> Status {
+    report.funcs.iter().find(|f| f.name == name).unwrap().status.clone()
+}
+
+#[test]
+fn thumb_size_optimized_slice_helpers() {
+    let file = "rust_memory.rs";
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(file);
+    let src = std::fs::read_to_string(&path).unwrap();
+    let changed = src
+        .replace("copy_within(0..2, 1)", "copy_within(0..1, 1)")
+        .replace("r.swap_with_slice(l)", "r.copy_from_slice(l)");
+    let source = cverif::rust::parse_text(file, &src).unwrap();
+    let mutant = cverif::rust::parse_text(file, &changed).unwrap();
+    let mut opts = Options::default();
+    opts.only.extend(["overlap_right".into(), "exchange_halves".into()]);
+    for target in ["thumbv7em-none-eabi", "thumbv6m-none-eabi"] {
+        if !thumb_installed(target) {
+            continue;
+        }
+        let object = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("slice-{target}.o"));
+        for level in ["s", "z"] {
+            // Preserve the object code, including helpers that rustc would
+            // otherwise inline away when building a small standalone binary.
+            compile_thumb_object(target, level, &path, &object);
             let flags = [
                 "-Clink-arg=--entry=overlap_right",
+                "-Clink-arg=-uexchange_halves",
                 &format!("-Clink-arg={}", object.display()),
             ];
-            let (_, mut linked) = linked_runtime("thumbv7em-none-eabi", "rust_runtime.rs", &flags).unwrap();
-            // Check this concrete eight-byte copy through the actual runtime,
-            // independently of the general memmove contract for all lengths.
-            let mut opts = Options::default();
-            opts.only.push("overlap_right".into());
-            let source = cverif::rust::parse_text("rust_memory.rs", src).unwrap();
+            let (_, mut linked) = linked_runtime(target, "rust_runtime.rs", &flags).unwrap();
             let proven = verify(&source, &linked, &opts);
-            assert_eq!(overlap(&proven), Status::Proved);
-            assert!(matches!(overlap(&verify(&p, &linked, &opts)), Status::Mismatch(_)));
-            // Keep the wrapper intact, but return before moving any bytes.
-            let entry = linked
+            let wrong = verify(&mutant, &linked, &opts);
+            for name in &opts.only {
+                assert_eq!(slice_status(&proven, name), Status::Proved, "{target} -O{level} {name}");
+                assert!(
+                    matches!(slice_status(&wrong, name), Status::Mismatch(_)),
+                    "{target} -O{level} {name}"
+                );
+            }
+            // A short copy may be completely inline. If a runtime move
+            // remains, return immediately from its body and check again.
+            let Some(body) = linked
                 .symbols
                 .iter()
                 .find(|s| s.name.ends_with("17compiler_builtins3mem7memmove"))
                 .or_else(|| linked.func("__aeabi_memmove4"))
-                .unwrap()
-                .addr;
+            else {
+                continue;
+            };
+            let entry = body.addr;
             let seg = linked
                 .segments
                 .iter_mut()
@@ -608,12 +649,12 @@ fn thumb_references_and_arrays() {
                 .unwrap();
             let at = (entry - seg.addr) as usize;
             seg.data[at..at + 2].copy_from_slice(&0x4770u16.to_le_bytes());
-            assert_ne!(overlap(&verify(&source, &linked, &opts)), Status::Proved);
-        } else {
-            assert_eq!(overlap(original), Status::Proved);
-            assert!(matches!(overlap(&r), Status::Mismatch(_)));
+            assert_ne!(
+                slice_status(&verify(&source, &linked, &opts), "overlap_right"),
+                Status::Proved
+            );
         }
-    });
+    }
 }
 
 #[test]
@@ -3414,12 +3455,7 @@ fn thumbv6m_linked_compiler_builtins_copy() {
 }
 
 fn linked_runtime(target: &str, file: &str, flags: &[&str]) -> Option<(String, Image)> {
-    let libdir = Command::new("rustc")
-        .args(["--target", target, "--print", "target-libdir"])
-        .output()
-        .unwrap();
-    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
-        eprintln!("skipping runtime test, install the {target} target");
+    if !thumb_installed(target) {
         return None;
     }
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(file);
