@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/KarpelesLab/cverif/compare/v0.2.1...v0.2.2) - 2026-12-16
+
+### Added
+
+- *(rust)* verify ordinary, wrapping, overflowing and saturating powers
+- *(rust)* verify strip_prefix and strip_suffix on str and byte slices
+- *(rust)* prove strict and checked powers for integer bases through 64 bits
+- *(rust)* check mixed signed and unsigned addition and subtraction
+- *(rust)* check strict integer operations in every overflow mode
+- *(rust)* borrow and update local Option payloads in place
+- *(verify)* prove aligned Rust memmove loops in both directions
+- *(rust)* run mapped inputs of zipped iterators in pull order
+- *(cli)* compare Rust static data without a function definition
+- *(rust)* resolve const array lengths alongside unrelated local traits
+- *(rust)* infer const table dimensions from array result types
+- *(rust)* evaluate fixed scalar arrays and checked const table lookups
+- *(rust)* pass nested transparent wrappers through their scalar ABI
+- *(rust)* specialize inherent constant calls with independent impl arguments
+- *(rust)* keep the lexical scope of block-local generic const functions
+- *(c)* verify four-lane integer vectors under base AAPCS32
+- *(rust)* evaluate generic free const functions in their defining crate
+
+### Documentation
+
+- *(verify)* clarify how alignment trials are reported
+
+### Fixed
+
+- *(c)* honor freestanding library semantics from --options
+- *(cache)* refresh results for Rust powers, slice methods and second returns
+- *(verify)* track private volatile struct members across second returns
+- *(term)* keep large repeated products shared during normalization
+- *(sat)* diagnose invalid watches during propagation and check for stale entries
+- *(rust)* distinguish strict overflow from Cargo profile checks
+- *(cache)* refresh results for prototype conflicts and Rust arithmetic
+- *(verify)* share the per-function deadline across retries
+- *(c)* diagnose incompatible external return declarations at calls
+- *(verify)* qualify linked division helpers even with a source definition
+- *(verify)* prove signed 32-bit division across wrapping overflow
+- *(cache)* refresh aligned move proofs and caller dependencies
+- *(rust)* follow size-optimized slice range and swap helpers
+- *(rust)* execute outlined slice operations and linked short moves
+- *(cache)* refresh proofs for vector returns, build retries and Rust evaluation
+- *(verify)* keep paths and coverage with the stricter build retry
+
+### Testing
+
+- *(rust)* isolate linked Thumb runtime builds by target
+- balance CI shares with timings from both green v0.2.1 runs
+
 ## [0.2.1](https://github.com/KarpelesLab/cverif/compare/v0.2.0...v0.2.1) - 2026-12-15
 
 ### Added
