@@ -898,13 +898,13 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn integer_method(&mut self, a: Expr, name: &str, b: Option<Expr>) -> Result<Expr> {
         let (ty, loc) = (a.ty, a.loc);
-        if name.starts_with("checked_") || name.starts_with("overflowing_") {
+        if name.starts_with("checked_") || name.starts_with("overflowing_") || name.starts_with("strict_") {
             let result = if matches!(name, "checked_ilog2" | "checked_ilog10") {
                 UINT
             } else {
                 ty
             };
-            return self.paired(a, name, b, result);
+            return self.fallible_integer(a, name, b, result);
         }
         let w = self.prog.bits(ty);
         let unsigned = match w {

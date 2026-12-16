@@ -216,7 +216,7 @@ impl Parser<'_, '_> {
             "unsigned_abs" if signed => ("unsigned", "abs"),
             _ => name
                 .split_once('_')
-                .filter(|(m, _)| matches!(*m, "wrapping" | "checked" | "overflowing" | "saturating"))
+                .filter(|(m, _)| matches!(*m, "wrapping" | "checked" | "overflowing" | "saturating" | "strict"))
                 .ok_or("unsupported Rust 128-bit method")?,
         };
         match (op, b) {
@@ -258,10 +258,10 @@ impl Parser<'_, '_> {
         let signed = ty == self.names.types.wide[1];
         let high_x = if signed { cast(high_x, LLONG) } else { high_x };
         let division = matches!(op, "div" | "rem");
-        // Ordinary division and remainder always check MIN / -1.
+        // Ordinary and strict division and remainder always check MIN / -1.
         // Explicit wrapping, saturating and overflowing methods only
         // panic on zero. checked_* represents either failure as None.
-        let second = if division && !matches!(mode, "ordinary" | "checked") {
+        let second = if division && !matches!(mode, "ordinary" | "strict" | "checked") {
             let divisor = self.binary("|", y.clone(), high_y.clone())?;
             let nz = self.binary("!=", divisor, expr(loc, ULLONG, EK::Const(0)))?;
             let guard = self.builtin("__builtin_rust.wide.divisor".into(), VOID, vec![nz]);
@@ -271,7 +271,7 @@ impl Parser<'_, '_> {
         };
         let args = vec![x, high_x, y, high_y];
         self.unchecked |= mode == "ordinary" && !self.overflow_checks && !division;
-        let field = if mode == "ordinary" && (self.overflow_checks || division) {
+        let field = if mode == "strict" || mode == "ordinary" && (self.overflow_checks || division) {
             "checked"
         } else {
             "value"

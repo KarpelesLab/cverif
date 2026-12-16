@@ -262,9 +262,9 @@ impl<'a> Parser<'_, 'a> {
         self.tuple(loc, vec![low, high])
     }
 
-    /// Compute the result and flag on primitive integers. A NonZero
-    /// method gives its successful or wrapped value a narrower domain.
-    pub(super) fn paired(&mut self, a: Expr, method: &str, b: Option<Expr>, output: TypeId) -> Result<Expr> {
+    /// Strict operations check the same condition as checked and overflowing
+    /// methods. Only the latter two return a flag or an optional result.
+    pub(super) fn fallible_integer(&mut self, a: Expr, method: &str, b: Option<Expr>, output: TypeId) -> Result<Expr> {
         let (ty, loc) = (a.ty, a.loc);
         let (kind, op) = method.split_once('_').ok_or("expected an integer method")?;
         let checked = kind == "checked";
@@ -280,6 +280,10 @@ impl<'a> Parser<'_, 'a> {
             ("neg", None) => {}
             ("abs", None) if self.prog.is_signed(ty) => {}
             _ => return Err(format!("unsupported Rust method '{method}'")),
+        }
+        if kind == "strict" {
+            // The check is mandatory even with overflow-checks=off.
+            return Ok(self.builtin(format!("__builtin_rust.checked.{op}"), ty, args));
         }
         let (saves, reads): (Vec<_>, Vec<_>) = args.into_iter().map(|x| self.save("<operand>", x)).unzip();
         let (v, f) = if checked {

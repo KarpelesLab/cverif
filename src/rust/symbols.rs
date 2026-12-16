@@ -837,6 +837,17 @@ pub(crate) fn panic_import(symbol: &str) -> bool {
     let Some((path, None | Some(false))) = decode(symbol) else {
         return false;
     };
+    // Rust 1.95 exports the strict arithmetic panic routines directly in
+    // core::num. Recent releases put the same module under core::num::imp.
+    if let Some(op) = path
+        .strip_prefix("core::num::overflow_panic::")
+        .or_else(|| path.strip_prefix("core::num::imp::overflow_panic::"))
+    {
+        return matches!(
+            op,
+            "add" | "sub" | "mul" | "div" | "rem" | "neg" | "shl" | "shr" | "pow"
+        );
+    }
     match path.as_str() {
         "core::panicking::panic"
         | "core::panicking::assert_failed_inner"
@@ -1245,6 +1256,8 @@ mod tests {
     #[test]
     fn only_complete_core_panic_imports() {
         for name in [
+            "_RNvNtNtNtCs77lLW6x7EPN_4core3num3imp14overflow_panic3add",
+            "_RNvNtNtCsaFjvQsOnSLx_4core3num14overflow_panic3div",
             "_ZN4core9panicking5panic17h0123456789abcdefE",
             "_RNvNtCs77lLW6x7EPN_4core9panicking18panic_bounds_check",
             "_RINvNtCs77lLW6x7EPN_4core9panicking13assert_failedjjEB4_",
@@ -1256,6 +1269,8 @@ mod tests {
             assert!(!panic_import(&name[1..]));
         }
         for name in [
+            "_RNvNtNtNtCs77lLW6x7EPN_4core3num3imp14overflow_panic4hook",
+            "_RNvNtNtCsaFjvQsOnSLx_4core3num14overflow_panic6negate",
             "panic",
             "core::panicking::panic",
             "_RNvNtC4core9panicking10panic_hook",

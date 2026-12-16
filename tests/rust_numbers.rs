@@ -321,6 +321,124 @@ fn panic_paths_are_never_discarded() {
 }
 
 #[test]
+fn rustc_strict_integer_methods() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn plus(x:u32)->u32{if x<u32::MAX {x.strict_add(1)} else {0}}
+        #[unsafe(no_mangle)] pub fn minus(x:i32)->i32{if x>i32::MIN {i32::strict_sub(x,1)} else {1}}
+        #[unsafe(no_mangle)] pub fn product(x:i16,y:i16)->i64{(x as i64).strict_mul(y as i64)}
+        #[unsafe(no_mangle)] pub fn quotient(x:u32,y:u32)->u32{x.strict_div(y | 1)}
+        #[unsafe(no_mangle)] pub fn rem(x:i32)->i32{x.strict_rem(8)}
+        #[unsafe(no_mangle)] pub fn floor(x:i32)->i32{x.strict_div_euclid(8)}
+        #[unsafe(no_mangle)] pub fn residue(x:i32)->i32{x.strict_rem_euclid(8)}
+        #[unsafe(no_mangle)] pub fn neg(x:i8)->i16{(x as i16).strict_neg()}
+        #[unsafe(no_mangle)] pub fn mag(x:i32)->i32{if x==i32::MIN {0} else {x.strict_abs()}}
+        #[unsafe(no_mangle)] pub fn left(x:u8,n:u32)->u8{x.strict_shl(n & 7)}
+        #[unsafe(no_mangle)] pub fn right(x:i32,n:u32)->i32{x.strict_shr(n & 31)}
+        #[unsafe(no_mangle)] pub fn wide(x:u64)->u64{(x as u128).strict_add(1).strict_shr(1) as u64}
+        #[unsafe(no_mangle)] pub fn signed(x:i64)->i64{(x as i128).strict_abs().strict_div(2) as i64}
+        #[unsafe(no_mangle)] pub fn once(mut x:u8)->u32{(x as u32).strict_sub({x=0; x as u32})}
+    "#;
+    for checks in [false, true] {
+        let Some(image) = compile("strict", src, "thumbv7em-none-eabi", checks) else {
+            return;
+        };
+        let r = if checks {
+            checked(&image, src)
+        } else {
+            check(&image, src)
+        };
+        assert!(
+            r.funcs
+                .iter()
+                .all(|f| f.assumes.iter().all(|a| !a.contains("overflow-checks=off")))
+        );
+        proved(r, src);
+        for (name, old, new) in [
+            ("plus", "strict_add(1)", "strict_add(0)"),
+            ("minus", "strict_sub(x,1)", "strict_sub(x,0)"),
+            ("rem", "strict_rem(8)", "strict_rem_euclid(8)"),
+            ("right", "31", "15"),
+            ("wide", "strict_shr(1)", "strict_shr(2)"),
+        ] {
+            changed_function_mismatches(&image, src, name, old, new);
+        }
+    }
+}
+
+#[test]
+fn strict_methods_always_check_overflow() {
+    let identity = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for body in [
+        "x.strict_add(1)",
+        "x.strict_sub(1)",
+        "(x as i64).strict_mul(i64::MAX)",
+        "x.strict_div(0)",
+        "x.strict_rem_euclid(0)",
+        "(x as i32).strict_div_euclid(-1)",
+        "(x as i32).strict_rem(-1)",
+        "x.strict_neg()",
+        "(x as i32).strict_abs()",
+        "x.strict_shl(x)",
+        "(x as u8).strict_shr(8)",
+        "u128::MAX.strict_add(x as u128)",
+        "i128::MIN.strict_abs()",
+        "i128::MIN.strict_div(-1)",
+        "(x as i128).strict_shl(x)",
+    ] {
+        let src = format!("#[no_mangle] fn f(x:u32)->u32{{let _={body}; x}}");
+        for r in [check(&identity, &src), checked(&identity, &src)] {
+            assert!(
+                matches!(&r.funcs[0].status, Status::Unsupported(why) if why.contains("overflow") || why.contains("panic")),
+                "{body}: {:?}",
+                r.funcs[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn rustc_strict_integer_abort_paths() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn plus(x:u32,y:u32)->u32{x.strict_add(y)}
+        #[unsafe(no_mangle)] pub fn minus(x:i32,y:i32)->i32{x.strict_sub(y)}
+        #[unsafe(no_mangle)] pub fn times(x:i8,y:i8)->i8{x.strict_mul(y)}
+        #[unsafe(no_mangle)] pub fn quotient(x:i32)->i32{x.strict_div(-1)}
+        #[unsafe(no_mangle)] pub fn rem(x:i32)->i32{x.strict_rem(-1)}
+        #[unsafe(no_mangle)] pub fn neg(x:i32)->i32{x.strict_neg()}
+        #[unsafe(no_mangle)] pub fn mag(x:i64)->i64{x.strict_abs()}
+        #[unsafe(no_mangle)] pub fn left(x:u32,n:u32)->u32{x.strict_shl(n)}
+        #[unsafe(no_mangle)] pub fn right(x:i32,n:u32)->i32{x.strict_shr(n)}
+    "#;
+    let Some(image) = compile("strict-abort", src, "thumbv7em-none-eabi", false) else {
+        return;
+    };
+    let mut opts = Options::default();
+    opts.rust_panic_abort = true;
+    let p = cverif::rust::parse_text("numbers.rs", src).unwrap();
+    let r = verify(&p, &image, &opts);
+    assert!(
+        r.funcs
+            .iter()
+            .all(|f| f.assumes.iter().any(|a| a.contains("panic=abort"))),
+        "{:?}",
+        r.funcs
+    );
+    proved(r, src);
+    let changed = src
+        .replace("x.strict_add(y)", "x.wrapping_add(y)")
+        .replace("x.strict_shl(n)", "x.wrapping_shl(n)");
+    let Some(other) = compile("strict-wrapped", &changed, "thumbv7em-none-eabi", false) else {
+        return;
+    };
+    opts.only = vec!["plus".into(), "left".into()];
+    let r = verify(&p, &other, &opts);
+    assert_eq!(r.funcs.len(), 2);
+    for f in r.funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
 fn rustc_checked_and_overflowing_methods() {
     let src = r#"#![no_std]
         #[unsafe(no_mangle)] pub extern "C" fn checked(x:u32,y:u32) -> u32 { x.checked_add(y).unwrap_or(3) }

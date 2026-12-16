@@ -395,7 +395,7 @@ impl<'a> Parser<'_, 'a> {
                 }
             }
             _ if name.starts_with("checked_") || name.starts_with("overflowing_") => {
-                return self.paired(a, name, b, output);
+                return self.fallible_integer(a, name, b, output);
             }
             _ => self.integer_method(a, name, b)?,
         };

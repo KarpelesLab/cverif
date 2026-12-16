@@ -1383,6 +1383,12 @@ requirements.
   and shifts likewise require proof when enabled. The optional
   [panic check](#checking-panic-paths) can compare failures in aborting builds.
   Unwinding remains unsupported.
+- Integer methods `strict_add`, `strict_sub`, `strict_mul`, `strict_div`,
+  `strict_rem`, `strict_neg`, `strict_shl`, `strict_shr` and signed `strict_abs`
+  always check for overflow, even with `-C overflow-checks=off`. This
+  includes 128-bit integers. Shifts require a count below the bit width
+  and can discard bits of the shifted value. Through 64 bits, the same
+  checks apply to `strict_div_euclid` and `strict_rem_euclid`.
 - Integers, booleans, characters, supported `NonZero` types and their
   `Option` forms support `min`, `max` and `clamp`.
   This includes `core::cmp::min`, `core::cmp::max` and explicit

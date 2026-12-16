@@ -9457,9 +9457,7 @@ impl<'a> CExec<'a> {
                                 "Rust division or remainder may panic on zero or signed MIN and -1".into(),
                             ));
                         }
-                        return Err(Stop::Unsupported(format!(
-                            "Rust {op} may overflow with overflow checks enabled"
-                        )));
+                        return Err(Stop::Unsupported(format!("Rust {op} may overflow")));
                     }
                     return Ok(value);
                 }
