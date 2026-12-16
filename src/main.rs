@@ -971,8 +971,9 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     }
     let rust_units = prog.units.iter().filter(|name| name.ends_with(".rs")).count();
     let rust_only = rust_units > 0 && rust_units == prog.units.len();
-    if rust_only && a.opts.asm_sources.is_empty() && !prog.funcs.iter().any(|f| f.body.is_some()) {
-        return Err("no Rust function definitions found (see docs/rust.md)".into());
+    let data_only_rust = rust_only && a.opts.asm_sources.is_empty() && !prog.funcs.iter().any(|f| f.body.is_some());
+    if data_only_rust && !prog.globals.iter().any(|g| g.defined) {
+        return Err("no Rust function definitions or readable statics found (see docs/rust.md)".into());
     }
     // The marks of the symbol table mean what the same --constant-time, --secret and --public
     // mean.
@@ -1031,6 +1032,11 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         Some(r) => r,
         None => cverif::verify::verify_with(&prog, &image, &a.opts, &preset),
     };
+    // A data-only crate can still expose initialized storage. If every
+    // object was folded away or left unmatched, there was nothing to check.
+    if data_only_rust && report.data_checked == 0 && report.data_issues.is_empty() {
+        return Err("no Rust function definitions or comparable statics found (see docs/rust.md)".into());
+    }
     cverif::timing::mark("coverage accounting");
     report.skipped_sources = skipped
         .iter()

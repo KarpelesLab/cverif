@@ -337,7 +337,10 @@ still use the normal function body and the build's overflow setting.
 ## Static storage
 
 The verifier compares supported `static` and `static mut` initializers
-with the image. Each function sees the current value of a mutable static,
+with the image. A crate containing only static data can be checked when
+a defined object has corresponding storage in the image. Read the
+initialized data count and differences for this case. Function coverage
+and the score measure code only and remain zero for a data-only image. Each function sees the current value of a mutable static,
 which may have changed since initialization. Initializers can use scalar
 constant expressions, arrays of scalars, and references
 to named scalars and arrays. A static slice can refer to an array in the
@@ -1996,7 +1999,7 @@ requirements.
   their mangled names match. When an item may change the interpretation of
   other items, for example by shadowing a primitive type, the whole file can
   be rejected. The CLI reports skipped files. When only Rust sources are
-  supplied and none defines a readable function, the CLI exits
-  with an input error. Unmatched code remains outside
+  supplied and there is neither a readable function nor static data
+  to compare, the CLI exits with an input error. Unmatched code remains outside
   proved binary coverage. Check `-v` and both coverage figures, especially for
   a source tree with generated code or nested modules.

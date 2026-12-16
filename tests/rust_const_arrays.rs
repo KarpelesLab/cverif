@@ -277,3 +277,47 @@ fn length_queries_require_complete_traits_without_a_competing_method() {
         assert!(matches!(result(&src, 4), Status::Unsupported(_)), "{items}");
     }
 }
+
+#[test]
+fn cli_checks_data_only_crates_and_rejects_empty_comparisons() {
+    use std::{fs, path::Path, process::Command};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-array-data-only");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("table.bin"), [3, 0, 5, 0, 8, 0]).unwrap();
+    fs::write(dir.join("symbols.txt"), "00001000 00000006 D TABLE\n").unwrap();
+    let check = |src: &str| {
+        fs::write(dir.join("table.rs"), src).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .current_dir(&dir)
+            .args([
+                "table.bin",
+                "--base",
+                "1000",
+                "--symbols",
+                "symbols.txt",
+                "--json",
+                "report.json",
+                "table.rs",
+            ])
+            .output()
+            .unwrap()
+    };
+    let src = "const A:[u16;3]=[3,5,8]; #[no_mangle] pub static TABLE:[u16;3]=A;";
+    let matched = check(src);
+    assert!(matched.status.success(), "{matched:?}");
+    let report = fs::read_to_string(dir.join("report.json")).unwrap();
+    assert!(report.contains("\"compared\": 1"), "{report}");
+    let mismatch = check(&src.replace("3,5,8", "3,5,9"));
+    assert_eq!(mismatch.status.code(), Some(1), "{mismatch:?}");
+    assert!(String::from_utf8_lossy(&mismatch.stdout).contains("TABLE: initial value differs at offset 4"));
+    for other in [
+        src.replace("TABLE", "MISSING"),
+        src.replace("3,5,8", "3,5,unknown()"),
+        "const A:u32=7;".to_owned(),
+        "mod unused {}".to_owned(),
+    ] {
+        let out = check(&other);
+        assert_eq!(out.status.code(), Some(2), "{other}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no Rust function definitions"));
+    }
+}
