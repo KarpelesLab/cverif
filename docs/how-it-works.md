@@ -1822,8 +1822,9 @@ divisor at the new level), which keeps `M = Q D` by arithmetic.  At a return, th
 returned has the last bits of the quotient, and the remainder `X - c D` is below D: the
 division theorem then makes them the quotient and the remainder of N by D.  The signed forms
 are the unsigned division of the magnitudes, with the signs C gives the quotient and the
-remainder.  The domain is C's (a zero divisor and `INT_MIN / -1` are undefined), and the
-routine may touch no memory but its own stack.  A routine that is wrong for one divisor,
+remainder.  The proof covers every nonzero divisor.  For `INT_MIN / -1` it requires the
+wrapping quotient `INT_MIN` and remainder zero, so it also covers builds with `-fwrapv`.
+The routine may touch no memory but its own stack.  A routine that is wrong for one divisor,
 subtracts at a wrong shift or drops a quotient bit is not proved, and nor is any caller.
 The proof is made in a constant-time run as well: it is of the value returned, which is what
 a caller's result rests on; a caller's constant-time claim never rests on a division

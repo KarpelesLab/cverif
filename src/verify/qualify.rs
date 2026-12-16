@@ -107,7 +107,7 @@
 //! A routine may divide by calling another that divides: a wrapper that refuses a zero
 //! divisor and then calls libgcc's `__udivsi3`, and computes the remainder from the quotient
 //! (#131).  Such a routine is run as below with the division contract's domain as path
-//! condition (`d != 0`, and for the signed forms not `INT_MIN / -1`), and its calls (the
+//! condition (`d != 0`, including signed overflow with a wrapping quotient), and its calls (the
 //! targets of its BL instructions, read from its code: `direct_calls`) are not followed but
 //! taken for what they are proved to be (`Q::div_call`): at a call, the divisor in r1 is
 //! proved to be one the contract covers on the path, and the code the call reaches is proved
@@ -1342,28 +1342,18 @@ impl<'a> Q<'a> {
                 self.upto = Some((z, Forall { var: o, body }));
             }
             Contract::Divide64 { .. } => {}
-            Contract::Divide { signed, .. } => {
-                let f = self.divisible(r[0], r[1], signed);
+            Contract::Divide { .. } => {
+                let f = self.divisible(r[1]);
                 self.pre.push(f);
             }
             Contract::NsCall => {}
         }
     }
 
-    /// The division contract's domain for dividend `n` and divisor `d`: `d != 0`, and for
-    /// the signed forms not `INT_MIN / -1` (see `euclid`).
-    fn divisible(&mut self, n: T, d: T, signed: bool) -> T {
+    /// As in `euclid`, a signed quotient must wrap for INT_MIN / -1.
+    fn divisible(&mut self, d: T) -> T {
         let z = self.k32(0);
-        let dz = self.ctx.tm.eq(d, z);
-        let mut f = self.ctx.tm.not(dz);
-        if signed {
-            let (min, m1) = (self.k32(0x8000_0000), self.k32(0xffff_ffff));
-            let (a, b) = (self.ctx.tm.eq(n, min), self.ctx.tm.eq(d, m1));
-            let both = self.ctx.tm.and(a, b);
-            let ok = self.ctx.tm.not(both);
-            f = self.ctx.tm.and(f, ok);
-        }
-        f
+        self.ctx.tm.ne(d, z)
     }
 
     /// The quotient (and remainder) the division contract asks of `n` by `d`.
@@ -2126,7 +2116,7 @@ impl<'a> Q<'a> {
         let at = m.call_addr.take().ok_or("a call with no target")?;
         let pc = self.ctx.pc.clone();
         let (n, d) = (m.regs[0], m.regs[1]);
-        let g = self.divisible(n, d, signed);
+        let g = self.divisible(d);
         if !self.prove(&pc, g) {
             return Err(format!(
                 "the code calls {at:#x} with a divisor no division contract covers"

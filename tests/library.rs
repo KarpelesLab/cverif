@@ -453,6 +453,36 @@ fn bit_routines_are_proved_against_their_builtins() {
     }
 }
 
+/// A Thumb caller of a signed divmod routine returns its r1 (the remainder).
+/// Keep the code independent of the installed compiler and its runtime.
+fn raw_divmod(name: &str, helper: &[u16], source: &str) -> Report {
+    // push {r4,lr}; bl 100a; mov r0,r1; pop {r4,pc}
+    let caller = [0xb510u16, 0xf000, 0xf802, 0x4608, 0xbd10];
+    let code: Vec<u8> = caller.iter().chain(helper).flat_map(|w| w.to_le_bytes()).collect();
+    let names = format!("1000 T weekday\n100a T {name}\n");
+    let mut image = cverif::image::Image::from_raw(&code, 0x1000, &names).unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
+    let p = cverif::c::parse_text("weekday.c", source, &Default::default()).unwrap();
+    verify(&p, &image, &Options::default())
+}
+
+const WEEKDAY: &str = "int weekday(int x,int y) { return x % y; }";
+// sdiv r2,r0,r1; mls r1,r2,r1,r0; mov r0,r2; bx lr
+const SDIVMOD: &[u16] = &[0xfb90, 0xf2f1, 0xfb02, 0x0111, 0x4610, 0x4770];
+
+#[test]
+fn division_contract_covers_wrapping_signed_overflow() {
+    let r = raw_divmod("divide", SDIVMOD, WEEKDAY);
+    assert_eq!(func(&r, "weekday").status, Status::Proved, "{}", describe(&r));
+    // Save the divisor in r3. After SDIV and MLS, change the remainder to 1
+    // only when the quotient is INT_MIN and the divisor was -1.
+    let mut bad = vec![0x460b];
+    bad.extend_from_slice(&SDIVMOD[..5]);
+    bad.extend([0xf1b2, 0x4f00, 0xd103, 0xf113, 0x0f01, 0xd100, 0x2101, 0x4770]);
+    let r = raw_divmod("divide", &bad, WEEKDAY);
+    assert_ne!(func(&r, "weekday").status, Status::Proved, "{}", describe(&r));
+}
+
 #[test]
 fn conversion_cannot_borrow_an_alias_division_proof() {
     // caller tail-calls the conversion. The routine does exactly unsigned

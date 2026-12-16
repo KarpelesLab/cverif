@@ -4,10 +4,10 @@
 //!
 //! # The contract
 //!
-//! Inputs n (r0) and d (r1), unknown.  Domain: d != 0, and for the signed forms n / d is
-//! representable (not `INT_MIN / -1`): what C leaves undefined (C11 6.5.5p5-6) is required of
-//! no caller's division, so nothing is required of the routine there (a zero divisor makes
-//! libgcc call `__aeabi_idiv0`, which is no part of the contract).  The routine returns, to
+//! Inputs n (r0) and d (r1), unknown.  Domain: d != 0. For signed INT_MIN / -1,
+//! the magnitude of the quotient is 2^31, so the returned bits must be INT_MIN
+//! with remainder zero, as required when signed overflow wraps. A zero divisor
+//! makes libgcc call `__aeabi_idiv0`, outside the contract. The routine returns to
 //! the caller's link register with the stack pointer, r4-r11 and (with a floating-point unit)
 //! s16-s31 as at entry, `n / d` in r0 (C's division: unsigned, or signed truncating towards
 //! zero), and for the `divmod` forms `n % d` in r1; it accesses no memory but its own stack
@@ -490,21 +490,9 @@ impl E<'_> {
         self.states(start)
     }
 
-    /// The contract's domain: d != 0, and for the signed forms not `INT_MIN / -1`.
     fn domain(&mut self) -> Vec<T> {
-        let mut pre = Vec::new();
         let zero = self.k32(0);
-        let dz = self.ctx.tm.eq(self.d, zero);
-        pre.push(self.ctx.tm.not(dz));
-        if self.signed {
-            let min = self.k32(0x8000_0000);
-            let m1 = self.k32(0xffff_ffff);
-            let a = self.ctx.tm.eq(self.n, min);
-            let b = self.ctx.tm.eq(self.d, m1);
-            let both = self.ctx.tm.and(a, b);
-            pre.push(self.ctx.tm.not(both));
-        }
-        pre
+        vec![self.ctx.tm.ne(self.d, zero)]
     }
 
     /// Prove every state from `start` on.

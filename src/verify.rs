@@ -5949,18 +5949,9 @@ fn division_call(
             why = e;
             continue;
         }
-        // The divisor, on this path, is one the contract covers.
-        let (n, d) = (m.regs[0], m.regs[1]);
+        // The 32-bit contract includes signed overflow with a wrapping quotient.
         let zero = ctx.tm.konst(32, 0);
-        let dz = ctx.tm.eq(d, zero);
-        let mut ok = ctx.tm.not(dz);
-        if signed {
-            let (min, m1) = (ctx.tm.konst(32, 0x8000_0000), ctx.tm.konst(32, 0xffff_ffff));
-            let (a, b) = (ctx.tm.eq(n, min), ctx.tm.eq(d, m1));
-            let both = ctx.tm.and(a, b);
-            let fine = ctx.tm.not(both);
-            ok = ctx.tm.and(ok, fine);
-        }
+        let ok = ctx.tm.ne(m.regs[1], zero);
         if !ctx.implied(ok) {
             return Err("a divisor the division contract does not cover may be given to it here".into());
         }
