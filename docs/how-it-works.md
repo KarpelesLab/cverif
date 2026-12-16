@@ -2043,6 +2043,14 @@ is given none of the library's meaning, code or not: what the call reaches may h
 the compiler may rely on it.  Link the image with its libraries to have their routines
 checked.
 
+In a freestanding program, GCC can turn `int data[8] = {0};` into a call to
+the program's own `memset`. When that happens, cverif follows the linked
+implementation in the caller. This also applies to compiler-generated copies
+using `memcpy` or `memmove`. Any extra effect, such as incrementing a volatile
+counter, must agree with the caller's source even if the routine itself
+matches its definition. An explicit `memset` next to an initializer is
+compared as a call first, since it may fill a different local.
+
 Thumb-1 `switch` dispatchers have no contract to state as C, because they jump into their
 caller. ARM Compiler 5 (armcc) puts the value in r3 and calls `__ARM_common_switch8` (or a
 sibling: any `__ARM_common_switch*`). The call is followed instead: the helper's

@@ -5907,7 +5907,8 @@ pub(crate) fn model_math_call(ctx: &mut Ctx, image: &Image, m: &mut Machine, nam
     true
 }
 
-fn divider_target(job: &Job, called: Option<u32>) -> Option<u32> {
+/// The address a call reaches, through a linker veneer if present.
+fn call_target(job: &Job, called: Option<u32>) -> Option<u32> {
     let at = called? & !1;
     Some(job.env.veneers.get(&at).copied().unwrap_or(at))
 }
@@ -5963,7 +5964,7 @@ fn division_call(
     count: &mut usize,
 ) -> Result<(), String> {
     use crate::c::exec::{DIV_SIGNED, DIV_UNSIGNED, DIV_WIDE_SIGNED, DIV_WIDE_UNSIGNED};
-    let Some(at) = divider_target(job, called) else {
+    let Some(at) = call_target(job, called) else {
         return Err("a call through a pointer".into());
     };
     let deadline = ctx.deadline;
@@ -6074,7 +6075,7 @@ fn stray_division(
 ) -> R<bool> {
     // (A jump back to the function's own entry is the function's own loop, not a routine it
     // divides with: compared as it was.)
-    if divides == 0 || divider_target(job, called).is_some_and(|a| a & !1 == job.entry & !1) {
+    if divides == 0 || call_target(job, called).is_some_and(|a| a & !1 == job.entry & !1) {
         return Ok(false);
     }
     if crate::timing::deadline_reached(ctx.deadline) {
@@ -6102,7 +6103,7 @@ fn stray_division(
 /// the kinds `divides`, see `qualify::refuted_division`)?  Says on what input.
 fn division_refuted(job: &Job, called: Option<u32>, divides: u8) -> Option<String> {
     use crate::c::exec::{DIV_SIGNED, DIV_UNSIGNED, DIV_WIDE};
-    let at = divider_target(job, called)?;
+    let at = call_target(job, called)?;
     if divides & DIV_WIDE != 0 {
         return None;
     }
@@ -7947,6 +7948,23 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     }
                     continue;
                 }
+                // A compiler-generated fill or copy may call the program's own
+                // implementation (#176). Without a library contract, retry with
+                // that body open on both sides, before modelling any stores.
+                // The usual retry rules keep replaceable callees opaque.
+                if !meaning
+                    && matches!(name.as_str(), "memset" | "memcpy" | "memmove")
+                    && cx.events.get(k).is_none_or(|ev| ev.name != name)
+                    && let Some(at) = call_target(job, called).filter(|&a| code_at(job.image, a))
+                    && let Some(&fid) = job.env.addr_to_func.get(&at).or_else(|| job.env.copies.get(&at))
+                    && job.opaque[fid as usize]
+                    && p.funcs[fid as usize].body.is_some()
+                {
+                    job.stray.set(Some(fid));
+                    return Err(Stop::Unsupported(format!(
+                        "binary calls the program's {name} where the source makes no such call"
+                    )));
+                }
                 // A call of `memcpy`, `memmove` or `memset` of a known length that the source
                 // made as a memory effect since its last event (`CExec::inline_mem`), where
                 // the source's next event is a call of the same name (with another length):
@@ -7973,11 +7991,16 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     name.clone()
                 };
                 let aeabi_fill = routine.starts_with("__aeabi_memclr") || routine.starts_with("__aeabi_memset");
+                // A stack destination and length alone cannot distinguish a
+                // partial initialiser from an explicit call on another local.
+                // Without a contract, compare the call and its arguments first.
+                // A mapped entry point already passed the contract check above.
+                let local_fill = name == "memset" && (meaning || routine != name);
                 let candidate = |i: usize, x: &(usize, &str, u64)| {
                     !inline_taken.contains(&i)
                         && match x.1 {
-                            crate::c::exec::ZERO_INIT => x.0 == k && name == "memset",
-                            crate::c::exec::AUTO_FILL => x.0 <= k && name == "memset",
+                            crate::c::exec::ZERO_INIT => x.0 == k && local_fill,
+                            crate::c::exec::AUTO_FILL => x.0 <= k && local_fill,
                             _ => x.0 == k && x.1 == name,
                         }
                 };
@@ -8048,7 +8071,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if !meaning
                     && cx.events.get(k).is_none_or(|ev| ev.name != name)
                     && let Some(kind) = runtime_division(&name)
-                    && let Some(at) = divider_target(job, called).filter(|&a| code_at(job.image, a))
+                    && let Some(at) = call_target(job, called).filter(|&a| code_at(job.image, a))
                 {
                     if division_kinds(&cx, &name) & kind == kind
                         && stray_division(ctx, job, &mut m, (called, &name), kind, &mut helper_calls)?

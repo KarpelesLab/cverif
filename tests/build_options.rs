@@ -188,6 +188,149 @@ fn freestanding_options_prove_calls_to_the_programs_memset() {
     );
 }
 
+const OWN_FILL: &str = r#"
+#include <stddef.h>
+void *memset(void *p, int v, size_t n) {
+    unsigned char *d = p;
+    while (n--) *d++ = v;
+    return p;
+}
+"#;
+
+fn link_freestanding(src: &Path, entry: &str) -> Option<PathBuf> {
+    let elf = src.with_extension("elf");
+    toolchain::run_or_skip(
+        Command::new(GCC[0])
+            .args(["-mcpu=cortex-m3", "-mthumb", "-Os", "-ffreestanding", "-nostdlib"])
+            .arg(format!("-Wl,-e,{entry}"))
+            .arg(src)
+            .arg("-o")
+            .arg(&elf),
+        entry,
+    )?;
+    Some(elf)
+}
+
+fn check_freestanding(binary: &Path, src: &Path) -> Report {
+    // Keep an unresolved memset unresolved, without tests/support/minilib.
+    let image = Image::from_elf(&std::fs::read(binary).unwrap()).unwrap();
+    check_as(image, src, |c| c.hosted = Some(false)).unwrap().0
+}
+
+/// GCC can turn a zero initializer into a call to the program's memset.
+/// The caller needs the actual effect of that call, even if the callee
+/// is proved against its own source (#176).
+#[test]
+fn freestanding_initializer_uses_the_linked_memset() {
+    let sample = r#"
+int sample(unsigned index, int value) {
+    int data[8] = {0};
+    data[3] = value;
+    return data[index & 7u];
+}
+"#;
+    let src = write("init.c", &format!("{OWN_FILL}{sample}"));
+    let Some(elf) = link_freestanding(&src, "sample") else {
+        return;
+    };
+    let r = check_freestanding(&elf, &src);
+    expect(&r, &["memset", "sample"], true, "zero initializer");
+    assert!(func(&r, "sample").unconditional, "{}", describe(&r));
+    assert_eq!(r.bin.0, r.bin.1, "{}", describe(&r));
+
+    // Force the binary call for these checks even where GCC would use stores.
+    let call = sample.replace("int data[8] = {0};", "int data[8]; memset(data, 0, sizeof data);");
+    let counted = format!(
+        "volatile unsigned calls;\n{}",
+        OWN_FILL.replace("while (n--)", "++calls; while (n--)")
+    );
+    let binary = write("counted.c", &format!("{counted}{call}"));
+    let src = write("counted_init.c", &format!("{counted}{sample}"));
+    let elf = link_freestanding(&binary, "sample").unwrap();
+    let r = check_freestanding(&elf, &src);
+    expect(&r, &["memset"], true, "counted fill");
+    expect(&r, &["sample"], false, "extra store in generated fill");
+
+    let decl = "void *memset(void *, int, unsigned);\n";
+    let unlinked = write("unlinked.c", &format!("{decl}{call}"));
+    let Some(obj) = compile(&unlinked, "init", &["-Os", "-ffreestanding"]) else {
+        return;
+    };
+    let src = write("unlinked_init.c", sample);
+    let r = check_freestanding(&obj, &src);
+    assert!(
+        matches!(&func(&r, "sample").status, Status::Unsupported(why) if why.contains("memset")),
+        "{}",
+        describe(&r)
+    );
+}
+
+/// The explicit two-byte memset targets buf, outside r. An aggregate
+/// initializer of r must not consume the call as a partial fill (#176).
+#[test]
+fn freestanding_explicit_memset_beside_another_initializer() {
+    let caller = r#"
+struct record { char *buf; unsigned n, offset; };
+__attribute__((noinline))
+unsigned use_buffer(struct record *r, const char *b) {
+    return b[r->offset] + r->n + *r->buf;
+}
+unsigned example(char *p, unsigned n, int v) {
+    if (n != 2) return 0;
+    char buf[32];
+    struct record r = {p, n, 0};
+    memset(buf, v, n);
+    return use_buffer(&r, buf);
+}
+"#;
+    let text = format!("{OWN_FILL}{caller}");
+    let src = write("two.c", &text);
+    let Some(elf) = link_freestanding(&src, "example") else {
+        return;
+    };
+    let fields = text.replace(
+        "struct record r = {p, n, 0};",
+        "struct record r; r.buf = p; r.n = n; r.offset = 0;",
+    );
+    for src in [src, write("two_fields.c", &fields)] {
+        let r = check_freestanding(&elf, &src);
+        expect(&r, &["memset", "use_buffer", "example"], true, "explicit fill");
+        assert!(func(&r, "example").unconditional, "{}", describe(&r));
+    }
+    let wrong = write(
+        "two_wrong.c",
+        &text.replace("memset(buf, v, n)", "memset(buf, v ^ 1, n)"),
+    );
+    let r = check_freestanding(&elf, &wrong);
+    expect(&r, &["example"], false, "changed fill value");
+}
+
+/// A structure assignment can introduce a call to the program's memcpy
+/// in the same way as a zero initializer introduces a memset (#176).
+#[test]
+fn freestanding_assignment_uses_the_linked_memcpy() {
+    let src = write(
+        "own_copy.c",
+        r#"
+#include <stddef.h>
+void *memcpy(void *p, const void *q, size_t n) {
+    unsigned char *d = p;
+    const unsigned char *s = q;
+    while (n--) *d++ = *s++;
+    return p;
+}
+struct item { unsigned v[32]; };
+void copy(struct item *a, const struct item *b) { *a = *b; }
+"#,
+    );
+    let Some(elf) = link_freestanding(&src, "copy") else {
+        return;
+    };
+    let r = check_freestanding(&elf, &src);
+    expect(&r, &["memcpy", "copy"], true, "structure assignment");
+    assert!(func(&r, "copy").unconditional, "{}", describe(&r));
+}
+
 /// `check` of an image already loaded (whose records a test may have changed), with what
 /// `given` sets of cverif's options (`--options`, `--compiler`, a compilation database);
 /// with the notes of where they say otherwise than the records.
