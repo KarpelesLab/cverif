@@ -191,7 +191,10 @@ fn record(
     let first = fields[0].1;
     let ty = layout_with_alignment(prog, format!("Rust::{path}"), fields, decl.export.repr_align)?;
     if decl.export.repr == Some("transparent") {
-        prog.rust_transparent.insert(ty, first);
+        // Field types have already been laid out. Follow only transparent
+        // wrappers here, leaving the nested records intact for field access.
+        let carrier = unwrap_transparent(prog, first);
+        prog.rust_transparent.insert(ty, carrier);
     }
     let Type::Record(id) = *prog.ty(ty) else { unreachable!() };
     let fields = &prog.records[id as usize].fields;

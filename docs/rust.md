@@ -1162,9 +1162,11 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   uses a full word containing zero or one. A wrapper around `u64`
   returns in `r0` and `r1`. A wrapper around `f64` returns in those
   registers under base AAPCS and in `d0` under AAPCS-VFP.
-  Opaque calls with transparent wrappers,
-  nested wrappers and other transparent field types remain unsupported
-  by value.
+  These rules also apply through nested single-field transparent wrappers.
+  For example, if `Ticks` wraps `Count` and `Count` wraps `u64`, returning
+  `Ticks` uses `r0` and `r1`. Every wrapper in the chain must be
+  `repr(transparent)`. Opaque calls with these wrappers and other
+  transparent field types remain unsupported by value.
 - For `repr(C)` structs behind references, `packed` caps field alignment
   at one byte and `packed(N)` caps it at N bytes. For example, a `u32`
   following a `u8` starts at offset 2 with `#[repr(C, packed(2))]`.

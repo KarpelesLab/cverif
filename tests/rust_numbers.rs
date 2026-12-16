@@ -2368,7 +2368,100 @@ fn transparent_integers_inherit_the_fields_extension_rules() {
         let nested = format!(
             "#[repr(transparent)] struct Inner(u32); #[repr(transparent)] struct Outer(Inner); #[no_mangle] {abi} fn f(x:Outer)->Outer{{x}}"
         );
-        assert!(matches!(check(&image, &nested).funcs[0].status, Status::Unsupported(_)));
+        assert_eq!(check(&image, &nested).funcs[0].status, Status::Proved);
+        for rejected in [
+            nested.replace("repr(transparent)] struct Inner", "repr(C)] struct Inner"),
+            nested.replace("u32", "char"),
+            nested.replace("u32", "*const u32"),
+            nested.replace("u32", "[u8;4]"),
+        ] {
+            assert!(
+                matches!(check(&image, &rejected).funcs[0].status, Status::Unsupported(_)),
+                "{rejected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rustc_nested_transparent_wrappers() {
+    let src = r#"#![no_std]
+        #[repr(transparent)] pub struct Digit(pub i8);
+        #[repr(transparent)] pub struct Wrap<T>(pub T);
+        #[repr(transparent)] pub struct Short(pub Wrap<Digit>);
+        #[repr(transparent)] pub struct Wide(pub u64);
+        #[repr(transparent)] pub struct Number {pub word:Wide}
+        #[repr(transparent)] pub struct Flag(pub bool);
+        #[repr(transparent)] pub struct Bit(pub Flag);
+        #[repr(transparent)] pub struct F(pub f32);
+        #[repr(transparent)] pub struct Single(pub F);
+        #[repr(transparent)] pub struct D(pub f64);
+        #[repr(transparent)] pub struct Double(pub D);
+        #[unsafe(no_mangle)] pub fn widen(x:Short)->i32{x.0.0.0 as i32}
+        #[unsafe(no_mangle)] pub extern "C" fn narrow(x:i32)->Short{Short(Wrap::<Digit>(Digit(x as i8)))}
+        #[unsafe(no_mangle)] pub fn combine(a:u32,x:Number,b:u32)->Number{Number{word:Wide(x.word.0^((a^b) as u64))}}
+        #[unsafe(no_mangle)] pub extern "C" fn swap(x:Number)->Number{Number{word:Wide(x.word.0.swap_bytes())}}
+        #[unsafe(no_mangle)] pub fn test(x:Bit)->u32{x.0.0 as u32}
+        #[unsafe(no_mangle)] pub extern "C" fn invert(x:Bit)->Bit{Bit(Flag(!x.0.0))}
+        #[unsafe(no_mangle)] pub fn negate(x:Single)->Single{Single(F(-x.0.0))}
+        #[unsafe(no_mangle)] pub extern "C" fn save(x:Double,p:&mut Double)->Double{let y=p.0.0;p.0.0=x.0.0;Double(D(y))}
+        #[unsafe(no_mangle)] pub fn lookup(x:Number,t:&[u32;4])->u32{t[((x.word.0>>32)&3) as usize]}
+        #[unsafe(no_mangle)] pub fn choose(x:Double,y:Single,b:Bit)->Double{if b.0.0{x}else{Double(D(f64::from_bits(y.0.0.to_bits() as u64)))}}
+    "#;
+    for target in ["thumbv7em-none-eabi", "thumbv7em-none-eabihf"] {
+        let Some(image) = compile("nested-transparent", src, target, true) else {
+            continue;
+        };
+        let report = checked(&image, src);
+        for f in &report.funcs {
+            let assumes = |s: &str| f.assumes.iter().any(|a| a.contains(s));
+            assert!(assumes("repr(transparent)"), "{f:?}");
+            assert!(!assumes("native numeric aggregates"), "{f:?}");
+            assert_eq!(assumes("only the low bits"), f.name == "widen", "{f:?}");
+            assert_eq!(
+                assumes("64-bit integers use AAPCS"),
+                matches!(f.name.as_str(), "combine" | "lookup"),
+                "{f:?}"
+            );
+            assert_eq!(
+                assumes("native f32"),
+                matches!(f.name.as_str(), "negate" | "choose"),
+                "{f:?}"
+            );
+        }
+        proved(report, src);
+        for (name, old, changed) in [
+            ("widen", "as i32", "as u8 as i32"),
+            ("narrow", "x as i8", "(x^1) as i8"),
+            ("combine", "a^b", "a|b"),
+            ("swap", "x.word.0.swap_bytes()", "x.word.0.swap_bytes()^0x100000000"),
+            ("test", "x.0.0", "(!x.0.0)"),
+            ("invert", "!x.0.0", "x.0.0"),
+            ("negate", "-x.0.0", "x.0.0"),
+            ("save", "p.0.0=x.0.0;", ""),
+            ("lookup", ">>32", ">>31"),
+            ("choose", "if b.0.0", "if !b.0.0"),
+        ] {
+            changed_function_mismatches(&image, src, name, old, changed);
+        }
+
+        // A secret wrapper covers both words, including a table lookup
+        // selected only by the upper bits of a nested field.
+        let p = cverif::rust::parse_text("numbers.rs", src).unwrap();
+        let mut opts = Options::default();
+        for name in ["lookup", "swap"] {
+            opts.only.push(name.into());
+            opts.ct.funcs.push((name.into(), vec!["x".into()]));
+        }
+        let report = verify(&p, &image, &opts);
+        assert_eq!(report.funcs.len(), 2);
+        for f in report.funcs {
+            if f.name == "lookup" {
+                assert!(matches!(f.status, Status::CtViolation(_)), "{f:?}");
+            } else {
+                assert_eq!(f.constant_time.as_ref().unwrap().claim, "proved", "{f:?}");
+            }
+        }
     }
 }
 

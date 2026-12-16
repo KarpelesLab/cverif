@@ -95,9 +95,7 @@ fn charge_nested(p: &Program, layout: &Layout, remaining: &mut u32, depth: usize
 fn scalar_payload(p: &Program, fields: &[Field]) -> Option<Field> {
     let [field] = fields else { return None };
     let mut payload = field.clone();
-    while let Some(&inner) = p.rust_transparent.get(&payload.ty) {
-        payload.ty = inner;
-    }
+    payload.ty = unwrap_transparent(p, payload.ty);
     (p.is_arith(payload.ty) || tagged::raw_pointer(p, payload.ty)).then_some(payload)
 }
 
