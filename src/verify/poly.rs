@@ -1121,12 +1121,8 @@ impl<'a> Conv<'a> {
             }
             Node::Mul(..) => {
                 let mut fs = Vec::new();
-                let mut stack = vec![t];
-                while let Some(x) = stack.pop() {
-                    match *self.ctx.tm.node(x) {
-                        Node::Mul(a, b) => stack.extend([a, b]),
-                        _ => fs.push(x),
-                    }
+                if !self.ctx.tm.factors(t, &mut fs) {
+                    return no("too many factors in a product");
                 }
                 let mut p = Poly::konst(1);
                 for f in fs {
@@ -1630,12 +1626,8 @@ impl<'a> Conv<'a> {
     /// A product (a chain of factors) modulo 2^w, which must not wrap.
     fn product(&mut self, t: T, w: u8) -> R<Poly> {
         let mut fs = Vec::new();
-        let mut stack = vec![t];
-        while let Some(x) = stack.pop() {
-            match *self.ctx.tm.node(x) {
-                Node::Mul(a, b) => stack.extend([a, b]),
-                _ => fs.push(x),
-            }
+        if !self.ctx.tm.factors(t, &mut fs) {
+            return no("too many factors in a product");
         }
         let mut p = Poly::konst(1);
         for &f in &fs {

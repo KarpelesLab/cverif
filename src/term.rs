@@ -1333,22 +1333,33 @@ impl Terms {
         None
     }
 
-    fn factors(&self, t: T, out: &mut Vec<T>) {
-        match *self.node(t) {
-            Node::Mul(x, y) => {
-                self.factors(x, out);
-                self.factors(y, out);
+    /// Append the factors of a product, or return false if the list
+    /// would be too long. Repeated squaring can represent billions of
+    /// factors with a few dozen shared nodes. Reserve a slot for each
+    /// pending operand to bound the recursion depth as well.
+    pub(crate) fn factors(&self, t: T, out: &mut Vec<T>) -> bool {
+        fn visit(tm: &Terms, t: T, out: &mut Vec<T>, end: usize) -> bool {
+            if out.len() >= end {
+                return false;
             }
-            _ => out.push(t),
+            match *tm.node(t) {
+                Node::Mul(x, y) => visit(tm, y, out, end - 1) && visit(tm, x, out, end),
+                _ => {
+                    out.push(t);
+                    true
+                }
+            }
         }
+        visit(self, t, out, 128)
     }
 
-    /// Product of two non-sum terms as a canonical (sorted, left-nested) chain of factors.
+    /// Sort and left-nest short products. Keep longer products shared.
     fn monomial(&mut self, a: T, b: T) -> T {
         let w = self.width(a);
         let mut fs = Vec::new();
-        self.factors(a, &mut fs);
-        self.factors(b, &mut fs);
+        if !self.factors(a, &mut fs) || !self.factors(b, &mut fs) {
+            return self.intern(Node::Mul(a.min(b), a.max(b)), w);
+        }
         fs.sort_unstable();
         let mut acc = fs[0];
         for &f in &fs[1..] {
@@ -4581,6 +4592,27 @@ mod tests {
                     assert_eq!(tm.eval(same, &env, &mut Default::default()), u64::from(expected));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn repeated_squaring_keeps_large_products_shared() {
+        let mut tm = Terms::new();
+        let x = tm.sym("x", 32);
+        let Node::Sym(id) = *tm.node(x) else { unreachable!() };
+        let mut power = x;
+        for _ in 0..31 {
+            power = tm.mul(power, power);
+            power = tm.mul(power, x);
+        }
+        assert!(tm.len() < 256);
+        assert!(!tm.factors(power, &mut Vec::new()));
+        assert_eq!(tm.mul(x, power), tm.mul(power, x));
+        for v in [0u32, 1, 2, 3, 11, u32::MAX] {
+            let mut env = Env::default();
+            env.syms.insert(id, v.into());
+            let result = tm.eval(power, &env, &mut Default::default());
+            assert_eq!(result, u64::from(v.wrapping_pow(u32::MAX)));
         }
     }
 
