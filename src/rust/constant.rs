@@ -1,6 +1,16 @@
 //! Evaluate scalar items directly from the typed Rust source.
 use super::*;
 mod eval;
+mod specialize;
+
+pub(super) use specialize::Template;
+
+pub(super) struct Call {
+    path: String,
+    // A specialization in a Cargo dependency can call private helpers
+    // and introduce further specializations in that crate.
+    dependency: Option<Box<Names>>,
+}
 
 pub(super) use eval::fold;
 
@@ -56,7 +66,7 @@ pub(super) struct Functions<'a> {
 }
 
 impl<'a> Functions<'a> {
-    pub(super) fn collect(names: &Names, decls: &[Decl<'a>]) -> Result<Self> {
+    pub(super) fn collect(names: &mut Names, decls: &[Decl<'a>]) -> Result<Self> {
         let mut functions = Self::default();
         for d in decls {
             functions.register(names, d)?;
@@ -64,7 +74,7 @@ impl<'a> Functions<'a> {
         Ok(functions)
     }
 
-    fn register(&mut self, names: &Names, d: &Decl<'a>) -> Result<()> {
+    fn register(&mut self, names: &mut Names, d: &Decl<'a>) -> Result<()> {
         let mut head = d.head;
         if !head.eat("const") {
             return Ok(());
@@ -80,11 +90,15 @@ impl<'a> Functions<'a> {
         if !self.seen.insert(path.clone()) {
             return Err(format!("ambiguous Rust const fn '{path}'"));
         }
-        if head.peek() == "("
-            && let Some(body) = d.body
-            && d.export.unsupported.is_none()
-            && !d.export.skip_native
-        {
+        let Some(body) = d.body else { return Ok(()) };
+        if d.export.unsupported.is_some() || d.export.skip_native {
+            return Ok(());
+        }
+        generic::erase_lifetimes(&mut head);
+        if head.peek() == "<" && d.owner.is_none() && d.export.symbol.is_none() {
+            let template = Template::new(&d.module, head, body, d.loc, c_abi);
+            names.const_templates.insert(path, Arc::new(template));
+        } else if head.peek() == "(" {
             self.signatures.push(Source {
                 module: d.module.clone(),
                 owner: d.owner,
@@ -195,6 +209,14 @@ impl<'a> Parser<'_, 'a> {
         }
         args.eat(",");
         args.done()?;
+        let call = Call {
+            path: path.into(),
+            dependency: None,
+        };
+        Ok(self.const_invocation(loc, call, ft, values))
+    }
+
+    fn const_invocation(&mut self, loc: Loc, call: Call, ft: Arc<FuncType>, values: Vec<Expr>) -> Expr {
         let ret = ft.ret;
         let ty = self.prog.intern(Type::Func(ft));
         let id = self.locals.len() as u32;
@@ -202,9 +224,9 @@ impl<'a> Parser<'_, 'a> {
             name: "<const fn>".into(),
             ty,
         });
-        self.control.const_calls.insert(id, path.into());
+        self.control.const_calls.insert(id, call);
         let callee = expr::expr(loc, ty, EK::Local(id));
-        Ok(expr::expr(loc, ret, EK::Call(Box::new(callee), values)))
+        expr::expr(loc, ret, EK::Call(Box::new(callee), values))
     }
 }
 
@@ -275,7 +297,7 @@ fn finish(mut parser: Parser<'_, '_>, value: Expr) -> Result<Value> {
 
 // A nested parser can enter another array type through size_of or
 // another inline constant. Limit nesting across parser boundaries.
-fn nested(names: &Names) -> Result<Names> {
+pub(super) fn nested(names: &Names) -> Result<Names> {
     if names.const_depth >= 8 {
         return Err("Rust constant nesting limit".into());
     }

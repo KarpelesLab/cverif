@@ -54,6 +54,10 @@ pub(super) fn shadows_root(head: Cursor<'_>, root: &str) -> bool {
 pub(super) struct Names {
     pub constants: HashMap<String, super::constant::Value>,
     pub const_depth: usize,
+    pub const_templates: HashMap<String, Arc<super::constant::Template>>,
+    // Installed by generic::bind. A free item called from an impl or
+    // specialization cannot see the caller's substitutions.
+    pub generic_bindings: Vec<String>,
     pub const_functions: HashMap<String, super::constant::Function>,
     pub const_names: HashSet<String>,
     pub block: super::constant::Scope,
@@ -172,6 +176,7 @@ impl super::Parser<'_, '_> {
                 && !self.functions.contains_key(&path)
                 && !self.names.constants.contains_key(&path)
                 && self.names.const_function(&path)?.is_none()
+                && self.names.const_template(&path)?.is_none()
                 && !self.async_fns.is_some_and(|items| items.contains_key(&path))
             {
                 return Err(format!("unresolved Rust block import '{}'", alias.path));
@@ -348,7 +353,7 @@ impl Names {
         absolute(module, path)
     }
 
-    fn dependency_item(&self, path: &str) -> Result<Option<(&Library, String)>> {
+    pub(super) fn dependency_item(&self, path: &str) -> Result<Option<(&Library, String)>> {
         if !path.starts_with('@') {
             return Ok(None);
         }
@@ -397,6 +402,13 @@ impl Names {
             return Ok(lib.names.const_functions.get(&item).map(|f| (&lib.names, f)));
         }
         Ok(self.const_functions.get(path).map(|f| (self, f)))
+    }
+
+    pub(super) fn const_template(&self, path: &str) -> Result<Option<Arc<super::constant::Template>>> {
+        if let Some((lib, item)) = self.dependency_item(path)? {
+            return Ok(lib.names.const_templates.get(&item).cloned());
+        }
+        Ok(self.const_templates.get(path).cloned())
     }
 
     pub(super) fn constant(&self, path: &str) -> Result<Option<super::constant::Value>> {

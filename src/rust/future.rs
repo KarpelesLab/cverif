@@ -1024,7 +1024,7 @@ impl<'a> Parser<'_, 'a> {
                     if scan.eat("::") && scan.peek() != "<" {
                         return Err("expected generic Rust arguments".into());
                     }
-                    let (args, values) = self.generic_arguments(template, &mut scan, depth)?;
+                    let (args, values) = self.generic_arguments(template, &mut scan, depth, None)?;
                     let names = template.bind(root, &args)?;
                     specialized = function(
                         self.prog,

@@ -207,3 +207,40 @@ const fn nested_calls(n: u32) -> u32 {
 pub extern "C" fn nested_items() -> u32 {
     const { nested_calls(11) }
 }
+
+const fn identity<T: Copy>(x: T) -> T {
+    x
+}
+
+const fn offset<const N: u32>(n: u32) -> u32 {
+    if n == 0 { N } else { offset::<N>(n - 1) + 1 }
+}
+
+const fn bytes<T, const N: usize>() -> usize {
+    core::mem::size_of::<T>() * N
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn generic_values() -> u32 {
+    const V: u32 = offset::<{ gcd(18, 27) }>(identity(5u32));
+    const S: i8 = identity(-2);
+    V + S.unsigned_abs() as u32 + const { offset::<3>(1) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn generic_sizes() -> usize {
+    let data = [0u8; bytes::<u16, 3>()];
+    data.len() + const { bytes::<u32, 7>() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn generic_runtime(x: u32) -> u32 {
+    let increment = const { identity::<u32>(91) };
+    identity(x).wrapping_add(increment)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn generic_float() -> u32 {
+    const S: f32 = identity(-3.5);
+    S.to_bits()
+}

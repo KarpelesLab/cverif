@@ -1162,7 +1162,7 @@ impl<'a> Parser<'_, 'a> {
         Ok(expr(loc, ty, EK::Const(n)))
     }
 
-    pub(super) fn atom(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+    pub(super) fn atom(&mut self, c: &mut Cursor<'a>, depth: usize, want: Option<TypeId>) -> Result<Expr> {
         c.skip_lints()?;
         let loc = c.loc();
         if self.futures.active()
@@ -1256,7 +1256,7 @@ impl<'a> Parser<'_, 'a> {
                     expr(loc, VOID, EK::Const(0))
                 } else if c.peek() == "if" {
                     check_depth(depth + 1)?;
-                    self.atom(c, depth + 1)?
+                    self.atom(c, depth + 1, None)?
                 } else {
                     self.value_block(c.group("{")?, depth + 1)?
                 };
@@ -1491,6 +1491,11 @@ impl<'a> Parser<'_, 'a> {
                             }
                             return self.construct(loc, ty, c, depth);
                         }
+                        if self.generics.is_none()
+                            && let Some(def) = self.names.const_template(&path)?
+                        {
+                            return self.generic_const_call(loc, &path, &def, c, depth, want);
+                        }
                         if !self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
                             if !self.functions.contains_key(&path)
                                 && let Some(item) = self.names.cmp_path(&path)
@@ -1510,6 +1515,12 @@ impl<'a> Parser<'_, 'a> {
                     name.push_str(c.ident()?);
                 }
                 let path = self.names.resolve(self.module, &name)?;
+                if c.peek() == "("
+                    && self.generics.is_none()
+                    && let Some(def) = self.names.const_template(&path)?
+                {
+                    return self.generic_const_call(loc, &path, &def, c, depth, want);
+                }
                 if c.peek() == "("
                     && !self.functions.contains_key(&path)
                     && let Some((owner, method)) = path.rsplit_once("::")
@@ -1689,7 +1700,7 @@ impl<'a> Parser<'_, 'a> {
             let body = c.group("{")?;
             self.inline_constant(body, want.filter(|_| precedence(c.peek()) < min))?
         } else {
-            self.atom(c, depth)?
+            self.atom(c, depth, want)?
         };
         self.expression_tail(c, (operand, x), min, depth, borrowing, want)
     }

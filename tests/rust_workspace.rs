@@ -925,6 +925,7 @@ fn dependency_const_calls_resolve_nested_helpers_in_the_defining_crate() {
         &middle,
         r#"
         pub use inner::scale as width;
+        pub use inner::offset as advance;
         pub const fn compute(n:usize)->usize { width(n) + 1 }
         const fn helper()->usize { 7 }
     "#,
@@ -932,6 +933,9 @@ fn dependency_const_calls_resolve_nested_helpers_in_the_defining_crate() {
     .unwrap();
     let library = r#"
         pub const fn scale(n:usize)->usize { helper() * n }
+        pub const fn offset<T, const N:usize>(x:usize)->usize {
+            if x==0 { scale(N) } else { offset::<T,N>(x-1)+core::mem::size_of::<T>() }
+        }
         const fn helper()->usize { core::mem::size_of::<u32>() }
     "#;
     let main = r#"
@@ -956,6 +960,18 @@ fn dependency_const_calls_resolve_nested_helpers_in_the_defining_crate() {
     assert!(matches!(
         check(main, &library.replace("u32", "u16")).status,
         Status::Mismatch(_)
+    ));
+    let generic = main.replace("api::compute(2)", "api::advance::<u8,2>(1)");
+    let f = check(&generic, library);
+    assert_eq!(f.status, Status::Proved);
+    assert!(f.assumes.iter().any(|s| s.contains("standard core library")));
+    assert!(matches!(
+        check(&generic.replace("u8,2", "u16,2"), library).status,
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(
+        check(&generic, &library.replace("const fn offset", "fn offset")).status,
+        Status::Unsupported(_)
     ));
     for other in [
         library.replace("const fn helper", "fn helper"),

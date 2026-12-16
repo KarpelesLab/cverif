@@ -228,6 +228,16 @@ fn scalar_method(name: &str) -> Option<ScalarMethod> {
 }
 
 impl Template<'_> {
+    pub fn bind_const(&self, root: &Names, args: &[Argument]) -> Result<Names> {
+        let names = self.bind(root, args)?;
+        for (param, arg) in self.params.iter().zip(args) {
+            if param.constant.is_none() {
+                bounds::interfaces(self.original, &names, &self.module, param.name, arg.ty)?;
+            }
+        }
+        Ok(names)
+    }
+
     pub fn bind(&self, root: &Names, args: &[Argument]) -> Result<Names> {
         let bindings = self.params.iter().zip(args).map(|(param, arg)| (param.name, arg));
         let mut names = bind(root, &self.module, bindings)?;
@@ -277,6 +287,7 @@ pub(super) fn bind<'a>(
         if names.is_imported(&path) || names.const_names.contains(&path) || names.types.named.contains_key(&path) {
             return Err(format!("ambiguous Rust generic binding '{param}'"));
         }
+        names.generic_bindings.push(path.clone());
         if let Some(n) = arg.value {
             names.const_names.insert(path.clone());
             names.constants.insert(
@@ -853,9 +864,10 @@ impl<'a> Parser<'_, 'a> {
     // Keep the evaluated operands so a future can save them exactly once.
     pub(super) fn generic_arguments(
         &mut self,
-        def: &Template<'a>,
+        def: &Template<'_>,
         c: &mut Cursor<'a>,
         depth: usize,
+        want: Option<TypeId>,
     ) -> Result<(Vec<Argument>, Vec<Expr>)> {
         let mut args = vec![None; def.params.len()];
         if c.eat("<") {
@@ -874,7 +886,14 @@ impl<'a> Parser<'_, 'a> {
                         }
                         let mut value = Cursor::new(&before[..before.len() - c.t.len()], c.file);
                         let id = primitive(ty).ok_or("unsupported const parameter type")?;
-                        let n = constant::evaluate(self.prog, &self.names, self.module, id, &mut value)?;
+                        let nested;
+                        let names = if value.peek() == "{" {
+                            nested = constant::nested(&self.names)?;
+                            &nested
+                        } else {
+                            &self.names
+                        };
+                        let n = constant::evaluate(self.prog, names, self.module, id, &mut value)?;
                         value.done()?;
                         self.core_paths |= n.core_paths;
                         constant_arg(ty, n.bits)?
@@ -914,12 +933,12 @@ impl<'a> Parser<'_, 'a> {
             }
         }
         if args.iter().any(Option::is_none) {
-            let calls = self.generics.as_ref().unwrap();
+            let calls = self.generics.as_ref();
             let mut inference = Inference {
                 prog: self.prog,
                 caller: &self.names,
                 module: self.module,
-                root: calls.names,
+                root: calls.map_or(&self.names, |calls| calls.names),
                 def,
                 args: &mut args,
             };
@@ -931,12 +950,26 @@ impl<'a> Parser<'_, 'a> {
                 params.expect(":")?;
                 let actual = Actual {
                     ty: value.ty,
-                    spelling: calls.spelling(value),
+                    spelling: calls.and_then(|calls| calls.spelling(value)),
                 };
                 inference.infer(bounds::take_type(&mut params)?, actual)?;
                 params.eat(",");
             }
             params.done()?;
+            // A direct return of T can constrain an unsuffixed argument,
+            // e.g. `const K: u8 = id(7)`. A cast or another operator
+            // after the call can change its type, so stop at that boundary.
+            // Only constant expressions supply this hint. Runtime calls
+            // also need a precise source spelling for the linker.
+            if let Some(ty) = want
+                && expr::precedence(c.peek()) == 0
+                && signature.eat("->")
+                && signature.t.len() == 1
+                && inference.prog.types.get(ty as usize).is_some()
+                && inference.prog.is_arith(ty)
+            {
+                inference.infer(signature, Actual { ty, spelling: None })?;
+            }
             inference.associated_types()?;
         }
         let args = args
@@ -949,7 +982,7 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn generic_call(&mut self, loc: Loc, path: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         let calls = self.generics.as_ref().ok_or("generic call in a const expression")?;
         let def = &calls.templates.by_path[path];
-        let (args, values) = self.generic_arguments(def, c, depth)?;
+        let (args, values) = self.generic_arguments(def, c, depth, None)?;
         let id = self.generics.as_mut().unwrap().specialize(self.prog, path, args)?;
         let ft = self.prog.funcs[id as usize].ty.clone();
         if ft.params.len() != values.len() {

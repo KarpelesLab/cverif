@@ -240,14 +240,31 @@ an import block stops at the first unsupported declaration.
 
 ## Compile-time evaluation
 
-Integer, boolean and floating-point constants can call non-generic free
-`const fn` items in the same crate or a resolved Cargo library.
+Integer, boolean and floating-point constants can call free `const fn`
+items in the same crate or a resolved Cargo library.
 Re-exported functions use the original crate's helpers and constants,
 even if the caller has items with the same names. Inherent functions without a receiver can
 use the concrete owner's associated constants and call other functions
 through `Self`. For example, `Buffer::<8>::width()` can use the value of
 `N` from `impl<const N: usize> Buffer<N>`. This also works for a unit
 struct such as `struct Buffer<const N: usize>;`.
+
+A generic free function can take scalar type arguments and integer,
+character or boolean const arguments. A typed argument or a direct
+result annotation can supply an omitted scalar type. Use explicit
+arguments if the type would depend on a later cast or operator.
+
+```rust
+const fn bytes<T, const N: usize>() -> usize {
+    core::mem::size_of::<T>() * N
+}
+const fn id<T: Copy>(x: T) -> T { x }
+const SIZE: usize = bytes::<u16, 3>();
+const TAG: u8 = id(7);
+```
+
+Generic methods and calls requiring unresolved trait dispatch stay
+unsupported in constant expressions.
 
 The verifier evaluates the typed source, including forward calls, local
 variables, assignment, `if`, `while`, `loop`, early returns and recursion.

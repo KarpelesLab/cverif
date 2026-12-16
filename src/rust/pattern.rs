@@ -63,7 +63,7 @@ pub(super) struct Match<'a> {
 
 impl<'a> Parser<'_, 'a> {
     fn pattern_bound(&mut self, src: &mut Cursor<'a>, ty: TypeId, depth: usize) -> Result<i128> {
-        let value = self.atom(src, depth + 1)?;
+        let value = self.atom(src, depth + 1, None)?;
         let value = self.resolve(value, ty)?;
         let bits = constant::fold(self.prog, &value).ok_or("expected constant Rust pattern")?;
         Ok(Interval::point(self.prog, ty, bits).low)

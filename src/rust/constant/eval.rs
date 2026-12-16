@@ -208,8 +208,9 @@ impl EvalContext<'_> {
                 }
                 match &callee.kind {
                     EK::Local(id) => {
-                        let path = f.control.ok_or(Invalid)?.const_calls.get(id).ok_or(Invalid)?;
-                        self.call(f.names.ok_or(Invalid)?, path, values, d)?
+                        let call = f.control.ok_or(Invalid)?.const_calls.get(id).ok_or(Invalid)?;
+                        let names = call.dependency.as_deref().or(f.names).ok_or(Invalid)?;
+                        self.call(names, &call.path, values, d)?
                     }
                     EK::Addr(target) => {
                         let EK::Func(id) = target.kind else { return Err(Invalid) };

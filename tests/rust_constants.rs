@@ -100,15 +100,21 @@ fn const_fn_uses_defining_scope_and_propagates_core_assumptions() {
 
 #[test]
 fn rustc_computes_the_same_constants() {
-    rust_source::check_fixture_with("rust_const_fn", 13, |image| {
-        let src = include_str!("corpus/rust_const_fn.rs").replace("gcd(84, 36)", "gcd(81, 36)");
+    rust_source::check_fixture_with("rust_const_fn", 17, |image| {
+        let src = include_str!("corpus/rust_const_fn.rs")
+            .replace("gcd(84, 36)", "gcd(81, 36)")
+            .replace("gcd(18, 27)", "gcd(18, 30)")
+            .replace("bytes::<u32, 7>", "bytes::<u16, 7>");
         let p = cverif::rust::parse_text("rust_const_fn.rs", &src).unwrap();
         let r = verify(&p, image, &Default::default());
-        assert!(
-            r.funcs
-                .iter()
-                .any(|f| f.name == "recursive" && matches!(f.status, Status::Mismatch(_)))
-        );
+        for name in ["recursive", "generic_values", "generic_sizes"] {
+            assert!(
+                r.funcs
+                    .iter()
+                    .any(|f| f.name == name && matches!(f.status, Status::Mismatch(_))),
+                "{name}"
+            );
+        }
     });
 }
 
@@ -396,4 +402,85 @@ fn invalid_local_const_functions_do_not_select_an_outer_item() {
     let deep = (0..24).fold("7".to_owned(), |v, _| format!("{{const N:u32={v}; N}}"));
     let src = format!("const V:u32={deep}; #[no_mangle] fn f()->u32 {{ V }}");
     assert!(matches!(result(&src, 7), Status::Unsupported(_)));
+}
+
+#[test]
+fn generic_const_calls_use_their_own_arguments_and_defining_module() {
+    let src = r#"
+        use crate::math::offset as add;
+        const BASE:u32=20;
+        const fn id<T:Copy>(x:T)->T { x }
+        const fn wrap<const N:u32>(x:u32)->u32 { add::<N>(id(x)) }
+        const A:u32=wrap::<2>(id::<u8>(4) as u32);
+        mod math {
+            pub const fn offset<const N:u32>(x:u32)->u32 { x + N + BASE }
+            const BASE:u32=1;
+        }
+        #[no_mangle] fn f()->u32 {
+            const BASE:u32=3;
+            const B:u32=add::<{BASE + 1}>(id(5u32));
+            A + B + const { wrap::<1>(BASE) }
+        }
+    "#;
+    assert_eq!(result(src, 22), Status::Proved);
+    for change in [
+        src.replace("wrap::<2>", "wrap::<3>"),
+        src.replace("id(5u32)", "id(6u32)"),
+        src.replace("x + N + BASE", "x + N + crate::BASE"),
+        src.replace("BASE:u32=3", "BASE:u32=5"),
+    ] {
+        assert!(matches!(result(&change, 22), Status::Mismatch(_)), "{change}");
+    }
+}
+
+#[test]
+fn recursive_generic_const_calls_and_array_lengths() {
+    let src = r#"
+        const fn bytes<T,const N:usize>()->usize { core::mem::size_of::<T>() * N }
+        const fn count<const N:usize>(x:usize)->usize {
+            if x==0 { N } else { count::<N>(x-1)+1 }
+        }
+        const fn size()->usize { count::<{bytes::<u16,3>()}>(2) }
+        #[no_mangle] fn f()->usize {
+            let b=[0u8;size()];
+            b.len() + const { bytes::<u8,4>() }
+        }
+    "#;
+    assert_eq!(result(src, 12), Status::Proved);
+    assert!(matches!(
+        result(&src.replace("u16,3", "u32,3"), 12),
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
+fn invalid_and_nonterminating_generic_constants_stay_unsupported() {
+    for init in [
+        "id::<u8>(255 + 1)",
+        "id::<u8>(1u16)",
+        "id::<u8,u16>(1)",
+        "id::<u8>()",
+        "id::<u8>(0,1)",
+        "id::<u8>(255) + 1",
+        "id::<u8>(other())",
+        "unknown::<u8>(1)",
+        "bounded(1u8)",
+        "add::<{255u8 + 1}>(0)",
+        "add::<1>(255)",
+        "forever::<1>()",
+        "self_arg::<1>()",
+    ] {
+        let src = format!(
+            r#"
+            const fn id<T:Copy>(x:T)->T {{ x }}
+            const fn bounded<T:Missing>(x:T)->T {{ x }}
+            const fn add<const N:u8>(x:u8)->u8 {{ x + N }}
+            const fn forever<const N:u8>()->u8 {{ forever::<N>() }}
+            const fn self_arg<const N:u8>()->u8 {{ self_arg::<{{ self_arg::<1>() }}>() }}
+            const V:u8={init};
+            #[no_mangle] fn f()->u32 {{ V as u32 }}
+        "#
+        );
+        assert!(matches!(result(&src, 0), Status::Unsupported(_)), "{init}");
+    }
 }
