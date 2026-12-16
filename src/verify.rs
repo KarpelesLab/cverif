@@ -9314,34 +9314,46 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
 /// under both, it is the weaker of the two: no difference found within the bounds under
 /// either.
 ///
-/// Where the verdict stands, the constant-time result is the second's (`ct_strictest`).
-fn both_ways(o: &mut FuncOutcome, again: FuncOutcome, assumptions: &[&str], first: &str, other: &str) {
-    o.report.assumes.retain(|a| !assumptions.contains(&a.as_str()));
-    let a = &again.report.status;
-    if *a == o.report.status || (matches!(a, Status::Proved) && matches!(o.report.status, Status::Bounded(_))) {
-        for x in &again.report.assumes {
-            if !assumptions.contains(&x.as_str()) && !o.report.assumes.contains(x) {
-                o.report.assumes.push(x.clone());
+/// When the verdicts agree, keep the second run's evidence together.  Even equal verdicts
+/// can have different path counts, explanations, callees and coverage (issue #170).
+fn both_ways(o: &mut FuncOutcome, mut again: FuncOutcome, assumptions: &[&str], first: &str, other: &str) {
+    let agreed = matches!(
+        (&o.report.status, &again.report.status),
+        (Status::Proved, Status::Proved) | (Status::Bounded(_), Status::Bounded(_))
+    );
+    let only_first_bounded = matches!(o.report.status, Status::Bounded(_)) && again.report.status == Status::Proved;
+    if agreed || only_first_bounded {
+        // Keep the first run's bounded verdict and paths when only it ran out of budget.
+        // In either case the constant-time check must cover the second run's paths, or
+        // declare the result unsettled if that check is missing.
+        let missing_check = o.report.constant_time.is_some() && again.report.constant_time.is_none();
+        if only_first_bounded || missing_check {
+            ct_strictest(o, again.report.constant_time.take(), other);
+        } else {
+            std::mem::swap(o, &mut again);
+        }
+        for x in again.report.assumes {
+            if !o.report.assumes.contains(&x) {
+                o.report.assumes.push(x);
             }
         }
-        ct_strictest(o, again.report.constant_time, other);
-        return;
+    } else {
+        let a = &again.report.status;
+        o.report.status = Status::Inconclusive(format!(
+            "not_sure: proved where {first}, but where {other}: {}: {}",
+            a.label(),
+            a.detail()
+        ));
+        o.cov.clear();
+        o.bytes.clear();
+        ct_hooks::ct_unsettled(&mut o.report);
     }
-    // (No difference found within the bounds under the second, nor within its own under the
-    // first: the weaker, bounded.)
-    if matches!(a, Status::Bounded(_)) && matches!(o.report.status, Status::Bounded(_)) {
-        o.report.status = a.clone();
-        ct_strictest(o, again.report.constant_time, other);
-        return;
-    }
-    o.report.status = Status::Inconclusive(format!(
-        "not_sure: proved where {first}, but where {other}: {}: {}",
-        a.label(),
-        a.detail()
-    ));
-    o.cov.clear();
-    o.bytes.clear();
-    ct_hooks::ct_unsettled(&mut o.report);
+    o.report.assumes.retain(|a| !assumptions.contains(&a.as_str()));
+    o.report.millis += again.report.millis;
+    o.report.sat_calls += again.report.sat_calls;
+    o.report.conflicts += again.report.conflicts;
+    o.report.work += again.report.work;
+    o.report.cert.add(&again.report.cert);
 }
 
 /// Whether two constant-time results say the same to every caller: the claim, and all that
@@ -9369,10 +9381,10 @@ fn ct_same_summary(a: &crate::ct::Outcome, b: &crate::ct::Outcome) -> bool {
         && a.assumed_public == b.assumed_public
 }
 
-/// The constant-time result of a function whose verdict `both_ways` keeps: the check made
-/// under the reading that asks most (`again`), not the first's.  The two verdicts agree, but
-/// the checks need not: the first reading took the paths it excludes as undefined (a signed
-/// overflow, where `-fwrapv` gives it a meaning) for paths no run takes, and its check never
+/// Where `both_ways` keeps the first report, use the check made under the reading that
+/// asks most (`again`).  Even when both verdicts agree, the checks need not.  The first
+/// reading took the paths it excludes as undefined (signed overflow, which `-fwrapv`
+/// gives a meaning) for paths no run takes, and its check never
 /// saw what the binary does on them, a branch on a secret, a secret given to a callee or left
 /// in memory.  The second's paths are every path of the first with the same values, and
 /// more: what its check establishes holds under either reading, and what it records (the

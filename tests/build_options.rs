@@ -370,6 +370,96 @@ fn unrecorded_strict_aliasing_is_not_sure() {
     );
 }
 
+/// Issue #170.  When the compiler is unknown, the retry under ISO aliasing can reach
+/// fewer paths within the bound, or more when both passes finish.  Its path count,
+/// explanation, and coverage must all describe the same run.
+#[test]
+fn aliasing_retry_reports_the_paths_and_coverage_it_proved() {
+    use cverif::c::exec::Aliasing;
+    use cverif::verify::GCC_ALIASING;
+
+    let src = r#"
+struct A { unsigned char a; };
+struct B { unsigned char b; };
+unsigned f(struct A *p, struct B *q, unsigned n)
+{
+    p->a = 1;
+    q->b = 2;
+    if (p->a != 1)
+        return n ? 41 : 42;
+    if (n == 1)
+        return 4;
+    if (n == 2)
+        return 5;
+    return n + 3;
+}
+"#;
+    // .text from arm-none-eabi-gcc 16.2.1 -mcpu=cortex-m3 -mthumb -ffreestanding
+    // -O0 -fstrict-aliasing. Keep the instruction layout independent of the local compiler.
+    let words: [u16; 40] = [
+        0xb480, 0xb085, 0xaf00, 0x60f8, 0x60b9, 0x607a, 0x68fb, 0x2201, 0x701a, 0x68bb, 0x2202, 0x701a, 0x68fb, 0x781b,
+        0x2b01, 0xd006, 0x687b, 0x2b00, 0xd001, 0x2329, 0xe00d, 0x232a, 0xe00b, 0x687b, 0x2b01, 0xd101, 0x2304, 0xe006,
+        0x687b, 0x2b02, 0xd101, 0x2305, 0xe001, 0x687b, 0x3303, 0x4618, 0x3714, 0x46bd, 0xbc80, 0x4770,
+    ];
+    let binary: Vec<u8> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+    let mut image = Image::from_raw(&binary, 0, "00000000 00000050 T f\n").unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
+    let run = |depth, limit, aliasing, gcc| {
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.command_line = Some(vec!["-O0".into(), "-fstrict-aliasing".into()]);
+        if gcc {
+            copts.compiler = cverif::c::target::Compiler::parse("gcc-16.2.1");
+        }
+        let prog = cverif::c::parse_text("alias.c", src, &copts.with_target(&image)).unwrap();
+        let mut opts = Options::default();
+        opts.jobs = 1;
+        opts.merge = false;
+        opts.joins = false;
+        opts.limits.max_depth = depth;
+        opts.limits.max_paths = limit;
+        opts.aliasing = aliasing;
+        opts.dump = 10;
+        verify(&prog, &image, &opts)
+    };
+
+    // At --max-paths 4 both runs even have the same detail ("2 paths proved"),
+    // but prove different paths through the function.
+    for (depth, limit, paths, points, bytes) in [(1, 2000, 0, 0, 0), (3, 4, 2, 4, 56), (3, 2000, 5, 9, 80)] {
+        let iso = run(depth, limit, Aliasing::Standard, false);
+        let auto = run(depth, limit, Aliasing::Compiler, false);
+        let f = func(&auto, "f");
+        let expected = func(&iso, "f");
+        assert_eq!(f.status, expected.status);
+        if bytes < 80 {
+            assert!(matches!(&f.status, Status::Bounded(why) if why.contains(&format!("{paths} paths proved"))));
+        } else {
+            assert_eq!(f.status, Status::Proved);
+        }
+        assert_eq!((f.paths, f.undefined_paths), (paths, 0));
+        assert!(f.assumes.is_empty());
+        assert_eq!(
+            f.detail.as_ref().unwrap().paths.len(),
+            expected.detail.as_ref().unwrap().paths.len()
+        );
+        assert_eq!(auto.src, (points, 9));
+        assert_eq!(auto.bin, (bytes, 80));
+        assert_eq!(auto.src_points, iso.src_points);
+        assert_eq!(auto.bin_ranges, iso.bin_ranges);
+        assert_eq!(auto.score(), iso.score());
+    }
+
+    let gcc = run(1, 2000, Aliasing::Compiler, true);
+    assert_eq!(func(&gcc, "f").assumes, [GCC_ALIASING]);
+    assert_eq!(func(&gcc, "f").paths, 1);
+    assert_eq!(gcc.src, (5, 9));
+    assert_eq!(gcc.bin, (52, 80));
+
+    // Issue #132 still applies when the first run proves the function and the retry cannot.
+    let r = run(2, 2000, Aliasing::Compiler, false);
+    expect_not_sure(&r, &["f"], "only proved with strict aliasing");
+    assert_eq!((r.src.0, r.bin.0), (0, 0));
+}
+
 /// Issue #137's reproduction: two structures of unrelated types.  GCC with strict aliasing
 /// returns the 1 it stored through `s` though `t->b` was stored in between: right under
 /// GCC's rule (a `struct T` never overlaps a `struct S`), not under ISO C's effective types
