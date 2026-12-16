@@ -389,7 +389,7 @@ fn builtin(p: &Program, name: &str, args: &[Expr], values: &[u64]) -> Eval<u64> 
         }
         _ => {
             let method = name.strip_prefix("rust.").ok_or(Invalid)?;
-            if let Some(op) = method.strip_prefix("checked.") {
+            if let Some(("checked" | "strict", op)) = method.split_once('.') {
                 let (v, ok) = number::checked(&mut tm, op, &terms).ok_or(Invalid)?;
                 if tm.as_const(ok) != Some(1) {
                     return Err(Invalid);

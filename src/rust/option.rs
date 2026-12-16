@@ -294,7 +294,7 @@ impl<'a> Parser<'_, 'a> {
         }
         if kind == "strict" {
             // The check is mandatory even with overflow-checks=off.
-            return Ok(self.builtin(format!("__builtin_rust.checked.{op}"), ty, args));
+            return Ok(self.builtin(format!("__builtin_rust.strict.{op}"), ty, args));
         }
         let (saves, reads): (Vec<_>, Vec<_>) = args.into_iter().map(|x| self.save("<operand>", x)).unzip();
         let (v, f) = if checked {

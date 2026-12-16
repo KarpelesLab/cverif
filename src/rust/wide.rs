@@ -271,10 +271,10 @@ impl Parser<'_, '_> {
         };
         let args = vec![x, high_x, y, high_y];
         self.unchecked |= mode == "ordinary" && !self.overflow_checks && !division;
-        let field = if mode == "strict" || mode == "ordinary" && (self.overflow_checks || division) {
-            "checked"
-        } else {
-            "value"
+        let field = match mode {
+            "strict" => "strict",
+            "ordinary" if self.overflow_checks || division => "checked",
+            _ => "value",
         };
         let prefix = if mode == "saturating" { "sat." } else { "" };
         let lo = self.builtin(

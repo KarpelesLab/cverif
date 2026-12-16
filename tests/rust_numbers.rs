@@ -415,7 +415,9 @@ fn strict_methods_always_check_overflow() {
         let src = format!("#[no_mangle] fn f(x:u32)->u32{{let _={body}; x}}");
         for r in [check(&identity, &src), checked(&identity, &src)] {
             assert!(
-                matches!(&r.funcs[0].status, Status::Unsupported(why) if why.contains("overflow") || why.contains("panic")),
+                matches!(&r.funcs[0].status, Status::Unsupported(why)
+                    if why.contains("panic") || why.contains("strict_") && why.contains("may overflow")
+                        && !why.contains("overflow checks enabled")),
                 "{body}: {:?}",
                 r.funcs[0]
             );

@@ -9420,7 +9420,7 @@ impl<'a> CExec<'a> {
                     field,
                     "div" | "rem" | "div_euclid" | "rem_euclid" | "div_ceil" | "saturating_div" | "next_multiple_of",
                 )) = method.split_once('.')
-                    && matches!(field, "value" | "wrapped" | "checked")
+                    && matches!(field, "value" | "wrapped" | "checked" | "strict")
                     && vals.len() == 2
                 {
                     self.divides |= division_kind(ctx.tm.width(vals[0].0), vals[0].1);
@@ -9431,7 +9431,7 @@ impl<'a> CExec<'a> {
                         }
                     }
                 }
-                if let Some(op) = method.strip_prefix("checked.")
+                if let Some((mode @ ("checked" | "strict"), op)) = method.split_once('.')
                     && let Some((value, ok)) = crate::rust::number::checked(&mut ctx.tm, op, &vals)
                 {
                     if !self.rust_guard(ctx, ok)? {
@@ -9457,7 +9457,12 @@ impl<'a> CExec<'a> {
                                 "Rust division or remainder may panic on zero or signed MIN and -1".into(),
                             ));
                         }
-                        return Err(Stop::Unsupported(format!("Rust {op} may overflow")));
+                        let reason = if mode == "strict" {
+                            format!("Rust strict_{op} may overflow")
+                        } else {
+                            format!("Rust {op} may overflow with overflow checks enabled")
+                        };
+                        return Err(Stop::Unsupported(reason));
                     }
                     return Ok(value);
                 }
