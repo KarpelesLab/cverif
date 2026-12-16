@@ -14584,6 +14584,9 @@ fn library_routine(
     // is proved under (see `qualify::with_align`).  Tried where the proof for every block
     // failed on an access taken misaligned, or where the comparison with the text found a
     // difference (which may be a trap on a misaligned block: `__aeabi_memclr4` storing words).
+    // Rust's memmove can exhaust the proof budget on its unaligned paths without
+    // any such fault. Try word alignment then: it removes the shifted copies
+    // from both directions. The name only chooses which proof to try.
     //
     // Soundness.  The routine is then proved to meet its contract for every argument whose
     // blocks are aligned so, and its report says what it is given (`given_align`); a result
@@ -14591,12 +14594,17 @@ fn library_routine(
     // pass blocks aligned so (`unproved_library`, from `note_call_align`).  A difference the
     // comparison found is at blocks that are not (were it at aligned ones, the proof would
     // be wrong), so it is no difference at a call a result rests on.
-    let misaligned = |w: &Option<String>| w.as_ref().is_some_and(|w| w.contains(qualify::MISALIGNED));
-    if !matches!(r.report.status, Status::Proved | Status::CtViolation(_))
-        && !divides
-        && (matches!(r.report.status, Status::Mismatch(_)) || misaligned(&why))
+    let alignments: &[u32] = if matches!(r.report.status, Status::Mismatch(_))
+        || why.as_ref().is_some_and(|w| w.contains(qualify::MISALIGNED))
     {
-        for align in [2, 4, 8] {
+        &[2, 4, 8]
+    } else if why.is_some() && matches!(name, "__aeabi_memmove4" | "__aeabi_memmove8") {
+        &[4, 8]
+    } else {
+        &[]
+    };
+    if !matches!(r.report.status, Status::Proved | Status::CtViolation(_)) && !divides {
+        for &align in alignments {
             let Some(given) = (contracts.iter())
                 .map(|&c| qualify::with_align(c, align))
                 .collect::<Option<Vec<_>>>()

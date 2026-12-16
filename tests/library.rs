@@ -2149,6 +2149,47 @@ fn strchr_is_proved_against_its_contract() {
     }
 }
 
+/// A backward two-word move uses the original source bytes even where the
+/// blocks overlap. Both pointers must meet the reported alignment, and a
+/// wrong source stride must prevent a proof even for the aligned caller.
+#[test]
+fn backward_word_move_checks_both_blocks_and_the_stride() {
+    for mutant in [false, true] {
+        let flags: &[&str] = if mutant { &["-DMUTANT"] } else { &[] };
+        let Some(elf) = link_plain(
+            "move_words",
+            "cortex-m4",
+            &[("move_words.c", &[]), ("move_words.S", flags)],
+        ) else {
+            return;
+        };
+        let r = check(&elf, "move_words.c");
+        let d = describe(&r);
+        let helper = func(&r, "__aeabi_memmove4");
+        let caller = func(&r, "move_words");
+        if mutant {
+            assert_ne!(helper.status, Status::Proved, "{d}");
+            assert_ne!(caller.status, Status::Proved, "{d}");
+            continue;
+        }
+        assert_eq!(helper.status, Status::Proved, "{d}");
+        assert!(
+            helper
+                .given
+                .as_deref()
+                .is_some_and(|s| s.contains("aligned to 4 bytes")),
+            "{d}"
+        );
+        assert_eq!(caller.status, Status::Proved, "{d}");
+        for name in ["odd_dest", "odd_src", "unknown"] {
+            assert!(
+                matches!(&func(&r, name).status, Status::Inconclusive(s) if s.contains("aligned to 4 bytes")),
+                "{name}: {d}"
+            );
+        }
+    }
+}
+
 /// `__aeabi_memclr4` and `__aeabi_memcpy4` that store a word at a time (#134: Rust's
 /// compiler_builtins gives them so) are right only for word-aligned blocks.  They are proved
 /// for blocks aligned to 4 bytes, a precondition the proof chose because the code needs it

@@ -29,8 +29,8 @@
 //! A copy or a fill may also be proved with a precondition: its blocks (`d`, and `s` for a
 //! copy) aligned to 2, 4 or 8 bytes (the field `align`, see `with_align`).  The name never
 //! gives it (that the run-time ABI promises the `4` and `8` forms aligned blocks is a promise
-//! of their callers, which nothing here can see kept): the precondition is the least one
-//! the code is proved under (`verify::library_routine` tries 1, then 2, 4 and 8), and a
+//! of their callers, which nothing here can see kept): the precondition is the first one
+//! the code is proved under (see `verify::library_routine` for the order of trials), and a
 //! result that rests on the routine is PROVED only where every call of it the binary makes
 //! is proved to pass blocks aligned so (`verify::unproved_library`); elsewhere the routine
 //! may trap, or do anything, and the result is not PROVED.
@@ -3212,15 +3212,21 @@ impl<'a> Q<'a> {
         }
         let mut last = String::from("no invariant found");
         for ov in self.overlays(&b, &second) {
-            // For an unrolled copy with several alignments try a small
-            // set of facts first. Keep the general invariant available:
+            // Try a small set of facts for an unrolled copy with several
+            // alignments or a word-aligned move in either direction.
+            // Keep the general invariant available:
             // e.g. newlib uses an end pointer to stop after full blocks.
             let variants: &[Invariant] = match self.contract {
                 Contract::Strncpy if ov.is_some() => &[Invariant::General, Invariant::Padding],
-                Contract::Copy { overlap: false, .. }
-                    if !b.arrivals.is_empty()
-                        && ov.is_some_and(|(reg, _, up)| up && deltas[reg].is_some_and(|n| n >= 8))
-                        && second.mem.world[b.mem.world.len()..].iter().all(|w| w.size == 4) =>
+                Contract::Copy { overlap, align, .. }
+                    if ov.is_some_and(|(reg, _, up)| {
+                        let candidate = if overlap {
+                            align >= 4
+                        } else {
+                            up && !b.arrivals.is_empty()
+                        };
+                        candidate && deltas[reg].is_some_and(|n| (n as i32).unsigned_abs() >= 8)
+                    }) && second.mem.world[b.mem.world.len()..].iter().all(|w| w.size == 4) =>
                 {
                     &[Invariant::UnrolledCopy, Invariant::General]
                 }
@@ -3418,7 +3424,15 @@ impl<'a> Q<'a> {
                     let Some(offsets) = offsets else { continue };
                     let n = if up { offsets.iter().max() } else { offsets.iter().min() };
                     let off = self.ctx.tm.add_const(origin, *n.expect("a store") as u64);
-                    if self.ctx.tm.ubound(off, 0) >= bytes {
+                    // A backward copy can keep the end pointer in a
+                    // register and subtract the bytes up to word alignment.
+                    let word_move = matches!(self.contract, Contract::Copy { overlap: true, align, .. } if align >= 4);
+                    let mut distance = self.ctx.tm.ubound(off, 0);
+                    if !up && word_move {
+                        let back = self.ctx.tm.neg(off);
+                        distance = distance.min(self.ctx.tm.ubound(back, 0));
+                    }
+                    if distance >= bytes {
                         continue;
                     }
                     off
@@ -3781,7 +3795,8 @@ impl<'a> Q<'a> {
                         let need = self.k32(bytes);
                         facts.push(Fact::Plain(self.ctx.tm.ule(need, left)));
                     }
-                    facts.push(Fact::Plain(self.aligned(o.hi, 4)));
+                    let endpoint = if ov.is_some_and(|(_, _, up)| up) { o.hi } else { o.lo };
+                    facts.push(Fact::Plain(self.aligned(endpoint, 4)));
                 }
             }
             if let Some((z, _)) = self.upto {
@@ -3971,9 +3986,9 @@ impl<'a> Q<'a> {
                         }
                         None => continue,
                     };
-                    // For non-overlapping blocks try the original source
-                    // bytes directly. This is still a candidate equality
-                    // checked at every arrival and after each iteration.
+                    // For an unrolled copy try the original source bytes.
+                    // Even for overlapping blocks this is only a candidate
+                    // equality, checked at each arrival and after each step.
                     let w = if unrolled_copy {
                         self.ctx.tm.load(E0, at, size)
                     } else {

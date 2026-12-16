@@ -1988,6 +1988,14 @@ must remain at the loop head. A shifted copy needs enough input for the next
 word as well. The register and memory checks still cover each way out of
 the loop, including a partial last iteration.
 
+Rust's `__aeabi_memmove4` and `__aeabi_memmove8` can reach the proof limit
+on paths that shift misaligned source words. In that case the verifier
+retries with both blocks aligned to four bytes and checks this condition
+at every call. A backward move can copy a few trailing bytes first, then
+subtract that byte count from both end pointers in its unrolled word loop.
+The proof tracks the low end of the copied range and checks each step
+against the original source bytes, including where the blocks overlap.
+
 The Thumbv6-M loop keeps a source pointer in its stack frame. For an
 initialized word at a fixed, aligned offset in the frame the verifier can
 propose a constant change per iteration. It checks the initial value at each
