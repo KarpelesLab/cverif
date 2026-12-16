@@ -1596,6 +1596,84 @@ fn assertions_under_ndebug() {
     );
 }
 
+const COLOR: &str = r#"
+    typedef unsigned int lanes __attribute__((vector_size(16)));
+    lanes rgba(unsigned gray, unsigned opacity) {
+        return (lanes){gray, gray, gray, opacity};
+    }
+    unsigned first(unsigned gray) { return gray; }
+"#;
+
+/// A 128-bit containerized vector comes back in r0-r3 (#169). Change one
+/// register at a time in GCC's Thumb-1 sequence, including the untouched r0.
+#[test]
+fn vector_return_lanes() {
+    let src = [write("color.c", COLOR)];
+    // movs r3,r1 / movs r1,r0 / movs r2,r0 / bx lr / bx lr
+    let code = [11, 0, 1, 0, 2, 0, 0x70, 0x47, 0x70, 0x47];
+    let image = || Image::from_raw(&code, 0x1000, "00001000 T rgba\n00001008 T first\n").unwrap();
+    let r = check_image(image(), &src, Default::default());
+    for name in ["rgba", "first"] {
+        assert_eq!(status(&r, name), &Status::Proved, "{}", describe(&r));
+    }
+    for i in 0..4 {
+        let mut changed = code.to_vec();
+        changed.splice(6..6, [1, 0x30 + i]); // adds ri, #1
+        let img = Image::from_raw(&changed, 0x1000, "00001000 T rgba\n0000100a T first\n").unwrap();
+        let r = check_image(img, &src, Default::default());
+        assert!(
+            matches!(status(&r, "rgba"), Status::Mismatch(why) if why.contains(&format!("lane {i} (r{i})"))),
+            "{}",
+            describe(&r)
+        );
+        assert_eq!(status(&r, "first"), &Status::Proved);
+    }
+    let c23 = COLOR.replace("__attribute__((vector_size(16)))", "[[gnu::vector_size(16)]]");
+    let r = check_image(image(), &[write("color_c23.c", &c23)], Default::default());
+    assert_eq!(status(&r, "rgba"), &Status::Proved);
+    let mut hard = image();
+    hard.hard_float = true;
+    let r = check_image(hard, &src, Default::default());
+    assert!(matches!(status(&r, "rgba"), Status::Unsupported(why) if why.contains("hard-float")));
+    assert_eq!(status(&r, "first"), &Status::Proved);
+}
+
+/// Check the layout, a parameter split between r2-r3 and the stack, and the
+/// different convention for structures, even one containing only a vector.
+#[test]
+fn vector_base_aapcs() {
+    let rest = r#"
+        typedef int __attribute__((__vector_size__(4*sizeof(int)))) signed_lanes;
+        unsigned layout(void) { return sizeof(lanes) + 100 * _Alignof(lanes); }
+        signed_lanes partial(int a, int b) {
+            signed_lanes s = {a, b};
+            return s;
+        }
+        lanes split(unsigned x, lanes a) { return a; }
+        struct plain { unsigned r,g,b,a; };
+        struct plain record(unsigned x, unsigned y) { return (struct plain){x,x,x,y}; }
+        struct wrap { lanes v; };
+        struct wrap wrapped(unsigned x, unsigned y) { return (struct wrap){{x,x,x,y}}; }
+        lanes sum(lanes a, lanes b) { return a + b; }
+        extern lanes opaque(void);
+        lanes caller(void) { return opaque(); }
+    "#;
+    let src = [write("vector_base_aapcs.c", &format!("{COLOR}{rest}"))];
+    for cc in [&["arm-none-eabi-gcc"][..], &["clang", "--target=arm-none-eabi"][..]] {
+        let flags = ["-mcpu=cortex-m0", "-mthumb", "-mfloat-abi=soft", "-Os"];
+        let Some(obj) = compile(cc, &src[0], "os", &flags) else {
+            continue;
+        };
+        let r = check(&obj, &src, Default::default());
+        for name in ["rgba", "first", "layout", "partial", "split", "record", "wrapped"] {
+            assert_eq!(status(&r, name), &Status::Proved, "{}\n{}", cc[0], describe(&r));
+        }
+        for name in ["sum", "caller"] {
+            assert!(matches!(status(&r, name), Status::Unsupported(_)), "{}", describe(&r));
+        }
+    }
+}
+
 /// GNU attributes that change what a declaration means where the model does not represent
 /// that meaning are refused, by name, and so is an attribute the front end does not know: a
 /// unit declaring an object or a type with one is not read (a function with one in its body
@@ -1606,7 +1684,9 @@ fn gnu_attributes_refused() {
     let refused = [
         ("typedef int i64 __attribute__((mode(DI)));\n", "mode"),
         ("typedef unsigned char u8 __attribute__((__mode__(__QI__)));\n", "mode"),
-        ("typedef int v4 __attribute__((vector_size(16)));\n", "vector_size"),
+        ("typedef int v2 __attribute__((vector_size(8)));\n", "vector_size"),
+        ("typedef short v8 __attribute__((vector_size(16)));\n", "vector_size"),
+        ("typedef float v4 __attribute__((vector_size(16)));\n", "vector_size"),
         (
             "struct __attribute__((scalar_storage_order(\"big-endian\"))) be { unsigned v; };\n",
             "scalar_storage_order",

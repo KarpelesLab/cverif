@@ -162,6 +162,12 @@ types, calling conventions, overflow assumptions and source constructs.
   `--unalign-trp-clear` with a Mainline `--cpu`. If CCR.UNALIGN_TRP is set
   at runtime, an unaligned access can trap despite this declaration
   (see [how-it-works.md](how-it-works.md#accesses-that-must-be-aligned)).
+- GCC `vector_size(16)` supports four signed or unsigned 32-bit integer lanes.
+  Under base AAPCS32 these vectors have 8-byte alignment and return in r0–r3
+  in lane order. A structure containing a vector still returns through memory.
+  Brace initializers, compound literals and copies are supported. Vector
+  arithmetic, subscripting, the hard-float vector convention and calls to
+  unknown code returning a vector are `UNSUPPORTED`.
 - Floating point: FPSCR is assumed to hold its reset value (round to nearest,
   no flush-to-zero; see [floating-point.md](floating-point.md)) and is never checked; code that reads or writes
   it is `UNSUPPORTED`, as are half-precision conversions, unions with
@@ -229,7 +235,7 @@ types, calling conventions, overflow assumptions and source constructs.
   which can only turn a binary that relies on them into a difference); `used`,
   `constructor`, `interrupt` and the like make the function's parameters
   unconstrained (code the source does not show may call it). Any other attribute
-  — `mode`, `vector_size`, `cleanup`, `scalar_storage_order`, `transparent_union`,
+  — `mode`, other vector types, `cleanup`, `scalar_storage_order`, `transparent_union`,
   `pcs`, `noinit`, `alias` of an object, an `optimize` option other than a level or
   code-generation choice, `aligned` on a typedef of a scalar or pointer type that
   changes its alignment (refused where the typedef is named), and every attribute

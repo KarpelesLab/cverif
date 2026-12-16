@@ -294,6 +294,7 @@ pub(super) fn fields_layout(
     Ok(Record {
         name: None,
         is_union: false,
+        vector: false,
         fields,
         size,
         align: alignment,

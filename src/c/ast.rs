@@ -83,6 +83,9 @@ pub struct Field {
 pub struct Record {
     pub name: Option<Rc<str>>,
     pub is_union: bool,
+    /// A GCC 128-bit vector uses the record layout for initialization and copies.
+    /// Its calling convention is that of a containerized vector (AAPCS32 §6.4).
+    pub(crate) vector: bool,
     pub fields: Vec<Field>,
     pub size: u32,
     pub align: u32,
@@ -1360,6 +1363,20 @@ impl Program {
 
     pub fn is_ptr(&self, t: TypeId) -> bool {
         matches!(self.ty(t), Type::Ptr(_))
+    }
+
+    pub(crate) fn is_vector(&self, t: TypeId) -> bool {
+        matches!(self.ty(t), Type::Record(r) if self.records[*r as usize].vector)
+    }
+
+    /// Size of the caller's result buffer if base AAPCS32 requires a hidden
+    /// address in r0. A 128-bit vector itself travels in r0-r3. A struct
+    /// holding one uses a result buffer.
+    pub(crate) fn base_result_buffer(&self, t: TypeId) -> Option<u32> {
+        match self.ty(t) {
+            Type::Record(r) if !self.records[*r as usize].vector => self.size_of(t).filter(|&n| n > 4),
+            _ => None,
+        }
     }
 
     pub fn is_scalar(&self, t: TypeId) -> bool {

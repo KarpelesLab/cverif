@@ -3988,7 +3988,7 @@ fn hard_call_words(ctx: &Ctx, job: &Job, ev: &Event) -> R<Option<Vec<Vec<Word>>>
     }
     let unsupported = |what: &str| Err(Stop::Unsupported(format!("call to {}: {what}", ev.name)));
     if ev.fp.unmodelled {
-        return unsupported("union with floating-point members under the hard-float calling convention");
+        return unsupported(crate::hardfp::UNMODELLED);
     }
     // A structure larger than four bytes comes back through memory under the base convention
     // (the source passes its address), in floating-point registers under this one.
@@ -8738,6 +8738,16 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     };
                     prove_eq(ctx, value, got, "Rust return payload")?;
                 } else if let Some(v) = ret
+                    && p.is_vector(ret_ty)
+                {
+                    // AAPCS32 §6.4 returns a 128-bit containerized vector in
+                    // r0-r3 as if loaded from the address of its first lane.
+                    for (i, &got) in m.regs[..4].iter().enumerate() {
+                        let a = ctx.tm.add_const(v, 4 * i as u64);
+                        let want = cx.read_bytes(ctx, a, 4);
+                        prove_eq(ctx, want, got, &format!("vector return lane {i} (r{i})"))?;
+                    }
+                } else if let Some(v) = ret
                     && matches!(p.ty(ret_ty), Type::Record(_))
                 {
                     // `v` is the address of the C-side result.  Compare the bits that hold values
@@ -11023,9 +11033,7 @@ fn verify_attempt(
                 });
             }
             Err(crate::hardfp::UnionFp) if hard => {
-                out.report.status = Status::Unsupported(
-                    "union with floating-point members under the hard-float calling convention".into(),
-                );
+                out.report.status = Status::Unsupported(crate::hardfp::UNMODELLED.into());
                 return (out, None);
             }
             Err(crate::hardfp::UnionFp) => {}
@@ -11035,8 +11043,7 @@ fn verify_attempt(
     let ret_fp = match crate::hardfp::hfa(prog, f.ty.ret) {
         Ok(r) => r.filter(|_| hard && !native_result_layout),
         Err(crate::hardfp::UnionFp) if hard => {
-            out.report.status =
-                Status::Unsupported("union with floating-point members under the hard-float calling convention".into());
+            out.report.status = Status::Unsupported(crate::hardfp::UNMODELLED.into());
             return (out, None);
         }
         Err(crate::hardfp::UnionFp) => None,
@@ -11116,13 +11123,12 @@ fn verify_attempt(
     // A structure larger than four bytes is returned in memory the caller provides: r0 holds
     // its address.  The caller guarantees that nothing else designates that memory, so it is
     // modelled as a private object.
-    let ret_slot = if record(f.ty.ret)
+    let ret_slot = if prog.base_result_buffer(f.ty.ret).is_some()
         && !prog.rust_transparent.contains_key(&f.ty.ret)
         && !crate::rust::native_slice_result(prog, fid)
         && crate::rust::tagged::thin_variant(prog, f.ty.ret).is_none()
         && !crate::rust::tagged::pair(prog, f.ty.ret)
         && crate::rust::tagged::native_word_pair(prog, fid, f.ty.ret).is_none()
-        && prog.size_of(f.ty.ret).unwrap_or(0) > 4
         && ret_fp.is_none()
     {
         let slot = ctx.private_base("RET0");

@@ -410,7 +410,7 @@ fn aliases(prog: &Program, fid: u32) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     let f = &prog.funcs[fid as usize];
     let record = |t| matches!(prog.ty(t), Type::Record(_)) && prog.size_of(t).is_some_and(|s| s > 0);
-    let first = (record(f.ty.ret) && prog.size_of(f.ty.ret).unwrap_or(0) > 4) as u8;
+    let first = prog.base_result_buffer(f.ty.ret).is_some() as u8;
     let shapes: Vec<(u32, bool)> =
         f.ty.params
             .iter()

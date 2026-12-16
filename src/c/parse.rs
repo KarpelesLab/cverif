@@ -921,6 +921,13 @@ impl<'a> Parser<'a> {
 
     /// Skip `__attribute__((...))` and asm labels.  Returns true if `packed` was seen.
     fn attrs(&mut self) -> Res<bool> {
+        self.attrs_with_vector(None)
+    }
+
+    /// Only the specifiers and the declarator that can actually build the
+    /// vector type accept vector_size. An attribute on a nested declaration
+    /// (such as a parameter) must never affect an enclosing declaration.
+    fn attrs_with_vector(&mut self, mut vector: Option<&mut bool>) -> Res<bool> {
         let mut packed = false;
         loop {
             if self.is_kw("__attribute__") || self.is_asm_kw() || self.is_kw("_Alignas") {
@@ -959,7 +966,7 @@ impl<'a> Parser<'a> {
                             }
                             return err(self.loc(), format!("attribute expected, found '{}'", self.tok().text()));
                         };
-                        self.gnu_attr(&mut packed, &format!("__attribute__(({name}))"))?;
+                        self.gnu_attr(&mut packed, &format!("__attribute__(({name}))"), vector.as_deref_mut())?;
                         self.pos += 1;
                         self.skip_attr_args()?;
                     }
@@ -985,7 +992,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
             } else if self.is_std_attrs() {
-                self.std_attrs(&mut packed)?;
+                self.std_attrs(&mut packed, vector.as_deref_mut())?;
             } else {
                 return Ok(packed);
             }
@@ -1030,7 +1037,7 @@ impl<'a> Parser<'a> {
     ///   it, gives every one of those a meaning, so a binary that relied on it is reported
     ///   as a difference, never proved against a meaning the program does not have.
     /// - Those that change what the program means and that the model does not represent:
-    ///   a type of another size (`mode`, `vector_size`), code run at the end of a scope
+    ///   a type of another size (`mode`, other vector sizes), code run at the end of a scope
     ///   (`cleanup`), bytes in another order (`scalar_storage_order`), another calling
     ///   convention (`transparent_union`, `pcs`), an object that is another's
     ///   (`alias` on an object), an object the startup code does not initialise (`noinit`),
@@ -1038,7 +1045,7 @@ impl<'a> Parser<'a> {
     ///   are refused, as is any attribute this list does not know: the declaration is then
     ///   not read, and what depends on it is reported unsupported rather than verified
     ///   against a meaning the program might not have.
-    fn gnu_attr(&mut self, packed: &mut bool, spelled: &str) -> Res<()> {
+    fn gnu_attr(&mut self, packed: &mut bool, spelled: &str, vector: Option<&mut bool>) -> Res<()> {
         let loc = self.loc();
         let Some(name) = self.tok().ident().cloned() else {
             return err(loc, format!("attribute expected, found '{}'", self.tok().text()));
@@ -1087,6 +1094,21 @@ impl<'a> Parser<'a> {
                     self.pos = save;
                 }
                 self.aligned = self.aligned.max(a);
+            }
+            "vector_size" => {
+                let Some(vector) = vector else {
+                    return refuse("vector_size in this position");
+                };
+                let save = self.pos;
+                self.pos += 1;
+                self.expect("(")?;
+                let size = self.const_expr()?;
+                self.expect(")")?;
+                self.pos = save;
+                if size != 16 || *vector {
+                    return refuse("expected one vector_size(16)");
+                }
+                *vector = true;
             }
             "may_alias" => self.prog.may_alias = true,
             "noreturn" => self.noreturn_seen = true,
@@ -1207,7 +1229,7 @@ impl<'a> Parser<'a> {
     ///   know) might change what the program means to the compiler that built it: refused,
     ///   so that the function is reported unsupported rather than verified against a
     ///   meaning it might not have.
-    fn std_attrs(&mut self, packed: &mut bool) -> Res<()> {
+    fn std_attrs(&mut self, packed: &mut bool, mut vector: Option<&mut bool>) -> Res<()> {
         let open = self.loc();
         self.pos += 2;
         loop {
@@ -1270,7 +1292,7 @@ impl<'a> Parser<'a> {
                 (Some("gnu"), _) => {
                     // As inside `__attribute__((...))`.
                     self.pos = name_at;
-                    self.gnu_attr(packed, &format!("[[{spelled}]]"))?;
+                    self.gnu_attr(packed, &format!("[[{spelled}]]"), vector.as_deref_mut())?;
                 }
                 (
                     Some("clang"),
@@ -1296,8 +1318,9 @@ impl<'a> Parser<'a> {
         let mut base: Option<TypeId> = None;
         let (mut n_long, mut n_short, mut signed, mut unsigned, mut n_int, mut n_char) = (0, 0, false, false, 0, 0);
         let mut other: Option<&'static str> = None;
+        let mut vector = false;
         loop {
-            self.attrs()?;
+            self.attrs_with_vector(Some(&mut vector))?;
             let Some(id) = self.tok().ident().cloned() else {
                 break;
             };
@@ -1424,6 +1447,7 @@ impl<'a> Parser<'a> {
         } else {
             return err(self.loc(), format!("type expected, found '{}'", self.tok().text()));
         };
+        let ty = if vector { self.vector_type(ty)? } else { ty };
         let ty = if spec.is_volatile {
             self.prog.volatile_of(ty)
         } else {
@@ -1502,6 +1526,7 @@ impl<'a> Parser<'a> {
                 self.prog.records.push(Record {
                     name: name.clone(),
                     is_union,
+                    vector: false,
                     fields: Vec::new(),
                     size: 0,
                     align: 1,
@@ -1727,6 +1752,49 @@ impl<'a> Parser<'a> {
         Ok(ty)
     }
 
+    /// Four consecutive lanes in memory order, aligned to a doubleword on ARM.
+    /// Intern per element type, using names no C tag or member can have.
+    fn vector_type(&mut self, lane: TypeId) -> Res<TypeId> {
+        if !matches!(lane, INT | UINT | LONG | ULONG) {
+            return err(
+                self.loc(),
+                "vector_size(16) is not modelled for lanes other than 32-bit integers",
+            );
+        }
+        if let Some(i) = self
+            .prog
+            .records
+            .iter()
+            .position(|r| r.vector && r.fields[0].ty == lane)
+        {
+            return Ok(self.prog.intern(Type::Record(i as u32)));
+        }
+        let fields = (0..4)
+            .map(|i| Field {
+                name: i.to_string().into(),
+                ty: lane,
+                offset: 4 * i,
+                bits: None,
+                public: false,
+                pointee_public: false,
+            })
+            .collect();
+        let index = self.prog.records.len() as u32;
+        self.prog.records.push(Record {
+            name: Some(format!("<vector of {}>", self.prog.type_name(lane)).into()),
+            is_union: false,
+            vector: true,
+            fields,
+            size: 16,
+            align: 8,
+            complete: true,
+            zero_width: Vec::new(),
+            bit_runs: Vec::new(),
+            anon: Vec::new(),
+        });
+        Ok(self.prog.intern(Type::Record(index)))
+    }
+
     /// `__builtin_va_list`: per the AAPCS a structure holding one pointer.
     fn va_list_type(&mut self) -> TypeId {
         if let Some(i) = self
@@ -1748,6 +1816,7 @@ impl<'a> Parser<'a> {
         self.prog.records.push(Record {
             name: Some(VA_LIST.into()),
             is_union: false,
+            vector: false,
             fields: vec![field],
             size: 4,
             align: 4,
@@ -2018,7 +2087,9 @@ impl<'a> Parser<'a> {
         let params = std::mem::take(&mut self.last_params);
         let restrict = std::mem::take(&mut self.last_param_restrict);
         let secret = std::mem::take(&mut self.last_param_secret);
-        self.attrs()?;
+        let mut vector = false;
+        self.attrs_with_vector(Some(&mut vector))?;
+        let ty = if vector { self.vector_type(ty)? } else { ty };
         // `cmse_nonsecure_call` in the declaration of a typedef, an object or a type name
         // whose declarator builds no function type of its own, of a pointer to a function
         // (through a typedef: `typedef __attribute__((cmse_nonsecure_call)) cb_t ns_cb_t;`
@@ -2078,12 +2149,16 @@ impl<'a> Parser<'a> {
         if p.is_volatile(ty) { p.volatile_of(q) } else { q }
     }
 
-    fn type_suffix(&mut self, ty: TypeId) -> Res<TypeId> {
+    fn type_suffix(&mut self, mut ty: TypeId) -> Res<TypeId> {
         // C23 attributes after the name or an array declarator (`int x [[maybe_unused]]`,
         // `char b[4] [[gnu::nonstring]]`).
         if self.is_std_attrs() {
             let mut packed = false;
-            self.std_attrs(&mut packed)?;
+            let mut vector = false;
+            self.std_attrs(&mut packed, Some(&mut vector))?;
+            if vector {
+                ty = self.vector_type(ty)?;
+            }
         }
         if self.eat("(") {
             // `cmse_nonsecure_call` seen in this declaration so far applies to this function
@@ -4132,7 +4207,7 @@ impl<'a> Parser<'a> {
             // A C23 attribute specifier sequence on a statement, or on its own (an attribute
             // declaration, `[[fallthrough]];`): see `std_attrs` for what they mean.
             let mut packed = false;
-            self.std_attrs(&mut packed)?;
+            self.std_attrs(&mut packed, None)?;
             return self.stmt_inner();
         }
         if let Some(id) = self.tok().ident().cloned() {
@@ -4876,6 +4951,9 @@ impl<'a> Parser<'a> {
         let loc = self.loc();
         self.pos += 1;
         let c = self.rval(c);
+        if self.prog.is_vector(c.ty) {
+            return err(loc, "vector condition is not modelled");
+        }
         let (c, a) = if self.is(":") {
             // GNU `a ?: b`: the first operand is evaluated once and is also the result.
             if self.fold(&c).is_some() {
@@ -4981,6 +5059,9 @@ impl<'a> Parser<'a> {
 
     fn binop(&mut self, op: &str, l: Expr, r: Expr, loc: Loc) -> Res<Expr> {
         let (l, r) = (self.rval(l), self.rval(r));
+        if self.prog.is_vector(l.ty) || self.prog.is_vector(r.ty) {
+            return err(loc, format!("vector operator {op} is not modelled"));
+        }
         let bx = Box::new;
         if op == "&&" || op == "||" {
             let kind = if op == "&&" {
@@ -5246,6 +5327,9 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     let e = self.cast()?;
                     let e = self.rval(e);
+                    if self.prog.is_vector(e.ty) {
+                        return err(loc, "logical negation of a vector is not modelled");
+                    }
                     return Ok(Expr {
                         kind: EK::LogNot(bx(e)),
                         ty: INT,

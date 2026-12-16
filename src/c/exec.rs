@@ -9904,8 +9904,7 @@ impl<'a> CExec<'a> {
             event.ret = Some((value, p.is_signed(ret_ty)));
             return Ok(value);
         }
-        if let Type::Record(_) = p.ty(ret_ty)
-            && let Some(size) = p.size_of(ret_ty).filter(|&s| s > 4)
+        if let Some(size) = p.base_result_buffer(ret_ty)
             && !noreturn
         {
             // A larger structure comes back through memory: the caller passes the address of a
@@ -10887,6 +10886,10 @@ impl<'a> CExec<'a> {
         let p = self.prog();
         if ret_ty == VOID {
             return Ok(None);
+        }
+        if p.is_vector(ret_ty) {
+            // Opaque events can return at most two core registers.
+            return self.unsupported("out-of-line call returning a 128-bit vector", e);
         }
         if let Type::Record(_) = p.ty(ret_ty) {
             // Up to four bytes come back in r0; anything larger through a hidden pointer argument.
@@ -12461,7 +12464,7 @@ impl<'a> CExec<'a> {
                 .iter()
                 .map(|l| (p.size_of(l.ty).unwrap_or(4), p.natural_align_of(l.ty) == 8))
                 .collect();
-            let first = (matches!(p.ty(f.ty.ret), Type::Record(_)) && p.size_of(f.ty.ret).unwrap_or(0) > 4) as u8;
+            let first = p.base_result_buffer(f.ty.ret).is_some() as u8;
             let start = va_start_word(&shapes, first);
             // Padding words (before an 8-byte aligned argument) and the bytes after a
             // structure that does not fill its last word hold whatever the caller left there:

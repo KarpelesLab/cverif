@@ -42,6 +42,7 @@ fn record(prog: &mut Program, name: &str, fields: Vec<Field>, size: u32, align: 
     prog.records.push(Record {
         name: Some(name.into()),
         is_union: false,
+        vector: false,
         fields,
         size,
         align,

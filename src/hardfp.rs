@@ -32,12 +32,15 @@ pub enum Class {
     Vfp { elem: u8, count: u8 },
 }
 
-/// A union with floating-point members: how the convention passes it is not modelled.
+pub(crate) const UNMODELLED: &str =
+    "union with floating-point members or vector under the hard-float calling convention";
+
+/// An unmodelled VFP argument or result, including unions with floating-point members.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnionFp;
 
 /// The floating-point elements a type is made of, if it is made of nothing else.  Err if the
-/// type contains floating point in a way the convention's rules are not modelled for (unions).
+/// type needs a VFP classification we do not model (unions and vectors).
 fn elems(prog: &Program, t: TypeId, out: &mut Vec<u8>) -> Result<bool, UnionFp> {
     match prog.ty(t) {
         Type::Float { size } => {
@@ -54,6 +57,11 @@ fn elems(prog: &Program, t: TypeId, out: &mut Vec<u8>) -> Result<bool, UnionFp> 
         }
         Type::Record(r) => {
             let rec = &prog.records[*r as usize];
+            if rec.vector {
+                // AAPCS-VFP also uses vector registers for a homogeneous
+                // aggregate of vectors. Do not descend into its integer lanes.
+                return Err(UnionFp);
+            }
             if rec.is_union {
                 let mut probe = Vec::new();
                 for f in &rec.fields {
@@ -75,7 +83,7 @@ fn elems(prog: &Program, t: TypeId, out: &mut Vec<u8>) -> Result<bool, UnionFp> 
 }
 
 /// The homogeneous floating-point aggregate (or plain floating-point type) `t` is: (element
-/// bits, count).  None for other types; Err for a union holding floating point.
+/// bits, count).  None for other types; Err for a vector or a union holding floating point.
 pub fn hfa(prog: &Program, t: TypeId) -> Result<Option<(u8, u8)>, UnionFp> {
     let mut out = Vec::new();
     if !elems(prog, t, &mut out)? || out.is_empty() || out.len() > 4 {
