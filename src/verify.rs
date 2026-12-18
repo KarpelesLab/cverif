@@ -14745,8 +14745,9 @@ fn library_routine(
     }
     // Not proved against the text (a loop of another shape: words where the text has
     // bytes): the code against the routine's contract, by proof (see `qualify`).
-    // This proves only the functional contract. Keep any separate timing
-    // obligation for callers that gave the routine secrets.
+    // This proves only the functional contract. A timing claim the comparison left
+    // bounded gets a proof of its own (`timing_by_contract`); any other is kept as it is
+    // for callers that gave the routine secrets.
     if let Some(why) = unproved
         && !matches!(
             r.report.status,
@@ -14765,7 +14766,13 @@ fn library_routine(
         Status::Proved | Status::Mismatch(_) | Status::CtViolation(_)
     ) && !divides
     {
-        match qualified(image, known.addr, &contracts, QUALIFY_WORK, deadline, kept) {
+        // (A timing proof is a proof of the contract as well: it is not made twice.)
+        let timed = timing_by_contract(&mut r.report, image, known.addr, &contracts, deadline);
+        match if timed {
+            Ok(())
+        } else {
+            qualified(image, known.addr, &contracts, QUALIFY_WORK, deadline, kept)
+        } {
             Ok(()) => {
                 r.report.status = Status::Proved;
                 r.report.assumes.clear();
@@ -14805,7 +14812,12 @@ fn library_routine(
             else {
                 break;
             };
-            match qualified(image, known.addr, &given, QUALIFY_WORK, deadline, kept) {
+            let timed = timing_by_contract(&mut r.report, image, known.addr, &given, deadline);
+            match if timed {
+                Ok(())
+            } else {
+                qualified(image, known.addr, &given, QUALIFY_WORK, deadline, kept)
+            } {
                 Ok(()) => {
                     r.report.status = Status::Proved;
                     r.report.assumes.clear();
@@ -14844,6 +14856,50 @@ fn library_routine(
         ));
     }
     Some(r)
+}
+
+/// A memory routine whose comparison with the text explored only some paths (words where
+/// the text has bytes: no induction pairs the loops) has a constant-time claim for those
+/// paths only.  The proof of its code against its contract (`qualify`) covers every path:
+/// made recording what the time depends on (`qualify::constant_time`), it establishes the
+/// claim for every argument the contract covers.  Returns whether it did: the routine is
+/// then proved to meet each of `contracts` as well.
+///
+/// Soundness.  The claim asked of the routine is the one of `ct::mem_policy`: the bytes
+/// behind its pointers and its fill value secret, the pointers and the length public.  The
+/// proof shows more: the time depends on nothing but the registers of the pointers and of
+/// the length, the stack pointer and the return address, whatever memory and every other
+/// register hold.  It stands on its own, not on the paths the comparison explored.  Only a
+/// bounded claim is replaced: a violation found on the explored paths, or a check that was
+/// not conclusive there, is kept.  What the claim says of the routine's effects is the
+/// contract's, which callers take from `ct::mem_write`, not from the explored paths.
+fn timing_by_contract(
+    r: &mut FuncReport,
+    image: &Image,
+    addr: u32,
+    contracts: &[qualify::Contract],
+    deadline: Option<Instant>,
+) -> bool {
+    let Some(ct) = &mut r.constant_time else { return false };
+    if ct.claim != "bounded" || crate::ct::mem_policy(&r.name).is_none() || contracts.is_empty() {
+        return false;
+    }
+    // (What follows the note, the runs a claim excludes or what it assumes public, stays.)
+    let Some(rest) = [
+        "constant time on the explored paths only",
+        "constant time on the explored loop iterations only",
+    ]
+    .iter()
+    .find_map(|n| ct.note.strip_prefix(n)) else {
+        return false;
+    };
+    let note = format!("constant time{rest}");
+    let proved = (contracts.iter()).all(|&c| qualify::constant_time(image, addr, c, QUALIFY_WORK, deadline).is_ok());
+    if proved {
+        ct.claim = "proved";
+        ct.note = note;
+    }
+    proved
 }
 
 fn safe_widening_calls(f: &FuncReport) -> bool {

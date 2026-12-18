@@ -5,7 +5,15 @@
  * to a word in a loop (8 bits, then 16), stores words, then the tail a byte at a time;
  * memcmp compares a byte at a time.
  * MUTANT 1: memset's widening starts at 16 bits (bytes 1 and 3 of each word are left 0);
- * MUTANT 2: memcmp returns the difference of the wrong operands' order. */
+ * MUTANT 2: memcmp returns the difference of the wrong operands' order.
+ * The next ones fill as memset does, in a time that depends on more than the address and
+ * the length (#180):
+ * MUTANT 3: once the word loop has stored 1024 bytes or more, each iteration takes one more
+ * instruction where the fill value is odd (past the paths a bounded exploration reaches);
+ * MUTANT 4: after a word loop that stored that much, memset loads the first byte of the
+ * tail and takes one more instruction where that byte is not zero;
+ * MUTANT 5: the tail loop loads each byte and skips the store where it holds the fill
+ * value already. */
 	.syntax unified
 	.cpu cortex-m4
 	.thumb
@@ -89,12 +97,40 @@ _RNvNtCs_17compiler_builtins3mem6memset:
 	add	r5, r3
 7:	cmp	r3, r5
 	bcs.n	8f
+#if MUTANT == 3
+	sub.w	r6, r3, r0
+	cmp.w	r6, #1024
+	bcc.n	11f
+	tst.w	r1, #1
+	beq.n	11f
+	nop
+11:
+#endif
 	stmia	r3!, {r4}
 	b.n	7b
-8:	and.w	r2, r2, #3
+8:
+#if MUTANT == 4
+	sub.w	r6, r5, r0
+	cmp.w	r6, #1024
+	bcc.n	11f
+	ldrb	r6, [r5]
+	cbz	r6, 11f
+	nop
+11:
+#endif
+	and.w	r2, r2, #3
 6:	add	r2, r5
 9:	cmp	r5, r2
 	bcs.n	10f
+#if MUTANT == 5
+	ldrb	r6, [r5]
+	uxtb	r3, r1
+	cmp	r6, r3
+	bne.n	12f
+	adds	r5, #1
+	b.n	9b
+12:
+#endif
 	strb.w	r1, [r5], #1
 	b.n	9b
 10:	ldr.w	fp, [sp], #4

@@ -646,6 +646,11 @@ pub struct Ctx {
     pub limits: Limits,
     /// Accesses below the stack pointer seen on any path so far.
     pub hazards: std::collections::BTreeSet<Hazard>,
+    /// When set: every value the time of the path under way or the addresses it accesses
+    /// depend on, as the path meets them: the condition of each branch decided (`branch`),
+    /// and what the machine adds (`thumb::exec::Machine::observe`).  See
+    /// `verify::qualify::Q::leaks`.
+    pub observed: Option<Vec<T>>,
     /// Base addresses of private objects.
     pub private_bases: HashSet<T>,
     /// Wall-clock deadline for the current function.
@@ -811,6 +816,7 @@ impl Ctx {
             log_scans: 0,
             limits,
             hazards: Default::default(),
+            observed: None,
             private_bases: HashSet::new(),
             deadline: None,
             work_limit: u64::MAX,
@@ -2615,6 +2621,9 @@ impl Ctx {
     /// Decide a branch condition, forking the path if it is not determined.
     #[track_caller]
     pub fn branch(&mut self, cond: T) -> R<bool> {
+        if let Some(o) = &mut self.observed {
+            o.push(cond);
+        }
         if !crate::workprof::enabled() {
             return self.branch_inner(cond);
         }

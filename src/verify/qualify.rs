@@ -228,6 +228,34 @@
 //! Where the guesses are wrong (a loop of another shape, a contract the code does not meet,
 //! too little budget), nothing is proved: the routine is not qualified, and what rests on it
 //! is not PROVED.
+//!
+//! # Constant time
+//!
+//! The same proof can also establish that a copy or a fill takes a time that depends only
+//! on the addresses of its blocks and on its length (`constant_time`), whatever the blocks
+//! hold and whatever the fill value and the other registers are.  The public inputs are
+//! the registers of `d`, `n` (and `s`), the stack pointer and the return address.  A term
+//! is public when it is made of constants, public inputs, iteration counts and public
+//! parameters of merged bases, with no load from memory and no other unknown (`Q::public`).
+//! Every path the proof rests on records the condition of each branch it decides, each
+//! address it loads from or stores to, the index of each table branch, the target of each
+//! computed jump and the operands of each division, long multiplication and floating-point
+//! operation (`Ctx::observed`), and each must be a public term (`Q::leaks`).
+//!
+//! Soundness.  Take two executions within the domain that agree on the public inputs.
+//! From the entry they are on the same path while they decide the same branches, and the
+//! conditions of a path are public terms, equal in both: so they follow the same path,
+//! access the same addresses, and arrive at the same cut point with every public term
+//! equal.  At an arrival that starts an instance both are at iteration 0; a parameter of a
+//! merged base has, at the arrival they both come by, the value the merge gives it there,
+//! which is public only where that value is a public term (`Q::merge`).  From the
+//! invariant's state at the same count `k`, where a register is its base value plus a
+//! multiple of `k` or a fresh unknown (not public, like the flags and whatever memory
+//! holds), the step's paths have public conditions again: both executions take the same
+//! one, and arrive with `k + 1` or leave together.  By induction over the arrivals they
+//! execute the same instructions and access the same addresses, with equal operands
+//! wherever an instruction's time may depend on them.  The paths of a variant or a round
+//! the proof gave up say nothing and are not counted.
 
 use crate::bv::Verdict;
 use crate::image::Image;
@@ -602,6 +630,22 @@ pub(crate) fn qualify(
     by_execution(image, addr, contract, work, 0, deadline)
 }
 
+/// Is the routine at `addr` proved to meet `contract`, a copy or a fill, in a time that
+/// depends only on the addresses of its blocks and on its length, for every argument the
+/// contract covers (see the module's documentation)?  `Err` says why not.
+pub(crate) fn constant_time(
+    image: &Image,
+    addr: u32,
+    contract: Contract,
+    work: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
+    if !matches!(contract, Contract::Copy { .. } | Contract::Fill { .. }) {
+        return Err("no timing proof for this contract".into());
+    }
+    by_execution_with(image, addr, contract, work, 0, deadline, true)
+}
+
 /// Levels of calls from a division routine into another that `divide` follows (a wrapper,
 /// a wrapper of a wrapper).
 const DIVIDE_DEPTH: u32 = 2;
@@ -739,6 +783,20 @@ fn by_execution(
     depth: u32,
     deadline: Option<std::time::Instant>,
 ) -> Result<(), String> {
+    by_execution_with(image, addr, contract, work, depth, deadline, false)
+}
+
+/// `by_execution`; with `timing`, the proof must also show that the time taken depends
+/// only on the public inputs (see `constant_time`).
+fn by_execution_with(
+    image: &Image,
+    addr: u32,
+    contract: Contract,
+    work: u64,
+    depth: u32,
+    deadline: Option<std::time::Instant>,
+    timing: bool,
+) -> Result<(), String> {
     if crate::timing::deadline_reached(deadline) {
         return Err("time limit".into());
     }
@@ -772,10 +830,14 @@ fn by_execution(
     if let Contract::Divide { .. } | Contract::Strrchr = contract {
         q.calls = direct_calls(image, entry).ok_or("code whose control flow cannot be read")?;
     }
-    let r = q.run();
+    if timing {
+        q.watch_timing();
+    }
+    let r = q.run().and_then(|()| q.leak.take().map_or(Ok(()), Err));
     if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
         eprintln!(
-            "qualify {addr:#x} {contract:?}: {r:?} ({} ms, {} questions {} ms, work {}, {} paths, {} instances)",
+            "qualify {addr:#x} {contract:?}{}: {r:?} ({} ms, {} questions {} ms, work {}, {} paths, {} instances)",
+            if timing { " in constant time" } else { "" },
             t0.elapsed().as_millis(),
             q.asked.0,
             q.asked.1.as_millis(),
@@ -1095,6 +1157,15 @@ struct Q<'a> {
     /// (see `chr_call`), and the outcomes of the routines its calls reach, by address.
     call_foralls: Vec<Forall>,
     chr_callees: HashMap<u32, Result<(), String>>,
+    /// The proof is also one of constant time (see `watch_timing`).
+    timing: bool,
+    /// The unknowns whose values two executions with the same public inputs share: the
+    /// public inputs, the iteration counts and the public parameters of merged bases (see
+    /// the module's documentation).
+    public: std::collections::HashSet<T>,
+    public_memo: HashMap<T, bool>,
+    /// The first value a path's time depends on that is not a public term.
+    leak: Option<String>,
 }
 
 impl<'a> Q<'a> {
@@ -1136,9 +1207,61 @@ impl<'a> Q<'a> {
             counts: std::collections::HashSet::new(),
             call_foralls: Vec::new(),
             chr_callees: HashMap::new(),
+            timing: false,
+            public: std::collections::HashSet::new(),
+            public_memo: HashMap::new(),
+            leak: None,
         };
         q.domain();
         q
+    }
+
+    /// Make the proof one of constant time as well: the registers of the blocks' addresses
+    /// and of the length, the stack pointer and the return address are the public inputs
+    /// (see the module's documentation).
+    fn watch_timing(&mut self) {
+        let args = match self.contract {
+            Contract::Copy { d, s, n, .. } => vec![d, s, n],
+            Contract::Fill { d, n, .. } => vec![d, n],
+            _ => return,
+        };
+        self.timing = true;
+        self.public.extend(args.into_iter().map(|i| self.regs0[i]));
+        self.public.extend([self.sp0, self.lr0]);
+    }
+
+    /// Is `t` a public term: made of constants and public unknowns, with no load?
+    fn is_public(&mut self, t: T) -> bool {
+        use crate::term::Node;
+        if let Some(&p) = self.public_memo.get(&t) {
+            return p;
+        }
+        let p = match self.ctx.tm.node(t) {
+            Node::Const(_) => true,
+            Node::Sym(_) => self.public.contains(&t),
+            Node::Load(..) => false,
+            _ => children(&self.ctx.tm, t).into_iter().all(|c| self.is_public(c)),
+        };
+        self.public_memo.insert(t, p);
+        p
+    }
+
+    /// Constant time: every value the path just run observed (`Ctx::observed`) must be a
+    /// public term.  The first that is not is kept in `leak`.
+    fn leaks(&mut self) {
+        let Some(seen) = self.ctx.observed.take() else { return };
+        if self.leak.is_some() {
+            return;
+        }
+        for t in seen {
+            if !self.is_public(t) {
+                let shown: String = self.ctx.tm.show(t).chars().take(200).collect();
+                self.leak = Some(format!(
+                    "the time may depend on more than the blocks' addresses and the length: {shown}"
+                ));
+                return;
+            }
+        }
     }
 
     fn sym(&mut self, what: &str, w: u8) -> T {
@@ -1935,6 +2058,7 @@ impl<'a> Q<'a> {
             m.cuts = self.heads.clone();
             m.cut_stop = 1;
             m.accesses = Some(Vec::new());
+            self.ctx.observed = (self.timing && probe.is_none()).then(Vec::new);
             match start.head {
                 None => {
                     m.mem.epoch = E0;
@@ -1949,6 +2073,7 @@ impl<'a> Q<'a> {
             self.ns_result = None;
             self.call_foralls.clear();
             let r = self.run_through(&mut m, &classify);
+            self.leaks();
             let event = match r {
                 Ok(Exit::Return) => Ok(Event::Return),
                 Ok(Exit::Cut(t)) => Ok(Event::Cut(t)),
@@ -2408,6 +2533,11 @@ impl<'a> Q<'a> {
             } else {
                 let p = self.sym("p", 32);
                 self.counts.insert(p);
+                // (Constant time: the parameter is the same in two executions that come by
+                // the same arrival where its value at each arrival is a public term.)
+                if self.timing && diffs.iter().all(|&d| self.is_public(d)) {
+                    self.public.insert(p);
+                }
                 regs[i] = self.ctx.tm.add(b1.regs[i], p);
                 params.push((p, diffs));
             }
@@ -3224,10 +3354,13 @@ impl<'a> Q<'a> {
             };
             for &variant in variants {
                 let before = bases.len();
+                let leak = self.leak.clone();
                 match self.induct(&b, &second, ov, variant, bases) {
                     Ok(()) => return Ok(()),
                     Err(e) => {
+                        // (The paths of an attempt given up are not the proof's.)
                         bases.truncate(before);
+                        self.leak = leak;
                         last = e
                     }
                 }
@@ -3619,6 +3752,10 @@ impl<'a> Q<'a> {
         }
         let k = self.sym("k", 32);
         self.counts.insert(k);
+        // (Constant time: two executions in step are at the same iteration.)
+        if self.timing {
+            self.public.insert(k);
+        }
         let one = self.k32(1);
         let k1 = self.ctx.tm.add(k, one);
         let zero = self.k32(0);
@@ -4107,6 +4244,7 @@ impl<'a> Q<'a> {
             }
         });
         for _ in 0..MAX_ROUNDS {
+            let leak = self.leak.clone();
             let mut regs1 = regs;
             for i in 0..15 {
                 if fixed[i] {
@@ -4175,6 +4313,8 @@ impl<'a> Q<'a> {
                 dropped |= alive.len() != before;
             }
             if dropped {
+                // (Constant time: the paths of a round made again are not the proof's.)
+                self.leak = leak;
                 continue;
             }
             if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {

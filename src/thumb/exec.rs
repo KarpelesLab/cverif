@@ -1236,8 +1236,19 @@ impl Machine {
         }
     }
 
+    /// Values the time of the current instruction or the address it accesses depends on, for
+    /// a run that records them (`Ctx::observed`): an address, the index of a table branch,
+    /// the target of a computed jump, the operands of a division, of a long multiplication
+    /// or of floating-point arithmetic (whatever the core: more than its timing model needs).
+    pub(crate) fn observe(ctx: &mut Ctx, values: &[T]) {
+        if let Some(o) = &mut ctx.observed {
+            o.extend_from_slice(values);
+        }
+    }
+
     /// `t`, used by the current instruction as `what` says, must not depend on secrets.
     fn ct_require(&self, ctx: &mut Ctx, t: T, show: crate::ct::Show, what: &dyn Fn() -> String) {
+        Self::observe(ctx, &[t]);
         if let Some(ct) = &self.ct {
             ct.borrow_mut().require(ctx, t, self.pc, show, what);
         }
@@ -3042,6 +3053,10 @@ impl Machine {
                 let signed = matches!(insn.op, Op::MulLong { signed: true, .. });
                 let accumulate = !matches!(insn.op, Op::MulLong { accumulate: false, .. });
                 let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                Self::observe(ctx, &[a, b]);
+                if accumulate {
+                    Self::observe(ctx, &[self.regs[rdlo as usize], self.regs[rdhi as usize]]);
+                }
                 if let Some(ct) = &self.ct {
                     let mut ops = vec![a, b];
                     if accumulate {
@@ -3095,6 +3110,7 @@ impl Machine {
             }
             Op::Div { signed, rd, rn, rm } => {
                 let (a, b) = (self.reg(ctx, rn), self.reg(ctx, rm));
+                Self::observe(ctx, &[a, b]);
                 if let Some(ct) = &self.ct {
                     ct.borrow_mut()
                         .variable_latency(ctx, &insn.op, &[a, b], self.pc, &|| insn.to_string());

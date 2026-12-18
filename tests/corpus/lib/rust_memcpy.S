@@ -12,7 +12,10 @@
  * MUTANT 2: the misaligned loop ORs the new word unshifted with the last one shifted;
  * MUTANT 3: the aligned word loop stops a word early (its bound is a word lower);
  * MUTANT 4: the first partial word is built with its odd byte one place too low in the
- * buffer (where the loop's first word is shifted out: the first word stored is wrong). */
+ * buffer (where the loop's first word is shifted out: the first word stored is wrong);
+ * MUTANT 5: copies as memcpy does, but once the aligned word loop has stored 1024 bytes or
+ * more, each iteration takes one more instruction where the word copied is odd (#180: a
+ * time that depends on the bytes, past the paths a bounded exploration reaches). */
 	.syntax unified
 	.cpu cortex-m4
 	.thumb
@@ -135,6 +138,15 @@ _RNvNtCs_17compiler_builtins3mem6memcpy:
 4:	cmp	r5, r3
 	bcs.n	.Lrest
 	ldmia	r1!, {r0}
+#if MUTANT == 5
+	sub.w	r2, r5, lr
+	cmp.w	r2, #1024
+	bcc.n	9f
+	lsls	r2, r0, #31
+	beq.n	9f
+	nop
+9:
+#endif
 	stmia	r5!, {r0}
 	b.n	4b
 2:	ldrb	r1, [r4, #5]

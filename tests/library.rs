@@ -1345,7 +1345,9 @@ fn unrelated_constant_time_mark_preserves_memory_contracts() {
 }
 
 /// A memory contract proves what a routine does. A caller passing it
-/// secrets still needs a separate timing proof (#148).
+/// secrets still needs a separate timing proof (#148): the proof against
+/// the contract made again for the time gives it for the fill (#180), and
+/// nothing gives it for the copy proved only for aligned blocks.
 #[test]
 fn memory_contracts_do_not_prove_constant_time() {
     let mut opts = Options::default();
@@ -1371,18 +1373,161 @@ fn memory_contracts_do_not_prove_constant_time() {
         assert_eq!(func(&r, "fill").status, Status::Proved, "{d}");
         assert!(func(&r, "fill").unconditional, "{d}");
         for (caller, routine, claim) in [
-            ("fill_secret", "memset", "bounded"),
+            ("fill_secret", "memset", "proved"),
             ("copy_words", "__aeabi_memcpy4", "inconclusive"),
         ] {
             assert_eq!(func(&r, routine).status, Status::Proved, "{d}");
             assert_eq!(rests_on(&r, caller, routine), "PROVED", "{d}");
             assert_eq!(func(&r, caller).status.label(), claim.to_ascii_uppercase(), "{d}");
-            assert!(!func(&r, caller).unconditional, "{d}");
+            assert_eq!(func(&r, caller).unconditional, claim == "proved", "{d}");
             for name in [caller, routine] {
                 let ct = func(&r, name).constant_time.as_ref().expect("missing timing check");
                 assert_eq!(ct.claim, claim, "{name}: {d}");
             }
         }
+    }
+}
+
+/// The image of `wipe_use.c` with newlib-nano's `explicit_bzero` and `bzero` in front of
+/// compiler_builtins' `memset` (see `rust_thunks.S` for the mutants).
+fn wipe_image(mutant: u32) -> Option<PathBuf> {
+    let fill = format!("-DMUTANT={mutant}");
+    link_plain(
+        &format!("wipe{mutant}"),
+        "cortex-m4",
+        &[
+            ("wipe_use.c", &[]),
+            ("nano_bzero.S", &[]),
+            ("rust_thunks.S", &[fill.as_str()]),
+        ],
+    )
+}
+
+fn wipe_options() -> Options {
+    let mut opts = Options::default();
+    opts.jobs = 2;
+    opts.work_limit = 30_000;
+    opts.only = ["memzero", "hash_init", "fill_secret"].map(String::from).into();
+    opts.ct.funcs.push(("memzero".into(), vec!["*0".into()]));
+    opts.ct.funcs.push(("hash_init".into(), vec!["*0".into()]));
+    opts.ct
+        .funcs
+        .push(("fill_secret".into(), vec!["*0".into(), "1".into()]));
+    opts
+}
+
+/// A wipe through `explicit_bzero`, a jump to `bzero`, which jumps to a wrapper around
+/// compiler_builtins' `memset` (bytes up to a word boundary, words, then the tail): no
+/// induction pairs those loops with the byte loop of the text, so the comparison explores
+/// some paths only, and the routine is proved against its contract.  That proof also shows
+/// that its time depends on the address and the length alone, so the routine is constant
+/// time on every path, and so are `memzero` and the callers that wipe secrets with it (#180).
+#[test]
+fn wipes_proved_against_their_contract_are_constant_time() {
+    let Some(elf) = wipe_image(0) else {
+        return;
+    };
+    let r = check_with_options(&elf, "wipe_use.c", &[], &wipe_options());
+    let d = describe(&r);
+    for name in ["explicit_bzero", "memset", "memzero", "hash_init", "fill_secret"] {
+        let f = func(&r, name);
+        assert_eq!(f.status, Status::Proved, "{name}: {d}");
+        let ct = f.constant_time.as_ref().expect("missing timing check");
+        assert_eq!(ct.claim, "proved", "{name}: {d}");
+        assert!(
+            ct.note.starts_with("constant time") && !ct.note.contains("explored"),
+            "{name}: {}",
+            ct.note
+        );
+    }
+    assert_eq!(rests_on(&r, "memzero", "explicit_bzero"), "PROVED", "{d}");
+}
+
+/// A fill that takes a time depending on the fill value or on what the block holds is not
+/// constant time, wherever in its code that is (#180).
+#[test]
+fn fills_whose_time_depends_on_secrets_are_not_constant_time() {
+    let claim = |r: &Report, name: &str| func(r, name).constant_time.as_ref().map_or("none", |c| c.claim);
+    // One more instruction for an odd fill value once 1024 bytes are stored, past the paths
+    // the comparison explores: the claim of `memset` stays one about those paths.  A wipe's
+    // fill value is the constant zero, so `explicit_bzero` is constant time all the same.
+    let Some(elf) = wipe_image(3) else {
+        return;
+    };
+    let r = check_with_options(&elf, "wipe_use.c", &[], &wipe_options());
+    let d = describe(&r);
+    assert_eq!(func(&r, "memset").status, Status::Proved, "{d}");
+    assert_eq!(claim(&r, "memset"), "bounded", "{d}");
+    assert_eq!(func(&r, "fill_secret").status.label(), "BOUNDED", "{d}");
+    assert_eq!(claim(&r, "fill_secret"), "bounded", "{d}");
+    for name in ["explicit_bzero", "memzero", "hash_init"] {
+        assert_eq!(func(&r, name).status, Status::Proved, "{name}: {d}");
+        assert_eq!(claim(&r, name), "proved", "{name}: {d}");
+    }
+    // One more instruction where a byte of a long block is not zero, past those paths as well:
+    // a fill loads nothing, so the routine does not meet its contract and nothing is proved.
+    let Some(elf) = wipe_image(4) else {
+        return;
+    };
+    let r = check_with_options(&elf, "wipe_use.c", &[], &wipe_options());
+    let d = describe(&r);
+    for name in ["explicit_bzero", "memset", "memzero", "hash_init", "fill_secret"] {
+        assert_ne!(func(&r, name).status, Status::Proved, "{name}: {d}");
+        assert_ne!(claim(&r, name), "proved", "{name}: {d}");
+    }
+    // A store skipped where the byte holds the fill value already: a branch on what the
+    // block holds, which the explored paths show.
+    let Some(elf) = wipe_image(5) else {
+        return;
+    };
+    let r = check_with_options(&elf, "wipe_use.c", &[], &wipe_options());
+    let d = describe(&r);
+    for name in ["explicit_bzero", "memset", "memzero", "hash_init", "fill_secret"] {
+        assert!(matches!(func(&r, name).status, Status::CtViolation(_)), "{name}: {d}");
+        assert_eq!(claim(&r, name), "violation", "{name}: {d}");
+    }
+}
+
+/// compiler_builtins' `memcpy` behind its wrapper, given secret bytes: proved against its
+/// contract, and constant time on every path by that proof (#180).  One that takes longer
+/// for some of the bytes it copies, far into a long block, copies as well, and its claim
+/// stays one about the explored paths: so does its caller's.
+#[test]
+fn copies_proved_against_their_contract_are_constant_time() {
+    let claim = |r: &Report, name: &str| func(r, name).constant_time.as_ref().map_or("none", |c| c.claim);
+    let mut opts = Options::default();
+    opts.jobs = 2;
+    opts.work_limit = 30_000;
+    opts.only = ["copy_secret"].map(String::from).into();
+    opts.ct
+        .funcs
+        .push(("copy_secret".into(), vec!["*0".into(), "*1".into()]));
+    for (mutant, want) in [(0, "proved"), (5, "bounded")] {
+        let d = format!("-DMUTANT={mutant}");
+        let Some(elf) = link_plain(
+            &format!("wipecopy{mutant}"),
+            "cortex-m4",
+            &[
+                ("wipe_use.c", &["-DCOPY"]),
+                ("nano_bzero.S", &[]),
+                ("rust_thunks.S", &[]),
+                ("rust_memcpy.S", &[d.as_str()]),
+            ],
+        ) else {
+            return;
+        };
+        let r = check_with_options(&elf, "wipe_use.c", &["COPY"], &opts);
+        let d = describe(&r);
+        assert_eq!(func(&r, "memcpy").status, Status::Proved, "mutant {mutant}: {d}");
+        assert_eq!(rests_on(&r, "copy_secret", "memcpy"), "PROVED", "mutant {mutant}: {d}");
+        for name in ["memcpy", "copy_secret"] {
+            assert_eq!(claim(&r, name), want, "mutant {mutant}: {name}: {d}");
+        }
+        assert_eq!(
+            func(&r, "copy_secret").status.label(),
+            want.to_ascii_uppercase(),
+            "mutant {mutant}: {d}"
+        );
     }
 }
 

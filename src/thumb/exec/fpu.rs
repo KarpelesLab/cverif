@@ -175,6 +175,11 @@ impl Machine {
                 return Ok(Flow::Exit(Exit::Trap));
             }
         }
+        if ctx.observed.is_some()
+            && let Some((_, ops)) = self.fp_operands(ctx, &op)
+        {
+            Self::observe(ctx, &ops);
+        }
         if let Some(ct) = self.ct.clone() {
             let ops = self.fp_operands(ctx, &op);
             if let Some((kind, ops)) = ops {
