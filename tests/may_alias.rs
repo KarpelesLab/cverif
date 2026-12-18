@@ -14,6 +14,10 @@
 //! An access through a member of a union is special in the same way: GCC gives it the alias
 //! set of the union, clang no type at all.
 //!
+//! What a member access says of the memory around it is likewise what the compilers take
+//! of each pair of accesses, never more: an object accessed by name, a second pointer to
+//! the same structure type, a pointer to a member.
+//!
 //! The tests skip themselves when a cross compiler is not installed.
 
 #[path = "support/cc_cache.rs"]
@@ -973,6 +977,7 @@ struct flag { char c; long z; };
 struct one { long m; };
 struct octets { u8 pad[4]; char c; long z; };
 struct points { char (*c)[4]; char k; long z; };
+struct pair { char c[4]; long y; long z; };
 
 /* A structure that holds an array of char: GCC reads the first object again. */
 long element(struct name *u, int *p) { *p = 1; u->c[0] = 0; return AGAIN(*p, 1); }
@@ -981,6 +986,8 @@ long other_structure(struct name *u, struct one *p) { p->m = 1; u->z = 0; return
 long array_typedef(struct named *u, struct one *p) { p->m = 1; u->z = 0; return AGAIN(p->m, 1); }
 long held(struct wrap *u, struct flag *p) { u->w = 1; p->c = 0; return AGAIN(u->w, 1); }
 long character(struct name *u, struct flag *p) { u->z = 1; p->c = 0; return AGAIN(u->z, 1); }
+long same_type(struct pair *p, struct pair *q) { p->y = 1; q->z = 0; return AGAIN(p->y, 1); }
+long element_beside(struct name *p, struct name *q) { p->z = 0x51525357; q->c[1] = 0; return AGAIN(p->z, 0x51525357); }
 
 /* No array of char itself: an array of a typedef of one, a pointer to an array, a
    member of another type.  GCC keeps the value. */
@@ -997,6 +1004,8 @@ const CHAR_ARRAY: &[&str] = &[
     "array_typedef",
     "held",
     "character",
+    "same_type",
+    "element_beside",
 ];
 const NO_CHAR_ARRAY: &[&str] = &["octet_array", "array_pointer", "plain_member", "other_type"];
 
@@ -1004,8 +1013,10 @@ const NO_CHAR_ARRAY: &[&str] = &["octet_array", "array_pointer", "plain_member",
 /// (written so, not through a typedef of the element type) the alias set of a character
 /// type: the structure's type then tells its members apart from nothing, and GCC reads an
 /// `int` again after a store to a `char` member of it, or a `long` member of another
-/// structure after a store to its own.  A binary that keeps the value was proved as GCC's
-/// own rule; it is rejected.  A structure with no such array is read as before.
+/// structure after a store to its own, or a member of such a structure after a store to
+/// another member through a second pointer to the same type.  A binary that keeps the value
+/// was proved as GCC's own rule; it is rejected.  A structure with no such array is read as
+/// before.
 ///
 /// So from GCC 14.3.  An earlier GCC tells such a structure from other types as it does
 /// any structure, and keeps the value itself: what it builds is proved, and so is the
@@ -1078,5 +1089,228 @@ fn a_structure_with_a_char_array_is_read_as_the_version_of_gcc_does() {
         }
         // (What needs no such array is read the same by all of them.)
         expect(&u, &["member_type", "nested_in_struct"], false, &what);
+    }
+}
+
+const PATHS: &str = r#"
+#ifdef FOLDED
+#define AGAIN(x, v) (v)
+#else
+#define AGAIN(x, v) (x)
+#endif
+#ifdef OTHER_FOLDED
+#define OTHER(x, v) (v)
+#else
+#define OTHER(x, v) (x)
+#endif
+#ifdef RULE_OFF
+#define KEPT(x, v) (v)
+#else
+#define KEPT(x, v) (x)
+#endif
+#define ONE 0x51525357
+typedef unsigned char u8;
+struct one { long m; };
+struct two { long a; long b; };
+struct pair { int x; int y; };
+struct mixed { int a; long m; };
+struct in { int a; short b; };
+struct out { int k; struct in in; long z; };
+struct nest { struct one b; int t; };
+struct bytes { u8 x; u8 c; };
+struct word { short a; char c; };
+struct flex { int n; long d[]; };
+struct bits { u8 a : 3; u8 b : 5; short s; };
+struct field { unsigned a : 3; unsigned w; };
+struct list { long a[2]; long z; };
+struct tail { long z; long a[2]; };
+struct counts { int n; int a[4]; int m; };
+struct rows { struct in v[2]; int t; };
+struct flag { char c; long z; };
+long g, ga[2], ga4[4];
+int gi, gia[2];
+short gsa[8];
+char gca[8];
+struct in gina[4];
+struct mixed gmixed;
+extern int sink;
+void *lend(void *);
+
+/* An object the source accesses by name, and a member reached through a pointer to a
+   structure that fits in the object and has a member of its type: both compilers read
+   the object again.  So do they after a store through a pointer to a member, whatever
+   else the program reads through the structure. */
+long declared(struct one *b) { g = ONE; b->m = 0; return AGAIN(g, ONE); }
+long declared_load(struct one *b) { b->m = ONE; g = 0; return AGAIN(b->m, ONE); }
+long declared_array(struct one *b) { ga[1] = ONE; b->m = 0; return AGAIN(ga[1], ONE); }
+long declared_element(struct one *b, int i) { ga4[i] = ONE; b->m = 0; return AGAIN(ga4[i], ONE); }
+long last_element(struct two *t) { ga4[3] = ONE; t->a = 0; return AGAIN(ga4[3], ONE); }
+long local(void) { long x; struct one *b = lend(&x); x = ONE; b->m = 0; return AGAIN(x, ONE); }
+long parameter(long x) { struct one *b = lend(&x); x = ONE; b->m = 0; return AGAIN(x, ONE); }
+int bytes(struct bytes *s) { gca[5] = 0x57; s->c = 0; return AGAIN(gca[5], 0x57); }
+int held(struct out *o) { gina[3].a = ONE; o->in.a = 0; return AGAIN(gina[3].a, ONE); }
+int local_held(void) { struct in x[2]; struct out *o = lend(x); x[1].a = ONE; o->in.a = 0; return AGAIN(x[1].a, ONE); }
+long nested(struct nest *n) { ga4[3] = ONE; n->b.m = 0; return AGAIN(ga4[3], ONE); }
+long whole(struct one *b, struct one *v) { ga4[1] = ONE; *b = *v; return AGAIN(ga4[1], ONE); }
+int flexible(struct flex *f) { gi = ONE; f->n = 0; return AGAIN(gi, ONE); }
+int bit_field(struct bits *s) { gsa[1] = 0x5357; s->a = 0; return AGAIN(gsa[1], 0x5357); }
+long member_address(struct two *p, struct two *q) { p->a = ONE; sink = q->a; long *r = &q->b; *r = 0; return AGAIN(p->a, ONE); }
+long element_address(struct list *p, struct list *q) { p->z = ONE; long *r = &q->a[1]; *r = 0; return AGAIN(p->z, ONE); }
+int formed(struct out *o) { gi = ONE; int *r = &o->k; *r = 0; return AGAIN(gi, ONE); }
+int formed_local(void) { int x; struct out *o = lend(&x); x = ONE; o->z = 2; int *r = &o->k; *r = 0; return AGAIN(x, ONE); }
+int other_structure(struct out *o, struct pair *q) { q->x = ONE; o->z = 2; int *r = &o->k; *r = 0; return AGAIN(q->x, ONE); }
+
+/* What GCC keeps and clang reads again: an object smaller than the structure, an
+   element of an array or a bit-field against another member of the same structure type,
+   an element of an array of a structure against an object of its type, a whole structure
+   stored against an object of a type it has no member of. */
+int larger(struct pair *s) { gi = ONE; s->x = 0; return OTHER(gi, ONE); }
+int larger_load(struct pair *s) { s->x = ONE; gi = 0; return OTHER(s->x, ONE); }
+int larger_local(void) { int x; struct pair *s = lend(&x); x = ONE; s->x = 0; return OTHER(x, ONE); }
+long element(struct list *p, struct list *q) { p->z = ONE; q->a[1] = 0; return OTHER(p->z, ONE); }
+long element_index(struct list *p, struct list *q, int i) { p->z = ONE; q->a[i] = 0; return OTHER(p->z, ONE); }
+long after_the_end(struct tail *p, struct tail *q, int i) { p->z = ONE; q->a[i] = 0; return OTHER(p->z, ONE); }
+unsigned beside_bits(struct field *p, struct field *q) { p->w = ONE; q->a = 0; return OTHER(p->w, ONE); }
+int element_object(struct counts *q, int i) { gi = ONE; q->a[i] = 0; return OTHER(gi, ONE); }
+int whole_other(struct two *b, struct two *v) { gia[1] = ONE; *b = *v; return OTHER(gia[1], ONE); }
+int whole_pointer(struct two *b, struct two *v, int *q) { *q = ONE; *b = *v; return OTHER(*q, ONE); }
+
+/* What both keep: a member that does not fit in the object with what lies before it, a
+   member of another type, an unrelated structure, two members of one structure type or
+   of two elements of an array of it (also where one is assigned with `+=`, whose store
+   comes after the reads of its operand), a member beside the structure the other pointer
+   points to, and a pointer to a member that lies past the object. */
+int beyond(struct pair *s) { gi = ONE; s->y = 0; return gi; }
+int beyond_array(struct pair *s) { gia[0] = ONE; s->y = 0; return gia[0]; }
+int beyond_local(void) { int x; struct pair *s = lend(&x); x = ONE; s->y = 0; return x; }
+long second_member(struct mixed *s) { g = ONE; s->m = 0; return g; }
+int other_type(struct one *b) { gi = ONE; b->m = 0; return gi; }
+int character(struct word *s) { gi = ONE; s->c = 0; return gi; }
+int unrelated(struct pair *s) { gmixed.a = ONE; s->x = 0; return gmixed.a; }
+long two_members(struct two *p, struct two *q) { p->a = ONE; q->b = 0; return KEPT(p->a, ONE); }
+long beside_character(struct flag *p, struct flag *q) { p->z = ONE; q->c = 5; return p->z; }
+long two_elements(struct two *a, int i, int j) { a[i].a = ONE; a[j].b = 0; return a[i].a; }
+int beside_held(struct out *o) { gina[3].a = ONE; o->k = 0; return gina[3].a; }
+int other_member(struct out *o, struct in *i) { o->in.a = ONE; i->b = 0; return o->in.a; }
+int beside_rows(struct rows *p, struct rows *q, int i) { p->v[i].a = ONE; q->t = 0; return p->v[i].a; }
+long formed_beyond(struct two *q) { g = ONE; sink = q->a; long *r = &q->b; *r = 0; return g; }
+int local_element(void) { struct pair x; struct counts *q = lend(&x); x.x = ONE; q->a[0] = 0; return x.x; }
+void sums(struct two *a, const struct two *x) { a->b += x->b; a->a += x->a; a->a += a->b < x->b; }
+"#;
+
+const PATHS_BOTH: &[&str] = &[
+    "declared",
+    "declared_load",
+    "declared_array",
+    "declared_element",
+    "last_element",
+    "local",
+    "parameter",
+    "bytes",
+    "held",
+    "local_held",
+    "nested",
+    "whole",
+    "flexible",
+    "bit_field",
+    "member_address",
+    "element_address",
+    "formed",
+    "formed_local",
+    "other_structure",
+];
+const PATHS_GCC_KEEPS: &[&str] = &[
+    "larger",
+    "larger_load",
+    "larger_local",
+    "element",
+    "element_index",
+    "after_the_end",
+    "beside_bits",
+    "element_object",
+    "whole_other",
+    "whole_pointer",
+];
+const PATHS_KEPT: &[&str] = &[
+    "beyond",
+    "beyond_array",
+    "beyond_local",
+    "second_member",
+    "other_type",
+    "character",
+    "unrelated",
+    "two_members",
+    "beside_character",
+    "two_elements",
+    "beside_held",
+    "other_member",
+    "beside_rows",
+    "formed_beyond",
+    "local_element",
+    "sums",
+];
+
+/// A member access through a pointer used to be taken to put a whole structure of that
+/// type at the pointer, apart from every declared object of another type and from every
+/// other structure it does not coincide with.  The compilers assume less, and only of two
+/// accesses at a time.  Both read `g` again in `g = 1; b->m = 0; return g;` for a `long`
+/// object and a structure of one `long`, and `p->a` again after a store through `&q->b`;
+/// a binary that keeps the value was proved, and is rejected.  Where GCC alone keeps a
+/// value (an object smaller than the structure, an element of an array beside a member of
+/// the same structure type), the binary is proved where GCC is known to have built the
+/// unit, and rejected for clang and where the compiler is not known.
+///
+/// That two structures of one type are one or apart is a rule of strict aliasing too: with
+/// `-fno-strict-aliasing` both compilers read `p->a` again after `q->b = 0`, and a binary
+/// that does not is rejected (it used to be proved whatever the options).
+#[test]
+fn a_member_access_says_what_the_compilers_take_of_it() {
+    let src = write("paths.c", PATHS);
+    if let Some(off) = compile(GCC, &[&src], "paths-gcc-off", &["-fno-strict-aliasing"]) {
+        let r = check(&off, &[&src]);
+        expect(&r, &["two_members"], true, "GCC, -fno-strict-aliasing");
+        let kept = compile(
+            GCC,
+            &[&src],
+            "paths-gcc-off-kept",
+            &["-fno-strict-aliasing", "-DRULE_OFF"],
+        )
+        .unwrap();
+        let r = check(&kept, &[&src]);
+        expect(
+            &r,
+            &["two_members"],
+            false,
+            "GCC, -fno-strict-aliasing, a member not read again",
+        );
+    }
+    if let Some(good) = compile(GCC, &[&src], "paths-gcc", &[]) {
+        let r = check(&good, &[&src]);
+        expect(&r, PATHS_BOTH, true, "GCC, built as written");
+        expect(&r, PATHS_GCC_KEEPS, true, "GCC, built as written");
+        expect(&r, PATHS_KEPT, true, "GCC, built as written");
+        let folded = compile(GCC, &[&src], "paths-gcc-folded", &["-DFOLDED"]).unwrap();
+        let r = check(&folded, &[&src]);
+        expect(&r, PATHS_BOTH, false, "GCC, an object not read again");
+        // The same build with no record of its compiler: what either compiler takes to
+        // alias counts, so what GCC alone keeps is not proved.
+        let unknown = compile(GCC, &[&src], "paths-unknown", &["-g0"]).unwrap();
+        let r = check(&unknown, &[&src]);
+        expect(&r, PATHS_BOTH, true, "compiler not known, built as written");
+        expect(&r, PATHS_KEPT, true, "compiler not known, built as written");
+        expect(&r, PATHS_GCC_KEEPS, false, "compiler not known, what GCC alone keeps");
+        let folded = compile(GCC, &[&src], "paths-unknown-folded", &["-g0", "-DFOLDED"]).unwrap();
+        let r = check(&folded, &[&src]);
+        expect(&r, PATHS_BOTH, false, "compiler not known, an object not read again");
+    }
+    if let Some(good) = compile(CLANG, &[&src], "paths-clang", &[]) {
+        let r = check(&good, &[&src]);
+        expect(&r, PATHS_BOTH, true, "clang, built as written");
+        expect(&r, PATHS_GCC_KEEPS, true, "clang, built as written");
+        expect(&r, PATHS_KEPT, true, "clang, built as written");
+        let folded = compile(CLANG, &[&src], "paths-clang-folded", &["-DFOLDED", "-DOTHER_FOLDED"]).unwrap();
+        let r = check(&folded, &[&src]);
+        expect(&r, PATHS_BOTH, false, "clang, an object not read again");
+        expect(&r, PATHS_GCC_KEEPS, false, "clang, what GCC alone keeps");
     }
 }

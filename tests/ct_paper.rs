@@ -211,9 +211,13 @@ impl Cc {
     fn compile(&self, cpu: &str, level: &str, tag: &str) -> Result<PathBuf, String> {
         // The compiled and unmarked tests can use the same flags concurrently.
         let obj = tmp(&format!("ct_paper-{tag}-{}-{cpu}{level}.o", self.name));
+        // (With its options recorded, as a build verified for constant time records them:
+        // `bb_donna128_add` is what clang makes of it only with strict aliasing, which a
+        // build that says nothing of its options is not known to have had.)
         run(Command::new(self.bin)
             .args(self.target)
-            .args(["-mthumb", &format!("-mcpu={cpu}"), "-mfloat-abi=soft", level, "-g"])
+            .args(["-mthumb", &format!("-mcpu={cpu}"), "-mfloat-abi=soft", level])
+            .args(cc_cache::records(self.bin))
             .args(["-ffreestanding", "-Wall", "-Wextra", "-Werror", "-c", "-I"])
             .arg(include())
             .arg(corpus("ct_paper.c"))

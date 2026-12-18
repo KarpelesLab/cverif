@@ -23,6 +23,10 @@ void members(struct pks *p) {
     g_pks.c = p->v;
 #endif
 }
+void later_member(struct pks *p) {
+    g_pks.v = p->b;
+    g_pks.c = p->b;
+}
 int parity(void) {
 #if MUTANT == 2
     return __builtin_popcount(g_e) >> 1 & 1;

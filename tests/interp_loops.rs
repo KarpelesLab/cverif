@@ -181,8 +181,15 @@ fn for_each<I: Send + Sync>(items: &[I], job: impl Fn(&I) -> Vec<String> + Sync)
     // beyond ISO C's effective types, or GCC's object size limit PTRDIFF_MAX): the correct
     // builds of these (build, function) are explored to a bound now, and stay unproved.
     // (Never a mutant: those complaints say so and are kept.)
-    const NO_LONGER_ASSUMED: &[(&str, &str)] =
-        &[("clang-m0plus-ropi -O2", "e_term"), ("clang-m0plus-ropi -Os", "e_term")];
+    // (`e_heap_delete`: clang keeps members of one node across stores to other members
+    // of another, which it does with strict aliasing only.  The build does not record its
+    // options, and two structures of one type are no longer taken to be one or apart
+    // where the code may have been built with `-fno-strict-aliasing`.)
+    const NO_LONGER_ASSUMED: &[(&str, &str)] = &[
+        ("clang-m0plus-ropi -O2", "e_term"),
+        ("clang-m0plus-ropi -Os", "e_term"),
+        ("clang-m0plus-ropi -Os", "e_heap_delete"),
+    ];
     let complaints: Vec<String> = (complaints.into_iter())
         .filter(|c| c.contains("mutant") || !NO_LONGER_ASSUMED.iter().any(|(b, n)| bounded_only(c, b, n)))
         .collect();

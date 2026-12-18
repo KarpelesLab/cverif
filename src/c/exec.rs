@@ -3778,6 +3778,8 @@ struct Access {
     off: Option<u32>,
     /// The union the access path goes through, if any (see `access_union`).
     union: Option<TypeId>,
+    /// How the path was walked, as far as the rules between two accesses need it.
+    via: Via,
     store: bool,
     /// Number of sequence points passed when the access was made.
     sp: u64,
@@ -3798,6 +3800,34 @@ struct Access {
     /// and the reading of the earlier versions is taken as a compiler's may be, to be
     /// verified again under ISO C's rules alone (`types_may_alias_unsure`).
     unsure: bool,
+}
+
+/// What an access path says beyond its types (see `Access`).
+///
+/// The compilers tell two accesses apart by what each of them is, never by what other
+/// accesses the program makes through the same pointer: GCC compares the alias sets and
+/// the component paths of the two references, clang the type tags of the two instructions.
+/// So every type-based condition is one between two accesses, one of them a store, and
+/// says that those two do not overlap.
+#[derive(Clone, Copy, Debug, Default)]
+struct Via {
+    /// The address of the object of type `Access::base` the path starts from, where that
+    /// object is reached by dereferencing a pointer (`p->a.b`: the value of `p`).
+    at: Option<T>,
+    /// The declared object the path starts from by name: its address, size and type.
+    named: Option<(T, u32, TypeId)>,
+    /// The bytes of the object the path starts from that the lvalue lies within, from the
+    /// start of that object: its own bytes where its place is known, the extent of the
+    /// array member it is an element of otherwise (see `access_span`).
+    span: Option<(u32, u32)>,
+    /// A bit-field.  clang gives such an access no type; GCC the alias set of the
+    /// structure that holds it.
+    bits: bool,
+    /// Where the path has a subscript: the type of the element subscripted last and the
+    /// place of the lvalue in it (`p->v[i].a`: the type of `p->v[i]`, the offset of `a`;
+    /// `p->a[i]`: the element's own type).  clang's type tag of an access starts there: an
+    /// element of an array of scalars has the type of the element alone, with no path.
+    inner: Option<(TypeId, Option<u32>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3842,15 +3872,32 @@ fn record_of(p: &Program, t: TypeId) -> Option<u32> {
 /// records from other translation units. A nested structure starts at its
 /// member offset, so matching types alone do not permit a one-field shift
 /// (#137). Keep the type-only test for arrays, unions and unknown offsets.
-fn record_access_may_overlap(p: &Program, (a, x): (u32, &Access), (b, y): (u32, &Access), at: Option<u32>) -> bool {
-    let overlaps = |start: Option<u32>| {
-        let (Some(start), Some(ox), Some(oy)) = (start, x.off, y.off) else {
+///
+/// Where `b` is in an array inside `a` (`struct { int k; struct b v[2]; }`), `y` lies
+/// somewhere in that array, whose extent the place carries: (start, extent of the array;
+/// None for one structure at exactly that place).  The compilers follow the same paths: GCC
+/// and clang keep `o->k` across a store to `i->a` whether `o` holds one `*i` or an array.
+fn record_access_may_overlap(
+    p: &Program,
+    (a, x): (u32, &Access),
+    (b, y): (u32, &Access),
+    at: Option<(u32, Option<u32>)>,
+) -> bool {
+    // (The bytes of its structure each lies within: its own, or its array's.)
+    let range = |v: &Access| v.via.span.or_else(|| v.off.map(|o| (o, o.saturating_add(v.size))));
+    let overlaps = |place: Option<(u32, Option<u32>)>| {
+        let (Some((start, extent)), Some((xl, xh))) = (place, range(x)) else {
             return true;
         };
-        let (lo, other) = (u64::from(ox), u64::from(start) + u64::from(oy));
-        lo < other + u64::from(y.size) && other < lo + u64::from(x.size)
+        let (yl, yh) = match (extent, range(y)) {
+            (Some(n), _) => (u64::from(start), u64::from(start) + u64::from(n)),
+            (None, Some((l, h))) => (u64::from(start) + u64::from(l), u64::from(start) + u64::from(h)),
+            (None, None) => return true,
+        };
+        u64::from(xl) < yh && yl < u64::from(xh)
     };
-    fn walk(p: &Program, a: u32, b: u32, at: Option<u32>, depth: u32, overlaps: &impl Fn(Option<u32>) -> bool) -> bool {
+    type Place = Option<(u32, Option<u32>)>;
+    fn walk(p: &Program, a: u32, b: u32, at: Place, depth: u32, overlaps: &impl Fn(Place) -> bool) -> bool {
         let r = &p.records[a as usize];
         if p.records_may_match(a, b) {
             return depth == 0 || r.is_union || !r.complete || !p.records[b as usize].complete || overlaps(at);
@@ -3861,9 +3908,17 @@ fn record_access_may_overlap(p: &Program, (a, x): (u32, &Access), (b, y): (u32, 
             if depth >= 16 {
                 return true;
             }
-            let start = at
-                .filter(|_| !r.is_union && matches!(p.ty(p.unqual(f.ty)), Type::Record(_)))
-                .and_then(|o| o.checked_add(f.offset));
+            let start = at.filter(|_| !r.is_union).and_then(|(o, extent)| match extent {
+                // (Already somewhere in an array above.)
+                Some(n) => Some((o, Some(n))),
+                None if matches!(p.ty(p.unqual(f.ty)), Type::Record(_)) => Some((o.checked_add(f.offset)?, None)),
+                // An array of structures: anywhere in it (to the end of everything for
+                // one of unknown length, which may run on).
+                None => Some((
+                    o.checked_add(f.offset)?,
+                    Some(p.size_of(f.ty).filter(|&n| n > 0).unwrap_or(u32::MAX)),
+                )),
+            });
             walk(p, inner, b, start, depth + 1, overlaps)
         })
     }
@@ -4001,21 +4056,26 @@ fn types_may_alias_as(p: &Program, x: &Access, y: &Access, gcc: bool, union_as_g
     // apart by the structure types alone, whatever the type of the members (a `uint8_t`
     // member included).
     if let (Some(a), Some(b)) = (record_of(p, x.base), record_of(p, y.base)) {
+        // Two members of two scalar types that are no character types: the types of the
+        // two lvalues tell them apart whatever the structures (GCC compares the alias sets
+        // of the two references too, clang the types its tags end with).  Not through a
+        // union, where GCC reads the access with the alias set of the union.
+        let scalar = |c: Class| !matches!(c, Class::Char | Class::Other);
+        if scalar(rx) && scalar(ry) && rx != ry && x.union.is_none() && y.union.is_none() {
+            return false;
+        }
         if a == b {
             return true;
         }
-        // Compare a scalar load with a store of its class, or with a
-        // whole structure assignment. A copy to *out may replace any
+        // Compare two scalars of one class, or a scalar with a whole structure read or
+        // assigned.  A copy to *out may replace any
         // compatible member, but cannot spill into a sibling field (#137).
         let plain = |v: &Access| matches!(p.ty(p.unqual(v.base)), Type::Record(_)) && v.size > 0;
-        let (load, store, stored) = if x.store { (ry, rx, x) } else { (rx, ry, y) };
-        let whole = matches!(p.ty(p.unqual(stored.refty)), Type::Record(r) if !p.records[*r as usize].is_union);
-        let at = (x.store != y.store
-            && (load == store || whole)
-            && !matches!(load, Class::Char | Class::Other)
+        let whole = |v: &Access| matches!(p.ty(p.unqual(v.refty)), Type::Record(r) if !p.records[*r as usize].is_union);
+        let at = (((rx == ry && scalar(rx)) || (whole(x) && scalar(ry)) || (whole(y) && scalar(rx)))
             && plain(x)
             && plain(y))
-        .then_some(0);
+        .then_some((0, None));
         // A structure that holds an array of `char` has, for GCC, the alias set of a
         // character type (`Program::typeless`): the structure types then tell nothing
         // apart, and only the types of the two lvalues do.
@@ -4026,6 +4086,22 @@ fn types_may_alias_as(p: &Program, x: &Access, y: &Access, gcc: bool, union_as_g
             return rx == ry || [rx, ry].iter().any(|c| matches!(c, Class::Char | Class::Other));
         }
         return record_access_may_overlap(p, (a, x), (b, y), at) || record_access_may_overlap(p, (b, y), (a, x), at);
+    }
+    // A whole structure or union read or stored (`*p = *q`) and a scalar reached through
+    // no structure.  GCC gives the first the alias set of the structure, which conflicts
+    // with the types of the members the structure holds, at any depth, and with a
+    // character type: it keeps an `int` across a copy of a structure of `long`s.  (clang
+    // copies the bytes with no type: see `clang_may_alias`.)
+    if gcc {
+        let whole = |t: TypeId| match p.ty(p.unqual(t)) {
+            Type::Record(r) if !typeless(t) => Some(*r),
+            _ => None,
+        };
+        match (whole(x.refty), whole(y.refty)) {
+            (Some(r), None) if ry != Class::Other => return ry == Class::Char || union_holds_class(p, r, ry, 0),
+            (None, Some(r)) if rx != Class::Other => return rx == Class::Char || union_holds_class(p, r, rx, 0),
+            _ => {}
+        }
     }
     if rx == Class::Other || ry == Class::Other {
         return true;
@@ -4050,13 +4126,18 @@ fn types_may_alias_as(p: &Program, x: &Access, y: &Access, gcc: bool, union_as_g
     // access is apart from `p->c` unless `uint32_t` is one of the types on the path
     // `p->c` takes) and clang's structure-path TBAA likewise looks only at the subobject at
     // the member's offset, so a binary either compiler builds from a defined program agrees.
-    let place = |r: u32, off: Option<u32>, size: u32, c: Class| match off {
-        Some(o) => member_of_class_at(p, r, c, o, o + size.max(1), 0),
-        None => member_of_class(p, r, c, 0),
+    // (An element of an array of bytes lies in its array, as GCC has it: `Via::span`.  A
+    // bit-field is read with the alias set of its structure, wherever it lies.)
+    let place = |r: u32, v: &Access, c: Class| match (v.off, v.via.span.filter(|_| gcc && !v.via.bits)) {
+        (Some(o), _) => member_of_class_at(p, r, c, o, o + v.size.max(1), 0),
+        (None, Some((lo, hi))) if matches!(p.ty(p.unqual(v.base)), Type::Record(_)) => {
+            member_of_class_at(p, r, c, lo, hi.max(lo + 1), 0)
+        }
+        _ => member_of_class(p, r, c, 0),
     };
     match (record_of(p, x.base), record_of(p, y.base)) {
-        (Some(a), None) if rx == Class::Char && ry != Class::Char => return place(a, x.off, x.size, ry),
-        (None, Some(b)) if ry == Class::Char && rx != Class::Char => return place(b, y.off, y.size, rx),
+        (Some(a), None) if rx == Class::Char && ry != Class::Char => return place(a, x, ry),
+        (None, Some(b)) if ry == Class::Char && rx != Class::Char => return place(b, y, rx),
         _ => {}
     }
     if rx == Class::Char || ry == Class::Char {
@@ -4233,6 +4314,300 @@ fn lvalues_may_alias(p: &Program, x: &Access, y: &Access, gcc: bool) -> bool {
         || rx == ry
 }
 
+/// May the two accesses overlap as clang's type tags have it?  An access to a bit-field,
+/// through a union, or to a whole structure or array has no tag, and may alias any other.
+/// The tag of any other access starts at the element subscripted last (`Via::inner`): an
+/// element of an array of scalars is an access of the element's type with no path, which
+/// may be a member of that type of any structure, and `p->v[i].a` is a member of the
+/// structure `p->v[i]`, whatever holds that.  (Measured with clang 22: it reads `p->z`
+/// again after `q->a[1] = 0` where `p` and `q` point to the same structure type, and
+/// `g.a[i]` again after a store to an `int` member of an unrelated structure.)
+fn clang_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
+    let untyped = |a: &Access| {
+        a.via.bits || a.union.is_some() || matches!(p.ty(p.unqual(a.refty)), Type::Record(_) | Type::Array(..))
+    };
+    if untyped(x) || untyped(y) {
+        return true;
+    }
+    types_may_alias(p, &clang_path(x), &clang_path(y), false)
+}
+
+/// The access `x` with the path clang's type tag has (see `clang_may_alias`).
+fn clang_path(x: &Access) -> Access {
+    match x.via.inner {
+        Some((base, off)) => Access {
+            base,
+            off,
+            // (Its place in the element is `off`, not what was known of the whole path.)
+            via: Via {
+                span: None,
+                inner: None,
+                ..x.via
+            },
+            ..x.clone()
+        },
+        None => x.clone(),
+    }
+}
+
+/// May the two accesses overlap as GCC's alias sets and component paths have it?  What
+/// `types_may_alias` says of the two whole paths, and of what is left of each after its
+/// last subscript too (`Via::inner`): GCC compares the paths of the two from the type
+/// they share, and keeps `g[3].a` across a store to `o->k` where `*o` holds a structure
+/// of the type of `g[3]` elsewhere.  (Not where a structure holds an array of `char`,
+/// whose path tells GCC 14.3 and later nothing: see `Program::typeless`.)
+///
+/// `wide`: as a GCC that reads such a structure so (`Access::typeless`), which takes more
+/// to alias; otherwise as the earlier versions do.
+fn gcc_may_alias(p: &Program, x: &Access, y: &Access, wide: bool) -> bool {
+    let (x, y) = (
+        &Access {
+            typeless: wide,
+            ..x.clone()
+        },
+        &Access {
+            typeless: wide,
+            ..y.clone()
+        },
+    );
+    types_may_alias(p, x, y, true)
+        && ((wide && (p.typeless(x.base) || p.typeless(y.base)))
+            || (x.via.inner.is_none() && y.via.inner.is_none())
+            || types_may_alias(p, &clang_path(x), &clang_path(y), true))
+}
+
+/// Do the paths of two accesses, one of them a store, tell them apart for the compilers
+/// where the types of the two lvalues alone do not?  For GCC and clang both, so that it
+/// holds whatever built the code, or for GCC alone between two accesses made in code GCC
+/// built with strict aliasing, where its reading is the rule.  What one of them alone
+/// assumes anywhere else is not taken: a binary that relies on it there is not what
+/// either compiler is known to have made.
+///
+/// Some(false): a condition for defined behaviour, as the declared type of an object and
+/// the identity of two structures of one type have always been read; Some(true): part of
+/// the compilers' reading beyond that (`Aliasing::Compiler`), which a proof says it rests
+/// on: what GCC alone assumes, and what follows from the places of members in two
+/// structure types one of which holds the other.
+///
+/// An object the source accesses by name, and an access through a structure reached by a
+/// pointer.  A declared object has its declared type, and both compilers go by it:
+///
+/// * GCC takes the access not to touch an object smaller than the structure the pointer
+///   points to, nor one whose alias set does not conflict with that structure's (it
+///   reads `g` again in `g = 1; b->m = 0; return g;` for `long g` and a structure of one
+///   `long`, and keeps it where the structure has a second member, or no `long`);
+/// * clang goes by the type tags of the two (`clang_may_alias`), whatever the sizes (it
+///   reads an `int` object again after a store to the first `int` member of a larger
+///   structure, and after a store to an element of an array of `int` in any structure).
+///
+/// Two accesses through two pointers to one structure type, to bytes of it that do not
+/// overlap: two structures of a type are one object or do not overlap.
+///
+/// * GCC compares the places of the two in the structure, an element of an array being
+///   anywhere in its array (`Via::span`), unless the structure holds an array of `char`
+///   (`Program::typeless`: it reads `p->y` again after `q->z = 0` there);
+/// * clang compares the paths of the two tags: members only, so not where one is an
+///   element of an array of scalars, a bit-field or a member of a union.
+fn path_rule(p: &Program, x: &Access, y: &Access) -> Option<bool> {
+    let gcc = x.gcc && y.gcc;
+    // A structure that holds an array of `char` is read as GCC 14.3 and later read it
+    // (`Program::typeless`) unless both accesses were made in code an earlier GCC is known
+    // to have built: that reading takes more to alias.
+    if let Some(v) = path_rule_as(p, x, y, gcc, !gcc || x.typeless || y.typeless) {
+        return Some(v);
+    }
+    // Where the version of GCC does not tell (`Access::unsure`), what the earlier reading
+    // alone tells apart is a compiler's may be: verified again under ISO C's rules alone
+    // (see `types_may_alias_unsure`).
+    let unsure = !gcc && (x.unsure || y.unsure) && (x.gcc || x.unsure) && (y.gcc || y.unsure);
+    (unsure && path_rule_as(p, x, y, true, false).is_some()).then_some(true)
+}
+
+/// `path_rule` for two accesses read as GCC's own (`gcc`) or not, a structure that holds
+/// an array of `char` being read as GCC 14.3 and later do (`wide`) or as any other.
+fn path_rule_as(p: &Program, x: &Access, y: &Access, gcc: bool, wide: bool) -> Option<bool> {
+    let typeless = |t: TypeId| wide && p.typeless(t);
+    let verdict = |g: bool, c: bool, plain: bool| match (gcc, g, c) {
+        (_, true, true) => Some(!plain),
+        (true, true, false) => Some(true),
+        _ => None,
+    };
+    if through_may_alias(p, x, false) || through_may_alias(p, y, false) {
+        return None;
+    }
+    // Two members of one structure type, each at its place in a structure of that type
+    // (`p->a`, `q[i].b`, `g.v[i].a`, `r->v[j].b`): both compilers compare the places
+    // from the type the two paths share, which is where clang's tags start.
+    let tag = |a: &Access| {
+        if a.via.bits || a.union.is_some() || (a.via.at.is_none() && a.via.named.is_none()) {
+            return None;
+        }
+        let a = clang_path(a);
+        match (p.ty(p.unqual(a.base)), p.ty(p.unqual(a.refty))) {
+            // (A whole structure or array has no tag.)
+            (_, Type::Record(_) | Type::Array(..)) => None,
+            (Type::Record(r), _) if !p.records[*r as usize].is_union => Some((*r, a.off?, a.size)),
+            _ => None,
+        }
+    };
+    // (Against a member of a declared structure itself, `g.a` and `p->b`, that the two
+    // structures are one or apart has always been part of the compilers' reading only.)
+    let model = |a: &Access| a.via.named.is_some() && a.via.inner.is_none();
+    if let (Some((r, a, n)), Some((s, b, m))) = (tag(x), tag(y))
+        && r == s
+        && (a + n <= b || b + m <= a)
+        && let Some(v) = verdict(!typeless(x.base) && !typeless(y.base), true, !model(x) && !model(y))
+    {
+        return Some(v);
+    }
+    // An object accessed by name, and an access through a structure a pointer points to.
+    if let (Some((_, dsize, dty)), None, other) | (None, Some((_, dsize, dty)), other) =
+        (x.via.named, y.via.named, if x.via.named.is_some() { y } else { x })
+    {
+        if other.via.at.is_none() || record_of(p, other.base).is_none() {
+            return None;
+        }
+        // (GCC: a structure larger than the object, or a member that begins, with what
+        // lies before it in its structure, past the object's size, an element of an
+        // array being at or after its array's start.)
+        let past = other
+            .via
+            .span
+            .is_some_and(|(lo, _)| lo.saturating_add(other.size) > dsize);
+        let g = p.size_of(other.base).is_some_and(|n| n > dsize) || past || !gcc_may_alias(p, x, y, wide);
+        let c = !clang_may_alias(p, x, y);
+        // (An object that could hold such a structure: told apart by the places only.)
+        return verdict(g, c, !may_contain(p, dty, p.unqual(other.base)));
+    }
+    // Two accesses through two pointers to one structure type.
+    let record = |a: &Access| match p.ty(p.unqual(a.base)) {
+        Type::Record(r) if !p.records[*r as usize].is_union && a.union.is_none() && a.via.at.is_some() => Some(*r),
+        _ => None,
+    };
+    let apart =
+        |a: Option<(u32, u32)>, b: Option<(u32, u32)>| matches!((a, b), (Some(a), Some(b)) if a.1 <= b.0 || b.1 <= a.0);
+    if let (Some(a), Some(b)) = (record(x), record(y))
+        && a == b
+        && apart(x.via.span, y.via.span)
+    {
+        // (Through one pointer GCC compares the places whatever the structure holds.)
+        let g = !typeless(x.base) || x.via.at == y.via.at;
+        let place = |a: &Access| {
+            let a = clang_path(a);
+            let r = match (p.ty(p.unqual(a.base)), p.ty(p.unqual(a.refty))) {
+                // (A whole structure or array has no tag.)
+                (_, Type::Record(_) | Type::Array(..)) => return None,
+                (Type::Record(r), _) => *r,
+                _ => return None,
+            };
+            Some((r, a.off?, a.size))
+        };
+        let c = !x.via.bits
+            && !y.via.bits
+            && (matches!((place(x), place(y)), (Some((r, a, n)), Some((s, b, m))) if r == s && (a + n <= b || b + m <= a))
+                || !clang_may_alias(p, x, y));
+        return verdict(g, c, true);
+    }
+    None
+}
+
+/// The scalar types of the array elements a structure holds, at any depth: what the
+/// accesses to it that clang gives no path are made with (see `Via::inner`).
+fn element_types(p: &Program, t: TypeId, in_array: bool, depth: u32, out: &mut Vec<TypeId>) {
+    let u = p.unqual(t);
+    match p.ty(u) {
+        Type::Array(e, _) => element_types(p, *e, true, depth, out),
+        Type::Record(r) if depth < 16 => {
+            for f in p.records[*r as usize].fields.iter().filter(|f| f.bits.is_none()) {
+                element_types(p, f.ty, false, depth + 1, out);
+            }
+        }
+        Type::Record(_) => {}
+        _ if in_array && !out.contains(&u) => out.push(u),
+        _ => {}
+    }
+}
+
+/// Does an object of type `t` hold a bit-field or a union, at any depth?  clang gives an
+/// access to either no type.
+fn holds_untyped(p: &Program, t: TypeId, depth: u32) -> bool {
+    let Some(r) = record_of(p, t) else { return false };
+    let rec = &p.records[r as usize];
+    rec.is_union
+        || rec.anon.iter().any(|a| a.union)
+        || depth >= 16
+        || rec
+            .fields
+            .iter()
+            .any(|f| f.bits.is_some() || holds_untyped(p, f.ty, depth + 1))
+}
+
+/// May the access `x`, made through a pointer, touch an object declared with type `d`
+/// that the program accesses by its name, as far as the types of the two go?  `gcc`: as
+/// GCC reads them (the alias sets of the two bases must conflict, and those of the two
+/// lvalues); otherwise as clang's type tags have it.  For an object whose accesses by
+/// name are not recorded one by one (a local whose address was given away): a scalar or
+/// an array of scalars is accessed with its element type, a structure through the paths
+/// to its members, and for clang its array elements with their own types.
+fn may_reach_object(p: &Program, x: &Access, d: TypeId, gcc: bool) -> bool {
+    // (A structure that holds an array of `char`: as GCC 14.3 and later read it unless
+    // every GCC in sight is known to be an earlier one.)
+    let wide = !x.gcc || x.typeless || p.typeless_somewhere();
+    let named = |refty: TypeId, base: TypeId| Access {
+        base,
+        refty,
+        size: p.size_of(refty).unwrap_or(0),
+        off: None,
+        union: None,
+        via: Via::default(),
+        ..x.clone()
+    };
+    let Some(r) = record_of(p, d) else {
+        let y = named(strip_arrays(p, d), d);
+        return if gcc {
+            gcc_may_alias(p, x, &y, wide)
+        } else {
+            clang_may_alias(p, x, &y)
+        };
+    };
+    // (Where the structure holds one of the object's type: at a place the access covers.)
+    let whole = Access {
+        off: Some(0),
+        ..named(strip_arrays(p, d), strip_arrays(p, d))
+    };
+    let related = |a: &Access| {
+        may_contain(p, d, p.unqual(a.base))
+            || record_of(p, a.base).is_some_and(|t| {
+                p.records_may_match(t, r)
+                    || (record_holds_record(p, t, r, 0)
+                        && record_access_may_overlap(p, (t, a), (r, &whole), Some((0, None))))
+            })
+    };
+    if gcc {
+        return related(x)
+            || (wide && (p.typeless(x.base) || p.typeless(d)))
+            || x.union.is_some_and(|u| union_reaches(p, u, d));
+    }
+    let path = clang_path(x);
+    if x.via.bits
+        || x.union.is_some()
+        || matches!(p.ty(p.unqual(x.refty)), Type::Record(_) | Type::Array(..))
+        || holds_untyped(p, d, 0)
+        || related(x)
+        || related(&path)
+    {
+        return true;
+    }
+    if record_of(p, path.base).is_none() {
+        // (No path: a member of that type of any structure.)
+        let c = access_class(p, x.refty);
+        return matches!(c, Class::Char | Class::Other) || member_of_class(p, r, c, 0);
+    }
+    let mut elems = Vec::new();
+    element_types(p, d, false, 0, &mut elems);
+    elems.iter().any(|&e| clang_may_alias(p, x, &named(e, e)))
+}
+
 /// The size in bytes of the array `arr` (the operand of the `&` an array decays through),
 /// where it is a member of a structure that some other member follows and `es` is the size
 /// of its elements: an element of it that is accessed (`s.a[i]`, `p->a[i].m`) lies within
@@ -4299,11 +4674,118 @@ fn access_offset(e: &Expr) -> Option<u32> {
         EK::Member(b, off) => Some(access_offset(b)? + off),
         EK::BitField(..) => None,
         EK::Deref(ptr) => match &ptr.kind {
-            EK::PtrAdd(..) => None,
+            // (`a[i].m` for a pointer `a`: the path starts at `a[i]`.  An element of an
+            // array that is itself on the path, `p->a[i]`, is at no known place.)
+            EK::PtrAdd(..) => access_base_deref(e).is_some_and(|d| std::ptr::eq(d, e)).then_some(0),
             EK::Addr(inner) => access_offset(inner),
             _ => Some(0),
         },
         _ => Some(0),
+    }
+}
+
+/// The dereference an access path starts from (the expression whose type `access_base`
+/// gives), if it starts from one: for `p->a.b[i]`, `*p`.
+fn access_base_deref(e: &Expr) -> Option<&Expr> {
+    match &e.kind {
+        EK::Member(b, _) | EK::BitField(b, ..) => access_base_deref(b),
+        EK::Deref(ptr) => {
+            let mut q: &Expr = ptr;
+            while let EK::PtrAdd(inner, ..) = &q.kind {
+                q = inner;
+            }
+            match &q.kind {
+                EK::Addr(inner) => access_base_deref(inner),
+                _ => Some(e),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The global an access path starts from by name, if it starts from one (`g.a.b[i]`).
+fn access_global(e: &Expr) -> Option<u32> {
+    match &e.kind {
+        EK::Member(b, _) | EK::BitField(b, ..) => access_global(b),
+        EK::Deref(ptr) => {
+            let mut q: &Expr = ptr;
+            while let EK::PtrAdd(inner, ..) = &q.kind {
+                q = inner;
+            }
+            match &q.kind {
+                EK::Addr(inner) => access_global(inner),
+                _ => None,
+            }
+        }
+        EK::Global(g) => Some(*g),
+        _ => None,
+    }
+}
+
+/// The bytes of the object an access path starts from (see `access_base`) within which
+/// the lvalue lies, counted from the start of that object: its own bytes for a path of
+/// members only, and for an element of an array member the extent of that array (GCC
+/// takes a subscript to stay within an array that another member follows, and never to
+/// reach below the array's start; an array at the end of its structure may run on).
+fn access_span(p: &Program, e: &Expr) -> Option<(u32, u32)> {
+    let whole = |t: TypeId| p.size_of(t).filter(|&n| n > 0).unwrap_or(u32::MAX);
+    match &e.kind {
+        EK::Member(b, off) => {
+            let (lo, _) = access_span(p, b)?;
+            let lo = lo.checked_add(*off)?;
+            Some((lo, lo.saturating_add(whole(e.ty))))
+        }
+        EK::BitField(b, off, bit, w) => {
+            let (lo, _) = access_span(p, b)?;
+            let lo = lo.checked_add(*off)?;
+            Some((lo, lo.saturating_add((*bit as u32 + *w as u32).div_ceil(8))))
+        }
+        EK::Deref(ptr) => match &ptr.kind {
+            EK::PtrAdd(..) => {
+                let mut q: &Expr = ptr;
+                while let EK::PtrAdd(inner, ..) = &q.kind {
+                    q = inner;
+                }
+                match &q.kind {
+                    EK::Addr(arr) => {
+                        let (lo, hi) = access_span(p, arr)?;
+                        let es = p.size_of(e.ty).unwrap_or(0);
+                        // (A row of an array of arrays lies in that array, with its elements.)
+                        let row = matches!(&arr.kind, EK::Deref(q) if matches!(q.kind, EK::PtrAdd(..)));
+                        let bounded = matches!(ptr.kind, EK::PtrAdd(ref inner, ..) if matches!(inner.kind, EK::Addr(_)))
+                            && (row || inner_array_size(p, arr, es).is_some());
+                        Some((lo, if bounded { hi } else { u32::MAX }))
+                    }
+                    _ => Some((0, whole(e.ty))),
+                }
+            }
+            EK::Addr(inner) => access_span(p, inner),
+            _ => Some((0, whole(e.ty))),
+        },
+        _ => Some((0, whole(e.ty))),
+    }
+}
+
+/// Where the path of the lvalue has a subscript of an array on it (`p->v[i].a`,
+/// `g.a[i]`): the type of the element subscripted last, and the place of the lvalue in it
+/// if members only lead there (see `Via::inner`).
+fn access_inner(e: &Expr) -> Option<(TypeId, Option<u32>)> {
+    match &e.kind {
+        EK::Member(b, off) => access_inner(b).map(|(t, o)| (t, o.map(|o| o + off))),
+        EK::BitField(b, ..) => access_inner(b).map(|(t, _)| (t, None)),
+        EK::Deref(ptr) => {
+            let mut q: &Expr = ptr;
+            let mut stepped = false;
+            while let EK::PtrAdd(inner, ..) = &q.kind {
+                (q, stepped) = (inner, true);
+            }
+            match &q.kind {
+                EK::Addr(_) if stepped => Some((e.ty, Some(0))),
+                EK::Addr(inner) => access_inner(inner),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -4444,12 +4926,8 @@ fn claim_reaches(p: &Program, t: TypeId, d: TypeId, gcc: bool) -> bool {
 /// reads `gu.i` again whatever `p` points to; GCC does so only for the types of the
 /// union's members, which `may_hold` already lets in).
 fn open_union(p: &Program, d: TypeId, gcc: bool) -> bool {
-    if gcc {
-        return false;
-    }
-    let mut unions = Vec::new();
-    unions_in(p, d, 0, &mut unions);
-    !unions.is_empty()
+    // (And a bit-field, which clang gives no type either.)
+    !gcc && holds_untyped(p, d, 0)
 }
 
 /// Is every unit of the program one GCC is known to have built with strict aliasing (see
@@ -4988,8 +5466,14 @@ pub struct CExec<'a> {
     /// Accesses to volatile objects, in order.
     pub volatile: Vec<VolAccess>,
     temps: u32,
-    /// Structure objects accessed through pointers on this path: (address, type).
+    /// Structure objects accessed through references on this path, in Rust code: (address,
+    /// type).  A reference designates a valid object of its type, so two such objects are
+    /// one or apart, or one holds the other.  (Not in C: there the compilers draw nothing
+    /// from a dereference but what each pair of accesses says, see `Via`.)
     claims: Vec<(T, TypeId)>,
+    /// Structures dereferenced on this path by C code that stores to no memory (see
+    /// `reads_only`): (address, type).
+    read_structs: Vec<(T, TypeId)>,
     /// One of `claims` was made in code not known to be built by GCC with strict aliasing
     /// (see `in_gcc_units`): what they tie is not GCC's rule alone.
     claims_outside_gcc: bool,
@@ -5021,20 +5505,19 @@ pub struct CExec<'a> {
     /// computed from by pointer arithmetic: the access about to be made lies in the object that
     /// value points into (see `whole_object_access`).  Taken by the access.
     access_root: Option<(T, T)>,
-    /// The union the lvalue noted last goes through (`access_union`), for the access about
-    /// to be made of it.  Taken by the access.
-    via_union: Option<TypeId>,
-    /// The structure about to be dereferenced is so for a member reached through a union
-    /// (`access_union`): clang, which gives such an access no type, takes it to imply no
-    /// structure there.  Taken by `lvalue` of the dereference.
-    union_deref: bool,
-    /// A member of the structure being dereferenced is being evaluated (`lvalue` of the
-    /// member is on the stack, above that of the dereference).
-    in_member: bool,
-    /// The address of the structure dereferenced last for a member reached through a
-    /// union, where clang's reading left it no claim (see `union_deref`), with the local
-    /// pointer it was read from.  Taken by `lvalue` of the member.
-    union_root: Option<(T, Holder)>,
+    /// The access noted last (`note_lvalue`), for the load or store about to be made of
+    /// it.  Taken by the access.
+    noted: Option<Access>,
+    /// The dereferences of C code evaluated and not accessed yet: the expression (its
+    /// address, the syntax tree being fixed while a program is verified), the address it
+    /// gave, the local pointer it was read from, and whether nothing is known of what the
+    /// pointer points into.  `note_lvalue` finds there where the path of its lvalue starts
+    /// (`Via::at`) and takes it.
+    derefs: Vec<(usize, T, Holder, bool)>,
+    /// The ones taken last, for a second access to the same lvalue (`p->n += q->n`, whose
+    /// store comes after the accesses of its operand); one is dropped when the same
+    /// expression is evaluated again.
+    deref_taken: Vec<(usize, T, Holder, bool)>,
     /// Earlier accesses to world memory on this path.
     accesses: Vec<Access>,
     pub(crate) prior: Vec<Prior>,
@@ -5853,6 +6336,7 @@ impl<'a> CExec<'a> {
             volatile: Vec::new(),
             temps: 0,
             claims: Vec::new(),
+            read_structs: Vec::new(),
             claims_outside_gcc: false,
             claims_typeless: false,
             touched: Vec::new(),
@@ -5863,10 +6347,9 @@ impl<'a> CExec<'a> {
             forming: false,
             subscript: false,
             access_root: None,
-            via_union: None,
-            union_deref: false,
-            in_member: false,
-            union_root: None,
+            noted: None,
+            derefs: Vec::new(),
+            deref_taken: Vec::new(),
             accesses: Vec::new(),
             prior: Vec::new(),
             pending_masks: Vec::new(),
@@ -6078,6 +6561,12 @@ impl<'a> CExec<'a> {
         }
     }
 
+    /// Does the function being verified store to no memory but its own locals, whatever it
+    /// calls (`results::writes_nothing`)?
+    fn reads_only(&self) -> bool {
+        (self.frames.first()).is_some_and(|f| self.env.writes_nothing.get(f.func as usize).copied().unwrap_or(false))
+    }
+
     /// May the local pointer `holder` point into global `g`?
     fn holds(&self, holder: Holder, g: u32) -> bool {
         holder.is_some_and(|k| self.env.holders.get(&k).is_some_and(|gs| gs.contains(&g)))
@@ -6232,18 +6721,19 @@ impl<'a> CExec<'a> {
     /// the count could hold its address (a counter that a loop's step starts with as an
     /// unknown): that is assumed as a condition for defined behaviour.
     ///
-    /// `via`: the union the access goes through (`access_union`).  Its type then says
-    /// nothing against a variable the compilers let such an access touch (`union_reaches`
-    /// for GCC; any, for clang).
+    /// `noted`: the access as recorded (`note_lvalue`), where it was.  Through a union
+    /// (`access_union`), its type says nothing against a variable the compilers let such
+    /// an access touch (`union_reaches` for GCC; any, for clang).
     fn whole_object_access(
         &mut self,
         ctx: &mut Ctx,
         addr: T,
         size: u32,
-        (ty, via): (TypeId, Option<TypeId>),
+        (ty, noted): (TypeId, Option<&Access>),
         root: Option<T>,
     ) -> R<()> {
         let gcc = gcc_everywhere(self.prog());
+        let via = noted.and_then(|x| x.union);
         // The machine still sees the slots exposed at the last call. If a
         // block ended since, dereferencing that call's result cannot read
         // or write one of its dead locals (C11 6.2.4p2). The result predates
@@ -6284,12 +6774,50 @@ impl<'a> CExec<'a> {
             let past = |ctx: &mut Ctx, r: T| {
                 e.dyn_size.is_none() && ahead(ctx, r).is_some_and(|lo| lo + size as i64 > e.size as i64)
             };
-            // A root through which a structure was accessed on this path (`r->m`) points at
-            // an object of that structure type (see `lvalue`), which lies in the object that
-            // holds the root's first byte, as the access does.  A local whose declared type
-            // cannot hold that structure, or that is smaller than it, is not that object (a
-            // declared object has its declared type, C11 6.5p6-7: the same tier as
-            // `not_inside_global`), and the access does not touch it.
+            // An access through a structure reached by a pointer (`r->m`), and a local whose
+            // declared type the compilers take such an access not to touch: one of another
+            // structure type that neither holds that structure nor is held by it, a scalar
+            // of a type the structure has no member of, and for GCC any object smaller
+            // than the structure (see `note_access`, which says the same of an object the
+            // source accesses by name).  A declared object has its declared type (C11
+            // 6.5p6-7), so where both compilers agree the access does not touch the local;
+            // GCC's reading alone counts in code GCC built with strict aliasing.
+            let strange = |x: &Self| -> Option<bool> {
+                let p = x.prog();
+                let &decl = x.obj_types.get(&e.base)?;
+                let a = noted.filter(|a| a.via.at.is_some() && record_of(p, a.base).is_some())?;
+                if e.dyn_size.is_some()
+                    || x.rust_body()
+                    || x.aliasing() == Aliasing::Off
+                    || p.aliases_all(decl)
+                    || through_may_alias(p, a, false)
+                {
+                    return None;
+                }
+                let g = p.size_of(a.base).is_some_and(|n| n > e.size) || !may_reach_object(p, a, decl, true);
+                let c = !may_reach_object(p, a, decl, false);
+                // (Some(true): GCC's rule alone, in code GCC built.)
+                match (a.gcc, g, c) {
+                    (_, true, true) => Some(false),
+                    (true, true, false) => Some(true),
+                    _ => None,
+                }
+            };
+            if let Some(model) = strange(self) {
+                self.typed_rule(ctx);
+                let apart = self.disjoint(ctx, addr, size, e.base, e.size);
+                if model {
+                    ctx.assume_model_backed(apart)?;
+                } else {
+                    ctx.assume(apart)?;
+                }
+                continue;
+            }
+            // In Rust a root through which a structure was accessed on this path points
+            // at an object of that structure type (see `claims`), which lies in the object
+            // that holds the root's first byte, as the access does.  A local whose
+            // declared type cannot hold that structure, or that is smaller than it, is not
+            // that object, and the access does not touch it.
             let foreign = |x: &Self, ctx: &mut Ctx, r: T| {
                 let p = x.prog();
                 let Some(&decl) = x.obj_types.get(&e.base) else {
@@ -6347,6 +6875,21 @@ impl<'a> CExec<'a> {
             }
             if e.dyn_size.is_none() && size > e.size {
                 continue;
+            }
+            // Where the access was computed from a root by going forward a known number of
+            // bytes, the bytes from the root on are in the local with it, or the access is
+            // apart from the local (see `no_wrap`; `past` is where they cannot all be).
+            if e.dyn_size.is_none()
+                && let Some(r) = root.filter(|&r| ctx.region(r).is_none())
+                && let Some(d) = ctx.tm.const_diff(addr, r).filter(|&d| d > 0 && d < 1 << 31)
+                && d as u32 + size <= e.size
+            {
+                let from = ctx.tm.sub(r, e.base);
+                let lim = ctx.tm.konst(32, (e.size - size - d as u32) as u64 + 1);
+                let within = ctx.tm.ult(from, lim);
+                let apart = self.disjoint(ctx, addr, size, e.base, e.size);
+                let ok = ctx.tm.or(within, apart);
+                ctx.assume(ok)?;
             }
             // An exposed local with a fixed declared size has the same
             // member layout guarantees as a named global.
@@ -6474,6 +7017,11 @@ impl<'a> CExec<'a> {
             return inside_or_apart(ctx, a, n, base, size, true, None);
         }
         if matches!(p.ty(p.unqual(lty)), Type::Record(_) | Type::Array(..)) {
+            // (In C a dereference says nothing of a whole structure there, see `Via`: what
+            // holds of each access through it is said when the access is made.)
+            if !self.rust_body() {
+                return Ok(());
+            }
             // (Not for a structure with a union through which the compilers let an access
             // touch the object, see `claim_reaches`: they do not work out where.)
             if size >= n && claim_reaches(p, lty, gty, gcc_everywhere(p)) {
@@ -6489,6 +7037,48 @@ impl<'a> CExec<'a> {
             return Ok(());
         }
         inside_or_apart(ctx, a, n, base, size, false, None)
+    }
+
+    /// A store through a structure a pointer points to, and an object the source accesses
+    /// by name on this path: where the compilers take such a store to change no access to
+    /// the object whatever (`may_reach_object`; for GCC also an object smaller than the
+    /// structure, or than what lies before the member with it), the store is apart from
+    /// the whole object.  The same as `path_rule` says of the store and each access to the
+    /// object by name, said once: a condition on the pointer that holds for the accesses
+    /// the path makes later, in the rounds of a loop too.
+    fn store_apart_from_object(&mut self, ctx: &mut Ctx, x: &Access, (base, size, gty): (T, u32, TypeId)) -> R<()> {
+        let p = self.prog();
+        if !x.store
+            || x.via.at.is_none()
+            || record_of(p, x.base).is_none()
+            || self.pair_aliasing(x, x) == Aliasing::Off
+            || p.aliases_all(gty)
+            || through_may_alias(p, x, false)
+            || ctx.tm.const_diff(x.addr, base).is_some()
+        {
+            return Ok(());
+        }
+        let past = (x.via.span).is_some_and(|(lo, _)| lo.saturating_add(x.size) > size);
+        let g = p.size_of(x.base).is_some_and(|n| n > size) || past || !may_reach_object(p, x, gty, true);
+        let c = !may_reach_object(p, x, gty, false);
+        let gcc = x.gcc && gcc_everywhere(p);
+        // (As `path_rule`: what both take holds whatever built the code, and is the
+        // declared type's own rule unless the object could hold such a structure.)
+        let model = match (gcc, g, c) {
+            (_, true, true) => may_contain(p, gty, p.unqual(x.base)),
+            (true, true, false) => true,
+            _ => return Ok(()),
+        };
+        if model && self.pair_aliasing(x, x) != Aliasing::Compiler {
+            return Ok(());
+        }
+        self.pair_rule(ctx, x, x);
+        let ok = self.disjoint(ctx, x.addr, x.size, base, size);
+        match (model, gcc) {
+            (false, _) => ctx.assume(ok),
+            (true, true) => ctx.assume_model_backed(ok),
+            (true, false) => ctx.assume_model(ok),
+        }
     }
 
     fn scalar_in_aggregate(
@@ -6552,13 +7142,26 @@ impl<'a> CExec<'a> {
     fn note_access(
         &mut self,
         ctx: &mut Ctx,
-        (addr, size): (T, u32),
-        (base, off, union): (TypeId, Option<u32>, Option<TypeId>),
+        place: (T, u32),
+        path: (TypeId, Option<u32>, Option<TypeId>),
         refty: TypeId,
         store: bool,
     ) -> R<()> {
+        self.note_via(ctx, place, path, refty, (store, Via::default()))?;
+        Ok(())
+    }
+
+    /// `note_access` with how the path was walked; gives the access as recorded.
+    fn note_via(
+        &mut self,
+        ctx: &mut Ctx,
+        (addr, size): (T, u32),
+        (base, off, union): (TypeId, Option<u32>, Option<TypeId>),
+        refty: TypeId,
+        (store, via): (bool, Via),
+    ) -> R<Option<Access>> {
         if ctx.region(addr).is_some() || size == 0 {
-            return Ok(());
+            return Ok(None);
         }
         if ctx.tm.as_const(addr).is_some() && !self.plain.contains(&(addr, size)) {
             self.plain.push((addr, size));
@@ -6587,6 +7190,7 @@ impl<'a> CExec<'a> {
             refty,
             off,
             union,
+            via,
             store,
             sp: self.seq_points,
             guard: None,
@@ -6595,6 +7199,11 @@ impl<'a> CExec<'a> {
             typeless: self.typeless_units() == Some(true),
             unsure: self.access_unsure(base, union),
         };
+        let noted = x.clone();
+        for i in 0..self.named.len() {
+            let (base, size, _, gty, _) = self.named[i];
+            self.store_apart_from_object(ctx, &x, (base, size, gty))?;
+        }
         if x.store
             && self.events.is_empty()
             && !self.prior.is_empty()
@@ -6614,6 +7223,7 @@ impl<'a> CExec<'a> {
                     size,
                     off: Some(off),
                     union: None,
+                    via: Via::default(),
                     store: false,
                     ..x.clone()
                 };
@@ -6650,6 +7260,21 @@ impl<'a> CExec<'a> {
                     }
                     continue;
                 }
+            }
+            // What GCC and clang each take of the two accesses where the paths say more
+            // than the types (`path_rule`): against an object accessed by name, and
+            // between two members of one structure type.
+            if typed
+                && (x.store || y.store)
+                && let Some(model) = path_rule(p, &x, y)
+                && (!model || aliasing == Aliasing::Compiler)
+            {
+                self.pair_rule(ctx, &x, y);
+                result = self.assume_apart(ctx, &x, y, model);
+                if result.is_err() {
+                    break 'outer;
+                }
+                continue;
             }
             // A prior load alone does not set the effective type for
             // subsequent accesses to allocated storage (C11 6.5p6). Even
@@ -6739,7 +7364,7 @@ impl<'a> CExec<'a> {
             }
             self.accesses.push(x);
         }
-        Ok(())
+        Ok(Some(noted))
     }
 
     /// Constant addresses (address, size) accessed through ordinary (non-volatile) lvalues on this path.
@@ -6815,26 +7440,113 @@ impl<'a> CExec<'a> {
         self.note_rt_volatile(lv, store);
         let size = (bit as u32 + width as u32).div_ceil(8);
         let union = access_union(self.prog(), lv);
-        self.note_access(
+        let via = Via {
+            bits: true,
+            ..self.via(ctx, lv, addr, size)?
+        };
+        self.note_via(
             ctx,
             (addr, size),
             (access_base(lv), access_offset(lv), union),
             UCHAR,
-            store,
-        )
+            (store, via),
+        )?;
+        Ok(())
     }
 
     fn note_lvalue(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, store: bool) -> R<()> {
         let size = self.prog().size_of(lv.ty).unwrap_or(0);
         let union = access_union(self.prog(), lv);
-        self.via_union = union;
-        self.note_access(
+        let via = self.via(ctx, lv, addr, size)?;
+        self.noted = self.note_via(
             ctx,
             (addr, size),
             (access_base(lv), access_offset(lv), union),
             lv.ty,
-            store,
-        )
+            (store, via),
+        )?;
+        Ok(())
+    }
+
+    /// How the path of the lvalue `lv`, found at `addr`, was walked (see `Via`).
+    ///
+    /// Where the path starts at a dereference of a pointer nothing is known of, the bytes
+    /// from that pointer to the end of the access lie in one object: a member's address
+    /// is computed from the pointer by pointer arithmetic (C11 6.5.6p8; what clang's
+    /// `inbounds` says, and why GCC takes a member at offset 4 not to change a 4-byte
+    /// object).  They are inside an object the source accesses by name or apart from it,
+    /// as an access of those bytes (`apart_from_named`).
+    fn via(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, size: u32) -> R<Via> {
+        let p = self.prog();
+        if self.rust_body() || ctx.region(addr).is_some() || size == 0 {
+            return Ok(Via::default());
+        }
+        let mut via = Via {
+            span: access_span(p, lv),
+            inner: access_inner(lv),
+            ..Via::default()
+        };
+        // (Where the lvalue lies in the object the path starts from, if that is known now.)
+        let within = |ctx: &mut Ctx, base: T| ctx.tm.const_diff(addr, base).filter(|&d| d < 1 << 31).map(|d| d as u32);
+        if let Some(g) = access_global(lv) {
+            // (An object the compiler broke up is accessed part by part: see `lvalue`.)
+            if self.env.split.contains_key(&g) {
+                return Ok(via);
+            }
+            let gty = p.globals[g as usize].ty;
+            let base = self.global_addr(ctx, g);
+            if ctx.region(base).is_none() {
+                via.named = Some((base, p.size_of(gty).unwrap_or(0), gty));
+                if let Some(d) = within(ctx, base) {
+                    via.span = Some((d, d.saturating_add(size)));
+                }
+            }
+            return Ok(via);
+        }
+        let Some(deref) = access_base_deref(lv) else {
+            return Ok(via);
+        };
+        let key = deref as *const Expr as usize;
+        if let Some(i) = self.derefs.iter().rposition(|d| d.0 == key) {
+            self.deref_taken.retain(|d| d.0 != key);
+            if self.deref_taken.len() >= 8 {
+                self.deref_taken.remove(0);
+            }
+            let taken = self.derefs.remove(i);
+            self.deref_taken.push(taken);
+        }
+        let Some(&(_, at, holder, unknown)) = self.deref_taken.iter().find(|d| d.0 == key) else {
+            return Ok(via);
+        };
+        via.at = Some(at);
+        let Some(d) = within(ctx, at) else {
+            return Ok(via);
+        };
+        via.span = Some((d, d.saturating_add(size)));
+        // (A pointer the source formed from another by taking the address of a member,
+        // `r = &q->b`: the bytes from `q` on.)
+        let from = (self.forward.iter().rev())
+            .find(|f| f.1 == at)
+            .and_then(|f| Some((f.0, ctx.tm.const_diff(at, f.0).filter(|&k| k < 1 << 31)? as u32)));
+        let (start, n) = match from {
+            Some((q, k)) => (q, k.saturating_add(d).saturating_add(size)),
+            None if matches!(p.ty(p.unqual(deref.ty)), Type::Record(_) | Type::Array(..)) => {
+                (at, d.saturating_add(size))
+            }
+            None => return Ok(via),
+        };
+        if unknown
+            && !(self.unknown_derefs.iter()).any(|&(a, m, t, h)| a == start && m >= n && t == UCHAR && h == holder)
+            && self.unknown_derefs.len() < 64
+        {
+            self.unknown_derefs.push((start, n, UCHAR, holder));
+            for i in 0..self.named.len() {
+                let (base, size, sealed, gty, g) = self.named[i];
+                let sealed = sealed && !self.holds(holder, g);
+                self.apart_from_named(ctx, (start, n, UCHAR), (base, size, gty), sealed)?;
+            }
+        }
+        Ok(via)
     }
 
     /// The access being made dereferences the pointers collected while its lvalue was
@@ -6855,8 +7567,8 @@ impl<'a> CExec<'a> {
         self.dyn_bounds(ctx, addr, size)?;
         let root = self.access_root.take().filter(|x| x.0 == addr).map(|x| x.1);
         self.no_wrap(ctx, addr, size, root);
-        let via = self.via_union.take();
-        self.whole_object_access(ctx, addr, size, (ty, via), root)?;
+        let noted = self.noted.take().filter(|x| x.addr == addr && x.size == size);
+        self.whole_object_access(ctx, addr, size, (ty, noted.as_ref()), root)?;
         ctx.alias_split(&self.mem.world, addr, size as u8)?;
         let v = self.read(ctx, addr, size as u8);
         if self.prog().rust_non_null.contains_key(&ty) && self.rust_body() && ctx.region(addr).is_none() {
@@ -6908,8 +7620,8 @@ impl<'a> CExec<'a> {
         }
         let root = self.access_root.take().filter(|x| x.0 == addr).map(|x| x.1);
         self.no_wrap(ctx, addr, size, root);
-        let via = self.via_union.take();
-        self.whole_object_access(ctx, addr, size, (ty, via), root)?;
+        let noted = self.noted.take().filter(|x| x.addr == addr && x.size == size);
+        self.whole_object_access(ctx, addr, size, (ty, noted.as_ref()), root)?;
         let float = self.prog().is_float(ty);
         ctx.mem_write_typed(&mut self.mem, addr, size as u8, v, float);
         Ok(())
@@ -7641,18 +8353,6 @@ impl<'a> CExec<'a> {
         base
     }
 
-    /// `lvalue(whole)` for an access to `lv`, which is `whole` or a bit-field of it: a
-    /// bit-field of a union says so to the dereference (see `union_deref`).
-    fn lvalue_whole(&mut self, ctx: &mut Ctx, lv: &Expr, whole: &Expr) -> R<(T, Bounds)> {
-        if matches!(lv.kind, EK::BitField(..)) {
-            self.union_deref = access_union(self.prog(), lv).is_some();
-        }
-        let r = self.lvalue(ctx, whole);
-        self.union_deref = false;
-        self.union_root = None;
-        r
-    }
-
     fn lvalue(&mut self, ctx: &mut Ctx, e: &Expr) -> R<(T, Bounds)> {
         let p = self.prog();
         // Also catches projections through temporary references, e.g. get().field.
@@ -7686,6 +8386,13 @@ impl<'a> CExec<'a> {
                         let sealed = sealed && !self.holds(holder, *g);
                         self.apart_from_named(ctx, (a, n, lty), (base, size, gty), sealed)?;
                     }
+                    let stores: Vec<Access> = (self.accesses.iter())
+                        .filter(|y| y.store && y.via.at.is_some() && y.guard.is_none())
+                        .cloned()
+                        .collect();
+                    for y in &stores {
+                        self.store_apart_from_object(ctx, y, (base, size, gty))?;
+                    }
                 }
                 Ok((base, p.size_of(p.globals[*g as usize].ty).map(|s| (base, s))))
             }
@@ -7714,8 +8421,6 @@ impl<'a> CExec<'a> {
                 Ok((ctx.tm.add_const(base, (off - o) as u64), Some((base, n))))
             }
             EK::Deref(ptr) => {
-                let union_deref = std::mem::take(&mut self.union_deref) && !gcc_everywhere(p);
-                self.in_member = false;
                 self.ptr_root = None;
                 // (Under `&` the lvalue is not accessed: `&s.a[n]` is one past the end.)
                 self.subscript = !self.forming;
@@ -7743,8 +8448,15 @@ impl<'a> CExec<'a> {
                 // (An element of an array that is a member of a union, `u->a[i]`: as the
                 // union, whose type rules no named object out.)
                 let dty = access_union(p, e).unwrap_or(e.ty);
-                if union_deref && bounds.is_none() {
-                    self.union_root = Some((a, holder));
+                // (Rust: a reference designates an object of its type, see `claims`.)
+                let rust = self.rust_body();
+                if !rust {
+                    if self.derefs.len() >= 32 {
+                        self.derefs.drain(..16);
+                    }
+                    let key = e as *const Expr as usize;
+                    self.deref_taken.retain(|d| d.0 != key);
+                    self.derefs.push((key, a, holder, bounds.is_none()));
                 }
                 if bounds.is_none()
                     && let Some(n) = p.size_of(e.ty).filter(|&s| s > 0)
@@ -7766,13 +8478,14 @@ impl<'a> CExec<'a> {
                 // a member access through `p->m` implies such an object at `p`.
                 // (Not through a `may_alias` structure type: such an access says nothing of
                 // the object it reaches.)
-                // (Nor, but where GCC built everything, for a member reached through a
-                // union: clang gives such an access no type, and follows no path to it.)
+                // In Rust, where a reference designates such an object.  In C the compilers
+                // draw nothing from the dereference itself: GCC and clang read `p->a` again
+                // after a store through `&q->b` whatever else the program reads through
+                // `q`.  What they assume is said of each pair of accesses, in `note_access`.
                 if let Type::Record(_) = p.ty(e.ty)
                     && let Some(size) = p.size_of(e.ty).filter(|&s| s > 0)
                     && !self.claims.contains(&(a, e.ty))
                     && !p.aliases_all(e.ty)
-                    && !union_deref
                 {
                     // (GCC's own rule where this access and every earlier claim were made in
                     // code GCC built with it; elsewhere ISO C's alone where only those are
@@ -7780,7 +8493,7 @@ impl<'a> CExec<'a> {
                     let here = self.access_in_gcc_units(e.ty, None);
                     let gcc = here && !self.claims_outside_gcc;
                     let typeless = self.claims_typeless || self.typeless_units() == Some(true);
-                    for &(other, ty) in &self.claims {
+                    for &(other, ty) in self.claims.iter().filter(|_| rust) {
                         if ty == e.ty {
                             no_partial_overlap(ctx, a, other, size);
                         } else if self.aliasing() == Aliasing::Compiler
@@ -7828,7 +8541,7 @@ impl<'a> CExec<'a> {
                         let base = ctx.tm.konst(32, g as u64);
                         self.record_apart_from_object(ctx, a, size, base, 4);
                     }
-                    if self.claims.len() < 64 {
+                    if rust && self.claims.len() < 64 {
                         self.claims.push((a, e.ty));
                         self.claims_outside_gcc |= !here;
                         self.claims_typeless |= self.typeless_units() == Some(true);
@@ -7836,6 +8549,24 @@ impl<'a> CExec<'a> {
                             let g = self.touched[i];
                             let base = self.global_addr(ctx, g);
                             self.not_inside_global(ctx, a, e.ty, g, base);
+                        }
+                    }
+                    // C code that stores to no memory: two structures of one type it reads
+                    // are taken to be one or apart, as before.  No compiler assumes that of
+                    // two loads, but nothing such code does tells a structure that lies
+                    // partly over another from two that are apart with the same contents:
+                    // it reads the same values at the same addresses either way.  (With
+                    // this the rounds of a loop that reads two such structures keep what
+                    // was read from each; the pairs of accesses say nothing, there being
+                    // no store.)
+                    if !rust && self.reads_only() && !self.read_structs.contains(&(a, e.ty)) {
+                        for &(other, ty) in &self.read_structs {
+                            if ty == e.ty {
+                                no_partial_overlap(ctx, a, other, size);
+                            }
+                        }
+                        if self.read_structs.len() < 64 {
+                            self.read_structs.push((a, e.ty));
                         }
                     }
                 }
@@ -7867,35 +8598,8 @@ impl<'a> CExec<'a> {
                     let base = ctx.tm.konst(32, addr as u64);
                     return Ok((ctx.tm.add_const(base, (total - o) as u64), Some((base, n))));
                 }
-                let (forming, outermost) = (self.forming, !self.in_member);
-                self.union_deref |= access_union(p, e).is_some();
-                self.in_member = true;
-                let r = self.lvalue(ctx, b);
-                self.union_deref = false;
-                self.in_member = !outermost;
-                let (a, bounds) = r?;
+                let (a, bounds) = self.lvalue(ctx, b)?;
                 let m = ctx.tm.add_const(a, *off as u64);
-                // A member reached through a union, where the dereference claimed no
-                // structure: the member is still computed from the pointer by pointer
-                // arithmetic, so the bytes from the pointer to the end of the access lie
-                // in one object (C11 6.5.6p8; what clang's `inbounds` says).  They are
-                // inside a named object or apart from it, as an access of those bytes.
-                if outermost
-                    && let Some((root, holder)) = self.union_root.take()
-                    && !forming
-                    && let Some(d) = ctx.tm.const_diff(m, root).filter(|&d| d < 1 << 31)
-                    && let Some(n) = p.size_of(e.ty).filter(|&n| n > 0)
-                {
-                    let n = d as u32 + n;
-                    if !self.unknown_derefs.contains(&(root, n, UCHAR, holder)) && self.unknown_derefs.len() < 64 {
-                        self.unknown_derefs.push((root, n, UCHAR, holder));
-                        for i in 0..self.named.len() {
-                            let (base, size, sealed, gty, g) = self.named[i];
-                            let sealed = sealed && !self.holds(holder, g);
-                            self.apart_from_named(ctx, (root, n, UCHAR), (base, size, gty), sealed)?;
-                        }
-                    }
-                }
                 // (A member of `*p` is in the object `p` points into.)
                 self.access_root = match self.access_root {
                     Some((x, r)) if x == a => Some((m, r)),
@@ -8308,7 +9012,7 @@ impl<'a> CExec<'a> {
             EK::Load(lv) => {
                 self.not_atomic(lv)?;
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {
-                    let (addr, bounds) = self.lvalue_whole(ctx, lv, b)?;
+                    let (addr, bounds) = self.lvalue(ctx, b)?;
                     if p.is_volatile(lv.ty)
                         && let Some(c) = self.vbf_container(ctx, lv, b, addr)?
                     {
@@ -8608,7 +9312,7 @@ impl<'a> CExec<'a> {
                     // side found in between.)
                     let (raddr, rbounds) = self.lvalue(ctx, rlv)?;
                     let t1 = self.activity();
-                    let (addr, bounds) = self.lvalue_whole(ctx, lv, whole)?;
+                    let (addr, bounds) = self.lvalue(ctx, whole)?;
                     self.note_order(ctx, (crate::sym::ORDER_SPLIT, at), t0, t1);
                     let v = if self.observable(ctx, rlv, raddr) {
                         self.volatile_read(ctx, rlv, raddr)?
@@ -8628,14 +9332,14 @@ impl<'a> CExec<'a> {
                     self.store(ctx, addr, lv.ty, bounds, v)?;
                     return Ok(v);
                 }
-                let first = point.1.0.then(|| self.lvalue_whole(ctx, lv, whole)).transpose()?;
+                let first = point.1.0.then(|| self.lvalue(ctx, whole)).transpose()?;
                 let t1 = self.activity();
                 let v = self.eval(ctx, rv)?;
                 let t1 = if first.is_some() { t1 } else { self.activity() };
                 let place = |s: &mut Self, ctx: &mut Ctx| -> R<(T, Bounds)> {
                     let r = match first {
                         Some(r) => r,
-                        None => s.lvalue_whole(ctx, lv, whole)?,
+                        None => s.lvalue(ctx, whole)?,
                     };
                     s.note_order(ctx, (point.0, point.1.1), t0, t1);
                     if let Some((_, _, at)) = split {
@@ -8670,12 +9374,35 @@ impl<'a> CExec<'a> {
                     // but the copy cannot straddle the local's boundary.
                     // Use the record addresses as roots so the type claims
                     // made on dereference can exclude unrelated locals.
-                    if size != 0 {
-                        self.whole_object_access(ctx, addr, size, (lv.ty, None), Some(addr))?;
-                        self.whole_object_access(ctx, v, size, (lv.ty, None), Some(v))?;
+                    // Unlike memcpy, an assignment stores through a typed lvalue, and reads
+                    // the structure assigned through one.
+                    let from = Via {
+                        at: Some(v),
+                        span: Some((0, size)),
+                        ..Via::default()
+                    };
+                    if !self.rust_body() {
+                        self.note_via(ctx, (v, size), (lv.ty, Some(0), None), lv.ty, (false, from))?;
                     }
-                    // Unlike memcpy, an assignment stores through a typed lvalue.
                     self.note_lvalue(ctx, lv, addr, true)?;
+                    let stored = self.noted.take();
+                    if size != 0 {
+                        self.whole_object_access(ctx, addr, size, (lv.ty, stored.as_ref()), Some(addr))?;
+                        // (The structure read: one of the same type at `v`.)
+                        let read = stored.map(|x| Access {
+                            addr: v,
+                            store: false,
+                            off: Some(0),
+                            union: None,
+                            via: Via {
+                                at: Some(v),
+                                ..Via::default()
+                            },
+                            base: lv.ty,
+                            ..x
+                        });
+                        self.whole_object_access(ctx, v, size, (lv.ty, read.as_ref()), Some(v))?;
+                    }
                     self.copy_bytes(ctx, addr, v, size);
                     return Ok(addr);
                 }
@@ -8687,7 +9414,7 @@ impl<'a> CExec<'a> {
             EK::AssignOp(lv, newv, post) => {
                 self.not_atomic(lv)?;
                 if let EK::BitField(b, off, bit, bw) = &lv.kind {
-                    let (addr, bounds) = self.lvalue_whole(ctx, lv, b)?;
+                    let (addr, bounds) = self.lvalue(ctx, b)?;
                     if p.is_volatile(lv.ty)
                         && let Some(c) = self.vbf_container(ctx, lv, b, addr)?
                     {
@@ -13520,6 +14247,7 @@ impl<'a> CExec<'a> {
         self.seq_points = self.seq_points.max(a.seq_points) + 1;
         // Facts that hold on one side only are dropped; they are found again when needed.
         self.claims.retain(|c| a.claims.contains(c));
+        self.read_structs.retain(|c| a.read_structs.contains(c));
         self.claims_outside_gcc |= a.claims_outside_gcc;
         self.claims_typeless |= a.claims_typeless;
         self.touched.retain(|g| a.touched.contains(g));

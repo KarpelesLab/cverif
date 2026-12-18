@@ -88,9 +88,7 @@ types, calling conventions, overflow assumptions and source constructs.
 - An access through a member of a union may alias any other access, as clang
   reads it. In units GCC is known to have built with strict aliasing it may
   overlap what GCC's alias set of the union lets it: an object of the type of
-  a member the union holds. cverif still takes a little more to alias than GCC
-  there (a whole union assigned, two structure types one of which holds the
-  other), and a correct binary that relies on the difference is a `MISMATCH`.
+  a member the union holds, also for a whole union assigned.
 - A structure or union with a member that is an array of `char`,
   `signed char` or `unsigned char` (written so: `uint8_t b[8]` is not one) is
   read as the GCC that built the unit reads it. From GCC 14.3 its type tells
@@ -104,12 +102,48 @@ types, calling conventions, overflow assumptions and source constructs.
   `--compiler gcc-X.Y.Z`, not from `--options`. Without either, a GCC binary
   that keeps a value across a vector or union access of another type is a
   `MISMATCH`: see [how it works](how-it-works.md#strict-aliasing).
-- A member access through a pointer is taken to imply a structure of that
-  type there, which a declared object of another type is not. GCC and clang
-  assume less in places: both read `g` again in
-  `g = 1; b->m = 0; return g;` for `long g` and a structure whose only member
-  is a `long`, and a binary that does not is proved all the same. This holds
-  for structures; an access through a union is read as above.
+- A member access through a pointer is told apart from another access where
+  GCC and clang both tell the two apart, and in units GCC is known to have
+  built with strict aliasing where GCC does: see
+  [how it works](how-it-works.md#what-a-member-access-says). What follows from
+  it:
+  - a GCC build whose compiler is not known (no `-g`, no `--compiler`) that
+    keeps a value where clang would read it again is a `MISMATCH`: an object
+    smaller than the structure, an element of an array or a bit-field beside
+    another member of the same structure type, a whole structure assigned;
+  - a clang build that keeps a member of a structure holding an array of `char`
+    across a store to another member through a second pointer is a `MISMATCH`
+    (GCC reads it again);
+  - a build whose options are not known (clang without
+    `-grecord-command-line`, no `--options`) that keeps `p->a` across a store
+    to `q->b`, two pointers to one structure type, is INCONCLUSIVE (`not_sure`):
+    that two structures of one type are one or apart is a rule of strict
+    aliasing, which the build is not known to have had (with
+    `-fno-strict-aliasing` such a binary is a `MISMATCH`);
+  - all pointer types count as one type, so a correct binary that keeps a
+    `long *` object across a store to an `int *` member is a `MISMATCH`;
+  - a local structure whose address was given away is not known member by
+    member: a clang build that keeps one of its members across a store through
+    a pointer to an unrelated structure with a member of the type of one of
+    the local's array elements is a `MISMATCH`;
+  - a member of a declared structure against a member of a structure it holds
+    (`g.k` and `s->a` where `g` holds a structure of the type of `*s`
+    elsewhere) is told apart by the compilers' reading only: outside units GCC
+    built with strict aliasing the verdict is INCONCLUSIVE (`not_sure`).
+- A subscript is taken to stay within its array where another member follows
+  the array, in every mode. clang does not assume it: a binary that keeps
+  `p->n` across `p->a[i] = 0`, which GCC makes and clang does not, is proved
+  for a clang build too. An array at the end of its structure may run on, but
+  GCC still takes its elements to lie at or after its start, and so does
+  cverif in units GCC built.
+- In C code that stores to no memory, two structures of one type read through
+  two pointers are taken to be one or apart, which no compiler assumes of two
+  loads: a binary that differs from the source only where one lies partly over
+  the other (it would have to compare the pointers) is proved.
+- A condition between two accesses holds for every later access to the same
+  bytes. Where GCC keeps `i->a` apart from a store to `o->k` (`*o` holds a
+  structure of the type of `*i` elsewhere), a later store through `&i->a`
+  is taken not to change `o->k` either, though GCC reads `o->k` again there.
 - Decided, and kept as they are:
   - a `static` function the linker folded with an identical one is verified
     for every argument, not for what the callers of either name pass;

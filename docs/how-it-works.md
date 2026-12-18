@@ -56,8 +56,9 @@ local whose address has not been given away aliases nothing; once it has been
 passed to an external function or stored where one can find it, any pointer
 obtained afterwards may point into it, except through an access that lies
 further from that pointer than the local is long (`o->sub[i]` at offset 12, the
-local 8 bytes) or, unless strict aliasing is off, through a pointer to a
-structure the local's type cannot hold or that is larger than the local.
+local 8 bytes) or, unless strict aliasing is off, through a member of a
+structure that GCC and clang both take not to touch an object of the local's
+type (see [what a member access says](#what-a-member-access-says)).
 The verifier tracks call order separately from changes to world memory.
 For example, `strlen` produces a return value but leaves world memory
 unchanged. A pointer returned by a subsequent call can point into a local
@@ -267,7 +268,7 @@ default, in two tiers:
    An array, union or unknown offset along the path keeps the type-only
    check. These rules depend on GCC's interpretation of ISO C. In units GCC built
    with strict aliasing, as the unit's own producer (`DW_AT_producer`)
-   records (`-O2`, `-O3` or `-Os` as the last `-O`, or `-fstrict-aliasing`,
+   records (`-O2`, `-O3`, `-Os`, `-Oz` or `-Ofast` as the last `-O`, or `-fstrict-aliasing`,
    with no later `-fno-strict-aliasing`), it is a fact of the build and is
    relied on (the result says `assuming strict-aliasing (GCC's rule: the
    units' options turn it on)`, and the "source read as" line names the
@@ -379,6 +380,80 @@ work out at which place, so cverif assumes none. What stays is what pointer
 arithmetic gives: the bytes from the pointer to the end of the access lie in
 one object, so `s->u.f` at offset 4 does not change a 4-byte object.
 
+#### What a member access says
+
+In C, a member access through a pointer (`p->m`) says nothing by itself of the
+memory around it. GCC and clang tell two accesses apart by what each of the
+two is, never by what else the program reads through the same pointer: GCC
+compares the alias sets and the paths of the two references, clang the type
+tags of the two instructions. So every type-based condition cverif assumes is
+one between two accesses, one of them a store, and says that those two do not
+overlap. A pointer to a member (`r = &q->b; *r = 0`) is an access of the
+member's type with no structure: both compilers read `p->a` again after it
+where `p` and `q` point to the same structure type, whatever else the program
+read through `q`. (In Rust a reference designates a valid object of its type,
+and two such objects are one, apart, or one inside the other.)
+
+An object the source accesses by name (a global, or a local whose address was
+given away) has its declared type. Against an access through a structure that
+a pointer points to:
+
+- GCC takes the access not to touch an object smaller than the structure, nor
+  an object whose type has nothing to do with the structure's: it reads `g`
+  again in `g = 1; b->m = 0; return g;` for `long g` and a structure of one
+  `long`, and keeps it where the structure has a second member, or no `long`.
+  A whole structure assigned (`*b = *v`) may change an object of the type of
+  any member it holds.
+- clang goes by the types of the two accesses, whatever the sizes: it reads an
+  `int` object again after a store to the first `int` member of a larger
+  structure. It gives an element of an array of scalars (`p->a[i]`) the type of
+  the element alone, with no path to it, and a bit-field, a whole structure and
+  an access through a union no type at all, so those may change an object of
+  that type, or of any type.
+- Both keep the value where the member, with what lies before it in its
+  structure, does not fit in the object: the bytes from the pointer to the end
+  of the access lie in one object. That is pointer arithmetic, not a rule about
+  types, and holds in every mode; it also covers a pointer the source formed
+  from another by taking the address of a member.
+
+Two members of one structure type, at places in it that do not overlap, are
+apart: two structures of one type are one object or do not overlap. That holds
+whatever leads to the two structures (`p->a` and `q->b`, `a[i].a` and
+`a[j].b`, `g.v[i].a` and `r->b`): both compilers compare the places from the
+structure type the two paths share. GCC also compares an element of an array
+with a member beside the array (the element is anywhere in its array), unless
+the structure holds an array of `char` (below). clang does not: it gives the
+element no path, and reads `p->z` again after `q->a[1] = 0`, and after a store
+to a bit-field of `*q`. Against a member of a declared structure itself (`g.a`
+and `p->b`), that the two structures are one or apart is part of the
+compilers' reading beyond ISO C (tier 2 above). None of this holds in code
+built with `-fno-strict-aliasing`, where both compilers read `p->a` again
+after `q->b = 0`.
+
+Where both compilers keep two accesses apart cverif assumes it, whatever built
+the code. Where GCC alone does, only between two accesses made in units GCC is
+known to have built with strict aliasing. What clang alone assumes is never
+taken: a clang build that relies on it (two members of a structure that holds
+an array of `char`, through two pointers) is a `MISMATCH`.
+
+One thing no compiler assumes is kept, in C code that stores to no memory at
+all (the function verified and everything it calls store to their own locals
+only): two structures of one type that such code reads through two pointers
+are taken to be one or apart. Nothing such code does tells a structure that
+lies partly over another from two that are apart with the same contents, since
+it reads the same values at the same addresses either way; only a binary that
+compared the two pointers to find the overlap could differ there. Without it
+the rounds of a loop that reads two such structures are not proved to keep
+what was read from each.
+
+Two things are not rules about types and stay as they were. A subscript stays
+within its array where another member follows the array (C11 6.5.6p8; GCC
+relies on it at every level, clang does not, and reads `p->n` again after
+`p->a[i] = 0`): a binary that keeps `p->n` is proved in every mode. And an
+access through a pointer to a structure is aligned for that structure, so a
+member at offset 4 of a structure aligned to 4 bytes does not change byte 5
+of an array of `char` at an aligned address.
+
 GCC gives a structure that holds such an array of `char` the alias set of a
 character type as well, from version 14.3 on (the rule C2Y adopts; GCC 15.1
 and later, and the 14 branch since 22 March 2025). The structure types then
@@ -386,7 +461,10 @@ tell nothing apart: in units such a GCC is known to have built, a store to a
 member of character type of such a structure may change an object of any
 type, and a member of it and a member of an unrelated structure overlap
 whenever their own types allow. The types of the two lvalues still count
-(`long` against `int`), and so do the places of two members of one structure.
+(`long` against `int`). The places of two members of one such structure count
+through one pointer only: through two pointers such a GCC reads `p->y` again
+after `q->z = 0`, and so does cverif wherever the code is not known to be an
+earlier GCC's.
 
 GCC up to 14.2 reads such a structure or union as any other: it keeps an `int`
 across a store to a `char` member of the structure, and `u->i` across
@@ -416,7 +494,7 @@ Where a unit's options are not recorded (clang without
 `-grecord-command-line`; no `-g`) and the command line given to cverif
 (`--options`, a compilation database) does not settle it (it names neither
 `-fstrict-aliasing` nor `-fno-strict-aliasing`, and the unit is not one GCC
-built at `-O2`, `-O3` or `-Os`), whether it was built with strict aliasing is
+built at `-O2` or above, `-Os` or `-Oz`), whether it was built with strict aliasing is
 not known: a function whose proof assumed something of the types of accesses
 made in that unit's code is verified again with no type-based rule there, and
 is proved only if proved both ways (otherwise INCONCLUSIVE, `not_sure`).
