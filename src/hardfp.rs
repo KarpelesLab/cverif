@@ -7,6 +7,13 @@
 //! of a double; once one floating-point argument has gone to the stack, so do all the following
 //! ones.  Variadic functions use the base standard throughout, for every argument and for the
 //! result.  s16-s31 are preserved across calls, s0-s15 are not.
+//!
+//! A containerized vector is a co-processor register candidate too: 64 bits in a D register,
+//! 128 bits in a Q register (two consecutive D registers from an even one), as if loaded from
+//! memory.  GCC applies this to every `vector_size` type of those sizes, on targets without
+//! Advanced SIMD as well.  clang does not there: it passes and returns such a vector in core
+//! registers, as under the base standard.  Which one applies is known only where the image
+//! names its compiler ([`crate::c::ast::Program::vector_calls`]).
 
 use crate::c::ast::{Program, Type, TypeId};
 
@@ -34,6 +41,46 @@ pub enum Class {
 
 pub(crate) const UNMODELLED: &str =
     "union with floating-point members or vector under the hard-float calling convention";
+
+/// Why a vector alone cannot be placed: the two compilers differ.
+pub(crate) const VECTOR_UNKNOWN: &str =
+    "GCC and clang pass vectors differently under the hard-float convention and the compiler is not known";
+
+/// The class of a 64-bit (`bytes` 8) or 128-bit containerized vector passed in a D or Q
+/// register: the count 0 tells it from a floating-point value, whose NaNs compare alike.
+pub(crate) fn vector_class(bytes: u32) -> (u8, u8) {
+    (if bytes == 8 { 64 } else { 128 }, 0)
+}
+
+/// The register class of what [`candidate`] returned.
+pub(crate) fn vfp_class((elem, count): (u8, u8)) -> Class {
+    Class::Vfp {
+        elem,
+        count: count.max(1),
+    }
+}
+
+/// The co-processor register candidate an argument or result of type `t` is under the
+/// hard-float convention, as the compiler that built the program applies it: (element bits,
+/// count) of a floating-point value or homogeneous floating-point aggregate, [`vector_class`]
+/// of a vector that GCC built.  None for what travels as under the base standard, a vector
+/// that clang built included.  Err for what is not modelled ([`unmodelled`] says why).
+pub(crate) fn candidate(prog: &Program, t: TypeId) -> Result<Option<(u8, u8)>, UnionFp> {
+    use crate::c::ast::VectorCalls;
+    if !prog.is_vector(t) {
+        return hfa(prog, t);
+    }
+    match prog.vector_calls {
+        VectorCalls::Gcc => Ok(Some(vector_class(prog.size_of(t).unwrap_or(16)))),
+        VectorCalls::Clang => Ok(None),
+        VectorCalls::Unknown => Err(UnionFp),
+    }
+}
+
+/// Why [`candidate`] refused the type `t`.
+pub(crate) fn unmodelled(prog: &Program, t: TypeId) -> &'static str {
+    if prog.is_vector(t) { VECTOR_UNKNOWN } else { UNMODELLED }
+}
 
 /// An unmodelled VFP argument or result, including unions with floating-point members.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +173,7 @@ pub fn arg_words(args: &[Class], first_reg: u8) -> Vec<Vec<Word>> {
                     }
                     None => {
                         free = 0;
-                        stack(&mut nsaa, n, elem == 64)
+                        stack(&mut nsaa, n, elem >= 64)
                     }
                 }
             }
@@ -191,6 +238,23 @@ mod tests {
         assert_eq!(w[3], vec![s(7), s(8), s(9)]);
         assert_eq!(w[4], vec![s(10), s(11), s(12)]);
         assert_eq!(w[5], vec![s(1)]);
+        // A 128-bit vector takes a Q register (four words from a multiple of four), a
+        // 64-bit one a D register; a float back-fills.  Without registers left they go to
+        // the stack, 8-byte aligned.
+        let (q, dv) = (vfp_class(vector_class(16)), vfp_class(vector_class(8)));
+        let w = arg_words(&[f, q, f, dv, i, q], 0);
+        assert_eq!(w[1], vec![s(4), s(5), s(6), s(7)]);
+        assert_eq!(w[2], vec![s(1)]);
+        assert_eq!(w[3], vec![s(2), s(3)]);
+        assert_eq!(w[4], vec![Word::Reg(0)]);
+        assert_eq!(w[5], vec![s(8), s(9), s(10), s(11)]);
+        let w = arg_words(&[q, q, q, f, q, q, dv], 0);
+        assert_eq!(
+            w[4],
+            vec![Word::Stack(0), Word::Stack(4), Word::Stack(8), Word::Stack(12)]
+        );
+        assert_eq!(w[5][0], Word::Stack(16));
+        assert_eq!(w[6], vec![Word::Stack(32), Word::Stack(36)]);
         let w = arg_words(&[v3, v3, v3, v3, v3, v3, f], 0);
         assert_eq!(w[5], vec![Word::Stack(0), Word::Stack(4), Word::Stack(8)]);
         assert_eq!(w[6], vec![Word::Stack(12)], "no back-filling once the stack is used");

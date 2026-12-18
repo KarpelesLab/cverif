@@ -1674,20 +1674,39 @@ fn vector_base_aapcs() {
     }
 }
 
+/// The base procedure call standard, and the three floating-point targets with
+/// the hard-float variant: neither has Advanced SIMD.
+const BASE: [&[&str]; 3] = [
+    &["-mcpu=cortex-m0", "-mfloat-abi=soft"],
+    &["-mcpu=cortex-m3", "-mfloat-abi=soft"],
+    &["-mcpu=cortex-m4", "-mfloat-abi=soft"],
+];
+const HARD: [&[&str]; 3] = [
+    &["-mcpu=cortex-m4", "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard"],
+    &["-mcpu=cortex-m7", "-mfpu=fpv5-d16", "-mfloat-abi=hard"],
+    &["-mcpu=cortex-m33", "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard"],
+];
+
 /// Every build of `text` for the vector tests: GCC and clang, Cortex-M0, M3 and
 /// M4 under the base procedure call standard, at each of `levels`.
 fn vector_builds(name: &str, text: &str, levels: &[&str]) -> Vec<(String, PathBuf)> {
+    vector_builds_for(name, text, levels, &BASE)
+}
+
+/// GCC's and clang's builds of `text` for each of `targets` at each of `levels`.
+fn vector_builds_for(name: &str, text: &str, levels: &[&str], targets: &[&[&str]]) -> Vec<(String, PathBuf)> {
     let src = write(name, text);
     let mut out = Vec::new();
     for cc in [
         &["arm-none-eabi-gcc", "-mthumb"][..],
         &["clang", "--target=arm-none-eabi"][..],
     ] {
-        for cpu in ["cortex-m0", "cortex-m3", "cortex-m4"] {
+        for target in targets {
             for level in levels {
-                let (tag, cpu_flag) = (format!("{cpu}{level}"), format!("-mcpu={cpu}"));
-                if let Some(obj) = compile(cc, &src, &tag, &[&cpu_flag, "-mfloat-abi=soft", level]) {
-                    out.push((format!("{} {cpu} {level}", cc[0]), obj));
+                let tag = format!("{}{level}", target.concat());
+                let flags: Vec<&str> = target.iter().chain([level]).copied().collect();
+                if let Some(obj) = compile(cc, &src, &tag, &flags) {
+                    out.push((format!("{} {} {level}", cc[0], target.join(" ")), obj));
                 }
             }
         }
@@ -1698,27 +1717,28 @@ fn vector_builds(name: &str, text: &str, levels: &[&str]) -> Vec<(String, PathBu
 const LEVELS: [&str; 6] = ["-O0", "-O1", "-O2", "-O3", "-Os", "-Og"];
 
 /// Build `text` with `from` replaced by `to` and check it against `text`
-/// itself: `wrong` must be a mismatch, every other function proved. (Where the
-/// binary indexes its frame with another value than the source's lane, the
-/// word it reads may be one the function never wrote: that is reported as
-/// unsupported, with the reason.)
-fn vector_mutant(name: &str, text: &str, (from, to): (&str, &str), wrong: &str) {
+/// itself: `wrong` must be a mismatch, every other function proved.
+fn vector_mutant(name: &str, text: &str, change: (&str, &str), wrong: &str) {
+    vector_mutant_for(name, text, change, wrong, &BASE);
+}
+
+fn vector_mutant_for(name: &str, text: &str, (from, to): (&str, &str), wrong: &str, targets: &[&[&str]]) {
     assert_eq!(text.matches(from).count(), 1, "{from}");
     let src = [write(&format!("{name}.c"), text)];
-    for (build, obj) in vector_builds(
+    for (build, obj) in vector_builds_for(
         &format!("{name}_not_{wrong}.c"),
         &text.replace(from, to),
         &["-O0", "-Os", "-O2"],
+        targets,
     ) {
         let r = check(&obj, &src, Default::default());
         for f in &r.funcs {
             if f.name == wrong {
-                let rejected = match &f.status {
-                    Status::Mismatch(_) => true,
-                    Status::Unsupported(why) => why.contains("indeterminate contents"),
-                    _ => false,
-                };
-                assert!(rejected, "{build}: {to}\n{}", describe(&r));
+                assert!(
+                    matches!(f.status, Status::Mismatch(_)),
+                    "{build}: {to}\n{}",
+                    describe(&r)
+                );
             } else {
                 assert_eq!(f.status, Status::Proved, "{build}: {to}: {}\n{}", f.name, describe(&r));
             }
@@ -1903,53 +1923,317 @@ fn vector_calls_base_aapcs() {
     }
 }
 
-/// With VFP registers and no Advanced SIMD, GCC passes and returns vectors in
-/// d0-d1 and clang in core registers: neither is modelled. A caller of a
-/// function of the program is then compared along the callee's code.
+const HARD_CALLS: &str = r#"
+    extern unsigned take_mixed(float f, lanes v, float g, pair w, double d, unsigned i);
+    extern unsigned take_many(lanes a, lanes b, lanes c, float f, lanes d, lanes e, pair p, unsigned i);
+    extern lanes var4(unsigned a, ...);
+    unsigned pass_mixed(unsigned a, float f) {
+        return take_mixed(f, (lanes){a, 5, 6, 4}, 2.5f, (pair){7, a}, 1.5, a + 1);
+    }
+    unsigned pass_many(unsigned a, lanes v) {
+        return take_many(v, (lanes){a, 1, 2, 3}, v, 1.5f, (lanes){4, a, 5, 6}, (lanes){7, 8, a, 9}, (pair){a, 10}, a);
+    }
+    unsigned pass_var(unsigned a) { return var4(a, (pair){a, 3}, (lanes){1, 2, 3, a})[2]; }
+    unsigned param_mixed(float f, lanes v, float g, pair w, double d, unsigned i) {
+        return v[i & 3] + w[1] + (unsigned)(f + g);
+    }
+    unsigned param_many(lanes a, lanes b, lanes c, float f, lanes d, lanes e, pair p, unsigned i) {
+        return a[0] + b[1] + c[2] + d[3] + e[i & 3] + p[1] + (unsigned)f;
+    }
+"#;
+
+/// The image `obj` without what names its compiler.
+fn anonymous(obj: &Path) -> Image {
+    let mut image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
+    image.comment = None;
+    image.producer = None;
+    image.meta.producers.clear();
+    image.units.clear();
+    image
+}
+
+/// Under the hard-float variant GCC treats a vector as the procedure call
+/// standard's containerized vector: 8 bytes in a D register, 16 in a Q register
+/// (d0-d1 for a result), with floats back-filling and the stack once the
+/// registers are used up. Without Advanced SIMD clang keeps to core registers,
+/// as under the base standard. Each is followed where the image names its
+/// compiler; a variadic callee uses the base standard with both.
 #[test]
 fn vector_calls_hard_float() {
-    let src = [write("vcalls_hard.c", CALLS)];
-    let swapped = CALLS.replace("{gray, gray, gray, opacity}", "{gray, gray, opacity, gray}");
-    let wrong = write("vcalls_hard_not_rgba.c", &swapped);
-    let hard = ["-mcpu=cortex-m4", "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard", "-O2"];
-    for cc in [
-        &["arm-none-eabi-gcc", "-mthumb"][..],
-        &["clang", "--target=arm-none-eabihf"][..],
-    ] {
-        let Some(obj) = compile(cc, &src[0], "hard", &hard) else {
-            continue;
+    let text = format!("{CALLS}{HARD_CALLS}");
+    let src = [write("vcalls_hard.c", &text)];
+    for (build, obj) in vector_builds_for("vcalls_hard.c", &text, &LEVELS, &HARD) {
+        all_proved(&check(&obj, &src, Default::default()), &build);
+    }
+    let mutants = [
+        ("return pixel[3]", "return pixel[2]", "alpha"),
+        ("return words[3]", "return words[2]", "alpha_bytes"),
+        ("4 * p[3]", "4 * p[1]", "weighted"),
+        ("p[1] - 2 * p[0]", "p[0] - 2 * p[1]", "second"),
+        ("ext2(a)[1]", "ext2(a)[0]", "high_word"),
+        ("x[1] = y[2]", "x[1] = y[3]", "merge"),
+        ("{gray, gray, gray, opacity}", "{gray, gray, opacity, gray}", "rgba"),
+        ("return (pair){b, a}", "return (pair){a, b}", "swap"),
+        ("take4((lanes){a, 2, 3, 4})", "take4((lanes){a, 2, 4, 3})", "pass4"),
+        (
+            "take_split(9, (lanes){a, 2, 3, 4})",
+            "take_split(9, (lanes){2, a, 3, 4})",
+            "pass_split",
+        ),
+        ("(lanes){a, 5, 6, 4})", "(lanes){a, 5, 4, 6})", "pass_stack"),
+        ("(pair){a, 2}", "(pair){2, a}", "pass2"),
+        ("v[3] - a", "v[2] - a", "param_split"),
+        ("v[i] + a", "v[i ^ 1] + a", "param_stack"),
+        ("(pair){7, a}", "(pair){a, 7}", "pass_mixed"),
+        ("2.5f, (pair)", "2.0f, (pair)", "pass_mixed"),
+        ("(lanes){7, 8, a, 9}", "(lanes){7, a, 8, 9}", "pass_many"),
+        ("(pair){a, 10}", "(pair){10, a}", "pass_many"),
+        ("(lanes){1, 2, 3, a})[2]", "(lanes){1, 2, 3, a})[3]", "pass_var"),
+        ("(pair){a, 3}", "(pair){3, a}", "pass_var"),
+        ("v[i & 3] + w[1]", "v[i & 3] + w[0]", "param_mixed"),
+        ("d[3] + e[i & 3]", "d[2] + e[i & 3]", "param_many"),
+        ("e[i & 3] + p[1]", "e[i & 3] + p[0]", "param_many"),
+    ];
+    for (from, to, wrong) in mutants {
+        vector_mutant_for("vcalls_hard", &text, (from, to), wrong, &HARD);
+    }
+}
+
+/// GCC and clang pass vectors differently under the hard-float variant, so an
+/// image that does not name its compiler is not judged, unless cverif is told
+/// (`--compiler`). Told the wrong one, nothing that reads a vector is proved.
+/// An aggregate of vectors is a co-processor register candidate too, which is
+/// not modelled.
+#[test]
+fn vector_calls_hard_float_compiler() {
+    let more = r#"
+        struct two { pair a, b; };
+        unsigned both(unsigned x, struct two t) { return t.a[0] + t.b[1] + x; }
+        struct two make_two(unsigned x) { return (struct two){{x, 1}, {2, x}}; }
+    "#;
+    let text = format!("{CALLS}{more}");
+    let src = [write("vcalls_whose.c", &text)];
+    let with_vectors = [
+        "rgba",
+        "swap",
+        "lane_of",
+        "high_word",
+        "forward",
+        "merge",
+        "pass4",
+        "pass_split",
+        "pass_stack",
+        "pass2",
+        "chain",
+        "param_split",
+        "param_stack",
+    ];
+    let gcc = cverif::c::target::Compiler::Gcc(16, 2, 1);
+    let clang = cverif::c::target::Compiler::Clang(22, 1, 8);
+    for (build, obj) in vector_builds_for("vcalls_whose.c", &text, &["-O0", "-O2"], &HARD[..1]) {
+        let (own, other) = if build.starts_with("clang") {
+            (clang, gcc)
+        } else {
+            (gcc, clang)
         };
         let r = check(&obj, &src, Default::default());
-        for name in [
-            "rgba",
-            "swap",
-            "lane_of",
-            "forward",
-            "pass4",
-            "pass_split",
-            "pass2",
-            "chain",
-            "param_stack",
-        ] {
+        for name in ["both", "make_two"] {
             assert!(
-                matches!(status(&r, name), Status::Unsupported(why) if why.contains("vector under the hard-float")),
-                "{}: {name}\n{}",
-                cc[0],
+                matches!(status(&r, name), Status::Unsupported(why) if why.contains("or vector under the hard-float calling convention")),
+                "{build}: {name}\n{}",
                 describe(&r)
             );
         }
-        assert_eq!(status(&r, "alpha"), &Status::Proved, "{}\n{}", cc[0], describe(&r));
-        let Some(obj) = compile(cc, &wrong, "hard", &hard) else {
-            continue;
+        let r = check_image(anonymous(&obj), &src, Default::default());
+        for f in &r.funcs {
+            if with_vectors.contains(&&*f.name) {
+                assert!(
+                    matches!(&f.status, Status::Unsupported(why) if why.contains(
+                        "GCC and clang pass vectors differently under the hard-float convention and the compiler is not known"
+                    )),
+                    "{build}: {}\n{}",
+                    f.name,
+                    describe(&r)
+                );
+            } else if !["both", "make_two"].contains(&&*f.name) {
+                // (The callee's code is followed where the call cannot be compared.)
+                assert_eq!(f.status, Status::Proved, "{build}: {}\n{}", f.name, describe(&r));
+            }
+        }
+        let told = |compiler| {
+            let mut copts = cverif::c::Options::default();
+            copts.compiler = Some(compiler);
+            check_image(anonymous(&obj), &src, copts)
         };
-        let r = check(&obj, &src, Default::default());
-        for name in ["alpha", "alpha_bytes", "weighted"] {
+        let r = told(own);
+        for name in with_vectors {
+            assert_eq!(status(&r, name), &Status::Proved, "{build}: {name}\n{}", describe(&r));
+        }
+        // (A result handed on untouched is right under both, and GCC builds a vector in
+        // r0-r3 before it moves it to d0-d1: only what reads one tells them apart.)
+        let r = told(other);
+        for name in ["lane_of", "high_word", "param_split", "param_stack"] {
             assert!(
-                matches!(status(&r, name), Status::Mismatch(_)),
-                "{}: {name}\n{}",
-                cc[0],
+                !matches!(status(&r, name), Status::Proved),
+                "{build} read as the other compiler's: {name}"
+            );
+        }
+        // (What the image itself says is not replaced by what cverif is told.)
+        let mut copts = cverif::c::Options::default();
+        copts.compiler = Some(other);
+        let r = check(&obj, &src, copts);
+        for name in with_vectors {
+            assert_eq!(status(&r, name), &Status::Proved, "{build}: {name}\n{}", describe(&r));
+        }
+    }
+}
+
+const LANE_TYPES: &str = r#"
+    typedef unsigned char b16 __attribute__((vector_size(16)));
+    typedef signed char b8 __attribute__((vector_size(8)));
+    typedef unsigned short h8 __attribute__((vector_size(16)));
+    typedef short h4 __attribute__((vector_size(8)));
+    typedef unsigned long long q2 __attribute__((vector_size(16)));
+    typedef long long q1 __attribute__((vector_size(8)));
+    typedef unsigned int lanes __attribute__((vector_size(16)));
+    struct box { char tag; h4 v; unsigned char after; b16 w; q2 x; };
+    h8 shared;
+    unsigned layout(void) {
+        return sizeof(b16) + 100 * _Alignof(b16) + 10000 * _Alignof(h4) + 1000000 * _Alignof(q1)
+            + 10000000 * sizeof(struct box) + sizeof(b8) + sizeof(h8) + sizeof(q2);
+    }
+    void store_shared(unsigned short x) { shared[5] = x; }
+    unsigned load_shared(unsigned i) { return shared[i]; }
+    unsigned boxed(struct box *b, unsigned i) { return b->v[i & 3] + b->after + (unsigned)b->x[1]; }
+    unsigned boxed_bytes(struct box *b, unsigned i) { return b->w[i & 15]; }
+    void set_boxed(struct box *b, short x, unsigned i) { b->v[i] = x; b->w[15] = (unsigned char)x; b->x[0] = i; }
+    unsigned through(b16 *p) { return (*p)[9]; }
+    int signed_through(b8 *p, h4 *q, unsigned i) { return (*p)[i] + (*q)[1]; }
+    void copy(h8 *to, const h8 *from) { *to = *from; }
+    void recast(h8 *to, const b16 *from) { *to = (h8)*from; }
+    unsigned bytes(unsigned x, unsigned i) { b16 v = {x, x >> 8, x >> 16, x >> 24}; return v[i & 15]; }
+    unsigned long long pickq(q2 v, unsigned i) { return v[i]; }
+    long long pickq1(unsigned a, q1 v) { return v[0] + a; }
+    q2 putq(q2 v, unsigned long long x) { v[1] = x; return v; }
+    q1 makeq1(long long x) { return (q1){x}; }
+    extern unsigned long long takeq(unsigned a, q2 v, q1 w);
+    extern q2 extq(unsigned a);
+    unsigned long long callq(unsigned long long a) { return takeq(1, (q2){a, 5}, (q1){a + 1}); }
+    unsigned long long highq(unsigned a) { return extq(a)[1]; }
+    lanes halves(q2 v) { return (lanes)v; }
+    unsigned pickb(b16 v, unsigned i) { return v[i]; }
+    int pickb8(unsigned a, b8 v) { return v[5] - v[0]; }
+    unsigned pickh(h8 v, unsigned i) { return v[i] + v[7]; }
+    int pickh4(h4 v, unsigned i) { return v[i]; }
+    b16 putb(b16 v, unsigned char x, unsigned i) { v[i] = x; return v; }
+    h4 puth(h4 v, short x) { v[2] = x; return v; }
+    h8 makeh(unsigned short a, unsigned short b) { return (h8){a, b, a, a, a, b, b, b}; }
+    b8 makeb(signed char a, signed char b) { return (b8){a, b, a, a, a, b, b, b}; }
+    extern h8 exth(unsigned a);
+    extern unsigned takeb(unsigned a, b16 v, unsigned c);
+    unsigned callh(unsigned a) { return exth(a)[6]; }
+    unsigned callb(unsigned char a) { return takeb(1, (b16){a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, a}, 7); }
+    h8 cast(b16 v) { return (h8)v; }
+"#;
+
+/// The functions of `LANE_TYPES` that take, return or pass a vector of 8- or
+/// 16-bit lanes.
+const NARROW_CALLS: [&str; 11] = [
+    "pickb", "pickb8", "pickh", "pickh4", "putb", "puth", "makeh", "makeb", "callh", "callb", "cast",
+];
+
+/// The verdicts on `obj`, a build of `LANE_TYPES` (or of it with `wrong`
+/// changed): everything is proved, but that clang passes each 8- or 16-bit lane
+/// as a word of its own, which is not followed.
+fn lane_types_verdicts(build: &str, obj: &Path, src: &[PathBuf], wrong: Option<&str>) {
+    let r = check(obj, src, Default::default());
+    for f in &r.funcs {
+        if build.starts_with("clang") && NARROW_CALLS.contains(&&*f.name) {
+            assert!(
+                matches!(&f.status, Status::Unsupported(why) if why.contains("clang passes each lane as a word of its own")),
+                "{build}: {}\n{}",
+                f.name,
                 describe(&r)
             );
+        } else if Some(&*f.name) == wrong {
+            assert!(
+                matches!(f.status, Status::Mismatch(_)),
+                "{build}: {}\n{}",
+                f.name,
+                describe(&r)
+            );
+        } else {
+            assert_eq!(f.status, Status::Proved, "{build}: {}\n{}", f.name, describe(&r));
+        }
+    }
+}
+
+/// Lanes of 8, 16 and 64 bits: the layout (8-byte alignment whatever the lane),
+/// subscripts, copies and casts with both compilers. In calls GCC packs the
+/// lanes into the words of the vector, in core registers or, with hard float,
+/// in d0-d7; clang does so for 64-bit lanes only. A binary that uses another
+/// lane is a mismatch.
+#[test]
+fn vector_lane_types() {
+    let src = [write("lane_types.c", LANE_TYPES)];
+    let targets = [BASE[0], BASE[1], HARD[0], HARD[1]];
+    for (build, obj) in vector_builds_for("lane_types.c", LANE_TYPES, &LEVELS, &targets) {
+        lane_types_verdicts(&build, &obj, &src, None);
+    }
+    let mutants = [
+        ("shared[5] = x", "shared[4] = x", "store_shared"),
+        ("return shared[i]", "return shared[i ^ 1]", "load_shared"),
+        ("b->w[i & 15]", "b->w[i & 7]", "boxed_bytes"),
+        ("b->v[i & 3] + b->after", "b->v[i & 1] + b->after", "boxed"),
+        ("(unsigned)b->x[1]", "(unsigned)b->x[0]", "boxed"),
+        (
+            "b->w[15] = (unsigned char)x",
+            "b->w[14] = (unsigned char)x",
+            "set_boxed",
+        ),
+        ("b->v[i] = x", "b->v[i ^ 2] = x", "set_boxed"),
+        ("(*p)[9]", "(*p)[8]", "through"),
+        ("(*p)[i] + (*q)[1]", "(*p)[i] + (*q)[2]", "signed_through"),
+        (
+            "{x, x >> 8, x >> 16, x >> 24}",
+            "{x, x >> 16, x >> 8, x >> 24}",
+            "bytes",
+        ),
+        (
+            "pickq(q2 v, unsigned i) { return v[i]; }",
+            "pickq(q2 v, unsigned i) { return v[i ^ 1]; }",
+            "pickq",
+        ),
+        ("return v[0] + a", "return v[0] - a", "pickq1"),
+        ("v[1] = x; return v", "v[0] = x; return v", "putq"),
+        ("(q2){a, 5}", "(q2){5, a}", "callq"),
+        ("(q1){a + 1}", "(q1){a + 2}", "callq"),
+        ("extq(a)[1]", "extq(a)[0]", "highq"),
+        (
+            "pickb(b16 v, unsigned i) { return v[i]; }",
+            "pickb(b16 v, unsigned i) { return v[i ^ 4]; }",
+            "pickb",
+        ),
+        ("v[5] - v[0]", "v[4] - v[0]", "pickb8"),
+        ("v[i] + v[7]", "v[i] + v[6]", "pickh"),
+        (
+            "pickh4(h4 v, unsigned i) { return v[i]; }",
+            "pickh4(h4 v, unsigned i) { return v[i ^ 1]; }",
+            "pickh4",
+        ),
+        ("v[i] = x; return v", "v[i ^ 8] = x; return v", "putb"),
+        ("v[2] = x; return v", "v[3] = x; return v", "puth"),
+        ("(h8){a, b, a, a, a, b, b, b}", "(h8){a, b, a, a, b, a, b, b}", "makeh"),
+        ("(b8){a, b, a, a, a, b, b, b}", "(b8){a, b, a, a, a, b, b, a}", "makeb"),
+        ("exth(a)[6]", "exth(a)[5]", "callh"),
+        ("12, 13, 14, a}", "12, 13, a, 14}", "callb"),
+    ];
+    for (from, to, wrong) in mutants {
+        assert_eq!(LANE_TYPES.matches(from).count(), 1, "{from}");
+        let changed = LANE_TYPES.replace(from, to);
+        let name = format!("lane_types_not_{wrong}.c");
+        for (build, obj) in vector_builds_for(&name, &changed, &["-O0", "-Os", "-O2"], &[BASE[0], HARD[0]]) {
+            lane_types_verdicts(&format!("{build}: {to}"), &obj, &src, Some(wrong));
         }
     }
 }
@@ -2031,7 +2315,8 @@ fn gnu_attributes_refused() {
         ("typedef unsigned char u8 __attribute__((__mode__(__QI__)));\n", "mode"),
         ("typedef int v1 __attribute__((vector_size(4)));\n", "vector_size"),
         ("typedef int v8 __attribute__((vector_size(32)));\n", "vector_size"),
-        ("typedef short v8 __attribute__((vector_size(16)));\n", "vector_size"),
+        ("typedef _Bool v8 __attribute__((vector_size(8)));\n", "vector_size"),
+        ("typedef double v2 __attribute__((vector_size(16)));\n", "vector_size"),
         ("typedef float v4 __attribute__((vector_size(16)));\n", "vector_size"),
         (
             "struct __attribute__((scalar_storage_order(\"big-endian\"))) be { unsigned v; };\n",

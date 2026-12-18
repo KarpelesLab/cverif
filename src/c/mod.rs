@@ -290,6 +290,14 @@ impl Options {
         o.target = target::Target::for_image(image);
         if let Some(c) = self.compiler {
             o.target.compiler = c;
+            // (What the image's own records agree on is taken over what cverif was told.)
+            if o.target.vector_calls == ast::VectorCalls::Unknown {
+                o.target.vector_calls = match c {
+                    target::Compiler::Gcc(..) => ast::VectorCalls::Gcc,
+                    target::Compiler::Clang(..) => ast::VectorCalls::Clang,
+                    target::Compiler::Unknown => ast::VectorCalls::Unknown,
+                };
+            }
         }
         o.units = image.units.clone();
         o.image_names = ImageNames::of(image);
@@ -796,6 +804,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         prog.int_enums = opts.short_enums == Some(false);
         prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
         prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
+        prog.vector_calls = opts.target.vector_calls;
         let mut externs = parse::Externs::default();
         prog.signed_char = pre.sem.signed_char;
         prog.files = pre.files.iter().map(|f| f.display().to_string()).collect();
@@ -1409,6 +1418,7 @@ fn assemble(
     prog.distinct_long = opts.target.compiler != target::Compiler::Unknown;
     prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
     prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
+    prog.vector_calls = opts.target.vector_calls;
     opts.set_library_mode(&mut prog);
     let mut externs = parse::Externs::default();
     let mut libraries = crate::rust::Libraries::default();

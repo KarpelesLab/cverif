@@ -10980,10 +10980,11 @@ impl<'a> CExec<'a> {
         let mut fp = crate::sym::FpSig::default();
         for a in args {
             let before = vals.len();
-            let class = match crate::hardfp::hfa(p, a.ty) {
+            let class = match crate::hardfp::candidate(p, a.ty) {
                 Ok(class) => class,
                 Err(crate::hardfp::UnionFp) => {
                     fp.unmodelled = true;
+                    fp.unmodelled_why = Some(crate::hardfp::unmodelled(p, a.ty));
                     None
                 }
             };
@@ -11000,6 +11001,9 @@ impl<'a> CExec<'a> {
     fn event_arg(&mut self, ctx: &mut Ctx, a: &Expr, vals: &mut Vec<(T, bool)>) -> R<()> {
         let p = self.prog();
         {
+            if let Some(why) = p.vector_call_refused(a.ty) {
+                return self.unsupported(why, a);
+            }
             if let Type::Record(_) = p.ty(a.ty) {
                 let addr = self.eval(ctx, a)?;
                 // A structure is passed as its words; one that needs 8-byte alignment starts like a 64-bit integer.
@@ -11045,6 +11049,9 @@ impl<'a> CExec<'a> {
         let p = self.prog();
         if ret_ty == VOID {
             return Ok(None);
+        }
+        if let Some(why) = p.vector_call_refused(ret_ty) {
+            return self.unsupported(why, e);
         }
         if p.is_vector(ret_ty) {
             // AAPCS32 §6.4: a 64-bit containerized vector comes back in r0-r1 and a
@@ -11179,9 +11186,12 @@ impl<'a> CExec<'a> {
     /// Complete the hard-float signature of the pending call from the callee's type.
     fn fp_sig(&mut self, ft: &FuncType) {
         self.pending_fp.variadic = ft.variadic;
-        match crate::hardfp::hfa(self.prog(), ft.ret) {
+        match crate::hardfp::candidate(self.prog(), ft.ret) {
             Ok(r) => self.pending_fp.ret = r,
-            Err(crate::hardfp::UnionFp) => self.pending_fp.unmodelled = true,
+            Err(crate::hardfp::UnionFp) => {
+                self.pending_fp.unmodelled = true;
+                self.pending_fp.unmodelled_why = Some(crate::hardfp::unmodelled(self.prog(), ft.ret));
+            }
         }
     }
 

@@ -1814,16 +1814,22 @@ impl<'a> Parser<'a> {
     }
 
     /// A GNU vector of `size` bytes: consecutive lanes in memory order, aligned
-    /// to a doubleword on ARM. The record holds the lanes as one array member,
-    /// so a subscript is an access to an element of that array. Intern per
-    /// element type and size, using a name no C tag can have.
+    /// to a doubleword on ARM whatever the lane type. The record holds the lanes
+    /// as one array member, so a subscript is an access to an element of that
+    /// array. Intern per element type and size, using a name no C tag can have.
     fn vector_type(&mut self, lane: TypeId, size: u32) -> Res<TypeId> {
-        if !matches!(lane, INT | UINT | LONG | ULONG) {
-            return err(
-                self.loc(),
-                "vector_size is not modelled for lanes other than 32-bit integers",
-            );
-        }
+        let lane_size = match lane {
+            UCHAR | SCHAR => 1,
+            SHORT | USHORT => 2,
+            INT | UINT | LONG | ULONG => 4,
+            LLONG | ULLONG => 8,
+            _ => {
+                return err(
+                    self.loc(),
+                    "vector_size is not modelled for lanes other than 8-, 16-, 32- and 64-bit integers",
+                );
+            }
+        };
         // GCC gives a vector the alias set of its element type, so an access to
         // a vector or to one of its lanes may overlap any object of that type,
         // whatever structure it is in. The record model cannot say that: accesses
@@ -1831,7 +1837,7 @@ impl<'a> Parser<'a> {
         // type took.
         self.prog.may_alias = true;
         self.prog.may_alias_untracked = true;
-        let lanes = self.prog.intern(Type::Array(lane, Some(size / 4)));
+        let lanes = self.prog.intern(Type::Array(lane, Some(size / lane_size)));
         if let Some(i) = self
             .prog
             .records
@@ -1850,7 +1856,7 @@ impl<'a> Parser<'a> {
         }];
         let index = self.prog.records.len() as u32;
         self.prog.records.push(Record {
-            name: Some(format!("<vector of {} {}>", size / 4, self.prog.type_name(lane)).into()),
+            name: Some(format!("<vector of {} {}>", size / lane_size, self.prog.type_name(lane)).into()),
             is_union: false,
             vector: true,
             fields,

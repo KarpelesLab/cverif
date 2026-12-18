@@ -4104,7 +4104,7 @@ fn hard_call_words(ctx: &Ctx, job: &Job, ev: &Event) -> R<Option<Vec<Vec<Word>>>
     }
     let unsupported = |what: &str| Err(Stop::Unsupported(format!("call to {}: {what}", ev.name)));
     if ev.fp.unmodelled {
-        return unsupported(crate::hardfp::UNMODELLED);
+        return unsupported(ev.fp.unmodelled_why.unwrap_or(crate::hardfp::UNMODELLED));
     }
     // A structure larger than four bytes comes back through memory under the base convention
     // (the source passes its address), in floating-point registers under this one.
@@ -4120,7 +4120,7 @@ fn hard_call_words(ctx: &Ctx, job: &Job, ev: &Event) -> R<Option<Vec<Vec<Word>>>
     for &(n, class) in &ev.fp.groups {
         let entries = &ev.args[k..k + n];
         classes.push(match class {
-            Some((elem, count)) => crate::hardfp::Class::Vfp { elem, count },
+            Some(class) => crate::hardfp::vfp_class(class),
             None => crate::hardfp::Class::Core {
                 words: entries.iter().map(|a| words_of(a.0)).sum::<u32>().max(1),
                 align8: entries.first().is_some_and(|a| ctx.tm.width(a.0) == 64),
@@ -4149,7 +4149,8 @@ fn float_arg(ctx: &Ctx, ev: &Event, i: usize) -> bool {
     let mut k = 0;
     for &(n, class) in &ev.fp.groups {
         if i < k + n {
-            return class.is_some_and(|(elem, _)| ctx.tm.width(ev.args[i].0) == elem);
+            // (A vector in a D or Q register has the count 0: its bits are compared.)
+            return class.is_some_and(|(elem, count)| count != 0 && ctx.tm.width(ev.args[i].0) == elem);
         }
         k += n;
     }
@@ -8590,6 +8591,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     };
                     m.set_vreg(ctx, r, sym);
                 }
+                // A 128-bit vector result in d0-d1 (the hard-float variant as GCC applies it).
+                if let Some(high) = ev.ret_high.filter(|_| fp_ret.is_some()) {
+                    m.set_vreg(ctx, crate::thumb::vfp::VReg::D(1), high);
+                }
                 if ev.returns_twice {
                     // After the second return the frame cells of the modelled locals hold
                     // what they held when the later call jumped back: the same unknown as the
@@ -8952,11 +8957,22 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     // AAPCS32 §6.4 returns a 64-bit containerized vector in r0-r1
                     // and a 128-bit one in r0-r3, as if loaded from the address of
                     // its first lane.
+                    // Under the hard-float variant, where the compiler applies it to
+                    // vectors (GCC), they are d0, or d0-d1: s0-s3 word by word.
                     let words = p.size_of(ret_ty).unwrap_or(16) as usize / 4;
-                    for (i, &got) in m.regs[..words].iter().enumerate() {
+                    let vfp = job.hard && crate::hardfp::candidate(p, ret_ty).is_ok_and(|c| c.is_some());
+                    // (A lane of 32 bits is one register; other lanes are parts of
+                    // one or span two.)
+                    let unit = if p.vector_lane_size(ret_ty) == Some(4) {
+                        "lane"
+                    } else {
+                        "word"
+                    };
+                    for i in 0..words {
+                        let (got, reg) = if vfp { (m.fregs[i], 's') } else { (m.regs[i], 'r') };
                         let a = ctx.tm.add_const(v, 4 * i as u64);
                         let want = cx.read_bytes(ctx, a, 4);
-                        prove_eq(ctx, want, got, &format!("vector return lane {i} (r{i})"))?;
+                        prove_eq(ctx, want, got, &format!("vector return {unit} {i} ({reg}{i})"))?;
                     }
                 } else if let Some(v) = ret
                     && matches!(p.ty(ret_ty), Type::Record(_))
@@ -11246,9 +11262,13 @@ fn verify_attempt(
             (prog.size_of(t).unwrap_or(4), prog.natural_align_of(t) == 8)
         };
         shapes.push((size, align8));
-        match crate::hardfp::hfa(prog, t) {
-            Ok(Some((elem, count))) if hard && !crate::rust::native_copy(prog, fid, t) => {
-                classes.push(crate::hardfp::Class::Vfp { elem, count })
+        if let Some(why) = prog.vector_call_refused(t) {
+            out.report.status = Status::Unsupported(why.into());
+            return (out, None);
+        }
+        match crate::hardfp::candidate(prog, t) {
+            Ok(Some(class)) if hard && !crate::rust::native_copy(prog, fid, t) => {
+                classes.push(crate::hardfp::vfp_class(class))
             }
             Ok(_) => {
                 classes.push(crate::hardfp::Class::Core {
@@ -11257,17 +11277,21 @@ fn verify_attempt(
                 });
             }
             Err(crate::hardfp::UnionFp) if hard => {
-                out.report.status = Status::Unsupported(crate::hardfp::UNMODELLED.into());
+                out.report.status = Status::Unsupported(crate::hardfp::unmodelled(prog, t).into());
                 return (out, None);
             }
             Err(crate::hardfp::UnionFp) => {}
         }
     }
+    if let Some(why) = prog.vector_call_refused(f.ty.ret) {
+        out.report.status = Status::Unsupported(why.into());
+        return (out, None);
+    }
     let native_result_layout = crate::rust::native_result_layout(prog, fid, f.ty.ret);
-    let ret_fp = match crate::hardfp::hfa(prog, f.ty.ret) {
+    let ret_fp = match crate::hardfp::candidate(prog, f.ty.ret) {
         Ok(r) => r.filter(|_| hard && !native_result_layout),
         Err(crate::hardfp::UnionFp) if hard => {
-            out.report.status = Status::Unsupported(crate::hardfp::UNMODELLED.into());
+            out.report.status = Status::Unsupported(crate::hardfp::unmodelled(prog, f.ty.ret).into());
             return (out, None);
         }
         Err(crate::hardfp::UnionFp) => None,

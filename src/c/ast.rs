@@ -78,6 +78,21 @@ pub struct Field {
     pub pointee_public: bool,
 }
 
+/// The compiler whose convention GNU vectors follow in calls. GCC applies the
+/// procedure call standard's rules for containerized vectors to every
+/// `vector_size` type of 8 or 16 bytes: core registers under the base standard,
+/// d0-d7 under the hard-float variant. Without
+/// Advanced SIMD or MVE, clang passes a vector of 32- or 64-bit lanes in core
+/// registers under both, and each 8- or 16-bit lane as a word of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum VectorCalls {
+    /// The image does not name one compiler.
+    #[default]
+    Unknown,
+    Gcc,
+    Clang,
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Record {
@@ -954,6 +969,9 @@ pub struct Program {
     /// the sign bit in place (`0x80000000`).  C11 7.12.3.6 asks only for a nonzero value; the
     /// value is the compiler's choice, which the binary's code shows.
     pub(crate) signbit_is_one: bool,
+    /// The compiler whose convention GNU vectors follow in calls, where the image names
+    /// one (see [`VectorCalls`]).
+    pub(crate) vector_calls: VectorCalls,
     /// Functions whose definition (so far) is `__attribute__((weak))`: a strong definition
     /// in this or a later unit takes its place, as the linker's choice does.
     pub(crate) weak_defs: std::collections::HashSet<u32>,
@@ -1520,6 +1538,36 @@ impl Program {
 
     pub(crate) fn is_vector(&self, t: TypeId) -> bool {
         matches!(self.ty(t), Type::Record(r) if self.records[*r as usize].vector)
+    }
+
+    /// The size in bytes of a lane of the vector type `t`.
+    pub(crate) fn vector_lane_size(&self, t: TypeId) -> Option<u32> {
+        let Type::Record(r) = self.ty(t) else { return None };
+        let rec = &self.records[*r as usize];
+        let Type::Array(lane, _) = *self.ty(rec.fields.first().filter(|_| rec.vector)?.ty) else {
+            return None;
+        };
+        self.size_of(lane)
+    }
+
+    /// Why a value of the vector type `t` cannot be followed through a call under
+    /// either variant of the procedure call standard, if so: GCC packs 8- and
+    /// 16-bit lanes into the words of a containerized vector, clang without
+    /// Advanced SIMD passes each lane as a word of its own (and returns more than
+    /// four lanes through memory).
+    pub(crate) fn vector_call_refused(&self, t: TypeId) -> Option<&'static str> {
+        if !self.vector_lane_size(t).is_some_and(|n| n < 4) {
+            return None;
+        }
+        match self.vector_calls {
+            VectorCalls::Gcc => None,
+            VectorCalls::Clang => Some(
+                "vector of 8- or 16-bit lanes in a call: clang passes each lane as a word of its own, which is not modelled",
+            ),
+            VectorCalls::Unknown => Some(
+                "vector of 8- or 16-bit lanes in a call: GCC and clang pass it differently and the compiler is not known",
+            ),
+        }
     }
 
     /// Size of the caller's result buffer if base AAPCS32 requires a hidden

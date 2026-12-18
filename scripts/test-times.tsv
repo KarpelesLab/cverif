@@ -435,6 +435,16 @@ frontend	storage_macros_ending_in_semicolons	0.5
 frontend	stray_characters_in_skipped_groups	0.1
 frontend	translation_units_are_independent	0.1
 frontend	unsupported_constructs_are_local	0.2
+frontend	vector_aliases_lane_type	0.2
+frontend	vector_base_aapcs	0.1
+frontend	vector_calls_base_aapcs	9.0
+frontend	vector_calls_hard_float	18.0
+frontend	vector_calls_hard_float_compiler	0.6
+frontend	vector_diagnostics	0.1
+frontend	vector_lane_subscripts	11.0
+frontend	vector_lane_types	60.0
+frontend	vector_return_lanes	0.1
+frontend	vector_subscript_out_of_range	0.8
 frontend	weak_definitions_yield_to_strong_ones	0.4
 gaps	clones_with_a_parameter_removed	0.6
 gaps	local_statics_of_one_name_and_size	2.6

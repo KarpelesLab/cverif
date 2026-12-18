@@ -4494,7 +4494,8 @@ pub struct Event {
 #[non_exhaustive]
 pub struct FpSig {
     /// Per C argument: the number of entries of `Event::args` it occupies and, for a
-    /// floating-point value or homogeneous floating-point aggregate, (element bits, count).
+    /// floating-point value or homogeneous floating-point aggregate, (element bits, count);
+    /// for a vector in a D or Q register, `hardfp::vector_class`.
     pub groups: Vec<(usize, Option<(u8, u8)>)>,
     /// The callee takes variable arguments: the base convention applies to everything.
     pub variadic: bool,
@@ -4502,6 +4503,8 @@ pub struct FpSig {
     pub ret: Option<(u8, u8)>,
     /// An argument or the result is a union containing floating point (not modelled).
     pub unmodelled: bool,
+    /// Why, where it is not that union: a vector whose convention is not known.
+    pub(crate) unmodelled_why: Option<&'static str>,
 }
 
 #[cfg(test)]

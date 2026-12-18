@@ -114,6 +114,11 @@ pub struct Target {
     /// Enumerations take the smallest type that fits (`__ARM_SIZEOF_MINIMAL_ENUM`), as the
     /// build attributes record; None where not known.
     pub short_enums: Option<bool>,
+    /// The compiler whose convention GNU vectors follow in calls: the one family every
+    /// compiler identification of the image names (the producers of its C units and
+    /// `.comment`), or the one `--compiler` names where the image names none or both (an
+    /// image clang built and linked with GCC's libraries names both).
+    pub(crate) vector_calls: super::ast::VectorCalls,
     /// The integer types the image's debug information records under the standard's type
     /// names (`int32_t`, `size_t`, newlib's `__int32_t`...), where every unit that records
     /// one agrees: (name, the type as C spells it).  They decide the type macros
@@ -919,6 +924,15 @@ impl Target {
             }
         }
         t.c_units = (c.iter().filter(|u| u.producer.contains(" -")).count(), c.len());
+        let named = |family: fn(&str) -> bool| {
+            producers.iter().any(|p| family(p)) || image.comment.as_deref().is_some_and(family)
+        };
+        let gcc: fn(&str) -> bool = |s| s.contains("GCC: (") || s.contains("GNU C") || s.contains("GNU GIMPLE");
+        t.vector_calls = match (named(gcc), named(|s| s.contains("clang version "))) {
+            (true, false) => super::ast::VectorCalls::Gcc,
+            (false, true) => super::ast::VectorCalls::Clang,
+            _ => super::ast::VectorCalls::Unknown,
+        };
         t.apply_records(&producers);
         let attrs = crate::detect::build_attributes(&image.meta.attributes);
         t.arch = attrs.iter().find(|a| a.0 == "Tag_CPU_arch").map(|a| a.1.clone());
