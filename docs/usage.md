@@ -488,11 +488,18 @@ proved so far (default 500000). `--time-limit` (per function, default 300 s) and
 `--timeout` (whole run; functions not finished are `BOUNDED`) are wall-clock safety
 nets on top. Retries within a function share its time limit, including checks
 under different build options and attempts to follow callees.
-With `--timeout` and no `--only`, the preliminary checks for
-compiler-generated clones share the remaining time with the main queue. Each
-check gets one share, with one share reserved per batch of functions that can
-run in parallel. A clone whose preliminary check runs out of time gets another
-attempt in the main queue.
+
+A function that the binary only has as a compiler-generated clone (`f.isra.0`,
+`f.constprop.0`) first gets a short preliminary check for each interface the
+clone may have. These checks run on the `-j` workers before the main queue
+starts. Each is limited in work units (100000 per attempt), and each is made
+with every other clone still paired, so the pairings do not depend on `-j` or
+on the order of the checks. A clone that fits no interface has no result of its
+own: its callers follow its code. With `--timeout` and no `--only`, these checks
+get a share of the time left: their turns on the workers out of all turns,
+counting one turn per `-j` clones or functions. A clone whose check the clock
+cut short, or did not start, is not ruled out. It gets a normal attempt in the
+main queue, and its result there says what was found.
 
 When several symbol addresses could match a function, `-j` also sets
 the worker count for preliminary checks. Each worker tries the addresses

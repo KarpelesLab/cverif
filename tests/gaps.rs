@@ -178,7 +178,77 @@ fn clones_with_a_parameter_removed() {
     eprintln!("clones.c: {seen} clones verified");
 }
 
-/// Local statics of one name and size in several functions (`static int acc;` twice), which
+/// The trials that settle which clones are the function under some interface run on the
+/// worker threads, each with every clone still bound: what they find, and with it every
+/// verdict, is the same on one thread and on several, and with a run deadline that is far
+/// away.  A run deadline that leaves the trials no time rules no clone out: each is kept
+/// for the main queue, which has no time to start it either, and says so.
+#[test]
+fn clone_trials_do_not_depend_on_threads_or_on_a_far_deadline() {
+    if !have_gcc() {
+        return;
+    }
+    let src = corpus("clones.c");
+    let prog_of = |image: &Image| {
+        cverif::c::parse_files(std::slice::from_ref(&src), &cverif::c::Options::for_image(image)).expect("parse C")
+    };
+    let run = |image: &Image, jobs: usize, deadline: Option<std::time::Instant>| {
+        let mut opts = Options::default();
+        opts.work_limit = 30_000;
+        opts.jobs = jobs;
+        opts.deadline = deadline;
+        let mut r = verify(&prog_of(image), image, &opts);
+        r.funcs.retain(|f| f.library.is_none());
+        r
+    };
+    let text = |r: &Report| -> String {
+        (r.funcs.iter())
+            .map(|f| {
+                format!(
+                    "{:?} {} {} paths given {:?} modulo {:?}\n",
+                    f.status, f.name, f.paths, f.given, f.modulo
+                )
+            })
+            .collect()
+    };
+    let mut clones = 0;
+    for mutant in 0..3 {
+        let m = format!("-DMUTANT={mutant}");
+        let image = build(&src, &["-mcpu=cortex-m3", "-O2", &m]);
+        let cloned = |f: &str| image.symbols.iter().any(|s| s.name.starts_with(&format!("{f}.")));
+        let one = run(&image, 1, None);
+        for jobs in [2, 8] {
+            assert_eq!(
+                text(&run(&image, jobs, None)),
+                text(&one),
+                "mutant {mutant}, {jobs} threads"
+            );
+        }
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(36_000);
+        for jobs in [1, 8] {
+            let r = run(&image, jobs, Some(far));
+            assert_eq!(text(&r), text(&one), "mutant {mutant}, {jobs} threads, far deadline");
+        }
+        // No time at all: nothing is ruled out, and nothing is claimed.
+        let none = run(&image, 8, Some(std::time::Instant::now()));
+        for f in ["walk", "scale"].into_iter().filter(|f| cloned(f)) {
+            clones += 1;
+            let kept = none.funcs.iter().find(|x| x.name == f);
+            assert!(
+                kept.is_some_and(|x| x.not_started()),
+                "mutant {mutant}: {f}\n{}",
+                describe(&none)
+            );
+        }
+        assert!(
+            none.funcs.iter().all(|x| x.status != Status::Proved),
+            "mutant {mutant}\n{}",
+            describe(&none)
+        );
+    }
+    eprintln!("clones.c: {clones} clones kept without a trial");
+}
+
 /// GCC names `acc.N` in an order of its own: each is the object its function's code is seen
 /// to use, as long as no two of them are one object.
 #[test]

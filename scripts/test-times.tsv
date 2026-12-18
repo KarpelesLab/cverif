@@ -449,6 +449,7 @@ frontend	vector_lane_types	60.0
 frontend	vector_return_lanes	0.1
 frontend	vector_subscript_out_of_range	0.8
 frontend	weak_definitions_yield_to_strong_ones	0.4
+gaps	clone_trials_do_not_depend_on_threads_or_on_a_far_deadline	0.6
 gaps	clones_with_a_parameter_removed	0.6
 gaps	local_statics_of_one_name_and_size	2.6
 gaps	local_statics_whose_address_is_taken	4.0
@@ -795,7 +796,9 @@ lib	verify::loops::joins::tests::machine_points_follow_absolute_jump_table	0.0
 lib	verify::loops::joins::tests::sampled_join_representatives	0.0
 lib	verify::qualify::divider_proof_allows_retry_and_bounds_waiting	0.0
 lib	verify::tests::an_outcome_the_clock_may_have_decided_says_so	0.0
+lib	verify::tests::clone_trials_find_the_same_on_any_number_of_threads	0.0
 lib	verify::tests::clone_trials_leave_time_for_the_runtime_queue	0.0
+lib	verify::tests::clone_trials_run_on_the_worker_threads	0.0
 lib	verify::tests::division_depends_on_one_read	0.0
 lib	verify::tests::focused_runtime_queue_follows_calls_and_tail_jumps	0.0
 lib	verify::tests::ill_formed_term_names_its_caller	0.0

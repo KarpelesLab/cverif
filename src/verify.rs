@@ -15564,13 +15564,14 @@ fn bind_clones(prog: &Program, image: &Image, env: &mut CEnv) {
     }
 }
 
-/// Share a whole-image deadline between the serial interface trials and
-/// the parallel queue that follows. Charge each trial one turn and reserve
-/// one turn per batch of source functions. Unused time goes to later work.
-fn clone_trial_deadline(now: Instant, end: Instant, trials: usize, functions: usize, jobs: usize) -> Instant {
-    let turns = trials + functions.div_ceil(jobs.max(1));
+/// When the interface trials of `clones` clones must be over, under a run deadline at `end`:
+/// they run before the queue of the `functions` functions, on the same `jobs` threads, and
+/// get the share of the time left that their turns on those threads are of all the turns.
+/// What they leave unused goes to the functions.
+fn clone_trial_deadline(now: Instant, end: Instant, clones: usize, functions: usize, jobs: usize) -> Instant {
+    let turns = |n: usize| n.div_ceil(jobs.max(1)) as u32;
     let remaining = end.saturating_duration_since(now);
-    end.min(now + remaining / u32::try_from(turns.max(1)).unwrap_or(u32::MAX))
+    end.min(now + remaining * turns(clones) / (turns(clones) + turns(functions)).max(1))
 }
 
 /// Verify a function against its clone (`bind_clones`): the first interface under which
@@ -15582,27 +15583,144 @@ fn verify_clone(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opti
     clock_labelled(|| verify_clone_trials(prog, image, env, fid, &budget))
 }
 
-fn verify_clone_trials(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+/// The interfaces a clone of `fid` is tried under, in the order of preference: every
+/// parameter passed, or one not passed (`Options::dropped`), the last parameter first.
+fn clone_interfaces(prog: &Program, fid: u32) -> Vec<Option<u32>> {
     let f = &prog.funcs[fid as usize];
     let n = f.ty.params.len() as u32;
-    let mut first = None;
-    for dropped in std::iter::once(None).chain((0..n).rev().map(Some)) {
-        if let Some(d) = dropped
-            && (prog.size_of(f.ty.params[d as usize]).unwrap_or(8) > 4 || !prog.is_scalar(f.ty.params[d as usize]))
-        {
-            continue;
+    let scalar = |d: u32| {
+        let ty = f.ty.params[d as usize];
+        prog.size_of(ty).unwrap_or(8) <= 4 && prog.is_scalar(ty)
+    };
+    std::iter::once(None)
+        .chain((0..n).rev().filter(|&d| scalar(d)).map(Some))
+        .collect()
+}
+
+/// Whether the code is the function under the interface this outcome was reached with.
+fn clone_fits(o: &FuncOutcome) -> bool {
+    match o.report.status {
+        Status::Proved => true,
+        Status::Bounded(_) => o.report.paths > 0,
+        _ => false,
+    }
+}
+
+/// How the trial of one interface of a clone ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Trial {
+    /// The code is the function under this interface.
+    Fits,
+    /// It is not, or the work allowed did not show it.
+    Fails,
+    /// The clock decided, or left no time to start.
+    Open,
+}
+
+/// The clones (`bound`, see `bind_clones`) that are the function under no interface:
+/// `true` for each one that stays code its callers follow, with no verdict of its own.
+///
+/// A trial is a short attempt (`TRIAL_WORK`) at one interface of one clone.  The trials do
+/// not depend on one another: each is made with every clone of `bound` still bound, and a
+/// clone is kept if any of its interfaces fits.  So they run on the worker threads
+/// (`clone_trials`), and the answer is the same on any number of threads.
+///
+/// `end`: under a run deadline, when the trials must be over.  A clone whose trials the
+/// clock cut short, or that were not started in time, is not ruled out: it is kept, and
+/// gets a normal attempt in the main queue, whose result says what was found (#149).
+fn rejected_clones(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    bound: &[u32],
+    trial: &Options,
+    end: Option<Instant>,
+) -> Vec<bool> {
+    let interfaces: Vec<Vec<Option<u32>>> = bound.iter().map(|&f| clone_interfaces(prog, f)).collect();
+    let trial = Options {
+        deadline: end.or(trial.deadline),
+        ..trial.clone()
+    };
+    let found = clone_trials(&interfaces, trial.jobs, |i, dropped| {
+        if end.is_some() && run_deadline_reached(&trial) {
+            return Trial::Open;
         }
+        let one = Options {
+            dropped,
+            ..trial.clone()
+        };
+        let (o, clocked) = crate::timing::clocked(|| verify_function(prog, image, env, bound[i], &one));
+        match clone_fits(&o) {
+            true => Trial::Fits,
+            false if clocked => Trial::Open,
+            false => Trial::Fails,
+        }
+    });
+    (found.iter())
+        .map(|&t| t == Trial::Fails || (t == Trial::Open && end.is_none()))
+        .collect()
+}
+
+/// Try the interfaces of each clone (`interfaces[i]`, the first one being every parameter
+/// passed) on `jobs` threads: `Fits` if one fits, else `Open` if the clock decided one,
+/// else `Fails`.  What is found does not depend on the threads or on the order: a trial is
+/// only left out where another interface of its clone fits already.
+fn clone_trials(
+    interfaces: &[Vec<Option<u32>>],
+    jobs: usize,
+    attempt: impl Fn(usize, Option<u32>) -> Trial + Sync,
+) -> Vec<Trial> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let flags = || -> Vec<AtomicBool> { interfaces.iter().map(|_| AtomicBool::new(false)).collect() };
+    let (fits, open) = (flags(), flags());
+    let run = |items: &[(usize, Option<u32>)]| {
+        run_jobs_with_state(
+            items,
+            jobs,
+            true,
+            || (),
+            |_, &(i, dropped)| {
+                if fits[i].load(Relaxed) {
+                    return;
+                }
+                match attempt(i, dropped) {
+                    Trial::Fits => fits[i].store(true, Relaxed),
+                    Trial::Open => open[i].store(true, Relaxed),
+                    Trial::Fails => {}
+                }
+            },
+        );
+    };
+    // Every parameter passed, which most clones fit, before anything else is started: a
+    // trial that has begun is not stopped when another interface of its clone fits.
+    let whole: Vec<(usize, Option<u32>)> = (interfaces.iter().enumerate())
+        .filter_map(|(i, c)| Some((i, *c.first()?)))
+        .collect();
+    run(&whole);
+    let others: Vec<(usize, Option<u32>)> = (interfaces.iter().enumerate())
+        .filter(|(i, _)| !fits[*i].load(Relaxed))
+        .flat_map(|(i, c)| c.iter().skip(1).map(move |&d| (i, d)))
+        .collect();
+    run(&others);
+    (fits.iter().zip(&open))
+        .map(|(fits, open)| match (fits.load(Relaxed), open.load(Relaxed)) {
+            (true, _) => Trial::Fits,
+            (false, true) => Trial::Open,
+            (false, false) => Trial::Fails,
+        })
+        .collect()
+}
+
+fn verify_clone_trials(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let f = &prog.funcs[fid as usize];
+    let mut first = None;
+    for dropped in clone_interfaces(prog, fid) {
         let trial = Options {
             dropped,
             ..opts.clone()
         };
         let mut o = verify_function(prog, image, env, fid, &trial);
-        let good = match o.report.status {
-            Status::Proved => true,
-            Status::Bounded(_) => o.report.paths > 0,
-            _ => false,
-        };
-        if good {
+        if clone_fits(&o) {
             let how = match dropped {
                 Some(d) => format!(
                     "as {}, which is not passed {}",
@@ -16640,7 +16758,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // code its callers follow, with no verdict of its own.
     // (The library contracts may not be settled yet: what a trial rests on of them is the
     // result's to state, not the trial's to judge.)
-    let mut trial = Options {
+    let trial = Options {
         only: Vec::new(),
         work_limit: opts.work_limit.min(TRIAL_WORK),
         defer_library: true,
@@ -16648,32 +16766,33 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     };
     let mut bound: Vec<u32> = env.clones.keys().copied().collect();
     bound.sort_unstable();
+    let unbind = |env: &mut CEnv, fid: u32| {
+        env.func_addr[fid as usize] = None;
+        env.clones.remove(&fid);
+    };
+    // (A clone that is not asked for has no verdict of its own.)
+    if !opts.only.is_empty() {
+        let listed = |fid: &u32| opts.only.iter().any(|n| **n == *prog.funcs[*fid as usize].name);
+        let (asked, others): (Vec<u32>, Vec<u32>) = bound.iter().partition(|fid| listed(fid));
+        for fid in others {
+            unbind(&mut env, fid);
+        }
+        bound = asked;
+    }
     let jobs = match opts.jobs {
         0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
         n => n,
     };
-    let functions = env.func_addr.iter().flatten().count();
-    let shared_deadline = opts.deadline.filter(|_| opts.only.is_empty());
-    for (i, &fid) in bound.iter().enumerate() {
-        if let Some(end) = shared_deadline {
-            trial.deadline = Some(clone_trial_deadline(
-                Instant::now(),
-                end,
-                bound.len() - i,
-                functions,
-                jobs,
-            ));
-        }
-        let listed = opts.only.is_empty() || opts.only.iter().any(|n| **n == *prog.funcs[fid as usize].name);
-        // Running out of this preliminary share does not rule the clone
-        // out. Give it a normal attempt in the main queue (#149).
-        let rejected = || {
-            let (o, clocked) = crate::timing::clocked(|| verify_clone(prog, image, &env, fid, &trial));
-            (shared_deadline.is_none() || !clocked) && matches!(o.report.status, Status::Unsupported(_))
-        };
-        if !listed || rejected() {
-            env.func_addr[fid as usize] = None;
-            env.clones.remove(&fid);
+    // The trials are part of the run: with a run deadline they have a share of the time
+    // left, and the functions (those marked constant time first) have the rest.
+    let trials_end = (opts.deadline.filter(|_| opts.only.is_empty())).map(|end| {
+        let functions = env.func_addr.iter().flatten().count();
+        clone_trial_deadline(Instant::now(), end, bound.len(), functions, jobs)
+    });
+    let rejected = rejected_clones(prog, image, &env, &bound, &trial, trials_end);
+    for (&fid, rejected) in bound.iter().zip(rejected) {
+        if rejected {
+            unbind(&mut env, fid);
         }
     }
     crate::timing::mark("clone trials");
@@ -18095,12 +18214,73 @@ mod tests {
         use super::{Duration, Instant, clone_trial_deadline};
         let now = Instant::now();
         let end = now + Duration::from_secs(10);
-        // Two serial trials and eight batches of source functions.
-        let first = clone_trial_deadline(now, end, 2, 31, 4);
-        assert_eq!(first - now, Duration::from_secs(1));
-        let next = clone_trial_deadline(first, end, 1, 31, 4);
-        assert_eq!(end - next, Duration::from_secs(8));
+        // The trials of six clones take two turns of four threads, the 31 source
+        // functions eight.
+        let first = clone_trial_deadline(now, end, 6, 31, 4);
+        assert_eq!(first - now, Duration::from_secs(2));
+        // (No clone: no time.)
+        assert_eq!(clone_trial_deadline(now, end, 0, 31, 4), now);
         assert_eq!(clone_trial_deadline(end, end, 1, 1, 1), end);
+    }
+
+    /// The trials of the clones run side by side, and find the same on any number of
+    /// threads.  (No clock: the first test only ends once four trials are in progress at
+    /// the same time, which trials made one after the other never are.)
+    #[test]
+    fn clone_trials_run_on_the_worker_threads() {
+        use super::{Trial, clone_trials};
+        use std::sync::{Condvar, Mutex};
+        let whole = vec![vec![None]; 4];
+        let (inside, all) = (Mutex::new(0), Condvar::new());
+        let found = clone_trials(&whole, 4, |_, _| {
+            let mut n = inside.lock().unwrap();
+            *n += 1;
+            all.notify_all();
+            let (n, late) = all
+                .wait_timeout_while(n, std::time::Duration::from_secs(120), |n| *n < 4)
+                .unwrap();
+            assert!(!late.timed_out(), "only {} of 4 trials were started together", *n);
+            Trial::Fits
+        });
+        assert_eq!(found, vec![Trial::Fits; 4]);
+    }
+
+    #[test]
+    fn clone_trials_find_the_same_on_any_number_of_threads() {
+        use super::{Trial, clone_trials};
+        use std::sync::Mutex;
+        // (Clone, the interfaces it has, and how the trial of each ends.)
+        let interfaces = vec![
+            vec![None],
+            vec![None, Some(1), Some(0)],
+            vec![None, Some(2), Some(1), Some(0)],
+            vec![None, Some(0)],
+            vec![None, Some(1), Some(0)],
+        ];
+        let ends = |i: usize, dropped: Option<u32>| match (i, dropped) {
+            (0, _) | (1, Some(0)) | (4, Some(1)) => Trial::Fits,
+            (3, Some(0)) | (4, None) => Trial::Open,
+            _ => Trial::Fails,
+        };
+        let want = vec![Trial::Fits, Trial::Fits, Trial::Fails, Trial::Open, Trial::Fits];
+        for jobs in [1, 2, 3, 16] {
+            let tried = Mutex::new(Vec::new());
+            let found = clone_trials(&interfaces, jobs, |i, dropped| {
+                tried.lock().unwrap().push((i, dropped));
+                ends(i, dropped)
+            });
+            assert_eq!(found, want, "{jobs} threads");
+            let tried = tried.into_inner().unwrap();
+            // A clone that fits with every parameter passed is tried under nothing else,
+            // and no interface is tried twice.
+            assert_eq!(tried.iter().filter(|t| t.0 == 0).count(), 1, "{jobs} threads");
+            let mut once = tried.clone();
+            once.sort_unstable();
+            once.dedup();
+            assert_eq!(once.len(), tried.len(), "{jobs} threads");
+            // Every interface of a clone that fits none is tried.
+            assert_eq!(tried.iter().filter(|t| t.0 == 2).count(), 4, "{jobs} threads");
+        }
     }
 
     #[test]
