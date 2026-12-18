@@ -4104,6 +4104,30 @@ impl Ctx {
         false
     }
 
+    /// Does the value `t` has under `env` depend on the contents of never-written private
+    /// memory?  As [`Ctx::mentions_uninit`], following only the arm `env` selects of each
+    /// conditional: a read at a variable offset of an object written whole is a chain of
+    /// conditionals that ends in such a read, which no offset within the object reaches.
+    pub(crate) fn uninit_reached(&self, t: T, env: &crate::term::Env) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut memo = Default::default();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            match *self.tm.node(x) {
+                crate::term::Node::Load(m, _) if m >= UNINIT_EPOCH => return true,
+                crate::term::Node::Ite(c, a, b) => {
+                    stack.push(c);
+                    stack.push(if self.tm.eval(c, env, &mut memo) != 0 { a } else { b });
+                }
+                ref n => crate::bv::Prover::push_children(n, &mut stack),
+            }
+        }
+        false
+    }
+
     /// Does `t` depend on a value the C standard leaves unspecified?
     pub fn mentions_unspecified(&self, t: T) -> bool {
         if self.unspecified.is_empty() {

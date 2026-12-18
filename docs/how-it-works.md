@@ -367,7 +367,10 @@ compared (the zero upper bytes of a promoted `unsigned char`, the members
 that were set). A value *computed* from such a byte (arithmetic on it, a
 branch on it) is compared like any other; where it differs, the function is
 reported as unsupported ("computed from the indeterminate contents of a
-local") unless the local's place in the binary is known.
+local") unless the local's place in the binary is known. This is decided on
+the inputs of the difference found: where the value does not come from such a
+byte for them (a variable index within an array that was written whole), the
+difference is a mismatch.
 
 ### Locals whose block has ended
 

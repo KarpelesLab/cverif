@@ -2420,7 +2420,9 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
                         "{what}: the address of a local object escapes"
                     )));
                 }
-                if ctx.mentions_uninit(c) {
+                // (Where the counterexample reaches such a read: a variable index into an
+                // object written whole leaves one in the term that no index in range selects.)
+                if ctx.uninit_reached(c, &env) {
                     return Err(Stop::Unsupported(format!(
                         "{what}: computed from the indeterminate contents of a local the source never wrote"
                     )));
@@ -3064,9 +3066,13 @@ fn eq_at_return(
     if !ctx.mentions_unbound_private(c) {
         return prove_eq(ctx, c, b, what);
     }
+    // An address met only as the place of a read of never-written memory is not part of
+    // the value, and nothing is bound for it: `prove_eq` then reports a counterexample only
+    // where it reaches no such read, and that one is a difference.
+    let computed = ctx.unbound_address_used(c) || ctx.unbound_address_used(b);
     bind_dangling(ctx, job, cx, esc, c, b, what)?;
     match prove_eq(ctx, c, b, what) {
-        Err(Stop::Mismatch(..)) => Err(Stop::Unsupported(format!(
+        Err(Stop::Mismatch(..)) if computed => Err(Stop::Unsupported(format!(
             "{what}: the address of a local object escapes"
         ))),
         r => r,
