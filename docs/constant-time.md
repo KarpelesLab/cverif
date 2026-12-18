@@ -246,6 +246,17 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   the functions whose binary differs from the source.
 * Under `--timeout`, the marked functions and the functions they give secrets to are
   checked before the other functions (see [Speed and limits](usage.md#speed-and-limits)).
+* The checks of callers and callees are repeated until they settle, and a violation found
+  on the way can be taken back: a caller's first check may take the address of a local
+  buffer as secret until the words its callee writes are known. When `--timeout` stops the
+  checks before they settle, a violation is reported only for a marked function whose
+  check for its own marks found it and no word a callee writes could take it back, and for
+  a marked caller whose own check gives secrets to such a function. Every other violation
+  found so far is `INCONCLUSIVE` with `constant time not established: no time left under
+  --timeout to settle the checks of its callers and callees (not confirmed: ...)`, and a
+  caller resting on it says `it rests on f: violation, not confirmed for this caller`. A
+  function that is not marked keeps a claim only for the callers it names (`checked for
+  caller ...`); a run with more time may check it for more callers.
 * The JSON entry of a function checked as constant time has `"constant_time": {"claim": "proved" | "bounded" |
   "violation" | "inconclusive" | "unsupported", "note", "rests_on": [{"name", "claim"}],
   "checked_for": [callers], "public_return_of": [callees], "violation": {"reason", "address",
