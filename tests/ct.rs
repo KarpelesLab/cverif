@@ -3427,10 +3427,13 @@ fn logged(log: &Path, event: &str) -> Vec<String> {
         .collect()
 }
 
-/// With a run deadline the marked functions are started first, cheapest first, and they and
-/// the helpers they give secrets to are done before any other function starts.  The results
-/// and their order are those of a run without a deadline.  (One thread: the order in which
-/// the functions start is then the schedule itself, whatever the machine's load.)
+/// With a run deadline the marked functions are started first, cheapest first, and the
+/// checks of the helpers they give secrets to come before every other function: on one
+/// thread they are all done before any other function starts.  With more threads than those
+/// checks keep busy, the idle ones start the other functions meanwhile, after the marked
+/// functions.  The results and their order are those of a run without a deadline.  (One
+/// thread: the order in which the functions start is then the schedule itself, whatever
+/// the machine's load.)
 #[test]
 fn run_deadline_checks_marked_functions_and_their_callees_first() {
     if !GCC.available() {
@@ -3467,18 +3470,26 @@ fn run_deadline_checks_marked_functions_and_their_callees_first() {
         let first_app = (starts.iter())
             .position(|n| n.starts_with("app_"))
             .expect("the application functions were started");
-        // Marked functions and helpers given secrets: all done before the first of the others.
-        for name in ["ct_fold", "leak_index", "h_fold", "h_index"] {
+        // The marked functions: started before the first of the others.  The helpers given
+        // secrets too, unless a thread was idle while they were checked.
+        let first: &[&str] = match jobs {
+            1 => &["ct_fold", "leak_index", "h_fold", "h_index"],
+            _ => &["ct_fold", "leak_index"],
+        };
+        for name in first {
             assert!(
                 starts[..first_app].iter().any(|n| n == name),
                 "-j {jobs}: {name} not started first: {starts:?}"
             );
         }
-        assert_eq!(
-            starts[first_app..].iter().filter(|n| !n.starts_with("app_")).count(),
-            0,
-            "-j {jobs}: {starts:?}"
-        );
+        // Every function is started once, and logged done once.
+        for list in [&starts, &dones] {
+            let mut names: Vec<&String> = list.iter().collect();
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(names.len(), list.len(), "-j {jobs}: {list:?}");
+        }
+        assert_eq!(starts.len(), 7, "-j {jobs}: {starts:?}");
         if jobs == 1 {
             let app_done = dones.iter().position(|n| n.starts_with("app_")).unwrap();
             for name in ["ct_fold", "leak_index", "h_fold", "h_index"] {

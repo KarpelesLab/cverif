@@ -129,6 +129,91 @@ pub struct Options {
     /// library contracts the first reading settled, kept for the functions it does not
     /// change.
     known_library: Option<std::sync::Arc<KnownLibrary>>,
+    /// (Set by the verifier.)  Under a run deadline, the count of the checks of the first
+    /// part that are in progress, which the other functions make room for (see `Spare`).
+    pub(crate) spare: Option<std::sync::Arc<Spare>>,
+}
+
+/// With a run deadline and functions marked constant time, the marked functions and the
+/// checks of the functions they give secrets to (the first part, see `verify_placed`) come
+/// before every other function.  They do not always keep every worker busy: a round of
+/// checks ends with its slowest one.  This counts the checks of the first part that are
+/// waiting or in progress, and lets the other functions be started on the workers they
+/// leave idle.  A check of the first part never waits for a worker: when a round begins,
+/// the functions already started go on, so that for a time more threads run than `-j`.
+#[derive(Debug)]
+pub(crate) struct Spare {
+    threads: usize,
+    state: std::sync::Mutex<SpareState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Debug)]
+struct SpareState {
+    /// The first part is not over.
+    first: bool,
+    /// Checks of the first part's current round not finished yet.
+    pending: usize,
+    /// Other functions in progress.
+    running: usize,
+}
+
+impl Spare {
+    fn new(threads: usize) -> Spare {
+        Spare {
+            threads,
+            state: std::sync::Mutex::new(SpareState {
+                first: true,
+                pending: 0,
+                running: 0,
+            }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, SpareState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The first part starts `checks` checks at once.
+    pub(crate) fn begin(&self, checks: usize) {
+        self.state().pending += checks;
+    }
+
+    /// One of them is over.
+    pub(crate) fn done(&self) {
+        let mut s = self.state();
+        s.pending = s.pending.saturating_sub(1);
+        self.changed.notify_all();
+    }
+
+    /// The first part is over: every worker is for the other functions.
+    fn release(&self) {
+        let mut s = self.state();
+        (s.first, s.pending) = (false, 0);
+        self.changed.notify_all();
+    }
+
+    /// Whether a worker is idle: the first part keeps one while it runs, for what it does
+    /// between its rounds, and one for each of its checks.
+    fn idle(&self, s: &SpareState) -> bool {
+        s.running + if s.first { s.pending.max(1) } else { 0 } < self.threads
+    }
+
+    /// Wait for an idle worker, and take it.
+    fn take(&self) {
+        let mut s = self.state();
+        while !self.idle(&s) {
+            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        s.running += 1;
+    }
+
+    /// Give it back.
+    fn put(&self) {
+        self.state().running -= 1;
+        self.changed.notify_all();
+    }
 }
 
 /// See `Options::known_library`.
@@ -183,6 +268,7 @@ impl Default for Options {
             contract: crate::sym::CONTRACT_NONE,
             sp_phase: None,
             known_library: None,
+            spare: None,
         }
     }
 }
@@ -16878,9 +16964,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let threads = jobs.min(todo.len().max(1));
     // (`queue_end`: when the current queue has to stop, see `ct_end` below.)
     let queue_end = std::sync::Mutex::new(opts.deadline);
-    let fair_share = || -> Option<Options> {
+    let share_until = |deadline: Option<Instant>| -> Option<Options> {
         use std::sync::atomic::Ordering::Relaxed;
-        let deadline = (*queue_end.lock().unwrap())?;
+        let deadline = deadline?;
         let left = queued.fetch_sub(1, Relaxed).max(1) as usize;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let share = remaining.checked_mul(threads as u32).map_or_else(
@@ -16893,6 +16979,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             ..fopts.clone()
         })
     };
+    let fair_share = || share_until(*queue_end.lock().unwrap());
     let progress = progress::Progress::open(opts.progress.as_deref());
     // (A routine written in assembly: compared with its text, which costs nothing.)
     let assembly = |env: &CEnv, fid: u32| {
@@ -17148,36 +17235,108 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let mut ats: Vec<Option<u32>> = (todo.iter().map(|_| None))
         .chain(more.iter().map(|c| Some(c.0)))
         .collect();
-    if opts.ct_spec.is_some() && !opts.ct.no_callees {
-        ct_hooks::ct_auto(prog, image, &env, &ct_opts, &mut outs, &mut fids, &mut ats);
-    }
-    // The later queue: every function still waiting, cheapest first, then their copies.
-    if !later.is_empty() {
-        crate::timing::mark("constant-time functions and callees");
-        *queue_end.lock().unwrap() = opts.deadline;
-        let waiting = |o: &FuncOutcome| matches!(&o.report.status, Status::Bounded(why) if why == NOT_STARTED);
-        let mut rest: Vec<u32> = (0..todo.len() as u32).filter(|&i| waiting(&outs[i as usize])).collect();
-        // (The callees settled with the marked functions are done: the log says so.)
-        for (o, &fid) in outs.iter().zip(&todo) {
-            if progress.on() && !marked(fid) && !waiting(o) {
-                progress.start(&o.report.name, o.report.addr);
-                progress.done(&o.report);
-            }
+    let waiting = |o: &FuncOutcome| matches!(&o.report.status, Status::Bounded(why) if why == NOT_STARTED);
+    let callee_checks = opts.ct_spec.is_some() && !opts.ct.no_callees;
+    if later.is_empty() {
+        if callee_checks {
+            ct_hooks::ct_auto(prog, image, &env, &ct_opts, &mut outs, &mut fids, &mut ats);
         }
-        let rest_set = rest.clone();
-        rest.sort_by_key(|&i| code_size(image, &env, todo[i as usize]));
-        queued.store(rest.len() as isize, std::sync::atomic::Ordering::Relaxed);
-        let done = run_jobs(&rest, opts.jobs, |i| {
-            let fid = todo[i as usize];
-            if progress.on() {
-                progress.start(&prog.funcs[fid as usize].name, env.func_addr[fid as usize].unwrap_or(0));
+    } else {
+        // The later queue: every function still waiting, cheapest first, then their copies.
+        // Its workers start now, on what the checks of callees leave idle (`Spare`), and
+        // have every thread once those are over.  A function they verify that the checks
+        // of callees settle as well keeps the result of those checks.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        let mut order: Vec<u32> = (0..todo.len() as u32).filter(|&i| waiting(&outs[i as usize])).collect();
+        order.sort_by_key(|&i| code_size(image, &env, todo[i as usize]));
+        queued.store(order.len() as isize, Relaxed);
+        let threads = jobs.min(order.len().max(1));
+        let spare = std::sync::Arc::new(Spare::new(threads));
+        let stage = Options {
+            spare: Some(spare.clone()),
+            ..ct_opts.clone()
+        };
+        let next = AtomicUsize::new(0);
+        // (`settled[i]`: the first part gave function `i` a result; `logged[i]`: the
+        // progress log has it.)
+        let flags = || -> Vec<AtomicBool> { todo.iter().map(|_| AtomicBool::new(false)).collect() };
+        let (settled, logged) = (flags(), flags());
+        let found: std::sync::Mutex<Vec<(u32, FuncOutcome)>> = std::sync::Mutex::new(Vec::new());
+        let worker = || {
+            loop {
+                spare.take();
+                // (Gives the worker back, also if the function's verification panics.)
+                struct Taken<'a>(&'a Spare);
+                impl Drop for Taken<'_> {
+                    fn drop(&mut self) {
+                        self.0.put();
+                    }
+                }
+                let _taken = Taken(&spare);
+                let Some(&i) = order.get(next.fetch_add(1, Relaxed)) else {
+                    break;
+                };
+                if settled[i as usize].load(Relaxed) {
+                    queued.fetch_sub(1, Relaxed);
+                    continue;
+                }
+                let fid = todo[i as usize];
+                logged[i as usize].store(true, Relaxed);
+                if progress.on() {
+                    progress.start(&prog.funcs[fid as usize].name, env.func_addr[fid as usize].unwrap_or(0));
+                }
+                let shared = share_until(opts.deadline);
+                let fopts = shared.as_ref().unwrap_or(&fopts);
+                let o = assembly(&env, fid).unwrap_or_else(|| attempt(&env, fid, fopts));
+                progress.done(&o.report);
+                found.lock().unwrap().push((i, o));
             }
-            let shared = fair_share();
-            let fopts = shared.as_ref().unwrap_or(&fopts);
-            let o = assembly(&env, fid).unwrap_or_else(|| attempt(&env, fid, fopts));
-            progress.done(&o.report);
-            o
+        };
+        let rest_set = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..threads)
+                .map(|k| {
+                    verification_thread(format!("cverif-worker-{}", k + 1), WORKER_STACK)
+                        .spawn_scoped(s, worker)
+                        .expect("spawn verification thread")
+                })
+                .collect();
+            // (The other functions get every worker when the first part ends, however it
+            // ends.)
+            struct Release<'a>(&'a Spare);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    self.0.release();
+                }
+            }
+            let first_part = Release(&spare);
+            if callee_checks {
+                ct_hooks::ct_auto(prog, image, &env, &stage, &mut outs, &mut fids, &mut ats);
+            }
+            crate::timing::mark("constant-time functions and callees");
+            *queue_end.lock().unwrap() = opts.deadline;
+            let rest_set: Vec<u32> = (0..todo.len() as u32).filter(|&i| waiting(&outs[i as usize])).collect();
+            // (The callees settled with the marked functions are done: the log says so.)
+            for (i, (o, &fid)) in outs.iter().zip(&todo).enumerate() {
+                if !marked(fid) && !waiting(o) {
+                    settled[i].store(true, Relaxed);
+                    if progress.on() && !logged[i].load(Relaxed) {
+                        progress.start(&o.report.name, o.report.addr);
+                        progress.done(&o.report);
+                    }
+                }
+            }
+            drop(first_part);
+            for h in workers {
+                if let Err(e) = h.join() {
+                    std::panic::resume_unwind(e);
+                }
+            }
+            rest_set
         });
+        let mut done = found.into_inner().unwrap();
+        done.retain(|(i, _)| waiting(&outs[*i as usize]));
+        done.sort_by_key(|d| d.0);
+        let (rest, done): (Vec<u32>, Vec<FuncOutcome>) = done.into_iter().unzip();
         for (&i, mut o) in rest.iter().zip(done) {
             settle_library(&mut o.report, &env);
             outs[i as usize] = o;
@@ -18281,6 +18440,46 @@ mod tests {
             // Every interface of a clone that fits none is tried.
             assert_eq!(tried.iter().filter(|t| t.0 == 2).count(), 4, "{jobs} threads");
         }
+    }
+
+    /// The other functions only take the workers that the checks of the first part leave
+    /// idle, and every worker once it is over.
+    #[test]
+    fn other_functions_take_the_workers_the_first_part_leaves_idle() {
+        use super::Spare;
+        let taken = |spare: &Spare| {
+            let mut n = 0;
+            while spare.idle(&spare.state()) {
+                spare.take();
+                n += 1;
+            }
+            for _ in 0..n {
+                spare.put();
+            }
+            n
+        };
+        let spare = Spare::new(4);
+        // (Between its rounds the first part keeps one worker.)
+        assert_eq!(taken(&spare), 3);
+        spare.begin(2);
+        assert_eq!(taken(&spare), 2);
+        spare.done();
+        assert_eq!(taken(&spare), 3);
+        spare.done();
+        // A round of more checks than workers leaves none, until its last ones.
+        spare.begin(9);
+        assert_eq!(taken(&spare), 0);
+        for _ in 0..7 {
+            spare.done();
+        }
+        assert_eq!(taken(&spare), 2);
+        spare.release();
+        assert_eq!(taken(&spare), 4);
+        // One thread: nothing else is started while the first part runs.
+        let one = Spare::new(1);
+        assert_eq!(taken(&one), 0);
+        one.release();
+        assert_eq!(taken(&one), 1);
     }
 
     #[test]

@@ -530,13 +530,21 @@ Callers can then use those proofs even if the deadline cuts the run short.
 Under `--timeout`, application functions start in order of increasing code size
 (or of the time the cache recorded for them), so the deadline cuts the most
 expensive work. Without `--timeout` the longest start first. With constant-time
-marks there are two queues. The first holds the marked functions. They, their
-copies and the checks of every function they give secrets to are finished
-before any other function starts. This first part gets at most half of the time
-left when it starts, and each check of a callee at most a quarter of what is
-left of that half. The second queue holds every other function and gets the
-rest, including what the first part did not use. The order of the report does
-not depend on the queues.
+marks there are two queues. The first holds the marked functions and their
+copies, and no other function starts before they are done. Then come the checks
+of every function they give secrets to, which are made in rounds. These checks
+have priority, but they do not hold the other workers back. A round ends with
+its slowest check, so the workers it leaves idle start the functions of the
+second queue, which holds every other function. A check never waits for a worker:
+when a round begins, the functions already started go on, and for that time
+more threads than `-j` run. With `-j 1` no other function starts before the
+checks are over.
+
+This first part gets at most half of the time left when it starts. Each check
+of a callee gets at most a quarter of what is left of that half. The second queue has
+every worker once the first part is over, and all the time that is left. A
+function it verified that the checks of callees also settled keeps the result
+of those checks. The order of the report does not depend on the queues.
 
 A function that `--timeout` left no time to start is `BOUNDED` with
 `time limit; not started: run deadline reached`, 0 paths and 0 ms, and the
