@@ -190,6 +190,9 @@ pub struct Parser<'a> {
     /// of a structure or union take those of their declaration; what is left when the next
     /// declaration starts has no type to go to (see `Parser::may_alias_left`).
     may_alias_pending: u32,
+    /// One of them was written `[[gnu::may_alias]]`: the standard syntax gives an attribute
+    /// to another part of the declaration than GNU's does (see `Program::may_alias_of`).
+    may_alias_std: bool,
     /// An attribute that lets the linker or other code see an object (`used`, `section`,
     /// `retain`, `alias`, ...) seen in the current declaration (see `Program::pinned`).
     pinned_seen: bool,
@@ -767,6 +770,7 @@ pub(crate) fn parse_unit_decls(
         auto_fill,
         uninit_seen: false,
         may_alias_pending: 0,
+        may_alias_std: false,
         pinned_seen: false,
         member_packed: false,
         alias_seen: false,
@@ -1334,7 +1338,9 @@ impl<'a> Parser<'a> {
                 (Some("gnu"), _) => {
                     // As inside `__attribute__((...))`.
                     self.pos = name_at;
+                    let before = self.may_alias_pending;
                     self.gnu_attr(packed, &format!("[[{spelled}]]"), vector.as_deref_mut())?;
+                    self.may_alias_std |= self.may_alias_pending > before;
                 }
                 (
                     Some("clang"),
@@ -1549,6 +1555,7 @@ impl<'a> Parser<'a> {
     /// object, a member, a parameter, in a type name): which accesses it covers is not
     /// tracked, so every access of the program is taken to alias any other.
     fn may_alias_left(&mut self) {
+        self.may_alias_std = false;
         if std::mem::take(&mut self.may_alias_pending) > 0 {
             self.prog.may_alias_untracked = true;
         }
@@ -2723,7 +2730,7 @@ impl<'a> Parser<'a> {
         if std::mem::take(&mut self.may_alias_pending) == 0 || self.unmodelled_typedefs.contains_key(&ty) {
             return Ok(ty);
         }
-        Ok(self.prog.may_alias_of(ty))
+        Ok(self.prog.may_alias_of(ty, std::mem::take(&mut self.may_alias_std)))
     }
 
     fn typedef_aligned(&mut self, d: &Declarator) -> Res<TypeId> {

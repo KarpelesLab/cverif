@@ -3884,7 +3884,21 @@ fn through_may_alias(p: &Program, x: &Access, gcc: bool) -> bool {
         Some(off) => p.aliases_all_within(x.base, (off, off.saturating_add(x.size.max(1))), gcc),
         None => p.aliases_all_for(x.base, gcc),
     };
-    base || p.aliases_all_for(x.refty, gcc)
+    // (A member of a marked scalar type in an ordinary structure is reached by that
+    // structure's path: `access_class` makes it a member of character type.)
+    base || (record_of(p, x.base).is_none() && p.aliases_all_for(x.refty, gcc))
+}
+
+/// `class` of the type `t` of an lvalue an access is made through: a scalar or pointer
+/// type declared `may_alias` is a character type there (what the attribute means).  As a
+/// member's type in the walks below it keeps the class of the type it is a variant of,
+/// which is what a pointer to that plain type may point to.
+fn access_class(p: &Program, t: TypeId) -> Class {
+    if p.may_alias && p.char_like(t) {
+        Class::Char
+    } else {
+        class(p, t)
+    }
 }
 
 /// The access `x` as GCC's alias sets see it: a GNU vector has the alias set of its lanes,
@@ -3920,7 +3934,7 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access, gcc: bool) -> bool {
     } else {
         (x, y)
     };
-    let (rx, ry) = (class(p, x.refty), class(p, y.refty));
+    let (rx, ry) = (access_class(p, x.refty), access_class(p, y.refty));
     // Members of two structure types neither of which is part of the other: GCC tells them
     // apart by the structure types alone, whatever the type of the members (a `uint8_t`
     // member included).
@@ -4134,7 +4148,7 @@ fn may_hold(p: &Program, obj: TypeId, lv: TypeId) -> bool {
 fn lvalues_may_alias(p: &Program, x: &Access, y: &Access, gcc: bool) -> bool {
     // (A GNU vector, which ISO C does not know: GCC's lanes, see `vector_as_lanes`.)
     let lane = |t: TypeId| p.vector_lane(t).filter(|_| gcc && p.may_alias).unwrap_or(t);
-    let (rx, ry) = (class(p, lane(x.refty)), class(p, lane(y.refty)));
+    let (rx, ry) = (access_class(p, lane(x.refty)), access_class(p, lane(y.refty)));
     // (Whatever the compilers' reading lets overlap does here too: unions, related types.)
     types_may_alias(p, x, y, gcc)
         || rx == Class::Char

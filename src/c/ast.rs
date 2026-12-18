@@ -851,6 +851,11 @@ pub struct Program {
     /// a variant of (never qualified), and back.
     may_alias_base: HashMap<TypeId, TypeId>,
     may_alias_variants: HashMap<TypeId, TypeId>,
+    /// The variants a typedef made of a structure or union type itself (not of an array of
+    /// them), by the type: clang follows such a typedef, GCC ignores the attribute there
+    /// (`ignoring attributes applied to 'struct s' after definition`).  And their ids.
+    may_alias_record_variants: HashMap<TypeId, TypeId>,
+    may_alias_clang_only: std::collections::HashSet<TypeId>,
     /// Structures and unions defined with the attribute `may_alias`.
     may_alias_records: std::collections::HashSet<u32>,
     /// Translation units, in the order they were parsed: the path of each main file.
@@ -1350,43 +1355,70 @@ impl Program {
             .unwrap_or(t)
     }
 
-    /// The type a typedef with the attribute `may_alias` names, for the type `t` it
+    /// The type a declaration with the attribute `may_alias` gives, for the type `t` it
     /// declares: a distinct id with the same structure (as the qualified variants), which
     /// [`Program::unqual`] turns back into `t`, so values, conversions and layout are those
-    /// of `t`; only lvalues and pointees carry it.  Where the attribute is written does not
-    /// tell whether it belongs to a pointer or to what it points to, so both are marked, and
-    /// the elements of an array are.  A function type cannot carry it: the program then
-    /// counts as using `may_alias` everywhere.
-    pub(crate) fn may_alias_of(&mut self, t: TypeId) -> TypeId {
+    /// of `t`; only lvalues and pointees carry it.
+    ///
+    /// GCC and clang both give the attribute to the declared type alone: a typedef of a
+    /// pointer type marks the pointer, not what it points to.  An array is marked through
+    /// its elements.  A typedef of a structure or union type is clang's alone (see
+    /// `may_alias_clang_only`); an array of them is both compilers'.  A function type is
+    /// never accessed as an object: the attribute changes nothing there.
+    ///
+    /// `deep`: where the attribute is written does not tell which type it belongs to (the
+    /// standard attribute syntax, `[[gnu::may_alias]]`): a pointer and what it points to
+    /// are both marked, for both compilers, and a function type makes the program count as
+    /// using `may_alias` everywhere.
+    pub(crate) fn may_alias_of(&mut self, t: TypeId, deep: bool) -> TypeId {
+        self.may_alias_variant(t, deep, false)
+    }
+
+    fn may_alias_variant(&mut self, t: TypeId, deep: bool, element: bool) -> TypeId {
         self.may_alias = true;
         // (An array is qualified through its elements: they carry the mark the same way.)
         if let Type::Array(e, n) = self.ty(t).clone() {
-            let e = self.may_alias_of(e);
+            let e = self.may_alias_variant(e, deep, true);
             return self.intern(Type::Array(e, n));
         }
-        let base = self.unqual_cv(t);
+        let mut base = self.unqual_cv(t);
+        let both = deep || element;
         if self.may_alias_base.contains_key(&base) {
-            return t;
+            if !(both && self.may_alias_clang_only.contains(&base)) {
+                return t;
+            }
+            // (clang's variant of a structure, now marked for GCC too.)
+            base = self.may_alias_base[&base];
         }
         let base = match self.ty(base).clone() {
             Type::Void => return t,
             Type::Func(_) => {
-                self.may_alias_untracked = true;
+                self.may_alias_untracked |= deep;
                 return t;
             }
-            Type::Ptr(e) => {
-                let e = self.may_alias_of(e);
+            Type::Ptr(e) if deep => {
+                let e = self.may_alias_variant(e, deep, false);
                 self.intern(Type::Ptr(e))
             }
             _ => base,
         };
-        let mut v = match self.may_alias_variants.get(&base) {
+        let clang_only = !both && matches!(self.ty(base), Type::Record(_));
+        let known = match clang_only {
+            true => self.may_alias_record_variants.get(&base),
+            false => self.may_alias_variants.get(&base),
+        };
+        let mut v = match known {
             Some(&v) => v,
             None => {
                 let id = self.types.len() as TypeId;
                 self.types.push(self.ty(base).clone());
                 self.may_alias_base.insert(id, base);
-                self.may_alias_variants.insert(base, id);
+                if clang_only {
+                    self.may_alias_record_variants.insert(base, id);
+                    self.may_alias_clang_only.insert(id);
+                } else {
+                    self.may_alias_variants.insert(base, id);
+                }
                 id
             }
         };
@@ -1444,9 +1476,14 @@ impl Program {
     /// May an access through an lvalue of type `t`, or along a path that starts at an object
     /// of type `t`, alias an access of any type (GCC's `may_alias`: such an lvalue is treated
     /// as one of character type, C11 6.5p7)?  So for a type declared `may_alias`, a structure
-    /// or union defined with the attribute, and an array or a structure that holds one at
-    /// any depth (the access may then go through that member).  A GNU vector counts too:
-    /// clang gives an access to a vector, or to one of its lanes, no type at all.
+    /// or union defined with the attribute, and an array or a structure that holds one of
+    /// those structures or an array of marked elements at any depth (the access may then go
+    /// through that member).  A GNU vector counts too: clang gives an access to a vector, or
+    /// to one of its lanes, no type at all.
+    ///
+    /// A member that itself has a marked scalar or pointer type does not make its structure
+    /// count: both compilers reach it by the structure's path, as they do a member of
+    /// character type (see [`Program::char_like`]).
     ///
     /// This is what either compiler takes to alias everything; see
     /// [`Program::aliases_all_for`] for GCC's reading alone.
@@ -1455,15 +1492,32 @@ impl Program {
     }
 
     /// [`Program::aliases_all`], for accesses made in code GCC is known to have built with
-    /// strict aliasing where `gcc`: a GNU vector does not count there (GCC gives it the
-    /// alias set of its lanes, see [`Program::vector_lane`]).
+    /// strict aliasing where `gcc`.  These do not count there: a GNU vector (GCC gives it
+    /// the alias set of its lanes, see [`Program::vector_lane`]), a typedef of a structure
+    /// or union type (GCC ignores the attribute), and a member that is an array of marked
+    /// scalars (reached by the structure's path).
     pub(crate) fn aliases_all_for(&self, t: TypeId, gcc: bool) -> bool {
         self.may_alias && (self.may_alias_untracked || self.aliases_all_at(t, gcc, 0))
     }
 
+    /// Is `t` a scalar or pointer type declared `may_alias`: as a member of a structure
+    /// reached through that structure, it is accessed like a member of character type.
+    pub(crate) fn char_like(&self, t: TypeId) -> bool {
+        let t = self.unqual_cv(t);
+        self.may_alias_base.contains_key(&t) && !matches!(self.ty(t), Type::Record(_))
+    }
+
+    /// Does the member type `t` leave its structure an ordinary one (see `aliases_all`)?
+    fn char_like_member(&self, mut t: TypeId, gcc: bool) -> bool {
+        while gcc && let Type::Array(e, _) = self.ty(self.unqual_cv(t)) {
+            t = *e;
+        }
+        self.char_like(t)
+    }
+
     fn aliases_all_at(&self, t: TypeId, gcc: bool, depth: u32) -> bool {
         let t = self.unqual_cv(t);
-        if self.may_alias_base.contains_key(&t) {
+        if self.may_alias_base.contains_key(&t) && !(gcc && self.may_alias_clang_only.contains(&t)) {
             return true;
         }
         match self.ty(t) {
@@ -1472,7 +1526,8 @@ impl Program {
             Type::Record(r) => {
                 self.may_alias_records.contains(r)
                     || depth >= 16
-                    || (self.records[*r as usize].fields.iter()).any(|f| self.aliases_all_at(f.ty, gcc, depth + 1))
+                    || (self.records[*r as usize].fields.iter())
+                        .any(|f| !self.char_like_member(f.ty, gcc) && self.aliases_all_at(f.ty, gcc, depth + 1))
             }
             _ => false,
         }
@@ -1492,10 +1547,14 @@ impl Program {
             return self.aliases_all_at(t, gcc, depth);
         };
         let rec = &self.records[*r as usize];
-        if self.may_alias_base.contains_key(&t) || rec.vector || self.may_alias_records.contains(r) || depth >= 16 {
+        let marked = self.may_alias_base.contains_key(&t) && !(gcc && self.may_alias_clang_only.contains(&t));
+        if marked || rec.vector || self.may_alias_records.contains(r) || depth >= 16 {
             return self.aliases_all_at(t, gcc, depth);
         }
         rec.fields.iter().any(|f| {
+            if self.char_like_member(f.ty, gcc) {
+                return false;
+            }
             // (A bit-field's place is counted in another way: it covers anything.)
             if f.bits.is_some() {
                 return self.aliases_all_at(f.ty, gcc, depth + 1);
@@ -1526,9 +1585,12 @@ impl Program {
         }
     }
 
-    /// What the cache key says of `may_alias`: the variants and the records, in order.
-    pub(crate) fn may_alias_key(&self) -> (bool, Vec<(TypeId, TypeId)>, Vec<u32>) {
-        let mut variants: Vec<_> = self.may_alias_base.iter().map(|(&v, &b)| (v, b)).collect();
+    /// What the cache key says of `may_alias`: the variants (with whether clang alone
+    /// follows each) and the records, in order.
+    pub(crate) fn may_alias_key(&self) -> (bool, Vec<(TypeId, TypeId, bool)>, Vec<u32>) {
+        let mut variants: Vec<_> = (self.may_alias_base.iter())
+            .map(|(&v, &b)| (v, b, self.may_alias_clang_only.contains(&v)))
+            .collect();
         variants.sort_unstable();
         let mut records: Vec<_> = self.may_alias_records.iter().copied().collect();
         records.sort_unstable();
