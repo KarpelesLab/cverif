@@ -15,10 +15,15 @@ types, calling conventions, overflow assumptions and source constructs.
 - **Loops.** What is proved by induction, and which loop shapes are explored to a
   bound instead, is in [Loops and recursion](how-it-works.md#loops-and-recursion).
   The loops of inlined calls that are looked at grow with the loops of the binary
-  (three calls per loop, at least 24), and the cut points with the loops of the
-  source (two per loop, at least 96); a function left `BOUNDED` where either
-  limit was reached says `induction loop-limit`. A function that runs through more than about 160
-  loops in a row is not proved.
+  (three calls per loop, at least 24), the cut points with the loops of the
+  source (two per loop, at least 96), the rounds of an attempt likewise (one per
+  three loops, at least 60), and the branch decisions of a path explored round a
+  loop with the branches of the source (one each, 32 more, at least 160).
+  A function left `BOUNDED` where one of these limits was reached says
+  `induction loop-limit` with the limit and its value. Hundreds of loops in a row
+  are proved, in time that grows faster than their number (400 polling loops:
+  about 7 s). A loop whose every round runs through more than about a hundred
+  tests of a function the binary has inline is not.
 - **Pointer arithmetic.** The source is assumed not to step outside an object:
   a pointer plus an unsigned count does not wrap around the address space, a
   count that is a variable (`str + len`) is at most `PTRDIFF_MAX` bytes, since

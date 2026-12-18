@@ -1430,13 +1430,26 @@ A helper with a loop that the binary has inline at many places (a polling
 loop after every write to a peripheral) is one loop per call, and each call
 gets cut points of its own. How many calls are followed depends on the
 binary: three per loop of the machine code (a loop may be three calls deep),
-and at least 24. An attempt has at most two cut points per loop of the
-source, and at least 96. These limits bound the work, not what is trusted:
-every cut point is proved as it is. A function that needs more stays
+and at least 24. Where the binary's control flow cannot be read (a `switch`
+compiled to a jump through a register, or more than 4096 instructions), its
+loops are counted from the branches that go backwards. An attempt has at
+most two cut points per loop of the source, and at least 96. A path steered
+round a loop to choose cut points makes at most one branch decision per
+branch of the source, one more per branch inside the loop for each round it
+is to go, and 32 more; at least 160. An attempt adds the cut points of about
+ten loops per round and has at most one round per three loops of the source,
+and at least 60. So a function that runs through 200, 400 or 600 such loops
+in a row is proved. These limits bound the work, not what is
+trusted: every cut point is proved as it is. A function that needs more stays
 `BOUNDED` with `induction loop-limit`, and the detail names the limit reached
-before the failure of the attempt. A path explored to choose cut points makes
-at most 160 branch decisions, so a function that runs through more loops than
-that in a row is not proved (`no-looping-path`).
+and its value before the failure of the attempt. The branches of a function
+called inside a loop are not counted: a loop whose round runs through more
+than about a hundred tests of an inlined callee reports the limit on branch
+decisions. A path steered round every loop in turn is tried only where it
+fits in that limit, so with many loops the cut points come from the paths
+round one loop each. Time grows faster than the number of loops: on one
+machine 140 calls took 1.3 s, 200 calls 2 s, 400 calls 7 s and 1000 calls
+51 s.
 
 Loops unrolled with a remainder are proved too
 (clang's unroll-by-N with the remainder after the loop, gcc
