@@ -90,9 +90,11 @@ types, calling conventions, overflow assumptions and source constructs.
   overlap what GCC's alias set of the union lets it: an object of the type of
   a member the union holds. cverif still takes a little more to alias than GCC
   there (a whole union assigned, two structure types one of which holds the
-  other), and an array of a typedef of a character type counts as an array of
-  `char` once an array of `char` of the same length is declared anywhere in
-  the program. A correct binary that relies on the difference is a `MISMATCH`.
+  other), and a correct binary that relies on the difference is a `MISMATCH`.
+- A structure or union with a member that is an array of `char`,
+  `signed char` or `unsigned char` (written so: `uint8_t b[8]` is not one) is
+  read as GCC reads it in units GCC built: its type tells its members apart
+  from nothing. `typeof(char)` as the element type is not recognised as one.
 - GCC is known to have built a unit from its debug records or from
   `--compiler gcc-X.Y.Z`, not from `--options`. Without either, a GCC binary
   that keeps a value across a vector or union access of another type is a

@@ -916,3 +916,66 @@ fn an_access_through_a_union_aliases_what_its_compiler_says() {
         );
     }
 }
+
+const CHAR_ARRAYS: &str = r#"
+#ifdef FOLDED
+#define AGAIN(x, v) (v)
+#else
+#define AGAIN(x, v) (x)
+#endif
+typedef unsigned char u8;
+typedef char name_t[4];
+struct name { char c[4]; long z; };
+struct padded { unsigned char pad[4]; char c; long z; };
+struct named { name_t n; long z; };
+struct wrap { struct name in; long w; };
+struct flag { char c; long z; };
+struct one { long m; };
+struct octets { u8 pad[4]; char c; long z; };
+struct points { char (*c)[4]; char k; long z; };
+
+/* A structure that holds an array of char: GCC reads the first object again. */
+long element(struct name *u, int *p) { *p = 1; u->c[0] = 0; return AGAIN(*p, 1); }
+long beside_array(struct padded *u, int *p) { *p = 1; u->c = 0; return AGAIN(*p, 1); }
+long other_structure(struct name *u, struct one *p) { p->m = 1; u->z = 0; return AGAIN(p->m, 1); }
+long array_typedef(struct named *u, struct one *p) { p->m = 1; u->z = 0; return AGAIN(p->m, 1); }
+long held(struct wrap *u, struct flag *p) { u->w = 1; p->c = 0; return AGAIN(u->w, 1); }
+long character(struct name *u, struct flag *p) { u->z = 1; p->c = 0; return AGAIN(u->z, 1); }
+
+/* No array of char itself: an array of a typedef of one, a pointer to an array, a
+   member of another type.  GCC keeps the value. */
+long octet_array(struct octets *u, int *p) { *p = 1; u->c = 0; return *p; }
+long array_pointer(struct points *u, int *p) { *p = 1; u->k = 0; return *p; }
+long plain_member(struct flag *u, int *p) { *p = 1; u->c = 0; return *p; }
+long other_type(struct name *u, int *p) { *p = 1; u->z = 0; return *p; }
+"#;
+
+const CHAR_ARRAY: &[&str] = &[
+    "element",
+    "beside_array",
+    "other_structure",
+    "array_typedef",
+    "held",
+    "character",
+];
+const NO_CHAR_ARRAY: &[&str] = &["octet_array", "array_pointer", "plain_member", "other_type"];
+
+/// GCC gives a structure that holds an array of `char`, `signed char` or `unsigned char`
+/// (written so, not through a typedef of the element type) the alias set of a character
+/// type: the structure's type then tells its members apart from nothing, and GCC reads an
+/// `int` again after a store to a `char` member of it, or a `long` member of another
+/// structure after a store to its own.  A binary that keeps the value was proved as GCC's
+/// own rule; it is rejected.  A structure with no such array is read as before.
+#[test]
+fn a_structure_with_a_char_array_tells_nothing_apart_for_gcc() {
+    let src = write("char-arrays.c", CHAR_ARRAYS);
+    let Some(good) = compile(GCC, &[&src], "char-arrays-gcc", &[]) else {
+        return;
+    };
+    let r = check(&good, &[&src]);
+    expect(&r, CHAR_ARRAY, true, "GCC, built as written");
+    expect(&r, NO_CHAR_ARRAY, true, "GCC, built as written");
+    let folded = compile(GCC, &[&src], "char-arrays-gcc-folded", &["-DFOLDED"]).unwrap();
+    let r = check(&folded, &[&src]);
+    expect(&r, CHAR_ARRAY, false, "GCC, an object not read again");
+}

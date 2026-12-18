@@ -858,11 +858,10 @@ pub struct Program {
     may_alias_clang_only: std::collections::HashSet<TypeId>,
     /// Structures and unions defined with the attribute `may_alias`.
     may_alias_records: std::collections::HashSet<u32>,
-    /// Array types declared with a character type written by its keywords as the element
-    /// type (`char b[8]`, `unsigned char b[8]`; not `uint8_t b[8]`, whose element type is a
-    /// typedef's): see [`Program::typeless`].  An array type has one id however it is
-    /// written, so a typedef's array of the same length counts once the other is declared.
-    pub(crate) typeless_arrays: std::collections::BTreeSet<TypeId>,
+    /// Structures and unions with a member declared as an array of a character type written
+    /// by its keywords (`char b[8]`, `unsigned char b[8]`, a typedef of such an array; not
+    /// `uint8_t b[8]`, whose element type is a typedef's): see [`Program::typeless`].
+    pub(crate) typeless_records: std::collections::BTreeSet<u32>,
     /// Translation units, in the order they were parsed: the path of each main file.
     pub units: Vec<String>,
     /// For each translation unit, whether its floating-point expressions may be contracted
@@ -1593,7 +1592,7 @@ impl Program {
     /// itself (not a typedef of one), and for every array, structure and union that holds
     /// such an array: an access GCC reads with the alias set of such a structure or union
     /// conflicts with an access of any type.  (A member of character type that is no array
-    /// does not make its structure one.)
+    /// does not make its structure one.)  Known for structures and unions, by their members.
     pub(crate) fn typeless(&self, t: TypeId) -> bool {
         self.typeless_at(t, 0)
     }
@@ -1601,9 +1600,10 @@ impl Program {
     fn typeless_at(&self, t: TypeId, depth: u32) -> bool {
         let t = self.unqual(t);
         match self.ty(t) {
-            Type::Array(e, _) => self.typeless_arrays.contains(&t) || self.typeless_at(*e, depth),
+            Type::Array(e, _) => self.typeless_at(*e, depth),
             Type::Record(r) => {
                 depth >= 16
+                    || self.typeless_records.contains(r)
                     || (self.records[*r as usize].fields.iter())
                         .any(|f| f.bits.is_none() && self.typeless_at(f.ty, depth + 1))
             }

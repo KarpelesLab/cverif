@@ -379,6 +379,14 @@ work out at which place, so cverif assumes none. What stays is what pointer
 arithmetic gives: the bytes from the pointer to the end of the access lie in
 one object, so `s->u.f` at offset 4 does not change a 4-byte object.
 
+GCC gives a structure that holds such an array of `char` the alias set of a
+character type as well. The structure types then tell nothing apart: in units
+GCC is known to have built, a store to a member of character type of such a
+structure may change an object of any type, and a member of it and a member
+of an unrelated structure overlap whenever their own types allow. The types of
+the two lvalues still count (`long` against `int`), and so do the places of
+two members of one structure.
+
 Whether GCC is known to have built a unit comes from the unit's debug records
 (`DW_AT_producer`) or from `--compiler gcc-X.Y.Z`. `--options` alone gives the
 options, not the compiler: an object built without `-g` and verified with

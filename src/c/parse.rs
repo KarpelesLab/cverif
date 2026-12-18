@@ -197,8 +197,14 @@ pub struct Parser<'a> {
     may_alias_std: bool,
     /// The specifiers parsed last name a character type by its keywords (`char`,
     /// `signed char`, `unsigned char`), not through a typedef: an array of it declared next
-    /// is one of `Program::typeless_arrays`.
+    /// is what GCC gives the alias set of a character type (see `Program::typeless`).
     char_spelled: bool,
+    /// A declarator made such an array since the last specifiers were parsed.
+    made_typeless: bool,
+    /// The specifiers parsed last name a typedef of such an array (`typeless_typedefs`).
+    spec_typeless: bool,
+    /// The typedefs that declare such an array, by name.
+    typeless_typedefs: std::collections::HashSet<Rc<str>>,
     /// How many times the type of an expression lost the `may_alias` variant it had: the
     /// compilers keep it on values (`typeof(+x)`, `typeof((T)x)`, `typeof(f())`), where
     /// the model's values have the plain type (see `Parser::typeof_expr`).
@@ -782,6 +788,9 @@ pub(crate) fn parse_unit_decls(
         may_alias_pending: 0,
         may_alias_std: false,
         char_spelled: false,
+        made_typeless: false,
+        spec_typeless: false,
+        typeless_typedefs: std::collections::HashSet::new(),
         may_alias_lost: 0,
         pinned_seen: false,
         member_packed: false,
@@ -1379,6 +1388,7 @@ impl<'a> Parser<'a> {
         let (mut n_long, mut n_short, mut signed, mut unsigned, mut n_int, mut n_char) = (0, 0, false, false, 0, 0);
         let mut other: Option<&'static str> = None;
         let mut vector = 0;
+        let mut typeless_typedef = false;
         loop {
             self.attrs_with_vector(Some(&mut vector))?;
             let Some(id) = self.tok().ident().cloned() else {
@@ -1484,6 +1494,7 @@ impl<'a> Parser<'a> {
                             if let Some(why) = self.unmodelled_typedefs.get(t) {
                                 return err(self.loc(), format!("{why} (typedef '{id}')"));
                             }
+                            typeless_typedef = self.typeless_typedefs.contains(&id);
                             base = Some(*t)
                         }
                         _ => break,
@@ -1493,6 +1504,8 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         self.char_spelled = base.is_none() && other.is_none() && n_char > 0;
+        self.made_typeless = false;
+        self.spec_typeless = typeless_typedef;
         let ty = if let Some(b) = base {
             b
         } else if let Some(o) = other {
@@ -1691,6 +1704,8 @@ impl<'a> Parser<'a> {
         let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>, u32, u8, bool)> = Vec::new();
         let mut rec_aligned = std::mem::take(&mut self.aligned);
         let rec_may_alias = std::mem::take(&mut self.may_alias_pending);
+        // (A member that is an array of `char`: see `Program::typeless`.)
+        let mut typeless = false;
         // (`cverif_public` on a member: see `Field::public`.)
         let outer_marks = std::mem::take(&mut self.secret_seen);
         while !self.eat("}") {
@@ -1717,6 +1732,7 @@ impl<'a> Parser<'a> {
             let base_marks = self.secret_seen;
             let base_packed = self.member_packed;
             let base_may_alias = self.may_alias_pending;
+            let base_typeless = self.spec_typeless;
             loop {
                 self.may_alias_pending = base_may_alias;
                 self.secret_seen = base_marks;
@@ -1725,9 +1741,18 @@ impl<'a> Parser<'a> {
                     None
                 } else {
                     self.in_fields += 1;
+                    self.made_typeless = false;
                     let d = self.declarator(base);
                     self.in_fields -= 1;
-                    Some(d?)
+                    let made = self.made_typeless || base_typeless;
+                    let d = d?;
+                    // (The member is the array itself, not a pointer to one.)
+                    let mut elem = d.ty;
+                    while let Type::Array(e, _) = self.prog.ty(self.prog.unqual(elem)) {
+                        elem = *e;
+                    }
+                    typeless |= made && elem != d.ty && matches!(self.prog.unqual(elem), UCHAR | SCHAR);
+                    Some(d)
                 };
                 let (name, mut fty) = match d {
                     Some(d) => (d.name, d.ty),
@@ -1765,6 +1790,9 @@ impl<'a> Parser<'a> {
         packed |= self.attrs()?;
         if rec_may_alias + std::mem::take(&mut self.may_alias_pending) > 0 {
             self.prog.set_record_may_alias(idx);
+        }
+        if typeless {
+            self.prog.typeless_records.insert(idx);
         }
         rec_aligned = rec_aligned.max(self.aligned);
         // Layout as GCC does it for the ARM EABI.  `bits` is the next free bit.
@@ -2487,11 +2515,10 @@ impl<'a> Parser<'a> {
             if self.vla_dim.is_some() && !outer_vla && !had {
                 return err(self.loc(), "an array of variable-length arrays is not modelled");
             }
-            let array = self.prog.intern(Type::Array(elem, n));
             if char_spelled && matches!(self.prog.unqual(elem), UCHAR | SCHAR) {
-                self.prog.typeless_arrays.insert(array);
+                self.made_typeless = true;
             }
-            return Ok(array);
+            return Ok(self.prog.intern(Type::Array(elem, n)));
         }
         Ok(ty)
     }
@@ -2597,6 +2624,9 @@ impl<'a> Parser<'a> {
                 );
             };
             if spec.typedef {
+                if self.made_typeless || self.spec_typeless {
+                    self.typeless_typedefs.insert(name.clone());
+                }
                 let ty = self.typedef_type(&d)?;
                 if !self.unmodelled_typedefs.contains_key(&ty) {
                     self.prog.typedefs.entry(name.clone()).or_default().insert(ty);
@@ -4185,6 +4215,9 @@ impl<'a> Parser<'a> {
                 }
             }
             if spec.typedef {
+                if self.made_typeless || self.spec_typeless {
+                    self.typeless_typedefs.insert(name.clone());
+                }
                 let ty = self.typedef_type(&d)?;
                 self.declare(name, Sym::Typedef(ty));
             } else if let Type::Func(ft) = self.prog.ty(d.ty).clone()

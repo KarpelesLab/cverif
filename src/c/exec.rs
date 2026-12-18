@@ -3980,9 +3980,23 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access, gcc: bool) -> bool {
             && plain(x)
             && plain(y))
         .then_some(0);
+        // A structure that holds an array of `char` has, for GCC, the alias set of a
+        // character type (`Program::typeless`): the structure types then tell nothing
+        // apart, and only the types of the two lvalues do.
+        if gcc
+            && (p.typeless(x.base) || p.typeless(y.base))
+            && !record_access_may_overlap(p, (a, x), (b, y), None)
+            && !record_access_may_overlap(p, (b, y), (a, x), None)
+        {
+            return rx == ry || [rx, ry].iter().any(|c| matches!(c, Class::Char | Class::Other));
+        }
         return record_access_may_overlap(p, (a, x), (b, y), at) || record_access_may_overlap(p, (b, y), (a, x), at);
     }
     if rx == Class::Other || ry == Class::Other {
+        return true;
+    }
+    // (And a member of character type of such a structure may be any object.)
+    if gcc && ((rx == Class::Char && p.typeless(x.base)) || (ry == Class::Char && p.typeless(y.base))) {
         return true;
     }
     // A member accessed through a structure (`p->c`) implies an object of that structure type,
@@ -7690,6 +7704,9 @@ impl<'a> CExec<'a> {
                             && let Some(osize) = p.size_of(ty)
                             && !may_contain(p, ty, p.unqual(e.ty))
                             && !may_contain(p, e.ty, p.unqual(ty))
+                            // (GCC tells a structure that holds an array of `char` from
+                            // nothing by its type, see `Program::typeless`.)
+                            && !(gcc && (p.typeless(ty) || p.typeless(e.ty)))
                         {
                             // Structures of unrelated types are distinct objects.  Not so
                             // by the letter of the standard: allocated storage may be reused

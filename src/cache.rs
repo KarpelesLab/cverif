@@ -618,7 +618,7 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
     // Its types, and what is declared about functions by name.
     d.debug(&(&prog.types, &prog.records, prog.int_enums, prog.may_alias));
     d.debug(&prog.may_alias_key());
-    d.debug(&prog.typeless_arrays);
+    d.debug(&prog.typeless_records);
     // Whether each unit's floating-point expressions may be contracted.
     d.debug(&(&prog.unit_fp_contract, &prog.unit_fp_contract_guessed));
     // Whether each unit's signed overflow wraps, whether any was built without strict
