@@ -3703,6 +3703,34 @@ fn match_value(
     }
 }
 
+/// A supervisor call without a `memory` clobber is given `want`, a pointer into a local whose
+/// place in the binary's frame is not known yet: say so and stop.
+///
+/// Such a statement declares that it reads and writes no memory, so the compiler may leave
+/// the local unstored at the instruction (GCC does) and use its old value after it.  The
+/// source then records no contents for the handler to see, and nothing ties the local to a
+/// stack slot.  A local placed by an earlier call or by a statement with the clobber is
+/// compared as any pointer is.
+fn unplaced_without_clobber(ctx: &mut Ctx, cx: &CExec, esc: &Escapes, ev: &Event, want: T, what: &str) -> R<()> {
+    // (not on a path run only to see where it goes, which compares nothing)
+    if ev.asm != Some(false) || ctx.no_compare || ctx.tm.width(want) != 32 {
+        return Ok(());
+    }
+    let Some((base, _)) = ctx.private_split(want) else {
+        return Ok(());
+    };
+    if esc.map.contains_key(&base) || esc.dynamic.contains_key(&base) {
+        return Ok(());
+    }
+    let Some((_, _, name)) = cx.local_shapes.get(&base) else {
+        return Ok(());
+    };
+    let name = name.trim_start_matches('&');
+    Err(Stop::Unsupported(format!(
+        "{what}: the address of local {name} is passed by a statement without a \"memory\" clobber, which declares that the handler neither reads nor writes the local"
+    )))
+}
+
 /// Places in the frame (offsets from the entry stack pointer) that the binary's value `b` is
 /// computed from: `SP0 + d` itself, or the low bits of it (`SP0[7:0] + d`, the low byte of
 /// such an address).  Candidates only: whoever uses one checks it.
@@ -7589,6 +7617,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         esc.sp = Some(m.regs[13]);
                         for (&(want, _), &r) in ev.args.iter().zip(&svc_in) {
                             let what = format!("register r{r} handed to `{name}` (event #{})", k + 1);
+                            unplaced_without_clobber(ctx, &cx, &esc, ev, want, &what)?;
                             match_value(ctx, job, &cx, &mut esc, ev, (want, m.regs[r as usize]), &what)?;
                         }
                         None

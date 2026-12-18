@@ -215,12 +215,28 @@ compiler emits for the fence builtins. In `--compare` mode, where no source says
 registers a supervisor call uses, an `svc` is compared like a call to an external function.
 
 For a supervisor call with a memory clobber, an input in `r0`–`r3` or
-`r12` can point into a local object. The verifier matches the address
-to a live stack slot and checks the initialized bytes of the whole
-object at the call. The handler can change those bytes, so a later
+`r12` can point into a local object, as a system call wrapper passes a
+buffer. The verifier matches the address to a live stack slot and
+checks the initialized bytes of the whole object at the call, also for
+a pointer to one element or member; padding and bytes the source never
+wrote are not compared. The handler can change those bytes, so a later
 read must account for the new contents. For instance, if the input
 points to a two-word array initialized with `{x, 7}`, returning `7`
-after the call can differ from returning the second word.
+after the call can differ from returning the second word. The local
+stays reachable: every later call and every later statement with a
+memory clobber is checked the same way, whether or not it is given the
+pointer.
+
+Without a memory clobber the statement declares that the handler reads
+and writes no memory, and the compilers take it at its word: GCC does
+not store the local before the instruction and uses its old value after
+it. Nothing then ties the local to a stack slot, and the function is
+`UNSUPPORTED` with a message that names the local and the missing
+clobber. Add `"memory"` to the clobbers of a statement whose handler
+uses the pointer. A local that an earlier call or statement was given
+is already matched with its slot; the statement is then compared as
+declared, as it is for a pointer to a static object: the binary may
+keep the object's value in a register across it.
 
 ## Functions written in assembly
 

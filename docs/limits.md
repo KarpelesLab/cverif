@@ -83,6 +83,9 @@ types, calling conventions, overflow assumptions and source constructs.
   instructions do is not modelled, only that both sides perform the same ones, and
   interrupts are not modelled at all: an interrupt handler is verified as a function of
   its own.
+- A supervisor call that is the first to be given the address of a local object, in a
+  statement without a `memory` clobber, is `UNSUPPORTED` (see
+  [assembly.md](assembly.md#system-instructions)). With the clobber it is verified.
 - Assembly is compared, not understood, where it has no meaning of its own (a routine
   proved "instruction by instruction", the two block forms of [assembly.md](assembly.md)): such a routine does
   what its source does, and nothing is said about what that is. Macros and conditional
