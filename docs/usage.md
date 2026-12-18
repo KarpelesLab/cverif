@@ -519,7 +519,25 @@ With constant-time marks, workers also run the separate
 timing checks that callers may need for memory and absolute-value routines.
 Only the checks requested by the marks and actual dependencies enter the report.
 Callers can then use those proofs even if the deadline cuts the run short.
-For application functions under `--timeout`, one started while n functions
+
+Under `--timeout`, application functions start in order of increasing code size
+(or of the time the cache recorded for them), so the deadline cuts the most
+expensive work. Without `--timeout` the longest start first. With constant-time
+marks there are two queues. The first holds the marked functions. They, their
+copies and the checks of every function they give secrets to are finished
+before any other function starts. This first part gets at most half of the time
+left when it starts, and each check of a callee at most a quarter of what is
+left of that half. The second queue holds every other function and gets the
+rest, including what the first part did not use. The order of the report does
+not depend on the queues.
+
+A function that `--timeout` left no time to start is `BOUNDED` with
+`time limit; not started: run deadline reached`, 0 paths and 0 ms, and the
+summary counts these functions. Nothing is verified or cached for them. See
+[constant-time.md](constant-time.md#results) for what their constant-time
+claim says.
+
+For application functions under `--timeout`, one started while n functions of its queue
 (itself included) are still to start, on j threads, gets at most j/n of the time left
 (what it leaves unused goes to the functions after it), so a few slow functions cannot
 take the whole run. These are the only decisions that depend on the clock, so the statuses,

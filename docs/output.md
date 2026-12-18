@@ -45,7 +45,7 @@ Per function:
 | Status | Meaning |
 |---|---|
 | `PROVED` | Every path through the function was explored on both sides and every effect was proved equal. |
-| `BOUNDED` | No difference exists on the explored paths, but exploration stopped at a limit — typically a loop that could not be proved by induction. The proof covers the explored trip counts only. |
+| `BOUNDED` | No difference exists on the explored paths, but exploration stopped at a limit — typically a loop that could not be proved by induction. The proof covers the explored trip counts only. With `time limit; not started: run deadline reached` the function was never started under `--timeout`: nothing was explored (`"not_started": true` in the JSON, counted under the `functions:` line of the summary). |
 | `MISMATCH` | The machine code provably behaves differently. The message gives a concrete input. |
 | `INCONCLUSIVE` | The prover ran out of budget on some obligation. Nothing is claimed either way. |
 | `UNSUPPORTED` | The function uses something cverif does not model yet. |
@@ -95,7 +95,8 @@ Three optional files describe exactly what the proofs cover:
 once, as the run goes: `{"event":"start","name":...,"address":...}` when the
 verification of a function starts, `{"event":"done","name":...,"address":...,"status":...,
 "detail":...,"work":...,"ms":...,"cached":...}` when it ends, and `{"event":"end"}` once
-every function is done. A run that is stopped (killed for its memory, interrupted) leaves
+every function is done. With `--timeout` and constant-time marks, a function checked
+only as a callee given secrets gets its two lines once that check is settled. A run that is stopped (killed for its memory, interrupted) leaves
 the results it reached, and the functions with a `start` and no `done` are those that were
 running. The lines come in the order the functions start and end, which depends on the
 threads; a run that verifies more than once (a relocatable object, in its two placements;

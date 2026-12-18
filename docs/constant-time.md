@@ -235,6 +235,17 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   So has a library routine that is `PROVED` against its contract while its comparison with
   the reference text covered some paths only, unless the contract proof also establishes its
   timing (see below).
+* A function whose timing was not checked says so, and its claim is `"inconclusive"`:
+  `[constant time not checked: no time left under --timeout]` for a function that was not
+  started, and `[constant time not checked: time limit reached before any path was
+  explored]` for one that the clock stopped with 0 paths. A function proved on its own
+  whose check for the secrets of its callers could not start is `INCONCLUSIVE`
+  (`constant time not checked: no time left under --timeout for the check with the secrets
+  its callers give it`). A violation found before the deadline stays. The summary line
+  counts these functions: `5 not established (3 not checked)`; the count also includes
+  the functions whose binary differs from the source.
+* Under `--timeout`, the marked functions and the functions they give secrets to are
+  checked before the other functions (see [Speed and limits](usage.md#speed-and-limits)).
 * The JSON entry of a function checked as constant time has `"constant_time": {"claim": "proved" | "bounded" |
   "violation" | "inconclusive" | "unsupported", "note", "rests_on": [{"name", "claim"}],
   "checked_for": [callers], "public_return_of": [callees], "violation": {"reason", "address",
