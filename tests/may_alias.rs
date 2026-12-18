@@ -6,6 +6,11 @@
 //! Each mutant is the binary the compiler makes when the attribute is not there: it folds a
 //! load across a store that the attribute says may change the object, and is rejected.
 //!
+//! Where GCC and clang read a declaration differently, what either takes to alias counts,
+//! unless GCC is known to have built the unit with strict aliasing (as it is for the GCC
+//! builds here): then GCC's reading alone does.  The same holds for GNU vectors, whose accesses clang gives no type
+//! and GCC the type of the lanes (issue #182).
+//!
 //! The tests skip themselves when a cross compiler is not installed.
 
 #[path = "support/cc_cache.rs"]
@@ -353,4 +358,383 @@ fn a_may_alias_attribute_outside_a_typedef_is_not_dropped() {
     };
     let r = check(&reloading, &[&src]);
     expect(&r, &["parameter"], true, "the binary reads the counter again");
+}
+
+const POINTER_TYPEDEF: &str = r#"
+#ifdef PLAIN
+#define MA
+#else
+#define MA __attribute__((may_alias))
+#endif
+typedef unsigned short *half_p MA;
+/* What a marked pointer points to is an ordinary object. */
+unsigned pointee(unsigned *counter, half_p p)
+{
+    *counter = 9;
+    *p = 1;
+    return *counter;
+}
+/* The pointer itself, reached through a pointer to it, may be any object. */
+unsigned pointer(unsigned *counter, half_p *pp)
+{
+    *counter = 9;
+    *pp = 0;
+    return *counter;
+}
+"#;
+
+/// A typedef of a pointer type with the attribute marks the pointer, not what it points to
+/// (GCC and clang agree): the load is folded across a store through the pointer, and read
+/// again after a store to the pointer itself.  Built without the attribute both are folded.
+#[test]
+fn a_may_alias_typedef_of_a_pointer_marks_the_pointer_alone() {
+    let src = write("pointer-typedef.c", POINTER_TYPEDEF);
+    for (cc, name) in [(GCC, "gcc"), (CLANG, "clang")] {
+        let Some(good) = compile(cc, &[&src], &format!("pointer-typedef-{name}"), &[]) else {
+            continue;
+        };
+        let r = check(&good, &[&src]);
+        expect(&r, &["pointee", "pointer"], true, &format!("{name}, built as written"));
+        let folded = compile(cc, &[&src], &format!("pointer-typedef-{name}-plain"), &["-DPLAIN"]).unwrap();
+        let r = check(&folded, &[&src]);
+        expect(&r, &["pointee"], true, &format!("{name}, built without may_alias"));
+        expect(&r, &["pointer"], false, &format!("{name}, built without may_alias"));
+    }
+}
+
+const MEMBER: &str = r#"
+#ifdef PLAIN
+#define MA
+#else
+#define MA __attribute__((may_alias))
+#endif
+typedef unsigned short half_a MA;
+struct holder { unsigned k; half_a m; unsigned short n; };
+/* A member of a marked type, reached through its structure: no `unsigned` is there. */
+unsigned member(unsigned *counter, struct holder *s)
+{
+    *counter = 9;
+    s->m = 1;
+    return *counter;
+}
+/* An `unsigned short` may be that member. */
+unsigned same_type(unsigned short *half, struct holder *s)
+{
+    *half = 9;
+    s->m = 1;
+#ifdef STALE
+    return 9;
+#else
+    return *half;
+#endif
+}
+/* A pointer to the marked type may point to any member of the structure. */
+unsigned through_pointer(struct holder *s, half_a *p)
+{
+    s->k = 9;
+    *p = 1;
+    return s->k;
+}
+"#;
+
+/// A member of a `may_alias` scalar type does not make its structure alias everything: GCC
+/// reaches it by the structure's path, as it does a member of character type, and folds the
+/// load of an `unsigned` object across the store.  An object of the member's own type may
+/// still be the member, and a pointer to the marked type still reaches anything.
+#[test]
+fn a_member_of_a_may_alias_type_is_reached_through_its_structure() {
+    let src = write("member.c", MEMBER);
+    let Some(good) = compile(GCC, &[&src], "member", &[]) else {
+        return;
+    };
+    let r = check(&good, &[&src]);
+    expect(
+        &r,
+        &["member", "same_type", "through_pointer"],
+        true,
+        "built as written",
+    );
+    let plain = compile(GCC, &[&src], "member-plain", &["-DPLAIN"]).unwrap();
+    let r = check(&plain, &[&src]);
+    expect(&r, &["through_pointer"], false, "built without may_alias");
+    let stale = compile(GCC, &[&src], "member-stale", &["-DSTALE"]).unwrap();
+    let r = check(&stale, &[&src]);
+    expect(&r, &["same_type"], false, "the member's own type, not read again");
+}
+
+const TYPEDEF_OF_STRUCT_GCC: &str = r#"
+#ifdef PLAIN
+#define MA
+#else
+#define MA __attribute__((may_alias))
+#endif
+struct pair { unsigned short lo, hi; };
+typedef struct pair pair_a MA;
+typedef struct pair pairs_a[2] MA;
+/* GCC ignores the attribute here ("ignoring attributes applied to 'struct pair'"). */
+unsigned through_typedef(unsigned *counter, pair_a *p)
+{
+    *counter = 9;
+    p->hi = 1;
+    return *counter;
+}
+/* And follows it on an array of them. */
+unsigned through_array(unsigned *counter, pairs_a *p)
+{
+    *counter = 9;
+    (*p)[1].hi = 1;
+    return *counter;
+}
+"#;
+
+/// A typedef that gives `may_alias` to a structure type: GCC ignores it and folds the load,
+/// and that binary is proved, GCC being known to have built it (clang reads the object
+/// again: see the test above for the binary that does not).  A typedef of an array of
+/// structures is followed by GCC too.
+#[test]
+fn a_may_alias_typedef_of_a_structure_with_gcc() {
+    let src = write("typedef-of-struct-gcc.c", TYPEDEF_OF_STRUCT_GCC);
+    let Some(good) = compile(GCC, &[&src], "typedef-of-struct-gcc", &["-Wno-attributes"]) else {
+        return;
+    };
+    let r = check(&good, &[&src]);
+    expect(&r, &["through_typedef", "through_array"], true, "GCC, built as written");
+    let plain = compile(GCC, &[&src], "typedef-of-struct-gcc-plain", &["-DPLAIN"]).unwrap();
+    let r = check(&plain, &[&src]);
+    expect(&r, &["through_array"], false, "GCC, built without may_alias");
+}
+
+const PLACEMENTS: &str = r#"
+#ifdef PLAIN
+#define MA
+#else
+#define MA __attribute__((may_alias))
+#endif
+struct box { unsigned short MA m; unsigned short MA *p; };
+unsigned short MA g_half;
+enum MA level { LOW, HIGH = 70000 };
+
+/* The attribute is given to the declared type, here a pointer: `*s` is an ordinary object. */
+unsigned parameter(unsigned *counter, unsigned short MA *s)
+{
+    *counter = 9;
+    *s = 1;
+    return *counter;
+}
+unsigned cast(unsigned *counter, void *s)
+{
+    *counter = 9;
+    *(unsigned short MA *)s = 1;
+    return *counter;
+}
+unsigned local(unsigned *counter, void *s)
+{
+    unsigned short MA *q = s;
+    *counter = 9;
+    *q = 1;
+    return *counter;
+}
+unsigned member_pointer(unsigned *counter, struct box *b)
+{
+    *counter = 9;
+    *b->p = 1;
+    return *counter;
+}
+/* It shows in a pointer to the declared type. */
+unsigned object_type(unsigned *counter, void *s)
+{
+    *counter = 9;
+    *(__typeof__(g_half) *)s = 1;
+    return *counter;
+}
+unsigned member_type(unsigned *counter, struct box *b, void *s)
+{
+    *counter = 9;
+    *(__typeof__(b->m) *)s = 1;
+    return *counter;
+}
+unsigned parameter_type(unsigned *counter, unsigned short MA *s, void *t)
+{
+    *counter = 9;
+    *(__typeof__(s) *)t = 0;
+    return *counter;
+}
+/* And on a value of that type. */
+unsigned value_type(unsigned *counter, void *s)
+{
+    *counter = 9;
+    *(__typeof__((0, g_half)) *)s = 1;
+    return *counter;
+}
+unsigned cast_type(unsigned *counter, void *s, unsigned v)
+{
+    *counter = 9;
+    *(__typeof__((unsigned short MA)v) *)s = 1;
+    return *counter;
+}
+/* After a `*` it is the pointer's; at the start of a parenthesised declarator, the pointee's. */
+unsigned after_star(unsigned *counter, unsigned short * MA *s)
+{
+    *counter = 9;
+    *s = 0;
+    return *counter;
+}
+unsigned in_parentheses(unsigned *counter, unsigned short (MA *s))
+{
+    *counter = 9;
+    *s = 1;
+    return *counter;
+}
+"#;
+
+const PLAIN_PLACEMENTS: &[&str] = &["parameter", "cast", "local", "member_pointer"];
+const MARKED_PLACEMENTS: &[&str] = &[
+    "object_type",
+    "member_type",
+    "parameter_type",
+    "value_type",
+    "cast_type",
+    "after_star",
+    "in_parentheses",
+];
+
+/// The attribute written on an object, a member, a parameter or in a type name: GCC gives it
+/// to the type declared there (clang ignores it), so `unsigned short may_alias *s` marks the
+/// pointer and leaves `*s` an ordinary access, which GCC folds a load across.  The mark shows
+/// through `typeof`, after a `*` and inside a parenthesised declarator: there GCC reads the
+/// object again, and the binary built without the attribute is rejected.
+#[test]
+fn a_may_alias_attribute_on_a_declaration_marks_its_type() {
+    let src = write("placements.c", &PLACEMENTS.replace("enum MA level", "enum level"));
+    let Some(good) = compile(GCC, &[&src], "placements", &[]) else {
+        return;
+    };
+    let r = check(&good, &[&src]);
+    expect(&r, PLAIN_PLACEMENTS, true, "built as written");
+    expect(&r, MARKED_PLACEMENTS, true, "built as written");
+    let folded = compile(GCC, &[&src], "placements-plain", &["-DPLAIN"]).unwrap();
+    let r = check(&folded, &[&src]);
+    expect(&r, PLAIN_PLACEMENTS, true, "built without may_alias");
+    expect(&r, MARKED_PLACEMENTS, false, "built without may_alias");
+}
+
+/// Such a declaration in one unit leaves the type-based rules of the others as they are.
+#[test]
+fn a_may_alias_attribute_on_a_declaration_changes_nothing_elsewhere() {
+    let metric = write("metric-placements.c", METRIC);
+    let other = write("other-placements.c", &PLACEMENTS.replace("enum MA level", "enum level"));
+    let Some(obj) = compile(GCC, &[&metric, &other], "placements-two-units", &[]) else {
+        return;
+    };
+    let r = check(&obj, &[&metric, &other]);
+    expect(&r, &["sample"], true, "metric.c with the declarations of another unit");
+    expect(&r, PLAIN_PLACEMENTS, true, "the other unit");
+}
+
+/// On an enumeration both compilers follow the attribute.  The model does not tell an
+/// enumeration from its integer type, so every access of the program then aliases any other:
+/// the binary that reads the object again is proved, the one built without the attribute is
+/// rejected, and so is a folded load anywhere else (`parameter`, which GCC is right to fold).
+#[test]
+fn a_may_alias_enumeration_counts_for_the_whole_program() {
+    let text = format!(
+        "{PLACEMENTS}
+unsigned through_enum(unsigned short *half, enum level *l)
+{{
+    *half = 9;
+    *l = HIGH;
+    return *half;
+}}
+"
+    );
+    let src = write("enumeration.c", &text);
+    let Some(good) = compile(GCC, &[&src], "enumeration", &[]) else {
+        return;
+    };
+    let r = check(&good, &[&src]);
+    expect(&r, &["through_enum"], true, "built as written");
+    expect(&r, &["parameter"], false, "a folded load elsewhere");
+    let folded = compile(GCC, &[&src], "enumeration-plain", &["-DPLAIN"]).unwrap();
+    let r = check(&folded, &[&src]);
+    expect(&r, &["through_enum"], false, "built without may_alias");
+}
+
+const VECTORS: &str = r#"
+#ifdef FOLDED
+#define AGAIN(x, v) (v)
+#else
+#define AGAIN(x, v) (x)
+#endif
+#ifdef OTHER_FOLDED
+#define OTHER(x, v) (v)
+#else
+#define OTHER(x, v) (x)
+#endif
+typedef int lanes __attribute__((vector_size(16)));
+struct words { int a[4]; };
+struct halves { short a[8]; };
+struct both { short h; lanes v; };
+
+/* An object of the lane type, of its other signedness, or a member of that type. */
+int lane_type(int *q, lanes *p) { *q = 1; (*p)[1] = 0; return AGAIN(*q, 1); }
+int other_sign(unsigned *q, lanes *p) { *q = 1; (*p)[1] = 0; return AGAIN(*q, 1); }
+int member(struct words *q, lanes *p) { q->a[1] = 1; (*p)[1] = 0; return AGAIN(q->a[1], 1); }
+int whole(int *q, lanes *p) { *q = 1; *p = (lanes){0, 0, 0, 0}; return AGAIN(*q, 1); }
+int lane_read(lanes *p, int *q) { (*p)[1] = 1; *q = 0; return AGAIN((*p)[1], 1); }
+/* An object of another type: clang reads it again, GCC does not. */
+int other_type(short *q, lanes *p) { *q = 1; (*p)[1] = 0; return OTHER(*q, 1); }
+int other_member(struct halves *q, lanes *p) { q->a[1] = 1; (*p)[1] = 0; return OTHER(q->a[1], 1); }
+/* A member next to a vector, and accesses that have nothing to do with one. */
+int beside(struct both *b, int *q) { b->h = 1; *q = 0; return b->h; }
+unsigned unrelated(unsigned *counter, unsigned short *status)
+{
+    *counter = 9;
+    *status = 1;
+    return *counter;
+}
+"#;
+
+const LANE_TYPED: &[&str] = &["lane_type", "other_sign", "member", "whole", "lane_read"];
+const OTHER_TYPED: &[&str] = &["other_type", "other_member"];
+const NO_VECTOR: &[&str] = &["beside", "unrelated"];
+
+/// A GNU vector type in the program leaves the other accesses their types (issue #182: it
+/// used to turn the type-based rules off everywhere).  An access to a vector or to a lane
+/// may overlap an object of the lane type for both compilers, and a binary that keeps such
+/// an object's value across the store is rejected.  For an object of another type the
+/// compilers differ: GCC gives the vector the alias set of its lanes and folds the load,
+/// which is proved, GCC being known to have built the unit; clang gives the access no type
+/// and reads the object again, so the folded binary is rejected for clang.
+#[test]
+fn a_vector_access_aliases_what_its_compiler_says() {
+    let src = write("vectors.c", VECTORS);
+    if let Some(good) = compile(GCC, &[&src], "vectors-gcc", &[]) {
+        let r = check(&good, &[&src]);
+        expect(&r, LANE_TYPED, true, "GCC, built as written");
+        expect(&r, OTHER_TYPED, true, "GCC, built as written");
+        expect(&r, NO_VECTOR, true, "GCC, built as written");
+        let folded = compile(GCC, &[&src], "vectors-gcc-folded", &["-DFOLDED"]).unwrap();
+        let r = check(&folded, &[&src]);
+        expect(&r, LANE_TYPED, false, "GCC, an object of the lane type not read again");
+    }
+    if let Some(good) = compile(CLANG, &[&src], "vectors-clang", &[]) {
+        let r = check(&good, &[&src]);
+        expect(&r, LANE_TYPED, true, "clang, built as written");
+        expect(&r, OTHER_TYPED, true, "clang, built as written");
+        expect(&r, NO_VECTOR, true, "clang, built as written");
+        let folded = compile(CLANG, &[&src], "vectors-clang-folded", &["-DFOLDED", "-DOTHER_FOLDED"]).unwrap();
+        let r = check(&folded, &[&src]);
+        expect(
+            &r,
+            LANE_TYPED,
+            false,
+            "clang, an object of the lane type not read again",
+        );
+        expect(
+            &r,
+            OTHER_TYPED,
+            false,
+            "clang, an object of another type not read again",
+        );
+    }
 }
