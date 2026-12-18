@@ -178,12 +178,29 @@ types, calling conventions, overflow assumptions and source constructs.
   `--unalign-trp-clear` with a Mainline `--cpu`. If CCR.UNALIGN_TRP is set
   at runtime, an unaligned access can trap despite this declaration
   (see [how-it-works.md](how-it-works.md#accesses-that-must-be-aligned)).
-- GCC `vector_size(16)` supports four signed or unsigned 32-bit integer lanes.
-  Under base AAPCS32 these vectors have 8-byte alignment and return in r0–r3
-  in lane order. A structure containing a vector still returns through memory.
-  Brace initializers, compound literals and copies are supported. Vector
-  arithmetic, subscripting, the hard-float vector convention and calls to
-  unknown code returning a vector are `UNSUPPORTED`.
+- GNU vectors: `vector_size(8)` and `vector_size(16)` with signed or unsigned
+  32-bit integer lanes (two or four lanes). Other sizes and lane types are
+  refused where the type is declared. Brace initializers, compound literals,
+  copies, casts between vectors of one size and subscripts are supported. A
+  subscript `v[i]` reads or writes one lane, with a constant or a variable
+  index; an index out of range is undefined, as GCC documents. Vector
+  arithmetic, comparisons, `__builtin_shuffle` and casts between a vector and
+  a scalar are `UNSUPPORTED`, each named in the reason.
+- Vectors in calls follow base AAPCS32, as GCC and clang both do without VFP
+  registers and with `-mfloat-abi=softfp`: a vector has 8-byte alignment, an
+  8-byte one returns in r0–r1 and a 16-byte one in r0–r3 in lane order, and an
+  argument travels like an integer of its size (from an even core register,
+  split between r2–r3 and the stack, or on the stack). This holds for calls
+  to functions of the program, to unknown code and through pointers. A
+  structure containing a vector still returns through memory. Under
+  `-mfloat-abi=hard` GCC uses d0–d1 and clang, without Advanced SIMD, the core
+  registers: a function that takes or returns a vector, and a call to unknown
+  code that does, is `UNSUPPORTED` there. A caller of a function of the
+  program is then compared along the callee's code.
+- GCC gives a vector the alias set of its element type. This is not tracked:
+  a program that declares a vector type gets no type-based aliasing
+  assumption, as with `may_alias`. A binary that relies on strict aliasing in
+  such a program can be reported as a `MISMATCH`.
 - Floating point: FPSCR is assumed to hold its reset value (round to nearest,
   no flush-to-zero; see [floating-point.md](floating-point.md)) and is never checked; code that reads or writes
   it is `UNSUPPORTED`, as are half-precision conversions, unions with

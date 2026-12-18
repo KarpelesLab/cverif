@@ -302,7 +302,9 @@ the attribute there), so cverif may take two accesses to alias where one
 compiler does not: a correct binary that relies on it is then reported as
 different. The attribute written anywhere else (on an object, a member, a
 parameter, in a cast) is not attached to a type: no access of the program is
-then told apart by its type. A program one of whose units records (or is
+then told apart by its type. Nor is any in a program that declares a GNU
+vector type (`vector_size`): GCC lets an access to a vector or to one of its
+lanes overlap any object of the lane type. A program one of whose units records (or is
 given with `--options`) `-fno-strict-aliasing` gets no type-based assumption
 either.
 Where a unit's options are not recorded (clang without
@@ -1040,6 +1042,26 @@ value (the halves swapped), a read where the source writes, or another volatile
 access between the halves is a `MISMATCH`. A volatile `double` and an atomic
 access to a 64-bit object (which must be indivisible, and which these cores
 make by a call to `__atomic_load_8` and the like) remain `UNSUPPORTED`.
+
+## GNU vectors
+
+A `vector_size(8)` or `vector_size(16)` type with 32-bit integer lanes is read
+as a record holding one array of lanes, aligned to 8 bytes. A subscript on a
+vector is an access to an element of that array, so it can be read, assigned
+and indexed by a variable. An index out of range is undefined: the access is
+assumed to stay within the lanes, whatever follows the vector in memory.
+
+The record is marked as a vector, which changes how it travels in calls. Under
+the base procedure call standard a vector is a fundamental type (AAPCS32
+§6.4): the result is in r0-r1 (8 bytes) or r0-r3 (16 bytes), as if loaded from
+the address of the first lane, where a structure of that size comes back
+through memory. For a function that returns a vector, each of these registers
+is compared with the source's lanes at the return. For a call that is compared
+as a call, the registers after it are unknowns shared by both sides: one
+64-bit value for r0-r1, and a second one for r2-r3 of a 16-byte vector.
+Arguments are words of the argument sequence, placed like a structure of 8-byte
+alignment. With hard-float GCC and clang disagree (see
+[limits.md](limits.md)), so nothing is assumed there.
 
 ## Variadic functions
 

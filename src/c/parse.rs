@@ -1827,8 +1827,10 @@ impl<'a> Parser<'a> {
         // GCC gives a vector the alias set of its element type, so an access to
         // a vector or to one of its lanes may overlap any object of that type,
         // whatever structure it is in. The record model cannot say that: accesses
-        // are then not told apart by type at all, as with `may_alias`.
+        // are then not told apart by type at all, as with a `may_alias` that no
+        // type took.
         self.prog.may_alias = true;
+        self.prog.may_alias_untracked = true;
         let lanes = self.prog.intern(Type::Array(lane, Some(size / 4)));
         if let Some(i) = self
             .prog
