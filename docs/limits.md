@@ -359,6 +359,10 @@ Limits of discovery:
   callers together (see [Functions given secrets](constant-time.md#functions-given-secrets)).
 * The claim covers the paths the equivalence proof explores; a `BOUNDED` function has a bounded
   claim, and a function that is not proved equivalent no claim.
+  A copy or a fill proved against its contract gets a claim for every path from that proof,
+  where it shows that the time depends on the block addresses and the length alone (see
+  [constant-time.md](constant-time.md#results)).  The other routines proved against a contract
+  (string searches, `strncpy`, divisions) keep the claim of the explored paths.
 * A function whose selects on secrets the equivalence proof cannot follow (a stack address
   chosen by a secret) gets its equivalence verdict from a second run without the selects, and no
   constant-time claim unless a violation was found.

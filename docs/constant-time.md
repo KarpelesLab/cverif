@@ -232,6 +232,9 @@ verdict:         CT-VIOLATION - a function marked constant time is not
 * A marked function whose equivalence is PROVED and whose obligations all hold is `PROVED` with
   the note `[constant time]`.
 * `BOUNDED` functions have a bounded claim, `[constant time on the explored paths only]`.
+  So has a library routine that is `PROVED` against its contract while its comparison with
+  the reference text covered some paths only, unless the contract proof also establishes its
+  timing (see below).
 * The JSON entry of a function checked as constant time has `"constant_time": {"claim": "proved" | "bounded" |
   "violation" | "inconclusive" | "unsupported", "note", "rests_on": [{"name", "claim"}],
   "checked_for": [callers], "public_return_of": [callees], "violation": {"reason", "address",
@@ -258,6 +261,21 @@ establish what a routine returns or writes, including any alignment requirements
 callers must meet. It gives no timing guarantee. A direct mark on the routine or a caller
 passing it secrets still needs a separate timing proof. If that check is inconclusive,
 callers that rely only on the functional contract can still be proved.
+
+A copy or a fill whose loops no induction pairs with the reference text (bytes up to a word
+boundary, then words, then the tail: Rust's `compiler_builtins`, also reached through
+newlib's `explicit_bzero` and `bzero`) is compared with the text on some paths only, and
+proved against its contract on all of them. That second proof is then made again as the
+timing proof: every branch condition, every address loaded from or stored to and every
+operand of a division, a long multiplication or a floating-point operation must be computed
+from the block addresses, the length, the stack pointer and the return address alone, in
+the paths from the entry and in an arbitrary iteration of each loop. The fill value, every
+other register and all of memory count as secret. Where it succeeds the routine is
+`[constant time]` for every argument its contract covers, and its callers no longer depend
+on a bounded callee. Where it does not (a branch on the fill value, a contract the code does
+not meet), the claim stays `[constant time on the explored paths only]`. A violation found
+on the explored paths stays a violation. A routine proved only for aligned blocks whose
+timing check was inconclusive gets no such proof.
 
 ## Functions given secrets
 
