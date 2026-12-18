@@ -3872,18 +3872,54 @@ fn record_contains_class(p: &Program, r: u32, c: Class, depth: u32) -> bool {
 /// Is the access made through an lvalue of a type declared `may_alias`, or along a path
 /// that starts at an object of such a type or of one that holds one (see
 /// `Program::aliases_all`)?  It may then alias an access of any type.
-fn through_may_alias(p: &Program, x: &Access) -> bool {
-    p.may_alias && (p.aliases_all(x.base) || p.aliases_all(x.refty))
+///
+/// `gcc`: as GCC reads the types, for two accesses made in code it is known to have built
+/// with strict aliasing; otherwise whatever GCC or clang takes to alias everything counts.
+fn through_may_alias(p: &Program, x: &Access, gcc: bool) -> bool {
+    if !p.may_alias {
+        return false;
+    }
+    // (Where the path is one of members only, what counts is what it goes through.)
+    let base = match x.off {
+        Some(off) => p.aliases_all_within(x.base, (off, off.saturating_add(x.size.max(1))), gcc),
+        None => p.aliases_all_for(x.base, gcc),
+    };
+    base || p.aliases_all_for(x.refty, gcc)
+}
+
+/// The access `x` as GCC's alias sets see it: a GNU vector has the alias set of its lanes,
+/// so an access to a vector or to one of its lanes is one to an object of the lane type,
+/// at no known place in a structure.  (A vector that is a member of a structure is reached
+/// through that structure, whose members of the lane type the rules then find.)
+fn vector_as_lanes(p: &Program, x: &Access) -> Access {
+    let mut x = x.clone();
+    if let Some(lane) = p.vector_lane(x.base) {
+        x.base = lane;
+        x.off = None;
+    }
+    if let Some(lane) = p.vector_lane(x.refty) {
+        x.refty = lane;
+    }
+    x
 }
 
 /// May two lvalues designate overlapping memory as far as their types are concerned
-/// (C11 6.5p7, read the way GCC and clang implement it)?
-fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
-    if through_may_alias(p, x) || through_may_alias(p, y) {
+/// (C11 6.5p7, read the way GCC and clang implement it)?  `gcc`: both accesses were made
+/// in code GCC is known to have built with strict aliasing, and its reading alone counts.
+fn types_may_alias(p: &Program, x: &Access, y: &Access, gcc: bool) -> bool {
+    if through_may_alias(p, x, gcc) || through_may_alias(p, y, gcc) {
         // An lvalue of a `may_alias` type is treated as one of character type, and more
         // widely here: no rule tells such an access apart from another, a member's included.
+        // clang reads an access to a GNU vector, or to one of its lanes, the same way.
         return true;
     }
+    let (vx, vy);
+    let (x, y) = if gcc && p.may_alias {
+        (vx, vy) = (vector_as_lanes(p, x), vector_as_lanes(p, y));
+        (&vx, &vy)
+    } else {
+        (x, y)
+    };
     let (rx, ry) = (class(p, x.refty), class(p, y.refty));
     // Members of two structure types neither of which is part of the other: GCC tells them
     // apart by the structure types alone, whatever the type of the members (a `uint8_t`
@@ -4095,10 +4131,12 @@ fn may_hold(p: &Program, obj: TypeId, lv: TypeId) -> bool {
 /// member of character type, or two members of the same scalar type in two structure types,
 /// may be the same bytes (telling them apart by the structure types is the compilers'
 /// reading, see `types_may_alias`).
-fn lvalues_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
-    let (rx, ry) = (class(p, x.refty), class(p, y.refty));
+fn lvalues_may_alias(p: &Program, x: &Access, y: &Access, gcc: bool) -> bool {
+    // (A GNU vector, which ISO C does not know: GCC's lanes, see `vector_as_lanes`.)
+    let lane = |t: TypeId| p.vector_lane(t).filter(|_| gcc && p.may_alias).unwrap_or(t);
+    let (rx, ry) = (class(p, lane(x.refty)), class(p, lane(y.refty)));
     // (Whatever the compilers' reading lets overlap does here too: unions, related types.)
-    types_may_alias(p, x, y)
+    types_may_alias(p, x, y, gcc)
         || rx == Class::Char
         || ry == Class::Char
         || rx == Class::Other
@@ -6239,7 +6277,7 @@ impl<'a> CExec<'a> {
                     store: false,
                     ..x.clone()
                 };
-                if !types_may_alias(p, &x, &y) {
+                if !types_may_alias(p, &x, &y, true) {
                     self.assume_apart(ctx, &x, &y, true)?;
                 }
             }
@@ -6253,7 +6291,7 @@ impl<'a> CExec<'a> {
             let aliasing = self.pair_aliasing(&x, y);
             let typed = aliasing != Aliasing::Off;
             // Type-based rule: this load against an earlier store.
-            if typed && !x.store && y.store && !lvalues_may_alias(p, &x, y) {
+            if typed && !x.store && y.store && !lvalues_may_alias(p, &x, y, x.gcc && y.gcc) {
                 // The latest store sets the effective type of allocated
                 // storage. A compatible store through another pointer can
                 // replace y: the pointers need only agree at execution time.
@@ -6261,9 +6299,9 @@ impl<'a> CExec<'a> {
                     Ok(Some(d)) => (d as u32) < b.size || (d as u32).wrapping_neg() < a.size,
                     _ => true,
                 };
-                let superseded = earlier[i + 1..]
-                    .iter()
-                    .any(|z| z.store && may_overlap(&x, z) && may_overlap(y, z) && lvalues_may_alias(p, &x, z));
+                let superseded = earlier[i + 1..].iter().any(|z| {
+                    z.store && may_overlap(&x, z) && may_overlap(y, z) && lvalues_may_alias(p, &x, z, x.gcc && z.gcc)
+                });
                 if !superseded {
                     self.pair_rule(ctx, &x, y);
                     result = self.assume_apart(ctx, &x, y, false);
@@ -6282,7 +6320,7 @@ impl<'a> CExec<'a> {
             // standard states; the rest (a store after a load or after another store, which
             // for allocated storage gives the memory a new type) is what `-fstrict-aliasing`
             // means in GCC and clang, and is kept apart so that a proof resting on it says so.
-            if aliasing == Aliasing::Compiler && (x.store || y.store) && !types_may_alias(p, &x, y) {
+            if aliasing == Aliasing::Compiler && (x.store || y.store) && !types_may_alias(p, &x, y, x.gcc && y.gcc) {
                 self.pair_rule(ctx, &x, y);
                 result = self.assume_apart(ctx, &x, y, true);
                 if result.is_err() {
@@ -6304,8 +6342,8 @@ impl<'a> CExec<'a> {
                 && [x.refty, y.refty]
                     .iter()
                     .any(|&t| matches!(p.unqual(t), UCHAR | SCHAR | BOOL) || p.size_of(t) == Some(1))
-                && !through_may_alias(p, &x)
-                && !through_may_alias(p, y)
+                && !through_may_alias(p, &x, false)
+                && !through_may_alias(p, y, false)
                 && let (Some(ox), Some(oy)) = (x.off, y.off)
                 && let (Type::Record(a), Type::Record(b)) = (p.ty(p.unqual(x.base)), p.ty(p.unqual(y.base)))
                 && a == b

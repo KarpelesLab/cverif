@@ -1445,24 +1445,84 @@ impl Program {
     /// of type `t`, alias an access of any type (GCC's `may_alias`: such an lvalue is treated
     /// as one of character type, C11 6.5p7)?  So for a type declared `may_alias`, a structure
     /// or union defined with the attribute, and an array or a structure that holds one at
-    /// any depth (the access may then go through that member).
+    /// any depth (the access may then go through that member).  A GNU vector counts too:
+    /// clang gives an access to a vector, or to one of its lanes, no type at all.
+    ///
+    /// This is what either compiler takes to alias everything; see
+    /// [`Program::aliases_all_for`] for GCC's reading alone.
     pub fn aliases_all(&self, t: TypeId) -> bool {
-        self.may_alias && (self.may_alias_untracked || self.aliases_all_at(t, 0))
+        self.aliases_all_for(t, false)
     }
 
-    fn aliases_all_at(&self, t: TypeId, depth: u32) -> bool {
+    /// [`Program::aliases_all`], for accesses made in code GCC is known to have built with
+    /// strict aliasing where `gcc`: a GNU vector does not count there (GCC gives it the
+    /// alias set of its lanes, see [`Program::vector_lane`]).
+    pub(crate) fn aliases_all_for(&self, t: TypeId, gcc: bool) -> bool {
+        self.may_alias && (self.may_alias_untracked || self.aliases_all_at(t, gcc, 0))
+    }
+
+    fn aliases_all_at(&self, t: TypeId, gcc: bool, depth: u32) -> bool {
         let t = self.unqual_cv(t);
         if self.may_alias_base.contains_key(&t) {
             return true;
         }
         match self.ty(t) {
-            Type::Array(e, _) => self.aliases_all_at(*e, depth),
+            Type::Array(e, _) => self.aliases_all_at(*e, gcc, depth),
+            Type::Record(r) if self.records[*r as usize].vector => !gcc,
             Type::Record(r) => {
                 self.may_alias_records.contains(r)
                     || depth >= 16
-                    || (self.records[*r as usize].fields.iter()).any(|f| self.aliases_all_at(f.ty, depth + 1))
+                    || (self.records[*r as usize].fields.iter()).any(|f| self.aliases_all_at(f.ty, gcc, depth + 1))
             }
             _ => false,
+        }
+    }
+
+    /// [`Program::aliases_all_for`] for an access to the bytes `lo..hi` of an object of
+    /// type `t`, reached by a path of members: only what covers one of those bytes counts
+    /// (a member next to a vector, or next to a `may_alias` structure, is an access like
+    /// any other for both compilers).
+    pub(crate) fn aliases_all_within(&self, t: TypeId, (lo, hi): (u32, u32), gcc: bool) -> bool {
+        self.may_alias && (self.may_alias_untracked || self.aliases_all_in(t, (lo, hi), gcc, 0))
+    }
+
+    fn aliases_all_in(&self, t: TypeId, (lo, hi): (u32, u32), gcc: bool, depth: u32) -> bool {
+        let t = self.unqual_cv(t);
+        let Type::Record(r) = self.ty(t) else {
+            return self.aliases_all_at(t, gcc, depth);
+        };
+        let rec = &self.records[*r as usize];
+        if self.may_alias_base.contains_key(&t) || rec.vector || self.may_alias_records.contains(r) || depth >= 16 {
+            return self.aliases_all_at(t, gcc, depth);
+        }
+        rec.fields.iter().any(|f| {
+            // (A bit-field's place is counted in another way: it covers anything.)
+            if f.bits.is_some() {
+                return self.aliases_all_at(f.ty, gcc, depth + 1);
+            }
+            let end = match self.size_of(f.ty) {
+                Some(n) if n > 0 => f.offset.saturating_add(n),
+                _ => u32::MAX,
+            };
+            end > lo
+                && f.offset < hi
+                && self.aliases_all_in(f.ty, (lo.saturating_sub(f.offset), hi - f.offset), gcc, depth + 1)
+        })
+    }
+
+    /// The type of the lanes of the GNU vector type `t` (or of an array of such vectors).
+    pub(crate) fn vector_lane(&self, mut t: TypeId) -> Option<TypeId> {
+        loop {
+            match self.ty(self.unqual(t)) {
+                Type::Array(e, _) => t = *e,
+                Type::Record(r) if self.records[*r as usize].vector => {
+                    let Type::Array(lane, _) = self.ty(self.records[*r as usize].fields[0].ty) else {
+                        return None;
+                    };
+                    return Some(*lane);
+                }
+                _ => return None,
+            }
         }
     }
 
