@@ -3561,3 +3561,79 @@ fn run_deadline_reached_first_is_not_started_and_not_checked() {
     assert_eq!(report.matches("\"not_started\":true").count(), 7, "{report}");
     assert_eq!(report.matches("\"claim\":\"inconclusive\"").count(), 2, "{report}");
 }
+
+/// The report lines of `src` built by GCC, with the checks of callers and callees cut after
+/// `cut` rounds (`CVERIF_CT_CUT_AFTER`: what a run deadline does, without a clock).
+fn cut_report(obj: &Path, src: &Path, cut: Option<usize>) -> Vec<String> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cverif"));
+    cmd.args(["-j", "2", "-I"]).arg(include()).arg(obj).arg(src);
+    cmd.env_remove("CVERIF_CT_CUT_AFTER");
+    if let Some(n) = cut {
+        cmd.env("CVERIF_CT_CUT_AFTER", n.to_string());
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.code().is_some_and(|c| c < 2), "{:?}", out.status);
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The checks of callers and callees stopped at any point (as `--timeout` stops them) report
+/// only violations that the complete checks report: one found on the way may be an artefact
+/// of secrets a caller's check took too coarsely (#74), and is `INCONCLUSIVE ... (not
+/// confirmed: ...)`, as are the callers that gave the function secrets.  Nor is a function
+/// proved constant time unless the complete checks prove it, or it names the callers it was
+/// checked for.
+#[test]
+fn run_deadline_reports_only_confirmed_violations_and_claims() {
+    if !GCC.available() {
+        return;
+    }
+    let (mut unconfirmed, mut taken_back) = (0, 0);
+    for name in ["ct_written.c", "ct_facts.c", "ct_callees.c", "ct_deadline.c"] {
+        let src = root().join("tests/corpus").join(name);
+        let obj = GCC.try_compile_with(&src, "cortex-m3", "-Os", &[]).unwrap();
+        let full = cut_report(&obj, &src, None);
+        let named = |lines: &[String], verdict: &str| -> Vec<String> {
+            (lines.iter())
+                .filter(|l| l.starts_with(verdict))
+                .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+                .collect()
+        };
+        let (violations, proved) = (named(&full, "CT-VIOLATION"), named(&full, "PROVED"));
+        assert!(!violations.is_empty(), "{name}: {full:?}");
+        for cut in 0..12 {
+            let lines = cut_report(&obj, &src, Some(cut));
+            let text = lines.join("\n");
+            for v in named(&lines, "CT-VIOLATION") {
+                assert!(
+                    violations.contains(&v),
+                    "{name}, cut {cut}: {v} is no violation:\n{text}"
+                );
+            }
+            for l in lines
+                .iter()
+                .filter(|l| l.starts_with("PROVED") && l.contains("[constant time"))
+            {
+                let f = l.split_whitespace().nth(1).unwrap().to_string();
+                assert!(
+                    proved.contains(&f) || l.contains("checked for caller "),
+                    "{name}, cut {cut}: {f} is not proved constant time:\n{text}"
+                );
+                if f.starts_with("h_") {
+                    assert!(l.contains("checked for caller "), "{name}, cut {cut}: {l}");
+                }
+            }
+            for l in lines.iter().filter(|l| l.contains("(not confirmed: ")) {
+                assert!(l.starts_with("INCONCLUSIVE"), "{name}, cut {cut}: {l}");
+                unconfirmed += 1;
+                let f = l.split_whitespace().nth(1).unwrap().to_string();
+                taken_back += usize::from(proved.contains(&f));
+            }
+        }
+    }
+    // (The cuts do stop the checks on the way, and on violations that the complete
+    // checks take back.)
+    assert!(unconfirmed > 0 && taken_back > 0, "{unconfirmed} {taken_back}");
+}

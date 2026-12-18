@@ -245,6 +245,7 @@ ct	reasons_and_witnesses	20.5
 ct	registers_beyond_the_parameters	0.3
 ct	run_deadline_checks_marked_functions_and_their_callees_first	1.0
 ct	run_deadline_reached_first_is_not_started_and_not_checked	1.0
+ct	run_deadline_reports_only_confirmed_violations_and_claims	5.0
 ct	secrets_at_fixed_places	0.8
 ct	shared_helper_with_distinct_public_fields	1.9
 ct	sized_wipe_in_marked_wrapper	2.4
@@ -784,6 +785,7 @@ lib	thumb::vfp::tests::immediates	0.0
 lib	thumb::vfp::tests::samples	0.0
 lib	verify::ct_hooks::tests::a_check_not_started_keeps_violations_and_claims_nothing	0.0
 lib	verify::ct_hooks::tests::failed_loop_drops_only_the_trial_stores	0.0
+lib	verify::ct_hooks::tests::unsettled_checks_confirm_only_a_marked_function_s_own_violation	0.0
 lib	verify::div64::both_remainder_bounds_agree_for_every_nonzero_divisor	0.1
 lib	verify::div64::digits::tests::every_return_word_and_branch_is_required	0.0
 lib	verify::div64::digits::tests::normalized_division_at_each_shift	0.0
