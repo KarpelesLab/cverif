@@ -541,7 +541,9 @@ more threads than `-j` run. With `-j 1` no other function starts before the
 checks are over.
 
 This first part gets at most half of the time left when it starts. Each check
-of a callee gets at most a quarter of what is left of that half. The second queue has
+of a callee gets at most an eighth of what is left of that half. A check that
+the clock cut short gets an eighth of that when a later round makes it again,
+so that one slow function does not hold up every round. The second queue has
 every worker once the first part is over, and all the time that is left. A
 function it verified that the checks of callees also settled keeps the result
 of those checks. The order of the report does not depend on the queues.

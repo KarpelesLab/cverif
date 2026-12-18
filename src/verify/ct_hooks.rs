@@ -2222,6 +2222,19 @@ pub(super) fn ct_auto(
     }
 }
 
+/// The time limit of one check of a round of `ct_pass`, a function's own being `limit`.
+/// Without a run deadline it is that.  With one (`left`: the time left of the checks'
+/// part of the run), a check gets at most an eighth of the time left, so that the rounds
+/// after a slow one still have some.  A round ends with its slowest check, and a function
+/// is checked again in many rounds: one whose check the clock cut short before (`slow`)
+/// gets an eighth of that, so that it does not hold up every round it is part of.
+fn check_limit(left: Option<Duration>, limit: Duration, slow: bool) -> Duration {
+    match left {
+        None => limit,
+        Some(left) => limit.min(left / if slow { 64 } else { 8 }),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ct_pass(
     prog: &Program,
@@ -2267,6 +2280,8 @@ fn ct_pass(
     let cut_after = (std::env::var("CVERIF_CT_CUT_AFTER").ok()).and_then(|v| v.parse::<usize>().ok());
     let out_of_time = |made: usize| run_deadline_reached(opts) || cut_after.is_some_and(|n| made >= n);
     let mut made = 0;
+    // (The checks the clock cut short, under a deadline: see the share of a check below.)
+    let mut slow: HashSet<(u32, Option<u32>)> = HashSet::new();
     let (first_fids, first_ats) = (fids.clone(), ats.clone());
     // The violation the first check of a marked function found for its own marks, if it
     // is one that no later check can take back (see `own_violation`).
@@ -2642,12 +2657,11 @@ fn ct_pass(
         next.nonnull_stores.clone_from(&nonnull);
         next.fixed_stores.clone_from(&fixed);
         cur = std::sync::Arc::new(next);
-        // With a deadline, a check gets at most a quarter of the time left, so that
-        // the rounds after a slow one still have some.
-        let share = (opts.deadline).map(|d| d.saturating_duration_since(Instant::now()) / 4);
+        // (With a deadline, each check has a share of the time left: see `check_limit`.)
+        let left = (opts.deadline).map(|d| d.saturating_duration_since(Instant::now()));
         let with = Options {
             ct_spec: Some(cur.clone()),
-            time_limit: share.map_or(opts.time_limit, |s| s.min(opts.time_limit)),
+            time_limit: check_limit(left, opts.time_limit, false),
             ..opts.clone()
         };
         let mut jobs: Vec<(u32, Option<u32>)> = again.iter().map(|&i| (fids[i], ats[i])).collect();
@@ -2685,7 +2699,11 @@ fn ct_pass(
             if out_of_time(made) {
                 return None;
             }
-            let o = Options { at, ..with.clone() };
+            let o = Options {
+                at,
+                time_limit: check_limit(left, opts.time_limit, slow.contains(&(fid, at))),
+                ..with.clone()
+            };
             Some(if at.is_none() && env.clones.contains_key(&fid) {
                 verify_clone(prog, image, env, fid, &o)
             } else {
@@ -2694,6 +2712,11 @@ fn ct_pass(
         });
         made += 1;
         cut |= results.iter().any(|o| o.is_none());
+        for (job, o) in jobs.iter().zip(&results) {
+            if (o.as_ref()).is_some_and(|o| o.report.status.detail().contains("time limit")) {
+                slow.insert(*job);
+            }
+        }
         // The second run of the fixed point did not get the time to end: the first stands.
         if cut && let Some((o, f, a)) = settled.take() {
             (*outs, *fids, *ats) = (o, f, a);
@@ -2849,6 +2872,22 @@ fn ct_pass(
 
 #[cfg(test)]
 mod tests {
+    /// Under a run deadline a check of a callee has a share of the time left, a smaller
+    /// one after the clock cut it short once; without a deadline nothing changes.
+    #[test]
+    fn a_check_the_clock_cut_short_gets_less_time_in_later_rounds() {
+        use super::check_limit;
+        use std::time::Duration;
+        let secs = Duration::from_secs;
+        for slow in [false, true] {
+            assert_eq!(check_limit(None, secs(300), slow), secs(300));
+        }
+        assert_eq!(check_limit(Some(secs(6400)), secs(300), false), secs(300));
+        assert_eq!(check_limit(Some(secs(6400)), secs(1800), false), secs(800));
+        assert_eq!(check_limit(Some(secs(6400)), secs(1800), true), secs(100));
+        assert_eq!(check_limit(Some(secs(0)), secs(1800), true), secs(0));
+    }
+
     use super::StoreCheckpoint;
     use crate::ct::{Options, Spec};
     use crate::image::Image;

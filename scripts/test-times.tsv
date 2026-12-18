@@ -785,6 +785,7 @@ lib	thumb::exec::tests::trap	0.0
 lib	thumb::vfp::tests::immediates	0.0
 lib	thumb::vfp::tests::samples	0.0
 lib	verify::ct_hooks::tests::a_check_not_started_keeps_violations_and_claims_nothing	0.0
+lib	verify::ct_hooks::tests::a_check_the_clock_cut_short_gets_less_time_in_later_rounds	0.0
 lib	verify::ct_hooks::tests::failed_loop_drops_only_the_trial_stores	0.0
 lib	verify::ct_hooks::tests::unsettled_checks_confirm_only_a_marked_function_s_own_violation	0.0
 lib	verify::div64::both_remainder_bounds_agree_for_every_nonzero_divisor	0.1
