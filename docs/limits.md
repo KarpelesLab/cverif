@@ -66,14 +66,19 @@ types, calling conventions, overflow assumptions and source constructs.
   implement are stricter on the program than ISO C.  Except in code GCC
   built with strict aliasing, as its recorded options (or cverif's command
   line) say: there the rule is GCC's, and relied on.
-- `may_alias` is followed per access where a typedef or the definition of a
-  structure or union carries it; cverif takes a little more to alias than
-  the compilers do (a pointer typedef also marks what it points to, a member
-  of a marked type also marks the structure that holds it, a typedef of a
-  structure defined before counts for GCC too), and a correct binary that
-  relies on the difference is a `MISMATCH`.  Written anywhere else (an
-  object, a member, a parameter, a cast), the attribute turns the type-based
-  rules off for the whole program, as `-fno-strict-aliasing` does: see
+- `may_alias` is followed per access: a typedef, the definition of a structure
+  or union, and a declaration of an object, a member, a parameter or a type
+  name each mark the type GCC or clang gives the attribute to. Where the two
+  differ, what either takes to alias counts, except in units GCC is known to
+  have built with strict aliasing (a typedef of a structure type, which GCC
+  ignores, does not count there). cverif still takes a little more to alias
+  than the compilers do (an object of a marked type accessed by its name, the
+  elements of an array declared with the attribute, a member whose type is a
+  marked structure typedef), and a correct binary that relies on the
+  difference is a `MISMATCH`. On an enumeration, and written
+  `[[gnu::may_alias]]` outside a typedef or a structure definition, the
+  attribute turns the type-based rules off for the whole program, as
+  `-fno-strict-aliasing` does: see
   [how it works](how-it-works.md#strict-aliasing).
 - Decided, and kept as they are:
   - a `static` function the linker folded with an identical one is verified
@@ -218,10 +223,12 @@ types, calling conventions, overflow assumptions and source constructs.
   takes or returns a vector of 8- or 16-bit lanes, and a call to unknown code
   that does, is `UNSUPPORTED`. With GCC they are compared. Lanes of 32 and
   64 bits travel alike with both.
-- GCC gives a vector the alias set of its element type. This is not tracked:
-  a program that declares a vector type gets no type-based aliasing
-  assumption, as with `may_alias`. A binary that relies on strict aliasing in
-  such a program can be reported as a `MISMATCH`.
+- An access to a vector or to one of its lanes may alias any other access, as
+  clang reads it. In units GCC is known to have built with strict aliasing it
+  may overlap only an object of the lane type, as GCC reads it. A copy of a
+  whole vector is a byte copy there too, so a binary in which GCC kept a value
+  of another type across such a copy can be reported as a `MISMATCH`. The
+  other accesses of the program keep the type-based rules.
 - Floating point: FPSCR is assumed to hold its reset value (round to nearest,
   no flush-to-zero; see [floating-point.md](floating-point.md)) and is never checked; code that reads or writes
   it is `UNSUPPORTED`, as are half-precision conversions, unions with

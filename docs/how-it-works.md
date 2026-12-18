@@ -290,21 +290,69 @@ A binary that exchanges accesses of the *same* type, of a character type,
 or of members of one union differs in every mode. `--standard-aliasing`
 keeps tier 1 only (a correct clang build may then be reported as different),
 and `-fno-strict-aliasing`, for code built with that option, assumes nothing
-about types. An access through an lvalue of a type declared `may_alias` is
-taken to alias an access of any type, as one through a character type is; the
-other accesses keep the rules, in the same unit and in the others. The types
-that count are those of a typedef declared with the attribute, a structure or
-union defined with it, and a structure, union or array that holds one of them;
-a function inlined into another keeps the types of its accesses. A typedef
-with the attribute marks both a pointer type and what it points to, and a
-typedef of a structure defined before counts as clang reads it (GCC ignores
-the attribute there), so cverif may take two accesses to alias where one
-compiler does not: a correct binary that relies on it is then reported as
-different. The attribute written anywhere else (on an object, a member, a
-parameter, in a cast) is not attached to a type: no access of the program is
-then told apart by its type. Nor is any in a program that declares a GNU
-vector type (`vector_size`): GCC lets an access to a vector or to one of its
-lanes overlap any object of the lane type. A program one of whose units records (or is
+about types.
+
+An access through an lvalue of a type declared `may_alias` is taken to alias
+an access of any type, as one through a character type is. The other accesses
+keep the rules, in the same unit and in the others, and a function inlined
+into another keeps the types of its accesses. A type is marked where the
+compilers give the attribute to a type:
+
+- A typedef marks the type it declares: for a pointer type the pointer, not
+  what it points to, and for an array its elements.
+- A structure or union defined with the attribute is marked. An access that
+  goes through such a member of another structure counts too; a member beside
+  it is an ordinary access.
+- On an object, a member, a parameter or in a type name (a cast, `sizeof`, a
+  compound literal), GCC gives the attribute to the declared type and clang
+  ignores it. cverif follows GCC:
+  `unsigned short __attribute__((may_alias)) *p` marks the pointer `p`, and
+  `*p` stays an ordinary access. The mark shows in a pointer to the declared
+  type (`typeof(x) *`, `&x`). After a `*` the attribute belongs to that
+  pointer type, and at the start of a parenthesised declarator to what the
+  declarator points to (`unsigned short (__attribute__((may_alias)) *p)`
+  marks `*p`). On a function type it changes nothing.
+- `typeof` of a value keeps the mark where its operand names a marked type
+  (`typeof(+x)`, `typeof((T)y)`, `typeof(x = 1)`), as both compilers do.
+- On a structure tag that is not being defined, GCC drops the attribute and
+  clang marks a structure that is not defined yet: that structure is marked.
+
+A member of a marked scalar or pointer type that is reached through its
+structure (`s->m`) is read like a member of character type: both compilers
+follow the structure's path there, so a store to it leaves an `unsigned`
+object alone, but not an object of the member's own type. In a union such a
+member still makes every access through the union alias any other.
+
+GCC and clang differ on a typedef that gives the attribute to a structure or
+union type: clang follows it, GCC ignores it with a warning (a typedef of an
+array of structures is followed by both). cverif takes such an access to alias
+any other, except between two accesses made in units GCC is known to have
+built with strict aliasing, where GCC's reading holds.
+
+In a few places cverif still takes more to alias than the compilers, and a
+correct binary that relies on the difference is reported as different: an
+object of a marked type accessed by its name, the elements of an array
+declared with the attribute outside a typedef (GCC marks the array type, not
+its elements), and a member whose type is a marked structure typedef.
+
+Two forms still count for the whole program, so that no access is told apart
+by its type: the attribute on an enumeration (both compilers follow it, and
+cverif does not tell an enumeration from its integer type), and the attribute
+written `[[gnu::may_alias]]` anywhere but in a typedef or the definition of a
+structure or union.
+
+An access to a GNU vector (`vector_size`) or to one of its lanes is special
+too, and only that access: the rest of the program keeps the rules. clang
+gives such an access no type, so it may alias any other. GCC gives a vector
+the alias set of its lanes, so it may overlap an object of the lane type (of
+either signedness, also as a member of a structure) and nothing else. cverif
+takes clang's reading, except between two accesses made in units GCC is known
+to have built with strict aliasing, where GCC's holds. A member beside a
+vector in a structure is an ordinary access. A vector that is a member of a
+union keeps clang's reading everywhere. A copy of a whole vector is a byte
+copy, with no type.
+
+A program one of whose units records (or is
 given with `--options`) `-fno-strict-aliasing` gets no type-based assumption
 either.
 Where a unit's options are not recorded (clang without
