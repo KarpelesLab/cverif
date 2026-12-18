@@ -3786,8 +3786,18 @@ struct Access {
     /// Made in code of a unit whose options are not recorded (see `CExec::in_guessed_unit`).
     guessed: bool,
     /// Made in code of units GCC is known to have built with strict aliasing only (see
-    /// `CExec::in_gcc_units`).
+    /// `CExec::in_gcc_units`).  Not so for an access to a structure or union that holds an
+    /// array of `char` made where the version of GCC does not tell how it reads one (see
+    /// `CExec::typeless_units`): of such an access nothing is taken as GCC's own rule.
     gcc: bool,
+    /// Made in code some of which a GCC built that gives a structure or union that holds
+    /// an array of `char` the alias set of a character type (`CExec::typeless_units`).
+    typeless: bool,
+    /// Made in code of such units only, to a structure or union that holds an array of
+    /// `char`, where the version of GCC does not tell how it reads one: `gcc` is not set,
+    /// and the reading of the earlier versions is taken as a compiler's may be, to be
+    /// verified again under ISO C's rules alone (`types_may_alias_unsure`).
+    unsure: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3923,6 +3933,32 @@ fn vector_as_lanes(p: &Program, x: &Access) -> Access {
 /// (C11 6.5p7, read the way GCC and clang implement it)?  `gcc`: both accesses were made
 /// in code GCC is known to have built with strict aliasing, and its reading alone counts.
 fn types_may_alias(p: &Program, x: &Access, y: &Access, gcc: bool) -> bool {
+    types_may_alias_as(p, x, y, gcc, false)
+}
+
+/// `types_may_alias` for the compilers' model (`Aliasing::Compiler`), between two accesses
+/// as they were made.  Where one is to a structure or union that holds an array of `char`
+/// and the version of GCC does not tell how it reads one (`Access::unsure`), the reading of
+/// the versions before 14.3 is taken, which tells more apart: an access through a union is
+/// compared with the types of the union's members.  Such a pair is not one of code known
+/// to be GCC's (`Access::gcc`), so what this lets a proof assume is verified again under
+/// ISO C's rules alone, where an access through a union may alias any other, and a member
+/// of character type too, which is at least what the later versions take to alias: a
+/// binary that needs the earlier reading is then neither proved nor reported as different.
+fn types_may_alias_unsure(p: &Program, x: &Access, y: &Access) -> bool {
+    let gcc = x.gcc && y.gcc;
+    let unsure = !gcc && (x.unsure || y.unsure) && (x.gcc || x.unsure) && (y.gcc || y.unsure);
+    types_may_alias_as(p, x, y, gcc, unsure)
+}
+
+/// `types_may_alias`; `union_as_gcc`: an access through a union is read as GCC reads it
+/// though `gcc` is not set (see `types_may_alias_unsure`).
+fn types_may_alias_as(p: &Program, x: &Access, y: &Access, gcc: bool, union_as_gcc: bool) -> bool {
+    // GCC 14.3 and later give a structure or union that holds an array of `char` the alias
+    // set of a character type (`Program::typeless`); earlier ones tell it from other types
+    // as they do any structure.  Where either access was made in code of the later kind the
+    // wider reading is taken.
+    let typeless = |t: TypeId| gcc && (x.typeless || y.typeless) && p.typeless(t);
     if through_may_alias(p, x, gcc) || through_may_alias(p, y, gcc) {
         // An lvalue of a `may_alias` type is treated as one of character type, and more
         // widely here: no rule tells such an access apart from another, a member's included.
@@ -3943,7 +3979,7 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access, gcc: bool) -> bool {
     // return u->i;` reads `u->i` again where the union has a `float` member.  A union GCC
     // gives the alias set of a character type conflicts with everything.
     if x.union.is_some() || y.union.is_some() {
-        if !gcc || [x.union, y.union].iter().flatten().any(|&u| p.typeless(u)) {
+        if !(gcc || union_as_gcc) || [x.union, y.union].iter().flatten().any(|&u| typeless(u)) {
             return true;
         }
         if let (Some(u), None, other) | (None, Some(u), other) =
@@ -3983,8 +4019,7 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access, gcc: bool) -> bool {
         // A structure that holds an array of `char` has, for GCC, the alias set of a
         // character type (`Program::typeless`): the structure types then tell nothing
         // apart, and only the types of the two lvalues do.
-        if gcc
-            && (p.typeless(x.base) || p.typeless(y.base))
+        if (typeless(x.base) || typeless(y.base))
             && !record_access_may_overlap(p, (a, x), (b, y), None)
             && !record_access_may_overlap(p, (b, y), (a, x), None)
         {
@@ -3996,7 +4031,7 @@ fn types_may_alias(p: &Program, x: &Access, y: &Access, gcc: bool) -> bool {
         return true;
     }
     // (And a member of character type of such a structure may be any object.)
-    if gcc && ((rx == Class::Char && p.typeless(x.base)) || (ry == Class::Char && p.typeless(y.base))) {
+    if (rx == Class::Char && typeless(x.base)) || (ry == Class::Char && typeless(y.base)) {
         return true;
     }
     // A member accessed through a structure (`p->c`) implies an object of that structure type,
@@ -4353,12 +4388,13 @@ fn record_holds_record(p: &Program, r: u32, inner: u32, depth: u32) -> bool {
 /// a declared object of type `d`, as GCC's alias sets have it?  Yes where the union holds
 /// a member of the object's type (for a scalar or an array of scalars, of its class), where
 /// the object holds the union, and where the union is one GCC gives the alias set of a
-/// character type.  (Measured with GCC 16: `g = 1; u->f = 0; return g;` reads `g` again
+/// character type (GCC 14.3 and later, in any unit: `Program::typeless_somewhere`).
+/// (Measured with GCC 16: `g = 1; u->f = 0; return g;` reads `g` again
 /// for `long g` and a union of a `long` and a `float`, and not for `int g`, nor for a
 /// structure `g` the union has no member of.)
 fn union_reaches(p: &Program, u: TypeId, d: TypeId) -> bool {
     let Some(r) = record_of(p, u) else { return true };
-    if p.typeless(u) || may_contain(p, d, p.unqual(u)) {
+    if (p.typeless_somewhere() && p.typeless(u)) || may_contain(p, d, p.unqual(u)) {
         return true;
     }
     match record_of(p, d) {
@@ -4957,6 +4993,9 @@ pub struct CExec<'a> {
     /// One of `claims` was made in code not known to be built by GCC with strict aliasing
     /// (see `in_gcc_units`): what they tie is not GCC's rule alone.
     claims_outside_gcc: bool,
+    /// Some claim was made in code a GCC built that tells a structure that holds an array
+    /// of `char` from nothing by its type (see `typeless_units`).
+    claims_typeless: bool,
     /// Global variables accessed by name on this path.
     touched: Vec<u32>,
     /// Objects accessed by name on this path: (address, size, sealed: see `CEnv::sealed`,
@@ -5815,6 +5854,7 @@ impl<'a> CExec<'a> {
             temps: 0,
             claims: Vec::new(),
             claims_outside_gcc: false,
+            claims_typeless: false,
             touched: Vec::new(),
             named: Vec::new(),
             unknown_derefs: Vec::new(),
@@ -5956,6 +5996,46 @@ impl<'a> CExec<'a> {
                     .or_else(|| p.func_unit.get(fid).copied())
                     .is_some_and(|u| p.unit_gcc_aliasing.get(u as usize).copied().unwrap_or(false))
             })
+    }
+
+    /// How the GCC of the code that is running reads a structure or union that holds an
+    /// array of `char` (`Program::typeless`): `Some(true)` where the unit of some frame's
+    /// function is one whose GCC gives it the alias set of a character type (14.3 and
+    /// later), `Some(false)` where none is, None where no frame's is known to be and some
+    /// unit's version does not tell.  Read where `in_gcc_units` holds.
+    ///
+    /// The wider reading is taken where any frame asks for it: it assumes less.  Where the
+    /// version does not tell, neither reading is GCC's known rule, and an access to such a
+    /// type is one of code not known to be GCC's (`access_in_gcc_units`).
+    fn typeless_units(&self) -> Option<bool> {
+        let p = self.prog();
+        let mut all_known = true;
+        for f in &self.frames {
+            let fid = f.func as usize;
+            let u = (p.func_def_unit.get(fid).copied().flatten()).or_else(|| p.func_unit.get(fid).copied());
+            match u.and_then(|u| p.unit_typeless(u as usize)) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => all_known = false,
+            }
+        }
+        all_known.then_some(false)
+    }
+
+    /// Whether an access to an object of type `base`, through the union `union` if any, is
+    /// one GCC may read in either way: one of them holds an array of `char`, and the
+    /// version of GCC does not tell how it reads such a type (`typeless_units`).
+    fn access_unsure(&self, base: TypeId, union: Option<TypeId>) -> bool {
+        let p = self.prog();
+        self.in_gcc_units()
+            && self.typeless_units().is_none()
+            && (p.typeless(base) || union.is_some_and(|u| p.typeless(u)))
+    }
+
+    /// `in_gcc_units` for an access to an object of type `base`, through the union `union`
+    /// if any: not where GCC may read it in either way (`access_unsure`).
+    fn access_in_gcc_units(&self, base: TypeId, union: Option<TypeId>) -> bool {
+        self.in_gcc_units() && !self.access_unsure(base, union)
     }
 
     /// Whether code of a unit whose options are not recorded is running: the function of
@@ -6511,7 +6591,9 @@ impl<'a> CExec<'a> {
             sp: self.seq_points,
             guard: None,
             guessed: self.in_guessed_unit(),
-            gcc: self.in_gcc_units(),
+            gcc: self.access_in_gcc_units(base, union),
+            typeless: self.typeless_units() == Some(true),
+            unsure: self.access_unsure(base, union),
         };
         if x.store
             && self.events.is_empty()
@@ -6578,7 +6660,7 @@ impl<'a> CExec<'a> {
             // standard states; the rest (a store after a load or after another store, which
             // for allocated storage gives the memory a new type) is what `-fstrict-aliasing`
             // means in GCC and clang, and is kept apart so that a proof resting on it says so.
-            if aliasing == Aliasing::Compiler && (x.store || y.store) && !types_may_alias(p, &x, y, x.gcc && y.gcc) {
+            if aliasing == Aliasing::Compiler && (x.store || y.store) && !types_may_alias_unsure(p, &x, y) {
                 self.pair_rule(ctx, &x, y);
                 result = self.assume_apart(ctx, &x, y, true);
                 if result.is_err() {
@@ -7695,7 +7777,9 @@ impl<'a> CExec<'a> {
                     // (GCC's own rule where this access and every earlier claim were made in
                     // code GCC built with it; elsewhere ISO C's alone where only those are
                     // taken, see `iso_only`.)
-                    let gcc = self.in_gcc_units() && !self.claims_outside_gcc;
+                    let here = self.access_in_gcc_units(e.ty, None);
+                    let gcc = here && !self.claims_outside_gcc;
+                    let typeless = self.claims_typeless || self.typeless_units() == Some(true);
                     for &(other, ty) in &self.claims {
                         if ty == e.ty {
                             no_partial_overlap(ctx, a, other, size);
@@ -7706,7 +7790,8 @@ impl<'a> CExec<'a> {
                             && !may_contain(p, e.ty, p.unqual(ty))
                             // (GCC tells a structure that holds an array of `char` from
                             // nothing by its type, see `Program::typeless`.)
-                            && !(gcc && (p.typeless(ty) || p.typeless(e.ty)))
+                            // (GCC 14.3 and later; earlier ones tell it apart as any.)
+                            && !(gcc && typeless && (p.typeless(ty) || p.typeless(e.ty)))
                         {
                             // Structures of unrelated types are distinct objects.  Not so
                             // by the letter of the standard: allocated storage may be reused
@@ -7745,7 +7830,8 @@ impl<'a> CExec<'a> {
                     }
                     if self.claims.len() < 64 {
                         self.claims.push((a, e.ty));
-                        self.claims_outside_gcc |= !self.in_gcc_units();
+                        self.claims_outside_gcc |= !here;
+                        self.claims_typeless |= self.typeless_units() == Some(true);
                         for i in 0..self.touched.len() {
                             let g = self.touched[i];
                             let base = self.global_addr(ctx, g);
@@ -13435,6 +13521,7 @@ impl<'a> CExec<'a> {
         // Facts that hold on one side only are dropped; they are found again when needed.
         self.claims.retain(|c| a.claims.contains(c));
         self.claims_outside_gcc |= a.claims_outside_gcc;
+        self.claims_typeless |= a.claims_typeless;
         self.touched.retain(|g| a.touched.contains(g));
         // Likewise the objects accessed by name and the accesses through pointers of unknown
         // origin: each is only there to assume, when the other kind is met later on the path,

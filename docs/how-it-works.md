@@ -362,7 +362,7 @@ has no member of that type. A member of character type does not stand for
 every type, nor does a bit-field for its type, but an array of `char`,
 `signed char` or `unsigned char` written with those keywords does (GCC gives a
 union that holds one the alias set of a character type; an array of a typedef
-such as `uint8_t` does not count). Between two structure types GCC still goes
+such as `uint8_t` does not count; GCC 14.3 and later only, see below). Between two structure types GCC still goes
 by the structure types. clang gives an access through a union no type at all,
 so it may alias any other, and follows no path to it: a member beside the
 union in the same structure is not told apart from it. cverif takes clang's
@@ -380,12 +380,27 @@ arithmetic gives: the bytes from the pointer to the end of the access lie in
 one object, so `s->u.f` at offset 4 does not change a 4-byte object.
 
 GCC gives a structure that holds such an array of `char` the alias set of a
-character type as well. The structure types then tell nothing apart: in units
-GCC is known to have built, a store to a member of character type of such a
-structure may change an object of any type, and a member of it and a member
-of an unrelated structure overlap whenever their own types allow. The types of
-the two lvalues still count (`long` against `int`), and so do the places of
-two members of one structure.
+character type as well, from version 14.3 on (the rule C2Y adopts; GCC 15.1
+and later, and the 14 branch since 22 March 2025). The structure types then
+tell nothing apart: in units such a GCC is known to have built, a store to a
+member of character type of such a structure may change an object of any
+type, and a member of it and a member of an unrelated structure overlap
+whenever their own types allow. The types of the two lvalues still count
+(`long` against `int`), and so do the places of two members of one structure.
+
+GCC up to 14.2 reads such a structure or union as any other: it keeps an `int`
+across a store to a `char` member of the structure, and `u->i` across
+`*f = 0` where the union's other member is an array of `char`. A unit is read
+the way its own GCC reads it, by the version in its debug records
+(`DW_AT_producer`) or the one `--compiler` names. Between two accesses made in
+units of both kinds the later reading is taken, which assumes less. A snapshot
+of the 14 branch after 14.2 (`14.2.1`) is told by the date its records give
+after the version. Where there is none (`--compiler gcc-14.2.1`), neither
+reading is known to be the build's: an access to such a structure or union is
+read the earlier way, and a function whose proof needed that is verified again
+under ISO C's rules alone, where a member of character type and an access
+through a union may alias any other. It is proved only if proved both ways,
+otherwise `INCONCLUSIVE` (`not_sure`), never a difference.
 
 Whether GCC is known to have built a unit comes from the unit's debug records
 (`DW_AT_producer`) or from `--compiler gcc-X.Y.Z`. `--options` alone gives the

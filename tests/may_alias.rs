@@ -74,6 +74,11 @@ fn compile(cc: &[&str], srcs: &[&Path], tag: &str, flags: &[&str]) -> Option<Pat
 
 /// The sources read with `--options -fstrict-aliasing`, in the order given.
 fn check(obj: &Path, srcs: &[&Path]) -> Report {
+    check_as(obj, srcs, None)
+}
+
+/// `check`, with the compiler `--compiler` would name (for an object that records none).
+fn check_as(obj: &Path, srcs: &[&Path], compiler: Option<cverif::c::target::Compiler>) -> Report {
     let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
     let srcs: Vec<PathBuf> = srcs.iter().map(|s| s.to_path_buf()).collect();
     std::thread::Builder::new()
@@ -81,6 +86,7 @@ fn check(obj: &Path, srcs: &[&Path]) -> Report {
         .spawn(move || {
             let mut copts = cverif::c::Options::for_image(&image);
             copts.command_line = Some(vec!["-fstrict-aliasing".into()]);
+            copts.compiler = compiler;
             let copts = copts.with_target(&image);
             let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
             let mut opts = Options::default();
@@ -111,6 +117,31 @@ fn expect(r: &Report, names: &[&str], proved: bool, what: &str) {
             matches!(f.status, Status::Mismatch(_))
         };
         assert!(ok, "{what}: {n} is {}\n{}", f.status.label(), describe(r));
+    }
+}
+
+/// Whether the `arm-none-eabi-gcc` installed gives a structure or union that holds an array
+/// of `char` the alias set of a character type: GCC 14.3 and later do (and snapshots of the
+/// 14 branch after 22 March 2025), earlier ones do not.  None where it is not installed or
+/// its version does not tell.
+fn gcc_reads_char_arrays_as_typeless() -> Option<bool> {
+    let line = toolchain::version(std::ffi::OsStr::new(GCC[0]))?;
+    let mut words = line.split_whitespace().skip_while(|w| {
+        let parts: Vec<&str> = w.split('.').collect();
+        parts.len() != 3
+            || parts
+                .iter()
+                .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let v: Vec<u32> = words.next()?.split('.').map(|p| p.parse().unwrap()).collect();
+    let date = words
+        .next()
+        .and_then(|d| d.parse::<u32>().ok().filter(|_| d.len() == 8));
+    match (v[0], v[1], v[2]) {
+        (16.., ..) | (15, 1.., _) | (14, 3.., _) => Some(true),
+        (15, 0, _) => None,
+        (14, 2, 1..) => date.filter(|&d| d != 20250322).map(|d| d > 20250322),
+        _ => Some(false),
     }
 }
 
@@ -898,7 +929,16 @@ fn an_access_through_a_union_aliases_what_its_compiler_says() {
         expect(&r, NO_UNION, true, "GCC, built as written");
         let folded = compile(GCC, &[&src], "unions-gcc-folded", &["-DFOLDED"]).unwrap();
         let r = check(&folded, &[&src]);
-        expect(&r, UNION_MEMBER, false, "GCC, a member's object not read again");
+        // (A union that holds an array of `char` stands for every type only from GCC 14.3:
+        // an earlier GCC keeps the value itself, and what it keeps is proved.)
+        let typeless = gcc_reads_char_arrays_as_typeless();
+        let (by_array, rest): (Vec<&str>, Vec<&str>) = UNION_MEMBER.iter().partition(|n| **n == "char_array");
+        expect(&r, &rest, false, "GCC, a member's object not read again");
+        match typeless {
+            Some(true) => expect(&r, &by_array, false, "GCC, a member's object not read again"),
+            Some(false) => expect(&r, &by_array, true, "GCC before 14.3, a union with an array of char"),
+            None => eprintln!("skipping char_array: the version of GCC does not tell how it reads it"),
+        }
     }
     if let Some(good) = compile(CLANG, &[&src], "unions-clang", &[]) {
         let r = check(&good, &[&src]);
@@ -966,6 +1006,11 @@ const NO_CHAR_ARRAY: &[&str] = &["octet_array", "array_pointer", "plain_member",
 /// `int` again after a store to a `char` member of it, or a `long` member of another
 /// structure after a store to its own.  A binary that keeps the value was proved as GCC's
 /// own rule; it is rejected.  A structure with no such array is read as before.
+///
+/// So from GCC 14.3.  An earlier GCC tells such a structure from other types as it does
+/// any structure, and keeps the value itself: what it builds is proved, and so is the
+/// binary that keeps the value (CI's GCC 13 built `em_label` of `tests/corpus/joins.c` so,
+/// and it was reported as different).
 #[test]
 fn a_structure_with_a_char_array_tells_nothing_apart_for_gcc() {
     let src = write("char-arrays.c", CHAR_ARRAYS);
@@ -977,5 +1022,61 @@ fn a_structure_with_a_char_array_tells_nothing_apart_for_gcc() {
     expect(&r, NO_CHAR_ARRAY, true, "GCC, built as written");
     let folded = compile(GCC, &[&src], "char-arrays-gcc-folded", &["-DFOLDED"]).unwrap();
     let r = check(&folded, &[&src]);
-    expect(&r, CHAR_ARRAY, false, "GCC, an object not read again");
+    match gcc_reads_char_arrays_as_typeless() {
+        Some(true) => expect(&r, CHAR_ARRAY, false, "GCC, an object not read again"),
+        Some(false) => expect(&r, CHAR_ARRAY, true, "GCC before 14.3, an object not read again"),
+        None => eprintln!("skipping: the version of GCC does not tell how it reads the structure"),
+    }
+}
+
+/// The same binary under each version of GCC that `--compiler` may name, for an object
+/// that records no compiler: the binary that keeps the value across the store is what GCC
+/// 13.2 and 14.2 build, and is proved for them; for GCC 14.3 and 16 it is different.  A
+/// snapshot of the 14 branch after 14.2 is told by its date, which `--compiler` does not
+/// give: then neither reading is known to be the build's, and the function is neither
+/// proved nor reported as different.  A union that holds such an array goes the same way.
+#[test]
+fn a_structure_with_a_char_array_is_read_as_the_version_of_gcc_does() {
+    use cverif::c::target::Compiler;
+    let src = write("char-arrays-versions.c", CHAR_ARRAYS);
+    let unions = write("unions-versions.c", UNIONS);
+    let flags = ["-g0", "-DFOLDED"];
+    let Some(folded) = compile(GCC, &[&src], "char-arrays-versions-folded", &flags) else {
+        return;
+    };
+    let folded_union = compile(GCC, &[&unions], "unions-versions-folded", &flags).unwrap();
+    for (version, proved) in [
+        ((13, 2, 1), Some(true)),
+        ((14, 2, 0), Some(true)),
+        ((14, 2, 1), None),
+        ((14, 3, 0), Some(false)),
+        ((15, 1, 0), Some(false)),
+        ((16, 2, 1), Some(false)),
+    ] {
+        let compiler = Some(Compiler::Gcc(version.0, version.1, version.2));
+        let what = format!("named GCC {version:?}, an object not read again");
+        let r = check_as(&folded, &[&src], compiler);
+        let u = check_as(&folded_union, &[&unions], compiler);
+        match proved {
+            Some(p) => {
+                expect(&r, CHAR_ARRAY, p, &what);
+                expect(&u, &["char_array"], p, &what);
+            }
+            None => {
+                for (r, names) in [(&r, CHAR_ARRAY), (&u, &["char_array"][..])] {
+                    for n in names {
+                        let f = r.funcs.iter().find(|f| f.name == *n).unwrap();
+                        assert!(
+                            !matches!(f.status, Status::Proved | Status::Mismatch(_)),
+                            "{what}: {n} is {}\n{}",
+                            f.status.label(),
+                            describe(r)
+                        );
+                    }
+                }
+            }
+        }
+        // (What needs no such array is read the same by all of them.)
+        expect(&u, &["member_type", "nested_in_struct"], false, &what);
+    }
 }

@@ -93,8 +93,13 @@ types, calling conventions, overflow assumptions and source constructs.
   other), and a correct binary that relies on the difference is a `MISMATCH`.
 - A structure or union with a member that is an array of `char`,
   `signed char` or `unsigned char` (written so: `uint8_t b[8]` is not one) is
-  read as GCC reads it in units GCC built: its type tells its members apart
-  from nothing. `typeof(char)` as the element type is not recognised as one.
+  read as the GCC that built the unit reads it. From GCC 14.3 its type tells
+  its members apart from nothing; an earlier GCC reads it as any structure.
+  The version comes from the unit's debug records or `--compiler`. A snapshot
+  of the 14 branch between the two (`14.2.1`) is told by the date in its
+  records, which `--compiler gcc-14.2.1` does not give: a function whose proof
+  needs the earlier reading of such a structure is then `INCONCLUSIVE`.
+  `typeof(char)` as the element type is not recognised as one.
 - GCC is known to have built a unit from its debug records or from
   `--compiler gcc-X.Y.Z`, not from `--options`. Without either, a GCC binary
   that keeps a value across a vector or union access of another type is a

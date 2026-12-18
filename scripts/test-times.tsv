@@ -620,6 +620,7 @@ lib	c::readings::tests::readings_that_stop_at_error	0.0
 lib	c::readings::tests::values_only_the_compiler_knows	0.0
 lib	c::target::tests::fp_contract_defaults_and_records	0.0
 lib	c::target::tests::gcc_contraction_requires_a_known_dialect_and_compiler	0.0
+lib	c::target::tests::gcc_reads_char_arrays_as_typeless_from_14_3	0.0
 lib	ct::tests::first_possible_word_of_an_indexed_store	0.0
 lib	ct::tests::fixed_places_require_public_words_at_every_call	0.0
 lib	ct::tests::private_output_sizes_require_all_callers	0.0
@@ -982,6 +983,7 @@ may_alias	a_may_alias_typedef_of_a_pointer_marks_the_pointer_alone	0.1
 may_alias	a_may_alias_typedef_of_a_structure_with_clang	0.1
 may_alias	a_may_alias_typedef_of_a_structure_with_gcc	0.1
 may_alias	a_member_of_a_may_alias_type_is_reached_through_its_structure	0.1
+may_alias	a_structure_with_a_char_array_is_read_as_the_version_of_gcc_does	0.5
 may_alias	a_structure_with_a_char_array_tells_nothing_apart_for_gcc	0.3
 may_alias	a_vector_access_aliases_what_its_compiler_says	0.1
 may_alias	an_access_through_a_may_alias_lvalue_may_alias_any_other	0.0

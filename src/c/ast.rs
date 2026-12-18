@@ -1593,8 +1593,27 @@ impl Program {
     /// such an array: an access GCC reads with the alias set of such a structure or union
     /// conflicts with an access of any type.  (A member of character type that is no array
     /// does not make its structure one.)  Known for structures and unions, by their members.
+    ///
+    /// Only GCC 14.3 and later do (`target::gcc_char_array_typeless`): what this says counts
+    /// for accesses made in units such a GCC built, see [`Program::unit_typeless`].
     pub(crate) fn typeless(&self, t: TypeId) -> bool {
         self.typeless_at(t, 0)
+    }
+
+    /// Whether the GCC that built unit `u` gives the types of [`Program::typeless`] the
+    /// alias set of a character type; None where its version does not tell (a snapshot
+    /// named without its date).  For units GCC is known to have built with strict aliasing
+    /// (`unit_gcc_aliasing`); of another unit nothing of GCC's is taken anyway.
+    pub(crate) fn unit_typeless(&self, u: usize) -> Option<bool> {
+        self.unit_gcc_facts.get(u).and_then(|f| f.char_array_typeless)
+    }
+
+    /// Whether some unit GCC built with strict aliasing may be one whose GCC gives the
+    /// types of [`Program::typeless`] the alias set of a character type.  For the rules
+    /// between an access and a declared object, which may be of two units: a type that may
+    /// be read so by either is taken to reach any object.
+    pub(crate) fn typeless_somewhere(&self) -> bool {
+        (0..self.unit_gcc_aliasing.len()).any(|u| self.unit_gcc_aliasing[u] && self.unit_typeless(u) != Some(false))
     }
 
     fn typeless_at(&self, t: TypeId, depth: u32) -> bool {

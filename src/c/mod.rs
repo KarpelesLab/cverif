@@ -518,6 +518,11 @@ pub(crate) struct GccFacts {
     pub file_name: Option<FactSource>,
     /// ARM GCC's test-and-set value, as used in its stdatomic.h (#136).
     pub atomic_trueval: Option<FactSource>,
+    /// Whether the unit's GCC gives a structure or union that holds an array of `char` the
+    /// alias set of a character type (14.3 and later do, see
+    /// `target::gcc_char_array_typeless`); None where the unit is not GCC's or its version
+    /// does not tell.  Read only where `aliasing` holds.
+    pub char_array_typeless: Option<bool>,
     /// Where cverif's command line says otherwise than the unit's records (which are taken).
     pub notes: Vec<String>,
 }
@@ -561,6 +566,7 @@ fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &
     let target::Compiler::Gcc(major, ..) = compiler else {
         return facts;
     };
+    facts.char_array_typeless = target::gcc_char_array_typeless(compiler, own.filter(|_| csrc == FactSource::Recorded));
     // GCC's c-cppbuiltin.cc defines this from targetm.atomic_test_and_set_trueval.
     // ARM uses the default value 1 from target.def in these releases.
     if (12..=16).contains(&major) {

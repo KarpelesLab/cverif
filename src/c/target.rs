@@ -840,6 +840,40 @@ pub(crate) fn producer_compiler(producer: &str) -> Compiler {
     }
 }
 
+/// Whether this GCC gives a structure or union that holds an array of `char`, `signed
+/// char` or `unsigned char` the alias set of a character type (see
+/// `ast::Program::typeless`), None where the version does not tell.
+///
+/// GCC does so from 15.1 and from 14.3 (the rule of C2Y, in `c_build_array_type`: commit
+/// "c: detect variably-modified types", on the 14 branch since 22 March 2025), and not
+/// before: 14.2 and every earlier release tell the members of such a structure from an
+/// object of another type by the structure's type, and keep a value across a store to
+/// one.  (Measured: 7.4, 8.5, 9.3, 10.3, 11.4, 12.2, 12.4, 12.5, 13.2, 13.3, 13.4, 14.1 and
+/// 14.2 keep it; 14.3, 15.1, 15.2, 15.3 and 16.2 read it again; whatever `-std`.)  A
+/// snapshot of a branch between two releases (14.2.1, 15.0.x) is told by its date, which
+/// `text` (a producer or `.comment` string) gives after the version; `--compiler` gives
+/// none.
+pub(crate) fn gcc_char_array_typeless(compiler: Compiler, text: Option<&str>) -> Option<bool> {
+    let Compiler::Gcc(a, b, c) = compiler else {
+        return None;
+    };
+    // (The day the 14 branch got it; the trunk had it before.  That day's own snapshot
+    // may be either.)
+    const SINCE: u32 = 20250322;
+    let date = || {
+        let v = format!("{a}.{b}.{c}");
+        let rest = &text?[text?.find(&v)? + v.len()..];
+        let d = rest.split_whitespace().next()?;
+        (d.len() == 8 && d.bytes().all(|x| x.is_ascii_digit())).then(|| d.parse::<u32>().ok())?
+    };
+    match (a, b, c) {
+        (16.., ..) | (15, 1.., _) | (14, 3.., _) => Some(true),
+        (15, 0, _) => date().filter(|&d| d > SINCE).map(|_| true),
+        (14, 2, 1..) => date().filter(|&d| d != SINCE).map(|d| d > SINCE),
+        _ => Some(false),
+    }
+}
+
 /// GCC's C front end defaults to fast contraction in GNU dialects and
 /// disables it in ISO dialects (`c_common_post_options`). Only called
 /// with a unit's complete options. Explicit settings take precedence.
@@ -1850,6 +1884,34 @@ pub fn std_value(std: &str) -> Option<Option<u32>> {
 mod tests {
     use super::*;
     use crate::c::FpContract;
+
+    /// GCC 14.3 and later read a structure that holds an array of `char` as typeless; a
+    /// snapshot between 14.2 and 14.3 is told by its date, and not told without one.
+    #[test]
+    fn gcc_reads_char_arrays_as_typeless_from_14_3() {
+        let of = |text: &str| gcc_char_array_typeless(compiler_of(text), Some(text));
+        assert_eq!(of("GNU C17 13.2.1 20231009 -mthumb -Os"), Some(false));
+        assert_eq!(of("GNU C11 13.3.1 20240614 -mthumb"), Some(false));
+        assert_eq!(of("GNU C17 14.2.0 -mthumb"), Some(false));
+        assert_eq!(of("GNU C17 14.2.1 20241119 -mthumb"), Some(false));
+        assert_eq!(of("GNU C17 14.2.1 20250322 -mthumb"), None);
+        assert_eq!(of("GNU C17 14.2.1 20250405 -mthumb"), Some(true));
+        assert_eq!(of("GNU C17 14.2.1 -mthumb"), None);
+        assert_eq!(of("GNU C17 14.3.1 20250623 -mthumb"), Some(true));
+        assert_eq!(of("GNU C23 15.0.1 20250101 (experimental) -mthumb"), None);
+        assert_eq!(of("GNU C23 15.2.1 20251203 -mthumb"), Some(true));
+        assert_eq!(of("GNU C23 16.2.1 20260926 -mthumb"), Some(true));
+        assert_eq!(
+            of("GCC: (Arm GNU Toolchain 14.2.Rel1 (Build arm-14.52)) 14.2.1 20241119"),
+            Some(false)
+        );
+        // (`--compiler` names a version only.)
+        assert_eq!(gcc_char_array_typeless(Compiler::Gcc(14, 2, 1), None), None);
+        assert_eq!(gcc_char_array_typeless(Compiler::Gcc(14, 2, 0), None), Some(false));
+        assert_eq!(gcc_char_array_typeless(Compiler::Gcc(14, 3, 0), None), Some(true));
+        assert_eq!(gcc_char_array_typeless(Compiler::Clang(19, 1, 0), None), None);
+        assert_eq!(gcc_char_array_typeless(Compiler::Unknown, None), None);
+    }
 
     #[test]
     fn gcc_contraction_requires_a_known_dialect_and_compiler() {
