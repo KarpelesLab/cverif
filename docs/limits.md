@@ -384,8 +384,20 @@ Limits of discovery:
   claim, and a function that is not proved equivalent no claim.
   A copy or a fill proved against its contract gets a claim for every path from that proof,
   where it shows that the time depends on the block addresses and the length alone (see
-  [constant-time.md](constant-time.md#results)).  The other routines proved against a contract
-  (string searches, `strncpy`, divisions) keep the claim of the explored paths.
+  [constant-time.md](constant-time.md#results)).  For a routine proved only for aligned
+  blocks the claim is for such blocks, and a caller whose call is not proved to pass them
+  has no claim.
+* String routines (`strlen`, `strnlen`, `memchr`, `strchr`, `strcmp`, `strncpy`, ...) and
+  division routines take a time that depends on their data.  A caller that gives them a
+  secret is a violation; one that gives them public data is constant time, and the routine
+  is not checked for timing: that its time depends on nothing but its arguments and the
+  memory it may read is taken from what the routine is, not proved from its code.  Marked
+  itself, such a routine has the claim of its comparison with the reference text, which
+  for a word-at-a-time loop is `[constant time on the explored paths only]`: the proof
+  against its contract says nothing of its time.
+* `memcmp` has no contract to be proved against.  A `memcmp` written to be constant time
+  and marked so is checked by its comparison with the reference text only, on the paths
+  that comparison explores.
 * A function whose selects on secrets the equivalence proof cannot follow (a stack address
   chosen by a secret) gets its equivalence verdict from a second run without the selects, and no
   constant-time claim unless a violation was found.

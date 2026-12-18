@@ -147,7 +147,14 @@ under the source's defined-behaviour preconditions:
    time on the cores where an IT block under a secret condition is, a version that branches is
    a violation).  Every other run-time routine of the compiler
    (division, 64-bit arithmetic, soft float, bit counts) is taken to be variable time: libgcc's
-   are.
+   are.  So are the C library's routines that read a string or a block up to a byte they
+   look for (`strlen`, `strnlen`, `strchr`, `strrchr`, `memchr`, `strcmp`, `strncmp`,
+   `strcpy`, `strncpy`, `strcat`, `strncat`): what they return says how far they read, so
+   their time depends on the bytes.  Giving one of these a secret operand or a pointer to
+   secret bytes is a violation of the caller, which says what the routine's time depends
+   on.  Giving it public data is no obligation at all: the caller is constant time
+   whatever else it holds secret, and the routine gets no timing claim (see
+   [Library routines whose time depends on their data](#library-routines-whose-time-depends-on-their-data)).
 
 "Independent" is decided exactly, by self-composition: a second copy of the secret inputs is
 made (secret symbols renamed, secret memory read from a memory of its own) and the term is
@@ -296,8 +303,51 @@ other register and all of memory count as secret. Where it succeeds the routine 
 `[constant time]` for every argument its contract covers, and its callers no longer depend
 on a bounded callee. Where it does not (a branch on the fill value, a contract the code does
 not meet), the claim stays `[constant time on the explored paths only]`. A violation found
-on the explored paths stays a violation. A routine proved only for aligned blocks whose
-timing check was inconclusive gets no such proof.
+on the explored paths stays a violation. When the timing part fails, the contract part of
+the same proof is kept: the contract is not proved a second time.
+
+A routine that stores words and would trap on a misaligned block (`__aeabi_memcpy4`,
+`__aeabi_memclr4` of Rust's `compiler_builtins`) is proved against its contract for blocks
+aligned to 2, 4 or 8 bytes only. Its timing proof is made under the same precondition, and
+its claim says so: `[constant time for blocks aligned to 4 bytes]`. A caller that gives it
+secrets rests on that claim only where its calls are proved to pass such blocks. A call
+that is not leaves the caller unproved (`INCONCLUSIVE` where it was `PROVED`), with the
+claim `constant time not established: it rests on __aeabi_memcpy4, constant time for
+blocks aligned to 4 bytes, which a call here is not proved to pass`.
+
+A mark on a memory routine itself is settled the same way when it asks no more than a
+caller may give (`memset ct=*0,1`: the block and the fill value secret). A mark that makes
+an address or a length secret (`memset ct=2`) asks for more than the timing proof shows.
+The proof is not used for it: the routine is checked on the paths its comparison explores,
+where a fill or a copy branches on its length and stores at its address, which are
+violations. Where that comparison explored no path at all (a very small work limit), the
+claim stays `[constant time on the explored paths only]`.
+
+### Library routines whose time depends on their data
+
+The length of a string, a search, a comparison that stops at the first difference and a
+software division take a time that depends on what they are given. They are never claimed
+constant time in their data. What is reported:
+
+* A constant-time function that calls one with public data (a public string, public
+  operands), whatever else it holds secret, is `[constant time]`. The call gives the
+  routine no secret, so nothing is asked of the routine's timing and its line has no
+  constant-time note.
+* A constant-time function that gives one a pointer to secret bytes, or a secret operand,
+  is a `CT-VIOLATION` of the caller that names the reason: `argument 1 of the call to
+  strlen points to secret memory, and strlen reads the string up to its terminator: its
+  time depends on the bytes there`, or `argument 1 of the call to __aeabi_uidiv depends on
+  secrets, and a division routine is taken to take a time that depends on its operands`.
+  `memcmp` may read both blocks whole, so nothing is known of its time from its name: the
+  message says `memcmp is not known to be constant time`.
+* A mark on such a routine itself (`strlen ct=*0`, possible where the sources declare the
+  routine) checks its code like any marked function: the branch on a secret byte is a
+  violation of the routine, and of the callers that give it secrets. With a mark that
+  makes nothing secret that its time depends on, its claim is the one of its comparison
+  with the reference text: `[constant time (every loop iteration, by induction)]` where its
+  loop is proved by induction, `[constant time on the explored paths only]` where it is not
+  (a word-at-a-time `strlen` or `memchr`). No proof against a contract settles the timing of
+  these routines.
 
 ## Functions given secrets
 
