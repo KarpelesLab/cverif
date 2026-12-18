@@ -1882,6 +1882,8 @@ pub(in crate::verify) fn prove(
     let mut inlined = Vec::new();
     if lazy_ok(job, &chains) && !job.rt_fn {
         callee_loops(job, &mut chains, 0, &mut inlined);
+        let own = (job.prog.funcs[job.fid as usize].body.as_ref()).map_or(0, |b| c_loops(b).len());
+        chains.cut_max = super::cut_max(own + inlined.len());
         for inner in &inlined {
             if let Some(outer) = inlined
                 .iter()

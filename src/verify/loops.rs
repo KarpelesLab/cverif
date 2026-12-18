@@ -783,6 +783,13 @@ struct Chains {
     /// The control flow of the function's code (see `flow::successors`), once a path prefix
     /// has needed it; None if it could not be read.
     flow: std::cell::OnceCell<Option<FlowGraph>>,
+    /// A followed call that leads to a loop got no call stack: there were `stack_max` of
+    /// them (see `callee_loops`).  Its loops have no cut point.
+    stacks_full: bool,
+    /// Most cut points an attempt may have, those added to it included (see `cut_max`).
+    cut_max: usize,
+    /// An attempt wanted a cut point beyond `cut_max`.
+    cuts_full: std::cell::Cell<bool>,
 }
 
 /// Each instruction of a function's code with the instructions it may go on to.
@@ -835,7 +842,36 @@ impl Chains {
             unroll: Default::default(),
             cut_short: Default::default(),
             flow: Default::default(),
+            stacks_full: false,
+            cut_max: LAZY_MAX,
+            cuts_full: Default::default(),
         }
+    }
+
+    /// Is there room for one more cut point beside `n`?  Notes a refusal for the report
+    /// (see `limit_reached`).
+    fn room(&self, n: usize) -> bool {
+        if n >= self.cut_max {
+            self.cuts_full.set(true);
+        }
+        n < self.cut_max
+    }
+
+    /// What to report of a failure where a limit on the loops looked at was reached: the
+    /// failure itself is then most often one of a loop left without a cut point (a path
+    /// that goes round it until it runs out of depth), which says nothing of the cause.
+    fn limit_reached(&self, f: Failure) -> Failure {
+        let what = if self.stacks_full {
+            format!(
+                "the source has more loops in calls the binary has inline than are looked at ({} call stacks): the others have no cut point",
+                self.sites.len()
+            )
+        } else if self.cuts_full.get() {
+            format!("an attempt needed more than {} cut points", self.cut_max)
+        } else {
+            return f;
+        };
+        Failure::new("loop-limit", format!("{what}; {}: {}", f.code, f.detail), f.rank)
     }
 
     /// The innermost function of a cut block and its body.
@@ -9735,8 +9771,37 @@ fn out_of_depth(w: &str) -> bool {
 /// Rounds of an attempt whose steps stop at their first refutation (see `attempt_in`).
 const EARLY_ROUNDS: usize = 6;
 
-/// Most cut points an attempt may have, those added to it included (see `Lazy`).
+/// Most cut points an attempt may have, those added to it included (see `Lazy`), in a
+/// function with few loops: see `cut_max`.
 const LAZY_MAX: usize = 96;
+
+/// Most cut points an attempt may have in a function with `loops` loops in its source, its
+/// callees' included: two per loop (a cut point and a copy of its head), and `LAZY_MAX` where
+/// that is more.  The limit bounds what an attempt costs: every cut point is proved as it is,
+/// however many there are.
+fn cut_max(loops: usize) -> usize {
+    LAZY_MAX.max(2 * loops)
+}
+
+/// Call stacks with loops followed from a function whose binary has few loops: see
+/// `stack_max`.
+const STACKS: usize = 24;
+
+/// Most call stacks `callee_loops` registers for the code in `range`, the function's own
+/// included: three per loop of the binary (a loop the binary has inline is at most three
+/// calls deep, and each call on the way takes a place), and `STACKS` where that is more.
+/// Call sites of one helper are call stacks each (a polling loop inlined at forty places is
+/// forty loops of the binary).  The limit bounds the work in a function that calls many
+/// functions with loops the binary does not have inline; it is also what a cut block's
+/// number has room for (`CHAIN_SHIFT`).
+fn stack_max(job: &Job, range: Code) -> usize {
+    let loops = if range.is_empty() {
+        0
+    } else {
+        flow::loop_headers(job.image, range).len()
+    };
+    (1 + 3 * loops).clamp(STACKS, usize::MAX >> CHAIN_SHIFT)
+}
 
 /// May an attempt add cut points (see `Lazy`)?  Not in a trial of discovery, which only needs
 /// to tell functions apart, nor where constant time is checked.
@@ -9922,8 +9987,8 @@ impl Lazy {
             || cuts
                 .iter()
                 .any(|c| takes(c) && (!c.retired || !self.revive.contains(&(block, pc, via))))
-            || cuts.len() + self.cuts.len() >= LAZY_MAX
             || at > ctx.decisions.len()
+            || !chains.room(cuts.len() + self.cuts.len())
         {
             return false;
         }
@@ -10078,7 +10143,7 @@ impl Lazy {
         if self.cuts.iter().any(takes) {
             return true;
         }
-        if cuts.len() + self.cuts.len() >= LAZY_MAX {
+        if !chains.room(cuts.len() + self.cuts.len()) {
             return false;
         }
         let mut known = ctx.pc.clone();
@@ -10151,7 +10216,7 @@ impl Lazy {
         if self.blocks.contains(&block) {
             return true;
         }
-        if cuts.len() + self.cuts.len() >= LAZY_MAX || at > ctx.decisions.len() {
+        if at > ctx.decisions.len() || !chains.room(cuts.len() + self.cuts.len()) {
             return false;
         }
         let saved = std::mem::take(&mut ctx.decisions);
@@ -10167,7 +10232,7 @@ impl Lazy {
         };
         let mut watch = l.cands.clone();
         let outer = chains.enclosing.get(&block).copied().filter(|&b| {
-            cuts.len() + self.cuts.len() + 1 < LAZY_MAX && !cuts.iter().chain(&self.cuts).any(|c| c.c_block == b)
+            cuts.len() + self.cuts.len() + 1 < chains.cut_max && !cuts.iter().chain(&self.cuts).any(|c| c.c_block == b)
         });
         let extra: Vec<_> = outer
             .into_iter()
@@ -11490,7 +11555,7 @@ fn inner(ctx: &mut Ctx, job: &Job, chains: &Chains, pre: &[T], fresh: &[Cut], cu
         c.id = out.len();
         out.push(c);
     }
-    (out.len() > before && out.len() <= LAZY_MAX).then_some(out)
+    (out.len() > before && out.len() <= chains.cut_max).then_some(out)
 }
 
 /// One attempt with the cut points `cuts` (see `rounds`).
@@ -11688,10 +11753,15 @@ fn rounds(
         };
         let from = cut_edges(cuts);
         // Loops without a cut point, where one may be added (see `Lazy`).
-        let watch = if eager || !lazy_ok(job, chains) || cuts.len() >= LAZY_MAX {
+        let watch = if eager || !lazy_ok(job, chains) {
             Vec::new()
         } else {
-            uncut_loops(job, chains, cuts)
+            let watch = uncut_loops(job, chains, cuts);
+            if watch.is_empty() || chains.room(cuts.len()) {
+                watch
+            } else {
+                Vec::new()
+            }
         };
         let watch_blocks: Vec<usize> = watch.iter().map(|l| l.cands[0]).collect();
         if std::env::var_os("CVERIF_DEBUG_PATHS").is_some() {
@@ -13187,17 +13257,80 @@ fn body_has_cycle(body: &Body, l: &CLoop, from: usize) -> bool {
 /// Calls whose arguments are all constants come last, after every other call of the
 /// function and what it leads to: what such a callee does is most often settled without a
 /// branch (`MP_ERROR_TEXT("...")` is a chain of `strcmp` with a string literal, folded by
-/// the compiler), and its loops would otherwise take the places of call stacks (at most 24)
-/// before the calls whose loops the binary has inline are reached.  (Which loops are
-/// candidates decides only what can be proved: every cut is proved as it is.)
+/// the compiler), and its loops would otherwise take the places of call stacks (at most
+/// `stack_max`) before the calls whose loops the binary has inline are reached.  A call
+/// that leads to a loop and finds no place left is noted (`Chains::stacks_full`) for the
+/// report.  (Which loops are candidates decides only what can be proved: every cut is
+/// proved as it is.)
 fn callee_loops(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>) {
-    callee_loops_in(job, chains, k, out, false);
-    callee_loops_in(job, chains, k, out, true);
+    let mut room = Stacks {
+        max: stack_max(job, chains.range),
+        led: HashMap::new(),
+    };
+    callee_loops_in(job, chains, k, out, false, &mut room);
+    callee_loops_in(job, chains, k, out, true, &mut room);
+}
+
+/// The call stacks `callee_loops` may register.
+struct Stacks {
+    /// See `stack_max`.
+    max: usize,
+    /// What `leads_to_loop` found of a function called at a depth.
+    led: HashMap<(u32, usize), bool>,
+}
+
+/// Does following `g`, called from call stack `frames` with `depth` calls on it, lead to a
+/// loop `callee_loops` would register: one of its own, or of a function it calls in turn?
+/// Asked once per function and depth (`led`): this is for the report only, and the answer
+/// depends on the call stack only where a function calls itself through others.
+fn leads_to_loop(job: &Job, frames: &[Frame], g: u32, depth: usize, led: &mut HashMap<(u32, usize), bool>) -> bool {
+    if let Some(&known) = led.get(&(g, depth)) {
+        return known;
+    }
+    let p = job.prog;
+    let Some(body) = &p.funcs[g as usize].body else {
+        return false;
+    };
+    let mut found = !c_loops(body).is_empty();
+    if !found && depth < 3 {
+        let mut frames = frames.to_vec();
+        frames.push(Frame {
+            fid: g,
+            suffix: String::new(),
+        });
+        'calls: for (b, blk) in body.blocks.iter().enumerate() {
+            for op in 0..=blk.ops.len() {
+                for call in 0..crate::c::exec::site_calls(blk, op).len() {
+                    let site = Site { block: b, op, call };
+                    let Some((_, h)) = crate::c::exec::resumable(p, g, &site) else {
+                        continue;
+                    };
+                    let h = (job.env.alias_of.get(h as usize).copied().flatten()).unwrap_or(h);
+                    if followed(job, &frames, h) && leads_to_loop(job, &frames, h, depth + 1, led) {
+                        found = true;
+                        break 'calls;
+                    }
+                }
+            }
+        }
+    }
+    led.insert((g, depth), found);
+    found
+}
+
+/// May `callee_loops` follow a call of `g` made from call stack `frames`?
+fn followed(job: &Job, frames: &[Frame], g: u32) -> bool {
+    let gf = &job.prog.funcs[g as usize];
+    gf.body.as_ref().is_some_and(|b| b.blocks.len() <= BLOCK_MASK)
+        && !gf.opaque
+        && !job.opaque.get(g as usize).copied().unwrap_or(true)
+        && gf.unsupported.is_none()
+        && !frames.iter().any(|f| f.fid == g)
 }
 
 /// One pass of `callee_loops`: without the calls whose arguments are all constants, or
 /// (`last`) with them, going through the call stacks the first pass registered again.
-fn callee_loops_in(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>, last: bool) {
+fn callee_loops_in(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop>, last: bool, room: &mut Stacks) {
     let p = job.prog;
     let fid = chains.frames[k].last().expect("an activation").fid;
     let Some(body) = &p.funcs[fid as usize].body else {
@@ -13222,7 +13355,7 @@ fn callee_loops_in(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop
                 if last && let Some(kk) = chains.sites.iter().position(|s| *s == sites) {
                     // (registered by the first pass)
                     if chains.sites[kk].len() < 3 {
-                        callee_loops_in(job, chains, kk, out, last);
+                        callee_loops_in(job, chains, kk, out, last, room);
                     }
                     continue;
                 }
@@ -13232,13 +13365,13 @@ fn callee_loops_in(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop
                 let g = (job.env.alias_of.get(g as usize).copied().flatten()).unwrap_or(g);
                 let gf = &p.funcs[g as usize];
                 let Some(gbody) = &gf.body else { continue };
-                if gf.opaque
-                    || job.opaque.get(g as usize).copied().unwrap_or(true)
-                    || gf.unsupported.is_some()
-                    || chains.frames[k].iter().any(|f| f.fid == g)
-                    || chains.sites.len() >= 24
-                    || gbody.blocks.len() > BLOCK_MASK
-                {
+                if !followed(job, &chains.frames[k], g) {
+                    continue;
+                }
+                if chains.sites.len() >= room.max {
+                    if !chains.stacks_full && leads_to_loop(job, &chains.frames[k], g, sites.len(), &mut room.led) {
+                        chains.stacks_full = true;
+                    }
                     continue;
                 }
                 let kk = chains.sites.len();
@@ -13258,7 +13391,7 @@ fn callee_loops_in(job: &Job, chains: &mut Chains, k: usize, out: &mut Vec<CLoop
                     out.push(l);
                 }
                 if chains.sites[kk].len() < 3 {
-                    callee_loops_in(job, chains, kk, out, last);
+                    callee_loops_in(job, chains, kk, out, last, room);
                 }
                 if out.len() == had {
                     // (a call stack that leads to no loop)
@@ -13967,6 +14100,7 @@ pub(super) fn prove(
     if own.is_empty() && inlined.is_empty() {
         return Err(no_loop());
     }
+    chains.cut_max = cut_max(own.len() + inlined.len());
     if lazy_ok(job, &chains) && !own.is_empty() && !inlined.is_empty() {
         call_entries(job, &mut chains, &inlined);
     }
@@ -14041,8 +14175,10 @@ pub(super) fn prove(
     match r {
         Err(f) if !chains.crowded.borrow().is_empty() => {
             if ctx.check_deadline().is_ok() {
-                return retry_inner(ctx, job, pre, &chains).map_err(|g| if g.rank > f.rank { g } else { f });
+                return retry_inner(ctx, job, pre, &chains)
+                    .map_err(|g| chains.limit_reached(if g.rank > f.rank { g } else { f }));
             }
+            let f = chains.limit_reached(f);
             // The standalone join finder only samples the caller. Preserve
             // the inlined loops discovered before the induction ran out of
             // work so it can also cut the loops inside the callees.
@@ -14058,7 +14194,7 @@ pub(super) fn prove(
             }
             Err(f)
         }
-        r => r,
+        r => r.map_err(|f| chains.limit_reached(f)),
     }
 }
 
