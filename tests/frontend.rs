@@ -1665,12 +1665,12 @@ fn vector_base_aapcs() {
             continue;
         };
         let r = check(&obj, &src, Default::default());
-        for name in ["rgba", "first", "layout", "partial", "split", "record", "wrapped"] {
+        for name in [
+            "rgba", "first", "layout", "partial", "split", "record", "wrapped", "caller",
+        ] {
             assert_eq!(status(&r, name), &Status::Proved, "{}\n{}", cc[0], describe(&r));
         }
-        for name in ["sum", "caller"] {
-            assert!(matches!(status(&r, name), Status::Unsupported(_)), "{}", describe(&r));
-        }
+        assert!(matches!(status(&r, "sum"), Status::Unsupported(_)), "{}", describe(&r));
     }
 }
 
@@ -1822,6 +1822,135 @@ fn vector_subscript_out_of_range() {
     let masked = LANES.replace("return v[i];", "return v[i & 3];");
     for (build, obj) in vector_builds("lanes_masked.c", &masked, &["-O0", "-Os", "-O2"]) {
         all_proved(&check(&obj, &src, Default::default()), &build);
+    }
+}
+
+const CALLS: &str = r#"
+    typedef unsigned int lanes __attribute__((vector_size(16)));
+    typedef unsigned int pair __attribute__((vector_size(8)));
+    #define OUT __attribute__((noinline, noclone, noipa))
+    OUT lanes rgba(unsigned gray, unsigned opacity) { return (lanes){gray, gray, gray, opacity}; }
+    OUT pair swap(unsigned a, unsigned b) { return (pair){b, a}; }
+    extern lanes ext4(unsigned a);
+    extern pair ext2(unsigned a);
+    extern unsigned take4(lanes v);
+    extern unsigned take_split(unsigned a, lanes v);
+    extern unsigned take_stack(unsigned a, unsigned b, unsigned c, lanes v);
+    extern unsigned take2(unsigned a, pair v);
+    unsigned alpha(unsigned gray, unsigned opacity) {
+        lanes pixel = rgba(gray, opacity);
+        return pixel[3];
+    }
+    unsigned alpha_bytes(unsigned gray, unsigned opacity) {
+        lanes pixel = rgba(gray, opacity);
+        unsigned words[4];
+        __builtin_memcpy(words, &pixel, sizeof words);
+        return words[3] + words[0];
+    }
+    unsigned weighted(unsigned gray, unsigned opacity) {
+        lanes p = rgba(gray, opacity);
+        return p[0] + 2 * p[1] + 3 * p[2] + 4 * p[3];
+    }
+    unsigned lane_of(unsigned a, unsigned i) { lanes p = ext4(a); return p[i]; }
+    unsigned second(unsigned a, unsigned b) { pair p = swap(a, b); return p[1] - 2 * p[0]; }
+    unsigned high_word(unsigned a) { return ext2(a)[1]; }
+    lanes forward(unsigned a) { return ext4(a + 1); }
+    lanes merge(unsigned a) { lanes x = ext4(a); lanes y = ext4(a + 1); x[1] = y[2]; return x; }
+    unsigned pass4(unsigned a) { return take4((lanes){a, 2, 3, 4}); }
+    unsigned pass_split(unsigned a) { return take_split(9, (lanes){a, 2, 3, 4}); }
+    unsigned pass_stack(unsigned a) { return take_stack(9, 8, 7, (lanes){a, 5, 6, 4}); }
+    unsigned pass2(unsigned a) { return take2(9, (pair){a, 2}); }
+    unsigned chain(unsigned a) { return take4(ext4(a)); }
+    unsigned param_split(unsigned a, lanes v) { return v[3] - a; }
+    unsigned param_stack(unsigned a, unsigned b, unsigned c, lanes v, unsigned i) { return v[i] + a; }
+"#;
+
+/// Base AAPCS32 returns a 64-bit vector in r0-r1 and a 128-bit one in r0-r3,
+/// and passes them like 8-byte aligned integers of that size: in core
+/// registers from an even one, split with the stack, or on the stack (#182).
+/// A caller is checked against the callee's source, whatever the callee's code.
+#[test]
+fn vector_calls_base_aapcs() {
+    let src = [write("vcalls.c", CALLS)];
+    for (build, obj) in vector_builds("vcalls.c", CALLS, &LEVELS) {
+        all_proved(&check(&obj, &src, Default::default()), &build);
+    }
+    let mutants = [
+        // The caller reads another lane.
+        ("return pixel[3]", "return pixel[2]", "alpha"),
+        ("return words[3]", "return words[2]", "alpha_bytes"),
+        ("4 * p[3]", "4 * p[1]", "weighted"),
+        ("p[1] - 2 * p[0]", "p[0] - 2 * p[1]", "second"),
+        ("ext2(a)[1]", "ext2(a)[0]", "high_word"),
+        ("x[1] = y[2]", "x[1] = y[3]", "merge"),
+        // The callee puts a value in another lane: its callers still match its source.
+        ("{gray, gray, gray, opacity}", "{gray, gray, opacity, gray}", "rgba"),
+        ("return (pair){b, a}", "return (pair){a, b}", "swap"),
+        // An argument's lanes in another order.
+        ("take4((lanes){a, 2, 3, 4})", "take4((lanes){a, 2, 4, 3})", "pass4"),
+        (
+            "take_split(9, (lanes){a, 2, 3, 4})",
+            "take_split(9, (lanes){2, a, 3, 4})",
+            "pass_split",
+        ),
+        ("(lanes){a, 5, 6, 4}", "(lanes){a, 5, 4, 6}", "pass_stack"),
+        ("(pair){a, 2}", "(pair){2, a}", "pass2"),
+        ("v[3] - a", "v[2] - a", "param_split"),
+        ("v[i] + a", "v[i ^ 1] + a", "param_stack"),
+    ];
+    for (from, to, wrong) in mutants {
+        vector_mutant("vcalls", CALLS, (from, to), wrong);
+    }
+}
+
+/// With VFP registers and no Advanced SIMD, GCC passes and returns vectors in
+/// d0-d1 and clang in core registers: neither is modelled. A caller of a
+/// function of the program is then compared along the callee's code.
+#[test]
+fn vector_calls_hard_float() {
+    let src = [write("vcalls_hard.c", CALLS)];
+    let swapped = CALLS.replace("{gray, gray, gray, opacity}", "{gray, gray, opacity, gray}");
+    let wrong = write("vcalls_hard_not_rgba.c", &swapped);
+    let hard = ["-mcpu=cortex-m4", "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard", "-O2"];
+    for cc in [
+        &["arm-none-eabi-gcc", "-mthumb"][..],
+        &["clang", "--target=arm-none-eabihf"][..],
+    ] {
+        let Some(obj) = compile(cc, &src[0], "hard", &hard) else {
+            continue;
+        };
+        let r = check(&obj, &src, Default::default());
+        for name in [
+            "rgba",
+            "swap",
+            "lane_of",
+            "forward",
+            "pass4",
+            "pass_split",
+            "pass2",
+            "chain",
+            "param_stack",
+        ] {
+            assert!(
+                matches!(status(&r, name), Status::Unsupported(why) if why.contains("vector under the hard-float")),
+                "{}: {name}\n{}",
+                cc[0],
+                describe(&r)
+            );
+        }
+        assert_eq!(status(&r, "alpha"), &Status::Proved, "{}\n{}", cc[0], describe(&r));
+        let Some(obj) = compile(cc, &wrong, "hard", &hard) else {
+            continue;
+        };
+        let r = check(&obj, &src, Default::default());
+        for name in ["alpha", "alpha_bytes", "weighted"] {
+            assert!(
+                matches!(status(&r, name), Status::Mismatch(_)),
+                "{}: {name}\n{}",
+                cc[0],
+                describe(&r)
+            );
+        }
     }
 }
 

@@ -8571,6 +8571,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         m.regs[i] = before[i];
                     }
                 }
+                // A 128-bit vector result: r2 and r3 hold its second half (AAPCS32 §6.4).
+                if let Some(high) = ev.ret_high.filter(|_| lo.is_some() && hi.is_some()) {
+                    m.regs[2] = ctx.tm.extract(high, 0, 32);
+                    m.regs[3] = ctx.tm.extract(high, 32, 32);
+                }
                 if let Some((sym, _)) = fp_ret {
                     let r = if ctx.tm.width(sym) == 64 {
                         crate::thumb::vfp::VReg::D(0)

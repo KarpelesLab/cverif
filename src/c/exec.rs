@@ -8494,6 +8494,7 @@ impl<'a> CExec<'a> {
                         fp: Default::default(),
                         keeps_world: false,
                         can_elide: false,
+                        ret_high: None,
                         kept: Vec::new(),
                         outside: Vec::new(),
                         range: None,
@@ -8555,6 +8556,7 @@ impl<'a> CExec<'a> {
                 fp: Default::default(),
                 keeps_world: false,
                 can_elide: false,
+                ret_high: None,
                 kept: Vec::new(),
                 outside: Vec::new(),
                 range: None,
@@ -11045,8 +11047,9 @@ impl<'a> CExec<'a> {
             return Ok(None);
         }
         if p.is_vector(ret_ty) {
-            // Opaque events can return at most two core registers.
-            return self.unsupported("out-of-line call returning a 128-bit vector", e);
+            // AAPCS32 §6.4: a 64-bit containerized vector comes back in r0-r1 and a
+            // 128-bit one in r0-r3. This symbol is r0-r1; `event_result` adds r2-r3.
+            return Ok(Some((64, false)));
         }
         if let Type::Record(_) = p.ty(ret_ty) {
             // Up to four bytes come back in r0; anything larger through a hidden pointer argument.
@@ -11065,6 +11068,30 @@ impl<'a> CExec<'a> {
     fn event_result(&mut self, ctx: &mut Ctx, ret_ty: TypeId, r: Option<T>) -> R<T> {
         let p = self.prog();
         let Some(r) = r else { return Ok(ctx.tm.konst(32, 0)) };
+        if p.is_vector(ret_ty) {
+            // The registers hold the vector as if loaded from the address of its
+            // first lane: r0-r1 are its first eight bytes, r2-r3 the next eight.
+            let t = self.temp(ctx, "call");
+            ctx.mem_write(&mut self.mem, t, 8, r);
+            if p.size_of(ret_ty) == Some(16) {
+                // (The event that returned `r`: the latest, or an earlier call of a
+                // pure function whose value this one repeats.)
+                let Some(k) = (self.events.iter()).rposition(|ev| ev.ret.is_some_and(|x| x.0 == r)) else {
+                    return Err(Stop::Unsupported("vector result of a call that is not compared".into()));
+                };
+                let high = match self.events[k].ret_high {
+                    Some(high) => high,
+                    None => {
+                        let high = ctx.event_sym(&format!("ret{k}.high:{}", self.events[k].name), 64);
+                        self.events[k].ret_high = Some(high);
+                        high
+                    }
+                };
+                let a = ctx.tm.add_const(t, 8);
+                ctx.mem_write(&mut self.mem, a, 8, high);
+            }
+            return Ok(t);
+        }
         if let Type::Record(_) = p.ty(ret_ty) {
             let size = p.size_of(ret_ty).unwrap_or(4) as u8;
             let t = self.temp(ctx, "call");
@@ -11297,6 +11324,7 @@ impl<'a> CExec<'a> {
             fp: std::mem::take(&mut self.pending_fp),
             keeps_world,
             can_elide: false,
+            ret_high: None,
             kept: kept.iter().map(|&(a, n, _)| (a, n)).collect(),
             outside: outside.iter().map(|&(a, n, _, _)| (a, n)).collect(),
             range: range.filter(|_| !keeps_world),

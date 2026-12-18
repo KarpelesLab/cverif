@@ -780,6 +780,7 @@ pub(super) fn ct_event(
             results.push(r);
         }
     }
+    results.extend(ev.ret_high);
     for what in ["r0", "r1", "r2", "r3", "r12", "lr"] {
         results.push(ctx.event_sym(&format!("clob{k}.{what}"), 32));
     }

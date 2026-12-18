@@ -4397,6 +4397,9 @@ pub struct Event {
     pub epoch: u32,
     /// Symbol standing for the returned value, and its signedness.
     pub ret: Option<(T, bool)>,
+    /// The second half of a 128-bit vector result (r2 and r3); `ret` is then
+    /// the first half (r0 and r1).
+    pub(crate) ret_high: Option<T>,
     pub noreturn: bool,
     /// Local objects reachable by the callee, in discovery order.
     pub escaped: Vec<Escaped>,
