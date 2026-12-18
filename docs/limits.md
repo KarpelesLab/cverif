@@ -184,24 +184,40 @@ types, calling conventions, overflow assumptions and source constructs.
   at runtime, an unaligned access can trap despite this declaration
   (see [how-it-works.md](how-it-works.md#accesses-that-must-be-aligned)).
 - GNU vectors: `vector_size(8)` and `vector_size(16)` with signed or unsigned
-  32-bit integer lanes (two or four lanes). Other sizes and lane types are
-  refused where the type is declared. Brace initializers, compound literals,
-  copies, casts between vectors of one size and subscripts are supported. A
-  subscript `v[i]` reads or writes one lane, with a constant or a variable
-  index; an index out of range is undefined, as GCC documents. Vector
-  arithmetic, comparisons, `__builtin_shuffle` and casts between a vector and
-  a scalar are `UNSUPPORTED`, each named in the reason.
+  integer lanes of 8, 16, 32 or 64 bits. Other sizes and lane types
+  (floating point, `_Bool`) are refused where the type is declared. Brace initializers, compound literals, copies, casts between
+  vectors of one size and subscripts are supported. A subscript `v[i]` reads
+  or writes one lane, with a constant or a variable index; an index out of
+  range is undefined, as GCC documents. Vector arithmetic, comparisons,
+  `__builtin_shuffle` and casts between a vector and a scalar are
+  `UNSUPPORTED`, each named in the reason.
 - Vectors in calls follow base AAPCS32, as GCC and clang both do without VFP
   registers and with `-mfloat-abi=softfp`: a vector has 8-byte alignment, an
   8-byte one returns in r0–r1 and a 16-byte one in r0–r3 in lane order, and an
   argument travels like an integer of its size (from an even core register,
   split between r2–r3 and the stack, or on the stack). This holds for calls
   to functions of the program, to unknown code and through pointers. A
-  structure containing a vector still returns through memory. Under
-  `-mfloat-abi=hard` GCC uses d0–d1 and clang, without Advanced SIMD, the core
-  registers: a function that takes or returns a vector, and a call to unknown
-  code that does, is `UNSUPPORTED` there. A caller of a function of the
-  program is then compared along the callee's code.
+  structure containing a vector still returns through memory.
+- Under `-mfloat-abi=hard` the two compilers differ on cores without Advanced
+  SIMD (Cortex-M4, M7, M33 and the like). GCC follows the standard's rule for
+  vectors: an 8-byte vector in a D register, a 16-byte one in two (d0–d1 for
+  a result). clang uses the core registers, as under the base standard. cverif
+  follows the compiler the image names (GCC 16.2 and clang 22.1 were
+  checked). If the image names none, or both (code clang built, linked with
+  GCC's libraries, and no debug information), a function that takes or
+  returns a vector, and a call to unknown code that does, is `UNSUPPORTED`:
+  "GCC and clang pass vectors differently under the hard-float convention and
+  the compiler is not known". `--compiler` then says which; it is an
+  assumption the results name. A caller of a function of the program is still
+  compared along the callee's code. A structure of vectors (which the
+  standard passes in those registers too) and a union holding a vector are
+  `UNSUPPORTED` in calls under the hard-float convention.
+- clang without Advanced SIMD passes each 8- or 16-bit lane of a vector as a
+  word of its own, and returns more than four such lanes through memory. This
+  is not modelled: with clang, or with no compiler named, a function that
+  takes or returns a vector of 8- or 16-bit lanes, and a call to unknown code
+  that does, is `UNSUPPORTED`. With GCC they are compared. Lanes of 32 and
+  64 bits travel alike with both.
 - GCC gives a vector the alias set of its element type. This is not tracked:
   a program that declares a vector type gets no type-based aliasing
   assumption, as with `may_alias`. A binary that relies on strict aliasing in

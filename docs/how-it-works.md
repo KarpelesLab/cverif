@@ -1048,11 +1048,12 @@ make by a call to `__atomic_load_8` and the like) remain `UNSUPPORTED`.
 
 ## GNU vectors
 
-A `vector_size(8)` or `vector_size(16)` type with 32-bit integer lanes is read
-as a record holding one array of lanes, aligned to 8 bytes. A subscript on a
-vector is an access to an element of that array, so it can be read, assigned
-and indexed by a variable. An index out of range is undefined: the access is
-assumed to stay within the lanes, whatever follows the vector in memory.
+A `vector_size(8)` or `vector_size(16)` type with integer lanes of 8, 16, 32
+or 64 bits is read as a record holding one array of lanes, aligned to 8 bytes
+whatever the lane type. A subscript on a vector is an access to an element of
+that array, so it can be read, assigned and indexed by a variable. An index out
+of range is undefined: the access is assumed to stay within the lanes, whatever
+follows the vector in memory.
 
 The record is marked as a vector, which changes how it travels in calls. Under
 the base procedure call standard a vector is a fundamental type (AAPCS32
@@ -1063,8 +1064,29 @@ is compared with the source's lanes at the return. For a call that is compared
 as a call, the registers after it are unknowns shared by both sides: one
 64-bit value for r0-r1, and a second one for r2-r3 of a 16-byte vector.
 Arguments are words of the argument sequence, placed like a structure of 8-byte
-alignment. With hard-float GCC and clang disagree (see
-[limits.md](limits.md)), so nothing is assumed there.
+alignment.
+
+The standard's hard-float variant makes a vector a candidate for the
+floating-point registers: 8 bytes in a D register, 16 bytes in a Q register
+(two D registers, starting at an even one), as if loaded from memory, and
+d0 or d0-d1 for a result. A `float` fills a register that such an alignment
+skipped, and a vector that finds no register goes to the stack, 8-byte
+aligned. GCC does this for every vector of these sizes, also for a core
+without Advanced SIMD. clang does not on such a core: it keeps to the core
+registers and the stack, as under the base standard. Neither compiler warns.
+So the convention depends on the compiler, and cverif takes it from the image:
+the compiler identifications in the debug information and `.comment` must all
+name GCC, or all name clang. Where they name both or none, `--compiler`
+decides; without it nothing is assumed (see [limits.md](limits.md)). In the
+argument assignment a vector in a D or Q register is a floating-point
+candidate of 64 or 128 bits, but its bits are compared exactly, where two NaNs
+of a `double` argument compare alike. A variadic callee follows the base
+standard with both compilers.
+
+clang differs in one more way, under both variants: without Advanced SIMD it
+passes each 8- or 16-bit lane as a word of its own and returns more than four
+of them through memory, where GCC packs the lanes into the words of the
+vector. Only GCC's form is followed.
 
 ## Variadic functions
 
