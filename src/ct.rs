@@ -5388,6 +5388,11 @@ pub struct Outcome {
     /// The list `violations` is cut short: some checks past the first violation were not
     /// made, or not settled (see `Checker::unchecked`).  Why, with how many instructions.
     pub cut_short: Option<String>,
+    /// Set when the checks of callers and callees did not settle (`--timeout`): the callees
+    /// this function is known to give secrets to, from the check of its own marks alone.
+    /// A violation of any other callee is not confirmed as one of this function (see
+    /// `verify::ct_hooks::ct_callees`).
+    pub(crate) confirmed: Option<BTreeSet<String>>,
 }
 
 #[cfg(test)]

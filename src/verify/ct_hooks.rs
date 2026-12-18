@@ -1349,14 +1349,56 @@ pub(super) fn ct_unchecked(note: &str) -> Outcome {
         assumed_public: Vec::new(),
         perturbed: false,
         cut_short: None,
+        confirmed: None,
     }
 }
 
 /// What the claim of a function says when `--timeout` left no time to start its check.
 pub(super) const CT_NOT_STARTED: &str = "constant time not checked: no time left under --timeout";
 
+/// Whether `r`, the result of a function's check for its own marks alone (before the
+/// checks of `ct_pass`), is a violation that those checks cannot take back.
+///
+/// The checks of `ct_pass` give a function more secrets (what its callers give it, what
+/// its callees leave in memory or return), under which a violation stays one, with one
+/// exception: bytes of a local object taken as secret for want of the words a callee
+/// writes (`wants_written`) become public once those words are known.  A violation of
+/// such a check may be an artefact (#74: the address of a local buffer taken as a secret
+/// value), and so may every violation of a callee given what that check took as secret.
+fn own_violation(r: &FuncReport, spec: &crate::ct::Spec) -> bool {
+    let name = r.name.split_once(" @ 0x").map_or(r.name.as_str(), |s| s.0);
+    matches!(r.status, Status::CtViolation(_))
+        && spec.is_ct(name)
+        && r.constant_time.as_ref().is_some_and(|c| c.wants_written.is_empty())
+}
+
+/// What the status of a violation says when the checks did not settle in time.
+pub(super) const CT_UNCONFIRMED: &str =
+    "constant time not established: no time left under --timeout to settle the checks of its callers and callees";
+
+/// The checks of `ct_pass` did not get the time to end, and `o` is a violation other
+/// than a marked function's own (see `own_violation`).  A run with the time may take
+/// it back: it is not reported as one, and no caller's verdict rests on it as one.
+/// The status keeps what was found, as not confirmed.
+fn ct_unconfirmed(o: &mut FuncOutcome) {
+    let r = &mut o.report;
+    r.status = Status::Inconclusive(format!("{CT_UNCONFIRMED} (not confirmed: {})", r.status.detail()));
+    if let Some(c) = &mut r.constant_time {
+        c.claim = "inconclusive";
+        c.note = CT_UNCONFIRMED.into();
+        c.violation = None;
+        c.source = None;
+        c.violations.clear();
+        c.callee_violations.clear();
+        c.cut_short = None;
+    }
+    o.cov.clear();
+    o.bytes.clear();
+}
+
 /// No time was left to check `old` again for more secrets (see `ct_pass`).  A
-/// violation already found stands, and asks for no further check.  Anything else
+/// violation already found is kept and asks for no further check; whether it is
+/// reported as one is decided at the end (see `own_violation`).  Anything else
 /// keeps its verdict on equivalence out of the claim: its timing was not checked
 /// for what its callers give it.
 fn ct_not_rechecked(old: &mut FuncOutcome) {
@@ -1426,6 +1468,7 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         assumed_public: c.assumed_public.iter().cloned().collect(),
         perturbed: c.predicated && !matches!(out.report.status, Status::Proved | Status::Bounded(_)),
         cut_short: None,
+        confirmed: None,
     };
     let status = &mut out.report.status;
     if std::env::var_os("CVERIF_DEBUG").is_some() {
@@ -1847,6 +1890,10 @@ pub(super) fn ct_callees(prog: &Program, image: &Image, env: &CEnv, opts: &Optio
             let mut open = Vec::new();
             for (name, state) in &mut o.rests_on {
                 match result(name) {
+                    // (Whether the callee is given secrets at all was not settled.)
+                    Some((_, Some(_))) if o.confirmed.as_ref().is_some_and(|c| !c.contains(name)) => {
+                        *state = "violation, not confirmed for this caller".into();
+                    }
                     Some((_, Some(why))) => {
                         let what = if o.needs.iter().any(|n| n.0 == *name) {
                             "which is not constant time for the secrets its callers give it"
@@ -2213,7 +2260,20 @@ fn ct_pass(
     // (The results the fixed point settled on before it was made once more from the
     // start, under a deadline.)
     let mut settled = None;
+    // The fixed point did not get the time to end (`--timeout`), see `ct_unconfirmed`.
+    let mut cut = false;
+    // (For tests: `CVERIF_CT_CUT_AFTER=n` ends the time after `n` rounds of checks,
+    // whatever the clock says.)
+    let cut_after = (std::env::var("CVERIF_CT_CUT_AFTER").ok()).and_then(|v| v.parse::<usize>().ok());
+    let out_of_time = |made: usize| run_deadline_reached(opts) || cut_after.is_some_and(|n| made >= n);
+    let mut made = 0;
     let (first_fids, first_ats) = (fids.clone(), ats.clone());
+    // The violation the first check of a marked function found for its own marks, if it
+    // is one that no later check can take back (see `own_violation`).
+    let own = |fid: u32, at: Option<u32>| {
+        let k = (0..first.len()).find(|&k| first_fids[k] == fid && first_ats[k] == at)?;
+        own_violation(&first[k].report, &spec).then(|| copy(&first[k]))
+    };
     let mut secret_ret: HashSet<String> = HashSet::new();
     let mut tried: HashSet<String> = HashSet::new();
     let mut cur = spec.clone();
@@ -2445,16 +2505,18 @@ fn ct_pass(
                     .iter()
                     .any(|n| wr.contains_key(n) || initializers.contains_key(n))
             };
-            // (Not without time for it: what is settled stands, and is kept in case the
-            // time runs out on the way, see `settled` below.)
-            if restarted
-                || run_deadline_reached(opts)
-                || !outs.iter().any(|o| o.report.constant_time.as_ref().is_some_and(wants))
-            {
+            if restarted || !outs.iter().any(|o| o.report.constant_time.as_ref().is_some_and(wants)) {
+                break;
+            }
+            // (Not without time for it: what is settled is kept, also in case the time
+            // runs out on the way, see `settled` below.  Its violations may be ones the
+            // second run would take back: see `ct_unconfirmed`.)
+            if out_of_time(made) {
+                cut = true;
                 break;
             }
             restarted = true;
-            if opts.deadline.is_some() {
+            if opts.deadline.is_some() || cut_after.is_some() {
                 settled = Some((outs.iter().map(copy).collect(), fids.clone(), ats.clone()));
             }
             rounds = 0;
@@ -2607,7 +2669,7 @@ fn ct_pass(
         // must not replace a result (#181).
         let results = run_jobs(&idx, opts.jobs, |i| {
             let (fid, at) = jobs[i as usize];
-            if run_deadline_reached(opts) {
+            if out_of_time(made) {
                 return None;
             }
             let o = Options { at, ..with.clone() };
@@ -2617,10 +2679,10 @@ fn ct_pass(
                 verify_function(prog, image, env, fid, &o)
             })
         });
+        made += 1;
+        cut |= results.iter().any(|o| o.is_none());
         // The second run of the fixed point did not get the time to end: the first stands.
-        if results.iter().any(|o| o.is_none())
-            && let Some((o, f, a)) = settled.take()
-        {
+        if cut && let Some((o, f, a)) = settled.take() {
             (*outs, *fids, *ats) = (o, f, a);
             break;
         }
@@ -2635,12 +2697,15 @@ fn ct_pass(
                 (None, None) => not_started(prog, image, env, fid, at, &with),
             };
             match found {
-                // A check cut short by the clock found less than the violation
-                // an earlier, complete check of fewer secrets found: that one stands.
+                // A check cut short by the clock found less than the violation the
+                // function's first, complete check found for its own marks: that one stands.
                 Some(i)
-                    if matches!(outs[i].report.status, Status::CtViolation(_))
-                        && !matches!(o.report.status, Status::CtViolation(_) | Status::Mismatch(_))
-                        && o.report.status.detail().contains("time limit") => {}
+                    if !matches!(o.report.status, Status::CtViolation(_) | Status::Mismatch(_))
+                        && o.report.status.detail().contains("time limit")
+                        && own(fid, at).is_some() =>
+                {
+                    outs[i] = own(fid, at).expect("checked above");
+                }
                 // A function of the later queue that differs when checked alone:
                 // that queue settles it (see `private_conventions`), with no claim.
                 Some(i) if outs[i].report.not_started() && matches!(o.report.status, Status::Mismatch(_)) => {}
@@ -2691,11 +2756,50 @@ fn ct_pass(
             }
         }
     }
+    if cut {
+        for i in 0..outs.len() {
+            if matches!(outs[i].report.status, Status::CtViolation(_)) {
+                match own(fids[i], ats[i]) {
+                    Some(o) => outs[i] = o,
+                    None => ct_unconfirmed(&mut outs[i]),
+                }
+            }
+            // The callees a marked function gives secrets to whatever the later checks
+            // find: those its first check names, where no word a callee writes could
+            // make them fewer (see `own_violation`).
+            let given = (0..first.len())
+                .find(|&k| first_fids[k] == fids[i] && first_ats[k] == ats[i])
+                .and_then(|k| first[k].report.constant_time.as_ref())
+                .filter(|c| spec.is_ct(base(&outs[i].report.name)) && c.wants_written.is_empty())
+                .map(|c| c.rests_on.iter().map(|r| r.0.clone()).collect::<BTreeSet<String>>())
+                .unwrap_or_default();
+            if let Some(c) = &mut outs[i].report.constant_time {
+                c.confirmed = Some(given);
+            }
+        }
+    }
     // Who each function was checked for.
     let mut callers: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for o in outs.iter() {
-        for (n, _) in o.report.constant_time.iter().flat_map(|c| &c.needs) {
-            callers.entry(n.clone()).or_default().insert(o.report.name.clone());
+    loop {
+        callers.clear();
+        for o in outs.iter() {
+            for (n, _) in o.report.constant_time.iter().flat_map(|c| &c.needs) {
+                callers.entry(n.clone()).or_default().insert(o.report.name.clone());
+            }
+        }
+        // Cut short, a function that is not marked may be left with a claim made for
+        // a caller whose own check no longer stands: it is a claim for no caller.
+        let mut dropped = false;
+        for o in outs.iter_mut().filter(|_| cut && late.is_none()) {
+            let name = base(&o.report.name);
+            let claims = (o.report.constant_time.as_ref()).is_some_and(|c| matches!(c.claim, "proved" | "bounded"));
+            if claims && !spec.is_ct(name) && !callers.contains_key(name) {
+                ct_not_rechecked(o);
+                dropped = true;
+            }
+        }
+        if !dropped {
+            break;
         }
     }
     let split: BTreeSet<_> = outs
@@ -2772,6 +2876,52 @@ mod tests {
         ct_not_rechecked(&mut waiting);
         assert!(waiting.report.not_started());
         assert_eq!(waiting.report.constant_time.as_ref().unwrap().claim, "inconclusive");
+    }
+
+    /// When the checks of callers and callees did not settle, only the violation a
+    /// marked function's own first check found stands, and only if no word a callee
+    /// writes could take it back.  Any other is reported as not confirmed (#181).
+    #[test]
+    fn unsettled_checks_confirm_only_a_marked_function_s_own_violation() {
+        use super::super::{Status, assembly_report};
+        use super::{CT_UNCONFIRMED, ct_unchecked, ct_unconfirmed, own_violation};
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n1000 T other\n").unwrap();
+        let prog = crate::c::parse_text("a.c", "void helper(unsigned *p) {}", &Default::default()).unwrap();
+        let mut opts = Options::default();
+        opts.funcs.push(("helper".into(), vec!["0".into()]));
+        let spec = Spec::new(&prog, &image, &[], &opts).unwrap();
+        let leak = |name: &str, wants: &[&str]| {
+            let mut o = assembly_report(
+                &image,
+                name,
+                0x1000,
+                Status::CtViolation("leak".into()),
+                &[(0x1000, 0x1002)],
+            );
+            let mut c = ct_unchecked("not constant time");
+            c.claim = "violation";
+            c.wants_written = wants.iter().map(|w| w.to_string()).collect();
+            o.report.constant_time = Some(c);
+            o
+        };
+        assert!(own_violation(&leak("helper", &[]).report, &spec));
+        assert!(own_violation(&leak("helper @ 0x2000", &[]).report, &spec));
+        // A local taken as secret until the words `init` writes are known.
+        assert!(!own_violation(&leak("helper", &["init"]).report, &spec));
+        // Not marked: checked for what a caller's check, perhaps too coarse, gave it.
+        assert!(!own_violation(&leak("other", &[]).report, &spec));
+        let mut proved = leak("helper", &[]);
+        proved.report.status = Status::Proved;
+        assert!(!own_violation(&proved.report, &spec));
+
+        let mut o = leak("other", &[]);
+        ct_unconfirmed(&mut o);
+        assert!(
+            matches!(&o.report.status, Status::Inconclusive(why) if why.starts_with(CT_UNCONFIRMED) && why.ends_with("(not confirmed: leak)"))
+        );
+        let c = o.report.constant_time.as_ref().unwrap();
+        assert_eq!((c.claim, c.note.as_str()), ("inconclusive", CT_UNCONFIRMED));
+        assert!(c.violation.is_none() && c.violations.is_empty() && o.bytes.is_empty());
     }
 
     #[test]
