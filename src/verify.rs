@@ -8938,9 +8938,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 } else if let Some(v) = ret
                     && p.is_vector(ret_ty)
                 {
-                    // AAPCS32 §6.4 returns a 128-bit containerized vector in
-                    // r0-r3 as if loaded from the address of its first lane.
-                    for (i, &got) in m.regs[..4].iter().enumerate() {
+                    // AAPCS32 §6.4 returns a 64-bit containerized vector in r0-r1
+                    // and a 128-bit one in r0-r3, as if loaded from the address of
+                    // its first lane.
+                    let words = p.size_of(ret_ty).unwrap_or(16) as usize / 4;
+                    for (i, &got) in m.regs[..words].iter().enumerate() {
                         let a = ctx.tm.add_const(v, 4 * i as u64);
                         let want = cx.read_bytes(ctx, a, 4);
                         prove_eq(ctx, want, got, &format!("vector return lane {i} (r{i})"))?;

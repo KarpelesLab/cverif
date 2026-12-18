@@ -4141,7 +4141,9 @@ fn inner_array_size(p: &Program, arr: &Expr, es: u32) -> Option<u32> {
         .fields
         .iter()
         .any(|f| f.offset >= end && (f.bits.is_some_and(|(_, w)| w > 0) || p.size_of(f.ty).is_some_and(|s| s > 0)));
-    (!rec.is_union && rec.complete && followed).then_some(size)
+    // (The lanes of a GNU vector are never a flexible array: a subscript out of range
+    // is undefined, as GCC documents.)
+    (!rec.is_union && rec.complete && (followed || rec.vector)).then_some(size)
 }
 
 /// The type an access path starts from: for `p->a.b[i]` the type `p` points to, for a
@@ -7889,6 +7891,9 @@ impl<'a> CExec<'a> {
                     && p.size_of(e.ty) == p.size_of(x.ty)
                 {
                     return Ok(v);
+                }
+                if p.is_vector(e.ty) || p.is_vector(x.ty) {
+                    return self.unsupported("cast between a vector and another type", e);
                 }
                 if !p.is_scalar(e.ty) || !p.is_scalar(x.ty) {
                     return self.unsupported("cast of a non-scalar value", e);

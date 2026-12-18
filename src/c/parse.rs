@@ -966,7 +966,7 @@ impl<'a> Parser<'a> {
     /// Only the specifiers and the declarator that can actually build the
     /// vector type accept vector_size. An attribute on a nested declaration
     /// (such as a parameter) must never affect an enclosing declaration.
-    fn attrs_with_vector(&mut self, mut vector: Option<&mut bool>) -> Res<bool> {
+    fn attrs_with_vector(&mut self, mut vector: Option<&mut u32>) -> Res<bool> {
         let mut packed = false;
         loop {
             if self.is_kw("__attribute__") || self.is_asm_kw() || self.is_kw("_Alignas") {
@@ -1084,7 +1084,7 @@ impl<'a> Parser<'a> {
     ///   are refused, as is any attribute this list does not know: the declaration is then
     ///   not read, and what depends on it is reported unsupported rather than verified
     ///   against a meaning the program might not have.
-    fn gnu_attr(&mut self, packed: &mut bool, spelled: &str, vector: Option<&mut bool>) -> Res<()> {
+    fn gnu_attr(&mut self, packed: &mut bool, spelled: &str, vector: Option<&mut u32>) -> Res<()> {
         let loc = self.loc();
         let Some(name) = self.tok().ident().cloned() else {
             return err(loc, format!("attribute expected, found '{}'", self.tok().text()));
@@ -1144,10 +1144,10 @@ impl<'a> Parser<'a> {
                 let size = self.const_expr()?;
                 self.expect(")")?;
                 self.pos = save;
-                if size != 16 || *vector {
-                    return refuse("expected one vector_size(16)");
+                if !matches!(size, 8 | 16) || *vector != 0 {
+                    return refuse("expected one vector_size(8) or vector_size(16)");
                 }
-                *vector = true;
+                *vector = size as u32;
             }
             "may_alias" => {
                 self.prog.may_alias = true;
@@ -1271,7 +1271,7 @@ impl<'a> Parser<'a> {
     ///   know) might change what the program means to the compiler that built it: refused,
     ///   so that the function is reported unsupported rather than verified against a
     ///   meaning it might not have.
-    fn std_attrs(&mut self, packed: &mut bool, mut vector: Option<&mut bool>) -> Res<()> {
+    fn std_attrs(&mut self, packed: &mut bool, mut vector: Option<&mut u32>) -> Res<()> {
         let open = self.loc();
         self.pos += 2;
         loop {
@@ -1360,7 +1360,7 @@ impl<'a> Parser<'a> {
         let mut base: Option<TypeId> = None;
         let (mut n_long, mut n_short, mut signed, mut unsigned, mut n_int, mut n_char) = (0, 0, false, false, 0, 0);
         let mut other: Option<&'static str> = None;
-        let mut vector = false;
+        let mut vector = 0;
         loop {
             self.attrs_with_vector(Some(&mut vector))?;
             let Some(id) = self.tok().ident().cloned() else {
@@ -1489,7 +1489,7 @@ impl<'a> Parser<'a> {
         } else {
             return err(self.loc(), format!("type expected, found '{}'", self.tok().text()));
         };
-        let ty = if vector { self.vector_type(ty)? } else { ty };
+        let ty = if vector != 0 { self.vector_type(ty, vector)? } else { ty };
         let ty = if spec.is_volatile {
             self.prog.volatile_of(ty)
         } else {
@@ -1813,40 +1813,46 @@ impl<'a> Parser<'a> {
         Ok(ty)
     }
 
-    /// Four consecutive lanes in memory order, aligned to a doubleword on ARM.
-    /// Intern per element type, using names no C tag or member can have.
-    fn vector_type(&mut self, lane: TypeId) -> Res<TypeId> {
+    /// A GNU vector of `size` bytes: consecutive lanes in memory order, aligned
+    /// to a doubleword on ARM. The record holds the lanes as one array member,
+    /// so a subscript is an access to an element of that array. Intern per
+    /// element type and size, using a name no C tag can have.
+    fn vector_type(&mut self, lane: TypeId, size: u32) -> Res<TypeId> {
         if !matches!(lane, INT | UINT | LONG | ULONG) {
             return err(
                 self.loc(),
-                "vector_size(16) is not modelled for lanes other than 32-bit integers",
+                "vector_size is not modelled for lanes other than 32-bit integers",
             );
         }
+        // GCC gives a vector the alias set of its element type, so an access to
+        // a vector or to one of its lanes may overlap any object of that type,
+        // whatever structure it is in. The record model cannot say that: accesses
+        // are then not told apart by type at all, as with `may_alias`.
+        self.prog.may_alias = true;
+        let lanes = self.prog.intern(Type::Array(lane, Some(size / 4)));
         if let Some(i) = self
             .prog
             .records
             .iter()
-            .position(|r| r.vector && r.fields[0].ty == lane)
+            .position(|r| r.vector && r.fields[0].ty == lanes)
         {
             return Ok(self.prog.intern(Type::Record(i as u32)));
         }
-        let fields = (0..4)
-            .map(|i| Field {
-                name: i.to_string().into(),
-                ty: lane,
-                offset: 4 * i,
-                bits: None,
-                public: false,
-                pointee_public: false,
-            })
-            .collect();
+        let fields = vec![Field {
+            name: "<lanes>".into(),
+            ty: lanes,
+            offset: 0,
+            bits: None,
+            public: false,
+            pointee_public: false,
+        }];
         let index = self.prog.records.len() as u32;
         self.prog.records.push(Record {
-            name: Some(format!("<vector of {}>", self.prog.type_name(lane)).into()),
+            name: Some(format!("<vector of {} {}>", size / 4, self.prog.type_name(lane)).into()),
             is_union: false,
             vector: true,
             fields,
-            size: 16,
+            size,
             align: 8,
             complete: true,
             zero_width: Vec::new(),
@@ -1854,6 +1860,25 @@ impl<'a> Parser<'a> {
             anon: Vec::new(),
         });
         Ok(self.prog.intern(Type::Record(index)))
+    }
+
+    /// The lanes of the vector `e`, as the array an element access indexes.
+    fn vector_lanes(&mut self, e: Expr, loc: Loc) -> Expr {
+        let Type::Record(r) = *self.prog.ty(e.ty) else {
+            unreachable!("a vector type is a record")
+        };
+        let mut ty = self.prog.records[r as usize].fields[0].ty;
+        if self.prog.is_volatile(e.ty) {
+            ty = self.prog.volatile_of(ty);
+        }
+        if self.prog.is_atomic(e.ty) {
+            ty = self.prog.atomic_of(ty);
+        }
+        Expr {
+            kind: EK::Member(Box::new(e), 0),
+            ty,
+            loc,
+        }
     }
 
     /// `__builtin_va_list`: per the AAPCS a structure holding one pointer.
@@ -2148,9 +2173,9 @@ impl<'a> Parser<'a> {
         let params = std::mem::take(&mut self.last_params);
         let restrict = std::mem::take(&mut self.last_param_restrict);
         let secret = std::mem::take(&mut self.last_param_secret);
-        let mut vector = false;
+        let mut vector = 0;
         self.attrs_with_vector(Some(&mut vector))?;
-        let ty = if vector { self.vector_type(ty)? } else { ty };
+        let ty = if vector != 0 { self.vector_type(ty, vector)? } else { ty };
         // `cmse_nonsecure_call` in the declaration of a typedef, an object or a type name
         // whose declarator builds no function type of its own, of a pointer to a function
         // (through a typedef: `typedef __attribute__((cmse_nonsecure_call)) cb_t ns_cb_t;`
@@ -2215,10 +2240,10 @@ impl<'a> Parser<'a> {
         // `char b[4] [[gnu::nonstring]]`).
         if self.is_std_attrs() {
             let mut packed = false;
-            let mut vector = false;
+            let mut vector = 0;
             self.std_attrs(&mut packed, Some(&mut vector))?;
-            if vector {
-                ty = self.vector_type(ty)?;
+            if vector != 0 {
+                ty = self.vector_type(ty, vector)?;
             }
         }
         if self.eat("(") {
@@ -5386,6 +5411,9 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     let e = self.cast()?;
                     let e = self.rval(e);
+                    if self.prog.is_vector(e.ty) {
+                        return err(loc, format!("vector operator {p} is not modelled"));
+                    }
                     if !self.prog.is_arith(e.ty) {
                         return err(loc, "arithmetic operand required");
                     }
@@ -5551,6 +5579,13 @@ impl<'a> Parser<'a> {
             if self.eat("[") {
                 let idx = self.expr()?;
                 self.expect("]")?;
+                if self.prog.is_vector(idx.ty) {
+                    return err(loc, "subscript with a vector as the index is not modelled");
+                }
+                // A subscript on a GNU vector designates one lane (an lvalue).
+                if self.prog.is_vector(e.ty) {
+                    e = self.vector_lanes(e, loc);
+                }
                 let sum = self.binop("+", e, idx, loc)?;
                 let Some(ty) = self.prog.pointee(sum.ty) else {
                     return err(loc, "subscript of non-pointer");

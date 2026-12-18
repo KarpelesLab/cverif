@@ -1674,6 +1674,222 @@ fn vector_base_aapcs() {
     }
 }
 
+/// Every build of `text` for the vector tests: GCC and clang, Cortex-M0, M3 and
+/// M4 under the base procedure call standard, at each of `levels`.
+fn vector_builds(name: &str, text: &str, levels: &[&str]) -> Vec<(String, PathBuf)> {
+    let src = write(name, text);
+    let mut out = Vec::new();
+    for cc in [
+        &["arm-none-eabi-gcc", "-mthumb"][..],
+        &["clang", "--target=arm-none-eabi"][..],
+    ] {
+        for cpu in ["cortex-m0", "cortex-m3", "cortex-m4"] {
+            for level in levels {
+                let (tag, cpu_flag) = (format!("{cpu}{level}"), format!("-mcpu={cpu}"));
+                if let Some(obj) = compile(cc, &src, &tag, &[&cpu_flag, "-mfloat-abi=soft", level]) {
+                    out.push((format!("{} {cpu} {level}", cc[0]), obj));
+                }
+            }
+        }
+    }
+    out
+}
+
+const LEVELS: [&str; 6] = ["-O0", "-O1", "-O2", "-O3", "-Os", "-Og"];
+
+/// Build `text` with `from` replaced by `to` and check it against `text`
+/// itself: `wrong` must be a mismatch, every other function proved. (Where the
+/// binary indexes its frame with another value than the source's lane, the
+/// word it reads may be one the function never wrote: that is reported as
+/// unsupported, with the reason.)
+fn vector_mutant(name: &str, text: &str, (from, to): (&str, &str), wrong: &str) {
+    assert_eq!(text.matches(from).count(), 1, "{from}");
+    let src = [write(&format!("{name}.c"), text)];
+    for (build, obj) in vector_builds(
+        &format!("{name}_not_{wrong}.c"),
+        &text.replace(from, to),
+        &["-O0", "-Os", "-O2"],
+    ) {
+        let r = check(&obj, &src, Default::default());
+        for f in &r.funcs {
+            if f.name == wrong {
+                let rejected = match &f.status {
+                    Status::Mismatch(_) => true,
+                    Status::Unsupported(why) => why.contains("indeterminate contents"),
+                    _ => false,
+                };
+                assert!(rejected, "{build}: {to}\n{}", describe(&r));
+            } else {
+                assert_eq!(f.status, Status::Proved, "{build}: {to}: {}\n{}", f.name, describe(&r));
+            }
+        }
+    }
+}
+
+const LANES: &str = r#"
+    typedef unsigned int lanes __attribute__((vector_size(16)));
+    typedef int pair __attribute__((vector_size(8)));
+    struct box { int tag; lanes v; unsigned after; };
+    lanes shared;
+    unsigned pick3(lanes v) { return v[3]; }
+    unsigned pick(lanes v, unsigned i) { return v[i]; }
+    unsigned pick_masked(lanes v, unsigned i) { return v[i & 3]; }
+    int pick_signed(pair v, int i) { return v[i] - v[1]; }
+    lanes put2(lanes v, unsigned x) { v[2] = x; return v; }
+    lanes put(lanes v, unsigned x, unsigned i) { v[i] = x; return v; }
+    pair bump(pair v) { v[1] += 5; return v; }
+    void store_shared(unsigned x) { shared[1] = x; }
+    unsigned load_shared(unsigned i) { return shared[i]; }
+    unsigned boxed(struct box *b, unsigned i) { return b->v[i] + b->after; }
+    void set_boxed(struct box *b, unsigned x) { b->v[3] = x; }
+    unsigned total(lanes v) { unsigned s = 0; for (unsigned i = 0; i < 4; i++) s += v[i]; return s; }
+    unsigned through(lanes *p) { return (*p)[2]; }
+    unsigned layout(void) { return sizeof(pair) + 100 * _Alignof(pair) + 10000 * sizeof(struct box); }
+"#;
+
+/// A subscript on a GNU vector reads or writes one lane, with a constant or a
+/// variable index (#182). A binary that uses another lane is a mismatch.
+#[test]
+fn vector_lane_subscripts() {
+    let src = [write("lanes.c", LANES)];
+    for (build, obj) in vector_builds("lanes.c", LANES, &LEVELS) {
+        all_proved(&check(&obj, &src, Default::default()), &build);
+    }
+    let mutants = [
+        ("return v[3]", "return v[2]", "pick3"),
+        ("return v[i];", "return v[i ^ 1];", "pick"),
+        ("v[i & 3]", "v[i & 1]", "pick_masked"),
+        ("v[i] - v[1]", "v[i] - v[0]", "pick_signed"),
+        ("v[2] = x", "v[1] = x", "put2"),
+        ("v[i] = x", "v[3 - i] = x", "put"),
+        ("v[1] += 5", "v[0] += 5", "bump"),
+        ("shared[1] = x", "shared[2] = x", "store_shared"),
+        ("return shared[i]", "return shared[i ^ 2]", "load_shared"),
+        ("b->v[i] + b->after", "b->v[i ^ 3] + b->after", "boxed"),
+        ("b->v[3] = x", "b->after = x", "set_boxed"),
+        ("s += v[i]", "s += v[i | 1]", "total"),
+        ("(*p)[2]", "(*p)[1]", "through"),
+    ];
+    for (from, to, wrong) in mutants {
+        vector_mutant("lanes", LANES, (from, to), wrong);
+    }
+}
+
+/// GCC lets an access to a vector, or to one of its lanes, overlap any object of
+/// the lane type: it reloads `q` after the store here. A binary that keeps the
+/// value it stored is wrong, also in a member of another structure.
+#[test]
+fn vector_aliases_lane_type() {
+    let text = r#"
+        typedef unsigned int lanes __attribute__((vector_size(16)));
+        struct words { unsigned a[4]; };
+        unsigned whole(lanes *p, struct words *q) { q->a[0] = 1; *p = (lanes){0, 0, 0, 0}; return q->a[0]; }
+        unsigned lane(lanes *p, struct words *q) { q->a[0] = 1; (*p)[0] = 0; return q->a[0]; }
+        unsigned plain(lanes *p, unsigned *q) { *q = 1; (*p)[1] = 0; return *q; }
+    "#;
+    let src = [write("vector_alias.c", text)];
+    let kept = text
+        .replace("return q->a[0]", "return 1")
+        .replace("return *q", "return 1");
+    let wrong = write("vector_alias_kept.c", &kept);
+    for cc in [GCC, CLANG] {
+        for level in ["-O2", "-Os"] {
+            let Some(obj) = compile(cc, &src[0], level, &[level]) else {
+                continue;
+            };
+            all_proved(&check(&obj, &src, Default::default()), cc[0]);
+            let Some(obj) = compile(cc, &wrong, level, &[level]) else {
+                continue;
+            };
+            let r = check(&obj, &src, Default::default());
+            for name in ["whole", "lane", "plain"] {
+                assert!(
+                    matches!(status(&r, name), Status::Mismatch(_)),
+                    "{} {level}: {name}\n{}",
+                    cc[0],
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
+/// A subscript out of range is undefined: the binary may do anything there
+/// (clang reduces the index modulo the number of lanes).
+#[test]
+fn vector_subscript_out_of_range() {
+    let src = [write("lanes_in_range.c", LANES)];
+    let masked = LANES.replace("return v[i];", "return v[i & 3];");
+    for (build, obj) in vector_builds("lanes_masked.c", &masked, &["-O0", "-Os", "-O2"]) {
+        all_proved(&check(&obj, &src, Default::default()), &build);
+    }
+}
+
+/// What is not modelled of a vector is named for what it is.
+#[test]
+fn vector_diagnostics() {
+    let text = r#"
+        typedef unsigned int lanes __attribute__((vector_size(16)));
+        typedef unsigned int pair __attribute__((vector_size(8)));
+        lanes add(lanes a, lanes b) { return a + b; }
+        lanes negate(lanes a) { return -a; }
+        lanes invert(lanes a) { return ~a; }
+        lanes scale(lanes a, unsigned b) { return a * b; }
+        unsigned long long bits(unsigned a) { return (unsigned long long)(pair){a, 1}; }
+        unsigned lane(lanes a) { return a[1]; }
+    "#;
+    let src = [write("vector_diagnostics.c", text)];
+    // (Neither compiler accepts this one.)
+    let more = format!("{text}unsigned by_vector(lanes a, lanes i) {{ return a[i]; }}\n");
+    let all = [write("vector_diagnostics_all.c", &more)];
+    let prog = cverif::c::parse_files(&all, &Default::default()).unwrap();
+    let why = |name: &str| {
+        let f = prog.funcs.iter().find(|f| &*f.name == name).unwrap();
+        f.unsupported.clone().unwrap_or_default()
+    };
+    assert!(
+        why("add").contains("vector operator + is not modelled"),
+        "{}",
+        why("add")
+    );
+    assert!(
+        why("negate").contains("vector operator - is not modelled"),
+        "{}",
+        why("negate")
+    );
+    assert!(
+        why("invert").contains("vector operator ~ is not modelled"),
+        "{}",
+        why("invert")
+    );
+    assert!(
+        why("scale").contains("vector operator * is not modelled"),
+        "{}",
+        why("scale")
+    );
+    assert!(
+        why("by_vector").contains("subscript with a vector as the index"),
+        "{}",
+        why("by_vector")
+    );
+    assert_eq!(why("lane"), "");
+    let Some(obj) = compile(
+        &["arm-none-eabi-gcc", "-mthumb", "-mcpu=cortex-m0"],
+        &src[0],
+        "os",
+        &["-Os"],
+    ) else {
+        return;
+    };
+    let r = check(&obj, &src, Default::default());
+    assert!(
+        matches!(status(&r, "bits"), Status::Unsupported(why) if why.contains("cast between a vector and another type")),
+        "{}",
+        describe(&r)
+    );
+    assert_eq!(status(&r, "lane"), &Status::Proved, "{}", describe(&r));
+}
+
 /// GNU attributes that change what a declaration means where the model does not represent
 /// that meaning are refused, by name, and so is an attribute the front end does not know: a
 /// unit declaring an object or a type with one is not read (a function with one in its body
@@ -1684,7 +1900,8 @@ fn gnu_attributes_refused() {
     let refused = [
         ("typedef int i64 __attribute__((mode(DI)));\n", "mode"),
         ("typedef unsigned char u8 __attribute__((__mode__(__QI__)));\n", "mode"),
-        ("typedef int v2 __attribute__((vector_size(8)));\n", "vector_size"),
+        ("typedef int v1 __attribute__((vector_size(4)));\n", "vector_size"),
+        ("typedef int v8 __attribute__((vector_size(32)));\n", "vector_size"),
         ("typedef short v8 __attribute__((vector_size(16)));\n", "vector_size"),
         ("typedef float v4 __attribute__((vector_size(16)));\n", "vector_size"),
         (
@@ -1707,7 +1924,7 @@ fn gnu_attributes_refused() {
         ("int x __attribute__((frobnicate));\n", "frobnicate"),
         // (The alignment of a scalar typedef: refused where it is named, issue #113.)
         ("typedef int T __attribute__((aligned(8)));\nT x;\n", "aligned(8)"),
-        ("[[gnu::vector_size(8)]] typedef int v2;\n", "gnu::vector_size"),
+        ("[[gnu::vector_size(32)]] typedef int v8;\n", "gnu::vector_size"),
         ("int f(int a) __attribute__((overloadable));\n", "overloadable"),
     ];
     for (i, (text, name)) in refused.iter().enumerate() {

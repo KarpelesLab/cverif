@@ -83,8 +83,9 @@ pub struct Field {
 pub struct Record {
     pub name: Option<Rc<str>>,
     pub is_union: bool,
-    /// A GCC 128-bit vector uses the record layout for initialization and copies.
-    /// Its calling convention is that of a containerized vector (AAPCS32 §6.4).
+    /// A GNU vector of 8 or 16 bytes uses the record layout (one array of lanes)
+    /// for initialization, copies and subscripts. Its calling convention is that
+    /// of a containerized vector (AAPCS32 §6.4).
     pub(crate) vector: bool,
     pub fields: Vec<Field>,
     pub size: u32,
@@ -1522,7 +1523,7 @@ impl Program {
     }
 
     /// Size of the caller's result buffer if base AAPCS32 requires a hidden
-    /// address in r0. A 128-bit vector itself travels in r0-r3. A struct
+    /// address in r0. A vector itself travels in r0-r1 or r0-r3. A struct
     /// holding one uses a result buffer.
     pub(crate) fn base_result_buffer(&self, t: TypeId) -> Option<u32> {
         match self.ty(t) {
