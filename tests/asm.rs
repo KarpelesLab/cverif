@@ -449,6 +449,255 @@ fn svc_local_array() {
     }
 }
 
+/// #185. A supervisor call that is given the address of a local, as a system call wrapper
+/// passes a buffer: the handler sees the whole object and may write it.
+const SVC_ESCAPE: &str = r#"
+#ifndef MUT
+#define MUT 0
+#endif
+static inline unsigned syscall1(unsigned id, void *arg)
+{
+    register unsigned r0 asm("r0") = id;
+    register void *r1 asm("r1") = arg;
+    asm volatile("svc #1" : "+r"(r0) : "r"(r1) : "memory");
+    return r0;
+}
+static inline unsigned syscall2(unsigned id, void *arg, void *arg2)
+{
+    register unsigned r0 asm("r0") = id;
+    register void *r1 asm("r1") = arg;
+    register void *r2 asm("r2") = arg2;
+    asm volatile("svc #1" : "+r"(r0) : "r"(r1), "r"(r2) : "memory");
+    return r0;
+}
+static inline unsigned sys0(unsigned id)
+{
+    register unsigned r0 asm("r0") = id;
+    asm volatile("svc #3" : "+r"(r0) : : "memory");
+    return r0;
+}
+struct pad { char c; unsigned x; short s; };
+
+/* The function of the issue. */
+unsigned demo(unsigned a, unsigned b)
+{
+    unsigned local = MUT == 2 ? a + 1 : a;
+#if MUT == 3
+    unsigned keep = local;
+#endif
+    unsigned s = syscall1(7, &local);
+#if MUT == 1
+    return s + (unsigned)((int)local / (int)(b | 1u));
+#elif MUT == 3
+    return s + keep / (b | 1u);
+#else
+    return s + local / (b | 1u);
+#endif
+}
+/* A pointer into the middle of an array hands over the whole array. */
+unsigned mid_array(unsigned a, unsigned b)
+{
+    unsigned arr[4] = {MUT == 5 ? a + 1 : a, b, a + b, 3};
+    unsigned s = syscall1(7, &arr[MUT == 4 ? 1 : 2]);
+    return s + (MUT == 6 ? a : arr[0]) + arr[1] * arr[3] + arr[2];
+}
+/* A pointer to a member hands over the structure; its padding holds anything. */
+unsigned padded(unsigned a, unsigned b)
+{
+    struct pad p;
+    p.c = (char)a; p.x = b; p.s = (short)(MUT == 7 ? a ^ b ^ 1 : a ^ b);
+    unsigned s = syscall1(7, &p.x);
+    return s + p.c + p.x + p.s;
+}
+unsigned two_locals(unsigned a, unsigned b)
+{
+    unsigned x = a, y = b;
+#if MUT == 8
+    unsigned s = syscall2(9, &y, &x);
+#elif MUT == 9
+    unsigned s = syscall2(9, &x, &x);
+#else
+    unsigned s = syscall2(9, &x, &y);
+#endif
+    return s + x - (MUT == 10 ? b : y);
+}
+/* A later supervisor call that is given no pointer still reaches the local. */
+unsigned stays_escaped(unsigned a, unsigned b)
+{
+    unsigned x = a;
+    unsigned s = syscall1(7, &x);
+#if MUT == 11
+    unsigned t = x + b;
+    s += sys0(4);
+    return s + t;
+#else
+    x += MUT == 12 ? b + 1 : b;
+    s += sys0(4);
+    return s + x;
+#endif
+}
+/* The handler may return the pointer it was given. */
+unsigned returned(unsigned a)
+{
+    unsigned x = a;
+    unsigned *p = (unsigned *)syscall1(7, &x);
+#if MUT == 13
+    unsigned t = x;
+    *p = 5;
+    return t;
+#else
+    *p = 5;
+    return x;
+#endif
+}
+"#;
+
+/// The builds `svc_escape.c` is checked with: GCC for ARMv7-M and the issue's core, clang.
+fn svc_escape_builds() -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut builds = vec![
+        (GCC, "cortex-m3", "-O0"),
+        (GCC, "cortex-m3", "-O2"),
+        (GCC, "cortex-m35p+nodsp", "-Os"),
+    ];
+    if have(CLANG) {
+        builds.push((CLANG, "thumbv7m", "-Os"));
+    }
+    builds
+}
+
+/// #185. Every function of `SVC_ESCAPE` is proved: the local is matched with its stack slot,
+/// its bytes are compared at the instruction and are unknown after it.
+#[test]
+fn svc_with_the_address_of_a_local_is_proved() {
+    if !have(GCC) {
+        return;
+    }
+    let src = tmp("svc_escape.c");
+    std::fs::write(&src, SVC_ESCAPE).unwrap();
+    for (cc, cpu, level) in svc_escape_builds() {
+        let r = check(&compile(cc, &src, cpu, level, &[]), &src);
+        assert!(r.funcs.iter().any(|f| f.name == "demo"), "{cc} {cpu} {level}");
+        for f in &r.funcs {
+            assert_eq!(
+                f.status,
+                Status::Proved,
+                "{cc} {cpu} {level} {}: {}",
+                f.name,
+                f.status.detail()
+            );
+        }
+    }
+}
+
+/// #185. A binary that differs around such a supervisor call is a `MISMATCH` in the function
+/// it changes: a signed division after the call (1), another value stored in the local before
+/// it (2), the local's old value used after it (3), a pointer to another element (4), another
+/// value in an element the pointer does not point to (5), an element not read again (6),
+/// another value in a member next to the one pointed to (7), the two pointers exchanged (8),
+/// one local passed twice (9), the second local not read again (10), a local not stored (11)
+/// or stored with another value (12) before a later call that is given no pointer, and a
+/// local not read again after a store through the pointer the handler returned (13).
+#[test]
+fn svc_with_the_address_of_a_local_mutants_are_rejected() {
+    if !have(GCC) {
+        return;
+    }
+    let src = tmp("svc_escape_mutant.c");
+    std::fs::write(&src, SVC_ESCAPE).unwrap();
+    let mutants = [
+        (1, "demo"),
+        (2, "demo"),
+        (3, "demo"),
+        (4, "mid_array"),
+        (5, "mid_array"),
+        (6, "mid_array"),
+        (7, "padded"),
+        (8, "two_locals"),
+        (9, "two_locals"),
+        (10, "two_locals"),
+        (11, "stays_escaped"),
+        (12, "stays_escaped"),
+        (13, "returned"),
+    ];
+    for (cc, cpu, level) in svc_escape_builds() {
+        for (n, name) in mutants {
+            let r = check(&compile(cc, &src, cpu, level, &[&format!("-DMUT={n}")]), &src);
+            for f in &r.funcs {
+                if f.name == name {
+                    assert!(
+                        matches!(f.status, Status::Mismatch(_)),
+                        "{cc} {cpu} {level} mutant {n}: {}\n{}",
+                        f.status.detail(),
+                        describe(&r)
+                    );
+                } else {
+                    assert_eq!(f.status, Status::Proved, "{cc} {cpu} {level} mutant {n}: {}", f.name);
+                }
+            }
+        }
+    }
+}
+
+/// #185. Without a `memory` clobber the statement declares that the handler reads and writes
+/// no memory: GCC leaves the local unstored. A local first handed out by such a statement is
+/// `UNSUPPORTED`, and the message names the local and the clobber; one an earlier call was
+/// given is where that call found it.
+#[test]
+fn svc_with_the_address_of_a_local_needs_the_memory_clobber() {
+    if !have(GCC) {
+        return;
+    }
+    let src = tmp("svc_noclobber.c");
+    std::fs::write(
+        &src,
+        r#"
+static inline unsigned sys(unsigned id, void *arg)
+{
+    register unsigned r0 asm("r0") = id;
+    register void *r1 asm("r1") = arg;
+    asm volatile("svc #1" : "+r"(r0) : "r"(r1));
+    return r0;
+}
+extern unsigned ext(unsigned *);
+unsigned first(unsigned a, unsigned b)
+{
+    unsigned local = a;
+    unsigned s = sys(7, &local);
+    return s + local + b;
+}
+unsigned placed(unsigned a, unsigned b)
+{
+    unsigned x = a;
+    unsigned s = ext(&x);
+    s += sys(7, &x);
+    return s + x + b;
+}
+"#,
+    )
+    .unwrap();
+    for (cc, cpu, level) in svc_escape_builds() {
+        if level == "-O0" {
+            // (not inlined: the statement is given a parameter of its function)
+            continue;
+        }
+        let r = check(&compile(cc, &src, cpu, level, &[]), &src);
+        let status = |name: &str| &r.funcs.iter().find(|f| f.name == name).unwrap().status;
+        let Status::Unsupported(why) = status("first") else {
+            panic!("{cc} {cpu} {level}\n{}", describe(&r));
+        };
+        assert!(
+            why.contains("the address of local first.local") && why.contains("without a \"memory\" clobber"),
+            "{cc} {cpu} {level}: {why}"
+        );
+        assert_eq!(
+            *status("placed"),
+            Status::Proved,
+            "{cc} {cpu} {level}\n{}",
+            describe(&r)
+        );
+    }
+}
+
 /// ARMv8-M's stack limit registers (CMSIS `__set_MSPLIM`, `__get_PSPLIM`, as a startup
 /// routine sets them) are special registers like the others: an `msr` / `mrs` of them is an
 /// event of the binary's matched with the source's.  A write to the other one is a

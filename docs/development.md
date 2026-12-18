@@ -32,7 +32,8 @@ proved, and require deliberately altered builds to be rejected. They cover:
 - inline assembly (`tests/asm.rs`): GCC for Cortex-M0, M3 and M4 at every level and
   clang for ARMv6-M, ARMv7-M and ARMv7E-M, with mutants (a missing `cpsie`, a store
   moved out of a critical section, a wrong or reordered barrier, a changed naked
-  handler); `tests/asm_roundtrip.rs` checks the assembler against GNU as, and
+  handler, a supervisor call given the address of a local whose contents differ or
+  are not read again); `tests/asm_roundtrip.rs` checks the assembler against GNU as, and
   `CMSIS_INCLUDE=<dir>` adds a test with a real `cmsis_gcc.h`;
 - clang and GCC with a size-optimised Cortex-M0+ firmware command line
   (`-mcpu=cortex-m0plus -fropi -fno-jump-tables -mno-unaligned-access ...`),

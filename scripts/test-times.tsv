@@ -53,6 +53,9 @@ asm	mutants_are_rejected	118.9
 asm	real_cmsis_header	0.0
 asm	stack_limit_registers	1.8
 asm	svc_local_array	0.4
+asm	svc_with_the_address_of_a_local_is_proved	0.5
+asm	svc_with_the_address_of_a_local_mutants_are_rejected	2.5
+asm	svc_with_the_address_of_a_local_needs_the_memory_clobber	0.5
 asm	unmodellable_asm_is_unsupported	0.1
 asm_roundtrip	single_instructions_match_gnu_as	6.8
 asm_roundtrip	texts_with_labels_match_gnu_as	0.3
