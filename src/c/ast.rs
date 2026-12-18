@@ -1500,6 +1500,11 @@ impl Program {
         self.may_alias && (self.may_alias_untracked || self.aliases_all_at(t, gcc, 0))
     }
 
+    /// Is `t` itself a `may_alias` variant of a type (not an array of them)?
+    pub(crate) fn is_may_alias(&self, t: TypeId) -> bool {
+        self.may_alias && self.may_alias_base.contains_key(&self.unqual_cv(t))
+    }
+
     /// Is `t` a scalar or pointer type declared `may_alias`: as a member of a structure
     /// reached through that structure, it is accessed like a member of character type.
     pub(crate) fn char_like(&self, t: TypeId) -> bool {

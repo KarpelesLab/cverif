@@ -186,13 +186,19 @@ pub struct Parser<'a> {
     auto_fill: Option<(u8, bool)>,
     /// `__attribute__((uninitialized))` seen since last reset: the variable is not filled.
     uninit_seen: bool,
-    /// Attributes `may_alias` read and not yet given to a type: a typedef and the definition
-    /// of a structure or union take those of their declaration; what is left when the next
-    /// declaration starts has no type to go to (see `Parser::may_alias_left`).
+    /// Attributes `may_alias` read and not yet given to a type: the definition of a
+    /// structure or union takes those of its specifier, and a typedef, an object, a member,
+    /// a parameter or a type name those of its declaration (see `Parser::take_may_alias`);
+    /// what is left when the next declaration starts has no type to go to (see
+    /// `Parser::may_alias_left`).
     may_alias_pending: u32,
     /// One of them was written `[[gnu::may_alias]]`: the standard syntax gives an attribute
     /// to another part of the declaration than GNU's does (see `Program::may_alias_of`).
     may_alias_std: bool,
+    /// How many times the type of an expression lost the `may_alias` variant it had: the
+    /// compilers keep it on values (`typeof(+x)`, `typeof((T)x)`, `typeof(f())`), where
+    /// the model's values have the plain type (see `Parser::typeof_expr`).
+    may_alias_lost: u32,
     /// An attribute that lets the linker or other code see an object (`used`, `section`,
     /// `retain`, `alias`, ...) seen in the current declaration (see `Program::pinned`).
     pinned_seen: bool,
@@ -771,6 +777,7 @@ pub(crate) fn parse_unit_decls(
         uninit_seen: false,
         may_alias_pending: 0,
         may_alias_std: false,
+        may_alias_lost: 0,
         pinned_seen: false,
         member_packed: false,
         alias_seen: false,
@@ -1411,7 +1418,13 @@ impl<'a> Parser<'a> {
                 }
                 "enum" => {
                     self.pos += 1;
+                    // Both compilers follow `may_alias` on an enumeration, whose type the model
+                    // does not tell from its integer type: it then counts everywhere.
+                    let outer = std::mem::take(&mut self.may_alias_pending);
                     base = Some(self.enum_spec()?);
+                    if std::mem::replace(&mut self.may_alias_pending, outer) > 0 {
+                        self.prog.may_alias_untracked = true;
+                    }
                     continue;
                 }
                 "typeof" | "__typeof__" | "__typeof" | "typeof_unqual" => {
@@ -1439,11 +1452,17 @@ impl<'a> Parser<'a> {
                     let t = if self.is_typename() {
                         self.type_name()?
                     } else {
-                        self.expr()?.ty
+                        self.typeof_expr()?
                     };
                     self.expect(")")?;
                     base = Some(if &*id == "typeof_unqual" {
-                        self.prog.unqual(t)
+                        // (Whether the compilers drop `may_alias` here is not known: kept.)
+                        let plain = self.prog.unqual(t);
+                        if self.prog.is_may_alias(t) {
+                            self.prog.may_alias_of(plain, true)
+                        } else {
+                            plain
+                        }
                     } else {
                         t
                     });
@@ -1541,18 +1560,50 @@ impl<'a> Parser<'a> {
     fn record_spec(&mut self, is_union: bool) -> Res<TypeId> {
         let outer_aligned = std::mem::take(&mut self.aligned);
         let outer_packed = self.member_packed;
-        // (`may_alias` written in the specifier belongs to the structure where this defines
-        // it; otherwise it stays with the declaration.)
+        // (`may_alias` written in the specifier belongs to the structure, not to what the
+        // declaration declares.)
         let outer_may_alias = std::mem::take(&mut self.may_alias_pending);
+        let outer_std = self.may_alias_std;
         let r = self.record_spec1(is_union);
         self.aligned = outer_aligned;
         self.member_packed = outer_packed;
         self.may_alias_pending += outer_may_alias;
+        self.may_alias_std |= outer_std;
         r
     }
 
-    /// An attribute `may_alias` that no typedef and no structure definition took (on an
-    /// object, a member, a parameter, in a type name): which accesses it covers is not
+    /// The type a declaration of type `ty` declares, given the attributes `may_alias` of its
+    /// specifiers and after its declarator: GCC gives the attribute to the declared type of
+    /// an object, a member, a parameter or a type name as it does to a typedef's (it shows
+    /// in a pointer to that type: `typeof(x) *`, `&x`), and clang ignores it there.  So
+    /// `unsigned short __attribute__((may_alias)) *p` marks the pointer `p`, not `*p`.
+    /// Written `[[gnu::may_alias]]` it may belong to another type: the program then counts
+    /// as using `may_alias` everywhere.
+    fn take_may_alias(&mut self, ty: TypeId) -> TypeId {
+        if std::mem::take(&mut self.may_alias_pending) == 0 {
+            return ty;
+        }
+        // (The flag stays until the next declaration starts: it is about all of this one.)
+        if self.may_alias_std {
+            self.prog.may_alias_untracked = true;
+            return ty;
+        }
+        self.prog.may_alias_of(ty, false)
+    }
+
+    /// Attributes at a place in a declarator where GCC gives `may_alias` to the type `ty`
+    /// built so far: after a `*` (the pointer type) and at the start of a parenthesised
+    /// declarator (what its pointers point to).
+    fn attrs_on_type(&mut self, ty: TypeId) -> Res<TypeId> {
+        let outer = std::mem::take(&mut self.may_alias_pending);
+        self.attrs()?;
+        let ty = self.take_may_alias(ty);
+        self.may_alias_pending = outer;
+        Ok(ty)
+    }
+
+    /// An attribute `may_alias` that nothing took (on an enumeration, in an old-style
+    /// parameter declaration, after an asm label): which accesses it covers is not
     /// tracked, so every access of the program is taken to alias any other.
     fn may_alias_left(&mut self) {
         self.may_alias_std = false;
@@ -1606,6 +1657,18 @@ impl<'a> Parser<'a> {
             }
         };
         if !self.eat("{") {
+            // `may_alias` on a tag that is not being defined: GCC drops it, and clang gives
+            // it to the structure where that is not defined yet.
+            if std::mem::take(&mut self.may_alias_pending) > 0 {
+                match *self.prog.ty(ty) {
+                    Type::Record(idx) if !self.may_alias_std => {
+                        if !self.prog.records[idx as usize].complete {
+                            self.prog.set_record_may_alias(idx);
+                        }
+                    }
+                    _ => self.prog.may_alias_untracked = true,
+                }
+            }
             return Ok(ty);
         }
         let Type::Record(idx) = *self.prog.ty(ty) else {
@@ -1647,7 +1710,9 @@ impl<'a> Parser<'a> {
             let base_aligned = self.aligned;
             let base_marks = self.secret_seen;
             let base_packed = self.member_packed;
+            let base_may_alias = self.may_alias_pending;
             loop {
+                self.may_alias_pending = base_may_alias;
                 self.secret_seen = base_marks;
                 self.member_packed = base_packed;
                 let d = if self.is(":") {
@@ -1658,7 +1723,7 @@ impl<'a> Parser<'a> {
                     self.in_fields -= 1;
                     Some(d?)
                 };
-                let (name, fty) = match d {
+                let (name, mut fty) = match d {
                     Some(d) => (d.name, d.ty),
                     None => (None, base),
                 };
@@ -1677,6 +1742,7 @@ impl<'a> Parser<'a> {
                     None
                 };
                 self.attrs()?;
+                fty = self.take_may_alias(fty);
                 if width.is_some() || name.is_some() {
                     raw.push((name, fty, width, self.aligned, self.secret_seen, self.member_packed));
                 }
@@ -2088,7 +2154,7 @@ impl<'a> Parser<'a> {
                 // `cverif_public` there is about the memory the pointer points to.)
                 let before = self.secret_seen & MARK_PUBLIC;
                 self.secret_seen &= !MARK_PUBLIC;
-                self.attrs()?;
+                ty = self.attrs_on_type(ty)?;
                 if self.secret_seen & MARK_PUBLIC != 0 {
                     self.secret_seen = (self.secret_seen & !MARK_PUBLIC) | MARK_PTR_PUBLIC;
                 }
@@ -2159,6 +2225,7 @@ impl<'a> Parser<'a> {
             self.attrs()?;
             let end = self.pos;
             self.pos = start;
+            let ty = self.attrs_on_type(ty)?;
             let mut d = self.declarator(ty)?;
             self.nonsecure_seen = false;
             self.expect(")")?;
@@ -2294,6 +2361,7 @@ impl<'a> Parser<'a> {
                     // `cverif_secret` / `cverif_public` anywhere in the parameter's declaration
                     // marks this parameter.
                     let outer_secret = std::mem::take(&mut self.secret_seen);
+                    let outer_may_alias = std::mem::take(&mut self.may_alias_pending);
                     let spec = self.declspec();
                     let saved = (std::mem::take(&mut self.last_params), self.last_const);
                     let saved_restrict = (std::mem::take(&mut self.last_param_restrict), self.last_restrict);
@@ -2316,6 +2384,9 @@ impl<'a> Parser<'a> {
                         Type::Func(_) => self.prog.ptr_to(d.ty),
                         _ => d.ty,
                     };
+                    // (The attribute is given to the parameter's type as adjusted: a pointer.)
+                    let pty = self.take_may_alias(pty);
+                    self.may_alias_pending = outer_may_alias;
                     params.push(pty);
                     names.push(d.name);
                     if !self.eat(",") {
@@ -2411,14 +2482,41 @@ impl<'a> Parser<'a> {
         Ok(ty)
     }
 
+    /// The type of the operand of `typeof`, an expression.  GCC and clang keep a `may_alias`
+    /// type on a value computed from an lvalue of that type, on a cast to it and on a call
+    /// that returns it (`typeof(+x)`, `typeof(x = 1)`, `typeof((T)y)`; clang also on
+    /// `typeof(x + 0)`), where the model's values have the plain type: the type is marked
+    /// again wherever the operand names such a type, and as widely as the attribute can
+    /// reach (a pointer and what it points to).
+    fn typeof_expr(&mut self) -> Res<TypeId> {
+        fn mentions(p: &Program, e: &Expr) -> bool {
+            p.is_may_alias(e.ty) || e.children().into_iter().any(|c| mentions(p, c))
+        }
+        let lost = self.may_alias_lost;
+        let e = self.expr()?;
+        if !self.prog.may_alias
+            || self.prog.is_may_alias(e.ty)
+            || matches!(self.prog.ty(e.ty), Type::Void | Type::Func(_) | Type::Array(..))
+            || !(self.may_alias_lost > lost || mentions(self.prog, &e))
+        {
+            return Ok(e.ty);
+        }
+        Ok(self.prog.may_alias_of(e.ty, true))
+    }
+
     fn type_name(&mut self) -> Res<TypeId> {
+        // (A type name is read inside other declarations: their attributes are not its.)
+        let outer = std::mem::take(&mut self.may_alias_pending);
         let (base, _) = self.declspec()?;
         self.last_const = false;
         let d = self.declarator(base)?;
         if d.name.is_some() {
             return err(d.loc, "unexpected identifier in type name");
         }
-        Ok(d.ty)
+        let ty = self.take_may_alias(d.ty);
+        self.may_alias_pending = outer;
+        self.may_alias_lost += self.prog.is_may_alias(ty) as u32;
+        Ok(ty)
     }
 
     // ----- declarations -----------------------------------------------------
@@ -2468,7 +2566,10 @@ impl<'a> Parser<'a> {
             self.may_alias_pending = self.may_alias_pending.max(spec_may_alias);
             self.last_const = spec.is_const;
             self.asm_label = None;
-            let d = self.declarator(base)?;
+            let mut d = self.declarator(base)?;
+            if !spec.typedef {
+                d.ty = self.take_may_alias(d.ty);
+            }
             // An asm label (`int f(void) __asm__("g");`) is the name of the symbol: the
             // assembler name under which the object is defined and referred to.
             let label: Option<Rc<str>> = self.asm_label.take().map(|l| {
@@ -2730,7 +2831,7 @@ impl<'a> Parser<'a> {
         if std::mem::take(&mut self.may_alias_pending) == 0 || self.unmodelled_typedefs.contains_key(&ty) {
             return Ok(ty);
         }
-        Ok(self.prog.may_alias_of(ty, std::mem::take(&mut self.may_alias_std)))
+        Ok(self.prog.may_alias_of(ty, self.may_alias_std))
     }
 
     fn typedef_aligned(&mut self, d: &Declarator) -> Res<TypeId> {
@@ -3928,12 +4029,13 @@ impl<'a> Parser<'a> {
         }
         // An attribute on its own is a statement: `__attribute__((fallthrough));`.
         if self.is_kw("__attribute__") {
-            let save = self.pos;
+            let save = (self.pos, self.may_alias_pending, self.may_alias_std);
             self.attrs()?;
             if self.eat(";") {
                 return Ok(());
             }
-            self.pos = save;
+            // (Read again by the declaration or the statement it starts.)
+            (self.pos, self.may_alias_pending, self.may_alias_std) = save;
         }
         if self.is_typename() && !is_label {
             return self.local_decl(out);
@@ -3974,7 +4076,10 @@ impl<'a> Parser<'a> {
             self.asm_label = None;
             let d = self.declarator(base);
             self.vla_ok = false;
-            let d = d?;
+            let mut d = d?;
+            if !spec.typedef {
+                d.ty = self.take_may_alias(d.ty);
+            }
             let label = self.asm_label.take();
             if let Some(count) = self.vla_dim.take() {
                 let name = d.name.clone().unwrap_or_else(|| "?".into());
@@ -4861,6 +4966,7 @@ impl<'a> Parser<'a> {
                 }
             }
             _ => {
+                self.may_alias_lost += self.prog.is_may_alias(e.ty) as u32;
                 let ty = self.prog.unqual(e.ty);
                 // A bit-field narrower than int promotes to int.
                 let narrow = matches!(e.kind, EK::BitField(_, _, _, w) if w < 32)
@@ -5308,11 +5414,13 @@ impl<'a> Parser<'a> {
                 let saved = self.last_const;
                 let (base, spec) = self.declspec()?;
                 self.last_const = spec.is_const;
-                let d = self.declarator(base)?;
+                let mut d = self.declarator(base)?;
                 self.last_const = saved;
                 if d.name.is_some() {
                     return err(d.loc, "unexpected identifier in type name");
                 }
+                d.ty = self.take_may_alias(d.ty);
+                self.may_alias_lost += self.prog.is_may_alias(d.ty) as u32;
                 (d.ty, d.is_const, self.prog.object_is_volatile(d.ty))
             } else {
                 (self.type_name()?, false, false)
