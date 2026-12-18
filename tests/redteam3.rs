@@ -621,8 +621,9 @@ fn coverage_counts_each_definition_once_and_only_what_has_code() {
 
 // ----- the proof cache --------------------------------------------------------------------------
 
-/// A result is not reused when the source gains a `may_alias` type (no access is then told
-/// apart by its type), nor when a caller passes another constant to a fitted function.
+/// A result is not reused when a type of the source becomes `may_alias` (an access through
+/// it is then told apart from no other by its type), nor when a caller passes another
+/// constant to a fitted function.
 #[test]
 fn cache_is_not_reused_across_whole_program_facts() {
     use cverif::c::exec::Aliasing;
@@ -649,7 +650,7 @@ fn cache_is_not_reused_across_whole_program_facts() {
     let alias = run(&[("ARG", "1"), ("WITH_MAY_ALIAS", "1")]);
     let t5 = find(&alias, "t5");
     assert!(
-        !t5.cached && !accepted(&t5.status),
+        !t5.cached && matches!(t5.status, Status::Mismatch(_)),
         "stale result for t5\n{}",
         describe(&alias)
     );
