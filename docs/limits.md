@@ -61,6 +61,15 @@ types, calling conventions, overflow assumptions and source constructs.
   implement are stricter on the program than ISO C.  Except in code GCC
   built with strict aliasing, as its recorded options (or cverif's command
   line) say: there the rule is GCC's, and relied on.
+- `may_alias` is followed per access where a typedef or the definition of a
+  structure or union carries it; cverif takes a little more to alias than
+  the compilers do (a pointer typedef also marks what it points to, a member
+  of a marked type also marks the structure that holds it, a typedef of a
+  structure defined before counts for GCC too), and a correct binary that
+  relies on the difference is a `MISMATCH`.  Written anywhere else (an
+  object, a member, a parameter, a cast), the attribute turns the type-based
+  rules off for the whole program, as `-fno-strict-aliasing` does: see
+  [how it works](how-it-works.md#strict-aliasing).
 - Decided, and kept as they are:
   - a `static` function the linker folded with an identical one is verified
     for every argument, not for what the callers of either name pass;

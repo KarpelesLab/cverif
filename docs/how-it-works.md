@@ -290,9 +290,21 @@ A binary that exchanges accesses of the *same* type, of a character type,
 or of members of one union differs in every mode. `--standard-aliasing`
 keeps tier 1 only (a correct clang build may then be reported as different),
 and `-fno-strict-aliasing`, for code built with that option, assumes nothing
-about types. A program that declares any type `may_alias` gets no
-type-based assumption about distinct lvalue types. Nor does a program one of
-whose units records (or is given with `--options`) `-fno-strict-aliasing`.
+about types. An access through an lvalue of a type declared `may_alias` is
+taken to alias an access of any type, as one through a character type is; the
+other accesses keep the rules, in the same unit and in the others. The types
+that count are those of a typedef declared with the attribute, a structure or
+union defined with it, and a structure, union or array that holds one of them;
+a function inlined into another keeps the types of its accesses. A typedef
+with the attribute marks both a pointer type and what it points to, and a
+typedef of a structure defined before counts as clang reads it (GCC ignores
+the attribute there), so cverif may take two accesses to alias where one
+compiler does not: a correct binary that relies on it is then reported as
+different. The attribute written anywhere else (on an object, a member, a
+parameter, in a cast) is not attached to a type: no access of the program is
+then told apart by its type. A program one of whose units records (or is
+given with `--options`) `-fno-strict-aliasing` gets no type-based assumption
+either.
 Where a unit's options are not recorded (clang without
 `-grecord-command-line`; no `-g`) and the command line given to cverif
 (`--options`, a compilation database) does not settle it (it names neither
