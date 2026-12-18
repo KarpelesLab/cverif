@@ -1483,7 +1483,7 @@ impl Program {
     ///
     /// A member that itself has a marked scalar or pointer type does not make its structure
     /// count: both compilers reach it by the structure's path, as they do a member of
-    /// character type (see [`Program::char_like`]).
+    /// character type (see [`Program::char_like`]).  It does make a union count.
     ///
     /// This is what either compiler takes to alias everything; see
     /// [`Program::aliases_all_for`] for GCC's reading alone.
@@ -1495,7 +1495,7 @@ impl Program {
     /// strict aliasing where `gcc`.  These do not count there: a GNU vector (GCC gives it
     /// the alias set of its lanes, see [`Program::vector_lane`]), a typedef of a structure
     /// or union type (GCC ignores the attribute), and a member that is an array of marked
-    /// scalars (reached by the structure's path).
+    /// scalars (reached by the structure's path).  Inside a union they all count.
     pub(crate) fn aliases_all_for(&self, t: TypeId, gcc: bool) -> bool {
         self.may_alias && (self.may_alias_untracked || self.aliases_all_at(t, gcc, 0))
     }
@@ -1529,10 +1529,16 @@ impl Program {
             Type::Array(e, _) => self.aliases_all_at(*e, gcc, depth),
             Type::Record(r) if self.records[*r as usize].vector => !gcc,
             Type::Record(r) => {
+                let rec = &self.records[*r as usize];
+                // (What a union holds counts as widely as it can: its members share their
+                // bytes, and nothing is assumed of which one an access goes through.)
+                let gcc = gcc && !rec.is_union;
                 self.may_alias_records.contains(r)
                     || depth >= 16
-                    || (self.records[*r as usize].fields.iter())
-                        .any(|f| !self.char_like_member(f.ty, gcc) && self.aliases_all_at(f.ty, gcc, depth + 1))
+                    || (rec.fields.iter()).any(|f| {
+                        !(!rec.is_union && self.char_like_member(f.ty, gcc))
+                            && self.aliases_all_at(f.ty, gcc, depth + 1)
+                    })
             }
             _ => false,
         }
@@ -1554,6 +1560,9 @@ impl Program {
         let rec = &self.records[*r as usize];
         let marked = self.may_alias_base.contains_key(&t) && !(gcc && self.may_alias_clang_only.contains(&t));
         if marked || rec.vector || self.may_alias_records.contains(r) || depth >= 16 {
+            return self.aliases_all_at(t, gcc, depth);
+        }
+        if rec.is_union {
             return self.aliases_all_at(t, gcc, depth);
         }
         rec.fields.iter().any(|f| {

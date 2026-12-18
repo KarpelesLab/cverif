@@ -674,6 +674,7 @@ typedef int lanes __attribute__((vector_size(16)));
 struct words { int a[4]; };
 struct halves { short a[8]; };
 struct both { short h; lanes v; };
+union mixed { lanes v; short h[8]; };
 
 /* An object of the lane type, of its other signedness, or a member of that type. */
 int lane_type(int *q, lanes *p) { *q = 1; (*p)[1] = 0; return AGAIN(*q, 1); }
@@ -681,6 +682,8 @@ int other_sign(unsigned *q, lanes *p) { *q = 1; (*p)[1] = 0; return AGAIN(*q, 1)
 int member(struct words *q, lanes *p) { q->a[1] = 1; (*p)[1] = 0; return AGAIN(q->a[1], 1); }
 int whole(int *q, lanes *p) { *q = 1; *p = (lanes){0, 0, 0, 0}; return AGAIN(*q, 1); }
 int lane_read(lanes *p, int *q) { (*p)[1] = 1; *q = 0; return AGAIN((*p)[1], 1); }
+/* A vector in a union, and an object of the type of another member. */
+int in_union(union mixed *u, short *q) { u->v[1] = 1; *q = 0; return AGAIN(u->v[1], 1); }
 /* An object of another type: clang reads it again, GCC does not. */
 int other_type(short *q, lanes *p) { *q = 1; (*p)[1] = 0; return OTHER(*q, 1); }
 int other_member(struct halves *q, lanes *p) { q->a[1] = 1; (*p)[1] = 0; return OTHER(q->a[1], 1); }
@@ -694,7 +697,7 @@ unsigned unrelated(unsigned *counter, unsigned short *status)
 }
 "#;
 
-const LANE_TYPED: &[&str] = &["lane_type", "other_sign", "member", "whole", "lane_read"];
+const LANE_TYPED: &[&str] = &["lane_type", "other_sign", "member", "whole", "lane_read", "in_union"];
 const OTHER_TYPED: &[&str] = &["other_type", "other_member"];
 const NO_VECTOR: &[&str] = &["beside", "unrelated"];
 
