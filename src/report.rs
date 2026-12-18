@@ -379,6 +379,9 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         if f.cached {
             let _ = write!(o, ",\"cached\":true");
         }
+        if f.not_started() {
+            let _ = write!(o, ",\"not_started\":true");
+        }
         let _ = write!(o, ",\"assumes\":[");
         for (j, a) in f.assumes.iter().enumerate() {
             let _ = write!(o, "{}{}", if j > 0 { "," } else { "" }, json_str(a));

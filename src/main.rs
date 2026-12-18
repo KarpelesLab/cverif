@@ -1383,6 +1383,10 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
         count(|s| matches!(s, Status::Inconclusive(_))),
         count(|s| matches!(s, Status::Unsupported(_))),
     );
+    let unstarted = r.funcs.iter().filter(|f| f.not_started()).count();
+    if unstarted > 0 {
+        println!("                 {unstarted} of the bounded not started: run deadline reached (--timeout)");
+    }
     if r.funcs.iter().any(|f| f.constant_time.is_some()) {
         let claim = |c: &str| {
             r.funcs
@@ -1400,8 +1404,21 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
         } else {
             String::new()
         };
+        // (Not established for want of any check at all: the deadline came first, or
+        // the binary differs.)
+        let unchecked = (r.funcs.iter())
+            .filter(|f| {
+                (f.constant_time.as_ref())
+                    .is_some_and(|o| o.claim == "inconclusive" && o.note.starts_with("constant time not checked"))
+            })
+            .count();
+        let unchecked = if unchecked > 0 {
+            format!(" ({unchecked} not checked)")
+        } else {
+            String::new()
+        };
         println!(
-            "constant time:   {} proved, {} bounded, {} violations{cut}, {} not established",
+            "constant time:   {} proved, {} bounded, {} violations{cut}, {} not established{unchecked}",
             claim("proved"),
             claim("bounded"),
             claim("violation"),

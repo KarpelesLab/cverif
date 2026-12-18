@@ -3389,3 +3389,175 @@ fn private_output_in_nested_calls() {
         }
     }
 }
+
+// ----- a run deadline (`--timeout`): marked functions and their callees first (#181) ------------
+
+fn deadline_corpus() -> PathBuf {
+    root().join("tests/corpus/ct_deadline.c")
+}
+
+/// What a report says of each function, in the report's order.
+fn deadline_summary(r: &Report) -> Vec<String> {
+    (r.funcs.iter())
+        .map(|f| {
+            let ct = f.constant_time.as_ref();
+            format!(
+                "{} {} {} paths; {}; [{}: {}; for {:?}]",
+                f.status.label(),
+                f.name,
+                f.paths,
+                f.status.detail(),
+                claim(f),
+                ct.map_or("", |c| c.note.as_str()),
+                ct.map_or(&[][..], |c| &c.checked_for[..]),
+            )
+        })
+        .collect()
+}
+
+/// The names of a progress log's events of one kind, in the order they were written, up to
+/// the first `end` (the functions are verified again for another reading of the source).
+fn logged(log: &Path, event: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(log).unwrap();
+    let key = format!("{{\"event\":\"{event}\",\"name\":\"");
+    (text.lines())
+        .take_while(|l| !l.starts_with("{\"event\":\"end\""))
+        .filter_map(|l| l.strip_prefix(key.as_str()))
+        .map(|l| l.split('"').next().unwrap().to_string())
+        .collect()
+}
+
+/// With a run deadline the marked functions are started first, cheapest first, and they and
+/// the helpers they give secrets to are done before any other function starts.  The results
+/// and their order are those of a run without a deadline.  (One thread: the order in which
+/// the functions start is then the schedule itself, whatever the machine's load.)
+#[test]
+fn run_deadline_checks_marked_functions_and_their_callees_first() {
+    if !GCC.available() {
+        return;
+    }
+    let src = deadline_corpus();
+    let obj = GCC.try_compile_with(&src, "cortex-m3", "-Os", &[]).unwrap();
+    let baseline = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+    let text = deadline_summary(&baseline).join("\n");
+    for (name, want) in [
+        ("ct_fold", "PROVED"),
+        ("h_fold", "PROVED"),
+        ("leak_index", "CT-VIOLATION"),
+        ("h_index", "CT-VIOLATION"),
+        ("app_next", "PROVED"),
+        ("app_mix", "PROVED"),
+        ("app_sum", "PROVED"),
+    ] {
+        assert_eq!(func(&baseline, name).status.label(), want, "{text}");
+    }
+    let size = |n: &str| func(&baseline, n).size;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ct");
+    for jobs in [1, 3] {
+        let log = dir.join(format!("deadline-{}-{jobs}.progress", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let mut opts = options();
+        opts.jobs = jobs;
+        opts.deadline = Some(std::time::Instant::now() + Duration::from_secs(3600));
+        opts.progress = Some(log.clone());
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], opts);
+        assert_eq!(deadline_summary(&r).join("\n"), text, "-j {jobs}");
+        let (starts, dones) = (logged(&log, "start"), logged(&log, "done"));
+        let _ = std::fs::remove_file(&log);
+        let first_app = (starts.iter())
+            .position(|n| n.starts_with("app_"))
+            .expect("the application functions were started");
+        // Marked functions and helpers given secrets: all done before the first of the others.
+        for name in ["ct_fold", "leak_index", "h_fold", "h_index"] {
+            assert!(
+                starts[..first_app].iter().any(|n| n == name),
+                "-j {jobs}: {name} not started first: {starts:?}"
+            );
+        }
+        assert_eq!(
+            starts[first_app..].iter().filter(|n| !n.starts_with("app_")).count(),
+            0,
+            "-j {jobs}: {starts:?}"
+        );
+        if jobs == 1 {
+            let app_done = dones.iter().position(|n| n.starts_with("app_")).unwrap();
+            for name in ["ct_fold", "leak_index", "h_fold", "h_index"] {
+                assert!(dones[..app_done].iter().any(|n| n == name), "{name}: {dones:?}");
+            }
+            // Within each queue, the cheapest function first.
+            let marked: Vec<&String> = starts.iter().filter(|n| !n.starts_with(['h', 'a'])).collect();
+            assert!(marked.is_sorted_by_key(|n| size(n)), "{starts:?}");
+            assert!(starts[first_app..].is_sorted_by_key(|n| size(n)), "{starts:?}");
+        }
+    }
+}
+
+/// A function the run deadline left no time to start says so, with no path, and one marked
+/// constant time says that its timing was not checked: zero paths claim nothing.  The report
+/// keeps its order, and counts them.
+#[test]
+fn run_deadline_reached_first_is_not_started_and_not_checked() {
+    if !GCC.available() {
+        return;
+    }
+    let src = deadline_corpus();
+    let obj = GCC.try_compile_with(&src, "cortex-m3", "-Os", &[]).unwrap();
+    let baseline = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+    for jobs in [1, 3] {
+        let mut opts = options();
+        opts.jobs = jobs;
+        opts.deadline = Some(std::time::Instant::now());
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], opts);
+        let names = |r: &Report| r.funcs.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&r), names(&baseline));
+        for f in &r.funcs {
+            let line = format!("{} {}: {}", f.status.label(), f.name, f.status.detail());
+            assert!(f.not_started(), "{line}");
+            assert!(
+                matches!(&f.status, Status::Bounded(why) if why == "time limit; not started: run deadline reached"),
+                "{line}"
+            );
+            assert_eq!((f.paths, f.millis), (0, 0), "{line}");
+            if f.name.starts_with("ct_") || f.name.starts_with("leak_") {
+                let ct = f.constant_time.as_ref().expect("a claim that says not checked");
+                assert_eq!(ct.claim, "inconclusive", "{line}");
+                assert!(ct.note.starts_with("constant time not checked"), "{line}: {}", ct.note);
+            } else {
+                assert!(f.constant_time.is_none(), "{line}");
+            }
+        }
+        assert_eq!((r.src.0, r.bin.0), (0, 0));
+    }
+    // The same from the command line: the text, the summary and the JSON report.
+    let json = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("ct")
+        .join(format!("deadline-{}.json", std::process::id()));
+    let (code, out) = run_cverif(&[
+        "--timeout".as_ref(),
+        "0".as_ref(),
+        "-I".as_ref(),
+        include().as_os_str(),
+        "--json".as_ref(),
+        json.as_os_str(),
+        obj.as_os_str(),
+        src.as_os_str(),
+    ]);
+    assert!(code < 2, "{out}");
+    let ct = line_for(&out, "ct_fold");
+    assert!(
+        ct.starts_with("BOUNDED") && ct.contains("time limit; not started: run deadline reached"),
+        "{out}"
+    );
+    assert!(ct.contains("[constant time not checked: "), "{out}");
+    assert!(!out.contains("on the explored paths only"), "{out}");
+    assert!(!line_for(&out, "app_next").contains("constant time"), "{out}");
+    assert!(
+        out.contains("7 of the bounded not started: run deadline reached (--timeout)"),
+        "{out}"
+    );
+    assert!(out.contains("2 not established (2 not checked)"), "{out}");
+    let report = std::fs::read_to_string(&json).unwrap();
+    let _ = std::fs::remove_file(&json);
+    assert_eq!(report.matches("\"not_started\":true").count(), 7, "{report}");
+    assert_eq!(report.matches("\"claim\":\"inconclusive\"").count(), 2, "{report}");
+}

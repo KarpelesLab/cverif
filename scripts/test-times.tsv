@@ -243,6 +243,8 @@ ct	public_fields_in_marked_pointees	2.0
 ct	public_pointer_at_shared_wrapper	1.1
 ct	reasons_and_witnesses	20.5
 ct	registers_beyond_the_parameters	0.3
+ct	run_deadline_checks_marked_functions_and_their_callees_first	1.0
+ct	run_deadline_reached_first_is_not_started_and_not_checked	1.0
 ct	secrets_at_fixed_places	0.8
 ct	shared_helper_with_distinct_public_fields	1.9
 ct	sized_wipe_in_marked_wrapper	2.4
@@ -780,6 +782,7 @@ lib	thumb::exec::tests::switch_table	0.2
 lib	thumb::exec::tests::trap	0.0
 lib	thumb::vfp::tests::immediates	0.0
 lib	thumb::vfp::tests::samples	0.0
+lib	verify::ct_hooks::tests::a_check_not_started_keeps_violations_and_claims_nothing	0.0
 lib	verify::ct_hooks::tests::failed_loop_drops_only_the_trial_stores	0.0
 lib	verify::div64::both_remainder_bounds_agree_for_every_nonzero_divisor	0.1
 lib	verify::div64::digits::tests::every_return_word_and_branch_is_required	0.0
