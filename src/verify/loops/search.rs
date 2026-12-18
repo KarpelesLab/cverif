@@ -27,8 +27,14 @@ use crate::c::exec::Steer;
 /// Paths tried per set of goals: the first, and again from its open decisions.
 const TRIES: usize = 6;
 
-/// Branch decisions a steered path may make (a whole one goes to the end of the function).
+/// Branch decisions a steered path may make (a whole one goes to the end of the function) in
+/// a function with few loops and branches: see `Guide::depth`.
 const DEPTH: usize = 160;
+
+/// Branch decisions a steered path may make beyond one per branch of the source (see
+/// `Guide::depth`): for the rounds it is to go, and for the branches of the binary that test
+/// what the source did not.
+const SLACK: usize = 32;
 
 /// Arrivals at a loop beyond those wanted after which a steered path is given up (see
 /// `Steer::spin`): it goes round a loop whose way out depends on a branch nothing steers,
@@ -98,6 +104,9 @@ struct Guide<'g> {
     succ: HashMap<u32, Vec<Vec<usize>>>,
     after: std::rc::Rc<Vec<u32>>,
     maps: HashMap<(u32, usize), std::rc::Rc<Vec<u32>>>,
+    /// The branches of the source: of the function's body and, per call stack followed into,
+    /// of the body of its innermost function (a way more of a `switch` counts as a branch).
+    branches: usize,
 }
 
 /// A goal of a steered path (see `Steer::goals`) and its distances inside followed functions
@@ -120,7 +129,13 @@ impl<'g> Guide<'g> {
             succ: HashMap::new(),
             after: std::rc::Rc::new(Vec::new()),
             maps: HashMap::new(),
+            branches: 0,
         };
+        g.branches = (chains.frames.iter())
+            .filter_map(|f| p.funcs[f.last()?.fid as usize].body.as_ref())
+            .flat_map(|b| &b.blocks)
+            .map(|b| successors(&b.term).len().saturating_sub(1))
+            .sum();
         g.after = std::rc::Rc::new(distances(g.succ_of(fid)?, &rets));
         Some(g)
     }
@@ -167,6 +182,47 @@ impl<'g> Guide<'g> {
         Some(((id, own, false), inner))
     }
 
+    /// Branch decisions a steered path may make: one per branch of the source, `round` for
+    /// the rounds it is to go (see `rounds`) and `SLACK` more; `DEPTH` where that is more.
+    /// A path that goes once through a function with a polling loop after each of 200 writes
+    /// decides 200 times, once at each loop it leaves, before it is back at the loop it is
+    /// steered round or at the return; with a fixed limit no path of such a function got to
+    /// its end.  The limit ends a path the steering does not get to its goals or to a return
+    /// (a loop that is not a goal and whose way out the input does not take) before it has
+    /// used the work it may.  Like every limit of the search it decides only which paths are
+    /// looked at.
+    fn depth(&self, round: usize) -> usize {
+        DEPTH.max(self.branches + round + SLACK)
+    }
+
+    /// The branch decisions `arrivals` arrivals at loop `l` may take: for each, one per
+    /// branch of the source inside the loop (those of functions called there not counted).
+    fn rounds(&self, l: &CLoop, arrivals: usize) -> usize {
+        let Some((_, body)) = self.chains.body(self.p, l.head) else {
+            return 0;
+        };
+        let inside: usize = (l.inside.iter())
+            .filter_map(|&b| body.blocks.get(b & BLOCK_MASK))
+            .map(|b| successors(&b.term).len().saturating_sub(1))
+            .sum();
+        arrivals * inside
+    }
+
+    /// What the paths steered to one set of goals may use: `share` work together and `cap`
+    /// each (see `steer_runs`), and the branch decisions of `depth` with `round`.  With
+    /// `note`, one that stops at the branch decisions it may make is noted for the report
+    /// (`Chains::steer_deep`): for the whole paths round one loop, the least a function with
+    /// that loop can be asked for.  (A path round every loop in turn that stops there says
+    /// nothing: the paths round each loop come after it.)
+    fn allow(&self, share: u64, cap: u64, round: usize, note: bool) -> Allow<'g> {
+        Allow {
+            share,
+            cap,
+            depth: self.depth(round),
+            deep: note.then_some(&self.chains.steer_deep),
+        }
+    }
+
     /// The block of the function's own body a goal is reached by way of.
     fn own_block(&self, id: usize) -> Option<usize> {
         match cut_chain(id) {
@@ -202,6 +258,18 @@ impl<'g> Guide<'g> {
     }
 }
 
+/// What the paths of `steer_runs` may use.
+struct Allow<'c> {
+    /// Work, all together.
+    share: u64,
+    /// Work, each.
+    cap: u64,
+    /// Branch decisions, each (see `Guide::depth`).
+    depth: usize,
+    /// Where a path stopped by `depth` is noted, if it is (see `Guide::allow`).
+    deep: Option<&'c std::cell::Cell<usize>>,
+}
+
 /// How a run of `steer_runs` ended.
 enum Ended {
     /// A path wanted (`consider` said so).
@@ -213,9 +281,10 @@ enum Ended {
 
 /// Steered paths to `goals`, depth first over their open decisions, each passed to `consider`
 /// (with the seed it was sampled from) until it says the path is wanted.  At most `TRIES`
-/// paths, each with at most `cap` work, all together at most `share`.  An error when the
-/// function's budget ran out.  With `again`, that path alone (its decisions and seed, see
-/// `Ended::Tried`), run on from where its decisions end.
+/// paths, each with at most `cap` work and `depth` branch decisions, all together at most
+/// `share` work (`allow`).  An error when the function's budget ran out.  With `again`, that
+/// path alone (its decisions and seed, see `Ended::Tried`), run on from where its decisions
+/// end.
 #[allow(clippy::too_many_arguments)]
 fn steer_runs<'a>(
     ctx: &mut Ctx,
@@ -223,10 +292,16 @@ fn steer_runs<'a>(
     pre: &[T],
     steer: &Steer,
     ctl: &SegCtl,
-    (share, cap): (u64, u64),
+    allow: Allow,
     again: Option<(Vec<bool>, u64)>,
     consider: &mut dyn FnMut(&mut Ctx, &SegEnd<'a>, u64) -> bool,
 ) -> Result<Ended, String> {
+    let Allow {
+        share,
+        cap,
+        depth,
+        deep,
+    } = allow;
     let debug = std::env::var_os("CVERIF_DEBUG_LOOPS").is_some();
     let what: Vec<String> = steer.goals.iter().map(|g| format!("{:x}", g.0)).collect();
     let what = what.join(" ");
@@ -247,7 +322,7 @@ fn steer_runs<'a>(
             break;
         }
         runs += 1;
-        ctx.limits.max_depth = DEPTH;
+        ctx.limits.max_depth = depth;
         ctx.decisions = decisions;
         ctx.steer_from = from;
         let seed = fixed.unwrap_or(SEED + runs as u64);
@@ -311,6 +386,11 @@ fn steer_runs<'a>(
             Err(e) => {
                 if debug {
                     eprintln!("steered to {what}: {e:?}");
+                }
+                if let Some(deep) = deep
+                    && matches!(&e, Stop::Truncated(why) if why == "branch depth limit")
+                {
+                    deep.set(depth);
                 }
                 open_from(ctx, from, &taken)
             }
@@ -425,19 +505,32 @@ pub(super) fn steered<'a>(
         ..Default::default()
     };
     // (the first path that reached every goal and ran out of its allowance on its way to a
-    // return, with its goals)
-    let mut capped: Option<((Vec<bool>, u64), Steer)> = None;
+    // return, with its goals and the decisions of its rounds)
+    let mut capped: Option<((Vec<bool>, u64), Steer, usize)> = None;
     for (blocks, even) in sets {
         let left = share.saturating_sub(ctx.work() - w0);
         let Some(steer) = guide.steer(&blocks, rounds, true, even) else {
             continue;
         };
         // (one path at most a third of the share)
-        match steer_runs(ctx, job, pre, &steer, &ctl, (left, share / 3), None, consider)? {
+        // (A path round one loop may make the decisions of its rounds too.  One round every
+        // loop in turn is for a function with few loops: where they are many, it would be
+        // several times as long as the paths round one loop each, which are what is used
+        // then, and one to more arrivals than it may make decisions is not run.)
+        let one = match blocks[..] {
+            [b] => loops.iter().find(|l| l.cands[0] == b),
+            _ => None,
+        };
+        let round = one.map_or(0, |l| guide.rounds(l, steer.goals.len()));
+        let allow = guide.allow(left, share / 3, round, one.is_some());
+        if steer.goals.len() > allow.depth {
+            continue;
+        }
+        match steer_runs(ctx, job, pre, &steer, &ctl, allow, None, consider)? {
             Ended::Done => return Ok(true),
             Ended::Tried(c) => {
                 if capped.is_none() {
-                    capped = c.map(|c| (c, steer));
+                    capped = c.map(|c| (c, steer, round));
                 }
             }
         }
@@ -450,31 +543,34 @@ pub(super) fn steered<'a>(
     // way there, so it goes on about where it stopped.  Otherwise the blind search takes all
     // that is left looking for what this path nearly is.  (Only which path is explored: it
     // proves nothing, see the module comment.)
-    if let Some((again, steer)) = capped {
+    if let Some((again, steer, round)) = capped {
         let left = ctx.work_limit.saturating_sub(ctx.work()) / 2;
-        if let Ended::Done = steer_runs(ctx, job, pre, &steer, &ctl, (left, left), Some(again), consider)? {
+        let allow = guide.allow(left, left, round, false);
+        if let Ended::Done = steer_runs(ctx, job, pre, &steer, &ctl, allow, Some(again), consider)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// A path prefix steered to arrive twice at cut block `target` (see `Chains`), run as
-/// `explore_prefix` runs its own (`ctl`), passed to `consider` until it says it is wanted.
-/// At most a quarter of what is left of the budget.  None when the budget ran out.
+/// A path prefix steered to arrive twice at cut block `target` of loop `of` (see `Chains`),
+/// run as `explore_prefix` runs its own (`ctl`), passed to `consider` until it says it is
+/// wanted.  At most a quarter of what is left of the budget.  None when the budget ran out.
 pub(super) fn steered_prefix<'a>(
     ctx: &mut Ctx,
     job: &Job<'a>,
     chains: &Chains,
     pre: &[T],
-    target: usize,
+    (of, target): (&CLoop, usize),
     ctl: &SegCtl,
     consider: &mut dyn FnMut(&mut Ctx, &SegEnd<'a>, u64) -> bool,
 ) -> Option<bool> {
     let mut guide = Guide::new(job.prog, chains, job.fid)?;
     let steer = guide.steer(&[target], 2, false, false)?;
     let share = ctx.work_limit.saturating_sub(ctx.work()) / 4;
-    match steer_runs(ctx, job, pre, &steer, ctl, (share, share / 2), None, consider) {
+    let round = guide.rounds(of, steer.goals.len());
+    let allow = guide.allow(share, share / 2, round, false);
+    match steer_runs(ctx, job, pre, &steer, ctl, allow, None, consider) {
         Ok(Ended::Done) => Some(true),
         Ok(Ended::Tried(_)) => Some(false),
         Err(_) => None,
@@ -592,7 +688,7 @@ pub(super) fn arms(
         pre,
         &steer,
         &ctl,
-        (share, share),
+        guide.allow(share, share, 0, false),
         None,
         &mut |ctx, end, seed| {
             if !arms.iter().all(|&x| end.cx.cut_snaps.iter().any(|s| s.block == x)) {

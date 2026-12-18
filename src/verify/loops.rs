@@ -790,6 +790,12 @@ struct Chains {
     cut_max: usize,
     /// An attempt wanted a cut point beyond `cut_max`.
     cuts_full: std::cell::Cell<bool>,
+    /// An attempt ended at the rounds it may make (see `round_max`) while it was still
+    /// adding cut points: how many rounds that is, 0 if none did.
+    rounds_full: std::cell::Cell<usize>,
+    /// A whole path steered round one loop stopped at the branch decisions it may make: how
+    /// many that is (see `search::Guide::depth`), 0 if none did.
+    steer_deep: std::cell::Cell<usize>,
 }
 
 /// Each instruction of a function's code with the instructions it may go on to.
@@ -845,14 +851,16 @@ impl Chains {
             stacks_full: false,
             cut_max: LAZY_MAX,
             cuts_full: Default::default(),
+            rounds_full: Default::default(),
+            steer_deep: Default::default(),
         }
     }
 
     /// Is there room for one more cut point beside `n`?  Notes a refusal for the report
     /// (see `limit_reached`).
     fn room(&self, n: usize) -> bool {
-        if n >= self.cut_max {
-            self.cuts_full.set(true);
+        if n >= self.cut_max && !self.cuts_full.replace(true) {
+            crate::workprof::note(|| format!("cuts-full{}", self.cut_max));
         }
         n < self.cut_max
     }
@@ -860,6 +868,8 @@ impl Chains {
     /// What to report of a failure where a limit on the loops looked at was reached: the
     /// failure itself is then most often one of a loop left without a cut point (a path
     /// that goes round it until it runs out of depth), which says nothing of the cause.
+    /// The limit on the branch decisions of a path steered round a loop is reported only
+    /// where no path round a loop was found.
     fn limit_reached(&self, f: Failure) -> Failure {
         let what = if self.stacks_full {
             format!(
@@ -868,6 +878,16 @@ impl Chains {
             )
         } else if self.cuts_full.get() {
             format!("an attempt needed more than {} cut points", self.cut_max)
+        } else if self.rounds_full.get() > 0 && f.code == "no-relation" {
+            format!(
+                "an attempt was still adding cut points after {} rounds",
+                self.rounds_full.get()
+            )
+        } else if self.steer_deep.get() > 0 && f.code == "no-looping-path" && f.detail == NO_PATH {
+            format!(
+                "a path round a loop of the source needed more than {} branch decisions",
+                self.steer_deep.get()
+            )
         } else {
             return f;
         };
@@ -2933,6 +2953,9 @@ struct BlindAt {
 /// trying steered paths, expressed as a divisor.
 const BLIND_SHARE: u64 = 8;
 
+/// What `explore` says where it found no path.
+const NO_PATH: &str = "no explored path goes round a loop of the source twice";
+
 /// One complete path of the function on which the loops iterate, with the state of both sides
 /// at every arrival at a candidate cut point.
 #[allow(clippy::too_many_arguments)]
@@ -3240,11 +3263,7 @@ fn explore_paths(
         )
     });
     let Some((_, decisions, back, mut targets, seed)) = best else {
-        return Err(Failure::new(
-            "no-looping-path",
-            "no explored path goes round a loop of the source twice",
-            0,
-        ));
+        return Err(Failure::new("no-looping-path", NO_PATH, 0));
     };
     #[allow(clippy::type_complexity)]
     let others: Vec<(usize, Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)> = (per_loop.into_iter().enumerate())
@@ -3495,7 +3514,8 @@ fn explore_prefix_paths(
     let steered = if found.is_some() {
         Some(true)
     } else {
-        search::steered_prefix(ctx, job, chains, pre, target, &ctl, &mut |ctx, end, seed| {
+        let at = (&loops[li], target);
+        search::steered_prefix(ctx, job, chains, pre, at, &ctl, &mut |ctx, end, seed| {
             let back: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
             let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
             if end.cut.is_none() || back.is_empty() {
@@ -9783,6 +9803,19 @@ fn cut_max(loops: usize) -> usize {
     LAZY_MAX.max(2 * loops)
 }
 
+/// Rounds of an attempt in a function with few loops: see `round_max`.
+const ROUNDS: usize = 60;
+
+/// Most rounds of an attempt (see `rounds`): `ROUNDS`, and one per six cut points it may have
+/// (`cut_max`: one per three loops of the source) where that is more.  A round adds the cut
+/// points of the loops its paths went round without one (see `Lazy`), about ten of them, and
+/// proves nothing; with a fixed limit an attempt at 600 polling loops in a row ended while
+/// it was still adding them.  The limit ends an attempt whose relations keep changing; a
+/// round that refutes nothing is what proves, however many came before it.
+fn round_max(chains: &Chains) -> usize {
+    ROUNDS.max(chains.cut_max / 6)
+}
+
 /// Call stacks with loops followed from a function whose binary has few loops: see
 /// `stack_max`.
 const STACKS: usize = 24;
@@ -9791,14 +9824,16 @@ const STACKS: usize = 24;
 /// included: three per loop of the binary (a loop the binary has inline is at most three
 /// calls deep, and each call on the way takes a place), and `STACKS` where that is more.
 /// Call sites of one helper are call stacks each (a polling loop inlined at forty places is
-/// forty loops of the binary).  The limit bounds the work in a function that calls many
+/// forty loops of the binary).  Where the binary's control flow cannot be read, its loops are
+/// counted from its branches (`flow::loop_count`).  The limit bounds the work in a function
+/// that calls many
 /// functions with loops the binary does not have inline; it is also what a cut block's
 /// number has room for (`CHAIN_SHIFT`).
 fn stack_max(job: &Job, range: Code) -> usize {
     let loops = if range.is_empty() {
         0
     } else {
-        flow::loop_headers(job.image, range).len()
+        flow::loop_count(job.image, range)
     };
     (1 + 3 * loops).clamp(STACKS, usize::MAX >> CHAIN_SHIFT)
 }
@@ -11641,7 +11676,10 @@ fn rounds(
     let mut markers: Vec<(usize, u32)> = Vec::new();
     // Facts `share_choices` gave a cut point already (by index into `cuts`).
     let mut shared: Vec<(usize, VFact)> = Vec::new();
-    for _round in 0..60 {
+    // (whether the last round added cut points)
+    let mut adding = false;
+    let most = round_max(chains);
+    for _round in 0..most {
         let round_w0 = ctx.work();
         let copy = !eager && cuts.iter().any(|c| !c.retired && !c.m_from.is_empty());
         // (Only for the function's own loops: a callee's loop the binary has inline is
@@ -12501,6 +12539,7 @@ fn rounds(
         let reshaped = !lazy.cuts.is_empty() || !lazy.retire.is_empty() || lazy.copied || cuts.iter().any(|c| c.grew);
         // Drop what was refuted; done when nothing was.
         let mut changed = !lazy.cuts.is_empty();
+        adding = changed;
         if changed && std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
             for c in &lazy.cuts {
                 eprintln!("  round {_round}: cut point added at ({:x}, {:#x})", c.c_block, c.m_pc);
@@ -12644,6 +12683,9 @@ fn rounds(
                 None => Ok(proof),
             };
         }
+    }
+    if adding {
+        chains.rounds_full.set(most);
     }
     Err(Stop::Truncated("the loop relation did not stabilise".into()))
 }
@@ -15562,4 +15604,80 @@ fn prove_loops(
     ctx.seg = saved.1;
     ctx.decisions.clear();
     result.ok_or_else(|| worst.unwrap_or_else(|| Failure::new("unsupported-shape", "no attempt was made", 0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a failure is reported as where a limit on the loops looked at was reached: the
+    /// limit and its value, then the failure.
+    #[test]
+    fn a_limit_reached_is_reported_with_its_value() {
+        let fail = || Failure::new("step-failed", "the step", 2);
+        let none = || Failure::new("no-looping-path", NO_PATH, 0);
+        let mut chains = Chains::new(0);
+        let f = chains.limit_reached(fail());
+        assert_eq!((f.code, &*f.detail, f.rank), ("step-failed", "the step", 2));
+
+        // (a whole path round one loop that needed more branch decisions than it may make:
+        // only where no path was found)
+        chains.steer_deep.set(160);
+        assert_eq!(chains.limit_reached(fail()).code, "step-failed");
+        let f = chains.limit_reached(none());
+        assert_eq!(f.code, "loop-limit");
+        assert!(
+            f.detail.starts_with(
+                "a path round a loop of the source needed more than 160 branch decisions; no-looping-path: "
+            )
+        );
+
+        // (an attempt that wanted one cut point more than it may have)
+        chains.cut_max = 3;
+        assert!(chains.room(2));
+        assert_eq!(chains.limit_reached(fail()).code, "step-failed");
+        assert!(!chains.room(3));
+        let f = chains.limit_reached(fail());
+        assert_eq!((f.code, f.rank), ("loop-limit", 2));
+        assert_eq!(
+            f.detail,
+            "an attempt needed more than 3 cut points; step-failed: the step"
+        );
+        assert!(
+            chains
+                .limit_reached(none())
+                .detail
+                .starts_with("an attempt needed more than 3 cut points; ")
+        );
+
+        // (an attempt that was still adding cut points in its last round: only where the
+        // relation did not stabilise)
+        let chains = Chains::new(0);
+        chains.rounds_full.set(60);
+        assert_eq!(chains.limit_reached(fail()).code, "step-failed");
+        let f = chains.limit_reached(Failure::new("no-relation", "the relation", 2));
+        assert_eq!(f.code, "loop-limit");
+        assert_eq!(
+            f.detail,
+            "an attempt was still adding cut points after 60 rounds; no-relation: the relation"
+        );
+        assert_eq!(round_max(&chains), ROUNDS);
+        let mut chains = Chains::new(0);
+        chains.cut_max = cut_max(600);
+        assert_eq!(round_max(&chains), 200);
+
+        // (calls with loops that got no call stack)
+        chains.stacks_full = true;
+        let f = chains.limit_reached(fail());
+        assert_eq!(f.code, "loop-limit");
+        assert!(f.detail.contains("(1 call stacks)") && f.detail.ends_with("; step-failed: the step"));
+    }
+
+    /// The cut points an attempt may have grow with the loops of the source.
+    #[test]
+    fn the_cut_points_grow_with_the_loops() {
+        assert_eq!(cut_max(0), LAZY_MAX);
+        assert_eq!(cut_max(LAZY_MAX / 2), LAZY_MAX);
+        assert_eq!(cut_max(400), 800);
+    }
 }

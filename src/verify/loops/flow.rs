@@ -74,6 +74,44 @@ pub(super) fn loop_headers(image: &Image, range: Code) -> BTreeSet<u32> {
     headers_in(&g, range.start())
 }
 
+/// How many loops the function's code has: its loop heads (`loop_headers`), or, where its
+/// control flow cannot be read (a jump through a register, as some `switch` statements are
+/// compiled; more than `MAX_INSNS` instructions), the addresses its branches go back to,
+/// from its instructions read one after the other.  That count may be too large (a branch
+/// back to shared code is no loop, a word of data may read as a branch) and is used only to
+/// size the search (`stack_max`).
+pub(super) fn loop_count(image: &Image, range: Code) -> usize {
+    if let Some((g, _)) = graph(image, range, true) {
+        return headers_in(&g, range.start()).len();
+    }
+    let mut back = BTreeSet::new();
+    for &(start, end) in &range.spans[..range.n as usize] {
+        let mut a = start;
+        while a < end {
+            if image.is_data_in_code(a) {
+                a += 2;
+                continue;
+            }
+            let Some(insn) = image
+                .read(a, 4)
+                .or_else(|| image.read(a, 2))
+                .and_then(|b| decode(b, a, false))
+            else {
+                a += 2;
+                continue;
+            };
+            if let Op::B { target, .. } | Op::Cbz { target, .. } = insn.op
+                && target <= a
+                && range.contains(target)
+            {
+                back.insert(target);
+            }
+            a += u32::from(insn.len);
+        }
+    }
+    back.len()
+}
+
 pub(super) fn headers_in(g: &BTreeMap<u32, Vec<u32>>, entry: u32) -> BTreeSet<u32> {
     let mut back = BTreeMap::<u32, Vec<u32>>::new();
     for (&from, next) in g {
