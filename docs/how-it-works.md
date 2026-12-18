@@ -1353,6 +1353,18 @@ local, or stored in a local or in an object whose address reads only
 constants and locals no other code can reach (`t->len = strlen(buf)`, with
 the program's own `strlen` inline).
 
+A helper with a loop that the binary has inline at many places (a polling
+loop after every write to a peripheral) is one loop per call, and each call
+gets cut points of its own. How many calls are followed depends on the
+binary: three per loop of the machine code (a loop may be three calls deep),
+and at least 24. An attempt has at most two cut points per loop of the
+source, and at least 96. These limits bound the work, not what is trusted:
+every cut point is proved as it is. A function that needs more stays
+`BOUNDED` with `induction loop-limit`, and the detail names the limit reached
+before the failure of the attempt. A path explored to choose cut points makes
+at most 160 branch decisions, so a function that runs through more loops than
+that in a row is not proved (`no-looping-path`).
+
 Loops unrolled with a remainder are proved too
 (clang's unroll-by-N with the remainder after the loop, gcc
 `-funroll-loops` entering a chain of copies Duff-style before it): N source
