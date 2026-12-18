@@ -804,6 +804,7 @@ lib	verify::tests::runtime_proofs_start_before_application_work	0.0
 lib	verify::tests::runtime_queue_covers_late_timing_and_contract_requests	0.0
 lib	verify::tests::signed_and_unsigned_quotients_need_the_same_nonnegative_dividend	0.0
 lib	verify::tests::verification_thread_stacks_and_names	0.0
+library	a_routine_marked_with_a_secret_address_or_length_keeps_the_path_check	12.0
 library	a_routine_that_never_returns_is_not_qualified	27.4
 library	absolute_values_called_by_a_freestanding_unit	0.5
 library	aligned_memory_contracts_with_a_direct_timing_request	0.9

@@ -1715,6 +1715,52 @@ fn routines_proved_for_aligned_blocks_are_constant_time_for_them() {
     }
 }
 
+/// A mark on a memory routine itself.  One that asks what the routine's callers may give it
+/// (the bytes of the block and the fill value secret) is settled like their calls: the
+/// proof against the contract shows the time to depend on the address and the length
+/// alone.  One that makes the address or the length secret asks for more than that proof
+/// shows, and is never settled by it: the routine branches on both, a violation on the
+/// paths the comparison explores, and where the comparison explores none (a work limit of
+/// 1), the claim stays one about the explored paths (follow-up to #180).
+#[test]
+fn a_routine_marked_with_a_secret_address_or_length_keeps_the_path_check() {
+    let Some(elf) = wipe_image(0) else {
+        return;
+    };
+    let run = |marks: &[&str], work: u64| {
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = work;
+        opts.only = vec!["memset".into()];
+        opts.ct
+            .funcs
+            .push(("memset".into(), marks.iter().map(|m| m.to_string()).collect()));
+        let r = check_with_options(&elf, "wipe_use.c", &[], &opts);
+        let f = func(&r, "memset");
+        let ct = f.constant_time.as_ref().expect("missing timing check");
+        (f.status.clone(), ct.claim, ct.note.clone(), f.paths)
+    };
+    for work in [30_000, 1] {
+        let (status, claim, note, _) = run(&["*0", "1"], work);
+        assert_eq!(status, Status::Proved, "work {work}: {note}");
+        assert_eq!((claim, note.as_str()), ("proved", "constant time"), "work {work}");
+    }
+    for marks in [&["2"][..], &["0"], &["*0", "2"], &["0", "1"]] {
+        let (status, claim, note, _) = run(marks, 30_000);
+        assert!(matches!(status, Status::CtViolation(_)), "{marks:?}: {status:?}");
+        assert_eq!(claim, "violation", "{marks:?}: {note}");
+        // No path explored: nothing shows the branch, and nothing proves the claim.
+        let (status, claim, note, paths) = run(marks, 1);
+        assert_eq!(
+            paths, 0,
+            "{marks:?}: the comparison explored paths, the case is another"
+        );
+        assert!(matches!(status, Status::Bounded(_)), "{marks:?}: {status:?}");
+        assert_eq!(claim, "bounded", "{marks:?}: {note}");
+        assert!(note.contains("explored paths only"), "{marks:?}: {note}");
+    }
+}
+
 /// Link `units` (file, flags: each built with exactly the flags given) with `link.ld` and
 /// libgcc for `cpu`.
 fn link_plain(tag: &str, cpu: &str, units: &[(&str, &[&str])]) -> Option<PathBuf> {
