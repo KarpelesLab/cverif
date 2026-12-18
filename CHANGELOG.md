@@ -7,6 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/KarpelesLab/cverif/compare/v0.2.2...v0.2.3) - 2026-12-18
+
+### Added
+
+- *(verify)* follow each compiler's vector convention, with lanes of any integer width
+- *(verify)* compare calls that return a vector in core registers
+- *(c)* read and write the lanes of GNU vectors by subscript
+
+### Documentation
+
+- describe the limits that grow with the loops of a function
+- *(ct)* describe the timing of aligned routines and of data-dependent ones
+- *(ct)* describe violations not confirmed under --timeout
+- describe the queues and the not-started results of a run under --timeout
+- describe where may_alias and vector accesses alias
+- describe vectors under hard float and lanes of other widths
+- *(ct)* describe the timing proof of copies and fills
+- describe the limits on inlined loops and cut points
+- describe vector lanes, calls and aliasing
+- describe which accesses may_alias covers
+
+### Fixed
+
+- *(c)* tell two accesses apart only where the compilers do
+- *(c)* GCC builds with strict aliasing at -Oz and -Ofast too
+- *(c)* read a structure that holds an array of char as its GCC version does
+- *(c)* read a structure that holds an array of char as GCC does
+- *(c)* let an access through a union alias what the compilers let it
+- *(verify)* prove hundreds of polling loops in a row
+- *(ct)* say what the time of a string or division routine depends on
+- *(ct)* prove a routine for aligned blocks constant time for those blocks
+- *(ct)* report only confirmed violations when --timeout stops the checks of callees
+- *(report)* count functions not started and timing not checked at the run deadline
+- *(verify)* check constant-time functions and their callees first under --timeout
+- *(cache)* refresh results for the narrower aliasing after the vector calls
+- *(c)* keep unions that hold a vector or a may_alias member as they were
+- *(c)* give may_alias outside a typedef to the type it is written on
+- *(c)* mark only the type a may_alias typedef declares
+- *(c)* tell vector accesses apart by type instead of program-wide
+- *(verify)* report a difference that no indeterminate read takes part in
+- *(ct)* keep the path check for a routine marked with a secret address or length
+- *(ct)* prove copies and fills constant time by their contract proof
+- *(verify)* follow as many inlined loops as the binary has
+- *(cache)* refresh results for per-access may_alias
+- *(c)* follow may_alias per access instead of program-wide
+- *(verify)* name the local and the missing clobber at a supervisor call
+- *(c)* diagnose non-ASCII escapes in string and character literals
+- *(verify)* prove which registers survive direct recursion
+- *(verify)* follow freestanding memory routines for implicit fills and copies
+
+### Performance
+
+- *(ct)* give a callee check the clock cut short less time in later rounds
+- *(verify)* start other functions on the workers the constant-time checks leave idle
+- *(verify)* try the interfaces of clones on the worker threads
+
+### Testing
+
+- *(ct)* a routine marked with a secret address or length is not proved by its contract
+- *(ct)* cut the checks of callees at every round and compare with the complete run
+- *(c)* cover may_alias placements, typedef forms and vector lanes
+- *(c)* cover may_alias in other units, in use, inlined and in loops
+- *(asm)* cover supervisor calls given the address of a local
+- *(verify)* keep ELF headers outside the freestanding coverage fixture
+
 ## [0.2.2](https://github.com/KarpelesLab/cverif/compare/v0.2.1...v0.2.2) - 2026-12-16
 
 ### Added
