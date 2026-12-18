@@ -14733,6 +14733,8 @@ fn library_routine(
         verify_function(lib, image, &lenv, fid as u32, &o)
     };
     let mut r = check(&lib, fid);
+    // (What a mark on the routine itself asks for, beyond what its callers give it.)
+    let marked = opts.ct_spec.as_ref().and_then(|spec| spec.marked(name));
     if matches!(r.report.status, Status::Mismatch(_))
         && let Some(restricted) = crate::library::nonsignaling_widen(name)
     {
@@ -14767,7 +14769,7 @@ fn library_routine(
     ) && !divides
     {
         // (A timing proof is a proof of the contract as well: it is not made twice.)
-        let timed = timing_by_contract(&mut r.report, image, known.addr, &contracts, deadline);
+        let timed = timing_by_contract(&mut r.report, image, known.addr, &contracts, marked.as_ref(), deadline);
         match if timed {
             Ok(())
         } else {
@@ -14812,7 +14814,7 @@ fn library_routine(
             else {
                 break;
             };
-            let timed = timing_by_contract(&mut r.report, image, known.addr, &given, deadline);
+            let timed = timing_by_contract(&mut r.report, image, known.addr, &given, marked.as_ref(), deadline);
             match if timed {
                 Ok(())
             } else {
@@ -14869,7 +14871,10 @@ fn library_routine(
 /// behind its pointers and its fill value secret, the pointers and the length public.  The
 /// proof shows more: the time depends on nothing but the registers of the pointers and of
 /// the length, the stack pointer and the return address, whatever memory and every other
-/// register hold.  It stands on its own, not on the paths the comparison explored.  Only a
+/// register hold.  A mark on the routine itself (`marked`) may ask for more, the value of a
+/// pointer or of the length secret: the proof says nothing of that, and is not made.  Nor
+/// is it where a register the proof takes as public carries what the policy lets be secret.
+/// It stands on its own, not on the paths the comparison explored.  Only a
 /// bounded claim is replaced: a violation found on the explored paths, or a check that was
 /// not conclusive there, is kept.  What the claim says of the routine's effects is the
 /// contract's, which callers take from `ct::mem_write`, not from the explored paths.
@@ -14878,10 +14883,23 @@ fn timing_by_contract(
     image: &Image,
     addr: u32,
     contracts: &[qualify::Contract],
+    marked: Option<&crate::ct::Need>,
     deadline: Option<Instant>,
 ) -> bool {
+    use crate::ct::Arg;
     let Some(ct) = &mut r.constant_time else { return false };
-    if ct.claim != "bounded" || crate::ct::mem_policy(&r.name).is_none() || contracts.is_empty() {
+    let Some(policy) = crate::ct::mem_policy(&r.name) else {
+        return false;
+    };
+    if ct.claim != "bounded" || contracts.is_empty() {
+        return false;
+    }
+    let public = |i: usize| matches!(policy.get(i), Some(Arg::Pointee | Arg::Length));
+    if !contracts
+        .iter()
+        .all(|&c| qualify::public_args(c).into_iter().all(public))
+        || marked.is_some_and(|need| need.marks.iter().enumerate().any(|(i, m)| m.value && public(i)))
+    {
         return false;
     }
     // (What follows the note, the runs a claim excludes or what it assumes public, stays.)

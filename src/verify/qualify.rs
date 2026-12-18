@@ -630,6 +630,16 @@ pub(crate) fn qualify(
     by_execution(image, addr, contract, work, 0, deadline)
 }
 
+/// The argument registers a proof of constant time takes as public (see `constant_time`):
+/// the addresses of the blocks and the length of a copy or a fill.  None for another contract.
+pub(crate) fn public_args(c: Contract) -> Vec<usize> {
+    match c {
+        Contract::Copy { d, s, n, .. } => vec![d, s, n],
+        Contract::Fill { d, n, .. } => vec![d, n],
+        _ => Vec::new(),
+    }
+}
+
 /// Is the routine at `addr` proved to meet `contract`, a copy or a fill, in a time that
 /// depends only on the addresses of its blocks and on its length, for every argument the
 /// contract covers (see the module's documentation)?  `Err` says why not.
@@ -1220,11 +1230,10 @@ impl<'a> Q<'a> {
     /// and of the length, the stack pointer and the return address are the public inputs
     /// (see the module's documentation).
     fn watch_timing(&mut self) {
-        let args = match self.contract {
-            Contract::Copy { d, s, n, .. } => vec![d, s, n],
-            Contract::Fill { d, n, .. } => vec![d, n],
-            _ => return,
-        };
+        let args = public_args(self.contract);
+        if args.is_empty() {
+            return;
+        }
         self.timing = true;
         self.public.extend(args.into_iter().map(|i| self.regs0[i]));
         self.public.extend([self.sp0, self.lr0]);
