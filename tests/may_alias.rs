@@ -11,6 +11,9 @@
 //! builds here): then GCC's reading alone does.  The same holds for GNU vectors, whose accesses clang gives no type
 //! and GCC the type of the lanes (issue #182).
 //!
+//! An access through a member of a union is special in the same way: GCC gives it the alias
+//! set of the union, clang no type at all.
+//!
 //! The tests skip themselves when a cross compiler is not installed.
 
 #[path = "support/cc_cache.rs"]
@@ -687,6 +690,10 @@ int in_union(union mixed *u, short *q) { u->v[1] = 1; *q = 0; return AGAIN(u->v[
 /* An object of another type: clang reads it again, GCC does not. */
 int other_type(short *q, lanes *p) { *q = 1; (*p)[1] = 0; return OTHER(*q, 1); }
 int other_member(struct halves *q, lanes *p) { q->a[1] = 1; (*p)[1] = 0; return OTHER(q->a[1], 1); }
+/* Lanes of 16 bits: an object of the lane type, and one of another type. */
+typedef short halves8 __attribute__((vector_size(8)));
+int short_lane(short *q, halves8 *p) { *q = 1; (*p)[0] = 2; return AGAIN(*q, 1); }
+int short_lane_other(int *q, halves8 *p) { *q = 1; (*p)[0] = 2; return OTHER(*q, 1); }
 /* A member next to a vector, and accesses that have nothing to do with one. */
 int beside(struct both *b, int *q) { b->h = 1; *q = 0; return b->h; }
 unsigned unrelated(unsigned *counter, unsigned short *status)
@@ -697,8 +704,16 @@ unsigned unrelated(unsigned *counter, unsigned short *status)
 }
 "#;
 
-const LANE_TYPED: &[&str] = &["lane_type", "other_sign", "member", "whole", "lane_read", "in_union"];
-const OTHER_TYPED: &[&str] = &["other_type", "other_member"];
+const LANE_TYPED: &[&str] = &[
+    "lane_type",
+    "other_sign",
+    "member",
+    "whole",
+    "lane_read",
+    "in_union",
+    "short_lane",
+];
+const OTHER_TYPED: &[&str] = &["other_type", "other_member", "short_lane_other"];
 const NO_VECTOR: &[&str] = &["beside", "unrelated"];
 
 /// A GNU vector type in the program leaves the other accesses their types (issue #182: it
@@ -736,6 +751,166 @@ fn a_vector_access_aliases_what_its_compiler_says() {
         expect(
             &r,
             OTHER_TYPED,
+            false,
+            "clang, an object of another type not read again",
+        );
+    }
+}
+
+const UNIONS: &str = r#"
+#ifdef FOLDED
+#define AGAIN(x, v) (v)
+#else
+#define AGAIN(x, v) (x)
+#endif
+#ifdef OTHER_FOLDED
+#define OTHER(x, v) (v)
+#else
+#define OTHER(x, v) (x)
+#endif
+typedef unsigned char u8;
+union u { long i; float f; };
+union w { long i; short s; };
+struct s { int x; union u u; };
+struct in { int a; short b; };
+union us { struct in s; float f; };
+struct other { int a; short b; long c; };
+union uc { char c; long i; };
+union bytes { char c[4]; long i; };
+union octets { u8 b[8]; long i; };
+union bits { unsigned bf : 3; float f; };
+struct sa { int tag; union { long i; float f; }; };
+struct outer { int k; struct s in; };
+union ua { long a[2]; float f; };
+union up { int *p; long i; };
+union uu { union u in; short s; };
+struct sc { char c; union u u; };
+struct two { long m; float g; };
+long gl, ga[2];
+int gi;
+union u gu;
+struct in gin;
+struct two g2;
+void *lend(void *);
+
+/* A member of the union's types, whatever member the access names: both compilers read
+   the first object again. */
+long member_type(union u *u, float *f) { u->i = 1; *f = 0; return AGAIN(u->i, 1); }
+long member_type_load(long *l, union u *u) { *l = 1; u->f = 0; return AGAIN(*l, 1); }
+long two_stores(union u *u, float *f) { *f = 1; u->i = 5; *f = 2; return AGAIN(u->i, 5); }
+long nested_in_struct(struct s *s, float *f) { s->u.i = 1; *f = 0; return AGAIN(s->u.i, 1); }
+long struct_in_union(union us *u, int *p) { u->s.b = 1; *p = 0; return AGAIN(u->s.b, 1); }
+long initial_sequence(union us *u, struct in *o) { u->s.a = 1; o->a = 0; return AGAIN(u->s.a, 1); }
+long array_of_unions(union u *a, int i, float *f) { a[i].i = 1; *f = 0; return AGAIN(a[i].i, 1); }
+long array_member(union ua *u, int i, float *f) { u->a[i] = 1; *f = 0; return AGAIN(u->a[i], 1); }
+long cast_back(long *l, long *m) { *l = 1; ((union u *)m)->f = 0; return AGAIN(*l, 1); }
+long char_array(union bytes *u, float *f) { u->i = 1; *f = 0; return AGAIN(u->i, 1); }
+long anonymous(struct sa *s, float *f) { s->i = 1; *f = 0; return AGAIN(s->i, 1); }
+long chains(struct outer *o, struct s *s) { o->in.u.i = 1; s->u.f = 0; return AGAIN(o->in.u.i, 1); }
+long outer_union(union uu *u, short *p) { u->in.i = 1; *p = 0; return AGAIN(u->in.i, 1); }
+long pointer_member(union up *u, long *l, int *q) { u->p = q; *l = 0; return AGAIN(u->p == q, 1); }
+long whole_copy(union u *u, union u *v, float *f) { u->i = 1; *v = *u; *f = 0; return AGAIN(v->i, 1); }
+long declared_union(float *f) { gu.i = 1; *f = 0; return AGAIN(gu.i, 1); }
+long declared_long(union u *u) { gl = 1; u->f = 0; return AGAIN(gl, 1); }
+long declared_array(struct s *s) { ga[1] = 1; s->u.f = 0; return AGAIN(ga[1], 1); }
+long declared_struct(union us *u) { gin.b = 1; u->f = 0; return AGAIN(gin.b, 1); }
+long local(void) { long x; union u *u = lend(&x); x = 1; u->f = 0; return AGAIN(x, 1); }
+
+/* No member of that type (a member of character type that is no array, a typedef's
+   array of bytes and a bit-field do not stand for one), or structure types that have
+   nothing to do with each other: GCC keeps the value, clang reads it again. */
+long other_type(union u *u, int *p) { u->i = 1; *p = 0; return OTHER(u->i, 1); }
+long other_union(union u *a, union w *b) { a->i = 1; b->i = 0; return OTHER(a->i, 1); }
+long other_struct(union us *u, struct other *o) { u->s.a = 1; o->a = 0; return OTHER(u->s.a, 1); }
+long char_member(union uc *u, float *f) { u->i = 1; *f = 0; return OTHER(u->i, 1); }
+long octet_array(union octets *u, float *f) { u->i = 1; *f = 0; return OTHER(u->i, 1); }
+long bit_field(union bits *u, unsigned *p) { *p = 1; u->bf = 0; return OTHER(*p, 1); }
+long beside(struct sc *a, struct sc *b) { a->c = 1; b->u.i = 0; return OTHER(a->c, 1); }
+long nested_other(struct outer *o, struct s *s) { o->k = 1; s->u.i = 0; return OTHER(o->k, 1); }
+long declared_other(union u *u) { gi = 1; u->f = 0; return OTHER(gi, 1); }
+long declared_union_other(int *p) { gu.i = 1; *p = 0; return OTHER(gu.i, 1); }
+
+/* Not through the union: a member beside it, a pointer to a member, and a structure
+   that does not fit in the object or lies at another place in it. */
+long beside_union(struct s *s, float *f) { s->x = 1; *f = 0; return s->x; }
+long beside_anonymous(struct sa *s, float *f) { s->tag = 1; *f = 0; return s->tag; }
+long member_pointer(union u *u, float *f) { long *q = &u->i; *q = 1; *f = 0; return *q; }
+long too_large(struct s *s) { gl = 1; s->u.f = 0; return gl; }
+long another_place(struct s *s) { g2.m = 1; s->u.f = 0; return g2.m; }
+"#;
+
+const UNION_MEMBER: &[&str] = &[
+    "member_type",
+    "member_type_load",
+    "two_stores",
+    "nested_in_struct",
+    "struct_in_union",
+    "initial_sequence",
+    "array_of_unions",
+    "array_member",
+    "cast_back",
+    "char_array",
+    "anonymous",
+    "chains",
+    "outer_union",
+    "pointer_member",
+    "whole_copy",
+    "declared_union",
+    "declared_long",
+    "declared_array",
+    "declared_struct",
+    "local",
+];
+const UNION_OTHER: &[&str] = &[
+    "other_type",
+    "other_union",
+    "other_struct",
+    "char_member",
+    "octet_array",
+    "bit_field",
+    "beside",
+    "nested_other",
+    "declared_other",
+    "declared_union_other",
+];
+const NO_UNION: &[&str] = &[
+    "beside_union",
+    "beside_anonymous",
+    "member_pointer",
+    "too_large",
+    "another_place",
+];
+
+/// An access through a member of a union may touch an object of the type of any member the
+/// union holds, whatever member it names: GCC gives it the alias set of the union and
+/// clang no type at all, and both read `u->i` again after `*f = 0`.  A binary that keeps
+/// the value was proved (the rules compared the type of the member named with the other
+/// lvalue's); it is rejected.  Where the union has no member of the other type the
+/// compilers differ: GCC keeps the value, which is proved, GCC being known to have built
+/// the unit; clang reads it again, and the binary that does not is rejected for clang.
+#[test]
+fn an_access_through_a_union_aliases_what_its_compiler_says() {
+    let src = write("unions.c", UNIONS);
+    if let Some(good) = compile(GCC, &[&src], "unions-gcc", &[]) {
+        let r = check(&good, &[&src]);
+        expect(&r, UNION_MEMBER, true, "GCC, built as written");
+        expect(&r, UNION_OTHER, true, "GCC, built as written");
+        expect(&r, NO_UNION, true, "GCC, built as written");
+        let folded = compile(GCC, &[&src], "unions-gcc-folded", &["-DFOLDED"]).unwrap();
+        let r = check(&folded, &[&src]);
+        expect(&r, UNION_MEMBER, false, "GCC, a member's object not read again");
+    }
+    if let Some(good) = compile(CLANG, &[&src], "unions-clang", &[]) {
+        let r = check(&good, &[&src]);
+        expect(&r, UNION_MEMBER, true, "clang, built as written");
+        expect(&r, UNION_OTHER, true, "clang, built as written");
+        expect(&r, NO_UNION, true, "clang, built as written");
+        let folded = compile(CLANG, &[&src], "unions-clang-folded", &["-DFOLDED", "-DOTHER_FOLDED"]).unwrap();
+        let r = check(&folded, &[&src]);
+        expect(&r, UNION_MEMBER, false, "clang, a member's object not read again");
+        expect(
+            &r,
+            UNION_OTHER,
             false,
             "clang, an object of another type not read again",
         );

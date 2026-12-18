@@ -352,6 +352,40 @@ vector in a structure is an ordinary access. A vector that is a member of a
 union keeps clang's reading everywhere. A copy of a whole vector is a byte
 copy, with no type.
 
+An access through a member of a union (`u->i`, `s->u.i`, `u->s.a`, `u->a[i]`,
+a member of an anonymous union) is special in the same way. GCC gives it the
+alias set of the union, the outermost one on the path, so it may overlap an
+object of the type of any member that union holds, at any depth, whatever
+member the access names: in `u->i = 1; *f = 0; return u->i;` it reads `u->i`
+again where the union has a `float` member. It keeps the value where the union
+has no member of that type. A member of character type does not stand for
+every type, nor does a bit-field for its type, but an array of `char`,
+`signed char` or `unsigned char` written with those keywords does (GCC gives a
+union that holds one the alias set of a character type; an array of a typedef
+such as `uint8_t` does not count). Between two structure types GCC still goes
+by the structure types. clang gives an access through a union no type at all,
+so it may alias any other, and follows no path to it: a member beside the
+union in the same structure is not told apart from it. cverif takes clang's
+reading, except between two accesses made in units GCC is known to have built
+with strict aliasing, where GCC's holds. An access through a pointer to a
+member (`long *q = &u->i; *q`) goes through no union, for both.
+
+The same holds between such an access and a declared object. In
+`g = 1; u->f = 0; return g;` GCC reads `g` again where the union has a member
+of the type of `g`, and clang always. A declared union may be changed through
+a pointer to the type of one of its members, and for clang through a pointer
+of any type. Where the compilers let the access reach the object they do not
+work out at which place, so cverif assumes none. What stays is what pointer
+arithmetic gives: the bytes from the pointer to the end of the access lie in
+one object, so `s->u.f` at offset 4 does not change a 4-byte object.
+
+Whether GCC is known to have built a unit comes from the unit's debug records
+(`DW_AT_producer`) or from `--compiler gcc-X.Y.Z`. `--options` alone gives the
+options, not the compiler: an object built without `-g` and verified with
+`--options -fstrict-aliasing` only is read with what either compiler takes to
+alias, and a binary in which GCC kept a value across a vector or union access
+that clang would read again is a `MISMATCH` until `--compiler` names GCC.
+
 A program one of whose units records (or is
 given with `--options`) `-fno-strict-aliasing` gets no type-based assumption
 either.

@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 825;
+const FORMAT: u32 = 826;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -618,6 +618,7 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
     // Its types, and what is declared about functions by name.
     d.debug(&(&prog.types, &prog.records, prog.int_enums, prog.may_alias));
     d.debug(&prog.may_alias_key());
+    d.debug(&prog.typeless_arrays);
     // Whether each unit's floating-point expressions may be contracted.
     d.debug(&(&prog.unit_fp_contract, &prog.unit_fp_contract_guessed));
     // Whether each unit's signed overflow wraps, whether any was built without strict

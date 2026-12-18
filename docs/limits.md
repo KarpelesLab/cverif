@@ -85,6 +85,24 @@ types, calling conventions, overflow assumptions and source constructs.
   attribute turns the type-based rules off for the whole program, as
   `-fno-strict-aliasing` does: see
   [how it works](how-it-works.md#strict-aliasing).
+- An access through a member of a union may alias any other access, as clang
+  reads it. In units GCC is known to have built with strict aliasing it may
+  overlap what GCC's alias set of the union lets it: an object of the type of
+  a member the union holds. cverif still takes a little more to alias than GCC
+  there (a whole union assigned, two structure types one of which holds the
+  other), and an array of a typedef of a character type counts as an array of
+  `char` once an array of `char` of the same length is declared anywhere in
+  the program. A correct binary that relies on the difference is a `MISMATCH`.
+- GCC is known to have built a unit from its debug records or from
+  `--compiler gcc-X.Y.Z`, not from `--options`. Without either, a GCC binary
+  that keeps a value across a vector or union access of another type is a
+  `MISMATCH`: see [how it works](how-it-works.md#strict-aliasing).
+- A member access through a pointer is taken to imply a structure of that
+  type there, which a declared object of another type is not. GCC and clang
+  assume less in places: both read `g` again in
+  `g = 1; b->m = 0; return g;` for `long g` and a structure whose only member
+  is a `long`, and a binary that does not is proved all the same. This holds
+  for structures; an access through a union is read as above.
 - Decided, and kept as they are:
   - a `static` function the linker folded with an identical one is verified
     for every argument, not for what the callers of either name pass;

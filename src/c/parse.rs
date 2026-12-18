@@ -195,6 +195,10 @@ pub struct Parser<'a> {
     /// One of them was written `[[gnu::may_alias]]`: the standard syntax gives an attribute
     /// to another part of the declaration than GNU's does (see `Program::may_alias_of`).
     may_alias_std: bool,
+    /// The specifiers parsed last name a character type by its keywords (`char`,
+    /// `signed char`, `unsigned char`), not through a typedef: an array of it declared next
+    /// is one of `Program::typeless_arrays`.
+    char_spelled: bool,
     /// How many times the type of an expression lost the `may_alias` variant it had: the
     /// compilers keep it on values (`typeof(+x)`, `typeof((T)x)`, `typeof(f())`), where
     /// the model's values have the plain type (see `Parser::typeof_expr`).
@@ -777,6 +781,7 @@ pub(crate) fn parse_unit_decls(
         uninit_seen: false,
         may_alias_pending: 0,
         may_alias_std: false,
+        char_spelled: false,
         may_alias_lost: 0,
         pinned_seen: false,
         member_packed: false,
@@ -1487,6 +1492,7 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
         }
+        self.char_spelled = base.is_none() && other.is_none() && n_char > 0;
         let ty = if let Some(b) = base {
             b
         } else if let Some(o) = other {
@@ -2314,6 +2320,8 @@ impl<'a> Parser<'a> {
     }
 
     fn type_suffix(&mut self, mut ty: TypeId) -> Res<TypeId> {
+        // (What the specifiers said, before a parameter list or an array bound reads others.)
+        let char_spelled = self.char_spelled;
         // C23 attributes after the name or an array declarator (`int x [[maybe_unused]]`,
         // `char b[4] [[gnu::nonstring]]`).
         if self.is_std_attrs() {
@@ -2395,6 +2403,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            self.char_spelled = char_spelled;
             let ret = self.type_suffix(ty)?;
             self.last_params = names;
             self.last_param_restrict = restricts;
@@ -2467,6 +2476,7 @@ impl<'a> Parser<'a> {
             };
             self.expect("]")?;
             let had = self.vla_dim.is_some();
+            self.char_spelled = char_spelled;
             let elem = self.type_suffix(ty)?;
             if outer_vla && self.prog.size_of(elem).is_none_or(|s| s == 0) {
                 return err(
@@ -2477,7 +2487,11 @@ impl<'a> Parser<'a> {
             if self.vla_dim.is_some() && !outer_vla && !had {
                 return err(self.loc(), "an array of variable-length arrays is not modelled");
             }
-            return Ok(self.prog.intern(Type::Array(elem, n)));
+            let array = self.prog.intern(Type::Array(elem, n));
+            if char_spelled && matches!(self.prog.unqual(elem), UCHAR | SCHAR) {
+                self.prog.typeless_arrays.insert(array);
+            }
+            return Ok(array);
         }
         Ok(ty)
     }
