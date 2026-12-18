@@ -824,9 +824,19 @@ pub struct Program {
     pub(crate) register_inputs: std::collections::HashSet<u32>,
     pub strings: Vec<Rc<[u8]>>,
     pub files: Vec<String>,
-    /// Some declaration carries `__attribute__((may_alias))`: accesses are not told apart by
-    /// their types anywhere in the program.
+    /// Some declaration carries `__attribute__((may_alias))`: an access through an lvalue of
+    /// such a type may alias any other (see [`Program::aliases_all`]).
     pub may_alias: bool,
+    /// The attribute `may_alias` was seen where the parser does not attach it to a type
+    /// (anywhere but a typedef or the definition of a structure or union): every access
+    /// of the program is then taken to alias any other.
+    pub(crate) may_alias_untracked: bool,
+    /// Variants of types a typedef declared `may_alias`: the variant's id -> the type it is
+    /// a variant of (never qualified), and back.
+    may_alias_base: HashMap<TypeId, TypeId>,
+    may_alias_variants: HashMap<TypeId, TypeId>,
+    /// Structures and unions defined with the attribute `may_alias`.
+    may_alias_records: std::collections::HashSet<u32>,
     /// Translation units, in the order they were parsed: the path of each main file.
     pub units: Vec<String>,
     /// For each translation unit, whether its floating-point expressions may be contracted
@@ -1223,7 +1233,7 @@ impl Program {
             Type::Array(e, n) => Type::Array(self.atomic_of(e), n),
             other => other,
         };
-        let base = self.unqual(t);
+        let base = self.unqual_cv(t);
         let id = self.types.len() as TypeId;
         self.types.push(ty);
         if self.is_volatile(t) {
@@ -1306,10 +1316,144 @@ impl Program {
     }
 
     pub fn unqual(&self, t: TypeId) -> TypeId {
+        let t = self.unqual_cv(t);
+        if !self.may_alias {
+            return t;
+        }
+        self.may_alias_base.get(&t).copied().unwrap_or(t)
+    }
+
+    /// `t` without `volatile` and `_Atomic`, still the `may_alias` variant if it is one.
+    fn unqual_cv(&self, t: TypeId) -> TypeId {
         (self.atomic_unqualified.get(&t))
             .or_else(|| self.unqualified.get(&t))
             .copied()
             .unwrap_or(t)
+    }
+
+    /// The type a typedef with the attribute `may_alias` names, for the type `t` it
+    /// declares: a distinct id with the same structure (as the qualified variants), which
+    /// [`Program::unqual`] turns back into `t`, so values, conversions and layout are those
+    /// of `t`; only lvalues and pointees carry it.  Where the attribute is written does not
+    /// tell whether it belongs to a pointer or to what it points to, so both are marked, and
+    /// the elements of an array are.  A function type cannot carry it: the program then
+    /// counts as using `may_alias` everywhere.
+    pub(crate) fn may_alias_of(&mut self, t: TypeId) -> TypeId {
+        self.may_alias = true;
+        // (An array is qualified through its elements: they carry the mark the same way.)
+        if let Type::Array(e, n) = self.ty(t).clone() {
+            let e = self.may_alias_of(e);
+            return self.intern(Type::Array(e, n));
+        }
+        let base = self.unqual_cv(t);
+        if self.may_alias_base.contains_key(&base) {
+            return t;
+        }
+        let base = match self.ty(base).clone() {
+            Type::Void => return t,
+            Type::Func(_) => {
+                self.may_alias_untracked = true;
+                return t;
+            }
+            Type::Ptr(e) => {
+                let e = self.may_alias_of(e);
+                self.intern(Type::Ptr(e))
+            }
+            _ => base,
+        };
+        let mut v = match self.may_alias_variants.get(&base) {
+            Some(&v) => v,
+            None => {
+                let id = self.types.len() as TypeId;
+                self.types.push(self.ty(base).clone());
+                self.may_alias_base.insert(id, base);
+                self.may_alias_variants.insert(base, id);
+                id
+            }
+        };
+        if self.is_volatile(t) {
+            v = self.volatile_of(v);
+        }
+        if self.is_atomic(t) {
+            v = self.atomic_of(v);
+        }
+        v
+    }
+
+    /// `t` with no `may_alias` at any depth: what `t` is compared by where two types are
+    /// asked whether they are the same (`_Generic`, `__builtin_types_compatible_p`), which
+    /// the attribute does not change.
+    pub(crate) fn without_may_alias(&mut self, t: TypeId) -> TypeId {
+        if !self.may_alias {
+            return t;
+        }
+        let base = self.unqual(t);
+        let mut plain = match self.ty(base).clone() {
+            Type::Ptr(e) => {
+                let e = self.without_may_alias(e);
+                self.intern(Type::Ptr(e))
+            }
+            Type::Array(e, n) => {
+                let e = self.without_may_alias(e);
+                self.intern(Type::Array(e, n))
+            }
+            Type::Func(f) => {
+                let mut f = (*f).clone();
+                f.ret = self.without_may_alias(f.ret);
+                for i in 0..f.params.len() {
+                    f.params[i] = self.without_may_alias(f.params[i]);
+                }
+                self.intern(Type::Func(Rc::new(f)))
+            }
+            _ => base,
+        };
+        if self.is_volatile(t) {
+            plain = self.volatile_of(plain);
+        }
+        if self.is_atomic(t) {
+            plain = self.atomic_of(plain);
+        }
+        plain
+    }
+
+    /// The structure or union `r` is defined with the attribute `may_alias`.
+    pub(crate) fn set_record_may_alias(&mut self, r: u32) {
+        self.may_alias = true;
+        self.may_alias_records.insert(r);
+    }
+
+    /// May an access through an lvalue of type `t`, or along a path that starts at an object
+    /// of type `t`, alias an access of any type (GCC's `may_alias`: such an lvalue is treated
+    /// as one of character type, C11 6.5p7)?  So for a type declared `may_alias`, a structure
+    /// or union defined with the attribute, and an array or a structure that holds one at
+    /// any depth (the access may then go through that member).
+    pub fn aliases_all(&self, t: TypeId) -> bool {
+        self.may_alias && (self.may_alias_untracked || self.aliases_all_at(t, 0))
+    }
+
+    fn aliases_all_at(&self, t: TypeId, depth: u32) -> bool {
+        let t = self.unqual_cv(t);
+        if self.may_alias_base.contains_key(&t) {
+            return true;
+        }
+        match self.ty(t) {
+            Type::Array(e, _) => self.aliases_all_at(*e, depth),
+            Type::Record(r) => {
+                self.may_alias_records.contains(r)
+                    || depth >= 16
+                    || (self.records[*r as usize].fields.iter()).any(|f| self.aliases_all_at(f.ty, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// What the cache key says of `may_alias`: the variants and the records, in order.
+    pub(crate) fn may_alias_key(&self) -> (bool, Vec<(TypeId, TypeId)>, Vec<u32>) {
+        let mut variants: Vec<_> = self.may_alias_base.iter().map(|(&v, &b)| (v, b)).collect();
+        variants.sort_unstable();
+        let mut records: Vec<_> = self.may_alias_records.iter().copied().collect();
+        records.sort_unstable();
+        (self.may_alias_untracked, variants, records)
     }
 
     /// Bits of an object of type `t` that hold a value (as opposed to padding): bit ranges

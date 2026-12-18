@@ -12582,11 +12582,10 @@ fn rounds(
 /// p->table.count. The pointer must not change, and the stores of the
 /// body must be disjoint from that field (checked in size_assumption).
 /// Rely on type-based disjointness only for known strict GCC builds,
-/// with neither unions along the access path nor may_alias types.
+/// with neither unions nor may_alias types along the access path.
 fn count_field(job: &Job, frames: &[Frame], e: &Expr) -> Option<u32> {
     let p = job.prog;
     if job.env.aliasing != crate::c::exec::Aliasing::Compiler
-        || p.may_alias
         || p.strict_aliasing_off
         || !matches!(
             p.ty(e.ty),
@@ -12625,6 +12624,9 @@ fn count_field(job: &Job, frames: &[Frame], e: &Expr) -> Option<u32> {
             return None;
         }
         v = base;
+    }
+    if p.aliases_all(x.ty) || p.aliases_all(v.ty) {
+        return None;
     }
     let EK::Deref(addr) = &v.kind else { return None };
     let EK::Load(ptr) = &addr.kind else { return None };
@@ -12824,6 +12826,7 @@ fn size_assumption(job: &Job, chains: &Chains, l: &CLoop) -> Option<(Expr, bool)
             EK::Assign(x, _) | EK::AssignOp(x, _, _) if s.field && !matches!(x.kind, EK::Local(_)) => {
                 s.bad |= crate::c::exec::access_base(x) != x.ty
                     || !matches!(x.kind, EK::Deref(_))
+                    || p.aliases_all(x.ty)
                     || !matches!(p.ty(x.ty), Type::Int { size: 2 | 8, .. });
             }
             EK::Call(f, args) if always && s.field => match predicate_stride(job, f, args, s.i) {

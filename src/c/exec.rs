@@ -3869,12 +3869,19 @@ fn record_contains_class(p: &Program, r: u32, c: Class, depth: u32) -> bool {
     })
 }
 
+/// Is the access made through an lvalue of a type declared `may_alias`, or along a path
+/// that starts at an object of such a type or of one that holds one (see
+/// `Program::aliases_all`)?  It may then alias an access of any type.
+fn through_may_alias(p: &Program, x: &Access) -> bool {
+    p.may_alias && (p.aliases_all(x.base) || p.aliases_all(x.refty))
+}
+
 /// May two lvalues designate overlapping memory as far as their types are concerned
 /// (C11 6.5p7, read the way GCC and clang implement it)?
 fn types_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
-    if p.may_alias {
-        // Some type of the program is declared `may_alias`: which accesses go through it is
-        // not tracked, so no access is told apart from another by its type.
+    if through_may_alias(p, x) || through_may_alias(p, y) {
+        // An lvalue of a `may_alias` type is treated as one of character type, and more
+        // widely here: no rule tells such an access apart from another, a member's included.
         return true;
     }
     let (rx, ry) = (class(p, x.refty), class(p, y.refty));
@@ -4089,9 +4096,6 @@ fn may_hold(p: &Program, obj: TypeId, lv: TypeId) -> bool {
 /// may be the same bytes (telling them apart by the structure types is the compilers'
 /// reading, see `types_may_alias`).
 fn lvalues_may_alias(p: &Program, x: &Access, y: &Access) -> bool {
-    if p.may_alias {
-        return true;
-    }
     let (rx, ry) = (class(p, x.refty), class(p, y.refty));
     // (Whatever the compilers' reading lets overlap does here too: unions, related types.)
     types_may_alias(p, x, y)
@@ -5738,10 +5742,10 @@ impl<'a> CExec<'a> {
 
     fn not_inside_global(&mut self, ctx: &mut Ctx, a: T, ty: TypeId, g: u32, base: T) {
         let p = self.prog();
-        if self.aliasing() == Aliasing::Off || p.may_alias {
+        let gty = p.globals[g as usize].ty;
+        if self.aliasing() == Aliasing::Off || p.aliases_all(ty) || p.aliases_all(gty) {
             return;
         }
-        let gty = p.globals[g as usize].ty;
         let (Some(size), Some(gsize)) = (p.size_of(ty), p.size_of(gty)) else {
             return;
         };
@@ -5933,9 +5937,10 @@ impl<'a> CExec<'a> {
                 };
                 e.dyn_size.is_none()
                     && x.aliasing() != Aliasing::Off
-                    && !p.may_alias
+                    && !p.aliases_all(decl)
                     && (x.claims.iter()).any(|&(a, ty)| {
                         a == r
+                            && !p.aliases_all(ty)
                             && p.size_of(ty).is_some_and(|n| n > 0)
                             && !(e.size >= p.size_of(ty).unwrap_or(0) && may_contain(p, decl, p.unqual(ty)))
                     })
@@ -5964,7 +5969,8 @@ impl<'a> CExec<'a> {
             }
             if let Some(&decl) = self.obj_types.get(&e.base)
                 && self.aliasing() != Aliasing::Off
-                && !self.prog().may_alias
+                && !self.prog().aliases_all(decl)
+                && !self.prog().aliases_all(ty)
                 && !may_hold(self.prog(), decl, ty)
             {
                 self.typed_rule(ctx);
@@ -6091,7 +6097,8 @@ impl<'a> CExec<'a> {
         sealed: bool,
     ) -> R<()> {
         let p = self.prog();
-        let typed = self.aliasing() != Aliasing::Off && !p.may_alias;
+        let any = p.aliases_all(lty) || p.aliases_all(gty);
+        let typed = self.aliasing() != Aliasing::Off && !any;
         if sealed || (typed && !may_hold(p, gty, lty)) {
             if !sealed {
                 self.typed_rule(ctx);
@@ -6099,7 +6106,7 @@ impl<'a> CExec<'a> {
             return inside_or_apart(ctx, a, n, base, size, true, None);
         }
         if matches!(p.ty(p.unqual(lty)), Type::Record(_) | Type::Array(..)) {
-            if self.aliasing() == Aliasing::Compiler && !p.may_alias {
+            if self.aliasing() == Aliasing::Compiler && !any {
                 self.typed_rule(ctx);
                 return inside_or_apart(ctx, a, n, base, size, false, Some(self.in_gcc_units()));
             }
@@ -6118,7 +6125,7 @@ impl<'a> CExec<'a> {
         (base, size, gty): (T, u32, TypeId),
     ) -> bool {
         let p = self.prog();
-        let typed = self.aliasing() != Aliasing::Off && !p.may_alias;
+        let typed = self.aliasing() != Aliasing::Off && !p.aliases_all(lty) && !p.aliases_all(gty);
         // A scalar access inside a declared object reaches a member of a type it may be
         // read with (C11 6.5p6-7: a declared object's effective type is its declared type,
         // and each of its members has its own): it lies at one of those members' places, or
@@ -6215,7 +6222,6 @@ impl<'a> CExec<'a> {
             && x.gcc
             && !x.guessed
             && self.aliasing() == Aliasing::Compiler
-            && !p.may_alias
         {
             for Prior { addr, base, ty, off } in self.prior.clone() {
                 if x.addr == addr || ctx.tm.const_diff(x.addr, addr).is_some() {
@@ -6296,7 +6302,8 @@ impl<'a> CExec<'a> {
                 && [x.refty, y.refty]
                     .iter()
                     .any(|&t| matches!(p.unqual(t), UCHAR | SCHAR | BOOL) || p.size_of(t) == Some(1))
-                && !p.may_alias
+                && !through_may_alias(p, &x)
+                && !through_may_alias(p, y)
                 && let (Some(ox), Some(oy)) = (x.off, y.off)
                 && let (Type::Record(a), Type::Record(b)) = (p.ty(p.unqual(x.base)), p.ty(p.unqual(y.base)))
                 && a == b
@@ -7338,9 +7345,12 @@ impl<'a> CExec<'a> {
                 typed_alignment(ctx, a, align);
                 // Two objects of the same structure type are the same object or do not overlap:
                 // a member access through `p->m` implies such an object at `p`.
+                // (Not through a `may_alias` structure type: such an access says nothing of
+                // the object it reaches.)
                 if let Type::Record(_) = p.ty(e.ty)
                     && let Some(size) = p.size_of(e.ty).filter(|&s| s > 0)
                     && !self.claims.contains(&(a, e.ty))
+                    && !p.aliases_all(e.ty)
                 {
                     // (GCC's own rule where this access and every earlier claim were made in
                     // code GCC built with it; elsewhere ISO C's alone where only those are
@@ -7351,7 +7361,6 @@ impl<'a> CExec<'a> {
                             no_partial_overlap(ctx, a, other, size);
                         } else if self.aliasing() == Aliasing::Compiler
                             && (gcc || !strictest(STRICT_ISO_ALIASING))
-                            && !p.may_alias
                             && let Some(osize) = p.size_of(ty)
                             && !may_contain(p, ty, p.unqual(e.ty))
                             && !may_contain(p, e.ty, p.unqual(ty))
@@ -7387,7 +7396,6 @@ impl<'a> CExec<'a> {
                         && let Some(g) = self.env.guard_word
                         && ctx.stack_guard == Some(g)
                         && self.aliasing() != Aliasing::Off
-                        && !p.may_alias
                     {
                         let base = ctx.tm.konst(32, g as u64);
                         self.record_apart_from_object(ctx, a, size, base, 4);

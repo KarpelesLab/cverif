@@ -186,6 +186,10 @@ pub struct Parser<'a> {
     auto_fill: Option<(u8, bool)>,
     /// `__attribute__((uninitialized))` seen since last reset: the variable is not filled.
     uninit_seen: bool,
+    /// Attributes `may_alias` read and not yet given to a type: a typedef and the definition
+    /// of a structure or union take those of their declaration; what is left when the next
+    /// declaration starts has no type to go to (see `Parser::may_alias_left`).
+    may_alias_pending: u32,
     /// An attribute that lets the linker or other code see an object (`used`, `section`,
     /// `retain`, `alias`, ...) seen in the current declaration (see `Program::pinned`).
     pinned_seen: bool,
@@ -762,6 +766,7 @@ pub(crate) fn parse_unit_decls(
         knr_types: HashMap::new(),
         auto_fill,
         uninit_seen: false,
+        may_alias_pending: 0,
         pinned_seen: false,
         member_packed: false,
         alias_seen: false,
@@ -782,6 +787,7 @@ pub(crate) fn parse_unit_decls(
         spans.push((start, p.pos.max(start)));
         bodies.push(p.body_at.filter(|&b| b >= start && b <= p.pos));
     }
+    p.may_alias_left();
     Ok(UnitDecls {
         spans,
         bodies,
@@ -1143,7 +1149,10 @@ impl<'a> Parser<'a> {
                 }
                 *vector = true;
             }
-            "may_alias" => self.prog.may_alias = true,
+            "may_alias" => {
+                self.prog.may_alias = true;
+                self.may_alias_pending += 1;
+            }
             "noreturn" => self.noreturn_seen = true,
             "gnu_inline" => self.gnu_inline_seen = true,
             "weak" => self.weak_seen = true,
@@ -1526,10 +1535,23 @@ impl<'a> Parser<'a> {
     fn record_spec(&mut self, is_union: bool) -> Res<TypeId> {
         let outer_aligned = std::mem::take(&mut self.aligned);
         let outer_packed = self.member_packed;
+        // (`may_alias` written in the specifier belongs to the structure where this defines
+        // it; otherwise it stays with the declaration.)
+        let outer_may_alias = std::mem::take(&mut self.may_alias_pending);
         let r = self.record_spec1(is_union);
         self.aligned = outer_aligned;
         self.member_packed = outer_packed;
+        self.may_alias_pending += outer_may_alias;
         r
+    }
+
+    /// An attribute `may_alias` that no typedef and no structure definition took (on an
+    /// object, a member, a parameter, in a type name): which accesses it covers is not
+    /// tracked, so every access of the program is taken to alias any other.
+    fn may_alias_left(&mut self) {
+        if std::mem::take(&mut self.may_alias_pending) > 0 {
+            self.prog.may_alias_untracked = true;
+        }
     }
 
     fn record_spec1(&mut self, is_union: bool) -> Res<TypeId> {
@@ -1592,9 +1614,11 @@ impl<'a> Parser<'a> {
         #[allow(clippy::type_complexity)]
         let mut raw: Vec<(Option<Rc<str>>, TypeId, Option<u32>, u32, u8, bool)> = Vec::new();
         let mut rec_aligned = std::mem::take(&mut self.aligned);
+        let rec_may_alias = std::mem::take(&mut self.may_alias_pending);
         // (`cverif_public` on a member: see `Field::public`.)
         let outer_marks = std::mem::take(&mut self.secret_seen);
         while !self.eat("}") {
+            self.may_alias_left();
             if self.is_kw("_Static_assert") || self.is_kw("__cverif_static_assert") {
                 self.static_assert()?;
                 continue;
@@ -1658,7 +1682,11 @@ impl<'a> Parser<'a> {
         }
         self.secret_seen = outer_marks;
         self.aligned = 0;
+        self.may_alias_left();
         packed |= self.attrs()?;
+        if rec_may_alias + std::mem::take(&mut self.may_alias_pending) > 0 {
+            self.prog.set_record_may_alias(idx);
+        }
         rec_aligned = rec_aligned.max(self.aligned);
         // Layout as GCC does it for the ARM EABI.  `bits` is the next free bit.
         let (mut bits, mut size, mut align) = (0u64, 0u32, rec_aligned.max(1));
@@ -2376,6 +2404,7 @@ impl<'a> Parser<'a> {
         self.alias_seen = false;
         self.entered_seen = false;
         self.aligned = 0;
+        self.may_alias_left();
         if self.is_asm_kw() {
             // File-scope asm: code or data the source defines in assembly.
             let loc = self.loc();
@@ -2397,8 +2426,10 @@ impl<'a> Parser<'a> {
         // (The alignment the specifiers ask for applies to every declarator; one a
         // declarator's own attributes ask for, to that one.)
         let spec_aligned = self.aligned;
+        let spec_may_alias = self.may_alias_pending;
         loop {
             self.aligned = spec_aligned;
+            self.may_alias_pending = self.may_alias_pending.max(spec_may_alias);
             self.last_const = spec.is_const;
             self.asm_label = None;
             let d = self.declarator(base)?;
@@ -2655,7 +2686,18 @@ impl<'a> Parser<'a> {
     /// type of its own that nothing else has, and what names it is refused (the function
     /// whose body does; the unit where a declaration outside functions does): a typedef that
     /// nothing uses changes nothing.
+    ///
+    /// A typedef with the attribute `may_alias` (in the specifiers or on this declarator)
+    /// names the `may_alias` variant of the type: see [`Program::may_alias_of`].
     fn typedef_type(&mut self, d: &Declarator) -> Res<TypeId> {
+        let ty = self.typedef_aligned(d)?;
+        if std::mem::take(&mut self.may_alias_pending) == 0 || self.unmodelled_typedefs.contains_key(&ty) {
+            return Ok(ty);
+        }
+        Ok(self.prog.may_alias_of(ty))
+    }
+
+    fn typedef_aligned(&mut self, d: &Declarator) -> Res<TypeId> {
         if self.aligned == 0 || self.aligned == self.prog.align_of(d.ty) {
             return Ok(d.ty);
         }
@@ -3878,14 +3920,17 @@ impl<'a> Parser<'a> {
         self.uninit_seen = false;
         self.pinned_seen = false;
         self.aligned = 0;
+        self.may_alias_left();
         let (base, spec) = self.declspec()?;
         let spec_uninit = std::mem::take(&mut self.uninit_seen);
         if self.eat(";") {
             return Ok(());
         }
         let spec_aligned = self.aligned;
+        let spec_may_alias = self.may_alias_pending;
         loop {
             self.aligned = spec_aligned;
+            self.may_alias_pending = self.may_alias_pending.max(spec_may_alias);
             self.uninit_seen = spec_uninit;
             self.last_const = spec.is_const;
             self.vla_dim = None;
@@ -5908,6 +5953,7 @@ impl<'a> Parser<'a> {
                         self.expect(",")?;
                         let b = self.type_name()?;
                         self.expect(")")?;
+                        let (a, b) = (self.prog.without_may_alias(a), self.prog.without_may_alias(b));
                         let same = self.prog.unqual(a) == self.prog.unqual(b);
                         return Ok(self.konst(same as u64, INT, loc));
                     }
@@ -5952,7 +5998,8 @@ impl<'a> Parser<'a> {
                         self.expect("(")?;
                         let ctrl = self.assign()?;
                         let ctrl = self.rval(ctrl);
-                        let cty = self.prog.unqual(ctrl.ty);
+                        let cty = self.prog.without_may_alias(ctrl.ty);
+                        let cty = self.prog.unqual(cty);
                         let (mut chosen, mut fallback) = (None, None);
                         while self.eat(",") {
                             if self.eat_kw("default") {
@@ -5960,6 +6007,7 @@ impl<'a> Parser<'a> {
                                 fallback = Some(self.assign()?);
                             } else {
                                 let t = self.type_name()?;
+                                let t = self.prog.without_may_alias(t);
                                 self.expect(":")?;
                                 let e = self.assign()?;
                                 if self.prog.unqual(t) == cty && chosen.is_none() {
