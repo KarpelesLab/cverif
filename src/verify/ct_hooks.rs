@@ -1316,6 +1316,70 @@ impl StoreCheckpoint {
     }
 }
 
+/// The claim of a function whose timing was not checked at all: `note` says why.
+pub(super) fn ct_unchecked(note: &str) -> Outcome {
+    Outcome {
+        claim: "inconclusive",
+        note: note.into(),
+        violation: None,
+        source: None,
+        violations: Vec::new(),
+        callee_violations: Vec::new(),
+        rests_on: Vec::new(),
+        needs: Vec::new(),
+        checked_for: Vec::new(),
+        later: BTreeMap::new(),
+        after_indirect: Vec::new(),
+        dirty: true,
+        fixed_stores: BTreeSet::new(),
+        dirty_params: Vec::new(),
+        nonnull_stores: BTreeSet::new(),
+        dirty_extents: Vec::new(),
+        store_masks: BTreeMap::new(),
+        written: Vec::new(),
+        writes: Default::default(),
+        assumed_written: Vec::new(),
+        wants_written: Vec::new(),
+        fatal: Vec::new(),
+        assumed_clean: Vec::new(),
+        public_return: false,
+        return_word: None,
+        used_words: BTreeMap::new(),
+        assumed_public_return: Vec::new(),
+        assumed_public: Vec::new(),
+        perturbed: false,
+        cut_short: None,
+    }
+}
+
+/// What the claim of a function says when `--timeout` left no time to start its check.
+pub(super) const CT_NOT_STARTED: &str = "constant time not checked: no time left under --timeout";
+
+/// No time was left to check `old` again for more secrets (see `ct_pass`).  A
+/// violation already found stands, and asks for no further check.  Anything else
+/// keeps its verdict on equivalence out of the claim: its timing was not checked
+/// for what its callers give it.
+fn ct_not_rechecked(old: &mut FuncOutcome) {
+    let r = &mut old.report;
+    if matches!(r.status, Status::CtViolation(_)) {
+        if let Some(c) = &mut r.constant_time {
+            c.assumed_clean.clear();
+            c.assumed_public_return.clear();
+            c.assumed_written.clear();
+            c.used_words.clear();
+        }
+        return;
+    }
+    r.constant_time = Some(ct_unchecked(CT_NOT_STARTED));
+    if matches!(r.status, Status::Proved) || (matches!(r.status, Status::Bounded(_)) && !r.not_started()) {
+        r.status = Status::Inconclusive(format!(
+            "{CT_NOT_STARTED} for the check with the secrets its callers give it"
+        ));
+        old.cov.clear();
+        old.bytes.clear();
+    }
+}
+
 /// Fold what the checker found into the result of the function.
 pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
     let Some(ct) = &job.ct else { return };
@@ -2140,13 +2204,15 @@ fn ct_pass(
     // Initializers checked while a wipe still had public arguments.
     let mut initializers: HashMap<String, crate::ct::Writes> = HashMap::new();
     let mut restarted = false;
-    let first: Vec<FuncOutcome> = (outs.iter())
-        .map(|o| FuncOutcome {
-            report: o.report.clone(),
-            cov: o.cov.clone(),
-            bytes: o.bytes.clone(),
-        })
-        .collect();
+    let copy = |o: &FuncOutcome| FuncOutcome {
+        report: o.report.clone(),
+        cov: o.cov.clone(),
+        bytes: o.bytes.clone(),
+    };
+    let first: Vec<FuncOutcome> = outs.iter().map(copy).collect();
+    // (The results the fixed point settled on before it was made once more from the
+    // start, under a deadline.)
+    let mut settled = None;
     let (first_fids, first_ats) = (fids.clone(), ats.clone());
     let mut secret_ret: HashSet<String> = HashSet::new();
     let mut tried: HashSet<String> = HashSet::new();
@@ -2379,10 +2445,18 @@ fn ct_pass(
                     .iter()
                     .any(|n| wr.contains_key(n) || initializers.contains_key(n))
             };
-            if restarted || !outs.iter().any(|o| o.report.constant_time.as_ref().is_some_and(wants)) {
+            // (Not without time for it: what is settled stands, and is kept in case the
+            // time runs out on the way, see `settled` below.)
+            if restarted
+                || run_deadline_reached(opts)
+                || !outs.iter().any(|o| o.report.constant_time.as_ref().is_some_and(wants))
+            {
                 break;
             }
             restarted = true;
+            if opts.deadline.is_some() {
+                settled = Some((outs.iter().map(copy).collect(), fids.clone(), ats.clone()));
+            }
             rounds = 0;
             seed = wr.clone();
             // These are starting guesses. The first new check of each
@@ -2506,8 +2580,12 @@ fn ct_pass(
         next.nonnull_stores.clone_from(&nonnull);
         next.fixed_stores.clone_from(&fixed);
         cur = std::sync::Arc::new(next);
+        // With a deadline, a check gets at most a quarter of the time left, so that
+        // the rounds after a slow one still have some.
+        let share = (opts.deadline).map(|d| d.saturating_duration_since(Instant::now()) / 4);
         let with = Options {
             ct_spec: Some(cur.clone()),
+            time_limit: share.map_or(opts.time_limit, |s| s.min(opts.time_limit)),
             ..opts.clone()
         };
         let mut jobs: Vec<(u32, Option<u32>)> = again.iter().map(|&i| (fids[i], ats[i])).collect();
@@ -2523,18 +2601,49 @@ fn ct_pass(
         }
         jobs.sort_unstable();
         jobs.dedup();
+        crate::timing::mark(&format!("constant-time checks: round {rounds}, {} to make", jobs.len()));
         let idx: Vec<u32> = (0..jobs.len() as u32).collect();
+        // A check that `--timeout` leaves no time to start says nothing: it
+        // must not replace a result (#181).
         let results = run_jobs(&idx, opts.jobs, |i| {
             let (fid, at) = jobs[i as usize];
+            if run_deadline_reached(opts) {
+                return None;
+            }
             let o = Options { at, ..with.clone() };
-            if at.is_none() && env.clones.contains_key(&fid) {
+            Some(if at.is_none() && env.clones.contains_key(&fid) {
                 verify_clone(prog, image, env, fid, &o)
             } else {
                 verify_function(prog, image, env, fid, &o)
-            }
+            })
         });
-        for ((fid, at), mut o) in jobs.into_iter().zip(results) {
-            match (0..fids.len()).find(|&i| fids[i] == fid && ats[i] == at) {
+        // The second run of the fixed point did not get the time to end: the first stands.
+        if results.iter().any(|o| o.is_none())
+            && let Some((o, f, a)) = settled.take()
+        {
+            (*outs, *fids, *ats) = (o, f, a);
+            break;
+        }
+        for ((fid, at), o) in jobs.into_iter().zip(results) {
+            let found = (0..fids.len()).find(|&i| fids[i] == fid && ats[i] == at);
+            let mut o = match (o, found) {
+                (Some(o), _) => o,
+                (None, Some(i)) => {
+                    ct_not_rechecked(&mut outs[i]);
+                    continue;
+                }
+                (None, None) => not_started(prog, image, env, fid, at, &with),
+            };
+            match found {
+                // A check cut short by the clock found less than the violation
+                // an earlier, complete check of fewer secrets found: that one stands.
+                Some(i)
+                    if matches!(outs[i].report.status, Status::CtViolation(_))
+                        && !matches!(o.report.status, Status::CtViolation(_) | Status::Mismatch(_))
+                        && o.report.status.detail().contains("time limit") => {}
+                // A function of the later queue that differs when checked alone:
+                // that queue settles it (see `private_conventions`), with no claim.
+                Some(i) if outs[i].report.not_started() && matches!(o.report.status, Status::Mismatch(_)) => {}
                 Some(i) => {
                     // (A difference the first run settled otherwise, as one of the calling
                     // conventions of `private_conventions`: the verdict on equivalence stands,
@@ -2628,6 +2737,42 @@ mod tests {
     use crate::image::Image;
     use crate::sym::{Ctx, Limits};
     use std::sync::Arc;
+
+    /// A result that no time is left to check again for its callers' secrets keeps a
+    /// violation already found.  Anything else no longer claims constant time, and a
+    /// function still waiting for its own check stays so (#181).
+    #[test]
+    fn a_check_not_started_keeps_violations_and_claims_nothing() {
+        use super::super::{NOT_STARTED, Status, assembly_report};
+        use super::{CT_NOT_STARTED, ct_not_rechecked, ct_unchecked};
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n").unwrap();
+        let checked = |status, claim| {
+            let mut o = assembly_report(&image, "helper", 0x1000, status, &[(0x1000, 0x1002)]);
+            let mut c = ct_unchecked("constant time");
+            c.claim = claim;
+            c.assumed_clean.push("callee".into());
+            o.report.constant_time = Some(c);
+            o
+        };
+        let mut proved = checked(Status::Proved, "proved");
+        ct_not_rechecked(&mut proved);
+        assert!(matches!(&proved.report.status, Status::Inconclusive(why) if why.starts_with(CT_NOT_STARTED)));
+        let c = proved.report.constant_time.as_ref().unwrap();
+        assert_eq!((c.claim, c.note.as_str()), ("inconclusive", CT_NOT_STARTED));
+        assert!(proved.bytes.is_empty() && c.assumed_clean.is_empty());
+
+        let mut leak = checked(Status::CtViolation("leak".into()), "violation");
+        ct_not_rechecked(&mut leak);
+        assert_eq!(leak.report.status, Status::CtViolation("leak".into()));
+        let c = leak.report.constant_time.as_ref().unwrap();
+        assert_eq!((c.claim, c.note.as_str()), ("violation", "constant time"));
+        assert!(!leak.bytes.is_empty() && c.assumed_clean.is_empty());
+
+        let mut waiting = checked(Status::Bounded(NOT_STARTED.into()), "proved");
+        ct_not_rechecked(&mut waiting);
+        assert!(waiting.report.not_started());
+        assert_eq!(waiting.report.constant_time.as_ref().unwrap().claim, "inconclusive");
+    }
 
     #[test]
     fn failed_loop_drops_only_the_trial_stores() {

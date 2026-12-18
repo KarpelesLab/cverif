@@ -9219,6 +9219,45 @@ fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges:
     }
 }
 
+/// The detail of a function that the run deadline (`Options::deadline`) left no time to start.
+pub(crate) const NOT_STARTED: &str = "time limit; not started: run deadline reached";
+
+impl FuncReport {
+    /// The run deadline came before this function was started: nothing was checked.
+    pub fn not_started(&self) -> bool {
+        self.status.detail().starts_with(NOT_STARTED)
+    }
+}
+
+fn run_deadline_reached(opts: &Options) -> bool {
+    opts.deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// The result of a function (or of its copy at `at`) that was not started.  Nothing
+/// is claimed: no path, no coverage, and for a function checked as constant time
+/// a claim that says it was not checked.
+fn not_started(prog: &Program, image: &Image, env: &CEnv, fid: u32, at: Option<u32>, opts: &Options) -> FuncOutcome {
+    let f = &prog.funcs[fid as usize];
+    let own = env.func_addr[fid as usize];
+    let addr = at.or(own).unwrap_or(0);
+    let name = match at {
+        Some(a) if own != Some(a) => copy_name(&f.name, a),
+        _ => f.name.to_string(),
+    };
+    let mut o = assembly_report(image, &name, addr, Status::Bounded(NOT_STARTED.into()), &[]);
+    o.report.addr = image.func_at(addr).map_or(addr, |s| s.addr);
+    o.report.assembly = false;
+    o.report.detail = Some(Box::new(crate::explain::FuncDetail {
+        explanation: Some(crate::explain::report::limit_only("time limit")),
+        paths: Vec::new(),
+        skipped_paths: 0,
+    }));
+    if opts.ct_spec.as_ref().is_some_and(|s| s.marked(&f.name).is_some()) {
+        o.report.constant_time = Some(ct_hooks::ct_unchecked(ct_hooks::CT_NOT_STARTED));
+    }
+    o
+}
+
 /// The comparison of the routine at `addr` with the whole of the assembly text `src` (a
 /// function of a C file made of assembly statements).
 fn assembly_compare(
@@ -9651,6 +9690,15 @@ fn clock_labelled(run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
     let (mut o, struck) = crate::timing::clocked(run);
     if struck {
         time_limited(&mut o.report, false);
+        // No path explored says nothing about timing: the claim is not a bounded one.
+        let r = &mut o.report;
+        if r.paths == 0
+            && matches!(r.status, Status::Bounded(_))
+            && let Some(c) = r.constant_time.as_mut().filter(|c| c.claim == "bounded")
+        {
+            c.claim = "inconclusive";
+            c.note = "constant time not checked: time limit reached before any path was explored".into();
+        }
     }
     o
 }
@@ -15861,20 +15909,36 @@ fn run_jobs_with_state<I: Sync, S, R: Send>(
         .collect()
 }
 
+/// The order in which a queue starts `items` (positions in `items`), given what
+/// each is expected to cost.  Without a run deadline the longest go first, so that
+/// the threads finish together.  With one (`cheap_first`) the cheapest go first:
+/// what the deadline cuts is then the most expensive work, and what the cheap
+/// functions leave of their share of the time goes to the expensive ones.
+/// Functions of the same cost keep their order.
+fn schedule(items: &[u32], cheap_first: bool, size: impl Fn(u32) -> u64) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..items.len() as u32).collect();
+    if cheap_first {
+        order.sort_by_key(|&i| size(items[i as usize]));
+    } else {
+        order.sort_by_key(|&i| std::cmp::Reverse(size(items[i as usize])));
+    }
+    order
+}
+
 /// Put runtime proofs at the front of the same queue, shortest code
-/// first. A worker can start the longest application job as soon as
+/// first. A worker can start the next application job as soon as
 /// these checks have started, without waiting for them all to finish.
 /// Keep source outcomes in their original order.
 fn run_scheduled<R: Send>(
     items: &[u32],
     jobs: usize,
+    cheap_first: bool,
     size: impl Fn(u32) -> u64,
     work: impl Fn(u32) -> R + Sync,
     first: &[LibraryJob],
     runtime: impl Fn(LibraryJob) -> Option<R> + Sync,
 ) -> (Vec<R>, HashMap<LibraryJob, Option<R>>) {
-    let mut order: Vec<u32> = (0..items.len() as u32).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(size(items[i as usize])));
+    let order = schedule(items, cheap_first, size);
     let queue: Vec<u32> = (0..(first.len() + items.len()) as u32).collect();
     let mut outs = run_jobs(&queue, jobs, |i| {
         let i = i as usize;
@@ -16616,33 +16680,54 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // included) on j threads gets at most j/n of the time left, so that every function is
     // tried before the deadline instead of the first ones taking all of it; what a function
     // leaves unused goes to those started after it.
-    let started = std::sync::atomic::AtomicUsize::new(0);
+    // (`queued`: the functions of the current queue not started yet.)
+    let queued = std::sync::atomic::AtomicIsize::new(todo.len() as isize);
     let threads = jobs.min(todo.len().max(1));
+    // (`queue_end`: when the current queue has to stop, see `ct_end` below.)
+    let queue_end = std::sync::Mutex::new(opts.deadline);
     let fair_share = || -> Option<Options> {
-        let deadline = opts.deadline?;
-        let before = started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let left = todo.len().saturating_sub(before).max(1);
+        use std::sync::atomic::Ordering::Relaxed;
+        let deadline = (*queue_end.lock().unwrap())?;
+        let left = queued.fetch_sub(1, Relaxed).max(1) as usize;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let share = remaining.checked_mul(threads as u32).map_or_else(
             || remaining / left as u32 * threads.min(left) as u32,
             |scaled| scaled / left as u32,
         );
-        (share < fopts.time_limit).then(|| Options {
-            time_limit: share,
+        (share < fopts.time_limit || Some(deadline) != fopts.deadline).then(|| Options {
+            time_limit: share.min(fopts.time_limit),
+            deadline: Some(deadline),
             ..fopts.clone()
         })
     };
     let progress = progress::Progress::open(opts.progress.as_deref());
+    // (A routine written in assembly: compared with its text, which costs nothing.)
+    let assembly = |env: &CEnv, fid: u32| {
+        let (Some(text), Some(addr)) = (&prog.funcs[fid as usize].asm, env.func_addr[fid as usize]) else {
+            return None;
+        };
+        let name = &prog.funcs[fid as usize].name;
+        Some(match crate::thumb::asm::parse(text) {
+            Ok(src) => assembly_outcome(image, name, addr, assembly_compare(image, addr, &src)),
+            Err(e) => assembly_report(image, name, addr, Status::Unsupported(format!("assembly: {e}")), &[]),
+        })
+    };
+    // A function the run deadline leaves no time to start says so, and is
+    // not verified at all: nothing is claimed of it, and nothing is kept (#181).
+    let attempt = |env: &CEnv, fid: u32, fopts: &Options| {
+        if run_deadline_reached(fopts) {
+            not_started(prog, image, env, fid, None, fopts)
+        } else if env.clones.contains_key(&fid) {
+            verify_clone(prog, image, env, fid, fopts)
+        } else {
+            verify_function(prog, image, env, fid, fopts)
+        }
+    };
     let one = |fid: u32| {
         let shared = fair_share();
         let fopts = shared.as_ref().unwrap_or(&fopts);
-        // (A routine written in assembly: compared with its text, which costs nothing.)
-        if let (Some(text), Some(addr)) = (&prog.funcs[fid as usize].asm, env.func_addr[fid as usize]) {
-            let name = &prog.funcs[fid as usize].name;
-            return match crate::thumb::asm::parse(text) {
-                Ok(src) => assembly_outcome(image, name, addr, assembly_compare(image, addr, &src)),
-                Err(e) => assembly_report(image, name, addr, Status::Unsupported(format!("assembly: {e}")), &[]),
-            };
+        if let Some(o) = assembly(&env, fid) {
+            return o;
         }
         // (Not kept for a function with assembly blocks: their literals may lie outside
         // the code the key covers.)
@@ -16669,11 +16754,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 bytes: e.bytes,
             };
         }
-        let o = if env.clones.contains_key(&fid) {
-            verify_clone(prog, image, &env, fid, fopts)
-        } else {
-            verify_function(prog, image, &env, fid, fopts)
-        };
+        let o = attempt(&env, fid, fopts);
         // A difference or an undecided proof comes with an explanation that is not stored:
         // those are established afresh every time.
         if let (Some(c), Some(k)) = (&cache, &key)
@@ -16694,7 +16775,8 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         }
         o
     };
-    // The time each function is expected to take, so that the long ones are started first:
+    // The time each function is expected to take, so that the long ones are started first
+    // (last with a run deadline, see `schedule`):
     // what it took in the last run that kept its results in the cache, or else in proportion
     // to its size.  (Only the order changes: each function is verified on its own.)
     let costs = cache.as_ref().map(|c| c.costs()).unwrap_or_default();
@@ -16735,18 +16817,48 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         outcome
     };
     let priority = priority_library_jobs(prog, image, &env, opts, &todo);
+    // With a run deadline, the functions marked constant time go first: they,
+    // their copies and every callee they give secrets to (`ct_auto`) are settled
+    // before the other functions are started, so that the deadline cuts those (#181).
+    let marked = |fid: u32| (opts.ct_spec.as_ref()).is_some_and(|s| s.is_ct(&prog.funcs[fid as usize].name));
+    let (now, later) = match opts.deadline {
+        Some(_) if todo.iter().any(|&f| marked(f)) => todo.iter().partition(|&&f| marked(f)),
+        _ => (todo.clone(), Vec::new()),
+    };
+    queued.store(now.len() as isize, std::sync::atomic::Ordering::Relaxed);
+    // The marked functions and the checks of their callees get at most half of the
+    // time left: the other functions keep the rest, and what the first leave unused.
+    let ct_end = (opts.deadline.filter(|_| !later.is_empty())).map(|end| {
+        let start = Instant::now();
+        start + end.saturating_duration_since(start) / 2
+    });
+    let ct_opts = Options {
+        deadline: ct_end.or(opts.deadline),
+        ..opts.clone()
+    };
+    *queue_end.lock().unwrap() = ct_opts.deadline;
+    let cheap_first = opts.deadline.is_some();
     let ((mut outs, mut early), contracts) = std::thread::scope(|s| {
         let contracts = concurrent.then(|| {
             s.spawn(|| library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, false))
         });
-        let outs = run_scheduled(&todo, opts.jobs, estimate, one, &priority, runtime);
+        let outs = run_scheduled(&now, opts.jobs, cheap_first, estimate, one, &priority, runtime);
         let contracts = contracts.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
         (outs, contracts.or(first))
     });
+    if !later.is_empty() {
+        let mut ran = std::mem::take(&mut outs).into_iter();
+        outs = (todo.iter())
+            .map(|&f| match marked(f) {
+                true => ran.next().expect("every marked function was run"),
+                false => not_started(prog, image, &env, f, None, opts),
+            })
+            .collect();
+    }
     if let Some(c) = &cache {
         c.record_costs(
-            todo.iter()
-                .zip(&outs)
+            (todo.iter().zip(&outs))
+                .filter(|(_, o)| !o.report.not_started())
                 .map(|(&f, o)| (&*prog.funcs[f as usize].name, o.report.millis as u64)),
         );
     }
@@ -16785,9 +16897,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         let results = run_jobs(&again, opts.jobs, |i| {
             let fid = todo[i as usize];
             if env.clones.contains_key(&fid) {
-                verify_clone(prog, image, &env, fid, opts)
+                verify_clone(prog, image, &env, fid, &ct_opts)
             } else {
-                verify_function(prog, image, &env, fid, opts)
+                verify_function(prog, image, &env, fid, &ct_opts)
             }
         });
         for (i, o) in again.into_iter().zip(results) {
@@ -16798,23 +16910,30 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     }
     let env = env;
     report.library_differs = env.library_differs.iter().map(|d| d.1.clone()).collect();
-    private_conventions(prog, image, &env, opts, &todo, &mut outs);
+    private_conventions(prog, image, &env, opts, &todo, &mut outs, None);
     // A function verified for what its callers pass (or without its result) is only as good
     // as the proofs that the binary's callers pass what the source passes: it rests on them.
     // The further copies of functions the image has more than once, each against the source.
     let mut more: Vec<(u32, u32)> = (env.copies.iter())
-        .filter(|c| todo.contains(c.1))
+        .filter(|c| todo.contains(c.1) && !later.contains(c.1))
         .map(|(&a, &f)| (a, f))
         .collect();
     more.sort_unstable();
     let addrs: Vec<u32> = more.iter().map(|c| c.0).collect();
-    let copies = run_jobs(&addrs, opts.jobs, |a| {
+    let copy = |a: u32| {
         let fid = env.copies[&a];
         if progress.on() {
             progress.start(&copy_name(&prog.funcs[fid as usize].name, a), a);
         }
         // (A routine written in assembly is compared with its text there as well.)
-        let o = if let Some(text) = &prog.funcs[fid as usize].asm {
+        let end = *queue_end.lock().unwrap();
+        let opts = &Options {
+            deadline: end,
+            ..opts.clone()
+        };
+        let o = if run_deadline_reached(opts) {
+            not_started(prog, image, &env, fid, Some(a), opts)
+        } else if let Some(text) = &prog.funcs[fid as usize].asm {
             let name = copy_name(&prog.funcs[fid as usize].name, a);
             match crate::thumb::asm::parse(text) {
                 Ok(src) => assembly_outcome(image, &name, a, assembly_compare(image, a, &src)),
@@ -16829,16 +16948,80 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         };
         progress.done(&o.report);
         o
-    });
-    progress.end();
+    };
+    let copies = run_jobs(&addrs, opts.jobs, copy);
     let mut fids: Vec<u32> = todo.iter().copied().chain(more.iter().map(|c| c.1)).collect();
     outs.extend(copies);
+    let mut ats: Vec<Option<u32>> = (todo.iter().map(|_| None))
+        .chain(more.iter().map(|c| Some(c.0)))
+        .collect();
     if opts.ct_spec.is_some() && !opts.ct.no_callees {
-        let mut ats: Vec<Option<u32>> = (todo.iter().map(|_| None))
-            .chain(more.iter().map(|c| Some(c.0)))
-            .collect();
-        ct_hooks::ct_auto(prog, image, &env, opts, &mut outs, &mut fids, &mut ats);
+        ct_hooks::ct_auto(prog, image, &env, &ct_opts, &mut outs, &mut fids, &mut ats);
     }
+    // The later queue: every function still waiting, cheapest first, then their copies.
+    if !later.is_empty() {
+        crate::timing::mark("constant-time functions and callees");
+        *queue_end.lock().unwrap() = opts.deadline;
+        let waiting = |o: &FuncOutcome| matches!(&o.report.status, Status::Bounded(why) if why == NOT_STARTED);
+        let mut rest: Vec<u32> = (0..todo.len() as u32).filter(|&i| waiting(&outs[i as usize])).collect();
+        // (The callees settled with the marked functions are done: the log says so.)
+        for (o, &fid) in outs.iter().zip(&todo) {
+            if progress.on() && !marked(fid) && !waiting(o) {
+                progress.start(&o.report.name, o.report.addr);
+                progress.done(&o.report);
+            }
+        }
+        let rest_set = rest.clone();
+        rest.sort_by_key(|&i| code_size(image, &env, todo[i as usize]));
+        queued.store(rest.len() as isize, std::sync::atomic::Ordering::Relaxed);
+        let done = run_jobs(&rest, opts.jobs, |i| {
+            let fid = todo[i as usize];
+            if progress.on() {
+                progress.start(&prog.funcs[fid as usize].name, env.func_addr[fid as usize].unwrap_or(0));
+            }
+            let shared = fair_share();
+            let fopts = shared.as_ref().unwrap_or(&fopts);
+            let o = assembly(&env, fid).unwrap_or_else(|| attempt(&env, fid, fopts));
+            progress.done(&o.report);
+            o
+        });
+        for (&i, mut o) in rest.iter().zip(done) {
+            settle_library(&mut o.report, &env);
+            outs[i as usize] = o;
+        }
+        private_conventions(prog, image, &env, opts, &todo, &mut outs[..todo.len()], Some(&rest_set));
+        // (A copy the first part had no time to start is tried again with the others.)
+        let n = todo.len();
+        for k in (n..outs.len()).rev() {
+            if waiting(&outs[k]) && ats[k].is_some() && todo.contains(&fids[k]) {
+                outs.remove(k);
+                fids.remove(k);
+                ats.remove(k);
+            }
+        }
+        let mut more: Vec<(u32, u32)> = (env.copies.iter())
+            .filter(|c| todo.contains(c.1) && !fids.iter().zip(&ats).any(|(f, a)| f == c.1 && *a == Some(*c.0)))
+            .map(|(&a, &f)| (a, f))
+            .collect();
+        more.sort_unstable();
+        let addrs: Vec<u32> = more.iter().map(|c| c.0).collect();
+        outs.extend(run_jobs(&addrs, opts.jobs, copy));
+        fids.extend(more.iter().map(|c| c.1));
+        ats.extend(more.iter().map(|c| Some(c.0)));
+        // The report's order is that of a run with one queue: the functions, their
+        // copies by address, then what the checks of callees added.
+        let mut tail: Vec<_> = (outs.drain(n..).zip(fids.drain(n..)).zip(ats.drain(n..))).collect();
+        tail.sort_by_key(|((_, fid), at)| match at {
+            Some(a) if todo.contains(fid) => (0, *a),
+            _ => (1, 0),
+        });
+        for ((o, fid), at) in tail {
+            outs.push(o);
+            fids.push(fid);
+            ats.push(at);
+        }
+    }
+    progress.end();
     for (o, &fid) in outs.iter_mut().zip(&fids) {
         if o.report.given.is_none() {
             continue;
@@ -17622,10 +17805,17 @@ fn private_conventions(
     opts: &Options,
     todo: &[u32],
     outs: &mut [FuncOutcome],
+    only: Option<&[u32]>,
 ) {
     let info = &env.callers;
     let verified = |f: u32| prog.funcs[f as usize].body.is_some() && env.func_addr[f as usize].is_some();
+    // (`only`: the positions in `todo` to look at, and the only results to replace: the
+    // others are settled, see the later queue of `verify_placed`.)
+    let open = |k: usize| only.is_none_or(|o| o.contains(&(k as u32)));
     for i in 0..todo.len() {
+        if !open(i) {
+            continue;
+        }
         let fid = todo[i];
         // (A function not proved within the budget whose calls, compared as calls, differed
         // only in an argument is looked at the same way: clang drops the parameters that
@@ -17718,7 +17908,7 @@ fn private_conventions(
                 }
                 merge_call_align(&mut call_align, &o.report.call_align);
                 widen_non_snan &= safe_widening_calls(&o.report);
-                match todo.iter().position(|&t| t == c) {
+                match todo.iter().position(|&t| t == c).filter(|&k| open(k)) {
                     Some(k) => outs[k] = o,
                     None => {
                         outs[i].cov.extend(o.cov);
@@ -17851,10 +18041,16 @@ mod tests {
             symbol: 1,
             timing: false,
         };
-        let (source, early) = run_scheduled(&[2, 4, 3], 1, u64::from, record, &[routine], |job| {
+        let (source, early) = run_scheduled(&[2, 4, 3], 1, false, u64::from, record, &[routine], |job| {
             Some(record(job.symbol))
         });
-        assert_eq!(order.into_inner().unwrap(), [1, 4, 3, 2]);
+        assert_eq!(std::mem::take(&mut *order.lock().unwrap()), [1, 4, 3, 2]);
+        assert_eq!(source, [2, 4, 3]);
+        // With a run deadline the cheapest application work starts first (#181).
+        let (source, _) = run_scheduled(&[2, 4, 3], 1, true, u64::from, record, &[routine], |job| {
+            Some(record(job.symbol))
+        });
+        assert_eq!(order.into_inner().unwrap(), [1, 2, 3, 4]);
         assert_eq!(source, [2, 4, 3]);
         assert_eq!(early[&routine], Some(1));
         assert!(!early.contains_key(&LibraryJob {
