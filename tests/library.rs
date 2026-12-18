@@ -1761,6 +1761,89 @@ fn a_routine_marked_with_a_secret_address_or_length_keeps_the_path_check() {
     }
 }
 
+/// Library routines whose time depends on the data they are given by what they mean: the
+/// length of a string (`wstrlen.c`), a bounded string copy (`strncpy.S`), a 64-bit division
+/// (libgcc's).  A constant-time function that gives them public data is constant time,
+/// whatever else it holds secret, and they get no timing claim of their own: none is
+/// needed.  One that gives them a secret, as a string or as an operand, is a violation
+/// that says what the routine's time depends on, not a claim about the explored paths
+/// (follow-up to #180).  A mark that makes the string secret on the routine itself is a
+/// violation of its code.
+#[test]
+fn data_dependent_routines_given_public_data_or_secrets() {
+    let Some(elf) = link_plain(
+        "datatime",
+        "cortex-m4",
+        &[
+            ("data_time_use.c", &[]),
+            ("wstrlen.c", &["-ffreestanding", "-fno-builtin"]),
+            ("strncpy.S", &["-DVARIANT=1", "-DMUTANT=0"]),
+        ],
+    ) else {
+        return;
+    };
+    let callers = ["len_of", "set_name", "quotient"];
+    let routines = ["strlen", "strncpy", "__aeabi_uldivmod"];
+    let run = |marks: [&str; 3], routine: Option<&str>| {
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = 30_000;
+        opts.only = callers.map(String::from).into();
+        for (f, m) in callers.iter().zip(marks) {
+            opts.ct.funcs.push((f.to_string(), vec![m.into()]));
+        }
+        if let Some(m) = routine {
+            opts.ct.funcs.push(("strlen".into(), vec![m.into()]));
+        }
+        check_with_options(&elf, "data_time_use.c", &[], &opts)
+    };
+    // Public data, a secret that does not reach the routine.
+    let r = run(["k"; 3], None);
+    let d = describe(&r);
+    for (caller, routine) in callers.iter().zip(routines) {
+        let f = func(&r, caller);
+        assert_eq!(f.status, Status::Proved, "{caller}: {d}");
+        let ct = f.constant_time.as_ref().expect("missing timing check");
+        assert_eq!(
+            (ct.claim, ct.note.as_str()),
+            ("proved", "constant time"),
+            "{caller}: {d}"
+        );
+        assert_eq!(rests_on(&r, caller, routine), "PROVED", "{d}");
+        assert_eq!(func(&r, routine).status, Status::Proved, "{routine}: {d}");
+        assert!(func(&r, routine).constant_time.is_none(), "{routine}: {d}");
+    }
+    // The string, or an operand, secret.
+    let r = run(["*s", "*s", "b"], None);
+    let d = describe(&r);
+    for (caller, routine, why) in [
+        ("len_of", "strlen", "strlen reads the string up to its terminator"),
+        (
+            "set_name",
+            "strncpy",
+            "strncpy reads the string up to its terminator or its length",
+        ),
+        ("quotient", "__aeabi_uldivmod", "a division routine"),
+    ] {
+        let f = func(&r, caller);
+        let Status::CtViolation(text) = &f.status else {
+            panic!("{caller}: {d}");
+        };
+        assert!(text.contains(why) && text.contains("depends on"), "{caller}: {text}");
+        assert!(!text.contains("explored"), "{caller}: {text}");
+        assert_eq!(f.constant_time.as_ref().unwrap().claim, "violation", "{caller}: {d}");
+        assert_eq!(func(&r, routine).status, Status::Proved, "{routine}: {d}");
+    }
+    // The routine itself marked with its string secret: its code branches on the bytes.
+    let r = run(["*s", "k", "k"], Some("*0"));
+    let d = describe(&r);
+    for name in ["strlen", "len_of"] {
+        let f = func(&r, name);
+        assert!(matches!(f.status, Status::CtViolation(_)), "{name}: {d}");
+        assert_eq!(f.constant_time.as_ref().unwrap().claim, "violation", "{name}: {d}");
+    }
+}
+
 /// Link `units` (file, flags: each built with exactly the flags given) with `link.ld` and
 /// libgcc for `cpu`.
 fn link_plain(tag: &str, cpu: &str, units: &[(&str, &[&str])]) -> Option<PathBuf> {

@@ -515,6 +515,60 @@ pub(crate) fn nonsignaling_widen(name: &str) -> Option<String> {
     ))
 }
 
+/// Why the time `name` takes depends on the bytes behind its argument `arg` (by position),
+/// whatever its code is, for the routines whose meaning makes it so: what they return says
+/// how far they read, and they may read no further (a search, a string's length, a
+/// comparison that C defines up to the first difference or the terminator, a copy up to
+/// the terminator).  In words that follow the routine's name.  None for another routine or
+/// another argument, and for `memcmp`, which may read both blocks whole: nothing is known
+/// of its time without its code.
+pub(crate) fn reads_until(name: &str, arg: usize) -> Option<&'static str> {
+    let (args, why): (&[usize], _) = match name {
+        "strlen" | "strchr" | "strrchr" => (&[0], "reads the string up to its terminator"),
+        "strcpy" => (&[1], "reads the string up to its terminator"),
+        "strcat" => (&[0, 1], "reads the string up to its terminator"),
+        "strnlen" => (&[0], "reads the string up to its terminator or its length"),
+        "strncpy" => (&[1], "reads the string up to its terminator or its length"),
+        "strncat" => (&[0, 1], "reads the string up to its terminator or its length"),
+        "strcmp" => (
+            &[0, 1],
+            "reads the strings up to their first difference or the terminator",
+        ),
+        "strncmp" => (
+            &[0, 1],
+            "reads the strings up to their first difference, the terminator or its length",
+        ),
+        "memchr" => (&[0], "reads the block up to the first byte that matches"),
+        _ => return None,
+    };
+    args.contains(&arg).then_some(why)
+}
+
+/// Is `name` an integer division routine of the compiler's run-time library?  The time of
+/// one made of shifts and subtractions depends on its operands, and so does a divide
+/// instruction's on the cores that have one (see `ct::Timing`).
+pub(crate) fn divides(name: &str) -> bool {
+    matches!(
+        name,
+        "__aeabi_uidiv"
+            | "__aeabi_idiv"
+            | "__aeabi_uidivmod"
+            | "__aeabi_idivmod"
+            | "__aeabi_uldivmod"
+            | "__aeabi_ldivmod"
+            | "__udivsi3"
+            | "__divsi3"
+            | "__umodsi3"
+            | "__modsi3"
+            | "__udivdi3"
+            | "__divdi3"
+            | "__umoddi3"
+            | "__moddi3"
+            | "__udivmoddi4"
+            | "__divmoddi4"
+    )
+}
+
 /// The text of a routine by one of its names.
 pub fn spec(name: &str) -> Option<&'static Spec> {
     SPECS.iter().find(|s| s.names.contains(&name))

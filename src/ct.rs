@@ -3575,15 +3575,26 @@ impl Checker {
             match policy {
                 Arg::Public | Arg::Length => {
                     self.require(ctx, v, at, Show::Value, &|| {
-                        format!("argument {n} of the call to {callee} depends on secrets")
+                        if crate::library::divides(callee) {
+                            format!(
+                                "argument {n} of the call to {callee} depends on secrets, and a division routine is taken to take a time that depends on its operands"
+                            )
+                        } else {
+                            format!("argument {n} of the call to {callee} depends on secrets")
+                        }
                     });
                     // A size computed from a public field of a secret
                     // context mentions its base. The memory contract
                     // only reads through the pointer arguments (#74).
                     if policy == Arg::Public && self.points_secret(ctx, v) && !self.stopped(at) {
-                        let reason = format!(
-                            "argument {n} of the call to {callee} points to secret memory, and {callee} is not known to be constant time"
-                        );
+                        let reason = match crate::library::reads_until(callee, i) {
+                            Some(why) => format!(
+                                "argument {n} of the call to {callee} points to secret memory, and {callee} {why}: its time depends on the bytes there"
+                            ),
+                            None => format!(
+                                "argument {n} of the call to {callee} points to secret memory, and {callee} is not known to be constant time"
+                            ),
+                        };
                         self.fail(reason, at, "any input".into(), None, false);
                     }
                 }
