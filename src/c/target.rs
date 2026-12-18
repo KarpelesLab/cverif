@@ -901,9 +901,10 @@ pub(crate) fn gcc_default_contract<S: AsRef<str>>(compiler: Compiler, args: &[S]
 
 /// Whether GCC builds a unit compiled with the options `args` (in order) with strict
 /// aliasing: the last of `-fstrict-aliasing` and `-fno-strict-aliasing` decides where one is
-/// given; otherwise the last `-O` option, which turns it on at `-O2`, `-O3` and `-Os` and
-/// leaves it off at `-O0`, `-O1`, `-Og` and without one.  (Another `-O` spelling, `-Ofast`,
-/// `-Oz`, `-O4`, is not taken to: the fact is GCC's for these levels only.)
+/// given; otherwise the last `-O` option, which turns it on at `-O2`, `-O3`, `-Os`, `-Oz`
+/// and `-Ofast` (every level from 2 up: `gcc -Oz -Q --help=optimizers` says so) and
+/// leaves it off at `-O0`, `-O1`, `-Og` and without one.  (Another `-O` spelling, `-O4`
+/// say, is not taken to: the fact is GCC's for these levels only.)
 pub(crate) fn gcc_strict_aliasing<S: AsRef<str>>(args: &[S]) -> bool {
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
     if let Some(on) = args.iter().rev().find_map(|a| match *a {
@@ -915,7 +916,7 @@ pub(crate) fn gcc_strict_aliasing<S: AsRef<str>>(args: &[S]) -> bool {
     }
     matches!(
         args.iter().rev().find(|a| a.starts_with("-O")).copied(),
-        Some("-O2" | "-O3" | "-Os")
+        Some("-O2" | "-O3" | "-Os" | "-Oz" | "-Ofast")
     )
 }
 

@@ -169,7 +169,7 @@ is undefined unless it names `-fwrapv`, and unsuffixed floating constants are `d
 unless it names `-fsingle-precision-constant` (taken where the compiler is GCC); strict
 aliasing holds or not where it names `-fstrict-aliasing` or `-fno-strict-aliasing`, and,
 GCC's default, in a unit GCC built (as its records say, or `--compiler gcc-...` where the
-image does not name the compiler) at `-O2`, `-O3` or `-Os` (see
+image does not name the compiler) at `-O2`, `-O3`, `-Os`, `-Oz` or `-Ofast` (see
 [how-it-works.md](how-it-works.md#strict-aliasing)). Floating-point contraction follows
 `-ffp-contract=` (or `-ffast-math`) or the [GCC dialect default](floating-point.md)
 where the compiler and options are known. `-ffp-contract=` given to cverif alone does the same
