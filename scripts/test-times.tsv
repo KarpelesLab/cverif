@@ -833,6 +833,7 @@ library	newlib_routines_qualified	765.2
 library	newlib_strrchr_mutants_are_not_proved	17.1
 library	own_switch_dispatchers_are_followed	1.1
 library	routines_behind_tail_jumps_are_proved	4.9
+library	routines_proved_for_aligned_blocks_are_constant_time_for_them	2.0
 library	routines_qualified_by_proof	329.7
 library	rust_64bit_division_is_proved_by_its_code	667.5
 library	soft_float_routines_rest_on_their_code	71.3

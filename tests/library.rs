@@ -1346,8 +1346,9 @@ fn unrelated_constant_time_mark_preserves_memory_contracts() {
 
 /// A memory contract proves what a routine does. A caller passing it
 /// secrets still needs a separate timing proof (#148): the proof against
-/// the contract made again for the time gives it for the fill (#180), and
-/// nothing gives it for the copy proved only for aligned blocks.
+/// the contract, made recording what the time depends on, gives it for
+/// the fill (#180) and for the copy proved only for aligned blocks, whose
+/// caller passes such blocks.
 #[test]
 fn memory_contracts_do_not_prove_constant_time() {
     let mut opts = Options::default();
@@ -1374,7 +1375,7 @@ fn memory_contracts_do_not_prove_constant_time() {
         assert!(func(&r, "fill").unconditional, "{d}");
         for (caller, routine, claim) in [
             ("fill_secret", "memset", "proved"),
-            ("copy_words", "__aeabi_memcpy4", "inconclusive"),
+            ("copy_words", "__aeabi_memcpy4", "proved"),
         ] {
             assert_eq!(func(&r, routine).status, Status::Proved, "{d}");
             assert_eq!(rests_on(&r, caller, routine), "PROVED", "{d}");
@@ -1577,7 +1578,7 @@ fn early_library_proofs_preserve_timing_obligations() {
         assert_eq!(func(&r, "memset").constant_time.as_ref().unwrap().claim, "proved");
         assert_eq!(
             func(&r, "__aeabi_memcpy4").constant_time.as_ref().unwrap().claim,
-            "inconclusive"
+            "proved"
         );
     }
     // Focusing on particular callers still has to queue their functional
@@ -1609,24 +1610,109 @@ fn memory_contract_fallback_honors_deadline() {
     }
 }
 
-/// An explicit timing request for an aligned routine cannot be discharged
-/// by proving its memory contract alone (#148).
+/// An explicit timing request for an aligned routine is not discharged by proving its
+/// memory contract alone (#148): the proof must also show that the time depends on the
+/// addresses and the length alone, for the blocks the contract admits.  It does for a copy
+/// of words and bytes, and the claim says which blocks it is for.  It does not for one that
+/// takes longer for some of the words it copies, far into a long block (`words.S`, MUTANT
+/// 4): that one copies as well, and its timing is not established.
 #[test]
 fn aligned_memory_contracts_with_a_direct_timing_request() {
-    let Some(elf) = memory_contracts_image(false) else {
-        return;
-    };
     let name = "__aeabi_memcpy4";
     let mut opts = Options::default();
     opts.only = [name, "copy_words"].map(String::from).into();
     opts.ct.funcs.push((name.into(), vec!["*1".into()]));
-    let r = check_with_options(&elf, "ct_contracts.c", &[], &opts);
-    let f = func(&r, name);
-    assert!(matches!(f.status, Status::Inconclusive(_)), "{}", describe(&r));
-    assert!(f.given.as_deref().is_some_and(|s| s.contains("aligned to 4 bytes")));
-    assert_eq!(f.constant_time.as_ref().unwrap().claim, "inconclusive");
-    // The unmarked caller passes aligned blocks and relies only on the copy.
-    assert_eq!(func(&r, "copy_words").status, Status::Proved, "{}", describe(&r));
+    for (mutant, claim) in [(0, "proved"), (4, "inconclusive")] {
+        let copy = format!("-DMUTANT={mutant}");
+        let Some(elf) = link_plain(
+            &format!("ctaligned{mutant}"),
+            "cortex-m4",
+            &[
+                ("ct_contracts.c", &[]),
+                ("rust_thunks.S", &["-DMUTANT=0"]),
+                ("rust_memcpy.S", &[]),
+                ("words.S", &[copy.as_str()]),
+            ],
+        ) else {
+            return;
+        };
+        let r = check_with_options(&elf, "ct_contracts.c", &[], &opts);
+        let d = describe(&r);
+        let f = func(&r, name);
+        assert_eq!(f.status.label(), claim.to_ascii_uppercase(), "mutant {mutant}: {d}");
+        assert!(f.given.as_deref().is_some_and(|s| s.contains("aligned to 4 bytes")));
+        let ct = f.constant_time.as_ref().unwrap();
+        assert_eq!(ct.claim, claim, "mutant {mutant}: {d}");
+        if claim == "proved" {
+            assert_eq!(ct.note, "constant time for blocks aligned to 4 bytes", "{d}");
+        }
+        // The unmarked caller passes aligned blocks and relies only on the copy.
+        assert_eq!(func(&r, "copy_words").status, Status::Proved, "mutant {mutant}: {d}");
+    }
+}
+
+/// Callers that give secrets to routines proved only for blocks aligned to 4 bytes
+/// (`words.S`: words, then a tail of bytes).  The proof of each routine against its
+/// contract shows that its time depends on the addresses and the length alone for such
+/// blocks, so the callers that pass them are constant time (follow-up to #180).  A caller
+/// that passes a block not proved aligned rests on nothing: neither what the routine does
+/// there nor its time is established.  A copy that takes longer for some words, far into a
+/// long block (MUTANT 4), keeps its contract and loses the timing claim, and so does its
+/// caller; the wipe, another routine, is not affected.
+#[test]
+fn routines_proved_for_aligned_blocks_are_constant_time_for_them() {
+    let claim = |r: &Report, name: &str| func(r, name).constant_time.as_ref().map_or("none", |c| c.claim);
+    let mut opts = Options::default();
+    opts.jobs = 2;
+    opts.work_limit = 30_000;
+    opts.only = ["copy_key", "wipe_key", "copy_key_odd"].map(String::from).into();
+    for f in &opts.only {
+        opts.ct.funcs.push((f.clone(), vec![]));
+    }
+    opts.ct.secrets.push("key".into());
+    for mutant in [0, 4] {
+        let copy = format!("-DMUTANT={mutant}");
+        let Some(elf) = link_plain(
+            &format!("alignedct{mutant}"),
+            "cortex-m4",
+            &[("aligned_ct_use.c", &["-DODD"]), ("words.S", &[copy.as_str()])],
+        ) else {
+            return;
+        };
+        let r = check_with_options(&elf, "aligned_ct_use.c", &["ODD"], &opts);
+        let d = describe(&r);
+        for (caller, routine, good) in [
+            ("copy_key", "__aeabi_memcpy4", mutant == 0),
+            ("wipe_key", "__aeabi_memclr4", true),
+        ] {
+            let f = func(&r, routine);
+            assert_eq!(f.status, Status::Proved, "mutant {mutant}: {routine}: {d}");
+            assert!(
+                f.given.as_deref().is_some_and(|s| s.contains("aligned to 4 bytes")),
+                "{d}"
+            );
+            assert_eq!(rests_on(&r, caller, routine), "PROVED", "mutant {mutant}: {d}");
+            let want = if good { "proved" } else { "inconclusive" };
+            assert_eq!(claim(&r, routine), want, "mutant {mutant}: {routine}: {d}");
+            assert_eq!(claim(&r, caller), want, "mutant {mutant}: {caller}: {d}");
+            assert_eq!(
+                func(&r, caller).status.label(),
+                want.to_ascii_uppercase(),
+                "mutant {mutant}: {caller}: {d}"
+            );
+            if good {
+                let note = &f.constant_time.as_ref().unwrap().note;
+                assert_eq!(note, "constant time for blocks aligned to 4 bytes", "{routine}");
+            }
+        }
+        // A destination one byte past a word: the call is outside what the routine is
+        // proved for, in what it does and in the time it takes.
+        let odd = func(&r, "copy_key_odd");
+        assert!(matches!(odd.status, Status::Inconclusive(_)), "mutant {mutant}: {d}");
+        assert_eq!(claim(&r, "copy_key_odd"), "inconclusive", "mutant {mutant}: {d}");
+        let note = &odd.constant_time.as_ref().unwrap().note;
+        assert!(note.contains("not proved to pass"), "mutant {mutant}: {note}");
+    }
 }
 
 /// Link `units` (file, flags: each built with exactly the flags given) with `link.ld` and

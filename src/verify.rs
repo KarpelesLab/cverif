@@ -14846,13 +14846,18 @@ fn library_routine(
         Status::Proved | Status::Mismatch(_) | Status::CtViolation(_)
     ) && !divides
     {
-        // (A timing proof is a proof of the contract as well: it is not made twice.)
-        let timed = timing_by_contract(&mut r.report, image, known.addr, &contracts, marked.as_ref(), deadline);
-        match if timed {
-            Ok(())
-        } else {
-            qualified(image, known.addr, &contracts, QUALIFY_WORK, deadline, kept)
-        } {
+        // (A timing proof is the proof of the contract as well: it is not made twice.)
+        let timed = timing_by_contract(
+            &mut r.report,
+            image,
+            known.addr,
+            &contracts,
+            None,
+            marked.as_ref(),
+            deadline,
+            kept,
+        );
+        match timed.unwrap_or_else(|| qualified(image, known.addr, &contracts, QUALIFY_WORK, deadline, kept)) {
             Ok(()) => {
                 r.report.status = Status::Proved;
                 r.report.assumes.clear();
@@ -14892,12 +14897,17 @@ fn library_routine(
             else {
                 break;
             };
-            let timed = timing_by_contract(&mut r.report, image, known.addr, &given, marked.as_ref(), deadline);
-            match if timed {
-                Ok(())
-            } else {
-                qualified(image, known.addr, &given, QUALIFY_WORK, deadline, kept)
-            } {
+            let timed = timing_by_contract(
+                &mut r.report,
+                image,
+                known.addr,
+                &given,
+                Some(align),
+                marked.as_ref(),
+                deadline,
+                kept,
+            );
+            match timed.unwrap_or_else(|| qualified(image, known.addr, &given, QUALIFY_WORK, deadline, kept)) {
                 Ok(()) => {
                     r.report.status = Status::Proved;
                     r.report.assumes.clear();
@@ -14940,10 +14950,17 @@ fn library_routine(
 
 /// A memory routine whose comparison with the text explored only some paths (words where
 /// the text has bytes: no induction pairs the loops) has a constant-time claim for those
-/// paths only.  The proof of its code against its contract (`qualify`) covers every path:
-/// made recording what the time depends on (`qualify::constant_time`), it establishes the
-/// claim for every argument the contract covers.  Returns whether it did: the routine is
-/// then proved to meet each of `contracts` as well.
+/// paths only, and one that the comparison found to differ from the text outside the
+/// precondition it is then proved under (a word access to a misaligned block) has none.
+/// The proof of its code against its contract (`qualify`) covers every path: made
+/// recording what the time depends on (`qualify::constant_time`), it establishes the claim
+/// for every argument the contract covers.
+///
+/// Returns `None` where no such proof is asked for: the contracts are still to be proved
+/// (`qualified`).  Otherwise the outcome of the proof of the routine against each of
+/// `contracts`, which is the one `qualified` would give (the same proof: it is not made
+/// twice), whether or not it also established the claim.  An outcome the clock did not cut
+/// short is kept in `store`, as `qualified` keeps its own.
 ///
 /// Soundness.  The claim asked of the routine is the one of `ct::mem_policy`: the bytes
 /// behind its pointers and its fill value secret, the pointers and the length public.  The
@@ -14952,50 +14969,87 @@ fn library_routine(
 /// register hold.  A mark on the routine itself (`marked`) may ask for more, the value of a
 /// pointer or of the length secret: the proof says nothing of that, and is not made.  Nor
 /// is it where a register the proof takes as public carries what the policy lets be secret.
-/// It stands on its own, not on the paths the comparison explored.  Only a
-/// bounded claim is replaced: a violation found on the explored paths, or a check that was
-/// not conclusive there, is kept.  What the claim says of the routine's effects is the
-/// contract's, which callers take from `ct::mem_write`, not from the explored paths.
+/// It stands on its own, not on the paths the comparison explored, so it may replace a
+/// claim that says less: a bounded one, and, for contracts with an alignment precondition
+/// (`aligned`), one the comparison did not establish (it stopped at a difference, which is
+/// at blocks the precondition excludes, or gave up).  The claim then holds for the blocks
+/// the precondition admits, as the note says, and a caller's claim rests on it only where
+/// the caller is proved to pass such blocks (`unproved_library`: a caller that is not is
+/// not PROVED, whatever its timing).  A violation found on the explored paths is kept, and
+/// so is every claim where the proof finds the time to depend on more (the claim is one
+/// about the explored paths, or none, as before).  What the claim says of the routine's
+/// effects is the contract's, which callers take from `ct::mem_write`, not from the
+/// explored paths.
+#[allow(clippy::too_many_arguments)]
 fn timing_by_contract(
     r: &mut FuncReport,
     image: &Image,
     addr: u32,
     contracts: &[qualify::Contract],
+    aligned: Option<u32>,
     marked: Option<&crate::ct::Need>,
     deadline: Option<Instant>,
-) -> bool {
+    store: Option<&crate::cache::Qualified>,
+) -> Option<Result<(), String>> {
     use crate::ct::Arg;
-    let Some(ct) = &mut r.constant_time else { return false };
-    let Some(policy) = crate::ct::mem_policy(&r.name) else {
-        return false;
-    };
-    if ct.claim != "bounded" || contracts.is_empty() {
-        return false;
+    let ct = r.constant_time.as_mut()?;
+    let policy = crate::ct::mem_policy(&r.name)?;
+    if contracts.is_empty() || ct.violation.is_some() {
+        return None;
     }
     let public = |i: usize| matches!(policy.get(i), Some(Arg::Pointee | Arg::Length));
-    if !contracts
-        .iter()
-        .all(|&c| qualify::public_args(c).into_iter().all(public))
-        || marked.is_some_and(|need| need.marks.iter().enumerate().any(|(i, m)| m.value && public(i)))
+    // (Every contract a copy or a fill: the proof is made for no other.)
+    if !contracts.iter().all(|&c| {
+        let args = qualify::public_args(c);
+        !args.is_empty() && args.into_iter().all(public)
+    }) || marked.is_some_and(|need| need.marks.iter().enumerate().any(|(i, m)| m.value && public(i)))
     {
-        return false;
+        return None;
     }
     // (What follows the note, the runs a claim excludes or what it assumes public, stays.)
-    let Some(rest) = [
-        "constant time on the explored paths only",
-        "constant time on the explored loop iterations only",
-    ]
-    .iter()
-    .find_map(|n| ct.note.strip_prefix(n)) else {
-        return false;
+    let rest = match ct.claim {
+        "bounded" => [
+            "constant time on the explored paths only",
+            "constant time on the explored loop iterations only",
+        ]
+        .iter()
+        .find_map(|n| ct.note.strip_prefix(n))?,
+        "inconclusive"
+            if aligned.is_some()
+                && matches!(
+                    ct.note.as_str(),
+                    "constant time not checked: the binary differs from the source" | "constant time not established"
+                ) =>
+        {
+            ""
+        }
+        _ => return None,
     };
-    let note = format!("constant time{rest}");
-    let proved = (contracts.iter()).all(|&c| qualify::constant_time(image, addr, c, QUALIFY_WORK, deadline).is_ok());
-    if proved {
+    let note = match aligned {
+        Some(align) => format!("constant time for blocks aligned to {align} bytes{rest}"),
+        None => format!("constant time{rest}"),
+    };
+    // (Every contract is proved, as `qualified` proves them, whatever the time of an
+    // earlier one depends on.)
+    let (proof, clocked) = crate::timing::clocked(|| {
+        let mut constant = true;
+        for &c in contracts {
+            constant &= qualify::constant_time(image, addr, c, QUALIFY_WORK, deadline)?;
+        }
+        Ok(constant)
+    });
+    if clocked && proof.is_err() {
+        return Some(Err("time limit".into()));
+    }
+    let outcome = proof.as_ref().map(|_| ()).map_err(String::clone);
+    if let Some(c) = store {
+        c.put(addr, &contracts, QUALIFY_WORK, &outcome);
+    }
+    if proof == Ok(true) {
         ct.claim = "proved";
         ct.note = note;
     }
-    proved
+    Some(outcome)
 }
 
 fn safe_widening_calls(f: &FuncReport) -> bool {
@@ -15021,6 +15075,12 @@ fn safe_widening_calls(f: &FuncReport) -> bool {
 /// makes on every path is proved to (`FuncReport::call_align`, see `note_call_align`).  At
 /// any other call the routine may trap or do anything: what the comparison gave the call
 /// is not proved, and the result is INCONCLUSIVE, naming the routine and the alignment.
+///
+/// So with such a routine's constant-time claim, which is one for blocks aligned so (see
+/// `timing_by_contract`): the claim of a function that gives the routine secrets rests on
+/// it only where its calls are proved to pass such blocks.  Where they are not, nothing
+/// is established of the time the routine takes there, and the function's claim, whatever
+/// its own code showed (but a violation), is not established.
 fn unproved_library(image: &Image, env: &CEnv, funcs: &mut [FuncReport]) {
     let verdict: HashMap<_, _> = (funcs.iter())
         .map(|f| {
@@ -15040,10 +15100,24 @@ fn unproved_library(image: &Image, env: &CEnv, funcs: &mut [FuncReport]) {
         .map(|f| f.name.clone())
         .collect();
     for f in funcs.iter_mut() {
+        let passed = |name: &str| f.call_align.iter().find(|c| c.0 == name).map_or(1, |c| c.1);
+        if let Some(ct) = &mut f.constant_time
+            && matches!(ct.claim, "proved" | "bounded")
+            && let Some((n, a)) = (ct.rests_on.iter()).filter(|r| r.0 != f.name).find_map(|r| {
+                given
+                    .get(&r.0)
+                    .filter(|&&a| passed(&r.0) < a)
+                    .map(|&a| (r.0.clone(), a))
+            })
+        {
+            ct.claim = "inconclusive";
+            ct.note = format!(
+                "constant time not established: it rests on {n}, constant time for blocks aligned to {a} bytes, which a call here is not proved to pass"
+            );
+        }
         if !matches!(f.status, Status::Proved) {
             continue;
         }
-        let passed = |name: &str| f.call_align.iter().find(|c| c.0 == name).map_or(1, |c| c.1);
         let open: Vec<String> = (f.modulo.iter())
             .filter(|m| m.0 != f.name && library_code(image, env, &m.0))
             .filter_map(|m| match verdict.get(&m.0) {

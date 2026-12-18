@@ -256,6 +256,20 @@
 //! execute the same instructions and access the same addresses, with equal operands
 //! wherever an instruction's time may depend on them.  The paths of a variant or a round
 //! the proof gave up say nothing and are not counted.
+//!
+//! A contract with an alignment precondition (`with_align`) has it in its domain, so the
+//! executions above are those of aligned blocks, and the claim is one about them: nothing
+//! is said of the time a call with another block takes (see `verify::unproved_library`).
+//!
+//! What is recorded changes nothing in the proof: where a recorded value is not a public
+//! term the contract is proved all the same, and `constant_time` says so apart, so that
+//! the contract is not proved a second time.
+//!
+//! No such proof is made for the other contracts.  A string search, `strncpy` and a
+//! division take a time that depends on what they are given, by what they return: a call
+//! that gives one a secret is a violation of the caller (`ct::Checker::call`,
+//! `library::reads_until`, `library::divides`), and one that gives it public data asks
+//! nothing of the routine's time.
 
 use crate::bv::Verdict;
 use crate::image::Image;
@@ -640,20 +654,23 @@ pub(crate) fn public_args(c: Contract) -> Vec<usize> {
     }
 }
 
-/// Is the routine at `addr` proved to meet `contract`, a copy or a fill, in a time that
-/// depends only on the addresses of its blocks and on its length, for every argument the
-/// contract covers (see the module's documentation)?  `Err` says why not.
+/// Is the routine at `addr` proved to meet `contract`, a copy or a fill, for every argument
+/// the contract covers?  `Err` says why not.  `Ok` is that proof, the one `qualify` makes
+/// (what the proof records of the time changes nothing in it), and says whether it also
+/// shows that the time depends only on the addresses of the blocks and on the length (see
+/// the module's documentation): `Ok(false)` where a path of the proof met a value the time
+/// depends on that may be made of more.
 pub(crate) fn constant_time(
     image: &Image,
     addr: u32,
     contract: Contract,
     work: u64,
     deadline: Option<std::time::Instant>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if !matches!(contract, Contract::Copy { .. } | Contract::Fill { .. }) {
         return Err("no timing proof for this contract".into());
     }
-    by_execution_with(image, addr, contract, work, 0, deadline, true)
+    by_execution_with(image, addr, contract, work, 0, deadline, true).map(|leak| leak.is_none())
 }
 
 /// Levels of calls from a division routine into another that `divide` follows (a wrapper,
@@ -793,11 +810,12 @@ fn by_execution(
     depth: u32,
     deadline: Option<std::time::Instant>,
 ) -> Result<(), String> {
-    by_execution_with(image, addr, contract, work, depth, deadline, false)
+    by_execution_with(image, addr, contract, work, depth, deadline, false).map(|_| ())
 }
 
-/// `by_execution`; with `timing`, the proof must also show that the time taken depends
-/// only on the public inputs (see `constant_time`).
+/// `by_execution`; with `timing`, the proof also records what the time taken depends on
+/// (see `constant_time`): `Ok(Some(_))` is a contract proved by paths of which one's time
+/// may depend on more than the public inputs, as it says.
 fn by_execution_with(
     image: &Image,
     addr: u32,
@@ -806,7 +824,7 @@ fn by_execution_with(
     depth: u32,
     deadline: Option<std::time::Instant>,
     timing: bool,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     if crate::timing::deadline_reached(deadline) {
         return Err("time limit".into());
     }
@@ -843,7 +861,7 @@ fn by_execution_with(
     if timing {
         q.watch_timing();
     }
-    let r = q.run().and_then(|()| q.leak.take().map_or(Ok(()), Err));
+    let r = q.run().map(|()| q.leak.take());
     if std::env::var_os("CVERIF_DEBUG_QUALIFY").is_some() {
         eprintln!(
             "qualify {addr:#x} {contract:?}{}: {r:?} ({} ms, {} questions {} ms, work {}, {} paths, {} instances)",

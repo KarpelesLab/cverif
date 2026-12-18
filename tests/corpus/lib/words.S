@@ -3,7 +3,10 @@
  * word access at an address that is not a multiple of 4 faults on ARMv6-M, and on every
  * M-profile core for LDM / STM.  MUTANT 2: __aeabi_memclr4 stores a word where three bytes
  * are left (one byte too many); MUTANT 3: __aeabi_memcpy4's byte tail reads one source byte
- * for every destination byte. */
+ * for every destination byte; MUTANT 4 (ARMv7-M): __aeabi_memcpy4 copies as it should, but
+ * once its word loop has stored 1024 bytes or more, each iteration takes one more
+ * instruction where the word copied is odd (a time that depends on the bytes, past the
+ * paths a bounded exploration reaches). */
 	.syntax unified
 	.thumb
 	.text
@@ -36,9 +39,23 @@ __aeabi_memclr4:
 	.type __aeabi_memcpy4, %function
 	.thumb_func
 __aeabi_memcpy4:
+#if MUTANT == 4
+	mov	r12, r0
+#endif
 1:	cmp	r2, #3
 	bls	2f
+#if MUTANT == 4
+	sub.w	r3, r0, r12
+	cmp.w	r3, #1024
 	ldmia	r1!, {r3}
+	bcc.n	9f
+	tst.w	r3, #1
+	beq.n	9f
+	nop
+9:
+#else
+	ldmia	r1!, {r3}
+#endif
 	stmia	r0!, {r3}
 	subs	r2, #4
 	b	1b
