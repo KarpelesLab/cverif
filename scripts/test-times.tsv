@@ -373,6 +373,7 @@ explain	proved_functions_carry_no_detail	0.1
 explain	remainders_read_as_remainders	0.0
 explain	shared_subterms_are_bound_once	0.0
 explain	very_deep_terms_do_not_overflow_the_stack	0.5
+falsealarm	a_dead_local_is_not_where_a_pointer_points	13.6
 falsealarm	a_function_folded_into_a_call_of_its_twin	0.3
 falsealarm	aligned_copy_needs_a_guarantee_from_all_callers	0.5
 falsealarm	compare_calls_in_operand_order_before_following_them	2.0

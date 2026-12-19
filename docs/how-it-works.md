@@ -574,6 +574,16 @@ both the jump and its label stay live. For `break` and `continue`, cverif
 conservatively keeps the locals reachable until control falls out of the
 statement again or the function returns.
 
+Once such a local is dead, and likewise the locals of a function the source
+calls once that call has returned, an access through a pointer of unknown
+target does not touch the storage it had: nothing is there to point to. The
+binary may still hold there what the callees it lent the local to wrote (one
+place for the iterator of a function it expanded in a loop), and reads the
+next element of a list from elsewhere, as the source does. The exception is a
+local that lives now and that such a pointer may point into: the binary may
+have given it the dead one's place, so an access inside it is followed as an
+access to that local.
+
 ### Callees that never return zero
 
 A compiler that sees a callee may work out that it never returns zero and

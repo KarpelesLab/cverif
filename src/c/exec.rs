@@ -5511,6 +5511,10 @@ pub struct CExec<'a> {
     /// Some claim was made in code a GCC built that tells a structure that holds an array
     /// of `char` from nothing by its type (see `typeless_units`).
     claims_typeless: bool,
+    /// Locals whose address the outside world knew and whose lifetime has ended on this
+    /// path (the latest few, see `retire`): an access through a pointer of unknown target
+    /// does not touch one (`whole_object_access`).
+    dead_exposed: Vec<crate::sym::Exposed>,
     /// Global variables accessed by name on this path.
     touched: Vec<u32>,
     /// Objects accessed by name on this path: (address, size, sealed: see `CEnv::sealed`,
@@ -6371,6 +6375,7 @@ impl<'a> CExec<'a> {
             temps: 0,
             claims: Vec::new(),
             read_structs: Vec::new(),
+            dead_exposed: Vec::new(),
             claims_outside_gcc: false,
             claims_typeless: false,
             touched: Vec::new(),
@@ -6809,6 +6814,27 @@ impl<'a> CExec<'a> {
                 }
             }
         }
+        // A local whose lifetime has ended is no object any more, and a pointer to it is
+        // indeterminate (C11 6.2.4p2): an access through a pointer of unknown target does
+        // not touch the storage it had, unless a local that lives now, and that such a
+        // pointer may point into, was given that storage (the two are then one place for
+        // the binary, which the source does not know).  The binary still holds there what
+        // the callees it lent the local to wrote (issue #190: the iterator of an inlined
+        // function that is called again in each round of a loop, and the next element of
+        // a list read after it returned).  (Said of C: Rust has no such pointer to follow.)
+        if !self.dead_exposed.is_empty() && ctx.region(addr).is_none() && !self.rust_body() {
+            for d in self.dead_exposed.clone() {
+                if !ctx.may_point_into(addr, &d) {
+                    continue;
+                }
+                let mut ok = self.disjoint(ctx, addr, size.max(1), d.base, d.size);
+                for e in self.mem.exposed.clone() {
+                    let inside = ctx.inside(addr, &e);
+                    ok = ctx.tm.or(ok, inside);
+                }
+                ctx.assume(ok)?;
+            }
+        }
         if self.mem.exposed.is_empty() || ctx.region(addr).is_some() {
             return Ok(());
         }
@@ -7038,6 +7064,23 @@ impl<'a> CExec<'a> {
         let c1 = ctx.tm.ule(kb, d1);
         let c2 = ctx.tm.ule(ka, d2);
         ctx.tm.and(c1, c2)
+    }
+
+    /// The lifetime of the objects at `gone` ends: those of a constant size whose address
+    /// the outside world knew (`Mem::exposed`) are kept as dead ones, the latest few (each
+    /// costs a condition per access through a pointer of unknown target).
+    fn retire(&mut self, gone: &[T]) {
+        const KEPT: usize = 4;
+        for e in &self.mem.exposed {
+            if e.dyn_size.is_none() && e.size > 0 && gone.contains(&e.base) {
+                self.dead_exposed.retain(|d| d.base != e.base);
+                self.dead_exposed.push(e.clone());
+            }
+        }
+        let n = self.dead_exposed.len();
+        if n > KEPT {
+            self.dead_exposed.drain(..n - KEPT);
+        }
     }
 
     /// Record an access to world memory and add what the language guarantees about it:
@@ -9661,6 +9704,7 @@ impl<'a> CExec<'a> {
                     .filter_map(|&l| frame.locals.get(l as usize).copied())
                     .collect();
                 self.escaped.retain(|e| !gone.contains(e));
+                self.retire(&gone);
                 self.mem.exposed.retain(|e| !gone.contains(&e.base));
                 for b in &gone {
                     self.mem.private.remove(b);
@@ -12975,6 +13019,8 @@ impl<'a> CExec<'a> {
                         ctx.ub.push(ok);
                     }
                 }
+                // (A new lifetime of an object that ended one: see `retire`.)
+                self.dead_exposed.retain(|d| d.base != e.base);
                 self.mem.exposed.push(crate::sym::Exposed {
                     base: e.base,
                     size: e.size,
@@ -14172,6 +14218,7 @@ impl<'a> CExec<'a> {
         let frame = self.frames.pop().unwrap();
         self.at.pop();
         // Locals die with the activation.
+        self.retire(&frame.locals);
         for l in frame.locals.into_iter().chain(frame.allocas) {
             self.dyn_objs.remove(&l);
             self.mem.private.remove(&l);
@@ -14433,6 +14480,8 @@ impl<'a> CExec<'a> {
         // Facts that hold on one side only are dropped; they are found again when needed.
         self.claims.retain(|c| a.claims.contains(c));
         self.read_structs.retain(|c| a.read_structs.contains(c));
+        self.dead_exposed
+            .retain(|d| a.dead_exposed.iter().any(|x| x.base == d.base));
         self.claims_outside_gcc |= a.claims_outside_gcc;
         self.claims_typeless |= a.claims_typeless;
         self.touched.retain(|g| a.touched.contains(g));

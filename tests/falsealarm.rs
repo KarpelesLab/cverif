@@ -269,6 +269,63 @@ fn postfix_increment_and_limit_load() {
     all_proved_and_mutants_rejected("postfix.c", &[(1, "advance"), (2, "ordered_advance")], &[]);
 }
 
+/// Issue #190, reduced from nanopb's `pb_encode`: a function the source calls in each
+/// round of a loop has a local that it lends to callees.  The binary keeps one place for
+/// it, which holds what those callees wrote after the function has returned; the local is
+/// dead then (C11 6.2.4p2), and the next element of the list, read through a pointer of
+/// unknown target, is not in it.  (The binary was reported to call another function than
+/// the source, or to call through another pointer.)
+///
+/// Mutants: a binary that follows another member of the list is a mismatch; and so is one
+/// that keeps a member of a local that lives now, in the place a dead one had (GCC and
+/// clang give `b` the place of `a`), across a store through a pointer obtained since:
+/// what holds of the dead local says nothing of the live one.
+#[test]
+fn a_dead_local_is_not_where_a_pointer_points() {
+    let src = corpus("dead_local.c");
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        for opt in ["-Os", "-O2", "-O0"] {
+            let r = check(&build(cc, &src, &[opt]), &src, Aliasing::Compiler);
+            for f in &r.funcs {
+                assert_eq!(
+                    f.status,
+                    Status::Proved,
+                    "{} {opt}: {}\n{}",
+                    cc.name,
+                    f.name,
+                    describe(&r)
+                );
+            }
+            // (Where the compiler expands `encode_ext` in `encode`, that is the function.)
+            let list = if opt == "-O0" { "encode_ext" } else { "encode" };
+            for (n, victim) in [(1, list), (2, "reused")] {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[opt, &d]), &src, Aliasing::Compiler);
+                assert!(
+                    matches!(status(&r, victim), Status::Mismatch(_)),
+                    "{} {opt} mutant {n}: {victim}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+                for f in r.funcs.iter().filter(|f| f.name != victim) {
+                    assert_eq!(
+                        f.status,
+                        Status::Proved,
+                        "{} {opt} mutant {n}: {}\n{}",
+                        cc.name,
+                        f.name,
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn members_of_one_structure_type_and_builtins() {
     all_proved_and_mutants_rejected("paths.c", &[(1, "members"), (2, "parity"), (3, "sign_bits")], &[]);
