@@ -929,6 +929,60 @@ pub(crate) fn gcc_strict_aliasing<S: AsRef<str>>(args: &[S]) -> bool {
     )
 }
 
+/// Whether the operands of `#pragma GCC optimize`, as written after `optimize` (`text`:
+/// string literals separated by commas, in parentheses or not), leave strict aliasing and
+/// floating-point contraction as the unit's options set them.
+///
+/// GCC builds the options of the functions that follow from the unit's and changes what
+/// the operands name: a level (`"O1"`, `2`) sets everything a level decides, strict
+/// aliasing included, and `"no-strict-aliasing"` that option.  An operand that names the
+/// stack protector changes neither.  (Measured with GCC 13.4 and 16.2, for each operand
+/// below, with and without `-f`, alone, in a list and in one string: after the pragma a
+/// unit built at `-Os`, or at `-O1 -fstrict-aliasing`, still keeps a value across a store
+/// of another type, and one built at `-O1` or with `-fno-strict-aliasing` still reads it
+/// again; `a * b + c` is contracted exactly where it is without the pragma, under each of
+/// `-std=gnu11`, `-std=c11` and the three `-ffp-contract` settings.)  Only those operands
+/// are taken to: of any other, and of a form not read here (no string literal, an escape
+/// in one), the answer is no.
+pub(crate) fn gcc_optimize_keeps_unit_options(text: &str) -> bool {
+    let text = text.trim();
+    let text = match text.strip_prefix('(') {
+        Some(inner) => match inner.strip_suffix(')') {
+            Some(inner) => inner,
+            None => return false,
+        },
+        None => text,
+    };
+    if text.contains('\\') {
+        return false;
+    }
+    let mut rest = text.trim();
+    loop {
+        let Some((operand, after)) = rest.strip_prefix('"').and_then(|r| r.split_once('"')) else {
+            return false;
+        };
+        // (GCC reads one string as a list of options separated by commas.)
+        for option in operand.split(',') {
+            let option = option.strip_prefix("-f").unwrap_or(option);
+            if !matches!(
+                option,
+                "stack-protector"
+                    | "no-stack-protector"
+                    | "stack-protector-all"
+                    | "stack-protector-strong"
+                    | "stack-protector-explicit"
+            ) {
+                return false;
+            }
+        }
+        rest = after.trim_start();
+        match rest.strip_prefix(',') {
+            Some(more) => rest = more.trim_start(),
+            None => return rest.is_empty(),
+        }
+    }
+}
+
 impl Target {
     /// What the binary records about the compiler and options that built it.
     pub fn for_image(image: &Image) -> Target {
@@ -1921,6 +1975,43 @@ mod tests {
         assert_eq!(gcc_char_array_typeless(Compiler::Gcc(14, 3, 0), None), Some(true));
         assert_eq!(gcc_char_array_typeless(Compiler::Clang(19, 1, 0), None), None);
         assert_eq!(gcc_char_array_typeless(Compiler::Unknown, None), None);
+    }
+
+    /// Only operands that name the stack protector leave the unit's options each
+    /// function's; a level, another option, or a form that is not a list of string literals
+    /// does not.
+    #[test]
+    fn optimize_operands_that_keep_the_units_options() {
+        for keeps in [
+            "(\"no-stack-protector\")",
+            " ( \"no-stack-protector\" ) ",
+            "\"no-stack-protector\"",
+            "(\"-fno-stack-protector\")",
+            "(\"stack-protector-strong\", \"no-stack-protector\")",
+            "(\"stack-protector-all,stack-protector-explicit\",\"stack-protector\")",
+        ] {
+            assert!(gcc_optimize_keeps_unit_options(keeps), "{keeps}");
+        }
+        for changes in [
+            "",
+            "()",
+            "(\"O1\")",
+            "(1)",
+            "(\"no-strict-aliasing\")",
+            "(\"no-stack-protector\", \"O1\")",
+            "(\"no-stack-protector,O1\")",
+            "(\"no-stack-protector\", 1)",
+            "(\"no-stack-protector\" \"-all\")",
+            "(\"no-stack-protector \")",
+            "(\"no-stack-protector\\n\")",
+            "(\"no-stack-protector\",)",
+            "(\"no-stack-protector\"",
+            "(OPTION)",
+            "(\"fno-stack-protector\")",
+            "(\"ffp-contract=off\")",
+        ] {
+            assert!(!gcc_optimize_keeps_unit_options(changes), "{changes}");
+        }
     }
 
     #[test]

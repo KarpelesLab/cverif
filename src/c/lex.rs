@@ -864,8 +864,23 @@ struct Cond {
 /// Whether the words of a pragma may give the functions after it options of their own:
 /// `#pragma GCC optimize (...)`, or `pop_options` / `reset_options`, which go back to other
 /// ones.  (`push_options` alone changes nothing.)
-fn function_options(words: &[&str]) -> bool {
-    matches!(words, ["GCC", "optimize" | "pop_options" | "reset_options", ..])
+///
+/// `operands`: what follows `optimize`, as text.  A pragma whose operands leave what
+/// cverif takes from the unit's options as it is (`target::gcc_optimize_keeps_unit_options`:
+/// the stack protector's, as `#pragma GCC optimize("no-stack-protector")`) gives none.
+fn function_options(words: &[&str], operands: Option<&str>) -> bool {
+    match words {
+        ["GCC", "optimize", ..] => !operands.is_some_and(super::target::gcc_optimize_keeps_unit_options),
+        ["GCC", "pop_options" | "reset_options", ..] => true,
+        _ => false,
+    }
+}
+
+/// The operands of `#pragma GCC optimize`, as text, from the tokens of the directive after
+/// `pragma`; None where it does not begin with those two words.
+fn optimize_operands(rest: &[Token]) -> Option<String> {
+    let word = |k: usize, w: &str| rest.get(k).and_then(|t| t.ident()).is_some_and(|i| &**i == w);
+    (word(0, "GCC") && word(1, "optimize")).then(|| rest[2..].iter().map(Token::text).collect::<Vec<_>>().join(" "))
 }
 
 /// The pragma that sets the largest alignment of the members of the structures defined after
@@ -1750,7 +1765,10 @@ impl Preprocessor {
                             let words: Vec<&str> = (text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
                                 .filter(|w| !w.is_empty())
                                 .collect();
-                            self.function_options |= function_options(&words);
+                            // (The text after the two words, where it begins with them.)
+                            let operands = (text.trim_start().strip_prefix("GCC"))
+                                .and_then(|r| r.trim_start().strip_prefix("optimize"));
+                            self.function_options |= function_options(&words, operands);
                             if words.first() == Some(&PACK) {
                                 // (The string's tokens are the pragma's, as in the directive.)
                                 let toks = tokenize(&text, t.loc.file)?;
@@ -2278,7 +2296,7 @@ impl Preprocessor {
                         if words.first() == Some(&PACK) {
                             self.ambient |= d;
                         }
-                        self.function_options |= function_options(&words);
+                        self.function_options |= function_options(&words, optimize_operands(rest).as_deref());
                     }
                     _ => {}
                 }
@@ -2350,7 +2368,7 @@ impl Preprocessor {
                     self.fp_contract_off = true;
                     self.fp_dep |= ctx;
                 }
-                self.function_options |= function_options(&words);
+                self.function_options |= function_options(&words, optimize_operands(rest).as_deref());
                 if words.first() == Some(&PACK) {
                     let t = self.pragma_pack(loc, &rest[0], &rest[1..], ctx)?;
                     self.emit(out, t, conds, true);

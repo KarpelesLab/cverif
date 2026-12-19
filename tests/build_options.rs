@@ -891,6 +891,72 @@ fn function_options_keep_gcc_strict_aliasing_out() {
     }
 }
 
+/// Issue #190: `#pragma GCC optimize("no-stack-protector")` (Trezor's `systask.c` has it
+/// above its exception handlers) names the stack protector only, which GCC changes for the
+/// functions that follow and nothing else: they keep the unit's `-Os`, strict aliasing
+/// included (GCC folds the load of `f` with the pragma as without).  The unit's options
+/// are then each function's, and GCC's rule proves `f`, the result naming it.  Mutants: a
+/// binary that returns another value is a mismatch; and a pragma with an operand that sets
+/// a level or another option beside it, in the same list or the same string, still keeps
+/// GCC's rule out (the code built without the pragma, `-DBUILT`, is not_sure, never proved).
+#[test]
+fn a_stack_protector_pragma_leaves_the_units_options_each_functions() {
+    use cverif::verify::GCC_ALIASING;
+    let wrong = "#ifdef WRONG\n  return s->a + 1;\n#else\n  return s->a;\n#endif\n";
+    let body = STRUCTS.replace("  return s->a;\n", wrong);
+    assert_ne!(body, STRUCTS);
+    for (tag, own) in [
+        ("pragma", "#pragma GCC optimize (\"no-stack-protector\")\n"),
+        ("bare", "#pragma GCC optimize \"no-stack-protector\"\n"),
+        ("_pragma", "_Pragma(\"GCC optimize (\\\"no-stack-protector\\\")\")\n"),
+        (
+            "list",
+            "#pragma GCC optimize (\"stack-protector-strong\", \"-fno-stack-protector\")\n",
+        ),
+        (
+            "string",
+            "#pragma GCC optimize (\"stack-protector-all,no-stack-protector\")\n",
+        ),
+    ] {
+        let src = write(&format!("structs-ssp-{tag}.c"), &format!("{own}{body}"));
+        let Some(obj) = compile(&src, &format!("ssp-{tag}"), &["-Os", "-g"]) else {
+            return;
+        };
+        let r = check(&obj, &src, None).unwrap();
+        expect(&r, &["f"], true, tag);
+        assert!(
+            func(&r, "f").assumes.iter().any(|a| a == GCC_ALIASING),
+            "{tag}\n{}",
+            describe(&r)
+        );
+        let obj = compile(&src, &format!("ssp-{tag}-wrong"), &["-Os", "-g", "-DWRONG"]).unwrap();
+        expect(&check(&obj, &src, None).unwrap(), &["f"], false, tag);
+    }
+    for (tag, own) in [
+        ("list", "#pragma GCC optimize (\"no-stack-protector\", \"O1\")\n"),
+        ("string", "#pragma GCC optimize (\"no-stack-protector,O1\")\n"),
+        (
+            "option",
+            "#pragma GCC optimize (\"no-stack-protector\", \"no-strict-aliasing\")\n",
+        ),
+        ("number", "#pragma GCC optimize (\"no-stack-protector\", 1)\n"),
+        (
+            "_pragma",
+            "_Pragma(\"GCC optimize (\\\"no-stack-protector\\\", \\\"O1\\\")\")\n",
+        ),
+        (
+            "pop",
+            "#pragma GCC push_options\n#pragma GCC optimize (\"no-stack-protector\")\n#pragma GCC pop_options\n",
+        ),
+    ] {
+        let own = format!("#ifndef BUILT\n{own}#endif\n");
+        let src = write(&format!("structs-ssp-mixed-{tag}.c"), &format!("{own}{body}"));
+        let obj = compile(&src, &format!("ssp-mixed-{tag}"), &["-Os", "-g", "-DBUILT"]).unwrap();
+        let r = check(&obj, &src, None).unwrap();
+        expect_not_sure(&r, &["f"], &format!("mixed {tag}"));
+    }
+}
+
 /// Only an attribute gives a function options of its own: a variable, a parameter or a
 /// member called `optimize` (MicroPython's compile.c has a local one) leaves the unit's
 /// options each function's, and GCC's rule proves `f`.  Mutants: the attribute reached

@@ -279,7 +279,9 @@ default, in two tiers:
    (clang, GCC at `-O1`, `-Og` or without `-O`, options not known, or a
    unit where an `optimize` attribute or `#pragma GCC optimize` gives a
    function options the records do not show; an identifier merely called
-   `optimize` is not one), a
+   `optimize` is not one, nor a pragma whose operands only name the stack
+   protector, `#pragma GCC optimize("no-stack-protector")`, which leaves
+   the rest of the unit's options as they are), a
    function whose proof needed it is verified again with tier 1 only in
    that code, and is proved only if proved so; otherwise it is INCONCLUSIVE
    (`not_sure: proved where accesses through incompatible types never meet

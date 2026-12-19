@@ -105,6 +105,7 @@ bindiff	two_source_review	0.5
 bindiff	two_sources	0.1
 bodies	bodies_are_proved	37.8
 bodies	body_mutants_are_rejected	48.5
+build_options	a_stack_protector_pragma_leaves_the_units_options_each_functions	0.6
 build_options	a_store_reaches_a_declared_object_at_its_members_only	0.3
 build_options	an_identifier_called_optimize_is_no_function_option	0.5
 build_options	function_options_keep_gcc_strict_aliasing_out	0.3
