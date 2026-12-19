@@ -1,0 +1,199 @@
+//! A run that has no more memory gives a function up and goes on (issue #191):
+//!
+//! * when an allocation fails, the verification of one function in progress is given up:
+//!   it is `BOUNDED`, `out of memory`, with words that say the result is the run's, and
+//!   every other function is verified as usual;
+//! * the report is written, and says how many functions were given up;
+//! * where nothing can be given up (the sources are being read), the process ends as
+//!   before, after a line that says what it was doing, and writes nothing that could be
+//!   taken for a report.
+
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
+#[path = "support/toolchain.rs"]
+mod toolchain;
+
+use cverif::image::Image;
+use cverif::verify::{Options, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("out_of_memory");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// `source` built for a Cortex-M3, or None (the test skips) without the GNU ARM tools.
+fn build(source: &Path, tag: &str) -> Option<PathBuf> {
+    let obj = dir().join(format!("{tag}-{}.o", std::process::id()));
+    let out = toolchain::compile_or_skip(
+        Command::new("arm-none-eabi-gcc")
+            .args(["-mcpu=cortex-m3", "-mthumb", "-O1", "-ffreestanding", "-c"])
+            .arg(source)
+            .arg("-o")
+            .arg(&obj),
+        "arm-none-eabi-gcc",
+    )?;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    Some(obj)
+}
+
+fn statuses(obj: &Path, source: &Path) -> Vec<(String, Status)> {
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
+    let copts = cverif::c::Options::for_image(&image);
+    let prog = cverif::c::parse_files(&[source.to_path_buf()], &copts).expect("parse C");
+    let opts = {
+        let mut built = Options::default();
+        built.jobs = 1;
+        built.work_limit = 30_000;
+        built
+    };
+    let r = verify(&prog, &image, &opts);
+    let mut v: Vec<(String, Status)> = r.funcs.iter().map(|f| (f.name.clone(), f.status.clone())).collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// What a failed allocation asks for (`cverif::mem::ask`), answered by a run: one function
+/// is given up, says so, and nothing else changes; the next run is as if nothing happened.
+#[test]
+fn a_request_for_memory_gives_one_function_up_and_the_run_goes_on() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/arith.c");
+    let Some(obj) = build(&source, "arith") else {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    };
+    let free = statuses(&obj, &source);
+    assert_eq!(cverif::mem::functions_given_up(), 0);
+    cverif::mem::ask();
+    // (A request this old is answered by the first function that builds a term, however
+    // small it is.)
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let pressed = statuses(&obj, &source);
+    assert_eq!(cverif::mem::functions_given_up(), 1, "one request, one function");
+    assert_eq!(pressed.len(), free.len(), "every function has a result");
+    let mut given_up = 0;
+    for ((name, s), (_, s0)) in pressed.iter().zip(&free) {
+        if s.detail().contains("out of memory") {
+            given_up += 1;
+            // Nothing is claimed of it, the words are those of a result of the run (which
+            // no cache keeps: see `cverif::mem::STOPPED`), and it is no defect.
+            assert!(
+                matches!(s, Status::Bounded(_) | Status::Inconclusive(_)),
+                "{name}: {s:?}"
+            );
+            assert!(s.detail().contains("time limit"), "{name}: {s:?}");
+            assert!(!s.detail().contains("internal error"), "{name}: {s:?}");
+        } else {
+            assert_eq!(s, s0, "{name}: as without the request");
+        }
+    }
+    assert!(given_up >= 1, "the function given up says so: {pressed:?}");
+    assert!(
+        pressed.iter().any(|(_, s)| matches!(s, Status::Proved)),
+        "the others are proved: {pressed:?}"
+    );
+    assert_eq!(statuses(&obj, &source), free, "nothing is left of the request");
+    assert_eq!(cverif::mem::functions_given_up(), 1);
+}
+
+fn heavy_source() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/out_of_memory.c")
+}
+
+fn result_lines(out: &str) -> Vec<(&str, &str, &str)> {
+    (out.lines())
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let (status, name) = (w.next()?, w.next()?);
+            ["PROVED", "BOUNDED", "MISMATCH", "INCONCLUSIVE", "UNSUPPORTED"]
+                .contains(&status)
+                .then_some((status, name, l))
+        })
+        .collect()
+}
+
+/// The executable, when an allocation fails while it verifies a function (here the first
+/// one a verifying thread makes, see `CVERIF_TEST_ALLOC_FAIL`): the function in progress
+/// that takes long is given up, the others are proved, and the report is written, with
+/// the count of the functions given up in the summary and a warning on the standard error.
+#[test]
+fn the_executable_gives_a_function_up_and_writes_its_report() {
+    let Some(obj) = build(&heavy_source(), "heavy") else {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    };
+    let json = obj.with_extension("json");
+    let _ = std::fs::remove_file(&json);
+    let o = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .arg(&obj)
+        .arg(heavy_source())
+        .args(["-j", "1", "--json"])
+        .arg(&json)
+        .env("CVERIF_TEST_ALLOC_FAIL", "1")
+        .output()
+        .expect("run cverif");
+    let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.status.code(), Some(0), "no difference was found:\n{out}\n{err}");
+    let lines = result_lines(&out);
+    assert_eq!(lines.len(), 3, "{out}");
+    for (status, name, line) in lines {
+        if name == "heavy" {
+            assert_eq!(status, "BOUNDED", "{line}");
+            assert!(line.contains("out of memory") && line.contains("another run"), "{line}");
+        } else {
+            assert_eq!(status, "PROVED", "{line}");
+        }
+    }
+    assert!(
+        out.contains("1 of the bounded given up: the process ran out of memory"),
+        "{out}"
+    );
+    assert!(err.contains("cverif: warning: out of memory"), "{err}");
+    let report = std::fs::read_to_string(&json).expect("the report is written");
+    assert!(report.contains("out of memory"), "{report}");
+    assert!(report.trim_end().ends_with('}'), "the report is whole");
+}
+
+/// Under limits on the address space too small for the run, whatever stops the process:
+/// a run that does not end with a verdict leaves no report, and one that an allocation
+/// ends says first, in a line of its own, what it was verifying.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_that_memory_ends_leaves_no_report() {
+    let Some(obj) = build(&heavy_source(), "limits") else {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    };
+    let json = obj.with_extension("json");
+    for kb in [100_000, 160_000, 230_000] {
+        let _ = std::fs::remove_file(&json);
+        let command = format!("ulimit -v {kb} && exec \"$0\" \"$1\" \"$2\" -j 2 --time-limit 2 --json \"$3\"");
+        let o = Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .arg(env!("CARGO_BIN_EXE_cverif"))
+            .arg(&obj)
+            .arg(heavy_source())
+            .arg(&json)
+            .output()
+            .expect("run sh");
+        let err = String::from_utf8_lossy(&o.stderr);
+        if matches!(o.status.code(), Some(0 | 1)) {
+            assert!(
+                json.exists(),
+                "{kb} KiB: a run that ends with a verdict writes its report\n{err}"
+            );
+            continue;
+        }
+        assert!(!json.exists(), "{kb} KiB: no report from a run that did not end\n{err}");
+        if let Some(at) = err.find("memory allocation of") {
+            let said = err.find("cverif: out of memory: an allocation of");
+            assert!(said.is_some_and(|s| s < at), "{kb} KiB: {err}");
+            assert!(err.contains("Functions being verified:"), "{kb} KiB: {err}");
+        }
+    }
+}

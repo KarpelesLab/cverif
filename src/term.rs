@@ -362,6 +362,10 @@ impl Terms {
                     // (Before anything is added: the table stays whole.)
                     std::panic::panic_any(MemoryLimit { cap: self.weight_cap });
                 }
+                if crate::mem::pressed() {
+                    // (Likewise: the process is out of memory, see `mem`.)
+                    crate::mem::answer(self.weight);
+                }
                 self.weight = weight;
                 let t = self.nodes.len() as T;
                 if crate::workprof::enabled() {

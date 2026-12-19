@@ -617,6 +617,22 @@ counted at each one built): a function that reaches the cap is `BOUNDED` with `m
 limit` in its detail. Like the work limit it counts what is built, not the memory the
 process has, so where it stops is the same on every machine; it is there so that one
 function cannot take the machine's memory between two looks at its work.
+
+When the process itself has no more memory (an allocation fails: the machine's
+memory, or a limit such as `ulimit -d` or `ulimit -v`, is reached), the `cverif`
+command gives the verification of one function in progress up to go on with the
+others: one that has built many terms, and another one if that was not enough.
+That function is `BOUNDED` with `out of memory` in its detail, which says that the
+result is a limit of this run (with more memory, or fewer threads, it may end
+otherwise); the cache does not keep it, the summary counts such functions, and
+the report is written as usual. The memory a run needs grows with `-j` (each
+thread verifies one function at a time), so a lower `-j` is the remedy. Where no
+function can be given up (while the sources are read, or once every function in
+progress has been asked) the process ends as any program out of memory does, with
+no report; before that it names the functions it was verifying on the standard
+error. A process that the system kills outright for its memory (a cgroup limit,
+the kernel's out-of-memory killer) can say nothing: there the progress log is
+what is left.
 `--progress <file>` writes a line of JSON to the file as each function's verification
 starts and as it ends (`-` for the standard error), so a run that is stopped (killed,
 interrupted) leaves what it established and shows which functions were still running

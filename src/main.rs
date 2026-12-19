@@ -1222,6 +1222,14 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         write(path, json.as_bytes())?;
     }
     cverif::timing::mark("reports");
+    let given_up = cverif::mem::functions_given_up();
+    if given_up > 0 {
+        eprintln!(
+            "cverif: warning: out of memory: the verification of a function was given up {given_up} time(s) to go \
+             on with the others (BOUNDED, out of memory, where the function has no other result); a lower -j \
+             needs less memory"
+        );
+    }
     Ok(if report.has_mismatch() {
         ExitCode::from(1)
     } else {
@@ -1402,6 +1410,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
     let unstarted = r.funcs.iter().filter(|f| f.not_started()).count();
     if unstarted > 0 {
         println!("                 {unstarted} of the bounded not started: run deadline reached (--timeout)");
+    }
+    let stopped = (r.funcs.iter())
+        .filter(|f| f.status.detail().starts_with("out of memory"))
+        .count();
+    if stopped > 0 {
+        println!("                 {stopped} of the bounded given up: the process ran out of memory");
     }
     if r.funcs.iter().any(|f| f.constant_time.is_some()) {
         let claim = |c: &str| {
@@ -1794,7 +1808,19 @@ fn print_details(r: &Report, image: &Image, prog: &cverif::c::ast::Program, a: &
     }
 }
 
+/// (So that a run out of memory gives a function up and goes on, or at least names the
+/// functions it was verifying: see `cverif::mem`.)
+#[global_allocator]
+static ALLOCATOR: cverif::mem::Reserve = cverif::mem::Reserve;
+
 fn main() -> ExitCode {
+    // (For the tests of what a failed allocation does.)
+    if let Some(bytes) = std::env::var("CVERIF_TEST_ALLOC_FAIL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        cverif::mem::fail_one_allocation_of(bytes);
+    }
     let args = match parse_args() {
         Ok(Some(a)) => a,
         Ok(None) => return ExitCode::SUCCESS,

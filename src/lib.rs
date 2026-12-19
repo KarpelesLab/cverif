@@ -17,6 +17,7 @@ pub mod inputs;
 mod json;
 pub mod library;
 pub mod lines;
+pub mod mem;
 pub(crate) mod ranges;
 pub mod report;
 pub mod rust;

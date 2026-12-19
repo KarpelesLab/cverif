@@ -45,7 +45,7 @@ Per function:
 | Status | Meaning |
 |---|---|
 | `PROVED` | Every path through the function was explored on both sides and every effect was proved equal. |
-| `BOUNDED` | No difference exists on the explored paths, but exploration stopped at a limit — typically a loop that could not be proved by induction. The proof covers the explored trip counts only. With `time limit; not started: run deadline reached` the function was never started under `--timeout`: nothing was explored (`"not_started": true` in the JSON, counted under the `functions:` line of the summary). |
+| `BOUNDED` | No difference exists on the explored paths, but exploration stopped at a limit — typically a loop that could not be proved by induction. The proof covers the explored trip counts only. With `time limit; not started: run deadline reached` the function was never started under `--timeout`: nothing was explored (`"not_started": true` in the JSON, counted under the `functions:` line of the summary). With `out of memory` the process had no more memory and gave this function's verification up to finish the others (also counted under the `functions:` line; see [usage.md](usage.md#speed-and-limits)). |
 | `MISMATCH` | The machine code provably behaves differently. The message gives a concrete input. |
 | `INCONCLUSIVE` | The prover ran out of budget on some obligation. Nothing is claimed either way. |
 | `UNSUPPORTED` | The function uses something cverif does not model yet. |
@@ -98,7 +98,9 @@ verification of a function starts, `{"event":"done","name":...,"address":...,"st
 every function is done. With `--timeout` and constant-time marks, a function checked
 only as a callee given secrets gets its two lines once that check is settled. A run that is stopped (killed for its memory, interrupted) leaves
 the results it reached, and the functions with a `start` and no `done` are those that were
-running. The lines come in the order the functions start and end, which depends on the
+running. (A run whose own allocation fails does not stop there: it gives one function up,
+`BOUNDED` with `out of memory`, and writes its report. If it cannot go on all the same,
+it names the functions it was verifying on the standard error before it ends.) The lines come in the order the functions start and end, which depends on the
 threads; a run that verifies more than once (a relocatable object, in its two placements;
 `--discover`, in its rounds) has a round of lines, ending in `end`, for each. A `done` line
 is the function's result as its own verification gave it: what the run does once every

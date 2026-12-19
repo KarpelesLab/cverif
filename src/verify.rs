@@ -11304,6 +11304,7 @@ thread_local! {
 pub(crate) fn caught<R>(run: impl FnOnce() -> R) -> Result<R, String> {
     caught_limit(run).map_err(|e| match e {
         Failure::Memory(cap) => memory_limit(cap),
+        Failure::Exhausted => crate::mem::STOPPED.to_string(),
         Failure::Panic(what) => what,
     })
 }
@@ -11313,6 +11314,9 @@ pub(crate) enum Failure {
     /// The terms it built reached their cap (see `term::Terms::set_weight_cap`): this many
     /// units of a node.
     Memory(usize),
+    /// The process ran out of memory, and this run was given up for it (see `mem`): a fact
+    /// about the run, like a time limit that struck.
+    Exhausted,
     /// A defect: what `caught` says of it.
     Panic(String),
 }
@@ -11330,7 +11334,9 @@ pub(crate) fn caught_limit<R>(run: impl FnOnce() -> R) -> Result<R, Failure> {
         let usual = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             // (The stop at the cap on terms is no defect: nothing to record or report.)
-            if info.payload().is::<crate::term::MemoryLimit>() && GUARDED.with(|g| g.get()) {
+            if (info.payload().is::<crate::term::MemoryLimit>() || info.payload().is::<crate::mem::Exhausted>())
+                && GUARDED.with(|g| g.get())
+            {
                 return;
             }
             let what = (info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
@@ -11357,6 +11363,13 @@ pub(crate) fn caught_limit<R>(run: impl FnOnce() -> R) -> Result<R, Failure> {
     GUARDED.with(|g| g.set(outer));
     caught.map_err(|payload| match payload.downcast_ref::<crate::term::MemoryLimit>() {
         Some(m) => Failure::Memory(m.cap),
+        None if payload.is::<crate::mem::Exhausted>() => {
+            // (What the run held is freed by now.  The result depends on the run, as one
+            // the clock decided does: whatever watches for those sees it.)
+            crate::mem::given_up();
+            crate::timing::clock_struck();
+            Failure::Exhausted
+        }
         None => Failure::Panic(
             LAST_PANIC
                 .with(|p| p.borrow_mut().take())
@@ -11413,7 +11426,12 @@ pub(crate) fn internal_error(what: &str) -> String {
 /// `caught` for the verification of one function: INCONCLUSIVE with the defect named.
 fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
     let start = Instant::now();
-    match caught_limit(run) {
+    // (The function is in progress: named if the process cannot go on, and the one given
+    // up if memory runs out, see `mem`.)
+    let entered = crate::mem::enter(&prog.funcs[fid as usize].name);
+    let caught = caught_limit(run);
+    drop(entered);
+    match caught {
         Ok(o) => o,
         Err(failure) => {
             let f = &prog.funcs[fid as usize];
@@ -11427,6 +11445,7 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutco
                     // nothing was proved or refuted past it.
                     status: match failure {
                         Failure::Memory(cap) => Status::Bounded(memory_limit(cap)),
+                        Failure::Exhausted => Status::Bounded(crate::mem::STOPPED.to_string()),
                         Failure::Panic(what) => Status::Inconclusive(internal_error(&what)),
                     },
                     paths: 0,
