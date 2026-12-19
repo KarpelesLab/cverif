@@ -957,6 +957,101 @@ fn a_stack_protector_pragma_leaves_the_units_options_each_functions() {
     }
 }
 
+/// Issue #190's follow-up: the attribute form, `__attribute__((optimize("no-stack-protector")))`
+/// on a function, was refused by the parser.  Like the pragma it names the stack protector
+/// only: GCC builds the function with the unit's other options (it folds the load of `f`
+/// with the attribute as without), and clang ignores the attribute.  With operands that
+/// are string literals naming the stack protector the unit's options stay each function's,
+/// and GCC's rule proves `f`.  Mutants: a binary that returns another value is a mismatch;
+/// a level or a number beside the operand keeps GCC's rule out (the code built without the
+/// attribute, `-DBUILT`, is not_sure, never proved); another option, in the list or in the
+/// same string, is refused as before.
+#[test]
+fn a_stack_protector_attribute_leaves_the_units_options_each_functions() {
+    use cverif::verify::GCC_ALIASING;
+    let wrong = "#ifdef WRONG\n  return s->a + 1;\n#else\n  return s->a;\n#endif\n";
+    let body = STRUCTS.replace("  return s->a;\n", wrong);
+    assert_ne!(body, STRUCTS);
+    let on = |own: &str| body.replace("int f(", &format!("{own}int f("));
+    for (tag, own) in [
+        ("attr", "__attribute__((optimize(\"no-stack-protector\")))\n"),
+        ("f", "__attribute__((optimize(\"-fno-stack-protector\")))\n"),
+        ("spelled", "__attribute__((__optimize__(\"no-stack-protector\")))\n"),
+        ("c23", "[[gnu::optimize(\"no-stack-protector\")]]\n"),
+        (
+            "among",
+            "__attribute__((noinline, optimize(\"stack-protector-strong\", \"no-stack-protector\")))\n",
+        ),
+        (
+            "string",
+            "__attribute__((optimize(\"stack-protector-all,no-stack-protector\")))\n",
+        ),
+        (
+            "macro",
+            "#define QUIET __attribute__((optimize(\"no-stack-protector\")))\nQUIET\n",
+        ),
+        (
+            "two",
+            "__attribute__((optimize(\"no-stack-protector\"))) __attribute__((optimize(\"stack-protector\")))\n",
+        ),
+    ] {
+        let src = write(&format!("structs-ssp-attr-{tag}.c"), &on(own));
+        let Some(obj) = compile(&src, &format!("ssp-attr-{tag}"), &["-Os", "-g"]) else {
+            return;
+        };
+        let r = check(&obj, &src, None).unwrap();
+        expect(&r, &["f"], true, tag);
+        assert!(
+            func(&r, "f").assumes.iter().any(|a| a == GCC_ALIASING),
+            "{tag}\n{}",
+            describe(&r)
+        );
+        let obj = compile(&src, &format!("ssp-attr-{tag}-wrong"), &["-Os", "-g", "-DWRONG"]).unwrap();
+        expect(&check(&obj, &src, None).unwrap(), &["f"], false, tag);
+    }
+    for (tag, own) in [
+        ("list", "__attribute__((optimize(\"no-stack-protector\", \"O1\")))\n"),
+        ("number", "__attribute__((optimize(\"no-stack-protector\", 1)))\n"),
+        (
+            "two",
+            "__attribute__((optimize(\"no-stack-protector\"))) __attribute__((optimize(\"O1\")))\n",
+        ),
+        (
+            "other",
+            "__attribute__((optimize(\"no-stack-protector\")))\n#endif\nint g(void);\n\
+             #ifndef BUILT\n__attribute__((optimize(\"O1\")))\n",
+        ),
+    ] {
+        let src = write(
+            &format!("structs-ssp-attr-mixed-{tag}.c"),
+            &on(&format!("#ifndef BUILT\n{own}#endif\n")),
+        );
+        let obj = compile(&src, &format!("ssp-attr-mixed-{tag}"), &["-Os", "-g", "-DBUILT"]).unwrap();
+        let r = check(&obj, &src, None).unwrap();
+        expect_not_sure(&r, &["f"], &format!("mixed {tag}"));
+    }
+    for (tag, own) in [
+        (
+            "option",
+            "__attribute__((optimize(\"no-stack-protector\", \"no-strict-aliasing\")))\n",
+        ),
+        ("string", "__attribute__((optimize(\"no-stack-protector,O1\")))\n"),
+        ("joined", "__attribute__((optimize(\"no-stack-protector\" \"-all\")))\n"),
+        ("spaced", "__attribute__((optimize(\"no-stack-protector \")))\n"),
+        ("prefix", "__attribute__((optimize(\"fno-stack-protector\")))\n"),
+    ] {
+        let src = write(
+            &format!("structs-ssp-attr-refused-{tag}.c"),
+            &on(&format!("#ifndef BUILT\n{own}#endif\n")),
+        );
+        let obj = compile(&src, &format!("ssp-attr-refused-{tag}"), &["-Os", "-g", "-DBUILT"]).unwrap();
+        match check(&obj, &src, None) {
+            Err(e) => assert!(e.contains("may change what the program means"), "refused {tag}: {e}"),
+            Ok(r) => panic!("refused {tag}: the unit was read\n{}", describe(&r)),
+        }
+    }
+}
+
 /// Only an attribute gives a function options of its own: a variable, a parameter or a
 /// member called `optimize` (MicroPython's compile.c has a local one) leaves the unit's
 /// options each function's, and GCC's rule proves `f`.  Mutants: the attribute reached

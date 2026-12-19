@@ -648,7 +648,8 @@ fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &
 
 /// Drop the defaults for aliasing and contraction where functions may have options of
 /// their own: an `optimize` attribute (`__attribute__((optimize("O1")))` builds that function
-/// at `-O1`, without strict aliasing, whatever the unit's options), or a pragma that sets
+/// at `-O1`, without strict aliasing, whatever the unit's options; not one that names the
+/// stack protector only, see `optimize_attribute`), or a pragma that sets
 /// them (see `lex::Preprocessor::function_options`).  Then what the unit's options say is not
 /// known to be what each function was built with.
 fn own_options_only(mut facts: GccFacts, pp: &lex::Preprocessor, toks: &[lex::Token]) -> GccFacts {
@@ -666,6 +667,9 @@ fn own_options_only(mut facts: GccFacts, pp: &lex::Preprocessor, toks: &[lex::To
 /// 6.7.13), and the tokens are those after preprocessing, so a macro that expands to one is
 /// seen in its expansion.  Elsewhere the name is an ordinary identifier (a variable called
 /// `optimize`, as MicroPython's compile.c has) and gives no function options of its own.
+/// Nor does an `optimize` attribute whose operands name the stack protector only
+/// (`__attribute__((optimize("no-stack-protector")))`): GCC changes what the operands name
+/// and nothing else, as for the pragma, and clang ignores the attribute altogether.
 /// The regions are taken generously: `[[` begins one wherever it stands (in C no
 /// expression or declarator begins with `[`, so two in a row begin only an attribute), and
 /// an unbalanced one runs to the end; a wider region only keeps strict aliasing out of more
@@ -701,7 +705,30 @@ fn optimize_attribute(toks: &[lex::Token]) -> bool {
                     break;
                 }
             } else if u.ident().is_some_and(|s| matches!(&**s, "optimize" | "__optimize__")) {
-                return true;
+                // The operands: the parenthesised tokens that follow, as text.  Those
+                // that name the stack protector only leave strict aliasing and
+                // contraction the unit's (`target::gcc_optimize_keeps_unit_options`).
+                let from = j + 1;
+                let mut k = from;
+                let mut inner = 0usize;
+                while let Some(v) = toks.get(k) {
+                    if v.is_punct("(") {
+                        inner += 1;
+                    } else if v.is_punct(")") {
+                        inner = inner.saturating_sub(1);
+                    }
+                    if inner == 0 {
+                        break;
+                    }
+                    k += 1;
+                }
+                let closed = toks.get(k).is_some_and(|v| v.is_punct(")")) && k > from;
+                let operands: Vec<String> = toks[from..toks.len().min(k + 1)].iter().map(lex::Token::text).collect();
+                if !closed || !target::gcc_optimize_keeps_unit_options(&operands.join(" ")) {
+                    return true;
+                }
+                // (Past the operands: their closing parenthesis is not the region's.)
+                j = k;
             }
             j += 1;
         }

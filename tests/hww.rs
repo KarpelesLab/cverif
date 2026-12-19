@@ -319,6 +319,72 @@ fn stack_protector() {
     }
 }
 
+/// `__attribute__((optimize("no-stack-protector")))` on a function (issue #190's
+/// follow-up): GCC builds the function with the protector the attribute names, whatever
+/// the unit's options, and clang ignores the attribute.  Which built the code is not asked:
+/// where what the attribute names and the unit's options differ, whether the function was
+/// to be protected is not known, so a binary without a check is proved (it returns as the
+/// C text does under both readings) and one with a check is never proved by the unit's
+/// `-fstack-protector-all` alone, nor reported as different.
+#[test]
+fn stack_protector_named_by_an_optimize_attribute() {
+    let src = corpus("protector_optimize.c");
+    let status = |cc: &Cc, flags: &[&str], defs: &[&str]| {
+        let mut flags = flags.to_vec();
+        flags.extend(recorded(cc));
+        let r = check_with(&build(cc, &src, &flags), &src, defs);
+        func(&r, "buffer").status.clone()
+    };
+    let all = "-fstack-protector-all";
+    for cc in [&GCC_M0, &GCC_M4] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        // GCC's build: no check in the function, though the unit asks for one.
+        let s = status(cc, &["-Os", all, "-DNO_PROTECTOR"], &["NO_PROTECTOR"]);
+        assert_eq!(s, Status::Proved, "{:?}: no protector named", cc.flags);
+        let s = status(cc, &["-Os", all, "-DNO_PROTECTOR", "-DMUTANT"], &["NO_PROTECTOR"]);
+        assert!(matches!(s, Status::Mismatch(_)), "{:?}: a wrong value: {s:?}", cc.flags);
+        // A binary with a check where the attribute names none (the code built without
+        // the attribute): not what GCC makes of the source, and not proved.
+        let s = status(cc, &["-Os", all], &["NO_PROTECTOR"]);
+        assert!(
+            matches!(s, Status::Inconclusive(_)),
+            "{:?}: a check the attribute rules out: {s:?}",
+            cc.flags
+        );
+        // (The same binary is what the source without the attribute means.)
+        assert_eq!(status(cc, &["-Os", all], &[]), Status::Proved, "{:?}", cc.flags);
+        // The attribute names a protector in a unit built without: GCC adds the check,
+        // clang would not.
+        let s = status(cc, &["-Os", "-DPROTECTOR"], &["PROTECTOR"]);
+        assert!(
+            matches!(s, Status::Inconclusive(_)),
+            "{:?}: a check the unit's options do not ask for: {s:?}",
+            cc.flags
+        );
+        // Both ask for one.
+        let s = status(cc, &["-Os", all, "-DPROTECTOR"], &["PROTECTOR"]);
+        assert_eq!(s, Status::Proved, "{:?}: a protector named and asked for", cc.flags);
+    }
+    for cc in [&CLANG_M0, &CLANG_M4] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        // clang's build keeps the unit's check: not a difference.
+        let s = status(cc, &["-Os", all, "-DNO_PROTECTOR"], &["NO_PROTECTOR"]);
+        assert!(
+            matches!(s, Status::Inconclusive(_)),
+            "{:?}: the attribute ignored: {s:?}",
+            cc.flags
+        );
+        let s = status(cc, &["-Os", "-DNO_PROTECTOR"], &["NO_PROTECTOR"]);
+        assert_eq!(s, Status::Proved, "{:?}: no protector named or asked for", cc.flags);
+    }
+}
+
 /// A replacement of a text (`from`, `to`).
 type Replace = (&'static str, &'static str);
 

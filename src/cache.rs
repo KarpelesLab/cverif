@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 835;
+const FORMAT: u32 = 836;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -670,6 +670,7 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
             .iter()
             .map(|x| format!("no_stack_protector {x}")),
     );
+    names.extend(prog.optimize_ssp.iter().map(|x| format!("optimize_ssp {x:?}")));
     names.extend(prog.restrict_params.iter().map(|x| format!("restrict {x:?}")));
     names.sort();
     d.debug(&names);

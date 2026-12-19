@@ -929,7 +929,30 @@ pub(crate) fn gcc_strict_aliasing<S: AsRef<str>>(args: &[S]) -> bool {
     )
 }
 
-/// Whether the operands of `#pragma GCC optimize`, as written after `optimize` (`text`:
+/// One string operand of GCC's `optimize` (the attribute's or the pragma's), where all it
+/// names is the stack protector: `Some(Some(false))` where it asks for none
+/// (`"no-stack-protector"`), `Some(Some(true))` where it asks for one (`"stack-protector"`,
+/// `-all`, `-strong`, `-explicit`), `Some(None)` where it names both; None for any other
+/// operand.  GCC reads one string as a list of options separated by commas, each with or
+/// without `-f`.
+pub(crate) fn gcc_optimize_stack_protector(operand: &str) -> Option<Option<bool>> {
+    let mut asked: Option<Option<bool>> = None;
+    for option in operand.split(',') {
+        let on = match option.strip_prefix("-f").unwrap_or(option) {
+            "no-stack-protector" => false,
+            "stack-protector" | "stack-protector-all" | "stack-protector-strong" | "stack-protector-explicit" => true,
+            _ => return None,
+        };
+        asked = Some(match asked {
+            None => Some(on),
+            Some(before) => before.filter(|b| *b == on),
+        });
+    }
+    asked
+}
+
+/// Whether the operands of `optimize`, as written after the word in `#pragma GCC optimize`
+/// or in the attribute (`__attribute__((optimize("no-stack-protector")))`; `text`:
 /// string literals separated by commas, in parentheses or not), leave strict aliasing and
 /// floating-point contraction as the unit's options set them.
 ///
@@ -941,9 +964,13 @@ pub(crate) fn gcc_strict_aliasing<S: AsRef<str>>(args: &[S]) -> bool {
 /// unit built at `-Os`, or at `-O1 -fstrict-aliasing`, still keeps a value across a store
 /// of another type, and one built at `-O1` or with `-fno-strict-aliasing` still reads it
 /// again; `a * b + c` is contracted exactly where it is without the pragma, under each of
-/// `-std=gnu11`, `-std=c11` and the three `-ffp-contract` settings.)  Only those operands
-/// are taken to: of any other, and of a form not read here (no string literal, an escape
-/// in one), the answer is no.
+/// `-std=gnu11`, `-std=c11` and the three `-ffp-contract` settings.  The attribute the
+/// same, with GCC 13.4, 14, 15 and 16.2.1, also written `__optimize__`, `[[gnu::optimize]]`
+/// and among other attributes: at `-Os`, `-O1`, `-O1 -fstrict-aliasing`,
+/// `-O2 -fno-strict-aliasing` and `-O3`, with each of the four stack protector options of
+/// the unit, the function keeps or reads again, and contracts, exactly as without it.)
+/// Only those operands are taken to: of any other, and of a form not read here (no string
+/// literal, an escape in one), the answer is no.
 pub(crate) fn gcc_optimize_keeps_unit_options(text: &str) -> bool {
     let text = text.trim();
     let text = match text.strip_prefix('(') {
@@ -961,19 +988,8 @@ pub(crate) fn gcc_optimize_keeps_unit_options(text: &str) -> bool {
         let Some((operand, after)) = rest.strip_prefix('"').and_then(|r| r.split_once('"')) else {
             return false;
         };
-        // (GCC reads one string as a list of options separated by commas.)
-        for option in operand.split(',') {
-            let option = option.strip_prefix("-f").unwrap_or(option);
-            if !matches!(
-                option,
-                "stack-protector"
-                    | "no-stack-protector"
-                    | "stack-protector-all"
-                    | "stack-protector-strong"
-                    | "stack-protector-explicit"
-            ) {
-                return false;
-            }
+        if gcc_optimize_stack_protector(operand).is_none() {
+            return false;
         }
         rest = after.trim_start();
         match rest.strip_prefix(',') {
@@ -2011,6 +2027,29 @@ mod tests {
             "(\"ffp-contract=off\")",
         ] {
             assert!(!gcc_optimize_keeps_unit_options(changes), "{changes}");
+        }
+    }
+
+    /// What an operand that names the stack protector asks for: none, one, or both.
+    #[test]
+    fn optimize_operands_that_name_the_stack_protector() {
+        for (operand, asked) in [
+            ("no-stack-protector", Some(Some(false))),
+            ("-fno-stack-protector", Some(Some(false))),
+            ("stack-protector", Some(Some(true))),
+            ("-fstack-protector-all", Some(Some(true))),
+            ("stack-protector-strong,stack-protector-explicit", Some(Some(true))),
+            ("stack-protector-all,no-stack-protector", Some(None)),
+            ("no-stack-protector,stack-protector,no-stack-protector", Some(None)),
+            ("", None),
+            ("O1", None),
+            ("no-stack-protector,O1", None),
+            ("no-stack-protector,", None),
+            ("fno-stack-protector", None),
+            ("no-stack-protector-all", None),
+            ("no-stack-protector ", None),
+        ] {
+            assert_eq!(gcc_optimize_stack_protector(operand), asked, "{operand:?}");
         }
     }
 

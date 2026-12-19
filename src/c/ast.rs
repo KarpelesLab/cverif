@@ -1041,6 +1041,12 @@ pub struct Program {
     /// Names of functions declared `__attribute__((no_stack_protector))`: no stack protector
     /// is asked for them, whatever the options say.
     pub(crate) no_stack_protector: std::collections::HashSet<Rc<str>>,
+    /// Names of functions declared with an `optimize` attribute whose operands name the
+    /// stack protector (`__attribute__((optimize("no-stack-protector")))`), with what GCC,
+    /// which builds the function with the options named, is then asked for it: `Some(false)`
+    /// no protector, `Some(true)` one, None where the operands name both.  clang ignores
+    /// the attribute and goes by the unit's options (see `verify::protector`).
+    pub(crate) optimize_ssp: HashMap<Rc<str>, Option<bool>>,
     /// Names of functions declared with an attribute saying they may be entered from code
     /// the source does not show (`used`, `constructor`, `interrupt`, ...): their callers are
     /// not only the calls of the source (see `callers`).

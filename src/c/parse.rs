@@ -163,6 +163,9 @@ pub struct Parser<'a> {
     returns_twice_seen: bool,
     /// `no_stack_protector` was seen in the current external declaration.
     no_ssp_seen: bool,
+    /// An `optimize` attribute that names the stack protector was seen in the current
+    /// external declaration: what it asks for (see `Program::optimize_ssp`).
+    optimize_ssp_seen: Option<Option<bool>>,
     /// The last asm label (`asm("name")` after a declarator).
     asm_label: Option<String>,
     /// Local register variables of the current function: local -> register.
@@ -784,6 +787,7 @@ pub(crate) fn parse_unit_decls(
         cur_naked: false,
         returns_twice_seen: false,
         no_ssp_seen: false,
+        optimize_ssp_seen: None,
         asm_label: None,
         local_regs: HashMap::new(),
         uses_entry_reg: false,
@@ -1288,10 +1292,16 @@ impl<'a> Parser<'a> {
             | "cmse_nonsecure_entry" => self.entered_seen = true,
             // An optimisation level, or an option that only chooses how code is generated;
             // any other option may change the language (`wrapv`, `fast-math`,
-            // `no-strict-aliasing`, ...).
+            // `no-strict-aliasing`, ...).  The stack protector's options change what the
+            // function means in a build with a guard, and nothing else (see
+            // `target::gcc_optimize_keeps_unit_options`): what they ask for is kept
+            // (`Program::optimize_ssp`).  Unless every operand names the stack protector,
+            // the unit's strict aliasing and contraction are not taken to be the
+            // function's (`c::optimize_attribute`).
             "optimize" => {
                 if self.peek_at(1).is_punct("(") {
                     let mut n = 2;
+                    let mut ssp = self.optimize_ssp_seen;
                     loop {
                         let t = self.peek_at(n);
                         if t.is_punct(")") {
@@ -1299,6 +1309,17 @@ impl<'a> Parser<'a> {
                         }
                         let ok = match &t.tok {
                             Tok::Punct(",") => true,
+                            Tok::Str(s) if super::target::gcc_optimize_stack_protector(&String::from_utf8_lossy(s))
+                                .is_some() =>
+                            {
+                                let asked = super::target::gcc_optimize_stack_protector(&String::from_utf8_lossy(s))
+                                    .unwrap_or(None);
+                                ssp = Some(match ssp {
+                                    None => asked,
+                                    Some(before) => before.filter(|b| Some(*b) == asked),
+                                });
+                                true
+                            }
                             Tok::Str(s) => {
                                 let s = String::from_utf8_lossy(s);
                                 let s = s.strip_prefix('-').unwrap_or(&s);
@@ -1333,6 +1354,7 @@ impl<'a> Parser<'a> {
                         }
                         n += 1;
                     }
+                    self.optimize_ssp_seen = ssp;
                 }
             }
             // Diagnostics only.
@@ -2690,6 +2712,7 @@ impl<'a> Parser<'a> {
         self.naked_seen = false;
         self.returns_twice_seen = false;
         self.no_ssp_seen = false;
+        self.optimize_ssp_seen = None;
         self.pinned_seen = false;
         self.alias_seen = false;
         self.entered_seen = false;
@@ -2797,6 +2820,13 @@ impl<'a> Parser<'a> {
                 }
                 if self.no_ssp_seen {
                     self.prog.no_stack_protector.insert(name.clone());
+                }
+                if let Some(asked) = self.optimize_ssp_seen {
+                    // (Another declaration of the name that asks otherwise: both.)
+                    let entry = self.prog.optimize_ssp.entry(name.clone()).or_insert(asked);
+                    if *entry != asked {
+                        *entry = None;
+                    }
                 }
                 if self.entered_seen {
                     self.prog.entered_elsewhere.insert(name.clone());

@@ -294,8 +294,9 @@ default, in two tiers:
    (clang, GCC at `-O1`, `-Og` or without `-O`, options not known, or a
    unit where an `optimize` attribute or `#pragma GCC optimize` gives a
    function options the records do not show; an identifier merely called
-   `optimize` is not one, nor a pragma whose operands only name the stack
-   protector, `#pragma GCC optimize("no-stack-protector")`, which leaves
+   `optimize` is not one, nor a pragma or an attribute whose operands only
+   name the stack protector, `#pragma GCC optimize("no-stack-protector")` or
+   `__attribute__((optimize("no-stack-protector")))`, which leaves
    the rest of the unit's options as they are), a
    function whose proof needed it is verified again with tier 1 only in
    that code, and is proved only if proved so; otherwise it is INCONCLUSIVE
@@ -1107,6 +1108,14 @@ means, as `-fwrapv` is:
   that meaning too.
 - a function declared `no_stack_protector`, a unit built without a protector, and a
   library routine checked against its reference text mean their C text alone.
+- a function declared with an `optimize` attribute that names the stack protector
+  (`__attribute__((optimize("no-stack-protector")))`, or `"stack-protector-all"` and the
+  like): GCC builds it with the protector the attribute names, whatever the unit's
+  options, and clang ignores the attribute. cverif does not ask which built it. Where the
+  attribute and the unit's options ask the same, that is the meaning. Where they differ,
+  whether a protector was asked for is not known: a binary without the check is proved (it
+  returns as the C text does either way), and a call of `__stack_chk_fail` where the guard
+  may have changed is neither proved nor a difference (`INCONCLUSIVE`).
 
 The binary's call of `__stack_chk_fail` is accepted only at the end of the source's path
 (all its calls made, or all but a last one with nothing written after it and no object of

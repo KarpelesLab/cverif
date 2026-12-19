@@ -14359,14 +14359,36 @@ fn protector(prog: &Program, image: &Image, fid: u32) -> Protector {
         return Protector::Off;
     }
     let f = &prog.funcs[fid as usize];
-    if prog.no_stack_protector.contains(&f.name) {
-        return Protector::Off;
-    }
     let unit = prog.func_def_unit.get(fid as usize).copied().flatten();
-    match unit.and_then(|u| prog.unit_ssp.get(u as usize).copied()) {
-        Some(Some(0)) => Protector::Off,
-        Some(Some(_)) => Protector::May,
-        _ => Protector::Unknown,
+    let by_options = if prog.no_stack_protector.contains(&f.name) {
+        Protector::Off
+    } else {
+        match unit.and_then(|u| prog.unit_ssp.get(u as usize).copied()) {
+            Some(Some(0)) => Protector::Off,
+            Some(Some(_)) => Protector::May,
+            _ => Protector::Unknown,
+        }
+    };
+    // An `optimize` attribute that names the stack protector: GCC builds the function with
+    // what it names (the last operand; measured with GCC 13 to 16: `"no-stack-protector"`
+    // in a unit built with `-fstack-protector-all` leaves no check, `"stack-protector-all"`
+    // in a unit built without adds one), clang ignores the attribute and goes by the
+    // unit's options.  Which built the function is not asked here: where the two readings
+    // differ, whether a protector was asked for is not known.
+    match prog.optimize_ssp.get(&f.name) {
+        None => by_options,
+        Some(asked) => {
+            let by_attribute = match asked {
+                Some(false) => Protector::Off,
+                Some(true) => Protector::May,
+                None => Protector::Unknown,
+            };
+            if by_attribute == by_options {
+                by_options
+            } else {
+                Protector::Unknown
+            }
+        }
     }
 }
 

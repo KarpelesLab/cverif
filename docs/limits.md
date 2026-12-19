@@ -377,8 +377,8 @@ types, calling conventions, overflow assumptions and source constructs.
   `constructor`, `interrupt` and the like make the function's parameters
   unconstrained (code the source does not show may call it). Any other attribute
   — `mode`, other vector types, `cleanup`, `scalar_storage_order`, `transparent_union`,
-  `pcs`, `noinit`, `alias` of an object, an `optimize` option other than a level or
-  code-generation choice, `aligned` on a typedef of a scalar or pointer type that
+  `pcs`, `noinit`, `alias` of an object, an `optimize` option other than a level, a
+  code-generation choice or the stack protector's, `aligned` on a typedef of a scalar or pointer type that
   changes its alignment (refused where the typedef is named), and every attribute
   cverif does not know — is refused: in a function body it makes the function
   `UNSUPPORTED`, elsewhere the unit is not read.
