@@ -823,15 +823,14 @@ fn a_store_through_a_word_of_unknown_stack_contents_keeps_nothing() {
     }
 }
 
-/// What compilers emit is still kept: a store through a pointer argument (in a register or
-/// passed on the stack), through a pointer loaded from a global, and through a pointer
-/// spilled to the frame and stepped in a loop, in a routine that saves and restores
-/// registers, with words of its frame it never stores to and words it released.
+/// What compilers emit is still kept: a store through a pointer argument, through a pointer
+/// loaded from a global, and through a pointer spilled to the frame and stepped in a loop, in
+/// a routine that saves and restores registers, with words of its frame it never stores to
+/// and words it released.  (A pointer passed on the stack: `STACK_ARGUMENT_CONTROLS`.)
 const STACK_GARBAGE_CONTROLS: &[&str] = &[
     "    push    {r4, lr}\n    sub     sp, #8\n    str     r2, [sp, #4]\n    ldr     r4, =0x20000000\n    \
      ldr     r3, [r4]\n    str     r2, [r3]\n    ldr     r3, [sp, #4]\n    str     r3, [r1]\n    add     sp, #8\n    \
      pop     {r4, pc}\n    .ltorg\n",
-    "    push    {r0}\n    ldr     r3, [sp, #4]\n    str     r2, [r3]\n    pop     {r0}\n    bx      lr\n",
     "    push    {r0, r4}\n    sub     sp, #8\n    str     r1, [sp]\n1:  ldr     r3, [sp]\n    str     r2, [r3]\n    \
      adds    r3, #4\n    str     r3, [sp]\n    push    {r2}\n    pop     {r4}\n    subs    r2, #1\n    bne     1b\n    \
      add     sp, #8\n    pop     {r0, r4}\n    bx      lr\n",
@@ -852,4 +851,304 @@ fn stores_through_pointers_that_are_no_stack_contents_are_still_kept() {
         let r = stack_loop(mult);
         assert_eq!(*status(&r, "modmult"), Status::Proved, "control {i}\n{}", describe(&r));
     }
+}
+
+/// Routines `mult` may call, each with registers it keeps for its caller.
+const CROSS_HELPERS: &str = r#"
+    .syntax unified
+    .thumb
+    .text
+    .macro  routine name
+    .global \name
+    .type \name, %function
+    .thumb_func
+    .endm
+    @ returns a word of the stack nothing stored to
+    routine garb
+garb:
+    sub     sp, #4
+    pop     {r0}
+    bx      lr
+    .size garb, .-garb
+    @ returns the address of its caller's frame
+    routine spaddr
+spaddr:
+    mov     r0, sp
+    bx      lr
+    .size spaddr, .-spaddr
+    @ leaves a word of unknown stack contents in r3, and a pointer from a global in r0
+    routine garb3
+garb3:
+    sub     sp, #12
+    ldr     r0, =0x20000000
+    ldr     r0, [r0]
+    pop     {r1, r2, r3}
+    bx      lr
+    .ltorg
+    .size garb3, .-garb3
+    @ returns bit r0 of a word of unknown stack contents, by a branch
+    routine garbbit
+garbbit:
+    sub     sp, #4
+    pop     {r3}
+    lsrs    r3, r0
+    lsls    r3, r3, #31
+    beq     1f
+    movs    r0, #1
+    bx      lr
+1:  movs    r0, #0
+    bx      lr
+    .size garbbit, .-garbbit
+    @ returns bit r0 of the stack pointer, by a branch
+    routine spbit
+spbit:
+    mov     r3, sp
+    lsrs    r3, r0
+    lsls    r3, r3, #31
+    beq     1f
+    movs    r0, #1
+    bx      lr
+1:  movs    r0, #0
+    bx      lr
+    .size spbit, .-spbit
+    @ leaves a word of unknown stack contents in memory
+    routine garbw
+garbw:
+    sub     sp, #4
+    pop     {r3}
+    str     r3, [r1]
+    movs    r3, #0
+    bx      lr
+    .size garbw, .-garbw
+    @ leaves the address of its caller's frame in memory
+    routine spw
+spw:
+    mov     r3, sp
+    str     r3, [r1]
+    movs    r3, #0
+    bx      lr
+    .size spw, .-spw
+    @ returns the word its caller has on top of its stack (an argument passed there)
+    routine rdarg
+rdarg:
+    ldr     r0, [sp]
+    bx      lr
+    .size rdarg, .-rdarg
+    @ stores through that word
+    routine starg
+starg:
+    ldr     r3, [sp]
+    str     r2, [r3]
+    movs    r3, #0
+    bx      lr
+    .size starg, .-starg
+    @ calls `starg` with its own caller's stack in place
+    routine starg2
+starg2:
+    b       starg
+    .size starg2, .-starg2
+    @ stores to the word its caller has on top of its stack
+    routine wrarg
+wrarg:
+    str     r2, [sp]
+    bx      lr
+    .size wrarg, .-wrarg
+    @ lets `wrarg` do it
+    routine wrarg2
+wrarg2:
+    b       wrarg
+    .size wrarg2, .-wrarg2
+    @ lets the stack pointer rise past it, and come back
+    routine riseb
+riseb:
+    add     sp, #4
+    sub     sp, #4
+    bx      lr
+    .size riseb, .-riseb
+    @ stores through a word of the stack nothing stored to
+    routine wild
+wild:
+    sub     sp, #4
+    pop     {r3}
+    str     r2, [r3]
+    bx      lr
+    .size wild, .-wild
+    @ returns a pointer loaded from a global
+    routine getp
+getp:
+    ldr     r0, =0x20000000
+    ldr     r0, [r0]
+    bx      lr
+    .ltorg
+    .size getp, .-getp
+"#;
+
+fn cross(mult: &str) -> Report {
+    let image = build(
+        &format!("{STACK_LOOP_LEAF}{CROSS_HELPERS}{STACK_LOOP_CALLER}{mult}    .size mult, .-mult\n"),
+        "s",
+        &[],
+    );
+    check_with(&image, STACK_LOOP_SOURCE)
+}
+
+/// (what `mult` is instead): each saves r0, lets a routine it calls hand it a word that may
+/// be the address of the slot r0 is saved in, stores through it and restores r0 from the
+/// slot.
+const CROSS_CALL_MUTANTS: &[&str] = &[
+    // 0: the callee returns a word of unknown stack contents
+    "    push    {r0, r4, lr}\n    mov     r4, r2\n    bl      garb\n    str     r4, [r0]\n    pop     {r0, r4, pc}\n",
+    // 1: the callee returns the address of the caller's frame
+    "    push    {r0, r4, lr}\n    mov     r4, r2\n    bl      spaddr\n    str     r4, [r0]\n    pop     {r0, r4, pc}\n",
+    // 2: the callee leaves such a word in a register that holds no result
+    "    push    {r0, r4, lr}\n    mov     r4, r2\n    bl      garb3\n    str     r4, [r3]\n    pop     {r0, r4, pc}\n",
+    // 3: the callee returns the bits of such a word one by one, as constants
+    "    push    {r0, r4, r5, r6, lr}\n    mov     r6, r2\n    movs    r4, #0\n    movs    r5, #0\n1:  mov     r0, r4\n    \
+     bl      garbbit\n    lsls    r0, r4\n    orrs    r5, r0\n    adds    r4, #1\n    cmp     r4, #32\n    bne     1b\n    \
+     str     r6, [r5]\n    pop     {r0, r4, r5, r6, pc}\n",
+    // 4: and those of the stack pointer
+    "    push    {r0, r4, r5, r6, lr}\n    mov     r6, r2\n    movs    r4, #0\n    movs    r5, #0\n1:  mov     r0, r4\n    \
+     bl      spbit\n    lsls    r0, r4\n    orrs    r5, r0\n    adds    r4, #1\n    cmp     r4, #32\n    bne     1b\n    \
+     str     r6, [r5]\n    pop     {r0, r4, r5, r6, pc}\n",
+    // 5: the callee leaves a word of unknown stack contents in memory, loaded back after it
+    "    push    {r0, r4, r5, lr}\n    mov     r4, r1\n    mov     r5, r2\n    bl      garbw\n    ldr     r3, [r4]\n    \
+     str     r5, [r3]\n    pop     {r0, r4, r5, pc}\n",
+    // 6: the callee leaves the address of the caller's frame in memory
+    "    push    {r0, r4, r5, lr}\n    mov     r4, r1\n    mov     r5, r2\n    bl      spw\n    ldr     r3, [r4]\n    \
+     str     r5, [r3]\n    pop     {r0, r4, r5, pc}\n",
+    // 7: the callee returns a word of the caller's frame that the caller never stored to
+    "    push    {r0, lr}\n    sub     sp, #8\n    bl      rdarg\n    str     r2, [r0]\n    add     sp, #8\n    \
+     pop     {r0, pc}\n",
+    // 8: the callee stores through such a word
+    "    push    {r0, lr}\n    sub     sp, #8\n    bl      starg\n    add     sp, #8\n    pop     {r0, pc}\n",
+    // 9: the callee stores through a word of unknown stack contents the caller passes it
+    "    push    {r0, lr}\n    sub     sp, #8\n    ldr     r3, [sp, #4]\n    str     r3, [sp]\n    movs    r3, #0\n    \
+     bl      starg\n    add     sp, #8\n    pop     {r0, pc}\n",
+    // 10: the callee's callee stores through a word the caller never stored to
+    "    push    {r0, lr}\n    sub     sp, #8\n    bl      starg2\n    add     sp, #8\n    pop     {r0, pc}\n",
+    // 11-13: the callee stores to the word on top of its caller's stack, where r0 is saved,
+    // or lets an exception do it
+    "    push    {r0, lr}\n    bl      wrarg\n    pop     {r0, pc}\n",
+    "    push    {r0, lr}\n    bl      wrarg2\n    pop     {r0, pc}\n",
+    "    push    {r0, lr}\n    bl      riseb\n    pop     {r0, pc}\n",
+    // 14: the callee stores through a word of unknown stack contents of its own
+    "    push    {r0, lr}\n    bl      wild\n    pop     {r0, pc}\n",
+    // 15: the stack pointer made again bit by bit, of constants chosen by its bits around a loop
+    "    push    {r0}\n    movs    r3, #0\n    mov     r1, sp\n    movs    r0, #1\n1:  tst     r1, r0\n    beq     2f\n    \
+     orrs    r3, r0\n2:  lsls    r0, r0, #1\n    bne     1b\n    str     r2, [r3]\n    pop     {r0}\n    bx      lr\n",
+];
+
+#[test]
+fn a_store_through_a_word_a_callee_may_have_made_a_frame_address_keeps_nothing() {
+    if !have_gcc() {
+        return;
+    }
+    let mut bad = Vec::new();
+    for (i, mult) in CROSS_CALL_MUTANTS.iter().enumerate() {
+        let r = cross(mult);
+        let s = status(&r, "modmult");
+        if !matches!(s, Status::Mismatch(..)) {
+            bad.push(format!("mutant {i}: modmult must be a mismatch\n{}", describe(&r)));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// What compilers emit is still kept across a call.
+const CROSS_CALL_CONTROLS: &[&str] = &[
+    // 0: a store through a pointer the callee returns
+    "    push    {r0, r4, lr}\n    mov     r4, r2\n    bl      getp\n    str     r4, [r0]\n    pop     {r0, r4, pc}\n",
+    // 1: through the result of a callee that leaves unknown stack contents in other registers
+    "    push    {r0, r4, lr}\n    mov     r4, r2\n    bl      garb3\n    str     r4, [r0]\n    pop     {r0, r4, pc}\n",
+    // 2: a pointer passed on the stack, which the callee stores through
+    "    push    {r0, lr}\n    sub     sp, #8\n    str     r1, [sp]\n    bl      starg\n    add     sp, #8\n    \
+     pop     {r0, pc}\n",
+    // 3: a pointer loaded from a global after a call
+    "    push    {r0, r4, r5, lr}\n    mov     r4, r1\n    mov     r5, r2\n    bl      getp\n    ldr     r3, [r4]\n    \
+     str     r5, [r3]\n    pop     {r0, r4, r5, pc}\n",
+];
+
+/// (what `mult` is instead): each stores through the word on top of its caller's stack (an
+/// argument passed there), itself or in a callee; a word like one passed in a register where
+/// the caller stored it, and a word of unknown stack contents where it did not.
+const STACK_ARGUMENTS: &[&str] = &[
+    "    push    {r0}\n    ldr     r3, [sp, #4]\n    str     r2, [r3]\n    pop     {r0}\n    bx      lr\n",
+    // the callee's callee reads it, two jumps away
+    "    b       starg2\n",
+    // and with a frame of its own in between
+    "    push    {r0, r4, r5, lr}\n    ldr     r4, [sp, #16]\n    mov     r5, r2\n    bl      leaf\n    str     r5, [r4]\n    \
+     pop     {r0, r4, r5, pc}\n",
+];
+
+/// `modmult` storing `res` in the first word of `product`, the word on top of its stack
+/// when it calls `mult`.
+fn stack_argument(mult: &str, stored: bool) -> Report {
+    let (mut caller, mut text) = (STACK_LOOP_CALLER.to_string(), STACK_LOOP_SOURCE.to_string());
+    if stored {
+        let at = "    sub     sp, #68\n";
+        assert!(caller.contains(at));
+        caller = caller.replacen(at, &format!("{at}    str     r0, [sp]\n"), 1);
+        let at = "    uint32_t product[16];\n";
+        assert!(text.contains(at));
+        text = text.replacen(at, &format!("{at}    product[0] = (uint32_t)res;\n"), 1);
+    }
+    let image = build(
+        &format!("{STACK_LOOP_LEAF}{CROSS_HELPERS}{caller}{mult}    .size mult, .-mult\n"),
+        "s",
+        &[],
+    );
+    check_with(&image, &text)
+}
+
+#[test]
+fn a_word_of_the_callers_frame_is_an_argument_only_where_the_caller_stored_it() {
+    if !have_gcc() {
+        return;
+    }
+    let mut bad = Vec::new();
+    for (i, mult) in STACK_ARGUMENTS.iter().enumerate() {
+        let r = stack_argument(mult, true);
+        if *status(&r, "modmult") != Status::Proved {
+            bad.push(format!("{i}, stored: modmult must be proved\n{}", describe(&r)));
+        }
+        let r = stack_argument(mult, false);
+        if !matches!(status(&r, "modmult"), Status::Mismatch(..)) {
+            bad.push(format!("{i}, not stored: modmult must be a mismatch\n{}", describe(&r)));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn stores_through_what_a_callee_returns_or_is_passed_are_still_kept() {
+    if !have_gcc() {
+        return;
+    }
+    let mut bad = Vec::new();
+    for (i, mult) in CROSS_CALL_CONTROLS.iter().enumerate() {
+        let r = cross(mult);
+        if *status(&r, "modmult") != Status::Proved {
+            bad.push(format!("control {i}\n{}", describe(&r)));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A local array passed to a callee by address: the callee may store anywhere in the frame
+/// for all its code is known to the analysis of the caller, so nothing is kept (no bound of
+/// the object is assumed).
+#[test]
+fn a_frame_address_handed_to_a_callee_keeps_nothing() {
+    if !have_gcc() {
+        return;
+    }
+    let r = cross(
+        "    push    {r0, lr}\n    sub     sp, #16\n    mov     r0, sp\n    bl      leaf\n    add     sp, #16\n    \
+         pop     {r0, pc}\n",
+    );
+    assert!(
+        matches!(status(&r, "modmult"), Status::Mismatch(..)),
+        "{}",
+        describe(&r)
+    );
 }

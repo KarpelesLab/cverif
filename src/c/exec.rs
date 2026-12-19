@@ -189,7 +189,7 @@ pub struct CEnv<'a> {
 }
 
 /// The results of `verify::code_keeps` for one image (see `CEnv::keeps`).
-pub(crate) type KeepsMemo = std::sync::Arc<std::sync::Mutex<HashMap<(u32, u32, bool), u16>>>;
+pub(crate) type KeepsMemo = std::sync::Arc<std::sync::Mutex<HashMap<(u32, u32, bool), crate::verify::Kept>>>;
 
 /// The outcomes of proving routines of one image against division contracts (see
 /// `CEnv::dividers`).
