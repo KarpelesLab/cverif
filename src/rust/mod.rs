@@ -1544,7 +1544,19 @@ pub(crate) fn parse_unit(
             return Err(format!("ambiguous Rust module '{}'", source.module));
         }
     }
+    let declared = krate.name.clone();
+    if let Some(instance) = &opts.instance {
+        krate.name.clone_from(instance);
+    }
     items(&mut krate, "", Cursor::new(&tokens[0], ids[0]), 0)?;
+    if let Some(instance) = &opts.instance {
+        // Only #![crate_name] changes the name, to the one the build gave.
+        if krate.name != *instance && krate.name != declared {
+            return Err("configured crate name differs from #![crate_name]".into());
+        }
+        krate.name.clone_from(instance);
+        prog.rust_instances.insert(instance.clone(), declared);
+    }
     if opts.reexport_only
         && krate.decls.iter().any(|d| {
             let mut head = d.head;
@@ -1561,7 +1573,7 @@ pub(crate) fn parse_unit(
         .finish_imports(&macro_calls.exported, &macro_calls.private)?;
     macro_calls.validate(&krate.names)?;
     krate.names.reexport_macros(&exports, &mut macros)?;
-    if opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
+    if opts.instance.is_none() && opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
         return Err("configured crate name differs from #![crate_name]".into());
     }
     let anonymous = bounds::anonymous_names(&krate.decls);

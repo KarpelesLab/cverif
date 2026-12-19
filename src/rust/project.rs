@@ -23,6 +23,13 @@ impl Target {
             .iter()
             .map(|(name, path)| (name.as_str(), path.as_path()))
     }
+
+    /// The name the items of this crate go by in the results where the
+    /// build links several packages under its crate name (two versions
+    /// of one library): the crate name, then the version or a number.
+    pub fn instance(&self) -> Option<&str> {
+        self.options.instance.as_deref()
+    }
 }
 
 impl Json {

@@ -1089,9 +1089,14 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         let name = opts.crate_name.as_deref().unwrap_or_default();
         let flags = opts.cfg.iter().cloned().collect::<Vec<_>>().join(", ");
         let checks = if opts.overflow_checks { "on" } else { "off" };
+        // (One of several packages of that crate name: its items go by a name of their own.)
+        let named = target.instance().map_or(String::new(), |i| format!(", named {i}"));
         report.source_assumptions.push((
             format!("Cargo {name}"),
-            format!("{} with cfg [{flags}], overflow-checks={checks}", target.path.display()),
+            format!(
+                "{} with cfg [{flags}], overflow-checks={checks}{named}",
+                target.path.display()
+            ),
         ));
         for (dependency, path) in target.dependencies() {
             report.source_assumptions.push((

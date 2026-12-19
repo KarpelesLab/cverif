@@ -46,11 +46,13 @@ fn only_links_compiled_libraries_in_the_resolved_graph() {
     // No metadata or manifest means no edges. Neither the crate name
     // nor the order of the artifacts implies visibility.
     assert_eq!(parse(&stream, &Default::default(), Some("sensor")).unwrap().len(), 1);
+    // Another package of the library's name that no edge reaches is not
+    // linked in: the one the graph names is selected, under its own name.
     let other = artifact(&dir.join("other.rs"), "math@2", "actual_math", "rlib");
-    assert!(
-        select(&format!("{stream}\n{other}"), GRAPH)
-            .unwrap_err()
-            .contains("ambiguous Cargo library")
+    let targets = select(&format!("{stream}\n{other}"), GRAPH).unwrap();
+    assert_eq!(
+        targets.iter().map(|t| (&t.path, t.instance())).collect::<Vec<_>>(),
+        [(&helper, None), (&root, None)]
     );
     let duplicate = GRAPH
         .replace("tools", "math")
@@ -70,6 +72,80 @@ fn only_links_compiled_libraries_in_the_resolved_graph() {
         r#""math@1","deps":[{"name":"math","pkg":"math@1","dep_kinds":[{"kind":null}]}]"#,
     );
     assert!(select(&stream, &cycle).unwrap_err().contains("cyclic Cargo"));
+}
+
+/// Two packages of one crate name, each reached through its own edge:
+/// every crate gets the root of the package its edge names, and the two
+/// go by different names.
+#[test]
+fn two_packages_of_one_crate_name_resolve_by_package() {
+    let dir = fixture("cargo-two-versions");
+    let (root, mid, one, two) = (
+        dir.join("app.rs"),
+        dir.join("mid.rs"),
+        dir.join("one.rs"),
+        dir.join("two.rs"),
+    );
+    let stream = [
+        artifact(&two, "dup@0.2.0", "dup", "lib"),
+        artifact(&root, "firmware", "app", "staticlib"),
+        artifact(&mid, "mid", "mid", "lib"),
+        artifact(&one, "dup@0.1.0", "dup", "lib"),
+    ]
+    .join("\n");
+    let graph = |packages: &str| {
+        format!(
+            r#"{{"packages":[{packages}],"resolve":{{"nodes":[
+            {{"id":"firmware","deps":[
+                {{"name":"old","pkg":"dup@0.1.0","dep_kinds":[{{"kind":null}}]}},
+                {{"name":"dup","pkg":"dup@0.2.0","dep_kinds":[{{"kind":null}}]}},
+                {{"name":"mid","pkg":"mid","dep_kinds":[{{"kind":null}}]}}
+            ]}},
+            {{"id":"mid","deps":[{{"name":"dup","pkg":"dup@0.1.0","dep_kinds":[{{"kind":null}}]}}]}},
+            {{"id":"dup@0.1.0","deps":[]}},
+            {{"id":"dup@0.2.0","deps":[]}}
+        ]}}}}"#
+        )
+    };
+    let select = |graph: &str, only| parse_with_metadata(&stream, Some(graph), &Default::default(), Some(only));
+    let versions = r#"{"id":"dup@0.1.0","version":"0.1.0"},{"id":"dup@0.2.0","version":"0.2.0-rc.1"}"#;
+    let targets = select(&graph(versions), "app").unwrap();
+    let find = |path: &Path| targets.iter().find(|t| t.path == path).unwrap();
+    assert_eq!(find(&one).instance(), Some("dup_v0_1_0"));
+    assert_eq!(find(&two).instance(), Some("dup_v0_2_0_rc_1"));
+    assert_eq!(find(&root).instance(), None);
+    assert_eq!(
+        find(&root).dependencies().collect::<Vec<_>>(),
+        [("dup", two.as_path()), ("mid", mid.as_path()), ("old", one.as_path())]
+    );
+    // The same alias is another package in another crate.
+    assert_eq!(find(&mid).dependencies().collect::<Vec<_>>(), [("dup", one.as_path())]);
+    // No version, or one version twice: the order of the package IDs.
+    for packages in [
+        "",
+        r#"{"id":"dup@0.1.0","version":"1.0.0"},{"id":"dup@0.2.0","version":"1.0.0"}"#,
+    ] {
+        let targets = select(&graph(packages), "app").unwrap();
+        let find = |path: &Path| targets.iter().find(|t| t.path == path).unwrap();
+        assert_eq!(find(&one).instance(), Some("dup_p1"));
+        assert_eq!(find(&two).instance(), Some("dup_p2"));
+    }
+    // Only one of them is linked into this crate: nothing to tell apart.
+    let targets = select(&graph(versions), "mid").unwrap();
+    assert_eq!(
+        targets.iter().map(|t| (&t.path, t.instance())).collect::<Vec<_>>(),
+        [(&one, None), (&mid, None)]
+    );
+    // The name does not say which package a selection means.
+    assert!(
+        select(&graph(versions), "dup")
+            .unwrap_err()
+            .contains("ambiguous Cargo library 'dup' from multiple packages")
+    );
+    // A name given to one of them is no other crate's name.
+    let taken = format!("{stream}\n{}", artifact(&dir.join("x.rs"), "x", "dup_v0_1_0", "lib"));
+    let err = parse_with_metadata(&taken, Some(&graph(versions)), &Default::default(), Some("app")).unwrap_err();
+    assert!(err.contains("ambiguous Cargo library 'dup'"), "{err}");
 }
 
 #[test]
@@ -825,6 +901,230 @@ fn cargo_thumb_workspace_detects_a_changed_renamed_dependency() {
     fs::write(&child, body.replace("wrapping_add(1)", "wrapping_add(4)")).unwrap();
     for metadata in [false, true] {
         check(metadata, "MISMATCH");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A build that links two packages of one crate name (#198): each
+/// function of either is verified against its own package's source, and
+/// the callers against the package each call names.
+#[test]
+fn cargo_thumb_build_links_two_packages_of_one_crate_name() {
+    use std::{fs, process::Command};
+    let target = "thumbv7em-none-eabi";
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
+        eprintln!("skipping two packages of one crate name: install the {target} target");
+        return;
+    }
+    let linker = "arm-none-eabi-ld";
+    if !Command::new(linker)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("skipping two packages of one crate name: {linker} is not installed");
+        return;
+    }
+    let dir = fixture(&format!("cargo-two-versions-{}", std::process::id()));
+    let (app, old, new) = (dir.join("app"), dir.join("dup1"), dir.join("dup2"));
+    for path in [&app, &old, &new] {
+        fs::create_dir_all(path.join("src")).unwrap();
+    }
+    fs::write(
+        app.join("Cargo.toml"),
+        r#"[package]
+        name = "app"
+        version = "0.1.0"
+        edition = "2021"
+        [lib]
+        crate-type = ["staticlib"]
+        [dependencies]
+        dup1 = { package = "dup", path = "../dup1" }
+        dup2 = { package = "dup", path = "../dup2" }
+        [profile.release]
+        panic = "abort"
+        [workspace]
+    "#,
+    )
+    .unwrap();
+    for (path, version) in [(&old, "0.1.0"), (&new, "0.2.0")] {
+        fs::write(
+            path.join("Cargo.toml"),
+            format!("[package]\nname = \"dup\"\nversion = \"{version}\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+    }
+    let root = app.join("src/lib.rs");
+    let main = r#"#![no_std]
+        #[panic_handler] fn p(_: &core::panic::PanicInfo) -> ! { loop {} }
+        #[no_mangle] pub extern "C" fn app_g(x: u32) -> u32 { dup1::f(x).wrapping_sub(dup2::f(x)) }
+        #[no_mangle] pub extern "C" fn app_h(x: u32) -> u32 { dup1::same(x).wrapping_sub(dup2::same(x) >> 1) }
+        #[no_mangle] pub extern "C" fn app_k(x: u32) -> u32 { dup1::only(x) }
+        #[no_mangle] pub extern "C" fn app_t(x: usize) -> u32 { dup1::t(x).wrapping_sub(dup2::t(x)) }
+    "#;
+    // The two differ in `f` and in the table; `same` is the same in both.
+    let first = r#"#![no_std]
+        #[inline(never)] pub fn f(x: u32) -> u32 { x.wrapping_mul(3).wrapping_add(1) }
+        #[inline(never)] pub fn same(x: u32) -> u32 { (x ^ 0x55).wrapping_mul(x) }
+        #[inline(never)] pub fn only(x: u32) -> u32 { f(x) | 9 }
+        pub static T: [u32; 4] = [1, 2, 3, 4];
+        #[inline(never)] pub fn t(i: usize) -> u32 { T[i & 3] }
+    "#;
+    let second = r#"#![no_std]
+        #[inline(never)] pub fn f(x: u32) -> u32 { x.wrapping_mul(5).wrapping_sub(7) }
+        #[inline(never)] pub fn same(x: u32) -> u32 { (x ^ 0x55).wrapping_mul(x) }
+        pub static T: [u32; 4] = [9, 8, 7, 6];
+        #[inline(never)] pub fn t(i: usize) -> u32 { T[i & 3] }
+    "#;
+    let (one, two) = (old.join("src/lib.rs"), new.join("src/lib.rs"));
+    fs::write(&root, main).unwrap();
+    fs::write(&one, first).unwrap();
+    fs::write(&two, second).unwrap();
+    let build = dir.join("target");
+    let cargo = |args: &[&str], file: &str| {
+        let out = Command::new(env!("CARGO"))
+            .current_dir(&app)
+            .env("CARGO_TARGET_DIR", &build)
+            .env_remove("RUSTFLAGS")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let file = dir.join(file);
+        fs::write(&file, out.stdout).unwrap();
+        file
+    };
+    let messages = cargo(
+        &[
+            "build",
+            "--offline",
+            "--release",
+            "--message-format=json",
+            "--target",
+            target,
+        ],
+        "build.jsonl",
+    );
+    let graph = cargo(
+        &[
+            "metadata",
+            "--offline",
+            "--format-version=1",
+            "--filter-platform",
+            target,
+        ],
+        "metadata.json",
+    );
+    let image = dir.join("app.elf");
+    let link = Command::new(linker)
+        .args([
+            "-e", "app_g", "-u", "app_g", "-u", "app_h", "-u", "app_k", "-u", "app_t",
+        ])
+        .arg("--gc-sections")
+        .arg(build.join(target).join("release/libapp.a"))
+        .arg("-o")
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let run = |metadata: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cverif"));
+        cmd.arg(&image)
+            .arg("--cargo-messages")
+            .arg(&messages)
+            .args(["--cargo-crate", "app"]);
+        if metadata {
+            cmd.arg("--cargo-metadata").arg(&graph);
+        }
+        let out = cmd.output().unwrap();
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let has = |text: &str, verdict: &str, name: &str| {
+        text.lines()
+            .any(|l| l.starts_with(verdict) && l.split_whitespace().nth(1) == Some(name))
+    };
+    let callers = ["app_g", "app_h", "app_k", "app_t"];
+    for (metadata, a, b) in [(true, "dup_v0_1_0", "dup_v0_2_0"), (false, "dup_p1", "dup_p2")] {
+        let text = run(metadata);
+        for name in callers {
+            assert!(has(&text, "PROVED", name), "{name}: {text}");
+        }
+        for name in ["f", "same", "t"] {
+            for krate in [a, b] {
+                assert!(
+                    has(&text, "PROVED", &format!("{krate}::{name}")),
+                    "{krate}::{name}: {text}"
+                );
+            }
+        }
+        assert!(has(&text, "PROVED", &format!("{a}::only")), "{text}");
+        assert!(text.contains("no difference found"), "{text}");
+        assert!(
+            text.contains(&format!("named {a}")) && text.contains(&format!("named {b}")),
+            "{text}"
+        );
+    }
+    let (f1, f2) = ("x.wrapping_mul(3).wrapping_add(1)", "x.wrapping_mul(5).wrapping_sub(7)");
+    // The source has the two functions the other way round: each still
+    // is code of the image, and no caller calls what its source calls.
+    fs::write(&one, first.replace(f1, f2)).unwrap();
+    fs::write(&two, second.replace(f2, f1)).unwrap();
+    for metadata in [true, false] {
+        let text = run(metadata);
+        assert!(has(&text, "MISMATCH", "app_g"), "{text}");
+        assert!(
+            has(&text, "MISMATCH", "dup_v0_1_0::only") || has(&text, "MISMATCH", "dup_p1::only"),
+            "{text}"
+        );
+        assert!(
+            has(&text, "PROVED", "app_h") && !text.contains("no difference found"),
+            "{text}"
+        );
+    }
+    // One of the two differs from the image: it is the other's code for
+    // neither address, and its callers are not proved.
+    fs::write(&one, first).unwrap();
+    fs::write(&two, second.replace("wrapping_sub(7)", "wrapping_sub(8)")).unwrap();
+    let text = run(true);
+    assert!(has(&text, "PROVED", "dup_v0_1_0::f"), "{text}");
+    assert!(!has(&text, "PROVED", "dup_v0_2_0::f"), "{text}");
+    assert!(
+        has(&text, "MISMATCH", "app_g") && has(&text, "PROVED", "app_k"),
+        "{text}"
+    );
+    // So does a table: the functions that read the two are told apart by it.
+    fs::write(&two, second.replace("[9, 8, 7, 6]", "[9, 8, 7, 5]")).unwrap();
+    let text = run(true);
+    assert!(has(&text, "PROVED", "dup_v0_1_0::t"), "{text}");
+    assert!(!has(&text, "PROVED", "dup_v0_2_0::t"), "{text}");
+    assert!(
+        has(&text, "MISMATCH", "app_t") && has(&text, "PROVED", "app_g"),
+        "{text}"
+    );
+    // The caller names the packages the other way round.
+    fs::write(&two, second).unwrap();
+    fs::write(
+        &root,
+        main.replace(
+            "dup1::f(x).wrapping_sub(dup2::f(x))",
+            "dup2::f(x).wrapping_sub(dup1::f(x))",
+        ),
+    )
+    .unwrap();
+    for metadata in [true, false] {
+        let text = run(metadata);
+        assert!(
+            has(&text, "MISMATCH", "app_g") && has(&text, "PROVED", "app_t"),
+            "{text}"
+        );
     }
     fs::remove_dir_all(dir).unwrap();
 }

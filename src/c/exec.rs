@@ -652,7 +652,13 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             continue;
         }
         if prog.rust.get(&(i as u32)).is_some_and(|r| r.mangled) {
-            out.funcs.push(rust.get(&*f.name).copied().flatten());
+            // (Several crates of one name define this path, and the image has it at these
+            // addresses: which is this function is found by proof, like a static function's
+            // address among the symbols of its name.)
+            if let Some(candidates) = rust.candidates.get(&*f.name) {
+                out.ambiguous.push((i as u32, candidates.clone()));
+            }
+            out.funcs.push(rust.addr.get(&*f.name).copied().flatten());
             continue;
         }
         let unit = prog.func_unit.get(i).copied().unwrap_or(0) as usize;

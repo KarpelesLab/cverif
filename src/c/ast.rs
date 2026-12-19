@@ -907,6 +907,9 @@ pub struct Program {
     pub(crate) rust_data_enums: std::collections::BTreeMap<TypeId, crate::rust::variant::Layout>,
     /// Source static definitions for which the initial value could not be read.
     pub(crate) rust_unverified_statics: Vec<String>,
+    /// Rust crates that share their name with another crate of the build: the name
+    /// their items go by here, and the crate name their symbols have.
+    pub(crate) rust_instances: std::collections::BTreeMap<String, String>,
     /// Static objects with a Rust-mangled symbol (crate and module path).
     pub(crate) rust_statics: std::collections::BTreeSet<u32>,
     /// Explicit primitive slice and str parameters by Rust function id.

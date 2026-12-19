@@ -182,10 +182,38 @@ cverif reads these files without running Cargo. It matches normal
 dependencies by package ID and uses Cargo's resolved names, including
 renames and inherited workspace dependencies. Calls can use direct paths,
 `use` aliases and re-exports of ordinary functions. The report lists the
-source root chosen for each dependency. Multiple versions of a selected
-library with the same crate name are ambiguous unless one provides the
-code and the others only re-export a same-named Cargo dependency. A
-direct `--cargo-crate` selection must still name an unambiguous version.
+source root chosen for each dependency.
+
+A build can link several packages under one crate name: two versions of a
+library (`hex_conservative` 0.1 and 0.2 under the `bitcoin` crates), or two
+packages of one name under different renames. Each dependency edge names
+its package, so every crate reaches the right one through its own alias.
+In the results the items of each such package go by a name of their own:
+the crate name followed by `_v` and the version where `--cargo-metadata`
+gives a different version for each (`dup_v0_1_0::f`, `dup_v0_2_0::f`), by
+`_p1`, `_p2`, ... in the order of the package IDs otherwise. The report
+lists that name with the crate's source root.
+
+The symbols of such crates spell the same path (`dup::f` twice), and
+nothing recorded by the build says which symbol belongs to which package.
+cverif does not choose by the spelling or the order: every address the
+image has for the path is a candidate for each package's function, and a
+function is placed at the address where its code proves to be it. The
+function is then verified there in full, and a call is the call the
+source makes only if it reaches the address of that package's function.
+A function that fits no candidate has no verdict and its callers do not
+prove. Where two versions define a function identically, either address
+may be taken for either: both prove, and so does a caller of either. A
+path that only one of the packages defines is bound like any other. A
+static of a path both define is not placed by its symbol: code that
+reads a constant one is still compared by the values at the address the
+binary reads.
+
+A package that only re-exports a same-named Cargo dependency (the
+compatibility release `nb` 0.1 forwards to `nb` 1) keeps the plain name;
+it may hold nothing but `extern crate` and re-exports. A direct
+`--cargo-crate` selection must still name a crate that only one package
+has.
 
 `use my_math::*` and `use my_math::prelude::*` can import public names
 from a resolved dependency. A dependency glob requires a known set of

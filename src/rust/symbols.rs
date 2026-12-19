@@ -951,13 +951,25 @@ pub(crate) fn panic_import(symbol: &str) -> bool {
     }
 }
 
-pub(crate) fn roots(prog: &Program, image: &Image) -> HashMap<String, Option<u32>> {
+/// Where the image has the Rust functions and statics of the source.
+#[derive(Default)]
+pub(crate) struct Bound {
+    /// By source name: the one address its path has in the image, if it
+    /// has exactly one and no other source item claims the path.
+    pub addr: HashMap<String, Option<u32>>,
+    /// By source name: the addresses its path has in the image where
+    /// several crates of one name (two versions of a library) each
+    /// define the path. The path does not say which is which.
+    pub candidates: HashMap<String, Vec<u32>>,
+}
+
+pub(crate) fn roots(prog: &Program, image: &Image) -> Bound {
     let functions = prog
         .rust
         .iter()
         .filter(|(_, a)| a.mangled)
         .map(|(&id, a)| (&*prog.funcs[id as usize].name, a.method));
-    bind(image, functions, true)
+    bind(prog, image, functions, true)
 }
 
 pub(crate) fn objects(prog: &Program, image: &Image) -> HashMap<String, Option<u32>> {
@@ -965,45 +977,178 @@ pub(crate) fn objects(prog: &Program, image: &Image) -> HashMap<String, Option<u
         .rust_statics
         .iter()
         .map(|&id| (&*prog.globals[id as usize].name, false));
-    bind(image, statics, false)
+    bind(prog, image, statics, false).addr
+}
+
+/// The path a symbol spells for a source name. A crate that shares its
+/// name with another goes by a name of its own in the source
+/// (`Program::rust_instances`) and by the shared name in the symbols.
+/// Only the root of a path is a crate: the start of the name, or of a
+/// path inside it (an interface, a generic argument).
+fn symbol_path<'a>(prog: &Program, name: &'a str) -> std::borrow::Cow<'a, str> {
+    if prog.rust_instances.is_empty() {
+        return name.into();
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = name.as_bytes();
+    let mut out = String::with_capacity(name.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if !word(bytes[i]) {
+            let next = name[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&name[i..i + next]);
+            i += next;
+            continue;
+        }
+        let end = i + bytes[i..].iter().take_while(|&&b| word(b)).count();
+        let root = !name[..i].ends_with("::") && name[end..].starts_with("::");
+        match prog.rust_instances.get(&name[i..end]) {
+            Some(shared) if root => out.push_str(shared),
+            _ => out.push_str(&name[i..end]),
+        }
+        i = end;
+    }
+    out.into()
 }
 
 /// More than one address for a path (e.g. two crate versions) is
-/// ambiguous. Leave it unbound instead of choosing by order or by behaviour.
-fn bind<'a>(image: &Image, source: impl Iterator<Item = (&'a str, bool)>, code: bool) -> HashMap<String, Option<u32>> {
-    let mut map = HashMap::new();
-    let mut names = HashMap::new();
+/// ambiguous. Leave it unbound instead of choosing by order or by
+/// behaviour, unless the source has that many crates of the name as
+/// well: then every address is a candidate for each of them, and the
+/// proof of the code against the source decides (`Bound::candidates`).
+fn bind<'a>(prog: &Program, image: &Image, source: impl Iterator<Item = (&'a str, bool)>, code: bool) -> Bound {
+    let mut bound = Bound::default();
+    // By the path of the symbols: the source items of that path.
+    let mut paths: HashMap<String, Vec<(&str, bool)>> = HashMap::new();
     for (name, method) in source {
-        if names.insert(name, method).is_some() {
-            // Two source files claim the same module path.
-            map.insert(name.to_string(), None);
-        }
+        paths
+            .entry(symbol_path(prog, name).into_owned())
+            .or_default()
+            .push((name, method));
     }
-    if names.is_empty() {
-        return map;
+    if paths.is_empty() {
+        return bound;
     }
+    let mut found: HashMap<&str, Vec<(u32, Option<bool>)>> = HashMap::new();
     for s in &image.symbols {
         if (s.kind == SymKind::Func) == code
-            && let Some((name, method)) = decode(&s.name)
+            && let Some((path, method)) = decode(&s.name)
+            && let Some((path, _)) = paths.get_key_value(path.as_str())
         {
-            let Some(&expected_method) = names.get(name.as_str()) else {
-                continue;
-            };
-            if method.is_some_and(|m| m != expected_method) {
-                continue;
-            }
-            let slot = map.entry(name).or_insert(Some(s.addr));
-            if *slot != Some(s.addr) {
-                *slot = None;
+            let at = found.entry(path).or_default();
+            if !at.contains(&(s.addr, method)) {
+                at.push((s.addr, method));
             }
         }
     }
-    map
+    for (path, items) in &paths {
+        let addrs = |method: bool| -> Vec<u32> {
+            let mut addrs: Vec<u32> = found
+                .get(path.as_str())
+                .into_iter()
+                .flatten()
+                .filter(|(_, m)| m.is_none_or(|m| m == method))
+                .map(|&(addr, _)| addr)
+                .collect();
+            addrs.sort_unstable();
+            addrs.dedup();
+            addrs
+        };
+        // Each of the items is of another crate that shares its name: the
+        // spelling of the source names differs, that of the path does not.
+        let mut names: Vec<&str> = items.iter().map(|&(name, _)| name).collect();
+        names.sort_unstable();
+        names.dedup();
+        let instances = items.len() > 1 && names.len() == items.len() && names.iter().all(|n| n != path);
+        for &(name, method) in items {
+            let addrs = addrs(method);
+            if items.len() == 1 {
+                if let [addr] = addrs[..] {
+                    bound.addr.insert(name.to_string(), Some(addr));
+                } else if !addrs.is_empty() {
+                    bound.addr.insert(name.to_string(), None);
+                }
+                continue;
+            }
+            // Two source files claim the same module path.
+            bound.addr.insert(name.to_string(), None);
+            if instances && code && !addrs.is_empty() {
+                bound.candidates.insert(name.to_string(), addrs);
+            }
+        }
+    }
+    bound
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_root_of_a_path_is_a_crate_that_shares_its_name() {
+        let mut prog = Program::default();
+        assert_eq!(symbol_path(&prog, "dup_v1::f"), "dup_v1::f");
+        prog.rust_instances.insert("dup_v1".into(), "dup".into());
+        for (name, path) in [
+            ("dup_v1::f", "dup::f"),
+            ("dup_v1::dup_v1::f", "dup::dup_v1::f"),
+            ("app::dup_v1::f", "app::dup_v1::f"),
+            ("xdup_v1::f", "xdup_v1::f"),
+            ("dup_v1x::f", "dup_v1x::f"),
+            ("dup_v1", "dup_v1"),
+            ("app::<P as dup_v1::T>::m", "app::<P as dup::T>::m"),
+            ("app::f::<dup_v1::P,&dup_v1::Q>", "app::f::<dup::P,&dup::Q>"),
+            (
+                "dup_v1::<m::P as core::ops::Add>::add",
+                "dup::<m::P as core::ops::Add>::add",
+            ),
+        ] {
+            assert_eq!(symbol_path(&prog, name), path);
+        }
+    }
+
+    /// Two crates of one name: an address is bound where the path has one
+    /// claimant, and is a candidate for each where it has two.
+    #[test]
+    fn crates_that_share_a_name_get_candidates_not_addresses() {
+        let symbols = "00001000 T _RNvCsdHQNmtalmaB_3dup1f\n00001010 T _RNvCsj0FJUSRGMTh_3dup1f\n\
+                       00001020 T _RNvCsdHQNmtalmaB_3dup4only\n00001030 T _ZN3app1g17h0123456789abcdefE\n\
+                       00001040 T _ZN3app1g17hfedcba9876543210E\n";
+        let image = Image::from_raw(&[0; 4], 0x1000, symbols).unwrap();
+        let mut prog = Program::default();
+        prog.rust_instances.insert("dup_p1".into(), "dup".into());
+        prog.rust_instances.insert("dup_p2".into(), "dup".into());
+        let source = ["dup_p1::f", "dup_p2::f", "dup_p1::only", "dup_p2::gone", "app::g"];
+        let bound = bind(&prog, &image, source.iter().map(|&n| (n, false)), true);
+        assert_eq!(bound.candidates.len(), 2);
+        assert_eq!(bound.candidates["dup_p1::f"], [0x1000, 0x1010]);
+        assert_eq!(bound.candidates["dup_p2::f"], [0x1000, 0x1010]);
+        assert_eq!(bound.addr["dup_p1::f"], None);
+        assert_eq!(bound.addr["dup_p1::only"], Some(0x1020));
+        assert!(!bound.addr.contains_key("dup_p2::gone"));
+        // One source function and two addresses: nothing says which.
+        assert_eq!(bound.addr["app::g"], None);
+        // The same name twice in the source is not two crates.
+        let twice = bind(
+            &prog,
+            &image,
+            [("dup_p1::f", false), ("dup_p1::f", false)].into_iter(),
+            true,
+        );
+        assert!(twice.candidates.is_empty());
+        assert_eq!(twice.addr["dup_p1::f"], None);
+        // A crate of the plain name next to one that shares it is not told apart.
+        let plain = bind(
+            &prog,
+            &image,
+            [("dup_p1::f", false), ("dup::f", false)].into_iter(),
+            true,
+        );
+        assert!(plain.candidates.is_empty());
+        // Statics are not placed by proof.
+        let data = bind(&prog, &image, source.iter().map(|&n| (n, false)), false);
+        assert!(data.candidates.is_empty() && data.addr.values().all(Option::is_none));
+    }
 
     #[test]
     fn operator_symbols_check_the_exact_trait_rhs_and_method() {

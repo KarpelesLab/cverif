@@ -38,8 +38,20 @@ fn insert(edges: &mut Edges, name: &str, package: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn metadata(text: &str) -> Result<BTreeMap<String, Edges>, String> {
+/// The resolved edges of each package, and the version the metadata
+/// records for a package (a label only, never an identity).
+type Metadata = (BTreeMap<String, Edges>, BTreeMap<String, String>);
+
+fn metadata(text: &str) -> Result<Metadata, String> {
     let json = crate::json::parse(text)?;
+    let mut versions = BTreeMap::new();
+    if let Some(Json::Arr(packages)) = json.optional("packages")? {
+        for package in packages {
+            if let (Ok(id), Ok(version)) = (package.string("id"), package.string("version")) {
+                versions.insert(id.to_owned(), version.to_owned());
+            }
+        }
+    }
     let mut graph = BTreeMap::new();
     for node in json.field("resolve")?.array("nodes")? {
         let id = node.string("id")?;
@@ -61,7 +73,7 @@ fn metadata(text: &str) -> Result<BTreeMap<String, Edges>, String> {
             return Err(format!("duplicate Cargo metadata node '{id}'"));
         }
     }
-    Ok(graph)
+    Ok((graph, versions))
 }
 
 fn literal(value: &str) -> Option<&str> {
@@ -166,7 +178,8 @@ pub(super) fn resolve(
     text: Option<&str>,
     only: Option<&str>,
 ) -> Result<Vec<Target>, String> {
-    let graph = text.map(metadata).transpose()?;
+    let (graph, versions) = text.map(metadata).transpose()?.unzip();
+    let versions = versions.unwrap_or_default();
     let mut libraries = BTreeMap::new();
     let mut manifests = BTreeMap::new();
     let mut names = BTreeSet::new();
@@ -186,12 +199,11 @@ pub(super) fn resolve(
         }
     }
     // A compatibility crate can re-export a newer version with the
-    // same library name (e.g. nb 0.1 forwards to nb 1). Only one package
-    // may contribute code for that name. Verify each forwarding crate's
-    // actual declarations after cfg selection and macro expansion.
+    // same library name (e.g. nb 0.1 forwards to nb 1). Verify each
+    // forwarding crate's actual declarations after cfg selection and
+    // macro expansion. Every other package of a shared name contributes
+    // code of its own and is one instance of that name.
     let mut forwarding = BTreeSet::new();
-    let mut providers = BTreeSet::new();
-    let mut conflicts = BTreeSet::new();
     for item in libraries.values().filter(|a| ambiguous.contains(a.name())) {
         if graph
             .as_ref()
@@ -201,8 +213,6 @@ pub(super) fn resolve(
             .is_some_and(|dep| dep.name() == item.name() && dep.package != item.package)
         {
             forwarding.insert(&item.package);
-        } else if !providers.insert(item.name()) {
-            conflicts.insert(item.name());
         }
     }
     let mut pending: Vec<_> = artifacts
@@ -213,13 +223,14 @@ pub(super) fn resolve(
         return Err("no matching Rust targets in Cargo messages".into());
     }
     let mut selected = BTreeMap::new();
+    let mut instances = BTreeMap::new();
     while let Some(item) = pending.pop() {
         if selected.contains_key(&item.target.path) {
             continue;
         }
-        if item.library
-            && (conflicts.contains(item.name()) || only == Some(item.name()) && ambiguous.contains(item.name()))
-        {
+        // The filter names a crate, and a name several packages share
+        // does not say which of them is meant.
+        if item.library && only == Some(item.name()) && ambiguous.contains(item.name()) {
             return Err(format!(
                 "ambiguous Cargo library '{}' from multiple packages",
                 item.name()
@@ -240,6 +251,12 @@ pub(super) fn resolve(
         }
         let mut target = item.target.clone();
         target.options.reexport_only = forwarding.contains(&item.package);
+        if item.library && !target.options.reexport_only && ambiguous.contains(item.name()) {
+            instances
+                .entry(item.name())
+                .or_insert_with(BTreeMap::new)
+                .insert(item.package.as_str(), target.path.clone());
+        }
         for (name, package) in edges {
             if let Some(&lib) = libraries.get(package.as_str()) {
                 target.options.dependencies.insert(name, lib.target.path.clone());
@@ -247,6 +264,44 @@ pub(super) fn resolve(
             }
         }
         selected.insert(target.path.clone(), target);
+    }
+    // Each edge above names a package, so a crate that reaches two
+    // packages of one library name reaches each through its own alias and
+    // crate root. The paths of their items would still read alike: give
+    // every selected instance a name of its own. Which of the image's
+    // symbols belong to which instance is not decided here (see
+    // `rust::symbols::bind`).
+    let taken: BTreeSet<String> = artifacts.values().map(|a| a.name().to_owned()).collect();
+    let mut labels = BTreeSet::new();
+    for (name, packages) in instances {
+        if packages.len() < 2 {
+            continue;
+        }
+        // The version tells the instances apart where the metadata has
+        // one for each and no two are alike; their order by package
+        // identifier does otherwise.
+        let known = packages
+            .keys()
+            .map(|id| versions.get(*id))
+            .collect::<Option<BTreeSet<_>>>();
+        let by_version = known.is_some_and(|v| v.len() == packages.len());
+        for (n, (package, path)) in packages.into_iter().enumerate() {
+            let label = if by_version {
+                let version: String = versions[package]
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                format!("{name}_v{version}")
+            } else {
+                format!("{name}_p{}", n + 1)
+            };
+            if taken.contains(&label) || !labels.insert(label.clone()) {
+                return Err(format!(
+                    "ambiguous Cargo library '{name}' from multiple packages: the name '{label}' for one of them is taken"
+                ));
+            }
+            selected.get_mut(&path).unwrap().options.instance = Some(label);
+        }
     }
     // Keep dependency order independent of both the source argument order
     // and the interleaving of Cargo's parallel compilation messages.
