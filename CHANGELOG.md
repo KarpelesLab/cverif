@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4](https://github.com/KarpelesLab/cverif/compare/v0.2.3...v0.2.4) - 2026-12-19
+
+### Added
+
+- *(cli)* --memory-limit, a limit on memory the run backs off under
+- *(mem)* count the bytes in allocations
+- *(cli)* give a function up when memory runs out, and write the report
+- *(c)* lay out structures as the unit's -fpack-struct says
+- *(asm)* give inline asm operands in floating-point registers a meaning
+
+### Documentation
+
+- *(limits)* what the results of a run say when a function was given up
+- say how the compiler of each unit is known
+- *(verify)* state what the analysis of kept registers assumes a routine is handed
+- *(how-it-works)* where a local whose address decides a branch is placed
+- *(verify)* say how a callee's loop may move the stack pointer
+
+### Fixed
+
+- *(cache)* keep no result the run decided, whatever its words
+- *(ct)* say that the timing of a marked function was not checked when its verification did not end
+- *(verify)* say what a placement given up leaves open, and claim no timing it did not check
+- *(verify)* leave nothing on its thread of a verification that unwinds
+- *(c)* answer for a sanitizer GCC lacks under the compiler the image names alone, and say so
+- *(c)* establish the compiler of each unit from the unit's own evidence
+- *(verify)* make the checks of callees and the other functions on one pool of workers
+- *(verify)* a word a callee hands back, or a caller hands over, may be a frame address
+- *(verify)* never verify more functions at once than -j under --timeout
+- *(c)* answer for a sanitizer GCC lacks only where GCC is known to have built the unit
+- *(c)* give the functions after an optimize pragma the stack protector it names
+- *(c)* read an optimize attribute that names the stack protector only
+- *(c)* tell an object of one pointer type from a store through another
+- *(verify)* read a RAM function's own literal pool, and name what code in RAM rests on
+- *(c)* let the binary leave out an output call that writes nothing
+- *(verify)* a word read from unknown stack contents may be a frame address
+- *(cache)* bump the format for the placement of locals that decide a branch
+- *(verify)* place a local whose address decides a branch where the binary's test has it
+- *(c)* keep an access through an unknown pointer off a local whose lifetime ended
+- *(c)* keep the unit's options after a pragma that names the stack protector only
+- *(fp)* fuse a product with a sum of another statement under -ffp-contract=fast
+- *(cache)* key cached results on the crates that share a name
+- *(c)* take puts, putchar and fwrite for the printf call the compiler replaced
+- *(rust)* verify a Cargo build that links two packages of one crate name
+- *(image)* read code and data from an allocated section whatever type ld gave it
+- *(asm)* compare a routine with the global definition, not a weak one of another file
+- *(asm)* a line that starts with # is a comment where GNU as reads one
+- *(c)* answer 0 for a sanitizer GCC does not have in a unit GCC built
+- *(c)* lay out structures under #pragma pack as the compilers do
+- *(verify)* keep a register saved around a loop that pushes and pops
+
+### Performance
+
+- *(c)* hold the tokens of the units in runs they share
+
+### Testing
+
+- *(asm)* take the compiler away from the image, not from the options, where a header needs it
+- *(verify)* give functions up at many points of a run, and compare the others
+- *(c)* keep the memory of many units with one device header bounded
+- *(verify)* branches decided by the address of a local, and their mutants
+- *(c)* build the pack mutant whatever line ends the checkout has
+
 ## [0.2.3](https://github.com/KarpelesLab/cverif/compare/v0.2.2...v0.2.3) - 2026-12-18
 
 ### Added
