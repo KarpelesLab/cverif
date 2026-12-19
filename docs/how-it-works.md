@@ -1795,9 +1795,53 @@ slot a register is saved in, so a routine that stores through an address
 computed from such a word keeps nothing, with or without a loop, and nor does
 one that hands such a word to a callee in a register, or leaves it in world
 memory at a loop head or a call (where it would be loaded back as a word of
-world memory), or branches on it before a loop head or a call. A store through a pointer argument, also one passed on the
-stack, or through a pointer loaded from world memory is a store elsewhere, as
-before. The analysis follows
+world memory), or branches on it before a loop head or a call. An address of
+the frame is as unknown as such a word: a routine that branches on one before
+a loop head or a call (a loop that tests the stack pointer bit by bit builds a
+frame address out of constants) keeps nothing either.
+
+The same is followed across a call. What a callee hands back may be such a
+word: a routine that returns with an address of its frame or a word of unknown
+stack contents in a register it does not keep, in the flags or in world
+memory, or that returns constants chosen by a branch on one, is noted to, and
+the routine that called it takes what it finds there for an arbitrary word (a
+store through `r0` after a call to a routine that returns `sp`, or reads its
+result from stack it never stored to, keeps nothing; so does a store through a
+pointer loaded from a global after a call to a routine that left such a word in
+memory). A callee that stores at or above its entry stack pointer, or lets
+the stack pointer rise past words there, may change its caller's frame: a
+register the caller restores from such a word is not kept. A callee whose code
+could not be analysed, or that keeps no register, may store anywhere (through
+a word of unknown stack contents of its own, say), and its caller keeps
+nothing.
+
+This rests on one assumption, stated here because the code of a routine cannot
+show it: **what a routine is handed is no address of the stack below its entry
+stack pointer**, where its frame will be. That covers the registers at its
+entry, the words of its caller's frame it reads (arguments passed on the stack),
+the words of world memory and constant addresses, and everything computed or
+loaded from them: a
+store through a pointer argument or through a pointer loaded from a global is a
+store elsewhere, and so is a store through the pointer a callee returns
+(`p = get(); p->x = v`) when the callee's code shows it made of such words
+only. In C the assumption holds of every pointer the program may use: the stack
+below the stack pointer holds no object, a pointer to an object whose lifetime
+ended is indeterminate, and an exception may overwrite that memory at any time.
+cverif checks it where the machine code that hands the word over is at hand.
+A caller followed by this analysis must not hand its callee, in a register, in
+the flags or in a word of its frame the callee reads, a frame address or a word
+of unknown stack contents, and must have stored to every word of its frame the
+callee reads. The function under verification may rely on no register at a call
+where it hands the callee a word of unknown stack contents (a callee that reads
+the word on top of its caller's stack is taken at its word only where the
+caller stored that word). No bound of an object is assumed in this analysis: a
+routine that hands a callee the address of a local array, or leaves a frame
+address in world memory, keeps nothing (a caller compiled to rely on it is then
+proved, where it can be, by following the callee on both sides). What is not
+checked is world memory as a routine finds it at its entry: a word that code
+which ran earlier, outside the calls followed, left in a global (a dangling
+pointer to a frame that is gone, or a word of stack it never wrote) is taken
+for an ordinary word (see [limits.md](limits.md)). The analysis follows
 calls to other routines up to two levels deep. For direct recursion, it
 checks which registers survive a call by induction on the depth of the
 recursion. If any return changes a register assumed to survive recursive

@@ -428,6 +428,27 @@ types, calling conventions, overflow assumptions and source constructs.
   `-fshort-wchar`, which the build attributes record, while nothing in the image records
   this one): a build with it then differs from its source as read, and the option is
   given with `--options` (and `--compiler`).
+- **Registers a callee keeps** (gcc's `-fipa-ra`). A caller is proved to keep
+  a value in r0-r3 or r12 across a call from the machine code of the callee
+  alone, under one assumption about the code that ran before: what the callee
+  is handed (its registers, the words of its caller's frame it reads, the
+  words of world memory, constant addresses) is no address of the stack below
+  its entry stack pointer that it stores through. This is checked of the code
+  at hand (a word of unknown stack contents or a frame address handed over by
+  a caller, or handed back by a callee, see
+  [how-it-works.md](how-it-works.md#loops-and-recursion)), and assumed of the
+  rest. Not noticed: a routine that left its own frame address, or a word of
+  stack it never wrote, in a global and returned, before a later and unrelated
+  call loads that word back and stores through it (the store may land in the
+  slot the callee saved a register in; such a word is no pointer a C program
+  may use, but the analysis reads machine code, also of assembly routines);
+  an address under its own stack pointer that the function under verification
+  computes and hands the callee; and a word that function stored under its
+  stack pointer before an earlier call and hands over as that call left it.
+  On the other side, a callee that keeps no register, or whose code the
+  analysis cannot follow, makes every routine that calls it keep nothing: a
+  caller written in assembly that saves registers around such a call is not
+  found to keep them.
 - Constant time: see [below](#limits-of-the-constant-time-claim).
 
 ## Limits of the comparison
