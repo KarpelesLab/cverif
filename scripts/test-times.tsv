@@ -460,6 +460,7 @@ gaps	nested_function_leaves_the_frame_address_below_the_stack	4.4
 gaps	nested_functions	20.1
 gaps	nested_functions_out_of_line	186.6
 gaps	sign_masks_and_complements_in_sums	151.4
+give_up	a_function_given_up_leaves_the_others_as_they_are	40.0
 has	a_built_in_cverif_models_with_a_macro_is_answered	0.8
 has	a_query_is_read_both_ways	0.5
 has	answered_built_ins_are_not_given_a_meaning	2.9
@@ -803,11 +804,14 @@ lib	verify::loops::joins::tests::machine_points_follow_absolute_jump_table	0.0
 lib	verify::loops::joins::tests::sampled_join_representatives	0.0
 lib	verify::qualify::divider_proof_allows_retry_and_bounds_waiting	0.0
 lib	verify::tests::a_panic_in_the_pool_is_raised_where_the_pool_is_used	0.0
+lib	verify::tests::a_run_that_unwinds_keeps_what_the_clock_struck	0.0
+lib	verify::tests::a_run_that_unwinds_leaves_the_thread_as_it_was	0.0
 lib	verify::tests::an_outcome_the_clock_may_have_decided_says_so	0.0
 lib	verify::tests::clone_trials_find_the_same_on_any_number_of_threads	0.0
 lib	verify::tests::clone_trials_leave_time_for_the_runtime_queue	0.0
 lib	verify::tests::clone_trials_run_on_the_worker_threads	0.0
 lib	verify::tests::division_depends_on_one_read	0.0
+lib	verify::tests::every_thread_local_is_accounted_for	0.0
 lib	verify::tests::focused_runtime_queue_follows_calls_and_tail_jumps	0.0
 lib	verify::tests::ill_formed_term_names_its_caller	0.0
 lib	verify::tests::library_code_fallback_respects_both_deadlines	0.1
@@ -1035,6 +1039,7 @@ nlr	volatile_pointer_local	4.9
 out_of_memory	a_request_for_memory_gives_one_function_up_and_the_run_goes_on	1.2
 out_of_memory	a_run_that_memory_ends_leaves_no_report	2.3
 out_of_memory	the_executable_gives_a_function_up_and_writes_its_report	2.3
+out_of_memory	the_executable_gives_functions_up_and_the_others_are_as_they_were	0.2
 own_pure	a_pure_call_made_once_or_three_times_is_proved	1.8
 own_pure	pure_call_mutants_are_not_proved	45.1
 pack	a_pragma_that_may_not_be_read_is_not_sure	0.0

@@ -158,6 +158,92 @@ fn the_executable_gives_a_function_up_and_writes_its_report() {
     assert!(report.trim_end().ends_with('}'), "the report is whole");
 }
 
+/// The executable, with a function given up at one term of its run after another
+/// (`CVERIF_TEST_GIVE_UP`, on one thread: every function verified after it is on the thread
+/// that unwound; `tests/give_up.rs` has the sweep, in one process): the report is written,
+/// each function that is not a result of the run has the line of a run where nothing is
+/// given up, and where the function has its second turn the report is that one's.
+#[test]
+fn the_executable_gives_functions_up_and_the_others_are_as_they_were() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/give_up.c");
+    let Some(obj) = build(&source, "give-up") else {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    };
+    // (The lines of the results, without the time each took.)
+    let run = |give_up: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cverif"));
+        command
+            .arg(&obj)
+            .arg(&source)
+            .args(["-j", "1", "--memory-limit", "64G"]);
+        if let Some(at) = give_up {
+            command.env("CVERIF_TEST_GIVE_UP", at);
+        }
+        let o = command.output().expect("run cverif");
+        let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(matches!(o.status.code(), Some(0 | 1)), "{give_up:?}:\n{out}\n{err}");
+        assert!(
+            !out.contains("internal error") && !err.contains("panicked"),
+            "{give_up:?}:\n{out}\n{err}"
+        );
+        let lines: Vec<(String, String)> = (result_lines(&out).iter())
+            .map(|(_, name, line)| {
+                let mut words: Vec<&str> = Vec::new();
+                for w in line.split_whitespace() {
+                    if w == "ms" {
+                        words.pop();
+                    } else {
+                        words.push(w);
+                    }
+                }
+                (name.to_string(), words.join(" "))
+            })
+            .collect();
+        (lines, o.status.code(), out.into_owned())
+    };
+    let free = run(None);
+    assert!(free.0.len() >= 10, "{}", free.2);
+    assert!(!free.2.contains("time limit"), "{}", free.2);
+    for at in ["40,700", "333,900", "150,1100,turn", "2000,0,turn", "4500,0,turn"] {
+        let now = run(Some(at));
+        assert_eq!(
+            now.0.len(),
+            free.0.len(),
+            "{at}: every function has a result\n{}",
+            now.2
+        );
+        let mut of_the_run = 0;
+        for (was, is) in free.0.iter().zip(&now.0) {
+            if is.1.contains("time limit") {
+                of_the_run += 1;
+                assert!(!is.1.starts_with("PROVED"), "{at}: {}", is.1);
+            } else if was != is {
+                // (What it rests on is: the line names that function, with its verdict.)
+                let own = |line: &str| line.split(" (modulo ").next().unwrap_or(line).to_string();
+                assert!(
+                    is.1.contains(": BOUNDED"),
+                    "{at}: not a result of the run: {} / {}",
+                    was.1,
+                    is.1
+                );
+                assert_eq!(own(&was.1), own(&is.1), "{at}: not a result of the run");
+            }
+        }
+        if at.ends_with(",0,turn") {
+            assert_eq!(of_the_run, 0, "{at}: the function had its second turn\n{}", now.2);
+            assert_eq!(now.1, free.1, "{at}");
+        } else if !at.ends_with("turn") {
+            assert!(of_the_run >= 1, "{at}: a function given up says so\n{}", now.2);
+            assert!(
+                now.2.contains("given up: the process ran out of memory"),
+                "{at}: {}",
+                now.2
+            );
+        }
+    }
+}
+
 /// Under limits on the address space too small for the run, whatever stops the process:
 /// a run that does not end with a verdict leaves no report, and one that an allocation
 /// ends says first, in a line of its own, what it was verifying.

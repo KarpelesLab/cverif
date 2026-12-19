@@ -379,6 +379,9 @@ pub(crate) fn answer(weight: usize) {
     if own == 0 {
         return;
     }
+    if TEST_TERMS.load(Relaxed) != 0 {
+        return answer_test();
+    }
     // (The watch of a limit names the function: that one answers, at once.)
     let target = TARGET.load(Relaxed);
     if target != 0 {
@@ -494,6 +497,56 @@ pub fn ask() {
 #[doc(hidden)]
 pub fn fail_one_allocation_of(bytes: usize) {
     MODE.store(bytes.saturating_add(2), Relaxed);
+}
+
+/// For tests ([`give_up_at_term`]): the terms still to build, by threads that verify a
+/// function, before one is given up (0: no such test); after that one, every how many
+/// (0: no more); and whether it is given up as the watch of a limit asks (`JOB_ASKED`).
+static TEST_TERMS: AtomicUsize = AtomicUsize::new(0);
+static TEST_EVERY: AtomicUsize = AtomicUsize::new(0);
+static TEST_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// [`answer`] under [`give_up_at_term`].
+#[cold]
+fn answer_test() {
+    let left = TEST_TERMS.fetch_sub(1, Relaxed);
+    if left != 1 {
+        if left == 0 {
+            // (Another thread took the last one.)
+            TEST_TERMS.store(0, Relaxed);
+        }
+        return;
+    }
+    let every = TEST_EVERY.load(Relaxed);
+    TEST_TERMS.store(every, Relaxed);
+    if every == 0 {
+        PRESSED.store(false, Relaxed);
+    }
+    if TEST_ASKED.load(Relaxed) {
+        JOB.with(|j| j.set(j.get() | JOB_ASKED));
+    }
+    std::panic::panic_any(Exhausted);
+}
+
+/// For tests (`CVERIF_TEST_GIVE_UP` of the executable): the function whose verification
+/// builds the `term`-th new term from now, counting those of every thread that verifies a
+/// function, is given up there, as it is when memory runs out; then, with `every` not 0,
+/// the one that builds every `every`-th term after it.  With `asked`, as the watch of a
+/// limit asks: under a limit ([`set_limit`]) the function has its second turn.  `term` 0
+/// ends it.  (A term is where a function can be given up at all: see [`pressed`].)
+#[doc(hidden)]
+pub fn give_up_at_term(term: usize, every: usize, asked: bool) {
+    TEST_EVERY.store(every, Relaxed);
+    TEST_ASKED.store(asked, Relaxed);
+    TEST_TERMS.store(term, Relaxed);
+    PRESSED.store(term != 0, Relaxed);
+}
+
+/// For tests: the terms left before [`give_up_at_term`] gives a function up (0: none is
+/// to be given up).
+#[doc(hidden)]
+pub fn test_terms_left() -> usize {
+    TEST_TERMS.load(Relaxed)
 }
 
 // ----- a limit on the memory of the run -----

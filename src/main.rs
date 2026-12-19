@@ -1884,6 +1884,13 @@ fn main() -> ExitCode {
     {
         cverif::mem::fail_one_allocation_of(bytes);
     }
+    // (For the tests of what a function given up leaves behind: `term[,every[,turn]]`.)
+    if let Ok(v) = std::env::var("CVERIF_TEST_GIVE_UP") {
+        let mut parts = v.split(',');
+        let mut number = || parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let (term, every) = (number(), number());
+        cverif::mem::give_up_at_term(term, every, parts.next() == Some("turn"));
+    }
     let args = match parse_args() {
         Ok(Some(a)) => a,
         Ok(None) => return ExitCode::SUCCESS,
