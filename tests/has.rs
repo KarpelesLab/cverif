@@ -731,14 +731,30 @@ fn sanitizer_queries_follow_the_recorded_options() {
     assert!(!named.iter().any(|(n, _)| n == "sanitizers"), "{named:?}");
 }
 
+/// Like `check`, with `--compiler`: what cverif is told built the units that record no
+/// compiler of their own.
+fn check_told(image: &Image, srcs: &[PathBuf], compiler: Option<Compiler>) -> Report {
+    let mut copts = cverif::c::Options::for_image(image);
+    copts.compiler = compiler;
+    let copts = copts.with_target(image);
+    let prog = cverif::c::parse_files(srcs, &copts).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    let mut r = verify(&prog, image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
+}
+
 /// Issue #188: GCC has no MemorySanitizer (nor clang's other sanitizers it lacks): no option
 /// of GCC turns one on, and GCC 14 to 16 answer 0 to `__has_feature(memory_sanitizer)`
-/// whatever their options (GCC 13 and earlier have no `__has_feature`).  So in a unit read
-/// as built by one of them (the compiler that also decides `__GNUC__`: the image's records,
-/// or `--compiler`) the query is 0 without the unit's options, and trezor-crypto's memzero
-/// is PROVED.  Not of a compiler not identified, a later GCC, or clang, which has the
-/// sanitizer: not_sure as before.  And a binary that does what the source does only with
-/// the sanitizer on is a difference.
+/// whatever their options (GCC 13 and earlier have no `__has_feature`).  So in a unit GCC
+/// is known to have built (its own debug records name it, or `--compiler` does where the
+/// unit has none) the query is 0 without the unit's options, and trezor-crypto's memzero is
+/// PROVED.  Not by what the image names as a whole (`.comment`, another unit's records): an
+/// object clang built without `-g` among GCC's is read as the image says, and clang has the
+/// sanitizer.  Nor of a later GCC, or clang: not_sure as before.  And a binary that does
+/// what the source does only with the sanitizer on is a difference.
 #[test]
 fn sanitizers_gcc_lacks_are_off() {
     if Command::new("arm-none-eabi-gcc").arg("--version").output().is_err() {
@@ -746,45 +762,64 @@ fn sanitizers_gcc_lacks_are_off() {
         return;
     }
     let src = corpus("sanitizer.c");
+    let srcs = [src.clone()];
     let flags = ["-mthumb", "-mcpu=cortex-m3", "-g0"];
     let memzero = |r: &Report| {
         let f = r.funcs.iter().find(|f| f.name == "memzero").expect("memzero");
         f.status.clone()
     };
     let not_sure = |s: &Status| matches!(s, Status::Inconclusive(w) if w.contains("memory_sanitizer"));
+    let lacks = |named: &[(String, String)]| named.iter().any(|(n, _)| n == "sanitizers GCC lacks");
     let image = build("arm-none-eabi-gcc", &flags, &src);
     let recorded = cverif::c::Options::for_image(&image).target.compiler;
     assert!(matches!(recorded, Compiler::Gcc(..)), "{recorded:?}");
     let known = matches!(recorded, Compiler::Gcc(major, ..) if major <= 16);
-    // As the image records its compiler (`.comment`): GCC, of a release whose answer is known.
+    // `.comment` names GCC and nothing else, and the unit has no record of its own: that
+    // does not say GCC built it (an object built with `-fno-ident` or clang's `-Qn` leaves
+    // no `.comment`).  Not answered.
     let r = check(&image, &src);
+    assert!(not_sure(&memzero(&r)), "{}", describe(&r));
+    let named = cverif::c::Options::for_image(&image).assumptions(&image);
+    assert!(!lacks(&named), "{named:?}");
+    // The unit's own record of its compiler, without its options: answered.
+    let own = build(
+        "arm-none-eabi-gcc",
+        &["-mthumb", "-mcpu=cortex-m3", "-g", "-gno-record-gcc-switches"],
+        &src,
+    );
+    let r = check(&own, &src);
+    let named = cverif::c::Options::for_image(&own).assumptions(&own);
     if known {
         assert_eq!(memzero(&r), Status::Proved, "{}", describe(&r));
-        let named = cverif::c::Options::for_image(&image).assumptions(&image);
-        assert!(named.iter().any(|(n, _)| n == "sanitizers GCC lacks"), "{named:?}");
+        assert!(lacks(&named), "{named:?}");
+        assert!(!named.iter().any(|(n, _)| n == "sanitizers"), "{named:?}");
     } else {
         assert!(not_sure(&memzero(&r)), "{}", describe(&r));
     }
-    // The same binary read as built by the releases measured, and by GCC 13.
+    // The binary without records, with `--compiler`: the releases measured, and GCC 13.
     for c in [
         Compiler::Gcc(13, 2, 1),
         Compiler::Gcc(14, 3, 0),
         Compiler::Gcc(15, 2, 1),
         Compiler::Gcc(16, 2, 1),
     ] {
-        let r = check_as(&image, &src, c);
+        let r = check_told(&image, &srcs, Some(c));
         assert_eq!(memzero(&r), Status::Proved, "{c:?}: {}", describe(&r));
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.compiler = Some(c);
+        assert!(lacks(&copts.assumptions(&image)), "{c:?}");
     }
-    // Not as built by a compiler not identified, a GCC not measured, or clang.
-    for c in [Compiler::Unknown, Compiler::Gcc(17, 0, 0), Compiler::Clang(22, 1, 8)] {
-        let r = check_as(&image, &src, c);
+    // Not as built by a GCC not measured, or clang.
+    for c in [Compiler::Gcc(17, 0, 0), Compiler::Clang(22, 1, 8)] {
+        let r = check_told(&image, &srcs, Some(c));
         assert!(not_sure(&memzero(&r)), "{c:?}: {}", describe(&r));
     }
+    let gcc = Some(Compiler::Gcc(16, 2, 1));
     // A sanitizer GCC has is not answered from the compiler's name.
     let address = unique("c");
     let text = std::fs::read_to_string(&src).unwrap();
     std::fs::write(&address, text.replace("memory_sanitizer", "address_sanitizer")).unwrap();
-    let r = check_as(&image, &address, Compiler::Gcc(16, 2, 1));
+    let r = check_told(&image, std::slice::from_ref(&address), gcc);
     assert!(
         matches!(memzero(&r), Status::Inconclusive(w) if w.contains("address_sanitizer")),
         "{}",
@@ -800,24 +835,77 @@ fn sanitizers_gcc_lacks_are_off() {
         ),
     )
     .unwrap();
-    let r = check_as(&image, &renamed, Compiler::Gcc(16, 2, 1));
+    let r = check_told(&image, std::slice::from_ref(&renamed), gcc);
     assert!(matches!(memzero(&r), Status::Inconclusive(_)), "{}", describe(&r));
     // Mutant: a binary that also clears the memory with memset, as the source says only
     // where the sanitizer is on.
     let on = unique("c");
     std::fs::write(&on, text.replace("__has_feature(memory_sanitizer)", "1")).unwrap();
     let wrong = build("arm-none-eabi-gcc", &flags, &on);
-    let r = check_as(&wrong, &src, Compiler::Gcc(16, 2, 1));
+    let r = check_told(&wrong, &srcs, gcc);
+    assert!(matches!(memzero(&r), Status::Mismatch(_)), "{}", describe(&r));
+    let wrong = build(
+        "arm-none-eabi-gcc",
+        &["-mthumb", "-mcpu=cortex-m3", "-g", "-gno-record-gcc-switches"],
+        &on,
+    );
+    // (Its records name `on`'s file: read as the unit of `src`, it has none.)
+    let r = check_told(&wrong, &srcs, gcc);
     assert!(matches!(memzero(&r), Status::Mismatch(_)), "{}", describe(&r));
     // clang has the sanitizer: its build is not_sure, as the image records it.
+    let clang = ["--target=armv7m-none-eabi", "-mthumb", "-mcpu=cortex-m3"];
     if Command::new("clang").arg("--version").output().is_ok() {
-        let image = build(
-            "clang",
-            &["--target=armv7m-none-eabi", "-mthumb", "-mcpu=cortex-m3", "-g0"],
-            &src,
-        );
+        let image = build("clang", &[&clang[..], &["-g0"]].concat(), &src);
         let r = check(&image, &src);
         assert!(not_sure(&memzero(&r)), "{}", describe(&r));
+        // A mixed image: this unit built by clang without `-g`, among units GCC built.
+        // What the image names as a whole is GCC (the other unit's records, `.comment`),
+        // but not of this unit: its query is not answered as GCC would.  With `-Qn` the
+        // clang object leaves no trace of clang at all.
+        let other = unique("c");
+        std::fs::write(&other, "int other(int x) { return x + 1; }\n").unwrap();
+        let compile = |cc: &str, flags: &[&str], src: &Path| {
+            let obj = unique("o");
+            let out = cc_cache::output(
+                Command::new(cc)
+                    .args(flags)
+                    .args(["-Os", "-c"])
+                    .arg(src)
+                    .arg("-o")
+                    .arg(&obj),
+            )
+            .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            obj
+        };
+        for (gcc_flags, clang_flags) in [(&["-g"][..], &["-g0"][..]), (&["-g0"][..], &["-g0", "-Qn"][..])] {
+            let a = compile(
+                "arm-none-eabi-gcc",
+                &[&["-mthumb", "-mcpu=cortex-m3"], gcc_flags].concat(),
+                &other,
+            );
+            let b = compile("clang", &[&clang[..], clang_flags].concat(), &src);
+            let both = unique("o");
+            let out = Command::new("arm-none-eabi-ld")
+                .args(["--no-warn-mismatch", "-r", "-o"])
+                .arg(&both)
+                .arg(&a)
+                .arg(&b)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let mixed = Image::from_elf(&minilib::read(&both)).expect("load ELF");
+            let named = cverif::c::Options::for_image(&mixed).target.compiler;
+            assert!(matches!(named, Compiler::Gcc(..)), "{clang_flags:?}: {named:?}");
+            let r = check_told(&mixed, &[other.clone(), src.clone()], None);
+            assert!(not_sure(&memzero(&r)), "{clang_flags:?}: {}", describe(&r));
+            let f = r.funcs.iter().find(|f| f.name == "other").expect("other");
+            assert_eq!(f.status, Status::Proved, "{}", describe(&r));
+            for f in [a, b, both] {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        let _ = std::fs::remove_file(other);
     }
     for f in [address, renamed, on] {
         let _ = std::fs::remove_file(f);

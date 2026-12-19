@@ -272,16 +272,22 @@ only with `-fsanitize=`. Where every unit's recorded options (GCC's `-g`, clang'
 sanitizer features are 0 and `__SANITIZE_ADDRESS__`, `__SANITIZE_THREAD__`,
 `__SANITIZE_HWADDRESS__` are not defined; the results say so (`assumptions: sanitizers`).
 Where the options are not recorded, or name one, they are not_sure.
-One more is taken from the compiler the source is read as built by (the one the image
-records, which also decides `__GNUC__`, or `--compiler`): GCC has no MemorySanitizer, and
-no option of GCC turns on a sanitizer it does not have. So in a unit read as built by GCC
-16 or earlier, `__has_feature` and `__has_extension` of `memory_sanitizer`,
+One more is taken from the compiler that built the unit: GCC has no MemorySanitizer, and
+no option of GCC turns on a sanitizer it does not have. So in a unit GCC 16 or earlier is
+known to have built, `__has_feature` and `__has_extension` of `memory_sanitizer`,
 `dataflow_sanitizer`, `safe_stack`, `kcfi`, `memtag_stack`, `memtag_heap`,
 `memtag_globals`, `realtime_sanitizer`, `type_sanitizer` and
 `numerical_stability_sanitizer` are 0 whatever the unit's options, recorded or not (GCC
 14.3, 15.3 and 16.2 were asked, under every `-fsanitize=` they accept; GCC 13 and earlier
-have no `__has_feature`); the results say so (`assumptions: sanitizers GCC lacks`). A
-later GCC, clang, or a compiler not identified is not answered for: not_sure. Nor are the
+have no `__has_feature`); the results say so (`assumptions: sanitizers GCC lacks`).
+Known means the unit's own debug record names GCC (`DW_AT_producer`, with `-g`), or
+`--compiler gcc-X.Y.Z` says so of the units that have no record. What the image names as
+a whole is not enough here, though it decides `__GNUC__`: `.comment` lists the compilers
+of the objects that kept theirs, and an object clang built with `-Qn` or `-fno-ident`
+and without `-g` leaves no trace among GCC's, while clang has these sanitizers. So an
+image built by GCC without `-g` needs `--compiler` for these queries to be answered;
+without it they are not_sure, and a function that depends on one is `INCONCLUSIVE`. A
+later GCC, clang, or a compiler not identified is not answered for either. Nor are the
 sanitizers GCC has (`address_sanitizer`, `thread_sanitizer`, `hwaddress_sanitizer`,
 `undefined_behavior_sanitizer`), which follow the options as above, or any other feature
 name.

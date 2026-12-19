@@ -558,6 +558,11 @@ pub struct Preprocessor {
     /// Whether it is known (`c::GccFacts::file_name`): `defined(__FILE_NAME__)` is then
     /// 1 where the source and `-U` leave it, rather than not_sure.
     file_name_known: bool,
+    /// GCC built this unit, and which (its major version): as the unit's own records say, or
+    /// `--compiler` where it has none (`c::GccFacts::gcc`).  Not what the image names as a
+    /// whole: a unit without records of its own may come from another compiler than the
+    /// one `.comment` or the other units name (see `query_opaque`).
+    unit_gcc: Option<u32>,
     /// The directory relative file names are taken from (the compiler's working directory
     /// in a compilation database); file names keep the form the compiler saw, for
     /// `__FILE__` and the messages.  None: the current directory.
@@ -1241,6 +1246,7 @@ impl Preprocessor {
             base_file: None,
             file_name_macro: true,
             file_name_known: false,
+            unit_gcc: None,
             work_dir: None,
             quote_dirs: Vec::new(),
             names: FileNames::default(),
@@ -1323,6 +1329,11 @@ impl Preprocessor {
     /// command line) say GCC built it (see `c::GccFacts::file_name`).
     pub(crate) fn set_file_name_known(&mut self, known: bool) {
         self.file_name_known = known;
+    }
+
+    /// GCC of major version `major` is known to have built this unit (see `unit_gcc`).
+    pub(crate) fn set_unit_gcc(&mut self, major: Option<u32>) {
+        self.unit_gcc = major;
     }
 
     /// Answer `__has_builtin(x)`, `__has_attribute(x)`, `defined(__has_feature)` and the
@@ -2702,14 +2713,18 @@ impl Preprocessor {
             && !self.operand_is_macro(name)
             && (self.queries.sanitize == Some(false)
                 || (NOT_GCC_SANITIZERS.contains(&&**name)
-                    && matches!(self.queries.compiler, super::target::Compiler::Gcc(major, ..) if major <= GCC_SANITIZERS_KNOWN)))
+                    && self.unit_gcc.is_some_and(|major| major <= GCC_SANITIZERS_KNOWN)))
         {
             // A sanitizer is on only where the unit was built with `-fsanitize=` (or an option
             // of that family), which the unit's own recorded options would show: they record
             // none.  And one GCC does not have is on in no unit GCC built, whatever its
-            // options (the compiler the source is read as built by, which also decides
-            // `__GNUC__`).  The only facts about a feature query answered from the build's
-            // records; the results say so (`c::Options::assumptions`).
+            // options: where GCC is known to have built this unit, by its own
+            // `DW_AT_producer` or by `--compiler`.  Not by what the image names as a whole
+            // (`.comment`, the other units' producers), though that decides `__GNUC__`: an
+            // object clang built with `-Qn` or `-fno-ident` and without `-g` leaves no
+            // trace of its compiler among GCC's, and clang has these sanitizers.  The only
+            // facts about a feature query answered from the build's records; the results
+            // say so (`c::Options::assumptions`).
             return Opaque {
                 text: key,
                 candidates: vec![Some(0)],

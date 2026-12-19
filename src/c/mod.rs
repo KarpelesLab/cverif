@@ -262,14 +262,25 @@ impl Options {
                 ),
             ));
         }
-        let built_by = self.compiler.unwrap_or(target::Target::for_image(image).compiler);
-        if matches!(built_by, target::Compiler::Gcc(major, ..) if major <= lex::GCC_SANITIZERS_KNOWN) {
+        // (Where GCC is known to have built a unit: its own records, or `--compiler` where
+        // it has none.  See `GccFacts::gcc`.)
+        let answered =
+            |c: target::Compiler| matches!(c, target::Compiler::Gcc(major, ..) if major <= lex::GCC_SANITIZERS_KNOWN);
+        let recorded = (image.units.iter()).any(|u| answered(target::producer_compiler(&u.producer)));
+        if recorded || self.compiler.is_some_and(answered) {
+            let mut by = Vec::new();
+            if recorded {
+                by.push("their own debug records".to_string());
+            }
+            if let Some(c) = self.compiler.filter(|c| answered(*c)) {
+                by.push(format!("--compiler, where a unit has none ({})", c.name()));
+            }
             v.push((
                 "sanitizers GCC lacks".to_string(),
                 format!(
                     "feature queries of a sanitizer GCC does not have (__has_feature(memory_sanitizer) and the like) \
-                     are answered 0 in the units read as built by {}, whatever their options",
-                    built_by.name()
+                     are answered 0 in the units GCC 16 or earlier built, whatever their options, as say {}",
+                    by.join(" and ")
                 ),
             ));
         }
@@ -843,6 +854,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         })?;
         pp.set_file_name_macro(target.has_file_name_macro() || facts.file_name.is_some());
         pp.set_file_name_known(facts.file_name.is_some());
+        pp.set_unit_gcc(facts.gcc.map(|g| g.0));
         pp.set_target_queries(&target);
         pp.set_reading(atoms.clone(), flips);
         let toks = pp.preprocess_text(Path::new(name), src).map_err(|e| Fail {
@@ -1029,6 +1041,7 @@ fn parse_units_collect(
             lex::Preprocessor::new(dirs, &facts.predefines(&target), &defs).map_err(|e| fail(at, fmt_err(&[], &e)))?;
         pp.set_file_name_macro(target.has_file_name_macro() || facts.file_name.is_some());
         pp.set_file_name_known(facts.file_name.is_some());
+        pp.set_unit_gcc(facts.gcc.map(|g| g.0));
         pp.set_target_queries(&target);
         pp.set_reading(atoms.clone(), flips);
         pp.set_file_names(names);
