@@ -652,8 +652,25 @@ const STACK_LOOP_NESTED: &str = r#"
     pop     {r4, r5, r6, pc}
 "#;
 
+/// A routine `mult` may call, which keeps every register.
+const STACK_LOOP_LEAF: &str = r#"
+    .syntax unified
+    .thumb
+    .text
+    .global leaf
+    .type leaf, %function
+    .thumb_func
+leaf:
+    bx      lr
+    .size leaf, .-leaf
+"#;
+
 fn stack_loop(mult: &str) -> Report {
-    let image = build(&format!("{STACK_LOOP_CALLER}{mult}    .size mult, .-mult\n"), "s", &[]);
+    let image = build(
+        &format!("{STACK_LOOP_LEAF}{STACK_LOOP_CALLER}{mult}    .size mult, .-mult\n"),
+        "s",
+        &[],
+    );
     check_with(&image, STACK_LOOP_SOURCE)
 }
 
@@ -735,5 +752,104 @@ fn a_register_a_loop_that_pushes_and_pops_does_not_restore_is_not_kept() {
             "mutant {i}: modmult must be a mismatch\n{}",
             describe(&r)
         );
+    }
+}
+
+/// (what `mult` is instead): each stores through a word read from stack memory whose
+/// contents are unknown, which may be the address of the slot r0 was saved in, and restores
+/// r0 from that slot.
+const STACK_GARBAGE_MUTANTS: &[&str] = &[
+    // the address of the slot, left below the stack pointer and read back once the stack
+    // pointer is under it again (no loop)
+    "    push    {r0}\n    mov     r3, sp\n    push    {r3}\n    add     sp, #4\n    sub     sp, #4\n    \
+     pop     {r3}\n    str     r2, [r3]\n    pop     {r0}\n    bx      lr\n",
+    // a word of the stack nothing stored to
+    "    push    {r0}\n    sub     sp, #4\n    pop     {r3}\n    str     r2, [r3]\n    pop     {r0}\n    bx      lr\n",
+    // the same in a loop
+    "    push    {r0}\n1:  sub     sp, #4\n    pop     {r3}\n    str     r2, [r3]\n    subs    r2, #1\n    \
+     bne     1b\n    pop     {r0}\n    bx      lr\n",
+    // read without moving the stack pointer, and offset
+    "    push    {r0}\n    sub     sp, #8\n    ldr     r3, [sp, #4]\n    adds    r3, #8\n    str     r2, [r3, #4]\n    \
+     add     sp, #8\n    pop     {r0}\n    bx      lr\n",
+    // a word loaded through such a word (it may be read from the frame, which holds an
+    // address of the frame)
+    "    push    {r0}\n    mov     r3, sp\n    push    {r3}\n    sub     sp, #4\n    ldr     r3, [sp]\n    \
+     ldr     r3, [r3]\n    str     r2, [r3]\n    add     sp, #8\n    pop     {r0}\n    bx      lr\n",
+    // carried around a loop in a register
+    "    push    {r0}\n    sub     sp, #4\n    pop     {r3}\n1:  str     r2, [r3]\n    subs    r2, #1\n    \
+     bne     1b\n    pop     {r0}\n    bx      lr\n",
+    // carried around a loop in a word of the frame
+    "    push    {r0}\n    sub     sp, #8\n    ldr     r3, [sp, #4]\n    str     r3, [sp]\n1:  ldr     r3, [sp]\n    \
+     str     r2, [r3]\n    adds    r3, #4\n    str     r3, [sp]\n    subs    r2, #1\n    bne     1b\n    \
+     add     sp, #8\n    pop     {r0}\n    bx      lr\n",
+    // stored to memory in a loop and loaded back from there
+    "    push    {r0}\n    sub     sp, #4\n    pop     {r3}\n    str     r3, [r1]\n1:  ldr     r3, [r1]\n    \
+     str     r2, [r3]\n    subs    r2, #1\n    bne     1b\n    pop     {r0}\n    bx      lr\n",
+    // a word under the stack pointer at a call, read after it
+    "    push    {r0, r4, lr}\n    mov     r4, r2\n    str     r1, [sp, #-4]\n    bl      leaf\n    \
+     ldr     r3, [sp, #-4]\n    str     r4, [r3]\n    pop     {r0, r4, pc}\n",
+    // such a word in a register at a call, which may store through it
+    "    push    {r0, lr}\n    sub     sp, #4\n    pop     {r3}\n    bl      leaf\n    pop     {r0, pc}\n",
+    // stored to memory before a call and loaded back from there after it
+    "    push    {r0, r4, r5, lr}\n    mov     r4, r1\n    mov     r5, r2\n    sub     sp, #4\n    pop     {r3}\n    \
+     str     r3, [r4]\n    movs    r3, #0\n    bl      leaf\n    ldr     r3, [r4]\n    str     r5, [r3]\n    \
+     pop     {r0, r4, r5, pc}\n",
+    // made again bit by bit, of constants chosen by its bits around a loop
+    "    push    {r0}\n    sub     sp, #4\n    pop     {r3}\n    movs    r1, #0\n    movs    r2, #32\n1:  \
+     lsls    r1, r1, #1\n    lsls    r3, r3, #1\n    bcc     2f\n    adds    r1, #1\n2:  subs    r2, #1\n    \
+     bne     1b\n    str     r2, [r1]\n    pop     {r0}\n    bx      lr\n",
+    // the return address read from such a word
+    "    push    {r0}\n    sub     sp, #4\n    pop     {r3}\n    pop     {r0}\n    bx      r3\n",
+    // a call through such a word
+    "    push    {r0, lr}\n    sub     sp, #4\n    pop     {r3}\n    blx     r3\n    pop     {r0, pc}\n",
+    // the stack pointer set from such a word, and back
+    "    push    {r0}\n    sub     sp, #4\n    pop     {r3}\n    mov     r1, sp\n    mov     sp, r3\n    \
+     mov     sp, r1\n    pop     {r0}\n    bx      lr\n",
+];
+
+#[test]
+fn a_store_through_a_word_of_unknown_stack_contents_keeps_nothing() {
+    if !have_gcc() {
+        return;
+    }
+    for (i, mult) in STACK_GARBAGE_MUTANTS.iter().enumerate() {
+        let r = stack_loop(mult);
+        let s = status(&r, "modmult");
+        assert!(
+            matches!(s, Status::Mismatch(..)),
+            "mutant {i}: modmult must be a mismatch\n{}",
+            describe(&r)
+        );
+    }
+}
+
+/// What compilers emit is still kept: a store through a pointer argument (in a register or
+/// passed on the stack), through a pointer loaded from a global, and through a pointer
+/// spilled to the frame and stepped in a loop, in a routine that saves and restores
+/// registers, with words of its frame it never stores to and words it released.
+const STACK_GARBAGE_CONTROLS: &[&str] = &[
+    "    push    {r4, lr}\n    sub     sp, #8\n    str     r2, [sp, #4]\n    ldr     r4, =0x20000000\n    \
+     ldr     r3, [r4]\n    str     r2, [r3]\n    ldr     r3, [sp, #4]\n    str     r3, [r1]\n    add     sp, #8\n    \
+     pop     {r4, pc}\n    .ltorg\n",
+    "    push    {r0}\n    ldr     r3, [sp, #4]\n    str     r2, [r3]\n    pop     {r0}\n    bx      lr\n",
+    "    push    {r0, r4}\n    sub     sp, #8\n    str     r1, [sp]\n1:  ldr     r3, [sp]\n    str     r2, [r3]\n    \
+     adds    r3, #4\n    str     r3, [sp]\n    push    {r2}\n    pop     {r4}\n    subs    r2, #1\n    bne     1b\n    \
+     add     sp, #8\n    pop     {r0, r4}\n    bx      lr\n",
+    // a call, with a word under the stack pointer that is not read afterwards
+    "    push    {r0, r4, r5, lr}\n    mov     r4, r1\n    mov     r5, r2\n    push    {r2}\n    pop     {r3}\n    \
+     bl      leaf\n    str     r5, [r4]\n    pop     {r0, r4, r5, pc}\n",
+    // a word of unknown contents read, compared and stored to memory, nothing stored through it
+    "    push    {r0}\n    sub     sp, #4\n    pop     {r3}\n    cmp     r3, #0\n    it      ne\n    \
+     strne   r3, [r1]\n    pop     {r0}\n    bx      lr\n",
+];
+
+#[test]
+fn stores_through_pointers_that_are_no_stack_contents_are_still_kept() {
+    if !have_gcc() {
+        return;
+    }
+    for (i, mult) in STACK_GARBAGE_CONTROLS.iter().enumerate() {
+        let r = stack_loop(mult);
+        assert_eq!(*status(&r, "modmult"), Status::Proved, "control {i}\n{}", describe(&r));
     }
 }

@@ -27,6 +27,13 @@ pub(crate) fn released(w: &crate::sym::Write) -> bool {
     w.havoc.is_some_and(|h| h.mem == RELEASED_MEM)
 }
 
+/// Is `mem` a memory that stands for bytes of the stack whose contents are unknown: those the
+/// stack pointer rose past (`Machine::release_stack`), or those under it after a call
+/// (`Machine::forget_unplaced_below_sp`)?
+pub(crate) fn unknown_stack(mem: u32) -> bool {
+    mem == RELEASED_MEM || mem == CLOBBERED_MEM
+}
+
 mod fpu;
 
 #[non_exhaustive]
@@ -1364,6 +1371,11 @@ impl Machine {
             fpu::FpFlags::Cmp(a, b) => [a, b, T::MAX, T::MAX],
             fpu::FpFlags::Nzcv(n, z, c, v) => [n, z, c, v],
         }
+    }
+
+    /// The term the GE flags are.
+    pub(crate) fn ge_id(&self) -> T {
+        self.ge
     }
 
     pub fn havoc_flags(&mut self, ctx: &mut Ctx, tag: &str) {

@@ -1722,7 +1722,17 @@ the loop head while a register saved above them before the loop keeps its
 slot (micro-ecc's Thumb-1 multiplication saves `r0`, pushes and pops four
 registers in two nested loops and restores `r0`, and GCC passes `r0` on after
 the call). A loop that leaves the stack pointer at two depths, stores to the
-saved slot, or pops a frame address it pushed keeps nothing. The analysis follows
+saved slot, or pops a frame address it pushed keeps nothing. A word read
+from stack memory whose contents are unknown (bytes below the entry stack
+pointer that the routine never stored to, bytes the stack pointer rose past,
+bytes under it at a call) is an arbitrary word: it may be the address of the
+slot a register is saved in, so a routine that stores through an address
+computed from such a word keeps nothing, with or without a loop, and nor does
+one that hands such a word to a callee in a register, or leaves it in world
+memory at a loop head or a call (where it would be loaded back as a word of
+world memory), or branches on it before a loop head or a call. A store through a pointer argument, also one passed on the
+stack, or through a pointer loaded from world memory is a store elsewhere, as
+before. The analysis follows
 calls to other routines up to two levels deep. For direct recursion, it
 checks which registers survive a call by induction on the depth of the
 recursion. If any return changes a register assumed to survive recursive

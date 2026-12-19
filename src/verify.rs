@@ -1471,6 +1471,23 @@ fn nonsecure_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event) -> R<()
 /// the stack pointer, it would be an unknown that a store through is not seen to land in
 /// the frame.
 ///
+/// Unknown stack contents.  A word read from the stack where its contents are unknown (the
+/// bytes below the entry stack pointer that nothing stored to since the entry, those the
+/// stack pointer rose past, those under it at a call) is an arbitrary word: whatever ran
+/// before left it there, and it may be an address in the frame (`stack_garbage`).  A store
+/// through an address that depends on one is therefore no store to world memory, and the
+/// routine keeps nothing; a load through it yields such a word again.  Such a word is
+/// followed as a value: through registers and frame words, into the state of a loop head
+/// (the unknown that stands there for a register or frame word some arrival left one in is
+/// one too), and it is refused where it would be lost sight of: in a register at a call
+/// (the callee could store through it), and in world memory at a loop head or a call (it
+/// would be loaded back as a word of world memory); and a path that branched on one is
+/// refused at a loop head and at a call (constants chosen by its bits, joined at the head,
+/// would make it up again in an unknown that is taken for none).  A jump or a call through
+/// one, or a stack pointer set from one, cannot be followed, and keeps nothing as before.
+/// The words at and above the entry stack pointer are the caller's, what it passes on the
+/// stack: a pointer read from there is like one passed in a register.
+///
 /// Calls.  A call from the routine to code of the image outside it (or a jump to it, a tail
 /// call) is what every call is to the verifier (`Machine::finish_call`: r0-r3, r12, lr, the
 /// flags and the caller-saved floating-point state are clobbered, the stack below the stack
@@ -1509,6 +1526,10 @@ const KEEPS_DEPTH: u32 = 2;
 struct HeadState {
     regs: [Option<T>; 15],
     words: BTreeMap<i64, Option<T>>,
+    /// The registers (a bit each) and the frame words that some arrival left a value read
+    /// from unknown stack contents in (`stack_garbage`): where unknown, an arbitrary word.
+    loose_regs: u16,
+    loose_words: BTreeSet<i64>,
 }
 
 fn code_keeps_at(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, depth: u32) -> u16 {
@@ -1571,6 +1592,8 @@ fn code_keeps_run(
         |ctx: &mut Ctx, v: T| ctx.tm.as_const(v).is_some() || regs.contains(&v) || ctx.tm.const_diff(v, sp0).is_some();
     // Computed from the address of the frame.
     let frame_addr = |ctx: &Ctx, v: T| !ctx.address_bases(v).is_empty();
+    // The unknowns that stand for arbitrary words (see `stack_garbage`).
+    let mut loose: HashSet<T> = HashSet::new();
     let mut heads: Vec<(u32, HeadState)> = Vec::new();
     // Where paths are to be run from: the entry (None), or a loop head whose state changed.
     let mut work: Vec<Option<u32>> = vec![None];
@@ -1584,7 +1607,13 @@ fn code_keeps_run(
                 let h = &heads.iter().find(|h| h.0 == t).expect("a head to run from is known").1;
                 let mut r = regs;
                 for (i, v) in h.regs.iter().enumerate() {
-                    r[i] = v.unwrap_or_else(|| ctx.named_sym(&format!("{tag}.r{i}"), 32));
+                    r[i] = v.unwrap_or_else(|| {
+                        let u = ctx.named_sym(&format!("{tag}.r{i}"), 32);
+                        if h.loose_regs >> i & 1 == 1 {
+                            loose.insert(u);
+                        }
+                        u
+                    });
                 }
                 // World memory: unknown contents of their own.
                 let mut mem = Mem {
@@ -1592,7 +1621,13 @@ fn code_keeps_run(
                     ..Mem::default()
                 };
                 for (&o, v) in &h.words {
-                    let v = v.unwrap_or_else(|| ctx.named_sym(&format!("{tag}.w{o}"), 32));
+                    let v = v.unwrap_or_else(|| {
+                        let u = ctx.named_sym(&format!("{tag}.w{o}"), 32);
+                        if h.loose_words.contains(&o) {
+                            loose.insert(u);
+                        }
+                        u
+                    });
                     let a = ctx.tm.add_const(sp0, o as u64);
                     ctx.mem_write(&mut mem, a, 4, v);
                 }
@@ -1625,6 +1660,38 @@ fn code_keeps_run(
                 if m.mem.world.iter().any(|w| frame_addr(&ctx, w.val)) {
                     return 0;
                 }
+                // (A store through an arbitrary word: it may be an address in the frame,
+                // which this store is not seen to land in.)
+                if m.mem.world.iter().any(|w| stack_garbage(&mut ctx, sp0, &loose, w.addr)) {
+                    return 0;
+                }
+                // (World memory is forgotten at a loop head and at a call: an arbitrary word
+                // stored there would be loaded back as a word of world memory.)
+                if matches!(r, Ok(Exit::Cut(_) | Exit::Call { .. })) {
+                    if m.mem.world.iter().any(|w| stack_garbage(&mut ctx, sp0, &loose, w.val)) {
+                        return 0;
+                    }
+                    // (So are the flags and the floating-point registers at a loop head, and
+                    // a callee is given them: neither a frame address nor an arbitrary word
+                    // may be there.  Nor may the path have branched on an arbitrary word:
+                    // what a loop, or a chain of calls, builds of constants chosen by its
+                    // bits is that word, in unknowns that are taken for none.)
+                    let mut carried: Vec<T> = m.fregs.to_vec();
+                    carried.extend(m.flags_id());
+                    carried.extend(m.fpflags_id());
+                    carried.push(m.ge_id());
+                    carried.retain(|&v| (v as usize) < ctx.tm.len());
+                    if carried
+                        .iter()
+                        .any(|&v| frame_addr(&ctx, v) || stack_garbage(&mut ctx, sp0, &loose, v))
+                    {
+                        return 0;
+                    }
+                    let conds = ctx.pc.clone();
+                    if conds.iter().any(|&c| stack_garbage(&mut ctx, sp0, &loose, c)) {
+                        return 0;
+                    }
+                }
                 match r {
                     Ok(Exit::Return) if m.regs[13] == sp0 => {
                         for i in [0usize, 1, 2, 3, 12] {
@@ -1647,7 +1714,7 @@ fn code_keeps_run(
                                 let Some(changed) = head_join(&mut ctx, &mut h.1, &arrival, &fixed, &frame_addr) else {
                                     return 0;
                                 };
-                                changed
+                                changed | head_loosen(&mut ctx, &mut h.1, &arrival, sp0, &loose)
                             }
                             None => {
                                 if heads.len() >= MAX_HEADS {
@@ -1656,6 +1723,8 @@ fn code_keeps_run(
                                 let mut h = HeadState {
                                     regs: [None; 15],
                                     words: BTreeMap::new(),
+                                    loose_regs: 0,
+                                    loose_words: BTreeSet::new(),
                                 };
                                 for (i, &v) in arrival.0.iter().enumerate() {
                                     if fixed(&mut ctx, v) {
@@ -1673,6 +1742,7 @@ fn code_keeps_run(
                                         h.words.insert(o, None);
                                     }
                                 }
+                                head_loosen(&mut ctx, &mut h, &arrival, sp0, &loose);
                                 heads.push((t, h));
                                 true
                             }
@@ -1693,8 +1763,11 @@ fn code_keeps_run(
                         if weak || !m.mem.exposed.is_empty() || !m.plain_call() {
                             return 0;
                         }
-                        // (The callee could store through an address in the frame.)
-                        if (0..13).any(|i| frame_addr(&ctx, m.regs[i])) {
+                        // (The callee could store through an address in the frame, or through
+                        // an arbitrary word, which may be one.)
+                        if (0..13)
+                            .any(|i| frame_addr(&ctx, m.regs[i]) || stack_garbage(&mut ctx, sp0, &loose, m.regs[i]))
+                        {
                             return 0;
                         }
                         let Some(words) = frame_words(&mut ctx, image, &m, sp0, &[]) else {
@@ -1711,7 +1784,14 @@ fn code_keeps_run(
                         };
                         calls += 1;
                         let before = m.regs;
+                        let frame = |m: &Machine| -> Vec<T> {
+                            (m.mem.private.get(&sp0).into_iter().flatten()).map(|w| w.val).collect()
+                        };
+                        let stored = unknowns(&ctx, &frame(&m));
                         m.finish_call(&mut ctx, 5000 + calls, None, None);
+                        // (What the call left in the words under the stack pointer: unknowns
+                        // that stand for arbitrary words.)
+                        loose.extend(unknowns(&ctx, &frame(&m)).difference(&stored));
                         for i in [0usize, 1, 2, 3, 12] {
                             if kept >> i & 1 == 1 {
                                 m.regs[i] = before[i];
@@ -1733,6 +1813,86 @@ fn code_keeps_run(
         }
     }
     keep
+}
+
+/// Does `v` depend on a word read from stack memory whose contents are unknown?  Such a word
+/// is arbitrary: it may be any address, one in the routine's frame included (the address of a
+/// slot a register is saved in, left there by this run or by code that ran before), so a
+/// store through it is not a store to world memory (see `code_keeps`).  These are: a read of
+/// bytes below the entry stack pointer that nothing stored to since the entry, a read of the
+/// bytes the stack pointer rose past or of those under it at a call (`unknown_stack`), an
+/// unknown of `loose` (what stands for such a word at a loop head, or after a call), and
+/// what is loaded through an address that depends on one (it may be read from the frame,
+/// which may hold an address of the frame).  The bytes at and above the entry stack pointer
+/// are the caller's: what it passes on the stack, a word like those it passes in registers.
+fn stack_garbage(ctx: &mut Ctx, sp0: T, loose: &HashSet<T>, v: T) -> bool {
+    let mut seen = HashSet::new();
+    let mut stack = vec![v];
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        if loose.contains(&x) {
+            return true;
+        }
+        if let crate::term::Node::Load(mem, at) = *ctx.tm.node(x) {
+            if crate::thumb::exec::unknown_stack(mem) {
+                return true;
+            }
+            if ctx.region(at).is_some() {
+                // (Private memory read as it was at the entry.)
+                match ctx.tm.const_diff(at, sp0) {
+                    Some(d) if d as u32 as i32 >= 0 => continue,
+                    _ => return true,
+                }
+            }
+        }
+        crate::bv::Prover::push_children(ctx.tm.node(x), &mut stack);
+    }
+    false
+}
+
+/// The unknowns the values `vs` are made of.
+fn unknowns(ctx: &Ctx, vs: &[T]) -> HashSet<T> {
+    let mut out = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut stack = vs.to_vec();
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        let n = ctx.tm.node(x);
+        if matches!(n, crate::term::Node::Sym(_)) {
+            out.insert(x);
+        }
+        crate::bv::Prover::push_children(n, &mut stack);
+    }
+    out
+}
+
+/// Note in a loop head's state the registers and frame words an arrival leaves a word of
+/// unknown stack contents in (`stack_garbage`): whether the state changed.
+fn head_loosen(
+    ctx: &mut Ctx,
+    h: &mut HeadState,
+    arrival: &([T; 15], BTreeMap<i64, T>),
+    sp0: T,
+    loose: &HashSet<T>,
+) -> bool {
+    let mut changed = false;
+    for (i, &v) in arrival.0.iter().enumerate() {
+        if h.loose_regs >> i & 1 == 0 && stack_garbage(ctx, sp0, loose, v) {
+            h.loose_regs |= 1 << i;
+            changed = true;
+        }
+    }
+    for (&o, &v) in &arrival.1 {
+        if !h.loose_words.contains(&o) && stack_garbage(ctx, sp0, loose, v) {
+            h.loose_words.insert(o);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// The words of the frame stored to on the path of `m` or that the stack pointer rose past
