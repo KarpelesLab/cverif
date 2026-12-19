@@ -19,7 +19,14 @@ pub fn mark(phase: &str) {
     let now = Instant::now();
     let mut last = LAST.lock().unwrap();
     if let Some(t) = *last {
-        eprintln!("timing: {:>8.3} s  {phase}", (now - t).as_secs_f64());
+        // (The memory in allocations now, and the most it was: 0 with an allocator that
+        // does not count, see `mem::live_bytes`.)
+        eprintln!(
+            "timing: {:>8.3} s  {phase}  [{} MB allocated, {} MB at most]",
+            (now - t).as_secs_f64(),
+            crate::mem::live_bytes() >> 20,
+            crate::mem::peak_bytes() >> 20
+        );
     }
     *last = Some(now);
 }

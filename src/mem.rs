@@ -27,7 +27,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// The reserve: enough for the functions in progress to reach their next look at
 /// [`pressed`], and for one of them to unwind.
@@ -102,6 +102,65 @@ impl Drop for Waiting {
 thread_local! {
     /// The slot of the function this thread verifies (see [`enter`]), plus one; 0: none.
     static SLOT: Cell<usize> = const { Cell::new(0) };
+    /// What this thread allocated less what it freed (bytes) since it last added that to
+    /// [`LIVE`].
+    static UNCOUNTED: Cell<isize> = const { Cell::new(0) };
+}
+
+/// The bytes allocated through [`Reserve`] and not freed, as far as the threads have said
+/// (each keeps up to [`BATCH`] to itself, so that an allocation does not write to memory
+/// every thread shares), and the most this was.
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+const BATCH: isize = 256 << 10;
+/// This thread allocated (or, negative, freed) `bytes`.
+#[inline]
+fn count(bytes: isize) {
+    // (A thread that is ending has no counter any more: it adds what it does directly.)
+    let rest = UNCOUNTED.try_with(|u| {
+        let n = u.get() + bytes;
+        if n.abs() < BATCH {
+            u.set(n);
+            0
+        } else {
+            u.set(0);
+            n
+        }
+    });
+    match rest {
+        Ok(0) => {}
+        Ok(n) => add(n),
+        Err(_) => add(bytes),
+    }
+}
+
+#[cold]
+fn add(bytes: isize) {
+    let live = LIVE.fetch_add(bytes, Relaxed) + bytes;
+    if bytes > 0 {
+        PEAK.fetch_max(live, Relaxed);
+    }
+}
+
+/// Add what this thread has not said yet to the count (a thread does when a function's
+/// verification ends on it, so that what it holds back does not add up over a run).
+fn settle() {
+    let n = UNCOUNTED.try_with(|u| u.replace(0)).unwrap_or(0);
+    if n != 0 {
+        add(n);
+    }
+}
+
+/// The bytes the process holds in allocations made through [`Reserve`] (0 with another
+/// allocator), within a few hundred kilobytes for each thread.  What the allocator below it
+/// keeps of freed memory, and what it adds to each allocation, are not in it.
+pub fn live_bytes() -> usize {
+    LIVE.load(Relaxed).max(0) as usize
+}
+
+/// The most [`live_bytes`] was in this process.
+pub fn peak_bytes() -> usize {
+    PEAK.load(Relaxed).max(0) as usize
 }
 
 fn layout() -> Layout {
@@ -228,23 +287,26 @@ unsafe impl GlobalAlloc for Reserve {
             unsafe { System.alloc(l) }
         };
         if !p.is_null() {
+            count(l.size() as isize);
             return p;
         }
         // SAFETY: as above.
-        self.failed(l.size(), &|| unsafe { System.alloc(l) })
+        counted(l.size(), self.failed(l.size(), &|| unsafe { System.alloc(l) }))
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         // SAFETY: the caller's contract is that of `System.alloc_zeroed`.
         let p = unsafe { System.alloc_zeroed(l) };
         if !p.is_null() {
+            count(l.size() as isize);
             return p;
         }
         // SAFETY: as above.
-        self.failed(l.size(), &|| unsafe { System.alloc_zeroed(l) })
+        counted(l.size(), self.failed(l.size(), &|| unsafe { System.alloc_zeroed(l) }))
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        count(-(l.size() as isize));
         // SAFETY: the caller's contract is that of `System.dealloc`.
         unsafe { System.dealloc(p, l) }
     }
@@ -252,13 +314,24 @@ unsafe impl GlobalAlloc for Reserve {
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         // SAFETY: the caller's contract is that of `System.realloc`; a failed `realloc`
         // leaves the block as it was, so it may be asked again.
-        let q = unsafe { System.realloc(p, l, n) };
-        if !q.is_null() {
-            return q;
+        let mut q = unsafe { System.realloc(p, l, n) };
+        if q.is_null() {
+            // SAFETY: as above.
+            q = self.failed(n, &|| unsafe { System.realloc(p, l, n) });
         }
-        // SAFETY: as above.
-        self.failed(n, &|| unsafe { System.realloc(p, l, n) })
+        if !q.is_null() {
+            count(n as isize - l.size() as isize);
+        }
+        q
     }
+}
+
+/// An allocation of `size` bytes that first failed returned `p`.
+fn counted(size: usize, p: *mut u8) -> *mut u8 {
+    if !p.is_null() {
+        count(size as isize);
+    }
+    p
 }
 
 /// Whether a function's verification is asked to give its memory up: looked at as each
@@ -370,6 +443,7 @@ pub(crate) struct Entered {
 
 impl Drop for Entered {
     fn drop(&mut self) {
+        settle();
         if self.slot != 0 {
             SLOTS[self.slot - 1].lock().unwrap_or_else(|e| e.into_inner()).len = 0;
             SLOT.with(|c| c.set(self.outer));
