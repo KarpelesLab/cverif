@@ -1406,6 +1406,18 @@ fn nonsecure_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event) -> R<()
 /// frame address stored to world memory (a store through a pointer loaded back from there
 /// would be taken for a store to world memory).
 ///
+/// The stack pointer in a loop.  It is a register like the others: a head keeps it only
+/// where every arrival has it at the same distance from the entry one, and a loop whose
+/// ways around leave it at different depths forgets a frame address and is refused.  The
+/// bytes it rises past (a `pop`, an `add sp`) are unknown from then on (an exception may
+/// overwrite them, `Machine::release_stack`); they are at a known place, so their words
+/// are frame words of unknown contents at the heads the path arrives at (#194: a routine
+/// that saves r0 at its entry, pushes and pops in its loop and restores r0 after it keeps
+/// r0, the saved word being the same at every arrival and the words below it unknown).
+/// Refused where such a range covers a frame address stored before: read back from below
+/// the stack pointer, it would be an unknown that a store through is not seen to land in
+/// the frame.
+///
 /// Calls.  A call from the routine to code of the image outside it (or a jump to it, a tail
 /// call) is what every call is to the verifier (`Machine::finish_call`: r0-r3, r12, lr, the
 /// flags and the caller-saved floating-point state are clobbered, the stack below the stack
@@ -1670,21 +1682,51 @@ fn code_keeps_run(
     keep
 }
 
-/// The words of the frame stored to on the path of `m` (and those `also` lists), at
-/// constant offsets from the entry stack pointer, with their values; None if a store to the
-/// frame is not at a constant offset, or is conditional, or memory other than the frame is
-/// private (see `code_keeps`).
+/// The words of the frame stored to on the path of `m` or that the stack pointer rose past
+/// (and those `also` lists), at constant offsets from the entry stack pointer, with their
+/// values; None if a store to the frame is not at a constant offset, or is conditional, or
+/// the stack pointer rose past a frame address stored before or by a distance that is not
+/// known, or memory other than the frame is private (see `code_keeps`).
 fn frame_words(ctx: &mut Ctx, image: &Image, m: &Machine, sp0: T, also: &[i64]) -> Option<BTreeMap<i64, T>> {
     if m.mem.private.keys().any(|&k| k != sp0) {
         return None;
     }
+    /// Bytes of the largest released range that is taken word by word.
+    const MAX_RELEASED: i64 = 4096;
     let mut offs: BTreeSet<i64> = also.iter().copied().collect();
-    for w in m.mem.private.get(&sp0).map(|l| l.as_slice()).unwrap_or_default() {
-        if w.guard.is_some() || w.havoc.is_some() {
+    let log = m.mem.private.get(&sp0).map(|l| l.as_slice()).unwrap_or_default();
+    for (i, w) in log.iter().enumerate() {
+        if w.guard.is_some() {
             return None;
         }
         let d = ctx.tm.const_diff(w.addr, sp0)? as u32 as i32 as i64;
-        let (lo, hi) = (d.div_euclid(4), (d + w.size.max(1) as i64 - 1).div_euclid(4));
+        let size = match w.havoc {
+            None => w.size.max(1) as i64,
+            // The bytes the stack pointer rose past (a `pop`, `add sp`): a range of unknown
+            // contents at a known place, whose words are frame words like those stored to.
+            Some(h) if crate::thumb::exec::released(w) => {
+                let n = ctx.tm.as_const(h.size)? as i64;
+                if !(0..=MAX_RELEASED).contains(&n) {
+                    return None;
+                }
+                if n == 0 {
+                    continue;
+                }
+                // (A frame address stored there before would be forgotten.)
+                for old in &log[..i] {
+                    if old.havoc.is_some() || ctx.address_bases(old.val).is_empty() {
+                        continue;
+                    }
+                    let o = ctx.tm.const_diff(old.addr, sp0)? as u32 as i32 as i64;
+                    if o < d + n && d < o + old.size.max(1) as i64 {
+                        return None;
+                    }
+                }
+                n
+            }
+            Some(_) => return None,
+        };
+        let (lo, hi) = (d.div_euclid(4), (d + size - 1).div_euclid(4));
         offs.extend((lo..=hi).map(|o| o * 4));
     }
     let mut out = BTreeMap::new();

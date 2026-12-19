@@ -547,3 +547,193 @@ fn a_recursive_clobber_invalidates_the_caller_even_when_the_callee_proves() {
         assert!(matches!(status(&r, "compute"), Status::Mismatch(_)), "{}", describe(&r));
     }
 }
+
+/// A callee that saves r0 on the stack, pushes and pops inside its loop, and restores r0
+/// from the slot it pushed at its entry: GCC, which takes r0 as an input of the assembly
+/// statement only, keeps `product`'s address there across the call (issue #194, micro-ecc's
+/// `uECC_vli_modMult_fast` in the Coldcard bootloaders).
+const STACK_LOOP_SOURCE: &str = r#"
+#include <stdint.h>
+typedef void (*mmod_t)(uint32_t *r, uint32_t *p);
+__attribute__((noinline)) void mult(uint32_t *result, const uint32_t *a, int n)
+{
+    register uint32_t *r0 __asm__("r0") = result;
+    register const uint32_t *r1 __asm__("r1") = a;
+    register int r2 __asm__("r2") = n;
+    __asm__ volatile(
+        "push {%[r0]}\n\t"
+        "1: push {%[r2]}\n\t"
+        "ldr r0, [%[r1]]\n\t"
+        "pop {%[r2]}\n\t"
+        "subs %[r2], #1\n\t"
+        "bne 1b\n\t"
+        "pop {%[r0]}\n\t"
+        : [r1] "+l"(r1), [r2] "+l"(r2)
+        : [r0] "l"(r0)
+        : "r3", "cc", "memory");
+}
+void modmult(uint32_t *res, const uint32_t *a, const int *n, mmod_t mmod)
+{
+    uint32_t product[16];
+    mult(product, a, *n);
+    mmod(res, product);
+}
+"#;
+
+/// The caller as GCC 10.3 builds it at -Os: `product` is passed on from r0, where the call
+/// to `mult` left it.
+const STACK_LOOP_CALLER: &str = r#"
+    .syntax unified
+    .thumb
+    .text
+    .global modmult
+    .type modmult, %function
+    .thumb_func
+modmult:
+    push    {r4, r5, lr}
+    sub     sp, #68
+    ldr     r2, [r2]
+    mov     r5, r0
+    mov     r0, sp
+    mov     r4, r3
+    bl      mult
+    mov     r1, r0
+    mov     r0, r5
+    blx     r4
+    add     sp, #68
+    pop     {r4, r5, pc}
+    .size modmult, .-modmult
+    .global mult
+    .type mult, %function
+    .thumb_func
+mult:
+"#;
+
+/// `mult` as the compiler assembles the statement.
+const STACK_LOOP_MULT: &str = r#"
+    push    {r0}
+1:  push    {r2}
+    ldr     r0, [r1]
+    pop     {r2}
+    subs    r2, #1
+    bne     1b
+    pop     {r0}
+    bx      lr
+"#;
+
+/// Two nested loops that push four registers and pop them in two steps, the saved r0 read
+/// from its slot to store through it between the two (the shape of micro-ecc's Thumb-1
+/// multiplication).
+const STACK_LOOP_NESTED: &str = r#"
+    push    {r4, r5, r6, lr}
+    movs    r3, #0
+    movs    r6, #0
+    push    {r0}
+1:  movs    r5, #0
+    b       3f
+2:  movs    r5, r6
+3:  push    {r3, r4, r5, r6}
+    ldr     r0, [r1, r5]
+    adds    r4, r0, r6
+    pop     {r3, r4, r5}
+    adds    r3, r3, r0
+    pop     {r6}
+    adds    r5, #4
+    cmp     r5, r6
+    ble     3b
+    ldr     r0, [sp, #0]
+    str     r3, [r0, r6]
+    adds    r6, #4
+    cmp     r6, r2
+    ble     1b
+    cmp     r6, r2, lsl #1
+    ble     2b
+    pop     {r0}
+    pop     {r4, r5, r6, pc}
+"#;
+
+fn stack_loop(mult: &str) -> Report {
+    let image = build(&format!("{STACK_LOOP_CALLER}{mult}    .size mult, .-mult\n"), "s", &[]);
+    check_with(&image, STACK_LOOP_SOURCE)
+}
+
+#[test]
+fn a_register_saved_around_a_loop_that_pushes_and_pops_is_kept() {
+    if !have_gcc() {
+        return;
+    }
+    for mult in [STACK_LOOP_MULT, STACK_LOOP_NESTED] {
+        let r = stack_loop(mult);
+        assert_eq!(*status(&r, "modmult"), Status::Proved, "{mult}\n{}", describe(&r));
+    }
+}
+
+/// (what `mult` has, what the mutant has instead): each leaves r0, on some run, with another
+/// value than the one it was called with.
+const STACK_LOOP_MUTANTS: &[(&str, &str)] = &[
+    // the saved value is popped into another register
+    ("    pop     {r0}\n", "    pop     {r3}\n"),
+    // another register is saved in the slot
+    ("    push    {r0}\n", "    push    {r1}\n"),
+    // restored from a register in place of the slot, which is dropped
+    ("    pop     {r0}\n", "    mov     r0, r3\n    add     sp, #4\n"),
+    // one push more than pops on one way through the loop
+    (
+        "1:  push    {r2}\n",
+        "1:  cmp     r2, #3\n    bne     2f\n    push    {r2}\n2:  push    {r2}\n",
+    ),
+    // one pop more than pushes on one way through the loop: the last one pops what is above
+    (
+        "    pop     {r2}\n",
+        "    pop     {r2}\n    cmp     r2, #3\n    it      eq\n    popeq   {r3}\n",
+    ),
+    // the saved slot is stored to in the loop, through the stack pointer
+    (
+        "    ldr     r0, [r1]\n",
+        "    ldr     r0, [r1]\n    str     r0, [sp, #4]\n",
+    ),
+    // and through a copy of the stack pointer taken before the loop
+    (
+        "1:  push    {r2}\n    ldr     r0, [r1]\n",
+        "    mov     r3, sp\n1:  push    {r2}\n    ldr     r0, [r1]\n    str     r0, [r3]\n",
+    ),
+    // through an address made in the loop, on one way only
+    (
+        "    ldr     r0, [r1]\n",
+        "    ldr     r0, [r1]\n    add     r3, sp, #4\n    cmp     r2, #3\n    it      eq\n    streq   r0, [r3]\n",
+    ),
+    // the stack pointer rises past the saved slot in the loop: an exception taken there
+    // overwrites it
+    (
+        "    pop     {r2}\n",
+        "    pop     {r2}\n    add     sp, #4\n    sub     sp, #4\n",
+    ),
+    // through a pointer to the slot left below the stack pointer and read back from there
+    (
+        "1:  push    {r2}\n    ldr     r0, [r1]\n    pop     {r2}\n",
+        "1:  mov     r3, sp\n    push    {r3}\n    add     sp, #4\n    sub     sp, #4\n    pop     {r3}\n    \
+         ldr     r0, [r1]\n    str     r0, [r3]\n",
+    ),
+    // restored, then changed on the way out of the loop only
+    (
+        "    pop     {r0}\n",
+        "    pop     {r0}\n    adds    r0, r0, r2\n    adds    r0, #4\n",
+    ),
+];
+
+#[test]
+fn a_register_a_loop_that_pushes_and_pops_does_not_restore_is_not_kept() {
+    if !have_gcc() {
+        return;
+    }
+    for (i, (from, to)) in STACK_LOOP_MUTANTS.iter().enumerate() {
+        assert!(STACK_LOOP_MULT.contains(from), "mutant {i}: {from:?} not in the binary");
+        let r = stack_loop(&STACK_LOOP_MULT.replacen(from, to, 1));
+        let s = status(&r, "modmult");
+        assert!(
+            matches!(s, Status::Mismatch(..)),
+            "mutant {i}: modmult must be a mismatch\n{}",
+            describe(&r)
+        );
+    }
+}
