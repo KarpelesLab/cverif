@@ -101,14 +101,17 @@ fn source(text: &str) -> PathBuf {
 #[test]
 fn layouts_are_the_compilers() {
     let src = corpus("layout.c");
-    let text = std::fs::read_to_string(&src).unwrap();
+    // (A checkout may have given the file CR LF line ends.)
+    let text = std::fs::read_to_string(&src).unwrap().replace("\r\n", "\n");
+    let other = text.replace("#pragma pack(1)\nALL(1)", "#pragma pack(2)\nALL(1)");
+    assert_ne!(other, text, "the mutant must differ from the source");
     let without = source(
         &(text.lines())
             .filter(|l| !l.starts_with("#pragma pack"))
             .collect::<Vec<_>>()
             .join("\n"),
     );
-    let other = source(&text.replace("#pragma pack(1)\nALL(1)", "#pragma pack(2)\nALL(1)"));
+    let other = source(&other);
     for cc in [GCC, GCC_M0, CLANG] {
         if !have(cc.0) {
             continue;
