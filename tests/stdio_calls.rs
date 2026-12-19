@@ -526,3 +526,249 @@ fn only_the_librarys_function_is_rewritten() {
         );
     }
 }
+
+/// Calls that write nothing, which GCC (at every level) and clang (from `-O1`) delete where
+/// their value is not used; `kN` are calls both keep.
+const SILENT: &str = r#"
+extern FILE *next(void);
+extern int g;
+extern volatile int vol;
+void e1(void) { printf(""); }
+void e2(FILE *f) { fprintf(f, ""); }
+void e3(FILE *f) { fputs("", f); }
+void e4(void) { fprintf(next(), ""); }
+void e5(void) { fputs("", next()); }
+void e6(void) { printf("%s", ""); }
+void e7(FILE *f) { fprintf(f, "%s", ""); }
+int e8(int *p) { int a = *p; printf(""); return a + *p; }
+int e9(void) { int a = g; printf(""); return a + g; }
+static const char none[] = "";
+void e10(void) { printf(none); }
+void m1(void) { printf(""); puts("abc"); }
+void m2(FILE *f) { fprintf(f, "%s", ""); fputs("abc", f); }
+void m3(void) { printf(""); vol = 1; printf(""); vol = 2; }
+void m4(void) { printf(""); printf("x"); printf(""); }
+void m5(FILE *f) { fputs("", f); fputs("abc", f); fputs("", f); fputs("x", f); }
+void m6(const char *s) { printf("%s", ""); printf("%s", s); printf(""); printf("[%s]", s); }
+int k1(FILE *f) { return fprintf(f, ""); }
+int k2(FILE *f) { return fputs("", f); }
+void v1(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); vprintf("", ap); __builtin_va_end(ap); }
+void v2(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); vprintf("hello\n", ap); __builtin_va_end(ap); }
+void v3(const char *f, ...) { __builtin_va_list ap; __builtin_va_start(ap, f); vprintf(f, ap); __builtin_va_end(ap); }
+void v4(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); vprintf("x", ap); __builtin_va_end(ap); }
+"#;
+
+const SILENT_FUNCTIONS: &[&str] = &[
+    "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9", "e10", "m1", "m2", "m3", "m4", "m5", "m6", "k1", "k2", "v1",
+    "v2", "v3", "v4",
+];
+
+/// A call that writes nothing is one the binary may leave out, where the options of a hosted
+/// build are known: whichever of them each compiler deletes, at each level, is proved, with
+/// what that rests on.  So is `vprintf` of a list made in the function, where GCC calls
+/// `puts` and passes no list.
+#[test]
+fn calls_that_write_nothing_may_be_left_out() {
+    let src = write("silent.c", SILENT);
+    for tc in TCS {
+        let Some(obj) = compile(tc, &src, "plain", &[]) else {
+            continue;
+        };
+        let text = report(&obj, &src, &["--options", &options(tc, "")]);
+        for name in SILENT_FUNCTIONS {
+            let l = line(&text, name);
+            assert!(l.starts_with("PROVED"), "{}: {l}\n{text}", tc.name);
+        }
+        assert!(
+            line(&text, "e1").contains("are the C library's (a hosted build)"),
+            "{}: {text}",
+            tc.name
+        );
+        assert!(!line(&text, "v3").contains("C library's"), "{}: {text}", tc.name);
+    }
+}
+
+/// Binaries that make no call (or another), against sources whose call writes something, has
+/// an argument with an effect, or has a value that is used.
+const SILENT_MUTANTS: &[Mutant] = &[
+    Mutant {
+        name: "not_empty",
+        binary: r#"void not_empty(void) { }"#,
+        source: r#"void not_empty(void) { printf("x"); }"#,
+        why: "without calling printf",
+    },
+    Mutant {
+        name: "a_space",
+        binary: r#"void a_space(FILE *f) { (void)f; }"#,
+        source: r#"void a_space(FILE *f) { fputs(" ", f); }"#,
+        why: "without calling fputs",
+    },
+    Mutant {
+        name: "string_not_empty",
+        binary: r#"void string_not_empty(void) { }"#,
+        source: r#"void string_not_empty(void) { printf("%s", "x"); }"#,
+        why: "without calling printf",
+    },
+    Mutant {
+        name: "unknown_string",
+        binary: r#"void unknown_string(const char *s) { (void)s; }"#,
+        source: r#"void unknown_string(const char *s) { printf("%s", s); }"#,
+        why: "without calling printf",
+    },
+    Mutant {
+        name: "unknown_format",
+        binary: r#"void unknown_format(const char *s) { (void)s; }"#,
+        source: r#"void unknown_format(const char *s) { printf(s); }"#,
+        why: "without calling printf",
+    },
+    Mutant {
+        name: "other_conversion",
+        binary: r#"void other_conversion(void) { }"#,
+        source: r#"void other_conversion(void) { printf("%c", 0); }"#,
+        why: "without calling printf",
+    },
+    Mutant {
+        name: "extra_argument",
+        binary: r#"void extra_argument(FILE *f) { (void)f; }"#,
+        source: r#"void extra_argument(FILE *f) { fprintf(f, "%s%s", "", ""); }"#,
+        why: "without calling fprintf",
+    },
+    Mutant {
+        name: "line_of_nothing",
+        binary: r#"void line_of_nothing(void) { }"#,
+        source: r#"void line_of_nothing(void) { puts(""); }"#,
+        why: "without calling puts",
+    },
+    Mutant {
+        name: "stream_effect",
+        binary: r#"void stream_effect(void) { }"#,
+        source: r#"void stream_effect(void) { fprintf(next(), ""); }"#,
+        why: "without calling next",
+    },
+    Mutant {
+        name: "stream_effect_fputs",
+        binary: r#"void stream_effect_fputs(void) { }"#,
+        source: r#"void stream_effect_fputs(void) { fputs("", next()); }"#,
+        why: "without calling next",
+    },
+    Mutant {
+        name: "used_nothing",
+        binary: r#"int used_nothing(void) { return 0; }"#,
+        source: r#"int used_nothing(void) { return printf(""); }"#,
+        why: "return value",
+    },
+    Mutant {
+        name: "another_call",
+        binary: r#"void another_call(void) { puts("abd"); }"#,
+        source: r#"void another_call(void) { printf(""); puts("abc"); }"#,
+        why: "argument",
+    },
+    Mutant {
+        name: "list_of_another",
+        binary: r#"void list_of_another(int n, ...) { (void)n; puts("hello"); }"#,
+        source: r#"void list_of_another(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); vprintf("hullo\n", ap); __builtin_va_end(ap); }"#,
+        why: "of another string",
+    },
+    Mutant {
+        name: "list_converted",
+        binary: r#"void list_converted(int n, ...) { (void)n; puts("%d"); }"#,
+        source: r#"void list_converted(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); vprintf("%d\n", ap); __builtin_va_end(ap); }"#,
+        why: "conversions",
+    },
+];
+
+/// A binary without the call is the source's only where the source's call writes nothing,
+/// evaluates nothing else and its value is not used.
+#[test]
+fn calls_left_out_that_do_something_are_differences() {
+    let join = |pick: fn(&Mutant) -> &'static str| {
+        let all = SILENT_MUTANTS.iter().map(pick).collect::<Vec<_>>().join("\n");
+        format!("extern FILE *next(void);\n{all}")
+    };
+    let binary = write("silent_binary.c", &join(|m| m.binary));
+    let source = write("silent_source.c", &join(|m| m.source));
+    for tc in [&TCS[0], &TCS[2], &TCS[4]] {
+        let Some(obj) = compile(tc, &binary, "mutants", &["-fno-builtin"]) else {
+            continue;
+        };
+        let text = report(&obj, &source, &["--options", &options(tc, "")]);
+        for m in SILENT_MUTANTS {
+            let l = line(&text, m.name);
+            assert!(l.starts_with("MISMATCH"), "{} {}: {l}\n{text}", tc.name, m.name);
+            assert!(l.contains(m.why), "{} {}: {l}", tc.name, m.name);
+        }
+    }
+}
+
+/// A call that writes nothing is deleted only by a compiler for which the function is a
+/// built-in: a fact of the build, as for the calls it replaces.
+#[test]
+fn calls_left_out_follow_what_is_known_of_the_build() {
+    let source = r#"
+        void nothing(void) { printf(""); }
+        void stream(FILE *f) { fputs("", f); }
+        void list(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n); vprintf("", ap); __builtin_va_end(ap); }
+        "#;
+    let src = write("silent_facts.c", source);
+    let tc = &GCC;
+    // (`-g0`: the tests' compiles record their options otherwise, see `cc_cache`.)
+    let Some(obj) = compile(tc, &src, "hosted", &["-g0"]) else {
+        return;
+    };
+    let status = |text: &str, name: &str| line(text, name).split_whitespace().next().unwrap().to_string();
+    // Options not known: a freestanding build's compiler keeps the call.
+    let unknown = report(&obj, &src, &[]);
+    for name in ["nothing", "stream", "list"] {
+        let l = line(&unknown, name);
+        assert!(l.starts_with("INCONCLUSIVE") && l.contains("not_sure"), "{l}");
+        assert!(l.contains("-fhosted"), "{l}");
+    }
+    for args in [vec!["-fhosted"], vec!["--options", "-mcpu=cortex-m4 -mthumb -O2"]] {
+        let text = report(&obj, &src, &args);
+        for name in ["nothing", "stream", "list"] {
+            let l = line(&text, name);
+            assert!(l.starts_with("PROVED"), "{args:?}: {l}");
+            assert!(l.contains("are the C library's (a hosted build)"), "{args:?}: {l}");
+        }
+    }
+    // A build whose compiler does not delete the call: the binary is not that build's.
+    for args in [
+        vec!["-ffreestanding"],
+        vec!["--options", "-O2 -ffreestanding"],
+        vec!["--options", "-O2 -fno-builtin"],
+    ] {
+        let text = report(&obj, &src, &args);
+        for (name, called) in [("nothing", "printf"), ("stream", "fputs"), ("list", "vprintf")] {
+            let l = line(&text, name);
+            assert!(
+                l.starts_with("MISMATCH") && l.contains(&format!("without calling {called}")),
+                "{args:?}: {l}"
+            );
+        }
+    }
+    // One function turned off: its calls only.
+    let text = report(&obj, &src, &["--options", "-O2 -fno-builtin-printf"]);
+    assert_eq!(status(&text, "nothing"), "MISMATCH", "{text}");
+    assert_eq!(status(&text, "stream"), "PROVED", "{text}");
+    assert_eq!(status(&text, "list"), "PROVED", "{text}");
+    // A freestanding build's own binary, which makes the calls, is its source's; and so is a
+    // binary that makes them where nothing is known of the build (it is right both ways).
+    let Some(kept) = compile(tc, &src, "freestanding", &["-g0", "-ffreestanding"]) else {
+        return;
+    };
+    for args in [vec!["-ffreestanding"], vec![], vec!["-fhosted"]] {
+        let text = report(&kept, &src, &args);
+        for name in ["nothing", "stream", "list"] {
+            assert_eq!(status(&text, name), "PROVED", "{args:?}: {text}");
+        }
+    }
+    // A function of the name that is not the library's is called as written.
+    let own = tmp("silent_own.c");
+    std::fs::write(
+        &own,
+        "static int printf(const char *f, ...);\nvoid nothing(void) { printf(\"\"); }\n",
+    )
+    .unwrap();
+    let text = report(&obj, &own, &["--options", &options(tc, ""), "--only", "nothing"]);
+    assert!(!line(&text, "nothing").starts_with("PROVED"), "{text}");
+}

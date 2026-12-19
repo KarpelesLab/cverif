@@ -3171,6 +3171,10 @@ struct Escapes {
     /// The binary's stack pointer at the event being matched: a local the callee can reach
     /// lies above it.
     sp: Option<T>,
+    /// At the call being matched, the base of a local the source's callee is given a
+    /// pointer to in an argument the binary's call does not take: the list of arguments of
+    /// `vprintf` where the binary calls `puts` (see `match_memory`).
+    unseen: Option<T>,
 }
 
 /// Position of a stack address in the megabyte-and-a-bit the function may own: its distance
@@ -5026,7 +5030,19 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
         }
         checked?;
     }
-    match_memory(ctx, job, cx, esc, m, ev, k)
+    // The list of arguments of a `vprintf` whose format has no conversions, where the
+    // binary calls `puts` or `putchar` with the characters (see `output_call`): the local
+    // the list points into is not handed to the binary's callee.
+    esc.unseen = match job.call_map.borrow().as_ref() {
+        Some(map) if map.output && ev.name == "vprintf" && ev.args.len() == 2 && dropped[1] => Some(ev.args[1].0)
+            .filter(|&ap| ctx.tm.width(ap) == 32)
+            .and_then(|ap| ctx.private_split(ap))
+            .map(|(base, _)| base),
+        _ => None,
+    };
+    let matched = match_memory(ctx, job, cx, esc, m, ev, k);
+    esc.unseen = None;
+    matched
 }
 
 /// The bytes of a local that the call `ev` writes without reading them: (the local's
@@ -5082,6 +5098,13 @@ fn match_memory(
         &mut |ctx, c, b, what| match_value(ctx, job, cx, esc, ev, (c, b), what),
     )?;
     // Locals the callee can reach must hold the same contents on both sides.
+    let unplaced = |name: &str| {
+        Stop::Unsupported(format!(
+            "{}: local {name} is reachable by the callee but its place in the binary's frame is unknown",
+            call_desc(ev, k)
+        ))
+    };
+    let mut unseen = None;
     for obj in &ev.escaped {
         if obj.dynamic.is_some() {
             match_dynamic(ctx, job, cx, esc, m, ev, (obj, k))?;
@@ -5089,10 +5112,23 @@ fn match_memory(
         }
         let name = obj.name.trim_start_matches('&');
         let Some(&(bb, d, _)) = esc.map.get(&obj.base) else {
-            return Err(Stop::Unsupported(format!(
-                "{}: local {name} is reachable by the callee but its place in the binary's frame is unknown",
-                call_desc(ev, k)
-            )));
+            // A local the source's `vprintf` is given as its list of arguments, where the
+            // binary calls `puts` (`Escapes::unseen`).  The format has no conversions, so the
+            // library's `vprintf` takes no argument from the list (C11 7.21.6.1: the
+            // arguments are fetched by the conversions; `OUTPUT_AS_LIBRARY` is what the
+            // result says it rests on) and neither reads nor writes the local, and the
+            // binary's callee, which is given no pointer to it, cannot.  That holds only if
+            // no other way leads to the local: it has no place in the binary's frame yet,
+            // so no earlier call was given it and no pointer to it is in the world's memory
+            // (either would have placed it), and nothing compared at this call may place
+            // it either, which is looked at once more after the other locals.  The source
+            // then goes on with contents of the local that nothing binds: what it reads
+            // there later the binary must compute for every value.
+            if esc.unseen == Some(obj.base) && unseen.is_none() {
+                unseen = Some(obj);
+                continue;
+            }
+            return Err(unplaced(name));
         };
         // The object must still be inside the live part of the frame.
         if let Some(s) = ctx.tm.const_diff(sp, job.regs[13])
@@ -5131,6 +5167,10 @@ fn match_memory(
             }
             checked?;
         }
+    }
+    // (A pointer to the local was found in what the callee can reach after all.)
+    if let Some(obj) = unseen.filter(|obj| esc.map.contains_key(&obj.base)) {
+        return Err(unplaced(obj.name.trim_start_matches('&')));
     }
     Ok(())
 }
@@ -6552,24 +6592,11 @@ fn output_call(
     }
     // And is declared as the library's: with external linkage and the library's type.
     let p = job.prog;
-    let word = |t| p.bits(t) == 32 && !p.is_ptr(t);
-    let (params, variadic) = match ev.name.as_str() {
-        "printf" => (1, true),
-        "fprintf" => (2, true),
-        "puts" => (1, false),
-        _ => (2, false),
+    let params = match ev.name.as_str() {
+        "printf" | "puts" => 1,
+        _ => 2,
     };
-    let mut declared = p.funcs.iter().filter(|f| *f.name == *ev.name).peekable();
-    if declared.peek().is_none()
-        || !declared.all(|f| {
-            !f.is_static
-                && f.ty.variadic == variadic
-                && f.ty.params.len() == params
-                // (`vprintf`'s list of arguments is whatever the target makes it.)
-                && (f.ty.params.iter().enumerate()).all(|(i, &t)| p.is_ptr(t) || (i == 1 && ev.name == "vprintf"))
-                && word(f.ty.ret)
-        })
-    {
+    if !p.output_declared(&ev.name) {
         return Err(format!("{} is not declared as the C library's function", ev.name));
     }
     // (A string literal, or another string of constants: see `Event::strings`.)
@@ -6662,7 +6689,8 @@ fn output_call(
             Some((b'\n', _)) => return Err("of another string than the source's without its new-line".into()),
             _ => return Err("where the source's writes no new-line at the end".into()),
         },
-        ("fputs", Output::Bytes(b)) if !b.is_empty() => {
+        // (Of the empty string too: clang's `fputs("", f)` for `fprintf(f, "%s", "")`.)
+        ("fputs", Output::Bytes(b)) => {
             if !held(ctx, &terminated(&b)) {
                 return Err("of another string".into());
             }
@@ -6688,6 +6716,42 @@ fn output_call(
     ctx.output_rewritten = true;
     ctx.output_guessed |= unknown;
     Ok(())
+}
+
+/// May the binary's call of `name` be the source's call `ev` of an output function that
+/// writes nothing, which the binary may also leave out (see `CExec::silent_output`)?  Only
+/// where it writes nothing either: a call of the same function with the source's format (or
+/// string) at the one constant address it passes, in read-only bytes of the program, or of
+/// a function the compilers call in its place that writes the same (`output_call`).  (A
+/// call of any other function is not asked about here: `skip_pure` goes past the source's
+/// call for it.)  Answering no only makes the source's call one the binary left out, which
+/// it may: the binary's call is then compared with a later one of the source.
+fn silent_call(ctx: &mut Ctx, job: &Job, cx: &CExec, m: &Machine, ev: &Event, name: &str) -> bool {
+    if ev.name != name {
+        return match CallMap::of(name, &ev.name, ev.args.len()) {
+            Some(mut map) if map.output => output_call(ctx, job, cx, m, ev, name, &mut map).is_ok(),
+            _ => true,
+        };
+    }
+    // (The format, and the string of a `"%s"`: `fputs` and `vprintf` have the one string.)
+    let at = usize::from(name == "fprintf");
+    let last = if matches!(name, "printf" | "fprintf") {
+        ev.args.len()
+    } else {
+        1
+    };
+    (at..last).all(|i| {
+        let text = (cx
+            .literal(ctx, ev.args[i].0)
+            .and_then(crate::c::exec::c_str)
+            .map(<[u8]>::to_vec))
+        .or_else(|| ev.strings.iter().find(|s| s.0 == i).map(|s| s.1.clone()));
+        i < 4
+            && text.is_some_and(|text| {
+                ctx.unique_value(m.regs[i])
+                    .is_some_and(|a| job.env.holds_literal(job.image, a as u32, &[&text[..], &[0]].concat()))
+            })
+    })
 }
 
 /// Where the binary calls `name`, the source's next event `k` is a call of the same pure
@@ -8656,6 +8720,20 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     {
                         cx.commute_pure(ctx, k, j);
                     }
+                }
+                // A call of an output function that writes nothing, which the binary may
+                // leave out (see `CExec::silent_output`), before a call of an output function
+                // the binary does make: `skip_pure` stops at it.  Where the binary's call
+                // is not that one (`silent_call`), the source's was left out and the
+                // binary's is a later one.
+                while let Some(ev) = cx.events.get(k)
+                    && ev.can_elide
+                    && crate::c::ast::output_builtin(&ev.name) != 0
+                    && skippable(job, ev)
+                    && !silent_call(ctx, job, &cx, &m, ev, &name)
+                {
+                    k += 1;
+                    k = skip_pure(job, &cx.events, k, &name, false, false);
                 }
                 // (the callee reads its arguments: where it is the function the source calls
                 // here, those in the registers its words take, r0 to r3 otherwise)

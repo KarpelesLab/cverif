@@ -6584,6 +6584,68 @@ impl<'a> CExec<'a> {
         (off, unknown)
     }
 
+    /// Is this call of the output function `name` of the C library one that writes nothing,
+    /// which the compilers delete: `printf("")`, `printf("%s", "")`, `fprintf(f, "")`,
+    /// `fprintf(f, "%s", "")`, `fputs("", f)` and `vprintf("", ap)`, the strings being string
+    /// literals (or `const` arrays of constants)?
+    ///
+    /// GCC 16.2 deletes each of them at every level, `-O0` included, and clang 22.1 from
+    /// `-O1` (but `vprintf`, and at `-Os` and `-Oz` `fputs`, where it also makes
+    /// `fputs("", f)` of the `fprintf` with `"%s"`), where the value of the call is not
+    /// used; neither does under `-ffreestanding` or `-fno-builtin`, nor GCC under
+    /// `-fno-builtin-NAME` for the function called.  The arguments are evaluated as for any
+    /// call, before it: `fprintf(next(), "")` still calls `next`.
+    ///
+    /// Why the call may go.  Where the function is the C library's (the assumption named,
+    /// `verify::OUTPUT_AS_LIBRARY`, taken as `verify::output_call` takes it: where the
+    /// options of every unit the call is made or inlined in are known and leave the
+    /// built-in on; where they are not known the function is verified both ways, see
+    /// `STRICT_NO_BUILTIN`), it writes the characters of its format, here none (C11
+    /// 7.21.6.1, 7.21.7.4): no character reaches the stream, and no object of the program
+    /// is written.  So the call is made an event the binary may leave out
+    /// (`Event::can_elide`) that keeps world memory as it was (`Event::keeps_world`): the
+    /// binary may use after it what it loaded before, whether it makes the call or not.
+    /// The value of the call is the event's own symbol, which nothing binds where the binary
+    /// makes no call: a source that uses it is matched only by a binary that computes the
+    /// same for every value (so not by clang's 0 for `return printf("")`), or by one that
+    /// makes the call.
+    fn silent_output(&mut self, ctx: &mut Ctx, name: &str, vals: &[(T, bool)]) -> bool {
+        if !matches!(name, "printf" | "vprintf" | "fprintf" | "fputs") {
+            return false;
+        }
+        let (off, unknown) = self.builtins_off();
+        if off & crate::c::ast::output_builtin(name) != 0
+            || (unknown && no_builtins_guessed())
+            || !self.prog().output_declared(name)
+        {
+            return false;
+        }
+        // (The string an argument points to, where it is one of constants.)
+        let mut text = |this: &mut Self, i: usize| {
+            let v = vals[i].0;
+            if ctx.tm.width(v) != 32 {
+                return None;
+            }
+            match this.literal(ctx, v).and_then(c_str) {
+                Some(s) => Some(s.to_vec()),
+                None => ctx.tm.as_const(v).and_then(|_| this.constant_string(ctx, v)),
+            }
+        };
+        let empty = |s: Option<Vec<u8>>| s.is_some_and(|s| s.is_empty());
+        let at = usize::from(name == "fprintf");
+        let silent = match (name, vals.len() - at.min(vals.len())) {
+            ("fputs" | "vprintf", 2) => empty(text(self, 0)),
+            ("printf" | "fprintf", 1) => empty(text(self, at)),
+            ("printf" | "fprintf", 2) => text(self, at).as_deref() == Some(b"%s") && empty(text(self, at + 1)),
+            _ => false,
+        };
+        if silent {
+            ctx.output_rewritten = true;
+            ctx.output_guessed |= unknown;
+        }
+        silent
+    }
+
     /// Whether code of a unit whose options are not recorded is running: the function of
     /// some frame (the innermost, or one it was called or inlined from) is defined there.
     fn in_guessed_unit(&self) -> bool {
@@ -11714,8 +11776,13 @@ impl<'a> CExec<'a> {
                 } else {
                     None
                 };
+                // A call of an output function that writes nothing: one the binary may leave
+                // out, and that changes no memory (see `silent_output`).
+                let silent = !noreturn && !twice && self.silent_output(ctx, &f.name, &vals);
+                self.pending_pure |= silent;
                 let r = self.event(ctx, &f.name, vals, ret, noreturn);
                 self.events.last_mut().expect("the call event").copy_member = member;
+                self.events.last_mut().expect("the call event").can_elide |= silent;
                 if opaque {
                     self.events.last_mut().expect("the call event").origin = Some((fid, e.loc));
                 }

@@ -1014,6 +1014,31 @@ than the library's, is not the library's and its calls are compared as
 written. Calls inlined from another unit take the options of every unit on
 the way.
 
+A call that writes nothing is deleted: `printf("")`, `printf("%s", "")`,
+`fprintf(f, "")`, `fprintf(f, "%s", "")`, `fputs("", f)` and `vprintf("", ap)`,
+where the value of the call is not used (GCC at every level, `-O0` included;
+clang from `-O1`, but not `vprintf`, and at `-Os` and `-Oz` not `fputs`, which
+it also calls for the `fprintf` with `"%s"`). The arguments are still
+evaluated: `fprintf(next(), "")` calls `next`. Such a call of the source, with
+string literals (or `const` arrays of constants), is one the binary may leave
+out, and one that changes no memory whether the binary makes it or not: the
+library's function writes the characters of its format, here none. It rests on
+the same named assumption, under the same rule for the build: taken where the
+options leave the built-in on, a call the binary must make under
+`-ffreestanding`, `-fno-builtin` or `-fno-builtin-printf` (`binary returns
+without calling printf`), and INCONCLUSIVE where the options are not known and
+the binary has no such call. The value of a call the binary does not make is
+known to nobody: a source that uses it is matched only by a binary that makes
+the call (clang's 0 for `return printf("")` is reported as a difference).
+
+`vprintf` with a format without conversions takes no argument from its list
+(C11 7.21.6.1), so where the binary calls `puts` or `putchar` for it, the local
+the list points into (the saved arguments of a variadic function, after
+`va_start`) is not handed to the binary's callee and need not have a place in
+its frame. That holds only while nothing else leads to that local: one that an
+earlier call was given, or that a pointer stored in memory reaches, is compared
+as for any call.
+
 ### String literals
 
 A string literal of the source is located in the image: where an initialised

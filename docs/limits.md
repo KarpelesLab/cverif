@@ -216,10 +216,12 @@ types, calling conventions, overflow assumptions and source constructs.
   memory they return is not known.
 - **Output calls the compiler replaces** (`puts` for `printf("text\n")`, see
   [how-it-works.md](how-it-works.md#output-calls-the-compiler-replaces)) are
-  taken for the forms listed there only. A call the compilers delete because it
-  writes nothing (`printf("")`, `fputs("", f)`) is reported as a call the binary
-  does not make. `vprintf` of a list made in the same function (`va_start`) is
-  `UNSUPPORTED` where the binary calls `puts`. A format in an array that is not
+  taken for the forms listed there only, and so are the calls they delete
+  because nothing is written (`printf("")`, `fputs("", f)`). The value of a
+  deleted call is not known: clang's `return printf("")` compiled as `return 0`
+  is reported as a difference. `vfprintf` and the other output functions
+  (`fwrite(p, 1, 0, f)`, which clang deletes) are compared as written. A format
+  in an array that is not
   `const`, or at an address that is not a constant, is not read. Whether the
   functions are the compiler's built-ins is never guessed: without the unit's
   options the result is INCONCLUSIVE (`not_sure`).

@@ -843,6 +843,30 @@ pub(crate) fn output_builtin(name: &str) -> u8 {
     }
 }
 
+impl Program {
+    /// Is the output function `name` (see [`output_builtin`]) declared as the C library's
+    /// wherever the program declares it: with external linkage and the library's type?
+    pub(crate) fn output_declared(&self, name: &str) -> bool {
+        let word = |t| self.bits(t) == 32 && !self.is_ptr(t);
+        let (params, variadic) = match name {
+            "printf" => (1, true),
+            "fprintf" => (2, true),
+            "puts" => (1, false),
+            _ => (2, false),
+        };
+        let mut declared = self.funcs.iter().filter(|f| *f.name == *name).peekable();
+        declared.peek().is_some()
+            && declared.all(|f| {
+                !f.is_static
+                    && f.ty.variadic == variadic
+                    && f.ty.params.len() == params
+                    // (`vprintf`'s list of arguments is whatever the target makes it.)
+                    && (f.ty.params.iter().enumerate()).all(|(i, &t)| self.is_ptr(t) || (i == 1 && name == "vprintf"))
+                    && word(f.ty.ret)
+            })
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Program {
     pub types: Vec<Type>,
