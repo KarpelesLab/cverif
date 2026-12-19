@@ -28,6 +28,35 @@ difference is a `MISMATCH` at the address; an instruction or directive the
 front end does not know is `UNSUPPORTED`, never equal. Callers treat the
 routine as an external function, as before.
 
+Comments are GNU `as`'s for ARM: `/* ... */`, `//` and `@` to the end of the
+line anywhere, and `#` to the end of the line where a statement may start
+(at the start of a line, after a `;` or after a label; `adds r0, #1 # text`
+is an error for GNU `as` and here). Such a `#` line may also be something
+else: when the build preprocesses the file (a `.S` file, or `-x
+assembler-with-cpp`), a `#` that is the first thing of a line starts a
+preprocessor directive. So what a `#` line means depends on how the file is
+built:
+
+- A file of a compilation database (`--compile-commands`) is read as its
+  command builds it: the last `-x assembler` or `-x assembler-with-cpp`
+  before the file decides, else the suffix as the compiler driver takes it
+  (`.s` is not preprocessed, `.S` is), and an assembler run on its own
+  (`arm-none-eabi-as`) preprocesses nothing. In a file that is not
+  preprocessed every `#` line is a comment, `#if 0` and `#define` included,
+  as it is for GNU `as`.
+- Of a file named on the command line, or one its command preprocesses, a `#`
+  line is taken as a comment where it is one both ways: `# some text` and
+  `# 5 "file"` are, because the preprocessor passes on what it does not know
+  and GNU `as` then drops it. A line that starts with a directive of the
+  preprocessor (`#if`, `# define`, `#include`, ...), and a `#` comment that
+  holds `/*` or ends in `\`, is read differently by the two: the file is
+  not read, with a warning that names the line, and its routines are not
+  verified. Give the build's compilation database, or preprocess the file
+  first.
+
+A file that starts with `#NO_APP` (which makes GNU `as` read it without
+removing comments or blanks) is not read.
+
 A routine defined by a plain global label (`.global f` and `f:` without
 `.type f, %function`) has an untyped symbol (`STT_NOTYPE`) in the image. It is
 taken as a function entry all the same when the source declares a function of

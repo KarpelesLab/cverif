@@ -40,6 +40,11 @@ pub struct Options {
     /// Assembly source files (name, text): the routines they define are compared with the
     /// binary instruction by instruction.
     pub asm_sources: Vec<(String, String)>,
+    /// The names (as in `asm_sources`) of the assembly files the build is known to give to
+    /// the assembler as they are, without the C preprocessor: a `#` where a statement may
+    /// start is a comment there, whatever follows it.  Of any other file a `#` line is taken
+    /// as a comment only where it is one with and without the preprocessor.
+    pub asm_plain: HashSet<String>,
     /// Wall-clock budget per function: a safety net behind `work_limit`, which normally
     /// stops a function first and does so reproducibly.
     pub time_limit: Duration,
@@ -242,6 +247,7 @@ impl Default for Options {
             at: None,
             only: Vec::new(),
             asm_sources: Vec::new(),
+            asm_plain: HashSet::new(),
             time_limit: Duration::from_secs(300),
             jobs: 0,
             work_limit: 500_000,
@@ -9473,7 +9479,12 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
     }
     let mut seen: HashSet<u32> = HashSet::new();
     for (file, text) in &opts.asm_sources {
-        let src = match crate::thumb::asm::parse(text) {
+        let parsed = if opts.asm_plain.contains(file) {
+            crate::thumb::asm::parse_plain(text)
+        } else {
+            crate::thumb::asm::parse(text)
+        };
+        let src = match parsed {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("cverif: warning: {file}: {e}; its routines are not verified");

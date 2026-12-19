@@ -939,6 +939,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     }
     files.retain(|f| !is_asm(f));
     // The files of the compilation databases, each with the options of its command line.
+    let mut preprocessed = std::collections::HashSet::new();
     for db in &a.compile_commands {
         let text = std::fs::read_to_string(db).map_err(|e| format!("{}: {e}", db.display()))?;
         let dir = db.parent().map_or_else(PathBuf::new, |d| d.to_path_buf());
@@ -947,7 +948,17 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         for e in entries {
             if is_asm(&e.path) {
                 let text = std::fs::read_to_string(&e.path).map_err(|x| format!("{}: {x}", e.path.display()))?;
-                a.opts.asm_sources.push((e.path.display().to_string(), text));
+                let name = e.path.display().to_string();
+                // (The build's command says whether the file is preprocessed; nothing says
+                // it of a file named on cverif's own command line.  A file that one command
+                // preprocesses and another does not is read with the caution of the first.)
+                if e.preprocessed != Some(false) {
+                    a.opts.asm_plain.remove(&name);
+                    preprocessed.insert(name.clone());
+                } else if !preprocessed.contains(&name) {
+                    a.opts.asm_plain.insert(name.clone());
+                }
+                a.opts.asm_sources.push((name, text));
             } else if e.path.extension().is_some_and(|x| x == "c") {
                 // (A file compiled twice, with different options, is read as its first entry.)
                 if !files.contains(&e.path) {

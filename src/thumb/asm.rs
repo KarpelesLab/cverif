@@ -1167,12 +1167,65 @@ impl Parser {
     }
 }
 
-/// Remove comments: `/* ... */`, `//` and `@` to the end of the line.  (Not inside strings, and
-/// not `\@`, which in a macro stands for the number of the invocation.)
-fn strip_comments(text: &str) -> String {
+/// What the C preprocessor acts on after a `#` that starts a line.  (`line` and a number are
+/// line markers, which change no code; any other word it passes on in assembly, to GNU `as`,
+/// which takes the line as a comment.)
+const CPP_DIRECTIVES: &[&str] = &[
+    "define",
+    "undef",
+    "include",
+    "include_next",
+    "import",
+    "embed",
+    "if",
+    "ifdef",
+    "ifndef",
+    "elif",
+    "elifdef",
+    "elifndef",
+    "else",
+    "endif",
+    "error",
+    "warning",
+    "pragma",
+    "ident",
+    "sccs",
+    "assert",
+    "unassert",
+];
+
+/// Remove comments: `/* ... */`, `//` and `@` to the end of the line, and `#` to the end of
+/// the line where a statement may start.  (Not inside strings, and not `\@`, which in a macro
+/// stands for the number of the invocation.)
+///
+/// `#` is GNU `as`'s line comment character on ARM: it starts a comment only where a statement
+/// starts, that is at the start of a line, after a `;` or after a label, blanks and `/* */`
+/// comments aside (checked with GNU as 2.47: `movs r0, #1 ; # c`, `x: # c`, `x : # c`,
+/// `/* a */ x: /* b */ # c` are read so; `nop # c` and `foo# c` are errors).  The comment
+/// runs to the end of the line whatever it holds: a `/*` in it opens nothing, a `;` separates
+/// nothing, a `\` at its end joins nothing.  `# 5 "file"` is such a comment too, which only
+/// renumbers GNU `as`'s messages.
+///
+/// A file that is preprocessed (`.S`) is read by the C preprocessor first, for which a `#`
+/// that is the first thing of a line starts a directive.  It runs the directives it knows and
+/// passes any other line on as it is, so that GNU `as` takes it as a comment.  With `plain`
+/// the text is known not to be preprocessed, and every such `#` is a comment.  Without it
+/// the text may or may not be: a `#` comment is dropped where both readings drop it, and a
+/// line that only one of them takes as a comment is an error (directives are not interpreted
+/// here).
+fn strip_comments(text: &str, plain: bool) -> Result<String, String> {
     let b = text.as_bytes();
+    // GNU `as` does not clean up a file that starts with `#NO_APP` (no comments, exact
+    // blanks), up to an `#APP` line.
+    if text.starts_with("#NO_APP") {
+        return Err("line 1: `#NO_APP`: text that GNU as reads without cleaning it up is not supported".into());
+    }
     let mut out = String::with_capacity(text.len());
     let (mut i, mut quote) = (0, false);
+    // Where a statement may start: nothing but blanks, comments and labels since the start of
+    // the line or a `;`.  `word`: 1 in a name that may be a label, 2 after blanks that end it.
+    // `bol`: nothing but blanks and comments since the start of the line.
+    let (mut start, mut word, mut bol, mut line) = (true, 0u8, true, 1u32);
     while i < b.len() {
         let c = b[i];
         if quote {
@@ -1183,30 +1236,71 @@ fn strip_comments(text: &str) -> String {
             } else if c == b'"' {
                 quote = false;
             }
+            if b[i] == b'\n' {
+                line += 1;
+            }
         } else if c == b'"' {
             quote = true;
+            (start, bol) = (false, false);
             out.push('"');
         } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
             i += 2;
             while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
                 if b[i] == b'\n' {
                     out.push('\n');
+                    line += 1;
                 }
                 i += 1;
             }
             i += 1;
             out.push(' ');
+            word = word.min(1) * 2;
         } else if (c == b'@' && !out.ends_with('\\')) || (c == b'/' && b.get(i + 1) == Some(&b'/')) {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
             continue;
+        } else if c == b'#' && start && word == 0 {
+            let end = text[i..].find('\n').map_or(b.len(), |n| i + n);
+            let rest = &text[i + 1..end];
+            if !plain {
+                let fail = |why: &str| Err(format!("line {line}: `{}`: {why}", text[i..end].trim()));
+                let name = rest.trim_start();
+                let name = &name[..name
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(name.len())];
+                if bol && CPP_DIRECTIVES.contains(&name) {
+                    return fail(
+                        "preprocessor directives are not interpreted (and a `#` line is a comment only where \
+                         the build is known not to preprocess the file: see docs/assembly.md)",
+                    );
+                }
+                if rest.contains("/*") || rest.trim_end().ends_with('\\') {
+                    return fail("a `#` line the preprocessor and GNU as do not end at the same place");
+                }
+            }
+            i = end;
+            continue;
         } else {
+            match c {
+                b'\n' => {
+                    (start, word, bol) = (true, 0, true);
+                    line += 1;
+                }
+                b' ' | b'\t' | b'\r' | 0x0c => word = word.min(1) * 2,
+                // (Not the `;` of the character `';'`.)
+                b';' if !out.ends_with('\'') => (start, word, bol) = (true, 0, false),
+                b':' if start && word != 0 => (word, bol) = (0, false),
+                _ if start && word < 2 && (c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$')) => {
+                    (word, bol) = (1, false)
+                }
+                _ => (start, bol) = (false, false),
+            }
             out.push(c as char);
         }
         i += 1;
     }
-    out
+    Ok(out)
 }
 
 // ----- macros ----------------------------------------------------------------------------------
@@ -1867,8 +1961,22 @@ fn forward_values(stmts: &[(u32, String)]) -> (HashMap<String, u32>, std::collec
 }
 
 /// Parse assembly text.  An error names the line and the statement.
+///
+/// The text may or may not go through the C preprocessor before GNU `as` reads it: a `#`
+/// comment is taken where both read one (see `strip_comments`).
 pub fn parse(text: &str) -> Result<Source, String> {
-    let text = strip_comments(text);
+    parse_text(text, false)
+}
+
+/// Parse the text of an assembly file that GNU `as` is given as it is (a `.s` file, which
+/// is not preprocessed): every `#` where a statement may start is a comment to the end of
+/// its line.
+pub fn parse_plain(text: &str) -> Result<Source, String> {
+    parse_text(text, true)
+}
+
+fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
+    let text = strip_comments(text, plain)?;
     let stmts = expand(&text)?;
     let (forward, unresolved) = forward_values(&stmts);
     let mut p = Parser {
@@ -2869,6 +2977,64 @@ mod tests {
     fn items(text: &str) -> Vec<String> {
         let s = parse(text).unwrap_or_else(|e| panic!("{e}"));
         s.lines.iter().map(|l| format!("{:?}", l.item)).collect()
+    }
+
+    /// `#` is a comment where GNU `as` starts a statement, and only there; what the C
+    /// preprocessor would act on is a comment only in a text known not to be preprocessed.
+    #[test]
+    fn hash_comments() {
+        let read = |plain: bool, text: &str| {
+            let s = if plain { parse_plain(text) } else { parse(text) };
+            s.map(|s| s.lines.iter().map(|l| format!("{:?}", l.item)).collect::<Vec<_>>())
+        };
+        let want = items("x:\n movs r0, #1\n movs r1, #2\n");
+        // A comment with and without the preprocessor.
+        for text in [
+            "# c\nx:\n movs r0, #1\n movs r1, #2\n",
+            "  \t# c ; movs r3, #3\nx: # c movs r3, #3\n movs r0, #1 ; # c\n movs r1, #2\n",
+            "/* a */ x : /* b */ # c\n movs r0, #1\n# 5 \"f.s\"\n#\n#line 7\n movs r1, #2\n",
+            "x:# c\n movs r0, #1;;# c\n movs r1, #2\n#APP\n#NO_APP\n#unknown word\n",
+            "x: # if 0\n movs r0, #1 ; # define r1 r7\n movs r1, #2\n",
+        ] {
+            for plain in [false, true] {
+                assert_eq!(read(plain, text).as_ref(), Ok(&want), "{text:?} (plain: {plain})");
+            }
+        }
+        // A comment for GNU `as` alone: the preprocessor would act on it, or end it elsewhere.
+        for text in [
+            "x:\n#if 0\n movs r0, #1\n#endif\n movs r1, #2\n",
+            "  # define r0 r5\nx:\n movs r0, #1\n movs r1, #2\n",
+            "/* a */ #include \"x.h\"\nx:\n movs r0, #1\n movs r1, #2\n",
+            "# c /* d\nx:\n movs r0, #1\n# */\n movs r1, #2\n",
+            "x:\n movs r0, #1\n# c \\\n movs r1, #2\n",
+        ] {
+            assert_eq!(read(true, text).as_ref(), Ok(&want), "{text:?}");
+            assert!(read(false, text).is_err(), "{text:?}");
+        }
+        // Not a comment: GNU `as` refuses these, and so are they here.
+        for text in [
+            "x:\n movs r0, #1 # c\n",
+            "x:\n nop # c\n",
+            "x:\n nop# c\n",
+            "x:\n movw r0, #:lower16:x # c\n",
+            // (GNU `as` reads a file that starts so without cleaning it up.)
+            "#NO_APP\nx:\n movs r0, #1\n",
+        ] {
+            for plain in [false, true] {
+                assert!(read(plain, text).is_err(), "{text:?} (plain: {plain})");
+            }
+        }
+        // A `#` inside a string or a comment is neither.
+        for plain in [false, true] {
+            assert_eq!(
+                read(plain, "/* a\n# if 0 */ x:\n movs r0, #1 @ # c\n movs r1, #2 // # c\n").as_ref(),
+                Ok(&want)
+            );
+            assert_eq!(
+                read(plain, ".ascii \"a;# if\" ; # c\n"),
+                read(plain, ".ascii \"a;# if\"\n")
+            );
+        }
     }
 
     #[test]

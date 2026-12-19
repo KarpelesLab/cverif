@@ -1221,3 +1221,131 @@ fn repeated_assembly_sections_have_separate_branch_targets_and_pools() {
         }
     }
 }
+
+/// `check` of one assembly file, which the build is known not to preprocess with `plain`.
+fn check_file(image: &Image, text: &str, plain: bool) -> Report {
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    opts.asm_sources = vec![("f.s".to_string(), text.to_string())];
+    if plain {
+        opts.asm_plain.insert("f.s".to_string());
+    }
+    let prog = cverif::c::parse_files(&no_c(), &cverif::c::Options::for_image(image)).expect("parse C");
+    verify(&prog, image, &opts)
+}
+
+/// A line that starts with `#` is a comment for GNU `as` (#192), as is what follows a `#`
+/// after a label or a `;`.  The routine is still compared instruction by instruction.
+#[test]
+fn hash_comments_of_a_file_that_is_not_preprocessed() {
+    if !have_gcc() {
+        return;
+    }
+    let text = "# a comment line, as GNU as allows in a .s file\n\
+                \x20 # 5 \"other.s\"\n\
+                .syntax unified\n.thumb\n.text\n.global add1\n.type add1, %function\n\
+                add1: # after a label\n\
+                \x20   adds r0, r0, #1 ; # after a separator: adds r0, r0, #9\n\
+                \x20   /* c */ # after a comment: adds r0, r0, #9\n\
+                # a ; adds r0, r0, #9\n\
+                \x20   bx lr\n\
+                .size add1, .-add1\n";
+    let image = build(text, "s", &["-mcpu=cortex-m4"]);
+    for plain in [false, true] {
+        let r = check_file(&image, text, plain);
+        assert_eq!(*status(&r, "add1"), Status::Proved, "{}", describe(&r));
+    }
+    // A binary with another instruction is not the source's, comments or not.
+    let other = build(&text.replace("r0, #1 ;", "r0, #2 ;"), "s", &["-mcpu=cortex-m4"]);
+    for plain in [false, true] {
+        let r = check_file(&other, text, plain);
+        assert!(matches!(status(&r, "add1"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
+/// What the C preprocessor would act on is a comment only in a file the build does not
+/// preprocess: the two builds of this text differ, each is the source read its own way,
+/// and a text of which the build is not known is not read at all.
+#[test]
+fn a_directive_is_a_comment_only_without_the_preprocessor() {
+    if !have_gcc() {
+        return;
+    }
+    let text = ".syntax unified\n.thumb\n.text\n.global keep\n.type keep, %function\n\
+                keep:\n\
+                #if 0\n\
+                \x20   adds r0, r0, #1\n\
+                #endif\n\
+                \x20   bx lr\n\
+                .size keep, .-keep\n";
+    // As GNU `as` reads it, the addition is there.
+    let as_it_is = build(text, "s", &["-mcpu=cortex-m4"]);
+    let r = check_file(&as_it_is, text, true);
+    assert_eq!(*status(&r, "keep"), Status::Proved, "{}", describe(&r));
+    // Preprocessed, it is not: that binary is not the text read without the preprocessor.
+    let preprocessed = build(text, "s", &["-mcpu=cortex-m4", "-x", "assembler-with-cpp"]);
+    let r = check_file(&preprocessed, text, true);
+    assert!(matches!(status(&r, "keep"), Status::Mismatch(_)), "{}", describe(&r));
+    // Where the build is not known, neither binary is taken for the source.
+    for image in [&as_it_is, &preprocessed] {
+        let r = check_file(image, text, false);
+        assert!(r.funcs.iter().all(|f| f.name != "keep"), "{}", describe(&r));
+    }
+}
+
+/// The compile command says whether a file is preprocessed: `-x assembler-with-cpp` makes a
+/// `.s` file one that is, and a file named on the command line alone is not known.
+#[test]
+fn command_line_reads_hash_lines_as_the_build_does() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("asm-hash");
+    std::fs::create_dir_all(&dir).unwrap();
+    // `value: movs r0, #7; bx lr`, as GNU `as` makes it of the text below.
+    std::fs::write(dir.join("image.bin"), [0x07, 0x20, 0x70, 0x47]).unwrap();
+    std::fs::write(dir.join("image.nm"), "00001000 00000004 T value\n").unwrap();
+    std::fs::write(
+        dir.join("value.s"),
+        "# if this were preprocessed, the line would be a directive\n.syntax unified\n.thumb\n.global value\n\
+         .type value, %function\nvalue:\n movs r0, #7\n bx lr\n.size value, .-value\n",
+    )
+    .unwrap();
+    let db = |args: &str| {
+        format!(r#"[{{"directory":".","file":"value.s","arguments":["arm-none-eabi-gcc",{args}"-c","value.s"]}}]"#)
+    };
+    std::fs::write(dir.join("plain.json"), db("")).unwrap();
+    std::fs::write(dir.join("cpp.json"), db(r#""-x","assembler-with-cpp","#)).unwrap();
+    for (args, proved) in [
+        (&["--compile-commands", "plain.json"][..], true),
+        (&["--compile-commands", "cpp.json"], false),
+        (&["value.s"], false),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .current_dir(&dir)
+            .args([
+                "--base",
+                "1000",
+                "--cpu",
+                "cortex-m3",
+                "--symbols",
+                "image.nm",
+                "image.bin",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(
+            stdout.lines().any(|l| l.starts_with("PROVED") && l.contains("value")),
+            proved,
+            "{args:?}\n{stdout}\n{stderr}"
+        );
+        assert_eq!(
+            stderr.contains("preprocessor directives are not interpreted"),
+            !proved,
+            "{args:?}\n{stderr}"
+        );
+    }
+}

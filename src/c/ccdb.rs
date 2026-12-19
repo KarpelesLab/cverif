@@ -13,6 +13,44 @@ pub struct Entry {
     pub path: PathBuf,
     /// What its command line says to the preprocessor.
     pub unit: UnitOptions,
+    /// Whether the command runs the C preprocessor on the file: what its last `-x` before
+    /// the file says (`assembler` or `assembler-with-cpp`), else what the compiler driver
+    /// makes of the file's suffix (`.s` is assembly as it is, `.S` and `.sx` are
+    /// preprocessed); an assembler run on its own preprocesses nothing.  `None` where the
+    /// command does not say (another language or suffix).
+    pub preprocessed: Option<bool>,
+}
+
+/// See [`Entry::preprocessed`].  `args[0]` is the program run.
+fn preprocessed(args: &[String], dir: &Path, path: &Path) -> Option<bool> {
+    let program = Path::new(args.first()?).file_name()?.to_str()?;
+    let program = program.strip_suffix(".exe").unwrap_or(program);
+    if program == "as" || program.ends_with("-as") {
+        return Some(false);
+    }
+    // The language in force where the file is named (every `-x` when it is not found).
+    let at = args.iter().position(|a| !a.starts_with('-') && dir.join(a) == path);
+    let mut lang = None;
+    let mut it = args[..at.unwrap_or(args.len())].iter().skip(1);
+    while let Some(a) = it.next() {
+        if a == "-x" {
+            lang = it.next().map(|v| v.as_str());
+        } else if let Some(v) = a.strip_prefix("-x") {
+            lang = Some(v);
+        } else if a.starts_with("--language") {
+            return None;
+        }
+    }
+    match lang {
+        Some("assembler") => Some(false),
+        Some("assembler-with-cpp") => Some(true),
+        Some("none") | None => match path.extension()?.to_str()? {
+            "s" => Some(false),
+            "S" | "sx" => Some(true),
+            _ => None,
+        },
+        Some(_) => None,
+    }
 }
 
 use crate::json::Json;
@@ -197,10 +235,50 @@ pub fn parse(text: &str, db_dir: &Path) -> Result<Vec<Entry>, String> {
         let dir = db_dir.join(dir);
         let mut unit = unit_options(&args, &dir).map_err(|e| format!("entry {n} ({file}): {e}"))?;
         unit.file = Some(file.clone().into());
+        let path = dir.join(&file);
         out.push(Entry {
-            path: dir.join(&file),
+            preprocessed: preprocessed(&args, &dir, &path),
+            path,
             unit,
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether a command preprocesses an assembly file is what the command says, not the
+    /// file's suffix alone.
+    #[test]
+    fn preprocessed_or_not() {
+        let dir = Path::new("/build");
+        let ask = |file: &str, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            preprocessed(&args, dir, &dir.join(file))
+        };
+        assert_eq!(ask("a.s", &["arm-none-eabi-gcc", "-c", "a.s"]), Some(false));
+        assert_eq!(ask("a.S", &["arm-none-eabi-gcc", "-c", "a.S"]), Some(true));
+        assert_eq!(ask("a.sx", &["cc", "-c", "a.sx"]), Some(true));
+        assert_eq!(ask("a.s", &["cc", "-x", "assembler-with-cpp", "-c", "a.s"]), Some(true));
+        assert_eq!(
+            ask("a.s", &["clang", "-xassembler-with-cpp", "-c", "/build/a.s"]),
+            Some(true)
+        );
+        assert_eq!(ask("a.S", &["cc", "-x", "assembler", "-c", "a.S"]), Some(false));
+        // (The `-x` in force where the file is named.)
+        assert_eq!(
+            ask("a.s", &["cc", "-x", "assembler-with-cpp", "-x", "none", "a.s"]),
+            Some(false)
+        );
+        assert_eq!(
+            ask("a.s", &["cc", "-c", "a.s", "-x", "assembler-with-cpp", "b.s"]),
+            Some(false)
+        );
+        assert_eq!(ask("a.S", &["arm-none-eabi-as", "-o", "a.o", "a.S"]), Some(false));
+        assert_eq!(ask("a.s", &["cc", "-x", "c", "a.s"]), None);
+        assert_eq!(ask("a.s", &["cc", "--language=assembler-with-cpp", "a.s"]), None);
+        assert_eq!(ask("a.asm", &["cc", "-c", "a.asm"]), None);
+    }
 }
