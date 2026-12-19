@@ -214,6 +214,15 @@ types, calling conventions, overflow assumptions and source constructs.
   side is concerned, until the next external call even if its scope has ended.
 - `malloc` and friends are ordinary external functions: the freshness of the
   memory they return is not known.
+- **Output calls the compiler replaces** (`puts` for `printf("text\n")`, see
+  [how-it-works.md](how-it-works.md#output-calls-the-compiler-replaces)) are
+  taken for the forms listed there only. A call the compilers delete because it
+  writes nothing (`printf("")`, `fputs("", f)`) is reported as a call the binary
+  does not make. `vprintf` of a list made in the same function (`va_start`) is
+  `UNSUPPORTED` where the binary calls `puts`. A format in an array that is not
+  `const`, or at an address that is not a constant, is not read. Whether the
+  functions are the compiler's built-ins is never guessed: without the unit's
+  options the result is INCONCLUSIVE (`not_sure`).
 - The 64-bit division proof covers Rust's compiler_builtins (unsigned and
   signed) and libgcc's normalized unsigned long division on ARMv7-M
   (`__aeabi_uldivmod`). Libgcc's signed routine and its ARMv6-M forms

@@ -929,6 +929,64 @@ conversions, write what strcpy writes when the string fits`. A format that is
 not `"%s"` alone, a bound the string may not fit, or another length copied is a
 `MISMATCH`.
 
+### Output calls the compiler replaces
+
+GCC and clang replace a call of `printf`, `fprintf`, `fputs` or `puts` whose
+value is not used by a call of a simpler function that writes the same
+characters (GCC at every level, clang from `-O1`):
+
+| Source | Binary |
+|---|---|
+| `printf("text\n")`, `printf("%s\n", "text")`, `printf("%s", "text\n")` | `puts("text")` |
+| `printf("%s\n", s)` | `puts(s)` |
+| `printf("x")`, `printf("%s", "x")`, `printf("\n")` | `putchar('x')`, `putchar('\n')` |
+| `printf("%c", c)` | `putchar(c)` |
+| `fprintf(f, "text")`, `fprintf(f, "%s", "text")`, `fputs("text", f)` | `fwrite("text", 1, 4, f)` (GCC), `fwrite("text", 4, 1, f)` (clang), `fputs("text", f)` (GCC at `-Os`) |
+| `fprintf(f, "x")`, `fputs("x", f)` | `fputc('x', f)` |
+| `fprintf(f, "%s", s)`, `fprintf(f, "%c", c)` | `fputs(s, f)`, `fputc(c, f)` |
+| `vprintf("text\n", ap)` (GCC) | `puts("text")` |
+| `printf("%%")`, `puts("")` (clang) | `putchar('%')`, `putchar('\n')` |
+
+The binary's call is the source's where it writes the same characters to the
+same stream, by what the C standard says each function writes (C11 7.21.6.1,
+7.21.7, 7.21.8.2): the format is a string literal (or a `const` array of
+constants) of one of these forms, with the arguments it takes and no other.
+Where the characters are known, the pointer the binary passes must be one
+constant address at which the image holds exactly those characters in
+read-only bytes of the program: for `puts`, the source's without the new-line
+they end with, followed by a null character; for `fwrite`, as many as its two
+lengths multiply to. The character given to `putchar` or `fputc` must be the
+one written. A string or character that is not a constant, and the stream,
+are compared as the arguments of any call. The functions return different
+values, so the binary's call is given none: a source that uses the value of
+its `printf` is matched only by a call of `printf` (which is what the
+compilers make of it). Another string, a missing or an extra new-line, another
+count or another stream is a `MISMATCH`, with the reason after the call
+(`binary calls puts where the source is calling printf (of another string
+than the source's without its new-line)`).
+
+Neither function has a meaning taken from its code here: the result names what
+it rests on, `printf, puts, putchar, fprintf, fputs, fputc and fwrite are the C
+library's (a hosted build)`. That is a fact of the build. A hosted program's
+functions of these names are the library's (C11 7.1.3), and only a compiler
+for which the function is a built-in makes the call:
+
+- where the options of the unit the call is made in are known (recorded with
+  `-g`, or given with `--options` or a compilation database) and do not turn
+  the built-in off, or cverif is told `-fhosted`, the call is taken;
+- under `-ffreestanding`, `-fno-builtin` or `-fno-builtin-printf` (for the
+  function the source calls) no compiler makes it, and a binary that calls
+  `puts` there is a `MISMATCH` (`printf is not the compiler's built-in
+  function here`);
+- where the options are not known, the function is verified both ways and is
+  INCONCLUSIVE (`not_sure`): proved for a hosted build, a difference for a
+  freestanding one. `-fhosted`, `-ffreestanding` or `--options` says which.
+
+A function of that name with internal linkage, or declared with another type
+than the library's, is not the library's and its calls are compared as
+written. Calls inlined from another unit take the options of every unit on
+the way.
+
 ### String literals
 
 A string literal of the source is located in the image: where an initialised

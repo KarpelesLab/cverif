@@ -628,6 +628,7 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
         prog.strict_aliasing_off,
         &prog.unit_aliasing_guessed,
         &prog.unit_ssp,
+        &prog.unit_output_off,
     ));
     // Explicit wrapping operations and plain Rust arithmetic can have the
     // same IR but require different build assumptions in the report.

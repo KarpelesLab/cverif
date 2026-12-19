@@ -181,6 +181,11 @@ pub struct Flags {
     /// The last `-O`, as a level: 0 for `-O0` (or none), 1 for `-O`, `-O1` and `-Og`, 2 for
     /// `-O2`, `-Os` and `-Oz`, 3 for `-O3` and `-Ofast`.
     pub opt_level: u8,
+    /// `-fno-builtin`, not undone by a later `-fbuiltin`: no function of the C library is
+    /// the compiler's built-in.
+    pub no_builtin: bool,
+    /// The functions `-fno-builtin-NAME` names (nothing undoes one).
+    pub no_builtins: Vec<String>,
 }
 
 impl Flags {
@@ -237,6 +242,8 @@ impl Flags {
                 "-fdelete-null-pointer-checks" => f.keep_null_pointer_checks = false,
                 "-fstrict-aliasing" => f.strict_aliasing = Some(true),
                 "-fno-strict-aliasing" => f.strict_aliasing = Some(false),
+                "-fno-builtin" => f.no_builtin = true,
+                "-fbuiltin" => f.no_builtin = false,
                 "-O0" => f.opt_level = 0,
                 "-O" | "-O1" | "-Og" => f.opt_level = 1,
                 "-O2" | "-Os" | "-Oz" => f.opt_level = 2,
@@ -247,6 +254,8 @@ impl Flags {
                         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
                     {
                         f.opt_level = n.parse::<u32>().map_or(3, |n| n.min(3) as u8);
+                    } else if let Some(name) = a.strip_prefix("-fno-builtin-") {
+                        f.no_builtins.push(name.to_string());
                     } else if let Some(v) = a.strip_prefix("-mfloat-abi=") {
                         f.float_abi = Some(v.to_string());
                     } else if let Some(v) = a.strip_prefix("-mcpu=").or_else(|| a.strip_prefix("-march=")) {

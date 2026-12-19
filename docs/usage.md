@@ -169,6 +169,15 @@ For example, `--options "-Os -ffreestanding"` lets a program supply its own
 `-fno-builtin` in the build options disables library assumptions without changing
 `__STDC_HOSTED__`.
 
+One decision is made per unit and never by default: whether `printf`, `fprintf`,
+`fputs` and `puts` are the compiler's built-ins, which lets it call `puts` or
+`fwrite` in their place (see [Output calls the compiler
+replaces](how-it-works.md#output-calls-the-compiler-replaces)). It is read from
+the unit's own recorded options, else from `--options` or the direct switches;
+`-fno-builtin-printf` and the like turn single functions off. Where nothing
+says, such a call is INCONCLUSIVE (`not_sure`) until `-fhosted`,
+`-ffreestanding` or `--options` is given.
+
 The options also say what the source
 means: `-fwrapv` (signed overflow wraps around), `-fno-strict-aliasing`,
 `-ffp-contract=` and `-fsigned-char` are read as recorded, and `-ftrapv`,

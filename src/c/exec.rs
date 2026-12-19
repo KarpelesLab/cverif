@@ -424,6 +424,15 @@ pub(crate) const STRICT_TYPELESS: u8 = 4;
 /// reading of them (`Aliasing::Compiler` read as `Aliasing::Standard`): what a proof that
 /// needed that reading is verified under again, see `verify::verify_following`.
 pub(crate) const STRICT_ISO_ALIASING: u8 = 8;
+/// The output functions of the C library are not the compiler's built-ins, as under
+/// `-ffreestanding` or `-fno-builtin` (see `verify::output_call`).
+pub(crate) const STRICT_NO_BUILTIN: u8 = 16;
+
+/// Whether the output functions of the C library are read as no built-ins of the compiler
+/// in the units whose options are not known (`STRICT_NO_BUILTIN`).
+pub(crate) fn no_builtins_guessed() -> bool {
+    strictest(STRICT_NO_BUILTIN)
+}
 
 /// Run `f` with the build facts `what` (`STRICT_*` bits) read the way that asks most of the
 /// binary in the units whose options the image does not record: where a proof made under
@@ -6527,6 +6536,29 @@ impl<'a> CExec<'a> {
         self.in_gcc_units() && !self.access_unsure(base, union)
     }
 
+    /// The output functions of the C library that are not the compiler's built-ins in the
+    /// code that is running (`Program::unit_output_off` of the unit of every frame's
+    /// function: a call the compiler rewrites is rewritten in the unit it is written in, or
+    /// in one it was inlined into), and whether the options of one of those units are not
+    /// known.  All of them in Rust code, whose calls are no C compiler's.
+    fn builtins_off(&self) -> (u8, bool) {
+        let p = self.prog();
+        let (mut off, mut unknown) = (0, false);
+        for f in &self.frames {
+            let fid = f.func as usize;
+            if p.rust.contains_key(&f.func) {
+                off = u8::MAX;
+                continue;
+            }
+            let unit = (p.func_def_unit.get(fid).copied().flatten()).or_else(|| p.func_unit.get(fid).copied());
+            match unit.and_then(|u| p.unit_output_off.get(u as usize).copied().flatten()) {
+                Some(bits) => off |= bits,
+                None => unknown = true,
+            }
+        }
+        (off, unknown)
+    }
+
     /// Whether code of a unit whose options are not recorded is running: the function of
     /// some frame (the innermost, or one it was called or inlined from) is defined there.
     fn in_guessed_unit(&self) -> bool {
@@ -9691,6 +9723,8 @@ impl<'a> CExec<'a> {
                         rust_memory: false,
                         ret_at: None,
                         ub_len: ctx.ub.len(),
+                        builtins_off: (u8::MAX, false),
+                        strings: Vec::new(),
                     });
                     ret.map(|r| r.0)
                 };
@@ -9753,6 +9787,8 @@ impl<'a> CExec<'a> {
                 rust_memory: false,
                 ret_at: None,
                 ub_len: ctx.ub.len(),
+                builtins_off: (u8::MAX, false),
+                strings: Vec::new(),
             });
             ret.map(|r| r.0)
         };
@@ -12494,6 +12530,20 @@ impl<'a> CExec<'a> {
         // A fill: what world memory after the call holds in the range (see `Ctx::filled`).
         let fill = (dst_n.filter(|_| name == "memset" && args.len() == 3))
             .map(|(dst, n)| (dst, n, ctx.tm.trunc(args[1].0, 8)));
+        // What an output function of the library is given to write, where it is a string of
+        // constants at a constant address (see `verify::output_call`).
+        let mut strings = Vec::new();
+        if crate::c::ast::output_builtin(name) != 0 {
+            for (i, &(v, _)) in args.iter().enumerate() {
+                if ctx.tm.width(v) == 32
+                    && ctx.tm.as_const(v).is_some()
+                    && self.literal(ctx, v).is_none()
+                    && let Some(s) = self.constant_string(ctx, v)
+                {
+                    strings.push((i, s));
+                }
+            }
+        }
         let escaped = self.escapes(ctx, &args, k, noreturn);
         self.pending_world = None;
         // A library function that writes only a local, or nothing at all: world memory is
@@ -12531,6 +12581,8 @@ impl<'a> CExec<'a> {
             rust_memory: false,
             ret_at: None,
             ub_len: ctx.ub.len(),
+            builtins_off: self.builtins_off(),
+            strings,
         });
         if !keeps_world {
             // The callee may have changed any world memory.

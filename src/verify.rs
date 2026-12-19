@@ -792,6 +792,10 @@ struct CallMap {
     /// call so).  The entry point's value is the offset the source's value is `s` plus (see
     /// `CExec::searched_at`).
     terminator: bool,
+    /// An output function of the C library for another one that writes the same: `puts` for
+    /// `printf("...\n")`, `fwrite` for `fputs` of a string literal (see `output_call`, which
+    /// checks what is written and says where the binary passes the source's arguments).
+    output: bool,
 }
 
 /// See `CallMap::pos`.
@@ -828,6 +832,7 @@ impl CallMap {
                     beyond_literal: false,
                     printf_copy: false,
                     terminator: false,
+                    output: false,
                 });
             }
             // `strchr(s, 0)` is `s + strlen(s)`: the null character searched for is the
@@ -841,6 +846,20 @@ impl CallMap {
                     beyond_literal: false,
                     printf_copy: false,
                     terminator: true,
+                    output: false,
+                });
+            }
+            // (Which call it is, and that it writes the same, is `output_call`'s to say.)
+            "printf" | "vprintf" | "fprintf" | "fputs" | "puts" if output_entry(plain, name) => {
+                return Some(CallMap {
+                    pos: vec![DROPPED; n],
+                    void: true,
+                    flag: None,
+                    whole_string: false,
+                    beyond_literal: false,
+                    printf_copy: false,
+                    terminator: false,
+                    output: true,
                 });
             }
             "strncmp" if n == 3 && name == "strcmp" => {
@@ -852,6 +871,7 @@ impl CallMap {
                     beyond_literal: true,
                     printf_copy: false,
                     terminator: false,
+                    output: false,
                 });
             }
             // The string copied comes after the destination; the bound and a format of
@@ -872,6 +892,7 @@ impl CallMap {
                     beyond_literal: false,
                     printf_copy: true,
                     terminator: false,
+                    output: false,
                 });
             }
             _ => {
@@ -892,6 +913,7 @@ impl CallMap {
             beyond_literal: false,
             printf_copy: false,
             terminator: false,
+            output: false,
         })
     }
 }
@@ -5886,6 +5908,256 @@ fn printf_copy(ctx: &mut Ctx, cx: &CExec, m: &Machine, ev: &Event, entry: &str) 
     Ok(())
 }
 
+/// Is `entry` an output function of the C library the compilers call in place of `plain`
+/// (see `output_call`)?
+fn output_entry(plain: &str, entry: &str) -> bool {
+    matches!(
+        (plain, entry),
+        ("printf" | "vprintf", "puts" | "putchar")
+            | ("fprintf", "fputs" | "fputc" | "fwrite")
+            | ("fputs", "fputc" | "fwrite")
+            | ("puts", "putchar")
+    )
+}
+
+/// What a result that relies on a call of one output function being a call of another (see
+/// `output_call`) says it assumes.
+const OUTPUT_AS_LIBRARY: &str =
+    "printf, puts, putchar, fprintf, fputs, fputc and fwrite are the C library's (a hosted build)";
+
+/// What a proof that took such a call for the source's in a unit whose options are not known
+/// relied on: it is verified again with the functions read as no built-ins there (see
+/// `verify_following`), and the result never states it.
+const OUTPUT_GUESS: &str = "output functions are the compiler's built-ins (options not recorded)";
+
+/// What the source's call of an output function writes, where the compilers know.
+enum Output {
+    /// These bytes.
+    Bytes(Vec<u8>),
+    /// The string that argument of the source's call points to.
+    Str(usize),
+    /// That string and a new-line character.
+    Line(usize),
+    /// That argument, an `int`, converted to `unsigned char`.
+    Char(usize),
+}
+
+/// The binary calls `entry` where the source calls another output function of the C library
+/// (`ev`, see `CallMap::output`): is the binary's call one that writes what the source's
+/// writes, to the same stream?  Then `map.pos` says where the binary passes the arguments of
+/// the source's call that the two have in common (the stream, a string, a character), which
+/// are compared as the arguments of any call, as is the memory the callee sees.  Otherwise
+/// why not, and the call is the call of another function it would be without this.
+///
+/// GCC and clang make these calls (checked with GCC 16.2 and clang 22.1 for ARM, at every
+/// level for GCC and from `-O1` for clang), only where the value of the source's call is not
+/// used:
+///
+/// * `printf` (and for GCC `vprintf`) with a format without `%`: `puts` of the format
+///   without its last character where that is a new-line and the format is longer,
+///   `putchar` where the format is one character; the same for `printf("%s", "literal")`
+///   and `printf("%s\n", "literal")` with what they write;
+/// * `printf("%s\n", s)`: `puts(s)`; `printf("%c", c)`: `putchar(c)`;
+/// * `fprintf(f, format)` with a format without `%`, `fprintf(f, "%s", "literal")` and
+///   `fputs("literal", f)`: `fwrite` of the characters (`fwrite(s, 1, n, f)` for GCC,
+///   `fwrite(s, n, 1, f)` for clang), `fputc` of the only one, or `fputs` (GCC at `-Os`);
+/// * `fprintf(f, "%s", s)`: `fputs(s, f)`; `fprintf(f, "%c", c)`: `fputc(c, f)`;
+/// * clang: `printf("%%")` as `putchar('%')` and `puts("")` as `putchar('\n')`.
+///
+/// Neither does so where the source's function is not its built-in: under `-ffreestanding`,
+/// `-fno-builtin` or `-fno-builtin-printf` (for the function called in the source; turning
+/// off the one called instead, `-fno-builtin-puts`, changes nothing for either, but for
+/// clang's `fwrite`, and is not asked: the calls write the same whichever the compiler).
+///
+/// Why the calls are the same.  In a hosted program these names are the C library's (C11
+/// 7.1.3: reserved for use as identifiers with external linkage), and the library's
+/// functions write as the standard says: `printf` and `fprintf` write the characters of a
+/// format without conversions as they are, `%%` as one `%`, the string of a `%s` without
+/// its terminator, and the `int` of a `%c` converted to `unsigned char` (7.21.6.1);
+/// `puts(s)` writes the string and a new-line character to `stdout` (7.21.7.9); `fputs(s,
+/// f)` writes the string (7.21.7.4); `putchar(c)` and `fputc(c, f)` write `c` converted to
+/// `unsigned char` (7.21.7.3, 7.21.7.8); `fwrite(p, size, n, f)` writes the `size * n`
+/// characters at `p` as by calls of `fputc` (7.21.8.2).  So the two calls write the same
+/// characters to the same stream wherever both are defined, and they differ only in the
+/// value they return, which the binary is given none of (`CallMap::void`): a source that
+/// uses the value of its call is not matched by the binary's.  That the functions are the
+/// library's is the named assumption (`OUTPUT_AS_LIBRARY`), and a fact of the build: taken
+/// where the options of the unit say the function is the compiler's built-in, refused where
+/// they say it is not, and where they are not known the function is verified both ways
+/// (`OUTPUT_GUESS`).
+///
+/// What is checked here, on this path: the format is a string literal of the source of one
+/// of the forms above, with the arguments it takes and no other; where the characters
+/// written are known (`Output::Bytes`), the binary's pointer is one constant address at
+/// which the image holds exactly those characters in read-only bytes of the program (for
+/// `puts` and `fputs`, followed by a null character; for `puts`, without the new-line the
+/// source's end with), the lengths `fwrite` is given multiply to their number, and the
+/// character `putchar` or `fputc` is given is the one.
+fn output_call(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &CExec,
+    m: &Machine,
+    ev: &Event,
+    entry: &str,
+    map: &mut CallMap,
+) -> Result<(), String> {
+    use crate::c::ast::output_builtin;
+    use crate::c::exec::c_str;
+    // The function the source calls is the compiler's built-in where the call is made.
+    let (off, unknown) = ev.builtins_off;
+    if off & output_builtin(&ev.name) != 0 {
+        return Err(format!(
+            "{} is not the compiler's built-in function here: -ffreestanding or -fno-builtin",
+            ev.name
+        ));
+    }
+    if unknown && crate::c::exec::no_builtins_guessed() {
+        return Err(format!(
+            "{} may not be the compiler's built-in function here: the options of the unit are not known",
+            ev.name
+        ));
+    }
+    // And is declared as the library's: with external linkage and the library's type.
+    let p = job.prog;
+    let word = |t| p.bits(t) == 32 && !p.is_ptr(t);
+    let (params, variadic) = match ev.name.as_str() {
+        "printf" => (1, true),
+        "fprintf" => (2, true),
+        "puts" => (1, false),
+        _ => (2, false),
+    };
+    let mut declared = p.funcs.iter().filter(|f| *f.name == *ev.name).peekable();
+    if declared.peek().is_none()
+        || !declared.all(|f| {
+            !f.is_static
+                && f.ty.variadic == variadic
+                && f.ty.params.len() == params
+                // (`vprintf`'s list of arguments is whatever the target makes it.)
+                && (f.ty.params.iter().enumerate()).all(|(i, &t)| p.is_ptr(t) || (i == 1 && ev.name == "vprintf"))
+                && word(f.ty.ret)
+        })
+    {
+        return Err(format!("{} is not declared as the C library's function", ev.name));
+    }
+    // (A string literal, or another string of constants: see `Event::strings`.)
+    let literal = |ctx: &mut Ctx, i: usize| {
+        let lit = cx.literal(ctx, ev.args[i].0).and_then(c_str).map(<[u8]>::to_vec);
+        lit.or_else(|| ev.strings.iter().find(|s| s.0 == i).map(|s| s.1.clone()))
+    };
+    // The stream written to (None: `stdout`), and what is written.
+    let (stream, format) = match ev.name.as_str() {
+        "fprintf" => (Some(0), Some(1)),
+        "fputs" => (Some(1), None),
+        "puts" => (None, None),
+        _ => (None, Some(0)),
+    };
+    let count = ev.args.len();
+    if count < params {
+        return Err("with fewer arguments than the library's function takes".into());
+    }
+    let out = match format {
+        Some(at) => {
+            let Some(text) = literal(ctx, at) else {
+                return Err("with a format that is not a string literal".into());
+            };
+            let rest = if ev.name == "vprintf" { 0 } else { count - at - 1 };
+            if ev.name == "vprintf" && (count != 2 || text.contains(&b'%')) {
+                return Err("with a format that has conversions".into());
+            }
+            // (The list of arguments is not passed on.  Where a local object is reached
+            // through it, which the source's call could change and the binary's cannot,
+            // matching the call asks for its place in the binary's frame, and finds none.)
+            // (One word each: a string, a character.)
+            if rest == 1 && ctx.tm.width(ev.args[at + 1].0) > 32 {
+                return Err("with an argument that is not one word".into());
+            }
+            match (text.as_slice(), rest) {
+                (t, 0) if !t.contains(&b'%') => Output::Bytes(text),
+                (b"%%", 0) => Output::Bytes(b"%".to_vec()),
+                (b"%s", 1) => match literal(ctx, at + 1) {
+                    Some(s) => Output::Bytes(s),
+                    None => Output::Str(at + 1),
+                },
+                (b"%s\n", 1) => match literal(ctx, at + 1) {
+                    Some(mut s) => {
+                        s.push(b'\n');
+                        Output::Bytes(s)
+                    }
+                    None => Output::Line(at + 1),
+                },
+                (b"%c", 1) => Output::Char(at + 1),
+                _ => return Err("with a format and arguments the compilers leave to it".into()),
+            }
+        }
+        None if count != params => return Err("with other arguments than the library's function takes".into()),
+        None => match (literal(ctx, 0), ev.name.as_str()) {
+            (Some(mut s), "puts") => {
+                s.push(b'\n');
+                Output::Bytes(s)
+            }
+            (Some(s), _) => Output::Bytes(s),
+            (None, "puts") => Output::Line(0),
+            (None, _) => Output::Str(0),
+        },
+    };
+    // The same characters, in read-only bytes of the program at the one address the binary
+    // passes in r0.
+    let held = |ctx: &mut Ctx, bytes: &[u8]| {
+        ctx.unique_value(m.regs[0])
+            .is_some_and(|a| job.env.holds_literal(job.image, a as u32, bytes))
+    };
+    let terminated = |bytes: &[u8]| [bytes, &[0]].concat();
+    let character = |ctx: &mut Ctx, c: u8| {
+        let low = ctx.tm.trunc(m.regs[0], 8);
+        ctx.unique_value(low) == Some(c as u64)
+    };
+    let mut pos = vec![DROPPED; count];
+    // (Where the binary's function takes the stream.)
+    let at_stream = match (entry, stream) {
+        ("puts" | "putchar", None) => None,
+        ("fputs" | "fputc", Some(_)) => Some(1),
+        ("fwrite", Some(_)) => Some(3),
+        _ => return Err("which writes to another stream".into()),
+    };
+    if let (Some(from), Some(to)) = (stream, at_stream) {
+        pos[from] = to;
+    }
+    match (entry, out) {
+        ("puts", Output::Line(i)) | ("fputs", Output::Str(i)) | ("putchar" | "fputc", Output::Char(i)) => pos[i] = 0,
+        ("puts", Output::Bytes(b)) => match b.split_last() {
+            Some((b'\n', line)) if held(ctx, &terminated(line)) => {}
+            Some((b'\n', _)) => return Err("of another string than the source's without its new-line".into()),
+            _ => return Err("where the source's writes no new-line at the end".into()),
+        },
+        ("fputs", Output::Bytes(b)) if !b.is_empty() => {
+            if !held(ctx, &terminated(&b)) {
+                return Err("of another string".into());
+            }
+        }
+        ("putchar" | "fputc", Output::Bytes(b)) => match b[..] {
+            [c] if character(ctx, c) => {}
+            [_] => return Err("of another character".into()),
+            _ => return Err("where the source's does not write one character".into()),
+        },
+        ("fwrite", Output::Bytes(b)) if !b.is_empty() => {
+            let n = b.len() as u64;
+            let sizes = (ctx.unique_value(m.regs[1]), ctx.unique_value(m.regs[2]));
+            if sizes != (Some(1), Some(n)) && sizes != (Some(n), Some(1)) {
+                return Err("of another number of characters".into());
+            }
+            if !held(ctx, &b) {
+                return Err("of other characters".into());
+            }
+        }
+        _ => return Err("which writes something else".into()),
+    }
+    map.pos = pos;
+    ctx.output_rewritten = true;
+    ctx.output_guessed |= unknown;
+    Ok(())
+}
+
 /// Where the binary calls `name`, the source's next event `k` is a call of the same pure
 /// library function it may leave out (see `skippable`) with arguments other than the
 /// binary's, and a later one `j` of such calls, all of them so up to it, is one with the
@@ -7899,7 +8171,17 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // `folded_string_call`.)
                 let folded = folded_string_call(ctx, job, &cx, &m, &name, k);
                 let differs = cx.events.get(k).filter(|ev| ev.name != name && !folded);
-                let map = differs.and_then(|ev| CallMap::of(&name, &ev.name, ev.args.len()));
+                let mut map = differs.and_then(|ev| CallMap::of(&name, &ev.name, ev.args.len()));
+                // Another output function of the library than the source's: the same call
+                // only if it writes the same (`output_call`); otherwise the call of another
+                // function, with why it is not taken for the source's.
+                let mut output_why = None;
+                if let Some(mut out) = map.take_if(|map| map.output) {
+                    match output_call(ctx, job, &cx, &m, &cx.events[k], &name, &mut out) {
+                        Ok(()) => map = Some(out),
+                        Err(why) => output_why = Some(why),
+                    }
+                }
                 let plain = (name.strip_prefix("__").and_then(|n| n.strip_suffix("_chk"))).map(str::to_string);
                 let plain = plain.as_deref();
                 // A fortified library call (`__memcpy_chk(d, s, n, size)`) where the source makes
@@ -7946,7 +8228,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // that function only by what the two names mean: the meaning of the entry point
                 // is taken from the code the call reaches, verified against it, which the result
                 // rests on.  Without that code (an object file) the call is another function's.
-                if map.is_some() {
+                // (Not an output function for another: neither has a meaning taken from its
+                // code, and what the two being the same rests on is named, see `output_call`.)
+                if map.as_ref().is_some_and(|map| !map.output) {
                     if !library_meaning(job, &name) {
                         return Err(Stop::Unsupported(format!(
                             "binary calls {name} where the source calls {}, and the input has no code of {name} to verify",
@@ -8462,8 +8746,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     if cx.events.get(k + 1).is_some_and(|next| next.name == name) {
                         job.swapped.set(Some(k));
                     }
+                    let why = output_why.map_or(String::new(), |why| format!(" ({why})"));
                     return Err(Stop::Mismatch(
-                        format!("binary calls {name} where the source is {}", doing(ev)),
+                        format!("binary calls {name} where the source is {}{why}", doing(ev)),
                         None,
                     ));
                 }
@@ -9740,7 +10025,7 @@ fn locate_blocks(
 /// way that asks least of the binary first: (what the proof states it relied on, the
 /// `c::exec::STRICT_*` bit that reads it the way that asks most, the first reading, the
 /// other), see `verify_function`.
-const BUILD_GUESSES: [(&str, u8, &str, &str); 4] = [
+const BUILD_GUESSES: [(&str, u8, &str, &str); 5] = [
     (
         "strict-aliasing",
         crate::c::exec::STRICT_ISO_ALIASING,
@@ -9764,6 +10049,12 @@ const BUILD_GUESSES: [(&str, u8, &str, &str); 4] = [
         crate::c::exec::STRICT_TYPELESS,
         "accesses through incompatible types do not meet (strict aliasing)",
         "they may (-fno-strict-aliasing)",
+    ),
+    (
+        OUTPUT_GUESS,
+        crate::c::exec::STRICT_NO_BUILTIN,
+        "printf and the other output functions are the compiler's built-ins (a hosted build)",
+        "they are not (-ffreestanding or -fno-builtin; say which build it is with -fhosted, -ffreestanding or --options)",
     ),
 ];
 
@@ -12948,6 +13239,12 @@ fn verify_attempt(
     }
     if ctx.aliasing_guessed && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report.assumes.push(ALIASING_GUESS.into());
+    }
+    if ctx.output_rewritten && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+        out.report.assumes.push(OUTPUT_AS_LIBRARY.into());
+        if ctx.output_guessed {
+            out.report.assumes.push(OUTPUT_GUESS.into());
+        }
     }
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!(

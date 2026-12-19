@@ -578,6 +578,12 @@ pub struct Ctx {
     /// program some of whose units' options are not recorded (see
     /// `c::exec::CExec::typed_rule`).
     pub(crate) aliasing_guessed: bool,
+    /// The binary called another output function of the C library than the source, which
+    /// writes the same (see `verify::output_call`).
+    pub(crate) output_rewritten: bool,
+    /// And did so in code of a unit whose options are not known: whether the function is
+    /// the compiler's built-in there is a guess (see `verify::BUILD_GUESSES`).
+    pub(crate) output_guessed: bool,
     /// Where another order could have been observed: the kinds of expression (`ORDER_*`)
     /// both of whose parts did something a callee or the outside world can tell apart.
     pub order_seen: u8,
@@ -751,6 +757,8 @@ impl Ctx {
             contract_used: None,
             contract_guessed: false,
             aliasing_guessed: false,
+            output_rewritten: false,
+            output_guessed: false,
             order_seen: 0,
             order_trail: Vec::new(),
             abandon: false,
@@ -4487,6 +4495,16 @@ pub struct Event {
     /// before the call, and only those, are the source's conditions of definedness up to it
     /// (see `Ctx::ub_held`).
     pub(crate) ub_len: usize,
+    /// The output functions of the C library that are not the compiler's built-ins in the
+    /// code that made the call (`c::ast::output_builtin` bits, of the units of every
+    /// function the call was made or inlined from), and whether the options of one of those
+    /// units are not known (see `verify::output_call`).
+    pub(crate) builtins_off: (u8, bool),
+    /// For a call of one of those functions: the arguments that point, at a constant
+    /// address, to a string of constants of the program that is no string literal (a
+    /// `const` array), with the string as it is when the call is made, without its
+    /// terminator.
+    pub(crate) strings: Vec<(usize, Vec<u8>)>,
 }
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.

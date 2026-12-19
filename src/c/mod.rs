@@ -499,6 +499,10 @@ struct Semantics {
     /// GCC's strict aliasing, its rule beyond ISO C's effective types included, holds in
     /// the unit (see `GccFacts::aliasing`), and nothing turns strict aliasing off.
     gcc_aliasing: bool,
+    /// The output functions of the C library that are not the compiler's built-ins in the
+    /// unit (`ast::output_builtin` bits; all of them under `-ffreestanding` or
+    /// `-fno-builtin`); None where its options are not known.
+    output_off: Option<u8>,
 }
 
 /// Where a fact about a unit's build was read: its own records in the image, or what cverif
@@ -716,6 +720,16 @@ fn semantics(t: &target::Target, recorded: &target::Target, facts: &GccFacts) ->
     // names it explicitly (`-fstrict-aliasing` last), whatever the compiler; GCC's default at
     // `-O2`, `-O3` and `-Os` only where the compiler is GCC (`facts`).  Neither is taken from
     // a command line that merely does not name `-fno-strict-aliasing`.
+    // Whether a call of `printf` is a call of the compiler's built-in: of a unit whose
+    // options are known (its own records, `--options`), what they say, each option being the
+    // build's; of one cverif was only told is hosted or freestanding, that.
+    let output_off = match (t.stdc_hosted, &t.flags) {
+        (Some(false), _) => Some(u8::MAX),
+        (_, Some(f)) if f.no_builtin => Some(u8::MAX),
+        (_, Some(f)) => Some(f.no_builtins.iter().fold(0, |m, n| m | ast::output_builtin(n))),
+        (Some(true), None) => Some(0),
+        (None, None) => None,
+    };
     let given = recorded.flags.is_none() && t.flags.is_some();
     let explicit_strict = given && t.flags.as_ref().is_some_and(|f| f.strict_aliasing == Some(true));
     match &recorded.flags {
@@ -730,6 +744,7 @@ fn semantics(t: &target::Target, recorded: &target::Target, facts: &GccFacts) ->
             signed_char,
             ssp: None,
             gcc_aliasing,
+            output_off,
         },
         Some(f) => Semantics {
             wrapv: Some(f.wrapv || given_wrapv),
@@ -740,6 +755,7 @@ fn semantics(t: &target::Target, recorded: &target::Target, facts: &GccFacts) ->
             strict_aliasing,
             aliasing_known: true,
             gcc_aliasing,
+            output_off,
         },
     }
 }
@@ -832,6 +848,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         prog.unit_fp_contract_guessed.push(pre.contract.is_none());
         prog.unit_wrapv.push(pre.sem.wrapv);
         prog.unit_ssp.push(pre.sem.ssp);
+        prog.unit_output_off.push(pre.sem.output_off);
         prog.strict_aliasing_off |= !pre.sem.strict_aliasing;
         prog.unit_aliasing_guessed.push(!pre.sem.aliasing_known);
         prog.unit_gcc_aliasing.push(pre.sem.gcc_aliasing);
@@ -1393,6 +1410,7 @@ impl Pre {
                 signed_char: false,
                 ssp: None,
                 gcc_aliasing: false,
+                output_off: None,
             },
             atoms: Default::default(),
             name_dep: Default::default(),
@@ -1511,6 +1529,7 @@ fn assemble(
         prog.unit_fp_contract_guessed.push(contract.is_none());
         prog.unit_wrapv.push(sem.wrapv);
         prog.unit_ssp.push(sem.ssp);
+        prog.unit_output_off.push(sem.output_off);
         prog.strict_aliasing_off |= !sem.strict_aliasing;
         prog.unit_aliasing_guessed.push(!sem.aliasing_known);
         prog.unit_gcc_aliasing.push(sem.gcc_aliasing);
