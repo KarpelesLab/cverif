@@ -633,6 +633,9 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
     // Explicit wrapping operations and plain Rust arithmetic can have the
     // same IR but require different build assumptions in the report.
     d.debug(&prog.rust);
+    // Which crate's symbols the functions of a crate that shares its name are looked for
+    // among: the names alone do not say.
+    d.debug(&prog.rust_instances);
     d.debug(&prog.rust_slice_borrows);
     if !prog.rust_layouts.is_empty() {
         d.debug(&prog.rust_layouts);
