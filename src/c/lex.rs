@@ -868,6 +868,14 @@ fn function_options(words: &[&str]) -> bool {
     matches!(words, ["GCC", "optimize" | "pop_options" | "reset_options", ..])
 }
 
+/// The pragma that sets the largest alignment of the members of the structures defined after
+/// it: `#pragma pack(1)`.
+const PACK: &str = "pack";
+
+/// What starts the token a `#pragma pack` is given to the parser as (see
+/// `Preprocessor::pragma_pack`): no identifier of the source has a `#` or a space.
+pub(crate) const PRAGMA_PACK: &str = "#pragma pack ";
+
 /// The operands of `__has_feature` / `__has_extension` that ask whether a sanitizer is on
 /// (clang's names; GCC 14 and later answer the same names).
 const SANITIZER_FEATURES: &[&str] = &[
@@ -1709,7 +1717,9 @@ impl Preprocessor {
                 }
                 if &**name == "_Pragma" && input.front().is_some_and(|n| n.is_punct("(")) {
                     // `_Pragma("...")`: like the directive, nothing here depends on it (but
-                    // whether it may give functions options of their own).
+                    // whether it may give functions options of their own), but for `pack`,
+                    // which the parser is given (see `pragma_pack`).
+                    let mut pack = None;
                     while let Some(n) = input.pop_front() {
                         if n.is_punct(")") {
                             break;
@@ -1720,7 +1730,17 @@ impl Preprocessor {
                                 .filter(|w| !w.is_empty())
                                 .collect();
                             self.function_options |= function_options(&words);
+                            if words.first() == Some(&PACK) {
+                                // (The string's tokens are the pragma's, as in the directive.)
+                                let toks = tokenize(&text, t.loc.file)?;
+                                let ctx = self.ctx(&conds);
+                                let p = self.pragma_pack(t.loc, &t, toks.get(1..).unwrap_or(&[]), ctx)?;
+                                pack = Some(p);
+                            }
                         }
+                    }
+                    if let Some(p) = pack {
+                        self.emit(&mut out, p, &conds, directives);
                     }
                     continue;
                 }
@@ -2233,6 +2253,10 @@ impl Preprocessor {
                         if words.starts_with(&["STDC", "FP_CONTRACT"]) {
                             self.fp_dep |= d;
                         }
+                        // (The layout of every structure after it may depend on it.)
+                        if words.first() == Some(&PACK) {
+                            self.ambient |= d;
+                        }
                         self.function_options |= function_options(&words);
                     }
                     _ => {}
@@ -2306,6 +2330,10 @@ impl Preprocessor {
                     self.fp_dep |= ctx;
                 }
                 self.function_options |= function_options(&words);
+                if words.first() == Some(&PACK) {
+                    let t = self.pragma_pack(loc, &rest[0], &rest[1..], ctx)?;
+                    self.emit(out, t, conds, true);
+                }
             }
             "error" => {
                 let msg: Vec<String> = rest.iter().map(|t| t.text()).collect();
@@ -2374,6 +2402,90 @@ impl Preprocessor {
             && b.get(1).is_some_and(|c| *c == b'_' || c.is_ascii_uppercase())
             && !self.predefined_names.contains(id)
             && !COMPILER_MACROS.contains(&id)
+    }
+
+    /// The token that stands for `#pragma pack` followed by `args` (or `_Pragma("pack...")`)
+    /// in what the parser reads, made from `like`: an identifier no source can spell,
+    /// [`PRAGMA_PACK`] followed by `set N`, `push ID N` or `pop ID` (`-` for an identifier or
+    /// a number the pragma does not give, `set 0` for `#pragma pack()`).
+    ///
+    /// Only the forms GCC and clang read alike are taken (measured, GCC 16.2 and clang 22
+    /// for ARM): `()`, `(N)`, `(push)`, `(push, N)`, `(push, id)`, `(push, id, N)`, `(pop)`
+    /// and `(pop, id)`, with N one of 0, 1, 2, 4, 8 and 16 written in decimal.  Any other is
+    /// refused, because the two differ on it or drop it with a warning: `(pop, N)` (GCC
+    /// drops it, clang pops and sets), `(push, N, id)`, tokens after the `)` (GCC obeys the
+    /// pragma, clang drops it), and an operand that names a macro (clang expands it, GCC for
+    /// ARM does not).
+    ///
+    /// The layout of every structure after the pragma may depend on it, so does everything
+    /// after it on what decides that it is read (`ctx`).
+    fn pragma_pack(&mut self, loc: Loc, like: &Token, args: &[Token], ctx: Dep) -> Res<Token> {
+        self.ambient |= ctx | args.iter().fold(0, |d, t| d | t.dep);
+        let spelled = || args.iter().map(Token::text).collect::<Vec<_>>().join(" ");
+        if let Some(m) = args.iter().filter_map(|t| t.ident()).find(|a| self.operand_is_macro(a)) {
+            return err(
+                loc,
+                format!(
+                    "#pragma pack {}: {m} is a macro, which only some compilers expand here (not modelled)",
+                    spelled()
+                ),
+            );
+        }
+        let refused = || {
+            err(
+                loc,
+                format!(
+                    "#pragma pack {}: not a form GCC and clang read alike (not modelled)",
+                    spelled()
+                ),
+            )
+        };
+        let [open, inner @ .., close] = args else {
+            return refused();
+        };
+        if !open.is_punct("(") || !close.is_punct(")") {
+            return refused();
+        }
+        let number = |t: &Token| match &t.tok {
+            Tok::Num(n) if matches!(&**n, "0" | "1" | "2" | "4" | "8" | "16") => Some(n.to_string()),
+            _ => None,
+        };
+        // (The operands, which commas separate.)
+        let mut operands = Vec::new();
+        for (i, t) in inner.iter().enumerate() {
+            if (i % 2 == 1) != t.is_punct(",") {
+                return refused();
+            }
+            if i % 2 == 0 {
+                operands.push(t);
+            }
+        }
+        if inner.len() % 2 == 0 && !inner.is_empty() {
+            return refused();
+        }
+        let word = |t: &Token| t.ident().map(|i| i.to_string());
+        let action = operands.first().and_then(|t| word(t));
+        let text = match (action.as_deref(), &operands[..]) {
+            (_, []) => Some("set 0".to_string()),
+            (None, [n]) => number(n).map(|n| format!("set {n}")),
+            (Some("push"), [_]) => Some("push - -".to_string()),
+            (Some("push"), [_, x]) => {
+                (number(x).map(|n| format!("push - {n}"))).or(word(x).map(|id| format!("push {id} -")))
+            }
+            (Some("push"), [_, id, n]) => word(id).zip(number(n)).map(|(id, n)| format!("push {id} {n}")),
+            (Some("pop"), [_]) => Some("pop -".to_string()),
+            (Some("pop"), [_, id]) => word(id).map(|id| format!("pop {id}")),
+            _ => None,
+        };
+        let Some(text) = text else {
+            return refused();
+        };
+        Ok(Token {
+            tok: Tok::Ident(format!("{PRAGMA_PACK}{text}").into()),
+            loc,
+            bol: false,
+            ..like.clone()
+        })
     }
 
     /// Whether the operand `a` of a query (`__has_builtin(a)`) is a macro the compiler

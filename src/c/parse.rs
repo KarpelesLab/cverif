@@ -172,6 +172,11 @@ pub struct Parser<'a> {
     /// The body being parsed is that of a `naked` function: its assembly is not executed but
     /// compared with the binary as text, so it need not have a meaning of its own.
     in_naked: bool,
+    /// What the unit's `#pragma pack`s say (see `pack_pragmas`): from which token on the
+    /// members of a structure are aligned to at most how many bytes (0: no limit).
+    pack_marks: PackMarks,
+    /// The structures and unions laid out under such a limit (see `UnitDecls::packed`).
+    packed_at: Vec<(usize, u32)>,
     /// Largest alignment requested by an `aligned` attribute or `_Alignas` since last reset.
     aligned: u32,
     /// Types of typedefs whose alignment the model does not represent (see `typedef_type`),
@@ -728,9 +733,12 @@ pub(crate) fn parse_unit_decls(
             msg: format!("stray '{}' in program", t.text()),
         });
     }
+    let (toks, pack_marks) = pack_pragmas(toks)?;
     let mut p = Parser {
         prog,
         toks,
+        pack_marks,
+        packed_at: Vec::new(),
         pos: 0,
         scopes: vec![HashMap::new()],
         tags: vec![HashMap::new()],
@@ -817,8 +825,76 @@ pub(crate) fn parse_unit_decls(
         spans,
         bodies,
         declares: std::mem::take(&mut p.declared),
+        packed: std::mem::take(&mut p.packed_at),
         toks: std::mem::take(&mut p.toks),
     })
+}
+
+/// From which token on (an index) the members of a structure are aligned to at most how
+/// many bytes (0: no limit), in the order of the tokens.
+type PackMarks = Vec<(usize, u32)>;
+
+/// The unit's tokens without its `#pragma pack`s (the tokens the preprocessor made of them,
+/// see `lex::Preprocessor::pragma_pack`), and what they say: from which token on (an index
+/// of the tokens left) the members of a structure are aligned to at most how many bytes (0:
+/// no limit).  The pragmas are obeyed here, in the order of the text, and not as the parser
+/// meets them: what one says does not depend on how the parser reads the tokens around it.
+///
+/// As GCC and clang do (measured, GCC 16.2 and clang 22 for ARM): `(N)` sets the limit and
+/// `()` or `(0)` lifts it; `(push)` saves the limit in force, with a name where it gives
+/// one, and `(push, N)` then sets N; `(pop)` goes back to the last one saved, and does
+/// nothing where none is; `(pop, id)` goes back to the one saved by the last `push` of that
+/// name, dropping those saved since.  Where no `push` has the name the two differ (GCC pops
+/// one, clang none): refused.
+fn pack_pragmas(toks: Vec<Token>) -> Result<(Vec<Token>, PackMarks), CError> {
+    let pragma = |t: &Token| match &t.tok {
+        Tok::Ident(s) => s.strip_prefix(super::lex::PRAGMA_PACK).map(str::to_string),
+        _ => None,
+    };
+    if !toks.iter().any(|t| pragma(t).is_some()) {
+        return Ok((toks, Vec::new()));
+    }
+    let mut out = Vec::with_capacity(toks.len());
+    let mut marks = Vec::new();
+    let mut limit = 0u32;
+    let mut saved: Vec<(Option<String>, u32)> = Vec::new();
+    for t in toks {
+        let Some(text) = pragma(&t) else {
+            out.push(t);
+            continue;
+        };
+        let words: Vec<&str> = text.split(' ').collect();
+        let name = |w: &str| (w != "-").then(|| w.to_string());
+        let number = |w: &str| w.parse::<u32>().ok();
+        match words[..] {
+            ["set", n] => limit = number(n).unwrap_or(0),
+            ["push", id, n] => {
+                saved.push((name(id), limit));
+                limit = number(n).unwrap_or(limit);
+            }
+            ["pop", "-"] => limit = saved.pop().map_or(limit, |s| s.1),
+            ["pop", id] => {
+                let Some(k) = saved.iter().rposition(|s| s.0.as_deref() == Some(id)) else {
+                    return Err(CError {
+                        loc: t.loc,
+                        msg: format!(
+                            "#pragma pack(pop, {id}) without a #pragma pack(push, {id}): GCC and clang differ on it (not modelled)"
+                        ),
+                    });
+                };
+                limit = saved[k].1;
+                saved.truncate(k);
+            }
+            _ => {
+                return Err(CError {
+                    loc: t.loc,
+                    msg: format!("stray '{}' in program", t.text()),
+                });
+            }
+        }
+        marks.push((out.len(), limit));
+    }
+    Ok((out, marks))
 }
 
 /// The external declarations of one unit as parsed, for its readings under the answers
@@ -833,7 +909,12 @@ pub(crate) struct UnitDecls {
     /// For each name a declaration declares at file scope (an ordinary name or a tag), the
     /// declaration (an index of `spans`).
     pub declares: Vec<(Rc<str>, u32)>,
-    /// The unit's tokens as the parser left them (it rewrites some: `spans` index these).
+    /// The structures and unions defined under a `#pragma pack`: the token that opens each
+    /// one's members (its `{`, an index of `toks`), and the limit in force there.  The
+    /// tokens of the declaration do not say it.
+    pub packed: Vec<(usize, u32)>,
+    /// The unit's tokens as the parser left them (it rewrites some: `spans` index these),
+    /// without its `#pragma pack`s.
     pub toks: Vec<Token>,
 }
 
@@ -850,6 +931,13 @@ impl<'a> Parser<'a> {
 
     fn loc(&self) -> Loc {
         self.tok().loc
+    }
+
+    /// The limit `#pragma pack` puts on the alignment of the members of a structure at
+    /// token `pos` (0: none).
+    fn pack_at(&self, pos: usize) -> u32 {
+        let k = self.pack_marks.partition_point(|m| m.0 <= pos);
+        k.checked_sub(1).map_or(0, |k| self.pack_marks[k].1)
     }
 
     fn is(&self, p: &str) -> bool {
@@ -1693,6 +1781,7 @@ impl<'a> Parser<'a> {
         let Type::Record(idx) = *self.prog.ty(ty) else {
             return err(self.loc(), "tag is not a struct/union");
         };
+        let opened = self.pos - 1;
         let mut fields: Vec<Field> = Vec::new();
         let mut zero_width: Vec<u64> = Vec::new();
         // The run of adjacent bit-fields being laid out (first bit, end bit), and those done.
@@ -1784,6 +1873,19 @@ impl<'a> Parser<'a> {
             }
             self.expect(";")?;
         }
+        // `#pragma pack`: the limit in force where the members are declared.  One that
+        // changes among them is read otherwise by GCC (the limit at the `}`) and by clang
+        // (the one at the `{`): refused.
+        let pack = self.pack_at(opened);
+        if self.pack_at(self.pos - 1) != pack {
+            return err(
+                self.toks[self.pos - 1].loc,
+                "#pragma pack changes the alignment among the members of a structure: GCC and clang differ on it (not modelled)",
+            );
+        }
+        if pack != 0 && !self.packed_at.contains(&(opened, pack)) {
+            self.packed_at.push((opened, pack));
+        }
         self.secret_seen = outer_marks;
         self.aligned = 0;
         self.may_alias_left();
@@ -1808,15 +1910,25 @@ impl<'a> Parser<'a> {
                 let start = if is_union { 0 } else { bits };
                 let start = if w == 0 {
                     start.next_multiple_of(unit)
-                } else if !packed && start / unit != (start + w as u64 - 1) / unit {
+                } else if !packed && pack == 0 && start / unit != (start + w as u64 - 1) / unit {
                     // The field would straddle a boundary of its declared type: start a new unit.
+                    // (Not under `#pragma pack`, whatever its limit: bit-fields then follow
+                    // each other bit by bit, as in a packed structure.)
                     start.next_multiple_of(unit)
                 } else {
                     start
                 };
                 // The declared type of a named bit-field contributes to the alignment of the structure.
+                // (Under `#pragma pack` at most the pragma's limit, but for a zero-width
+                // one, which the pragma leaves alone: it still starts a unit of its type
+                // and aligns the structure to it.)
                 if !packed && (name.is_some() || w == 0) {
-                    align = align.max(self.prog.align_of(fty));
+                    let natural = self.prog.align_of(fty);
+                    align = align.max(if pack != 0 && w != 0 {
+                        natural.min(pack)
+                    } else {
+                        natural
+                    });
                 }
                 if w == 0 && !is_union {
                     zero_width.push(start);
@@ -1854,6 +1966,9 @@ impl<'a> Parser<'a> {
                 None => return err(self.loc(), "field has incomplete type"),
             };
             let falign = if packed { 1 } else { self.prog.align_of(fty) }.max(faligned);
+            // (`#pragma pack(N)`: at most N, whatever the member's type or its own
+            // `aligned` asks for.  The structure's own `aligned` is not limited.)
+            let falign = if pack != 0 { falign.min(pack) } else { falign };
             let off = if is_union { 0 } else { size.next_multiple_of(falign) };
             bit_runs.extend(run.take().map(|(a, b)| (a, b, off as u64 * 8)));
             align = align.max(falign);

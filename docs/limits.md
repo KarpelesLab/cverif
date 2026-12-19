@@ -366,6 +366,25 @@ types, calling conventions, overflow assumptions and source constructs.
   changes its alignment (refused where the typedef is named), and every attribute
   cverif does not know — is refused: in a function body it makes the function
   `UNSUPPORTED`, elsewhere the unit is not read.
+- `#pragma pack` (and `_Pragma("pack(...)")`): the structures and unions defined
+  under it are laid out as GCC and clang lay them out, in the forms the two read
+  alike: `()`, `(N)`, `(push)`, `(push, N)`, `(push, id)`, `(push, id, N)`,
+  `(pop)` and `(pop, id)`, N one of 0, 1, 2, 4, 8, 16 written in decimal. A member
+  is aligned to at most N bytes, whatever its type or its own `aligned` asks for
+  (a `packed` member stays at one byte, the structure's own `aligned` is not
+  limited), and the structure to its most aligned member; bit-fields follow each
+  other bit by bit under any limit, but a zero-width one, which the pragma leaves
+  alone; the limit is the one where the members are declared, and a structure
+  keeps its layout where it is a member later. The forms the two compilers read
+  otherwise, or drop with a warning, are refused (the unit is not read), so that
+  no layout is guessed: an operand that names a macro (clang expands it, GCC for
+  ARM does not), tokens after the `)`, `(push, N, id)`, `(pop, N)`, `(pop, id)`
+  with no `push` of that name, a value that is not one of those above or not
+  written in decimal, and a pragma among the members of a structure that changes
+  the limit (GCC takes the limit at the `}`, clang the one at the `{`). A pragma
+  in a group that only an answer the compiler knows decides makes everything
+  after it depend on that answer (`not_sure`). `-fpack-struct` is not read: a
+  build with it differs from its source as read.
 - Constant time: see [below](#limits-of-the-constant-time-claim).
 
 ## Limits of the comparison

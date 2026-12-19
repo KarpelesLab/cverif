@@ -124,6 +124,7 @@ pub(super) fn view(pre: &Pre, decls: &UnitDecls) -> View {
         unit_dep: pre.unit_dep,
         anon_dep: 0,
     };
+    let packed: HashMap<usize, u32> = decls.packed.iter().copied().collect();
     for (k, &(a, b)) in decls.spans.iter().enumerate() {
         let b = b.min(decls.toks.len());
         let body = decls.bodies.get(k).copied().flatten().unwrap_or(b).clamp(a.min(b), b);
@@ -132,10 +133,15 @@ pub(super) fn view(pre: &Pre, decls: &UnitDecls) -> View {
         let mut mentions = [Vec::new(), Vec::new()];
         for (part, range) in [(0, a.min(b)..body), (1, body..b)] {
             let mut seen: HashSet<&Rc<str>> = HashSet::new();
-            for t in &decls.toks[range] {
+            for (i, t) in decls.toks[range.clone()].iter().enumerate() {
                 own[part] |= t.dep();
                 let text = &mut texts[part];
                 text.push(' ');
+                // (A structure laid out under a `#pragma pack` is another one than the
+                // same tokens without it: the pragma is no token of the declaration.)
+                if let Some(n) = packed.get(&(range.start + i)) {
+                    text.push_str(&format!("#pack({n}) "));
+                }
                 // (Every literal in full: `Token::text` abridges wide strings.)
                 match &t.tok {
                     Tok::Ident(x) | Tok::Num(x) => text.push_str(x),
