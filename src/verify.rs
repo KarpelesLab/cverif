@@ -611,6 +611,10 @@ fn path_result(ctx: &mut Ctx, cx: &CExec, m: &Machine) -> PathResult {
 /// Stack words of variable arguments modelled for a variadic function under verification.
 const VA_STACK_WORDS: u32 = 8;
 
+/// Where the paths of a function put one local: every place one of them gave it, and the
+/// place under which a pair of paths was ruled out (see `Job::places`).
+type Places = (BTreeSet<i64>, Option<i64>);
+
 struct Job<'a> {
     /// Where the function's assembly blocks are in its code (see `Machine::blocks`).
     blocks: std::sync::Arc<crate::thumb::exec::Blocks>,
@@ -680,6 +684,10 @@ struct Job<'a> {
     body_by_name: std::cell::RefCell<HashMap<String, Option<usize>>>,
     /// `frame_depth(image, entry)`, once computed (it reads the function's code).
     frame_depth: std::cell::OnceCell<i64>,
+    /// By local (the name of its base address): the places in the frame the paths explored
+    /// so far gave it, and the one place under which a pair of paths was ruled out (see
+    /// `bind_parting_branches` and `Job::note_place`).
+    places: std::cell::RefCell<BTreeMap<String, Places>>,
     /// The instructions of the function's code on no cycle of it (`Machine::acyclic`), set by
     /// `loops::prove`.
     acyclic: std::cell::OnceCell<std::sync::Arc<Vec<u32>>>,
@@ -937,6 +945,23 @@ impl Job<'_> {
     fn frame_top(&self) -> u32 {
         let args = self.stack_args.iter().map(|a| a.0 + 4).max().unwrap_or(0);
         args.max(self.caller_frame)
+    }
+
+    /// A path gives the local `name` the place `d` bytes from the entry stack pointer.  Where
+    /// a pair of paths was ruled out because the local is elsewhere (`bind_parting_branches`),
+    /// no path may be proved with it here: the two results would hold for different choices
+    /// of the one address, and no single execution of the program would be behind them.
+    fn note_place(&self, name: &str, d: i64, what: &str) -> R<()> {
+        let name = name.trim_start_matches('&');
+        let mut places = self.places.borrow_mut();
+        let e = places.entry(name.to_string()).or_default();
+        if e.1.is_some_and(|p| p != d) {
+            return Err(Stop::Unsupported(format!(
+                "{what}: the binary keeps local {name} at different places of its frame on different paths, and a branch depends on its address"
+            )));
+        }
+        e.0.insert(d);
+        Ok(())
     }
 
     /// Is `f` an internal function whose result none of its callers uses, with a local
@@ -3129,6 +3154,7 @@ fn bind_dangling(
                 (bb, d)
             }
         };
+        job.note_place(name, d, what)?;
         esc.map.insert(base, (bb, d, size));
         let same = ctx.tm.eq(base, bb);
         ctx.pc.push(same);
@@ -4076,6 +4102,351 @@ fn bind_at_parting(
     m: &Machine,
     ev: Option<&Event>,
     src_pc: usize,
+) -> bool {
+    bind_parting_stored(ctx, job, cx, esc, m, ev, src_pc);
+    bind_parting_branches(ctx, job, cx, esc, ev, src_pc)
+}
+
+/// The two sides part ways (see `bind_at_parting`) and a branch of the source was decided by
+/// the address of a local whose place in the binary's frame is not fixed: a routine that
+/// measures the stack compares `top - (char *)&local` with a limit (MicroPython's
+/// `mp_stack_check`, #197).  The source run gives the address a free value, so its branch may
+/// go either way on one input, while the binary, which computes the address from its stack
+/// pointer, goes one way.
+///
+/// The standard does not say where a local lives: the binary is right if what it does is
+/// what the source does with the local at *some* place the binary's frame can hold it, the
+/// same place on every path.  The places looked at are those the binary's own branch
+/// decisions on this path are computed from (`sp0 + d`).  One is taken where, with the local
+/// there, no input takes the source's path and the binary's together: it is then fixed as the
+/// local's (`bind_slot`: inside the frame the function's code allocates, aligned for the
+/// type, apart from the other locals placed, and a place the source's assumptions about the
+/// address allow, all checked without the binary's decisions), and the path is dropped as
+/// one no input takes (the function answers true, and the caller stops with
+/// `Stop::Undefined`).
+///
+/// What keeps this sound is that the place is one for the whole function (`Job::places`):
+/// a pair of paths is only ever ruled out under the one place recorded for the local, and a
+/// path that places the same local elsewhere, by any of the other ways (`bind_slot` at a
+/// call, `bind_dangling` at the return), is not proved.  So with the local at the recorded
+/// place, every input takes a pair of paths that was compared, and those were proved for
+/// whatever the address is (the local still free) or for that very place.  A binary whose
+/// branch goes the other way, or that tests one place and passes another, is left with a
+/// pair of paths some input takes with the local at its place, and that is reported.
+///
+/// Where no place rules the path out, nothing is fixed and the difference is reported as
+/// before.
+fn bind_parting_branches(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &crate::c::exec::CExec,
+    esc: &mut Escapes,
+    ev: Option<&Event>,
+    src_pc: usize,
+) -> bool {
+    /// Most locals placed together, places tried for each and questions asked of the solver.
+    const BASES: usize = 4;
+    const PLACES: usize = 6;
+    const QUESTIONS: usize = 48;
+    if ctx.no_compare || src_pc > ctx.pc.len() {
+        return false;
+    }
+    // The locals the source's branches were decided by, not placed yet.
+    let mut bases: Vec<T> = Vec::new();
+    for i in 0..src_pc {
+        let t = ctx.pc[i];
+        if !ctx.unbound_address_used(t) {
+            continue;
+        }
+        for base in ctx.address_bases(t) {
+            if !ctx.bound.contains(&base)
+                && !esc.map.contains_key(&base)
+                && !bases.contains(&base)
+                && cx.local_shapes.contains_key(&base)
+            {
+                bases.push(base);
+            }
+        }
+    }
+    if bases.is_empty() || bases.len() > BASES {
+        return false;
+    }
+    let sp0 = job.regs[13];
+    let top = job.frame_top() as i64;
+    let depth = (*job.frame_depth.get_or_init(|| frame_depth(job.image, job.entry))).min(FRAME_SPAN as i64);
+    // The binary's decisions (and the places fixed on the way), apart from the source's.
+    let rest = ctx.pc.split_off(src_pc);
+    // The places the binary's decisions are computed from.
+    let mut seen_places: Vec<i64> = Vec::new();
+    for &t in &rest {
+        // (An equality that places a local is no decision of the binary's.)
+        if esc.map.iter().any(|(&b, &(bb, _, _))| ctx.tm.eq(b, bb) == t) {
+            continue;
+        }
+        for d in slot_candidates(ctx, job, t).into_iter().chain(sum_places(ctx, sp0, t)) {
+            if !seen_places.contains(&d) {
+                seen_places.push(d);
+            }
+        }
+    }
+    // For each local, those that could hold it; the one place the function's other paths
+    // gave it, where they did.
+    let mut shapes: Vec<crate::sym::Escaped> = Vec::new();
+    let mut cands: Vec<Vec<i64>> = Vec::new();
+    for &base in &bases {
+        let Some((size, align, name)) = cx.local_shapes.get(&base).cloned() else {
+            continue;
+        };
+        let known = job.places.borrow().get(name.trim_start_matches('&')).cloned();
+        let mut ds: Vec<i64> = match known {
+            Some((_, Some(p))) => vec![p],
+            Some((all, None)) if all.len() == 1 => all.into_iter().collect(),
+            Some((all, None)) if all.len() > 1 => Vec::new(),
+            _ => {
+                // The binary's place may be that of a part of the local (an element of an
+                // array, a member): the local is then as far below it as the source's own
+                // decisions are from the local's address.
+                let mut within: Vec<i64> = vec![0];
+                for i in 0..src_pc {
+                    for o in sum_places(ctx, base, ctx.pc[i]) {
+                        if (0..size as i64).contains(&o) && !within.contains(&o) {
+                            within.push(o);
+                        }
+                    }
+                }
+                let mut ds = Vec::new();
+                for &d in &seen_places {
+                    for &o in &within {
+                        if !ds.contains(&(d - o)) {
+                            ds.push(d - o);
+                        }
+                    }
+                }
+                ds
+            }
+        };
+        ds.retain(|&d| d + size as i64 <= top && d >= -depth && d.rem_euclid(align.clamp(1, 8) as i64) == 0);
+        ds.truncate(PLACES);
+        if ds.is_empty() {
+            continue;
+        }
+        shapes.push(crate::sym::Escaped {
+            base,
+            size,
+            align,
+            dynamic: None,
+            name,
+            pre: Vec::new(),
+            post: Vec::new(),
+            ty: None,
+        });
+        cands.push(ds);
+    }
+    // The fewest locals whose places rule the path out: first each alone, then two together,
+    // and so on (two copies of an inlined routine each have their local).
+    let n = shapes.len();
+    if n == 0 {
+        ctx.pc.extend(rest);
+        return false;
+    }
+    // (A path no input takes wherever the locals are says nothing about their places.)
+    ctx.pc.extend(rest.iter().copied());
+    let never = ctx.tm.fals();
+    let dead = ctx.check(never).is_ok();
+    ctx.pc.truncate(src_pc);
+    if dead {
+        ctx.pc.extend(rest);
+        return false;
+    }
+    let mut asked = 0usize;
+    let mut chosen: Option<Vec<(usize, i64)>> = None;
+    'search: for k in 1..=n {
+        for set in 1u32..1 << n {
+            if set.count_ones() as usize != k {
+                continue;
+            }
+            let members: Vec<usize> = (0..n).filter(|i| set >> i & 1 == 1).collect();
+            let mut pick = vec![0usize; k];
+            loop {
+                let places: Vec<(usize, i64)> = members.iter().zip(&pick).map(|(&i, &j)| (i, cands[i][j])).collect();
+                // (Two locals of the source are two objects: never over one another here.)
+                let apart = places.iter().enumerate().all(|(x, &(i, d))| {
+                    places[..x]
+                        .iter()
+                        .all(|&(i2, d2)| d + shapes[i].size as i64 <= d2 || d2 + shapes[i2].size as i64 <= d)
+                });
+                if apart {
+                    asked += 1;
+                    if asked > QUESTIONS {
+                        break 'search;
+                    }
+                    // The path condition with the locals at those places: each address
+                    // replaced by its place, which says the same as adding the equalities
+                    // (the addresses are free symbols) and leaves the solver two sides that
+                    // read alike.
+                    let mut at: HashMap<T, T> = HashMap::new();
+                    for &(i, d) in &places {
+                        at.insert(shapes[i].base, ctx.tm.add_const(sp0, d as u64));
+                    }
+                    let mut memo = HashMap::new();
+                    let source: Vec<T> = ctx.pc.clone();
+                    for t in ctx.pc.iter_mut() {
+                        *t = ctx.tm.subst(*t, &at, &mut memo);
+                    }
+                    for &t in &rest {
+                        let t = ctx.tm.subst(t, &at, &mut memo);
+                        ctx.pc.push(t);
+                    }
+                    let never = ctx.tm.fals();
+                    let ruled_out = ctx.check(never).is_ok();
+                    ctx.pc = source;
+                    if ruled_out {
+                        chosen = Some(places);
+                        break 'search;
+                    }
+                }
+                // (The next choice of places for these locals.)
+                let mut x = 0;
+                while x < k {
+                    pick[x] += 1;
+                    if pick[x] < cands[members[x]].len() {
+                        break;
+                    }
+                    pick[x] = 0;
+                    x += 1;
+                }
+                if x == k {
+                    break;
+                }
+            }
+        }
+    }
+    let Some(places) = chosen else {
+        ctx.pc.extend(rest);
+        return false;
+    };
+    // Fix them, under the source's path condition and the places fixed already; all of
+    // them or none.
+    let placed: Vec<T> = (esc.map.iter())
+        .map(|(&base, &(bb, _, _))| ctx.tm.eq(base, bb))
+        .filter(|t| rest.contains(t))
+        .collect();
+    let before = ctx.pc.len();
+    ctx.pc.extend(placed.iter().copied());
+    // The locals a place must keep apart from: those the callee of `ev` can reach, every
+    // local placed already and those placed here.
+    let mut escaped: Vec<crate::sym::Escaped> = ev.map(|ev| ev.escaped.clone()).unwrap_or_default();
+    let mut whole = true;
+    for &base in esc.map.keys() {
+        if escaped.iter().any(|e| e.base == base) {
+            continue;
+        }
+        match cx.local_shapes.get(&base).cloned() {
+            Some((size, align, name)) => escaped.push(crate::sym::Escaped {
+                base,
+                size,
+                align,
+                dynamic: None,
+                name,
+                pre: Vec::new(),
+                post: Vec::new(),
+                ty: None,
+            }),
+            // (A placed local of unknown shape: it could not be kept apart from.)
+            None => whole = false,
+        }
+    }
+    for &(i, _) in &places {
+        if !escaped.iter().any(|e| e.base == shapes[i].base) {
+            escaped.push(shapes[i].clone());
+        }
+    }
+    let sp = esc.sp.take();
+    let sp_bound = ctx.bound.contains(&sp0);
+    let n_fixed = ctx.pc.len();
+    let mut done: Vec<T> = Vec::new();
+    let mut ok = whole;
+    for &(i, d) in &places {
+        if !ok {
+            break;
+        }
+        let obj = &shapes[i];
+        let bb = ctx.tm.add_const(sp0, d as u64);
+        let what = format!(
+            "where the two sides part: a branch decided by the address of {}",
+            obj.name
+        );
+        done.push(obj.base);
+        ok = bind_slot(ctx, job, esc, &escaped, obj, (bb, d), &what).is_ok();
+    }
+    esc.sp = sp;
+    let fixed: Vec<T> = ctx.pc.drain(n_fixed..).collect();
+    ctx.pc.truncate(before);
+    ctx.pc.extend(rest);
+    if !ok {
+        for base in done {
+            esc.map.remove(&base);
+            ctx.bound.remove(&base);
+        }
+        if !sp_bound {
+            ctx.bound.remove(&sp0);
+        }
+        return false;
+    }
+    ctx.pc.extend(fixed);
+    let mut rec = job.places.borrow_mut();
+    for &(i, d) in &places {
+        if let Some(e) = rec.get_mut(shapes[i].name.trim_start_matches('&')) {
+            e.1 = Some(d);
+        }
+    }
+    true
+}
+
+/// Places in the frame (offsets from the entry stack pointer `sp0`) that `t` may be computed
+/// from, where the address is one term of a sum: `x - (sp0 + d)` is kept as `x - sp0 - d`, in
+/// which `sp0 + d` is no term of its own (see `slot_candidates` for those that are).  The same
+/// for the offsets from another base address.  Candidates only: whoever uses one checks it.
+fn sum_places(ctx: &Ctx, sp0: T, t: T) -> Vec<i64> {
+    use crate::term::Node;
+    let mut out: Vec<i64> = Vec::new();
+    let (mut seen, mut stack) = (HashSet::new(), vec![t]);
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) || seen.len() > 256 {
+            continue;
+        }
+        let n = ctx.tm.node(x);
+        if let Node::Sum(ts, k) = n
+            && ctx.tm.width(x) == 32
+            && let Some(&(_, coeff)) = ts.iter().find(|p| p.0 == sp0)
+        {
+            let k = *k as u32 as i32 as i64;
+            let d = match coeff as u32 {
+                1 => Some(k),
+                u32::MAX => Some(-k),
+                _ => None,
+            };
+            if let Some(d) = d.filter(|d| d.unsigned_abs() <= FRAME_SPAN as u64 && !out.contains(d)) {
+                out.push(d);
+            }
+        }
+        if !matches!(n, Node::Load(..)) {
+            crate::bv::Prover::push_children(n, &mut stack);
+        }
+    }
+    out
+}
+
+/// The part of `bind_at_parting` that places a local from its address stored in world memory.
+#[allow(clippy::too_many_arguments)]
+fn bind_parting_stored(
+    ctx: &mut Ctx,
+    job: &Job,
+    cx: &crate::c::exec::CExec,
+    esc: &mut Escapes,
+    m: &Machine,
+    ev: Option<&Event>,
+    src_pc: usize,
 ) {
     if ctx.no_compare || src_pc > ctx.pc.len() || !ctx.pc.iter().any(|&t| ctx.unbound_address_used(t)) {
         return;
@@ -4224,6 +4595,7 @@ fn bind_slot(
         ctx.tm.add_const(sp0, d as u64)
     };
     aligned(ctx, bb, obj.align, name, what)?;
+    job.note_place(name, d, what)?;
     esc.map.insert(base, (bb, d, obj.size));
     // From here on the source's object and the binary's stack slot are the same memory.
     can_bind(ctx, base, bb, name, what)?;
@@ -7806,6 +8178,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         for e in &init.exposed {
             let sp0 = job.regs[13];
             let bb = ctx.tm.add_const(sp0, e.at as u64);
+            job.note_place(&e.name, e.at, "loop head")?;
             esc.map.insert(e.base, (bb, e.at, e.size));
             m.mem.exposed.push(Exposed {
                 base: bb,
@@ -8655,7 +9028,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         continue;
                     }
                     if c_cut.is_none() {
-                        bind_at_parting(ctx, job, &cx, &mut esc, &m, None, src_pc);
+                        if bind_at_parting(ctx, job, &cx, &mut esc, &m, None, src_pc) {
+                            return Err(Stop::Undefined);
+                        }
                     } else {
                         // The source stopped before this event. A join retry can drop
                         // that destination cut and check the joined segment again.
@@ -8735,7 +9110,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             doing(ev)
                         );
                     }
-                    bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc);
+                    if bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc) {
+                        return Err(Stop::Undefined);
+                    }
                     PARTED_AT.with(|p| p.set(Some(m.resume_pc())));
                     let site = ev.origin.filter(|&(f, loc)| {
                         cx.events[..k]
@@ -9170,11 +9547,15 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     _ => does.to_string(),
                 };
                 let Some(ev) = cx.events.get(k) else {
-                    bind_at_parting(ctx, job, &cx, &mut esc, &m, None, src_pc);
+                    if bind_at_parting(ctx, job, &cx, &mut esc, &m, None, src_pc) {
+                        return Err(Stop::Undefined);
+                    }
                     return Err(Stop::Mismatch(format!("binary {does} where the source does not"), None));
                 };
                 if ev.name != name {
-                    bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc);
+                    if bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc) {
+                        return Err(Stop::Undefined);
+                    }
                     return Err(Stop::Mismatch(
                         format!("binary {does} where the source is {}", doing(ev)),
                         None,
@@ -9233,7 +9614,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     k += 1;
                 }
                 if let Some(ev) = cx.events.get(k) {
-                    bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc);
+                    if bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc) {
+                        return Err(Stop::Undefined);
+                    }
                     if ev.rust_memory {
                         return Err(Stop::Unsupported(
                             "Rust operation needs a matching memory helper".into(),
@@ -12340,6 +12723,7 @@ fn verify_attempt(
         one_name_used: Default::default(),
         body_by_name: Default::default(),
         frame_depth: Default::default(),
+        places: Default::default(),
         acyclic: Default::default(),
         has_func: Default::default(),
         lib_used: Default::default(),
