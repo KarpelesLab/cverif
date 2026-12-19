@@ -286,7 +286,8 @@ known to have built, `__has_feature` and `__has_extension` of `memory_sanitizer`
 have no `__has_feature`); the results say so (`assumptions: sanitizers GCC lacks`).
 Known means the unit's own debug record names GCC (`DW_AT_producer`, with `-g`), or
 `--compiler gcc-X.Y.Z` says so of the units that have no record. What the image names as
-a whole is not enough here, though it decides `__GNUC__`: `.comment` lists the compilers
+a whole is not enough here (it is only assumed of such a unit, see "Which compiler built
+each unit" below): `.comment` lists the compilers
 of the objects that kept theirs, and an object clang built with `-Qn` or `-fno-ident`
 and without `-g` leaves no trace among GCC's, while clang has these sanitizers. So an
 image built by GCC without `-g` needs `--compiler` for these queries to be answered;
@@ -299,8 +300,9 @@ The type of an unsuffixed floating constant (`1.0`) is likewise taken from a uni
 options (recorded, in a compilation database, or `--options`): `float` where GCC built
 it with `-fsingle-precision-constant` (as if it were written `1.0f`; an `L`-suffixed one
 is unchanged), `double` where the options are known without it. Where they are not known
-(or a compiler other than GCC is named with the option), whether the build had it is
-not_sure: a function whose source has such a constant is proved only if it is proved both
+(or the option is named and GCC is not known to have built the unit: another compiler is
+named, or GCC is only what the image names of a unit without a record, where
+`--compiler` says it), whether the build had it is not_sure: a function whose source has such a constant is proved only if it is proved both
 ways.
 
 For ARM GCC 12 through 16, `__GCC_ATOMIC_TEST_AND_SET_TRUEVAL` is predefined
@@ -329,18 +331,61 @@ compiler is known to choose. Whatever decided it, where the debug information re
 file-scope type name (`int32_t`, `mp_int_t`...) as an integer type the source as read gives
 another type, the source was not read as the compiler read it, and no function is proved
 (`UNSUPPORTED`, saying which name).
-**A compiler the image does not identify** (a raw image, an ELF file without debug
-information or `.comment`): of the macros that say which compiler built the code or
-with which options (`__GNUC__`, `__GNUC_MINOR__`, `__VERSION__`, `__clang__`,
-`__ARMCC_VERSION`, `__CC_ARM`, `__IAR_SYSTEMS_ICC__`, `__ICCARM__`, `__TASKING__`,
-`__OPTIMIZE__`, `__STRICT_ANSI__`...), nothing is assumed: an `#ifdef`, `defined()` or
-`#if` whose value depends on one is not_sure, read both ways, unless the source, `-D` or
-`-U` decided it first. Reading `#ifdef __GNUC__` as false would verify the binary (almost
-certainly GCC's or clang's) against a fallback that was not compiled. `--compiler
-gcc-X.Y.Z` or `--compiler clang-X.Y.Z` (the version `--version` prints) names the
-compiler: the source is then read with its predefined macros, as for an image that
-records it (also in place of what an image records), and the results name the assumption
-(`assumptions: compiler`, and in the JSON `assumptions`).
+**Which compiler built each unit.** `__GNUC__`, `__GNUC_MINOR__`, `__clang__`,
+`__clang_major__`, `__VERSION__`, the types behind `int32_t`, the default
+`__STDC_VERSION__` and everything else that is the compiler's own are decided unit by
+unit, by the compiler (family and version) that built that unit:
+
+1. The unit's own debug record (`DW_AT_producer`, with `-g`), where it names GCC's C front
+   end or clang. Nothing overrides it: `--compiler` naming another compiler leaves the
+   unit read by its record (`assumptions: records taken over the command line` says so).
+2. Else `--compiler gcc-X.Y.Z` or `--compiler clang-X.Y.Z` (the version `--version`
+   prints): the compiler of the units that have no record of their own. The results name
+   the assumption (`assumptions: compiler`, and in the JSON `assumptions`).
+3. Else the one compiler the image names: `.comment` (every string in it) and the debug
+   records of its other units, where they all name the same compiler and version. That is
+   an assumption about the unit, not a fact: `.comment` lists the compilers of the objects
+   that kept theirs, and an object clang built with `-Qn` or `-fno-ident` and without
+   `-g`, or any object whose `.comment` was stripped, leaves no trace. A unit that names
+   nothing the compiler decides (no such macro in its file or in a header it includes)
+   reads the same whichever compiler built it, and is not affected. For any other, every
+   result that rests on the unit says so: `PROVED ... (assuming GCC 13.2.1 built its unit,
+   which has no record of its compiler: the only one the image names)`, the same note on a
+   `MISMATCH` line (another compiler may have read the source otherwise: check with
+   `--compiler` or build with `-g`), `"assumes"` in the JSON, `assumptions: compiler of
+   units without a record` for the run, and the "source read as" line counts the units by
+   how their compiler is known. (Reading such a unit under every compiler instead is not
+   practical: the toolchain's own `<stdint.h>` and newlib's headers test these macros in a
+   dozen places, more than are enumerated, and cannot be parsed without `__GNUC__`.)
+4. Else none: the image names no compiler (a raw image, an ELF file without debug
+   information or `.comment`) or more than one (GCC and clang, or two versions of GCC: a
+   library built by another release, code clang built linked with GCC's libraries), and
+   nothing says which unit is whose. Of the macros that say which compiler built the code
+   or with which options (`__GNUC__`, `__GNUC_MINOR__`, `__VERSION__`, `__clang__`,
+   `__ARMCC_VERSION`, `__CC_ARM`, `__IAR_SYSTEMS_ICC__`, `__ICCARM__`, `__TASKING__`,
+   `__OPTIMIZE__`, `__STRICT_ANSI__`...), nothing is assumed: an `#ifdef`, `defined()` or
+   `#if` whose value depends on one is not_sure, read both ways, unless the source, `-D`
+   or `-U` decided it first. Reading `#ifdef __GNUC__` as false would verify the binary
+   (almost certainly GCC's or clang's) against a fallback that was not compiled. A unit
+   that includes the toolchain's headers is then usually `UNSUPPORTED` (too many not_sure
+   answers) until `--compiler` names the compiler.
+
+A compilation database does not say which compiler built a unit: the name of the
+executable in its entry is only a name. One `--compiler` covers every unit without a
+record, so an image whose units without records were built by two compilers is verified
+in two runs (or built with `-g`).
+
+What else follows the unit's compiler: the value of `__builtin_signbit` for a set sign
+bit (GCC's code gives `0x80000000`, clang's 1; in a unit whose compiler is not known a
+function that uses it is `UNSUPPORTED`), the type of an enumeration's constants where one
+does not fit `int` and another does (GCC before 13 types them one by one; a unit whose
+compiler is not known with such an enumeration is not read), the bytes of
+`-ftrivial-auto-var-init=pattern` (not read without the compiler either). Two things hold
+for the program as a whole and only where they hold for every C unit given: `long` is a
+type of its own, distinct from `int` (GCC's and clang's rule; with a unit whose compiler
+is not known, `long` is read as `int`, which assumes less), and vectors in calls follow
+one compiler's convention (all units GCC's, or all clang's; otherwise a call that passes
+a vector is `UNSUPPORTED`).
 
 ### Not sure: what only the compiler knows
 

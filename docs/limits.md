@@ -148,6 +148,22 @@ types, calling conventions, overflow assumptions and source constructs.
   records, which `--compiler gcc-14.2.1` does not give: a function whose proof
   needs the earlier reading of such a structure is then `INCONCLUSIVE`.
   `typeof(char)` as the element type is not recognised as one.
+- Which compiler built a unit is known from the unit's own debug record or
+  from `--compiler`, which names the compiler of every unit without a record.
+  A unit with neither is read as built by the one compiler the image names
+  (`.comment`, the other units' records), an assumption its results name
+  where its source depends on the compiler (see
+  [usage.md](usage.md#the-standard-and-the-predefined-macros-of-each-unit)).
+  The assumption can be wrong: an object clang built with `-Qn` and without
+  `-g`, linked among GCC's, is read as GCC's, and a function of it that
+  depends on `__clang__` is a `MISMATCH` (the line names the assumption);
+  `--compiler clang-X.Y.Z` reads it right but then also reads GCC's units
+  without records as clang's. Such an image is verified in two runs, or built
+  with `-g`. Where the image names two compilers (or two versions of one) and
+  a unit has no record, nothing is assumed: an `#if` on the compiler is
+  not_sure there, and with the toolchain's headers the unit is usually
+  `UNSUPPORTED` until `--compiler` is given. The name of the compiler in a
+  compilation database is not read.
 - GCC is known to have built a unit from its debug records or from
   `--compiler gcc-X.Y.Z`, not from `--options`. Without either, a GCC binary
   that keeps a value across a vector or union access of another type is a
@@ -332,13 +348,15 @@ types, calling conventions, overflow assumptions and source constructs.
   SIMD (Cortex-M4, M7, M33 and the like). GCC follows the standard's rule for
   vectors: an 8-byte vector in a D register, a 16-byte one in two (d0–d1 for
   a result). clang uses the core registers, as under the base standard. cverif
-  follows the compiler the image names (GCC 16.2 and clang 22.1 were
-  checked). If the image names none, or both (code clang built, linked with
-  GCC's libraries, and no debug information), a function that takes or
+  follows the compiler of the program's C units (GCC 16.2 and clang 22.1 were
+  checked), where one family built them all. If a unit's compiler is not known
+  (it has no debug record, and the image names no compiler, or both: code
+  clang built, linked with GCC's libraries), or the units are of both
+  families, a function that takes or
   returns a vector, and a call to unknown code that does, is `UNSUPPORTED`:
   "GCC and clang pass vectors differently under the hard-float convention and
-  the compiler is not known". `--compiler` then says which; it is an
-  assumption the results name. A caller of a function of the program is still
+  the compiler is not known". `--compiler` then says which built the units
+  without a record; it is an assumption the results name. A caller of a function of the program is still
   compared along the callee's code. A structure of vectors (which the
   standard passes in those registers too) and a union holding a vector are
   `UNSUPPORTED` in calls under the hard-float convention.

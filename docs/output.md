@@ -327,6 +327,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `Rust slice arguments use a data pointer followed by a 32-bit length` | [Rust slices](rust.md#function-names-and-calling-conventions) |
 | `Rust word arguments and results use AAPCS` | [Rust calling conventions](rust.md#function-names-and-calling-conventions) |
 | `compiler`, `options` (`--compiler`, `--options`: how the source was preprocessed; in the JSON `assumptions` without a `functions` list, as they apply to every function) | [usage.md](usage.md#the-standard-and-the-predefined-macros-of-each-unit) |
+| `(assuming GCC 13.2.1 built its unit, which has no record of its compiler: the only one the image names)`, also on a `MISMATCH` line; `compiler of units without a record` for the run | [Which compiler built each unit](usage.md#the-standard-and-the-predefined-macros-of-each-unit) |
 | `not_sure: proved where __has_builtin(x) is 0, but where __has_builtin(x) is nonzero: ...` (a function whose source depends on what only the compiler knows, read under each answer) | [usage.md](usage.md#not-sure-what-only-the-compiler-knows) |
 | `sp-aligned`, `ret32`, `caller-stack`, `void-r0`, `ext-arity` (`--compare`) | [compare.md](compare.md) |
 | `[constant time ...]` notes | [Constant-time results](constant-time.md#results) |

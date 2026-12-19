@@ -1407,10 +1407,13 @@ skipped, and a vector that finds no register goes to the stack, 8-byte
 aligned. GCC does this for every vector of these sizes, also for a core
 without Advanced SIMD. clang does not on such a core: it keeps to the core
 registers and the stack, as under the base standard. Neither compiler warns.
-So the convention depends on the compiler, and cverif takes it from the image:
-the compiler identifications in the debug information and `.comment` must all
-name GCC, or all name clang. Where they name both or none, `--compiler`
-decides; without it nothing is assumed (see [limits.md](limits.md)). In the
+So the convention depends on the compiler, and a call crosses units: cverif
+takes it from the compiler of every C unit of the program, each known as
+[usage.md](usage.md#the-standard-and-the-predefined-macros-of-each-unit)
+describes (its own debug record, `--compiler`, or the one compiler the image
+names, an assumption the results then name). They must all be GCC, or all
+clang. Where they are both, or one is not known, nothing is assumed (see
+[limits.md](limits.md)). In the
 argument assignment a vector in a D or Q register is a floating-point
 candidate of 64 or 128 bits, but its bits are compared exactly, where two NaNs
 of a `double` argument compare alike. A variadic callee follows the base
