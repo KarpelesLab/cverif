@@ -429,6 +429,13 @@ pub(crate) fn job() -> Job {
 /// See [`job`].
 pub(crate) struct Job(bool);
 
+impl Job {
+    /// Whether this is the thread's job itself, not a part of one (see [`job`]).
+    pub(crate) fn outermost(&self) -> bool {
+        self.0
+    }
+}
+
 impl Drop for Job {
     fn drop(&mut self) {
         if self.0 && JOB.with(|j| j.replace(0)) & JOB_TURN != 0 {

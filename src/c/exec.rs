@@ -455,10 +455,27 @@ pub(crate) fn no_builtins_guessed() -> bool {
 /// the reading that asks least relied on it, the function is verified again so (see
 /// `verify::verify_function`).
 pub(crate) fn under_strictest<R>(what: u8, f: impl FnOnce() -> R) -> R {
-    let before = STRICTEST.with(|w| w.replace(w.get() | what));
-    let r = f();
-    STRICTEST.with(|w| w.set(before));
-    r
+    /// The reading is what it was again whichever way `f` is left: a function given up
+    /// in it (a panic, see `verify::caught_limit`) must not leave the next one verified
+    /// on this thread to be read so from the start.
+    struct Before(u8);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            STRICTEST.with(|w| w.set(self.0));
+        }
+    }
+    let _before = Before(STRICTEST.with(|w| w.replace(w.get() | what)));
+    f()
+}
+
+/// The readings in force on this thread (see `under_strictest`), and a way to put them
+/// back: for `verify::ThreadState`.
+pub(crate) fn strictest_state() -> u8 {
+    STRICTEST.with(|w| w.get())
+}
+
+pub(crate) fn restore_strictest(state: u8) {
+    STRICTEST.with(|w| w.set(state));
 }
 
 /// Whether a call of a library routine whose code is not in the input was given the meaning its

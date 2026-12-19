@@ -355,7 +355,7 @@ impl Spare {
     /// Make a check taken with `next`.
     fn check(&self, job: CheckJob) {
         let permit = Permit::acquire(self.cap);
-        let in_job = crate::mem::job();
+        let in_job = start_job();
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.work)(job.index)));
         drop(in_job);
         drop(permit);
@@ -386,7 +386,7 @@ impl Spare {
             match work {
                 Work::Check(job) => self.check(job),
                 Work::Other(i) => {
-                    let _job = crate::mem::job();
+                    let _job = start_job();
                     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| other(i)));
                     self.put(done.err());
                 }
@@ -11760,6 +11760,133 @@ thread_local! {
     static GUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// What the verification of a function keeps on its thread while it runs, apart from what
+/// it owns (terms, solver, paths): the modes it is read under and what its attempts have
+/// noted for the next one.
+///
+/// A verification can end by unwinding from wherever it builds a term (its cap on terms,
+/// memory running out: `mem::answer`) and, where the verifier has a defect, from anywhere
+/// (`internal_error`), and its thread goes on: with the same function once more
+/// (`mem::second_turn`), with the rest of the function that was verifying this one, with
+/// the next function.  None of them may see what the one given up left here, so
+/// `caught_limit` puts back what there was before the run, and a worker starts each job
+/// from nothing (`start_job`).  A mode set for a scope is also put back by that scope
+/// itself, on every way out of it (`c::exec::under_strictest`, `in_trial`,
+/// `trial_unifying`, `timing::clocked`).
+///
+/// Every `thread_local!` of the crate is either here or said in `THREAD_LOCALS` to need
+/// no such care: a test compares that list with the sources.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ThreadState {
+    strictest: u8,
+    order_seen: u8,
+    contract_seen: u8,
+    merged: (u32, u32),
+    gave_up: bool,
+    culprit_why: Option<String>,
+    parted_at: Option<u32>,
+    parted_site: Option<CallSite>,
+    unplaced: bool,
+    trial: bool,
+    /// (`UNIFIED` is set; what it holds is one attempt's, see `restore`.)
+    unifying: bool,
+}
+
+impl ThreadState {
+    pub(crate) fn save() -> ThreadState {
+        ThreadState {
+            strictest: crate::c::exec::strictest_state(),
+            order_seen: ORDER_SEEN.with(|m| m.get()),
+            contract_seen: CONTRACT_SEEN.with(|m| m.get()),
+            merged: MERGED.with(|m| m.get()),
+            gave_up: GAVE_UP.with(|g| g.get()),
+            culprit_why: CULPRIT_WHY.with(|w| w.borrow().clone()),
+            parted_at: PARTED_AT.with(|p| p.get()),
+            parted_site: PARTED_SITE.with(|p| p.get()),
+            unplaced: UNPLACED.with(|u| u.get()),
+            trial: TRIAL.with(|t| t.get()),
+            unifying: UNIFIED.with(|u| u.borrow().is_some()),
+        }
+    }
+
+    /// Make the thread's state this one.  (Which unnamed functions an attempt took for
+    /// which, `UNIFIED`, is that attempt's: none are left.)
+    pub(crate) fn restore(self) {
+        crate::c::exec::restore_strictest(self.strictest);
+        ORDER_SEEN.with(|m| m.set(self.order_seen));
+        CONTRACT_SEEN.with(|m| m.set(self.contract_seen));
+        MERGED.with(|m| m.set(self.merged));
+        GAVE_UP.with(|g| g.set(self.gave_up));
+        CULPRIT_WHY.with(|w| *w.borrow_mut() = self.culprit_why);
+        PARTED_AT.with(|p| p.set(self.parted_at));
+        PARTED_SITE.with(|p| p.set(self.parted_site));
+        UNPLACED.with(|u| u.set(self.unplaced));
+        TRIAL.with(|t| t.set(self.trial));
+        UNIFIED.with(|u| *u.borrow_mut() = self.unifying.then(BTreeMap::new));
+    }
+}
+
+/// A worker starts a job (see `mem::job`): if it is one of its own, not part of the job
+/// the thread is in, nothing of the jobs the thread had before is left for it (see
+/// `ThreadState`).
+fn start_job() -> crate::mem::Job {
+    let job = crate::mem::job();
+    if job.outermost() {
+        ThreadState::default().restore();
+        // (What each attempt writes before it reads it: nothing of the last job's either.)
+        COPIES.with(|c| c.borrow_mut().clear());
+        crate::explain::report::forget();
+    }
+    job
+}
+
+/// Every `thread_local!` of the crate, by file and name, and why a verification that ends
+/// by unwinding leaves nothing in it for what its thread does next (see `ThreadState`; a
+/// test compares the list with the sources, so that one added is thought about):
+///
+/// * `state`: in `ThreadState`, put back after a run that unwound and at the start of a job;
+/// * `scope`: set and put back by a value that is dropped on every way out;
+/// * `attempt`: written at the start of each attempt or analysis before anything reads it;
+/// * `count`: only ever added to, and read as a difference over a run that ended;
+/// * `fixed`: never written after it is first read.
+#[cfg(test)]
+const THREAD_LOCALS: &[(&str, &str, &str)] = &[
+    ("bindiff.rs", "MODELS", "attempt"),
+    ("bindiff.rs", "REPLAY", "scope"),
+    ("c/exec.rs", "STRICTEST", "state"),
+    ("explain/report.rs", "TRACK", "attempt"),
+    // (The allocator's own: `SLOT` and `JOB` by `mem::Entered` and `mem::Job`; the others
+    // count what the thread allocated and freed, whatever it was for.)
+    ("mem.rs", "HELD_HERE", "count"),
+    ("mem.rs", "HIGH_HERE", "count"),
+    ("mem.rs", "JOB", "scope"),
+    ("mem.rs", "SLOT", "scope"),
+    ("mem.rs", "UNCOUNTED", "count"),
+    ("sym.rs", "ON", "fixed"),
+    // (Put back, with what struck meanwhile, by `timing::clocked`; nothing reads it
+    // outside one.)
+    ("timing.rs", "CLOCK_STRUCK", "scope"),
+    ("verify.rs", "CONTRACT_SEEN", "state"),
+    ("verify.rs", "COPIES", "attempt"),
+    ("verify.rs", "CULPRIT_WHY", "state"),
+    ("verify.rs", "GAVE_UP", "state"),
+    // (Set around a catch by `caught_limit`, and written by the panic that is caught.)
+    ("verify.rs", "GUARDED", "scope"),
+    ("verify.rs", "LAST_PANIC", "attempt"),
+    ("verify.rs", "LOG_SCANS", "count"),
+    ("verify.rs", "MERGED", "state"),
+    ("verify.rs", "ORDER_SEEN", "state"),
+    ("verify.rs", "PARTED_AT", "state"),
+    ("verify.rs", "PARTED_SITE", "state"),
+    ("verify.rs", "TRIAL", "state"),
+    ("verify.rs", "UNIFIED", "state"),
+    ("verify.rs", "UNPLACED", "state"),
+    // (`CVERIF_WORKPROF`, a diagnostic: set aside and put back by `workprof::Scope`.)
+    ("workprof.rs", "NOTES", "scope"),
+    ("workprof.rs", "P", "scope"),
+    ("workprof.rs", "SAVED", "scope"),
+];
+
 /// Run `run`; if it panics, the message and the place of the panic instead of its result.
 ///
 /// A defect of the verifier itself must not take the whole run down, nor pass for a result:
@@ -11823,9 +11950,15 @@ pub(crate) fn caught_limit<R>(run: impl FnOnce() -> R) -> Result<R, Failure> {
             }
         }));
     });
+    let before = ThreadState::save();
     let outer = GUARDED.with(|g| g.replace(true));
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
     GUARDED.with(|g| g.set(outer));
+    if caught.is_err() {
+        // (What the run left half done on this thread is not for what the thread does
+        // next: the same function once more, the rest of its caller, another function.)
+        before.restore();
+    }
     caught.map_err(|payload| match payload.downcast_ref::<crate::term::MemoryLimit>() {
         Some(m) => Failure::Memory(m.cap),
         None if payload.is::<crate::mem::Exhausted>() => {
@@ -11891,13 +12024,9 @@ pub(crate) fn internal_error(what: &str) -> String {
 /// `caught` for the verification of one function: INCONCLUSIVE with the defect named.
 fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl Fn() -> FuncOutcome) -> FuncOutcome {
     let start = Instant::now();
-    // (What an attempt adds to as it goes, for one that is made again from the start.)
-    let before = (
-        crate::timing::clock_state(),
-        MERGED.with(|m| m.get()),
-        ORDER_SEEN.with(|m| m.get()),
-        CONTRACT_SEEN.with(|m| m.get()),
-    );
+    // (For an attempt that is made again from the start: whether the clock had struck.
+    // What else an attempt given up leaves on this thread, `caught_limit` has put back.)
+    let clock = crate::timing::clock_state();
     // (The function is in progress: named if the process cannot go on, and the one given
     // up if memory runs out, see `mem`.)
     let entered = crate::mem::enter(&prog.funcs[fid as usize].name);
@@ -11914,10 +12043,7 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl Fn() -> FuncOutcome) 
     // in progress: it is verified once more, from the start, as the last one to be given
     // up (see `mem::second_turn`, which waits for its turn).
     if matches!(caught, Err(Failure::Exhausted)) && crate::mem::second_turn() {
-        crate::timing::restore_clock(before.0);
-        MERGED.with(|m| m.set(before.1));
-        ORDER_SEEN.with(|m| m.set(before.2));
-        CONTRACT_SEEN.with(|m| m.set(before.3));
+        crate::timing::restore_clock(clock);
         let entered = crate::mem::enter(&prog.funcs[fid as usize].name);
         caught = caught_limit(&run);
         drop(entered);
@@ -17844,7 +17970,7 @@ fn run_jobs_with_state<I: Sync, S, R: Send>(
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(item) = items.get(i) else { break };
                             let permit = permits.then(|| Permit::acquire(cap));
-                            let job = crate::mem::job();
+                            let job = start_job();
                             let r = work(state.get_or_insert_with(&init), item);
                             drop(job);
                             drop(permit);
@@ -17974,10 +18100,15 @@ thread_local! {
 
 /// Run `f` as a trial (see `TRIAL`).
 fn in_trial<V>(f: impl FnOnce() -> V) -> V {
-    let was = TRIAL.with(|t| t.replace(true));
-    let v = f();
-    TRIAL.with(|t| t.set(was));
-    v
+    /// (Whichever way `f` is left: see `ThreadState`.)
+    struct Was(bool);
+    impl Drop for Was {
+        fn drop(&mut self) {
+            TRIAL.with(|t| t.set(self.0));
+        }
+    }
+    let _was = Was(TRIAL.with(|t| t.replace(true)));
+    f()
 }
 
 /// Is a discovery trial under way?  A source function is then tried at addresses that may be
@@ -18006,11 +18137,21 @@ pub(crate) fn trial_unifying(
     fid: u32,
     opts: &Options,
 ) -> (Status, usize, Vec<String>, Vec<(String, u32)>, u64) {
+    /// (No unnamed function is taken for one of the source once this is left, whichever
+    /// way: see `ThreadState`.)
+    struct Unifying;
+    impl Drop for Unifying {
+        fn drop(&mut self) {
+            UNIFIED.with(|u| u.borrow_mut().take());
+        }
+    }
     UNIFIED.with(|u| *u.borrow_mut() = Some(BTreeMap::new()));
+    let unifying = Unifying;
     let s0 = LOG_SCANS.with(|c| c.get());
     let o = in_trial(|| verify_function(prog, image, env, fid, opts));
     let scans = LOG_SCANS.with(|c| c.get()) - s0;
     let bound = UNIFIED.with(|u| u.borrow_mut().take()).unwrap_or_default();
+    drop(unifying);
     let modulo = o.report.modulo.into_iter().map(|m| m.0).collect();
     (
         o.report.status,
@@ -19963,6 +20104,151 @@ fn private_conventions(
 
 #[cfg(test)]
 mod tests {
+    /// Every `thread_local` of the sources is in `THREAD_LOCALS`, and nothing else is: one
+    /// that is added has to be given a place there, which is where it is asked what a
+    /// verification that unwinds leaves in it (see `ThreadState`).
+    #[test]
+    fn every_thread_local_is_accounted_for() {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).expect("read src").flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all = Vec::new();
+        files(&src, &mut all);
+        let opening = concat!("thread_local", "! {");
+        let mut found: Vec<(String, String)> = Vec::new();
+        for path in all {
+            let text = std::fs::read_to_string(&path).expect("read a source file");
+            let file = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            let mut inside: Option<usize> = None;
+            for line in text.lines() {
+                let code = line.trim_start();
+                let indent = line.len() - code.len();
+                if code.starts_with("//") {
+                    continue;
+                }
+                match inside {
+                    None if code.starts_with(opening) => inside = Some(indent),
+                    Some(at) if indent <= at && code.starts_with('}') => inside = None,
+                    Some(_) => {
+                        if let Some(rest) = code.strip_prefix("static ") {
+                            let name: String = rest.chars().take_while(|c| *c != ':').collect();
+                            found.push((file.clone(), name.trim().to_string()));
+                        }
+                    }
+                    None => assert!(
+                        !code.contains(concat!("thread_local", "!")),
+                        "{file}: a thread_local this test does not read: {line}"
+                    ),
+                }
+            }
+        }
+        found.sort();
+        let listed: Vec<(String, String)> = (super::THREAD_LOCALS.iter())
+            .map(|l| (l.0.to_string(), l.1.to_string()))
+            .collect();
+        assert_eq!(found, listed, "the thread_local of the sources, and `THREAD_LOCALS`");
+        for l in super::THREAD_LOCALS {
+            assert!(["state", "scope", "attempt", "count", "fixed"].contains(&l.2), "{l:?}");
+        }
+    }
+
+    /// A run that unwinds leaves the thread as it found it (`ThreadState`): whatever the
+    /// run had set, and for every way it can unwind.
+    #[test]
+    fn a_run_that_unwinds_leaves_the_thread_as_it_was() {
+        use super::ThreadState;
+        let other = || {
+            let mut t = ThreadState::save();
+            t.strictest ^= crate::c::exec::STRICT_ISO_ALIASING;
+            t.order_seen ^= 1;
+            t.contract_seen ^= 1;
+            t.merged = (t.merged.0 + 1, t.merged.1 + 2);
+            t.gave_up ^= true;
+            t.culprit_why = Some("why".into());
+            t.parted_at = Some(8);
+            t.parted_site = None;
+            t.unplaced ^= true;
+            t.trial ^= true;
+            t.unifying ^= true;
+            t
+        };
+        std::thread::spawn(move || {
+            let clean = ThreadState::save();
+            assert_eq!(clean, ThreadState::default(), "a new thread");
+            assert_ne!(other(), clean);
+            // (At the cap on terms, for memory, and by a defect.)
+            for way in 0..3 {
+                let r = super::caught_limit(|| {
+                    other().restore();
+                    crate::c::exec::under_strictest(crate::c::exec::STRICT_NO_BUILTIN, || {
+                        super::in_trial(|| {
+                            crate::timing::clocked(|| match way {
+                                0 => std::panic::panic_any(crate::term::MemoryLimit { cap: 1 }),
+                                1 => std::panic::panic_any(crate::mem::Exhausted),
+                                _ => panic!("a defect"),
+                            })
+                        })
+                    })
+                });
+                assert!(r.is_err());
+                assert_eq!(ThreadState::save(), clean, "way {way}");
+            }
+            // A state that is not the default one is put back as well (a function verified
+            // within another), and a scope puts its own mode back when it is left so.
+            other().restore();
+            let within = ThreadState::save();
+            let r = std::panic::catch_unwind(|| {
+                crate::c::exec::under_strictest(0xff, || super::in_trial(|| panic!("a defect")))
+            });
+            assert!(r.is_err());
+            assert_eq!(ThreadState::save(), within);
+            assert!(super::caught_limit(|| ThreadState::default().restore()).is_ok());
+            assert_eq!(
+                ThreadState::save(),
+                ThreadState::default(),
+                "a run that ends keeps what it set"
+            );
+            // A job of the thread's own starts from nothing.
+            other().restore();
+            drop(super::start_job());
+            assert_eq!(ThreadState::save(), clean);
+        })
+        .join()
+        .expect("the checks");
+    }
+
+    /// What the clock struck in a run that unwinds is not lost, and what it had struck
+    /// before is put back (`timing::clocked`).
+    #[test]
+    fn a_run_that_unwinds_keeps_what_the_clock_struck() {
+        use crate::timing::{clock_state, clock_struck, clocked, restore_clock};
+        std::thread::spawn(|| {
+            for (before, during) in [(false, false), (true, false), (false, true), (true, true)] {
+                restore_clock(before);
+                let r = std::panic::catch_unwind(|| {
+                    clocked(|| {
+                        if during {
+                            clock_struck();
+                        }
+                        std::panic::resume_unwind(Box::new(()))
+                    })
+                });
+                assert!(r.is_err());
+                assert_eq!(clock_state(), before || during, "{before} {during}");
+            }
+        })
+        .join()
+        .expect("the checks");
+    }
+
     /// A loop can carry a frame address in r3 back to the entry. Treating
     /// this branch as a recursive call would reject it as an escaping address.
     #[test]

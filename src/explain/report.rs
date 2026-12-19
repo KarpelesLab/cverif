@@ -117,6 +117,12 @@ pub(crate) fn begin_function(dump: usize) {
     });
 }
 
+/// Nothing is left of the last function verified on this thread (one whose verification
+/// was given up: see `verify::ThreadState`).
+pub(crate) fn forget() {
+    TRACK.with(|t| *t.borrow_mut() = Track::new());
+}
+
 /// Exploration starts over (iterative deepening): forget the summaries of the last round.
 pub(crate) fn begin_round() {
     TRACK.with(|t| {

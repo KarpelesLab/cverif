@@ -65,12 +65,21 @@ pub(crate) fn deadline_reached(deadline: Option<Instant>) -> bool {
 /// Run `f`, and say whether a wall-clock deadline was reached during it.  (Nested runs see
 /// their own; the enclosing run also sees what struck in them.)
 pub(crate) fn clocked<V>(f: impl FnOnce() -> V) -> (V, bool) {
-    let was = CLOCK_STRUCK.with(|c| c.replace(false));
-    let v = f();
-    let struck = CLOCK_STRUCK.with(|c| c.replace(was));
-    if struck {
-        clock_struck();
+    /// The enclosing run sees what it had seen again, whichever way `f` is left: by a
+    /// panic too (a function given up, see `verify::caught_limit`), which then leaves
+    /// what struck in `f` as well.
+    struct Outer(bool);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            if self.0 {
+                clock_struck();
+            }
+        }
     }
+    let outer = Outer(CLOCK_STRUCK.with(|c| c.replace(false)));
+    let v = f();
+    let struck = clock_state();
+    drop(outer);
     (v, struck)
 }
 

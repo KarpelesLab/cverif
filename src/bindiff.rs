@@ -3797,10 +3797,16 @@ thread_local! {
 /// `compare`, with the counterexample of every DIFFERENT verdict run on both functions by
 /// the reference interpreter (`FuncDiff::replay`).
 pub fn compare_replayed(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &Options) -> Comparison {
-    REPLAY.with(|r| r.set(true));
-    let c = compare(a, b, src, opts);
-    REPLAY.with(|r| r.set(false));
-    c
+    /// (Whichever way `compare` is left: a panic of it must not leave a later comparison
+    /// on this thread replayed.)
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            REPLAY.with(|r| r.set(self.0));
+        }
+    }
+    let _before = Before(REPLAY.with(|r| r.replace(true)));
+    compare(a, b, src, opts)
 }
 
 /// Compare two images.  With `src` (the source parsed for the old and for the new image) every
