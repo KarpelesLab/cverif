@@ -18333,31 +18333,66 @@ fn both_placements(mut first: Report, second: Report, moved: &crate::image::Move
         theirs.entry(key(&f.name, f.addr, true)).or_insert(f);
     }
     let mut changed = false;
+    // (A result the run decided, not the function alone: a time limit, memory.)
+    let of_the_run = |s: &Status| crate::timing::of_the_run(s.detail());
     for f in &mut first.funcs {
         let other = theirs.get(&key(&f.name, f.addr, false));
+        // What is claimed of the function's timing is claimed of the object wherever it is
+        // placed: the weaker of the two claims, and none where the other placement has none.
+        if let Some(mine) = &mut f.constant_time {
+            let rank = |c: &crate::ct::Outcome| {
+                let claims = ["proved", "bounded", "inconclusive", "violation"];
+                claims.iter().position(|k| *k == c.claim).unwrap_or(2)
+            };
+            match other.map(|o| &o.constant_time) {
+                Some(Some(theirs)) if rank(theirs) > rank(mine) => *mine = theirs.clone(),
+                Some(Some(_)) => {}
+                _ if rank(mine) < 2 => {
+                    mine.claim = "inconclusive";
+                    mine.note = "constant time not checked with the sections of the object placed elsewhere".into();
+                }
+                _ => {}
+            }
+        }
+        let limited = of_the_run(&f.status) || other.is_some_and(|o| of_the_run(&o.status));
         let worse = match other {
-            Some(o) => badness(&o.status) > badness(&f.status),
+            // (Of two results that a limit left open, the one of the run: it says that
+            // another run may end otherwise, which is then so of the object.)
+            Some(o) => match badness(&o.status).cmp(&badness(&f.status)) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => {
+                    matches!(f.status, Status::Bounded(_)) && of_the_run(&o.status) && !of_the_run(&f.status)
+                }
+                std::cmp::Ordering::Less => false,
+            },
             // (A function the second placement has no result for is not proved there.)
             None => badness(&f.status) < 2,
         };
-        if !worse {
-            continue;
+        if worse {
+            changed = true;
+            f.unconditional = false;
+            match other {
+                Some(o) => {
+                    f.status = o.status.clone();
+                    f.detail = o.detail.clone();
+                    f.note = Some(match &o.note {
+                        Some(n) => format!("{n}; with the sections of the object placed elsewhere"),
+                        None => "with the sections of the object placed elsewhere".to_string(),
+                    });
+                }
+                None => {
+                    f.status =
+                        Status::Inconclusive("not verified with the sections of the object placed elsewhere".into());
+                    f.detail = None;
+                }
+            }
         }
-        changed = true;
-        f.unconditional = false;
-        match other {
-            Some(o) => {
-                f.status = o.status.clone();
-                f.detail = o.detail.clone();
-                f.note = Some(match &o.note {
-                    Some(n) => format!("{n}; with the sections of the object placed elsewhere"),
-                    None => "with the sections of the object placed elsewhere".to_string(),
-                });
-            }
-            None => {
-                f.status = Status::Inconclusive("not verified with the sections of the object placed elsewhere".into());
-                f.detail = None;
-            }
+        // One placement's result is one of the run, and the other's stands for both: where
+        // that one leaves the question open, the run decided that it is all that is said
+        // (the placement given up may have shown a difference), and it says so.  (A
+        // difference shown stands whatever the other placement would have found.)
+        if limited {
+            time_limited(f, false);
         }
     }
     if changed {

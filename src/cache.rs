@@ -561,7 +561,7 @@ impl<'a> Cache<'a> {
     /// Store a result, unless it depends on the clock or carries an explanation that is not
     /// stored (a hit has to give the same report).
     pub fn put(&self, key: &str, e: &Entry) {
-        if e.report.status.detail().contains("time limit") {
+        if crate::timing::of_the_run(e.report.status.detail()) {
             return;
         }
         let text = render(e);

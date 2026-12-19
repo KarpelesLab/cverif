@@ -1015,6 +1015,6 @@ mod tests {
     #[test]
     fn the_words_say_the_result_is_of_the_run() {
         assert!(STOPPED.starts_with("out of memory"));
-        assert!(STOPPED.contains("time limit"));
+        assert!(crate::timing::of_the_run(STOPPED));
     }
 }

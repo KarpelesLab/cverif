@@ -83,13 +83,21 @@ pub(crate) fn clocked<V>(f: impl FnOnce() -> V) -> (V, bool) {
     (v, struck)
 }
 
+/// Whether the detail of an outcome says that the run decided it, not the function alone (a
+/// wall-clock deadline, or memory that ran out: `mem::STOPPED`): the words [`time_limited`]
+/// puts there.  Such an outcome may be another in the next run: no cache keeps it, and it
+/// replaces no outcome that does not depend on the run.
+pub(crate) fn of_the_run(detail: &str) -> bool {
+    detail.contains("time limit")
+}
+
 /// The detail of an outcome that a wall-clock deadline may have decided, saying so (another
 /// run, on a faster or less busy machine, may end otherwise; the cache does not keep such
 /// outcomes): with `time limit` as the limit hit, first, for a `BOUNDED` one (whose detail
 /// starts with the limit), and after the reason otherwise.  A detail that mentions the time
 /// limit already is kept as it is.
 pub(crate) fn time_limited(detail: &str, bounded: bool) -> String {
-    if detail.contains("time limit") {
+    if of_the_run(detail) {
         detail.to_string()
     } else if detail.is_empty() {
         "time limit".to_string()
