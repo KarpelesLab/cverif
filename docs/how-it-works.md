@@ -73,7 +73,22 @@ path whose branches read such an address back, through a pointer that may point
 at the global the source stored it in, the local is placed where the binary's
 memory at that global says, if that is the only place in the frame that makes
 the two values agree, and the path is dropped if no input takes it with the
-local there (#55). On top of that the source side assumes
+local there (#55). Where the branch was decided by the address itself (a
+routine that measures the stack compares `top - (char *)&local` with a limit,
+as MicroPython's `mp_stack_check` does once `mp_stack_usage` is inlined into
+it, #197), the local is placed where the binary's own test on that path has it:
+a place read from the machine code (`sp0 + d`), inside the frame the function's
+code allocates, aligned for the local's type, apart from the locals placed
+already, and with which no input takes the two paths together; the path is
+then dropped. That place is the local's for the whole function: paths are
+only ever ruled out under one place per local, and a path that puts the same
+local elsewhere (passes another address to a callee, returns another) is not
+proved (`UNSUPPORTED`), so that one choice of the address explains every path.
+A test that goes the other way, or reads another limit, leaves a path some
+input takes with the local at that place, and is a difference. Two locals
+that one path needs placed together this way must lie apart, also when their
+lifetimes do not overlap; where they do not, nothing is placed and the
+difference is reported. On top of that the source side assumes
 what the C standard makes undefined otherwise: lvalues of incompatible types
 do not overlap (the character types excepted), an object modified while a
 `restrict` pointer to it is live is accessed only through that pointer, a
