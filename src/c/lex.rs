@@ -3498,3 +3498,228 @@ pub fn parse_int(s: &str) -> Option<(u64, bool, u8)> {
     };
     Some((v, unsigned, longs))
 }
+
+/// The tokens of a preprocessed unit, held in runs that are shared with every other stream
+/// of the same [`TokPool`] that has the same run.
+///
+/// The units of a firmware image include the same device headers (tens of thousands of
+/// lines of register definitions each), and a unit read under another answer only the
+/// compiler knows (see `c::readings`) differs from its first reading in a few lines: held
+/// as one vector each, the token streams of a run are most of its memory.  A run is a
+/// stretch of tokens of one file (and of one block of lines of it); two streams share one
+/// only where every token of it is the same in both, field by field, the macros that may
+/// not expand in it and the not_sure answers it depends on included.  Nothing is shared
+/// because of where it comes from: a header that expands otherwise in another unit has
+/// other tokens there.  The file of a run's tokens is kept beside the run (units number
+/// their files each in its own order), so [`Toks::to_vec`] gives back exactly the tokens
+/// stored.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Toks {
+    runs: Vec<(u16, Rc<[Token]>)>,
+    len: usize,
+}
+
+/// Lines per run: tokens of one file whose lines are in one block of this many are one run.
+const RUN_LINES: u32 = 32;
+
+/// The runs of the token streams stored in it (see [`Toks`]), by a hash of their tokens.
+#[derive(Default)]
+pub(crate) struct TokPool {
+    runs: std::sync::Mutex<HashMap<u64, Vec<Rc<[Token]>>>>,
+}
+
+/// Whether two tokens are the same in everything (their file aside, which a run keeps for
+/// all of its tokens).
+fn same_token(a: &Token, b: &Token) -> bool {
+    // (Every field: one added later must be compared here.)
+    let Token {
+        tok,
+        loc,
+        bol,
+        space,
+        hide,
+        dep,
+    } = a;
+    *tok == b.tok && loc.line == b.loc.line && *bol == b.bol && *space == b.space && *hide == b.hide && *dep == b.dep
+}
+
+fn hash_token(h: &mut crate::fxhash::FxHasher, t: &Token) {
+    use std::hash::Hasher;
+    match &t.tok {
+        Tok::Ident(s) => {
+            h.write_u8(0);
+            h.write(s.as_bytes());
+        }
+        Tok::Num(s) => {
+            h.write_u8(1);
+            h.write(s.as_bytes());
+        }
+        Tok::Str(b) => {
+            h.write_u8(2);
+            h.write(b);
+        }
+        Tok::WStr(b, n) => {
+            h.write_u8(3 + n);
+            h.write(b);
+        }
+        Tok::Char(c) => h.write_u32(*c),
+        Tok::Punct(p) => {
+            h.write_u8(4);
+            h.write(p.as_bytes());
+        }
+        Tok::Other(s) => {
+            h.write_u8(5);
+            h.write(s.as_bytes());
+        }
+        Tok::Eof => h.write_u8(6),
+        Tok::PlainChar(c) => h.write_u16(0x700 | u16::from(*c)),
+    }
+    h.write_u32(t.loc.line);
+    h.write_u8(u8::from(t.bol) | u8::from(t.space) << 1 | u8::from(t.hide.is_some()) << 2);
+    h.write_u64(t.dep as u64 ^ (t.dep >> 64) as u64);
+}
+
+impl TokPool {
+    /// `toks`, in runs shared with the streams stored before that have the same ones.
+    pub(crate) fn store(&self, toks: Vec<Token>) -> Toks {
+        use std::hash::Hasher;
+        let len = toks.len();
+        let block = |t: &Token| (t.loc.file, t.loc.line / RUN_LINES);
+        // The runs, each hashed, before the table is locked.
+        let mut made: Vec<(u16, u64, Vec<Token>)> = Vec::new();
+        let mut it = toks.into_iter().peekable();
+        while let Some(first) = it.next() {
+            let at = block(&first);
+            let file = first.loc.file;
+            let mut run = vec![first];
+            while let Some(t) = it.next_if(|t| block(t) == at) {
+                run.push(t);
+            }
+            let mut h = crate::fxhash::FxHasher::default();
+            for t in &mut run {
+                t.loc.file = 0;
+                hash_token(&mut h, t);
+            }
+            made.push((file, h.finish(), run));
+        }
+        let mut table = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut runs = Vec::with_capacity(made.len());
+        for (file, hash, run) in made {
+            let known = table.entry(hash).or_default();
+            let shared = match (known.iter())
+                .find(|k| k.len() == run.len() && k.iter().zip(&run).all(|(a, b)| same_token(a, b)))
+            {
+                Some(k) => k.clone(),
+                None => {
+                    let k: Rc<[Token]> = run.into();
+                    known.push(k.clone());
+                    k
+                }
+            };
+            runs.push((file, shared));
+        }
+        Toks { runs, len }
+    }
+}
+
+impl Toks {
+    /// The tokens, as they were stored.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Token> + '_ {
+        self.runs.iter().flat_map(|(file, run)| {
+            run.iter().map(move |t| {
+                let mut t = t.clone();
+                t.loc.file = *file;
+                t
+            })
+        })
+    }
+
+    pub(crate) fn to_vec(&self) -> Vec<Token> {
+        let mut v = Vec::with_capacity(self.len);
+        v.extend(self.iter());
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Some lines of two files (the second from line 100), as the preprocessor gives them.
+    fn stream(files: [u16; 2]) -> Vec<Token> {
+        let mut toks = tokenize(
+            "typedef struct { int a : 3; } reg_t;\n#define X 1\nint f(void);\n",
+            files[0],
+        )
+        .unwrap();
+        let mut more = tokenize(
+            "static inline int g(reg_t *r) { return r->a + 'x' + \"s\"[0]; }\n",
+            files[1],
+        )
+        .unwrap();
+        for t in &mut more {
+            t.loc.line += 100;
+        }
+        toks.extend(more);
+        toks
+    }
+
+    fn same_streams(a: &[Token], b: &[Token]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| same_token(x, y) && x.loc.file == y.loc.file)
+    }
+
+    /// A stored stream reads back as it was, files included, and two streams share the
+    /// runs where every token is the same, whatever number each gives the file.
+    #[test]
+    fn stored_tokens_read_back_and_equal_runs_are_shared() {
+        let pool = TokPool::default();
+        let (a, b) = (stream([0, 1]), stream([3, 7]));
+        let (sa, sb) = (pool.store(a.clone()), pool.store(b.clone()));
+        assert!(same_streams(&sa.to_vec(), &a));
+        assert!(same_streams(&sb.to_vec(), &b));
+        assert_eq!(sa.runs.len(), 2);
+        for (x, y) in sa.runs.iter().zip(&sb.runs) {
+            assert!(Rc::ptr_eq(&x.1, &y.1), "the same tokens are held once");
+        }
+        assert_eq!((sb.runs[0].0, sb.runs[1].0), (3, 7));
+    }
+
+    /// A token that differs in anything (what may not expand in it, what it depends on,
+    /// its spacing, its text) is not shared, and neither is the rest of its run; the runs
+    /// around it are.
+    #[test]
+    fn a_run_with_any_difference_is_not_shared() {
+        let base = stream([0, 1]);
+        let last = base.len() - 2;
+        let changes: [&dyn Fn(&mut Token); 5] = [
+            &|t| t.hide = Some(Rc::new(vec!["X".into()])),
+            &|t| t.dep = 2,
+            &|t| t.space = !t.space,
+            &|t| t.bol = !t.bol,
+            &|t| t.tok = Tok::Ident("other".into()),
+        ];
+        for change in changes {
+            let pool = TokPool::default();
+            let first = pool.store(base.clone());
+            let mut other = base.clone();
+            change(&mut other[last]);
+            let stored = pool.store(other.clone());
+            assert!(same_streams(&stored.to_vec(), &other));
+            assert!(same_streams(&first.to_vec(), &base));
+            assert!(Rc::ptr_eq(&first.runs[0].1, &stored.runs[0].1));
+            assert!(!Rc::ptr_eq(&first.runs[1].1, &stored.runs[1].1));
+        }
+        // (Another line is another token: `__LINE__`, and what a message or a coverage
+        // record says.)
+        let pool = TokPool::default();
+        let first = pool.store(base.clone());
+        let mut moved = base.clone();
+        moved[last].loc.line += 1;
+        let stored = pool.store(moved.clone());
+        assert!(same_streams(&stored.to_vec(), &moved));
+        assert!(!Rc::ptr_eq(&first.runs[1].1, &stored.runs[1].1));
+    }
+}

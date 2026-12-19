@@ -874,6 +874,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
     let facts = gcc_facts(Path::new(name), None, None, opts);
     unsupported_options(&target)?;
     let packing = pack_struct(&target, &facts)?;
+    let pool = lex::TokPool::default();
     let preprocess = |_: usize, atoms: &lex::Atoms, flips: lex::Dep| -> Result<Pre, Fail> {
         let mut pp = lex::Preprocessor::new(Vec::new(), &facts.predefines(&target), &[]).map_err(|e| Fail {
             at: None,
@@ -900,7 +901,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
             rust: None,
             sem: semantics(&target, &opts.target, &facts),
             facts,
-            toks,
+            toks: pool.store(toks),
             files: pp.files.clone(),
             auto_fill: None,
             pack_struct: packing,
@@ -915,7 +916,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         })
     };
     let (name_owned, opts_owned) = (name.to_string(), opts.clone());
-    let assemble = move |pres: &[&Pre]| -> Assembled {
+    let assemble = move |pres: &[&Pre], keep: Option<&lex::TokPool>| -> Assembled {
         let (name, opts) = (&name_owned, &opts_owned);
         let pre = pres[0];
         let mut prog = ast::Program::new();
@@ -928,7 +929,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         prog.signed_char = pre.sem.signed_char;
         prog.pack_struct = pre.pack_struct;
         prog.files = pre.files.iter().map(|f| f.display().to_string()).collect();
-        let decls = parse::parse_unit_decls(&mut prog, &mut externs, pre.toks.clone(), None)
+        let decls = parse::parse_unit_decls(&mut prog, &mut externs, pre.toks.to_vec(), None)
             .map_err(|e| vec![(Some(0), fmt_err(&pre.files, &e))])?;
         prog.units.push(name.to_string());
         prog.unit_fp_contract
@@ -943,11 +944,18 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         prog.unit_gcc_facts.push(pre.facts.clone());
         prog.func_unit.resize(prog.funcs.len(), 0);
         prog.global_unit.resize(prog.globals.len(), 0);
-        Ok((prog, vec![decls]))
+        Ok((prog, keep.map(|pool| kept_decls(decls, pool)).into_iter().collect()))
     };
     let names = opts.image_names.clone();
-    with_readings(1, &preprocess, std::sync::Arc::new(assemble), &[None], names.as_deref())
-        .map_err(|mut e| e.swap_remove(0).1)
+    with_readings(
+        1,
+        &preprocess,
+        &pool,
+        std::sync::Arc::new(assemble),
+        &[None],
+        names.as_deref(),
+    )
+    .map_err(|mut e| e.swap_remove(0).1)
 }
 
 /// Parse the units, failing with the first error, or (`all`) with every unit's failure to
@@ -967,6 +975,7 @@ fn parse_units_collect(
     let none = UnitOptions::default();
     // Preprocessing a unit depends on nothing but the unit: all of them at once.  Parsing
     // then goes file by file in the order given, as the units share one program.
+    let pool = lex::TokPool::default();
     let preprocess = |index: usize, atoms: &lex::Atoms, flips: lex::Dep| -> Result<Pre, Fail> {
         let path = &paths[index];
         if let Some(sources) = rust.get(path) {
@@ -1099,7 +1108,7 @@ fn parse_units_collect(
         };
         Ok(Pre {
             rust: None,
-            toks,
+            toks: pool.store(toks),
             files: pp.files.clone(),
             auto_fill,
             pack_struct: packing,
@@ -1144,10 +1153,11 @@ fn parse_units_collect(
         .collect();
     let names = opts.image_names.clone();
     let (paths_owned, opts_owned) = (paths.to_vec(), opts.clone());
-    let assemble = move |pres: &[&Pre]| assemble(&paths_owned, &opts_owned, pres);
+    let assemble = move |pres: &[&Pre], keep: Option<&lex::TokPool>| assemble(&paths_owned, &opts_owned, pres, keep);
     let mut prog = with_readings(
         paths.len(),
         &preprocess,
+        &pool,
         std::sync::Arc::new(assemble),
         &groups,
         names.as_deref(),
@@ -1227,10 +1237,25 @@ fn recorded_types_differ(prog: &ast::Program, units: &[crate::lines::CompUnit]) 
 }
 
 /// What [`assemble`] gives: the program, and each unit's external declarations.
-type Assembled = Result<(ast::Program, Vec<parse::UnitDecls>), Vec<(Option<usize>, String)>>;
+type Assembled = Result<(ast::Program, Vec<Decls>), Vec<(Option<usize>, String)>>;
+
+/// The external declarations of a unit as parsed (see `parse::UnitDecls`), its tokens apart:
+/// held in runs shared with the other units' (see `lex::Toks`).
+type Decls = (parse::UnitDecls, lex::Toks);
+
+fn kept_decls(mut decls: parse::UnitDecls, pool: &lex::TokPool) -> Decls {
+    let toks = pool.store(std::mem::take(&mut decls.toks));
+    (decls, toks)
+}
 
 /// The type of [`assemble`].
-type Assemble = dyn Fn(&[&Pre]) -> Assembled + Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe;
+/// (With a pool, also each unit's declarations, their tokens stored there: what the readings
+/// of the unit are compared with.)
+type Assemble = dyn Fn(&[&Pre], Option<&lex::TokPool>) -> Assembled
+    + Send
+    + Sync
+    + std::panic::RefUnwindSafe
+    + std::panic::UnwindSafe;
 
 /// The program of `n` units: each read first as `preprocess` reads it with no not_sure
 /// answer flipped (or, where that stops at `#error`, the first reading that does not), then
@@ -1239,6 +1264,7 @@ type Assemble = dyn Fn(&[&Pre]) -> Assembled + Send + Sync + std::panic::RefUnwi
 fn with_readings(
     n: usize,
     preprocess: &(dyn Fn(usize, &lex::Atoms, lex::Dep) -> Result<Pre, Fail> + Sync),
+    pool: &lex::TokPool,
     assemble: std::sync::Arc<Assemble>,
     groups: &[Option<String>],
     image_names: Option<&ImageNames>,
@@ -1313,7 +1339,7 @@ fn with_readings(
     let pres: Vec<&Pre> = firsts.iter().map(|p| &*p.0).collect();
     // (A unit whose first reading cannot be read: what would decide its not_sure answers,
     // which the reading may be wrong about.  Words only.)
-    let (mut prog, decls) = assemble(&pres).map_err(|fails| {
+    let (mut prog, decls) = assemble(&pres, Some(pool)).map_err(|fails| {
         (fails.into_iter())
             .map(|(at, msg)| match at.and_then(|i| firsts.get(i)) {
                 Some((p, _)) if !p.hints.is_empty() => (
@@ -1344,7 +1370,7 @@ fn with_readings(
         let mut externs = parse::Externs::default();
         p.signed_char = pre.sem.signed_char;
         p.pack_struct = pre.pack_struct;
-        let d = parse::parse_unit_decls(&mut p, &mut externs, pre.toks.clone(), pre.auto_fill)
+        let d = parse::parse_unit_decls(&mut p, &mut externs, pre.toks.to_vec(), pre.auto_fill)
             .map_err(|e| fmt_err(&pre.files, &e))?;
         Ok((d, p))
     };
@@ -1389,11 +1415,16 @@ fn with_readings(
                         }
                     } else {
                         let (names, statics) = names(i);
+                        // (One unit's tokens at a time as a vector.)
+                        let base_decls = parse::UnitDecls {
+                            toks: decls[i].1.to_vec(),
+                            ..decls[i].0.clone()
+                        };
                         readings::explore(
                             i,
                             pre,
                             *base,
-                            &decls[i],
+                            &base_decls,
                             &names,
                             &statics,
                             preprocess,
@@ -1418,7 +1449,7 @@ fn with_readings(
         for (u, p) in others {
             these[*u] = p;
         }
-        assemble(&these)
+        assemble(&these, None)
             .map(|(p, _)| p)
             .map_err(|e| e.into_iter().map(|f| f.1).collect::<Vec<_>>().join("; "))
     };
@@ -1461,7 +1492,7 @@ struct Pre {
     // Rust units have no C tokens or alternative preprocessor readings.
     // Keep the source for reassembly when a C unit has another reading.
     rust: Option<std::sync::Arc<crate::rust::files::CrateFiles>>,
-    toks: Vec<lex::Token>,
+    toks: lex::Toks,
     files: Vec<PathBuf>,
     auto_fill: Option<(u8, bool)>,
     /// What `-fpack-struct` among the unit's options makes of its structures.
@@ -1494,7 +1525,7 @@ impl Pre {
             // Rust paths belong to the complete module set at assembly.
             files: Vec::new(),
             rust: Some(src),
-            toks: Vec::new(),
+            toks: lex::Toks::default(),
             auto_fill: None,
             pack_struct: parse::PackStruct::No,
             contract: Some(FpContract::Off),
@@ -1524,18 +1555,13 @@ pub(crate) fn rust_text(name: &str, src: &str, opts: &Options) -> Result<ast::Pr
     let path = Path::new(name);
     let source = crate::rust::files::Source::root(path, src);
     let sources = crate::rust::files::CrateFiles::new(vec![source], false);
-    assemble(&[path.into()], opts, &[&Pre::rust(std::sync::Arc::new(sources))])
+    assemble(&[path.into()], opts, &[&Pre::rust(std::sync::Arc::new(sources))], None)
         .map(|(prog, _)| prog)
         .map_err(|mut errors| errors.swap_remove(0).1)
 }
 
 /// The program of the units `pres` (preprocessed, in the order of `paths`).
-#[allow(clippy::type_complexity)]
-fn assemble(
-    paths: &[PathBuf],
-    opts: &Options,
-    pres: &[&Pre],
-) -> Result<(ast::Program, Vec<parse::UnitDecls>), Vec<(Option<usize>, String)>> {
+fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex::TokPool>) -> Assembled {
     if !opts.rust.layouts.is_empty()
         && (!opts.rust_targets.is_empty() || pres.iter().filter(|p| p.rust.is_some()).count() != 1)
     {
@@ -1603,7 +1629,7 @@ fn assemble(
                 })?;
             parse::UnitDecls::default()
         } else {
-            let toks = (pre.toks.iter().cloned())
+            let toks = (pre.toks.iter())
                 .map(|mut t| {
                     t.loc.file = ids[t.loc.file as usize];
                     t
@@ -1617,7 +1643,9 @@ fn assemble(
                 vec![(at, fmt_err(files, &e))]
             })?
         };
-        decls.push(d);
+        if let Some(pool) = keep {
+            decls.push(kept_decls(d, pool));
+        }
         // Everything created while parsing this file belongs to its translation unit.
         let unit = prog.units.len() as u16;
         prog.units.push(path.display().to_string());
