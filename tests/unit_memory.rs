@@ -134,3 +134,80 @@ fn many_units_with_one_device_header_fit_in_memory() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The most resident memory a process had so far (bytes), as the kernel keeps it.
+fn high_water(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = text.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+    Some(line.split_whitespace().next()?.parse::<u64>().ok()? * 1024)
+}
+
+/// Run the executable on the units with `args`: (exit code, standard output, standard
+/// error, the most resident memory it had).
+fn measured(object: &Path, sources: &[PathBuf], args: &[&str]) -> (Option<i32>, String, String, u64) {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .arg(object)
+        .args(sources)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run cverif");
+    let (mut stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let read_out = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut text);
+        text
+    });
+    let read_err = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
+        text
+    });
+    let mut peak = 0;
+    let status = loop {
+        peak = peak.max(high_water(child.id()).unwrap_or(0));
+        if let Some(status) = child.try_wait().expect("wait for cverif") {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    (status.code(), read_out.join().unwrap(), read_err.join().unwrap(), peak)
+}
+
+/// Under a limit on the run's memory (`--memory-limit`, issue #191) below what the threads
+/// that read the units take together (300 MB with eight of them), fewer units are read at
+/// once: the first alone, then as many as fit by what one took.  The reading of the
+/// sources cannot be given up, so this is all that keeps such a run under its limit.  Here
+/// the bytes allocated stay at what one thread needs (125 MB), and the resident memory of
+/// the process, which also has what the allocator keeps, at the limit of 200 MB or about
+/// (a margin of 40 MB is allowed).  Every function is proved as without the limit: the
+/// program read takes more than the mark at which functions are held back, which makes
+/// their verification slower, and gives none up.
+#[test]
+fn many_units_are_read_under_a_memory_limit() {
+    const MB: u64 = 1 << 20;
+    const LIMIT: u64 = 200;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("unit_memory-limit-{}", std::process::id()));
+    let Some((object, sources)) = build(&dir) else {
+        eprintln!("skipping: no GNU ARM tools");
+        return;
+    };
+    let proved = format!("{UNITS} proved, 0 bounded, 0 mismatched, 0 inconclusive, 0 unsupported");
+    let (code, out, err, free) = measured(&object, &sources, &["-j", "2", "--memory-limit", "0"]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(out.contains(&proved), "{out}\n{err}");
+    let limit = format!("{LIMIT}M");
+    let (code, out, err, peak) = measured(&object, &sources, &["-j", "2", "--memory-limit", &limit]);
+    eprintln!("without a limit {} MB, under {LIMIT} MB: {} MB", free / MB, peak / MB);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(out.contains(&proved), "{out}\n{err}");
+    assert!(!err.contains("warning: out of memory"), "{err}");
+    assert!(
+        peak <= (LIMIT + 40) * MB,
+        "limit {LIMIT} MB, peak {} MB\n{err}",
+        peak / MB
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

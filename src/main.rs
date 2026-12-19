@@ -121,6 +121,11 @@ OPTIONS:
     --max-depth <N>        Maximum number of undetermined branches per path (default 40)
     --max-steps <N>        Maximum source blocks and instructions per path (default 20000)
     --time-limit <SECS>    Wall-clock safety net per function (default 300)
+    --memory-limit <SIZE>  Keep the memory of the run under SIZE (bytes, or with K, M, G, T),
+                           as far as it can: fewer functions verified at once as memory
+                           runs short, and a function that needs more than is left given up
+                           (BOUNDED, out of memory). Default on Linux: the limit of the
+                           control group or of ulimit -v / -d, if any; 0: none
     --no-modular           Follow every callee on both sides instead of comparing calls to
                            functions that are verified on their own as calls
     --no-merge             Never explore with small conditional regions merged into
@@ -277,6 +282,8 @@ struct Args {
     drcov: Option<PathBuf>,
     json: Option<PathBuf>,
     opts: Options,
+    /// `--memory-limit` (0: no limit, whatever the system's).
+    memory_limit: Option<usize>,
     verbose: bool,
     explain_flags: bool,
     list_unsupported: bool,
@@ -369,6 +376,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         lcov: None,
         drcov: None,
         json: None,
+        memory_limit: None,
         opts: Options::default(),
         verbose: false,
         explain_flags: false,
@@ -567,6 +575,12 @@ fn parse_args() -> Result<Option<Args>, String> {
                 );
             }
             "-j" | "--jobs" => a.opts.jobs = num(it.next(), "--jobs")? as usize,
+            "--memory-limit" => {
+                let v = it.next().ok_or("--memory-limit needs a size")?;
+                let bytes = cverif::mem::parse_size(&v)
+                    .ok_or_else(|| format!("--memory-limit {v}: not a size (bytes, or a number with K, M, G or T)"))?;
+                a.memory_limit = Some(bytes);
+            }
             "--time-limit" => {
                 let duration = Duration::from_secs(num(it.next(), "--time-limit")?);
                 std::time::Instant::now()
@@ -1003,6 +1017,24 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         }
     }
     cverif::timing::mark("parse sources");
+    // (Under a limit on memory that the program itself nearly fills, what follows is slow
+    // or given up: said now, not found out from the report.)
+    if let Some((gate, _)) = cverif::mem::limit_marks()
+        && cverif::mem::in_use() > gate
+        && {
+            cverif::mem::release_free();
+            cverif::mem::in_use() > gate
+        }
+    {
+        eprintln!(
+            "cverif: warning: the sources as read take {} MB of the {} MB the run keeps its memory under ({}): \
+             while that lasts functions are verified one at a time, and one that needs more than is left \
+             is given up (BOUNDED, out of memory)",
+            cverif::mem::in_use() >> 20,
+            cverif::mem::limit() >> 20,
+            MEMORY_LIMIT_FROM.get().map_or("--memory-limit", |s| s.as_str())
+        );
+    }
     let mut preset = cverif::verify::Preset::default();
     // (An explanation is not kept in the cache: with --explain everything is established afresh.)
     if a.explain.is_some() {
@@ -1224,10 +1256,18 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     cverif::timing::mark("reports");
     let given_up = cverif::mem::functions_given_up();
     if given_up > 0 {
+        let limit = match cverif::mem::limit() {
+            0 => String::new(),
+            n => format!(
+                " (the run keeps its memory under {} MB: {})",
+                n >> 20,
+                MEMORY_LIMIT_FROM.get().map_or("--memory-limit", |s| s.as_str())
+            ),
+        };
         eprintln!(
             "cverif: warning: out of memory: the verification of a function was given up {given_up} time(s) to go \
-             on with the others (BOUNDED, out of memory, where the function has no other result); a lower -j \
-             needs less memory"
+             on with the others (BOUNDED, out of memory, where the function has no other result){limit}; a lower \
+             -j needs less memory"
         );
     }
     Ok(if report.has_mismatch() {
@@ -1813,6 +1853,9 @@ fn print_details(r: &Report, image: &Image, prog: &cverif::c::ast::Program, a: &
 #[global_allocator]
 static ALLOCATOR: cverif::mem::Reserve = cverif::mem::Reserve;
 
+/// Where the limit on the run's memory is from, if there is one.
+static MEMORY_LIMIT_FROM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 fn main() -> ExitCode {
     // (For the tests of what a failed allocation does.)
     if let Some(bytes) = std::env::var("CVERIF_TEST_ALLOC_FAIL")
@@ -1829,6 +1872,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The memory the run keeps under: what is asked for, or else what the system allows
+    // this process (see `cverif::mem::set_limit`).
+    let limit = match args.memory_limit {
+        Some(bytes) => Some((bytes, "--memory-limit".to_string())),
+        None => cverif::mem::system_limit(),
+    };
+    if let Some((bytes, from)) = limit.filter(|l| l.0 != 0) {
+        cverif::mem::set_limit(bytes);
+        let _ = MEMORY_LIMIT_FROM.set(from);
+    }
     let worker = cverif::verify::main_thread()
         .spawn(move || run(args))
         .expect("spawn main verification thread");

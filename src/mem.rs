@@ -22,6 +22,10 @@
 //!    process.  Before that a line on the standard error names the functions that were
 //!    being verified ([`enter`]), written without allocating.
 //!
+//! A process can also be told to keep its memory under a limit ([`set_limit`]): it then
+//! watches what it uses and backs off before an allocation fails or the system ends it, by
+//! starting less at once and by giving functions up in the same way.
+//!
 //! Nothing here decides a result but the one of the function given up, which says so.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -102,6 +106,12 @@ impl Drop for Waiting {
 thread_local! {
     /// The slot of the function this thread verifies (see [`enter`]), plus one; 0: none.
     static SLOT: Cell<usize> = const { Cell::new(0) };
+    /// What this thread allocated less what it freed, as far as it has added it to [`LIVE`],
+    /// and the most that was since the thread last set it (see [`admit_reading`]).
+    static HELD_HERE: Cell<isize> = const { Cell::new(0) };
+    static HIGH_HERE: Cell<isize> = const { Cell::new(0) };
+    /// The state of this thread's job (see [`job`]): `IN_JOB` and what follows; 0: none.
+    static JOB: Cell<u8> = const { Cell::new(0) };
     /// What this thread allocated less what it freed (bytes) since it last added that to
     /// [`LIVE`].
     static UNCOUNTED: Cell<isize> = const { Cell::new(0) };
@@ -113,6 +123,14 @@ thread_local! {
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
 const BATCH: isize = 256 << 10;
+/// The states of a thread's job (see [`job`]), as bits of `JOB`: the thread is in one; its
+/// function was given up, and is not tried further; that was asked by the watch of a limit;
+/// the function has its second turn (see [`second_turn`]).
+const IN_JOB: u8 = 1;
+const JOB_STOPPED: u8 = 2;
+const JOB_ASKED: u8 = 4;
+const JOB_TURN: u8 = 8;
+
 /// This thread allocated (or, negative, freed) `bytes`.
 #[inline]
 fn count(bytes: isize) {
@@ -139,6 +157,15 @@ fn add(bytes: isize) {
     let live = LIVE.fetch_add(bytes, Relaxed) + bytes;
     if bytes > 0 {
         PEAK.fetch_max(live, Relaxed);
+    }
+    let _ = HELD_HERE.try_with(|h| {
+        h.set(h.get() + bytes);
+        let _ = HIGH_HERE.try_with(|high| high.set(high.get().max(h.get())));
+    });
+    // (What the function this thread verifies holds: see `HELD`.)
+    let slot = SLOT.try_with(|s| s.get()).unwrap_or(0);
+    if slot != 0 {
+        HELD[slot - 1].fetch_add(bytes, Relaxed);
     }
 }
 
@@ -206,6 +233,8 @@ fn release() -> bool {
 
 fn press() {
     let _ = PRESSED_AT.compare_exchange(0, now_ms(), Relaxed, Relaxed);
+    // (Any function may answer, not the one the watch of a limit last chose.)
+    TARGET.store(0, Relaxed);
     PRESSED.store(true, Relaxed);
 }
 
@@ -346,7 +375,18 @@ pub(crate) fn pressed() -> bool {
 /// thread verifies one (see [`enter`]) and it is the one to answer.
 #[cold]
 pub(crate) fn answer(weight: usize) {
-    if SLOT.with(|s| s.get()) == 0 {
+    let own = SLOT.with(|s| s.get());
+    if own == 0 {
+        return;
+    }
+    // (The watch of a limit names the function: that one answers, at once.)
+    let target = TARGET.load(Relaxed);
+    if target != 0 {
+        if target == own && TARGET.compare_exchange(target, 0, Relaxed, Relaxed).is_ok() {
+            PRESSED.store(false, Relaxed);
+            JOB.with(|j| j.set(j.get() | JOB_ASKED));
+            std::panic::panic_any(Exhausted);
+        }
         return;
     }
     let since = PRESSED_AT.load(Relaxed);
@@ -362,6 +402,11 @@ pub(crate) fn answer(weight: usize) {
 /// that cannot be done, another one is asked for.
 pub(crate) fn given_up() {
     GIVEN_UP.fetch_add(1, Relaxed);
+    JOB.with(|j| {
+        if j.get() & IN_JOB != 0 {
+            j.set(j.get() | JOB_STOPPED);
+        }
+    });
     if MODE.load(Relaxed) == 0 {
         // (Another allocator: there is no reserve.)
         return;
@@ -371,6 +416,58 @@ pub(crate) fn given_up() {
     } else {
         PRESSED.store(true, Relaxed);
     }
+}
+
+/// A worker starts a job (the verification of one function, in every way it is tried):
+/// until the value returned is dropped, once the function was given up for memory it is
+/// not tried further (see [`stopped`]).
+pub(crate) fn job() -> Job {
+    // (A job within one on the same thread is part of it.)
+    Job(JOB.with(|j| j.get() == 0 && j.replace(IN_JOB) == 0))
+}
+
+/// See [`job`].
+pub(crate) struct Job(bool);
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if self.0 && JOB.with(|j| j.replace(0)) & JOB_TURN != 0 {
+            PROTECTED.store(0, Relaxed);
+            TURN.store(false, Relaxed);
+        }
+    }
+}
+
+/// Whether the function of this thread's job was given up for memory: another attempt at
+/// it would take the memory again that the others were left, and it is not made.
+pub(crate) fn stopped() -> bool {
+    JOB.with(|j| j.get()) & JOB_STOPPED != 0
+}
+
+/// One function at a time has a second turn.
+static TURN: AtomicBool = AtomicBool::new(false);
+/// The slot, plus one, of the function that has it (0: none).
+static PROTECTED: AtomicUsize = AtomicUsize::new(0);
+
+/// The function of this thread's job was given up: whether it is verified once more.
+///
+/// It is where the watch of a limit ([`set_limit`]) asked for it: the function held the
+/// most memory of those in progress, which says that they did not fit together, not that
+/// this one does not fit.  So it gets a second turn, when the functions given up before it
+/// have had theirs (this waits for that), and for the rest of its job the watch asks the
+/// other functions in progress first: it is given up again only when it is the last one
+/// that can be, which says that the limit is too small for it.  (Not after a failed
+/// allocation: then nothing is known of what a second turn would find.)
+pub(crate) fn second_turn() -> bool {
+    let state = JOB.with(|j| j.get());
+    if state & IN_JOB == 0 || state & JOB_ASKED == 0 || state & JOB_TURN != 0 || LIMIT.load(Relaxed) == 0 {
+        return false;
+    }
+    while TURN.compare_exchange(false, true, Relaxed, Relaxed).is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    JOB.with(|j| j.set(IN_JOB | JOB_TURN));
+    true
 }
 
 /// How many functions were given up for memory in this process so far.
@@ -392,6 +489,365 @@ pub fn fail_one_allocation_of(bytes: usize) {
     MODE.store(bytes.saturating_add(2), Relaxed);
 }
 
+// ----- a limit on the memory of the run -----
+
+/// The limit on the memory of the process (bytes; 0: none), see [`set_limit`].
+static LIMIT: AtomicUsize = AtomicUsize::new(0);
+/// The memory in use (see `used`) is above the mark at which nothing new starts.
+static OVER: AtomicBool = AtomicBool::new(false);
+/// Functions being verified, and other work that takes memory (see [`admit`]).
+static IN_PROGRESS: AtomicUsize = AtomicUsize::new(0);
+/// When work that had to wait for memory was last let start ([`now_ms`]).
+static ADMITTED_AT: AtomicU64 = AtomicU64::new(0);
+/// The memory in use as the limit's watch last saw it.
+static USED: AtomicUsize = AtomicUsize::new(0);
+/// Source files being read (see [`admit_reading`]), and the most memory the reading of one
+/// took so far (0: none was read to its end yet).
+static READING: AtomicUsize = AtomicUsize::new(0);
+static UNIT_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// The most the memory in use was, as the limit's watch saw it.
+static PEAK_USED: AtomicUsize = AtomicUsize::new(0);
+/// How often the watch asked for a function to be given up.
+static ASKED: AtomicUsize = AtomicUsize::new(0);
+
+/// How often the watch looks.
+const WATCH_MS: u64 = 10;
+/// The watch asks for a function to be given up this far apart at least: what one frees
+/// as it unwinds shows before the next is asked.
+const ASK_MS: u64 = 100;
+/// Work that waited for memory starts this far apart: what each needs shows as it runs.
+const APART_MS: u64 = 100;
+
+/// The marks of a limit: above `.0` nothing new starts while something is in progress, and
+/// above `.1` a function's verification is given up.  The margin below the limit is for
+/// what is allocated between two looks of the watch and until a function asked has unwound.
+fn marks(limit: usize) -> (usize, usize) {
+    let margin = (limit / 8).max(32 << 20).min(limit / 3);
+    (limit - 2 * margin, limit - margin)
+}
+
+/// Keep the memory of this process under `bytes`, as far as the run can (0: no limit).
+///
+/// What is kept under the limit is the memory the process uses: the bytes in allocations
+/// made through [`Reserve`] ([`live_bytes`]) and, on Linux, its resident anonymous memory
+/// (`RssAnon` in `/proc/self/status`), which also has what the allocator below keeps and the
+/// stacks.  A thread started here (once) looks at both every few milliseconds, and
+///
+/// * above three quarters of the limit (see `marks`), no function's verification starts
+///   while another is in progress ([`admit`]): the run goes on with less at once, down to
+///   one.  The source files are read fewer at once so as to stay below that mark
+///   ([`admit_reading`]);
+/// * above seven eighths, a function's verification is given up, as when an allocation
+///   fails (the module's description): the one that holds the most memory, if that is at
+///   least an eighth of the margin (4 MB or more), then the next if that was not enough.  A function given up so is verified once more by the worker
+///   that has it, after those given up before it, and is then the last one asked (see
+///   `second_turn`): it ends `out of memory` only if the limit is too small for it with
+///   nothing else in progress that could be given up;
+/// * with glibc, memory the allocator holds free is given back to the system
+///   (`malloc_trim`) when resident memory is above the first mark and well above what is
+///   allocated.
+///
+/// Nothing is promised: the memory in use between two looks, what a single function or the
+/// reading of a single source file needs before it can be stopped (the reading of the
+/// sources cannot be given up at all), and with another allocator than [`Reserve`] the
+/// whole of it, are not held back.  Whether the limit holds on a given run is for the
+/// documentation of the command (`docs/limits.md`) to qualify and for the run to show.
+pub fn set_limit(bytes: usize) {
+    LIMIT.store(bytes, Relaxed);
+    if bytes == 0 {
+        OVER.store(false, Relaxed);
+        return;
+    }
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        let watch = std::thread::Builder::new()
+            .name("cverif-memory".into())
+            .stack_size(256 << 10);
+        // (Without the thread the limit is not watched: a run as without one.)
+        let _ = watch.spawn(watch_limit);
+    });
+}
+
+/// The limit set with [`set_limit`] (0: none).
+pub fn limit() -> usize {
+    LIMIT.load(Relaxed)
+}
+
+/// The memory of the process that a limit is compared with (see [`set_limit`]): the bytes
+/// in allocations or, on Linux, its resident anonymous memory if that is more.
+pub fn in_use() -> usize {
+    live_bytes().max(os::resident())
+}
+
+/// Give the memory the allocator holds free back to the system, where that can be asked
+/// (the GNU C library's `malloc_trim`; nothing elsewhere).
+pub fn release_free() {
+    os::trim();
+}
+
+/// The marks of the limit set (see [`set_limit`]): the memory in use above which nothing
+/// new starts, and above which a function is given up.  None without a limit.
+pub fn limit_marks() -> Option<(usize, usize)> {
+    match LIMIT.load(Relaxed) {
+        0 => None,
+        limit => Some(marks(limit)),
+    }
+}
+
+/// The most memory the watch of the limit saw in use (0 without a limit).
+pub fn peak_used() -> usize {
+    PEAK_USED.load(Relaxed)
+}
+
+/// How often the watch of the limit asked for a function's verification to be given up.
+pub fn times_asked() -> usize {
+    ASKED.load(Relaxed)
+}
+
+fn watch_limit() {
+    let (mut trimmed, mut asked) = (0u64, 0u64);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(WATCH_MS));
+        let limit = LIMIT.load(Relaxed);
+        if limit == 0 {
+            continue;
+        }
+        let (gate, high) = marks(limit);
+        let live = live_bytes();
+        let mut used = in_use();
+        // (Free memory the allocator holds is no reason to hold work back, or to give a
+        // function up: it goes back to the system first.)
+        // (Not too often between the marks; above the second, before every request.)
+        let now = now_ms();
+        let apart = if used > high { ASK_MS / 2 } else { 500 };
+        if used > gate && used - live > limit / 32 && now.saturating_sub(trimmed) >= apart && os::trim() {
+            trimmed = now_ms();
+            used = in_use();
+        }
+        USED.store(used, Relaxed);
+        PEAK_USED.fetch_max(used, Relaxed);
+        OVER.store(used > gate, Relaxed);
+        // (One at a time: the next once the one asked has answered, or is over.)
+        let least = (limit - high) / 8;
+        if used > high && now.saturating_sub(asked) >= ASK_MS && TARGET.load(Relaxed) == 0 && press_largest(least) {
+            asked = now;
+            ASKED.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Work that takes memory is about to start (the verification of a function): under a limit ([`set_limit`]) with the memory in use above its first
+/// mark, wait until it is below, or until no other such work is in progress (one always
+/// goes on, whatever the memory: a run ends).  The work is in progress until the value
+/// returned is dropped.  It must not start other work that asks for this on other threads
+/// and wait for it: that work could wait for this one.
+pub(crate) fn admit() -> Admitted {
+    if LIMIT.load(Relaxed) != 0 {
+        let mut waited = false;
+        loop {
+            if IN_PROGRESS.load(Relaxed) == 0 {
+                break;
+            }
+            if !OVER.load(Relaxed) {
+                if !waited {
+                    break;
+                }
+                // (Those that waited start one after the other, not all at once.)
+                let (last, now) = (ADMITTED_AT.load(Relaxed), now_ms());
+                if now.saturating_sub(last) >= APART_MS
+                    && ADMITTED_AT.compare_exchange(last, now, Relaxed, Relaxed).is_ok()
+                {
+                    break;
+                }
+            }
+            waited = true;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    IN_PROGRESS.fetch_add(1, Relaxed);
+    Admitted
+}
+
+/// See [`admit`].
+pub(crate) struct Admitted;
+
+/// A source file is about to be read on this thread (until the value returned is dropped).
+///
+/// The reading of the sources cannot be given up, and every thread that reads holds one
+/// file's tokens and declarations while it works, so under a limit ([`set_limit`]) what
+/// can be done is to read fewer files at once.  How many is decided by what a file takes:
+/// the first is read alone, and then one more starts only where the memory in use and the
+/// most a file took so far, once for each file in progress and for the new one, stay below
+/// the limit's first mark.  One is always in progress, whatever the memory.
+pub(crate) fn admit_reading() -> Reading {
+    let limit = LIMIT.load(Relaxed);
+    if limit == 0 {
+        return Reading(None);
+    }
+    let gate = marks(limit).0;
+    loop {
+        let n = READING.load(Relaxed);
+        let unit = UNIT_BYTES.load(Relaxed);
+        let fits =
+            unit != 0 && !OVER.load(Relaxed) && USED.load(Relaxed).saturating_add((n + 1).saturating_mul(unit)) <= gate;
+        if (n == 0 || fits) && READING.compare_exchange(n, n + 1, Relaxed, Relaxed).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    IN_PROGRESS.fetch_add(1, Relaxed);
+    settle();
+    let start = HELD_HERE.with(|h| h.get());
+    HIGH_HERE.with(|h| h.set(start));
+    Reading(Some(start))
+}
+
+/// See [`admit_reading`].
+pub(crate) struct Reading(Option<isize>);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let Some(start) = self.0 else { return };
+        settle();
+        let took = HIGH_HERE.with(|h| h.get()) - start;
+        UNIT_BYTES.fetch_max(took.max(1) as usize, Relaxed);
+        IN_PROGRESS.fetch_sub(1, Relaxed);
+        READING.fetch_sub(1, Relaxed);
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        IN_PROGRESS.fetch_sub(1, Relaxed);
+    }
+}
+
+/// A size as the command line gives one: a number of bytes, or one with the suffix `K`,
+/// `M`, `G` or `T` (powers of 1024; `KiB`, `kb`, `g` and the like are read the same).
+pub fn parse_size(text: &str) -> Option<usize> {
+    let t = text.trim();
+    let digits = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let n: usize = t[..digits].parse().ok()?;
+    let shift = match t[digits..].trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        "t" | "tb" | "tib" => 40,
+        _ => return None,
+    };
+    n.checked_mul(1usize.checked_shl(shift)?)
+}
+
+/// The limit the system sets on the memory of this process, and where it is from: the
+/// smallest of the limits of its control group and of that group's ancestors (cgroup v2:
+/// `memory.max`, `memory.high`) and of its limits on address space and data
+/// (`RLIMIT_AS`, `RLIMIT_DATA`).  Linux only; None elsewhere and where there is none.
+pub fn system_limit() -> Option<(usize, String)> {
+    os::system_limit()
+}
+
+#[cfg(target_os = "linux")]
+mod os {
+    /// The resident anonymous memory of the process (0 if it cannot be read).
+    pub(super) fn resident() -> usize {
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        let Ok(mut f) = std::fs::File::open("/proc/self/status") else {
+            return 0;
+        };
+        let mut n = 0;
+        while n < buf.len() {
+            match f.read(&mut buf[n..]) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => n += k,
+            }
+        }
+        (std::str::from_utf8(&buf[..n]).ok())
+            .and_then(|text| field(text, "RssAnon:"))
+            .map_or(0, |kb| kb.saturating_mul(1024))
+    }
+
+    /// The number after `key` at the start of a line of `text`.
+    fn field(text: &str, key: &str) -> Option<usize> {
+        let line = text.lines().find_map(|l| l.strip_prefix(key))?;
+        line.split_whitespace().next()?.parse().ok()
+    }
+
+    /// Give the memory the allocator holds free back to the system.  Whether it could be
+    /// asked.
+    #[cfg(target_env = "gnu")]
+    pub(super) fn trim() -> bool {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: `malloc_trim` of the GNU C library, which this target links and whose
+        // `malloc` the system allocator is; it may be called at any time from any thread.
+        unsafe { malloc_trim(0) };
+        true
+    }
+
+    #[cfg(not(target_env = "gnu"))]
+    pub(super) fn trim() -> bool {
+        false
+    }
+
+    pub(super) fn system_limit() -> Option<(usize, String)> {
+        let mut found: Option<(usize, String)> = None;
+        let mut keep = |bytes: usize, what: String| {
+            if found.as_ref().is_none_or(|f| bytes < f.0) {
+                found = Some((bytes, what));
+            }
+        };
+        if let Ok(limits) = std::fs::read_to_string("/proc/self/limits") {
+            for (key, name) in [("Max address space", "RLIMIT_AS"), ("Max data size", "RLIMIT_DATA")] {
+                if let Some(n) = field(&limits, key) {
+                    keep(n, format!("the limit on {} ({name})", key[4..].trim()));
+                }
+            }
+        }
+        // (cgroup v2: one line `0::<path>`; the limits of the group and of every group
+        // above it apply.)
+        if let Ok(groups) = std::fs::read_to_string("/proc/self/cgroup")
+            && let Some(path) = groups.lines().find_map(|l| l.strip_prefix("0::"))
+        {
+            let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
+            let mut dirs = vec![dir.clone()];
+            for part in path.split('/').filter(|p| !p.is_empty() && *p != "..") {
+                dir.push(part);
+                dirs.push(dir.clone());
+            }
+            for dir in dirs {
+                for file in ["memory.max", "memory.high"] {
+                    let read = std::fs::read_to_string(dir.join(file));
+                    if let Some(n) = read.ok().and_then(|t| t.trim().parse::<usize>().ok()) {
+                        keep(
+                            n,
+                            format!("{} of the control group ({})", file, dir.join(file).display()),
+                        );
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod os {
+    pub(super) fn resident() -> usize {
+        0
+    }
+
+    pub(super) fn trim() -> bool {
+        false
+    }
+
+    pub(super) fn system_limit() -> Option<(usize, String)> {
+        None
+    }
+}
+
 // ----- the functions being verified, for the line written when nothing more can be done -----
 
 /// A function's name, as far as it fits.
@@ -402,6 +858,30 @@ struct Slot {
 
 const SLOT_COUNT: usize = 512;
 static SLOTS: [Mutex<Slot>; SLOT_COUNT] = [const { Mutex::new(Slot { name: [0; 96], len: 0 }) }; SLOT_COUNT];
+/// For each slot, the bytes its thread allocated less those it freed since the function
+/// was entered: what the function's verification holds (a thread frees what it allocated).
+static HELD: [AtomicIsize; SLOT_COUNT] = [const { AtomicIsize::new(0) }; SLOT_COUNT];
+/// The slot, plus one, of the function the watch of the limit asks to give up (0: none; a
+/// request made for a failed allocation is for any function, see [`answer`]).
+static TARGET: AtomicUsize = AtomicUsize::new(0);
+
+/// Ask the function in progress that holds the most memory to give up.  Whether there is
+/// one that holds at least `least` bytes (giving up one that holds less frees nothing to
+/// speak of: where the memory in use is what the program itself takes, or what the
+/// allocator cannot give back, the functions that need little are verified all the same).
+fn press_largest(least: usize) -> bool {
+    // (The function that has its second turn is the last one asked: see `second_turn`.)
+    let protected = PROTECTED.load(Relaxed);
+    let largest = (0..SLOT_COUNT)
+        .filter(|&i| SLOTS[i].try_lock().is_ok_and(|s| s.len != 0))
+        .max_by_key(|&i| (i + 1 != protected, HELD[i].load(Relaxed)));
+    let Some(i) = largest.filter(|&i| HELD[i].load(Relaxed) >= least as isize) else {
+        return false;
+    };
+    TARGET.store(i + 1, Relaxed);
+    PRESSED.store(true, Relaxed);
+    true
+}
 
 /// This thread verifies the function `name` until the value returned is dropped: the
 /// function may be given up for memory (see [`answer`]), and is named if the process cannot
@@ -410,8 +890,14 @@ pub(crate) fn enter(name: &str) -> Entered {
     let outer = SLOT.with(|s| s.get());
     if outer != 0 {
         // (A verification within one: the outer function is the one in progress.)
-        return Entered { slot: 0, outer };
+        return Entered {
+            slot: 0,
+            outer,
+            _admitted: None,
+        };
     }
+    // (Under a limit on memory: not while there is too little, see `admit`.)
+    let admitted = Some(admit());
     for (i, slot) in SLOTS.iter().enumerate() {
         let Ok(mut s) = slot.try_lock() else { continue };
         if s.len != 0 {
@@ -429,22 +915,42 @@ pub(crate) fn enter(name: &str) -> Entered {
             n = 1;
         }
         s.len = n;
+        settle();
+        HELD[i].store(0, Relaxed);
         SLOT.with(|c| c.set(i + 1));
-        return Entered { slot: i + 1, outer };
+        if JOB.with(|j| j.get()) & JOB_TURN != 0 {
+            PROTECTED.store(i + 1, Relaxed);
+        }
+        return Entered {
+            slot: i + 1,
+            outer,
+            _admitted: admitted,
+        };
     }
     // (More functions at once than slots: this one is not named, and is not given up.)
-    Entered { slot: 0, outer }
+    Entered {
+        slot: 0,
+        outer,
+        _admitted: admitted,
+    }
 }
 
 pub(crate) struct Entered {
     slot: usize,
     outer: usize,
+    /// (Held until the function is over.)
+    _admitted: Option<Admitted>,
 }
 
 impl Drop for Entered {
     fn drop(&mut self) {
         settle();
         if self.slot != 0 {
+            // (A request for this function has no one to answer it any more.)
+            if TARGET.compare_exchange(self.slot, 0, Relaxed, Relaxed).is_ok() {
+                PRESSED.store(false, Relaxed);
+            }
+            let _ = PROTECTED.compare_exchange(self.slot, 0, Relaxed, Relaxed);
             SLOTS[self.slot - 1].lock().unwrap_or_else(|e| e.into_inner()).len = 0;
             SLOT.with(|c| c.set(self.outer));
         }

@@ -44,6 +44,16 @@ pub(crate) fn clock_struck() {
     CLOCK_STRUCK.with(|c| c.set(true));
 }
 
+/// Whether a deadline was reached on this thread so far, and a way to say it was not
+/// after all (for what is done again from the start: see `verify::guarded`).
+pub(crate) fn clock_state() -> bool {
+    CLOCK_STRUCK.with(|c| c.get())
+}
+
+pub(crate) fn restore_clock(state: bool) {
+    CLOCK_STRUCK.with(|c| c.set(state));
+}
+
 pub(crate) fn deadline_reached(deadline: Option<Instant>) -> bool {
     let reached = deadline.is_some_and(|d| Instant::now() >= d);
     if reached {

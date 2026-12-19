@@ -23,6 +23,45 @@ types, calling conventions, overflow assumptions and source constructs.
   function it verifies needs, up to the cap on terms (see
   [Speed and limits](usage.md#speed-and-limits), which also says what a run out of
   memory does).
+- **The limit on memory** (`--memory-limit`, or the one the system sets: see
+  [Speed and limits](usage.md#speed-and-limits)) is something the run steers by, not
+  a guarantee:
+  - What is counted is this process: the bytes it has allocated and, on Linux, its
+    resident anonymous memory. A control group's limit also counts the other processes
+    of the group, the page cache and the kernel's memory for them; none of that is
+    seen, so a group shared with other work needs a `--memory-limit` below what the
+    group leaves. cgroup v1 limits are not read. On other systems than Linux only
+    `--memory-limit` sets a limit, and only allocated bytes are counted: what the
+    allocator keeps for itself and the stacks of the threads come on top.
+  - A limit on address space or data (`ulimit -v`, `ulimit -d`) is taken as a limit
+    on the memory in use, which is less than the address space: each thread's stack
+    (32 MB, 64 MB for the first) and the memory the allocator has freed but keeps
+    mapped count against those limits and are not seen. The run backs off earlier
+    than without, and an allocation can still fail; then what is said under
+    [Speed and limits](usage.md#speed-and-limits) of a failed allocation holds.
+  - The memory is looked at every 10 ms, and a function asked to give up does so at
+    the next term it builds. What is allocated in between is not held back: the
+    margins (an eighth of the limit, at least 32 MB) are there for it, and measured
+    runs stay under the limit (`tests/memory_budget.rs`), but nothing bounds it. A
+    single allocation larger than the margin is not held back either.
+  - The reading of the sources cannot be given up. Under the limit fewer source
+    files are read at once, down to one, by an estimate (the most a file took so
+    far); if reading one file with what the others left in memory does not fit, or
+    a file takes much more than those before it, the run goes over the limit, and
+    ends as without one (an allocation fails, or the system ends the process). What
+    is assembled from the files after they are read is one piece of work and is not
+    held back. Measured on 40 units with one device header (`tests/unit_memory.rs`):
+    310 MB resident without a limit; under a limit of 200 MB, 125 MB allocated at
+    most and 200 MB resident, the difference being memory the allocator keeps.
+    Library contract checks, clone trials and discovery are not given up either.
+  - A function in its second turn is verified from the start, with the time a
+    function has (`--time-limit`, and its share under `--timeout`) once more: it can
+    take up to twice that, plus the time it waited for its turn. The deadline of
+    `--timeout` itself stands.
+  - Which functions are given up depends on what ran at the same time, so on `-j`
+    and on the machine: two runs under a limit they reach need not give the same
+    functions up. Every result that is not `out of memory` is the one a run without
+    the limit gives, the clock aside.
 - **Loops.** What is proved by induction, and which loop shapes are explored to a
   bound instead, is in [Loops and recursion](how-it-works.md#loops-and-recursion).
   The loops of inlined calls that are looked at grow with the loops of the binary

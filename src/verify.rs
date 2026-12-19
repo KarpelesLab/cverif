@@ -355,7 +355,9 @@ impl Spare {
     /// Make a check taken with `next`.
     fn check(&self, job: CheckJob) {
         let permit = Permit::acquire(self.cap);
+        let in_job = crate::mem::job();
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.work)(job.index)));
+        drop(in_job);
         drop(permit);
         let mut s = self.state();
         if let Err(e) = done {
@@ -384,6 +386,7 @@ impl Spare {
             match work {
                 Work::Check(job) => self.check(job),
                 Work::Other(i) => {
+                    let _job = crate::mem::job();
                     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| other(i)));
                     self.put(done.err());
                 }
@@ -11873,13 +11876,39 @@ pub(crate) fn internal_error(what: &str) -> String {
 }
 
 /// `caught` for the verification of one function: INCONCLUSIVE with the defect named.
-fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
+fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl Fn() -> FuncOutcome) -> FuncOutcome {
     let start = Instant::now();
+    // (What an attempt adds to as it goes, for one that is made again from the start.)
+    let before = (
+        crate::timing::clock_state(),
+        MERGED.with(|m| m.get()),
+        ORDER_SEEN.with(|m| m.get()),
+        CONTRACT_SEEN.with(|m| m.get()),
+    );
     // (The function is in progress: named if the process cannot go on, and the one given
     // up if memory runs out, see `mem`.)
     let entered = crate::mem::enter(&prog.funcs[fid as usize].name);
-    let caught = caught_limit(run);
+    // (A function given up for memory is not tried another way by the worker that has it:
+    // it would take again what was freed for the others.)
+    let mut caught = if crate::mem::stopped() {
+        crate::timing::clock_struck();
+        Err(Failure::Exhausted)
+    } else {
+        caught_limit(&run)
+    };
     drop(entered);
+    // Given up under a limit on the run's memory because it held the most of the functions
+    // in progress: it is verified once more, from the start, as the last one to be given
+    // up (see `mem::second_turn`, which waits for its turn).
+    if matches!(caught, Err(Failure::Exhausted)) && crate::mem::second_turn() {
+        crate::timing::restore_clock(before.0);
+        MERGED.with(|m| m.set(before.1));
+        ORDER_SEEN.with(|m| m.set(before.2));
+        CONTRACT_SEEN.with(|m| m.set(before.3));
+        let entered = crate::mem::enter(&prog.funcs[fid as usize].name);
+        caught = caught_limit(&run);
+        drop(entered);
+    }
     match caught {
         Ok(o) => o,
         Err(failure) => {
@@ -17792,7 +17821,9 @@ fn run_jobs_with_state<I: Sync, S, R: Send>(
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(item) = items.get(i) else { break };
                             let permit = permits.then(|| Permit::acquire(cap));
+                            let job = crate::mem::job();
                             let r = work(state.get_or_insert_with(&init), item);
+                            drop(job);
                             drop(permit);
                             results.lock().unwrap()[i] = Some(r);
                         }

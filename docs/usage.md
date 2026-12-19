@@ -636,6 +636,45 @@ no report; before that it names the functions it was verifying on the standard
 error. A process that the system kills outright for its memory (a cgroup limit,
 the kernel's out-of-memory killer) can say nothing: there the progress log is
 what is left.
+
+`--memory-limit <size>` (bytes, or a number with `K`, `M`, `G` or `T`: `96G`)
+makes the run back off before that happens. The `cverif` command then looks at
+its memory every few milliseconds: at the bytes it has allocated and, on Linux,
+at its resident anonymous memory (`RssAnon` in `/proc/self/status`), whichever
+is more. Without the option, on Linux, the limit is the smallest of what the
+system sets for the process: `memory.max` and `memory.high` of its control group
+and of the groups above it (cgroup v2), and the limits on its address space and
+its data (`ulimit -v`, `ulimit -d`). `--memory-limit 0` runs without any. Under
+a limit of L (the margin, an eighth of L here, is at least 32 MB and at most a
+third of L):
+
+- the source files are read fewer at once: the first alone, and then one more
+  starts only where the memory in use and the most a file took so far, counted
+  for each file being read and for the new one, stay below ¾ L (without a limit
+  up to eight are read at once, each thread holding one file's tokens);
+- above ¾ L, no function's verification starts while another is in progress:
+  fewer are in progress at once than `-j`, down to one, and the run takes longer
+  instead of more memory. A warning says so when the sources as read already
+  take that much;
+- above ⅞ L, the verification of the function that holds the most memory is
+  given up (if it holds an eighth of the margin or more: giving up a function
+  that holds next to nothing frees nothing), then the next one if that was not
+  enough. A function given up so is
+  verified once more, from the start, by the worker that has it, after the
+  functions given up before it; during that second turn every other function in
+  progress is given up before it is. So functions that fit in the limit one at a
+  time but not together are all verified, one after the other where they must
+  be, and a function ends `BOUNDED` with `out of memory` only when its
+  verification did not fit in what the limit left with nothing else in progress
+  that could be given up. Such a result is one of the run, as above: the cache
+  does not keep it and the summary counts it;
+- with the GNU C library, memory the allocator holds free is given back to the
+  system when the resident memory is above ¾ L and well above what is
+  allocated.
+
+What this does not promise is in [limits.md](limits.md#general) (the limit is
+not a guarantee: the reading of the sources cannot be given up, and only this
+process's memory is counted).
 `--progress <file>` writes a line of JSON to the file as each function's verification
 starts and as it ends (`-` for the standard error), so a run that is stopped (killed,
 interrupted) leaves what it established and shows which functions were still running
@@ -780,7 +819,7 @@ unknown mark rather than ignored.
 | `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
 | `--unknown` | [Raw images](#raw-images-memory-whose-contents-may-change) |
 | `--cpu`, `--fpu`, `--unalign-trp-clear` | [The core](#the-core) |
-| `-j`, `--work-limit`, `--time-limit`, `--timeout`, `--max-paths`, `--max-depth`, `--max-steps`, `--only` | [Speed and limits](#speed-and-limits) |
+| `-j`, `--work-limit`, `--time-limit`, `--timeout`, `--memory-limit`, `--max-paths`, `--max-depth`, `--max-steps`, `--only` | [Speed and limits](#speed-and-limits) |
 | `--certify` | [Certified answers](#certified-answers) |
 | `--cache` | [`--cache`](#keeping-proofs-between-runs---cache) |
 | `-fshort-enums`, `-fno-short-enums`, `--list-unsupported`, `--explain-flags` | [Other options](#other-options) |

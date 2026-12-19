@@ -1320,6 +1320,8 @@ fn with_readings(
                     if i >= n {
                         break;
                     }
+                    // (Under a limit on memory, fewer units at once: see `mem::admit_reading`.)
+                    let _reading = crate::mem::admit_reading();
                     *done[i].lock().unwrap() = Some(first(i));
                 }
             });
@@ -1401,6 +1403,7 @@ fn with_readings(
                     if i >= n {
                         break;
                     }
+                    let _reading = crate::mem::admit_reading();
                     let (pre, base) = &firsts[i];
                     let e = if pre.atoms.keys.is_empty() {
                         readings::Explored {
