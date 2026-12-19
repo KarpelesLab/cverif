@@ -12,6 +12,17 @@ types, calling conventions, overflow assumptions and source constructs.
 
 ## General
 
+- **Memory.** The program of every unit (its types, objects and functions, those of
+  its headers included) is held for the whole run: some tens of megabytes for a unit
+  that includes a vendor's device headers (33 MB with the SAMD51 headers and register
+  accessors of ASF4, which declare 12 862 inline functions). The preprocessed tokens
+  are held once for all the units and readings that have the same ones, so units
+  built with other macros or other headers share less. The units are read on up to
+  eight threads, each with one unit's tokens (a hundred megabytes or more for such
+  headers) while it works. During the verification each thread (`-j`) holds what the
+  function it verifies needs, up to the cap on terms (see
+  [Speed and limits](usage.md#speed-and-limits), which also says what a run out of
+  memory does).
 - **Loops.** What is proved by induction, and which loop shapes are explored to a
   bound instead, is in [Loops and recursion](how-it-works.md#loops-and-recursion).
   The loops of inlined calls that are looked at grow with the loops of the binary
