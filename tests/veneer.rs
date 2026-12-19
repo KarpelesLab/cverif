@@ -278,3 +278,110 @@ fn a_stub_that_is_not_a_jump_to_the_callee_is_not_proved() {
         }
     }
 }
+
+/// A RAM function and a table, placed by the linker script in an output section named
+/// `@NAME@`, and a caller in flash that reaches the function through GNU ld's long-branch
+/// veneer.
+const RAM_SOURCE: &str = r#"
+#include <stdint.h>
+__attribute__((section(".ramfunc"), noinline)) int burn(uint32_t v)
+{
+    __asm__ volatile("isb");
+    return v & 1;
+}
+int table[4] = {1, 2, 3, 4};
+int save(uint32_t a, uint32_t b)
+{
+    if (burn(a))
+        return 1;
+    return burn(b) + table[a & 3];
+}
+"#;
+
+const RAM_SCRIPT: &str = "MEMORY { FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 64K\n\
+                          RAM (rwx) : ORIGIN = 0x2009e000, LENGTH = 8K }\n\
+                          SECTIONS {\n  .text : { *(.text*) } > FLASH\n\
+                          @NAME@ : { *(.ramfunc) *(.data*) } > RAM AT > FLASH\n}\n";
+
+/// Link `source` with the RAM function in the output section `section`; verify the image
+/// against `RAM_SOURCE`.  Also the ELF type of that section.
+fn ram_function(source: &str, section: &str, link: &[&str]) -> (Report, u32) {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("veneer");
+    std::fs::create_dir_all(&dir).unwrap();
+    let stem = dir.join(format!(
+        "ram-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = |ext: &str| stem.with_extension(ext);
+    std::fs::write(file("c"), source).unwrap();
+    std::fs::write(file("ld"), RAM_SCRIPT.replace("@NAME@", section)).unwrap();
+    let out = Command::new(GCC)
+        .args(["-mthumb", "-mcpu=cortex-m4", "-Os", "-nostdlib", "-Wl,-e,save", "-T"])
+        .arg(file("ld"))
+        .args(link)
+        .arg(file("c"))
+        .arg("-o")
+        .arg(file("elf"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = std::fs::read(file("elf")).unwrap();
+    // The type of the section the RAM address is in, from the section headers.
+    let word = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+    let half = |o: usize| u16::from_le_bytes(bytes[o..o + 2].try_into().unwrap()) as usize;
+    let (shoff, shentsize, shnum) = (word(32) as usize, half(46), half(48));
+    let ty = (0..shnum)
+        .map(|i| shoff + i * shentsize)
+        .find(|&o| word(o + 12) == 0x2009_e000 && word(o + 8) & 2 != 0)
+        .map(|o| word(o + 4))
+        .expect("a section at the RAM address");
+    let image = Image::from_elf(&bytes).expect("load ELF");
+    std::fs::write(file("c"), RAM_SOURCE).unwrap();
+    let prog = cverif::c::parse_files(&[file("c")], &cverif::c::Options::for_image(&image)).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    let r = verify(&prog, &image, &opts);
+    for ext in ["c", "ld", "elf"] {
+        let _ = std::fs::remove_file(file(ext));
+    }
+    (r, ty)
+}
+
+/// GNU ld gives an output section whose name starts with `.rel` the type `SHT_REL`
+/// (`.rela`: `SHT_RELA`) even when it holds code and data: the `.relocate` of the Atmel
+/// linker scripts.  It is allocated and loaded, so it is the program's memory whatever its
+/// type (#193): the RAM function in it is verified, its callers through the veneer are, and
+/// the table is compared.  Code or data in it that is not the source's is still reported.
+#[test]
+fn code_and_data_in_a_section_typed_as_relocations() {
+    if !have_gcc() {
+        return;
+    }
+    for (section, ty) in [(".relocate", 9), (".relax", 4), (".data", 1)] {
+        for link in [&[][..], &["-Wl,--emit-relocs"]] {
+            let what = format!("{section} {link:?}");
+            let (r, found) = ram_function(RAM_SOURCE, section, link);
+            assert_eq!(found, ty, "{what}: the type GNU ld gives the section");
+            for f in ["burn", "save"] {
+                assert_eq!(*status(&r, f), Status::Proved, "{what}\n{}", describe(&r));
+            }
+            assert_eq!((r.data_checked, &r.data_issues), (1, &Vec::new()), "{what}");
+            assert_eq!(r.veneers, 1, "{what}");
+            // The RAM function does something else.
+            let (r, _) = ram_function(&RAM_SOURCE.replace("v & 1", "v & 2"), section, link);
+            assert!(
+                matches!(status(&r, "burn"), Status::Mismatch(_)),
+                "{what}\n{}",
+                describe(&r)
+            );
+            assert_ne!(*status(&r, "save"), Status::Proved, "{what}\n{}", describe(&r));
+            // The table has another value.
+            let (r, _) = ram_function(&RAM_SOURCE.replace("3, 4}", "3, 5}"), section, link);
+            assert_eq!(r.data_issues.len(), 1, "{what}: {:?}", r.data_issues);
+            assert!(r.data_issues[0].contains("table"), "{what}: {:?}", r.data_issues);
+        }
+    }
+}

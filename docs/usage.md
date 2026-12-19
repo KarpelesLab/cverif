@@ -44,6 +44,15 @@ carry constant-time marks after its names, for an ELF file as well (see
 mark `caller-frame=N` (see [Functions that run in their caller's
 frame](#functions-that-run-in-their-callers-frame---caller-frame)).
 
+What an ELF file loads is read from the sections that are allocated
+(`SHF_ALLOC`), by their flags and not by their names: code and data are read
+from a section the linker typed as relocations because of its name (GNU ld
+makes an output section whose name starts with `.rel` an `SHT_REL` one, so
+the `.relocate` of some vendors' linker scripts, which holds the RAM functions
+and the initialised data) as from any other, and such a section is never read
+as relocations; the relocations of an object, or of a link with
+`--emit-relocs`, are the sections of that type that are not allocated.
+
 In a linked image, `.data` is compared where its initial values are stored
 (the load address), the vector table is compared as the array of function
 addresses it is in the source, and symbols defined by the linker script are

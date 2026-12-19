@@ -141,7 +141,7 @@ fn debug_section(bytes: &[u8], secs: &[Section], sym_addr: &[u32], relocatable: 
     let raw = |i: usize| bytes.get(secs[i].offset..secs[i].offset + secs[i].size).unwrap_or(&[]);
     let mut d = raw(li).to_vec();
     if relocatable {
-        for s in secs.iter().filter(|s| s.ty == SHT_REL && s.info as usize == li) {
+        for s in secs.iter().filter(|s| s.relocations() && s.info as usize == li) {
             for k in 0..s.size / 8 {
                 let o = s.offset + k * 8;
                 let (off, info) = (u32le(bytes, o) as usize, u32le(bytes, o + 4));
@@ -332,9 +332,37 @@ struct Section {
 
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
+const SHT_RELA: u32 = 4;
 const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
 const SHT_INIT_ARRAY: u32 = 14;
+
+impl Section {
+    /// The section is memory of the program: allocated, and of a type that holds the
+    /// program's bytes.  The flags decide where the type says nothing of the contents: GNU
+    /// ld types an output section by its name where it knows the name's start, so that code
+    /// and data placed in a section named `.relocate` (or `.relax`) are in one of type
+    /// `SHT_REL` (`SHT_RELA`), allocated and loaded like any other.  So an allocated section
+    /// of those types, and one of any type that is executable, is memory as well.  (The
+    /// relocations an object or a link with `--emit-relocs` records are not allocated: see
+    /// `relocations`.)
+    fn memory(&self) -> bool {
+        self.flags & SHF_ALLOC != 0
+            && self.size > 0
+            && (self.flags & SHF_EXEC != 0
+                || matches!(
+                    self.ty,
+                    SHT_PROGBITS | SHT_NOBITS | SHT_INIT_ARRAY | 15 | 16 | SHT_REL | SHT_RELA
+                ))
+    }
+
+    /// The section holds relocations (`Elf32_Rel`) of another section: of that type, and
+    /// not allocated.  An allocated one is bytes the program loads (see `memory`), which
+    /// must never be read as records about other sections.
+    fn relocations(&self) -> bool {
+        self.ty == SHT_REL && self.flags & SHF_ALLOC == 0
+    }
+}
 /// End of the name of a segment made from the bytes of an executable load segment that no
 /// section describes (ELF headers, padding, or code of a file without section headers).
 pub(crate) const UNSECTIONED: &str = ", no section>";
@@ -461,10 +489,7 @@ impl Image {
         let mut img = Image::default();
         let mut seg_of_sec: HashMap<usize, usize> = HashMap::new();
         for (i, s) in secs.iter().enumerate() {
-            if s.flags & SHF_ALLOC != 0
-                && s.size > 0
-                && matches!(s.ty, SHT_PROGBITS | SHT_NOBITS | SHT_INIT_ARRAY | 15 | 16)
-            {
+            if s.memory() {
                 let data = if s.ty == SHT_NOBITS {
                     vec![0; s.size]
                 } else {
@@ -661,7 +686,7 @@ impl Image {
         };
         if relocatable {
             for s in &secs {
-                if s.ty != SHT_REL {
+                if !s.relocations() {
                     continue;
                 }
                 let Some(&seg) = seg_of_sec.get(&(s.info as usize)) else {
@@ -727,7 +752,7 @@ impl Image {
             // A linked image keeps its relocations with `--emit-relocs`: SB-relative ones give
             // away the static base (value in place = S + A - SB; A is zero more often than not).
             let mut votes: HashMap<u32, u32> = HashMap::new();
-            for s in secs.iter().filter(|s| s.ty == SHT_REL) {
+            for s in secs.iter().filter(|s| s.relocations()) {
                 for i in 0..s.size / 8 {
                     let o = s.offset + i * 8;
                     let (off, info) = (u32le(bytes, o), u32le(bytes, o + 4));
@@ -1700,7 +1725,9 @@ impl ElfMeta {
         }
         for i in 0..shnum {
             let h = hdr(i);
-            if h.1 != 9 || h.6 >= shnum || hdr(h.6).2 & SHF_ALLOC == 0 {
+            // (Relocations: not an allocated section that only has their type, see
+            // `Section::relocations`.)
+            if h.1 != 9 || h.2 & SHF_ALLOC != 0 || h.6 >= shnum || hdr(h.6).2 & SHF_ALLOC == 0 {
                 continue;
             }
             let in_code = hdr(h.6).2 & SHF_EXEC != 0;
