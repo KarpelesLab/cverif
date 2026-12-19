@@ -2,6 +2,9 @@
 //! clang lay them out, which agree on every form taken here (measured, GCC 16.2 and clang 22
 //! for ARM); the forms they read otherwise are refused.
 //!
+//! And `-fpack-struct[=N]` among a unit's options, on which the two compilers differ: the
+//! layout is the one of the compiler known to have built the unit.
+//!
 //! Needs `arm-none-eabi-gcc` for the builds (and clang, where there is one); skipped without.
 
 #[path = "support/cc_cache.rs"]
@@ -295,4 +298,113 @@ fn forms_the_compilers_read_otherwise_are_refused() {
     let r = check(&image, &src);
     assert_eq!(status(&r, "get"), Status::Proved, "{}", describe(&r));
     let _ = std::fs::remove_file(src);
+}
+
+/// `check`, the source read as built with the command line `options` (`--options`) by
+/// `compiler` (`--compiler`), where the image records neither.
+fn check_told(image: &Image, src: &Path, options: &[&str], compiler: Option<&str>) -> Result<Report, String> {
+    let mut copts = cverif::c::Options::for_image(image);
+    copts.command_line = Some(options.iter().map(|o| o.to_string()).collect());
+    copts.compiler = compiler.map(|c| cverif::c::target::Compiler::parse(c).expect("a compiler"));
+    let copts = copts.with_target(image);
+    let prog = cverif::c::parse_files(&[src.to_path_buf()], &copts).map_err(|e| format!("{e:?}"))?;
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 2;
+    Ok(verify(&prog, image, &opts))
+}
+
+/// `-fpack-struct` and `-fpack-struct=N` among a unit's recorded options: its structures
+/// are laid out as the compiler that built it lays them out under the option (every size,
+/// alignment and offset of `option.c` and of the `#pragma pack` corpus, for GCC and for
+/// clang, which differ: on a zero-width bit-field, on `#pragma pack(0)`, and on what the
+/// option means without a value).  The same binary read under another limit, as the other
+/// compiler's, or without the option is a difference.
+#[test]
+fn structures_packed_by_an_option() {
+    let (option, layout) = (corpus("option.c"), corpus("layout.c"));
+    let proved = |r: &Report| r.funcs.iter().filter(|f| f.status == Status::Proved).count();
+    let differ = |r: &Report| {
+        (r.funcs.iter())
+            .filter(|f| matches!(f.status, Status::Mismatch(_)))
+            .count()
+    };
+    for (cc, name, other) in [
+        (GCC, "gcc-16.2.1", "clang-22.1.8"),
+        (CLANG, "clang-22.1.8", "gcc-16.2.1"),
+    ] {
+        if !have(cc.0) {
+            continue;
+        }
+        // Without the option (a zero-width bit-field aligns a `packed` structure too).
+        let r = check(&build(cc, &["-Os"], &option), &option);
+        assert_eq!(proved(&r), r.funcs.len(), "{}:\n{}", cc.0, describe(&r));
+        // As the unit's own records say (the compiler and the option).
+        for flag in [
+            "-fpack-struct",
+            "-fpack-struct=1",
+            "-fpack-struct=2",
+            "-fpack-struct=4",
+            "-fpack-struct=8",
+            "-fpack-struct=16",
+        ] {
+            for (src, least) in [(&option, 100), (&layout, 130)] {
+                let r = check(&build(cc, &["-Os", flag], src), src);
+                assert!(r.funcs.len() > least, "{} {flag}: {} functions", cc.0, r.funcs.len());
+                assert_eq!(proved(&r), r.funcs.len(), "{} {flag}:\n{}", cc.0, describe(&r));
+            }
+            // (With enumerations of either size beside it.)
+            for enums in ["-fshort-enums", "-fno-short-enums"] {
+                let r = check(&build(cc, &["-Os", flag, enums], &option), &option);
+                assert_eq!(proved(&r), r.funcs.len(), "{} {flag} {enums}:\n{}", cc.0, describe(&r));
+            }
+        }
+        // A binary that records nothing, built with a limit of 2.
+        let image = build(cc, &["-Os", "-g0", "-fpack-struct=2"], &option);
+        // Read without the option (nothing says it was given): a difference, as before.
+        let r = check(&image, &option);
+        assert!(differ(&r) > 20, "{}: without the option\n{}", cc.0, describe(&r));
+        // Read with it, by the compiler that built it: proved.
+        let r = check_told(&image, &option, &["-Os", "-fpack-struct=2"], Some(name)).expect("parse C");
+        assert_eq!(proved(&r), r.funcs.len(), "{}:\n{}", cc.0, describe(&r));
+        // Mutants: another limit, the option without a value, and the other compiler's
+        // reading of the same option.
+        for wrong in ["-fpack-struct=1", "-fpack-struct=4", "-fpack-struct"] {
+            let r = check_told(&image, &option, &["-Os", wrong], Some(name)).expect("parse C");
+            assert!(
+                differ(&r) > 5,
+                "{} {wrong}: {} differ\n{}",
+                cc.0,
+                differ(&r),
+                describe(&r)
+            );
+        }
+        let r = check_told(&image, &option, &["-Os", "-fpack-struct=2"], Some(other)).expect("parse C");
+        assert!(differ(&r) > 0, "{} read as {other}\n{}", cc.0, describe(&r));
+        // The compiler not known (what the image names as a whole does not say which built
+        // the unit): the two differ, so the unit is refused.
+        let e = parse_told(&image, &option, &["-Os", "-fpack-struct=2"])
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(e.contains("-fpack-struct") && e.contains("--compiler"), "{e}");
+        // More than one option of the family, or a value GCC rejects: refused.
+        for options in [
+            &["-fpack-struct=2", "-fpack-struct"][..],
+            &["-fpack-struct", "-fno-pack-struct"],
+            &["-fpack-struct=3"],
+        ] {
+            let e = match check_told(&image, &option, options, Some(name)) {
+                Err(e) => e,
+                Ok(r) => panic!("{options:?} read:\n{}", describe(&r)),
+            };
+            assert!(e.contains("-fpack-struct"), "{options:?}: {e}");
+        }
+    }
+}
+
+/// The units of `src` read as built with the command line `options`, no compiler named.
+fn parse_told(image: &Image, src: &Path, options: &[&str]) -> Result<cverif::c::ast::Program, String> {
+    let mut copts = cverif::c::Options::for_image(image);
+    copts.command_line = Some(options.iter().map(|o| o.to_string()).collect());
+    cverif::c::parse_files(&[src.to_path_buf()], &copts).map_err(|e| format!("{e:?}"))
 }

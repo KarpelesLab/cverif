@@ -186,6 +186,13 @@ pub struct Flags {
     pub no_builtin: bool,
     /// The functions `-fno-builtin-NAME` names (nothing undoes one).
     pub no_builtins: Vec<String>,
+    /// `-fpack-struct` (`Some(0)`) or `-fpack-struct=N` (`Some(N)`, N one of 1, 2, 4, 8 and
+    /// 16), where it is the only option of that family; None without one.
+    pub pack_struct: Option<u32>,
+    /// Options of the `-fpack-struct` family that are not read: more than one of them (GCC
+    /// and clang combine them differently), `-fno-pack-struct`, or a value that is none of
+    /// those.
+    pub pack_struct_unread: bool,
 }
 
 impl Flags {
@@ -248,8 +255,17 @@ impl Flags {
                 "-O" | "-O1" | "-Og" => f.opt_level = 1,
                 "-O2" | "-Os" | "-Oz" => f.opt_level = 2,
                 "-O3" => f.opt_level = 3,
+                // (`-fno-pack-struct` before any of them undoes nothing.)
+                "-fno-pack-struct" => f.pack_struct_unread |= f.pack_struct.is_some(),
+                "-fpack-struct" => {
+                    f.pack_struct_unread |= f.pack_struct.is_some();
+                    f.pack_struct = Some(0);
+                }
                 _ => {
-                    if let Some(n) = a
+                    if let Some(n) = a.strip_prefix("-fpack-struct=") {
+                        f.pack_struct_unread |= f.pack_struct.is_some() || !matches!(n, "1" | "2" | "4" | "8" | "16");
+                        f.pack_struct = Some(n.parse().unwrap_or(0));
+                    } else if let Some(n) = a
                         .strip_prefix("-O")
                         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
                     {

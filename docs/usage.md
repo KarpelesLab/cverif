@@ -145,6 +145,10 @@ optimisation (`__OPTIMIZE__`, `__OPTIMIZE_SIZE__`, `__NO_INLINE__`), `-ffreestan
 (`__PIC__`, `__PIE__`), as the compiler defines them (an option the records do not name
 has the compiler's default), so a library built `-std=c99` and the rest built
 `-std=gnu11` are each read as they were compiled.
+A unit's `-fpack-struct` or `-fpack-struct=N` is read the same way (or from `--options` or
+a compilation database, with `--compiler` where the image does not record which compiler
+built the unit): its structures are laid out as that compiler lays them out under the
+option (see [limits.md](limits.md)).
 
 **Options the image does not record.** Where nothing records a unit's options (no `-g`;
 clang, which records them only with `-grecord-command-line`; a source file whose

@@ -2581,7 +2581,7 @@ impl Preprocessor {
     /// The token that stands for `#pragma pack` followed by `args` (or `_Pragma("pack...")`)
     /// in what the parser reads, made from `like`: an identifier no source can spell,
     /// [`PRAGMA_PACK`] followed by `set N`, `push ID N` or `pop ID` (`-` for an identifier or
-    /// a number the pragma does not give, `set 0` for `#pragma pack()`).
+    /// a number the pragma does not give, `set -` for `#pragma pack()`).
     ///
     /// Only the forms GCC and clang read alike are taken (measured, GCC 16.2 and clang 22
     /// for ARM): `()`, `(N)`, `(push)`, `(push, N)`, `(push, id)`, `(push, id, N)`, `(pop)`
@@ -2640,7 +2640,7 @@ impl Preprocessor {
         let word = |t: &Token| t.ident().map(|i| i.to_string());
         let action = operands.first().and_then(|t| word(t));
         let text = match (action.as_deref(), &operands[..]) {
-            (_, []) => Some("set 0".to_string()),
+            (_, []) => Some("set -".to_string()),
             (None, [n]) => number(n).map(|n| format!("set {n}")),
             (Some("push"), [_]) => Some("push - -".to_string()),
             (Some("push"), [_, x]) => {

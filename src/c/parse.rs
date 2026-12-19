@@ -178,6 +178,8 @@ pub struct Parser<'a> {
     /// What the unit's `#pragma pack`s say (see `pack_pragmas`): from which token on the
     /// members of a structure are aligned to at most how many bytes (0: no limit).
     pack_marks: PackMarks,
+    /// What `-fpack-struct` among the unit's options makes of its structures.
+    pack_struct: PackStruct,
     /// The structures and unions laid out under such a limit (see `UnitDecls::packed`).
     packed_at: Vec<(usize, u32)>,
     /// What the unit's `#pragma GCC optimize`s ask of the stack protector (see
@@ -740,11 +742,13 @@ pub(crate) fn parse_unit_decls(
             msg: format!("stray '{}' in program", t.text()),
         });
     }
-    let (toks, pack_marks, optimize_marks) = pack_pragmas(toks)?;
+    let pack_struct = prog.pack_struct;
+    let (toks, pack_marks, optimize_marks) = pack_pragmas(toks, pack_struct)?;
     let mut p = Parser {
         prog,
         toks,
         pack_marks,
+        pack_struct,
         optimize_marks,
         packed_at: Vec::new(),
         pos: 0,
@@ -844,6 +848,39 @@ pub(crate) fn parse_unit_decls(
 /// many bytes (0: no limit), in the order of the tokens.
 type PackMarks = Vec<(usize, u32)>;
 
+/// How `-fpack-struct` or `-fpack-struct=N` among a unit's options makes its compiler lay
+/// out the structures and unions of the unit (measured, GCC 16.2 and clang 22 for ARM).
+/// The two differ, so the option is read only of a unit whose compiler is known (see
+/// `c::pack_struct`).
+///
+/// - clang, with N (`-fpack-struct` alone is `-fpack-struct=1`): as under `#pragma pack(N)`
+///   from the first line on, and wherever a pragma would lift the limit (`()`, `(0)`,
+///   `(push, 0)`, a `pop` back to the start) the limit is N again.
+/// - GCC, with N: likewise, but `(0)` and `(push, 0)` do lift the limit; and a zero-width
+///   bit-field, which `#pragma pack` leaves alone, is aligned to at most N bytes, whatever
+///   pragma is in force.
+/// - GCC, `-fpack-struct` alone: every structure and union is laid out as if it were
+///   declared `packed`, and `#pragma pack` is dropped (with a warning).  Enumerations are
+///   not changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PackStruct {
+    #[default]
+    No,
+    Clang(u32),
+    Gcc(u32),
+    GccAll,
+}
+
+impl PackStruct {
+    /// The limit in force where no pragma sets one.
+    fn base(self) -> u32 {
+        match self {
+            PackStruct::Clang(n) | PackStruct::Gcc(n) => n,
+            PackStruct::No | PackStruct::GccAll => 0,
+        }
+    }
+}
+
 /// From which token on (an index) GCC builds the functions declared there with which stack
 /// protector, where a `#pragma GCC optimize` decides it: None the one of the unit's options,
 /// `Some(Some(false))` none, `Some(Some(true))` one, `Some(None)` not known.
@@ -869,7 +906,7 @@ type OptimizeMarks = Vec<(usize, Option<Option<bool>>)>;
 /// nothing where none is; `(pop, id)` goes back to the one saved by the last `push` of that
 /// name, dropping those saved since.  Where no `push` has the name the two differ (GCC pops
 /// one, clang none): refused.
-fn pack_pragmas(toks: Vec<Token>) -> Result<(Vec<Token>, PackMarks, OptimizeMarks), CError> {
+fn pack_pragmas(toks: Vec<Token>, by_option: PackStruct) -> Result<(Vec<Token>, PackMarks, OptimizeMarks), CError> {
     let pragma = |t: &Token| match &t.tok {
         Tok::Ident(s) => s.strip_prefix(super::lex::PRAGMA_PACK).map(str::to_string),
         _ => None,
@@ -883,7 +920,15 @@ fn pack_pragmas(toks: Vec<Token>) -> Result<(Vec<Token>, PackMarks, OptimizeMark
     }
     let mut out = Vec::with_capacity(toks.len());
     let mut marks = Vec::new();
-    let mut limit = 0u32;
+    // (`-fpack-struct=N`: the limit where no pragma sets one, and with clang where one
+    // sets none.)
+    let base = by_option.base();
+    let lifted = if matches!(by_option, PackStruct::Clang(_)) {
+        base
+    } else {
+        0
+    };
+    let mut limit = base;
     let mut saved: Vec<(Option<String>, u32)> = Vec::new();
     let mut optimize_marks: OptimizeMarks = Vec::new();
     let mut protector: Option<Option<bool>> = None;
@@ -912,9 +957,9 @@ fn pack_pragmas(toks: Vec<Token>) -> Result<(Vec<Token>, PackMarks, OptimizeMark
         };
         let words: Vec<&str> = text.split(' ').collect();
         let name = |w: &str| (w != "-").then(|| w.to_string());
-        let number = |w: &str| w.parse::<u32>().ok();
+        let number = |w: &str| w.parse::<u32>().ok().map(|n| if n == 0 { lifted } else { n });
         match words[..] {
-            ["set", n] => limit = number(n).unwrap_or(0),
+            ["set", n] => limit = number(n).unwrap_or(base),
             ["push", id, n] => {
                 saved.push((name(id), limit));
                 limit = number(n).unwrap_or(limit);
@@ -940,6 +985,10 @@ fn pack_pragmas(toks: Vec<Token>) -> Result<(Vec<Token>, PackMarks, OptimizeMark
             }
         }
         marks.push((out.len(), limit));
+    }
+    // (GCC drops the pragmas under `-fpack-struct`.)
+    if by_option == PackStruct::GccAll {
+        marks.clear();
     }
     Ok((out, marks, optimize_marks))
 }
@@ -988,7 +1037,8 @@ impl<'a> Parser<'a> {
     /// token `pos` (0: none).
     fn pack_at(&self, pos: usize) -> u32 {
         let k = self.pack_marks.partition_point(|m| m.0 <= pos);
-        k.checked_sub(1).map_or(0, |k| self.pack_marks[k].1)
+        k.checked_sub(1)
+            .map_or(self.pack_struct.base(), |k| self.pack_marks[k].1)
     }
 
     /// The function `id` is declared here: where a `#pragma GCC optimize` in force names the
@@ -1984,6 +2034,13 @@ impl<'a> Parser<'a> {
         self.aligned = 0;
         self.may_alias_left();
         packed |= self.attrs()?;
+        // (GCC's `-fpack-struct`: every structure and union as if declared `packed`.)
+        packed |= self.pack_struct == PackStruct::GccAll;
+        // (GCC's `-fpack-struct=N`: a zero-width bit-field is aligned to at most N bytes.)
+        let zero_limit = match self.pack_struct {
+            PackStruct::Gcc(n) => n as u64 * 8,
+            _ => u64::MAX,
+        };
         if rec_may_alias + std::mem::take(&mut self.may_alias_pending) > 0 {
             self.prog.set_record_may_alias(idx);
         }
@@ -2003,7 +2060,7 @@ impl<'a> Parser<'a> {
                 let unit = self.prog.size_of(fty).unwrap_or(4) as u64 * 8;
                 let start = if is_union { 0 } else { bits };
                 let start = if w == 0 {
-                    start.next_multiple_of(unit)
+                    start.next_multiple_of(unit.min(zero_limit))
                 } else if !packed && pack == 0 && start / unit != (start + w as u64 - 1) / unit {
                     // The field would straddle a boundary of its declared type: start a new unit.
                     // (Not under `#pragma pack`, whatever its limit: bit-fields then follow
@@ -2016,10 +2073,13 @@ impl<'a> Parser<'a> {
                 // (Under `#pragma pack` at most the pragma's limit, but for a zero-width
                 // one, which the pragma leaves alone: it still starts a unit of its type
                 // and aligns the structure to it.)
-                if !packed && (name.is_some() || w == 0) {
+                // (A zero-width one does so in a `packed` structure too.)
+                if (!packed && name.is_some()) || w == 0 {
                     let natural = self.prog.align_of(fty);
                     align = align.max(if pack != 0 && w != 0 {
                         natural.min(pack)
+                    } else if w == 0 {
+                        (natural as u64).min(zero_limit / 8) as u32
                     } else {
                         natural
                     });

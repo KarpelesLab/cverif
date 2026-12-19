@@ -827,6 +827,10 @@ fn unsupported_options(t: &target::Target) -> Result<(), String> {
         // assumes of pointers formed by arithmetic, that they stay above the pointer they
         // were formed from and are not null, is not true of it.)
         "-fwrapv-pointer or -fno-strict-overflow (pointer arithmetic wraps around), which cverif does not model"
+    } else if f.pack_struct_unread {
+        // (GCC keeps `-fpack-struct` and `-fpack-struct=N` apart and obeys both, clang
+        // takes the last; clang takes a value GCC rejects.)
+        "more than one option of the -fpack-struct family, or -fpack-struct=N with N other than 1, 2, 4, 8 or 16, which cverif does not model"
     } else if f.keep_null_pointer_checks {
         // (An object may lie at address 0: what cverif assumes of a pointer that is
         // dereferenced, that it is not null, is not true of it.)
@@ -835,6 +839,29 @@ fn unsupported_options(t: &target::Target) -> Result<(), String> {
         return Ok(());
     };
     Err(format!("the unit was built with {what}"))
+}
+
+/// How the unit's `-fpack-struct` (among its options `t`: recorded, or given to cverif) lays
+/// out its structures: GCC and clang differ (see `parse::PackStruct`), so the compiler that
+/// built the unit must be known, by its own records or `--compiler` (`facts`); otherwise
+/// the unit is refused.  Without the option, or where the unit's options are not known,
+/// structures are laid out as the ABI says, as for `-fshort-wchar`.
+fn pack_struct(t: &target::Target, facts: &GccFacts) -> Result<parse::PackStruct, String> {
+    let Some(n) = t.flags.as_ref().and_then(|f| f.pack_struct) else {
+        return Ok(parse::PackStruct::No);
+    };
+    Ok(match (facts.gcc.is_some(), facts.clang, n) {
+        (true, _, 0) => parse::PackStruct::GccAll,
+        (true, _, n) => parse::PackStruct::Gcc(n),
+        (_, true, n) => parse::PackStruct::Clang(n.max(1)),
+        _ => {
+            return Err(
+                "the unit was built with -fpack-struct, which GCC and clang read differently, and the \
+                        compiler that built it is not known: name it with --compiler"
+                    .to_string(),
+            );
+        }
+    })
 }
 
 /// Parse one translation unit given as text (`name` is what messages call it).
@@ -846,6 +873,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
     // (No compile unit is known to be this text's: only what cverif was told.)
     let facts = gcc_facts(Path::new(name), None, None, opts);
     unsupported_options(&target)?;
+    let packing = pack_struct(&target, &facts)?;
     let preprocess = |_: usize, atoms: &lex::Atoms, flips: lex::Dep| -> Result<Pre, Fail> {
         let mut pp = lex::Preprocessor::new(Vec::new(), &facts.predefines(&target), &[]).map_err(|e| Fail {
             at: None,
@@ -875,6 +903,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
             toks,
             files: pp.files.clone(),
             auto_fill: None,
+            pack_struct: packing,
             contract,
             atoms: pp.atoms().clone(),
             name_dep: pp.name_deps().clone(),
@@ -897,6 +926,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         prog.vector_calls = opts.target.vector_calls;
         let mut externs = parse::Externs::default();
         prog.signed_char = pre.sem.signed_char;
+        prog.pack_struct = pre.pack_struct;
         prog.files = pre.files.iter().map(|f| f.display().to_string()).collect();
         let decls = parse::parse_unit_decls(&mut prog, &mut externs, pre.toks.clone(), None)
             .map_err(|e| vec![(Some(0), fmt_err(&pre.files, &e))])?;
@@ -1013,6 +1043,7 @@ fn parse_units_collect(
             infeasible: None,
         };
         unsupported_options(&target).map_err(|e| fail(Some(index), e))?;
+        let packing = pack_struct(&target, &facts).map_err(|e| fail(Some(index), e))?;
         // What the compiler stores in locals declared without an initialiser: the unit's
         // own command line, else cverif's option, else the unit's records.
         let auto_init = (unit.auto_var_init.as_ref())
@@ -1071,6 +1102,7 @@ fn parse_units_collect(
             toks,
             files: pp.files.clone(),
             auto_fill,
+            pack_struct: packing,
             contract,
             sem: semantics(&target, &recorded, &facts),
             atoms: pp.atoms().clone(),
@@ -1311,6 +1343,7 @@ fn with_readings(
         let mut p = ast::Program::new();
         let mut externs = parse::Externs::default();
         p.signed_char = pre.sem.signed_char;
+        p.pack_struct = pre.pack_struct;
         let d = parse::parse_unit_decls(&mut p, &mut externs, pre.toks.clone(), pre.auto_fill)
             .map_err(|e| fmt_err(&pre.files, &e))?;
         Ok((d, p))
@@ -1431,6 +1464,8 @@ struct Pre {
     toks: Vec<lex::Token>,
     files: Vec<PathBuf>,
     auto_fill: Option<(u8, bool)>,
+    /// What `-fpack-struct` among the unit's options makes of its structures.
+    pack_struct: parse::PackStruct,
     /// Whether the unit's floating-point expressions may be contracted, where something
     /// says (see `given_contract`).
     contract: Option<FpContract>,
@@ -1461,6 +1496,7 @@ impl Pre {
             rust: Some(src),
             toks: Vec::new(),
             auto_fill: None,
+            pack_struct: parse::PackStruct::No,
             contract: Some(FpContract::Off),
             sem: Semantics {
                 wrapv: Some(true),
@@ -1574,6 +1610,7 @@ fn assemble(
                 })
                 .collect();
             prog.signed_char = sem.signed_char;
+            prog.pack_struct = pre.pack_struct;
             parse::parse_unit_decls(&mut prog, &mut externs, toks, auto_fill).map_err(|mut e| {
                 // (Back to the unit's own numbering, for its file table.)
                 e.loc.file = ids.iter().position(|i| *i == e.loc.file).unwrap_or(0) as u16;

@@ -990,6 +990,9 @@ pub struct Program {
     /// the ARM ABI's, unsigned.  Plain `char` is then `signed char` (`SCHAR`) or `unsigned
     /// char` (`UCHAR`): the same representation, value and conversions (C11 6.2.5p15).
     pub(crate) signed_char: bool,
+    /// How `-fpack-struct` makes the compiler of the unit being parsed lay out its
+    /// structures (see `parse::PackStruct`).
+    pub(crate) pack_struct: super::parse::PackStruct,
     /// For each function / global, the translation unit that first declared it.  For objects
     /// with internal linkage this is the unit that owns them.
     pub func_unit: Vec<u16>,

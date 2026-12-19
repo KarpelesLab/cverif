@@ -399,8 +399,24 @@ types, calling conventions, overflow assumptions and source constructs.
   written in decimal, and a pragma among the members of a structure that changes
   the limit (GCC takes the limit at the `}`, clang the one at the `{`). A pragma
   in a group that only an answer the compiler knows decides makes everything
-  after it depend on that answer (`not_sure`). `-fpack-struct` is not read: a
-  build with it differs from its source as read.
+  after it depend on that answer (`not_sure`).
+- `-fpack-struct` and `-fpack-struct=N` (N one of 1, 2, 4, 8, 16) are read where the
+  unit's options are known (its debug records, a compilation database, `--options`) and
+  so is the compiler that built it (its debug records, or `--compiler`), because GCC and
+  clang read the option differently (measured, GCC 16.2 and clang 22 for ARM). clang:
+  as `#pragma pack(N)` from the first line on (`-fpack-struct` alone is N = 1), N being
+  the limit again wherever a pragma would lift it (`()`, `(0)`, a `pop`). GCC with N: the
+  same, but `#pragma pack(0)` and `(push, 0)` do lift the limit, and a zero-width
+  bit-field, which `#pragma pack` leaves alone, is aligned to at most N bytes. GCC with
+  `-fpack-struct` alone: every structure and union is laid out as if declared `packed`,
+  and `#pragma pack` is dropped. Enumerations are not changed. Refused (the unit is not
+  read): the option in a unit whose compiler is not known, more than one option of the
+  family (`-fpack-struct=2 -fpack-struct`, `-fno-pack-struct` after one: the compilers
+  combine them differently), and any other N. Where a unit's options are not known,
+  its structures are laid out without the option, as the ABI says (the same as for
+  `-fshort-wchar`, which the build attributes record, while nothing in the image records
+  this one): a build with it then differs from its source as read, and the option is
+  given with `--options` (and `--compiler`).
 - Constant time: see [below](#limits-of-the-constant-time-claim).
 
 ## Limits of the comparison
