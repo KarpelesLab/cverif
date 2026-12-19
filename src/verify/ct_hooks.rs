@@ -2682,19 +2682,11 @@ fn ct_pass(
         // A check that `--timeout` leaves no time to start says nothing: it
         // must not replace a result (#181).
         // (The other functions make room for these checks: see `Spare`.)
-        struct Done<'a>(Option<&'a super::Spare>);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                if let Some(s) = self.0 {
-                    s.done();
-                }
-            }
-        }
         if let Some(s) = &opts.spare {
             s.begin(jobs.len());
         }
         let results = run_jobs(&idx, opts.jobs, |i| {
-            let _done = Done(opts.spare.as_deref());
+            let _check = opts.spare.as_deref().map(super::Spare::check);
             let (fid, at) = jobs[i as usize];
             if out_of_time(made) {
                 return None;

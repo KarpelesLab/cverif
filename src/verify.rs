@@ -144,8 +144,11 @@ pub struct Options {
 /// before every other function.  They do not always keep every worker busy: a round of
 /// checks ends with its slowest one.  This counts the checks of the first part that are
 /// waiting or in progress, and lets the other functions be started on the workers they
-/// leave idle.  A check of the first part never waits for a worker: when a round begins,
-/// the functions already started go on, so that for a time more threads run than `-j`.
+/// leave idle.  Never more than `-j` functions are verified at once (what a function needs
+/// of memory is not known before it is tried, and a run is given as many threads as its
+/// memory allows: issue #191).  So that a round of checks need not wait for the functions
+/// already started, those take at most half of the workers while the first part runs, and
+/// the checks have the others.
 #[derive(Debug)]
 pub(crate) struct Spare {
     threads: usize,
@@ -159,8 +162,22 @@ struct SpareState {
     first: bool,
     /// Checks of the first part's current round not finished yet.
     pending: usize,
+    /// Of those, the ones in progress.
+    checks: usize,
     /// Other functions in progress.
     running: usize,
+}
+
+/// A check of the first part in progress (see `Spare::check`).
+pub(crate) struct Check<'a>(&'a Spare);
+
+impl Drop for Check<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.state();
+        s.pending = s.pending.saturating_sub(1);
+        s.checks -= 1;
+        self.0.changed.notify_all();
+    }
 }
 
 impl Spare {
@@ -170,6 +187,7 @@ impl Spare {
             state: std::sync::Mutex::new(SpareState {
                 first: true,
                 pending: 0,
+                checks: 0,
                 running: 0,
             }),
             changed: std::sync::Condvar::new(),
@@ -185,11 +203,15 @@ impl Spare {
         self.state().pending += checks;
     }
 
-    /// One of them is over.
-    pub(crate) fn done(&self) {
+    /// One of them starts, on a worker the other functions do not have (there is always
+    /// one: they take at most half), and is over when the value returned is dropped.
+    pub(crate) fn check(&self) -> Check<'_> {
         let mut s = self.state();
-        s.pending = s.pending.saturating_sub(1);
-        self.changed.notify_all();
+        while s.checks + s.running >= self.threads {
+            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        s.checks += 1;
+        Check(self)
     }
 
     /// The first part is over: every worker is for the other functions.
@@ -200,9 +222,14 @@ impl Spare {
     }
 
     /// Whether a worker is idle: the first part keeps one while it runs, for what it does
-    /// between its rounds, and one for each of its checks.
+    /// between its rounds, and one for each of its checks; and half of them in any case,
+    /// for the checks of its next round.
     fn idle(&self, s: &SpareState) -> bool {
-        s.running + if s.first { s.pending.max(1) } else { 0 } < self.threads
+        if s.first {
+            s.running + s.pending.max(1) < self.threads && s.running < self.threads / 2
+        } else {
+            s.running < self.threads
+        }
     }
 
     /// Wait for an idle worker, and take it.
@@ -19590,23 +19617,47 @@ mod tests {
             }
             n
         };
-        let spare = Spare::new(4);
-        // (Between its rounds the first part keeps one worker.)
-        assert_eq!(taken(&spare), 3);
-        spare.begin(2);
-        assert_eq!(taken(&spare), 2);
-        spare.done();
-        assert_eq!(taken(&spare), 3);
-        spare.done();
-        // A round of more checks than workers leaves none, until its last ones.
-        spare.begin(9);
-        assert_eq!(taken(&spare), 0);
-        for _ in 0..7 {
-            spare.done();
-        }
-        assert_eq!(taken(&spare), 2);
-        spare.release();
+        let spare = Spare::new(8);
+        // (Between its rounds the first part keeps half of the workers, for the checks of
+        // its next round: those never wait for a function already started.)
         assert_eq!(taken(&spare), 4);
+        spare.begin(6);
+        assert_eq!(taken(&spare), 2);
+        drop(spare.check());
+        assert_eq!(taken(&spare), 3);
+        drop(spare.check());
+        assert_eq!(taken(&spare), 4);
+        for _ in 0..4 {
+            drop(spare.check());
+        }
+        // A round of more checks than workers leaves none, until its last ones.
+        spare.begin(17);
+        assert_eq!(taken(&spare), 0);
+        for _ in 0..12 {
+            drop(spare.check());
+        }
+        assert_eq!(taken(&spare), 3);
+        for _ in 0..5 {
+            drop(spare.check());
+        }
+        // Never more at once than there are workers: with the other functions on half of
+        // them, the checks in progress are at most the other half.
+        for _ in 0..4 {
+            spare.take();
+        }
+        spare.begin(4);
+        let checks: Vec<_> = (0..4).map(|_| spare.check()).collect();
+        {
+            let s = spare.state();
+            assert_eq!(s.checks + s.running, 8);
+            assert!(!spare.idle(&s));
+        }
+        drop(checks);
+        for _ in 0..4 {
+            spare.put();
+        }
+        spare.release();
+        assert_eq!(taken(&spare), 8);
         // One thread: nothing else is started while the first part runs.
         let one = Spare::new(1);
         assert_eq!(taken(&one), 0);
