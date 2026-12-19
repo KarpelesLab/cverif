@@ -309,8 +309,13 @@ types, calling conventions, overflow assumptions and source constructs.
   calls to external functions returning a structure of floating-point members
   larger than four bytes under that convention. Floating-point exceptions (the cumulative
   flags, traps) and the `errno` of math functions are not modelled. Lazy
-  stacking of the floating-point context and FPCCR are out of scope. Contracted
-  `a * b + c` is a mismatch (build with `-ffp-contract=off`).
+  stacking of the floating-point context and FPCCR are out of scope. A
+  product fused with a sum (`a * b + c` as one `VFMA`) is proved where the
+  build allows contraction (within an expression with `-ffp-contract=on`,
+  across statements with GCC's `fast`) and is a mismatch elsewhere; with `fast`,
+  a product that is a constant on the path, or that reaches the sum through a
+  merged conditional or round a loop proved by induction, is not fused (see
+  [floating-point.md](floating-point.md)).
 - `<math.h>` functions other than `fabs`, `copysign`, `sqrt`, `fma`, `fmin`, `fmax`,
   `trunc`, `floor`, `ceil`, `round`, `rint` and `nearbyint` (and the
   classification macros `signbit`, `isinf`, `isnan`, `isfinite`) are ordinary

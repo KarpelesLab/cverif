@@ -725,6 +725,29 @@ fn split_sign(tm: &mut Terms, x: T) -> (T, bool) {
     }
 }
 
+/// `x` without its sign where it is visibly a negation, and whether it was one.
+pub(crate) fn unsigned(tm: &mut Terms, x: T) -> (T, bool) {
+    split_sign(tm, x)
+}
+
+/// What `r`, the value of an operation, is the rounded product of, where it is one: the
+/// value without its sign and two operands whose rounded product that is exactly.  A
+/// multiplication is one, a division by a power of two (`fdiv` multiplies by the
+/// reciprocal) and the sum `x + x`, the product by two (what `fmul` makes of it).  None
+/// for anything else (a constant, a single operand: a product by one).
+pub(crate) fn as_product(tm: &mut Terms, r: T) -> Option<(T, (T, T))> {
+    let (r, _) = split_sign(tm, r);
+    match *tm.node(r) {
+        Node::Fp(FpOp::Mul, x, y) => Some((r, (x, y))),
+        Node::Fp(FpOp::Add, x, y) if x == y => {
+            let f = fmt_of(tm, r);
+            let two = tm.konst(f.width(), f.one() + (1 << f.mbits));
+            Some((r, (x, two)))
+        }
+        _ => None,
+    }
+}
+
 fn node(tm: &mut Terms, op: FpOp, a: T, b: T, w: u8) -> T {
     if let (Some(x), Some(y)) = (tm.as_const(a), tm.as_const(b)) {
         // Conversions to an integer are only folded where C defines them.

@@ -135,8 +135,8 @@ pub enum FpContract {
     Off,
     /// Within an expression (`on`, clang's default).
     On,
-    /// Also across statements (`fast`, GCC's default in the GNU modes).  cverif accepts
-    /// contraction within an expression only, as for `On`.
+    /// Also across statements (`fast`, GCC's default in the GNU modes): any product that
+    /// flows into a sum or difference, through a variable or an inlined function.
     Fast,
 }
 
@@ -442,6 +442,16 @@ fn given_facts(t: &mut target::Target, cl: &[String]) {
     }
 }
 
+/// What a unit is read as built with where nothing says whether its expressions may be
+/// contracted (a proof that fused a product there is verified again with contraction off):
+/// any product fused with any sum it flows into (`fast`, GCC's default in the GNU modes),
+/// but in a unit clang built within one expression only (`on`, clang's default, which never
+/// fuses a product computed in another statement or in an inlined function: such a fusion
+/// stays a difference there).
+fn guessed_contract(facts: &GccFacts) -> FpContract {
+    if facts.clang { FpContract::On } else { FpContract::Fast }
+}
+
 /// Explicit floating-point contraction settings, in order of precedence.
 /// Otherwise try the unit's GCC default after checking for function-specific
 /// options. If that is unknown, a proof relying on contraction is checked
@@ -527,6 +537,9 @@ pub(crate) struct GccFacts {
     pub aliasing: Option<FactSource>,
     /// Default contraction mode when the compiler and dialect are known (#154).
     pub default_contract: Option<FpContract>,
+    /// The unit's compiler is clang, which contracts within an expression unless told
+    /// otherwise (see `guessed_contract`).
+    pub clang: bool,
     /// GCC 12 and later define `__FILE_NAME__` (the base name of the file being
     /// preprocessed, as a string literal): `defined(__FILE_NAME__)` is 1 unless the source
     /// or `-U` undefines it, rather than not_sure.
@@ -578,6 +591,7 @@ fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &
             (r, FactSource::Recorded)
         }
     };
+    facts.clang = matches!(compiler, target::Compiler::Clang(..));
     let target::Compiler::Gcc(major, ..) = compiler else {
         return facts;
     };
@@ -844,7 +858,8 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         let decls = parse::parse_unit_decls(&mut prog, &mut externs, pre.toks.clone(), None)
             .map_err(|e| vec![(Some(0), fmt_err(&pre.files, &e))])?;
         prog.units.push(name.to_string());
-        prog.unit_fp_contract.push(pre.contract.unwrap_or(FpContract::Fast));
+        prog.unit_fp_contract
+            .push(pre.contract.unwrap_or(guessed_contract(&pre.facts)));
         prog.unit_fp_contract_guessed.push(pre.contract.is_none());
         prog.unit_wrapv.push(pre.sem.wrapv);
         prog.unit_ssp.push(pre.sem.ssp);
@@ -1525,7 +1540,8 @@ fn assemble(
         // Everything created while parsing this file belongs to its translation unit.
         let unit = prog.units.len() as u16;
         prog.units.push(path.display().to_string());
-        prog.unit_fp_contract.push(contract.unwrap_or(FpContract::Fast));
+        prog.unit_fp_contract
+            .push(contract.unwrap_or(guessed_contract(&pre.facts)));
         prog.unit_fp_contract_guessed.push(contract.is_none());
         prog.unit_wrapv.push(sem.wrapv);
         prog.unit_ssp.push(sem.ssp);

@@ -414,6 +414,22 @@ thread_local! {
 
 /// Signed overflow wraps around, as under `-fwrapv` (see `CExec::no_overflow`).
 pub(crate) const STRICT_WRAP: u8 = 1;
+/// A value that is a rounded product: the value without its sign, and operands whose
+/// product it is (see `CExec::note_product`).
+type Product = (T, (T, T));
+
+/// A sum or difference the build lets the compiler contract (see `CExec::contraction`).
+#[derive(Clone, Copy)]
+struct Fusable {
+    /// The left operand is, as written, a product of the sum's type; the right one.
+    left: bool,
+    right: bool,
+    /// Any operand whose value is a product may be fused (`-ffp-contract=fast`).
+    by_value: bool,
+    /// Nothing records that the unit's build allows contraction.
+    guessed: bool,
+}
+
 /// Floating-point expressions are not contracted, as under `-ffp-contract=off` (see
 /// `CExec::contraction`).
 pub(crate) const STRICT_NO_CONTRACT: u8 = 2;
@@ -5512,6 +5528,9 @@ pub struct CExec<'a> {
     /// The pointer `pointer` evaluates next is formed as a value (`&a[i]`, `p + i`), not
     /// only dereferenced: see the count with a sign in `pointer`.  Taken by `pointer`.
     forming: bool,
+    /// The floating-point product or quotient evaluated last, where it is a product of
+    /// its own operands: its value without the sign and the operands (see `note_product`).
+    last_product: Option<Product>,
     /// The pointer `pointer` evaluates next is the operand of a `*` whose lvalue is accessed
     /// (not under `&`): a subscript of an inner array stays within it (see
     /// `inner_array_size`).  Taken by `pointer`.
@@ -6360,6 +6379,7 @@ impl<'a> CExec<'a> {
             deref_roots: Vec::new(),
             ptr_root: None,
             forming: false,
+            last_product: None,
             subscript: false,
             access_root: None,
             noted: None,
@@ -9127,25 +9147,24 @@ impl<'a> CExec<'a> {
                 Ok(self.bool_to_int(ctx, z))
             }
             EK::Bin(op, a, b) => {
-                let fuse = self.contraction(ctx, e);
-                let (fuse_a, fuse_b) = (fuse == Some(false), fuse == Some(true));
+                let site = self.contraction(e);
                 let t0 = self.activity();
                 let kind = crate::sym::ORDER_OPERANDS;
                 let (other, at) = ctx.order_point(kind, e as *const Expr as usize);
                 let first = self.events.len();
                 let split;
                 let ((va, pa), (vb, pb)) = if other {
-                    let vb = self.eval_part(ctx, b, fuse_b)?;
+                    let vb = self.eval_operand(ctx, b)?;
                     split = self.events.len();
                     let t1 = self.activity();
-                    let va = self.eval_part(ctx, a, fuse_a)?;
+                    let va = self.eval_operand(ctx, a)?;
                     self.note_order(ctx, (kind, at), t0, t1);
                     (va, vb)
                 } else {
-                    let va = self.eval_part(ctx, a, fuse_a)?;
+                    let va = self.eval_operand(ctx, a)?;
                     split = self.events.len();
                     let t1 = self.activity();
-                    let vb = self.eval_part(ctx, b, fuse_b)?;
+                    let vb = self.eval_operand(ctx, b)?;
                     self.note_order(ctx, (kind, at), t0, t1);
                     (va, vb)
                 };
@@ -9155,23 +9174,10 @@ impl<'a> CExec<'a> {
                 {
                     p.call_pair = Some(first);
                 }
-                // The product fused with the sum or difference: one rounding (C11 6.5p8).
-                // `x*y - c` is `x*y + (-c)` and `c - x*y` is `(-x)*y + c` exactly, negation
-                // being exact, as in the binary's VFNMS / VFMS.
-                if let Some((x, y)) = pa.or(pb) {
-                    let tm = &mut ctx.tm;
-                    return Ok(match (op, pa.is_some()) {
-                        (BinOp::Add, true) => crate::fp::fma(tm, x, y, vb),
-                        (BinOp::Add, false) => crate::fp::fma(tm, x, y, va),
-                        (_, true) => {
-                            let c = crate::fp::fneg(tm, vb);
-                            crate::fp::fma(tm, x, y, c)
-                        }
-                        (_, false) => {
-                            let nx = crate::fp::fneg(tm, x);
-                            crate::fp::fma(tm, nx, y, va)
-                        }
-                    });
+                if let Some(site) = site
+                    && let Some(v) = self.contract(ctx, *op, site, (va, pa), (vb, pb))
+                {
+                    return Ok(v);
                 }
                 if p.is_float(a.ty) || p.is_float(b.ty) {
                     if a.ty != b.ty && p.bits(a.ty) != p.bits(b.ty) {
@@ -9871,34 +9877,11 @@ impl<'a> CExec<'a> {
         }
     }
 
-    /// Under the contraction plan (`Ctx::contract`), which operand of `e` is a product to fuse
-    /// with it: `Some(false)` the left, `Some(true)` the right.
-    ///
-    /// C11 6.5p8: a floating expression may be contracted, evaluated as though it were an
-    /// atomic operation that omits the rounding errors of the source's operations; GCC and
-    /// clang then fuse `x * y + c` into a fused multiply-add, rounded once.  Contraction is
-    /// confined to one expression: the product must be an operand of the sum or difference
-    /// itself, of the same type, not a value stored in between (a statement boundary, which
-    /// GCC's `-ffp-contract=fast` crosses and cverif does not) nor one converted by a cast or
-    /// an assignment, which remove extra precision (6.3.1.8p2).  It is allowed where the unit
-    /// was built with contraction on (see `FpContract`).  The plan is one choice for every
-    /// such expression of the function, fixed before the paths are explored, so the proof
-    /// is one of a source the standard allows: a compiler's choice made where it compiles
-    /// the expression, as GCC (which fuses the first product of `a*b + c*d`) and clang do.
-    fn contraction(&mut self, ctx: &mut Ctx, e: &Expr) -> Option<bool> {
-        let EK::Bin(BinOp::Add | BinOp::Sub, a, b) = &e.kind else {
-            return None;
-        };
+    /// Whether the function being executed is in a unit whose build may contract
+    /// floating-point expressions, and how: the unit's mode (never `Off`), and whether
+    /// nothing records it (it is then a guess, see `verify::verify_function`).
+    fn contract_mode(&self) -> Option<(crate::c::FpContract, bool)> {
         let p = self.prog();
-        if !p.is_float(e.ty) {
-            return None;
-        }
-        let product =
-            |x: &Expr| matches!(x.kind, EK::Bin(BinOp::Mul, ..)) && p.is_float(x.ty) && p.bits(x.ty) == p.bits(e.ty);
-        let (left, right) = (product(a), product(b));
-        if !left && !right {
-            return None;
-        }
         let fid = self.frames.last()?.func;
         // A Rust body can implement a C prototype seen in an earlier unit.
         // Its ordinary arithmetic still has a rounding at each operator.
@@ -9913,59 +9896,203 @@ impl<'a> CExec<'a> {
         if mode == crate::c::FpContract::Off || (guessed && strictest(STRICT_NO_CONTRACT)) {
             return None;
         }
+        Some((mode, guessed))
+    }
+
+    /// Whether `e` is a sum or difference the build lets the compiler contract, and which
+    /// of its operands are, as written, products it may be fused with.
+    ///
+    /// C11 6.5p8: a floating expression may be contracted, evaluated as though it were an
+    /// atomic operation that omits the rounding errors of the source's operations; GCC and
+    /// clang then fuse `x * y + c` into a fused multiply-add, rounded once.  It is allowed
+    /// where the unit was built with contraction on (see `FpContract`), in two ways:
+    ///
+    /// - `-ffp-contract=on` (clang's default): within one expression.  The product must be
+    ///   an operand of the sum or difference itself, of the same type (negated or not), not
+    ///   a value stored in between nor one converted by a cast or an assignment, which
+    ///   remove extra precision (6.3.1.8p2).
+    /// - `-ffp-contract=fast` (GCC's default in the GNU modes): any product that flows into
+    ///   a sum or difference, whether it is written there, was assigned to a variable in an
+    ///   earlier statement, or is the result of a function the compiler inlined; negated
+    ///   too, a negation being exact.  GCC fuses a product all of whose uses are such sums
+    ///   in the same block, and leaves the others alone.  The values that are products are
+    ///   those the source computed as one on the path (`note_product`).
+    ///
+    /// Whether a product is fused is a choice made at each evaluation (`contract`).
+    fn contraction(&self, e: &Expr) -> Option<Fusable> {
+        let EK::Bin(BinOp::Add | BinOp::Sub, a, b) = &e.kind else {
+            return None;
+        };
+        let p = self.prog();
+        if !p.is_float(e.ty) {
+            return None;
+        }
+        // (A negation is exact: `-(x * y) + c` is one expression, the product `(-x) * y`
+        // fused.  A quotient is a product where the divisor is a power of two, see
+        // `fp::as_product`.)
+        fn product(x: &Expr) -> bool {
+            match &x.kind {
+                EK::Neg(y) => y.ty == x.ty && product(y),
+                EK::Bin(BinOp::Mul | BinOp::Div, ..) => true,
+                _ => false,
+            }
+        }
+        let same = |x: &Expr| product(x) && p.is_float(x.ty) && p.bits(x.ty) == p.bits(e.ty);
+        let (left, right) = (same(a), same(b));
+        let (mode, guessed) = self.contract_mode()?;
+        let by_value = mode == crate::c::FpContract::Fast;
+        (left || right || by_value).then_some(Fusable {
+            left,
+            right,
+            by_value,
+            guessed,
+        })
+    }
+
+    /// An operand of a binary operator: its value, and where its evaluation ended with a
+    /// product (the operand is one, or the negation of one), what `note_product` said of it.
+    fn eval_operand(&mut self, ctx: &mut Ctx, e: &Expr) -> R<(T, Option<Product>)> {
+        self.last_product = None;
+        let v = self.eval(ctx, e)?;
+        Ok((v, self.last_product.take()))
+    }
+
+    /// The value of the sum or difference `site` describes (operator `op`), of operands
+    /// `a` and `b` (each with the product its evaluation ended with), where the source
+    /// fuses a product with it; None where it fuses nothing.
+    ///
+    /// `x*y - c` is `x*y + (-c)` and `c - x*y` is `(-x)*y + c` exactly, negation being
+    /// exact, as in the binary's VFNMS / VFMS.  Under the plan with nothing fused
+    /// (`Ctx::contract`), this only records that there was something to fuse.  Otherwise the
+    /// choice is `Ctx::contract_point`'s: one of the results the compiler may produce.
+    fn contract(
+        &mut self,
+        ctx: &mut Ctx,
+        op: BinOp,
+        site: Fusable,
+        a: (T, Option<Product>),
+        b: (T, Option<Product>),
+    ) -> Option<T> {
+        let ((va, ha), (vb, hb)) = (a, b);
+        // The operands whose rounded product an operand is: one written there as a product
+        // (the product its evaluation ended with), or, with `-ffp-contract=fast`, a value
+        // the source computed as a product on the path.
+        let mut product = |v: T, written: Option<Product>| {
+            let (key, neg) = crate::fp::unsigned(&mut ctx.tm, v);
+            let (x, y) = match written {
+                Some((k, operands)) if k == key => operands,
+                _ if site.by_value => *ctx.products.get(&key)?,
+                _ => return None,
+            };
+            Some(if neg {
+                (crate::fp::fneg(&mut ctx.tm, x), y)
+            } else {
+                (x, y)
+            })
+        };
+        let (pa, pb) = (
+            product(va, ha.filter(|_| site.left)),
+            product(vb, hb.filter(|_| site.right)),
+        );
+        let (left, right) = (pa.is_some(), pb.is_some());
+        if !left && !right {
+            return None;
+        }
         ctx.contract_seen |= if left && right {
             crate::sym::CONTRACT_SEEN_ONE | crate::sym::CONTRACT_SEEN_TWO
         } else {
             crate::sym::CONTRACT_SEEN_ONE
         };
-        let fuse_right = match ctx.contract {
-            crate::sym::CONTRACT_LEFT => !left,
-            crate::sym::CONTRACT_RIGHT => right,
-            _ => return None,
+        if ctx.contract == crate::sym::CONTRACT_NONE {
+            return None;
+        }
+        let tm = &mut ctx.tm;
+        let fa = pa.map(|(x, y)| {
+            let c = if op == BinOp::Add { vb } else { crate::fp::fneg(tm, vb) };
+            crate::fp::fma(tm, x, y, c)
+        });
+        let fb = pb.map(|(x, y)| {
+            let x = if op == BinOp::Add { x } else { crate::fp::fneg(tm, x) };
+            crate::fp::fma(tm, x, y, va)
+        });
+        let plain = if op == BinOp::Add {
+            crate::fp::fadd(tm, va, vb)
+        } else {
+            crate::fp::fsub(tm, va, vb)
         };
-        if guessed {
+        let fused = match ctx.contract_point(plain, [fa, fb], ctx.contract == crate::sym::CONTRACT_RIGHT) {
+            1 => fa,
+            2 => fb,
+            _ => None,
+        }?;
+        if site.guessed {
             ctx.contract_guessed = true;
         }
-        Some(fuse_right)
+        Some(fused)
     }
 
-    /// An operand of a binary operator: its value, and where `fuse` asks for it (see
-    /// `contraction`), the operands of the product it is.
-    fn eval_part(&mut self, ctx: &mut Ctx, e: &Expr, fuse: bool) -> R<(T, Option<(T, T)>)> {
-        if !fuse {
-            return Ok((self.eval(ctx, e)?, None));
+    /// `r` is the value of the product, quotient, sum or difference (`op`) of `a` and `b`
+    /// the source just computed.  Where it is the rounded product of two operands of this
+    /// very operation (`a * b`; `a / b` with `b` a power of two, the product by its
+    /// reciprocal; `a + a`, the product by two: all exact, and GCC fuses those products as
+    /// well), that is remembered: for the sum the operation is an operand of
+    /// (`last_product`, a product or quotient only), and, where the unit's build lets the
+    /// compiler fuse a product with any sum it flows into (`-ffp-contract=fast`, see
+    /// `contraction`), for every later one of the path (`Ctx::products`).  A value that
+    /// merely equals an earlier product (`t * 1.0f`) is not one of this operation.
+    fn note_product(&mut self, ctx: &mut Ctx, op: BinOp, r: T, a: T, b: T) {
+        let written = matches!(op, BinOp::Mul | BinOp::Div);
+        if written {
+            self.last_product = None;
         }
-        let EK::Bin(BinOp::Mul, a, b) = &e.kind else {
-            unreachable!("only a product is fused")
+        let Some((mode, _)) = self.contract_mode() else {
+            return;
         };
-        // (Evaluated as `EK::Bin` evaluates the product.)
-        let t0 = self.activity();
-        let kind = crate::sym::ORDER_OPERANDS;
-        let (other, at) = ctx.order_point(kind, e as *const Expr as usize);
-        let (va, vb) = if other {
-            let vb = self.eval(ctx, b)?;
-            let t1 = self.activity();
-            let va = self.eval(ctx, a)?;
-            self.note_order(ctx, (kind, at), t0, t1);
-            (va, vb)
-        } else {
-            let va = self.eval(ctx, a)?;
-            let t1 = self.activity();
-            let vb = self.eval(ctx, b)?;
-            self.note_order(ctx, (kind, at), t0, t1);
-            (va, vb)
+        let tm = &mut ctx.tm;
+        // (A product of two values known on the path is a constant, which nothing tells
+        // from a constant written as one: it is a product for the sum it is written in
+        // only, where the binary may fuse it as it does on the paths where it is none.)
+        if op == BinOp::Mul && tm.as_const(a).is_some() && tm.as_const(b).is_some() {
+            let (key, neg) = crate::fp::unsigned(tm, r);
+            let a = if neg { crate::fp::fneg(tm, a) } else { a };
+            self.last_product = Some((key, (a, b)));
+            return;
+        }
+        let Some((key, (x, y))) = crate::fp::as_product(tm, r) else {
+            return;
         };
-        Ok((crate::fp::fmul(&mut ctx.tm, va, vb), Some((va, vb))))
+        let ((ua, _), (ub, _)) = (crate::fp::unsigned(tm, a), crate::fp::unsigned(tm, b));
+        let own = match op {
+            BinOp::Mul => (x, y) == (ua, ub) || (x, y) == (ub, ua),
+            BinOp::Div => (x == ua && tm.as_const(y).is_some()) || (y == ua && tm.as_const(x).is_some()),
+            _ => x == ua && x == ub,
+        };
+        if !own {
+            return;
+        }
+        if written {
+            self.last_product = Some((key, (x, y)));
+        }
+        if mode == crate::c::FpContract::Fast {
+            ctx.products.insert(key, (x, y));
+        }
     }
 
     fn float_binop(&mut self, ctx: &mut Ctx, e: &Expr, op: BinOp, a: T, b: T) -> R<T> {
         use crate::fp;
+        let r = match op {
+            BinOp::Add => Some(fp::fadd(&mut ctx.tm, a, b)),
+            BinOp::Sub => Some(fp::fsub(&mut ctx.tm, a, b)),
+            BinOp::Mul => Some(fp::fmul(&mut ctx.tm, a, b)),
+            BinOp::Div => Some(fp::fdiv(&mut ctx.tm, a, b)),
+            _ => None,
+        };
+        if let Some(r) = r {
+            self.note_product(ctx, op, r, a, b);
+            return Ok(r);
+        }
         let tm = &mut ctx.tm;
         let c = match op {
-            BinOp::Add => return Ok(fp::fadd(tm, a, b)),
-            BinOp::Sub => return Ok(fp::fsub(tm, a, b)),
-            BinOp::Mul => return Ok(fp::fmul(tm, a, b)),
-            BinOp::Div => return Ok(fp::fdiv(tm, a, b)),
             BinOp::Eq => fp::eq(tm, a, b),
             BinOp::Ne => {
                 let c = fp::eq(tm, a, b);

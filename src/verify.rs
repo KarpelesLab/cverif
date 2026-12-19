@@ -10401,14 +10401,17 @@ fn realigns(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Option<u8> {
 }
 
 /// Verify a function; where the source run as written (every product rounded on its own)
-/// differs from the binary and the source has expressions the build lets the compiler
-/// contract (C11 6.5p8), run it again with the products fused (see `CExec::contraction`):
-/// first the left one of two, then the right one.  The compiler chose; a binary that is the
-/// source under one such choice is the source.  (Also where the prover could not decide: a
-/// product by 2 fused with a sum is the sum of two sums but for overflow, where both are
-/// infinite, which the prover cannot see through functions it knows nothing about.)  As for
-/// the orders of evaluation, a difference is one under every plan, and a plan under which
-/// nothing could be decided leaves the question open.
+/// differs from the binary and the source has sums the build lets the compiler contract
+/// (C11 6.5p8; with `-ffp-contract=fast`, any product that flows into a sum), run it again
+/// with products fused (see `CExec::contraction`).  Each sum of each path is then read with a
+/// product fused or with none (`Ctx::contract_point`): with the product the plan names (the
+/// left one of two, then the right one) unless the machine code was seen to compute another
+/// of the sum's values, and with another one where the path fails (`Ctx::flip_contract`).
+/// The compiler chose; a binary that is the source under such choices is the source.  (Also
+/// where the prover could not decide: a product by 2 fused with a sum is the sum of two sums
+/// but for overflow, where both are infinite, which the prover cannot see through functions
+/// it knows nothing about.)  As for the orders of evaluation, a difference is one under
+/// every plan, and a plan under which nothing could be decided leaves the question open.
 fn verify_contracted(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let outer = CONTRACT_SEEN.with(|m| m.replace(0));
 
@@ -12437,6 +12440,14 @@ fn verify_attempt(
             // `Ctx::flip_order`). A different callee usually calls for following its
             // body. If the binary calls the other operand first, try that exact
             // order before expanding either callee (#150).
+            // Likewise where the source fused a product the binary did not, or the reverse, in
+            // a unit whose build leaves that to the compiler (see `Ctx::flip_contract`).
+            if matches!(res, Err(Stop::Mismatch(..) | Stop::Inconclusive(..))) && ctx.flip_contract() {
+                if std::env::var_os("CVERIF_DEBUG").is_some() {
+                    eprintln!("contraction changed after {:?}", res.as_ref().err());
+                }
+                continue;
+            }
             if let Err(Stop::Mismatch(why, _)) = &res
                 && if why.starts_with("binary calls") {
                     job.swapped.get().is_some_and(|k| ctx.flip_calls(k))

@@ -286,8 +286,8 @@ pub const ORDER_ASSIGN: u8 = 1;
 pub const ORDER_OPERANDS: u8 = 2;
 
 /// Contraction plans (see `Ctx::contract`): nothing is fused (the source as written, two
-/// roundings); a product operand is fused, the left one where both operands are products;
-/// likewise, the right one.
+/// roundings); products are fused, sum by sum (`Ctx::contract_point`), the left one where
+/// both operands are products and nothing says which; likewise, the right one.
 pub const CONTRACT_NONE: u8 = 0;
 pub const CONTRACT_LEFT: u8 = 1;
 pub const CONTRACT_RIGHT: u8 = 2;
@@ -304,6 +304,24 @@ pub const ORDER_SPLIT: u8 = 16;
 
 /// Most order points turned round one by one per function (see `Ctx::flip_order`).
 const ORDER_FLIPS: usize = 4;
+
+/// How often the choice made at contraction points is changed in one exploration (see
+/// `Ctx::flip_contract`).
+const CONTRACT_FLIPS: usize = 256;
+/// How many of those may be to a value the machine code was not seen to compute.
+const CONTRACT_GUESSES: usize = 12;
+
+/// A point of a path where the build lets the compiler fuse a product with the sum or
+/// difference it flows into (see `Ctx::contract_point`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContractPoint {
+    /// Branch decisions made before it.
+    pos: usize,
+    /// What the source did there: 0 nothing fused, 1 the left operand, 2 the right one.
+    choice: u8,
+    /// The value with nothing fused, with the left operand fused, with the right one.
+    values: [Option<T>; 3],
+}
 
 /// A point of a path where the order of evaluation is open (see `Ctx::order_point`).
 #[derive(Clone, Copy, Debug)]
@@ -574,6 +592,25 @@ pub struct Ctx {
     /// A product was fused under the plan in a unit where nothing records whether
     /// contraction is allowed (see `c::exec::CExec::contraction`).
     pub(crate) contract_guessed: bool,
+    /// Values of the current path that are products the source computed where the build
+    /// allows contraction of any product with any sum it flows into (`-ffp-contract=fast`):
+    /// the value, without its sign, and operands whose rounded product it is (see
+    /// `c::exec::CExec::note_product`).
+    pub(crate) products: FxHashMap<T, (T, T)>,
+    /// The sums, differences and fused multiply-adds the machine code computed, on any path
+    /// so far: what the choice at a contraction point is made from (`contract_point`).
+    pub(crate) machine_sums: FxHashSet<T>,
+    /// The contraction points of the current path, in the order they were evaluated.
+    pub(crate) contract_trail: Vec<ContractPoint>,
+    /// The choice made at each contraction point: by (the segment's start, see
+    /// `order_scope`; the branch decisions made before the point; its place among the
+    /// contraction points of the path).
+    pub(crate) contract_choices: HashMap<(u64, Vec<bool>, u32), u8>,
+    /// The choices already made at each point since the choices before it were (a bit
+    /// each), and how often a choice was changed (`flip_contract`).
+    contract_tried: HashMap<(u64, Vec<bool>, u32), u8>,
+    contract_flips: usize,
+    contract_guesses: usize,
     /// A condition was assumed because of the types of the accesses (strict aliasing) in a
     /// program some of whose units' options are not recorded (see
     /// `c::exec::CExec::typed_rule`).
@@ -756,6 +793,13 @@ impl Ctx {
             contract_seen: 0,
             contract_used: None,
             contract_guessed: false,
+            products: Default::default(),
+            machine_sums: Default::default(),
+            contract_trail: Vec::new(),
+            contract_choices: HashMap::new(),
+            contract_tried: HashMap::new(),
+            contract_flips: 0,
+            contract_guesses: 0,
             aliasing_guessed: false,
             output_rewritten: false,
             output_guessed: false,
@@ -1036,6 +1080,8 @@ impl Ctx {
         self.guards.clear();
         self.arms.clear();
         self.order_trail.clear();
+        self.contract_trail.clear();
+        self.products.clear();
         self.order_scope = 0;
         self.free.clear();
         self.goals_at = None;
@@ -1081,6 +1127,119 @@ impl Ctx {
             call_pair: None,
         });
         (other ^ flipped, n)
+    }
+
+    /// A point of the path where the build lets the compiler fuse a product with the sum or
+    /// difference it is an operand of, or not (see `c::exec::CExec::contraction`): `plain`
+    /// is the value with nothing fused, `fused` the value with the left operand fused and
+    /// with the right one, where that operand is a product.  What the source does there: 0
+    /// nothing is fused, 1 the left operand, 2 the right one.
+    ///
+    /// The compiler chose at each such evaluation, and a binary that behaves as the source
+    /// does with *some* choice at each is correct.  As for the orders of evaluation
+    /// (`order_point`), the choice is a function of what the execution did before the
+    /// point: of the branch decisions made before it and of its place among the contraction
+    /// points of the path, so the paths explored are those of one source whose choices are
+    /// fixed, and every input takes one of them.  The first time a point is reached the
+    /// choice is the plan's (a product fused, the right one under `right` where both are),
+    /// unless the machine code was seen (on a path explored before) to compute one of the
+    /// other values and not that one; it is then kept, and changes only in `flip_contract`.
+    /// Which choice is made only decides which of the sources the build allows is compared:
+    /// what the machine code did is a hint, never a reason to accept anything.
+    pub(crate) fn contract_point(&mut self, plain: T, fused: [Option<T>; 2], right: bool) -> u8 {
+        let n = self.contract_trail.len() as u32;
+        let pos = self.pos.min(self.decisions.len());
+        let key = (self.order_scope, self.decisions[..pos].to_vec(), n);
+        let values = [Some(plain), fused[0], fused[1]];
+        let plan = match (fused, right) {
+            ([Some(_), None], _) | ([Some(_), Some(_)], false) => 1,
+            ([None, Some(_)], _) | ([Some(_), Some(_)], true) => 2,
+            ([None, None], _) => 0,
+        };
+        let choice = match self.contract_choices.get(&key) {
+            Some(&c) if values[c as usize].is_some() => c,
+            // (The point is no longer the one the choice was made at: an order of
+            // evaluation was turned round before it.)
+            Some(_) => plan,
+            None => {
+                let seen = self.contract_seen_by_machine(&values);
+                let c = if seen & (1 << plan) != 0 || seen == 0 {
+                    plan
+                } else {
+                    seen.trailing_zeros() as u8
+                };
+                self.contract_choices.insert(key.clone(), c);
+                *self.contract_tried.entry(key).or_insert(0) |= 1 << c;
+                c
+            }
+        };
+        self.contract_trail.push(ContractPoint { pos, choice, values });
+        choice
+    }
+
+    /// Which of the values of a contraction point the machine code computed: a bit each.
+    fn contract_seen_by_machine(&self, values: &[Option<T>; 3]) -> u8 {
+        (0..3u8)
+            .filter(|&c| values[c as usize].is_some_and(|t| self.machine_sums.contains(&t)))
+            .fold(0, |m, c| m | 1 << c)
+    }
+
+    /// The path failed: change the choice at the last contraction point of the path where
+    /// the machine code is now known to have computed another of the point's values, one
+    /// not tried there yet, and go back to the branch decisions made before the point, so
+    /// that every path through it is explored again with the new choice (the next path is
+    /// the first of them).  The choices at the points after it are made anew.  Where there
+    /// is no such point, the last one whose value the machine code was not seen to compute
+    /// is given another value not tried yet (the machine code may hold the same value in
+    /// other terms, or as part of a fused one): a few times at most.  False if there is
+    /// nothing to change.
+    pub(crate) fn flip_contract(&mut self) -> bool {
+        if self.contract_flips >= CONTRACT_FLIPS {
+            return false;
+        }
+        for guess in [false, true] {
+            if guess && self.contract_guesses >= CONTRACT_GUESSES {
+                break;
+            }
+            for n in (0..self.contract_trail.len()).rev() {
+                let ContractPoint { pos, choice, values } = self.contract_trail[n];
+                if pos > self.decisions.len() {
+                    continue;
+                }
+                let scope = self.order_scope;
+                let spine = self.decisions[..pos].to_vec();
+                let key = (scope, spine.clone(), n as u32);
+                let tried = self.contract_tried.get(&key).copied().unwrap_or(0) | 1 << choice;
+                let seen = self.contract_seen_by_machine(&values);
+                let open = if guess {
+                    if seen & (1 << choice) != 0 {
+                        continue;
+                    }
+                    (0..3u8)
+                        .filter(|&c| values[c as usize].is_some())
+                        .fold(0, |m, c| m | 1 << c)
+                        & !tried
+                } else {
+                    seen & !tried
+                };
+                if open == 0 {
+                    continue;
+                }
+                let now = open.trailing_zeros() as u8;
+                let after = |k: &(u64, Vec<bool>, u32)| {
+                    k.0 == scope && k.1.starts_with(&spine) && (k.1.len() > spine.len() || k.2 > n as u32)
+                };
+                self.contract_choices.retain(|k, _| !after(k));
+                self.contract_tried.retain(|k, _| !after(k));
+                self.contract_tried.insert(key.clone(), tried | 1 << now);
+                self.contract_choices.insert(key, now);
+                self.contract_flips += 1;
+                self.contract_guesses += guess as usize;
+                self.decisions.truncate(pos);
+                return true;
+            }
+        }
+        false
     }
 
     /// The two parts evaluated at order point `idx` were both seen to do something the

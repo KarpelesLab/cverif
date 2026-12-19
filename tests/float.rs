@@ -707,9 +707,9 @@ const CONTRACTION: &str = "floating-point contraction allowed";
 /// one of the source's evaluations: proved, nothing assumed.  Where nothing records it
 /// (clang records no options; GCC without `-g`), whether the build allowed it is not known:
 /// a fused build is not_sure (proved where contraction is allowed, not where it is not); a
-/// build that does not fuse needs nothing.  Fusion across a statement or a cast is still a
-/// difference, as are a fused multiply-add of the wrong operands or with a sign wrong, and
-/// fusion in a unit built with `-ffp-contract=off` or under `#pragma STDC FP_CONTRACT OFF`.
+/// build that does not fuse needs nothing.  A fused multiply-add of the wrong operands or
+/// with a sign wrong is still a difference, as is fusion in a unit built with
+/// `-ffp-contract=off` or under `#pragma STDC FP_CONTRACT OFF`.
 #[test]
 fn contraction_where_the_build_allows_it() {
     let src = corpus("fpcontract.c");
@@ -763,13 +763,11 @@ fn contraction_where_the_build_allows_it() {
                     describe(&r)
                 );
             }
-            if level != "-O0" && t.cc == GCC {
+            // (GCC's `fast` fuses a product stored in a variable or converted by a cast as
+            // well: see `contraction_across_statements`.)
+            if t.cc == GCC {
                 for name in ["across", "cast"] {
-                    assert!(
-                        matches!(get(name).status, Status::Mismatch(_)),
-                        "{ctx}: {name} is {:?}",
-                        get(name).status
-                    );
+                    assert_eq!(get(name).status, Status::Proved, "{ctx}: {name}\n{}", describe(&r));
                 }
             }
             // Contraction off, from the command line or by the pragma: the fused build differs.
@@ -824,6 +822,233 @@ fn contraction_where_the_build_allows_it() {
             f.status
         );
     }
+}
+
+/// `-ffp-contract=fast`, GCC's default in the GNU modes, fuses a product with a sum or
+/// difference it flows into wherever it was computed: assigned to a variable in an earlier
+/// statement, negated, converted by a cast, returned by an inlined function (#195).  Where
+/// the unit's records say the build allowed that, each product is fused or not as the
+/// binary has it, product by product.  Where nothing records it, such a build is not_sure;
+/// with `-ffp-contract=on` (within an expression only, clang's default) or `off` it is a
+/// difference, as is a fused multiply-add of other operands, or two values for one sum.
+#[test]
+fn contraction_across_statements() {
+    let src = corpus("fpcontract_fast.c");
+    let fast = ["-ffp-contract=fast", "-g", "-std=gnu99"];
+    let single = [
+        "across",
+        "rsub",
+        "sub",
+        "neg_sub",
+        "neg_add",
+        "neg_later",
+        "neg_operand",
+        "square",
+        "cast",
+        "half",
+        "inlined",
+        "twice",
+        "both",
+        "both_sub",
+        "chained",
+        "stored",
+        "doubled",
+        "branches",
+        "some",
+        "poly",
+        "by_two",
+        "pick",
+        "sum",
+        "kernel",
+    ];
+    let double = ["d_across", "d_rsub", "d_neg"];
+    // (The loop GCC makes of `sum` at -O2, which runs to a final address, is proved to a
+    // bound only, fused or not.)
+    let proved = |name: &str, level: &str, status: &Status| {
+        *status == Status::Proved || (name == "sum" && level == "-O2" && matches!(status, Status::Bounded(_)))
+    };
+    // What GCC fuses at -Os and -O2 (the rest it leaves as written).
+    let fused = [
+        "across",
+        "rsub",
+        "sub",
+        "neg_sub",
+        "neg_add",
+        "neg_later",
+        "neg_operand",
+        "square",
+        "cast",
+        "half",
+        "inlined",
+        "twice",
+        "both",
+        "both_sub",
+        "chained",
+        "some",
+        "poly",
+        "by_two",
+        "pick",
+        "sum",
+        "kernel",
+    ];
+    for t in [GCC_M4F, GCC_M7] {
+        if !t.available() {
+            continue;
+        }
+        for level in ["-O0", "-Os", "-O2"] {
+            let ctx = format!("{} {level}", t.name);
+            let obj = t.compile(&src, level, &fast);
+            let r = check_obj_for_image(&obj, &src, None);
+            let get = |r: &Report, name: &str| r.funcs.iter().find(|f| f.name == name).unwrap().clone();
+            let doubles = if t.name == GCC_M7.name { &double[..] } else { &[] };
+            for name in single.iter().chain(doubles) {
+                let f = get(&r, name);
+                assert!(
+                    proved(name, level, &f.status),
+                    "{ctx}: {name} is {:?}\n{}",
+                    f.status,
+                    describe(&r)
+                );
+                assert!(
+                    f.assumes.iter().all(|a| !a.starts_with(CONTRACTION)),
+                    "{ctx}: {:?}",
+                    f.assumes
+                );
+            }
+            if level == "-O0" {
+                continue;
+            }
+            // The same binary, where the build is said not to contract: a difference.
+            let off = check_obj_for_image(&obj, &src, Some(cverif::c::FpContract::Off));
+            for name in fused.iter().chain(doubles) {
+                let f = get(&off, name);
+                assert!(
+                    !matches!(f.status, Status::Proved | Status::Bounded(_)),
+                    "{ctx} off: {name} is {:?}",
+                    f.status
+                );
+            }
+            for name in ["across", "rsub", "neg_sub", "inlined", "twice"].iter().chain(doubles) {
+                let f = get(&off, name);
+                assert!(
+                    matches!(f.status, Status::Mismatch(_)),
+                    "{ctx} off: {name} is {:?}",
+                    f.status
+                );
+            }
+            // Nothing records whether the build contracts (-g0): not_sure, never proved.
+            let r = check_obj_for_image(&t.compile(&src, level, &["-ffp-contract=fast", "-g0"]), &src, None);
+            for name in ["across", "rsub", "neg_sub", "inlined"] {
+                let f = get(&r, name);
+                assert!(
+                    matches!(&f.status, Status::Inconclusive(why) if why.starts_with("not_sure")),
+                    "{ctx} no records: {name} is {:?}",
+                    f.status
+                );
+            }
+        }
+        // Built without contraction: proved as written, with nothing assumed.
+        let r = check_obj_for_image(&t.compile(&src, "-O2", &["-ffp-contract=off", "-g"]), &src, None);
+        for name in single {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(
+                proved(name, "-O2", &f.status),
+                "{} off: {name}\n{}",
+                t.name,
+                describe(&r)
+            );
+            assert!(f.assumes.is_empty(), "{} off: {name} {:?}", t.name, f.assumes);
+        }
+    }
+    // clang fuses across statements only with `-ffp-contract=fast`, which nothing records:
+    // its units are read as built with its default (within one expression), under which
+    // such a binary differs.
+    if CLANG_M7.available() {
+        let obj = CLANG_M7.compile(&src, "-O2", &["-ffp-contract=fast", "-g"]);
+        let r = check_obj_for_image(&obj, &src, None);
+        for name in ["across", "rsub", "neg_sub", "inlined", "d_across"] {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(
+                matches!(f.status, Status::Mismatch(_)),
+                "clang fast: {name} is {:?}",
+                f.status
+            );
+        }
+        // (Its default: nothing fused across a statement, proved.)
+        let obj = CLANG_M7.compile(&src, "-O2", &["-ffp-contract=on", "-g"]);
+        let r = check_obj_for_image(&obj, &src, None);
+        for name in ["across", "rsub", "neg_sub", "inlined", "d_across"] {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(f.status, Status::Proved, "clang on: {name}\n{}", describe(&r));
+        }
+    }
+    if !GCC_M4F.available() {
+        return;
+    }
+    let vfma = "vfma.f32\ts2, s0, s1";
+    let unfused = "vmul.f32\ts3, s0, s1\n\tvadd.f32\ts3, s3, s2\n\tvfma.f32\ts2, s0, s1";
+    for (what, func, edits) in [
+        ("the wrong operand", "across", &[(vfma, "vfma.f32\ts2, s0, s0")][..]),
+        ("the sum, not the difference", "rsub", &[("vfms.f32", "vfma.f32")][..]),
+        (
+            "the addend negated as well",
+            "neg_add",
+            &[("vfms.f32", "vfnma.f32")][..],
+        ),
+        (
+            "a product the source does not have",
+            "half",
+            &[("vfma.f32\ts1, s0, s15", "vfma.f32\ts1, s0, s0")][..],
+        ),
+        // The branch is decided by the sum of the rounded product, the result is the
+        // fused one: no single evaluation of the source gives both.
+        (
+            "two values for one sum",
+            "pick",
+            &[(vfma, unfused), ("vcmpe.f32\ts2, s15", "vcmpe.f32\ts3, s15")][..],
+        ),
+    ] {
+        let obj = compile_edited(&GCC_M4F, &src, "-O2", &fast, |t| {
+            edits
+                .iter()
+                .fold(t.to_string(), |t, (from, to)| edit_in(&t, func, from, to))
+        });
+        let r = check_obj_for_image(&obj, &src, None);
+        let f = r.funcs.iter().find(|f| f.name == func).unwrap();
+        // (An input for which the two sums fall on either side of 1 is not found: the
+        // prover gives up on `pick`, which is then not proved.)
+        let undecided = func == "pick" && matches!(f.status, Status::Inconclusive(_));
+        assert!(
+            matches!(f.status, Status::Mismatch(_)) || undecided,
+            "{what}: {func} is {:?}",
+            f.status
+        );
+    }
+    // Built with `-ffp-contract=on`, as its records say, GCC rounds the product of
+    // another statement: a binary that fuses it differs.
+    let on = ["-ffp-contract=on", "-g", "-std=gnu99"];
+    let r = check_obj_for_image(&GCC_M4F.compile(&src, "-O2", &on), &src, None);
+    for name in single {
+        let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+        // (GCC fuses a product converted by a cast to its own type even so, which C does
+        // not allow within an expression either: a difference.)
+        if name == "cast" {
+            assert!(matches!(f.status, Status::Mismatch(_)), "on: cast is {:?}", f.status);
+            continue;
+        }
+        assert!(proved(name, "-O2", &f.status), "on: {name}\n{}", describe(&r));
+    }
+    let obj = compile_edited(&GCC_M4F, &src, "-O2", &on, |t| {
+        let t = edit_in(t, "across", "vmul.f32\ts0, s0, s1", "vfma.f32\ts2, s0, s1");
+        edit_in(&t, "across", "vadd.f32\ts0, s0, s2", "vmov.f32\ts0, s2")
+    });
+    let r = check_obj_for_image(&obj, &src, None);
+    let f = r.funcs.iter().find(|f| f.name == "across").unwrap();
+    assert!(
+        matches!(f.status, Status::Mismatch(_)),
+        "on, fused: across is {:?}",
+        f.status
+    );
 }
 
 #[test]

@@ -320,6 +320,11 @@ impl Machine {
                     Arith::MaxNm => fp::max_min(tm, true, n, m),
                     Arith::MinNm => fp::max_min(tm, false, n, m),
                 };
+                // (What the compiler made of a sum of the source it may fuse a product with,
+                // where the build allows contraction: see `Ctx::contract_point`.)
+                if !matches!(op, Arith::Mul | Arith::Nmul | Arith::Div | Arith::MaxNm | Arith::MinNm) {
+                    ctx.machine_sums.insert(v);
+                }
                 self.set_vreg(ctx, vd, v);
             }
             VfpOp::Unary { op, vd, vm } => {

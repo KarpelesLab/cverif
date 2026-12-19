@@ -88,16 +88,38 @@ never a multiplication followed by an addition; the non-fused `VMLA`/`VMLS`/
 and GCC (whose default in the GNU modes is `-ffp-contract=fast`) and clang
 (`-ffp-contract=on`) do. Where the build allows it, a function whose binary
 differs from the source as written (or for which the prover cannot decide) is
-verified again with every product that is an operand of a sum or difference of
-the same type fused with it: `a * b + c` as `fma(a, b, c)`, `a * b - c` as
-`fma(a, b, -c)`, `c - a * b` as `fma(-a, b, c)`, `acc += a * b` likewise, and
-where both operands are products first the left one fused (as GCC and clang do),
-then the right one. The compiler chose, and a binary that is the source under
-one of these choices is the source, where the build allowed contraction.
-Contraction never crosses a statement or a cast: a product stored in a variable
-and added in the next statement, `(float)(a * b) + c`, or a product inside a
-function the compiler inlined, is rounded, and GCC's `fast`, which fuses those
-too, is then reported as a mismatch (build with `-ffp-contract=on` or `off`).
+verified again with products fused with the sum or difference they are an
+operand of: `a * b + c` as `fma(a, b, c)`, `a * b - c` as
+`fma(a, b, -c)`, `c - a * b` as `fma(-a, b, c)`, `-(a * b) - c` as
+`fma(-a, b, -c)` (a negation is exact), `acc += a * b` likewise, and `a / 2 + c`
+as `fma(a, 0.5, c)` (a division by a power of two is the product by its
+reciprocal). The compiler chose at each sum, and so does the proof: each sum of
+each path is read with one product fused (the left or the right one where both
+operands are products) or with none, as the binary has it, so a function in
+which the compiler fused some products and not others is proved, and a value
+is one evaluation: a sum the binary computes both ways, for a test and for a
+result, is not proved. A binary that is the source under such choices is the
+source, where the build allowed contraction.
+
+What may be fused depends on the mode. With `-ffp-contract=on` (clang's
+default) contraction never crosses a statement or a cast: the product must be
+written as an operand of the sum. A product stored in a variable and added in
+the next statement, `(float)(a * b) + c`, or a product inside a function the
+compiler inlined, is rounded, and a binary that fuses it is a mismatch. (GCC's
+`on` fuses across a cast to the product's own type all the same, which is
+reported.) With `-ffp-contract=fast` (GCC's default in the GNU modes) GCC fuses
+a product with any sum or difference it flows into: `t = a * b; return t + c;`,
+`c - t`, `-t - c` (`VFNMA`), a product returned by an inlined function, a
+product used by several sums (fused into each), `t + t` (the product by two)
+added to something else. There, every value the source computed as a product
+on the path may be fused where it is an operand of a sum or difference of the
+same type, in the function or in one it follows into, use by use. Not followed
+as products: a product of two values that are constants on the path (only
+where it is written in the sum itself), a value that reaches the sum through a
+merged conditional, and one carried round a loop that is proved by induction.
+In a unit clang built, a fusion across statements is taken only where the
+unit's command line (a compilation database) says `-ffp-contract=fast` or
+`-ffast-math`: clang records no options, and its default does not fuse there.
 Whether contraction is allowed is taken, per translation unit, from
 `-ffp-contract=` (or `-ffast-math`, `-Ofast`) on the unit's line of a
 compilation database, else from cverif's own `-ffp-contract=off` (only `off`,
@@ -107,7 +129,8 @@ information). For GCC 8 through 16, where the unit's own records or build
 command identify its options, the C dialect decides the default. GNU dialects
 (including the default dialect) allow contraction (`fast`) and ISO dialects
 disable it (`off`). Function-specific optimization options or an unknown
-dialect leave the default undecided. When contraction is undecided, a
+dialect leave the default undecided. When contraction is undecided, the unit
+is read as built with `fast` (a unit clang built: with `on`), and a
 function proved with a product fused is verified again with contraction off.
 It is proved only if proved both ways and otherwise INCONCLUSIVE (`not_sure`). A build that does not fuse
 needs nothing. `#pragma STDC FP_CONTRACT OFF`

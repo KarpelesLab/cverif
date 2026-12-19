@@ -21,13 +21,15 @@ float dot(const float *a, const float *b, int n)
 
 double dmadd(double a, double b, double c) { return a * b + c; }
 
-/* Not one expression: the product is stored, then added (GCC's -ffp-contract=fast fuses
- * across the statement, which C does not allow). */
+/* Not one expression: the product is stored, then added.  GCC's -ffp-contract=fast fuses
+ * across the statement, -ffp-contract=on (clang's default) does not (see
+ * fpcontract_fast.c). */
 float across(float a, float b, float c)
 {
     float t = a * b;
     return t + c;
 }
 
-/* A cast removes extra range and precision: the product is rounded. */
+/* A cast removes extra range and precision: the product is rounded, but with
+ * -ffp-contract=fast, where it is fused all the same. */
 float cast(float a, float b, float c) { return (float)(a * b) + c; }
