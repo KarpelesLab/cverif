@@ -2411,12 +2411,26 @@ impl<'a> Parser<'a> {
         // type otherwise; GCC before 13 kept `int` for each constant whose value fits it.
         if fixed.is_none() {
             let all_int = consts.iter().all(|c| fits_int(c.1));
+            // (Where the two rules differ, which is the unit's compiler's is what decides.)
+            let per_value = if !all_int && consts.iter().any(|c| fits_int(c.1)) {
+                self.prog.enum_rule_used = true;
+                match self.prog.per_value_enum_consts {
+                    Some(p) => p,
+                    None => {
+                        return err(
+                            self.loc(),
+                            "an enumeration with a constant that fits int and one that does not: GCC before 13 \
+                             gives each constant that fits type int, GCC 13 and later and clang give them all \
+                             the enumeration's type, and the compiler that built the unit is not known: name \
+                             it with --compiler",
+                        );
+                    }
+                }
+            } else {
+                false
+            };
             for (n, v) in consts {
-                let t = if all_int || (self.prog.per_value_enum_consts && fits_int(v)) {
-                    INT
-                } else {
-                    ty
-                };
+                let t = if all_int || (per_value && fits_int(v)) { INT } else { ty };
                 self.declare(n, Sym::EnumConst(v as i64, t));
             }
         }

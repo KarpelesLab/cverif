@@ -73,11 +73,15 @@ fn check(image: &Image, src: &Path) -> Report {
 }
 
 /// Like `check`, with `--options` (the command line every unit was built with, where the
-/// image does not record it).
-fn check_given(image: &Image, src: &Path, options: &[&str]) -> Report {
+/// image does not record it), and (`told`) with `--compiler` naming the compiler the image
+/// names: the compiler of the units that have no record of their own.
+fn check_given(image: &Image, src: &Path, options: &[&str], told: bool) -> Report {
     let srcs = [src.to_path_buf()];
     let mut copts = cverif::c::Options::for_image(image);
     copts.command_line = Some(options.iter().map(|o| o.to_string()).collect());
+    if told {
+        copts.compiler = Some(copts.target.compiler);
+    }
     let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
     let mut opts = Options::default();
     opts.work_limit = 30_000;
@@ -859,9 +863,10 @@ fn sanitizers_gcc_lacks_are_off() {
         let r = check(&image, &src);
         assert!(not_sure(&memzero(&r)), "{}", describe(&r));
         // A mixed image: this unit built by clang without `-g`, among units GCC built.
-        // What the image names as a whole is GCC (the other unit's records, `.comment`),
-        // but not of this unit: its query is not answered as GCC would.  With `-Qn` the
-        // clang object leaves no trace of clang at all.
+        // With `-Qn` the clang object leaves no trace of clang at all, and all the image
+        // names is GCC (`.comment`); without it the image names both, so no one compiler.
+        // Either way nothing says GCC built this unit: its query is not answered as GCC
+        // would.
         let other = unique("c");
         std::fs::write(&other, "int other(int x) { return x + 1; }\n").unwrap();
         let compile = |cc: &str, flags: &[&str], src: &Path| {
@@ -896,7 +901,11 @@ fn sanitizers_gcc_lacks_are_off() {
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             let mixed = Image::from_elf(&minilib::read(&both)).expect("load ELF");
             let named = cverif::c::Options::for_image(&mixed).target.compiler;
-            assert!(matches!(named, Compiler::Gcc(..)), "{clang_flags:?}: {named:?}");
+            if clang_flags.contains(&"-Qn") {
+                assert!(matches!(named, Compiler::Gcc(..)), "{clang_flags:?}: {named:?}");
+            } else {
+                assert_eq!(named, Compiler::Unknown, "{clang_flags:?}");
+            }
             let r = check_told(&mixed, &[other.clone(), src.clone()], None);
             assert!(not_sure(&memzero(&r)), "{clang_flags:?}: {}", describe(&r));
             let f = r.funcs.iter().find(|f| f.name == "other").expect("other");
@@ -960,23 +969,34 @@ fn single_precision_constants_follow_the_recorded_options() {
     // Where the image records nothing, the command line given to cverif (`--options`) is
     // what the build was (issue #132): with the option, or without it, each proved, and a
     // binary built with the option where the command line given does not name it differs.
-    let given = |built: &str, flags: &[&str], options: &[&str]| {
+    // What the option means is GCC's: taken where GCC is known to have built the unit
+    // (`--compiler`, the unit having no record), not where GCC is only what the image names
+    // (an object another compiler built may have left no trace): not_sure there.  Without
+    // the option the constant is a `double` whichever compiler it was.
+    let given = |built: &str, flags: &[&str], options: &[&str], told: bool| {
         let flags: Vec<&str> = base.iter().chain(flags).copied().collect();
         let p = unique("c");
         std::fs::copy(corpus(built), &p).unwrap();
         let image = build("arm-none-eabi-gcc", &flags, &p);
-        let r = check_given(&image, &p, options);
+        let r = check_given(&image, &p, options, told);
         let _ = std::fs::remove_file(&p);
         let f = r.funcs.iter().find(|f| f.name == "ntc").expect("ntc");
         (f.status.clone(), describe(&r))
     };
     let single = ["-Os", "-fsingle-precision-constant"];
-    let (s, d) = given(src, &["-g0", "-Os", "-fsingle-precision-constant"], &single);
+    let (s, d) = given(src, &["-g0", "-Os", "-fsingle-precision-constant"], &single, true);
     assert_eq!(s, Status::Proved, "{d}");
-    let (s, d) = given(src, &["-g0", "-Os"], &["-Os"]);
-    assert_eq!(s, Status::Proved, "{d}");
-    let (s, d) = given(src, &["-g0", "-Os", "-fsingle-precision-constant"], &["-Os"]);
-    assert!(matches!(s, Status::Mismatch(_)), "{d}");
+    let (s, d) = given(src, &["-g0", "-Os", "-fsingle-precision-constant"], &single, false);
+    assert!(
+        matches!(&s, Status::Inconclusive(w) if w.contains("-fsingle-precision-constant")),
+        "{d}"
+    );
+    for told in [false, true] {
+        let (s, d) = given(src, &["-g0", "-Os"], &["-Os"], told);
+        assert_eq!(s, Status::Proved, "{told}: {d}");
+        let (s, d) = given(src, &["-g0", "-Os", "-fsingle-precision-constant"], &["-Os"], told);
+        assert!(matches!(s, Status::Mismatch(_)), "{told}: {d}");
+    }
     // Mutants: a binary computing in single precision where the records say the constant
     // is a double, and one where the source's constant is `long double`.
     let (s, d) = status("single_constant_f.c", &["-g"], src);

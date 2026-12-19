@@ -11188,6 +11188,19 @@ pub const GCC_ALIASING: &str = "strict-aliasing (GCC's rule: the units' options 
 /// it.
 const ALIASING_GUESS: &str = "strict aliasing (options not recorded)";
 
+/// What the result of a function rests on where the source it was compared with is of a
+/// unit that names something the compiler decides (`__GNUC__`, the type behind `int32_t`...)
+/// and has no record of its compiler, nor `--compiler`: the unit is read as built by `c`,
+/// the one compiler the image names, which nothing of the unit's own says (see
+/// `c::unit_compiler`).
+fn assumed_compiler(c: crate::c::target::Compiler) -> String {
+    format!("{} {ASSUMED_COMPILER}", c.name())
+}
+
+/// How the assumption of `assumed_compiler` ends, after the compiler's name: a MISMATCH
+/// that rests on it says so on its line too.
+pub const ASSUMED_COMPILER: &str = "built its unit, which has no record of its compiler: the only one the image names";
+
 /// What a proof that fused products in a unit where nothing records whether contraction is
 /// allowed relied on: it is verified again with contraction off there (see
 /// `verify_function`), and the result never states it.
@@ -14414,6 +14427,16 @@ fn verify_attempt(
     }
     if ctx.aliasing_guessed && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report.assumes.push(ALIASING_GUESS.into());
+    }
+    // (A difference found under the assumption rests on it as a proof does: a unit another
+    // compiler built may have been read otherwise.)
+    if let Some(c) = ctx.compiler_assumed
+        && matches!(
+            out.report.status,
+            Status::Proved | Status::Bounded(_) | Status::Mismatch(_)
+        )
+    {
+        out.report.assumes.push(assumed_compiler(c));
     }
     if ctx.ram_code && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report.assumes.push(RAM_CODE.into());

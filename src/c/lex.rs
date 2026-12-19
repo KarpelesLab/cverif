@@ -563,6 +563,11 @@ pub struct Preprocessor {
     /// whole: a unit without records of its own may come from another compiler than the
     /// one `.comment` or the other units name (see `query_opaque`).
     unit_gcc: Option<u32>,
+    /// The names whose meaning rests on which compiler built the unit, where that is only
+    /// assumed (see `set_compiler_names`); empty otherwise.
+    compiler_names: std::collections::HashSet<Rc<str>>,
+    /// A file of the unit names one of `compiler_names`.
+    compiler_consulted: bool,
     /// The directory relative file names are taken from (the compiler's working directory
     /// in a compilation database); file names keep the form the compiler saw, for
     /// `__FILE__` and the messages.  None: the current directory.
@@ -709,7 +714,7 @@ struct Opaque {
 /// `defined()` or a use in an `#if` whose value depends on it refuses the unit (`X || 1`
 /// does not), unless the source, `-D` or `-U` decided the name first or `--compiler` names
 /// the compiler.
-const COMPILER_MACROS: &[&str] = &[
+pub(crate) const COMPILER_MACROS: &[&str] = &[
     "__GNUC__",
     "__GNUC_MINOR__",
     "__GNUC_PATCHLEVEL__",
@@ -1247,6 +1252,8 @@ impl Preprocessor {
             file_name_macro: true,
             file_name_known: false,
             unit_gcc: None,
+            compiler_names: Default::default(),
+            compiler_consulted: false,
             work_dir: None,
             quote_dirs: Vec::new(),
             names: FileNames::default(),
@@ -1334,6 +1341,38 @@ impl Preprocessor {
     /// GCC of major version `major` is known to have built this unit (see `unit_gcc`).
     pub(crate) fn set_unit_gcc(&mut self, major: Option<u32>) {
         self.unit_gcc = major;
+    }
+
+    /// The unit is read as built by a compiler that nothing of its own names (the one the
+    /// image names elsewhere, `c::target::CompilerBy::Image`): `names` are the macros that
+    /// compiler predefines otherwise than another would.  A unit whose files name one of
+    /// them, or a macro defined so far (predefined, `-D`) whose body names one, rests on the
+    /// assumption ([`Preprocessor::compiler_consulted`]); one that names none is read alike
+    /// whichever compiler built it.  A name `-D` or `-U` decided is not the compiler's.
+    ///
+    /// Any mention counts, in a group that is skipped too: more units than need be say
+    /// what they assume, none fewer.
+    pub(crate) fn set_compiler_names(&mut self, names: Vec<String>) {
+        let mut set: std::collections::HashSet<Rc<str>> = (names.into_iter())
+            .map(Rc::from)
+            .filter(|n: &Rc<str>| !self.settled.contains(n))
+            .collect();
+        loop {
+            let more: Vec<Rc<str>> = (self.macros.iter())
+                .filter(|(k, m)| !set.contains(*k) && m.body.iter().any(|t| t.ident().is_some_and(|i| set.contains(i))))
+                .map(|(k, _)| k.clone())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            set.extend(more);
+        }
+        self.compiler_names = set;
+    }
+
+    /// Whether the unit rests on its assumed compiler (see `set_compiler_names`).
+    pub(crate) fn compiler_consulted(&self) -> bool {
+        self.compiler_consulted
     }
 
     /// Answer `__has_builtin(x)`, `__has_attribute(x)`, `defined(__has_feature)` and the
@@ -1571,7 +1610,11 @@ impl Preprocessor {
         // A UTF-8 byte-order mark at the very start of a file (and only there) is not part of
         // its text: GCC, clang and the usual preprocessors skip it.
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-        tokenize(src, id)
+        let toks = tokenize(src, id)?;
+        if !self.compiler_consulted && !self.compiler_names.is_empty() {
+            self.compiler_consulted = (toks.iter()).any(|t| t.ident().is_some_and(|i| self.compiler_names.contains(i)));
+        }
+        Ok(toks)
     }
 
     /// Files an `#include` of `name` may designate, in search order.  With `next`

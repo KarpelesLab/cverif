@@ -856,12 +856,18 @@ fn loops_the_binary_makes_library_calls_of() {
             assert_eq!(func(&r, f).status, Status::Proved, "{cpu} {f}:\n{d}");
         }
         // Freestanding as hosted: the results rest on the image's strlen and memset, which
-        // are verified against what the names promise, and assume nothing.
+        // are verified against what the names promise, and assume nothing of the library.
+        // (Only which compiler built the unit: the image has no debug records, and the
+        // source includes headers that depend on it.)
         let r = check(&obj, 0, false);
         let d = describe(&r);
         for (f, routine) in [("USBD_GetString", "strlen"), ("count", "strlen")] {
             assert_eq!(func(&r, f).status, Status::Proved, "{cpu} {f}:\n{d}");
-            assert!(func(&r, f).assumes.is_empty(), "{cpu} {f}:\n{d}");
+            let assumes = &func(&r, f).assumes;
+            assert!(
+                assumes.iter().all(|a| a.ends_with(cverif::verify::ASSUMED_COMPILER)),
+                "{cpu} {f}: {assumes:?}\n{d}"
+            );
             assert_eq!(rests_on(&r, f, routine), "PROVED", "{cpu} {f}:\n{d}");
         }
         // An object file has no code of them: the call is one of an external function,

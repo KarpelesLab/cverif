@@ -77,11 +77,15 @@ OPTIONS:
     --progress <FILE>      Write a line of JSON to FILE as each function's verification starts
                            and as it ends (- for the standard error): a run that is stopped
                            leaves what it established, and which functions were running
-    --compiler <CC>        The compiler that built the image, gcc-X.Y.Z or clang-X.Y.Z (as
-                           --version prints it): its predefined macros (__GNUC__...) are
-                           the source's (__has_builtin() and the like are not_sure whatever
-                           the compiler).  Default: what the image records; where it records
-                           none (a raw image), an #if that depends on the compiler is
+    --compiler <CC>        The compiler that built the units that have no record of their own
+                           (no -g), gcc-X.Y.Z or clang-X.Y.Z (as --version prints it): its
+                           predefined macros (__GNUC__...) are their source's
+                           (__has_builtin() and the like are not_sure whatever the compiler).
+                           A unit built with -g is read by the compiler its own debug record
+                           names.  Default for the others: the one compiler the image names
+                           (.comment, the other units' records), an assumption the results
+                           of a unit that depends on it name; where the image names none (a
+                           raw image) or several, an #if that depends on the compiler is
                            not_sure: read both ways.  An assumption the results name
     --options <OPTIONS>    The options the units whose options the image does not record (no
                            -g, clang without -grecord-command-line) were compiled with, as one
@@ -1158,6 +1162,15 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         read_as.push_str(", ");
         read_as.push_str(&facts);
     }
+    if let Some(compilers) = prog.compilers_described() {
+        read_as.push_str(", ");
+        read_as.push_str(&compilers);
+    }
+    if let Some(assumed) = prog.assumed_compilers_described() {
+        report
+            .source_assumptions
+            .push(("compiler of units without a record".to_string(), assumed));
+    }
     report.source_read_as = Some(read_as);
     for note in prog.build_fact_notes() {
         report
@@ -1371,6 +1384,13 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
             if !f.assumes.is_empty() {
                 line.push_str(&format!("  (assuming {})", f.assumes.join(", ")));
             }
+        }
+        // (A difference found in a unit read as built by a compiler that is only assumed:
+        // another compiler may have read the source otherwise.)
+        if matches!(f.status, Status::Mismatch(_))
+            && let Some(a) = (f.assumes.iter()).find(|a| a.ends_with(cverif::verify::ASSUMED_COMPILER))
+        {
+            line.push_str(&format!("  (assuming {a}: --compiler)"));
         }
         if !f.hazards.is_empty() {
             let kind = match (f.hazards.iter().any(|h| !h.write), f.hazards.iter().any(|h| h.write)) {

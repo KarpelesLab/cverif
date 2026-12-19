@@ -11546,9 +11546,26 @@ impl<'a> CExec<'a> {
                 let inf = ctx.tm.konst(w, fmt.inf());
                 let is_inf = ctx.tm.eq(mag, inf);
                 let (zero, one) = (ctx.tm.konst(32, 0), ctx.tm.konst(32, 1));
+                // (The nonzero value is the choice of the compiler of the code that is
+                // running: its unit's.)
+                let signbit_is_one = || {
+                    let fid = self.frames.last().map(|f| f.func as usize)?;
+                    let u = (p.func_def_unit.get(fid).copied().flatten()).or_else(|| p.func_unit.get(fid).copied())?;
+                    p.signbit_is_one(u as usize)
+                };
                 return Ok(match &*f.name {
-                    "__builtin_signbitf" | "__builtin_signbit" if p.signbit_is_one => ctx.tm.zext(sign, 32),
                     "__builtin_signbitf" | "__builtin_signbit" => {
+                        let Some(one) = signbit_is_one() else {
+                            return Err(Stop::Unsupported(
+                                "__builtin_signbit: its nonzero value is the compiler's choice (GCC's code gives the \
+                                 sign bit in place, clang's 1) and the compiler that built the unit is not known: \
+                                 name it with --compiler"
+                                    .into(),
+                            ));
+                        };
+                        if one {
+                            return Ok(ctx.tm.zext(sign, 32));
+                        }
                         let bit = ctx.tm.konst(32, 1 << 31);
                         ctx.tm.ite(sign, bit, zero)
                     }
@@ -14298,6 +14315,12 @@ impl<'a> CExec<'a> {
             if size > 0 {
                 self.inline_mem.push((self.events.len(), AUTO_FILL, size as u64));
             }
+        }
+        // (What the source means here may rest on which compiler built its unit.)
+        if ctx.compiler_assumed.is_none() {
+            let unit = (p.func_def_unit.get(fid as usize).copied().flatten())
+                .or_else(|| p.func_unit.get(fid as usize).copied());
+            ctx.compiler_assumed = unit.and_then(|u| p.assumed_compiler(u as usize));
         }
         self.frames.push(Frame {
             func: fid,

@@ -57,10 +57,12 @@ pub struct Options {
     /// `-ffp-contract=` given to cverif: for every unit, in place of what the image records
     /// (a unit's own options in `per_file` still come first).
     pub fp_contract: Option<FpContract>,
-    /// The compiler that built the image, as the user names it (`--compiler`): in place of
-    /// the one the image records, or of none where it records none (whose predefined macros,
-    /// `__GNUC__` among them, are then not known, see `lex::COMPILER_MACROS`).  An
-    /// assumption the results name.
+    /// The compiler that built the units that have no record of their own, as the user names
+    /// it (`--compiler`): a unit whose own debug record names its compiler is read by that
+    /// (see `unit_compiler`).  Without it, such a unit is read as built by the one compiler
+    /// the image names, where it names one (an assumption its results name), else by none
+    /// (its predefined macros, `__GNUC__` among them, are then not known, see
+    /// `lex::COMPILER_MACROS`).  An assumption the results name.
     pub compiler: Option<target::Compiler>,
     /// Formerly: the include directories are all the compiler searched, so that a header
     /// `__has_include` does not find there does not exist.  No longer read: that is a belief
@@ -252,12 +254,13 @@ impl Options {
             v.push((
                 "compiler".to_string(),
                 format!(
-                    "the image was built by {} (--compiler; {})",
+                    "the units that have no record of their compiler were built by {} (--compiler; {}); a unit \
+                     whose own debug record names its compiler is read by that",
                     c.name(),
                     match recorded {
-                        target::Compiler::Unknown => "the image does not say".to_string(),
-                        r if r == c => "as the image records".to_string(),
-                        r => format!("the image records {}", r.name()),
+                        target::Compiler::Unknown => "the image names no one compiler".to_string(),
+                        r if r == c => "as the image names".to_string(),
+                        r => format!("the image names {}", r.name()),
                     }
                 ),
             ));
@@ -309,18 +312,8 @@ impl Options {
     /// the options already say about enumerations takes precedence.
     pub fn with_target(&self, image: &crate::image::Image) -> Options {
         let mut o = self.clone();
+        // (`--compiler` is not the image's: it is taken unit by unit, see `unit_compiler`.)
         o.target = target::Target::for_image(image);
-        if let Some(c) = self.compiler {
-            o.target.compiler = c;
-            // (What the image's own records agree on is taken over what cverif was told.)
-            if o.target.vector_calls == ast::VectorCalls::Unknown {
-                o.target.vector_calls = match c {
-                    target::Compiler::Gcc(..) => ast::VectorCalls::Gcc,
-                    target::Compiler::Clang(..) => ast::VectorCalls::Clang,
-                    target::Compiler::Unknown => ast::VectorCalls::Unknown,
-                };
-            }
-        }
         o.units = image.units.clone();
         o.image_names = ImageNames::of(image);
         if o.short_enums.is_none() {
@@ -378,7 +371,9 @@ impl Options {
     /// The image-wide target as the sources are read: what the image records, with what
     /// cverif was told of every unit's options (for the report).
     pub fn target_read_as(&self) -> target::Target {
-        self.told(&self.target)
+        let mut t = self.target.clone();
+        (t.compiler, t.compiler_by) = unit_compiler(None, self);
+        self.told(&t)
     }
 
     /// Keep the fallback separate from a direct override. The image
@@ -443,7 +438,10 @@ fn given_facts(t: &mut target::Target, cl: &[String]) {
             _ => None,
         })
         .unwrap_or(false);
-    t.single_constant = (!single || matches!(t.compiler, target::Compiler::Gcc(..))).then_some(single);
+    // (GCC where the unit's record or `--compiler` says so: not where it is only what the
+    // image names elsewhere.)
+    let gcc = matches!(t.compiler, target::Compiler::Gcc(..)) && t.compiler_by != target::CompilerBy::Image;
+    t.single_constant = (!single || gcc).then_some(single);
     for a in cl {
         if let Some(v) = a.strip_prefix("-ffp-contract=") {
             t.fp_contract_flag = FpContract::parse(v).or(t.fp_contract_flag);
@@ -567,6 +565,101 @@ pub(crate) struct GccFacts {
     pub gcc: Option<(u32, FactSource)>,
     /// Where cverif's command line says otherwise than the unit's records (which are taken).
     pub notes: Vec<String>,
+    /// The compiler the unit is read as built by, and what says so (see `unit_compiler`).
+    pub compiler: target::Compiler,
+    pub compiler_by: target::CompilerBy,
+    /// The unit's reading rests on a compiler that is only assumed (`compiler_by` is
+    /// `CompilerBy::Image`): its source (the headers it includes too) names a macro that
+    /// compiler predefines otherwise than another would, or something else whose meaning
+    /// is the compiler's (see `ASSUMED_BY_NAME`).  The results of its functions say so.
+    pub compiler_assumed: bool,
+}
+
+/// The compiler the unit whose own compile unit records `own` (None: no unit found for it)
+/// is read as built by, and what says so.  Only the unit's own evidence establishes it: its
+/// `DW_AT_producer`, where that names GCC's C front end or clang; else `--compiler`, which
+/// names the compiler of the units that have no record.  Where neither does, the unit is
+/// read as built by the one compiler the image names (`Target::for_image`), which is an
+/// assumption (the image's other records are other units': an object clang built with `-Qn`
+/// and without `-g` leaves no trace among GCC's), named by the results of the unit's
+/// functions where its reading rests on it; and where the image names none or several, by
+/// none: the macros that name the compiler are not_sure, read both ways.
+///
+/// (Reading such a unit under every possibility instead was measured: a unit that includes
+/// the toolchain's `<stdint.h>` or newlib's `<string.h>` then has 8 to 12 not_sure answers,
+/// more than are enumerated, and a reading without `__GNUC__` that cannot be parsed, so
+/// every function of an image GCC built without `-g` was UNSUPPORTED.)
+pub(crate) fn unit_compiler(own: Option<&str>, opts: &Options) -> (target::Compiler, target::CompilerBy) {
+    use target::{Compiler, CompilerBy};
+    match own.map_or(Compiler::Unknown, target::producer_compiler) {
+        Compiler::Unknown => match opts.compiler {
+            Some(c) => (c, CompilerBy::CommandLine),
+            None => (opts.target.compiler, opts.target.compiler_by),
+        },
+        c => (c, CompilerBy::Record),
+    }
+}
+
+/// Names whose meaning in a unit is its compiler's choice beyond the predefined macros
+/// (`compiler_names`): `__builtin_signbit` (the nonzero value), a vector type (how a call
+/// passes it).  A unit read by an assumed compiler that names one rests on the assumption.
+const ASSUMED_BY_NAME: &[&str] = &[
+    "__builtin_signbit",
+    "__builtin_signbitf",
+    "__builtin_signbitl",
+    "vector_size",
+    "__vector_size__",
+];
+
+/// The macros whose predefined definition rests on which compiler built the unit: those
+/// that name the compiler (`lex::COMPILER_MACROS`), and those `assumed` (the unit's target)
+/// defines otherwise than `unknown` (the same with no compiler identified) does or leaves
+/// not known where the other knows: the types behind `int32_t` and the like, the default
+/// `__STDC_VERSION__`...  With `__FILE_NAME__`, which only some versions have.
+fn compiler_names(facts: &GccFacts, assumed: &target::Target, unknown: &target::Target) -> Vec<String> {
+    fn defs(text: &str) -> std::collections::HashMap<&str, Option<&str>> {
+        let mut m = std::collections::HashMap::new();
+        for line in text.lines() {
+            let (rest, defined) = match (line.strip_prefix("#define "), line.strip_prefix("#undef ")) {
+                (Some(r), _) => (r, true),
+                (_, Some(r)) => (r, false),
+                _ => continue,
+            };
+            let name = rest.split([' ', '(']).next().unwrap_or("");
+            m.insert(name, defined.then_some(&rest[name.len()..]));
+        }
+        m
+    }
+    let (ta, tu) = (facts.predefines(assumed), facts.predefines(unknown));
+    let (a, u) = (defs(&ta), defs(&tu));
+    let mut names: Vec<String> = (lex::COMPILER_MACROS.iter().copied())
+        .chain(["__FILE_NAME__"])
+        .chain(target::compiler_type_macros())
+        .map(str::to_string)
+        .collect();
+    for (name, d) in &a {
+        if u.get(name) != Some(d) {
+            names.push(name.to_string());
+        }
+    }
+    names.extend(u.keys().filter(|n| !a.contains_key(*n)).map(|n| n.to_string()));
+    let (ua, uu) = (assumed.undecided(), unknown.undecided());
+    for (n, _) in ua.iter().chain(&uu) {
+        if ua.iter().any(|x| x.0 == *n) != uu.iter().any(|x| x.0 == *n) {
+            names.push(n.to_string());
+        }
+    }
+    names
+}
+
+/// Whether the unit read by `pp` into `toks`, with the compiler `facts` names, rests on a
+/// compiler that is only assumed (see `GccFacts::compiler_assumed`).
+fn rests_on_assumed(facts: &GccFacts, pp: &lex::Preprocessor, toks: &[lex::Token], auto_fill: bool) -> bool {
+    facts.compiler_by == target::CompilerBy::Image
+        && facts.compiler != target::Compiler::Unknown
+        && (pp.compiler_consulted()
+            || auto_fill
+            || (toks.iter()).any(|t| t.ident().is_some_and(|s| ASSUMED_BY_NAME.contains(&&**s))))
 }
 
 impl GccFacts {
@@ -585,6 +678,7 @@ impl GccFacts {
 /// found for it), with its compilation database entry's command line `unit_cl`.
 fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &Options) -> GccFacts {
     let mut facts = GccFacts::default();
+    (facts.compiler, facts.compiler_by) = unit_compiler(own, opts);
     let file = path.display();
     // The compiler: the unit's own record, else `--compiler`.
     let recorded = own.map_or(target::Compiler::Unknown, target::producer_compiler);
@@ -864,14 +958,49 @@ fn pack_struct(t: &target::Target, facts: &GccFacts) -> Result<parse::PackStruct
     })
 }
 
+/// Whether the constants of an enumeration keep type `int` one by one (see
+/// `ast::Program::per_value_enum_consts`), in a unit `compiler` built: GCC before 13 does;
+/// not known of a compiler not identified.
+fn per_value_enum_consts(compiler: target::Compiler) -> Option<bool> {
+    match compiler {
+        target::Compiler::Gcc(a, ..) => Some(a < 13),
+        target::Compiler::Clang(..) => Some(false),
+        target::Compiler::Unknown => None,
+    }
+}
+
+/// The compiler whose convention GNU vectors follow in calls (`ast::VectorCalls`), in a
+/// program whose C units `compilers` built: the one family where every unit's is of it (a
+/// call crosses units), else not known.
+fn vector_calls(mut compilers: impl Iterator<Item = target::Compiler>) -> ast::VectorCalls {
+    let family = |c: target::Compiler| match c {
+        target::Compiler::Gcc(..) => ast::VectorCalls::Gcc,
+        target::Compiler::Clang(..) => ast::VectorCalls::Clang,
+        target::Compiler::Unknown => ast::VectorCalls::Unknown,
+    };
+    let first = compilers.next().map_or(ast::VectorCalls::Unknown, family);
+    if compilers.all(|c| family(c) == first) {
+        first
+    } else {
+        ast::VectorCalls::Unknown
+    }
+}
+
 /// Parse one translation unit given as text (`name` is what messages call it).
 pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program, String> {
     if Path::new(name).extension().is_some_and(|e| e == "rs") {
         return rust_text(name, src, opts);
     }
-    let target = opts.told(&opts.target);
     // (No compile unit is known to be this text's: only what cverif was told.)
     let facts = gcc_facts(Path::new(name), None, None, opts);
+    let by = |compiler: target::Compiler| {
+        let mut t = opts.target.clone();
+        (t.compiler, t.compiler_by) = (compiler, facts.compiler_by);
+        opts.told(&t)
+    };
+    let target = by(facts.compiler);
+    let assumed = facts.compiler_by == target::CompilerBy::Image && facts.compiler != target::Compiler::Unknown;
+    let unidentified = assumed.then(|| by(target::Compiler::Unknown));
     unsupported_options(&target)?;
     let packing = pack_struct(&target, &facts)?;
     let pool = lex::TokPool::default();
@@ -885,13 +1014,17 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         pp.set_file_name_known(facts.file_name.is_some());
         pp.set_unit_gcc(facts.gcc.map(|g| g.0));
         pp.set_target_queries(&target);
+        if let Some(u) = &unidentified {
+            pp.set_compiler_names(compiler_names(&facts, &target, u));
+        }
         pp.set_reading(atoms.clone(), flips);
         let toks = pp.preprocess_text(Path::new(name), src).map_err(|e| Fail {
             at: Some(0),
             msg: fmt_err(&pp.files, &e),
             infeasible: pp.infeasible(),
         })?;
-        let facts = own_options_only(facts.clone(), &pp, &toks);
+        let mut facts = own_options_only(facts.clone(), &pp, &toks);
+        facts.compiler_assumed = rests_on_assumed(&facts, &pp, &toks, false);
         let contract = if pp.fp_contract_off {
             Some(FpContract::Off)
         } else {
@@ -922,15 +1055,16 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         let mut prog = ast::Program::new();
         opts.set_library_mode(&mut prog);
         prog.int_enums = opts.short_enums == Some(false);
-        prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
-        prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
-        prog.vector_calls = opts.target.vector_calls;
+        prog.per_value_enum_consts = per_value_enum_consts(pre.facts.compiler);
+        prog.vector_calls = vector_calls([pre.facts.compiler].into_iter());
         let mut externs = parse::Externs::default();
         prog.signed_char = pre.sem.signed_char;
         prog.pack_struct = pre.pack_struct;
         prog.files = pre.files.iter().map(|f| f.display().to_string()).collect();
         let decls = parse::parse_unit_decls(&mut prog, &mut externs, pre.toks.to_vec(), None)
             .map_err(|e| vec![(Some(0), fmt_err(&pre.files, &e))])?;
+        let mut facts = pre.facts.clone();
+        facts.compiler_assumed |= std::mem::take(&mut prog.enum_rule_used) && assumed;
         prog.units.push(name.to_string());
         prog.unit_fp_contract
             .push(pre.contract.unwrap_or(guessed_contract(&pre.facts)));
@@ -941,7 +1075,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         prog.strict_aliasing_off |= !pre.sem.strict_aliasing;
         prog.unit_aliasing_guessed.push(!pre.sem.aliasing_known);
         prog.unit_gcc_aliasing.push(pre.sem.gcc_aliasing);
-        prog.unit_gcc_facts.push(pre.facts.clone());
+        prog.unit_gcc_facts.push(facts);
         prog.func_unit.resize(prog.funcs.len(), 0);
         prog.global_unit.resize(prog.globals.len(), 0);
         Ok((prog, keep.map(|pool| kept_decls(decls, pool)).into_iter().collect()))
@@ -988,10 +1122,6 @@ fn parse_units_collect(
         let unit = (opts.per_file.iter())
             .find(|(p, _)| p == path)
             .map_or(&none, |(_, u)| u);
-        // The predefined macros of the unit's target: what the image says as a whole, what
-        // the unit's own compile unit records, what cverif was told, what the unit's own
-        // command line says; later ones win.
-        let mut target = opts.target.clone();
         // How `__FILE__` names files: as the build named them.  A compilation database
         // gives the name itself (the file is read under it, from the unit's directory);
         // otherwise the unit's compile unit does (`DW_AT_name`), and headers under the same
@@ -1004,15 +1134,7 @@ fn parse_units_collect(
         let own = target::unit_producer(&opts.units, path);
         let facts = gcc_facts(path, own, unit.command_line.as_deref(), opts);
         if let Some(producer) = own {
-            target = target.for_unit(producer);
             names.build_maps = target::producer_prefix_maps(producer);
-        } else {
-            // A file whose compile unit is not found (built without -g, or one the link left
-            // out): what the image's other units record is not known to be its options.  (Not
-            // even where they all agree: what a unit declares is shared with the others, so a
-            // unit read otherwise than it was compiled could change how they are read, an asm
-            // label or a type, even if its own code is not in the image.)
-            target = target.without_records();
         }
         names.build_maps.extend(unit.prefix_maps.iter().cloned());
         if unit.file.is_none()
@@ -1020,30 +1142,50 @@ fn parse_units_collect(
         {
             names.main = Some((path.clone(), given.to_string()));
         }
-        // (What the unit's own records say, before what cverif was told of every unit.)
-        let recorded = match &unit.command_line {
-            Some(cl) => {
-                let mut t = target.with_command_line(cl);
-                given_facts(&mut t, cl);
-                t
+        // The predefined macros of the unit's target, as built by `compiler`: what the image
+        // says as a whole, what the unit's own compile unit records, what cverif was told,
+        // what the unit's own command line says; later ones win.  With (first) what the
+        // unit's own records say, before what cverif was told of every unit.
+        let targets = |compiler: target::Compiler| -> (target::Target, target::Target) {
+            let mut target = opts.target.clone();
+            (target.compiler, target.compiler_by) = (compiler, facts.compiler_by);
+            target = match own {
+                Some(producer) => target.for_unit(producer),
+                // A file whose compile unit is not found (built without -g, or one the link
+                // left out): what the image's other units record is not known to be its
+                // options.  (Not even where they all agree: what a unit declares is shared
+                // with the others, so a unit read otherwise than it was compiled could change
+                // how they are read, an asm label or a type, even if its own code is not in
+                // the image.)
+                None => target.without_records(),
+            };
+            let recorded = match &unit.command_line {
+                Some(cl) => {
+                    let mut t = target.with_command_line(cl);
+                    given_facts(&mut t, cl);
+                    t
+                }
+                None => target.clone(),
+            };
+            let mut target = opts.told(&target);
+            if let Some(cl) = &unit.command_line {
+                target = target.with_command_line(cl);
+                given_facts(&mut target, cl);
             }
-            None => target.clone(),
+            if let Some(v) = unit.std {
+                (target.stdc_version, target.std_known) = (v, true);
+            }
+            if let Some(s) = unit.strict_ansi {
+                (target.strict_ansi, target.strict_ansi_known) = (s, true);
+            }
+            if unit.hosted.is_some() {
+                (target.hosted, target.stdc_hosted) = (unit.hosted, unit.hosted);
+            }
+            (recorded, target)
         };
-        let mut target = opts.told(&target);
+        let (recorded, target) = targets(facts.compiler);
+        let assumed = facts.compiler_by == target::CompilerBy::Image && facts.compiler != target::Compiler::Unknown;
         let mut defs: Vec<(String, Option<String>)> = Vec::new();
-        if let Some(cl) = &unit.command_line {
-            target = target.with_command_line(cl);
-            given_facts(&mut target, cl);
-        }
-        if let Some(v) = unit.std {
-            (target.stdc_version, target.std_known) = (v, true);
-        }
-        if let Some(s) = unit.strict_ansi {
-            (target.strict_ansi, target.strict_ansi_known) = (s, true);
-        }
-        if unit.hosted.is_some() {
-            (target.hosted, target.stdc_hosted) = (unit.hosted, unit.hosted);
-        }
         // (Bad options of cverif's own are no unit's fault.)
         let at = (!std::ptr::eq(unit, &none)).then_some(index);
         let fail = |at: Option<usize>, msg: String| Fail {
@@ -1058,6 +1200,14 @@ fn parse_units_collect(
         let auto_init = (unit.auto_var_init.as_ref())
             .or(opts.auto_var_init.as_ref())
             .or(target.auto_var_init.as_ref());
+        if auto_init == Some(&AutoVarInit::Pattern) && target.compiler == target::Compiler::Unknown {
+            return Err(fail(
+                Some(index),
+                "the unit was built with -ftrivial-auto-var-init=pattern, whose bytes are the compiler's choice \
+                 (GCC's 0xFE, clang's 0xFF), and the compiler that built it is not known: name it with --compiler"
+                    .to_string(),
+            ));
+        }
         let auto_fill = auto_init.and_then(|i| target.auto_fill(i));
         // Whether the compiler may contract floating-point expressions: likewise, else not
         // known (see `given_contract`).
@@ -1083,6 +1233,9 @@ fn parse_units_collect(
         pp.set_file_name_known(facts.file_name.is_some());
         pp.set_unit_gcc(facts.gcc.map(|g| g.0));
         pp.set_target_queries(&target);
+        if assumed {
+            pp.set_compiler_names(compiler_names(&facts, &target, &targets(target::Compiler::Unknown).1));
+        }
         pp.set_reading(atoms.clone(), flips);
         pp.set_file_names(names);
         pp.set_quote_dirs(unit.quote_dirs.clone());
@@ -1100,7 +1253,8 @@ fn parse_units_collect(
             .map_err(|e| pfail(&pp, &e))?;
         // (`#pragma STDC FP_CONTRACT OFF` anywhere in the unit turns contraction off for all
         // of it: more than the pragma's scope, which only makes proofs harder.)
-        let facts = own_options_only(facts, &pp, &toks);
+        let mut facts = own_options_only(facts, &pp, &toks);
+        facts.compiler_assumed = rests_on_assumed(&facts, &pp, &toks, auto_fill.is_some());
         let contract = if pp.fp_contract_off {
             Some(FpContract::Off)
         } else {
@@ -1574,10 +1728,16 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
     let mut prog = ast::Program::new();
     prog.rust_char_empty = opts.rust.char_empty;
     prog.int_enums = opts.short_enums == Some(false);
-    prog.distinct_long = opts.target.compiler != target::Compiler::Unknown;
-    prog.per_value_enum_consts = matches!(opts.target.compiler, target::Compiler::Gcc(a, ..) if a < 13);
-    prog.signbit_is_one = matches!(opts.target.compiler, target::Compiler::Clang(..));
-    prog.vector_calls = opts.target.vector_calls;
+    // What holds of the program as a whole only where it holds of every C unit: `long` is a
+    // type of its own for GCC and for clang (types are shared between the units), and the
+    // convention of vectors in calls is one compiler family's.  (Without C units, as the
+    // image's records say.)
+    let c_units = || pres.iter().filter(|p| p.rust.is_none()).map(|p| p.facts.compiler);
+    prog.distinct_long = match c_units().next() {
+        Some(_) => c_units().all(|c| c != target::Compiler::Unknown),
+        None => unit_compiler(None, opts).0 != target::Compiler::Unknown,
+    };
+    prog.vector_calls = vector_calls(c_units());
     opts.set_library_mode(&mut prog);
     let mut externs = parse::Externs::default();
     let mut libraries = crate::rust::Libraries::default();
@@ -1640,6 +1800,7 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
                 .collect();
             prog.signed_char = sem.signed_char;
             prog.pack_struct = pre.pack_struct;
+            prog.per_value_enum_consts = per_value_enum_consts(pre.facts.compiler);
             parse::parse_unit_decls(&mut prog, &mut externs, toks, auto_fill).map_err(|mut e| {
                 // (Back to the unit's own numbering, for its file table.)
                 e.loc.file = ids.iter().position(|i| *i == e.loc.file).unwrap_or(0) as u16;
@@ -1661,7 +1822,11 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
         prog.strict_aliasing_off |= !sem.strict_aliasing;
         prog.unit_aliasing_guessed.push(!sem.aliasing_known);
         prog.unit_gcc_aliasing.push(sem.gcc_aliasing);
-        prog.unit_gcc_facts.push(pre.facts.clone());
+        let mut facts = pre.facts.clone();
+        facts.compiler_assumed |= std::mem::take(&mut prog.enum_rule_used)
+            && facts.compiler_by == target::CompilerBy::Image
+            && facts.compiler != target::Compiler::Unknown;
+        prog.unit_gcc_facts.push(facts);
         prog.func_unit.resize(prog.funcs.len(), unit);
         prog.global_unit.resize(prog.globals.len(), unit);
     }

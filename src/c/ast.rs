@@ -1017,17 +1017,18 @@ pub struct Program {
     /// `int` for the aliasing rules, as both GCC and clang treat it.  Otherwise `long` is read
     /// as `int`, which assumes less.
     pub distinct_long: bool,
-    /// The compiler is GCC before 13: once an enumeration is complete, each of its constants
-    /// that fits `int` keeps type `int` (the others have the enumeration's type).  Otherwise
-    /// (GCC 13 and later, clang, the C23 rule) the constants are all `int` when every value
-    /// fits `int`, and all of the enumeration's type when one doesn't.
-    pub(crate) per_value_enum_consts: bool,
-    /// The compiler is clang: `__builtin_signbit` gives 1 for a set sign bit, where GCC gives
-    /// the sign bit in place (`0x80000000`).  C11 7.12.3.6 asks only for a nonzero value; the
-    /// value is the compiler's choice, which the binary's code shows.
-    pub(crate) signbit_is_one: bool,
-    /// The compiler whose convention GNU vectors follow in calls, where the image names
-    /// one (see [`VectorCalls`]).
+    /// The compiler of the unit being parsed is GCC before 13 (`Some(true)`): once an
+    /// enumeration is complete, each of its constants that fits `int` keeps type `int` (the
+    /// others have the enumeration's type).  Otherwise (`Some(false)`: GCC 13 and later,
+    /// clang, the C23 rule) the constants are all `int` when every value fits `int`, and all
+    /// of the enumeration's type when one doesn't.  None where the unit's compiler is not
+    /// known: an enumeration the two rules type differently is then refused.
+    pub(crate) per_value_enum_consts: Option<bool>,
+    /// An enumeration the two rules of `per_value_enum_consts` type differently was parsed
+    /// (since this was last cleared): the unit's reading rests on which compiler built it.
+    pub(crate) enum_rule_used: bool,
+    /// The compiler whose convention GNU vectors follow in calls, where every C unit of the
+    /// program was built by one family (see [`VectorCalls`]).
     pub(crate) vector_calls: VectorCalls,
     /// Functions whose definition (so far) is `__attribute__((weak))`: a strong definition
     /// in this or a later unit takes its place, as the linker's choice does.
@@ -1169,6 +1170,103 @@ impl Program {
         .flatten()
         .collect();
         (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    /// The compiler the unit `u` is read as built by (Unknown: none is identified, and for
+    /// a unit that is not C).
+    pub(crate) fn unit_compiler(&self, u: usize) -> super::target::Compiler {
+        self.unit_gcc_facts.get(u).map_or(Default::default(), |f| f.compiler)
+    }
+
+    /// Whether `__builtin_signbit` gives 1 for a set sign bit in the unit `u`, as clang's
+    /// code does (`Some(true)`), or the sign bit in place (`0x80000000`), as GCC's does.
+    /// C11 7.12.3.6 asks only for a nonzero value; the value is the compiler's choice, which
+    /// the binary's code shows: None where the unit's compiler is not known.
+    pub(crate) fn signbit_is_one(&self, u: usize) -> Option<bool> {
+        match self.unit_compiler(u) {
+            super::target::Compiler::Gcc(..) => Some(false),
+            super::target::Compiler::Clang(..) => Some(true),
+            super::target::Compiler::Unknown => None,
+        }
+    }
+
+    /// What the unit `u` is assumed to have been built by, where its reading rests on a
+    /// compiler nothing of the unit's own names (`GccFacts::compiler_assumed`).
+    pub(crate) fn assumed_compiler(&self, u: usize) -> Option<super::target::Compiler> {
+        self.unit_gcc_facts
+            .get(u)
+            .filter(|f| f.compiler_assumed)
+            .map(|f| f.compiler)
+    }
+
+    /// How the compiler of each C unit is known, for the report's "source read as" line:
+    /// None where every unit's is what the image names as a whole and none rests on it.
+    pub fn compilers_described(&self) -> Option<String> {
+        use super::target::{Compiler, CompilerBy};
+        // (A unit whose compiler nobody was asked about, `Told`, is not C, or is a caller's
+        // of the library that set it.)
+        let units: Vec<&super::GccFacts> = (self.unit_gcc_facts.iter())
+            .filter(|f| f.compiler_by != CompilerBy::Told)
+            .collect();
+        let n = units.len();
+        let count = |by: CompilerBy| units.iter().filter(|f| f.compiler_by == by).count();
+        let (rec, cl) = (count(CompilerBy::Record), count(CompilerBy::CommandLine));
+        let assumed = units.iter().filter(|f| f.compiler_assumed).count();
+        let unknown = (units.iter())
+            .filter(|f| f.compiler == Compiler::Unknown && f.compiler_by == CompilerBy::Image)
+            .count();
+        let mut parts = Vec::new();
+        if rec > 0 {
+            let mut names: Vec<String> = (units.iter())
+                .filter(|f| f.compiler_by == CompilerBy::Record)
+                .map(|f| f.compiler.name())
+                .collect();
+            names.sort();
+            names.dedup();
+            parts.push(format!("{rec} by its own debug record ({})", names.join(", ")));
+        }
+        if cl > 0 {
+            parts.push(format!("{cl} by --compiler"));
+        }
+        if assumed > 0 {
+            parts.push(format!(
+                "{assumed} assumed (no record of its own, and its source depends on the compiler: the only one \
+                 the image names is taken, see assumptions)"
+            ));
+        }
+        if unknown > 0 {
+            parts.push(format!(
+                "{unknown} not known (no record of its own, and the image names no one compiler: --compiler)"
+            ));
+        }
+        (rec + cl + assumed + unknown > 0 && n > 0)
+            .then(|| format!("the compiler of {n} C units: {}", parts.join(", ")))
+    }
+
+    /// The assumption `compilers_described` names, for the run's assumptions: None where no
+    /// unit's reading rests on a compiler that is only assumed.
+    pub fn assumed_compilers_described(&self) -> Option<String> {
+        let units: Vec<(&String, &super::GccFacts)> = (self.units.iter().zip(&self.unit_gcc_facts))
+            .filter(|(_, f)| f.compiler_assumed)
+            .collect();
+        let (_, first) = units.first()?;
+        let mut names: Vec<&str> = units.iter().map(|(u, _)| u.as_str()).collect();
+        let more = names.len().saturating_sub(4);
+        names.truncate(4);
+        Some(format!(
+            "{} built {} unit(s) whose source depends on the compiler and that have no record of their own ({}{}): \
+             the only compiler the image names, which says nothing of an object that kept no record (clang's with \
+             -Qn or -fno-ident and without -g, any whose .comment was stripped); --compiler names it instead, \
+             and a unit built with -g records its own",
+            first.compiler.name(),
+            units.len(),
+            names.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        ))
     }
 
     /// Where cverif's command line says otherwise than a unit's records of the facts

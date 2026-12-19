@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 838;
+const FORMAT: u32 = 839;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -637,6 +637,15 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
             .unit_gcc_facts
             .iter()
             .map(|f| f.gcc.map(|g| g.0))
+            .collect::<Vec<_>>(),
+    );
+    // The compiler each unit is read as built by, and whether its results name it as an
+    // assumption.
+    d.debug(
+        &prog
+            .unit_gcc_facts
+            .iter()
+            .map(|f| (f.compiler, f.compiler_by, f.compiler_assumed))
             .collect::<Vec<_>>(),
     );
     // Explicit wrapping operations and plain Rust arithmetic can have the

@@ -283,7 +283,7 @@ fn unidentified_compiler_does_not_prove_the_non_gnu_branch() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
     assert!(
-        stdout.contains("assumptions:     compiler (the image was built by GCC"),
+        stdout.contains("assumptions:     compiler (the units that have no record of their compiler were built by GCC"),
         "{stdout}"
     );
     assert!(stdout.contains("source read as:  GCC "), "{stdout}");

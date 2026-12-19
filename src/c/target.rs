@@ -45,11 +45,34 @@ impl Compiler {
     }
 }
 
+/// What says which compiler built a unit (`Target::compiler`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CompilerBy {
+    /// Whoever made the `Target` (a caller of the library that sets `compiler` itself).
+    #[default]
+    Told,
+    /// Nothing of the unit's own: the one compiler the image names (`.comment`, the debug
+    /// records of its units), which is an assumption about a unit that has no record: an
+    /// object clang builds with `-Qn` or `-fno-ident` and without `-g` leaves no trace of its
+    /// compiler, and neither does one built without `-g` whose `.comment` was stripped.  The
+    /// results of the unit's functions name it (`verify::ASSUMED_COMPILER`).
+    Image,
+    /// The unit's own `DW_AT_producer`.
+    Record,
+    /// `--compiler`, of a unit that has no record of its own.
+    CommandLine,
+}
+
 /// Target description for the preprocessor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Target {
+    /// The compiler the unit is read as built by.  Of an image as a whole
+    /// ([`Target::for_image`]): the one compiler its records name, Unknown where they name
+    /// none or more than one (nothing says which unit is whose).
     pub compiler: Compiler,
+    /// What says so.
+    pub(crate) compiler_by: CompilerBy,
     /// ARMv6-M or ARMv8-M Baseline: Thumb-1 only.
     pub thumb1: bool,
     /// `Tag_CPU_arch` of the build attributes, e.g. "v7E-M", when recorded.
@@ -114,11 +137,6 @@ pub struct Target {
     /// Enumerations take the smallest type that fits (`__ARM_SIZEOF_MINIMAL_ENUM`), as the
     /// build attributes record; None where not known.
     pub short_enums: Option<bool>,
-    /// The compiler whose convention GNU vectors follow in calls: the one family every
-    /// compiler identification of the image names (the producers of its C units and
-    /// `.comment`), or the one `--compiler` names where the image names none or both (an
-    /// image clang built and linked with GCC's libraries names both).
-    pub(crate) vector_calls: super::ast::VectorCalls,
     /// The integer types the image's debug information records under the standard's type
     /// names (`int32_t`, `size_t`, newlib's `__int32_t`...), where every unit that records
     /// one agrees: (name, the type as C spells it).  They decide the type macros
@@ -800,6 +818,14 @@ fn compiler_constants() -> Vec<(&'static str, Def)> {
     .collect()
 }
 
+/// The predefined macros that name a type GCC and clang choose differently (`int32_t` is
+/// `long` for GCC and `int` for clang): those of `CLANG_TYPES`.
+pub(crate) fn compiler_type_macros() -> impl Iterator<Item = &'static str> {
+    CLANG_TYPES
+        .lines()
+        .filter_map(|l| l.strip_prefix("#define ")?.split([' ', '(']).next())
+}
+
 /// The first `a.b.c` version number in `s`.
 fn version(s: &str) -> Option<(u32, u32, u32)> {
     s.split(|c: char| !(c.is_ascii_digit() || c == '.')).find_map(|w| {
@@ -832,6 +858,23 @@ fn compiler_of(text: &str) -> Compiler {
         Some((a, b, c)) => Compiler::Gcc(a, b, c),
         None => Compiler::Unknown,
     }
+}
+
+/// The one compiler the texts `texts` name (producer strings, the strings of `.comment`
+/// joined by "; "): Unknown where they name none, or more than one (two families, or two
+/// versions of one: nothing then says which built what).
+pub(crate) fn sole_compiler<'a>(texts: impl Iterator<Item = &'a str>) -> Compiler {
+    let mut found = Compiler::Unknown;
+    for c in texts.flat_map(|t| t.split("; ")).map(compiler_of) {
+        if c == Compiler::Unknown {
+            continue;
+        }
+        if found != Compiler::Unknown && found != c {
+            return Compiler::Unknown;
+        }
+        found = c;
+    }
+    found
 }
 
 /// Whether a compile unit's `DW_AT_language` says it is not C: Rust (0x1c), assembly
@@ -1022,14 +1065,17 @@ impl Target {
             hard_float: image.hard_float,
             ..Target::default()
         };
-        // Debug info describes the compilation of the user's code; `.comment` may also name
-        // the compiler of a library that was linked in.
-        let texts = image.producer.iter().chain(&image.meta.producers).chain(&image.comment);
-        for text in texts {
-            if t.compiler == Compiler::Unknown {
-                t.compiler = compiler_of(text);
-            }
-        }
+        // The one compiler everything in the image names: `.comment` (every string of it:
+        // each object that kept its own adds one, a library's too), the debug records.  It
+        // is what a unit without a record of its own is read as built by, an assumption the
+        // results name (`CompilerBy::Image`); a unit with one is read by its own
+        // (`c::unit_compiler`).  Where they name more than one, nothing says which unit is
+        // whose: none is taken (not the first found, which made clang win over GCC).
+        let texts = (image.producer.iter().chain(&image.meta.producers).chain(&image.comment))
+            .map(String::as_str)
+            .chain(image.units.iter().map(|u| u.producer.as_str()));
+        t.compiler = sole_compiler(texts);
+        t.compiler_by = CompilerBy::Image;
         // (And every unit's own `DW_AT_producer`, read from its compile unit: the strings
         // found by their start in the sections miss a vendor's clang, whose producer starts
         // "Ubuntu clang version" or the like, and a hosted unit built so then went uncounted,
@@ -1054,15 +1100,6 @@ impl Target {
             }
         }
         t.c_units = (c.iter().filter(|u| u.producer.contains(" -")).count(), c.len());
-        let named = |family: fn(&str) -> bool| {
-            producers.iter().any(|p| family(p)) || image.comment.as_deref().is_some_and(family)
-        };
-        let gcc: fn(&str) -> bool = |s| s.contains("GCC: (") || s.contains("GNU C") || s.contains("GNU GIMPLE");
-        t.vector_calls = match (named(gcc), named(|s| s.contains("clang version "))) {
-            (true, false) => super::ast::VectorCalls::Gcc,
-            (false, true) => super::ast::VectorCalls::Clang,
-            _ => super::ast::VectorCalls::Unknown,
-        };
         t.apply_records(&producers);
         let attrs = crate::detect::build_attributes(&image.meta.attributes);
         t.arch = attrs.iter().find(|a| a.0 == "Tag_CPU_arch").map(|a| a.1.clone());
@@ -1983,6 +2020,30 @@ mod tests {
 
     /// GCC 14.3 and later read a structure that holds an array of `char` as typeless; a
     /// snapshot between 14.2 and 14.3 is told by its date, and not told without one.
+    /// The image names one compiler only where everything in it that names one names the
+    /// same: not the first found (clang used to win over GCC whatever came first).
+    #[test]
+    fn one_compiler_named() {
+        let gcc = "GCC: (Arm GNU Toolchain 13.2.rel1 (Build arm-13.7)) 13.2.1 20231009";
+        let clang = "clang version 18.1.8";
+        let one = |texts: &[&str]| sole_compiler(texts.iter().copied());
+        assert_eq!(one(&[]), Compiler::Unknown);
+        assert_eq!(one(&[gcc]), Compiler::Gcc(13, 2, 1));
+        assert_eq!(
+            one(&[gcc, "GNU C17 13.2.1 20231009 -mthumb -Os", "", "GNU AS 2.41"]),
+            Compiler::Gcc(13, 2, 1)
+        );
+        assert_eq!(one(&[clang, "Linker: LLD 18.1.8"]), Compiler::Clang(18, 1, 8));
+        // Both families, in either order, in two texts or in one `.comment`.
+        assert_eq!(one(&[gcc, clang]), Compiler::Unknown);
+        assert_eq!(one(&[clang, gcc]), Compiler::Unknown);
+        assert_eq!(one(&[&format!("{gcc}; {clang}")]), Compiler::Unknown);
+        assert_eq!(one(&[&format!("{clang}; {gcc}")]), Compiler::Unknown);
+        // Two versions of one family (a library another release built).
+        assert_eq!(one(&[gcc, "GCC: (GNU) 12.2.0"]), Compiler::Unknown);
+        assert_eq!(one(&[&format!("{gcc}; {gcc}")]), Compiler::Gcc(13, 2, 1));
+    }
+
     #[test]
     fn gcc_reads_char_arrays_as_typeless_from_14_3() {
         let of = |text: &str| gcc_char_array_typeless(compiler_of(text), Some(text));

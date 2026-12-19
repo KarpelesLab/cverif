@@ -592,6 +592,9 @@ pub struct Ctx {
     /// A product was fused under the plan in a unit where nothing records whether
     /// contraction is allowed (see `c::exec::CExec::contraction`).
     pub(crate) contract_guessed: bool,
+    /// Code of a unit whose reading rests on an assumed compiler was run (see
+    /// `c::ast::Program::assumed_compiler`): which compiler.
+    pub(crate) compiler_assumed: Option<crate::c::target::Compiler>,
     /// Values of the current path that are products the source computed where the build
     /// allows contraction of any product with any sum it flows into (`-ffp-contract=fast`):
     /// the value, without its sign, and operands whose rounded product it is (see
@@ -796,6 +799,7 @@ impl Ctx {
             contract_seen: 0,
             contract_used: None,
             contract_guessed: false,
+            compiler_assumed: None,
             products: Default::default(),
             machine_sums: Default::default(),
             contract_trail: Vec::new(),
