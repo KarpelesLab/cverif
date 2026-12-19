@@ -1349,3 +1349,118 @@ fn command_line_reads_hash_lines_as_the_build_does() {
         );
     }
 }
+
+/// Link the assembly texts `files` (in this order) into an executable whose entry is
+/// `Reset_Handler`, keeping only what the vector table reaches.
+fn link_files(files: &[&str]) -> Image {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("asm_src");
+    std::fs::create_dir_all(&dir).unwrap();
+    let stem = format!("{}-link{}", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed));
+    let mut made = Vec::new();
+    for (n, text) in files.iter().enumerate() {
+        let src = dir.join(format!("{stem}-{n}.s"));
+        std::fs::write(&src, text).unwrap();
+        let obj = src.with_extension("o");
+        let out = Command::new(GCC)
+            .args(["-mcpu=cortex-m4", "-mthumb", "-c"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        made.extend([src, obj]);
+    }
+    let elf = dir.join(format!("{stem}.elf"));
+    let out = Command::new(GCC)
+        .args(["-mcpu=cortex-m4", "-mthumb", "-nostdlib", "-Wl,--gc-sections"])
+        .args(["-Wl,-e,Reset_Handler", "-Wl,-u,vectors", "-o"])
+        .arg(&elf)
+        .args(made.iter().filter(|f| f.extension().is_some_and(|e| e == "o")))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let image = Image::from_elf(&std::fs::read(&elf).unwrap()).expect("load ELF");
+    made.push(elf);
+    for f in made {
+        let _ = std::fs::remove_file(f);
+    }
+    image
+}
+
+/// Two assembly files define a routine, one `.weak` (a startup file's default handler) and
+/// one `.global`: the linker keeps the global one, and so is the binary compared with it,
+/// whatever the order of the files (#196).  A binary with the weak one's code, or with any
+/// other, is not the source's.
+#[test]
+fn a_weak_definition_gives_way_to_the_global_one() {
+    if !have_gcc() {
+        return;
+    }
+    let routine = |binding: &str, value: u32| {
+        format!(
+            ".syntax unified\n.thumb\n.section .text.Reset_Handler,\"ax\",%progbits\n{binding}\n\
+             .type Reset_Handler, %function\nReset_Handler:\n movs r0, #{value}\n bx lr\n\
+             .size Reset_Handler, .-Reset_Handler\n"
+        )
+    };
+    let table = ".section .isr_vector,\"a\",%progbits\n.global vectors\nvectors:\n .word 0x20001000\n \
+                 .word Reset_Handler\n";
+    let weak = routine(".weak Reset_Handler", 1) + table;
+    let global = routine(".global Reset_Handler", 2);
+    // (`.weak` makes the symbol weak whatever `.global` says before or after it.)
+    let both = routine(".global Reset_Handler\n.weak Reset_Handler\n.globl Reset_Handler", 3);
+    let run = |image: &Image, files: &[(&str, &str)]| check(image, &no_c(), files);
+    let orders = |a: (&'static str, &str), b: (&'static str, &str)| {
+        [vec![a, b], vec![b, a]].map(|v| v.into_iter().map(|(n, t)| (n, t.to_string())).collect::<Vec<_>>())
+    };
+    let each = |image: &Image, a: (&'static str, &str), b: (&'static str, &str), proved: bool, what: &str| {
+        for files in orders(a, b) {
+            let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+            let r = run(image, &files);
+            let s = status(&r, "Reset_Handler");
+            assert_eq!(*s == Status::Proved, proved, "{what}\n{}", describe(&r));
+            assert!(proved || matches!(s, Status::Mismatch(_)), "{what}\n{}", describe(&r));
+            assert_eq!(
+                r.funcs.iter().filter(|f| f.name == "Reset_Handler").count(),
+                1,
+                "{what}"
+            );
+        }
+    };
+    let (w, g, b) = (
+        ("weak.s", weak.as_str()),
+        ("global.s", global.as_str()),
+        ("both.s", both.as_str()),
+    );
+    // The link keeps the global definition, in either order of the objects.
+    for image in [link_files(&[&weak, &global]), link_files(&[&global, &weak])] {
+        let entry = image.symbols.iter().find(|s| s.name == "Reset_Handler").unwrap().addr;
+        assert_eq!(image.read(entry, 2), Some(&[0x02, 0x20][..]));
+        each(&image, w, g, true, "the global definition is the binary's");
+    }
+    // A binary that has the weak definition's code where the sources have a global one.
+    let only_weak = link_files(&[&weak]);
+    each(
+        &only_weak,
+        w,
+        g,
+        false,
+        "the weak definition's code, with a global one in the sources",
+    );
+    // A binary whose routine is neither.
+    let other = link_files(&[&weak, &routine(".global Reset_Handler", 5)]);
+    each(&other, w, g, false, "another routine");
+    // Two weak definitions: the first object linked is kept, which the sources do not say,
+    // so the binary must be one of them.
+    for image in [link_files(&[&weak, &both]), link_files(&[&both, &weak])] {
+        each(&image, w, b, true, "one of two weak definitions");
+    }
+    each(&other, w, b, false, "neither of two weak definitions");
+    // `.weak` after `.global` is weak: the global definition of the other file is kept.
+    let image = link_files(&[&both, &global, table]);
+    each(&image, b, g, true, "a definition that is weak after all");
+    let image = link_files(&[&both, table]);
+    each(&image, b, g, false, "the weak definition's code");
+}

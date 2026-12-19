@@ -65,6 +65,22 @@ and a Thumb `bl` of the image reaches it: calls to it are compared as calls,
 and the routine is verified like a typed one. Its extent runs to the next
 symbol that is not a local label, or to the end of its section.
 
+When several assembly files define a routine of one name, the linker kept one
+of the definitions, and the binary must be that one. Where one of them is
+`.global` and every other is `.weak` (a startup file's default
+`Reset_Handler` next to the firmware's own), the linker keeps the global one
+whatever the order of the objects, so the binary is compared with it alone,
+whatever the order of the files: a binary that has the code of the weak
+definition is then a `MISMATCH`, which says so. (`.weak` makes a symbol weak
+whether or not `.global` names it too, as for GNU `as`.) In any other case
+the sources do not say which definition the link kept (of two weak ones it is
+that of the first object linked; of two global ones only one can have been
+linked): the result is `PROVED` when the binary is one of them, instruction
+for instruction, and a `MISMATCH` when it is none. With more than one
+definition the result names the file of the one compared (`the definition of
+FILE`). This is between assembly files: a name a C source defines is compared
+with the C definition, as before.
+
 When a routine occurs at several addresses under one name, the verifier
 checks each address independently. The lowest address uses the plain name
 and later entries appear as `name @ address`. Selecting `--only name`

@@ -9477,8 +9477,11 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
         addresses.sort_unstable();
         addresses.dedup();
     }
-    let mut seen: HashSet<u32> = HashSet::new();
-    for (file, text) in &opts.asm_sources {
+    // The routine at an address is the first label found for it, and that label of the
+    // files after it: a name several files define is one the linker kept one definition of.
+    let mut seen: HashMap<u32, (usize, String)> = HashMap::new();
+    let mut found: Vec<Definition> = Vec::new();
+    for (nfile, (file, text)) in opts.asm_sources.iter().enumerate() {
         let parsed = if opts.asm_plain.contains(file) {
             crate::thumb::asm::parse_plain(text)
         } else {
@@ -9532,8 +9535,9 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
             }
             for (copy, &addr) in addresses.iter().enumerate() {
                 // Several names for one entry (aliases): one routine.
-                if !seen.insert(addr) {
-                    continue;
+                match seen.get(&addr) {
+                    Some((f, n)) if *f == nfile || n != name => continue,
+                    _ => drop(seen.insert(addr, (nfile, name.clone()))),
                 }
                 let (bindings, placed) = &mut copies[copy];
                 // Up to the next routine: a label that is a function at another address, or a
@@ -9579,11 +9583,94 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
                     continue;
                 }
                 let display = if copy == 0 { name.clone() } else { copy_name(name, addr) };
-                out.push(assembly_outcome(image, &display, addr, m));
+                found.push(Definition {
+                    addr,
+                    file,
+                    weak: src.weak.contains(name),
+                    global: src.globals.contains(name),
+                    outcome: assembly_outcome(image, &display, addr, m),
+                });
             }
         }
     }
+    // One result per address: that of the definition the linker kept.
+    let mut at: HashMap<u32, usize> = HashMap::new();
+    let mut groups: Vec<Vec<Definition>> = Vec::new();
+    for d in found {
+        let g = *at.entry(d.addr).or_insert(groups.len());
+        if g == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[g].push(d);
+    }
+    out.extend(groups.into_iter().map(kept_definition));
     out
+}
+
+/// A definition of a routine in an assembly file, compared with the code the image has for
+/// its name.
+struct Definition<'a> {
+    addr: u32,
+    file: &'a str,
+    /// Declared `.weak`.
+    weak: bool,
+    /// Declared `.global` and not `.weak`.
+    global: bool,
+    outcome: FuncOutcome,
+}
+
+/// The result for a routine that the assembly files `defs` each define, under one name: the
+/// linker kept one of the definitions, and the binary must be that one.
+///
+/// Where one definition is global and every other is weak, the linker keeps the global one
+/// whatever the order of the objects (as of two C definitions, one of them
+/// `__attribute__((weak))`): the binary is compared with it alone, and code that is one of the
+/// weak definitions is a MISMATCH.  Otherwise the sources do not say which was kept (of weak
+/// definitions the first object linked wins; of two global ones only one was linked, and so of
+/// labels that are neither): the result is PROVED when the binary is, instruction for
+/// instruction, one of them, and the first one's difference when it is none.
+fn kept_definition(mut defs: Vec<Definition>) -> FuncOutcome {
+    if defs.len() == 1 {
+        return defs.pop().unwrap().outcome;
+    }
+    for d in &mut defs {
+        d.global &= !d.weak;
+    }
+    let proved = |d: &Definition| d.outcome.report.status == Status::Proved;
+    let global = defs.iter().position(|d| d.global);
+    let rest_weak = defs.iter().filter(|d| d.weak).count() == defs.len() - 1;
+    let n = defs.len();
+    if let (Some(g), true) = (global, rest_weak) {
+        let other = defs.iter().find(|d| d.weak && proved(d)).map(|d| d.file.to_string());
+        let mut o = defs.swap_remove(g);
+        match (&mut o.outcome.report.status, other) {
+            (Status::Proved, _) => o.outcome.report.note = Some(format!("the definition of {}", o.file)),
+            (Status::Mismatch(why), Some(other)) => {
+                why.push_str(&format!(
+                    " (compared with the definition of {}, which is not weak; the binary has the weak one of {other})",
+                    o.file
+                ));
+            }
+            (Status::Mismatch(why) | Status::Unsupported(why), _) => {
+                why.push_str(&format!(" (the definition of {}, which is not weak)", o.file));
+            }
+            _ => {}
+        }
+        return o.outcome;
+    }
+    let k = defs.iter().position(proved).unwrap_or(0);
+    let mut o = defs.swap_remove(k);
+    match &mut o.outcome.report.status {
+        Status::Proved => o.outcome.report.note = Some(format!("the definition of {}", o.file)),
+        Status::Mismatch(why) | Status::Unsupported(why) => {
+            why.push_str(&format!(
+                " (the definition of {}; the binary is none of the {n} definitions the sources have)",
+                o.file
+            ));
+        }
+        _ => {}
+    }
+    o.outcome
 }
 
 /// Where the inline assembly statements of `f` that are compared as blocks (see

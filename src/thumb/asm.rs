@@ -98,6 +98,12 @@ pub struct Source {
     pub unified: bool,
     /// Names declared `.global` / `.thumb_func` / `.type f, %function`.
     pub funcs: Vec<String>,
+    /// Names declared `.global` / `.globl`.
+    pub globals: Vec<String>,
+    /// Names declared `.weak`: the symbol is weak whatever else is said of it (`.global`
+    /// before or after it changes nothing for GNU `as`), and the linker keeps a definition
+    /// of another object that is not weak in its place.
+    pub weak: Vec<String>,
 }
 
 fn reg(s: &str) -> Option<Reg> {
@@ -2170,7 +2176,11 @@ fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
                             return Err(fail("operands".into()));
                         }
                     }
-                    "global" | "globl" => out.funcs.extend(operands(rest).iter().map(|x| x.to_string())),
+                    "global" | "globl" => {
+                        out.funcs.extend(operands(rest).iter().map(|x| x.to_string()));
+                        out.globals.extend(operands(rest).iter().map(|x| x.to_string()));
+                    }
+                    "weak" => out.weak.extend(operands(rest).iter().map(|x| x.to_string())),
                     "type" => {
                         if let Some((name, kind)) = rest.split_once(',')
                             && (kind.contains("function") || kind.trim() == "STT_FUNC")
@@ -2178,8 +2188,8 @@ fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
                             out.funcs.push(name.trim().to_string());
                         }
                     }
-                    "thumb" | "code" | "cpu" | "arch" | "fpu" | "file" | "ident" | "size" | "weak" | "local"
-                    | "func" | "endfunc" | "fnstart" | "fnend" | "cantunwind" | "end" | "eabi_attribute" | "extern"
+                    "thumb" | "code" | "cpu" | "arch" | "fpu" | "file" | "ident" | "size" | "local" | "func"
+                    | "endfunc" | "fnstart" | "fnend" | "cantunwind" | "end" | "eabi_attribute" | "extern"
                     | "hidden" | "force_thumb" | "loc" => {
                         if d == "code" && rest.trim() != "16" {
                             return Err(fail("ARM (32-bit) code is not supported".into()));
