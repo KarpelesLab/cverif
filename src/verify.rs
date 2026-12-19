@@ -18896,15 +18896,18 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 bytes: e.bytes,
             };
         }
-        let o = attempt(&env, fid, fopts);
+        let (o, struck) = crate::timing::clocked(|| attempt(&env, fid, fopts));
         // A difference or an undecided proof comes with an explanation that is not stored:
-        // those are established afresh every time.
+        // those are established afresh every time.  So is what the run decided (its clock,
+        // its memory: `struck`, whatever the words of the result), but a proof, which
+        // stands however it was reached.
         if let (Some(c), Some(k)) = (&cache, &key)
             && matches!(
                 o.report.status,
                 Status::Proved | Status::Bounded(_) | Status::Unsupported(_)
             )
             && o.report.note.is_none()
+            && (!struck || o.report.status == Status::Proved)
         {
             c.put(
                 k,
