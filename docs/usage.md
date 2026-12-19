@@ -52,6 +52,9 @@ the `.relocate` of some vendors' linker scripts, which holds the RAM functions
 and the initialised data) as from any other, and such a section is never read
 as relocations; the relocations of an object, or of a link with
 `--emit-relocs`, are the sections of that type that are not allocated.
+A function in a section that is writable as well as executable is verified
+as the image loads it, with the constants of its own literal pool, and its
+result says so (see [Code in writable memory](how-it-works.md#code-in-writable-memory-ram-functions)).
 
 In a linked image, `.data` is compared where its initial values are stored
 (the load address), the vector table is compared as the array of function

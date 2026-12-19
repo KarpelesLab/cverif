@@ -287,6 +287,7 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `the library's strlen: the same length for the same unchanged string` (and other pure library functions) | [Pure library functions called again](how-it-works.md#pure-library-functions-called-again) |
 | `the library's strlen writes no memory` (and other pure library functions) | [Pure library functions called again](how-it-works.md#pure-library-functions-called-again) |
 | `printf, puts, putchar, fprintf, fputs, fputc and fwrite are the C library's (a hosted build)` | [Output calls the compiler replaces](how-it-works.md#output-calls-the-compiler-replaces) |
+| `code in writable memory, with the constants of its literal pools, is what the image loads there when it runs (nothing has written it)` | [Code in writable memory (RAM functions)](how-it-works.md#code-in-writable-memory-ram-functions) |
 | `the library's sprintf and snprintf with a format without %n, wide or floating-point conversions write nothing but their destination, errno included` | [Pure library functions called again](how-it-works.md#pure-library-functions-called-again) |
 | `(assuming the library's meaning for a function the program defines)`, `library: the program's memset differs ...` | [A program's own `memcpy`, `memmove`, `memset` and `strlen`](how-it-works.md#a-programs-own-memcpy-memmove-memset-and-strlen) |
 | `the binary calls __stack_chk_fail where ...` | [Stack protector](how-it-works.md#stack-protector) |

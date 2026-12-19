@@ -1220,6 +1220,19 @@ pub(crate) fn copy_name(name: &str, addr: u32) -> String {
     format!("{name} @ {addr:#x}")
 }
 
+/// What a result says it assumes where the binary's code on the paths verified is held in
+/// writable memory: a function the linker script places in RAM (`.data`, `.ramfunc`,
+/// `.relocate` where its flags say writable), or a linker stub there.
+///
+/// The image says what such memory holds when the program is loaded (or once the startup
+/// code has copied it from its load address), not what it holds when the code runs: the
+/// program can write there.  The instructions are nevertheless the image's, as code is
+/// everywhere else, and so are the constants of the function's own literal pool, which are
+/// part of the same code object (`Image::own_literal`): no more than those, and both on
+/// this one condition, which no part of the verification establishes.  Other bytes of the
+/// same memory (the program's variables) keep unknown contents.
+pub(crate) const RAM_CODE: &str = "code in writable memory, with the constants of its literal pools, is what the image loads there when it runs (nothing has written it)";
+
 /// Linker stubs: code the linker put between a call and a function that the call
 /// instruction cannot reach (`__f_veneer`), or any other piece of code that does nothing
 /// but go on at a fixed address.  A call to such a stub is a call to its target.
@@ -8753,6 +8766,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     name
                 };
                 let called = m.call_addr.take();
+                // (A call through a linker stub held in writable memory is a call of the
+                // stub's target on the terms any code there is run: see `RAM_CODE`.)
+                ctx.ram_code |= called.map(|a| a & !1).is_some_and(|a| {
+                    job.env.veneers.contains_key(&a) && job.image.segment_at(a).is_some_and(|s| s.writable)
+                });
                 let name = stub_name(job, called, cx.events.get(k), name);
                 // A call into the non-secure state, made through libgcc's helper: the source's
                 // call through a `cmse_nonsecure_call` pointer (see `nonsecure_call`).
@@ -13872,6 +13890,9 @@ fn verify_attempt(
     }
     if ctx.aliasing_guessed && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report.assumes.push(ALIASING_GUESS.into());
+    }
+    if ctx.ram_code && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+        out.report.assumes.push(RAM_CODE.into());
     }
     if ctx.output_rewritten && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report.assumes.push(OUTPUT_AS_LIBRARY.into());

@@ -306,6 +306,12 @@ const RAM_SCRIPT: &str = "MEMORY { FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 64
 /// Link `source` with the RAM function in the output section `section`; verify the image
 /// against `RAM_SOURCE`.  Also the ELF type of that section.
 fn ram_function(source: &str, section: &str, link: &[&str]) -> (Report, u32) {
+    ram_image(source, RAM_SOURCE, section, link)
+}
+
+/// Link `binary` with its RAM functions in the output section `section`; verify the image
+/// against `source`.  Also the ELF type of that section.
+fn ram_image(binary: &str, source: &str, section: &str, link: &[&str]) -> (Report, u32) {
     static SERIAL: AtomicU32 = AtomicU32::new(0);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("veneer");
     std::fs::create_dir_all(&dir).unwrap();
@@ -315,7 +321,7 @@ fn ram_function(source: &str, section: &str, link: &[&str]) -> (Report, u32) {
         SERIAL.fetch_add(1, Ordering::Relaxed)
     ));
     let file = |ext: &str| stem.with_extension(ext);
-    std::fs::write(file("c"), source).unwrap();
+    std::fs::write(file("c"), binary).unwrap();
     std::fs::write(file("ld"), RAM_SCRIPT.replace("@NAME@", section)).unwrap();
     let out = Command::new(GCC)
         .args(["-mthumb", "-mcpu=cortex-m4", "-Os", "-nostdlib", "-Wl,-e,save", "-T"])
@@ -338,7 +344,7 @@ fn ram_function(source: &str, section: &str, link: &[&str]) -> (Report, u32) {
         .map(|o| word(o + 4))
         .expect("a section at the RAM address");
     let image = Image::from_elf(&bytes).expect("load ELF");
-    std::fs::write(file("c"), RAM_SOURCE).unwrap();
+    std::fs::write(file("c"), source).unwrap();
     let prog = cverif::c::parse_files(&[file("c")], &cverif::c::Options::for_image(&image)).expect("parse C");
     let mut opts = Options::default();
     opts.work_limit = 30_000;
@@ -383,5 +389,95 @@ fn code_and_data_in_a_section_typed_as_relocations() {
             assert_eq!(r.data_issues.len(), 1, "{what}: {:?}", r.data_issues);
             assert!(r.data_issues[0].contains("table"), "{what}: {:?}", r.data_issues);
         }
+    }
+}
+
+/// RAM functions that take what they need from their own literal pools: `burn` a constant,
+/// the address of a peripheral and the address of a variable, `peek` the address of another
+/// variable, which lies in the same section after the functions.
+const POOL_SOURCE: &str = r#"
+#include <stdint.h>
+extern int counter;
+int other = 5;
+__attribute__((section(".ramfunc"), noinline)) int burn(uint32_t v)
+{
+    __asm__ volatile("isb");
+    *(volatile uint32_t *)0x40022010 = v ^ 0x12345678;
+    counter++;
+    return v & 1;
+}
+int counter = 3;
+__attribute__((section(".ramfunc"), noinline)) int peek(void)
+{
+    return other;
+}
+int save(uint32_t a, uint32_t b)
+{
+    if (burn(a))
+        return 1;
+    return burn(b) + peek();
+}
+int plain(int x)
+{
+    return x + other;
+}
+"#;
+
+fn assumes_ram_code(r: &Report, name: &str) -> bool {
+    let f = r.funcs.iter().find(|f| f.name == name).expect("function");
+    f.assumes.iter().any(|a| a.starts_with("code in writable memory"))
+}
+
+/// A function in a section that is writable and executable (the `.data` or `.relocate` a
+/// startup routine copies to SRAM) reads its constants from the literal pool after its
+/// instructions (#193).  The pool is part of the function as its instructions are: both are
+/// taken as the image loads them, and the result says so.  A pool word that is not the
+/// source's is a difference, and the variables of the same section, which the same `$d`
+/// mapping symbol covers, keep contents nobody knows.
+#[test]
+fn a_ram_function_reads_its_own_literal_pool() {
+    if !have_gcc() {
+        return;
+    }
+    for section in [".data", ".relocate", ".relax"] {
+        let what = section.to_string();
+        let (r, _) = ram_image(POOL_SOURCE, POOL_SOURCE, section, &[]);
+        for f in ["burn", "peek", "save", "plain"] {
+            assert_eq!(*status(&r, f), Status::Proved, "{what}\n{}", describe(&r));
+        }
+        // What the functions in RAM rest on is named.  (So it is for `save`, in flash, which
+        // keeps `b` in a register `burn`'s code is seen not to change.)  A function of flash
+        // that runs no code of RAM rests on no such thing, whatever memory it reads.
+        assert!(assumes_ram_code(&r, "burn"), "{what}\n{}", describe(&r));
+        assert!(assumes_ram_code(&r, "peek"), "{what}\n{}", describe(&r));
+        assert!(!assumes_ram_code(&r, "plain"), "{what}\n{}", describe(&r));
+        // Another constant in the pool, another address in the pool: the instructions are
+        // the same, the words after them are not.
+        for (from, to) in [
+            ("0x12345678", "0x12345679"),
+            ("0x40022010", "0x40023010"),
+            ("counter++", "other++"),
+        ] {
+            let (r, _) = ram_image(&POOL_SOURCE.replace(from, to), POOL_SOURCE, section, &[]);
+            assert!(
+                matches!(status(&r, "burn"), Status::Mismatch(_)),
+                "{what} {to}\n{}",
+                describe(&r)
+            );
+            assert_eq!(*status(&r, "peek"), Status::Proved, "{what} {to}\n{}", describe(&r));
+        }
+        // A word of the section outside the function is not what the image loads there:
+        // `other` is 5 when the program starts and may be anything when `peek` runs.
+        let (r, _) = ram_image(
+            POOL_SOURCE,
+            &POOL_SOURCE.replace("return other;", "return 5;"),
+            section,
+            &[],
+        );
+        assert!(
+            matches!(status(&r, "peek"), Status::Mismatch(_)),
+            "{what}\n{}",
+            describe(&r)
+        );
     }
 }

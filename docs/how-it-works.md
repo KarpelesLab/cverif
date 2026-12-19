@@ -2531,6 +2531,41 @@ target's name. A call to another function than the source's, through a wrapper o
 difference, and a wrapper that goes to a routine doing something else makes the library
 function under its name a `MISMATCH`.
 
+## Code in writable memory (RAM functions)
+
+A function the linker script places in memory that is both writable and
+executable (`.ramfunc` in `.data` or `.relocate`, copied to SRAM by the startup
+code so that it can run while flash is being erased) is verified like any
+other, from the bytes the image gives for its address. What the image says of
+such memory is what it holds when the program is loaded, not what it holds when
+the function runs: the program can write there. So the result names what it
+rests on, `code in writable memory, with the constants of its literal pools, is
+what the image loads there when it runs (nothing has written it)`, for every
+function proved along code held there: the RAM function itself, a function
+that calls through a linker stub held there, and one whose callee's code there
+is followed.
+
+Under that one condition two things are read from the image: the instructions,
+and the constants of the function's own literal pool (`ldr r0, =0x12345678`,
+the address of a variable or of a peripheral), which the compiler puts after
+the instructions as part of the same function. A pool word is one that lies
+inside the extent the symbol table gives the function that is running, in data
+a `$d` mapping symbol marks, and that the path has not stored to. Nothing else
+of that memory is taken from the image: the program's variables in the same
+section, which the same `$d` covers, and the pool of another function have
+unknown contents, as in any writable memory. A pool word that is not what the
+source needs is a `MISMATCH` like a wrong instruction.
+
+A caller in flash that reaches the RAM function through a stub in flash is
+compared with it call for call and rests on the callee's own verdict, as for
+any call. Its own result carries the note only where its proof looked at the
+callee's code as well: a caller that keeps a value in a register the callee's
+code is seen not to change, for instance.
+
+A section the image does not mark writable is read as constant wherever it is
+placed: `.relocate` with code only is `AX` even where the linker script puts it
+in RAM, and code there carries no note.
+
 ## Calls into the non-secure state (`cmse_nonsecure_call`)
 
 On an ARMv8-M core with the security extension, secure code calls the non-secure side

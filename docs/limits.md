@@ -438,6 +438,11 @@ Limits of discovery:
   are called from nowhere else looks the same, and is taken in the same way.
 - The helper recognition is by test vectors and is not a proof; helpers stay
   unverified code in the coverage, as library code does with a link map.
+- Code in writable memory (a RAM function) is verified as the image loads it,
+  with the constants of its own literal pool, and the result says so: that
+  nothing writes the function before it runs is assumed, not proved (see
+  [how-it-works.md](how-it-works.md#code-in-writable-memory-ram-functions)).
+  A function that writes its own code or pool is not modelled.
 - RAM contents are not known for a raw image: an object in `.data` is located
   by the address the code uses, its initial values (stored somewhere in flash)
   are not compared unless the table names it (ranges of the file made writable

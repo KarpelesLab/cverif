@@ -2834,6 +2834,23 @@ impl Machine {
             }
             return Ok(v);
         }
+        // A constant of the literal pool of the function that is running, in writable
+        // memory (see `Image::own_literal`): what the image loads there, as the function's
+        // instructions are.  (Not a word this path stored to itself.)
+        if let Some(a) = ctx.tm.as_const(addr).map(|a| a as u32)
+            && let Some(bytes) = image.own_literal(self.pc, a, size as u32)
+            && !self.mem.world.iter().any(|w| {
+                w.havoc.is_none()
+                    && ctx.tm.as_const(w.addr).is_some_and(|at| {
+                        (at as u32) < a.wrapping_add(size as u32) && a < (at as u32).wrapping_add(w.size as u32)
+                    })
+            })
+        {
+            let v = bytes.iter().rev().fold(0u64, |v, &b| v << 8 | b as u64);
+            ctx.ram_code = true;
+            self.data_covered.push((a, size));
+            return Ok(ctx.tm.konst(size * 8, v));
+        }
         let hazard = self.check_above_sp(ctx, addr, size, false);
         self.trace_stack(ctx, addr, size, false);
         // (Read-only memory is read without the write log, see `load`.)
@@ -5536,6 +5553,9 @@ impl Machine {
                     Some(span) => code = span,
                     None => return Err(Stop::Unsupported(format!("execution reaches non-code address {pc:#x}"))),
                 }
+                // Code in writable memory is run as the image loads it: what the result
+                // then rests on (see `verify::RAM_CODE`).  (The span lies in one segment.)
+                ctx.ram_code |= image.segment_at(pc).is_some_and(|s| s.writable);
             }
             let in_it = self.itstate & 0xf != 0;
             if let Some(v) = &mut self.visits {

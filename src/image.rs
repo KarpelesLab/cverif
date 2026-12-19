@@ -900,6 +900,33 @@ impl Image {
         s.data.get(o..o + n as usize)
     }
 
+    /// The bytes [addr, addr + n) where they are a constant of the literal pool of the
+    /// function whose code `pc` is in, in memory that is writable and executable: a function
+    /// the linker script places in RAM (`.data`, `.ramfunc`) reads its constants and the
+    /// addresses it uses from the words the compiler put after its instructions.  They are
+    /// part of the same code object as the instructions, which are read from the image as
+    /// well, and are taken on the same terms, which the result names (`verify::RAM_CODE`).
+    ///
+    /// Only those: the bytes lie wholly inside the extent the symbol table gives the
+    /// function `pc` is in, and wholly inside data a `$d` mapping symbol marks there.  Other
+    /// bytes of the section (the program's variables, another function's pool) are memory
+    /// of unknown contents like any writable memory.  (The data a `$d` marks runs on to the
+    /// next code, across the variables that follow the last function: the function's size
+    /// is what bounds its pool.)
+    pub(crate) fn own_literal(&self, pc: u32, addr: u32, n: u32) -> Option<&[u8]> {
+        let s = self.segment_at(addr).filter(|s| s.writable && s.exec)?;
+        let end = addr.checked_add(n)?;
+        let own = |f: &Symbol| {
+            let lo = f.addr & !1;
+            f.kind == SymKind::Func && lo <= pc && pc - lo < f.size && lo <= addr && (end - lo) as u64 <= f.size as u64
+        };
+        if !self.data_ranges.iter().any(|&(a, b)| a <= addr && end <= b) || !self.symbols.iter().any(own) {
+            return None;
+        }
+        let o = (addr - s.addr) as usize;
+        s.data.get(o..o + n as usize)
+    }
+
     pub fn func(&self, name: &str) -> Option<&Symbol> {
         self.symbols.iter().find(|s| s.kind == SymKind::Func && s.name == name)
     }

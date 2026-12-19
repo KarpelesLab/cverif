@@ -621,6 +621,9 @@ pub struct Ctx {
     /// And did so in code of a unit whose options are not known: whether the function is
     /// the compiler's built-in there is a guess (see `verify::BUILD_GUESSES`).
     pub(crate) output_guessed: bool,
+    /// The binary ran code held in writable memory, or read a constant of that code's own
+    /// literal pool there, as the image loads them (see `verify::RAM_CODE`).
+    pub(crate) ram_code: bool,
     /// Where another order could have been observed: the kinds of expression (`ORDER_*`)
     /// both of whose parts did something a callee or the outside world can tell apart.
     pub order_seen: u8,
@@ -803,6 +806,7 @@ impl Ctx {
             aliasing_guessed: false,
             output_rewritten: false,
             output_guessed: false,
+            ram_code: false,
             order_seen: 0,
             order_trail: Vec::new(),
             abandon: false,
