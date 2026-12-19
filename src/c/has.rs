@@ -15,7 +15,10 @@
 //! `c::readings`).  The one thing known is `__has_include` of a header found in the
 //! directories cverif was given (or the including file's own): it is there, so the
 //! compiler, which read the unit from them, found it too (1).  One not found is not_sure:
-//! the compiler may have had directories cverif was not told of.
+//! the compiler may have had directories cverif was not told of.  And two facts about the
+//! sanitizer features (`__has_feature(memory_sanitizer)`), from the build's records: none is
+//! on in a unit whose recorded options name no `-fsanitize`, and one GCC does not have is on
+//! in no unit GCC built (see `lex::Preprocessor::query_opaque`).
 //!
 //! No built-in is given a meaning by its name either: a function that uses one cverif does
 //! not model is UNSUPPORTED.

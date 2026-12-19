@@ -895,6 +895,27 @@ const SANITIZER_FEATURES: &[&str] = &[
     "numerical_stability_sanitizer",
 ];
 
+/// Those of them that name a sanitizer GCC does not have: no option of GCC turns one on,
+/// and GCC answers 0 for each, whatever its options.  Measured with GCC 14.3, 15.3 and 16.2
+/// (for ARM, 16.2), under every `-fsanitize=` they accept; GCC 13 and earlier have no
+/// `__has_feature` at all, so a unit one of them built asks none.  What a later GCC answers
+/// is not known.
+const NOT_GCC_SANITIZERS: &[&str] = &[
+    "memory_sanitizer",
+    "dataflow_sanitizer",
+    "safe_stack",
+    "kcfi",
+    "memtag_stack",
+    "memtag_heap",
+    "memtag_globals",
+    "realtime_sanitizer",
+    "type_sanitizer",
+    "numerical_stability_sanitizer",
+];
+
+/// The last GCC whose answers to [`NOT_GCC_SANITIZERS`] are known.
+pub(crate) const GCC_SANITIZERS_KNOWN: u32 = 16;
+
 const BUILTIN_HEADERS: &[(&str, &str)] = &[
     (
         "stdint.h",
@@ -2537,12 +2558,16 @@ impl Preprocessor {
             && let Some(name) = a.ident()
             && SANITIZER_FEATURES.contains(&&**name)
             && !self.operand_is_macro(name)
-            && self.queries.sanitize == Some(false)
+            && (self.queries.sanitize == Some(false)
+                || (NOT_GCC_SANITIZERS.contains(&&**name)
+                    && matches!(self.queries.compiler, super::target::Compiler::Gcc(major, ..) if major <= GCC_SANITIZERS_KNOWN)))
         {
             // A sanitizer is on only where the unit was built with `-fsanitize=` (or an option
             // of that family), which the unit's own recorded options would show: they record
-            // none.  The one fact about a feature query answered from the build's records;
-            // the results say so (`c::Options::assumptions`).
+            // none.  And one GCC does not have is on in no unit GCC built, whatever its
+            // options (the compiler the source is read as built by, which also decides
+            // `__GNUC__`).  The only facts about a feature query answered from the build's
+            // records; the results say so (`c::Options::assumptions`).
             return Opaque {
                 text: key,
                 candidates: vec![Some(0)],

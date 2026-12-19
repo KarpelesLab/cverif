@@ -684,7 +684,8 @@ fn readings_the_command_line_refutes() {
 /// unit's recorded options show.  Where they are recorded and name none,
 /// `__has_feature(memory_sanitizer)` is 0 (trezor-crypto's memzero is PROVED, and the
 /// results name what was answered so); where they are not recorded, it is not_sure as any
-/// query (INCONCLUSIVE); where they name one (`-fsanitize=address`), it is not answered.
+/// query (INCONCLUSIVE; of a sanitizer GCC has, see `sanitizers_gcc_lacks_are_off` for the
+/// others); where they name one (`-fsanitize=address`), it is not answered.
 #[test]
 fn sanitizer_queries_follow_the_recorded_options() {
     if Command::new("arm-none-eabi-gcc").arg("--version").output().is_err() {
@@ -705,17 +706,122 @@ fn sanitizer_queries_follow_the_recorded_options() {
     let (s, d, named) = status(&["-mthumb", "-mcpu=cortex-m3", "-Os", "-g"]);
     assert_eq!(s, Status::Proved, "{d}");
     assert!(named.iter().any(|(n, _)| n == "sanitizers"), "{named:?}");
-    let (s, d, _) = status(&["-mthumb", "-mcpu=cortex-m3", "-Os", "-g0"]);
-    assert!(
-        matches!(&s, Status::Inconclusive(w) if w.contains("memory_sanitizer")),
-        "{d}"
+    // (A sanitizer GCC has: only the options say whether it is on.)
+    let address = unique("c");
+    let text = std::fs::read_to_string(&src).unwrap();
+    std::fs::write(&address, text.replace("memory_sanitizer", "address_sanitizer")).unwrap();
+    let image = build(
+        "arm-none-eabi-gcc",
+        &["-mthumb", "-mcpu=cortex-m3", "-Os", "-g0"],
+        &address,
     );
+    let r = check(&image, &address);
+    let f = r.funcs.iter().find(|f| f.name == "memzero").expect("memzero");
+    assert!(
+        matches!(&f.status, Status::Inconclusive(w) if w.contains("address_sanitizer")),
+        "{}",
+        describe(&r)
+    );
+    let _ = std::fs::remove_file(&address);
     let (s, d, named) = status(&["-mthumb", "-mcpu=cortex-m3", "-Os", "-g", "-fsanitize=address"]);
     assert!(
         s != Status::Proved || !named.iter().any(|(n, _)| n == "sanitizers"),
         "{d}"
     );
     assert!(!named.iter().any(|(n, _)| n == "sanitizers"), "{named:?}");
+}
+
+/// Issue #188: GCC has no MemorySanitizer (nor clang's other sanitizers it lacks): no option
+/// of GCC turns one on, and GCC 14 to 16 answer 0 to `__has_feature(memory_sanitizer)`
+/// whatever their options (GCC 13 and earlier have no `__has_feature`).  So in a unit read
+/// as built by one of them (the compiler that also decides `__GNUC__`: the image's records,
+/// or `--compiler`) the query is 0 without the unit's options, and trezor-crypto's memzero
+/// is PROVED.  Not of a compiler not identified, a later GCC, or clang, which has the
+/// sanitizer: not_sure as before.  And a binary that does what the source does only with
+/// the sanitizer on is a difference.
+#[test]
+fn sanitizers_gcc_lacks_are_off() {
+    if Command::new("arm-none-eabi-gcc").arg("--version").output().is_err() {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    }
+    let src = corpus("sanitizer.c");
+    let flags = ["-mthumb", "-mcpu=cortex-m3", "-g0"];
+    let memzero = |r: &Report| {
+        let f = r.funcs.iter().find(|f| f.name == "memzero").expect("memzero");
+        f.status.clone()
+    };
+    let not_sure = |s: &Status| matches!(s, Status::Inconclusive(w) if w.contains("memory_sanitizer"));
+    let image = build("arm-none-eabi-gcc", &flags, &src);
+    let recorded = cverif::c::Options::for_image(&image).target.compiler;
+    assert!(matches!(recorded, Compiler::Gcc(..)), "{recorded:?}");
+    let known = matches!(recorded, Compiler::Gcc(major, ..) if major <= 16);
+    // As the image records its compiler (`.comment`): GCC, of a release whose answer is known.
+    let r = check(&image, &src);
+    if known {
+        assert_eq!(memzero(&r), Status::Proved, "{}", describe(&r));
+        let named = cverif::c::Options::for_image(&image).assumptions(&image);
+        assert!(named.iter().any(|(n, _)| n == "sanitizers GCC lacks"), "{named:?}");
+    } else {
+        assert!(not_sure(&memzero(&r)), "{}", describe(&r));
+    }
+    // The same binary read as built by the releases measured, and by GCC 13.
+    for c in [
+        Compiler::Gcc(13, 2, 1),
+        Compiler::Gcc(14, 3, 0),
+        Compiler::Gcc(15, 2, 1),
+        Compiler::Gcc(16, 2, 1),
+    ] {
+        let r = check_as(&image, &src, c);
+        assert_eq!(memzero(&r), Status::Proved, "{c:?}: {}", describe(&r));
+    }
+    // Not as built by a compiler not identified, a GCC not measured, or clang.
+    for c in [Compiler::Unknown, Compiler::Gcc(17, 0, 0), Compiler::Clang(22, 1, 8)] {
+        let r = check_as(&image, &src, c);
+        assert!(not_sure(&memzero(&r)), "{c:?}: {}", describe(&r));
+    }
+    // A sanitizer GCC has is not answered from the compiler's name.
+    let address = unique("c");
+    let text = std::fs::read_to_string(&src).unwrap();
+    std::fs::write(&address, text.replace("memory_sanitizer", "address_sanitizer")).unwrap();
+    let r = check_as(&image, &address, Compiler::Gcc(16, 2, 1));
+    assert!(
+        matches!(memzero(&r), Status::Inconclusive(w) if w.contains("address_sanitizer")),
+        "{}",
+        describe(&r)
+    );
+    // Nor a query whose operand is a macro (GCC asks of what it expands to).
+    let renamed = unique("c");
+    std::fs::write(
+        &renamed,
+        text.replace(
+            "#if defined(__has_feature)",
+            "#define memory_sanitizer address_sanitizer\n#if defined(__has_feature)",
+        ),
+    )
+    .unwrap();
+    let r = check_as(&image, &renamed, Compiler::Gcc(16, 2, 1));
+    assert!(matches!(memzero(&r), Status::Inconclusive(_)), "{}", describe(&r));
+    // Mutant: a binary that also clears the memory with memset, as the source says only
+    // where the sanitizer is on.
+    let on = unique("c");
+    std::fs::write(&on, text.replace("__has_feature(memory_sanitizer)", "1")).unwrap();
+    let wrong = build("arm-none-eabi-gcc", &flags, &on);
+    let r = check_as(&wrong, &src, Compiler::Gcc(16, 2, 1));
+    assert!(matches!(memzero(&r), Status::Mismatch(_)), "{}", describe(&r));
+    // clang has the sanitizer: its build is not_sure, as the image records it.
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let image = build(
+            "clang",
+            &["--target=armv7m-none-eabi", "-mthumb", "-mcpu=cortex-m3", "-g0"],
+            &src,
+        );
+        let r = check(&image, &src);
+        assert!(not_sure(&memzero(&r)), "{}", describe(&r));
+    }
+    for f in [address, renamed, on] {
+        let _ = std::fs::remove_file(f);
+    }
 }
 
 /// Issue #126: with GCC's `-fsingle-precision-constant` an unsuffixed floating constant is a

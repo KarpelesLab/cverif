@@ -262,6 +262,17 @@ impl Options {
                 ),
             ));
         }
+        let built_by = self.compiler.unwrap_or(target::Target::for_image(image).compiler);
+        if matches!(built_by, target::Compiler::Gcc(major, ..) if major <= lex::GCC_SANITIZERS_KNOWN) {
+            v.push((
+                "sanitizers GCC lacks".to_string(),
+                format!(
+                    "feature queries of a sanitizer GCC does not have (__has_feature(memory_sanitizer) and the like) \
+                     are answered 0 in the units read as built by {}, whatever their options",
+                    built_by.name()
+                ),
+            ));
+        }
         if target::Target::for_image(image).sanitize == Some(false) {
             v.push((
                 "sanitizers".to_string(),

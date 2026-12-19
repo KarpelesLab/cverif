@@ -249,6 +249,19 @@ only with `-fsanitize=`. Where every unit's recorded options (GCC's `-g`, clang'
 sanitizer features are 0 and `__SANITIZE_ADDRESS__`, `__SANITIZE_THREAD__`,
 `__SANITIZE_HWADDRESS__` are not defined; the results say so (`assumptions: sanitizers`).
 Where the options are not recorded, or name one, they are not_sure.
+One more is taken from the compiler the source is read as built by (the one the image
+records, which also decides `__GNUC__`, or `--compiler`): GCC has no MemorySanitizer, and
+no option of GCC turns on a sanitizer it does not have. So in a unit read as built by GCC
+16 or earlier, `__has_feature` and `__has_extension` of `memory_sanitizer`,
+`dataflow_sanitizer`, `safe_stack`, `kcfi`, `memtag_stack`, `memtag_heap`,
+`memtag_globals`, `realtime_sanitizer`, `type_sanitizer` and
+`numerical_stability_sanitizer` are 0 whatever the unit's options, recorded or not (GCC
+14.3, 15.3 and 16.2 were asked, under every `-fsanitize=` they accept; GCC 13 and earlier
+have no `__has_feature`); the results say so (`assumptions: sanitizers GCC lacks`). A
+later GCC, clang, or a compiler not identified is not answered for: not_sure. Nor are the
+sanitizers GCC has (`address_sanitizer`, `thread_sanitizer`, `hwaddress_sanitizer`,
+`undefined_behavior_sanitizer`), which follow the options as above, or any other feature
+name.
 The type of an unsuffixed floating constant (`1.0`) is likewise taken from a unit's
 options (recorded, in a compilation database, or `--options`): `float` where GCC built
 it with `-fsingle-precision-constant` (as if it were written `1.0f`; an `L`-suffixed one
