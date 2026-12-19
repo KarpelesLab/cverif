@@ -14369,26 +14369,45 @@ fn protector(prog: &Program, image: &Image, fid: u32) -> Protector {
             _ => Protector::Unknown,
         }
     };
-    // An `optimize` attribute that names the stack protector: GCC builds the function with
-    // what it names (the last operand; measured with GCC 13 to 16: `"no-stack-protector"`
-    // in a unit built with `-fstack-protector-all` leaves no check, `"stack-protector-all"`
-    // in a unit built without adds one), clang ignores the attribute and goes by the
-    // unit's options.  Which built the function is not asked here: where the two readings
-    // differ, whether a protector was asked for is not known.
-    match prog.optimize_ssp.get(&f.name) {
-        None => by_options,
-        Some(asked) => {
-            let by_attribute = match asked {
-                Some(false) => Protector::Off,
-                Some(true) => Protector::May,
-                None => Protector::Unknown,
-            };
-            if by_attribute == by_options {
-                by_options
-            } else {
-                Protector::Unknown
-            }
-        }
+    // An `optimize` attribute that names the stack protector, or a `#pragma GCC optimize`
+    // that does and is in force where the function is declared: GCC builds the function
+    // with what it names, whatever the unit's options, and clang ignores both and goes by
+    // the unit's options.  (Measured with GCC 13, 14, 15 and 16.2.1 and clang 22:
+    // `"no-stack-protector"` in a unit built with `-fstack-protector-all` leaves no check,
+    // `"stack-protector-all"` in a unit built without adds one; the pragma reaches a
+    // function one of whose declarations in the unit, at file scope or in a block, lies
+    // after it and before the `pop_options` or `reset_options` that ends it, wherever the
+    // function is defined; `no_stack_protector` on a function still leaves no check.)
+    let Some(asks) = prog.optimize_ssp.get(&f.name) else {
+        return by_options;
+    };
+    let asked = |a: &Option<bool>| match a {
+        Some(false) => Protector::Off,
+        Some(true) => Protector::May,
+        None => Protector::Unknown,
+    };
+    // Where GCC is known to have built the unit that defines the function (its own
+    // records, or `--compiler`; a version measured), GCC's rule is the function's: what
+    // that unit's declarations ask.
+    let gcc = (unit.and_then(|u| prog.unit_gcc_facts.get(u as usize)))
+        .and_then(|facts| facts.gcc)
+        .is_some_and(|(major, _)| (13..=16).contains(&major));
+    if gcc {
+        return match asks.iter().find(|a| Some(a.0) == unit).map(|a| asked(&a.1)) {
+            None => by_options,
+            Some(Protector::Off) => Protector::Off,
+            // (With `no_stack_protector` beside an option that asks for one: not measured
+            // in every form.)
+            Some(_) if prog.no_stack_protector.contains(&f.name) => Protector::Unknown,
+            Some(p) => p,
+        };
+    }
+    // Otherwise which compiler built the function is not known: where the two readings
+    // differ, whether a protector was asked for is not known either.
+    if asks.iter().all(|a| asked(&a.1) == by_options) {
+        by_options
+    } else {
+        Protector::Unknown
     }
 }
 

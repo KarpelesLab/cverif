@@ -1110,12 +1110,25 @@ means, as `-fwrapv` is:
   library routine checked against its reference text mean their C text alone.
 - a function declared with an `optimize` attribute that names the stack protector
   (`__attribute__((optimize("no-stack-protector")))`, or `"stack-protector-all"` and the
-  like): GCC builds it with the protector the attribute names, whatever the unit's
-  options, and clang ignores the attribute. cverif does not ask which built it. Where the
-  attribute and the unit's options ask the same, that is the meaning. Where they differ,
-  whether a protector was asked for is not known: a binary without the check is proved (it
-  returns as the C text does either way), and a call of `__stack_chk_fail` where the guard
-  may have changed is neither proved nor a difference (`INCONCLUSIVE`).
+  like), or declared where a `#pragma GCC optimize` that names it is in force: GCC builds
+  it with the protector named, whatever the unit's options, and clang ignores both. The
+  pragma reaches every function one of whose declarations in the unit, at file scope or
+  in a block, lies after it and before the `#pragma GCC pop_options` (of the
+  `push_options` before it) or `reset_options` that ends it, wherever the function is
+  defined; a level or another option named after it leaves it in force, and the option
+  named last decides (measured with GCC 13, 14, 15 and 16.2.1, clang 22). In a unit GCC
+  13 to 16 is known to have built (its own debug records, or `--compiler`), that is the
+  function's meaning: `"no-stack-protector"` makes a call of `__stack_chk_fail` a
+  difference in a unit built with `-fstack-protector-all`, and `"stack-protector-all"`
+  makes it the source's in a unit built without. Elsewhere cverif does not ask which
+  compiler built the function. Where the attribute or pragma and the unit's options ask
+  the same, that is the meaning. Where they differ, or where what is in force is not
+  known (a function declared under two pragmas that ask otherwise, a pragma in a form
+  GCC may drop, a `pop_options` with nothing pushed after one), whether a protector was
+  asked for is not known: a binary without the check is proved (it returns as the C text
+  does either way), and a call of `__stack_chk_fail` where the guard may have changed is
+  neither proved nor a difference (`INCONCLUSIVE`). A pragma under an `#if` that only the
+  compiler decides is read both ways, like any other text.
 
 The binary's call of `__stack_chk_fail` is accepted only at the end of the source's path
 (all its calls made, or all but a last one with nothing written after it and no object of

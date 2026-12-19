@@ -546,6 +546,7 @@ hww	stack_protector_guard_written	1.0
 hww	stack_protector_in_a_piece	2.1
 hww	stack_protector_mutants	1.0
 hww	stack_protector_named_by_an_optimize_attribute	3.0
+hww	stack_protector_named_by_an_optimize_pragma	6.0
 hww	stack_protector_record_member_and_word	0.1
 hww	stack_protector_sibling_after_exposure	0.2
 hww	statement_expressions_with_control_flow	25.6

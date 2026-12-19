@@ -180,6 +180,10 @@ pub struct Parser<'a> {
     pack_marks: PackMarks,
     /// The structures and unions laid out under such a limit (see `UnitDecls::packed`).
     packed_at: Vec<(usize, u32)>,
+    /// What the unit's `#pragma GCC optimize`s ask of the stack protector (see
+    /// `pack_pragmas`): from which token on GCC builds the functions declared there with
+    /// which one.
+    optimize_marks: OptimizeMarks,
     /// Largest alignment requested by an `aligned` attribute or `_Alignas` since last reset.
     aligned: u32,
     /// Types of typedefs whose alignment the model does not represent (see `typedef_type`),
@@ -736,11 +740,12 @@ pub(crate) fn parse_unit_decls(
             msg: format!("stray '{}' in program", t.text()),
         });
     }
-    let (toks, pack_marks) = pack_pragmas(toks)?;
+    let (toks, pack_marks, optimize_marks) = pack_pragmas(toks)?;
     let mut p = Parser {
         prog,
         toks,
         pack_marks,
+        optimize_marks,
         packed_at: Vec::new(),
         pos: 0,
         scopes: vec![HashMap::new()],
@@ -830,6 +835,7 @@ pub(crate) fn parse_unit_decls(
         bodies,
         declares: std::mem::take(&mut p.declared),
         packed: std::mem::take(&mut p.packed_at),
+        optimized: std::mem::take(&mut p.optimize_marks),
         toks: std::mem::take(&mut p.toks),
     })
 }
@@ -838,11 +844,24 @@ pub(crate) fn parse_unit_decls(
 /// many bytes (0: no limit), in the order of the tokens.
 type PackMarks = Vec<(usize, u32)>;
 
+/// From which token on (an index) GCC builds the functions declared there with which stack
+/// protector, where a `#pragma GCC optimize` decides it: None the one of the unit's options,
+/// `Some(Some(false))` none, `Some(Some(true))` one, `Some(None)` not known.
+type OptimizeMarks = Vec<(usize, Option<Option<bool>>)>;
+
 /// The unit's tokens without its `#pragma pack`s (the tokens the preprocessor made of them,
 /// see `lex::Preprocessor::pragma_pack`), and what they say: from which token on (an index
 /// of the tokens left) the members of a structure are aligned to at most how many bytes (0:
 /// no limit).  The pragmas are obeyed here, in the order of the text, and not as the parser
 /// meets them: what one says does not depend on how the parser reads the tokens around it.
+///
+/// Likewise the pragmas that change the stack protector GCC builds the functions declared
+/// after them with (`lex::Preprocessor::options_pragma`).  As GCC does (measured, GCC 13,
+/// 14, 15 and 16.2.1): `#pragma GCC optimize` that names the protector sets it;
+/// `push_options` saves what is in force and `pop_options` goes back to the last one saved;
+/// `reset_options` goes back to the unit's options.  A `pop_options` with nothing saved is
+/// dropped with a warning: where an `optimize` is in force then, what follows is taken as
+/// not known.
 ///
 /// As GCC and clang do (measured, GCC 16.2 and clang 22 for ARM): `(N)` sets the limit and
 /// `()` or `(0)` lifts it; `(push)` saves the limit in force, with a name where it gives
@@ -850,19 +869,43 @@ type PackMarks = Vec<(usize, u32)>;
 /// nothing where none is; `(pop, id)` goes back to the one saved by the last `push` of that
 /// name, dropping those saved since.  Where no `push` has the name the two differ (GCC pops
 /// one, clang none): refused.
-fn pack_pragmas(toks: Vec<Token>) -> Result<(Vec<Token>, PackMarks), CError> {
+fn pack_pragmas(toks: Vec<Token>) -> Result<(Vec<Token>, PackMarks, OptimizeMarks), CError> {
     let pragma = |t: &Token| match &t.tok {
         Tok::Ident(s) => s.strip_prefix(super::lex::PRAGMA_PACK).map(str::to_string),
         _ => None,
     };
-    if !toks.iter().any(|t| pragma(t).is_some()) {
-        return Ok((toks, Vec::new()));
+    let options = |t: &Token| match &t.tok {
+        Tok::Ident(s) => s.strip_prefix(super::lex::PRAGMA_OPTIMIZE).map(str::to_string),
+        _ => None,
+    };
+    if !toks.iter().any(|t| pragma(t).is_some() || options(t).is_some()) {
+        return Ok((toks, Vec::new(), Vec::new()));
     }
     let mut out = Vec::with_capacity(toks.len());
     let mut marks = Vec::new();
     let mut limit = 0u32;
     let mut saved: Vec<(Option<String>, u32)> = Vec::new();
+    let mut optimize_marks: OptimizeMarks = Vec::new();
+    let mut protector: Option<Option<bool>> = None;
+    let mut protectors: Vec<Option<Option<bool>>> = Vec::new();
     for t in toks {
+        if let Some(what) = options(&t) {
+            match &*what {
+                "push" => protectors.push(protector),
+                "pop" => match protectors.pop() {
+                    Some(p) => protector = p,
+                    None => protector = protector.map(|_| None),
+                },
+                "reset" => protector = None,
+                "off" => protector = Some(Some(false)),
+                "on" => protector = Some(Some(true)),
+                _ => protector = Some(None),
+            }
+            if optimize_marks.last().and_then(|m| m.1) != protector {
+                optimize_marks.push((out.len(), protector));
+            }
+            continue;
+        }
         let Some(text) = pragma(&t) else {
             out.push(t);
             continue;
@@ -898,7 +941,7 @@ fn pack_pragmas(toks: Vec<Token>) -> Result<(Vec<Token>, PackMarks), CError> {
         }
         marks.push((out.len(), limit));
     }
-    Ok((out, marks))
+    Ok((out, marks, optimize_marks))
 }
 
 /// The external declarations of one unit as parsed, for its readings under the answers
@@ -917,6 +960,10 @@ pub(crate) struct UnitDecls {
     /// one's members (its `{`, an index of `toks`), and the limit in force there.  The
     /// tokens of the declaration do not say it.
     pub packed: Vec<(usize, u32)>,
+    /// Where a `#pragma GCC optimize` decides the stack protector GCC builds the functions
+    /// declared there with: from which token on (an index of `toks`), which (see
+    /// `OptimizeMarks`).  The tokens of the declarations do not say it.
+    pub optimized: Vec<(usize, Option<Option<bool>>)>,
     /// The unit's tokens as the parser left them (it rewrites some: `spans` index these),
     /// without its `#pragma pack`s.
     pub toks: Vec<Token>,
@@ -942,6 +989,31 @@ impl<'a> Parser<'a> {
     fn pack_at(&self, pos: usize) -> u32 {
         let k = self.pack_marks.partition_point(|m| m.0 <= pos);
         k.checked_sub(1).map_or(0, |k| self.pack_marks[k].1)
+    }
+
+    /// The function `id` is declared here: where a `#pragma GCC optimize` in force names the
+    /// stack protector, GCC builds the function with that one, wherever it is defined (see
+    /// `Program::optimize_ssp`).
+    fn declared_under_pragma(&mut self, id: u32) {
+        let k = self.optimize_marks.partition_point(|m| m.0 <= self.pos);
+        if let Some(asked) = k.checked_sub(1).and_then(|k| self.optimize_marks[k].1) {
+            let name = self.prog.funcs[id as usize].name.clone();
+            self.asks_protector(name, asked);
+        }
+    }
+
+    /// A declaration of function `name` in this unit asks GCC for the stack protector
+    /// `asked` (see `Program::optimize_ssp`).
+    fn asks_protector(&mut self, name: Rc<str>, asked: Option<bool>) {
+        // (The unit being parsed is the next one of the program.)
+        let unit = self.prog.units.len() as u16;
+        let list = self.prog.optimize_ssp.entry(name).or_default();
+        match list.iter_mut().find(|e| e.0 == unit) {
+            // (Another declaration of the name that asks otherwise: both.)
+            Some(e) if e.1 != asked => e.1 = None,
+            Some(_) => {}
+            None => list.push((unit, asked)),
+        }
     }
 
     fn is(&self, p: &str) -> bool {
@@ -2811,6 +2883,7 @@ impl<'a> Parser<'a> {
                 }
                 let id = self.declare_func(&name, label.as_ref(), ft.clone(), &spec, d.loc);
                 let name = self.prog.funcs[id as usize].name.clone();
+                self.declared_under_pragma(id);
                 self.attrs()?;
                 if self.noreturn_seen {
                     self.prog.noreturn.insert(name.clone());
@@ -2822,11 +2895,7 @@ impl<'a> Parser<'a> {
                     self.prog.no_stack_protector.insert(name.clone());
                 }
                 if let Some(asked) = self.optimize_ssp_seen {
-                    // (Another declaration of the name that asks otherwise: both.)
-                    let entry = self.prog.optimize_ssp.entry(name.clone()).or_insert(asked);
-                    if *entry != asked {
-                        *entry = None;
-                    }
+                    self.asks_protector(name.clone(), asked);
                 }
                 if self.entered_seen {
                     self.prog.entered_elsewhere.insert(name.clone());
@@ -3152,10 +3221,16 @@ impl<'a> Parser<'a> {
         let id = match existing {
             Some(id) => {
                 check_declared_return(self.prog, id, ft.ret, loc);
-                let f = &mut self.prog.funcs[id as usize];
-                if let Some(l) = label {
-                    f.name = l.clone();
+                if let Some(l) = label
+                    && self.prog.funcs[id as usize].name != *l
+                {
+                    // (What a pragma said of it under its first name is said of the function.)
+                    let old = std::mem::replace(&mut self.prog.funcs[id as usize].name, l.clone());
+                    for (_, asked) in self.prog.optimize_ssp.remove(&old).unwrap_or_default() {
+                        self.asks_protector(l.clone(), asked);
+                    }
                 }
+                let f = &mut self.prog.funcs[id as usize];
                 if (!f.ty.proto || ft.proto) && f.body.is_none() {
                     f.ty = ft;
                 }
@@ -4372,6 +4447,7 @@ impl<'a> Parser<'a> {
                 return self.nested_def(name, ft, &d);
             } else if let Type::Func(ft) = self.prog.ty(d.ty).clone() {
                 let id = self.declare_func(&name, None, ft, &spec, d.loc);
+                self.declared_under_pragma(id);
                 self.declare(name, Sym::Func(id));
             } else if spec.is_extern {
                 let gid = match self.scopes[0].get(&name).or_else(|| self.externs.get(&name)) {
@@ -6616,6 +6692,7 @@ impl<'a> Parser<'a> {
                                 nonsecure: false,
                             });
                             let id = self.declare_func(name, None, ft, &Spec::default(), loc);
+                            self.declared_under_pragma(id);
                             Sym::Func(id)
                         } else {
                             return err(loc, format!("undeclared identifier {name}"));

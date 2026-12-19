@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 836;
+const FORMAT: u32 = 837;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -630,6 +630,15 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
         &prog.unit_ssp,
         &prog.unit_output_off,
     ));
+    // The units GCC is known to have built: its rule for an `optimize` pragma or attribute
+    // that names the stack protector is then each function's (`verify::protector`).
+    d.debug(
+        &prog
+            .unit_gcc_facts
+            .iter()
+            .map(|f| f.gcc.map(|g| g.0))
+            .collect::<Vec<_>>(),
+    );
     // Explicit wrapping operations and plain Rust arithmetic can have the
     // same IR but require different build assumptions in the report.
     d.debug(&prog.rust);

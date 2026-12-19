@@ -551,6 +551,9 @@ pub(crate) struct GccFacts {
     /// `target::gcc_char_array_typeless`); None where the unit is not GCC's or its version
     /// does not tell.  Read only where `aliasing` holds.
     pub char_array_typeless: Option<bool>,
+    /// GCC built the unit: its major version.  (What is said of GCC's `optimize` pragma and
+    /// attribute rests on it, see `verify::protector`.)
+    pub gcc: Option<(u32, FactSource)>,
     /// Where cverif's command line says otherwise than the unit's records (which are taken).
     pub notes: Vec<String>,
 }
@@ -595,6 +598,7 @@ fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &
     let target::Compiler::Gcc(major, ..) = compiler else {
         return facts;
     };
+    facts.gcc = Some((major, csrc));
     facts.char_array_typeless = target::gcc_char_array_typeless(compiler, own.filter(|_| csrc == FactSource::Recorded));
     // GCC's c-cppbuiltin.cc defines this from targetm.atomic_test_and_set_trueval.
     // ARM uses the default value 1 from target.def in these releases.

@@ -607,6 +607,12 @@ pub struct Preprocessor {
     /// What every token and definition from here on depends on: an `#include` or `#line`
     /// in a group another reading would have read, whose effect is not known.
     ambient: Dep,
+    /// What decides whether the `push_options`, `pop_options` and `reset_options` pragmas
+    /// met so far are read, before any `#pragma GCC optimize` that names the stack
+    /// protector (`options_set`): with none, they change nothing; from the first one on,
+    /// every declaration depends on them (see `options_pragma_seen`).
+    options_pending: Dep,
+    options_set: bool,
     /// Per macro name, the not_sure answers its definition depends on: a `#define` or
     /// `#undef` of it in a group whose presence depends on them (read, or skipped here but
     /// read by another reading).
@@ -881,6 +887,80 @@ fn function_options(words: &[&str], operands: Option<&str>) -> bool {
 fn optimize_operands(rest: &[Token]) -> Option<String> {
     let word = |k: usize, w: &str| rest.get(k).and_then(|t| t.ident()).is_some_and(|i| &**i == w);
     (word(0, "GCC") && word(1, "optimize")).then(|| rest[2..].iter().map(Token::text).collect::<Vec<_>>().join(" "))
+}
+
+/// The start of the token that stands for a pragma that may change the stack protector of
+/// the functions declared after it, in what the parser reads (see
+/// `Preprocessor::options_pragma`): no identifier of the source has a `#` or a space.
+pub(crate) const PRAGMA_OPTIMIZE: &str = "#pragma optimize ";
+
+/// What a pragma (the tokens of the directive after `pragma`, or of the string of a
+/// `_Pragma`) does to the stack protector GCC builds the functions declared after it with:
+/// `push` (`#pragma GCC push_options`), `pop`, `reset`, or what `#pragma GCC optimize` asks
+/// for: `off` (`"no-stack-protector"`), `on` (`"stack-protector"`, `-all`, `-strong`,
+/// `-explicit`), `unknown`.  None for any other pragma, and for an `optimize` that leaves
+/// the protector as it is.
+///
+/// GCC changes what the operands name and nothing else (measured, GCC 13, 14, 15 and
+/// 16.2.1: after `optimize("no-stack-protector")` a level, as a string or a number, or
+/// another option leaves the functions without a protector, and alone leaves them the
+/// unit's).  Read so: string literals and numbers separated by commas, in parentheses or
+/// not; a string is a list of options separated by commas.  An option that names the stack
+/// protector asks for what it says, the last one named being the one in force; an option
+/// with `stack` in it that is none of those, and a form not read here (GCC drops some with
+/// a warning, takes others) leave it unknown.
+fn options_pragma(rest: &[Token]) -> Option<&'static str> {
+    let word = |k: usize| rest.get(k).and_then(|t| t.ident()).map(|i| &**i);
+    if word(0) != Some("GCC") {
+        return None;
+    }
+    match word(1)? {
+        "push_options" => return Some("push"),
+        "pop_options" => return Some("pop"),
+        "reset_options" => return Some("reset"),
+        "optimize" => {}
+        _ => return None,
+    }
+    let operands = match &rest[2..] {
+        [open, inner @ .., close] if open.is_punct("(") => {
+            if !close.is_punct(")") {
+                return Some("unknown");
+            }
+            inner
+        }
+        other => other,
+    };
+    if operands.is_empty() || operands.len() % 2 == 0 {
+        return Some("unknown");
+    }
+    let mut asked: Option<&'static str> = None;
+    for (i, t) in operands.iter().enumerate() {
+        if i % 2 == 1 {
+            if !t.is_punct(",") {
+                return Some("unknown");
+            }
+            continue;
+        }
+        match &t.tok {
+            Tok::Num(n) if n.bytes().all(|c| c.is_ascii_digit()) => {}
+            Tok::Str(s) => {
+                let text = String::from_utf8_lossy(s);
+                if text.contains('\\') {
+                    return Some("unknown");
+                }
+                for option in text.split(',') {
+                    match super::target::gcc_optimize_stack_protector(option) {
+                        Some(Some(false)) => asked = Some("off"),
+                        Some(Some(true)) => asked = Some("on"),
+                        _ if option.contains("stack") => return Some("unknown"),
+                        _ => {}
+                    }
+                }
+            }
+            _ => return Some("unknown"),
+        }
+    }
+    asked
 }
 
 /// The pragma that sets the largest alignment of the members of the structures defined after
@@ -1178,6 +1258,8 @@ impl Preprocessor {
             flips: 0,
             base_ctx: 0,
             ambient: 0,
+            options_pending: 0,
+            options_set: false,
             mdep: HashMap::new(),
             mdefs: HashMap::new(),
             name_dep: HashMap::new(),
@@ -1776,6 +1858,13 @@ impl Preprocessor {
                                 let p = self.pragma_pack(t.loc, &t, toks.get(1..).unwrap_or(&[]), ctx)?;
                                 pack = Some(p);
                             }
+                            if words.first() == Some(&"GCC")
+                                && let Ok(toks) = tokenize(&text, t.loc.file)
+                                && let Some(what) = options_pragma(&toks)
+                            {
+                                let ctx = self.ctx(&conds);
+                                pack = Some(self.options_pragma(t.loc, &t, what, ctx));
+                            }
                         }
                     }
                     if let Some(p) = pack {
@@ -2297,6 +2386,9 @@ impl Preprocessor {
                             self.ambient |= d;
                         }
                         self.function_options |= function_options(&words, optimize_operands(rest).as_deref());
+                        if let Some(what) = options_pragma(rest) {
+                            self.options_pragma_seen(what, d);
+                        }
                     }
                     _ => {}
                 }
@@ -2373,6 +2465,10 @@ impl Preprocessor {
                     let t = self.pragma_pack(loc, &rest[0], &rest[1..], ctx)?;
                     self.emit(out, t, conds, true);
                 }
+                if let Some(what) = options_pragma(rest) {
+                    let t = self.options_pragma(loc, &rest[0], what, ctx);
+                    self.emit(out, t, conds, true);
+                }
             }
             "error" => {
                 let msg: Vec<String> = rest.iter().map(|t| t.text()).collect();
@@ -2441,6 +2537,34 @@ impl Preprocessor {
             && b.get(1).is_some_and(|c| *c == b'_' || c.is_ascii_uppercase())
             && !self.predefined_names.contains(id)
             && !COMPILER_MACROS.contains(&id)
+    }
+
+    /// A pragma that may change the stack protector of the functions declared after it
+    /// (`what`, see [`options_pragma`]) is read, or is skipped here and read by another
+    /// reading, under `ctx`: which protector every function declared from here on is built
+    /// with may depend on what decides that.  Only once the unit has an `optimize` that names
+    /// the stack protector: `push_options` and `pop_options` around anything else change
+    /// nothing of what cverif reads.
+    fn options_pragma_seen(&mut self, what: &str, ctx: Dep) {
+        if matches!(what, "off" | "on" | "unknown") {
+            self.options_set = true;
+        }
+        self.options_pending |= ctx;
+        if self.options_set {
+            self.ambient |= std::mem::take(&mut self.options_pending);
+        }
+    }
+
+    /// The token that stands for such a pragma in what the parser reads, made from `like`:
+    /// [`PRAGMA_OPTIMIZE`] followed by `what`.
+    fn options_pragma(&mut self, loc: Loc, like: &Token, what: &str, ctx: Dep) -> Token {
+        self.options_pragma_seen(what, ctx);
+        Token {
+            tok: Tok::Ident(format!("{PRAGMA_OPTIMIZE}{what}").into()),
+            loc,
+            bol: false,
+            ..like.clone()
+        }
     }
 
     /// The token that stands for `#pragma pack` followed by `args` (or `_Pragma("pack...")`)

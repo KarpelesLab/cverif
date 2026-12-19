@@ -321,11 +321,13 @@ fn stack_protector() {
 
 /// `__attribute__((optimize("no-stack-protector")))` on a function (issue #190's
 /// follow-up): GCC builds the function with the protector the attribute names, whatever
-/// the unit's options, and clang ignores the attribute.  Which built the code is not asked:
-/// where what the attribute names and the unit's options differ, whether the function was
-/// to be protected is not known, so a binary without a check is proved (it returns as the
-/// C text does under both readings) and one with a check is never proved by the unit's
-/// `-fstack-protector-all` alone, nor reported as different.
+/// the unit's options, and clang ignores the attribute.  In a unit GCC is known to have
+/// built, GCC's rule is the function's meaning: a check the attribute rules out is a
+/// difference, and one it asks for is the source's.  Elsewhere, where what the attribute
+/// names and the unit's options differ, whether the function was to be protected is not
+/// known, so a binary without a check is proved (it returns as the C text does under both
+/// readings) and one with a check is never proved by the unit's `-fstack-protector-all`
+/// alone, nor reported as different.
 #[test]
 fn stack_protector_named_by_an_optimize_attribute() {
     let src = corpus("protector_optimize.c");
@@ -347,21 +349,23 @@ fn stack_protector_named_by_an_optimize_attribute() {
         let s = status(cc, &["-Os", all, "-DNO_PROTECTOR", "-DMUTANT"], &["NO_PROTECTOR"]);
         assert!(matches!(s, Status::Mismatch(_)), "{:?}: a wrong value: {s:?}", cc.flags);
         // A binary with a check where the attribute names none (the code built without
-        // the attribute): not what GCC makes of the source, and not proved.
+        // the attribute): not what GCC makes of the source.
         let s = status(cc, &["-Os", all], &["NO_PROTECTOR"]);
         assert!(
-            matches!(s, Status::Inconclusive(_)),
+            matches!(s, Status::Mismatch(_)),
             "{:?}: a check the attribute rules out: {s:?}",
             cc.flags
         );
         // (The same binary is what the source without the attribute means.)
         assert_eq!(status(cc, &["-Os", all], &[]), Status::Proved, "{:?}", cc.flags);
-        // The attribute names a protector in a unit built without: GCC adds the check,
-        // clang would not.
+        // The attribute names a protector in a unit built without: GCC adds the check
+        // (clang would not), which the source without the attribute does not have.
         let s = status(cc, &["-Os", "-DPROTECTOR"], &["PROTECTOR"]);
+        assert_eq!(s, Status::Proved, "{:?}: a check the attribute asks for", cc.flags);
+        let s = status(cc, &["-Os", "-DPROTECTOR"], &[]);
         assert!(
-            matches!(s, Status::Inconclusive(_)),
-            "{:?}: a check the unit's options do not ask for: {s:?}",
+            matches!(s, Status::Mismatch(_)),
+            "{:?}: a check nothing asks for: {s:?}",
             cc.flags
         );
         // Both ask for one.
@@ -382,6 +386,165 @@ fn stack_protector_named_by_an_optimize_attribute() {
         );
         let s = status(cc, &["-Os", "-DNO_PROTECTOR"], &["NO_PROTECTOR"]);
         assert_eq!(s, Status::Proved, "{:?}: no protector named or asked for", cc.flags);
+    }
+}
+
+/// `#pragma GCC optimize("no-stack-protector")` (Trezor's `systask.c` has it above its
+/// exception handlers): GCC builds the functions declared after it, up to the
+/// `pop_options` or `reset_options` that ends it, with the protector it names, whatever
+/// the unit's options; clang ignores it.  In a unit GCC is known to have built that is the
+/// meaning of each function: a check the pragma rules out is a difference, and the
+/// functions before the pragma and after its end keep the unit's.
+#[test]
+fn stack_protector_named_by_an_optimize_pragma() {
+    let src = corpus("protector_pragma.c");
+    let report = |cc: &Cc, flags: &[&str], defs: &[&str], compiler: Option<&str>| {
+        let image = build(cc, &src, flags);
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts
+            .defines
+            .extend(defs.iter().map(|d| (d.to_string(), "1".to_string())));
+        copts.compiler = compiler.map(|c| cverif::c::target::Compiler::parse(c).unwrap());
+        let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.work_limit = 30_000;
+        opts.jobs = 2;
+        let mut r = verify(&prog, &image, &opts);
+        r.funcs.retain(|f| f.library.is_none());
+        r
+    };
+    let all = "-fstack-protector-all";
+    let region = ["NO_PROTECTOR", "REGION"];
+    for cc in [&GCC_M0, &GCC_M4] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        for end in [None, Some("-DRESET")] {
+            let with = |more: &[&'static str]| -> Vec<&'static str> {
+                let mut flags = vec!["-Os", "-g"];
+                flags.extend(end);
+                flags.extend(more);
+                flags
+            };
+            let defs: Vec<&str> = region.iter().copied().chain(end.map(|_| "RESET")).collect();
+            // GCC's build: a check in the functions outside the pragma, and in the one a
+            // nested pragma asks one for.
+            let built = with(&[all, "-DNO_PROTECTOR", "-DREGION"]);
+            let r = report(cc, &built, &defs, None);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{:?} {end:?}\n{}", cc.flags, describe(&r));
+            }
+            // A wrong value in each function is found, under the pragma or not.
+            for (n, victim) in ["before", "after", "nested", "inner_popped", "popped", "declared"]
+                .iter()
+                .enumerate()
+            {
+                let d: &'static str = format!("-DMUTANT={}", n + 1).leak();
+                let r = report(cc, &with(&[all, "-DNO_PROTECTOR", "-DREGION", d]), &defs, None);
+                for f in &r.funcs {
+                    assert_eq!(
+                        matches!(f.status, Status::Mismatch(_)),
+                        f.name == *victim,
+                        "{:?} {end:?} mutant {victim}\n{}",
+                        cc.flags,
+                        describe(&r)
+                    );
+                }
+            }
+            // The binary of the unit without the pragma has a check in every function: not
+            // what GCC makes of the functions the pragma reaches, where it leaves none.
+            let r = report(cc, &with(&[all, "-DREGION"]), &defs, None);
+            assert_eq!(r.funcs.len(), 6, "{}", describe(&r));
+            for f in &r.funcs {
+                let reached = matches!(&*f.name, "after" | "inner_popped" | "declared");
+                assert_eq!(
+                    matches!(f.status, Status::Mismatch(_)),
+                    reached,
+                    "{:?} {end:?} a check the pragma rules out\n{}",
+                    cc.flags,
+                    describe(&r)
+                );
+                assert_eq!(f.status == Status::Proved, !reached, "{}", describe(&r));
+            }
+        }
+        // The pragma names a protector in a unit built without: GCC adds the check, which
+        // is a difference where the source has no pragma.
+        let r = report(cc, &["-Os", "-g", "-DPROTECTOR"], &["PROTECTOR"], None);
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{:?}\n{}", cc.flags, describe(&r));
+        }
+        let r = report(cc, &["-Os", "-g", "-DPROTECTOR"], &[], None);
+        for f in &r.funcs {
+            let reached = matches!(&*f.name, "after" | "popped" | "declared");
+            assert_eq!(
+                matches!(f.status, Status::Mismatch(_)),
+                reached,
+                "{:?}: a check nothing asks for\n{}",
+                cc.flags,
+                describe(&r)
+            );
+        }
+        // Whether the pragma is read is not known (a feature query decides): a check in
+        // the functions after it is proved under one reading only.
+        let r = report(cc, &["-Os", "-g", all], &["UNDECIDED"], None);
+        for f in &r.funcs {
+            assert_eq!(
+                f.status == Status::Proved,
+                f.name == "before",
+                "{:?}: a pragma that may be in force\n{}",
+                cc.flags,
+                describe(&r)
+            );
+        }
+        let r = report(cc, &["-Os", "-g"], &["UNDECIDED"], None);
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{:?}\n{}", cc.flags, describe(&r));
+        }
+        // Nothing records the compiler: GCC's rule is not taken, and a check is neither
+        // proved nor a difference (the unit's options are not known either).  With
+        // `--compiler` it is GCC's.
+        let r = report(cc, &["-Os", "-g0", all], &region, None);
+        for f in &r.funcs {
+            assert!(
+                matches!(f.status, Status::Inconclusive(_)),
+                "{:?}: no compiler recorded\n{}",
+                cc.flags,
+                describe(&r)
+            );
+        }
+        let r = report(cc, &["-Os", "-g0", all], &region, Some("gcc-16.2.1"));
+        for f in &r.funcs {
+            let reached = matches!(&*f.name, "after" | "declared");
+            assert_eq!(
+                matches!(f.status, Status::Mismatch(_)),
+                reached,
+                "{:?}: --compiler\n{}",
+                cc.flags,
+                describe(&r)
+            );
+        }
+    }
+    for cc in [&CLANG_M0, &CLANG_M4] {
+        if !have(cc) {
+            eprintln!("skipping {} {:?}: not available", cc.name, cc.flags);
+            continue;
+        }
+        // clang's build keeps the unit's check in every function: not a difference, and
+        // not proved where GCC would have left none.
+        let flags = ["-Os", "-g", "-grecord-command-line", all, "-DNO_PROTECTOR", "-DREGION"];
+        let r = report(cc, &flags, &region, None);
+        for f in &r.funcs {
+            let reached = matches!(&*f.name, "after" | "inner_popped" | "declared");
+            assert_eq!(
+                matches!(f.status, Status::Inconclusive(_)),
+                reached,
+                "{:?}: the pragma ignored\n{}",
+                cc.flags,
+                describe(&r)
+            );
+            assert_eq!(f.status == Status::Proved, !reached, "{}", describe(&r));
+        }
     }
 }
 

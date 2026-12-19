@@ -131,6 +131,12 @@ pub(super) fn view(pre: &Pre, decls: &UnitDecls) -> View {
         let mut texts = [String::new(), String::new()];
         let mut own = [0, 0];
         let mut mentions = [Vec::new(), Vec::new()];
+        // (Nor is a `#pragma GCC optimize` that decides the stack protector of the functions
+        // declared after it.)
+        let at = decls.optimized.partition_point(|m| m.0 <= a.min(b));
+        if let Some(asked) = at.checked_sub(1).and_then(|k| decls.optimized[k].1) {
+            texts[0].push_str(&format!(" #optimize({asked:?})"));
+        }
         for (part, range) in [(0, a.min(b)..body), (1, body..b)] {
             let mut seen: HashSet<&Rc<str>> = HashSet::new();
             for (i, t) in decls.toks[range.clone()].iter().enumerate() {
@@ -1797,6 +1803,131 @@ mod tests {
                    int helper2(int x) { return x; }\nint f(int x) { return helper2(x); }\n";
         let r = verified(src, &gcc());
         assert!(r.iter().all(|v| !v.contains(&"f".to_string())), "{r:?}");
+    }
+
+    /// `#pragma GCC optimize` that names the stack protector reaches the functions declared
+    /// after it, up to the `pop_options` or `reset_options` that ends it, and no other; one
+    /// that may or may not be read is another reading of every function after it.
+    #[test]
+    fn optimize_pragmas_that_name_the_stack_protector() {
+        let asked = |src: &str| {
+            let p = parse_text("t.c", src, &gcc()).expect("read");
+            let mut v: Vec<(String, Option<bool>)> = (p.optimize_ssp.iter())
+                .map(|(n, a)| {
+                    assert_eq!(a.len(), 1, "{n}: one unit");
+                    (n.to_string(), a[0].1)
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let f = |n: &str| format!("int {n}(int x) {{ return x; }}\n");
+        let (off, on) = (
+            "#pragma GCC optimize(\"no-stack-protector\")\n",
+            "#pragma GCC optimize(\"-fstack-protector-strong\")\n",
+        );
+        let (push, pop, reset) = (
+            "#pragma GCC push_options\n",
+            "#pragma GCC pop_options\n",
+            "#pragma GCC reset_options\n",
+        );
+        let is = |n: &str, a: Option<bool>| (n.to_string(), a);
+        // Before the pragma, after its end, and in a unit without it: nothing.
+        assert_eq!(
+            asked(&(f("a") + push + pop + &f("b") + "#pragma GCC optimize(\"O2\")\n" + &f("c"))),
+            vec![]
+        );
+        assert_eq!(
+            asked(&(f("a") + off + &f("b") + reset + &f("c"))),
+            vec![is("b", Some(false))]
+        );
+        // Nested, and back; a level leaves what is in force; `_Pragma` is the directive.
+        let src = f("a")
+            + push
+            + off
+            + &f("b")
+            + push
+            + on
+            + &f("c")
+            + pop
+            + "#pragma GCC optimize(3)\n"
+            + &f("d")
+            + pop
+            + &f("e")
+            + "_Pragma(\"GCC optimize(\\\"no-stack-protector\\\")\")\n"
+            + &f("g");
+        assert_eq!(
+            asked(&src),
+            vec![
+                is("b", Some(false)),
+                is("c", Some(true)),
+                is("d", Some(false)),
+                is("g", Some(false))
+            ]
+        );
+        // A declaration under the pragma, at file scope or in a block, is enough; one under
+        // another pragma that asks otherwise leaves the function's protector unknown.
+        let src = String::new()
+            + "int a(int);\n"
+            + push
+            + off
+            + "int b(int);\nint c(int);\n"
+            + "int d(int x) { int e(int); return e(x); }\n"
+            + pop
+            + push
+            + on
+            + "int c(int);\n"
+            + pop
+            + &f("a")
+            + &f("b")
+            + &f("c")
+            + &f("e");
+        assert_eq!(
+            asked(&src),
+            vec![
+                is("b", Some(false)),
+                is("c", None),
+                is("d", Some(false)),
+                is("e", Some(false))
+            ]
+        );
+        // Forms not read, a `pop_options` with nothing saved after one, an attribute that
+        // asks otherwise: unknown.
+        for form in [
+            "(\"no-stack-protector\", X)",
+            "(\"stack-check\")",
+            "(\"no-stack-protector\"",
+            "()",
+        ] {
+            let src = format!("#pragma GCC optimize{form}\n{}", f("a"));
+            assert_eq!(asked(&src), vec![is("a", None)], "{form}");
+        }
+        // (The option named last is the one in force.)
+        for (form, last) in [
+            ("(\"stack-protector-all,no-stack-protector\")", false),
+            ("(\"no-stack-protector\", \"O1\", \"stack-protector\")", true),
+            ("\"-fno-stack-protector\"", false),
+        ] {
+            let src = format!("#pragma GCC optimize{form}\n{}", f("a"));
+            assert_eq!(asked(&src), vec![is("a", Some(last))], "{form}");
+        }
+        assert_eq!(asked(&(String::new() + off + pop + &f("a"))), vec![is("a", None)]);
+        assert_eq!(asked(&(String::new() + pop + &f("a"))), vec![]);
+        let src = String::new() + off + "__attribute__((optimize(\"stack-protector-all\"))) " + &f("a");
+        assert_eq!(asked(&src), vec![is("a", None)]);
+        // Under an `#if` only the compiler decides: every function after it is read both
+        // ways, the ones before it once.
+        let src = f("a") + "#if __has_builtin(__builtin_y)\n" + off + "#endif\n" + &f("b") + &f("c");
+        assert_eq!(verified(&src, &gcc()), vec![vec!["b".to_string(), "c".to_string()]]);
+        // (And `push_options` under one, with the pragma after it: the `pop_options` that
+        // follows ends the pragma in one reading only.)
+        let src =
+            f("a") + "#if __has_builtin(__builtin_y)\n" + push + "#endif\n" + &f("b") + off + &f("c") + pop + &f("d");
+        assert_eq!(verified(&src, &gcc()), vec![vec!["d".to_string()]]);
+        // (With no pragma that names the protector, what is pushed and popped is nothing
+        // cverif reads: one reading.)
+        let src = f("a") + "#if __has_builtin(__builtin_y)\n" + push + "#endif\n" + &f("b") + pop + &f("d");
+        assert_eq!(verified(&src, &gcc()), Vec::<Vec<String>>::new());
     }
 
     /// A function whose source depends on more answers than cverif reads it under is not
