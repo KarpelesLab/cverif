@@ -1179,21 +1179,40 @@ fn cmsis_core_needs_the_toolchain_headers() {
     }
     let (obj, src, _) = cmsis_core_build(GCC, "-Os", 0);
     let image = Image::from_elf(&minilib::read(&obj)).unwrap();
+    // The same object with nothing that names its compiler: no debug records (the unit's
+    // own say who built it, whatever else is said) and no `.comment`.
+    let bare = obj.with_extension("bare.o");
+    let stripped = have("arm-none-eabi-objcopy")
+        && Command::new("arm-none-eabi-objcopy")
+            .args(["--strip-debug", "--remove-section", ".comment"])
+            .arg(&obj)
+            .arg(&bare)
+            .status()
+            .is_ok_and(|s| s.success());
     for unknown in [false, true] {
+        if unknown && !stripped {
+            continue;
+        }
+        let image = if unknown {
+            Image::from_elf(&minilib::read(&bare)).unwrap()
+        } else {
+            image.clone()
+        };
         let mut copts = cverif::c::Options::default().with_target(&image);
         copts.include_dirs.push(corpus("cmsis_core"));
         copts.defines.push(("__IO".into(), "volatile".into()));
         let hint = if unknown {
-            copts.target.compiler = cverif::c::target::Compiler::Unknown;
+            assert_eq!(copts.target.compiler, cverif::c::target::Compiler::Unknown);
             copts.include_dirs.extend(searched_for(&obj));
             "name it with --compiler"
         } else {
             "give the toolchain's include directories (-isystem)"
         };
         let (_, skipped) = cverif::c::parse_files_lenient(std::slice::from_ref(&src), &copts).unwrap();
-        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(skipped.len(), 1, "unknown compiler {unknown}: {skipped:?}");
         assert!(skipped[0].1.contains(hint), "{skipped:?}");
     }
+    let _ = std::fs::remove_file(bare);
 }
 
 #[test]
