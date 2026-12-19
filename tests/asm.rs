@@ -312,6 +312,247 @@ fn mutants_are_rejected() {
     );
 }
 
+const VFP_M4: &[&str] = &["-mfloat-abi=hard", "-mfpu=fpv4-sp-d16"];
+const VFP_M33: &[&str] = &["-mfloat-abi=hard", "-mfpu=fpv5-sp-d16"];
+const VFP_M7: &[&str] = &["-mfloat-abi=hard", "-mfpu=fpv5-d16", "-DDOUBLE"];
+
+/// Operands in the registers of the floating-point unit (GCC's ARM constraints `t`, `w`,
+/// `x`): `vabs.f32 %0, %1`, the `vcvtr` forms of OpenMV's `fast_roundf` and the like are
+/// given their meaning by the instructions, with `float` operands, with integer ones, and
+/// with `double` ones where the unit has double precision (#189).
+#[test]
+fn vfp_register_operands() {
+    if !have(GCC) {
+        return;
+    }
+    let src = corpus("asm_vfp.c");
+    for (cpu, flags, double) in [
+        ("cortex-m4", VFP_M4, false),
+        ("cortex-m33", VFP_M33, false),
+        ("cortex-m7", VFP_M7, true),
+    ] {
+        for level in ["-O0", "-O2", "-Os"] {
+            let obj = compile(GCC, &src, cpu, level, flags);
+            let r = check_with(&obj, &src, move |o| {
+                if double {
+                    o.defines.push(("DOUBLE".into(), "1".into()));
+                }
+            });
+            let what = format!("asm_vfp.c {cpu} {level}");
+            assert_eq!(r.funcs.len(), if double { 17 } else { 13 }, "{what}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{what}: {}\n{}", f.name, describe(&r));
+            }
+        }
+    }
+}
+
+/// A binary whose instruction is another one than the source's is a mismatch, in the
+/// function changed and nowhere else: rounding toward zero for `vcvtr`, `vneg` for `vabs`,
+/// a difference for a sum, the other fused form, a changed word, the other condition.
+#[test]
+fn vfp_register_operand_mutants_are_rejected() {
+    if !have(GCC) {
+        return;
+    }
+    let src = corpus("asm_vfp.c");
+    let single: &[(u32, &[&str])] = &[
+        (1, &["round_scaled", "norm"]),
+        (2, &["scaled_abs", "norm"]),
+        (3, &["add"]),
+        (4, &["fused"]),
+        (5, &["bits"]),
+        (6, &["is_less"]),
+    ];
+    let double: &[(u32, &[&str])] = &[(7, &["d_abs"]), (8, &["d_round"])];
+    for (cpu, flags, mutants) in [("cortex-m33", VFP_M33, single), ("cortex-m7", VFP_M7, double)] {
+        let with_double = flags.contains(&"-DDOUBLE");
+        for level in ["-O0", "-O2"] {
+            for &(n, funcs) in mutants {
+                let mut extra = flags.to_vec();
+                let mutant = format!("-DMUTANT={n}");
+                extra.push(&mutant);
+                let obj = compile(GCC, &src, cpu, level, &extra);
+                let r = check_with(&obj, &src, move |o| {
+                    if with_double {
+                        o.defines.push(("DOUBLE".into(), "1".into()));
+                    }
+                });
+                let what = format!("asm_vfp.c mutant {n} {cpu} {level}");
+                for f in &r.funcs {
+                    if funcs.contains(&f.name.as_str()) {
+                        assert!(
+                            matches!(f.status, Status::Mismatch(_)),
+                            "{what}: {} is {:?}",
+                            f.name,
+                            f.status
+                        );
+                    } else {
+                        assert_eq!(f.status, Status::Proved, "{what}: {}\n{}", f.name, describe(&r));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// clang knows the same constraints for `float` operands.
+#[test]
+fn vfp_register_operands_with_clang() {
+    if !have(CLANG) || !have(GCC) {
+        return;
+    }
+    let src = corpus("asm_vfp.c");
+    let flags = ["-mcpu=cortex-m7", "-mfloat-abi=hard", "-mfpu=fpv5-d16", "-DDOUBLE"];
+    for level in ["-O0", "-O2"] {
+        let obj = compile(CLANG, &src, "armv7em", level, &flags);
+        let r = check_with(&obj, &src, |o| o.defines.push(("DOUBLE".into(), "1".into())));
+        let what = format!("asm_vfp.c clang {level}");
+        assert_eq!(r.funcs.len(), 17, "{what}\n{}", describe(&r));
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{what}: {}\n{}", f.name, describe(&r));
+        }
+    }
+    let mutant = [
+        "-mcpu=cortex-m7",
+        "-mfloat-abi=hard",
+        "-mfpu=fpv5-d16",
+        "-DDOUBLE",
+        "-DMUTANT=1",
+    ];
+    let obj = compile(CLANG, &src, "armv7em", "-O2", &mutant);
+    let r = check_with(&obj, &src, |o| o.defines.push(("DOUBLE".into(), "1".into())));
+    let f = r.funcs.iter().find(|f| f.name == "round_scaled").unwrap();
+    assert!(matches!(f.status, Status::Mismatch(_)), "clang mutant: {:?}", f.status);
+}
+
+/// What is given no meaning there is UNSUPPORTED with a reason: a 64-bit integer in a
+/// floating-point register, a constraint that leaves the kind of register to the compiler,
+/// a `double` named without `%P` (which GCC and clang write differently), the FPSCR.
+#[test]
+fn vfp_register_operands_without_a_meaning() {
+    if !have(GCC) {
+        return;
+    }
+    let src = corpus("asm_vfp_unsupported.c");
+    let r = check(&compile(GCC, &src, "cortex-m7", "-O2", &VFP_M7[..2]), &src);
+    let expect: &[(&str, Option<&str>)] = &[
+        ("wide", Some("neither a 32-bit scalar nor a double")),
+        ("either", Some("asm constraint `tr`")),
+        ("low_word", Some("written without `%P`")),
+        ("status", Some("vmrs")),
+        ("plain", None),
+    ];
+    assert_eq!(r.funcs.len(), expect.len(), "{}", describe(&r));
+    for (name, why) in expect {
+        let f = r.funcs.iter().find(|f| f.name == *name).unwrap();
+        match why {
+            None => assert_eq!(f.status, Status::Proved, "{name}"),
+            Some(w) => {
+                let Status::Unsupported(d) = &f.status else {
+                    panic!("{name}: {:?}", f.status)
+                };
+                assert!(d.contains(w), "{name}: {d}");
+            }
+        }
+    }
+}
+
+/// The assembler's encodings of the floating-point instructions an `asm` statement may
+/// hold are GNU as's (binutils 2.47, `-mfpu=fpv5-d16`), and decode to what was written.
+#[test]
+fn vfp_instructions_assemble_as_gnu_as_does() {
+    use cverif::thumb::assembler::{Target, assemble, parse};
+    use cverif::thumb::decode::decode;
+    let table: &[(&str, u32)] = &[
+        ("vabs.f32 s1, s2", 0xeef00ac1),
+        ("vabs.f64 d3, d4", 0xeeb03bc4),
+        ("vneg.f32 s31, s0", 0xeef1fa40),
+        ("vsqrt.f64 d15, d1", 0xeeb1fbc1),
+        ("vmov.f32 s3, s5", 0xeef01a62),
+        ("vmov.f64 d2, d9", 0xeeb02b49),
+        ("vadd.f32 s1, s2, s3", 0xee710a21),
+        ("vsub.f64 d1, d2, d3", 0xee321b43),
+        ("vmul.f32 s30, s29, s28", 0xee2efa8e),
+        ("vdiv.f32 s0, s1, s2", 0xee800a81),
+        ("vnmul.f32 s4, s5, s6", 0xee222ac3),
+        ("vmla.f32 s7, s8, s9", 0xee443a24),
+        ("vmls.f64 d7, d8, d9", 0xee087b49),
+        ("vnmla.f32 s1, s2, s3", 0xee510a61),
+        ("vnmls.f32 s1, s2, s3", 0xee510a21),
+        ("vfma.f32 s1, s2, s3", 0xeee10a21),
+        ("vfms.f32 s1, s2, s3", 0xeee10a61),
+        ("vfnma.f64 d1, d2, d3", 0xee921b43),
+        ("vfnms.f32 s1, s2, s3", 0xeed10a21),
+        ("vcvt.s32.f32 s1, s2", 0xeefd0ac1),
+        ("vcvt.u32.f32 s3, s4", 0xeefc1ac2),
+        ("vcvtr.s32.f32 s5, s6", 0xeefd2a43),
+        ("vcvtr.u32.f32 s7, s8", 0xeefc3a44),
+        ("vcvt.s32.f64 s1, d2", 0xeefd0bc2),
+        ("vcvtr.u32.f64 s9, d10", 0xeefc4b4a),
+        ("vcvt.f32.s32 s1, s2", 0xeef80ac1),
+        ("vcvt.f32.u32 s3, s4", 0xeef81a42),
+        ("vcvt.f64.s32 d1, s5", 0xeeb81be2),
+        ("vcvt.f64.u32 d2, s7", 0xeeb82b63),
+        ("vcvt.f64.f32 d3, s9", 0xeeb73ae4),
+        ("vcvt.f32.f64 s11, d4", 0xeef75bc4),
+        ("vmov r3, s5", 0xee123a90),
+        ("vmov s6, r12", 0xee03ca10),
+        ("vcmp.f32 s1, s2", 0xeef40a41),
+        ("vcmpe.f64 d1, d2", 0xeeb41bc2),
+        ("vcmp.f32 s3, #0", 0xeef51a40),
+        ("vcmpe.f32 s4, #0.0", 0xeeb52ac0),
+        ("vmrs APSR_nzcv, fpscr", 0xeef1fa10),
+        ("vrintr.f32 s1, s2", 0xeef60a41),
+        ("vrintz.f64 d1, d2", 0xeeb61bc2),
+        ("vrintx.f32 s3, s4", 0xeef71a42),
+        ("vrinta.f32 s1, s2", 0xfef80a41),
+        ("vrintn.f64 d3, d4", 0xfeb93b44),
+        ("vrintp.f32 s5, s6", 0xfefa2a43),
+        ("vrintm.f32 s7, s8", 0xfefb3a44),
+        ("vcvta.s32.f32 s1, s2", 0xfefc0ac1),
+        ("vcvtn.u32.f32 s3, s4", 0xfefd1a42),
+        ("vcvtp.s32.f64 s5, d6", 0xfefe2bc6),
+        ("vcvtm.u32.f32 s7, s8", 0xfeff3a44),
+        ("vmaxnm.f32 s1, s2, s3", 0xfec10a21),
+        ("vminnm.f64 d1, d2, d3", 0xfe821b43),
+        ("vmov.f32 s0, s0", 0xeeb00a40),
+    ];
+    for &(text, word) in table {
+        let stmts = parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let code = assemble(&stmts, 0x1000, Target::V7M, &|_| None).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let got = code.bytes[..4]
+            .chunks(2)
+            .fold(0u32, |w, h| w << 16 | u16::from_le_bytes([h[0], h[1]]) as u32);
+        assert_eq!(got, word, "{text}: {got:#010x}");
+        let insn = decode(&code.bytes, 0x1000, false).unwrap_or_else(|| panic!("{text}: not decoded"));
+        let (shown, want) = (insn.op.to_string().to_ascii_lowercase(), text.to_ascii_lowercase());
+        let words = |s: &str| {
+            s.replace(',', " ")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        if !text.contains('#') {
+            assert_eq!(words(&shown), words(&want), "{text}: decoded as {shown}");
+        }
+    }
+    // Not a register of the unit, a register of the wrong format, a form that is not modelled.
+    for text in [
+        "vabs.f32 s32, s0",
+        "vabs.f64 d16, d0",
+        "vabs.f32 d0, d1",
+        "vadd.f64 d0, d1, s2",
+        "vcvt.s32.f32 d0, s1",
+        "vabs s0, s1",
+        "vldr s0, [r0]",
+        "vmov r0, r1, d0",
+    ] {
+        let assembled = parse(text).and_then(|s| assemble(&s, 0x1000, Target::V7M, &|_| None));
+        assert!(assembled.is_err(), "{text} was assembled");
+    }
+}
+
 /// What cannot be given a meaning is UNSUPPORTED with a reason, and only there.
 #[test]
 fn unmodellable_asm_is_unsupported() {

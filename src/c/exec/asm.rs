@@ -23,6 +23,7 @@ use super::*;
 use crate::thumb::assembler::{self as tasm, Kind, Opnd, Stmt, Syntax, Target};
 use crate::thumb::decode::{Addr, Op, Reg, SysOp, decode};
 use crate::thumb::exec::{Callee, Exit, Machine};
+use crate::thumb::vfp::VReg;
 
 /// Registers an `svc` can pass to its handler and receive back (r0-r3, r12).
 pub const SVC_REGS: [Reg; 5] = [0, 1, 2, 3, 12];
@@ -108,12 +109,25 @@ enum Class {
     Imm,
     /// Same register as output operand n.
     Tied(usize),
+    /// A register of the floating-point unit (`t`, `w`, `x`): s0-s31 for a 32-bit value,
+    /// d0-d15 for a `double`; `low`: only s0-s15 / d0-d7 (`x`).
+    VReg {
+        low: bool,
+    },
 }
 
 fn class(c: &str) -> Result<Class, String> {
     let body: String = c.chars().filter(|ch| !"=+&%*#?!".contains(*ch)).collect();
     if !body.is_empty() && body.chars().all(|ch| ch.is_ascii_digit()) {
         return Ok(Class::Tied(body.parse().map_err(|_| format!("bad constraint `{c}`"))?));
+    }
+    // GCC's ARM constraints for the registers of the floating-point unit: `t` (s0-s31), `w`
+    // (those, d0-d15 for a double) and `x` (s0-s15, d0-d7).  With another alternative beside
+    // them the compiler chooses where the operand lives, which is not modelled.
+    if !body.is_empty() && body.chars().all(|ch| "twx".contains(ch)) {
+        return Ok(Class::VReg {
+            low: body.chars().all(|ch| ch == 'x'),
+        });
     }
     if body.contains(['w', 't', 'x', 'y']) || body.starts_with('@') {
         return Err(format!(
@@ -141,6 +155,87 @@ struct Operand {
     /// Only high registers (`h`) / only low registers (`l`).
     high: bool,
     low: bool,
+    /// For an operand in a register of the floating-point unit: the register.
+    vreg: Option<FReg>,
+}
+
+/// The register of the floating-point unit an operand is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FReg {
+    /// `s<n>`: a 32-bit value.
+    S(u8),
+    /// `d<n>`: a `double`.
+    D(u8),
+    /// A placeholder where the operand's type is not looked at (`check_meaning`): `s<n>`,
+    /// or `d<n>` where the template asks for a double-precision register (`%P`).
+    Any(u8),
+}
+
+impl FReg {
+    fn vreg(self) -> VReg {
+        match self {
+            FReg::S(n) | FReg::Any(n) => VReg::S(n),
+            FReg::D(n) => VReg::D(n),
+        }
+    }
+
+    /// The single-precision registers it occupies: a bit each.
+    fn mask(self) -> u32 {
+        match self {
+            FReg::S(n) | FReg::Any(n) => 1 << n,
+            FReg::D(n) => 3 << (2 * n),
+        }
+    }
+}
+
+/// The single-precision registers a clobber names (`s3`, `d8`, `q1`): a bit each.
+fn fp_clobber(name: &str) -> Option<u32> {
+    if let Some(r) = tasm::vreg_of(name) {
+        return Some(match r {
+            VReg::S(n) => 1 << n,
+            VReg::D(n) => 3 << (2 * n),
+        });
+    }
+    let n: u32 = name.strip_prefix('q')?.parse().ok()?;
+    (n < 8).then(|| 15 << (4 * n))
+}
+
+/// [`check_insn`], for the text of an `asm` statement of C: the instructions of the
+/// floating-point unit on its registers and on core registers are ordinary ones as well.
+/// (Not those that access memory, nor the FPSCR but to copy the flags of a comparison.)
+fn check_insn_fp(op: &Op, base: u32, end: u32) -> Result<Kind, String> {
+    use crate::thumb::vfp::VfpOp;
+    let Op::Vfp(v) = op else {
+        return check_insn(op, base, end);
+    };
+    let core = |rs: &[Reg]| {
+        if rs.iter().all(|&r| r < 13) {
+            Ok(Kind::Ordinary)
+        } else {
+            Ok(Kind::Control)
+        }
+    };
+    match *v {
+        VfpOp::MovImm { .. }
+        | VfpOp::Arith { .. }
+        | VfpOp::Unary { .. }
+        | VfpOp::Cmp { .. }
+        | VfpOp::IntToF { .. }
+        | VfpOp::FToInt { .. }
+        | VfpOp::FToF { .. }
+        | VfpOp::Fixed { .. }
+        | VfpOp::Rint { .. }
+        | VfpOp::Sel { .. }
+        | VfpOp::Mrs { rt: 15 } => Ok(Kind::Ordinary),
+        VfpOp::ToS { rt, .. } | VfpOp::FromS { rt, .. } | VfpOp::ToScalar { rt, .. } | VfpOp::FromScalar { rt, .. } => {
+            core(&[rt])
+        }
+        VfpOp::ToS2 { rt, rt2, .. }
+        | VfpOp::FromS2 { rt, rt2, .. }
+        | VfpOp::ToD { rt, rt2, .. }
+        | VfpOp::FromD { rt, rt2, .. } => core(&[rt, rt2]),
+        _ => Err("instruction is not modelled".into()),
+    }
 }
 
 /// Is an instruction of an asm text one cverif can execute for the source?  `base..end` is the
@@ -215,9 +310,53 @@ impl<'a> CExec<'a> {
                 imm: 0,
                 high: body.contains('h') && !body.contains(['r', 'l']),
                 low: body.contains('l') && !body.contains('r'),
+                vreg: None,
             };
             let ty = o.expr.ty;
+            // (An operand tied to an output in a floating-point register is in that register.)
+            let tied_fp = match cl {
+                Class::Tied(n) => {
+                    n < a.outputs.len() && matches!(class(&a.outputs[n].constraint), Ok(Class::VReg { .. }))
+                }
+                _ => false,
+            };
             match cl {
+                Class::VReg { .. } | Class::Tied(_) if tied_fp || matches!(cl, Class::VReg { .. }) => {
+                    // A value of 32 bits (a `float`; GCC also keeps an integer there, the
+                    // result of a conversion for instance) is in a single-precision
+                    // register, a `double` in a double-precision one.
+                    let size = p.size_of(ty).filter(|_| p.is_scalar(ty));
+                    let double = match size {
+                        Some(4) => false,
+                        Some(8) if p.is_float(ty) => true,
+                        _ => {
+                            return unsupported(
+                                "asm operand in a floating-point register that is neither a 32-bit scalar nor a double"
+                                    .into(),
+                            );
+                        }
+                    };
+                    if o.reg.is_some() {
+                        return unsupported("register variable as asm operand in a floating-point register".into());
+                    }
+                    if let EK::BitField(..) = o.expr.kind {
+                        return unsupported("bit-field as asm operand".into());
+                    }
+                    // (The number is chosen below.)
+                    op.vreg = Some(if double { FReg::D(0) } else { FReg::S(0) });
+                    if is_out {
+                        let (addr, bounds) = self.lvalue(ctx, &o.expr)?;
+                        outs.push((k, addr, bounds));
+                        if o.constraint.starts_with('+') {
+                            let v = self.asm_read(ctx, &o.expr, addr, bounds)?;
+                            init.push((k, v));
+                        }
+                    } else {
+                        let v = self.eval(ctx, &o.expr)?;
+                        init.push((k, v));
+                    }
+                }
+                Class::VReg { .. } => unreachable!("handled above"),
                 Class::Reg | Class::Tied(_) => {
                     if !(p.is_scalar(ty) && p.size_of(ty).is_some_and(|s| s <= 4)) {
                         return unsupported("asm operand that is not a scalar of at most 32 bits".into());
@@ -263,14 +402,17 @@ impl<'a> CExec<'a> {
         }
         // --- registers ---
         let mut clobbered = 0u16;
+        // The single-precision registers clobbered or given to an operand: a bit each.
+        let mut fp_used = 0u32;
         for c in &a.clobbers {
             match c.as_str() {
                 "memory" | "cc" => {}
                 r => match tasm::reg_of(r) {
                     Some(n) if n < 13 || n == 14 => clobbered |= 1 << n,
                     Some(_) => return unsupported(format!("asm clobbers `{r}`")),
-                    // Floating-point registers and the like: nothing of the source lives there.
-                    None => {}
+                    // Floating-point registers: no operand is put in one of them.  (Other
+                    // names: nothing of the source lives there.)
+                    None => fp_used |= fp_clobber(&r.to_ascii_lowercase()).unwrap_or(0),
                 },
             }
         }
@@ -284,12 +426,32 @@ impl<'a> CExec<'a> {
         }
         for k in 0..ops.len() {
             if let Class::Tied(n) = ops[k].class {
-                if n >= a.outputs.len() || ops[n].class != Class::Reg {
+                if n >= a.outputs.len() || !matches!(ops[n].class, Class::Reg | Class::VReg { .. }) {
                     return unsupported("matching constraint that names no register output".into());
+                }
+                // (Both are the same kind of register: a `float` tied to a `double` is not
+                // something a compiler accepts.)
+                if ops[k].vreg.is_some() && ops[k].vreg != ops[n].vreg {
+                    return unsupported("matching constraint between operands of different sizes".into());
                 }
                 continue;
             }
             if ops[k].class == Class::Imm || ops[k].reg.is_some() {
+                continue;
+            }
+            if let Class::VReg { low } = ops[k].class {
+                let double = matches!(ops[k].vreg, Some(FReg::D(_)));
+                let count = match (double, low) {
+                    (false, false) => 32,
+                    (false, true) | (true, false) => 16,
+                    (true, true) => 8,
+                };
+                let pick = |n: u8| if double { FReg::D(n) } else { FReg::S(n) };
+                let Some(r) = (0..count).map(pick).find(|r| fp_used & r.mask() == 0) else {
+                    return unsupported("too many asm operands".into());
+                };
+                fp_used |= r.mask();
+                ops[k].vreg = Some(r);
                 continue;
             }
             let pool: Vec<Reg> = if ops[k].high {
@@ -309,6 +471,7 @@ impl<'a> CExec<'a> {
         for k in 0..ops.len() {
             if let Class::Tied(n) = ops[k].class {
                 ops[k].reg = ops[n].reg;
+                ops[k].vreg = ops[n].vreg;
             }
         }
         // --- the text ---
@@ -337,7 +500,7 @@ impl<'a> CExec<'a> {
         for &(addr, _, _) in &code.insns {
             let o = (addr - ASM_BASE) as usize;
             let op = decode(&code.bytes[o..], addr, false).map(|i| i.op);
-            match op.as_ref().map(|op| check_insn(op, ASM_BASE, end)) {
+            match op.as_ref().map(|op| check_insn_fp(op, ASM_BASE, end)) {
                 Some(Ok(Kind::Ordinary | Kind::System)) => {}
                 Some(Ok(Kind::Control)) => {
                     return unsupported(format!(
@@ -385,6 +548,16 @@ impl<'a> CExec<'a> {
         }
         // Tied inputs start in the output's register.
         let mut m = Machine::new(ctx, ASM_BASE, regs);
+        // The registers of the floating-point unit that are not operands hold whatever the
+        // code before the statement left there, as the core registers do.
+        for (r, slot) in m.fregs.iter_mut().enumerate() {
+            *slot = ctx.event_sym(&format!("clob.asm{run}.s{r}~{}", self.events.len()), 32);
+        }
+        for &(k, v) in &init {
+            if let Some(r) = ops[k].vreg {
+                m.set_vreg(ctx, r.vreg(), v);
+            }
+        }
         m.asm_text = true;
         m.asm_range = (ASM_BASE, end);
         // The text runs on the binary's core: what that core lacks traps there too.
@@ -424,8 +597,13 @@ impl<'a> CExec<'a> {
         // --- outputs ---
         for &(k, addr, bounds) in &outs {
             let o = &a.outputs[k];
-            let r = ops[k].reg.expect("output register");
             let ty = o.expr.ty;
+            if let Some(r) = ops[k].vreg {
+                let v = m.vreg(ctx, r.vreg());
+                self.asm_write(ctx, &o.expr, addr, bounds, v)?;
+                continue;
+            }
+            let r = ops[k].reg.expect("output register");
             let v = ctx.tm.resize(m.regs[r as usize], p.bits(ty), false);
             self.asm_write(ctx, &o.expr, addr, bounds, v)?;
         }
@@ -585,6 +763,22 @@ fn substitute(a: &Asm, ops: &[Operand], run: u32) -> Result<String, String> {
             .get(k)
             .ok_or(format!("asm template refers to operand {k}, which does not exist"))?;
         let text = match (op.class, modifier) {
+            // A register of the floating-point unit.  A `double` is named with `%P`:
+            // without it GCC writes the single-precision register that is its low half and
+            // clang the double-precision one, and nothing here says which compiler it was.
+            _ if op.vreg.is_some() => match (op.vreg, modifier) {
+                (Some(FReg::S(n) | FReg::Any(n)), None) => format!("s{n}"),
+                (Some(FReg::D(n) | FReg::Any(n)), Some('P')) => format!("d{n}"),
+                (Some(FReg::D(_)), None) => {
+                    return Err(
+                        "a double asm operand in a floating-point register written without `%P` is not modelled (GCC and clang name different registers)"
+                            .into(),
+                    );
+                }
+                (_, Some(m)) => return Err(format!("asm operand modifier `%{m}` is not modelled")),
+                (None, None) => unreachable!(),
+            },
+            (Class::VReg { .. }, _) => return Err("asm operand without a register".into()),
             (Class::Imm, None) => format!("#{}", op.imm),
             (Class::Imm, Some('c')) => format!("{}", op.imm),
             (Class::Imm, Some('n')) => format!("{}", op.imm.wrapping_neg()),
@@ -661,6 +855,7 @@ fn naked_text_with(a: &Asm, value: impl Fn(&Expr) -> Option<i64>) -> Result<Stri
             imm,
             high: false,
             low: false,
+            vreg: None,
         });
     }
     substitute(a, &ops, 0)
@@ -677,23 +872,29 @@ pub fn check_meaning(a: &Asm) -> Result<(), String> {
     for o in a.outputs.iter().chain(&a.inputs) {
         let cl = class(&o.constraint)?;
         let reg = match cl {
-            Class::Imm => None,
+            Class::Imm | Class::VReg { .. } => None,
             _ => Some(o.reg.unwrap_or_else(|| {
                 next += 1;
                 (next - 1) % 8
             })),
         };
+        let vreg = matches!(cl, Class::VReg { .. }).then(|| {
+            next += 1;
+            FReg::Any((next - 1) % 8)
+        });
         ops.push(Operand {
             class: cl,
             reg,
             imm: const_operand(&o.expr).unwrap_or(1),
             high: false,
             low: false,
+            vreg,
         });
     }
     for k in 0..ops.len() {
         if let Class::Tied(n) = ops[k].class {
             ops[k].reg = ops.get(n).and_then(|o| o.reg);
+            ops[k].vreg = ops.get(n).and_then(|o| o.vreg);
         }
     }
     let text = if a.basic {
@@ -717,7 +918,7 @@ pub fn check_meaning(a: &Asm) -> Result<(), String> {
             for &(addr, _, _) in &code.insns {
                 let o = (addr - ASM_BASE) as usize;
                 let checked = match decode(&code.bytes[o..], addr, false) {
-                    Some(i) => check_insn(&i.op, ASM_BASE, code.end),
+                    Some(i) => check_insn_fp(&i.op, ASM_BASE, code.end),
                     None => Err("truncated instruction".into()),
                 };
                 match checked {
@@ -766,7 +967,7 @@ pub fn ordinary_mnemonics(a: &Asm, t: Target) -> Option<Vec<String>> {
     for o in a.outputs.iter().chain(&a.inputs) {
         let cl = class(&o.constraint).ok()?;
         let reg = match cl {
-            Class::Imm => None,
+            Class::Imm | Class::VReg { .. } => None,
             _ => {
                 let r = o.reg.unwrap_or_else(|| {
                     next += 1;
@@ -775,6 +976,10 @@ pub fn ordinary_mnemonics(a: &Asm, t: Target) -> Option<Vec<String>> {
                 Some(r)
             }
         };
+        let vreg = matches!(cl, Class::VReg { .. }).then(|| {
+            next += 1;
+            FReg::Any((next - 1) % 8)
+        });
         let imm = match &o.expr.kind {
             EK::Const(c) => *c as i64,
             EK::Cast(x) => match x.kind {
@@ -789,6 +994,7 @@ pub fn ordinary_mnemonics(a: &Asm, t: Target) -> Option<Vec<String>> {
             imm,
             high: false,
             low: false,
+            vreg,
         });
     }
     let text = if a.basic {

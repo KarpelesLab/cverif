@@ -102,6 +102,9 @@ pub enum Opnd {
     Name(String, i64),
     /// `=value` (literal pool).
     Lit(Val),
+    /// A register of the floating-point unit, `s0`-`s31` or `d0`-`d15`: an operand of a
+    /// floating-point instruction only (elsewhere the same text is a symbol).
+    VReg(super::vfp::VReg),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,6 +239,78 @@ fn split_mnem(m: &str) -> Option<(String, bool, Cond, Option<bool>)> {
         }
     }
     None
+}
+
+/// The instructions of the floating-point unit the assembler knows, without the condition
+/// and the `.f32` / `.s32.f32` suffix that names the formats.
+const VFP: &[&str] = &[
+    "vabs", "vneg", "vsqrt", "vmov", "vadd", "vsub", "vmul", "vdiv", "vnmul", "vmla", "vmls", "vnmla", "vnmls", "vfma",
+    "vfms", "vfnma", "vfnms", "vcvt", "vcvtr", "vcvta", "vcvtn", "vcvtp", "vcvtm", "vcmp", "vcmpe", "vmrs", "vrintr",
+    "vrintz", "vrintx", "vrinta", "vrintn", "vrintp", "vrintm", "vmaxnm", "vminnm",
+];
+
+/// A mnemonic of the floating-point unit: (the base with its format suffix, `vabs.f32`; the
+/// condition, written between the two: `vabseq.f32`).
+fn vfp_mnem(m: &str) -> Option<(String, Cond)> {
+    let (head, suffix) = match m.find('.') {
+        Some(k) => (&m[..k], &m[k..]),
+        None => (m, ""),
+    };
+    if !matches!(
+        suffix,
+        "" | ".f32"
+            | ".f64"
+            | ".s32.f32"
+            | ".u32.f32"
+            | ".s32.f64"
+            | ".u32.f64"
+            | ".f32.s32"
+            | ".f32.u32"
+            | ".f64.s32"
+            | ".f64.u32"
+            | ".f64.f32"
+            | ".f32.f64"
+    ) {
+        return None;
+    }
+    // (The longest base first: `vcvtm` is no `vcvt` with a condition.)
+    let mut bases: Vec<&str> = VFP.to_vec();
+    bases.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    for base in bases {
+        let Some(rest) = head.strip_prefix(base) else { continue };
+        let cond = match rest {
+            "" => Cond::Al,
+            c => match cond_of(c) {
+                Some(c) => c,
+                None => continue,
+            },
+        };
+        return Some((format!("{base}{suffix}"), cond));
+    }
+    None
+}
+
+/// A register of the floating-point unit: `s0`-`s31`, `d0`-`d15`.
+pub fn vreg_of(s: &str) -> Option<super::vfp::VReg> {
+    use super::vfp::VReg;
+    let double = match s.as_bytes().first()? {
+        b's' => false,
+        b'd' => true,
+        _ => return None,
+    };
+    let digits = &s[1..];
+    if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if digits.len() == 2 && digits.starts_with('0') {
+        return None;
+    }
+    let n: u8 = digits.parse().ok()?;
+    match double {
+        false if n < 32 => Some(VReg::S(n)),
+        true if n < 16 => Some(VReg::D(n)),
+        _ => None,
+    }
 }
 
 pub fn reg_of(s: &str) -> Option<Reg> {
@@ -801,12 +876,22 @@ pub fn parse(text: &str) -> Result<Vec<Stmt>, String> {
         {
             ("it".to_string(), false, Cond::Al, None, pat.to_string())
         } else {
-            let (m, s, c, w) = split_mnem(&head_l).ok_or(format!("unknown instruction `{head}`"))?;
+            let (m, s, c, w) = split_mnem(&head_l)
+                .or_else(|| vfp_mnem(&head_l).map(|(m, c)| (m, false, c, None)))
+                .ok_or(format!("unknown instruction `{head}`"))?;
             (m, s, c, w, String::new())
         };
+        let vfp = vfp_mnem(&head_l).is_some();
         let mut ops = Vec::new();
         for o in split_top(rest) {
-            let mut op = parse_operand(&o)?;
+            // (The registers of the floating-point unit are names only its instructions
+            // know, as is the zero a comparison is made with.)
+            let text = o.trim().to_ascii_lowercase();
+            let mut op = match vreg_of(&text).filter(|_| vfp) {
+                Some(r) => Opnd::VReg(r),
+                None if vfp && text == "#0.0" => Opnd::Imm(0),
+                None => parse_operand(&o)?,
+            };
             if let Opnd::Name(n, a) = &op
                 && let Some(l) = local_ref(n, &defs)
             {
@@ -1579,9 +1664,173 @@ fn encode_inner(c: &Ctx) -> Result<Vec<Enc>, String> {
         "ldrex" | "strex" | "ldrexb" | "ldrexh" | "strexb" | "strexh" | "clrex" => {
             return err(i, "exclusive access instructions are not modelled");
         }
+        _ if vfp_mnem(m).is_some() => v.push(encode_vfp(c)?),
         _ => return err(i, "unknown instruction"),
     }
     Ok(v)
+}
+
+/// The encoding of an instruction of the floating-point unit (see `VFP`): the forms on
+/// registers, which are those an `asm` statement of C with register operands is made of.
+/// (In Thumb state they have no condition of their own: an IT block gives it.)
+fn encode_vfp(c: &Ctx) -> Result<Enc, String> {
+    use super::vfp::VReg;
+    let i = c.i;
+    let ops = c.ops();
+    let (base, suffix) = match i.mnem.find('.') {
+        Some(k) => (&i.mnem[..k], &i.mnem[k + 1..]),
+        None => (i.mnem.as_str(), ""),
+    };
+    let vreg = |k: usize| match ops.get(k) {
+        Some(Opnd::VReg(r)) => Ok(*r),
+        _ => err(i, &format!("operand {} must be a floating-point register", k + 1)),
+    };
+    // A register in the fields (4 bits at `at`, 1 bit at `bit`) of an encoding.
+    let field = |r: VReg, at: u32, bit: u32| match r {
+        VReg::S(n) => ((n as u32 >> 1) << at) | ((n as u32 & 1) << bit),
+        VReg::D(n) => ((n as u32 & 15) << at) | ((n as u32 >> 4) << bit),
+    };
+    let (d, n, m) = (
+        |r: VReg| field(r, 12, 22),
+        |r: VReg| field(r, 16, 7),
+        |r: VReg| field(r, 0, 5),
+    );
+    // The registers have the format the suffix names.
+    let sized = |r: VReg, fmt: &str| match (r, fmt) {
+        (VReg::S(_), "f32" | "s32" | "u32") | (VReg::D(_), "f64") => Ok(r),
+        _ => err(i, &format!("`{r}` is not a register of format {fmt}")),
+    };
+    let sz = |fmt: &str| ((fmt == "f64") as u32) << 8;
+    let count = |k: usize| {
+        if ops.len() == k {
+            Ok(())
+        } else {
+            err(i, &format!("{k} operands are expected"))
+        }
+    };
+    let arith = |op: u32| -> Result<u32, String> {
+        count(3)?;
+        if !matches!(suffix, "f32" | "f64") {
+            return err(i, "a format (.f32 or .f64) is expected");
+        }
+        let (vd, vn, vm) = (
+            sized(vreg(0)?, suffix)?,
+            sized(vreg(1)?, suffix)?,
+            sized(vreg(2)?, suffix)?,
+        );
+        Ok(op | sz(suffix) | d(vd) | n(vn) | m(vm))
+    };
+    let unary = |op: u32| -> Result<u32, String> {
+        count(2)?;
+        if !matches!(suffix, "f32" | "f64") {
+            return err(i, "a format (.f32 or .f64) is expected");
+        }
+        let (vd, vm) = (sized(vreg(0)?, suffix)?, sized(vreg(1)?, suffix)?);
+        Ok(op | sz(suffix) | d(vd) | m(vm))
+    };
+    // Conversions: the format of the result, then the operand's.
+    let formats = || match suffix.split_once('.') {
+        Some(f) => Ok(f),
+        None => err(i, "two formats (.s32.f32 and the like) are expected"),
+    };
+    let to_int = |op: u32| -> Result<u32, String> {
+        count(2)?;
+        let (to, from) = formats()?;
+        if !matches!(to, "s32" | "u32") || !matches!(from, "f32" | "f64") {
+            return err(i, "a conversion to a 32-bit integer is expected");
+        }
+        let (vd, vm) = (sized(vreg(0)?, to)?, sized(vreg(1)?, from)?);
+        Ok(op | sz(from) | d(vd) | m(vm))
+    };
+    let word = match base {
+        "vmla" => arith(0xee00_0a00)?,
+        "vmls" => arith(0xee00_0a40)?,
+        "vnmls" => arith(0xee10_0a00)?,
+        "vnmla" => arith(0xee10_0a40)?,
+        "vmul" => arith(0xee20_0a00)?,
+        "vnmul" => arith(0xee20_0a40)?,
+        "vadd" => arith(0xee30_0a00)?,
+        "vsub" => arith(0xee30_0a40)?,
+        "vdiv" => arith(0xee80_0a00)?,
+        "vfnms" => arith(0xee90_0a00)?,
+        "vfnma" => arith(0xee90_0a40)?,
+        "vfma" => arith(0xeea0_0a00)?,
+        "vfms" => arith(0xeea0_0a40)?,
+        "vmaxnm" => arith(0xfe80_0a00)?,
+        "vminnm" => arith(0xfe80_0a40)?,
+        "vabs" => unary(0xeeb0_0ac0)?,
+        "vneg" => unary(0xeeb1_0a40)?,
+        "vsqrt" => unary(0xeeb1_0ac0)?,
+        "vrintr" => unary(0xeeb6_0a40)?,
+        "vrintz" => unary(0xeeb6_0ac0)?,
+        "vrintx" => unary(0xeeb7_0a40)?,
+        "vrinta" => unary(0xfeb8_0a40)?,
+        "vrintn" => unary(0xfeb9_0a40)?,
+        "vrintp" => unary(0xfeba_0a40)?,
+        "vrintm" => unary(0xfebb_0a40)?,
+        "vmov" if !suffix.is_empty() => unary(0xeeb0_0a40)?,
+        // Between a core register and a single-precision one.
+        "vmov" => {
+            count(2)?;
+            match (ops.first(), ops.get(1)) {
+                (Some(Opnd::Reg(rt)), Some(Opnd::VReg(s @ VReg::S(_)))) if *rt < 13 => {
+                    0xee10_0a10 | n(*s) | (*rt as u32) << 12
+                }
+                (Some(Opnd::VReg(s @ VReg::S(_))), Some(Opnd::Reg(rt))) if *rt < 13 => {
+                    0xee00_0a10 | n(*s) | (*rt as u32) << 12
+                }
+                _ => return err(i, "this form of vmov is not modelled"),
+            }
+        }
+        "vcmp" | "vcmpe" => {
+            count(2)?;
+            if !matches!(suffix, "f32" | "f64") {
+                return err(i, "a format (.f32 or .f64) is expected");
+            }
+            let e = ((base == "vcmpe") as u32) << 7;
+            let vd = sized(vreg(0)?, suffix)?;
+            match ops.get(1) {
+                Some(Opnd::Imm(0)) => 0xeeb5_0a40 | e | sz(suffix) | d(vd),
+                _ => 0xeeb4_0a40 | e | sz(suffix) | d(vd) | m(sized(vreg(1)?, suffix)?),
+            }
+        }
+        "vmrs" => match ops {
+            [Opnd::Name(a, 0), Opnd::Name(b, 0)]
+                if a.eq_ignore_ascii_case("apsr_nzcv") && b.eq_ignore_ascii_case("fpscr") =>
+            {
+                0xeef1_fa10
+            }
+            _ => return err(i, "only `vmrs APSR_nzcv, fpscr` is modelled"),
+        },
+        // To an integer: rounding toward zero, or in the mode of the FPSCR (`vcvtr`).
+        "vcvt" | "vcvtr" if matches!(formats()?.0, "s32" | "u32") => {
+            let signed = ((formats()?.0 == "s32") as u32) << 16;
+            let zero = ((base == "vcvt") as u32) << 7;
+            to_int(0xeebc_0a40 | signed | zero)?
+        }
+        "vcvta" | "vcvtn" | "vcvtp" | "vcvtm" => {
+            let mode = match base {
+                "vcvta" => 0,
+                "vcvtn" => 1,
+                "vcvtp" => 2,
+                _ => 3,
+            };
+            let signed = ((formats()?.0 == "s32") as u32) << 7;
+            to_int(0xfebc_0a40 | mode << 16 | signed)?
+        }
+        "vcvt" => {
+            count(2)?;
+            let (to, from) = formats()?;
+            let (vd, vm) = (sized(vreg(0)?, to)?, sized(vreg(1)?, from)?);
+            match (to, from) {
+                ("f32" | "f64", "s32" | "u32") => 0xeeb8_0a40 | ((from == "s32") as u32) << 7 | sz(to) | d(vd) | m(vm),
+                ("f64", "f32") | ("f32", "f64") => 0xeeb7_0ac0 | sz(from) | d(vd) | m(vm),
+                _ => return err(i, "this conversion is not modelled"),
+            }
+        }
+        _ => return err(i, "this floating-point instruction is not modelled"),
+    };
+    Ok(vec![(word >> 16) as u16, word as u16])
 }
 
 fn bw(off: i32, b: bool) -> Enc {

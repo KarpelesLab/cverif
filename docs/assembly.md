@@ -184,7 +184,8 @@ inline asm:      4 statements could be written in C (not counted in the score)
 
 GNU basic and extended `asm` are accepted (`asm`, `__asm`, `__asm__`, `volatile`, `inline`;
 outputs, inputs and clobbers; constraints `r`, `l`, `h`, `g`, the immediate letters, `m`/`Q`,
-`=`, `+`, `&`, matching digits, `[name]` operands, the `%c`, `%n`, `%a` modifiers and `%=`;
+the floating-point registers `t`, `w`, `x` (below),
+`=`, `+`, `&`, matching digits, `[name]` operands, the `%c`, `%n`, `%a`, `%P` modifiers and `%=`;
 local register variables `register int r0 asm("r0")`), as are `__attribute__((naked))`
 functions and file-scope `asm` (accepted and ignored: the code it defines has no C source and
 counts as unproved binary). The real CMSIS `cmsis_gcc.h` parses and its intrinsics are proved:
@@ -234,6 +235,33 @@ shows up as a difference. The text is assembled the way the compiler had it asse
 writes inline assembly for Thumb-1 targets (Cortex-M0) in the old *divided* syntax, where
 `add r0, r1` sets the flags; clang, and GCC for Thumb-2, use unified syntax; `.syntax`
 directives in the text are honoured. The assembler is tested against GNU as in both syntaxes.
+
+An operand can live in a register of the floating-point unit, with GCC's ARM constraints
+`t` (s0-s31), `w` (the same registers; d0-d15 for a `double`) and `x` (s0-s15, d0-d7), alone
+or tied to such an output by a matching digit:
+
+```c
+static inline float fast_fabsf(float x) { float r; __asm__("vabs.f32 %0, %1" : "=t"(r) : "t"(x)); return r; }
+static inline int fast_roundf(float x) { int i; __asm__("vcvtr.s32.f32 %0, %1" : "=t"(i) : "t"(x)); return i; }
+```
+
+A `float`, or another scalar of 32 bits (GCC keeps an integer there, the result of a
+conversion for instance), is in a single-precision register, written `%0`; a `double` is in
+a double-precision one, written `%P0`. The text may hold the unit's instructions on
+registers: `vabs`, `vneg`, `vsqrt`, `vmov` (between two registers of the unit, or a
+single-precision one and a core register), `vadd`, `vsub`, `vmul`, `vdiv`, `vnmul`, the
+multiply-accumulate and fused forms (`vmla` ... `vfnms`), `vcvt` and `vcvtr` between the
+formats and to and from 32-bit integers, `vcvta/n/p/m`, the `vrint` forms, `vmaxnm`,
+`vminnm`, `vcmp`, `vcmpe` and `vmrs APSR_nzcv, fpscr`, with a condition inside an IT block.
+They mean what the same instructions mean in the binary (see
+[floating-point.md](floating-point.md)); one the core's unit lacks traps on both sides. The
+registers of the unit that are not operands hold unknowns, and a register named as a clobber
+(`"s0"`, `"d8"`) is not given to an operand. Not given a meaning (`UNSUPPORTED`): a `double`
+written without `%P` (GCC then names the single-precision register that is its low half,
+clang the double-precision one), a 64-bit integer in such a register, a constraint that
+leaves the compiler the choice between such a register and another place (`"tr"`), a local
+register variable bound to one, the loads and stores of the unit (`vldr`, `vpush`, ...) and
+the FPSCR other than to copy the flags of a comparison.
 
 ## System instructions
 
@@ -324,5 +352,6 @@ under the running function) or to the flags, an `mrs` of `APSR` or `xPSR` (CMSIS
 `__get_APSR`: the flags the compiler's code left, which the source does not say), special
 registers other than those listed, a
 reference to a symbol, an access to a peripheral register from the text, exclusive accesses
-(`ldrex`/`strex`), operands wider than 32 bits or in floating-point registers, `asm goto`,
+(`ldrex`/`strex`), operands wider than 32 bits in core registers (and in floating-point
+registers, what the section on the meaning of a statement lists), `asm goto`,
 and naked functions with C statements outside the two cases above.
