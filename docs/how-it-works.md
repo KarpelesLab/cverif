@@ -1630,7 +1630,14 @@ with no more than a few dozen paths) returns with it unchanged. Loops of the
 callee are taken by induction (a state at each loop head that keeps what every
 arrival leaves the same: the entry values of registers, the saved return
 address and registers in the frame), so a callee that polls in a loop keeps
-`r3` or `ip` for its caller as ARM Compiler 5 expects. The analysis follows
+`r3` or `ip` for its caller as ARM Compiler 5 expects. The stack pointer is one
+of those registers: a loop may push and pop as long as every way around it
+leaves the stack pointer where it was, and the words it pops are unknown at
+the loop head while a register saved above them before the loop keeps its
+slot (micro-ecc's Thumb-1 multiplication saves `r0`, pushes and pops four
+registers in two nested loops and restores `r0`, and GCC passes `r0` on after
+the call). A loop that leaves the stack pointer at two depths, stores to the
+saved slot, or pops a frame address it pushed keeps nothing. The analysis follows
 calls to other routines up to two levels deep. For direct recursion, it
 checks which registers survive a call by induction on the depth of the
 recursion. If any return changes a register assumed to survive recursive
