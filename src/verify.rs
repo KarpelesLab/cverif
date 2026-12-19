@@ -11670,7 +11670,7 @@ thread_local! {
 
 fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let run = |opts: &Options| {
-        guarded(prog, env, fid, || {
+        guarded(prog, env, fid, opts, || {
             // (For the tests of `guarded`.)
             if std::env::var("CVERIF_TEST_PANIC").is_ok_and(|n| n == *prog.funcs[fid as usize].name) {
                 panic!("requested by CVERIF_TEST_PANIC");
@@ -12022,7 +12022,10 @@ pub(crate) fn internal_error(what: &str) -> String {
 }
 
 /// `caught` for the verification of one function: INCONCLUSIVE with the defect named.
-fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl Fn() -> FuncOutcome) -> FuncOutcome {
+///
+/// `opts`: of a function marked constant time whose verification ended so, the timing was
+/// not checked, and its result says that (as `not_started` does), instead of nothing.
+fn guarded(prog: &Program, env: &CEnv, fid: u32, opts: &Options, run: impl Fn() -> FuncOutcome) -> FuncOutcome {
     let start = Instant::now();
     // (For an attempt that is made again from the start: whether the clock had struck.
     // What else an attempt given up leaves on this thread, `caught_limit` has put back.)
@@ -12087,7 +12090,9 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, run: impl Fn() -> FuncOutcome) 
                     widen_non_snan: false,
                     note: None,
                     no_snan: false,
-                    constant_time: None,
+                    constant_time: (opts.ct_spec.as_ref())
+                        .is_some_and(|s| s.marked(&f.name).is_some())
+                        .then(|| ct_hooks::ct_unchecked(ct_hooks::CT_GIVEN_UP)),
                     cert: Default::default(),
                 },
                 cov: BTreeSet::new(),
@@ -20062,7 +20067,11 @@ fn private_conventions(
         }
         callers.sort_unstable();
         let again = run_jobs(&callers, opts.jobs, |c| {
-            crate::timing::clocked(|| guarded(prog, env, c, || verify_following(prog, image, env, c, opts, &follow)))
+            crate::timing::clocked(|| {
+                guarded(prog, env, c, opts, || {
+                    verify_following(prog, image, env, c, opts, &follow)
+                })
+            })
         });
         // (Whether the result is replaced may then depend on the clock: it says so.)
         let struck = again.iter().any(|o| o.1);

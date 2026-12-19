@@ -1355,6 +1355,9 @@ pub(super) fn ct_unchecked(note: &str) -> Outcome {
 
 /// What the claim of a function says when `--timeout` left no time to start its check.
 pub(super) const CT_NOT_STARTED: &str = "constant time not checked: no time left under --timeout";
+/// The note of a function marked constant time whose verification did not end (given up for
+/// memory, stopped at its cap on terms, or failed: see `guarded`).
+pub(super) const CT_GIVEN_UP: &str = "constant time not checked: the verification of the function did not end";
 
 /// Whether `r`, the result of a function's check for its own marks alone (before the
 /// checks of `ct_pass`), is a violation that those checks cannot take back.
