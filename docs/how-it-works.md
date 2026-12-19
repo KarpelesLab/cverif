@@ -310,6 +310,24 @@ keeps tier 1 only (a correct clang build may then be reported as different),
 and `-fno-strict-aliasing`, for code built with that option, assumes nothing
 about types.
 
+Two pointer types are two types as well: an object of type `struct s *` is not
+changed by a store through an lvalue of type `unsigned char *` (a
+`uint8_t **` that is dereferenced), nor a pointer to `int` by a store to a
+pointer to `float`, to `int *` or to another structure. The pointer types told
+apart are those that are incompatible in C and that GCC gives two alias sets:
+they differ in the number of pointers down to what is pointed to at last, or in
+that last type (a scalar type, signedness left out, or a structure or union,
+by its tag). The others may designate one object: a pointer to `void` at any
+depth (GCC lets `void *` meet every pointer type), pointers whose pointed-to
+types differ in qualifiers only, a pointer to an array and one to its elements,
+pointers to two structures without a tag, to a structure that is incomplete,
+to a function, to a GNU vector, and every pointer type in a program that
+declares a type `may_alias` or has Rust code. cverif takes more to alias here
+than GCC does in some cases (signed and unsigned variants, `char` and
+`unsigned char`, two floating types of one size, pointers to functions), so a
+binary in which GCC kept a `char *` across a store to an `unsigned char *`
+is still reported as different.
+
 An access through an lvalue of a type declared `may_alias` is taken to alias
 an access of any type, as one through a character type is. The other accesses
 keep the rules, in the same unit and in the others, and a function inlined

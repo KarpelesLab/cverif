@@ -3861,7 +3861,7 @@ struct Via {
     inner: Option<(TypeId, Option<u32>)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Class {
     /// Character types: may be used to access any object.
     Char,
@@ -3869,8 +3869,66 @@ enum Class {
     /// Size, and whether it is `long` (distinct from `int` of the same size).
     Int(u8, bool),
     Float(u8),
-    Ptr,
+    /// A pointer, with what tells its type from other pointer types (see `Pointee`).
+    Ptr(Pointee),
     Other,
+}
+
+/// What tells a pointer type from another one, as far as ISO C, GCC and clang all do: two
+/// pointer types that are compatible (C11 6.7.6.1p2), or that one of the compilers gives
+/// one alias set, never differ here, so an lvalue of one pointer type is taken not to
+/// designate an object of another only where the access is undefined (C11 6.5p7) and the
+/// compilers rely on it.  Measured with GCC 16.2.1 (`-std=gnu11` and `gnu23`) and clang 22:
+/// GCC keeps a `struct s *` object across a store through an lvalue of type
+/// `unsigned char *` (as it keeps an `int` across a store to a `float`), and a pointer to
+/// `int` across a store to a pointer to `long`, to `int *` or to another structure; it
+/// reads it again after a store through `void *` (which it lets conflict with every
+/// pointer type), through a pointer whose pointed-to types differ in qualifiers at any
+/// level, through a pointer to an array of the same elements, and with `-std=gnu23`
+/// through a pointer to a structure that is incomplete, and across pointers to two
+/// structures without a tag (never across one with a tag and one without).  clang also
+/// reads again across pointers to functions, to structures without a tag and to signed and
+/// unsigned variants: there only the standard's rule for a load after a store applies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pointee {
+    /// Not told from any other pointer type: a pointer to `void`, to a function, to a
+    /// structure that is incomplete, to a GNU vector, or to anything in a
+    /// program where a type is declared `may_alias` or that has Rust code (where a pointer
+    /// may be read as one to another type).
+    Any,
+    /// The number of pointers down to what is no pointer nor array, qualifiers dropped at
+    /// every level (`const char *const *`: 2, `int (*)[4]`: 1), and what that is: a
+    /// scalar by its `Class` (signedness, and an enumeration and its integer type, not
+    /// told apart), a structure or union by its tag (`Program::records_may_match`: each
+    /// unit has records of its own for the types it shares with the others; those without
+    /// a tag are not told from each other, which two units may share as well, C11 6.2.7p1).
+    To(u8, Base),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Base {
+    Char,
+    Bool,
+    Int(u8, bool),
+    Float(u8),
+    /// A hash of the tag, and whether it is a union.
+    Record(u64, bool),
+}
+
+/// Two classes are equal where an lvalue of one may designate an object of the other as
+/// far as the two types go: the same class, or two pointer types one of which is not told
+/// from the others (`Pointee::Any`).  (So not an equivalence: a pointer to `void` equals a
+/// pointer to `int` and one to `float`, which differ.)
+impl PartialEq for Class {
+    fn eq(&self, other: &Class) -> bool {
+        match (*self, *other) {
+            (Class::Char, Class::Char) | (Class::Bool, Class::Bool) | (Class::Other, Class::Other) => true,
+            (Class::Int(a, l), Class::Int(b, m)) => a == b && l == m,
+            (Class::Float(a), Class::Float(b)) => a == b,
+            (Class::Ptr(a), Class::Ptr(b)) => a == Pointee::Any || b == Pointee::Any || a == b,
+            _ => false,
+        }
+    }
 }
 
 fn class(p: &Program, t: TypeId) -> Class {
@@ -3879,9 +3937,49 @@ fn class(p: &Program, t: TypeId) -> Class {
         Type::Bool => Class::Bool,
         Type::Int { size, long, .. } => Class::Int(*size, *long),
         Type::Float { size } => Class::Float(*size),
-        Type::Ptr(_) => Class::Ptr,
+        Type::Ptr(to) => Class::Ptr(pointee(p, *to)),
         _ => Class::Other,
     }
+}
+
+/// What tells a pointer to `to` from other pointer types (see `Pointee`).
+fn pointee(p: &Program, mut to: TypeId) -> Pointee {
+    if p.may_alias || !p.rust.is_empty() {
+        return Pointee::Any;
+    }
+    let mut depth = 1u8;
+    loop {
+        match p.ty(p.unqual(to)) {
+            Type::Ptr(t) if depth < 8 => {
+                depth += 1;
+                to = *t;
+            }
+            Type::Array(t, _) => to = *t,
+            _ => break,
+        }
+    }
+    let base = match p.ty(p.unqual(to)) {
+        Type::Int { size: 1, .. } => Base::Char,
+        Type::Bool => Base::Bool,
+        Type::Int { size, long, .. } => Base::Int(*size, *long),
+        Type::Float { size } => Base::Float(*size),
+        Type::Record(r) => {
+            let r = &p.records[*r as usize];
+            if !r.complete || r.vector {
+                return Pointee::Any;
+            }
+            // (FNV-1a: two tags of one hash are one tag here, which tells less apart.  The
+            // structures without a tag are one more.)
+            let hash = r.name.as_ref().map_or(0, |name| {
+                name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+                })
+            });
+            Base::Record(hash, r.is_union)
+        }
+        _ => return Pointee::Any,
+    };
+    Pointee::To(depth, base)
 }
 
 fn strip_arrays(p: &Program, mut t: TypeId) -> TypeId {

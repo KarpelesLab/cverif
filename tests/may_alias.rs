@@ -1314,3 +1314,123 @@ fn a_member_access_says_what_the_compilers_take_of_it() {
         expect(&r, PATHS_GCC_KEEPS, false, "clang, what GCC alone keeps");
     }
 }
+
+/// (the pointed-to types of an object and of the lvalue of a store; whether `f`, which
+/// stores through the second where the object has the first, and `g`, which stores through
+/// the second where the object is a `const struct s *` member, are proved to keep the object.)
+type PointerPair = (&'static str, &'static str, bool, bool);
+
+/// Pointer types that are told apart: incompatible ones (C11 6.7.6.1p2) that GCC gives two
+/// alias sets, whatever the options.
+const POINTERS_APART: &[PointerPair] = &[
+    ("struct s *", "unsigned char *", true, true),
+    ("int *", "char *", true, true),
+    ("int **", "int *", true, true),
+    ("char **", "int **", true, true),
+    ("int *", "float *", true, true),
+    ("int *", "_Bool *", true, true),
+    ("short *", "int *", true, true),
+    ("arr4 *", "int **", true, true),
+    ("struct s *", "struct t *", true, true),
+    ("union u *", "struct s *", true, false),
+    ("an1 *", "struct s *", true, false),
+    ("an1 *", "int *", true, true),
+    ("an1 *", "anu *", true, true),
+];
+
+/// Pointer types that are not: compatible ones, those GCC or the standard lets meet (a
+/// pointer to `void`, qualifiers at any level, an array and its elements, an incomplete
+/// structure, two structures without a tag), and those cverif does not look into (signed
+/// and unsigned variants, functions).
+const POINTERS_MEET: &[PointerPair] = &[
+    ("int *", "int *", false, true),
+    ("int *", "void *", false, false),
+    ("int **", "void **", false, false),
+    ("int *", "const int *", false, true),
+    ("int *const *", "int **", false, true),
+    ("arr4 *", "int *", false, true),
+    ("int *", "unsigned *", false, true),
+    ("char *", "signed char *", false, true),
+    ("struct inc *", "int *", false, true),
+    ("struct s *", "struct inc *", false, false),
+    ("an1 *", "an2 *", false, true),
+    ("fn0 *", "int *", false, true),
+    ("fn0 *", "fn1 *", false, false),
+    ("struct t *", "const struct s *", true, false),
+];
+
+/// One `f` and one `g` for each pair.  `folded`: as a compiler that takes the store not to
+/// change the object makes them, with the value read before the store.
+fn pointer_source(pairs: &[PointerPair], folded: bool, prefix: &str) -> String {
+    let mut text = String::from(
+        "struct s { int a; }; struct t { int a; }; struct inc; union u { int a; float f; };\n\
+         typedef struct { int a; } an1; typedef struct { int a; } an2;\n\
+         typedef union { int a; float f; } anu;\n\
+         typedef int arr4[4]; typedef void fn0(void); typedef int fn1(int);\n\
+         struct dev { const void *desc; const struct s *config; unsigned char *buf; };\n",
+    );
+    text.push_str(prefix);
+    for (i, (object, lvalue, _, _)) in pairs.iter().enumerate() {
+        let (kept, member) = if folded { ("0", "c") } else { ("*a", "d->config") };
+        text.push_str(&format!(
+            "typedef {object} A{i}; typedef {lvalue} B{i};\n\
+             A{i} f{i}(A{i} *a, B{i} *b, B{i} v) {{ *a = 0; *b = v; return {kept}; }}\n\
+             int g{i}(struct dev *d, B{i} *b, B{i} v) {{\n\
+             \tconst struct s *c = d->config; *b = v; return {member} != 0 && c != 0; }}\n"
+        ));
+    }
+    text
+}
+
+/// An object of a pointer type is not changed by a store through an lvalue of another
+/// pointer type where the two are incompatible and the compilers tell them apart (issue
+/// #190's follow-up: `*buf = dev->ctrl_buf` through a `uint8_t **`, after which GCC used
+/// the `dev->config` it had read before, a `const struct usb_config_descriptor *`).  The
+/// binaries here are what a compiler makes that relies on it: where the two types may
+/// designate one object they differ from the source, and are a MISMATCH.
+#[test]
+fn a_pointer_object_is_told_from_one_of_another_pointer_type() {
+    let pairs: Vec<PointerPair> = [POINTERS_APART, POINTERS_MEET].concat();
+    let source = write("pointers.c", &pointer_source(&pairs, false, ""));
+    let folded = write("pointers-folded.c", &pointer_source(&pairs, true, ""));
+    for (cc, name) in [(GCC, "gcc"), (GCC_M4, "gcc-m4"), (CLANG, "clang")] {
+        let Some(obj) = compile(cc, &[&folded], &format!("pointers-folded-{name}"), &[]) else {
+            continue;
+        };
+        let r = check(&obj, &[&source]);
+        for (i, (object, lvalue, f, g)) in pairs.iter().enumerate() {
+            let what = format!("{name}: an object of type {object} and a store through {lvalue}");
+            expect(&r, &[&format!("f{i}")], *f, &what);
+            let what = format!("{name}: a const struct s * member and a store through {lvalue}");
+            expect(&r, &[&format!("g{i}")], *g, &what);
+        }
+        // The compiler's own build of the source, which keeps what it takes to be apart.
+        let Some(obj) = compile(cc, &[&source], &format!("pointers-{name}"), &[]) else {
+            continue;
+        };
+        let r = check(&obj, &[&source]);
+        let names: Vec<String> = (0..POINTERS_APART.len())
+            .flat_map(|i| [format!("f{i}"), format!("g{i}")])
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        expect(&r, &names, true, &format!("{name}: its own build"));
+    }
+    // Where a type of the program is declared `may_alias`, no pointer type is told from
+    // another (an lvalue of one may then be made to designate any object).
+    let marked = "typedef int __attribute__((may_alias)) loose;\nint peek(loose *p) { return *p; }\n";
+    let source = write("pointers-marked.c", &pointer_source(POINTERS_APART, false, marked));
+    let folded = write(
+        "pointers-marked-folded.c",
+        &pointer_source(POINTERS_APART, true, marked),
+    );
+    let Some(obj) = compile(GCC, &[&folded], "pointers-marked-folded", &[]) else {
+        return;
+    };
+    let r = check(&obj, &[&source]);
+    for (i, (_, _, _, g)) in POINTERS_APART.iter().enumerate() {
+        expect(&r, &[&format!("f{i}")], false, "a may_alias type in the program");
+        if *g {
+            expect(&r, &[&format!("g{i}")], false, "a may_alias type in the program");
+        }
+    }
+}
