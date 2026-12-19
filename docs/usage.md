@@ -285,13 +285,17 @@ known to have built, `__has_feature` and `__has_extension` of `memory_sanitizer`
 14.3, 15.3 and 16.2 were asked, under every `-fsanitize=` they accept; GCC 13 and earlier
 have no `__has_feature`); the results say so (`assumptions: sanitizers GCC lacks`).
 Known means the unit's own debug record names GCC (`DW_AT_producer`, with `-g`), or
-`--compiler gcc-X.Y.Z` says so of the units that have no record. What the image names as
-a whole is not enough here (it is only assumed of such a unit, see "Which compiler built
-each unit" below): `.comment` lists the compilers
-of the objects that kept theirs, and an object clang built with `-Qn` or `-fno-ident`
-and without `-g` leaves no trace among GCC's, while clang has these sanitizers. So an
-image built by GCC without `-g` needs `--compiler` for these queries to be answered;
-without it they are not_sure, and a function that depends on one is `INCONCLUSIVE`. A
+`--compiler gcc-X.Y.Z` says so of the units that have no record. Where a unit has no
+record and the image names one compiler alone, that one is assumed to have built it (see
+"Which compiler built each unit" below), for these queries as for everything else that
+depends on the compiler: `.comment` lists the compilers of the objects that kept theirs,
+and an object clang built with `-Qn` or `-fno-ident` and without `-g` leaves no trace
+among GCC's, while clang has these sanitizers. So in an image built by GCC without `-g`
+the queries are answered, and the result of each function of such a unit says what it
+assumes (`assuming GCC ... built its unit, which has no record of its compiler`);
+`--compiler`, or building with `-g`, removes the assumption. Where the image names no
+compiler or several, they are not_sure, and a function that depends on one is
+`INCONCLUSIVE`. A
 later GCC, clang, or a compiler not identified is not answered for either. Nor are the
 sanitizers GCC has (`address_sanitizer`, `thread_sanitizer`, `hwaddress_sanitizer`,
 `undefined_behavior_sanitizer`), which follow the options as above, or any other feature

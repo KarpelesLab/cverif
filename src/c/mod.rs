@@ -633,7 +633,7 @@ fn compiler_names(facts: &GccFacts, assumed: &target::Target, unknown: &target::
     let (ta, tu) = (facts.predefines(assumed), facts.predefines(unknown));
     let (a, u) = (defs(&ta), defs(&tu));
     let mut names: Vec<String> = (lex::COMPILER_MACROS.iter().copied())
-        .chain(["__FILE_NAME__"])
+        .chain(["__FILE_NAME__", "__has_feature", "__has_extension"])
         .chain(target::compiler_type_macros())
         .map(str::to_string)
         .collect();
@@ -663,6 +663,17 @@ fn rests_on_assumed(facts: &GccFacts, pp: &lex::Preprocessor, toks: &[lex::Token
 }
 
 impl GccFacts {
+    /// The major version of the GCC that built the unit, for what GCC answers about a
+    /// sanitizer it lacks (`lex::NOT_GCC_SANITIZERS`): the unit's own, or the one the image
+    /// names alone, which is the assumption every other reading of such a unit rests on and
+    /// that its results name (the two query names are among `compiler_names`).
+    fn sanitizer_gcc(&self) -> Option<u32> {
+        self.gcc.map(|g| g.0).or(match (self.compiler_by, self.compiler) {
+            (target::CompilerBy::Image, target::Compiler::Gcc(major, ..)) => Some(major),
+            _ => None,
+        })
+    }
+
     /// Add the unit's compiler constants to the target macros before the
     /// compilation database and cverif's own -D and -U take effect.
     fn predefines(&self, target: &target::Target) -> String {
@@ -1012,7 +1023,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         })?;
         pp.set_file_name_macro(target.has_file_name_macro() || facts.file_name.is_some());
         pp.set_file_name_known(facts.file_name.is_some());
-        pp.set_unit_gcc(facts.gcc.map(|g| g.0));
+        pp.set_unit_gcc(facts.sanitizer_gcc());
         pp.set_target_queries(&target);
         if let Some(u) = &unidentified {
             pp.set_compiler_names(compiler_names(&facts, &target, u));
@@ -1231,7 +1242,7 @@ fn parse_units_collect(
             lex::Preprocessor::new(dirs, &facts.predefines(&target), &defs).map_err(|e| fail(at, fmt_err(&[], &e)))?;
         pp.set_file_name_macro(target.has_file_name_macro() || facts.file_name.is_some());
         pp.set_file_name_known(facts.file_name.is_some());
-        pp.set_unit_gcc(facts.gcc.map(|g| g.0));
+        pp.set_unit_gcc(facts.sanitizer_gcc());
         pp.set_target_queries(&target);
         if assumed {
             pp.set_compiler_names(compiler_names(&facts, &target, &targets(target::Compiler::Unknown).1));

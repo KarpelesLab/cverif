@@ -778,11 +778,22 @@ fn sanitizers_gcc_lacks_are_off() {
     let recorded = cverif::c::Options::for_image(&image).target.compiler;
     assert!(matches!(recorded, Compiler::Gcc(..)), "{recorded:?}");
     let known = matches!(recorded, Compiler::Gcc(major, ..) if major <= 16);
+    // Whether the result of `memzero` says it rests on the compiler the image names.
+    let assumed = |r: &Report| {
+        let f = r.funcs.iter().find(|f| f.name == "memzero").expect("memzero");
+        f.assumes.iter().any(|a| a.ends_with(cverif::verify::ASSUMED_COMPILER))
+    };
     // `.comment` names GCC and nothing else, and the unit has no record of its own: that
     // does not say GCC built it (an object built with `-fno-ident` or clang's `-Qn` leaves
-    // no `.comment`).  Not answered.
+    // no `.comment`).  Answered as the one compiler the image names would, which the result
+    // says it assumes, as every reading of such a unit that rests on its compiler does.
     let r = check(&image, &src);
-    assert!(not_sure(&memzero(&r)), "{}", describe(&r));
+    if known {
+        assert_eq!(memzero(&r), Status::Proved, "{}", describe(&r));
+        assert!(assumed(&r), "{}", describe(&r));
+    } else {
+        assert!(not_sure(&memzero(&r)), "{}", describe(&r));
+    }
     let named = cverif::c::Options::for_image(&image).assumptions(&image);
     assert!(!lacks(&named), "{named:?}");
     // The unit's own record of its compiler, without its options: answered.
@@ -865,8 +876,9 @@ fn sanitizers_gcc_lacks_are_off() {
         // A mixed image: this unit built by clang without `-g`, among units GCC built.
         // With `-Qn` the clang object leaves no trace of clang at all, and all the image
         // names is GCC (`.comment`); without it the image names both, so no one compiler.
-        // Either way nothing says GCC built this unit: its query is not answered as GCC
-        // would.
+        // Either way nothing says GCC built this unit: where the image names both, its
+        // query is not answered; where it names GCC alone, it is answered as GCC would only
+        // under the assumption its result names.
         let other = unique("c");
         std::fs::write(&other, "int other(int x) { return x + 1; }\n").unwrap();
         let compile = |cc: &str, flags: &[&str], src: &Path| {
@@ -907,7 +919,11 @@ fn sanitizers_gcc_lacks_are_off() {
                 assert_eq!(named, Compiler::Unknown, "{clang_flags:?}");
             }
             let r = check_told(&mixed, &[other.clone(), src.clone()], None);
-            assert!(not_sure(&memzero(&r)), "{clang_flags:?}: {}", describe(&r));
+            if clang_flags.contains(&"-Qn") && known {
+                assert!(assumed(&r), "{clang_flags:?}: {}", describe(&r));
+            } else {
+                assert!(not_sure(&memzero(&r)), "{clang_flags:?}: {}", describe(&r));
+            }
             let f = r.funcs.iter().find(|f| f.name == "other").expect("other");
             assert_eq!(f.status, Status::Proved, "{}", describe(&r));
             for f in [a, b, both] {

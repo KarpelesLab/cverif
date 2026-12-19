@@ -2762,10 +2762,10 @@ impl Preprocessor {
             // of that family), which the unit's own recorded options would show: they record
             // none.  And one GCC does not have is on in no unit GCC built, whatever its
             // options: where GCC is known to have built this unit, by its own
-            // `DW_AT_producer` or by `--compiler`.  Not by what the image names as a whole
-            // (`.comment`, the other units' producers), though that decides `__GNUC__`: an
-            // object clang built with `-Qn` or `-fno-ident` and without `-g` leaves no
-            // trace of its compiler among GCC's, and clang has these sanitizers.  The only
+            // `DW_AT_producer` or by `--compiler`, or assumed to as the one compiler the
+            // image names, which the results of such a unit then say (an object clang built
+            // with `-Qn` or `-fno-ident` and without `-g` leaves no trace of its compiler
+            // among GCC's, and clang has these sanitizers; see `c::unit_compiler`).  The only
             // facts about a feature query answered from the build's records; the results
             // say so (`c::Options::assumptions`).
             return Opaque {
