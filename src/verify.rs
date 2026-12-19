@@ -142,53 +142,96 @@ pub struct Options {
 /// With a run deadline and functions marked constant time, the marked functions and the
 /// checks of the functions they give secrets to (the first part, see `verify_placed`) come
 /// before every other function.  They do not always keep every worker busy: a round of
-/// checks ends with its slowest one.  This counts the checks of the first part that are
-/// waiting or in progress, and lets the other functions be started on the workers they
-/// leave idle.  Never more than `-j` functions are verified at once (what a function needs
-/// of memory is not known before it is tried, and a run is given as many threads as its
-/// memory allows: issue #191).  So that a round of checks need not wait for the functions
-/// already started, those take at most half of the workers while the first part runs, and
-/// the checks have the others.
-#[derive(Debug)]
+/// checks ends with its slowest one.  So the other functions are started on the workers the
+/// checks leave idle.
+///
+/// This is the pool of those workers: `threads` threads (`-j`), which make the checks of
+/// the first part's rounds (`Spare::checks`) and verify the other functions, the checks
+/// first.  One pool for both, for two reasons (issue #191).  Never more than `-j` functions
+/// are verified at once, since a function is verified by a worker: what a function needs of
+/// memory is not known before it is tried, and a run is given as many threads as its memory
+/// allows.  And the memory a function's verification frees is used by the next function on
+/// that thread, whichever kind it is: an allocator that keeps memory per thread (glibc's
+/// does: an arena for each) otherwise holds what the threads of one kind freed while those
+/// of the other kind ask the system for more.
+///
+/// So that a round of checks need not wait for the functions already started, those take at
+/// most half of the workers while the first part runs, and the checks have the others.
 pub(crate) struct Spare {
     threads: usize,
+    /// The process-wide cap on functions in progress (see `Permit`), for the checks.
+    cap: usize,
     state: std::sync::Mutex<SpareState>,
     changed: std::sync::Condvar,
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for Spare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Spare")
+            .field("threads", &self.threads)
+            .finish_non_exhaustive()
+    }
+}
+
 struct SpareState {
     /// The first part is not over.
     first: bool,
-    /// Checks of the first part's current round not finished yet.
+    /// The round of checks the first part is waiting for.
+    round: Option<Round>,
+    /// Checks of that round not finished yet.
     pending: usize,
     /// Of those, the ones in progress.
     checks: usize,
     /// Other functions in progress.
     running: usize,
+    /// Other functions not started yet, and how many there were.
+    others: usize,
+    total: usize,
+    /// What a worker's job panicked with (the first one): raised again where the pool is
+    /// used, as the panic of a thread is where it is joined.
+    panic: Option<Box<dyn std::any::Any + Send>>,
 }
 
-/// A check of the first part in progress (see `Spare::check`).
-pub(crate) struct Check<'a>(&'a Spare);
+/// The checks of one round.
+#[derive(Clone, Copy)]
+struct Round {
+    /// Makes check `i`.  (Not really `'static`: see `Spare::checks`.)
+    work: &'static (dyn Fn(usize) + Sync),
+    /// The next check to start, and how many there are.
+    next: usize,
+    count: usize,
+}
 
-impl Drop for Check<'_> {
-    fn drop(&mut self) {
-        let mut s = self.0.state();
-        s.pending = s.pending.saturating_sub(1);
-        s.checks -= 1;
-        self.0.changed.notify_all();
-    }
+/// What a worker does next (see `Spare::next`).
+enum Work {
+    /// A check of the first part: `Spare::check` makes it.
+    Check(CheckJob),
+    /// The other function of this position in the queue, to be given back with `Spare::put`.
+    Other(usize),
+}
+
+/// A check of the first part taken by a worker.
+struct CheckJob {
+    work: &'static (dyn Fn(usize) + Sync),
+    index: usize,
 }
 
 impl Spare {
-    fn new(threads: usize) -> Spare {
+    /// A pool of `threads` workers with `others` other functions to verify.
+    fn new(threads: usize, others: usize) -> Spare {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         Spare {
             threads,
+            cap: threads.max(cpus),
             state: std::sync::Mutex::new(SpareState {
                 first: true,
+                round: None,
                 pending: 0,
                 checks: 0,
                 running: 0,
+                others,
+                total: others,
+                panic: None,
             }),
             changed: std::sync::Condvar::new(),
         }
@@ -198,54 +241,168 @@ impl Spare {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The first part starts `checks` checks at once.
-    pub(crate) fn begin(&self, checks: usize) {
-        self.state().pending += checks;
+    fn wait<'a>(&self, s: std::sync::MutexGuard<'a, SpareState>) -> std::sync::MutexGuard<'a, SpareState> {
+        self.changed.wait(s).unwrap_or_else(|e| e.into_inner())
     }
 
-    /// One of them starts, on a worker the other functions do not have (there is always
-    /// one: they take at most half), and is over when the value returned is dropped.
-    pub(crate) fn check(&self) -> Check<'_> {
-        let mut s = self.state();
-        while s.checks + s.running >= self.threads {
-            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+    /// Make the `count` checks of a round of the first part on the workers, and return what
+    /// `work` returns for each, in order (as `run_jobs` does on threads of its own).  The
+    /// workers must be running (see `Spare::next`).
+    pub(crate) fn checks<R: Send>(&self, count: usize, work: impl Fn(usize) -> R + Sync) -> Vec<R> {
+        let results: std::sync::Mutex<Vec<Option<R>>> = std::sync::Mutex::new((0..count).map(|_| None).collect());
+        let run = |i: usize| {
+            let r = work(i);
+            results.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
+        };
+        {
+            let s = self.state();
+            if s.round.is_some() || !s.first {
+                // (A round within a round, or after the workers were let go: there is none
+                // to give it to.)
+                drop(s);
+                (0..count).for_each(&run);
+                return collect(results);
+            }
         }
-        s.checks += 1;
-        Check(self)
+        /// Ends the round: no check of it starts any more, and those in progress are waited
+        /// for.  (On every way out of `checks`, also by a panic.)
+        struct End<'a>(&'a Spare);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                let mut s = self.0.state();
+                if let Some(r) = &mut s.round {
+                    r.next = r.count;
+                }
+                while s.checks > 0 {
+                    s = self.0.wait(s);
+                }
+                (s.round, s.pending) = (None, 0);
+                self.0.changed.notify_all();
+            }
+        }
+        let run: &(dyn Fn(usize) + Sync) = &run;
+        // SAFETY: only the lifetime of the reference changes.  The workers have the
+        // reference from `SpareState::round` alone, call it only between taking a check
+        // (`next`, which counts it in `checks`) and giving it back (`check`, which calls it
+        // and only then counts it out), and `End`, declared after `run` and what it
+        // borrows, is dropped before them on every way out of this function: it waits until
+        // no check is in progress and removes the round.  So no call is made, or in
+        // progress, once `run` is gone.
+        let work: &'static (dyn Fn(usize) + Sync) =
+            unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(run) };
+        let end = End(self);
+        let mut s = self.state();
+        (s.round, s.pending) = (Some(Round { work, next: 0, count }), count);
+        self.changed.notify_all();
+        while s.pending > 0 {
+            s = self.wait(s);
+        }
+        let panic = s.panic.take();
+        drop(s);
+        drop(end);
+        if let Some(e) = panic {
+            std::panic::resume_unwind(e);
+        }
+        collect(results)
     }
 
-    /// The first part is over: every worker is for the other functions.
+    /// The first part is over: every worker is for the other functions, and a worker that
+    /// finds none left ends.
     fn release(&self) {
-        let mut s = self.state();
-        (s.first, s.pending) = (false, 0);
+        self.state().first = false;
         self.changed.notify_all();
     }
 
-    /// Whether a worker is idle: the first part keeps one while it runs, for what it does
-    /// between its rounds, and one for each of its checks; and half of them in any case,
-    /// for the checks of its next round.
-    fn idle(&self, s: &SpareState) -> bool {
+    /// How many of the other functions may be in progress: while the first part runs, what
+    /// its checks leave, and half of the workers at most, for the checks of its next round.
+    fn room(&self, s: &SpareState) -> usize {
         if s.first {
-            s.running + s.pending.max(1) < self.threads && s.running < self.threads / 2
+            (self.threads / 2).min(self.threads.saturating_sub(s.pending))
         } else {
-            s.running < self.threads
+            self.threads
         }
     }
 
-    /// Wait for an idle worker, and take it.
-    fn take(&self) {
+    /// What the worker that calls this does next, once there is something for it: a check
+    /// of the first part if one waits, else another function if it may start.  None when
+    /// the first part is over and no other function is left: the worker ends.
+    fn next(&self) -> Option<Work> {
         let mut s = self.state();
-        while !self.idle(&s) {
-            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(r) = &mut s.round
+                && r.next < r.count
+            {
+                let job = CheckJob {
+                    work: r.work,
+                    index: r.next,
+                };
+                r.next += 1;
+                s.checks += 1;
+                return Some(Work::Check(job));
+            }
+            if s.others > 0 && s.running < self.room(&s) {
+                s.others -= 1;
+                s.running += 1;
+                return Some(Work::Other(s.total - s.others - 1));
+            }
+            if !s.first && s.others == 0 {
+                return None;
+            }
+            s = self.wait(s);
         }
-        s.running += 1;
     }
 
-    /// Give it back.
-    fn put(&self) {
-        self.state().running -= 1;
+    /// Make a check taken with `next`.
+    fn check(&self, job: CheckJob) {
+        let permit = Permit::acquire(self.cap);
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.work)(job.index)));
+        drop(permit);
+        let mut s = self.state();
+        if let Err(e) = done {
+            s.panic.get_or_insert(e);
+        }
+        s.checks -= 1;
+        s.pending -= 1;
         self.changed.notify_all();
     }
+
+    /// The other function taken with `next` is over; `panic`: what it panicked with.  After
+    /// a panic no other function starts.
+    fn put(&self, panic: Option<Box<dyn std::any::Any + Send>>) {
+        let mut s = self.state();
+        s.running -= 1;
+        if let Some(e) = panic {
+            s.others = 0;
+            s.panic.get_or_insert(e);
+        }
+        self.changed.notify_all();
+    }
+
+    /// The loop of a worker: `other(i)` verifies the other function of position `i`.
+    fn serve(&self, other: impl Fn(usize)) {
+        while let Some(work) = self.next() {
+            match work {
+                Work::Check(job) => self.check(job),
+                Work::Other(i) => {
+                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| other(i)));
+                    self.put(done.err());
+                }
+            }
+        }
+    }
+
+    /// The workers have ended: raise what one of their jobs panicked with, if any did.
+    fn finish(&self) {
+        if let Some(e) = self.state().panic.take() {
+            std::panic::resume_unwind(e);
+        }
+    }
+}
+
+fn collect<R>(results: std::sync::Mutex<Vec<Option<R>>>) -> Vec<R> {
+    (results.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter())
+        .map(|r| r.expect("every item was processed"))
+        .collect()
 }
 
 /// See `Options::known_library`.
@@ -18713,60 +18870,46 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         }
     } else {
         // The later queue: every function still waiting, cheapest first, then their copies.
-        // Its workers start now, on what the checks of callees leave idle (`Spare`), and
-        // have every thread once those are over.  A function they verify that the checks
-        // of callees settle as well keeps the result of those checks.
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        // Its functions start now, on the workers that the checks of callees leave idle
+        // (`Spare`: one pool of threads makes both), and have every worker once those are
+        // over.  A function they verify that the checks of callees settle as well keeps
+        // the result of those checks.
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         let mut order: Vec<u32> = (0..todo.len() as u32).filter(|&i| waiting(&outs[i as usize])).collect();
         order.sort_by_key(|&i| code_size(image, &env, todo[i as usize]));
         queued.store(order.len() as isize, Relaxed);
-        let threads = jobs.min(order.len().max(1));
-        let spare = std::sync::Arc::new(Spare::new(threads));
+        let spare = std::sync::Arc::new(Spare::new(jobs, order.len()));
         let stage = Options {
             spare: Some(spare.clone()),
             ..ct_opts.clone()
         };
-        let next = AtomicUsize::new(0);
         // (`settled[i]`: the first part gave function `i` a result; `logged[i]`: the
         // progress log has it.)
         let flags = || -> Vec<AtomicBool> { todo.iter().map(|_| AtomicBool::new(false)).collect() };
         let (settled, logged) = (flags(), flags());
         let found: std::sync::Mutex<Vec<(u32, FuncOutcome)>> = std::sync::Mutex::new(Vec::new());
-        let worker = || {
-            loop {
-                spare.take();
-                // (Gives the worker back, also if the function's verification panics.)
-                struct Taken<'a>(&'a Spare);
-                impl Drop for Taken<'_> {
-                    fn drop(&mut self) {
-                        self.0.put();
-                    }
-                }
-                let _taken = Taken(&spare);
-                let Some(&i) = order.get(next.fetch_add(1, Relaxed)) else {
-                    break;
-                };
-                if settled[i as usize].load(Relaxed) {
-                    queued.fetch_sub(1, Relaxed);
-                    continue;
-                }
-                let fid = todo[i as usize];
-                logged[i as usize].store(true, Relaxed);
-                if progress.on() {
-                    progress.start(&prog.funcs[fid as usize].name, env.func_addr[fid as usize].unwrap_or(0));
-                }
-                let shared = share_until(opts.deadline);
-                let fopts = shared.as_ref().unwrap_or(&fopts);
-                let o = assembly(&env, fid).unwrap_or_else(|| attempt(&env, fid, fopts));
-                progress.done(&o.report);
-                found.lock().unwrap().push((i, o));
+        let other = |k: usize| {
+            let i = order[k];
+            if settled[i as usize].load(Relaxed) {
+                queued.fetch_sub(1, Relaxed);
+                return;
             }
+            let fid = todo[i as usize];
+            logged[i as usize].store(true, Relaxed);
+            if progress.on() {
+                progress.start(&prog.funcs[fid as usize].name, env.func_addr[fid as usize].unwrap_or(0));
+            }
+            let shared = share_until(opts.deadline);
+            let fopts = shared.as_ref().unwrap_or(&fopts);
+            let o = assembly(&env, fid).unwrap_or_else(|| attempt(&env, fid, fopts));
+            progress.done(&o.report);
+            found.lock().unwrap().push((i, o));
         };
         let rest_set = std::thread::scope(|s| {
-            let workers: Vec<_> = (0..threads)
+            let workers: Vec<_> = (0..jobs)
                 .map(|k| {
                     verification_thread(format!("cverif-worker-{}", k + 1), WORKER_STACK)
-                        .spawn_scoped(s, worker)
+                        .spawn_scoped(s, || spare.serve(other))
                         .expect("spawn verification thread")
                 })
                 .collect();
@@ -18801,6 +18944,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                     std::panic::resume_unwind(e);
                 }
             }
+            spare.finish();
             rest_set
         });
         let mut done = found.into_inner().unwrap();
@@ -19916,64 +20060,152 @@ mod tests {
     /// idle, and every worker once it is over.
     #[test]
     fn other_functions_take_the_workers_the_first_part_leaves_idle() {
-        use super::Spare;
+        use super::{Spare, Work};
+        // How many other functions start now (and give them back).
         let taken = |spare: &Spare| {
             let mut n = 0;
-            while spare.idle(&spare.state()) {
-                spare.take();
+            loop {
+                let s = spare.state();
+                if s.others == 0 || s.running >= spare.room(&s) {
+                    break;
+                }
+                drop(s);
+                assert!(matches!(spare.next(), Some(Work::Other(_))));
                 n += 1;
             }
             for _ in 0..n {
-                spare.put();
+                spare.put(None);
             }
+            spare.state().others += n;
             n
         };
-        let spare = Spare::new(8);
+        let spare = Spare::new(8, 100);
         // (Between its rounds the first part keeps half of the workers, for the checks of
         // its next round: those never wait for a function already started.)
         assert_eq!(taken(&spare), 4);
-        spare.begin(6);
+        spare.state().pending = 6;
         assert_eq!(taken(&spare), 2);
-        drop(spare.check());
+        spare.state().pending = 5;
         assert_eq!(taken(&spare), 3);
-        drop(spare.check());
+        spare.state().pending = 4;
         assert_eq!(taken(&spare), 4);
-        for _ in 0..4 {
-            drop(spare.check());
-        }
         // A round of more checks than workers leaves none, until its last ones.
-        spare.begin(17);
+        spare.state().pending = 17;
         assert_eq!(taken(&spare), 0);
-        for _ in 0..12 {
-            drop(spare.check());
-        }
+        spare.state().pending = 5;
         assert_eq!(taken(&spare), 3);
-        for _ in 0..5 {
-            drop(spare.check());
-        }
-        // Never more at once than there are workers: with the other functions on half of
-        // them, the checks in progress are at most the other half.
-        for _ in 0..4 {
-            spare.take();
-        }
-        spare.begin(4);
-        let checks: Vec<_> = (0..4).map(|_| spare.check()).collect();
-        {
-            let s = spare.state();
-            assert_eq!(s.checks + s.running, 8);
-            assert!(!spare.idle(&s));
-        }
-        drop(checks);
-        for _ in 0..4 {
-            spare.put();
-        }
+        spare.state().pending = 0;
         spare.release();
         assert_eq!(taken(&spare), 8);
         // One thread: nothing else is started while the first part runs.
-        let one = Spare::new(1);
+        let one = Spare::new(1, 100);
         assert_eq!(taken(&one), 0);
         one.release();
         assert_eq!(taken(&one), 1);
+    }
+
+    /// One pool of workers makes the checks of the first part and verifies the other
+    /// functions: never more jobs in progress than workers, the checks before the others,
+    /// every job once, and the results of a round in the order of its checks.
+    #[test]
+    fn one_pool_makes_the_checks_and_the_other_functions() {
+        use super::Spare;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        for (threads, others) in [(1, 5), (2, 9), (4, 40), (8, 3), (4, 0)] {
+            let spare = Spare::new(threads, others);
+            let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let (others_now, others_most_first) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let first = std::sync::atomic::AtomicBool::new(true);
+            let job = |other: bool| {
+                let n = now.fetch_add(1, SeqCst) + 1;
+                most.fetch_max(n, SeqCst);
+                if other {
+                    let n = others_now.fetch_add(1, SeqCst) + 1;
+                    if first.load(SeqCst) {
+                        others_most_first.fetch_max(n, SeqCst);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                if other {
+                    others_now.fetch_sub(1, SeqCst);
+                }
+                now.fetch_sub(1, SeqCst);
+            };
+            let done: Vec<AtomicUsize> = (0..others).map(|_| AtomicUsize::new(0)).collect();
+            let ids = std::sync::Mutex::new(std::collections::HashSet::new());
+            std::thread::scope(|s| {
+                let workers: Vec<_> = (0..threads)
+                    .map(|_| {
+                        s.spawn(|| {
+                            spare.serve(|i| {
+                                ids.lock().unwrap().insert(std::thread::current().id());
+                                job(true);
+                                done[i].fetch_add(1, SeqCst);
+                            })
+                        })
+                    })
+                    .collect();
+                for round in [3usize, 0, 17, 1] {
+                    let r = spare.checks(round, |i| {
+                        ids.lock().unwrap().insert(std::thread::current().id());
+                        job(false);
+                        i * 10 + round
+                    });
+                    assert_eq!(r, (0..round).map(|i| i * 10 + round).collect::<Vec<_>>());
+                }
+                first.store(false, SeqCst);
+                spare.release();
+                // (After the first part a round is made by its caller: no worker is promised.)
+                assert_eq!(spare.checks(2, |i| i), [0, 1]);
+                for w in workers {
+                    w.join().unwrap();
+                }
+                spare.finish();
+            });
+            assert!(most.load(SeqCst) <= threads, "{threads} workers: {most:?} jobs at once");
+            assert!(others_most_first.load(SeqCst) <= threads / 2, "{threads} workers");
+            assert!(done.iter().all(|d| d.load(SeqCst) == 1), "every other function once");
+            // (Every job ran on a worker: nothing else was started.)
+            assert!(ids.lock().unwrap().len() <= threads);
+        }
+    }
+
+    /// A check that panics ends its round with that panic, once the checks in progress are
+    /// over; so does another function, where the workers are joined.
+    #[test]
+    fn a_panic_in_the_pool_is_raised_where_the_pool_is_used() {
+        use super::Spare;
+        let quiet = |f: &mut dyn FnMut()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let spare = Spare::new(2, 3);
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..2).map(|_| s.spawn(|| spare.serve(|_| ()))).collect();
+            let r = quiet(&mut || {
+                spare.checks(4, |i| {
+                    if i == 1 {
+                        std::panic::resume_unwind(Box::new("check"));
+                    }
+                });
+            });
+            assert_eq!(*r.unwrap_err().downcast::<&str>().unwrap(), "check");
+            // (The pool still works.)
+            assert_eq!(spare.checks(3, |i| i + 1), [1, 2, 3]);
+            spare.release();
+            for w in workers {
+                w.join().unwrap();
+            }
+        });
+        let spare = Spare::new(2, 3);
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..2)
+                .map(|_| s.spawn(|| spare.serve(|_| std::panic::resume_unwind(Box::new("other")))))
+                .collect();
+            spare.release();
+            for w in workers {
+                w.join().unwrap();
+            }
+        });
+        let r = quiet(&mut || spare.finish());
+        assert_eq!(*r.unwrap_err().downcast::<&str>().unwrap(), "other");
     }
 
     #[test]

@@ -581,11 +581,14 @@ copies, and no other function starts before they are done. Then come the checks
 of every function they give secrets to, which are made in rounds. These checks
 have priority, but they do not hold the other workers back. A round ends with
 its slowest check, so the workers it leaves idle start the functions of the
-second queue, which holds every other function. Never more than `-j` functions
-are verified at once, since `-j` is also what bounds the memory of a run. So that
-the checks of a round need not wait for functions already started, the second
-queue has at most half of the workers until the checks are over, and the checks
-have the others. With `-j 1` no other function starts before the checks are over.
+second queue, which holds every other function. The same `-j` workers make the
+checks and verify the functions of the second queue, so never more than `-j`
+functions are verified at once (`-j` is also what bounds the memory of a run),
+and the memory a worker's function frees serves its next one, whichever queue
+that is from. So that the checks of a round need not wait for functions already
+started, the second queue has at most half of the workers until the checks are
+over, and the checks have the others. With `-j 1` no other function starts
+before the checks are over.
 
 This first part gets at most half of the time left when it starts. Each check
 of a callee gets at most an eighth of what is left of that half. A check that

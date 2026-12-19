@@ -2681,12 +2681,9 @@ fn ct_pass(
         let idx: Vec<u32> = (0..jobs.len() as u32).collect();
         // A check that `--timeout` leaves no time to start says nothing: it
         // must not replace a result (#181).
-        // (The other functions make room for these checks: see `Spare`.)
-        if let Some(s) = &opts.spare {
-            s.begin(jobs.len());
-        }
-        let results = run_jobs(&idx, opts.jobs, |i| {
-            let _check = opts.spare.as_deref().map(super::Spare::check);
+        // (With other functions in progress, the workers that verify those make the
+        // checks: see `Spare`.)
+        let check = |i: u32| {
             let (fid, at) = jobs[i as usize];
             if out_of_time(made) {
                 return None;
@@ -2701,7 +2698,11 @@ fn ct_pass(
             } else {
                 verify_function(prog, image, env, fid, &o)
             })
-        });
+        };
+        let results = match &opts.spare {
+            Some(pool) => pool.checks(idx.len(), |i| check(i as u32)),
+            None => run_jobs(&idx, opts.jobs, check),
+        };
         made += 1;
         cut |= results.iter().any(|o| o.is_none());
         for (job, o) in jobs.iter().zip(&results) {
