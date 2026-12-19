@@ -60,8 +60,18 @@ types, calling conventions, overflow assumptions and source constructs.
     `--timeout` itself stands.
   - Which functions are given up depends on what ran at the same time, so on `-j`
     and on the machine: two runs under a limit they reach need not give the same
-    functions up. Every result that is not `out of memory` is the one a run without
-    the limit gives, the clock aside.
+    functions up. Every result the run did not decide is the one a run without the
+    limit gives, the clock aside, and a result it decided says so: `out of memory`
+    for a function given up; `the time limit was reached during the analysis` after
+    a result that stands from before something was given up (a further attempt at
+    the function, or its verification with the sections of a relocatable object
+    placed the other way); and a result that rests on a function given up names it
+    with its verdict (`modulo f: BOUNDED`). A function marked constant time that
+    was given up is `inconclusive` for its timing, and a callee is not checked for
+    the secrets that a caller given up would have passed it. The thread that had the
+    function goes on with what it had before it: no reading of the build, and
+    nothing the attempts had noted, is left for the next function
+    (`tests/give_up.rs` gives functions up at many points of a run and compares).
 - **Loops.** What is proved by induction, and which loop shapes are explored to a
   bound instead, is in [Loops and recursion](how-it-works.md#loops-and-recursion).
   The loops of inlined calls that are looked at grow with the loops of the binary
