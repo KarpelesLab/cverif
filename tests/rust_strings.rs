@@ -344,13 +344,19 @@ fn rustc_ascii_trim_views() {
 
 #[test]
 fn rustc_trim_both_unbounded() {
-    for level in ["s", "z"] {
+    for level in ["2", "s", "z"] {
         let Some((program, image)) = compare_fixture("rust_trim_both", level, 3) else {
             continue;
         };
-        // The result of a front-only scan is wrong on any input with
-        // a non-whitespace byte followed by trailing whitespace.
-        let wrong = program.replace("s.trim_ascii()", "s.trim_ascii_start()");
+        // Omit the back scan. In unrolled builds do so only when
+        // the front scan has consumed at least one full group.
+        let replacement = if level == "2" {
+            "{ let t = s.trim_ascii_start();
+               if s.len() - t.len() >= 4 { t } else { t.trim_ascii_end() } }"
+        } else {
+            "s.trim_ascii_start()"
+        };
+        let wrong = program.replace("s.trim_ascii()", replacement);
         let r = run(&wrong, &image);
         assert_eq!(r.funcs.len(), 3);
         for f in &r.funcs {

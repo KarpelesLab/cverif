@@ -466,7 +466,16 @@ pub(super) fn steered<'a>(
     if all.is_empty() {
         return Ok(false);
     }
-    let rounds = if long { 3 } else { 2 };
+    // Four bytes per machine iteration are common in unrolled Rust
+    // scans. Sample through the fifth body entry to see each back edge.
+    let scans = long && paired_scans(job, loops);
+    let rounds = if scans {
+        5
+    } else if long {
+        3
+    } else {
+        2
+    };
     // (all the loops one after the other, as far as each is reached from the one before)
     // (and whether each is gone round as often as the others)
     let mut sets: Vec<(Vec<usize>, bool)> = Vec::new();
@@ -488,7 +497,9 @@ pub(super) fn steered<'a>(
     // first test too).  Then the chain again with each loop gone round `rounds` times.  (Only
     // which path is explored: the pairings it shows are guesses the proof checks.)
     if chain.len() > 1 {
-        sets.push((chain.clone(), false));
+        if !scans {
+            sets.push((chain.clone(), false));
+        }
         sets.push((chain, true));
     } else {
         sets.push((chain, false));

@@ -1442,7 +1442,8 @@ requirements.
   line feeds, form feeds and carriage returns. A vertical tab stays in
   the result. When every byte is whitespace, the empty result points
   to the end of the input for `trim_ascii` and `trim_ascii_start`, and
-  to the beginning for `trim_ascii_end`. The usual loop bounds apply.
+  to the beginning for `trim_ascii_end`. Induction can check both scans
+  for arbitrary input lengths, including loops unrolled by rustc.
   The methods `make_ascii_uppercase` and `make_ascii_lowercase` modify
   a mutable string, byte slice, byte array, `u8` or `char` in place.
   They leave non-ASCII values unchanged. For example, uppercasing

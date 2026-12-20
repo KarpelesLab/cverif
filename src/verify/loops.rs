@@ -6120,7 +6120,11 @@ fn build_cut_in(
         // Guessed from one arrival only (a copy of a loop head, see `Lazy::add_copy`): a
         // source variable plus a small constant, as a pointer the binary has not moved yet
         // where the source has (`s += 2; s++` done by one add at the next copy's top).
-        if (cv2.is_none() || chains.nested_scans() && steady) && w == 32 {
+        // In an unrolled Rust scan the compiler can spill the base
+        // minus the group width to the stack for the last byte load.
+        // It stays fixed in this scan but depends on how the first ended.
+        let spill = plan.ratio > 1 && p.rust.contains_key(&inner.fid) && matches!(l.place, Place::Mem { .. });
+        if (cv2.is_none() || (chains.nested_scans() || spill) && steady) && w == 32 {
             let machine_constant = ctx.tm.as_const(mv1[i]).is_some();
             for (j, &c) in cv1.iter().enumerate() {
                 if ctx.tm.width(c) != 32
@@ -6886,14 +6890,26 @@ fn build_cut_in(
         }
     }
     // A shrinking Rust slice may be returned at any iteration.
-    // When a countdown starts from a slice argument's length word,
-    // try that word as an upper bound. Prove it on every arrival,
-    // both to justify indexing and to check the result's byte limit.
+    // A second scan can start from the slice argument's length
+    // minus the bytes already removed. Try the original word as
+    // an upper bound. Prove it on every arrival, both to justify
+    // indexing and to check the result's byte limit.
     if crate::rust::native_slice_result(p, inner.fid) {
         for (i, &d) in dc.iter().enumerate() {
-            if d == Some(-(plan.ratio as i64)) && job.struct_args.iter().any(|(_, words)| words.get(1) == Some(&cv1[i]))
+            if d == Some(-(plan.ratio as i64))
+                && let Some(&bound) = job
+                    .struct_args
+                    .iter()
+                    .filter_map(|(_, words)| words.get(1))
+                    .find(|&&n| {
+                        ctx.tm.width(n) == 32
+                            && ctx
+                                .tm
+                                .const_diff(n, cv1[i])
+                                .is_some_and(|delta| delta <= i32::MAX as u64)
+                    })
             {
-                vfacts.push(VFact::UleInput(VRef::C(i), cv1[i]));
+                vfacts.push(VFact::UleInput(VRef::C(i), bound));
             }
         }
     }
@@ -12058,7 +12074,7 @@ fn rounds(
             }
             // Entering a later loop from the step also runs its peeled first iteration.
             // On the back edge of that loop the two sides advance one iteration together.
-            let incoming: Vec<_> = cuts
+            let mut incoming: Vec<_> = cuts
                 .iter()
                 .filter(|c| {
                     // Returning from an inner case resumes the
@@ -12073,6 +12089,15 @@ fn rounds(
                 })
                 .map(|c| (c.c_block, c.lead))
                 .collect();
+            // A machine iteration can consume several source iterations.
+            // Count them only on a return to this loop. If the scan ends
+            // partway through the group, stop at the next loop's entry.
+            if let Some(j) = start
+                && cuts[j].ratio > 1
+                && cuts.len() > 1
+            {
+                incoming.push((cuts[j].c_block, cuts[j].ratio));
+            }
             ctx.decisions.clear();
             let mut n = 0;
 
@@ -12096,6 +12121,7 @@ fn rounds(
                     stop: match start {
                         None if cuts[0].sync || !leads.is_empty() => 1,
                         None => cuts[0].lead + extra,
+                        Some(_) if !incoming.is_empty() => 1,
                         Some(j) => cuts[j].ratio,
                     },
                     m_stop: 1 + extra,
@@ -14828,6 +14854,20 @@ fn between_loops(job: &Job, body: &Body, loops: &[CLoop], range: Code) -> Option
     ))
 }
 
+/// Two disjoint Rust loops that test a guard and branch again on
+/// entering the body, as in a scan from each end of a slice.
+fn paired_scans(job: &Job, loops: &[CLoop]) -> bool {
+    let [a, b] = loops else { return false };
+    job.prog.rust.contains_key(&job.fid)
+        && !a.inside.contains(&b.head)
+        && !b.inside.contains(&a.head)
+        && job.prog.funcs[job.fid as usize].body.as_ref().is_some_and(|body| {
+            loops.iter().all(|l| {
+                cut_chain(l.head) == 0 && l.cands[0] != l.head && matches!(body.blocks[l.cands[0]].term, Term::Br(..))
+            })
+        })
+}
+
 /// The plans of cut points to attempt from the pairings `by_loop` of each loop with the
 /// binary, found on the path `ex` (with `side`, some of them on other paths, see
 /// `prove_loops`): one loop at a time, then several together, the likeliest first.  With
@@ -15043,6 +15083,36 @@ fn plans_of(
                 plans.insert(0, vec![p]);
                 break;
             }
+        }
+    }
+    // Sampled from the first byte through the first byte of the
+    // next unrolled group, the numbers of returns to each body give
+    // its unrolling factor, even if the first scan uses an offset and
+    // the second a remaining length. A single cut would leave the other
+    // loop uncut. Try the two pairings in order of execution.
+    if paired_scans(job, loops) {
+        let mut back = ex.back.iter().filter_map(|&pc| {
+            let n = ex.m.iter().filter(|s| s.pc == pc).count();
+            (n >= 2).then_some((pc, n))
+        });
+        let mut pair = |i: usize| {
+            let (pc, visits) = back.next()?;
+            let block = loops[i].cands[0];
+            let n = ex.c.iter().filter(|s| s.block == block).count();
+            let p = by_loop[i].iter().find(|p| {
+                p.block == block
+                    && p.pc == pc
+                    && p.lead == 1
+                    && p.ratio > 1
+                    && !p.sync
+                    && 1 + (visits - 1) * p.ratio == n
+            })?;
+            Some(*p)
+        };
+        if let (Some(a), Some(b)) = (pair(0), pair(1))
+            && back.next().is_none()
+        {
+            plans.insert(0, vec![a, b]);
         }
     }
     plans

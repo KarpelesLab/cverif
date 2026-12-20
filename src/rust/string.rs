@@ -219,12 +219,15 @@ impl<'a> Parser<'_, 'a> {
             let place = expr(loc, UCHAR, EK::Deref(Box::new(addr)));
             let byte = expr(loc, UCHAR, EK::Load(Box::new(place)));
             let space = self.builtin("__builtin_rust.char.is_ascii_whitespace".into(), BOOL, vec![byte]);
-            let test = self.binary("&&", nonempty, space)?;
-            let mut body = vec![assign(&len, shorter)];
+            // Keep the length guard and the byte test as distinct branches.
+            // The body entry matches a rotated scan just before its load.
+            let stop = Self::boolean(loc, EK::LogNot(Box::new(space)));
+            let exit = stmt(SK::If(stop, Box::new(stmt(SK::Break)), None));
+            let mut body = vec![exit, assign(&len, shorter)];
             if front {
                 body.push(assign(&data, self.offset(loc, data.clone(), one, 1)));
             }
-            setup.push(stmt(SK::While(test, Box::new(stmt(SK::Block(body))))));
+            setup.push(stmt(SK::While(nonempty, Box::new(stmt(SK::Block(body))))));
         }
         let view = self.aggregate(loc, ty, vec![(0, data), (4, len)]);
         Ok(self.control_value(setup, view))

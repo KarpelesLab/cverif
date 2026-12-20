@@ -1869,7 +1869,7 @@ rust_strings	rustc_optional_str_views	0.6
 rust_strings	rustc_str_slicing_and_boundaries	0.2
 rust_strings	rustc_string_literals_and_views	0.5
 rust_strings	rustc_string_patterns_and_split_views	0.3
-rust_strings	rustc_trim_both_unbounded	0.7
+rust_strings	rustc_trim_both_unbounded	4.5
 rust_strings	selecting_the_left_split_also_checks_the_right_boundary	0.0
 rust_strings	shrinking_views_check_every_length	1.9
 rust_strings	slicing_through_utf8_characters_is_a_panic_obligation	0.1
