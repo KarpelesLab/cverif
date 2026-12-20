@@ -383,3 +383,23 @@ fn trim_ascii_checks_bytes_and_receiver_evaluation() {
         assert!(matches!(zero(src), Status::Unsupported(_)), "{src}");
     }
 }
+
+#[test]
+fn shrinking_views_check_every_length() {
+    for level in ["2", "s", "z"] {
+        let Some((program, image)) = compare_fixture("rust_slice_countdown", level, 3) else {
+            continue;
+        };
+        // Leave whitespace in place and truncate the word scan only
+        // after it has already removed six trailing zeroes.
+        let wrong = program
+            .replace("s.trim_ascii_start()", "s")
+            .replace("s.trim_ascii_end()", "s")
+            .replace("n -= 1;", "n -= 1; if s.len() - n == 6 { break; }");
+        let r = run(&wrong, &image);
+        assert_eq!(r.funcs.len(), 3);
+        for f in &r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{level} {f:?}");
+        }
+    }
+}

@@ -615,6 +615,8 @@ enum VFact {
     /// bytes, `end` compared with `p` where the source tests `n`) does not wrap round when
     /// scaled, so that the scaled value is zero exactly where the count is.
     AtMost(VRef, u64),
+    /// A scan's remaining length is at most a fixed input word.
+    UleInput(VRef, T),
     /// A bounded countdown and the items counted so far, without wrap.
     SumAtMost(VRef, VRef, u64),
     /// A cursor into a read-only object, including its final byte.
@@ -6883,6 +6885,18 @@ fn build_cut_in(
             }
         }
     }
+    // A shrinking Rust slice may be returned at any iteration.
+    // When a countdown starts from a slice argument's length word,
+    // try that word as an upper bound. Prove it on every arrival,
+    // both to justify indexing and to check the result's byte limit.
+    if crate::rust::native_slice_result(p, inner.fid) {
+        for (i, &d) in dc.iter().enumerate() {
+            if d == Some(-(plan.ratio as i64)) && job.struct_args.iter().any(|(_, words)| words.get(1) == Some(&cv1[i]))
+            {
+                vfacts.push(VFact::UleInput(VRef::C(i), cv1[i]));
+            }
+        }
+    }
     // A reverse scan of a short sequence counts at most one
     // item per iteration. The sum of its remaining length and
     // the count starts at the length and cannot increase. Test
@@ -7259,6 +7273,7 @@ fn vfact_cond(ctx: &mut Ctx, f: VFact, cvals: &[T], mvals: &[T]) -> T {
             let k = ctx.tm.konst(32, k);
             ctx.tm.ule(val(a), k)
         }
+        VFact::UleInput(a, bound) => ctx.tm.ule(val(a), bound),
         VFact::SumAtMost(a, b, k) => {
             let a = ctx.tm.zext(val(a), 33);
             let b = ctx.tm.zext(val(b), 33);
