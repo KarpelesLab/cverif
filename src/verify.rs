@@ -656,7 +656,7 @@ pub struct Report {
     pub data_issues: Vec<String>,
     /// Source global for each difference. Two local objects in different
     /// units can have the same name, and the name can contain punctuation.
-    data_issue_objects: Vec<usize>,
+    pub(crate) data_issue_objects: Vec<usize>,
     /// Number of source-defined objects whose initial contents were compared.
     pub data_checked: usize,
     /// Incomplete data comparisons, including unsupported Rust static initializers
