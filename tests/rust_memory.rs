@@ -3632,8 +3632,57 @@ fn thumb_dynamic_slice_copies_need_a_verified_memory_helper() {
 }
 
 #[test]
+fn thumb_fill_with() {
+    thumb_mutants_at(
+        "rust_fill_with.rs",
+        &["2", "s", "z"],
+        &[
+            ("next_words", "n.wrapping_add(3)", "n.wrapping_add(4)"),
+            ("sequence", "dst[1..5]", "dst[2..6]"),
+            ("copied", "next()", "n"),
+            ("window", "dst.len() <= 5", "dst.len() < 5"),
+            ("empty", "dst[1..1]", "dst[1..2]"),
+            ("local", "dst[0] ^ dst[3]", "dst[1] ^ dst[3]"),
+            ("toggle", "n = !n", "n = n"),
+            ("update_counter", "(*out).wrapping_add(2)", "(*out).wrapping_add(3)"),
+            ("timestamps", "n.wrapping_add(17)", "n.wrapping_add(18)"),
+            ("rotate", "n.rotate_left(32)", "n.rotate_right(32)"),
+            ("ordered", "fill_with(move ||", "fill_with(||"),
+            ("skip_zero", "return 10", "return 11"),
+        ],
+    );
+}
+
+#[test]
+fn fill_with_requires_a_known_method_and_safe_callback() {
+    let src = "#[no_mangle] fn f(a:&mut [u32;2], i:usize) { a[..0].fill_with(|| [7u32][i]); }";
+    let ret = &[0x70, 0x47];
+    // A skipped callback cannot trigger its index check.
+    assert_eq!(raw(src, ret), Status::Proved);
+    for bad in [
+        src.replace("[..0]", "[..1]"),
+        src.replace("||", "|x|"),
+        src.replace("|| [7u32][i]", "|| false"),
+        format!("trait T {{ fn fill_with(&mut self); }} {src}"),
+        format!("use external::T; {src}"),
+    ] {
+        let status = raw(&bad, ret);
+        assert!(matches!(status, Status::Unsupported(_)), "{bad}: {status:?}");
+    }
+}
+
+#[test]
 fn thumb_dynamic_slice_fills_need_a_verified_memory_helper() {
-    let names = ["paint", "clear", "ones", "quarters", "wide", "raw_bytes", "marker"];
+    let names = [
+        "paint",
+        "clear",
+        "ones",
+        "quarters",
+        "wide",
+        "raw_bytes",
+        "marker",
+        "generated",
+    ];
     thumb_memory_helpers("rust_slice_fill.rs", &names, |level, src, image, r| {
         assert!(r.funcs.iter().any(|f| f.name.contains("memset")));
         let p = cverif::rust::parse_text("fills.rs", src).unwrap();
@@ -3651,6 +3700,7 @@ fn thumb_dynamic_slice_fills_need_a_verified_memory_helper() {
         assert!(matches!(clear.status, Status::CtViolation(_)), "{level}: {clear:?}");
         let altered = src
             .replace("dst.fill(x)", "dst.fill(x ^ 1)")
+            .replace("|| 0x5a", "|| 0x5b")
             .replace("dst.fill(0)", "dst.fill(!0)")
             .replace("dst.fill(0xffff)", "dst.fill(0x2121)")
             .replace("dst.fill(0x41414141)", "dst.fill(0x40404040)")

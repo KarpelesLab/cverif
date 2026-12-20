@@ -691,6 +691,7 @@ lib	rust::symbols::iterator::tests::legacy_reverse_and_zip_helpers_require_compl
 lib	rust::symbols::iterator::tests::legacy_sorted_and_callback_helpers_require_complete_paths	0.0
 lib	rust::symbols::iterator::v0::tests::adapter_helpers_check_the_entire_receiver_chain	0.0
 lib	rust::symbols::iterator::v0::tests::chunk_helpers_check_the_zip_inputs_and_trait	0.0
+lib	rust::symbols::iterator::v0::tests::fill_with_helpers_require_a_slice_and_a_complete_callback	0.0
 lib	rust::symbols::tests::compound_arguments_preserve_type_boundaries	0.0
 lib	rust::symbols::tests::conversion_impl_paths_include_the_input_type	0.0
 lib	rust::symbols::tests::derived_methods_and_reference_equality_have_distinct_paths	0.0
@@ -1578,6 +1579,7 @@ rust_memory	external_mutable_slices_have_disjoint_nonempty_byte_ranges	0.1
 rust_memory	external_rust_views_are_non_null_and_cannot_wrap	0.1
 rust_memory	extrema_retain_the_correct_reference_on_ties	0.0
 rust_memory	fallible_consumers_return_the_first_error_and_stop_prior_adapters	0.1
+rust_memory	fill_with_requires_a_known_method_and_safe_callback	0.1
 rust_memory	group_width_and_partial_chunk_bounds_are_obligations	0.1
 rust_memory	group_width_evaluates_once_before_adapters	0.0
 rust_memory	imports_affect_pointer_methods_in_their_own_module	0.0
@@ -1648,6 +1650,7 @@ rust_memory	thumb_dynamic_slice_copies_need_a_verified_memory_helper	5.5
 rust_memory	thumb_dynamic_slice_fills_need_a_verified_memory_helper	0.9
 rust_memory	thumb_explicit_conversions	0.2
 rust_memory	thumb_fallible_iterator_consumers	1.8
+rust_memory	thumb_fill_with	0.4
 rust_memory	thumb_fixed_slice_variants	0.2
 rust_memory	thumb_irrefutable_let_patterns	0.4
 rust_memory	thumb_iterator_consumers	8.5

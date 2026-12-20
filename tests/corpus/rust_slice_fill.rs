@@ -38,3 +38,8 @@ pub fn marker(dst: &mut [u8]) -> u8 {
     }
     0
 }
+
+#[unsafe(no_mangle)]
+pub fn generated(dst: &mut [u8]) {
+    dst.fill_with(|| 0x5a);
+}

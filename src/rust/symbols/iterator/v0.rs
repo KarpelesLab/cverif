@@ -264,7 +264,7 @@ impl<'s> Graph<'s> {
             }
             return module.is_some_and(|m| self.path(m, "core::slice"))
                 && matches!(self.nodes[owner], Node::Slice(elem) if matches!(self.nodes[elem], Node::Scalar(_)))
-                && matches!((name, args), ("is_sorted_by" | "partition_point", [call]) if matches!(self.nodes[*call], Node::Closure(_)));
+                && matches!((name, args), ("is_sorted_by" | "partition_point" | "fill_with", [call]) if matches!(self.nodes[*call], Node::Closure(_)));
         };
         if module.is_some_and(|m| self.path(m, "core::iter::traits::accum")) {
             return self.accumulator(owner, interface, name, args);
@@ -340,13 +340,31 @@ pub(in crate::rust::symbols) fn matches(symbol: &str) -> bool {
         || symbol.starts_with("NvY")
         || symbol.starts_with("NvM")
         || symbol.starts_with("NCINvM"))
-        && (symbol.contains("4iter") || symbol.contains("12is_sorted_by") || symbol.contains("15partition_point"))
+        && (symbol.contains("4iter")
+            || symbol.contains("12is_sorted_by")
+            || symbol.contains("15partition_point")
+            || symbol.contains("9fill_with"))
         && parse(symbol) == Some(true)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::rust::symbols::runtime_helper;
+
+    #[test]
+    fn fill_with_helpers_require_a_slice_and_a_complete_callback() {
+        let fill = "_RINvMNtCs77lLW6x7EPN_4core5sliceSm9fill_withNCNvCsjFKpBQnPn3V_5probe5alias0EBK_";
+        let legacy = "_ZN4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$9fill_with17h3f2cbed6cacbdc8dE";
+        for name in [fill, legacy] {
+            assert!(runtime_helper(name));
+            assert!(!runtime_helper(&name.replace("4core", "4user")));
+            assert!(!runtime_helper(&name.replace("5slice", "5words")));
+            assert!(!runtime_helper(&name.replace("9fill_with", "9fill_more")));
+            assert!(!runtime_helper(&format!("{name}.bad")));
+        }
+        assert!(!runtime_helper(&fill.replace("5sliceSm", "5sliceRm")));
+        assert!(!runtime_helper(&fill.replace("NCNv", "NtNv")));
+    }
 
     #[test]
     fn partition_helpers_require_a_slice_and_a_complete_callback() {

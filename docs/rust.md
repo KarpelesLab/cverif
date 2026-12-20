@@ -2067,6 +2067,14 @@ requirements.
   variable length or count the verifier can explore up to 16 elements.
   Size-optimized builds can use a separate rotation helper with calls to
   `memcpy` and `memmove`. Supply the linked code for these calls.
+- On arrays and slices of numbers, booleans and characters, `fill_with`
+  takes a local closure with no arguments. For example,
+  `dst.fill_with(|| { n = n.wrapping_add(1); n })` writes successive
+  values in order and leaves `n` unchanged for an empty slice. The
+  receiver is evaluated once, before the closure captures its inputs.
+  The verifier follows the loop even when rustc puts it in a separate
+  helper. Long stateful fills may reach the loop bound. A literal such
+  as `dst.fill_with(|| 0x5a)` can use the same memory helpers as `fill`.
 - Swaps and reversals need provable bounds and small lengths.
   If rustc emits a separate scalar slice method for `copy_within`,
   `swap_with_slice`, `copy_from_slice` or `clone_from_slice`, the verifier

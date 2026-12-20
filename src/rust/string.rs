@@ -150,31 +150,6 @@ impl<'a> Parser<'_, 'a> {
         }
     }
 
-    /// ASCII case changes preserve UTF-8. Walk the original storage,
-    /// evaluating the receiver once even when the view is empty.
-    pub(super) fn make_ascii_case(&mut self, x: Expr, name: &str) -> Result<Expr> {
-        let loc = x.loc;
-        let (data, len) = self.array_parts(x)?;
-        self.prog.strict_aliasing_off = true;
-        let (save_data, data) = self.save("<ASCII data>", data);
-        let (save_len, len) = self.save("<ASCII length>", len);
-        let id = self.locals.len() as u32;
-        let (init, index) = self.save("<ASCII index>", expr(loc, UINT, EK::Const(0)));
-        let test = self.binary("<", index.clone(), len)?;
-        let addr = self.offset(loc, data, index, 1);
-        let place = expr(loc, UCHAR, EK::Deref(Box::new(addr)));
-        let stmt = |kind| Stmt { loc, kind };
-        let body = stmt(SK::Expr(self.ascii_update(place, name)));
-        let step = stmt::range_step(id, UINT, loc, false);
-        let setup = vec![
-            stmt(SK::Expr(save_data)),
-            stmt(SK::Expr(save_len)),
-            stmt(SK::Expr(init)),
-            stmt(SK::For(None, Some(test), Some(step), Box::new(body))),
-        ];
-        Ok(self.control_value(setup, expr(loc, VOID, EK::Const(0))))
-    }
-
     /// Scan the same subview from the front, the back, or both, using
     /// Rust's byte predicate. Stripping ASCII preserves UTF-8 boundaries.
     pub(super) fn trim_ascii(&mut self, x: Expr, name: &str) -> Result<Expr> {

@@ -1101,6 +1101,36 @@ impl<'a> Parser<'_, 'a> {
         self.slice_write(receiver, name, args, depth, Some(source))
     }
 
+    /// Evaluate the view and the callback's captures once, even for
+    /// an empty slice. Only the update runs once per element, in order.
+    fn update_slice(
+        &mut self,
+        data: Expr,
+        len: Expr,
+        captures: Vec<Stmt>,
+        update: impl FnOnce(&mut Self, Expr) -> Expr,
+    ) -> Result<Expr> {
+        let loc = data.loc;
+        let elem = self.prog.pointee(data.ty).unwrap();
+        let stride = self.prog.size_of(elem).ok_or("unknown Rust slice stride")?;
+        self.prog.strict_aliasing_off = true;
+        let (save_data, data) = self.save("<slice data>", data);
+        let (save_len, len) = self.save("<slice length>", len);
+        let id = self.locals.len() as u32;
+        let (init, index) = self.save("<slice index>", expr(loc, UINT, EK::Const(0)));
+        let test = self.binary("<", index.clone(), len)?;
+        let addr = self.offset(loc, data, index, stride);
+        let place = expr(loc, elem, EK::Deref(Box::new(addr)));
+        let stmt = |kind| Stmt { loc, kind };
+        let body = stmt(SK::Expr(update(self, place)));
+        let step = stmt::range_step(id, UINT, loc, false);
+        let mut setup = vec![stmt(SK::Expr(save_data)), stmt(SK::Expr(save_len))];
+        setup.extend(captures);
+        setup.push(stmt(SK::Expr(init)));
+        setup.push(stmt(SK::For(None, Some(test), Some(step), Box::new(body))));
+        Ok(self.control_value(setup, expr(loc, VOID, EK::Const(0))))
+    }
+
     fn slice_write(
         &mut self,
         x: Expr,
@@ -1111,6 +1141,24 @@ impl<'a> Parser<'_, 'a> {
     ) -> Result<Expr> {
         let (base, len) = self.array_parts(x)?;
         let elem = self.prog.pointee(base.ty).unwrap();
+        if name == "fill_with" {
+            if !(self.byte_number(elem) || matches!(elem, BOOL | RUST_CHAR)) {
+                return Err("unsupported Rust fill_with element type".into());
+            }
+            let mut captures = vec![];
+            let call = self.callback(args, &mut captures)?;
+            let value = self.invoke(call, vec![], depth)?;
+            let value = self.resolve(value, elem)?;
+            // A literal has no effects, even on an empty slice. This
+            // also lets a long fill match a verified memset call.
+            if captures.is_empty() && matches!(value.kind, EK::Const(_)) {
+                self.prog.strict_aliasing_off = true;
+                return Ok(self.builtin("__builtin_rust.slice.fill".into(), VOID, vec![base, len, value]));
+            }
+            return self.update_slice(base, len, captures, |_, place| {
+                expr(place.loc, elem, EK::Assign(Box::new(place), Box::new(value)))
+            });
+        }
         if matches!(name, "clone_from_slice" | "fill") {
             self.check_clone(elem)?;
         }
@@ -1216,7 +1264,11 @@ impl<'a> Parser<'_, 'a> {
         {
             args.done()?;
             return match string::ascii_conversion(name) {
-                Some(conversion) => self.make_ascii_case(x, conversion),
+                Some(conversion) => {
+                    // ASCII case changes preserve UTF-8.
+                    let (data, len) = self.array_parts(x)?;
+                    self.update_slice(data, len, vec![], |p, place| p.ascii_update(place, conversion))
+                }
                 None => self.trim_ascii(x, name),
             };
         }

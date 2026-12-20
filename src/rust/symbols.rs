@@ -841,6 +841,7 @@ fn legacy_slice_helper(symbol: &str) -> bool {
         "copy_within"
             | "rotate_left"
             | "rotate_right"
+            | "fill_with"
             | "swap_with_slice"
             | "copy_from_slice"
             | "clone_from_slice"
