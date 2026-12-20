@@ -25,6 +25,46 @@ const GRAPH: &str = r#"{"resolve":{"nodes":[
 ]}}"#;
 
 #[test]
+fn crate_roots_select_their_own_modules_and_features() {
+    use cverif::c;
+    let dir = fixture("cargo-root-options");
+    let first = dir.join("a/lib.rs");
+    let last = dir.join("z/lib.rs");
+    let other = dir.join("other.rs");
+    let source = r#"
+        #[cfg(feature="fast")] pub mod fast;
+        #[cfg(not(feature="fast"))] pub mod slow;
+    "#;
+    for (root, child) in [(&first, "fast.rs"), (&last, "slow.rs")] {
+        let parent = root.parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        std::fs::write(root, source).unwrap();
+        std::fs::write(parent.join(child), "pub fn value() -> u32 { 1 }").unwrap();
+    }
+    std::fs::write(&other, "pub fn value() -> u32 { 2 }").unwrap();
+    let fast = artifact(&first, "one", "one", "lib").replace(r#""features":[]"#, r#""features":["fast"]"#);
+    let slow = artifact(&last, "two", "two", "lib");
+    let mut opts = c::Options::default();
+    opts.rust_targets = parse(&format!("{slow}\n{fast}"), &opts.rust, None).unwrap();
+    opts.rust.crate_name = Some("standalone".into());
+    let p = c::parse_files(&[last, other, first.clone()], &opts).unwrap();
+    assert_eq!(
+        p.funcs.iter().map(|f| &*f.name).collect::<Vec<_>>(),
+        ["one::fast::value", "standalone::value", "two::slow::value"]
+    );
+    // The text API also uses the first configuration for a matching root.
+    let duplicate = artifact(&first, "another", "another", "lib");
+    opts.rust_targets.extend(parse(&duplicate, &opts.rust, None).unwrap());
+    let p = c::parse_text(
+        first.to_str().unwrap(),
+        r#"#[cfg(feature="fast")] pub fn value() {}"#,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(&*p.funcs[0].name, "one::value");
+}
+
+#[test]
 fn only_links_compiled_libraries_in_the_resolved_graph() {
     let dir = fixture("cargo-graph");
     let root = dir.join("app.rs");

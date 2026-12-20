@@ -226,11 +226,14 @@ pub struct UnitOptions {
 
 impl Options {
     /// The same Cargo settings select files and interpret their contents.
-    pub(crate) fn rust_options(&self, path: &Path) -> &crate::rust::Options {
-        self.rust_targets
-            .iter()
-            .find(|t| t.path == path)
-            .map_or(&self.rust, |t| &t.options)
+    /// Index the targets once per pass, preserving the first match if a
+    /// caller supplied several configurations for the same crate root.
+    pub(crate) fn rust_options<'a>(&'a self) -> impl Fn(&Path) -> &'a crate::rust::Options {
+        let mut targets = std::collections::HashMap::with_capacity(self.rust_targets.len());
+        for target in &self.rust_targets {
+            targets.entry(target.path.as_path()).or_insert(&target.options);
+        }
+        move |path| targets.get(path).copied().unwrap_or(&self.rust)
     }
 
     /// Options matching the ABI variant the binary records in its build attributes, with the
@@ -1752,6 +1755,7 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
     opts.set_library_mode(&mut prog);
     let mut externs = parse::Externs::default();
     let mut libraries = crate::rust::Libraries::default();
+    let rust_options = opts.rust_options();
     let mut file_ids: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
     for (index, path) in paths.iter().enumerate() {
         let at = Some(index);
@@ -1759,7 +1763,7 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
         let sources = pre
             .rust
             .as_ref()
-            .map(|src| src.complete(opts.rust_options(path), &libraries))
+            .map(|src| src.complete(rust_options(path), &libraries))
             .transpose()
             .map_err(|e| vec![(at, format!("{}: {e}", path.display()))])?;
         let (files, auto_fill, contract, sem) = (&pre.files, pre.auto_fill, pre.contract, &pre.sem);
@@ -1785,7 +1789,7 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
         }
         let d = if let Some(src) = sources {
             // Library callers may set build facts after loading Cargo.
-            let mut rust = std::borrow::Cow::Borrowed(opts.rust_options(path));
+            let mut rust = std::borrow::Cow::Borrowed(rust_options(path));
             if rust.rust_src.is_none() && opts.rust.rust_src.is_some() {
                 rust.to_mut().rust_src.clone_from(&opts.rust.rust_src);
             }

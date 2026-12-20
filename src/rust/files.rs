@@ -208,9 +208,10 @@ pub(crate) fn prepare(
 ) -> (Vec<PathBuf>, Inputs) {
     let mut inputs = Inputs::new();
     let mut nested = HashSet::new();
+    let rust_options = opts.rust_options();
     for path in paths.iter().filter(|p| p.extension().is_some_and(|e| e == "rs")) {
         let mut loader = Loader {
-            opts: opts.rust_options(path),
+            opts: rust_options(path),
             loaded: 0,
             deferred: false,
             active: HashSet::new(),
