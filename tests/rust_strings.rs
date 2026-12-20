@@ -338,23 +338,45 @@ fn rustc_ascii_trim_views() {
         for f in &r.funcs {
             assert!(matches!(f.status, Status::Mismatch(_)), "{level} {f:?}");
         }
-        // If core's byte helper was outlined, replace it with bx lr.
-        // Keeping its original name must not preserve the proof.
-        if let Some(helper) = image.symbols.iter().find(|s| s.name.ends_with("5asciiSh10trim_ascii")) {
-            let mut mutant = image.clone();
-            let seg = mutant
-                .segments
-                .iter_mut()
-                .find(|s| helper.addr >= s.addr && ((helper.addr - s.addr) as usize) < s.data.len())
-                .unwrap();
-            let off = (helper.addr - seg.addr) as usize;
-            seg.data[off..off + 2].copy_from_slice(&0x4770u16.to_le_bytes());
-            let r = run(&program, &mutant);
-            assert!(
-                r.funcs.iter().any(|f| matches!(f.status, Status::Mismatch(_))),
-                "{level}"
-            );
+        check_trim_helper(&program, &image, level);
+    }
+}
+
+#[test]
+fn rustc_trim_both_unbounded() {
+    for level in ["s", "z"] {
+        let Some((program, image)) = compare_fixture("rust_trim_both", level, 3) else {
+            continue;
+        };
+        // The result of a front-only scan is wrong on any input with
+        // a non-whitespace byte followed by trailing whitespace.
+        let wrong = program.replace("s.trim_ascii()", "s.trim_ascii_start()");
+        let r = run(&wrong, &image);
+        assert_eq!(r.funcs.len(), 3);
+        for f in &r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{level} {f:?}");
         }
+        check_trim_helper(&program, &image, level);
+    }
+}
+
+fn check_trim_helper(program: &str, image: &Image, level: &str) {
+    // If core's byte helper was outlined, replace it with bx lr.
+    // Keeping its original name must not preserve the proof.
+    if let Some(helper) = image.symbols.iter().find(|s| s.name.ends_with("5asciiSh10trim_ascii")) {
+        let mut mutant = image.clone();
+        let seg = mutant
+            .segments
+            .iter_mut()
+            .find(|s| helper.addr >= s.addr && ((helper.addr - s.addr) as usize) < s.data.len())
+            .unwrap();
+        let off = (helper.addr - seg.addr) as usize;
+        seg.data[off..off + 2].copy_from_slice(&0x4770u16.to_le_bytes());
+        let r = run(program, &mutant);
+        assert!(
+            r.funcs.iter().any(|f| matches!(f.status, Status::Mismatch(_))),
+            "{level}"
+        );
     }
 }
 

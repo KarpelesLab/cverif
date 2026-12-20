@@ -14155,7 +14155,7 @@ fn verify_attempt(
             ctx.prof_enter(|| "induction".into());
             job.watch.set(job.calls == CallMode::Retry);
             let stores = job.ct.as_ref().map(|ct| ct_hooks::StoreCheckpoint::save(&ct.borrow()));
-            let proof = loops::prove(&mut ctx, &job, &pre, Code::of_job(image, sym, env), &mut join_retry);
+            let proof = loops::prove(&mut ctx, &job, &pre, Code::of_job(&job, sym), &mut join_retry);
             job.watch.set(false);
             ctx.abandon = false;
             ctx.prof_exit();
@@ -14238,7 +14238,7 @@ fn verify_attempt(
         marks.push(("joins".into(), ctx.work()));
         ctx.prof_enter(|| "joins".into());
         let stores = job.ct.as_ref().map(|ct| ct_hooks::StoreCheckpoint::save(&ct.borrow()));
-        let mut proof = loops::joins::prove(&mut ctx, &job, &pre, Code::of_job(image, sym, env), join_retry);
+        let mut proof = loops::joins::prove(&mut ctx, &job, &pre, Code::of_job(&job, sym), join_retry);
         ctx.prof_exit();
         if let Some(ct) = &job.ct {
             // (The segments from cut points were checked as loop steps are.)
@@ -19891,23 +19891,25 @@ impl Code {
     /// The function's symbol and the pieces of it its code jumps to (as far as its jumps are
     /// followed from the entry, through the pieces too: at most three pieces).
     pub(crate) fn of(image: &Image, sym: &crate::image::Symbol) -> Code {
-        Code::of_following(image, sym, false)
+        Code::of_following(image, sym, |_| false)
     }
 
-    /// `of`, for the function a verification under `env` is of: where every call into code of
-    /// the image is followed (`CEnv::follow_code`, a library routine verified against its
-    /// text), with the functions its code jumps to as pieces of it too (see
-    /// `of_following`).
-    fn of_job(image: &Image, sym: &crate::image::Symbol, env: &CEnv) -> Code {
-        Code::of_following(image, sym, env.follow_code)
+    /// Include code the executor follows in place of a call. Rust can
+    /// outline a slice scan into a core helper, leaving only a branch in
+    /// the caller. Its loop heads are candidates for induction too.
+    fn of_job(job: &Job, sym: &crate::image::Symbol) -> Code {
+        let rust = job.prog.rust.contains_key(&job.fid);
+        Code::of_following(job.image, sym, |name| {
+            job.env.follow_code || rust && crate::rust::symbols::runtime_helper(name)
+        })
     }
 
-    /// `of`, and with `tails`, any function the code jumps to (or calls: under
-    /// `CEnv::follow_code` its code runs on the path too) as a piece of it: a routine whose
-    /// symbol is a jump to the function that does the work (Rust's `compiler_builtins` gives
-    /// its C names as weak wrappers that tail-jump to the mangled routines) has its loops
-    /// there.  (Only where to look for cut points, as for any piece.)
-    fn of_following(image: &Image, sym: &crate::image::Symbol, tails: bool) -> Code {
+    /// As well as the pieces of the function, consider functions it
+    /// calls or jumps to when `follow` selects them. A library routine
+    /// checked against its own text follows every call, including weak
+    /// wrappers for compiler_builtins. Only the search for cut points
+    /// uses these spans. A proof must still execute the code.
+    fn of_following(image: &Image, sym: &crate::image::Symbol, follow: impl Fn(&str) -> bool) -> Code {
         use crate::thumb::decode::{Cond, Op, decode};
         let mut c = Code::span(sym.addr, sym.addr + sym.size.max(2));
         // (A piece is named after the function it was split from: `f.part.0`, `f.cold`,
@@ -19916,7 +19918,7 @@ impl Code {
             image.symbols.iter().find(|s| {
                 s.kind == SymKind::Func && s.size > 0 && s.addr == a && {
                     let mut words = s.name.split('.').skip(1);
-                    tails || words.any(|w| w == "part" || w == "cold")
+                    follow(&s.name) || words.any(|w| w == "part" || w == "cold")
                 }
             })
         };
