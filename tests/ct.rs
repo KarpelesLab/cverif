@@ -654,6 +654,10 @@ fn reasons_and_witnesses() {
 
 /// Loops: a public trip count proved by induction keeps the constant-time claim for every
 /// iteration; a secret that reaches an address only in a later iteration never gets one.
+/// (`leak_delay` was BOUNDED, "constant time only for the loop iterations explored": the
+/// third iteration, where the secret reaches the table index, is on a path the branch depth
+/// limit cuts, on which the binary is now run on for the timing check (#210), and the load
+/// is found there.)
 #[test]
 fn loops_by_induction() {
     if !GCC.available() {
@@ -667,12 +671,12 @@ fn loops_by_induction() {
     let r = build(GCC, "cortex-m0", "-Os");
     let f = func(&r, "leak_delay");
     assert!(
-        matches!(&f.status, Status::Bounded(d) if d.contains("constant time only for the loop iterations explored")),
+        matches!(&f.status, Status::CtViolation(d) if d.contains("the address of a 1-byte load depends on secrets")),
         "{}: {}",
         f.status.label(),
         f.status.detail()
     );
-    assert_eq!(claim(f), "bounded");
+    assert_eq!(claim(f), "violation");
 }
 
 /// The checks of constant time add obligations; they change nothing about equivalence.
@@ -2214,6 +2218,48 @@ fn long_violation_lists(cc: Cc, defines: &[&str]) {
         }
     }
     assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+/// A function whose source branches on every bit of a secret (GHASH's bitwise multiplication,
+/// `tests/corpus/ct_gf_mul.c`, issue #210): no path through it ends within the limits, and
+/// its branches on secrets were not checked at all ("0 paths proved" and BOUNDED, the leak
+/// not reported).  The binary is run on along the source's path prefixes cut by the branch
+/// depth limit, and the first branch on the secret is found there.
+fn exploding_paths(cc: Cc) {
+    if !cc.available() {
+        return;
+    }
+    let src = root().join("tests/corpus/ct_gf_mul.c");
+    let mut bad = Vec::new();
+    for level in ["-O2", "-Os"] {
+        let tag = format!("{} {level}", cc.name);
+        let obj = cc.try_compile(&src, "cortex-m3", level).unwrap();
+        let r = check_source(&obj, &src, "cortex-m3", &[], &[], options());
+        let Some(f) = r.funcs.iter().find(|f| f.name == "leak_gf_mul") else {
+            bad.push(format!("  {tag}: leak_gf_mul was not verified"));
+            continue;
+        };
+        let ok = matches!(&f.status, Status::CtViolation(d) if d.contains("the condition of the branch"));
+        if !ok {
+            bad.push(format!(
+                "  {tag}: {} [{}]: {}",
+                f.status.label(),
+                claim(f),
+                f.status.detail()
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "unexpected results:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn exploding_paths_gcc() {
+    exploding_paths(GCC);
+}
+
+#[test]
+fn exploding_paths_clang() {
+    exploding_paths(CLANG);
 }
 
 #[test]

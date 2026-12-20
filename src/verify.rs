@@ -971,6 +971,10 @@ struct Job<'a> {
     /// A step need not be reachable, so this only chooses a new attempt.
     watch: std::cell::Cell<bool>,
     found: std::cell::Cell<Option<(u32, String)>>,
+    /// The source's path of a segment from the entry was cut by the branch depth limit, and
+    /// the binary is run on as far as that prefix goes only for the constant-time check (see
+    /// `run_seg`): what `Ctx::no_compare` was before.
+    ct_probe: std::cell::Cell<Option<bool>>,
 }
 
 /// The source stopped at a cut point and the binary went on: where the binary may have a copy
@@ -8782,6 +8786,24 @@ fn run_seg<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>> {
     ctx.ub_held.clear();
     ctx.ub_delayed = false;
     let r = run_seg_body(ctx, job, ctl);
+    // A path whose source was cut by the branch depth limit, on which the binary was run on
+    // only for the constant-time check (#210): what it showed of the timing is kept by the
+    // checker, and the path is the truncated one it was, whatever the binary did.
+    let r = match job.ct_probe.take() {
+        Some(compare) => {
+            ctx.no_compare = compare;
+            ctx.ub_held.clear();
+            ctx.ub_delayed = false;
+            return match r {
+                Err(Stop::Truncated(why)) if why != crate::sym::DEPTH_LIMIT => Err(Stop::Truncated(why)),
+                // (A call of the program's own fill or copy the source makes no call of: the
+                // attempt is retried with its body open, as a whole path would have it.)
+                Err(e @ Stop::Unsupported(_)) if job.stray.get().is_some() && job.calls == CallMode::Retry => Err(e),
+                _ => Err(Stop::Truncated(crate::sym::DEPTH_LIMIT.into())),
+            };
+        }
+        None => r,
+    };
     // A path the binary could not be followed on, on which conditions of the source were
     // held back for a while (see `Ctx::ub_held`): the binary's branches were taken without
     // them, so it may have gone where no input the source defines takes it, which those
@@ -8967,6 +8989,26 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             let never = ctx.tm.fals();
             ctx.ub.push(never);
             (None, false, None)
+        }
+        // The source's path is cut by the branch depth limit before it ends: nothing is
+        // proved by it, but where the constant-time check is on, the binary is still run on
+        // as far as the source went, its values not compared, so that a branch or an access
+        // on a secret it reaches is found on a path prefix (#210).  A function whose paths
+        // explode (a branch on every secret bit) would otherwise have none of its branches
+        // checked: no path of its source ever ends.  Only a path from the function's entry,
+        // of the exploration path by path.
+        Err(Stop::Truncated(why))
+            if why == crate::sym::DEPTH_LIMIT
+                && job.ct.is_some()
+                && ctl.init.is_none()
+                && ctl.prefix.is_none()
+                && !ctl.sample
+                && ctl.c_cuts.is_empty()
+                && !ctx.no_compare =>
+        {
+            job.ct_probe.set(Some(ctx.no_compare));
+            ctx.no_compare = true;
+            (None, true, None)
         }
         Err(e) => return Err(e),
     };
@@ -14281,6 +14323,7 @@ fn verify_attempt(
         copy_miss: Default::default(),
         watch: Default::default(),
         found: Default::default(),
+        ct_probe: Default::default(),
     };
     let mut retry: Option<u32> = None;
     let mut bounded: Option<String> = None;

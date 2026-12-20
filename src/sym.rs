@@ -154,7 +154,7 @@ const DIS_ASKS: u8 = 2;
 const BRIEF_CONFLICTS: u64 = 2_000;
 
 /// Reason of the stop of a path that would make more than `Limits::max_depth` decisions.
-const DEPTH_LIMIT: &str = "branch depth limit";
+pub const DEPTH_LIMIT: &str = "branch depth limit";
 
 /// Conflicts the solver is given to show a goal without the compiler's model of the
 /// language, where ranges show it with the model (see `Ctx::check`).

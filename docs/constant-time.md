@@ -245,6 +245,11 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   not been established. The same rules apply to a library routine proved
   against its functional contract, unless its contract proof also
   establishes timing (see below).
+* A violation does not need a completed path.  Where the source's path is cut by the branch
+  depth limit (a function that branches on every bit of a secret has no path that ends within
+  any limit), the binary is still run on as far as the source went, its values not compared,
+  and a branch, address or operand that depends on secrets there is reported: such a function
+  is `CT-VIOLATION`, not `BOUNDED` with no completed path.
 * A function whose timing was not checked says so, and its claim is `"inconclusive"`:
   `[constant time not checked: no time left under --timeout]` for a function that was not
   started, and `[constant time not checked: time limit reached before any path was
