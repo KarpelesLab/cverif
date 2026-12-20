@@ -93,10 +93,12 @@ pub(super) struct Names {
     // of its own. Only an explicit impl contributes a method path.
     pub destructors: HashMap<super::TypeId, Option<String>>,
     pub types: super::types::Types,
-    modules: HashSet<String>,
+    // Module-level bindings are complete before we parse bodies. A block
+    // import changes block.imports without copying the crate's tables.
+    modules: Arc<HashSet<String>>,
     // Resolve aliases after all local declarations are known. An import
     // can itself name an alias, or refer to a dependency's extern name.
-    aliases: HashMap<String, Alias>,
+    aliases: Arc<HashMap<String, Alias>>,
     // Finalized after macro classification and glob expansion. Share the
     // index across body and block scopes, which have separate imports.
     aliases_by_module: Arc<HashMap<String, Vec<String>>>,
@@ -160,7 +162,7 @@ impl super::Parser<'_, '_> {
             return Err("unsupported Rust block glob or anonymous import".into());
         }
         let mut resolved = Vec::new();
-        for (key, alias) in items.aliases {
+        for (key, alias) in Arc::unwrap_or_clone(items.aliases) {
             let name = key.rsplit("::").next().unwrap();
             let root = alias.path.split("::").next().unwrap();
             if !matches!(root, "core" | "std" | "crate" | "self" | "super")
@@ -329,7 +331,9 @@ impl Names {
                         module: String::new(),
                         path: format!("@{name}"),
                     };
-                    if self.modules.contains(&key) || self.aliases.insert(key.clone(), alias).is_some() {
+                    if self.modules.contains(&key)
+                        || Arc::make_mut(&mut self.aliases).insert(key.clone(), alias).is_some()
+                    {
                         return Err(format!("ambiguous extern crate '{key}'"));
                     }
                 }
@@ -649,7 +653,7 @@ impl Names {
     }
 
     pub(super) fn add_module(&mut self, path: &str) -> Result<()> {
-        if self.aliases.contains_key(path) || !self.modules.insert(path.into()) {
+        if self.aliases.contains_key(path) || !Arc::make_mut(&mut self.modules).insert(path.into()) {
             return Err(format!("ambiguous Rust module '{path}'"));
         }
         Ok(())
@@ -824,7 +828,7 @@ impl Names {
             module: module.to_owned(),
             path,
         };
-        if self.modules.contains(&key) || self.aliases.insert(key.clone(), alias).is_some() {
+        if self.modules.contains(&key) || Arc::make_mut(&mut self.aliases).insert(key.clone(), alias).is_some() {
             return Err(format!("ambiguous Rust import '{key}'"));
         }
         Ok(())

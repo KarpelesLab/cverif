@@ -202,7 +202,7 @@ impl Names {
                 .insert(name.into(), binding);
         }
         for key in macro_only {
-            self.aliases.remove(&key);
+            Arc::make_mut(&mut self.aliases).remove(&key);
             globs.named.remove(&key);
         }
         for alias in deferred.values().flatten() {
@@ -244,7 +244,7 @@ impl Names {
                     .is_some_and(|visible| visible.contains(module))
             };
             if !ordinary(&alias.source) && !(alias.source == module && sources.iter().any(|(src, _)| ordinary(src))) {
-                self.aliases.remove(&alias.key);
+                Arc::make_mut(&mut self.aliases).remove(&alias.key);
                 return Ok(());
             }
         }

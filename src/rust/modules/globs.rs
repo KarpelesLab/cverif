@@ -367,13 +367,13 @@ impl Names {
                         module: String::new(),
                         path,
                     };
-                    self.aliases.insert(join(&module, &name), alias);
+                    Arc::make_mut(&mut self.aliases).insert(join(&module, &name), alias);
                     globs.members.entry(module.clone()).or_default().insert(name, scope);
                 }
             }
         }
         let aliases = Arc::make_mut(&mut self.aliases_by_module);
-        for (key, alias) in &self.aliases {
+        for (key, alias) in self.aliases.iter() {
             // For a glob, alias.module is the base for resolving its
             // target. Only the key identifies the importing scope.
             let (module, name) = key.rsplit_once("::").unwrap_or(("", key));

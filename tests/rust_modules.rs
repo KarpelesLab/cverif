@@ -630,6 +630,15 @@ fn block_imports_resolve_at_definition_and_do_not_leak() {
         verify(&p, &image, &Default::default()).funcs.remove(0).status
     };
     assert_eq!(check(source), Status::Proved);
+    // A block import can shadow a module import. Both qualified
+    // references still have to follow the module alias.
+    let alias = source.replace(
+        "fn transform(x:u32)->u32 { x ^ 5 }",
+        "fn outer(x:u32)->u32 { x ^ 5 } use self::outer as transform;",
+    );
+    for qualified in ["self::transform(x)", "crate::transform(x)"] {
+        assert_eq!(check(&alias.replace(qualified, "outer(x)")), Status::Proved);
+    }
     for (a, b) in [
         ("other as transform", "transform"),
         ("|| transform(x)", "|| self::transform(x)"),
