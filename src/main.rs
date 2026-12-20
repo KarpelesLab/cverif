@@ -130,7 +130,8 @@ OPTIONS:
                            as far as it can: fewer functions verified at once as memory
                            runs short, and a function that needs more than is left given up
                            (BOUNDED, out of memory). Default on Linux: the limit of the
-                           control group or of ulimit -v / -d, if any; 0: none
+                           control group or of ulimit -v / -d, if any. Parallel proofs
+                           target 8 GiB. Set 0 to disable both limits.
     --no-modular           Follow every callee on both sides instead of comparing calls to
                            functions that are verified on their own as calls
     --no-merge             Never explore with small conditional regions merged into
@@ -1939,6 +1940,9 @@ fn main() -> ExitCode {
     if let Some((bytes, from)) = limit.filter(|l| l.0 != 0) {
         cverif::mem::set_limit(bytes);
         let _ = MEMORY_LIMIT_FROM.set(from);
+    }
+    if args.memory_limit != Some(0) {
+        cverif::mem::set_parallel_budget(usize::try_from(8u64 << 30).unwrap_or(usize::MAX));
     }
     let worker = cverif::verify::main_thread()
         .spawn(move || run(args))

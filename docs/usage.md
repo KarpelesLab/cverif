@@ -589,8 +589,15 @@ The setting leaves C preprocessor macros unchanged.
 
 ## Speed and limits
 
-Functions are verified independently and in parallel (`-j N`, default one per
-CPU). Each function has an effort budget, `--work-limit`, counted in work units
+Functions are verified independently and in parallel (`-j N`, by default up to
+one worker per CPU). The command targets 8 GiB for scheduling parallel proofs,
+even on a machine with a much higher memory limit. Before starting a job, the
+pool allows for another 384 MiB of growth per active worker, including the new
+one. One worker can always proceed. Running jobs can exceed the target, and
+reaching it never stops a proof. `--memory-limit 0` disables this scheduling
+target along with the process limit.
+
+Each function has an effort budget, `--work-limit`, counted in work units
 (terms built plus thousands of solver propagations) rather than seconds, so
 the same input gives the same statuses on a fast machine, a slow one and a
 loaded one. A function that exhausts it is reported `BOUNDED` with the paths
@@ -742,7 +749,8 @@ third of L):
   does not keep it and the summary counts it;
 - with the GNU C library, memory the allocator holds free is given back to the
   system when the resident memory is above ¾ L and well above what is
-  allocated.
+  allocated. The parallel scheduler also asks for unused pages back when
+  the process exceeds 4 GiB with over 1 GiB beyond its live allocations.
 
 What this does not promise is in [limits.md](limits.md#general) (the limit is
 not a guarantee: the reading of the sources cannot be given up, and only this

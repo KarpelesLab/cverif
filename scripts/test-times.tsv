@@ -696,6 +696,7 @@ lib	inputs::tests::raw_region_bounds	0.0
 lib	inputs::tests::wrong_marks_are_refused	0.0
 lib	library::tests::every_text_parses	0.2
 lib	library::tests::names_are_unique	0.0
+lib	mem::tests::worker_budget_leaves_room_for_growth_and_always_admits_one	0.0
 lib	ranges::tests::disjoint_from_an_object	0.0
 lib	ranges::tests::exhaustive_against_evaluation	0.6
 lib	ranges::tests::overlap_against_evaluation	3.1

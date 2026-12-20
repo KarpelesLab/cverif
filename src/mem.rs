@@ -553,6 +553,8 @@ pub fn test_terms_left() -> usize {
 
 /// The limit on the memory of the process (bytes; 0: none), see [`set_limit`].
 static LIMIT: AtomicUsize = AtomicUsize::new(0);
+/// A target for scheduling only. A proof already started may grow past it.
+static PARALLEL_BUDGET: AtomicUsize = AtomicUsize::new(0);
 /// The memory in use (see `used`) is above the mark at which nothing new starts.
 static OVER: AtomicBool = AtomicBool::new(false);
 /// Functions being verified, and other work that takes memory (see [`admit`]).
@@ -618,6 +620,38 @@ pub fn set_limit(bytes: usize) {
         OVER.store(false, Relaxed);
         return;
     }
+    start_watch();
+}
+
+/// Set a soft memory budget for parallel verification (0 disables it).
+/// Unlike [`set_limit`], this never asks a worker to abandon a proof. Keep
+/// enough headroom for the active workers to grow before the next job
+/// finishes, even on hosts with very large or unlimited memory.
+pub fn set_parallel_budget(bytes: usize) {
+    PARALLEL_BUDGET.store(bytes, Relaxed);
+    if bytes != 0 {
+        start_watch();
+    }
+}
+
+// A large proof can add several hundred MiB while its peers are still
+// running. This is an allowance for growth, not a per-function limit.
+const PROOF_GROWTH: usize = 384 << 20;
+
+fn capacity(budget: usize, used: usize) -> usize {
+    if budget == 0 {
+        usize::MAX
+    } else {
+        (budget.saturating_sub(used) / PROOF_GROWTH).max(1)
+    }
+}
+
+/// Called under the worker pool lock before a job starts its clock.
+pub(crate) fn parallel_capacity() -> usize {
+    capacity(PARALLEL_BUDGET.load(Relaxed), USED.load(Relaxed).max(live_bytes()))
+}
+
+fn start_watch() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         let watch = std::thread::Builder::new()
@@ -669,10 +703,15 @@ fn watch_limit() {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(WATCH_MS));
         let limit = LIMIT.load(Relaxed);
-        if limit == 0 {
+        let budget = PARALLEL_BUDGET.load(Relaxed);
+        if limit == 0 && budget == 0 {
             continue;
         }
-        let (gate, high) = marks(limit);
+        let (gate, high) = if limit == 0 {
+            (usize::MAX, usize::MAX)
+        } else {
+            marks(limit)
+        };
         let live = live_bytes();
         let mut used = in_use();
         // (Free memory the allocator holds is no reason to hold work back, or to give a
@@ -680,11 +719,16 @@ fn watch_limit() {
         // (Not too often between the marks; above the second, before every request.)
         let now = now_ms();
         let apart = if used > high { ASK_MS / 2 } else { 500 };
-        if used > gate && used - live > limit / 32 && now.saturating_sub(trimmed) >= apart && os::trim() {
+        let pressure = used > gate && used.saturating_sub(live) > limit / 32;
+        let idle_pages = budget != 0 && used > budget / 2 && used.saturating_sub(live) > budget / 8;
+        if (pressure || idle_pages) && now.saturating_sub(trimmed) >= apart && os::trim() {
             trimmed = now_ms();
             used = in_use();
         }
         USED.store(used, Relaxed);
+        if limit == 0 {
+            continue;
+        }
         PEAK_USED.fetch_max(used, Relaxed);
         OVER.store(used > gate, Relaxed);
         // (One at a time: the next once the one asked has answered, or is over.)
@@ -1064,6 +1108,17 @@ fn say(size: usize) {
 #[cfg(test)]
 mod tests {
     use super::STOPPED;
+
+    #[test]
+    fn worker_budget_leaves_room_for_growth_and_always_admits_one() {
+        use super::{PROOF_GROWTH, capacity};
+        let budget = 5 * PROOF_GROWTH;
+        assert_eq!(capacity(0, budget), usize::MAX);
+        assert_eq!(capacity(budget, 0), 5);
+        assert_eq!(capacity(budget, PROOF_GROWTH + 1), 3);
+        assert_eq!(capacity(budget, budget), 1);
+        assert_eq!(capacity(budget, usize::MAX), 1);
+    }
 
     #[test]
     fn the_words_say_the_result_is_of_the_run() {

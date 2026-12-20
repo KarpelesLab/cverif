@@ -19,7 +19,11 @@ types, calling conventions, overflow assumptions and source constructs.
   are held once for all the units and readings that have the same ones, so units
   built with other macros or other headers share less. The units are read on up to
   eight threads, each with one unit's tokens (a hundred megabytes or more for such
-  headers) while it works. During the verification each thread (`-j`) holds what the
+  headers) while it works. When planning checks under alternative compiler
+  settings, callers share the text of the declarations they depend on.
+  The 8 GiB scheduling target affects how many proofs start together. It
+  cannot bound the size of the sources, a single proof or the growth of jobs
+  already running. During verification each thread (`-j`) holds what the
   function it verifies needs, up to the cap on terms (see
   [Speed and limits](usage.md#speed-and-limits), which also says what a run out of
   memory does).

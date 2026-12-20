@@ -388,6 +388,7 @@ impl Spare {
             match work {
                 Work::Check(job) => self.check(job),
                 Work::Other(i) => {
+                    let _permit = Permit::acquire(self.cap);
                     let _job = start_job();
                     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| other(i)));
                     self.put(done.err());
@@ -18716,7 +18717,7 @@ static FREED: std::sync::Condvar = std::sync::Condvar::new();
 impl Permit {
     fn acquire(cap: usize) -> Permit {
         let mut n = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        while *n >= cap {
+        while *n >= cap.min(crate::mem::parallel_capacity()) {
             n = FREED.wait(n).unwrap_or_else(|e| e.into_inner());
         }
         *n += 1;
@@ -18770,9 +18771,14 @@ fn run_jobs_with_state<I: Sync, S, R: Send>(
                     .spawn_scoped(s, || {
                         let mut state = None;
                         loop {
+                            // A worker waiting for memory must not take a high-priority
+                            // item out of the queue and leave it waiting behind later jobs.
+                            if next.load(Ordering::Relaxed) >= items.len() {
+                                break;
+                            }
+                            let permit = permits.then(|| Permit::acquire(cap));
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(item) = items.get(i) else { break };
-                            let permit = permits.then(|| Permit::acquire(cap));
                             let job = start_job();
                             let r = work(state.get_or_insert_with(&init), item);
                             drop(job);
