@@ -68,6 +68,8 @@ pub enum Item {
     Data(u8, Val),
     /// Alignment to a multiple of so many bytes.
     Align(u32),
+    /// Alignment with an explicit zero fill.
+    AlignZero(u32),
     /// `.pool` / `.ltorg`: literals may be placed here.
     Pool,
     /// `.section` and the like: what follows need not be adjacent to what precedes.
@@ -2203,7 +2205,11 @@ fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
                         if bytes == 0 || bytes > 4096 || !bytes.is_power_of_two() {
                             return Err(fail("alignment".into()));
                         }
-                        push(Item::Align(bytes));
+                        push(if a.len() > 1 {
+                            Item::AlignZero(bytes)
+                        } else {
+                            Item::Align(bytes)
+                        });
                     }
                     "pool" | "ltorg" => push(Item::Pool),
                     "section" | "text" | "data" | "bss" | "pushsection" | "popsection" | "previous" | "org" => {
@@ -2585,7 +2591,7 @@ pub(crate) fn compare_in_section(
         Ok(insn)
     };
     // Padding up to a multiple of `n`: zeros or no-operations.
-    let pad = |pc: &mut u32, n: u32, m: &mut Matched| -> Result<(), Fail> {
+    let pad = |pc: &mut u32, n: u32, zero_only: bool, m: &mut Matched| -> Result<(), Fail> {
         let from = *pc;
         while !(*pc).is_multiple_of(n) {
             if *pc & 1 == 1 {
@@ -2596,7 +2602,15 @@ pub(crate) fn compare_in_section(
                 continue;
             }
             let b = read(*pc, 2)?;
-            if !matches!(u16::from_le_bytes([b[0], b[1]]), 0 | 0xbf00 | 0x46c0) {
+            let hw = u16::from_le_bytes([b[0], b[1]]);
+            // GNU as can mix narrow and wide Thumb NOPs (#229). Never
+            // consume a halfword past the alignment boundary or accept
+            // another hint (yield, wfi, ...) with the same first half.
+            if !zero_only && hw == 0xf3af && n - *pc % n >= 4 && matches!(instruction(*pc, false)?.op, Op::Nop) {
+                *pc += 4;
+                continue;
+            }
+            if hw != 0 && (zero_only || !matches!(hw, 0xbf00 | 0x46c0)) {
                 return Err(Fail::Differs(format!(
                     "the binary has something other than padding at {:#x}, where the source aligns",
                     *pc
@@ -2620,7 +2634,7 @@ pub(crate) fn compare_in_section(
                 if !own && !others.contains(&a) {
                     return Ok(());
                 }
-                pad(pc, 4, m)?;
+                pad(pc, 4, false, m)?;
                 if !own {
                     m.ranges.push((a, a + 4));
                 }
@@ -2638,9 +2652,9 @@ pub(crate) fn compare_in_section(
                     at(l)
                 )));
             }
-            Item::Align(n) => {
+            Item::Align(n) | Item::AlignZero(n) => {
                 pool(&mut pc, &literals, &[], &mut m)?;
-                pad(&mut pc, *n, &mut m)?
+                pad(&mut pc, *n, matches!(l.item, Item::AlignZero(_)), &mut m)?
             }
             Item::Pool => {
                 pool(&mut pc, &literals, pending, &mut m)?;

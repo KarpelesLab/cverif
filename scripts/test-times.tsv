@@ -92,6 +92,7 @@ asm_src	rotated_extends_compare_the_rotation	0.0
 asm_src	rotated_extends_match_gnu_as	0.1
 asm_src	routines_made_by_macros	0.2
 asm_src	the_location_counter	0.6
+asm_src	thumb_alignment_accepts_only_complete_nops	0.0
 asm_src	what_the_front_end_does_not_know_is_unsupported	0.0
 bindiff	binary_patch	0.2
 bindiff	command_line	0.4

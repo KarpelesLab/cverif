@@ -11215,7 +11215,7 @@ fn assembly_layout<'a>(
                         alignment = 1;
                     }
                 }
-                Item::Align(n) => alignment = alignment.max(*n),
+                Item::Align(n) | Item::AlignZero(n) => alignment = alignment.max(*n),
                 _ => {
                     alias = false;
                     alignment = 1;

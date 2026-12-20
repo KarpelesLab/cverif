@@ -1653,6 +1653,45 @@ fn a_weak_definition_gives_way_to_the_global_one() {
     each(&image, b, g, false, "the weak definition's code");
 }
 
+/// Three halfwords of padding before a literal in a naked function
+/// (#229). The literal starts with the second half of a wide NOP.
+#[test]
+fn thumb_alignment_accepts_only_complete_nops() {
+    let compare = |directive: &str, padding: [u16; 3], literal: u16| {
+        let source = format!(
+            r#"__attribute__((naked)) void dispatch(void) {{
+                __asm__ volatile(".syntax unified\n bx lr\n {directive}\n .word 0x12348000\n");
+            }}"#
+        );
+        let [a, b, c] = padding;
+        let code: Vec<_> = [0x4770, a, b, c, literal, 0x1234]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut image = Image::from_raw(&code, 0x8000, "8000 0000000c T dispatch\n").unwrap();
+        image.profile = image.profile.declared(Some("cortex-m33"), None).unwrap();
+        let prog = cverif::c::parse_text("dispatch.c", &source, &cverif::c::Options::for_image(&image)).unwrap();
+        let r = verify(&prog, &image, &Options::default());
+        assert_eq!(r.funcs.len(), 1);
+        assert!(r.funcs[0].assembly);
+        r.funcs.into_iter().next().unwrap().status
+    };
+    let mixed = [0xbf00, 0xf3af, 0x8000];
+    for directive in [".align 3", ".balign 8", ".p2align 3"] {
+        assert_eq!(compare(directive, mixed, 0x8000), Status::Proved);
+        for bad in [
+            [0xbf00, 0xf3af, 0x8003],
+            [0xf3af, 0x8000, 0xf3af],
+            [0x2001, 0xf3af, 0x8000],
+        ] {
+            assert!(matches!(compare(directive, bad, 0x8000), Status::Mismatch(_)));
+        }
+        assert!(matches!(compare(directive, mixed, 0x8001), Status::Mismatch(_)));
+    }
+    assert_eq!(compare(".p2align 3,0", [0; 3], 0x8000), Status::Proved);
+    assert!(matches!(compare(".p2align 3,0", mixed, 0x8000), Status::Mismatch(_)));
+}
+
 #[test]
 fn naked_c_copies_include_changed_instructions() {
     let source = r#"__attribute__((naked)) unsigned answer(void) {
