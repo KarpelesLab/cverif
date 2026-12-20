@@ -424,6 +424,9 @@ float	hard_float_mutants_are_rejected_clang	408.6
 float	hard_float_mutants_are_rejected_gcc	1161.7
 float	hardfp_corpus_soft_float	229.7
 float	nan_mutants_are_rejected_soft_float	44.4
+float	reciprocal_math_explains_only_matching_products	0.5
+float	reciprocal_math_in_scale_loop	4.3
+float	reciprocal_math_uses_the_defining_unit	0.1
 float	signalling_nan_assumption	14.0
 float	signalling_nan_assumption_leaves_integer_code_alone	0.8
 float	which_nan_is_left_open	113.4

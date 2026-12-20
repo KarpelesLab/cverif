@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 902;
+const FORMAT: u32 = 903;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -641,12 +641,12 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
             .collect::<Vec<_>>(),
     );
     // The compiler each unit is read as built by, and whether its results name it as an
-    // assumption.
+    // assumption. Also the options that can explain a rounded reciprocal (#232).
     d.debug(
         &prog
             .unit_gcc_facts
             .iter()
-            .map(|f| (f.compiler, f.compiler_by, f.compiler_assumed))
+            .map(|f| (f.compiler, f.compiler_by, f.compiler_assumed, f.reciprocal_math))
             .collect::<Vec<_>>(),
     );
     // Explicit wrapping operations and plain Rust arithmetic can have the

@@ -3336,6 +3336,44 @@ fn same_unaliased_loads(ctx: &mut Ctx, c: T, b: T) -> bool {
     ctx.implied_briefly(required)
 }
 
+const ROUNDED_RECIPROCAL: &str = "the binary multiplies by a rounded reciprocal";
+
+/// The strict comparison found a difference. Does the binary compute the
+/// very product allowed by the options of the unit that evaluated this division?
+/// Recognise only identical terms, never agreement on just the counterexample.
+fn reciprocal_difference(ctx: &mut Ctx, source: T, binary: T) -> Option<&'static str> {
+    use crate::fp;
+    let &mode = ctx.quotients.get(&source)?;
+    if mode == crate::c::ReciprocalMath::Off {
+        return None;
+    }
+    let tm = &mut ctx.tm;
+    let (quotient, negative) = fp::unsigned(tm, source);
+    let crate::term::Node::Fp(fp::FpOp::Div, a, b) = *tm.node(quotient) else {
+        return None;
+    };
+    let w = tm.width(a);
+    let fmt = fp::Fmt::of(w);
+    let one = tm.konst(w, fmt.one() | if negative { fmt.sign_bit() } else { 0 });
+    let inverse = fp::fdiv(tm, one, b);
+    if fp::fmul(tm, a, inverse) == binary {
+        return Some("-freciprocal-math");
+    }
+    // GCC can also hoist y * (1 / b) out of a loop computing (x * y) / b.
+    if mode == crate::c::ReciprocalMath::Reassociate
+        && let Some((unsigned, (x, y))) = fp::as_product(tm, a)
+        && unsigned == a
+    {
+        for (x, y) in [(x, y), (y, x)] {
+            let scale = fp::fmul(tm, y, inverse);
+            if fp::fmul(tm, x, scale) == binary {
+                return Some("-freciprocal-math and -fassociative-math");
+            }
+        }
+    }
+    None
+}
+
 /// Prove that the source's value `c` and the binary's `b` are the same.  For a value of a
 /// C floating-point type (`float`) they are when the bits are the same or both are NaN.
 /// After entering Rust, compare the results of the shared arithmetic model bit for bit.
@@ -3421,6 +3459,11 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
             if float && ctx.tm.eval(e, &env, &mut memo) != 0 {
                 // Never report what the relaxed equality accepts (a different NaN).
                 return Err(Stop::Inconclusive(format!("{what}: counterexample not confirmed")));
+            }
+            if float && let Some(options) = reciprocal_difference(ctx, c, b) {
+                return Err(Stop::Inconclusive(format!(
+                    "{ROUNDED_RECIPROCAL} ({what}) as allowed by {options} (implied by -ffast-math)"
+                )));
             }
             // The address the source gives a function or object the binary does not contain.
             // A value in that range may also be a coincidence of the model (a value returned by
@@ -14490,7 +14533,13 @@ fn verify_attempt(
         if crate::workprof::enabled() {
             marks.push((format!("d{depth}:{}:{}", out.report.paths, explored), ctx.work()));
         }
-        if !depth_hit {
+        // A confirmed rounding difference cannot be settled by unwinding
+        // further. Finish this round so another path can still show a mismatch.
+        if !depth_hit
+            || inconclusive
+                .as_deref()
+                .is_some_and(|why| why.starts_with(ROUNDED_RECIPROCAL))
+        {
             break;
         }
         // A loop whose trip count depends on the input: try a proof by induction once the

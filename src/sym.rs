@@ -613,6 +613,9 @@ pub struct Ctx {
     /// the value, without its sign, and operands whose rounded product it is (see
     /// `c::exec::CExec::note_product`).
     pub(crate) products: FxHashMap<T, (T, T)>,
+    /// Each floating quotient on the current path and the strictest options
+    /// of the units that computed it. For explaining a difference only.
+    pub(crate) quotients: FxHashMap<T, crate::c::ReciprocalMath>,
     /// The sums, differences and fused multiply-adds the machine code computed, on any path
     /// so far: what the choice at a contraction point is made from (`contract_point`).
     pub(crate) machine_sums: FxHashSet<T>,
@@ -814,6 +817,7 @@ impl Ctx {
             contract_guessed: false,
             compiler_assumed: None,
             products: Default::default(),
+            quotients: Default::default(),
             machine_sums: Default::default(),
             contract_trail: Vec::new(),
             contract_choices: HashMap::new(),
@@ -1108,6 +1112,7 @@ impl Ctx {
         self.order_trail.clear();
         self.contract_trail.clear();
         self.products.clear();
+        self.quotients.clear();
         self.order_scope = 0;
         self.free.clear();
         self.goals_at = None;

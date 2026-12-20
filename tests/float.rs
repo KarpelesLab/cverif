@@ -440,7 +440,9 @@ impl Toolchain {
         }
         let src = corpus("float.c");
         for level in ["-O2", "-Os"] {
-            let r = check_obj(&self.compile(&src, level, &["-ffast-math"]), &src);
+            // Strip the options even on toolchains that enable -g by default.
+            // Without evidence for reciprocal math, f_tenth remains a mismatch.
+            let r = check_obj(&self.compile(&src, level, &["-g0", "-ffast-math"]), &src);
             let ctx = format!("float.c {} {level} -ffast-math", self.name);
             for name in ["f_isnan", "f_tenth", "f_not_lt", "f_abs", "f_ordered"] {
                 let f = r.funcs.iter().find(|f| f.name == name).unwrap();
@@ -506,6 +508,147 @@ fn float_mutants_are_rejected_clang() {
     for t in [CLANG_M0PLUS_ROPI, CLANG_M3_RWPI, CLANG_M35P_RWPI] {
         t.expect_mutants_rejected();
     }
+}
+
+/// A division with a rounded reciprocal can differ by one ulp or overflow.
+/// Only explain the particular result permitted by the defining unit's flags.
+#[test]
+fn reciprocal_math_explains_only_matching_products() {
+    if !GCC_M4F.available() {
+        return;
+    }
+    let src = tmp("reciprocal.c");
+    // Force both products, independently of which ones this GCC optimises.
+    // A separate mutation changes a factor. Its division must still differ.
+    let source = r#"
+float direct(float x, float b) { return x / b; }
+void grouped(float *p, float x, float y, float b) { *p = (x * y) / b; }
+float changed(float x, float b) { return x / b; }
+float exact(float x, float b) { return x / b; }
+"#;
+    let emitted = r#"
+float direct(float x, float b) { return x * (1.0f / b); }
+void grouped(float *p, float x, float y, float b) { *p = x * (y * (1.0f / b)); }
+float changed(float x, float b) { return (x + 1.0f) * (1.0f / b); }
+float exact(float x, float b) { return x / b; }
+"#;
+    std::fs::write(&src, emitted).unwrap();
+    let fast = GCC_M4F.compile(&src, "-O0", &["-g", "-ffast-math"]);
+    let strict = GCC_M4F.compile(&src, "-O2", &["-g", "-fno-fast-math"]);
+    let bare = GCC_M4F.compile(&src, "-O2", &["-g0"]);
+    std::fs::write(&src, source).unwrap();
+    let check = |obj: &Path, command: &[&str], direct: bool, grouped: bool| {
+        let image = Image::from_elf(&minilib::read(obj)).unwrap();
+        let mut copts = cverif::c::Options::for_image(&image);
+        if !command.is_empty() {
+            let mut unit = cverif::c::UnitOptions::default();
+            unit.command_line = Some(command.iter().map(|arg| arg.to_string()).collect());
+            copts.per_file.push((src.clone(), unit));
+        }
+        let prog = cverif::c::parse_files(std::slice::from_ref(&src), &copts).unwrap();
+        let r = verify(&prog, &image, &Options::default());
+        let status = |name| &r.funcs.iter().find(|f| f.name == name).unwrap().status;
+        let check_product = |name, allowed| {
+            let ok = if allowed {
+                matches!(status(name), Status::Inconclusive(why)
+                    if why.contains("-freciprocal-math") && why.contains("rounded reciprocal")
+                    && (name != "grouped" || why.contains("-fassociative-math")))
+            } else {
+                matches!(status(name), Status::Mismatch(_))
+            };
+            assert!(ok, "{obj:?} {command:?}: {name} {:?}", status(name));
+        };
+        check_product("direct", direct);
+        check_product("grouped", grouped);
+        assert!(matches!(status("changed"), Status::Mismatch(_)), "{}", describe(&r));
+        assert_eq!(*status("exact"), Status::Proved);
+    };
+    check(&fast, &[], true, true);
+    check(&strict, &["-ffast-math"], false, false);
+    check(&bare, &[], false, false);
+    check(&bare, &["-freciprocal-math"], true, false);
+    check(&bare, &["-Ofast"], true, true);
+    check(&bare, &["-Ofast", "-O2"], false, false);
+    check(&bare, &["-fno-reciprocal-math", "-Ofast"], false, false);
+    check(&bare, &["-funsafe-math-optimizations"], true, true);
+    check(&bare, &["-ffast-math", "-fno-unsafe-math-optimizations"], false, false);
+    check(&bare, &["-ffast-math", "-fno-reciprocal-math"], false, false);
+    check(&bare, &["-ffast-math", "-fno-associative-math"], true, false);
+}
+
+/// The prototype is in the caller's unit, the division in the callee's.
+/// Both divisions in mixed() make the same term, with two sets of options.
+#[test]
+fn reciprocal_math_uses_the_defining_unit() {
+    if !GCC_M4F.available() {
+        return;
+    }
+    let caller = tmp("reciprocal-caller.c");
+    let callee = tmp("reciprocal-callee.c");
+    let emitted = r#"
+float single(float x, float b) { return x * (1.0f / b); }
+float mixed(float x, float b) { return x * (1.0f / b); }
+"#;
+    std::fs::write(&caller, emitted).unwrap();
+    let obj = GCC_M4F.compile(&caller, "-O2", &["-g0"]);
+    std::fs::write(&callee, "float quotient(float x, float b) { return x / b; }").unwrap();
+    std::fs::write(
+        &caller,
+        r#"
+float quotient(float x, float b);
+float single(float x, float b) { return quotient(x, b); }
+float mixed(float x, float b) { float r = x / b; quotient(x, b); return r; }
+"#,
+    )
+    .unwrap();
+    let image = Image::from_elf(&minilib::read(&obj)).unwrap();
+    for fast in [&caller, &callee] {
+        let mut opts = cverif::c::Options::for_image(&image);
+        let mut unit = cverif::c::UnitOptions::default();
+        unit.command_line = Some(vec!["-ffast-math".into()]);
+        opts.per_file.push((fast.clone(), unit));
+        let prog = cverif::c::parse_files(&[caller.clone(), callee.clone()], &opts).unwrap();
+        let r = verify(&prog, &image, &Options::default());
+        let status = |name| &r.funcs.iter().find(|f| f.name == name).unwrap().status;
+        assert!(matches!(status("mixed"), Status::Mismatch(_)), "{}", describe(&r));
+        if fast == &caller {
+            assert!(matches!(status("single"), Status::Mismatch(_)), "{}", describe(&r));
+        } else {
+            assert!(
+                matches!(status("single"), Status::Inconclusive(w) if w.contains("reciprocal")),
+                "{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
+/// #232. GCC hoists the double-precision division on Cortex-M33 and may
+/// combine the invariant factors. The first differing store must identify it.
+#[test]
+fn reciprocal_math_in_scale_loop() {
+    if !GCC_M33.available() {
+        return;
+    }
+    let src = tmp("reciprocal-loop.c");
+    std::fs::write(
+        &src,
+        r#"
+void scale(double *p, const double *a, int n, double sum) {
+    for (int i = 0; i < n; ++i)
+        p[i] = (a[i] * (double)n) / sum;
+}
+"#,
+    )
+    .unwrap();
+    let r = check_obj(&GCC_M33.compile(&src, "-O2", &["-g", "-ffast-math"]), &src);
+    let f = r.funcs.iter().find(|f| f.name == "scale").unwrap();
+    assert!(
+        matches!(&f.status, Status::Inconclusive(why)
+            if why.contains("-freciprocal-math") && why.contains("memory at return")),
+        "{}",
+        describe(&r)
+    );
 }
 
 #[test]

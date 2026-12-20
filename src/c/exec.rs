@@ -10616,13 +10616,41 @@ impl<'a> CExec<'a> {
         }
     }
 
+    fn reciprocal_math(&self) -> Option<crate::c::ReciprocalMath> {
+        let p = self.prog();
+        let fid = self.frames.last()?.func;
+        if p.rust.contains_key(&fid) {
+            return None;
+        }
+        let fid = fid as usize;
+        let unit = p
+            .func_def_unit
+            .get(fid)
+            .copied()
+            .flatten()
+            .or_else(|| p.func_unit.get(fid).copied())?;
+        Some(p.unit_gcc_facts.get(unit as usize)?.reciprocal_math)
+    }
+
     fn float_binop(&mut self, ctx: &mut Ctx, e: &Expr, op: BinOp, a: T, b: T) -> R<T> {
         use crate::fp;
         let r = match op {
             BinOp::Add => Some(fp::fadd(&mut ctx.tm, a, b)),
             BinOp::Sub => Some(fp::fsub(&mut ctx.tm, a, b)),
             BinOp::Mul => Some(fp::fmul(&mut ctx.tm, a, b)),
-            BinOp::Div => Some(fp::fdiv(&mut ctx.tm, a, b)),
+            BinOp::Div => {
+                let q = fp::fdiv(&mut ctx.tm, a, b);
+                if ctx.tm.as_const(q).is_none() {
+                    // Identical terms can come from different units on this path.
+                    // A relaxed division cannot speak for a stricter one.
+                    let mode = self.reciprocal_math().unwrap_or_default();
+                    ctx.quotients
+                        .entry(q)
+                        .and_modify(|m| *m = (*m).min(mode))
+                        .or_insert(mode);
+                }
+                Some(q)
+            }
             _ => None,
         };
         if let Some(r) = r {

@@ -19,6 +19,16 @@ proof therefore never relies on reassociation, on a reciprocal, or on any other
 arithmetic before it is reported. Converting an out-of-range value to an
 integer is undefined behaviour.
 
+A unit compiled with `-freciprocal-math` can replace `a / b` with
+`a * (1 / b)`. Rounding the reciprocal can change the result or overflow.
+If the strict comparison fails and the binary computes this product,
+cverif reports `INCONCLUSIVE` and names the option. With
+`-fassociative-math` as well, it also recognises `x * (y * (1 / b))` for
+`(x * y) / b`. Both options follow from `-ffast-math`. The defining unit's
+debug record takes precedence over its compilation database entry and
+`--options`. These checks apply to a quotient returned or stored as a
+floating-point value. They never establish a proof.
+
 The verifier can check the linked code of `__aeabi_i2f`, `__aeabi_ui2f`,
 `__aeabi_i2d`, `__aeabi_ui2d`, `__aeabi_l2f`, `__aeabi_ul2f`,
 `__aeabi_l2d`, `__aeabi_ul2d` and their libgcc aliases. A 32-bit integer

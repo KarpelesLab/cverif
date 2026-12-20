@@ -538,6 +538,43 @@ pub(crate) enum FactSource {
     CommandLine,
 }
 
+/// Replacing `a / b` by `a * (1 / b)` needs reciprocal math. Exchanging
+/// the order of the factors in `(x * y) * (1 / b)` also needs associative math.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReciprocalMath {
+    #[default]
+    Off,
+    On,
+    Reassociate,
+}
+
+impl ReciprocalMath {
+    fn from_args<'a>(args: impl Iterator<Item = &'a str>) -> Self {
+        // -Ofast supplies defaults when it is the final optimisation level.
+        // An explicit math option overrides it even when given before it.
+        let (mut reciprocal, mut associative, mut fast) = (None, None, false);
+        for arg in args {
+            match arg {
+                "-ffast-math" | "-funsafe-math-optimizations" => (reciprocal, associative) = (Some(true), Some(true)),
+                "-fno-fast-math" | "-fno-unsafe-math-optimizations" => {
+                    (reciprocal, associative) = (Some(false), Some(false))
+                }
+                "-freciprocal-math" => reciprocal = Some(true),
+                "-fno-reciprocal-math" => reciprocal = Some(false),
+                "-fassociative-math" => associative = Some(true),
+                "-fno-associative-math" | "-fsigned-zeros" | "-ftrapping-math" => associative = Some(false),
+                _ if arg.starts_with("-O") => fast = arg == "-Ofast",
+                _ => {}
+            }
+        }
+        match (reciprocal.unwrap_or(fast), associative.unwrap_or(fast)) {
+            (false, _) => Self::Off,
+            (true, false) => Self::On,
+            (true, true) => Self::Reassociate,
+        }
+    }
+}
+
 /// GCC facts established by the unit's `DW_AT_producer` or `--compiler`.
 /// For strict aliasing a GCC driver in the unit's compilation command
 /// also suffices. A sole GCC in the image can supply a named assumption
@@ -552,6 +589,8 @@ pub(crate) struct GccFacts {
     pub aliasing: Option<FactSource>,
     /// Default contraction mode when the compiler and dialect are known (#154).
     pub default_contract: Option<FpContract>,
+    /// Explicit math options, used only to explain a difference (#232).
+    pub reciprocal_math: ReciprocalMath,
     /// The unit's compiler is clang, which contracts within an expression unless told
     /// otherwise (see `guessed_contract`).
     pub clang: bool,
@@ -705,6 +744,13 @@ fn gcc_facts(path: &Path, own: Option<&str>, unit: Option<&UnitOptions>, opts: &
     let unit_cl = unit.and_then(|u| u.command_line.as_deref());
     let mut facts = GccFacts::default();
     (facts.compiler, facts.compiler_by) = unit_compiler(own, opts);
+    // Only the defining unit's options count, never options shared by other units
+    // in the image. A recorded command takes precedence over supplied options.
+    if let Some(record) = own.filter(|p| p.contains(" -")) {
+        facts.reciprocal_math = ReciprocalMath::from_args(record.split_whitespace());
+    } else if let Some(args) = unit_cl.or(opts.command_line.as_deref()) {
+        facts.reciprocal_math = ReciprocalMath::from_args(args.iter().map(String::as_str));
+    }
     let file = path.display();
     // The compiler: the unit's own record, else `--compiler`.
     let recorded = own.map_or(target::Compiler::Unknown, target::producer_compiler);
@@ -814,6 +860,7 @@ fn own_options_only(mut facts: GccFacts, pp: &lex::Preprocessor, toks: &[lex::To
     if optimize_attribute(toks) || pp.function_options {
         facts.aliasing = None;
         facts.default_contract = None;
+        facts.reciprocal_math = ReciprocalMath::Off;
     }
     facts
 }
