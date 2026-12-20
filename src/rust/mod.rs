@@ -105,6 +105,7 @@ pub(crate) struct Assumptions {
     pub thin_variant_abi: bool,
     pub fixed_borrow_extent: bool,
     pub slice_disjoint: bool,
+    pub record_disjoint: bool,
     pub array_abi: bool,
     pub native_array_abi: bool,
     pub native_record_abi: bool,
@@ -614,7 +615,7 @@ fn signature(
                 tagged::signature_type(&mut args, prog, names, module, c_abi)?
             };
             spelling.t = &spelling.t[..spelling.t.len() - args.t.len()];
-            if let Some(mutable) = memory::slice_borrow(prog, names, module, ty, spelling) {
+            if let Some(mutable) = memory::input_borrow(prog, names, module, ty, spelling) {
                 borrows.push((params.len(), mutable));
             }
             ty
@@ -1332,7 +1333,7 @@ fn register_constructor(
 fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, method: bool, borrows: Vec<(usize, bool)>) {
     let c_abi = abi == Abi::C;
     if borrows.len() > 1 && borrows.iter().any(|&(_, mutable)| mutable) {
-        prog.rust_slice_borrows.insert(id, borrows);
+        prog.rust_input_borrows.insert(id, borrows);
     }
     let ty = &prog.funcs[id as usize].ty;
     let scalar = |&t: &TypeId| unwrap_transparent(prog, t);
@@ -1481,6 +1482,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
                 && (memory::slice_elem(prog, ty.ret).is_some() || tagged::slice_variant(prog, ty.ret).is_some()),
             fixed_borrow_extent: false,
             slice_disjoint: false,
+            record_disjoint: false,
             slice_variant_abi: !c_abi
                 && ty
                     .params

@@ -68,10 +68,11 @@ impl CExec<'_> {
         ctx.assume(nowrap)
     }
 
-    /// A direct mutable borrow of primitive elements is exclusive. A
-    /// disjoint pair may be adjacent and either empty range may start
-    /// anywhere inside the other one. Entry checks already bound each end.
-    pub(super) fn assume_slice_borrows(
+    /// An explicit mutable borrow is exclusive on entry. Check record
+    /// references of the same type separately from primitive slices.
+    /// For slices, entry checks already bound each end, and either empty
+    /// range may start anywhere inside the other one.
+    pub(super) fn assume_input_borrows(
         &mut self,
         ctx: &mut Ctx,
         locals: &[T],
@@ -79,15 +80,26 @@ impl CExec<'_> {
         borrows: &[(usize, bool)],
     ) -> R<()> {
         let mut spans: Vec<(T, T, T, bool)> = Vec::new();
+        let mut records = Vec::new();
         for &(index, mutable) in borrows {
-            let Some(stride) = params
-                .get(index)
-                .and_then(|&ty| crate::rust::slice_stride(self.prog(), ty))
-            else {
-                return Err(Stop::Unsupported("inconsistent Rust slice parameter".into()));
+            let Some(&ty) = params.get(index) else {
+                return Err(Stop::Unsupported("inconsistent Rust borrow parameter".into()));
             };
             let view = locals[index];
             let start = self.read(ctx, view, 4);
+            if let Some(size) = crate::rust::borrow_size(self.prog(), ty) {
+                for &(other_ty, other, exclusive) in &records {
+                    if ty == other_ty && size != 0 && (mutable || exclusive) {
+                        self.assume_disjoint(ctx, start, size, other, size)?;
+                        ctx.rust.record_disjoint = true;
+                    }
+                }
+                records.push((ty, start, mutable));
+                continue;
+            }
+            let Some(stride) = crate::rust::slice_stride(self.prog(), ty) else {
+                return Err(Stop::Unsupported("inconsistent Rust slice parameter".into()));
+            };
             let address = ctx.tm.add_const(view, 4);
             let len = self.read(ctx, address, 4);
             let end = offset(ctx, start, len, stride);

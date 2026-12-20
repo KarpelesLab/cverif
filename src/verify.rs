@@ -14627,6 +14627,9 @@ fn verify_attempt(
     if ctx.rust.slice_disjoint {
         out.report.assumes.push("External Rust primitive slice and str arguments have disjoint byte ranges when either is a mutable slice. Empty slices may share addresses".into());
     }
+    if ctx.rust.record_disjoint {
+        out.report.assumes.push("Explicit Rust references to the same nonempty aggregate or 128-bit integer type have disjoint byte ranges on entry when either is mutable".into());
+    }
     if ctx.rust.fixed_borrow_extent {
         out.report
             .assumes

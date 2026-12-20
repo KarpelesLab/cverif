@@ -5613,9 +5613,8 @@ pub struct CExec<'a> {
     pub volatile: Vec<VolAccess>,
     temps: u32,
     /// Structure objects accessed through references on this path, in Rust code: (address,
-    /// type).  A reference designates a valid object of its type, so two such objects are
-    /// one or apart, or one holds the other.  (Not in C: there the compilers draw nothing
-    /// from a dereference but what each pair of accesses says, see `Via`.)
+    /// type). Only used when type-based alias reasoning applies. Two views
+    /// of the same type can overlap, even at different addresses.
     claims: Vec<(T, TypeId)>,
     /// Structures dereferenced on this path by C code that stores to no memory (see
     /// `reads_only`): (address, type).
@@ -8779,15 +8778,12 @@ impl<'a> CExec<'a> {
                 // type is undefined (C11 6.3.2.3p7); compilers rely on it.
                 let align = p.align_of(e.ty).min(packed_bound(p, ptr).unwrap_or(u32::MAX));
                 typed_alignment(ctx, a, align);
-                // Two objects of the same structure type are the same object or do not overlap:
-                // a member access through `p->m` implies such an object at `p`.
-                // (Not through a `may_alias` structure type: such an access says nothing of
-                // the object it reaches.)
-                // In Rust, where a reference designates such an object.  In C the compilers
-                // draw nothing from the dereference itself: GCC and clang read `p->a` again
-                // after a store through `&q->b` whatever else the program reads through
-                // `q`.  What they assume is said of each pair of accesses, in `note_access`.
+                // A Rust raw pointer or shared borrow can view part of
+                // another value, including one of the same type. A record
+                // can also represent a wide integer or a fixed array.
+                // Keep the C read-only case below separate.
                 if let Type::Record(_) = p.ty(e.ty)
+                    && (!rust || self.aliasing() != Aliasing::Off)
                     && let Some(size) = p.size_of(e.ty).filter(|&s| s > 0)
                     && !self.claims.contains(&(a, e.ty))
                     && !p.aliases_all(e.ty)
@@ -8799,9 +8795,7 @@ impl<'a> CExec<'a> {
                     let gcc = here && !self.claims_outside_gcc;
                     let typeless = self.claims_typeless || self.typeless_units() == Some(true);
                     for &(other, ty) in self.claims.iter().filter(|_| rust) {
-                        if ty == e.ty {
-                            no_partial_overlap(ctx, a, other, size);
-                        } else if self.aliasing() == Aliasing::Compiler
+                        if self.aliasing() == Aliasing::Compiler
                             && (gcc || !strictest(STRICT_ISO_ALIASING))
                             && let Some(osize) = p.size_of(ty)
                             && !may_contain(p, ty, p.unqual(e.ty))
@@ -9658,7 +9652,12 @@ impl<'a> CExec<'a> {
                 self.note_rt_write(lv);
                 if let Type::Record(_) = p.ty(lv.ty) {
                     let size = p.size_of(lv.ty).unwrap_or(0);
-                    no_partial_overlap(ctx, addr, v, size);
+                    // Rust evaluates the entire RHS value before writing.
+                    // `copy_bytes` takes that snapshot, including where
+                    // the source and destination overlap by only a limb.
+                    if !self.rust_body() {
+                        no_partial_overlap(ctx, addr, v, size);
+                    }
                     self.deref_nonnull(ctx)?;
                     // Both accesses are to whole records. A pointer returned
                     // by a callee can designate a member of an exposed local,
@@ -14281,9 +14280,9 @@ impl<'a> CExec<'a> {
         }
         if self.frames.is_empty()
             && args.is_some()
-            && let Some(borrows) = p.rust_slice_borrows.get(&fid)
+            && let Some(borrows) = p.rust_input_borrows.get(&fid)
         {
-            self.assume_slice_borrows(ctx, &locals, &f.ty.params, borrows)?;
+            self.assume_input_borrows(ctx, &locals, &f.ty.params, borrows)?;
         }
         let mut va = None;
         if f.variadic_def && args.is_none() {

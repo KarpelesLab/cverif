@@ -950,9 +950,9 @@ pub struct Program {
     pub(crate) rust_instances: std::collections::BTreeMap<String, String>,
     /// Static objects with a Rust-mangled symbol (crate and module path).
     pub(crate) rust_statics: std::collections::BTreeSet<u32>,
-    /// Explicit primitive slice and str parameters by Rust function id.
+    /// Explicit Rust record references, primitive slices and str by function id.
     /// Parameter positions and mutability must survive type erasure.
-    pub(crate) rust_slice_borrows: std::collections::BTreeMap<u32, Vec<(usize, bool)>>,
+    pub(crate) rust_input_borrows: std::collections::BTreeMap<u32, Vec<(usize, bool)>>,
     /// Rust functions by id, with the assumptions their proofs need.
     pub(crate) rust: std::collections::BTreeMap<u32, crate::rust::Assumptions>,
     /// For each translation unit, the stack protector its options ask for: `Some(0)` none,

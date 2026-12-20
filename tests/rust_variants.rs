@@ -578,6 +578,37 @@ fn nested_struct_assignment_and_return_leave_padding_unobserved() {
 }
 
 #[test]
+fn exclusive_record_borrows_apply_only_to_explicit_inputs() {
+    let zero = &[0, 0x20, 0x70, 0x47];
+    let src = "#[no_mangle] pub fn f(a:&mut u128,b:&u128)->bool {
+        core::ptr::from_mut(a).addr().wrapping_sub(core::ptr::from_ref(b).addr()) == 8
+    }";
+    for src in [
+        src.to_owned(),
+        src.replace("a:&mut u128,b:&u128", "a:&u128,b:&mut u128")
+            .replace("from_mut(a)", "from_ref(a)")
+            .replace("from_ref(b)", "from_mut(b)"),
+        src.replace("u128", "[u32;4]"),
+    ] {
+        let f = report(&src, zero);
+        assert_eq!(f.status, Status::Proved, "{src}: {f:?}");
+        assert!(f.assumes.iter().any(|s| s.contains("disjoint byte ranges")), "{f:?}");
+    }
+    for changed in [
+        src.replace("&mut u128", "&u128").replace("from_mut", "from_ref"),
+        src.replace("b:&u128", "b:*const u128")
+            .replace("core::ptr::from_ref(b)", "b"),
+        src.replace("== 8", "== 16"),
+        src.replace("&mut u128", "&u128")
+            .replace("from_mut", "from_ref")
+            .replace("b:&u128", "b:&u128,c:&mut u128"),
+    ] {
+        let f = report(&changed, zero);
+        assert!(matches!(f.status, Status::Mismatch(_)), "{changed}: {f:?}");
+    }
+}
+
+#[test]
 fn enum_payloads_cannot_hide_a_destructor() {
     for repr in ["", "#[repr(u8)]"] {
         let src = format!(

@@ -3150,6 +3150,72 @@ fn rustc_int128_unaligned_accesses() {
 }
 
 #[test]
+fn rustc_overlapping_integer_and_record_views() {
+    let src = r#"#![no_std]
+        use core::ptr;
+        #[repr(C)] pub struct Pair(u32, u32);
+        #[unsafe(no_mangle)] pub fn copy_u(p:*mut u128, q:*const u128) {
+            unsafe { p.write(q.read()); }
+        }
+        #[unsafe(no_mangle)] pub fn assign(p:*mut i128, q:*const i128) {
+            unsafe { *p = *q; }
+        }
+        #[unsafe(no_mangle)] pub fn combine(p:&u128, q:&u128) -> u128 {
+            *p ^ *q
+        }
+        #[unsafe(no_mangle)] pub fn words(p:*mut [u32;2], q:*const [u32;2]) {
+            unsafe { ptr::write(p, ptr::read(q)); }
+        }
+        #[unsafe(no_mangle)] pub fn shared(p:&Pair, q:&Pair) -> u32 {
+            p.0 ^ q.1
+        }
+        #[unsafe(no_mangle)] pub fn bytes(p:*mut u8, q:*const u8) {
+            unsafe { p.cast::<u128>().write_unaligned(q.cast::<u128>().read_unaligned()); }
+        }
+    "#;
+    let target = "thumbv7em-none-eabi";
+    let Some(image) = compile("record-overlap", src, target, false) else {
+        return;
+    };
+    proved(check(&image, src), src);
+
+    // Change only the binary. Each difference requires a partial
+    // overlap. On Thumb a 16-byte integer has 8-byte alignment, so
+    // addresses eight bytes apart are valid even for ordinary reads.
+    let changed = src
+        .replace(
+            "q.read()",
+            "q.read() ^ ((p.addr().wrapping_sub(q.addr()) == 8) as u128)",
+        )
+        .replace(
+            "*p = *q;",
+            "*p = *q ^ ((p.addr().wrapping_sub(q.addr()) == 8) as i128);",
+        )
+        .replace(
+            "*p ^ *q",
+            "*p ^ *q ^ ((ptr::from_ref(p).addr().wrapping_sub(ptr::from_ref(q).addr()) == 8) as u128)",
+        )
+        .replace(
+            "ptr::write(p, ptr::read(q));",
+            "let mut x = ptr::read(q); x[0] ^= (p.addr().wrapping_sub(q.addr()) == 4) as u32; ptr::write(p, x);",
+        )
+        .replace(
+            "p.0 ^ q.1",
+            "p.0 ^ q.1 ^ ((ptr::from_ref(p).addr().wrapping_sub(ptr::from_ref(q).addr()) == 4) as u32)",
+        )
+        .replace(
+            "read_unaligned()",
+            "read_unaligned() ^ ((p.addr().wrapping_sub(q.addr()) == 1) as u128)",
+        );
+    let bad = compile("record-overlap-mutant", &changed, target, false).unwrap();
+    let r = check(&bad, src);
+    assert_eq!(r.funcs.len(), 6);
+    for f in &r.funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
 fn rustc_int128_arrays_and_slices() {
     let src = r#"#![no_std]
         #[unsafe(no_mangle)] pub fn safe(a:&[u128])->u128 {

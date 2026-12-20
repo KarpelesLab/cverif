@@ -427,8 +427,10 @@ one between two accesses, one of them a store, and says that those two do not
 overlap. A pointer to a member (`r = &q->b; *r = 0`) is an access of the
 member's type with no structure: both compilers read `p->a` again after it
 where `p` and `q` point to the same structure type, whatever else the program
-read through `q`. (In Rust a reference designates a valid object of its type,
-and two such objects are one, apart, or one inside the other.)
+read through `q`. Rust raw pointers and shared references can view
+overlapping ranges at different addresses. A Rust assignment copies the
+value of its right operand before it writes the destination. This includes
+128-bit integers and fixed arrays, both represented internally as records.
 
 An object the source accesses by name (a global, or a local whose address was
 given away) has its declared type. Against an access through a structure that

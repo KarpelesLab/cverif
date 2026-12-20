@@ -1192,6 +1192,12 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Raw pointers, type aliases, wrapped slices and elements with interior
   mutability do not imply disjointness. The check only applies on entry
   to the verified function, including under the C ABI.
+- Two explicit reference parameters to the same nonempty aggregate or
+  128-bit integer type have disjoint byte ranges on entry if either
+  reference is mutable. This includes fixed arrays and data enums.
+  For example, `dst: &mut u128` and `src: &u128` must be at least 16 bytes
+  apart. This assumption appears in the report. Shared references can
+  still overlap each other, and raw pointers supply no such guarantee.
 - Native Rust `&[T]`, `&mut [T]` and `&str` results use `r0` for the
   data pointer and `r1` for the element count or string byte length,
   under both base AAPCS and AAPCS-VFP. Even an empty subslice keeps its
@@ -1954,8 +1960,11 @@ requirements.
   the corresponding Rust operation. A raw
   dereference disables C type-based alias assumptions for the program,
   including mixed-language calls. Rust borrows also disable C type-based
-  alias assumptions. Mutable slice parameters have the separate entry
-  requirement described above.
+  alias assumptions. Raw pointers and shared references can access
+  partially overlapping ranges. For example, `p.write(q.read())` with
+  `u128` pointers copies the full value even when the two addresses
+  differ by only eight bytes. Mutable slice parameters have the separate
+  entry requirement described above.
 - Operations resolved through `core::ptr`, `core::slice`, `core::mem` or
   their `std` re-exports assume those paths refer to the standard core
   library. A local declaration, import or dependency that shadows the

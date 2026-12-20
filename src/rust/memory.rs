@@ -91,22 +91,25 @@ pub(super) fn slice_elem(prog: &Program, ty: TypeId) -> Option<TypeId> {
     prog.pointee(record.fields[0].ty)
 }
 
-/// The slice layout erases mutability. Only use the original, complete
-/// parameter spelling and a matching primitive element type. In particular
-/// aliases, wrappers and types with interior mutability supply no evidence.
-pub(super) fn slice_borrow(
+/// The pointer layout erases mutability. Require an explicit borrow
+/// in the parameter spelling. For slices also check the primitive element
+/// type, excluding aliases, wrappers and interior mutability.
+pub(super) fn input_borrow(
     prog: &Program,
     names: &Names,
     module: &str,
     ty: TypeId,
     mut src: Cursor<'_>,
 ) -> Option<bool> {
-    let elem = slice_elem(prog, ty)?;
     src.expect("&").ok()?;
     if src.peek().starts_with('\'') {
         src.next().ok()?;
     }
     let mutable = src.eat("mut");
+    if is_ref(prog, ty) && matches!(prog.ty(prog.pointee(ty)?), Type::Record(_)) {
+        return Some(mutable);
+    }
+    let elem = slice_elem(prog, ty)?;
     if is_str(prog, ty) {
         return (!mutable && src.eat("str") && src.t.is_empty()).then_some(false);
     }
