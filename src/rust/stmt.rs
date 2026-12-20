@@ -163,9 +163,18 @@ impl<'a> Parser<'_, 'a> {
         } else {
             None
         };
+        let mut pattern = *c;
         let by_ref = c.eat("&");
-        c.eat("mut");
-        let name = c.binding_name()?;
+        let (name, by_ref, array_pattern) = if first.is_none() && c.peek() == "[" {
+            c.group("[")?;
+            pattern.t = &pattern.t[..pattern.t.len() - c.t.len()];
+            // Pass the reference intact. The pattern decides whether
+            // the fields are borrowed ([x, y]) or copied (&[x, y]).
+            ("<array pattern>", false, Some(pattern))
+        } else {
+            c.eat("mut");
+            (c.binding_name()?, by_ref, None)
+        };
         if first.is_some() {
             c.eat(",");
             c.expect(")")?;
@@ -187,6 +196,16 @@ impl<'a> Parser<'_, 'a> {
         let mut setup = Vec::new();
         let mut scan = *c;
         while !matches!(scan.peek(), "" | "{" | ".." | "..=") {
+            // A braced const argument such as array_windows::<{ N + 1 }>()
+            // belongs to the iterator expression, before the loop body.
+            if let [path, open, brace, ..] = scan.t
+                && (path.text, open.text, brace.text) == ("::", "<", "{")
+            {
+                scan.next()?;
+                scan.next()?;
+                scan.group("{")?;
+                continue;
+            }
             match scan.peek() {
                 "(" | "[" => {
                     scan.group(scan.peek())?;
@@ -259,7 +278,17 @@ impl<'a> Parser<'_, 'a> {
         } else {
             read(id, ty)
         };
-        body.push(stmt(self.binding(name, value)));
+        let binding = if let Some(pat) = array_pattern {
+            if !memory::is_ref(self.prog, value.ty)
+                || !memory::numeric_array(self.prog, self.prog.pointee(value.ty).unwrap())
+            {
+                return Err("expected a borrowed numeric Rust array in a loop pattern".into());
+            }
+            self.bind_pattern(pat, value, false)?
+        } else {
+            self.binding(name, value)
+        };
+        body.push(stmt(binding));
         body.push(self.ordinary_loop_body(c.group("{")?, depth + 1)?);
         self.scope.truncate(start);
         setup.push(stmt(SK::For(

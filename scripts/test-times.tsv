@@ -1546,6 +1546,7 @@ rust_memory	absence_is_a_value_until_unwrapped	0.0
 rust_memory	absent_slice_variants_ignore_exactly_the_second_word	0.1
 rust_memory	aliasing_through_borrowed_locals	0.0
 rust_memory	array_copies_have_distinct_storage	0.0
+rust_memory	array_windows_require_valid_widths_and_positions	0.1
 rust_memory	c_callers_cannot_inherit_external_rust_slice_assumptions	0.0
 rust_memory	cached_slice_proof_depends_on_parameter_mutability	0.4
 rust_memory	checked_split_bounds_and_tuple_patterns	0.1
@@ -1625,6 +1626,7 @@ rust_memory	std_memory_reexports_require_unshadowed_paths	0.1
 rust_memory	step_by_requires_nonzero_even_if_unused	0.1
 rust_memory	strides_count_only_items_that_reach_them	0.1
 rust_memory	thumb_array_rest_bindings	0.3
+rust_memory	thumb_array_windows	0.5
 rust_memory	thumb_big_endian_chunk_writes_use_a_fresh_array_each_iteration	1.8
 rust_memory	thumb_dynamic_slice_copies_need_a_verified_memory_helper	5.5
 rust_memory	thumb_dynamic_slice_fills_need_a_verified_memory_helper	0.9

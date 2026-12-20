@@ -12,6 +12,11 @@ mod zip;
 use super::expr::expr;
 use super::*;
 
+fn array_source_method(name: &str, open: &str) -> bool {
+    (open == "(" && (matches!(name, "iter" | "iter_mut" | "into_iter") || groups::Kind::parse(name).is_some()))
+        || (name == "array_windows" && open == "::")
+}
+
 fn offset(a: Expr, op: BinOp, b: Expr) -> Expr {
     expr(a.loc, UINT, EK::Bin(op, Box::new(a), Box::new(b)))
 }
@@ -294,9 +299,7 @@ impl<'a> Parser<'_, 'a> {
         while !suffix.t.is_empty() {
             if let [dot, name, open, ..] = suffix.t
                 && dot.text == "."
-                && open.text == "("
-                && (matches!(name.text, "iter" | "iter_mut" | "into_iter" | "bytes")
-                    || groups::Kind::parse(name.text).is_some())
+                && (array_source_method(name.text, open.text) || name.text == "bytes" && open.text == "(")
             {
                 break;
             }
@@ -326,14 +329,13 @@ impl<'a> Parser<'_, 'a> {
         if suffix.eat(".") {
             let name = suffix.ident()?;
             self.check_memory_method(name)?;
-            let args = suffix.group("(")?;
-            if let Some(kind) = groups::Kind::parse(name) {
-                groups = Some((kind, args));
+            if name == "array_windows" || groups::Kind::parse(name).is_some() {
+                groups = Some(name);
                 if !refs {
                     value = self.borrow(value)?;
                 }
             } else {
-                args.done()?;
+                suffix.group("(")?.done()?;
                 match name {
                     "bytes" if memory::is_str(self.prog, value.ty) => {
                         value = self.as_slice_value(value)?;
@@ -354,13 +356,30 @@ impl<'a> Parser<'_, 'a> {
             return Err("expected an array, slice or integer range".into());
         }
         let source = self.iter_binding(setup, "<iterator>", value);
-        let (_, mut hi) = self.array_parts(source.clone())?;
-        let item = if let Some((kind, mut args)) = groups {
-            let width = self.value(&mut args, Some(UINT))?;
-            args.eat(",");
-            args.done()?;
-            let width = self.iter_binding(setup, "<group width>", width);
-            self.nonzero(&width, setup)?;
+        let (data, mut hi) = self.array_parts(source.clone())?;
+        let item = if let Some(name) = groups {
+            let (kind, width) = if let Some(kind) = groups::Kind::parse(name) {
+                let mut args = suffix.group("(")?;
+                let width = self.value(&mut args, Some(UINT))?;
+                args.eat(",");
+                args.done()?;
+                let width = self.iter_binding(setup, "<group width>", width);
+                self.nonzero(&width, setup)?;
+                (kind, width)
+            } else {
+                suffix.expect("::")?;
+                let n = self.array_length_argument(&mut suffix)?;
+                suffix.group("(")?.done()?;
+                let elem = self.prog.pointee(data.ty).unwrap();
+                let ty = memory::array_type(self.prog, elem, n)?;
+                if !memory::numeric_array(self.prog, ty) {
+                    return Err("expected a nonempty numeric Rust array window".into());
+                }
+                (
+                    groups::Kind::ArrayWindows(ty),
+                    expr(data.loc, UINT, EK::Const(n.into())),
+                )
+            };
             let n = kind.count(self, hi, width.clone())?;
             hi = self.iter_binding(setup, "<group count>", n);
             Item::Slice(kind, width)

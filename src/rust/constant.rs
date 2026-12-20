@@ -406,6 +406,24 @@ impl<'a> Parser<'_, 'a> {
         self.constant_expr(loc, value)
     }
 
+    /// The explicit const argument of chunk and window methods.
+    pub(super) fn array_length_argument(&mut self, c: &mut Cursor<'a>) -> Result<u32> {
+        c.expect("<")?;
+        let n = if c.peek() == "{" {
+            let mut group = *c;
+            let body = c.group("{")?;
+            group.t = &group.t[..body.t.len() + 2];
+            self.array_length(group)?
+        } else {
+            let (n, core) = memory::simple_length(c, &self.names, self.module)?;
+            self.core_paths |= core;
+            n
+        };
+        c.eat(",");
+        c.expect(">")?;
+        Ok(n)
+    }
+
     pub(super) fn array_length(&mut self, src: Cursor<'a>) -> Result<u32> {
         let (n, core) = length(self.prog, &self.names, self.module, src)?;
         self.core_paths |= core;

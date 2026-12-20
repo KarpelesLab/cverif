@@ -1577,9 +1577,15 @@ requirements.
   32-bit `usize`. Range adapters may need an explicit type for the
   bounds. Arrays and borrowed slices support direct iteration,
   `iter` and `iter_mut`. Borrowed collections also support `into_iter()`.
-  `windows` yields overlapping slices. `chunks` and `rchunks` divide a
-  slice from either end, including the final partial group. Their
-  `_exact` forms omit a partial group. All four support `_mut` forms.
+  `windows` yields overlapping slices. On numeric arrays and slices,
+  `array_windows::<N>()` yields overlapping `&[T; N]` references to the
+  input. Specify a constant width from 1 through 16,384. Shorter inputs
+  yield no windows. In a loop, `for [x, y] in a.array_windows::<2>()`
+  borrows the two elements, while `for &[x, y] in a.array_windows::<2>()`
+  copies them.
+  `chunks` and `rchunks` divide a slice from either end, including the
+  final partial group. Their `_exact` forms omit a partial group.
+  All four support `_mut` forms.
   Each group width must be provably nonzero.
   A string can supply bytes through `bytes()`. Method chains may use
   `rev`, `skip`, `take`, `step_by`, `copied`, `cloned` and a single

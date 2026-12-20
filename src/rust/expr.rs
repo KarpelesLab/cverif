@@ -1850,19 +1850,7 @@ impl<'a> Parser<'_, 'a> {
                         && c.eat("::")
                     {
                         self.check_memory_method(name)?;
-                        c.expect("<")?;
-                        let n = if c.peek() == "{" {
-                            let mut group = *c;
-                            let body = c.group("{")?;
-                            group.t = &group.t[..body.t.len() + 2];
-                            self.array_length(group)?
-                        } else {
-                            let (n, core) = memory::simple_length(c, &self.names, self.module)?;
-                            self.core_paths |= core;
-                            n
-                        };
-                        c.eat(",");
-                        c.expect(">")?;
+                        let n = self.array_length_argument(c)?;
                         c.group("(")?.done()?;
                         if name.starts_with("as_") {
                             self.chunk_views(x, n, name.starts_with("as_r"))?

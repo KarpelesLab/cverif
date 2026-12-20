@@ -5,6 +5,7 @@ use super::*;
 #[derive(PartialEq)]
 pub(super) enum Kind {
     Windows,
+    ArrayWindows(TypeId),
     Chunks { reverse: bool, exact: bool },
 }
 
@@ -25,7 +26,7 @@ impl Kind {
         match self {
             Self::Chunks { exact: false, .. } => parser.step_count(len, width),
             Self::Chunks { exact: true, .. } => Ok(offset(len, BinOp::Div, width)),
-            Self::Windows => {
+            Self::Windows | Self::ArrayWindows(_) => {
                 let loc = len.loc;
                 let zero = expr(loc, UINT, EK::Const(0));
                 let one = expr(loc, UINT, EK::Const(1));
@@ -46,7 +47,7 @@ impl Kind {
         // Compute the offset from the end for rchunks. A short final
         // group then occupies the beginning of the original storage.
         let distance = match self {
-            Self::Windows => pos,
+            Self::Windows | Self::ArrayWindows(_) => pos,
             Self::Chunks { .. } => offset(pos, BinOp::Mul, width.clone()),
         };
         let available = offset(len.clone(), BinOp::Sub, distance.clone());
@@ -72,6 +73,13 @@ impl Kind {
         let elem = parser.prog.pointee(base.ty).unwrap();
         let stride = parser.prog.size_of(elem).ok_or("unknown slice stride")?;
         let data = parser.offset(loc, base, index, stride);
+        if let Self::ArrayWindows(ty) = *self {
+            // A thin reference has no length word. Keep the full-width
+            // bounds check before forming the reference to the input.
+            parser.prog.strict_aliasing_off = true;
+            let item = expr::cast(data, memory::reference(parser.prog, ty));
+            return Ok(block_expr::sequence(count, item));
+        }
         Ok(parser.slice_value(data, count))
     }
 }

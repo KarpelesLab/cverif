@@ -342,6 +342,10 @@ impl<'a> Parser<'_, 'a> {
             && !memory::is_ref(self.prog, value.ty)
             && matches!(value.kind, EK::Load(_))
             && (!types::is_tuple(self.prog, value.ty) || memory::place_operand(source)?);
+        self.bind_pattern(pat, value, place)
+    }
+
+    pub(super) fn bind_pattern(&mut self, pat: Cursor<'a>, value: Expr, place: bool) -> Result<SK> {
         let value = if place { self.borrow(value)? } else { value };
         let loc = value.loc;
         let (save, value) = self.save("<pattern>", value);

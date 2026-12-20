@@ -4188,3 +4188,57 @@ fn mapped_zip_lengths_can_follow_from_earlier_conditions() {
     let len = src.replace(" || b.len() < 1", "");
     assert!(matches!(raw(&len, code), Status::Unsupported(_)));
 }
+
+#[test]
+fn thumb_array_windows() {
+    thumb_mutants_at(
+        "rust_array_windows.rs",
+        &["2", "s", "z"],
+        &[
+            ("count_windows", "::<WIDTH>()", "::<2>()"),
+            ("lookup", "window[2]", "window[1]"),
+            ("back", "nth_back(1)", "nth_back(0)"),
+            ("decode", "from_be_bytes", "from_le_bytes"),
+            ("reverse", ".enumerate().rev()", ".enumerate()"),
+            ("adjacent", "w[0] > w[1]", "w[0] >= w[1]"),
+            ("zipped", ".step_by(2)", ".step_by(1)"),
+            ("once", ".skip(n)", ".skip(1)"),
+            ("borrow_pair", "rotate_left(7)", "rotate_left(11)"),
+            ("copy_triple", "x, _, z", "x, z, _"),
+        ],
+    );
+}
+
+#[test]
+fn array_windows_require_valid_widths_and_positions() {
+    let zero = &[0, 0x20, 0x70, 0x47];
+    for body in [
+        "a.array_windows::<5>().count()",
+        "a[0..0].array_windows::<1>().rev().next().is_some() as usize",
+        "a.array_windows::<2>().nth(usize::MAX).is_some() as usize",
+        "a.array_windows::<3>().nth_back(2).is_some() as usize",
+        "a.array_windows::<4>().count() ^ 1",
+        "a.array_windows::<1>().count() ^ 4",
+        "a.array_windows::<2>().nth(1).unwrap().as_ptr() as usize ^ a[1..].as_ptr() as usize",
+        "for [_, y] in a.array_windows::<2>() { return y as *const u32 as usize ^ a[1..].as_ptr() as usize; } 1",
+        "for [_, tail @ ..] in a.array_windows::<3>() { return tail.as_ptr() as usize ^ a[1..].as_ptr() as usize; } 1",
+    ] {
+        let src = format!("#[no_mangle] fn f(a:&[u32;4])->usize {{ {body} }}");
+        assert_eq!(raw(&src, zero), Status::Proved, "{body}");
+    }
+    for body in [
+        "a.array_windows::<0>().take(0).count()",
+        "for _ in a.array_windows::<0>() {} 0",
+        "a.array_windows::<16385>().count()",
+        "a.array_windows::<2>().nth(3).unwrap()[1] as usize",
+        "a.array_windows::<2>().next().unwrap()[2] as usize",
+        "for &[x, y] in a.array_windows::<3>() {} 0",
+        "for [x, x] in a.array_windows::<2>() {} 0",
+    ] {
+        let src = format!("#[no_mangle] fn f(a:&[u32;4])->usize {{ {body} }}");
+        assert!(matches!(raw(&src, zero), Status::Unsupported(_)), "{body}");
+    }
+    let src =
+        "trait T { fn array_windows(self); } #[no_mangle] fn f(a:&[u32;4])->usize { a.array_windows::<5>().count() }";
+    assert!(matches!(raw(src, zero), Status::Unsupported(_)));
+}

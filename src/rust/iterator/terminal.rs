@@ -27,11 +27,8 @@ impl<'a> Parser<'_, 'a> {
             return false;
         };
         dot.text == "."
-            && open.text == "("
-            && ((name.text == "bytes" && memory::is_str(self.prog, ty))
-                || ((matches!(name.text, "iter" | "iter_mut" | "into_iter")
-                    || slice_method(name.text)
-                    || groups::Kind::parse(name.text).is_some())
+            && ((name.text == "bytes" && open.text == "(" && memory::is_str(self.prog, ty))
+                || ((array_source_method(name.text, open.text) || open.text == "(" && slice_method(name.text))
                     && self.is_array(ty)))
     }
 
