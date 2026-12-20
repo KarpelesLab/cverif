@@ -30,13 +30,6 @@ impl Collection<'_> {
         {
             return None;
         }
-        let a = memory::slice_elem(parser.prog, self.source.ty)?;
-        let b = memory::slice_elem(parser.prog, other.source.ty)?;
-        let word = |ty| parser.byte_number(ty);
-        let group = groups::Kind::Chunks {
-            reverse: false,
-            exact: true,
-        };
         // Literal identifiers in macro_rules have definition-site
         // hygiene. Compare the binding identities of the operands,
         // even if a captured expression uses the same spelling.
@@ -53,14 +46,38 @@ impl Collection<'_> {
             })
             .collect();
         let code = tokens.strip_suffix(&[";"]).unwrap_or(&tokens);
-        let (ty, width) = match (&self.item, &other.item, code) {
-            (Item::Reference, Item::Reference, ["*", d, "=", "*", s])
-                if *s == left && *d == right && a == b && word(a) =>
-            {
+        // Either input can supply the destination. Only reorder the
+        // already saved views, never evaluation of the two iterators.
+        let (src_iter, dst_iter, src_name) = match code {
+            ["*", d, "=", ..] | [d, ".", ..] if *d == left => (other.as_ref(), self, right),
+            ["*", d, "=", ..] | [d, ".", ..] if *d == right => (self, other.as_ref(), left),
+            _ => return None,
+        };
+        let a = memory::slice_elem(parser.prog, src_iter.source.ty)?;
+        let b = memory::slice_elem(parser.prog, dst_iter.source.ty)?;
+        let word = |ty| parser.byte_number(ty);
+        let group = groups::Kind::Chunks {
+            reverse: false,
+            exact: true,
+        };
+        let (ty, width) = match (&src_iter.item, &dst_iter.item, code) {
+            (Item::Reference, Item::Reference, ["*", _, "=", "*", s, cast @ ..]) if *s == src_name => {
+                // An integer cast of the same width keeps every bit,
+                // including the sign bit. Float-to-integer casts do not.
+                let integer = |ty| expr::integer(ty) || parser.names.types.is_wide(ty);
+                match cast {
+                    [] if a == b && word(a) => {}
+                    ["as", name]
+                        if integer(a)
+                            && integer(b)
+                            && primitive(name).or_else(|| parser.names.types.wide_type(name)) == Some(b)
+                            && parser.prog.size_of(a)? == parser.prog.size_of(b)? => {}
+                    _ => return None,
+                }
                 (a, None)
             }
-            (Item::Slice(kind, n), Item::Reference, ["*", d, "=", rest @ ..])
-                if *d == right && a == UCHAR && word(b) && *kind == group =>
+            (Item::Slice(kind, n), Item::Reference, ["*", _, "=", rest @ ..])
+                if a == UCHAR && word(b) && *kind == group =>
             {
                 let (name, rest) = match rest {
                     ["<", name, ">", "::", rest @ ..] => (*name, rest),
@@ -73,7 +90,7 @@ impl Collection<'_> {
                 if ty != b
                     || !matches!(rest, [
                     "from_le_bytes" | "from_ne_bytes", "(", s, ".", "try_into", "(", ")", ".", "unwrap", "(", ")", ")"
-                ] if *s == left)
+                ] if *s == src_name)
                 {
                     return None;
                 }
@@ -83,7 +100,7 @@ impl Collection<'_> {
                 Item::Reference,
                 Item::Slice(kind, n),
                 [
-                    d,
+                    _,
                     ".",
                     "copy_from_slice",
                     "(",
@@ -95,12 +112,12 @@ impl Collection<'_> {
                     ")",
                     ")",
                 ],
-            ) if *s == left && *d == right && b == UCHAR && word(a) && *kind == group => (a, Some(n.clone())),
+            ) if *s == src_name && b == UCHAR && word(a) && *kind == group => (a, Some(n.clone())),
             _ => return None,
         };
         let stride = parser.prog.size_of(ty)?;
-        let (src, _) = parser.array_parts(self.source.clone()).ok()?;
-        let (dst, _) = parser.array_parts(other.source.clone()).ok()?;
+        let (src, _) = parser.array_parts(src_iter.source.clone()).ok()?;
+        let (dst, _) = parser.array_parts(dst_iter.source.clone()).ok()?;
         let stride = expr(src.loc, UINT, EK::Const(stride.into()));
         let width = width.unwrap_or_else(|| stride.clone());
         Some(parser.builtin(

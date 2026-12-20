@@ -3540,7 +3540,7 @@ fn thumb_zipped_copies_compare_the_shorter_length_and_byte_order() {
         return;
     }
     let check_object = |level: &str, src: &str, obj: &Path, _: &Image, report: &Report| {
-        let names = ["decode", "encode", "words"];
+        let names = ["decode", "encode", "words", "signed_bytes", "signed_words"];
         for name in names {
             let f = report.funcs.iter().find(|f| f.name == name).unwrap();
             assert_ne!(f.status, Status::Proved, "{level}: {f:?}");
@@ -3563,6 +3563,8 @@ fn thumb_zipped_copies_compare_the_shorter_length_and_byte_order() {
         let altered = src
             .replace("from_le_bytes", "from_be_bytes")
             .replace("to_ne_bytes", "to_be_bytes")
+            .replace("*s as u8;", "*s as u8 ^ 1;")
+            .replace("*s as i16;", "*s as i16 ^ 1;")
             .replace("*b = *a;", "*b = *a ^ 1;");
         for f in &check(&altered).funcs {
             if names.contains(&f.name.as_str()) {
@@ -3633,6 +3635,17 @@ fn zip_copy_checks_names_and_hygiene() {
     let alias = format!("type Word = u32; {}", decode.replace("u32::", "Word::"));
     let p = cverif::rust::parse_text("zip-alias.rs", &alias).unwrap();
     assert!(p.funcs.iter().all(|f| f.name.as_ref() != "__builtin_rust.zip_copy"));
+    let cast = r#"
+        #[no_mangle] fn words(dst:&mut [u32], src:&[i32]) {
+            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                *d = *s as u32;
+            }
+        }
+    "#;
+    assert!(annotated(cast));
+    for ty in ["f32", "i16", "u64"] {
+        assert!(!annotated(&cast.replace("i32", ty)));
+    }
 }
 
 /// rust-lld keeps the compiler_builtins wrapper as a local function. Its

@@ -28,3 +28,17 @@ pub fn words(src: &[u32], dst: &mut [u32]) {
         *b = *a;
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn signed_bytes(dst: &mut [u8], src: &[i8]) {
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d = *s as u8;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn signed_words(src: &[u16], dst: &mut [i16]) {
+    for (s, d) in src.iter().zip(dst.iter_mut()) {
+        *d = *s as i16;
+    }
+}
