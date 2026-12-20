@@ -920,6 +920,11 @@ fn match_patterns_move_only_what_they_bind() {
         "match g { Some(a)=>{let b=a; return;}, None=>() } drop(g);",
         "match g { Some(a)=>{Guard{p,value:8}; drop(a);}, _=>() }",
         "match g { Some(a)=>{match Some(a) {Some(b)=>drop(b), None=>()}}, _=>() }",
+        "match g.take() { Some(_)=>{let late=Guard{p,value:8}; Guard{p,value:9}}, None=>Guard{p,value:10} };",
+        "match g { Some(a)=>a, None=>Guard{p,value:8} };",
+        "match g { Some(a)=>Some(a), None=>Option::<Guard>::None };",
+        "match g { Some(a)=>a, None=>return };",
+        "match g { Some(a)=>{let later=Guard{p,value:8}; Some(a)}, None=>Some(Guard{p,value:9}) };",
     ] {
         assert_eq!(check(body), Status::Proved, "{body}");
     }
@@ -936,6 +941,9 @@ fn match_patterns_move_only_what_they_bind() {
     for body in [
         "match g { Some(a)=>drop(g), _=>() }",
         "match g { Some(a)=>{drop(a);drop(a);}, _=>() }",
+        "match g { Some(a)=>{drop(a);a}, None=>Guard{p,value:8} };",
+        "match g { Some(a)=>a, None=>Guard{p,value:8} }; drop(g);",
+        "match g { Some(a)=>a, None=>Guard{p,value:8} }; drop(a);",
         "match g { Some(a)=>drop(a), None=>() } drop(g);",
         "match g { Some(a)=>drop(a), None=>drop(a) }",
         "match g { Some(a)=>(), _=>() } drop(a);",
@@ -958,7 +966,6 @@ fn match_patterns_move_only_what_they_bind() {
         "match &g { Some(_)=>(), None=>() }",
         "let y=match g { Some(a)=>a.value, None=>0 };",
         "match g { Some(a)=>a.value, None=>0 }.wrapping_add(1);",
-        "match g.take() { Some(_)=>{let late=Guard{p,value:8}; Guard{p,value:9}}, None=>Guard{p,value:10} };",
         "if let Some(_)={g} {}",
         "let _v={g}.is_some();",
         "let _v=({g}).is_none();",
@@ -971,7 +978,7 @@ fn match_patterns_move_only_what_they_bind() {
 
 #[test]
 fn rustc_guard_block_results() {
-    rust_source::check_fixture_with("rust_drop_blocks", 10, |image| {
+    rust_source::check_fixture_with("rust_drop_blocks", 16, |image| {
         check_mutations(
             image,
             include_str!("corpus/rust_drop_blocks.rs"),
@@ -998,6 +1005,27 @@ fn rustc_guard_block_results() {
                 ("outer", "value: 26 }", "value: 46 }"),
                 ("array", "value: 27 }", "value: 47 }"),
                 ("array", "drop(a);", "forget(a);"),
+                ("discarded", "        outside\n", "        outside;\n"),
+                ("discarded", "        inside;\n", "        inside\n"),
+                ("discarded", "value: 30 }", "value: 130 }"),
+                ("discarded", "value: 31 }", "value: 131 }"),
+                (
+                    "discarded_option",
+                    "slot.replace(Guard { p, value: 35 })",
+                    "slot.take()",
+                ),
+                ("discarded_option", "value: 33 }", "value: 133 }"),
+                ("discarded_binding", "Some(bound)", "Some(_)"),
+                ("discarded_binding", "value: *x ^ 38", "value: *x ^ 138"),
+                ("discarded_binding", "value: 39 }", "value: 139 }"),
+                ("discarded_payload", "value: 40 }", "value: 140 }"),
+                ("discarded_payload", "value: 41 }", "value: 141 }"),
+                ("discarded_payload", "value: 42 }", "value: 142 }"),
+                ("discarded_wildcard", "match slot.take()", "match slot"),
+                ("discarded_wildcard", "value: 45 }", "value: 145 }"),
+                ("discarded_condition", "value: 47 }", "value: 147 }"),
+                ("discarded_condition", "value: *x ^ 49", "value: *x ^ 149"),
+                ("discarded_condition", "value: 50 }", "value: 150 }"),
             ],
         );
     });
@@ -1010,6 +1038,14 @@ fn block_results_move_before_the_remaining_locals_drop() {
         "let out={let a=Guard{p,value:8}; let g=Guard{p,value:7}; g};",
         "let out={let a=Guard{p,value:8}; let n=7; Guard{p,value:n}};",
         "let g=Guard{p,value:7}; let _={g};",
+        "let g=Guard{p,value:7}; {let later=Guard{p,value:8}; g};",
+        "let g=Guard{p,value:8}; {let later=Guard{p,value:7}; g;};",
+        "let g=Some(Guard{p,value:8}); {let later=Guard{p,value:7}; g;};",
+        "{let later=Guard{p,value:8}; Guard{p,value:7}};",
+        "{let later=Guard{p,value:8}; Some(Guard{p,value:7})};",
+        "let g=Guard{p,value:7}; if *x==0 {let a=Guard{p,value:8};g} else {g};",
+        "let g=Some(Guard{p,value:7}); if let Some(a)=g {a} else {Guard{p,value:9}};",
+        "let mut g=Some(Guard{p,value:7}); if *x==0 {g.take()} else {Option::<Guard>::None};",
         "let _=if *x==0 {let a=Guard{p,value:8}; Guard{p,value:7}} else {Guard{p,value:7}};",
         "let g=Guard{p,value:7}; drop({let a=Guard{p,value:8}; g});",
         "let g=Guard{p,value:8}; core::mem::forget({let a=Guard{p,value:7}; g});",
@@ -1034,6 +1070,12 @@ fn block_results_move_before_the_remaining_locals_drop() {
         "let out={let a=Guard{p,value:7}; a}; drop(a);",
         "let g=Guard{p,value:7}; let out={let a=g; a}; drop(g);",
         "let g=Guard{p,value:7}; let _={g}; drop(g);",
+        "let g=Guard{p,value:7}; {g}; drop(g);",
+        "let g=Guard{p,value:7}; {g;}; drop(g);",
+        "let g=Guard{p,value:7}; {drop(g); g};",
+        "let g=Guard{p,value:7}; if *x==0 {g} else {Guard{p,value:8}}; drop(g);",
+        "let g=Some(Guard{p,value:7}); if let Some(a)=g {a} else {Guard{p,value:9}}; drop(g);",
+        "let g=Guard{p,value:7}; for i in 0..2u32 { {g}; }",
         "let g=Guard{p,value:7}; let out=if *x==0 {g} else {Guard{p,value:8}}; drop(g);",
         "let g=Guard{p,value:7}; for i in 0..2u32 {let out={let b=Guard{p,value:8}; g};}",
         "let out={let a=Guard{p,value:7}; if *x==0 {return;} a};",

@@ -2069,8 +2069,19 @@ requirements.
   the selected arm and drops it at the end of the match. Arms can
   also supply the function's return value in a final `match`.
   Use exhaustive arms without `if` guards. Nested match expressions
-  that bind owners and discarded guard-valued tails of statement
-  blocks or match arms remain unsupported.
+  that bind owners remain unsupported.
+- A semicolon after a block, an `if` with an `else`, or an `Option<Guard>`
+  match can discard a guard or a whole option. In
+  `{ let later = second; first };`, Rust moves `first` out of the
+  block and drops `later` before `first`. With a semicolon on the
+  final expression, `{ let later = second; first; };` drops `first`
+  before `later`. A match arm also drops any unmoved pattern binding
+  before the discarded result. In
+  `match slot.take() { Some(_) => a, None => b };`, the selected
+  result drops before the temporary option and any guard it still holds.
+  Use a direct tail value in each block or arm. Spell an empty option
+  as `Option::<Guard>::None` since these arms are checked independently.
+  Loops and jumps within a block that moves out a guard remain unsupported.
 - In `while let Some(guard) = slot.take() { ... }`, each test takes
   the current option and leaves the slot empty. A successful iteration
   owns its guard until the end of the body, including `break` and

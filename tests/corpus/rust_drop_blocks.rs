@@ -1,5 +1,5 @@
 #![no_std]
-#![allow(unused_assignments, unused_variables)]
+#![allow(unused_assignments, unused_variables, path_statements)]
 
 use core::mem::forget;
 
@@ -157,5 +157,89 @@ pub fn array(x: &mut u32) -> u32 {
         [Guard { p, value: 28 }, Guard { p, value: *x }]
     };
     drop(a);
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn discarded(x: &mut u32) -> u32 {
+    let p = x as *mut u32;
+    let outside = Guard { p, value: 29 };
+    {
+        let first = Guard { p, value: 30 };
+        let last = Guard { p, value: 31 };
+        outside
+    };
+    *x ^= 32;
+    let inside = Guard { p, value: 51 };
+    {
+        let before = Guard { p, value: 52 };
+        inside;
+    };
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn discarded_option(x: &mut u32, yes: bool) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = if yes { Some(Guard { p, value: 33 }) } else { None };
+    {
+        let local = Guard { p, value: 34 };
+        slot.replace(Guard { p, value: 35 })
+    };
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn discarded_binding(x: &mut u32, yes: bool) -> u32 {
+    let p = x as *mut u32;
+    let slot = if yes { Some(Guard { p, value: 36 }) } else { None };
+    match slot {
+        Some(bound) => {
+            let late = Guard { p, value: 37 };
+            Guard { p, value: *x ^ 38 }
+        }
+        None => Guard { p, value: 39 },
+    };
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn discarded_payload(x: &mut u32, yes: bool) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = if yes { Some(Guard { p, value: 40 }) } else { None };
+    match slot.take() {
+        Some(payload) => {
+            let later = Guard { p, value: 41 };
+            Some(payload)
+        }
+        None => Some(Guard { p, value: 42 }),
+    };
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn discarded_wildcard(x: &mut u32) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = Some(Guard { p, value: 43 });
+    match slot.take() {
+        Some(_) => {
+            let later = Guard { p, value: 44 };
+            Guard { p, value: 45 }
+        }
+        None => Guard { p, value: 46 },
+    };
+    *x
+}
+
+#[unsafe(no_mangle)]
+pub fn discarded_condition(x: &mut u32, yes: bool) -> u32 {
+    let p = x as *mut u32;
+    let mut slot = if yes { Some(Guard { p, value: 47 }) } else { None };
+    if let Some(guard) = slot.take() {
+        let local = Guard { p, value: 48 };
+        Guard { p, value: *x ^ 49 }
+    } else {
+        Guard { p, value: 50 }
+    };
     *x
 }

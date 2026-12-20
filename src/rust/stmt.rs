@@ -39,19 +39,55 @@ pub(super) fn range_step(id: u32, ty: TypeId, loc: Loc, inclusive: bool) -> Expr
     expr(loc, ty, EK::AssignOp(Box::new(local), Box::new(next), false))
 }
 
+/// A semicolon after the entire expression discards its result outside
+/// the block. A semicolon on its last statement drops that value inside.
+#[derive(Clone, Copy)]
+pub(super) enum BlockTail {
+    Return,
+    Unit,
+    Discard,
+}
+
+impl BlockTail {
+    fn statement(tail: bool) -> Self {
+        if tail { Self::Return } else { Self::Unit }
+    }
+
+    fn after_block(rest: &Cursor<'_>, tail: bool) -> Self {
+        if rest.peek() == ";" {
+            Self::Discard
+        } else {
+            Self::statement(tail && rest.t.is_empty())
+        }
+    }
+}
+
 impl<'a> Parser<'_, 'a> {
-    pub(super) fn block(&mut self, mut c: Cursor<'a>, tail: bool, depth: usize) -> Result<Stmt> {
+    pub(super) fn block(&mut self, c: Cursor<'a>, tail: bool, depth: usize) -> Result<Stmt> {
+        self.block_body(c, BlockTail::statement(tail), depth, None)
+    }
+
+    pub(super) fn block_body(
+        &mut self,
+        mut c: Cursor<'a>,
+        end: BlockTail,
+        depth: usize,
+        binding: Option<Stmt>,
+    ) -> Result<Stmt> {
         if depth > 48 {
             return Err("block nesting limit".into());
         }
         let loc = c.loc();
         let start = self.scope.len();
         let items = self.enter_block_items(c)?;
+        // Include an arm's binding in the block's cleanup order before
+        // a discarded tail moves its result out of the arm.
         let mut stmts = Vec::new();
+        stmts.extend(binding);
         while !c.t.is_empty() {
             let loc = c.loc();
             let kind = self
-                .block_statement(&mut c, tail, depth, Some(&mut stmts))
+                .block_statement(&mut c, end, depth, Some(&mut stmts))
                 .map_err(|why| {
                     if depth == 0 {
                         format!("line {}: {why}", loc.line)
@@ -332,16 +368,17 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn statement(&mut self, c: &mut Cursor<'a>, tail: bool, depth: usize) -> Result<SK> {
-        self.block_statement(c, tail, depth, None)
+        self.block_statement(c, BlockTail::statement(tail), depth, None)
     }
 
     fn block_statement(
         &mut self,
         c: &mut Cursor<'a>,
-        tail: bool,
+        end: BlockTail,
         depth: usize,
         prefix: Option<&mut Vec<Stmt>>,
     ) -> Result<SK> {
+        let tail = matches!(end, BlockTail::Return);
         c.skip_lints()?;
         if c.eat(";") {
             return Ok(SK::Empty);
@@ -481,21 +518,21 @@ impl<'a> Parser<'_, 'a> {
                     break Some(c.group("{")?);
                 }
             };
-            let tail = tail && c.t.is_empty() && other.is_some();
+            let end = if other.is_some() {
+                BlockTail::after_block(c, tail)
+            } else {
+                BlockTail::Unit
+            };
             let depth = depth + arms.len();
-            let mut no = other.map(|b| self.block(b, tail, depth).map(Box::new)).transpose()?;
+            let mut no = other
+                .map(|b| self.block_body(b, end, depth, None).map(Box::new))
+                .transpose()?;
             for (condition, body) in arms.into_iter().rev() {
                 let loc = condition.test.loc;
                 let start = self.scope.len();
                 self.scope.extend(condition.bindings);
-                let mut yes = self.block(body, tail, depth)?;
+                let yes = self.block_body(body, end, depth, condition.active)?;
                 self.scope.truncate(start);
-                if let Some(active) = condition.active {
-                    let SK::Block(stmts) = &mut yes.kind else {
-                        unreachable!()
-                    };
-                    stmts.insert(0, active);
-                }
                 let branch = Stmt {
                     kind: SK::If(condition.test, Box::new(yes), no),
                     loc,
@@ -577,7 +614,8 @@ impl<'a> Parser<'_, 'a> {
             // A postfix method or ? applies to the block's value.
             if !matches!(after.peek(), "." | "?") {
                 *c = after;
-                return Ok(self.block(group, tail && c.t.is_empty(), depth + 1)?.kind);
+                let end = BlockTail::after_block(c, tail);
+                return Ok(self.block_body(group, end, depth + 1, None)?.kind);
             }
         }
         // Only a final expression without a semicolon returns from the function.
@@ -590,9 +628,9 @@ impl<'a> Parser<'_, 'a> {
                 if matches!(c.peek(), "." | "?" | "as") {
                     return Err("unsupported use of a Rust guard match value".into());
                 }
-                let tail = tail && c.t.is_empty() && self.ret != VOID;
+                let end = BlockTail::after_block(c, tail && self.ret != VOID);
                 c.eat(";");
-                return self.guard_match(input, inner, tail, depth);
+                return self.guard_match(input, inner, end, depth);
             }
             let value = self.match_value(input, 0)?;
             self.expression_tail(c, (saved, value), 1, 0, false, tail.then_some(self.ret))?
@@ -609,11 +647,23 @@ impl<'a> Parser<'_, 'a> {
         if tail && c.t.is_empty() && self.ret != VOID {
             return Ok(SK::Return(Some(self.resolve(left, self.ret)?)));
         }
-        // A guard-valued tail escapes its block. Even when the caller
-        // discards the result, its cleanup must follow the arm's locals.
-        // Only an explicit statement can drop that temporary here.
-        if c.t.is_empty() && drops::needs_drop(self.prog, &self.names, left.ty) {
-            return Err("unsupported guard-valued Rust block tail".into());
+        if drops::needs_drop(self.prog, &self.names, left.ty) {
+            if c.t.is_empty() {
+                if !matches!(end, BlockTail::Discard) {
+                    return Err("unsupported guard-valued Rust block tail".into());
+                }
+                // Move the result out first. Its cleanup as a temporary must
+                // follow all locals left behind, even for a bare local tail.
+                let body = std::mem::take(prefix.ok_or("missing Rust guard block")?);
+                let ty = left.ty;
+                let value = self.resolve(left, ty)?;
+                return Ok(SK::Expr(self.guard_block(body, value)));
+            }
+            // A path statement `g;` consumes g immediately, just like
+            // `drop(g);`. The wildcard binding `let _ = g;` does not.
+            if matches!(&left.kind, EK::Load(place) if matches!(place.kind, EK::Local(_))) && c.eat(";") {
+                return Ok(SK::Expr(self.consume_value(left, false)?));
+            }
         }
         let block_statement = labels::starts(saved) || matches!(saved.peek(), "match" | "const");
         if !c.t.is_empty() && !(block_statement && left.ty == VOID && c.peek() != ";") {

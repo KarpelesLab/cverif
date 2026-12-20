@@ -1142,7 +1142,13 @@ impl<'a> Parser<'_, 'a> {
 
     /// Preserve an arm as a statement block so guard cleanup can observe
     /// returns, assignments, breaks and the precise end of the arm.
-    fn guard_arm_body(&mut self, arms: &mut Cursor<'a>, tail: bool, depth: usize) -> Result<Stmt> {
+    fn guard_arm_body(
+        &mut self,
+        arms: &mut Cursor<'a>,
+        end: stmt::BlockTail,
+        depth: usize,
+        binding: Option<Stmt>,
+    ) -> Result<Stmt> {
         let body = if arms.peek() == "{" {
             arms.group("{")?
         } else {
@@ -1165,7 +1171,7 @@ impl<'a> Parser<'_, 'a> {
             body
         };
         arms.eat(",");
-        self.block(body, tail, depth + 1)
+        self.block_body(body, end, depth + 1, binding)
     }
 
     /// A guard option has two cases. Each arm covers one tag, or a
@@ -1175,7 +1181,7 @@ impl<'a> Parser<'_, 'a> {
         &mut self,
         input: pattern::Match<'a>,
         inner: TypeId,
-        tail: bool,
+        end: stmt::BlockTail,
         depth: usize,
     ) -> Result<SK> {
         let pattern::Match {
@@ -1223,14 +1229,8 @@ impl<'a> Parser<'_, 'a> {
             if let Some((id, _)) = &binding {
                 self.scope.push(*id);
             }
-            let mut body = self.guard_arm_body(&mut arms, tail, depth)?;
+            let body = self.guard_arm_body(&mut arms, end, depth, binding.map(|(_, init)| init))?;
             self.scope.truncate(start);
-            if let Some((_, init)) = binding {
-                let SK::Block(stmts) = &mut body.kind else {
-                    unreachable!()
-                };
-                stmts.insert(0, init);
-            }
             if let Some((some, earlier)) = first {
                 if tag == Some(some) {
                     return Err("duplicate Rust guard match arm".into());
