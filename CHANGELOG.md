@@ -7,6 +7,127 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5](https://github.com/KarpelesLab/cverif/compare/v0.2.4...v0.2.5) - 2026-12-20
+
+### Added
+
+- *(verify)* allow a separate work limit for library contracts
+- *(asm)* verify Thumb PC reads and level-zero return addresses
+- *(rust)* prove captured byte fills lowered to Arm memset
+- *(rust)* infer numeric array elements from fill arguments
+- *(rust)* verify slice fill_with and stateful local closures
+- *(rust)* verify in-place rotations of arrays and bounded slices
+- *(verify)* prove zip bounds selected by input comparisons
+- *(rust)* verify 128-bit pointer transfers, swaps and replacement
+- *(rust)* follow size-optimized zip and chunk copy helpers
+- *(rust)* verify in-place ASCII case conversion and mutable strings
+- *(rust)* check volatile f32 reads and writes as exact word events
+- *(verify)* align unrolled stores by byte counts at loop arrivals
+- *(rust)* verify functions returning the never type or an empty enum
+- *(verify)* prove Thumb copies carrying a source word on the stack
+- *(verify)* bound shrinking Rust slices by their input lengths
+- *(rust)* verify ASCII trimming of strings and byte slices
+- *(rust)* verify fixed-width overlapping array windows and loop patterns
+- *(verify)* finish unrolled loop remainders inside inlined calls
+- *(rust)* verify zipped copies in either order with same-width integer casts
+- *(rust)* verify unaligned raw reads and writes of 128-bit integers
+- *(rust)* verify fixed-width slice chunk views and flattening
+- *(rust)* verify slice membership, binary searches and partition points
+- *(rust)* verify full-width i128 and u128 midpoint and abs_diff
+- *(rust)* verify sortedness on slices and iterators
+- *(rust)* infer nested generic calls from free function parameters
+- *(rust)* verify min_by and max_by iterator comparators
+- *(rust)* drop discarded guard results after their block and arm locals
+- *(rust)* infer generic arguments from declared runtime results
+
+### Documentation
+
+- *(thumb)* mark countdown assembly as text for rustdoc
+
+### Fixed
+
+- *(verify)* retry the inlined call after an omitted library call
+- *(fp)* explain rounded reciprocal products allowed by unit options
+- *(c)* use local array declarations and the definition for storage
+- *(c)* separate private indexed statics before volatile accesses
+- *(asm)* accept complete wide Thumb NOPs in alignment padding
+- *(ct)* keep unrelated globals public when borrowing a stack field
+- *(c)* retain repeated unsigned quotients across function calls
+- *(c)* honor standard aliasing for locals exposed to calls
+- *(c)* read GCC aliasing flags for units without debug records
+- *(inputs)* read single-letter hex sizes in compact nm tables
+- *(c)* recognize malloc followed by a full zero fill as calloc
+- *(coverage)* exclude infeasible paths through unnamed read-only tables
+- *(c)* compare folded strcat at a known terminator
+- *(c)* recheck allocation overlaps under hosted freshness rules
+- *(c)* retain variable row sizes on array parameters
+- *(c)* distinguish borrowed static addresses from escaping pointers
+- *(memory)* follow null checks through chained pointer arithmetic
+- *(verify)* allow inlined memcmp after a local copy
+- *(verify)* allow aggregate returns copied out of the active stack frame
+- *(asm)* bind repeated local helpers by their section layout
+- *(report)* mark timing coverage inconclusive with no completed paths
+- *(report)* allow in-crate report fixtures to initialize object metadata
+- *(c)* use gnu17 as the default dialect for GCC 8 through 10
+- *(verify)* require data differences under every viable source reading
+- *(c)* derive ACLE macros from each unit's Arm options and compiler
+- *(c)* honor the newlib feature fallback on GCC before 14
+- *(verify)* keep modeled math names on calls through library stubs
+- *(c)* recognize guarded header queries in GCC and clang units
+- *(asm)* compare each mapped copy of a naked C assembly body
+- *(verify)* stop memory comparisons at work and time limits
+- *(verify)* find the loop entry in merged Thumb-1 byte conversions
+- *(rust)* prove consecutive unrolled byte scans
+- *(rust)* keep raw address formation separate from typed dereferences
+- *(verify)* find Rust loop cuts in outlined slice helpers
+- *(verify)* keep symbolic VLA fills paired with their source calls
+- *(asm)* compare rotations in Thumb extend instructions
+- *(verify)* prove unrolled Rust copies with loop-local stack words
+- *(rust)* check partially overlapping raw pointers and shared references
+- *(rust)* match zipped copies through linked ABI wrappers
+- *(verify)* keep untouched leaf registers across calls with local byte arguments
+- *(rust)* recognize outlined v0 reductions, reverse iteration and zip inputs
+- *(rust)* verify private constant-specialized generics through their sole caller
+- *(rust)* follow legacy accumulator, reverse and zip iterator helpers
+- *(rust)* follow v0 iterator helpers in size-optimized Thumb builds
+- *(rust)* follow legacy iterator helpers emitted for size
+- *(cli)* diagnose every unmatched --only selector
+- *(loops)* retain checked field accesses across inlined scans
+- *(c)* keep scalar field bounds for exposed GCC locals in mixed builds
+- *(loops)* verify the first iteration before relating hoisted fields
+
+### Performance
+
+- *(verify)* compare reordered byte fills and finish alignment paths
+- *(rust)* execute local memcpy wrappers for inline memory effects
+- *(verify)* compare ordered byte writes with packed stores directly
+- *(verify)* check short paths before pairing a scan with multiple loops
+- *(verify)* skip loop counter guesses against saved registers on the stack
+- *(verify)* try merged proof first for predicated Rust loops
+- *(verify)* prove disjoint byte loads with one range check
+- *(verify)* prove copy bounds via end pointers and trailing stores
+- *(rust)* prove slice writes from temporary byte arrays in loops
+- *(thumb)* prove Thumb-1 countdowns that update two addresses
+- *(rust)* borrow crate names when resolving concrete associated items
+- *(thumb)* skip pure countdown iterations with two exact exits
+- *(loops)* skip induction for acyclic leaf functions
+- *(rust)* share crate module and alias tables across block scopes
+- *(rust)* restrict trait import scans to the importing module
+- *(rust)* schedule Cargo dependents when their last library is ready
+- *(rust)* index Cargo settings by crate root for loading and assembly
+
+### Testing
+
+- *(rust)* distinguish mutable str borrows from raw str pointers
+- *(rust)* check high bytes in unrolled little-endian u128 writes
+- *(rust)* reject normal returns in byteorder marker defaults
+- *(rust)* catch wrong byte order in linked slice conversions
+- *(rust)* link the object compiled for each memory fixture
+- *(keeps)* cover local byte arguments and live pointers across calls ([#203](https://github.com/KarpelesLab/cverif/pull/203))
+- *(rust)* isolate concurrent Thumb fixture compilations
+- *(loops)* record unrolled branch regression weights and invalidate old results
+- *(verify)* allow an inherited timing violation to become inconclusive when its callee stops
+
 ## [0.2.4](https://github.com/KarpelesLab/cverif/compare/v0.2.3...v0.2.4) - 2026-12-19
 
 ### Added
