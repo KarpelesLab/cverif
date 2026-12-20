@@ -2266,6 +2266,8 @@ fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
 pub enum Fail {
     /// The binary is not what the source says.
     Differs(String),
+    /// The symbol table does not establish which definition is meant.
+    Ambiguous(String),
     /// The comparison could not be made.
     Unsupported(String),
 }
@@ -2519,7 +2521,7 @@ fn symbol_values(image: &Image, name: &str) -> Vec<u32> {
 /// name the flag-setting 16-bit instructions; a binary instruction that sets the flags where
 /// the source has no `s` is then the same instruction.
 pub fn compare(image: &Image, lines: &[Line], start: u32, lenient_s: bool) -> Result<Matched, Fail> {
-    compare_in_section(image, lines, start, lenient_s, &[], false, &HashMap::new())
+    compare_in_section(image, lines, start, lenient_s, &[], false, |_| Ok(None))
 }
 
 /// [`compare`], for a routine of a source file whose section has literals of earlier
@@ -2544,7 +2546,7 @@ pub(crate) fn compare_in_section(
     lenient_s: bool,
     pending: &[u32],
     flush_at_end: bool,
-    bindings: &HashMap<&str, u32>,
+    binding: impl Fn(&str) -> Result<Option<u32>, Fail>,
 ) -> Result<Matched, Fail> {
     let mut pending = pending;
     let mut pc = start & !1;
@@ -2847,9 +2849,7 @@ pub(crate) fn compare_in_section(
                     Some(&a) => vec![a, a | 1],
                     // Another replicated routine from this source file must
                     // resolve to the corresponding copy, even on a branch.
-                    None => bindings
-                        .get(name.as_str())
-                        .map_or_else(|| symbol_values(image, name), |a| vec![a | 1]),
+                    None => binding(name)?.map_or_else(|| symbol_values(image, name), |a| vec![a | 1]),
                 };
                 if c.is_empty() && image.meta.present && !image.soft_bounds {
                     // The symbol table is the linker's: the binary refers to something else.

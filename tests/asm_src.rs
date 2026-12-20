@@ -1250,6 +1250,124 @@ fn raw_assembly_copies_are_compared_at_each_distinct_address() {
 }
 
 #[test]
+fn a_unique_caller_binds_its_own_local_helper_in_either_link_order() {
+    // GCC's saved assembly in #215. Both objects have a local increment,
+    // only one also has transform. Neither order of the input files is
+    // evidence of the link order.
+    let extra = ".syntax unified\n.text\nincrement:\n adds r0, r0, #1\n bx lr\n";
+    let pair = format!("{extra}.align 1\n.global transform\ntransform:\n adds r0, r0, #2\n b increment\n");
+    let files = [("pair.s", pair.as_str()), ("extra.s", extra)];
+    for first in [true, false] {
+        let (nm, mut code, branch, wrong) = if first {
+            (
+                "8000 4 t increment\n8004 4 T transform\n8008 4 t increment\n",
+                [1, 0x30, 0x70, 0x47, 2, 0x30, 0xfb, 0xe7, 1, 0x30, 0x70, 0x47],
+                6,
+                0xff,
+            )
+        } else {
+            (
+                "8000 4 t increment\n8004 4 t increment\n8008 4 T transform\n",
+                [1, 0x30, 0x70, 0x47, 1, 0x30, 0x70, 0x47, 2, 0x30, 0xfb, 0xe7],
+                10,
+                0xf9,
+            )
+        };
+        for redirected in [false, true] {
+            if redirected {
+                code[branch] = wrong;
+            }
+            let image = Image::from_raw(&code, 0x8000, nm).unwrap();
+            for inputs in [files, [files[1], files[0]]] {
+                let r = check(&image, &no_c(), &inputs);
+                assert_eq!(r.funcs.len(), 3, "{}", describe(&r));
+                if redirected {
+                    assert!(
+                        matches!(status(&r, "transform"), Status::Mismatch(_)),
+                        "{}",
+                        describe(&r)
+                    );
+                    assert_eq!(r.bin, (8, 12));
+                } else {
+                    assert!(r.funcs.iter().all(|f| f.status == Status::Proved), "{}", describe(&r));
+                    assert_eq!(r.bin, (12, 12));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_located_local_definition_cannot_be_replaced_by_one_from_another_file() {
+    // The forward branch goes to the second helper. The two definitions
+    // differ. Substituting either for the other must be a mismatch.
+    let extra = ".syntax unified\nhelper:\n adds r0, #1\n bx lr\n";
+    let pair = ".syntax unified\ncaller:\nalias:\n b helper\n.align 2\nhelper:\n adds r0, #2\n bx lr\n";
+    let nm = "8000 4 t helper\n8004 2 T caller\n8004 2 T alias\n8008 4 t helper\n";
+    for (first, second) in [(1, 2), (1, 1), (2, 2)] {
+        let code = [first, 0x30, 0x70, 0x47, 0, 0xe0, 0, 0xbf, second, 0x30, 0x70, 0x47];
+        let image = Image::from_raw(&code, 0x8000, nm).unwrap();
+        let r = check(&image, &no_c(), &[("extra.s", extra), ("pair.s", pair)]);
+        assert_eq!(status(&r, "caller"), &Status::Proved, "{}", describe(&r));
+        assert_eq!(
+            matches!(status(&r, "helper"), Status::Mismatch(_)),
+            first != 1,
+            "{}",
+            describe(&r)
+        );
+        assert_eq!(
+            matches!(status(&r, "helper @ 0x8008"), Status::Mismatch(_)),
+            second != 2,
+            "{}",
+            describe(&r)
+        );
+    }
+}
+
+#[test]
+fn a_local_helper_in_a_separate_section_can_be_ambiguous() {
+    let source = ".syntax unified\nhelper:\n bx lr\n.section .text.caller\ncaller:\n adds r0, #1\n b helper\n";
+    let nm = "8000 2 t helper\n8002 2 t helper\n8004 4 T caller\n";
+    for branch in [0xfb, 0xfc] {
+        let code = [0x70, 0x47, 0x70, 0x47, 1, 0x30, branch, 0xe7];
+        let image = Image::from_raw(&code, 0x8000, nm).unwrap();
+        let r = check(&image, &no_c(), &[("pair.s", source)]);
+        assert!(
+            matches!(status(&r, "caller"), Status::Inconclusive(why) if why.contains("ambiguous")),
+            "{}",
+            describe(&r)
+        );
+        assert_eq!(r.bin, (4, 8));
+    }
+}
+
+#[test]
+fn a_unique_tail_uses_the_literal_pool_from_its_own_section_with_only() {
+    let source = ".syntax unified\n.thumb\nhead:\n ldr r0, =0x12345678\n bx lr\ntail:\n bl head\n.ltorg\n";
+    let nm = "10000 4 t head\n10004 4 t head\n10008 8 T tail\n";
+    let mut code = [
+        1, 0x30, 0x70, 0x47, 1, 0x48, 0x70, 0x47, 0xff, 0xf7, 0xfc, 0xff, 0x78, 0x56, 0x34, 0x12,
+    ];
+    for changed in [false, true] {
+        if changed {
+            code[12] = 0x79;
+        }
+        let image = Image::from_raw(&code, 0x10000, nm).unwrap();
+        let p = cverif::c::parse_files(&no_c(), &cverif::c::Options::for_image(&image)).unwrap();
+        let mut opts = Options::default();
+        opts.asm_sources.push(("pair.s".into(), source.into()));
+        opts.only.push("tail".into());
+        let r = verify(&p, &image, &opts);
+        assert_eq!(r.funcs.len(), 1);
+        if changed {
+            assert!(matches!(status(&r, "tail"), Status::Mismatch(_)), "{}", describe(&r));
+        } else {
+            assert_eq!(status(&r, "tail"), &Status::Proved, "{}", describe(&r));
+        }
+    }
+}
+
+#[test]
 fn repeated_assembly_sections_have_separate_branch_targets_and_pools() {
     let source = ".syntax unified\n.thumb\nhead:\n ldr r0, =0x12345678\n bx lr\ntail:\n bl head\n.ltorg\n";
     let nm = "10000 4 T head\n10004 8 T tail\n1000c 4 T head\n10010 8 T tail\n";

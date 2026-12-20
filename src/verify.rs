@@ -11104,6 +11104,7 @@ fn assembly_outcome(
     let m = match m {
         Ok(m) => m,
         Err(Fail::Differs(why)) => return assembly_report(image, name, addr, Status::Mismatch(why), &[]),
+        Err(Fail::Ambiguous(why)) => return assembly_report(image, name, addr, Status::Inconclusive(why), &[]),
         Err(Fail::Unsupported(why)) => {
             return assembly_report(image, name, addr, Status::Unsupported(format!("assembly: {why}")), &[]);
         }
@@ -11145,6 +11146,94 @@ fn assembly_outcome(
     assembly_report(image, name, addr, Status::Proved, &ranges)
 }
 
+/// A local name may also occur in an unrelated object (#215). In that case the
+/// nth occurrence of a caller need not call the nth occurrence of its callee.
+/// Locate whole runs of routines by their symbols, independently of the branch
+/// operands, literals and instructions that the comparison is about to check.
+#[derive(Default)]
+struct AssemblyLayout<'a> {
+    at: HashMap<(&'a str, u32), usize>,
+    copies: Vec<HashMap<&'a str, u32>>,
+    located: HashSet<&'a str>,
+}
+
+fn assembly_layout<'a>(
+    src: &'a crate::thumb::asm::Source,
+    entries: &HashMap<&str, Vec<u32>>,
+    starts: &[(u32, u32)],
+) -> AssemblyLayout<'a> {
+    use crate::thumb::asm::Item;
+    let mut layout = AssemblyLayout::default();
+    for section in src.lines.split(|l| matches!(l.item, Item::Section)) {
+        let mut labels = Vec::new();
+        let mut offset = 0usize;
+        let mut alignment = 1;
+        let mut alias = false;
+        for line in section {
+            match &line.item {
+                Item::Label(name) => {
+                    if let Some(addrs) = entries.get(name.as_str()) {
+                        if !alias && !labels.is_empty() {
+                            offset += 1;
+                        }
+                        labels.push((name.as_str(), addrs, offset, (!alias).then_some(alignment)));
+                        alias = true;
+                        alignment = 1;
+                    }
+                }
+                Item::Align(n) => alignment = alignment.max(*n),
+                _ => {
+                    alias = false;
+                    alignment = 1;
+                }
+            }
+        }
+        let Some(&(_, anchors, before, _)) = labels.iter().min_by_key(|(_, a, ..)| a.len()) else {
+            continue;
+        };
+        // Uniformly replicated sections already pair by address rank. For
+        // unequal counts, each occurrence of the least frequent label must
+        // admit a full placement, including aliases and alignment padding.
+        // A weak definition may have been replaced outside this section.
+        if labels.iter().all(|(_, a, ..)| a.len() == anchors.len())
+            || labels.iter().any(|(n, ..)| src.weak.iter().any(|w| w == n))
+        {
+            continue;
+        }
+        let place = |anchor: &u32| {
+            let index = starts.binary_search_by_key(anchor, |s| s.0).ok()?.checked_sub(before)?;
+            let run = starts.get(index..=index + offset)?;
+            let mut bindings = HashMap::new();
+            for &(name, addrs, i, align) in &labels {
+                let addr = run[i].0;
+                if addrs.binary_search(&addr).is_err() {
+                    return None;
+                }
+                if i > 0
+                    && let Some(align) = align
+                {
+                    let (prev, size) = run[i - 1];
+                    if prev.checked_add(size)?.checked_next_multiple_of(align)? != addr {
+                        return None;
+                    }
+                }
+                bindings.insert(name, addr);
+            }
+            Some(bindings)
+        };
+        if let Some(copies) = anchors.iter().map(place).collect::<Option<Vec<_>>>() {
+            for bindings in copies {
+                for (&name, &addr) in &bindings {
+                    layout.at.insert((name, addr), layout.copies.len());
+                    layout.located.insert(name);
+                }
+                layout.copies.push(bindings);
+            }
+        }
+    }
+    layout
+}
+
 /// The routines of the assembly source files given: every label that is a function of the
 /// image and that the C sources do not define.
 fn assembly_files(
@@ -11167,6 +11256,17 @@ fn assembly_files(
         addresses.sort_unstable();
         addresses.dedup();
     }
+    let starts = std::cell::LazyCell::new(|| {
+        let mut starts: Vec<_> = image
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymKind::Func)
+            .map(|s| (s.addr, s.size))
+            .collect();
+        starts.sort_unstable();
+        starts.dedup_by_key(|s| s.0);
+        starts
+    });
     // An alias may select a routine whose first label and other definitions
     // use a different name. Retain all its definitions for the linker rules.
     let requested: HashSet<u32> = opts
@@ -11194,23 +11294,23 @@ fn assembly_files(
                 continue;
             }
         };
-        // The same section may be present more than once in a raw image.
-        // Match its named entries in address order. Keep a separate binding
-        // and pool for each copy, including when only one name is requested.
-        let mut copies = vec![(HashMap::new(), Vec::new())];
+        let mut repeated = HashMap::new();
         for l in &src.lines {
             if let Item::Label(name) = &l.item
                 && let Some(addresses) = entries.get(name.as_str())
                 && addresses.len() > 1
             {
-                if addresses.len() > copies.len() {
-                    copies.resize_with(addresses.len(), || (HashMap::new(), Vec::new()));
-                }
-                for ((bindings, _), &addr) in copies.iter_mut().zip(addresses) {
-                    bindings.insert(name.as_str(), addr);
-                }
+                repeated.insert(name.as_str(), addresses);
             }
         }
+        let layout = if repeated.is_empty() {
+            AssemblyLayout::default()
+        } else {
+            assembly_layout(&src, &entries, &starts)
+        };
+        // Separate literal pools for each placement, or for each rank
+        // among uniformly repeated routines, even with --only.
+        let mut pools = HashMap::new();
         let defined = |n: &str| {
             (prog.funcs.iter().enumerate())
                 .any(|(i, f)| *f.name == *n && f.body.is_some() && env.func_addr[i].is_some())
@@ -11239,7 +11339,23 @@ fn assembly_files(
                     Some((f, n)) if *f == nfile || n != name => continue,
                     _ => drop(seen.insert(addr, (nfile, name.clone()))),
                 }
-                let (bindings, placed) = &mut copies[copy];
+                let section = layout.at.get(&(name.as_str(), addr));
+                let pool = section.map_or((addresses.len(), copy), |&id| (0, id));
+                let placed = pools.entry(pool).or_insert_with(Vec::new);
+                let binding = |label: &str| {
+                    let Some(targets) = repeated.get(label) else {
+                        return Ok(None);
+                    };
+                    if let Some(&target) = section.and_then(|&id| layout.copies[id].get(label)) {
+                        return Ok(Some(target));
+                    }
+                    if targets.len() == addresses.len() {
+                        return Ok(Some(targets[copy]));
+                    }
+                    Err(crate::thumb::asm::Fail::Ambiguous(format!(
+                        "ambiguous placement of `{label}` relative to `{name}` at {addr:#x}"
+                    )))
+                };
                 // Up to the next routine: a label that is a function at another address, or a
                 // change of section.
                 let mut j = i + 1;
@@ -11274,7 +11390,7 @@ fn assembly_files(
                     lenient,
                     &pending,
                     flush_at_end,
-                    bindings,
+                    binding,
                 );
                 if let Ok(m) = &m {
                     placed.extend(m.literals.iter().map(|&(k, a)| (i + k, a)));
@@ -11302,6 +11418,7 @@ fn assembly_files(
                     file,
                     weak: src.weak.contains(name),
                     global: src.globals.contains(name),
+                    placement: layout.located.contains(name.as_str()).then_some(section.is_some()),
                     outcome: assembly_outcome(image, &display, addr, m),
                 });
             }
@@ -11333,6 +11450,8 @@ struct Definition<'a> {
     weak: bool,
     /// Declared `.global` and not `.weak`.
     global: bool,
+    /// For a local name whose section could be located, is this its copy?
+    placement: Option<bool>,
     outcome: FuncOutcome,
 }
 
@@ -11347,6 +11466,15 @@ struct Definition<'a> {
 /// labels that are neither): the result is PROVED when the binary is, instruction for
 /// instruction, one of them, and the first one's difference when it is none.
 fn kept_definition(mut defs: Vec<Definition>) -> FuncOutcome {
+    // An unrelated object's identical local label must not conceal a
+    // changed instruction in a section we could locate (or vice versa).
+    if defs.len() > 1 && defs.iter().all(|d| !d.global && !d.weak) {
+        if defs.iter().any(|d| d.placement == Some(true)) {
+            defs.retain(|d| d.placement == Some(true));
+        } else if defs.iter().any(|d| d.placement.is_none()) {
+            defs.retain(|d| d.placement.is_none());
+        }
+    }
     if defs.len() == 1 {
         return defs.pop().unwrap().outcome;
     }
@@ -11375,7 +11503,14 @@ fn kept_definition(mut defs: Vec<Definition>) -> FuncOutcome {
         }
         return o.outcome;
     }
-    let k = defs.iter().position(proved).unwrap_or(0);
+    let k = defs
+        .iter()
+        .position(proved)
+        .or_else(|| {
+            defs.iter()
+                .position(|d| matches!(d.outcome.report.status, Status::Inconclusive(_)))
+        })
+        .unwrap_or(0);
     let mut o = defs.swap_remove(k);
     match &mut o.outcome.report.status {
         Status::Proved => o.outcome.report.note = Some(format!("the definition of {}", o.file)),
