@@ -5991,15 +5991,26 @@ fn after_escaped(ctx: &mut Ctx, esc: &Escapes, m: &mut Machine, ev: &Event) {
     }
 }
 
-/// Native Rust can copy part of a by-value argument directly into the
-/// return buffer. The caller supplies distinct private objects, but their
-/// symbolic base addresses alone do not express non-overlap. Use that ABI
-/// guarantee only for fixed subranges wholly inside two different slots.
-fn separate_caller_slots(ctx: &Ctx, job: &Job, dst: T, src: T, n: u64) -> bool {
-    if job.copy_slots.is_empty() {
+/// The caller supplies distinct private objects outside the callee's frame,
+/// but their symbolic base addresses alone do not express non-overlap. Use
+/// that ABI guarantee only for fixed subranges wholly inside different slots.
+fn separate_copy_slots(ctx: &Ctx, job: &Job, sp: T, dst: T, src: T, n: u64) -> bool {
+    if job.copy_slots.is_empty() && job.ret_slot.is_none() {
         return false;
     }
+    let entry = job.regs[13];
+    let depth = ctx.tm.const_diff_by_forms(entry, sp).ok().flatten();
     let containing = |addr| {
+        // A structure returned by value can go via a temporary so that
+        // an intervening store cannot affect the copied value (#220).
+        // Only the bytes between the current and entry SP are ours.
+        if let Some(depth) = depth
+            && depth <= u64::from(FRAME_SPAN)
+            && let Ok(Some(off)) = ctx.tm.const_diff_by_forms(addr, sp)
+            && off.checked_add(n)? <= depth
+        {
+            return Some(entry);
+        }
         let (terms, off) = ctx.tm.linear(addr);
         let &[(base, 1)] = terms.as_slice() else { return None };
         let len = if Some(base) == job.ret_slot {
@@ -6075,7 +6086,7 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
         && dst != arg
         && !parted(ctx, dst, arg)
         && !parted(ctx, arg, dst)
-        && !separate_caller_slots(ctx, job, dst, arg, n)
+        && !separate_copy_slots(ctx, job, m.regs[13], dst, arg, n)
     {
         let nk = ctx.tm.konst(32, n);
         let up = ctx.tm.sub(arg, dst);

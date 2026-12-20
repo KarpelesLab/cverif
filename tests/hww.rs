@@ -2380,6 +2380,56 @@ fn literal_copies() {
     }
 }
 
+/// GCC 10 can snapshot a struct in its frame before a possibly aliasing
+/// store, then copy that snapshot to the caller's result buffer (#220).
+#[test]
+fn structure_return_via_a_stack_temporary() {
+    if !have(&GCC_M4) {
+        return;
+    }
+    let src = corpus("return_copy.c");
+    let text = ".syntax unified
+        .thumb
+        .global snapshot
+        .type snapshot, %function
+        snapshot:
+        push {r4, r5, lr}
+        sub sp, #140
+        mov r4, r0
+        mov r5, r2
+        add r0, sp, #4
+        movs r2, #132
+        bl memcpy
+        movs r3, #1
+        strb r3, [r5]
+        add r1, sp, #4
+        mov r0, r4
+        movs r2, #132
+        bl memcpy
+        mov r0, r4
+        add sp, #140
+        pop {r4, r5, pc}
+        .size snapshot, .-snapshot\n";
+    for (code, matches) in [
+        (text.to_string(), true),
+        (text.replace("movs r3, #1", "movs r3, #2"), false),
+        (text.replace("add r1, sp, #4", "add r1, sp, #8"), false),
+        (
+            text.replace("mov r0, r4\n        movs r2, #132", "mov r0, r4\n        movs r2, #128"),
+            false,
+        ),
+    ] {
+        let image = build_edited(&GCC_M4, &src, &["-O3"], |_| code.clone());
+        let r = check(&image, &src);
+        let status = &func(&r, "snapshot").status;
+        if matches {
+            assert_eq!(status, &Status::Proved, "{}", describe(&r));
+        } else {
+            assert!(matches!(status, Status::Mismatch(_)), "{}", describe(&r));
+        }
+    }
+}
+
 /// A `static` whose address the program never takes is reached by no pointer: GCC keeps it
 /// in a register across a `memcpy` into memory a pointer argument or another object
 /// designates (KeepKey's `tiny_msg_poll_and_buffer`, Trezor One's `msg_read_common`), and a

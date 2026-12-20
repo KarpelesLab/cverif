@@ -572,6 +572,7 @@ hww	string_comparisons_the_source_folds	2.7
 hww	string_copies_into_a_local	20.4
 hww	string_copies_into_the_world	34.0
 hww	structure_broken_up_into_alike_parts	0.5
+hww	structure_return_via_a_stack_temporary	0.2
 hww	subscript_of_an_inner_array	7.4
 hww	switches_then_partly_written_buffer	330.6
 hww	tables_of_pointers_to_volatile_registers	9.7
