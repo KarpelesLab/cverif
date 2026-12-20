@@ -234,15 +234,16 @@ feature macros (`__ARM_FEATURE_DSP`, `__ARM_FEATURE_UNALIGNED`, `__ARM_FEATURE_I
 `__ARM_PCS_VFP`, `__ARM_FEATURE_FMA`), `__ARM_SIZEOF_MINIMAL_ENUM` and the atomics'
 `__GCC_ATOMIC_*_LOCK_FREE` are those GCC or clang defines for the core, floating-point
 unit and ABI the build attributes record (or `--cpu` and `--fpu` name), checked against
-GCC 16 and clang 22 for every M-profile architecture. A linked image's attributes are
-its units' merged: a unit is read as built for them, unless its own recorded options say
-otherwise (`-mfloat-abi=soft`, `-mno-unaligned-access`, `+nodsp`). Where nothing records
-the core (a raw image without `--cpu`), or the floating-point unit, these are not known,
-and an `#if` that depends on one is not_sure, read both ways. Where GCC and clang define
-a macro of the core otherwise (`__ARM_FP` is 4 for one, 6 for the other, on a
-single-precision unit; `__ARM_FEATURE_COPROC`, `__ARM_PCS`, `__ARM_32BIT_STATE`...), and
-for `__ARM_FEATURE_LDREX` (whose value differs between clang releases) and `__ARM_ACLE`,
-its definition is the compiler's own choice: not_sure whichever compiler the image names.
+GCC 16 and clang 22 for every M-profile architecture. A linked image merges the
+attributes of all its units. A unit's own options (`-mcpu`, `-march`, `-mfpu`,
+`-mfloat-abi`, `-mno-unaligned-access`) take precedence for its predefined macros.
+For instance, with `-mfpu=fpv4-sp-d16` and either `-mfloat-abi=hard` or
+`-mfloat-abi=softfp`, GCC defines `__ARM_FP` as 4 and clang as `0x6`. Only
+`hard` defines `__ARM_PCS_VFP`. With `-mfloat-abi=soft` both are undefined.
+Where the relevant core, FPU or compiler is unknown, an `#if` that depends on
+it is not_sure and is read both ways. The deprecated `__ARM_FEATURE_LDREX` mask
+requires the unit's own architecture options and a known compiler release
+(GCC 10 through 16 or clang 18 through 22). `__ARM_ACLE` remains not_sure.
 A unit's `-ftrivial-auto-var-init=zero` or `=pattern` is read the same way (GCC
 records it; clang records no options, so give it to cverif or in a compilation
 database); what it changes is in

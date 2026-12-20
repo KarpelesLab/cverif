@@ -6,6 +6,7 @@
 //! it, so these follow what the binary records about its build; `-D` and `-U` override them.
 
 use crate::image::Image;
+use crate::thumb::arch::{Arch, Core, Fpu, Profile};
 
 /// The compiler family and version (major, minor, patch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -180,8 +181,12 @@ pub struct Flags {
     pub float_abi: Option<String>,
     /// `-munaligned-access` (`Some(true)`) or `-mno-unaligned-access`.
     pub unaligned: Option<bool>,
-    /// The last `-mcpu=` or `-march=` names `+nodsp` (`Some(false)`) or `+dsp`.
+    /// Architecture selected by `-mcpu=` or `-march=`.
+    arch: Option<Arch>,
+    /// Whether the selected CPU or architecture enables DSP instructions.
     pub dsp: Option<bool>,
+    /// The unit selected by `-mfpu=` or by the core, before `-mfloat-abi=soft`.
+    fpu: Option<Fpu>,
     /// `-fwrapv` (or `-fno-strict-overflow`), not undone by a later `-fno-wrapv` or
     /// `-fstrict-overflow`: signed `+`, `-`, `*` and negation wrap around instead of being
     /// undefined on overflow (unless `trapv` also holds).
@@ -216,7 +221,12 @@ pub struct Flags {
 impl Flags {
     /// Read the options `args` (only those that start with `-` matter), in order.
     pub fn parse<S: AsRef<str>>(args: &[S]) -> Flags {
+        Self::parse_for(args, Compiler::Unknown)
+    }
+
+    fn parse_for<S: AsRef<str>>(args: &[S], compiler: Compiler) -> Flags {
         let mut f = Flags::default();
+        let (mut cpu, mut arch) = (None, None);
         for a in args.iter().map(AsRef::as_ref) {
             match a {
                 "-fno-inline" => f.no_inline = true,
@@ -251,6 +261,8 @@ impl Flags {
                 "-funsigned-char" | "-fno-signed-char" => f.signed_char = false,
                 "-munaligned-access" => f.unaligned = Some(true),
                 "-mno-unaligned-access" => f.unaligned = Some(false),
+                "-msoft-float" => f.float_abi = Some("soft".into()),
+                "-mhard-float" => f.float_abi = Some("hard".into()),
                 // (-fno-strict-overflow is -fwrapv -fwrapv-pointer, -fstrict-overflow undoes
                 // both, in GCC and in clang 20 and later.  GCC lets the last of -fwrapv and
                 // -ftrapv win, clang lets -ftrapv win wherever it is: `trapv` is any -ftrapv
@@ -292,20 +304,77 @@ impl Flags {
                         f.no_builtins.push(name.to_string());
                     } else if let Some(v) = a.strip_prefix("-mfloat-abi=") {
                         f.float_abi = Some(v.to_string());
-                    } else if let Some(v) = a.strip_prefix("-mcpu=").or_else(|| a.strip_prefix("-march=")) {
-                        f.dsp = if v.contains("+nodsp") {
-                            Some(false)
-                        } else if v.contains("+dsp") {
-                            Some(true)
-                        } else {
-                            None
-                        };
+                    } else if let Some(v) = a.strip_prefix("-mfpu=") {
+                        f.fpu = (v != "auto").then(|| Profile::UNKNOWN.with_fpu(v).map_or(Fpu::Unknown, |p| p.fpu));
+                    } else if let Some(v) = a.strip_prefix("-mcpu=") {
+                        cpu = Some(v);
+                    } else if let Some(v) = a.strip_prefix("-march=") {
+                        arch = Some(v);
                     }
                 }
             }
         }
+        // GCC records both the CPU and its effective -march, including
+        // extensions. Clang uses -mcpu when both are given.
+        let name = match compiler {
+            Compiler::Gcc(..) => arch.or(cpu),
+            Compiler::Clang(..) => cpu.or(arch),
+            Compiler::Unknown if cpu.is_some() && arch.is_some() => None,
+            Compiler::Unknown => cpu.or(arch),
+        };
+        if let Some(mut p) = name.and_then(compile_profile) {
+            f.arch = p.arch;
+            f.dsp = Some(p.dsp);
+            // Under the soft ABI GCC omits the FP extension from the
+            // recorded -march. Older releases still test the CPU's
+            // FPU when defining __ARM_FEATURE_FMA.
+            if p.fpu == Fpu::Unknown && matches!(compiler, Compiler::Gcc(..)) {
+                p.fpu = cpu
+                    .and_then(compile_profile)
+                    .filter(|c| c.arch == p.arch)
+                    .map_or(Fpu::Absent, |c| c.fpu);
+            }
+            if p.fpu != Fpu::Unknown {
+                f.fpu.get_or_insert(p.fpu);
+            }
+        }
         f
     }
+}
+
+/// The compiler's target for a translation unit. This changes the
+/// predefined macros only. The executor still uses the image's profile.
+fn compile_profile(name: &str) -> Option<Profile> {
+    let mut parts = name.split('+');
+    let mut p = Profile::from_cpu(parts.next()?).ok()?;
+    p.fpu = match p.core {
+        Some(Core::M4) => Fpu::Present {
+            double: false,
+            v8: false,
+        },
+        Some(Core::M7) => Fpu::Present { double: true, v8: true },
+        Some(Core::M33 | Core::M35P) => Fpu::Present {
+            double: false,
+            v8: true,
+        },
+        _ => p.fpu,
+    };
+    for ext in parts {
+        match ext {
+            "dsp" => p.dsp = true,
+            "nodsp" => p.dsp = false,
+            "nofp" => p.fpu = Fpu::Absent,
+            "fp" | "fpv5" | "nofp.dp" => {
+                p.fpu = Fpu::Present {
+                    double: false,
+                    v8: ext != "fp" || p.arch == Some(Arch::V8MMain),
+                };
+            }
+            "fp.dp" => p.fpu = Fpu::Present { double: true, v8: true },
+            _ => return None,
+        }
+    }
+    Some(p)
 }
 
 /// What a predefined macro is, for a target: defined with a value, not defined, or not known
@@ -398,10 +467,13 @@ impl Target {
     /// as given: without them this says 1, but the predefined macro is not known (see
     /// `arm_macros`).
     pub fn feature_cmse(&self) -> Option<u32> {
-        let v8m = matches!(
-            self.arch.as_deref(),
-            Some("v8-M.baseline" | "v8-M.mainline" | "v8.1-M.mainline")
-        );
+        let v8m = match self.flags.as_ref().and_then(|f| f.arch) {
+            Some(a) => matches!(a, Arch::V8MBase | Arch::V8MMain),
+            None => matches!(
+                self.arch.as_deref(),
+                Some("v8-M.baseline" | "v8-M.mainline" | "v8.1-M.mainline")
+            ),
+        };
         v8m.then_some(if self.cmse == Some(true) { 3 } else { 1 })
     }
 }
@@ -1501,24 +1573,17 @@ impl Target {
     /// Where the core is not known (a raw image, no `--cpu`), or of a compiler not identified
     /// where GCC and clang differ, they are unknown.
     fn arm_macros(&self) -> Vec<(&'static str, Def)> {
-        use crate::thumb::arch::{Arch, Fpu};
         let cpu = "the image records no core (no build attributes): give --cpu";
-        let fpu_hint = "the image does not say which floating-point unit the code uses: give --cpu and --fpu";
-        let compiler_hint = "the image does not identify the compiler: name it with --compiler";
-        let arch = match self.arch.as_deref() {
+        let flags = self.flags.as_ref();
+        let arch = flags.and_then(|f| f.arch).or(match self.arch.as_deref() {
             Some("v6-M" | "v6S-M") => Some(Arch::V6M),
             Some("v7") => Some(Arch::V7M),
             Some("v7E-M") => Some(Arch::V7EM),
             Some("v8-M.baseline") => Some(Arch::V8MBase),
             Some("v8-M.mainline") => Some(Arch::V8MMain),
             _ => None,
-        };
-        let (gcc, clang) = match self.compiler {
-            Compiler::Gcc(..) => (true, false),
-            Compiler::Clang(..) => (false, true),
-            Compiler::Unknown => (false, false),
-        };
-        let flags = self.flags.as_ref();
+        });
+        let clang = matches!(self.compiler, Compiler::Clang(..));
         let mut v: Vec<(&'static str, Def)> = Vec::new();
         v.push((
             "__THUMB_INTERWORK__",
@@ -1526,6 +1591,92 @@ impl Target {
         ));
         // (An M-profile core, whichever: the same value, spelt as a character by clang.)
         v.push(("__ARM_ARCH_PROFILE", if clang { val("'M'") } else { val(77) }));
+        let per = |g: Def, c: Def| {
+            if g == c {
+                g
+            } else {
+                Def::Unknown("GCC and clang define it otherwise: only the compiler knows (not_sure)")
+            }
+        };
+        // For ACLE macros with a known value in each compiler, take
+        // the definition of the compiler that built this unit.
+        let acle = |g: Def, c: Def| match self.compiler {
+            Compiler::Gcc(..) => g,
+            Compiler::Clang(..) => c,
+            Compiler::Unknown => per(g, c),
+        };
+        let abi = flags.and_then(|f| f.float_abi.as_deref());
+        let hard = match abi {
+            Some("hard") => Some(true),
+            Some("soft" | "softfp") => Some(false),
+            _ if self.hard_float || self.arch.is_some() => Some(self.hard_float),
+            _ => None,
+        };
+        v.push(("__ARM_PCS_VFP", hard.map_or(Def::Unknown(OPTION_HINT), flag)));
+        v.push((
+            "__ARM_PCS",
+            hard.map_or(Def::Unknown(OPTION_HINT), |h| acle(flag(!h), val(1))),
+        ));
+        // A unit's -mfpu (or the default for its CPU) can name a
+        // smaller unit than the merged image attributes. The soft ABI
+        // disables even an explicitly named -mfpu.
+        let selected = flags.and_then(|f| f.fpu);
+        let fpu = match abi {
+            Some("soft") => Some(Fpu::Absent),
+            Some("softfp") => selected.or(self.fpu),
+            _ if hard == Some(true) => selected.or(self.fpu),
+            _ => self.fpu,
+        };
+        if let Some(fp @ (Fpu::Absent | Fpu::Present { .. })) = fpu {
+            let on = fp != Fpu::Absent;
+            let double = matches!(fp, Fpu::Present { double: true, .. });
+            let v8 = matches!(fp, Fpu::Present { v8: true, .. });
+            v.push(("__SOFTFP__", flag(!on && hard != Some(true))));
+            v.push((
+                "__ARM_FP",
+                match fp {
+                    Fpu::Present { double: true, .. } => acle(val(14), val("0xe")),
+                    Fpu::Present { double: false, .. } => acle(val(4), val("0x6")),
+                    _ => Def::Undef,
+                },
+            ));
+            // GCC's arm_configure_build_target clears the FP feature
+            // bits for soft float from 10.4, 11.3 and 12 onwards.
+            // Earlier GCC can define FMA even without __ARM_FP.
+            let old_gcc = matches!(self.compiler, Compiler::Gcc(10, 0..=3, _) | Compiler::Gcc(11, 0..=2, _));
+            let fma = if on || old_gcc && matches!(selected, Some(Fpu::Present { .. })) {
+                val(1)
+            } else if selected != Some(Fpu::Absent)
+                && (old_gcc || matches!(self.compiler, Compiler::Gcc(0..=9, ..) | Compiler::Unknown))
+            {
+                Def::Unknown("whether the compiler selects an FMA-capable FPU even with soft float")
+            } else {
+                Def::Undef
+            };
+            v.push(("__ARM_FEATURE_FMA", fma));
+            for n in ["__FP_FAST_FMAF", "__FP_FAST_FMAF32"] {
+                v.push((n, per(flag(on), Def::Undef)));
+            }
+            for n in [
+                "__FP_FAST_FMA",
+                "__FP_FAST_FMAL",
+                "__FP_FAST_FMAF64",
+                "__FP_FAST_FMAF32x",
+            ] {
+                v.push((n, per(flag(double), Def::Undef)));
+            }
+            for n in ["__ARM_VFPV2__", "__ARM_VFPV3__", "__ARM_VFPV4__"] {
+                v.push((n, per(Def::Undef, flag(on))));
+            }
+            v.push(("__ARM_FPV5__", per(Def::Undef, flag(v8))));
+        } else {
+            for n in FP_MACROS {
+                v.push((
+                    n,
+                    Def::Unknown("the floating-point unit is unknown: give --cpu and --fpu"),
+                ));
+            }
+        }
         let Some(arch) = arch else {
             for n in ARM_MACROS {
                 v.push((n, Def::Unknown(cpu)));
@@ -1535,19 +1686,6 @@ impl Target {
         let main = arch.mainline();
         let v6m = arch == Arch::V6M;
         let v8m = matches!(arch, Arch::V8MBase | Arch::V8MMain);
-        // What the image's build attributes say of the core decides a macro the way the
-        // ACLE defines it: where GCC and clang (both checked) define it so.  Where they
-        // define it otherwise, its definition is the compiler's own choice, not something
-        // the image shows: not_sure, whichever compiler the image names (an `#if` that
-        // depends on it is read both ways).
-        let _ = (gcc, clang, compiler_hint);
-        let per = |g: Def, c: Def| {
-            if g == c {
-                g
-            } else {
-                Def::Unknown("GCC and clang define it otherwise: only the compiler knows (not_sure)")
-            }
-        };
         v.push((
             "__ARM_ARCH",
             val(if v6m {
@@ -1567,43 +1705,47 @@ impl Target {
         v.push(("__thumb2__", flag(main)));
         v.push(("__ARM_ARCH_EXT_IDIV__", flag(!v6m)));
         v.push(("__ARM_FEATURE_IDIV", flag(!v6m)));
-        // (Its value differs between compilers and between releases of one, 0x7 in clang 22,
-        // 0xF in the clang of the CI's Ubuntu image for ARMv8-M; the ACLE deprecates it.)
+        // This deprecated mask depends on the unit's architecture
+        // and the compiler release. Clang before 22 includes the
+        // doubleword bit on ARMv8-M. Merged attributes alone cannot
+        // establish which instructions the unit was built for.
         v.push((
             "__ARM_FEATURE_LDREX",
-            Def::Unknown("its value differs between compilers and releases: only the compiler knows (not_sure)"),
+            match (flags.and_then(|f| f.arch), self.compiler) {
+                (Some(Arch::V6M), _) => Def::Undef,
+                (Some(_), Compiler::Gcc(10..=16, ..)) => val(7),
+                (Some(_), Compiler::Clang(18..=21, ..)) if v8m => val("0xf"),
+                (Some(_), Compiler::Clang(18..=22, ..)) => val("0x7"),
+                _ => Def::Unknown("the unit's architecture and compiler release decide the LDREX mask"),
+            },
         ));
         for n in ["__ARM_FEATURE_CLZ", "__ARM_FEATURE_QBIT", "__ARM_FEATURE_SAT"] {
-            v.push((n, per(flag(main), flag(!v6m))));
+            v.push((n, acle(flag(main), flag(!v6m))));
         }
-        // The DSP extension: ARMv7E-M always has it, ARMv8-M Mainline as the attributes say,
-        // unless the unit was built `+nodsp`.
-        let dsp = match (flags.and_then(|f| f.dsp), self.dsp) {
-            _ if !main || arch == Arch::V7M => Some(false),
-            _ if arch == Arch::V7EM => Some(true),
-            (Some(d), Some(true)) => Some(d),
-            (_, d) => d,
+        let dsp = match arch {
+            Arch::V7EM => Some(true),
+            Arch::V8MMain => flags.and_then(|f| f.dsp).or(self.dsp),
+            _ => Some(false),
         };
         for n in ["__ARM_FEATURE_DSP", "__ARM_FEATURE_SIMD32"] {
             v.push((n, dsp.map_or(Def::Unknown(cpu), flag)));
         }
-        let unaligned = match (flags.and_then(|f| f.unaligned), self.unaligned_access) {
-            _ if !main => Some(false),
-            // (`-munaligned-access` where every unit's attributes say none: not used.)
-            (Some(u), Some(true)) => Some(u),
-            (_, u) => u,
+        let unaligned = if main {
+            flags.and_then(|f| f.unaligned).or(self.unaligned_access)
+        } else {
+            Some(false)
         };
         v.push(("__ARM_FEATURE_UNALIGNED", unaligned.map_or(Def::Unknown(cpu), flag)));
         v.push((
             "__ARM_FEATURE_COPROC",
             if main {
-                per(val(15), val("0xf"))
+                acle(val(15), val("0xf"))
             } else {
-                per(Def::Undef, val("0x0"))
+                acle(Def::Undef, val("0x0"))
             },
         ));
         for n in ["__ARM_FEATURE_DIRECTED_ROUNDING", "__ARM_FEATURE_NUMERIC_MAXMIN"] {
-            v.push((n, per(Def::Undef, flag(v8m))));
+            v.push((n, acle(Def::Undef, flag(v8m))));
         }
         // (Of an ARMv8-M core, 3 with `-mcmse`: not known where the options are not.)
         v.push((
@@ -1660,50 +1802,6 @@ impl Target {
         ));
         v.push(("__ARM_FP16_ARGS", per(Def::Undef, val(1))));
         v.push(("__ARM_FP16_FORMAT_IEEE", per(Def::Undef, val(1))));
-        // The floating-point unit the code uses and the calling convention: none for the
-        // soft-float ABI (no FP architecture in the attributes: every unit was built so, or a
-        // unit recorded `-mfloat-abi=soft`), the hardware's with `softfp` and `hard`, `hard`
-        // also passing arguments in its registers (Tag_ABI_VFP_args, which every unit of an
-        // image shares).
-        let fp: Option<Option<(bool, bool)>> = match self.fpu {
-            _ if flags.and_then(|f| f.float_abi.as_deref()) == Some("soft") && !self.hard_float => Some(None),
-            Some(Fpu::Absent) if !self.hard_float => Some(None),
-            Some(Fpu::Present { double, v8 }) => Some(Some((double, v8))),
-            _ => None,
-        };
-        let Some(fp) = fp else {
-            for n in FP_MACROS {
-                v.push((n, Def::Unknown(fpu_hint)));
-            }
-            return v;
-        };
-        let (on, double, v8) = (fp.is_some(), fp.is_some_and(|f| f.0), fp.is_some_and(|f| f.1));
-        v.push(("__SOFTFP__", flag(!on)));
-        v.push(("__ARM_PCS_VFP", flag(self.hard_float)));
-        v.push(("__ARM_PCS", per(flag(!self.hard_float), val(1))));
-        v.push((
-            "__ARM_FP",
-            match fp {
-                None => Def::Undef,
-                Some((d, _)) => per(val(if d { 14 } else { 4 }), val(if d { "0xe" } else { "0x6" })),
-            },
-        ));
-        v.push(("__ARM_FEATURE_FMA", flag(on)));
-        for n in ["__FP_FAST_FMAF", "__FP_FAST_FMAF32"] {
-            v.push((n, per(flag(on), Def::Undef)));
-        }
-        for n in [
-            "__FP_FAST_FMA",
-            "__FP_FAST_FMAL",
-            "__FP_FAST_FMAF64",
-            "__FP_FAST_FMAF32x",
-        ] {
-            v.push((n, per(flag(double), Def::Undef)));
-        }
-        for n in ["__ARM_VFPV2__", "__ARM_VFPV3__", "__ARM_VFPV4__"] {
-            v.push((n, per(Def::Undef, flag(on))));
-        }
-        v.push(("__ARM_FPV5__", per(Def::Undef, flag(v8))));
         v
     }
 }
@@ -1752,28 +1850,11 @@ const ARM_MACROS: &[&str] = &[
     "__ARM_ACLE",
     "__ARM_FP16_ARGS",
     "__ARM_FP16_FORMAT_IEEE",
-    "__SOFTFP__",
-    "__ARM_PCS_VFP",
-    "__ARM_PCS",
-    "__ARM_FP",
-    "__ARM_FEATURE_FMA",
-    "__FP_FAST_FMAF",
-    "__FP_FAST_FMAF32",
-    "__FP_FAST_FMA",
-    "__FP_FAST_FMAL",
-    "__FP_FAST_FMAF64",
-    "__FP_FAST_FMAF32x",
-    "__ARM_VFPV2__",
-    "__ARM_VFPV3__",
-    "__ARM_VFPV4__",
-    "__ARM_FPV5__",
 ];
 
-/// The macros of the floating-point unit and calling convention (the tail of [`ARM_MACROS`]).
+/// The macros the floating-point unit decides, independent of the PCS.
 const FP_MACROS: &[&str] = &[
     "__SOFTFP__",
-    "__ARM_PCS_VFP",
-    "__ARM_PCS",
     "__ARM_FP",
     "__ARM_FEATURE_FMA",
     "__FP_FAST_FMAF",
@@ -1849,7 +1930,7 @@ impl Reading {
             optimize: Some(false),
             strict_ansi: Some(false),
             stdc_hosted: Some(args.iter().rev().find_map(|a| hosted_switch(a)).unwrap_or(true)),
-            flags: Some(Flags::parse(args)),
+            flags: Some(Flags::parse_for(args, compiler)),
             ..Reading::default()
         };
         let mut std = None;

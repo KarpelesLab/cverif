@@ -570,6 +570,115 @@ fn option_macros_of_a_build_whose_options_are_not_recorded() {
     }
 }
 
+/// A unit of a linked image may have a smaller core or FPU than the
+/// merged attributes say. Use the unit's own options for its macros.
+#[test]
+fn arm_macros_follow_the_units_options() {
+    use cverif::c::target::Target;
+    use cverif::thumb::arch::Fpu;
+
+    let mut image = Target::default();
+    image.compiler = Compiler::Gcc(10, 3, 1);
+    image.arch = Some("v8-M.mainline".into());
+    image.dsp = Some(true);
+    image.fpu = Some(Fpu::Present { double: true, v8: true });
+    image.hard_float = true;
+    let m4 = image.for_unit("GNU C99 10.3.1 -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard -march=armv7e-m+fp");
+    let defs = m4.predefines();
+    for d in [
+        "__ARM_ARCH 7",
+        "__ARM_ARCH_7EM__ 1",
+        "__ARM_FEATURE_DSP 1",
+        "__ARM_FP 4",
+        "__ARM_PCS_VFP 1",
+    ] {
+        assert!(defs.contains(&format!("#define {d}\n")), "{d}");
+    }
+    let soft = image.with_command_line(&[
+        "-mcpu=cortex-m33+nodsp",
+        "-mfpu=fpv5-d16",
+        "-mfloat-abi=hard",
+        "-msoft-float",
+    ]);
+    let defs = soft.predefines();
+    for n in ["__ARM_FP", "__ARM_PCS_VFP", "__ARM_FEATURE_DSP"] {
+        assert!(!defs.contains(&format!("#define {n} ")), "{n}");
+        assert!(!soft.undecided().iter().any(|u| u.0 == n), "{n}");
+    }
+    assert!(defs.contains("#define __SOFTFP__ 1\n"));
+    assert!(defs.contains("#define __ARM_FEATURE_FMA 1\n"));
+    assert!(defs.contains("#define __ARM_FEATURE_LDREX 7\n"));
+    let mut newer = soft.clone();
+    newer.compiler = Compiler::Gcc(14, 2, 1);
+    assert!(!newer.predefines().contains("#define __ARM_FEATURE_FMA "));
+    newer.compiler = Compiler::Clang(18, 1, 0);
+    assert!(newer.predefines().contains("#define __ARM_FEATURE_LDREX 0xf\n"));
+    newer.compiler = Compiler::Clang(22, 1, 0);
+    assert!(newer.predefines().contains("#define __ARM_FEATURE_LDREX 0x7\n"));
+    let args = [
+        "-mcpu=cortex-m7",
+        "-mfpu=fpv5-d16",
+        "-mfpu=fpv5-sp-d16",
+        "-mfloat-abi=softfp",
+    ];
+    let mut raw = Target::default().with_command_line(&args);
+    // GCC and clang give different values for single precision.
+    assert!(raw.undecided().iter().any(|u| u.0 == "__ARM_FP"));
+    assert!(!raw.undecided().iter().any(|u| u.0 == "__ARM_PCS_VFP"));
+    raw.compiler = Compiler::Clang(18, 1, 0);
+    assert!(raw.predefines().contains("#define __ARM_FP 0x6\n"));
+    raw.compiler = image.compiler;
+    assert!(raw.predefines().contains("#define __ARM_FP 4\n"));
+}
+
+/// Issue #212. The same condition chooses a function's return value
+/// and an initialised object. Check both and force the other reading.
+#[test]
+fn arm_fp_selects_code_and_data() {
+    if !have_gcc() {
+        return;
+    }
+    let src = unique("c");
+    std::fs::write(
+        &src,
+        "#if defined(__ARM_FP) && (__ARM_FP & 4) == 4\n\
+         const int arch = 7;\n#else\nconst int arch = 6;\n#endif\n\
+         int f(void) { return arch; }\n",
+    )
+    .unwrap();
+    for abi in ["hard", "softfp", "soft"] {
+        let flags = [
+            "-mcpu=cortex-m4",
+            "-mfpu=fpv4-sp-d16",
+            &format!("-mfloat-abi={abi}"),
+            "-Os",
+            "-g",
+        ];
+        let obj = built("arm-none-eabi-gcc", &src, &flags);
+        let image = load(&obj);
+        let mut opts = cverif::c::Options::default();
+        let r = check(&image, &src, &opts).unwrap();
+        assert_eq!(r.funcs.len(), 1);
+        assert_eq!(r.funcs[0].status, Status::Proved, "{abi} {}", describe(&r));
+        assert_eq!(r.data_checked, 1, "{abi} {:?}", r.data_unverified);
+        assert!(r.data_issues.is_empty(), "{abi} {:?}", r.data_issues);
+        if abi == "soft" {
+            opts.defines.push(("__ARM_FP".into(), "4".into()));
+        } else {
+            opts.undefines.push("__ARM_FP".into());
+        }
+        let r = check(&image, &src, &opts).unwrap();
+        assert!(
+            matches!(r.funcs[0].status, Status::Mismatch(_)),
+            "{abi} {}",
+            describe(&r)
+        );
+        assert_eq!(r.data_issues.len(), 1, "{abi} {:?}", r.data_issues);
+        let _ = std::fs::remove_file(obj);
+    }
+    let _ = std::fs::remove_file(src);
+}
+
 /// The macros cverif derives from an image's build attributes and the options of the build
 /// are those the compiler defines: compared with `-dM -E` of GCC and clang (where installed)
 /// for every M-profile architecture, floating-point ABI and a few options.
@@ -723,12 +832,6 @@ fn derived_macros_are_the_compilers() {
                 "__ARM_ACLE",
                 "__ARM_FEATURE_LDREX",
                 "__THUMB_INTERWORK__",
-                "__ARM_FEATURE_CLZ",
-                "__ARM_FEATURE_QBIT",
-                "__ARM_FEATURE_SAT",
-                "__ARM_FEATURE_COPROC",
-                "__ARM_FEATURE_DIRECTED_ROUNDING",
-                "__ARM_FEATURE_NUMERIC_MAXMIN",
                 "__ARM_32BIT_STATE",
                 "__ARM_ASM_SYNTAX_UNIFIED__",
                 "__GCC_ASM_FLAG_OUTPUTS__",
@@ -739,8 +842,6 @@ fn derived_macros_are_the_compilers() {
                 "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8",
                 "__ARM_FP16_ARGS",
                 "__ARM_FP16_FORMAT_IEEE",
-                "__ARM_PCS",
-                "__ARM_FP",
                 "__FP_FAST_FMAF",
                 "__FP_FAST_FMAF32",
                 "__FP_FAST_FMA",

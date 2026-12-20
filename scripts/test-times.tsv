@@ -1104,6 +1104,8 @@ perf	two_exit_countdown_preserves_wraparound_priority_and_flags	0.2
 perf	unrolled_loop_with_a_backward_branch	0.1
 perf	work_limit_bounds_open_ended_loops	0.0
 perf	work_limit_during_memory_comparison	1.5
+prepro	arm_fp_selects_code_and_data	0.3
+prepro	arm_macros_follow_the_units_options	0.0
 prepro	compiler_macros_of_an_unidentified_compiler	0.1
 prepro	compilers_own_stddef	0.0
 prepro	conditionals_among_macro_arguments	0.2
