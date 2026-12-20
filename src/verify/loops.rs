@@ -5276,7 +5276,7 @@ fn build_cut_in(
         // (A location already equal to a source variable as a term asks from a budget of its
         // own: the frame cells that keep a parameter come before the one that keeps a value
         // the two sides computed in different ways.)
-        let saved = [4, 5, 6, 7, 8, 9, 10, 11, 14].iter().any(|&r| job.regs[r] == mv1[i]);
+        let saved = saved_register(job, mv1[i]);
         // On the sampled path a spill may equal two different locals.
         // Include the equality already asserted on that path as a guess.
         if w == 32
@@ -7534,6 +7534,11 @@ fn input_facts(ctx: &Ctx, job: &Job, ex: &Explored, at: &CutSnap) -> Vec<(T, boo
     out
 }
 
+/// The entry value of a callee-saved register or the return address.
+fn saved_register(job: &Job, value: T) -> bool {
+    job.regs[4..=11].contains(&value) || job.regs[14] == value
+}
+
 fn guess_vfacts(
     ctx: &mut Ctx,
     job: &Job,
@@ -7556,7 +7561,10 @@ fn guess_vfacts(
             .filter(|&i| match locs[i].place {
                 // Registers that keep the caller's value say nothing about the loop.
                 Place::Reg(r) => !(v1[i] == job.regs[r as usize] && v2[i] == v1[i]) && r != 13 && r != 14,
-                Place::Mem { .. } => true,
+                // The prologue saves those values on the stack too.
+                // A steady save slot would consume guesses comparing
+                // every induction variable with an unrelated input.
+                Place::Mem { .. } => side == 0 || v1[i] != v2[i] || !saved_register(job, v1[i]),
                 // Floating-point values are not counters.
                 Place::FReg(_) => false,
             })
