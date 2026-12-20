@@ -412,7 +412,7 @@ pub struct FuncDetail {
 
 /// Display names for the symbols of a function's inputs: its parameters' names for the
 /// argument registers and stack words, the text of string literals.
-fn aliases(prog: &Program, fid: u32) -> BTreeMap<String, String> {
+fn aliases(prog: &Program, fid: u32, symbols: &[String]) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     let f = &prog.funcs[fid as usize];
     let record = |t| matches!(prog.ty(t), Type::Record(_)) && prog.size_of(t).is_some_and(|s| s > 0);
@@ -451,8 +451,16 @@ fn aliases(prog: &Program, fid: u32) -> BTreeMap<String, String> {
             m.insert(sym, name);
         }
     }
-    for (s, bytes) in prog.strings.iter().enumerate() {
-        m.insert(format!("&str#{s}"), string_label(bytes));
+    // One firmware may have tens of thousands of strings. Keep labels
+    // only for those the graph actually imported, including a literal
+    // named inside an escN: symbol (see Printer::sym_label).
+    for symbol in symbols {
+        let raw = symbol.rsplit_once(':').map_or(symbol.as_str(), |(_, name)| name);
+        if let Some(index) = raw.strip_prefix("&str#").and_then(|s| s.parse::<usize>().ok())
+            && let Some(bytes) = prog.strings.get(index)
+        {
+            m.entry(format!("&str#{index}")).or_insert_with(|| string_label(bytes));
+        }
     }
     m
 }
@@ -577,9 +585,6 @@ pub(crate) fn capture(
         e.what = what.to_string();
         e.reason = reason.to_string();
         e.goal = if outcome == "bounded" { "limit" } else { goal_kind(what) }.to_string();
-        if let Some(p) = prog {
-            e.dag.alias = aliases(p, fid);
-        }
         let mut imp = Importer::new(&ctx.tm, env);
         // The goal's terms first: they are what must survive the size limit.
         if let Some((c, b)) = t.goal.filter(|_| outcome != "bounded" || why.contains("limit")) {
@@ -593,6 +598,9 @@ pub(crate) fn capture(
         }
         e.path = decisions(ctx, &t, prog, &mut e.dag, &mut imp);
         e.assumptions = ctx.ub.iter().map(|&u| e.dag.import(&mut imp, u)).collect();
+        if let Some(p) = prog {
+            e.dag.alias = aliases(p, fid, &e.dag.syms);
+        }
         e.dag.calls = calls_from_syms(&e.dag);
         e.src_loc = t.last_src.and_then(|c| loc_of(prog, c));
         e.bin_addr = t.last_bin;
@@ -771,9 +779,6 @@ pub(crate) fn end_path_as(ctx: &Ctx, prog: Option<&Program>, fid: u32, outcome: 
             outcome,
             ..Default::default()
         };
-        if let Some(pg) = prog {
-            p.dag.alias = aliases(pg, fid);
-        }
         let mut imp = Importer::new(&ctx.tm, None);
         p.conds = decisions(ctx, &t, prog, &mut p.dag, &mut imp);
         p.assumptions = ctx.ub.iter().map(|&u| p.dag.import(&mut imp, u)).collect();
@@ -786,6 +791,9 @@ pub(crate) fn end_path_as(ctx: &Ctx, prog: Option<&Program>, fid: u32, outcome: 
                 p.dag.calls = b.calls.iter().map(|c| c.name.clone()).collect();
             }
             p.binary = Some(side_dump(b, false, bin_trace(&b.insns), &mut p.dag, &mut imp));
+        }
+        if let Some(pg) = prog {
+            p.dag.alias = aliases(pg, fid, &p.dag.syms);
         }
         t.paths.push(p);
     });
@@ -1297,5 +1305,46 @@ impl FuncDetail {
             );
         }
         o
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_graph_labels_only_the_literals_it_uses() {
+        let mut prog = crate::c::parse_text("paint.c", "int draw(int x) { return x; }", &Default::default()).unwrap();
+        prog.strings = [b"left".as_slice(), b"right", b"unused"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let mut ctx = Ctx::new(Default::default());
+        let left = ctx.tm.sym("&str#0", 32);
+        let right = ctx.tm.sym("esc0:&str#1", 32);
+        let arg = ctx.tm.sym("r0", 32);
+        begin_function(1);
+        begin_path(0);
+        note_goal(left, arg);
+        let e = capture(&ctx, Some(&prog), 0, "mismatch", "return value", None);
+        assert_eq!(e.dag.alias["r0"], "x");
+        assert_eq!(e.dag.alias["&str#0"], "\"left\"");
+        assert!(!e.dag.alias.contains_key("&str#1"));
+        assert!(!e.dag.alias.contains_key("&str#2"));
+
+        TRACK.with(|t| {
+            t.borrow_mut().bin = Some(RawSide {
+                returned: true,
+                ret: vec![("r0".into(), right)],
+                ..Default::default()
+            });
+        });
+        end_path_as(&ctx, Some(&prog), 0, "proved".into());
+        let (paths, _) = take_paths();
+        forget();
+        let dag = &paths[0].dag;
+        assert_eq!(dag.alias["&str#1"], "\"right\"");
+        assert!(!dag.alias.contains_key("&str#0"));
+        assert!(!dag.alias.contains_key("&str#2"));
     }
 }

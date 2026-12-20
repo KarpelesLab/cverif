@@ -673,6 +673,7 @@ lib	discover::matcher::tests::late_table_evidence_competes_with_bounded_names	0.
 lib	discover::matcher::tests::overlapping_bounded_names	0.0
 lib	discover::matcher::tests::retry_keeps_late_callee	0.0
 lib	discover::provenance_tests::provenance_column_is_read_without_the_header	0.0
+lib	explain::report::tests::each_graph_labels_only_the_literals_it_uses	0.0
 lib	fp::tests::constructor_identities	1.0
 lib	fp::tests::double_precision_matches_the_host	0.2
 lib	fp::tests::fma_constructor	0.0
