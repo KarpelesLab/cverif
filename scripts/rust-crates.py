@@ -98,6 +98,16 @@ def check_crate(binary, root, work, cfg, panic_abort, runtime):
             f"assert!(buf.len() > 4); {read}",
         ))
 
+        if runtime:
+            mutations.extend([
+                ("<LittleEndian as ByteOrder>::read_u32_into", "lib.rs",
+                 "read_slice!(src, dst, u32, from_le_bytes);",
+                 "read_slice!(src, dst, u32, from_be_bytes);"),
+                ("<BigEndian as ByteOrder>::write_u32_into", "lib.rs",
+                 "write_slice!(src, dst, u32, to_be_bytes);",
+                 "write_slice!(src, dst, u32, to_le_bytes);"),
+            ])
+
     def run(label, original, edits):
         check_sources(binary, work / label, package, original, edits, cfg, panic_abort, runtime)
 

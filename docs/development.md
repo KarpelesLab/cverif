@@ -241,3 +241,9 @@ crate object and links the required parts of `core` and
 `core::hint::spin_loop()`. This exercises both the linked memory
 helpers and the terminal panic path. The ELF coverage includes the
 linked runtime code.
+
+For both byteorder crates the linked check also reverses the byte order
+in `LittleEndian::read_u32_into` and `BigEndian::write_u32_into`. Each
+original must prove and each change must give a mismatch. These exercise a
+slice copy that rustc can lower to a runtime call and a loop that swaps
+bytes in each word.
