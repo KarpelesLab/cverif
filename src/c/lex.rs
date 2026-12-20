@@ -1524,7 +1524,12 @@ impl Preprocessor {
             out.extend(self.sub_run(toks, Some(f.clone()), Loc::default())?);
         }
         let toks = self.load(path, Loc::default())?;
-        out.extend(self.run(toks.into(), true, Some(path.to_path_buf()))?);
+        let body = self.run(toks.into(), true, Some(path.to_path_buf()))?;
+        if out.is_empty() {
+            out = body;
+        } else {
+            out.extend(body);
+        }
         self.single_constants(&mut out);
         let loc = out.last().map(|t| t.loc).unwrap_or_default();
         out.push(Token {
@@ -3627,41 +3632,41 @@ fn hash_token(h: &mut crate::fxhash::FxHasher, t: &Token) {
 
 impl TokPool {
     /// `toks`, in runs shared with the streams stored before that have the same ones.
-    pub(crate) fn store(&self, toks: Vec<Token>) -> Toks {
+    pub(crate) fn store(&self, mut toks: Vec<Token>) -> Toks {
         use std::hash::Hasher;
         let len = toks.len();
         let block = |t: &Token| (t.loc.file, t.loc.line / RUN_LINES);
-        // The runs, each hashed, before the table is locked.
-        let mut made: Vec<(u16, u64, Vec<Token>)> = Vec::new();
-        let mut it = toks.into_iter().peekable();
-        while let Some(first) = it.next() {
-            let at = block(&first);
-            let file = first.loc.file;
-            let mut run = vec![first];
-            while let Some(t) = it.next_if(|t| block(t) == at) {
-                run.push(t);
-            }
+        // Hash before locking. Keep the boundaries in the original buffer:
+        // splitting a large generated unit into temporary vectors can cost
+        // another copy of the entire unit, even for runs already in the pool.
+        let mut made = Vec::new();
+        for run in toks.chunk_by_mut(|a, b| block(a) == block(b)) {
+            let file = run[0].loc.file;
             let mut h = crate::fxhash::FxHasher::default();
-            for t in &mut run {
+            for t in run.iter_mut() {
                 t.loc.file = 0;
                 hash_token(&mut h, t);
             }
-            made.push((file, h.finish(), run));
+            made.push((file, h.finish(), run.len()));
         }
+        let mut it = toks.into_iter();
         let mut table = self.runs.lock().unwrap_or_else(|e| e.into_inner());
         let mut runs = Vec::with_capacity(made.len());
-        for (file, hash, run) in made {
+        for (file, hash, count) in made {
+            let run = &it.as_slice()[..count];
             let known = table.entry(hash).or_default();
-            let shared = match (known.iter())
-                .find(|k| k.len() == run.len() && k.iter().zip(&run).all(|(a, b)| same_token(a, b)))
-            {
-                Some(k) => k.clone(),
-                None => {
-                    let k: Rc<[Token]> = run.into();
-                    known.push(k.clone());
-                    k
-                }
-            };
+            let shared =
+                match (known.iter()).find(|k| k.len() == count && k.iter().zip(run).all(|(a, b)| same_token(a, b))) {
+                    Some(k) => {
+                        it.nth(count - 1);
+                        k.clone()
+                    }
+                    None => {
+                        let k: Rc<[Token]> = it.by_ref().take(count).collect();
+                        known.push(k.clone());
+                        k
+                    }
+                };
             runs.push((file, shared));
         }
         Toks { runs, len }
@@ -3669,6 +3674,10 @@ impl TokPool {
 }
 
 impl Toks {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
     /// The tokens, as they were stored.
     pub(crate) fn iter(&self) -> impl Iterator<Item = Token> + '_ {
         self.runs.iter().flat_map(|(file, run)| {
@@ -3731,6 +3740,23 @@ mod tests {
             assert!(Rc::ptr_eq(&x.1, &y.1), "the same tokens are held once");
         }
         assert_eq!((sb.runs[0].0, sb.runs[1].0), (3, 7));
+    }
+
+    #[test]
+    fn new_and_shared_runs_consume_exactly_their_own_tokens() {
+        let pool = TokPool::default();
+        assert!(pool.store(Vec::new()).to_vec().is_empty());
+        let first = pool.store(stream([0, 1]));
+        let mut mixed = stream([8, 9]);
+        mixed.extend(tokenize("x", 10).unwrap());
+        mixed.extend(stream([11, 12]));
+        let stored = pool.store(mixed.clone());
+        assert_eq!(stored.len(), mixed.len());
+        assert!(same_streams(&stored.to_vec(), &mixed));
+        assert_eq!(stored.runs.len(), 5);
+        for i in [0, 1] {
+            assert!(Rc::ptr_eq(&first.runs[i].1, &stored.runs[i + 3].1));
+        }
     }
 
     /// A token that differs in anything (what may not expand in it, what it depends on,

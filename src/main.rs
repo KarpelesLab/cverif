@@ -1034,20 +1034,22 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         }
     }
     cverif::timing::mark("parse sources");
+    // Large generated units leave free pages in the parsing threads'
+    // allocator arenas. Give them back before starting the proof workers.
+    let gate = cverif::mem::limit_marks().map_or(usize::MAX, |(gate, _)| gate);
+    let mut used = cverif::mem::in_use();
+    if used > gate || used.saturating_sub(cverif::mem::live_bytes()) > 128 << 20 {
+        cverif::mem::release_free();
+        used = cverif::mem::in_use();
+    }
     // (Under a limit on memory that the program itself nearly fills, what follows is slow
     // or given up: said now, not found out from the report.)
-    if let Some((gate, _)) = cverif::mem::limit_marks()
-        && cverif::mem::in_use() > gate
-        && {
-            cverif::mem::release_free();
-            cverif::mem::in_use() > gate
-        }
-    {
+    if used > gate {
         eprintln!(
             "cverif: warning: the sources as read take {} MB of the {} MB the run keeps its memory under ({}): \
              while that lasts functions are verified one at a time, and one that needs more than is left \
              is given up (BOUNDED, out of memory)",
-            cverif::mem::in_use() >> 20,
+            used >> 20,
             cverif::mem::limit() >> 20,
             MEMORY_LIMIT_FROM.get().map_or("--memory-limit", |s| s.as_str())
         );
@@ -1796,6 +1798,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
 
 /// `--dump`, `--explain` and the detailed part of `-v`.
 fn print_details(r: &Report, image: &Image, prog: &cverif::c::ast::Program, a: &Args, style: cverif::explain::Style) {
+    if a.opts.dump == 0 && a.explain.is_none() && !a.verbose {
+        return;
+    }
     let names = cverif::explain::Names::new(image, Some(prog));
     if a.opts.dump > 0 {
         for f in &r.funcs {

@@ -1897,12 +1897,11 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
                 })?;
             parse::UnitDecls::default()
         } else {
-            let toks = (pre.toks.iter())
-                .map(|mut t| {
-                    t.loc.file = ids[t.loc.file as usize];
-                    t
-                })
-                .collect();
+            let mut toks = Vec::with_capacity(pre.toks.len());
+            toks.extend(pre.toks.iter().map(|mut t| {
+                t.loc.file = ids[t.loc.file as usize];
+                t
+            }));
             prog.signed_char = sem.signed_char;
             prog.pack_struct = pre.pack_struct;
             prog.per_value_enum_consts = per_value_enum_consts(pre.facts.compiler);
@@ -1913,7 +1912,13 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
             })?
         };
         if let Some(pool) = keep {
-            decls.push(kept_decls(d, pool));
+            // Only units with another possible reading need their parsed
+            // declarations in `with_readings`. Keep the unit indices stable.
+            decls.push(if pre.atoms.keys.is_empty() {
+                Decls::default()
+            } else {
+                kept_decls(d, pool)
+            });
         }
         // Everything created while parsing this file belongs to its translation unit.
         let unit = prog.units.len() as u16;
