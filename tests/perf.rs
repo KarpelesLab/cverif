@@ -159,6 +159,43 @@ fn merge_predicated_byte_loops_first() {
     assert!(matches!(check("make_ascii_uppercase").status, Status::Mismatch(_)));
 }
 
+/// Rust 1.100, Thumbv6-M -O2. The forward jump at 0x22 enters
+/// the loop at 0x2e. Both backward jumps go to the fourth store
+/// at 0x24, after its byte and case mask have already been loaded.
+#[test]
+fn merge_rotated_thumb1_byte_loop() {
+    let code = [
+        0xb5f0, 0xaf03, 0xb083, 0x2900, 0xd05a, 0x2203, 0x460c, 0x4014, 0x2500, 0x2904, 0x462b, 0xd332, 0x9500, 0x9401,
+        0x4391, 0x2300, 0x9302, 0xe004, 0x4065, 0x70d5, 0x1d1b, 0x4299, 0xd023, 0x5cc2, 0x4614, 0x3c61, 0x2520, 0x2c1a,
+        0x462c, 0xd300, 0x9c02, 0x4054, 0x54c4, 0x18c2, 0x7854, 0x4626, 0x3e61, 0x2e1a, 0x462e, 0xd300, 0x9e02, 0x4066,
+        0x7056, 0x7894, 0x4626, 0x3e61, 0x2e1a, 0x462e, 0xd300, 0x9e02, 0x4066, 0x7096, 0x78d4, 0x4626, 0x3e61, 0x2e1a,
+        0xd3d8, 0x9d02, 0xe7d6, 0x9c01, 0x2c00, 0x9d00, 0xd020, 0x5cc1, 0x460a, 0x3a61, 0x2a1a, 0xd200, 0x2520, 0x404d,
+        0x54c5, 0x2c01, 0xd016, 0x18c0, 0x7841, 0x460a, 0x3a61, 0x2a1a, 0xd301, 0x2200, 0xe000, 0x2220, 0x404a, 0x7042,
+        0x2c02, 0xd009, 0x7881, 0x460a, 0x3a61, 0x2a1a, 0xd301, 0x2200, 0xe000, 0x2220, 0x404a, 0x7082, 0xb003, 0xbdf0,
+    ];
+    let src = "#[no_mangle] pub fn text(s:&mut str) { s.make_ascii_uppercase(); }";
+    let program = cverif::rust::parse_text("case.rs", src).unwrap();
+    let check = |code: &[u16]| {
+        let bytes: Vec<_> = code.iter().copied().flat_map(u16::to_le_bytes).collect();
+        let mut image = Image::from_raw(&bytes, 0x1000, "00001000 T text\n").unwrap();
+        image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m0").unwrap();
+        let mut opts = Options::default();
+        opts.certify = true;
+        verify(&program, &image, &opts).funcs.remove(0)
+    };
+    let f = check(&code);
+    assert_eq!(f.status, Status::Proved);
+    assert!(f.work < 10_000, "used {} work", f.work);
+    // Shift the letter range only for the fourth byte of a full
+    // group, then only for the third byte of the remainder.
+    for offset in [0x6c, 0xb0] {
+        let mut changed = code;
+        changed[offset / 2] += 1;
+        let status = check(&changed).status;
+        assert!(matches!(status, Status::Mismatch(_)), "{offset:#x}: {status:?}");
+    }
+}
+
 /// Both exits return the counter and must set carry on equality.  All
 /// three parameters are symbolic, including ties (a == b + 1) and the
 /// case where the counter must wrap through zero to reach either exit.

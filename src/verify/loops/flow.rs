@@ -65,6 +65,22 @@ pub(super) fn successors(image: &Image, range: Code) -> Option<BTreeMap<u32, Vec
     graph(image, range, true).map(|(g, _)| g)
 }
 
+/// The unique address at which execution can enter cyclic code from
+/// outside it, including an entry by fallthrough or a forward jump.
+pub(super) fn sole_loop_entry(image: &Image, range: Code, acyclic: &[u32]) -> Option<u32> {
+    if acyclic.binary_search(&range.start()).is_err() {
+        return None;
+    }
+    let g = successors(image, range)?;
+    let mut entries = acyclic
+        .iter()
+        .filter_map(|pc| g.get(pc))
+        .flatten()
+        .filter(|pc| g.contains_key(pc) && acyclic.binary_search(pc).is_err());
+    let entry = *entries.next()?;
+    entries.all(|&pc| pc == entry).then_some(entry)
+}
+
 /// Targets of backward branches whose instructions are reachable only through
 /// the target. This separates loop entries from shared blocks laid out earlier.
 pub(super) fn loop_headers(image: &Image, range: Code) -> BTreeSet<u32> {

@@ -1085,6 +1085,7 @@ perf	checked_solver_agrees	0.5
 perf	countdown_with_addresses_preserves_all_written_registers	0.2
 perf	global_deadline_stops_everything	0.1
 perf	merge_predicated_byte_loops_first	0.1
+perf	merge_rotated_thumb1_byte_loop	0.5
 perf	parallel_runs_are_deterministic	53.8
 perf	term_cap_is_a_bound_not_a_failure	0.1
 perf	two_exit_countdown_preserves_wraparound_priority_and_flags	0.2

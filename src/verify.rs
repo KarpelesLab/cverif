@@ -73,7 +73,7 @@ pub struct Options {
     pub modular: bool,
     /// Allow merging small conditional regions into if-then-else terms on both sides.
     /// Usually tried after path-by-path exploration runs out of budget. For Rust loops
-    /// with repeated IT blocks, try merging first (see `verify_in_order`).
+    /// with repeated short conditionals, try merging first (see `verify_in_order`).
     pub merge: bool,
     /// Explore with merged regions only, with the whole budget (`--merge-only`): what the
     /// merged exploration says by itself, for measurements and for the tests of merging.
@@ -11864,11 +11864,12 @@ thread_local! {
 /// element opens at least sixteen paths per group when the tests are
 /// independent. This scan only chooses which proof to try first.
 fn predicated_loop(image: &Image, s: &crate::image::Symbol) -> bool {
-    use crate::thumb::decode::{Op, decode};
+    use crate::thumb::decode::{Cond, Op, decode};
     let Some(code) = image.read(s.addr, s.size) else {
         return false;
     };
     let mut sites = [None; 4];
+    let mut skips = [None; 3];
     let mut offset = 0;
     while let Some(bytes) = code.get(offset..) {
         let pc = s.addr.wrapping_add(offset as u32);
@@ -11879,6 +11880,17 @@ fn predicated_loop(image: &Image, s: &crate::image::Symbol) -> bool {
                 sites[3] = Some(pc);
             }
             Op::B { target, .. } if target >= s.addr && sites[0].is_some_and(|at| target <= at) => return true,
+            // Thumb-1 uses a branch over a single halfword instead of
+            // IT. The fourth test can jump back to the last store.
+            Op::B { cond, target } if cond != Cond::Al && target == pc.wrapping_add(4) && insn.len == 2 => {
+                skips.rotate_left(1);
+                skips[2] = Some((pc, cond));
+            }
+            Op::B { cond, target }
+                if target >= s.addr && skips.iter().all(|s| s.is_some_and(|(at, c)| target <= at && c == cond)) =>
+            {
+                return true;
+            }
             _ => {}
         }
         offset += insn.len as usize;
@@ -11918,7 +11930,7 @@ fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             ..opts.clone()
         });
     }
-    // Rustc unrolls byte transformations with repeated IT blocks. Try
+    // Rustc unrolls byte transformations with short conditionals. Try
     // the merged proof first there, with the same share it would get as
     // a retry. A failure still leaves the full path-by-path budget and
     // only that exploration can report a difference.

@@ -3330,7 +3330,7 @@ fn replay(
     pre: &[T],
     watch: &[usize],
     decisions: Vec<bool>,
-    back: Vec<u32>,
+    mut back: Vec<u32>,
     targets: &mut Vec<u32>,
     seed: Option<u64>,
 ) -> Result<Explored, Failure> {
@@ -3395,7 +3395,7 @@ fn replay(
     };
     // (a steered path is run again as it was found, as a sample from the same input)
     let mut model = None;
-    let r = match seed {
+    let mut r = match seed {
         None => run_seg(ctx, job, &ctl),
         Some(seed) => {
             let (r, m) = search::sampled(ctx, seed, u64::MAX, |ctx| run_seg(ctx, job, &ctl));
@@ -3403,6 +3403,24 @@ fn replay(
             r
         }
     };
+    // Watching the inside of a merged region can split it back into
+    // branches for which the sample has no decisions. Try the same
+    // decisions watching only the entry to the cycle. A rotated loop
+    // may enter by a forward jump, with its backward jump landing in
+    // the middle of the last conditional store. Treat that entry as a
+    // loop head for pairing. Every pairing still needs a base and step.
+    if ctx.merge
+        && seed.is_none()
+        && matches!(&r, Err(Stop::Truncated(why)) if why == "branch depth limit")
+        && let Some(acyclic) = job.acyclic.get()
+        && let Some(entry) = flow::sole_loop_entry(job.image, chains.range, acyclic)
+        && targets.contains(&entry)
+    {
+        back.clear();
+        back.push(entry);
+        ctx.restart(pre);
+        r = run_seg(ctx, job, &SegCtl { m_cuts: &back, ..ctl });
+    }
     let end = r.map_err(|e| {
         Failure::new(
             "unsupported-shape",
