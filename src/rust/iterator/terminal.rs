@@ -17,8 +17,8 @@ fn lookup_pair(prog: &Program, ty: TypeId) -> bool {
     types::is_tuple(prog, ty) && fields.len() == 2 && fields.iter().all(|field| prog.is_scalar(field.ty))
 }
 
-fn sorted_method(name: &str) -> bool {
-    matches!(name, "is_sorted" | "is_sorted_by" | "is_sorted_by_key")
+fn slice_method(name: &str) -> bool {
+    matches!(name, "is_sorted" | "is_sorted_by" | "is_sorted_by_key" | "contains") || search::method(name)
 }
 
 impl<'a> Parser<'_, 'a> {
@@ -30,14 +30,14 @@ impl<'a> Parser<'_, 'a> {
             && open.text == "("
             && ((name.text == "bytes" && memory::is_str(self.prog, ty))
                 || ((matches!(name.text, "iter" | "iter_mut" | "into_iter")
-                    || sorted_method(name.text)
+                    || slice_method(name.text)
                     || groups::Kind::parse(name.text).is_some())
                     && self.is_array(ty)))
     }
 
     pub(in crate::rust) fn iterator_terminal(&mut self, value: Expr, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         self.reduce(c, depth, |parser, suffix, setup| {
-            if suffix.t.get(1).is_some_and(|name| sorted_method(name.text)) {
+            if suffix.t.get(1).is_some_and(|name| slice_method(name.text)) {
                 let value = if memory::fixed(parser.prog, value.ty).is_some() {
                     parser.borrow(value)?
                 } else {
@@ -317,6 +317,9 @@ impl<'a> Parser<'_, 'a> {
             None
         };
         let mut args = c.group("(")?;
+        if matches!(iter.item, Item::SliceElement) && search::method(name) {
+            return self.slice_search(iter, name, args, setup, depth);
+        }
         if name == "count" && iter.stages.is_empty() {
             // No callback can run on this chain.
             args.done()?;
@@ -454,13 +457,25 @@ impl<'a> Parser<'_, 'a> {
                 ]));
                 (SK::If(cond, Box::new(body), None), self.wrap_option(pos, found)?)
             }
-            "any" | "all" => {
+            "any" | "all" | "contains" => {
                 let all = name == "all";
                 let init = expr(loc, BOOL, EK::Const(u64::from(all)));
                 let acc = self.iter_binding(setup, "<iterator result>", init);
-                let call = self.callback(args, setup)?;
-                let cond = self.invoke(call, vec![item], depth)?;
-                let cond = self.resolve(cond, BOOL)?;
+                let cond = if name == "contains" {
+                    if !matches!(iter.item, Item::SliceElement) {
+                        return Err("expected an array or slice for contains".into());
+                    }
+                    let value = self.copy_item(item, false)?;
+                    let needle = self.comparison_operand(&mut args, Some(value.ty), depth)?;
+                    args.eat(",");
+                    args.done()?;
+                    let needle = self.iter_binding(setup, "<needle>", needle);
+                    self.binary("==", value, needle)?
+                } else {
+                    let call = self.callback(args, setup)?;
+                    let cond = self.invoke(call, vec![item], depth)?;
+                    self.resolve(cond, BOOL)?
+                };
                 let stop = if all {
                     Self::boolean(loc, EK::LogNot(Box::new(cond)))
                 } else {

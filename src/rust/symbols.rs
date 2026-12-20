@@ -413,7 +413,7 @@ impl<'s> V0<'s> {
                 (
                     false,
                     "swap_with_slice" | "copy_from_slice" | "clone_from_slice" | "starts_with" | "ends_with"
-                    | "split_at",
+                    | "split_at" | "binary_search",
                 ) => {
                     return self.end_of_core_helper();
                 }
@@ -807,6 +807,10 @@ fn legacy_slice_helper(symbol: &str) -> bool {
     let Some((name, suffix)) = ident(rest, false) else {
         return false;
     };
+    if name == "partition_point" {
+        let closure = "28_$u7b$$u7b$closure$u7d$$u7d$";
+        return legacy_hash(suffix.strip_prefix(closure).unwrap_or(suffix));
+    }
     matches!(
         name,
         "copy_within"
@@ -818,6 +822,7 @@ fn legacy_slice_helper(symbol: &str) -> bool {
             | "starts_with"
             | "ends_with"
             | "split_at"
+            | "binary_search"
     ) && legacy_hash(suffix)
 }
 
@@ -1326,7 +1331,12 @@ mod tests {
             assert!(!runtime_helper(&name[..name.len() - 1]));
             assert!(!runtime_helper(&format!("{name}.llvm")));
         }
-        for method in ["15copy_from_slice", "16clone_from_slice", "15swap_with_slice"] {
+        for method in [
+            "15copy_from_slice",
+            "16clone_from_slice",
+            "15swap_with_slice",
+            "13binary_search",
+        ] {
             assert!(runtime_helper(&swap.replace("15swap_with_slice", method)));
             assert!(runtime_helper(&legacy.replace("11copy_within", method)));
         }

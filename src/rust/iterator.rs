@@ -3,6 +3,7 @@
 mod copy;
 mod groups;
 mod range;
+mod search;
 mod terminal;
 mod transform;
 mod try_fold;

@@ -149,7 +149,12 @@ impl<'a> Parser<'_, 'a> {
 
     /// Consume an explicit borrow directly, including promoted constants.
     /// An existing reference must point to the expected type.
-    fn comparison_operand(&mut self, args: &mut Cursor<'a>, owner: Option<TypeId>, depth: usize) -> Result<Expr> {
+    pub(super) fn comparison_operand(
+        &mut self,
+        args: &mut Cursor<'a>,
+        owner: Option<TypeId>,
+        depth: usize,
+    ) -> Result<Expr> {
         if args.eat("&") {
             args.eat("mut");
             return self.value_at(args, owner, depth + 1);

@@ -2205,6 +2205,76 @@ fn iterator_comparators_see_the_previous_winner_and_skip_the_seed() {
 }
 
 #[test]
+fn thumb_slice_searches() {
+    thumb_mutants_at(
+        "rust_search.rs",
+        &["2", "s", "z"],
+        &[
+            ("includes", "a.contains(&x)", "a.contains(&x.wrapping_add(1))"),
+            ("member", "a.contains(&17)", "a.contains(&18)"),
+            ("search", "i + 21", "i + 22"),
+            ("reverse", "key.cmp(v)", "v.cmp(&key)"),
+            ("low_bits", "x & 7", "x & 3"),
+            ("split", "|&v| v < x", "|&v| v <= x"),
+            ("calls", "rotate_left(7)", "rotate_left(8)"),
+            ("duplicates", "calls + 1", "calls + 2"),
+            ("view", "[1..4]", "[1..3]"),
+        ],
+    );
+}
+
+#[test]
+fn slice_search_observes_probe_order_and_evaluates_the_target_once() {
+    let check = |src: &str, result| assert_eq!(raw(src, &[result, 0x20, 0x70, 0x47]), Status::Proved, "{src}");
+    // The probes of a three-element slice with three equal keys are
+    // indices 1, 2 and 2. The last probe selects the result.
+    let src = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut calls = 0u32;
+            let mut targets = 0u32;
+            let result = [1u32, 2, 3].binary_search_by_key(
+                &{ targets += 1; 0u32 },
+                |&x| { calls = calls * 4 + x; 0u32 },
+            );
+            match result {
+                Ok(i) => calls + i as u32 + targets * 100,
+                Err(i) => i as u32 + targets * 10,
+            }
+        }
+    "#;
+    check(src, 149);
+    check(&src.replace("[1u32, 2, 3]", "[1u32]"), 101);
+    check(&src.replace("[1u32, 2, 3]", "[1u32, 2, 3][0..0]"), 10);
+    let search = "#[no_mangle] fn f()->usize { [2u32, 4, 6].partition_point(|&v| v <= 4) }";
+    check(search, 2);
+    check(&search.replace("v <= 4", "v < 2"), 0);
+    check(&search.replace("v <= 4", "v < 7"), 3);
+    let keyed = r#"
+        #[no_mangle] fn f()->usize {
+            match [1u16, 2, 3].binary_search_by_key(&3, |&v| v + 1) {
+                Ok(i) => i, Err(i) => i + 10,
+            }
+        }
+    "#;
+    check(keyed, 1);
+    check(&keyed.replace("&3, |&v| v + 1", "&7u16, |_| 10"), 10);
+    let contains = "#[no_mangle] fn f()->bool { [1u32, 2, 3].contains(&2) }";
+    check(contains, 1);
+    check(&contains.replace(".contains", "[0..0].contains"), 0);
+    for bad in [
+        search.replace("v <= 4", "v"),
+        keyed.replace("binary_search_by_key(&3, |&v| v + 1)", "binary_search_by(|&v| v <= 4)"),
+        keyed.replace("binary_search_by_key(&3, |&v| v + 1)", "binary_search(&4u32)"),
+        keyed.replace("&3, |&v| v + 1", "&3u32, |&v| v + 1"),
+        contains.replace("&2", "2u32"),
+        format!("trait Shadow {{ fn partition_point(self); }} {search}"),
+    ] {
+        let status = raw(&bad, &[2, 0x20, 0x70, 0x47]);
+        assert!(matches!(status, Status::Unsupported(_)), "{bad} {status:?}");
+    }
+}
+
+#[test]
 fn thumb_sorted_slices_and_iterators() {
     thumb_mutants_at(
         "rust_sorted.rs",

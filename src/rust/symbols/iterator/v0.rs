@@ -228,6 +228,19 @@ impl<'s> Graph<'s> {
     }
 
     fn helper(&self, id: Id) -> bool {
+        // partition_point may outline the closure which turns its
+        // predicate into a comparison for binary_search_by.
+        let id = if let Node::Closure(parent) = self.nodes[id] {
+            if !matches!(
+                self.nodes[self.instance(parent).0],
+                Node::Function(_, "partition_point")
+            ) {
+                return false;
+            }
+            parent
+        } else {
+            id
+        };
         let (function, args) = self.instance(id);
         let Node::Function(implementation, name) = self.nodes[function] else {
             return false;
@@ -247,7 +260,7 @@ impl<'s> Graph<'s> {
             }
             return module.is_some_and(|m| self.path(m, "core::slice"))
                 && matches!(self.nodes[owner], Node::Slice(elem) if matches!(self.nodes[elem], Node::Scalar(_)))
-                && matches!((name, args), ("is_sorted_by", [call]) if matches!(self.nodes[*call], Node::Closure(_)));
+                && matches!((name, args), ("is_sorted_by" | "partition_point", [call]) if matches!(self.nodes[*call], Node::Closure(_)));
         };
         if module.is_some_and(|m| self.path(m, "core::iter::traits::accum")) {
             return self.accumulator(owner, interface, name, args);
@@ -307,14 +320,35 @@ pub(in crate::rust::symbols) fn matches(symbol: &str) -> bool {
         }
         Some(v.rest.is_empty() && graph.helper(id))
     }
-    (symbol.starts_with("INv") || symbol.starts_with("NvX") || symbol.starts_with("NvM"))
-        && (symbol.contains("4iter") || symbol.contains("12is_sorted_by"))
+    (symbol.starts_with("INv")
+        || symbol.starts_with("NvX")
+        || symbol.starts_with("NvM")
+        || symbol.starts_with("NCINvM"))
+        && (symbol.contains("4iter") || symbol.contains("12is_sorted_by") || symbol.contains("15partition_point"))
         && parse(symbol) == Some(true)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::rust::symbols::runtime_helper;
+
+    #[test]
+    fn partition_helpers_require_a_slice_and_a_complete_callback() {
+        let plain = "_RINvMNtCs77lLW6x7EPN_4core5sliceSm15partition_pointNCNvCs2tOB2mDkLXW_11rust_search5calls0EBR_";
+        let call = "_RNCINvMNtCs77lLW6x7EPN_4core5sliceSm15partition_pointNCNvCs2tOB2mDkLXW_11rust_search5calls0E0BT_";
+        let legacy = "_ZN4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$15partition_point17h3f2cbed6cacbdc8dE";
+        let nested = legacy.replace("17h", "28_$u7b$$u7b$closure$u7d$$u7d$17h");
+        for name in [plain, call, legacy, &nested] {
+            assert!(runtime_helper(name), "{name}");
+            assert!(!runtime_helper(&name.replace("4core", "4user")));
+            assert!(!runtime_helper(&name.replace("5slice", "5words")));
+            assert!(!runtime_helper(&name.replace("15partition_point", "15partition_other")));
+            assert!(!runtime_helper(&format!("{name}.bad")));
+        }
+        assert!(!runtime_helper(&call.replace("5sliceSm", "5sliceRm")));
+        assert!(!runtime_helper(&plain.replace("NCNv", "NtNv")));
+        assert!(!runtime_helper(&nested.replace("closure", "another")));
+    }
 
     #[test]
     fn accumulators_check_method_trait_and_borrowed_item() {

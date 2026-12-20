@@ -177,8 +177,10 @@ addresses, low 16 bits; the failure code or `ok`; the work when it ended) and
 
 Run `cargo test --release --test 'rust*'` for raw Thumb fixtures, mixed C
 and Rust files, Cargo configuration and compiler-generated objects.
-Install the targets with `rustup target add thumbv7em-none-eabi
-thumbv7em-none-eabihf` for the object tests. CI installs both.
+Install the targets with `rustup target add thumbv6m-none-eabi
+thumbv7em-none-eabi thumbv7em-none-eabihf` for the object tests.
+CI installs all three. The slice and iterator tests include
+size-optimized builds for Cortex-M0 and Cortex-M4.
 The remaining Rust tests run without them.
 
 ## The cache format

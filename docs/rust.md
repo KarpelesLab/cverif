@@ -1587,6 +1587,19 @@ requirements.
   and the helper's contract. Other loop bodies keep the usual loop checks.
   Cloning requires a built-in scalar type. The usual loop proof and
   unrolling limits apply.
+- Arrays and slices support `contains` for scalar elements, and
+  `binary_search`, `binary_search_by`, `binary_search_by_key` and
+  `partition_point`. A search returns `Ok(index)` on a match and
+  `Err(insertion_index)` on a miss. A partition point is the first
+  index after the matching prefix. For example, on a sorted slice,
+  `a.partition_point(|&x| x < key)` finds the first element greater
+  than or equal to `key`, or the length when all elements are smaller.
+  The verifier follows the probe order of Rust 1.95 and 1.100,
+  including the final comparison and the index selected among equal
+  elements. Rust allows that choice to change between releases.
+  An empty slice still evaluates the target argument and makes no
+  callback calls. Comparators return `Ordering` and key selectors
+  return a typed integer, boolean or character.
 - Array, slice, string byte and range iterators with single items can end
   in `count`, an integer `sum` or `product`, or a closure call through
   `fold`, `rfold`, `any`, `all` or `for_each`. A fold needs a typed
@@ -1612,8 +1625,9 @@ requirements.
   need a typed scalar or unit initializer. A closure can specify its
   result explicitly, as in `|n, &x| -> Result<u32, ()> { Ok(n ^ x) }`.
   A size-optimized build can emit separate helper functions for these
-  operations. For recognized `fold`, `try_fold` and `next` implementations
-  on iterator adapters, cverif follows the instructions at the call target.
+  operations. For recognized iterator helpers, reductions, reverse
+  traversal and slice searches, cverif follows the instructions at the
+  call target.
   A name alone supplies no proof. An unrecognized or missing helper can
   prevent a proof.
 - Arrays, slices and iterators support `is_sorted`, `is_sorted_by` and
