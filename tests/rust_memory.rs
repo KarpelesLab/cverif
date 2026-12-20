@@ -86,7 +86,13 @@ fn thumb_levels(file: &str, target: &str, levels: &[&str], mut check: impl FnMut
         return;
     }
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(file);
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(file).with_extension("o");
+    // Two test processes can compile the same fixture concurrently.
+    // rustc also derives temporary codegen filenames from this stem.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{}-{id}-{file}", std::process::id()))
+        .with_extension("o");
     // Mutations can match a complete line. Normalize CRLF as rustc does.
     let src = std::fs::read_to_string(&source).unwrap().replace("\r\n", "\n");
     let p = cverif::rust::parse_text(file, &src).unwrap();
@@ -96,6 +102,7 @@ fn thumb_levels(file: &str, target: &str, levels: &[&str], mut check: impl FnMut
         let r = verify(&p, &image, &Options::default());
         check(level, &src, &image, &r);
     }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
