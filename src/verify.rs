@@ -17397,12 +17397,9 @@ fn timing_by_contract(
     }
     // (What follows the note, the runs a claim excludes or what it assumes public, stays.)
     let rest = match ct.claim {
-        "bounded" => [
-            "constant time on the explored paths only",
-            "constant time on the explored loop iterations only",
-        ]
-        .iter()
-        .find_map(|n| ct.note.strip_prefix(n))?,
+        "bounded" => [ct_hooks::CT_PATHS, "constant time on the explored loop iterations only"]
+            .iter()
+            .find_map(|n| ct.note.strip_prefix(n))?,
         "inconclusive"
             if aligned.is_some()
                 && matches!(

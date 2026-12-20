@@ -1815,7 +1815,7 @@ fn routines_proved_for_aligned_blocks_are_constant_time_for_them() {
 /// alone.  One that makes the address or the length secret asks for more than that proof
 /// shows, and is never settled by it: the routine branches on both, a violation on the
 /// paths the comparison explores, and where the comparison explores none (a work limit of
-/// 1), the claim stays one about the explored paths (follow-up to #180).
+/// 1), the report must say timing was not checked (#210).
 #[test]
 fn a_routine_marked_with_a_secret_address_or_length_keeps_the_path_check() {
     let Some(elf) = wipe_image(0) else {
@@ -1850,8 +1850,8 @@ fn a_routine_marked_with_a_secret_address_or_length_keeps_the_path_check() {
             "{marks:?}: the comparison explored paths, the case is another"
         );
         assert!(matches!(status, Status::Bounded(_)), "{marks:?}: {status:?}");
-        assert_eq!(claim, "bounded", "{marks:?}: {note}");
-        assert!(note.contains("explored paths only"), "{marks:?}: {note}");
+        assert_eq!(claim, "inconclusive", "{marks:?}: {note}");
+        assert!(note.contains("no completed path"), "{marks:?}: {note}");
     }
 }
 

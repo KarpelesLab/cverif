@@ -238,10 +238,13 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   where only `r5 != 0` is known) is still secret.
 * A marked function whose equivalence is PROVED and whose obligations all hold is `PROVED` with
   the note `[constant time]`.
-* `BOUNDED` functions have a bounded claim, `[constant time on the explored paths only]`.
-  So has a library routine that is `PROVED` against its contract while its comparison with
-  the reference text covered some paths only, unless the contract proof also establishes its
-  timing (see below).
+* A bounded path check with at least one completed path reports
+  `[constant time on the explored paths only]`. With zero completed paths
+  and no independent timing proof, the timing claim is inconclusive. A
+  caller that depends on this claim also reports that constant time has
+  not been established. The same rules apply to a library routine proved
+  against its functional contract, unless its contract proof also
+  establishes timing (see below).
 * A function whose timing was not checked says so, and its claim is `"inconclusive"`:
   `[constant time not checked: no time left under --timeout]` for a function that was not
   started, and `[constant time not checked: time limit reached before any path was

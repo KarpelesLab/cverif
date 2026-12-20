@@ -1353,6 +1353,8 @@ pub(super) fn ct_unchecked(note: &str) -> Outcome {
     }
 }
 
+/// A claim confined to completed paths, pending any independent library proof.
+pub(super) const CT_PATHS: &str = "constant time on the explored paths only";
 /// What the claim of a function says when `--timeout` left no time to start its check.
 pub(super) const CT_NOT_STARTED: &str = "constant time not checked: no time left under --timeout";
 /// The note of a function marked constant time whose verification did not end (given up for
@@ -1530,7 +1532,7 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
             }
             Status::Bounded(_) => {
                 outcome.claim = "bounded";
-                outcome.note = "constant time on the explored paths only".into();
+                outcome.note = CT_PATHS.into();
             }
             Status::Inconclusive(_) => {
                 outcome.claim = "inconclusive";
@@ -1798,6 +1800,25 @@ fn leaf_claim(leaf: &FuncReport, original: &FuncReport, c: &Outcome, report: &Re
 /// not verified here (code outside the image) is named on the claim.  Repeated until nothing
 /// changes, so that a chain of callees passes its verdict to the first caller.
 pub(super) fn ct_callees(prog: &Program, image: &Image, env: &CEnv, opts: &Options, report: &mut Report) {
+    // Finish coverage reporting after independent library proofs have
+    // had a chance to establish timing. A path-only claim covers nothing
+    // if no path completed, regardless of which limit stopped the check.
+    for f in &mut report.funcs {
+        if f.paths == 0
+            && let Some(c) = &mut f.constant_time
+            && c.claim == "bounded"
+            && c.note.starts_with(CT_PATHS)
+        {
+            c.claim = "inconclusive";
+            let note = "constant time not checked (no completed path)";
+            if let Status::Bounded(reason) = &mut f.status
+                && *reason == c.note
+            {
+                *reason = note.into();
+            }
+            c.note = note.into();
+        }
+    }
     let public = public_argument_checks(prog, image, env, opts, report);
     // (Several copies of a function, `f @ 0x...`: the weakest verdict counts.)
     fn base(n: &str) -> &str {
@@ -1924,12 +1945,15 @@ pub(super) fn ct_callees(prog: &Program, image: &Image, env: &CEnv, opts: &Optio
                 changed = true;
             } else if weakest == 2 && o.claim == "proved" {
                 o.claim = "bounded";
+                o.note = "constant time limited by callee coverage".into();
+                set_fatal_note(o);
                 if f.status == Status::Proved {
                     f.status = Status::Bounded("equivalence proved, timing depends on bounded callees".into());
                 }
                 changed = true;
             } else if weakest == 3 && matches!(o.claim, "proved" | "bounded") {
                 o.claim = "inconclusive";
+                o.note = "constant time not established".into();
                 if matches!(f.status, Status::Proved | Status::Bounded(_)) {
                     f.status = Status::Inconclusive(format!(
                         "constant time not established: it rests on {}",
@@ -2889,6 +2913,47 @@ mod tests {
     use crate::image::Image;
     use crate::sym::{Ctx, Limits};
     use std::sync::Arc;
+
+    #[test]
+    fn timing_reports_require_coverage_throughout_the_call_chain() {
+        use super::super::{Report, Status, assembly_report};
+        use super::{CEnv, ct_callees, ct_unchecked};
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n").unwrap();
+        let p = crate::c::ast::Program::new();
+        let env = CEnv::new(&p, &image);
+        for paths in [0, 1] {
+            let mut r = Report::default();
+            for (name, callee) in [("outer", "caller"), ("caller", "helper"), ("helper", "")] {
+                let mut f = assembly_report(&image, name, 0x1000, Status::Proved, &[]).report;
+                let mut c = ct_unchecked("constant time");
+                if callee.is_empty() {
+                    f.paths = paths;
+                    f.status = Status::Bounded("work limit".into());
+                    c.claim = "bounded";
+                    c.note = "constant time on the explored paths only".into();
+                } else {
+                    c.claim = "proved";
+                    c.rests_on.push((callee.into(), String::new()));
+                }
+                f.constant_time = Some(c);
+                r.funcs.push(f);
+            }
+            ct_callees(&p, &image, &env, &Default::default(), &mut r);
+            for f in &r.funcs {
+                let c = f.constant_time.as_ref().unwrap();
+                assert_eq!(c.claim, if paths == 0 { "inconclusive" } else { "bounded" });
+                assert_ne!(c.note, "constant time");
+                if f.name == "helper" {
+                    assert_eq!(c.note.contains("not checked"), paths == 0);
+                    assert!(matches!(f.status, Status::Bounded(_)));
+                } else if paths == 0 {
+                    assert!(matches!(&f.status, Status::Inconclusive(s) if s.contains(&c.rests_on[0].0)));
+                } else {
+                    assert!(matches!(f.status, Status::Bounded(_)));
+                }
+            }
+        }
+    }
 
     /// A result that no time is left to check again for its callers' secrets keeps a
     /// violation already found.  Anything else no longer claims constant time, and a
