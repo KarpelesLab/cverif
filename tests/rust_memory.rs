@@ -3512,6 +3512,33 @@ fn rust_dynamic_copies_require_representable_and_disjoint_byte_ranges() {
     assert_eq!(raw(no_op, ret), Status::Proved);
 }
 
+/// Four source iterations per machine iteration, after zero to three
+/// individual swaps. The machine can split a u64 into two word stores.
+#[test]
+fn thumb_unrolled_in_place_swaps() {
+    let file = "rust_unrolled_swaps.rs";
+    thumb_levels(file, "thumbv7em-none-eabi", &["3"], |_, src, image, report| {
+        let names = ["reverse16", "reverse32", "reverse64", "reverse128"];
+        for name in names {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(f.status, Status::Proved, "{f:?}");
+        }
+        // Preserve the number and sizes of stores. An error only on the
+        // eighth word also leaves every short input unchanged.
+        let late = src
+            .replace("for word in words", "for (i, word) in words.iter_mut().enumerate()")
+            .replace("word.to_be()", "if i == 7 { *word } else { word.to_be() }");
+        for changed in [src.replace("to_be", "to_le"), late] {
+            let prog = cverif::rust::parse_text(file, &changed).unwrap();
+            let wrong = verify(&prog, image, &Options::default());
+            for name in names {
+                let f = wrong.funcs.iter().find(|f| f.name == name).unwrap();
+                assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+            }
+        }
+    });
+}
+
 /// LLVM unrolls both inner loops four times, with up to three
 /// remaining elements to handle before returning to the caller.
 /// Keep the caller's bias live across two inlined functions.

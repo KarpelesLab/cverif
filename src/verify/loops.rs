@@ -7171,9 +7171,9 @@ fn build_cut_in(
 }
 
 /// The arrivals of the source at `block` that correspond to the first two arrivals of the
-/// machine code at `pc` on the explored path: those at which the most variables of the source
-/// that change in the loop have their value in a register.  (Only a guess of where to cut:
-/// the base case and the step check whatever follows from it.)
+/// machine code at `pc` on the explored path. Match progress through a growing write log or
+/// the changing source variables found in registers. This only chooses where to cut. The
+/// base case and the step must still establish the relation, including memory contents.
 fn align(ctx: &mut Ctx, job: &Job, ex: &Explored, block: usize, pc: u32) -> Option<(usize, usize)> {
     let p = job.prog;
     let f = &p.funcs[job.fid as usize];
@@ -7181,6 +7181,26 @@ fn align(ctx: &mut Ctx, job: &Job, ex: &Explored, block: usize, pc: u32) -> Opti
     let ms: Vec<&MachSnap> = ex.m.iter().filter(|s| s.pc == pc).take(2).collect();
     if ms.len() < 2 || cs.len() < 3 {
         return None;
+    }
+    // In an unrolled slice loop the binary may keep a pointer instead
+    // of the source index. The first arrival follows the peeled stores,
+    // the second a full group. Compare logged bytes since a doubleword
+    // store can become two word stores. Require a unique match for each
+    // arrival. Overwriting old stores can make the log stop growing.
+    let bytes = |mem: &Mem| mem.world.iter().map(|w| u64::from(w.size)).sum::<u64>();
+    let (first, second) = (bytes(&ms[0].mem), bytes(&ms[1].mem));
+    if second > first {
+        let progress: Vec<_> = cs.iter().map(|c| bytes(&c.mem)).collect();
+        if progress.windows(2).all(|w| w[0] < w[1])
+            && let Ok(a) = progress.binary_search(&first)
+            && let Ok(b) = progress.binary_search(&second)
+            && b > a + 1
+        {
+            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                eprintln!("align ({block}, {pc:#x}): {a} {b} by stored bytes");
+            }
+            return Some((a, b));
+        }
     }
     let mut places = Vec::new();
     for (i, l) in f.locals.iter().enumerate() {

@@ -1660,6 +1660,7 @@ rust_memory	thumb_slice_range_lookup	0.5
 rust_memory	thumb_slice_searches	2.8
 rust_memory	thumb_sorted_slices_and_iterators	3.3
 rust_memory	thumb_tuple_pattern_borrows	0.3
+rust_memory	thumb_unrolled_in_place_swaps	4.5
 rust_memory	thumb_unrolled_loops_inside_inlined_calls	8.0
 rust_memory	thumb_wide_views_and_string_boundaries	0.4
 rust_memory	thumb_zipped_copies_compare_the_shorter_length_and_byte_order	16.4
