@@ -6965,6 +6965,50 @@ fn build_cut_in(
     }
     let mut outside = Vec::new();
     let mut inherited = Vec::new();
+    // An inlined scan can carry p->len or p->parent->len across
+    // several other loops. Remember each access along such a path
+    // when a machine location may hold its value. Only use the
+    // innermost frame here, as prior_accesses and holds_outside do.
+    // Both guesses must be checked at every arrival.
+    if chains.nested_scans() && frames.len() > 2 && !exposed.is_empty() {
+        let mut seen = BTreeSet::new();
+        for c in m_locs.iter().flat_map(|l| &l.cands) {
+            let &Cand::Val(k, _) = c else { continue };
+            if k >= caller_begin {
+                continue;
+            }
+            let mut e = &exprs[k];
+            while let EK::Cast(x) = &e.kind {
+                e = x;
+            }
+            let mut path = Vec::new();
+            while let EK::Load(x) = &e.kind
+                && let EK::Member(v, off) = &x.kind
+                && let EK::Deref(a) = &v.kind
+                && p.size_of(x.ty).is_some_and(|n| n >= 2)
+                && let Type::Record(r) = p.ty(p.unqual(v.ty))
+                && !p.records[*r as usize].is_union
+                && !p.records[*r as usize].anon.iter().any(|a| a.union)
+                && !p.typeless(v.ty)
+            {
+                path.push((*off, x.as_ref()));
+                e = a;
+            }
+            if let EK::Load(t) = &e.kind
+                && let EK::Local(j) = t.kind
+                && (j as usize) < p.funcs[inner.fid as usize].nparams
+            {
+                let mut offsets = Vec::new();
+                for (off, x) in path.into_iter().rev() {
+                    offsets.push(off);
+                    if seen.insert((j, offsets.clone())) {
+                        history.push(x.clone());
+                        outside.push(x.clone());
+                    }
+                }
+            }
+        }
+    }
     if family {
         let mut seen = BTreeSet::new();
         for e in exprs.iter() {
@@ -8430,20 +8474,36 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
         .map(|l| c_read(ctx, job, &end.cx.mem, l.place))
         .collect();
     if !cut.outside.is_empty() {
+        let mut failed = BTreeSet::new();
         for (i, _, out) in holds_outside(ctx, job, cut, &end.cx.mem).ok_or_else(|| fail("prior field"))? {
             let one = ctx.tm.konst(1, 1);
             if !ctx.implied(out) && !holds(ctx, out, one) {
-                cut.outside.remove(i);
-                cut.grew = true;
-                return Ok(());
+                failed.insert(i);
+            } else {
+                ctx.pc.push(out);
             }
-            ctx.pc.push(out);
+        }
+        for i in failed.into_iter().rev() {
+            cut.outside.remove(i);
+            cut.grew = true;
         }
     }
-    for prior in prior_accesses(ctx, job, cut, &end.cx.mem).ok_or_else(|| fail("prior field address"))? {
+    // A different path may reach the head before a guessed access,
+    // or after a call has invalidated it. Drop such guesses together
+    // and repeat the round without assuming them in any step.
+    for (i, prior) in prior_accesses(ctx, job, cut, &end.cx.mem)
+        .ok_or_else(|| fail("prior field address"))?
+        .into_iter()
+        .enumerate()
+        .rev()
+    {
         if !end.cx.saw_access(ctx, prior) {
-            return Err(fail("no matching prior access at the loop head"));
+            cut.history.remove(i);
+            cut.grew = true;
         }
+    }
+    if cut.grew {
+        return Ok(());
     }
     note_pointed(ctx, job, cut, end, &cvals);
     let evals = expr_values(ctx, job, cut, &end.cx.mem);

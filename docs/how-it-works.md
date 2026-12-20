@@ -1509,6 +1509,13 @@ binary computes a round ahead in a scratch register, and the value in memory
 of a member the function stores to, which the binary reads again after each
 store through a pointer that may point at it (an emitter's pass and offset,
 after each byte it writes into its buffer).
+
+An inlined scan may keep a field such as `p->parent->len` across several
+loops. For each field along the path, cverif checks whether the source has
+already accessed it and whether its address lies outside the local objects
+whose addresses escaped. It checks the two facts independently at every
+arrival. If either fails, it drops that fact and repeats the proof without it.
+
 Also guessed: a register that holds the value a call of a pure library
 function (`strlen(p->pin)`, see [Pure library functions called
 again](#pure-library-functions-called-again)) would have in the source's state,
