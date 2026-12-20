@@ -874,6 +874,7 @@ library	switch_dispatchers_are_code_not_names	0.1
 library	unrelated_constant_time_mark_preserves_memory_contracts	55.6
 library	unrelated_mark_keeps_64bit_division_contract	36.4
 library	unrolled_copy_with_a_private_scratch_word	1.2
+library	unrolled_copy_with_a_word_loaded_ahead	1.1
 library	wipes_proved_against_their_contract_are_constant_time	7.0
 library	word_routines_proved_for_aligned_blocks	5.5
 library	wrong_library_routines_are_found	203.1

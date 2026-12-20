@@ -3760,7 +3760,8 @@ fn linked_runtime(target: &str, file: &str, flags: &[&str]) -> Option<(String, I
     // cores must never link each other's intermediate objects.
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_memory").join(target);
     std::fs::create_dir_all(&dir).unwrap();
-    let elf = dir.join(file).with_extension("elf");
+    // Independent toolchain runs can exercise the same target in parallel.
+    let elf = dir.join(format!("{}-{file}", std::process::id())).with_extension("elf");
     let output = Command::new("rustc")
         .args([
             "--edition=2024",
@@ -3777,7 +3778,8 @@ fn linked_runtime(target: &str, file: &str, flags: &[&str]) -> Option<(String, I
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let src = std::fs::read_to_string(source).unwrap();
-    let image = Image::from_elf(&std::fs::read(elf).unwrap()).unwrap();
+    let image = Image::from_elf(&std::fs::read(&elf).unwrap()).unwrap();
+    std::fs::remove_file(elf).unwrap();
     Some((src, image))
 }
 
@@ -3853,8 +3855,9 @@ fn linked_copy(target: &str) {
     let seg = &image.segments[segment];
     let at = (entry - seg.addr) as usize;
     let code = &seg.data[at..at + size];
-    // Corrupt rustc 1.100's spilled pointer update or word shift.
-    // For other implementations, return before copying.
+    // Corrupt a spilled source pointer, a word loaded ahead or a
+    // shift. For other implementations, return before copying.
+    let ahead = [0xa4, 0x68, 0x06, 0x94, 0x01, 0x95]; // ldr r4, [r4,#8]; str r4, [sp,#24]; str r5, [sp,#4]
     let increment = [0x08, 0x9c, 0x08, 0x34, 0x08, 0x94]; // ldr r4, [sp,#32]; adds r4, #8; str r4, [sp,#32]
     let changes = if let Some(i) = code.windows(increment.len()).step_by(2).position(|w| w == increment) {
         vec![
@@ -3863,6 +3866,8 @@ fn linked_copy(target: &str) {
             (2 * i + 4, 0x9412),    // overwrite saved r7
             (2 * i + 4, 0x9414),    // store into the caller's frame
         ]
+    } else if let Some(i) = code.windows(ahead.len()).step_by(2).position(|w| w == ahead) {
+        vec![(2 * i + 2, 0x9506)] // save r5 in place of the word just loaded (rustc 1.95)
     } else if let Some(i) = code.windows(4).step_by(2).position(|w| w == [0x00, 0xf0, 0x18, 0x08]) {
         vec![(2 * i + 2, 0x0810)] // and.w r8, r0, #24 to #16
     } else {

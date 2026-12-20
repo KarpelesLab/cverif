@@ -1621,11 +1621,22 @@ fn memory_contract_fallback_honors_deadline() {
 /// the contract, even when the caller copies only a short block.
 #[test]
 fn unrolled_copy_with_a_private_scratch_word() {
+    check_stack_copy("SPILL");
+}
+
+/// A word read ahead and carried on the stack must agree with the
+/// source both on the first arrival and on every back edge.
+#[test]
+fn unrolled_copy_with_a_word_loaded_ahead() {
+    check_stack_copy("AHEAD");
+}
+
+fn check_stack_copy(kind: &str) {
     let mut opts = Options::default();
     let helper = "__aeabi_memcpy4";
     opts.only = [helper, "copy_key"].map(String::from).into();
     for variant in 0..=2 {
-        let mode = format!("-DSPILL={variant}");
+        let mode = format!("-D{kind}={variant}");
         let Some(elf) = link_plain(
             "scratch",
             "cortex-m4",
@@ -1638,7 +1649,7 @@ fn unrolled_copy_with_a_private_scratch_word() {
             assert_eq!(
                 func(&r, name).status == Status::Proved,
                 variant == 0,
-                "SPILL={variant}: {}",
+                "{mode}: {}",
                 describe(&r)
             );
         }

@@ -1128,7 +1128,14 @@ enum Invariant {
 struct Spill {
     addr: T,
     value: T,
-    fixed: bool,
+    kind: SpillKind,
+}
+
+enum SpillKind {
+    Affine,
+    Scratch,
+    /// A free word whose value after the probe might be a load ahead.
+    Candidate(T),
 }
 
 /// A fact of an invariant, guessed and kept while inductive.
@@ -1836,12 +1843,13 @@ impl<'a> Q<'a> {
             let e = self.ctx.tm.eq(var, p);
             a.push(self.ctx.tm.not(e));
         }
-        // (For the searches, the same said of each run of consecutive points `[p, p + m)` at
+        // (For searches and word copies, the same said of each run of points `[p, p + m)` at
         // once, `var - p >= m` (modulo 2^32, the same values): a comparison the solver reasons
         // with more easily than with `m` disequalities, as where the bytes of a doubleword
         // tested whole meet what a loop's invariant says of the bytes before them.)
         let set: std::collections::HashSet<T> = points.iter().copied().collect();
-        let runs = search && self.ctx.tm.width(var) == 32;
+        let runs = (search || (matches!(self.contract, Contract::Copy { .. }) && points.len() >= 4))
+            && self.ctx.tm.width(var) == 32;
         for &p in points.iter().filter(|_| runs) {
             let back = self.ctx.tm.add_const(p, 0xffff_ffff);
             if set.contains(&back) {
@@ -1860,6 +1868,24 @@ impl<'a> Q<'a> {
                 let km = self.k32(m);
                 let inside = self.ctx.tm.ult(d, km);
                 a.push(self.ctx.tm.not(inside));
+                if let Contract::Copy { n, .. } = self.contract {
+                    // Does the run finish the copy? If proved, exclude
+                    // it in the same terms as the previous range and
+                    // the final byte. Even if p + m wraps, the resulting
+                    // disjunction holds (the two cases then overlap).
+                    let end = self.ctx.tm.add_const(p, m);
+                    let len = self.regs0[n];
+                    let last = self.ctx.tm.eq(end, len);
+                    if self.prove(assumptions, last) {
+                        let one = self.k32(1);
+                        let nonempty = self.ctx.tm.ule(one, p);
+                        let room = self.ctx.tm.sub(p, one);
+                        let low = self.ctx.tm.ule(var, room);
+                        let before = self.ctx.tm.and(nonempty, low);
+                        let after = self.ctx.tm.ule(len, var);
+                        a.push(self.ctx.tm.or(before, after));
+                    }
+                }
             }
         }
         self.prove(&a, goal)
@@ -3361,7 +3387,7 @@ impl<'a> Q<'a> {
         let mut last = String::from("no invariant found");
         for ov in self.overlays(&b, &second) {
             // Try a small set of facts for an unrolled copy with several
-            // alignments or a word-aligned move in either direction.
+            // alignments, stack spills or a word-aligned move in either direction.
             // Keep the general invariant available:
             // e.g. newlib uses an end pointer to stop after full blocks.
             let variants: &[Invariant] = match self.contract {
@@ -3371,7 +3397,7 @@ impl<'a> Q<'a> {
                         let candidate = if overlap {
                             align >= 4
                         } else {
-                            up && !b.arrivals.is_empty()
+                            up && (!b.arrivals.is_empty() || second.mem.private_stores != b.mem.private_stores)
                         };
                         candidate && deltas[reg].is_some_and(|n| (n as i32).unsigned_abs() >= 8)
                     }) && second.mem.world[b.mem.world.len()..].iter().all(|w| w.size == 4) =>
@@ -3715,32 +3741,28 @@ impl<'a> Q<'a> {
             let initialized = log
                 .iter()
                 .any(|w| w.addr == addr && w.size == 4 && w.havoc.is_none() && w.guard.is_none());
-            let affine = if initialized {
+            let (value, kind) = if initialized {
                 let init = self.read_at(&b.pc, &b.mem, addr, 4);
                 let next = self.read_at(&second.pc, &second.mem, addr, 4);
-                self.ctx.tm.const_diff(next, init).map(|n| (init, n))
+                if let Some(n) = self.ctx.tm.const_diff(next, init) {
+                    let step = self.ctx.tm.scale(k, n);
+                    (self.ctx.tm.add(init, step), SpillKind::Affine)
+                } else {
+                    (self.sym("spill", 32), SpillKind::Candidate(next))
+                }
             } else {
-                None
-            };
-            let value = if let Some((init, n)) = affine {
-                let step = self.ctx.tm.scale(k, n);
-                self.ctx.tm.add(init, step)
-            } else {
-                self.sym("spill", 32)
+                (self.sym("spill", 32), SpillKind::Scratch)
             };
             self.ctx.mem_write(memk, addr, 4, value);
-            slots.push(Spill {
-                addr,
-                value,
-                fixed: affine.is_some(),
-            });
+            slots.push(Spill { addr, value, kind });
         }
         Ok(slots)
     }
 
     /// After checking the fixed words at k + 1, put back the words at k.
     /// The whole frame must now match the one at k, including every
-    /// other write in order. Only unknown scratch words can vary freely.
+    /// other write in order. The free words are checked separately
+    /// against any retained load-ahead facts.
     fn check_spills(&mut self, slots: &[Spill], memk: &Mem, e: &End, k: T, k1: T) -> Result<(), String> {
         if slots.is_empty() {
             if e.mem.private_stores != memk.private_stores || e.mem.private.len() != memk.private.len() {
@@ -3750,7 +3772,7 @@ impl<'a> Q<'a> {
         }
         let mut frame = e.mem.clone();
         for slot in slots {
-            if slot.fixed {
+            if matches!(slot.kind, SpillKind::Affine) {
                 let want = self.at_k(slot.value, k, k1);
                 let got = self.read_at(&e.pc, &e.mem, slot.addr, 4);
                 let g = self.ctx.tm.eq(want, got);
@@ -3948,6 +3970,16 @@ impl<'a> Q<'a> {
                 let size = self.ctx.tm.sub(o.hi, o.lo);
                 facts.push(Fact::Plain(self.ctx.tm.ule(size, r0[n])));
                 if unrolled_copy {
+                    // A peeled iteration can leave a full block already
+                    // copied at k = 0. Keep the total from wrapping below
+                    // the progress made since this arrival. Like the
+                    // bound on k, check this at the base and every step.
+                    if let Some((reg, _, _)) = ov
+                        && let Some(delta) = deltas[reg]
+                    {
+                        let progress = self.ctx.tm.scale(k, (delta as i32).unsigned_abs() as u64);
+                        facts.push(Fact::Plain(self.ctx.tm.ule(progress, size)));
+                    }
                     // The next word is copied normally. A shifted copy
                     // also needs a second word for its look-ahead load.
                     let left = self.ctx.tm.sub(r0[n], size);
@@ -4121,17 +4153,24 @@ impl<'a> Q<'a> {
                 shifts.push((c, !right));
             }
         }
-        for i in (0..15).filter(|&i| i != 13) {
-            if deltas[i].is_some() {
-                continue;
-            }
+        // Thumbv6-M can carry the previous source word in a stack
+        // slot instead of a register. Try exactly the same facts for
+        // both, substituting the real values at each arrival and step.
+        let free_regs = (0..15)
+            .filter(|&i| i != 13 && deltas[i].is_none())
+            .map(|i| (regs[i], second.regs[i]));
+        let free_slots = spills.iter().filter_map(|slot| match slot.kind {
+            SpillKind::Candidate(next) => Some((slot.value, next)),
+            _ => None,
+        });
+        for (value, next) in free_regs.chain(free_slots) {
             for &(a, size, write) in &second.accesses {
                 if write || self.ctx.region(a).is_some() || size > 4 {
                     continue;
                 }
                 let v = self.read_at(&second.pc, &second.mem, a, size);
                 let v = self.ctx.tm.zext(v, 32);
-                if v != second.regs[i] {
+                if v != next {
                     continue;
                 }
                 for j in (0..15).filter(|&i| i != 13) {
@@ -4155,12 +4194,12 @@ impl<'a> Q<'a> {
                         self.read_at(&b.pc, &memk, at, size)
                     };
                     let w = self.ctx.tm.zext(w, 32);
-                    facts.push(Fact::Plain(self.ctx.tm.eq(regs[i], w)));
+                    facts.push(Fact::Plain(self.ctx.tm.eq(value, w)));
                     for &(sh, right) in &shifts {
                         let (x, y) = if right {
-                            (self.ctx.tm.lshr(regs[i], sh), self.ctx.tm.lshr(w, sh))
+                            (self.ctx.tm.lshr(value, sh), self.ctx.tm.lshr(w, sh))
                         } else {
-                            (self.ctx.tm.shl(regs[i], sh), self.ctx.tm.shl(w, sh))
+                            (self.ctx.tm.shl(value, sh), self.ctx.tm.shl(w, sh))
                         };
                         facts.push(Fact::Plain(self.ctx.tm.eq(x, y)));
                     }
@@ -4200,7 +4239,7 @@ impl<'a> Q<'a> {
                     }
                 }
             }
-            for slot in spills.iter().filter(|s| s.fixed) {
+            for slot in spills.iter().filter(|s| matches!(s.kind, SpillKind::Affine)) {
                 let want = subst(self, slot.value);
                 let got = self.read_at(&a.pc, &a.mem, slot.addr, 4);
                 let g = self.ctx.tm.eq(want, got);
@@ -4229,11 +4268,16 @@ impl<'a> Q<'a> {
                     }),
                 })
                 .collect();
-            // (And the registers the invariant leaves free, by their values at the arrival.)
+            // Substitute the free registers and stack words at this arrival.
             let mut free = HashMap::new();
             for i in 0..15 {
                 if !fixed[i] {
                     free.insert(regs[i], a.regs[i]);
+                }
+            }
+            for slot in &spills {
+                if matches!(slot.kind, SpillKind::Candidate(_)) {
+                    free.insert(slot.value, self.read_at(&a.pc, &a.mem, slot.addr, 4));
                 }
             }
             let holds = self.facts_mask(&a.pc, &a.accesses, &a.foralls, &at_arrival, &free);
@@ -4332,13 +4376,17 @@ impl<'a> Q<'a> {
                 if !self.same_memory(&e.pc, &extra, &e.mem, Some(&mem1)) {
                     return Err("memory after an iteration is not the invariant's".into());
                 }
-                // The facts at k + 1 (the registers the invariant leaves free, by their
-                // values after the iteration).
+                // Substitute the free registers and stack words after the iteration.
                 let mut sub = HashMap::new();
                 sub.insert(k, k1);
                 for i in 0..15 {
                     if !fixed[i] {
                         sub.insert(regs[i], e.regs[i]);
+                    }
+                }
+                for slot in &spills {
+                    if matches!(slot.kind, SpillKind::Candidate(_)) {
+                        sub.insert(slot.value, self.read_at(&e.pc, &e.mem, slot.addr, 4));
                     }
                 }
                 let before = alive.len();

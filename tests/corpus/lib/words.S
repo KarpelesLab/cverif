@@ -39,7 +39,36 @@ __aeabi_memclr4:
 	.type __aeabi_memcpy4, %function
 	.thumb_func
 __aeabi_memcpy4:
-#ifdef SPILL
+#ifdef AHEAD
+	/* Keep the next source word across iterations, as on Thumbv6-M.
+	 * The mutants corrupt the first arrival and the back edge. */
+	cmp	r2, #8
+	blo	6f
+	sub	sp, #4
+#if AHEAD == 1
+	ldr	r3, [r1, #4]
+#else
+	ldr	r3, [r1]
+#endif
+	str	r3, [sp]
+5:	ldr	r3, [sp]
+	stmia	r0!, {r3}
+	ldr	r3, [r1, #4]
+	stmia	r0!, {r3}
+	adds	r1, #8
+	subs	r2, #8
+	cmp	r2, #8
+	blo	8f
+#if AHEAD == 2
+	ldr	r3, [r1, #4]
+#else
+	ldr	r3, [r1]
+#endif
+	str	r3, [sp]
+	b	5b
+8:	add	sp, #4
+6:
+#elif defined(SPILL)
 	/* Like the Rust 1.95 unrolled copy, the two paths to this loop
 	 * leave its temporary word uninitialized. */
 	sub	sp, #4
