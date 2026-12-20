@@ -163,6 +163,75 @@ fn raw_array_operations_require_supported_element_validity_and_alignment() {
 }
 
 #[test]
+fn thumb_wide_pointer_transfers() {
+    let file = "rust_wide_transfers.rs";
+    let cases = &[
+        ("replace", "p.replace(x)", "p.replace(x ^ (1u128 << 120))"),
+        ("old_high", ">> 64", ">> 63"),
+        ("replace_ref", "mem::replace(p, x)", "mem::replace(p, x ^ 1)"),
+        // Reversing ptr::swap differs only when the values partly overlap.
+        ("exchange", "p.swap(q)", "q.swap(p)"),
+        ("exchange_ref", "core::mem::swap(p, q)", "*p = *q"),
+        (
+            "separate",
+            "swap_nonoverlapping(p, q, 1)",
+            "swap_nonoverlapping(p, q, 0)",
+        ),
+        ("fill", "write_bytes(x, 1)", "write_bytes(x, 0)"),
+        (
+            "copy",
+            "ptr::copy(q, p, 1);",
+            "ptr::copy(q, p, 1); *p ^= (p.addr().wrapping_sub(q.addr()) == 8) as u128;",
+        ),
+        (
+            "distinct",
+            "copy_to_nonoverlapping(p, 1)",
+            "copy_to_nonoverlapping(p, 0)",
+        ),
+        ("shift", "p.add(1)", "p.add(0)"),
+        ("once", "n += 1; 0", "n += 2; 0"),
+        (
+            "address",
+            "ptr::addr_of!(*p).addr()",
+            "ptr::addr_of!(*p).addr() ^ (p.is_null() as usize)",
+        ),
+        (
+            "raw_mut",
+            "(&raw mut *p).addr()",
+            "(&raw mut *p).addr() ^ (p.addr() & 1)",
+        ),
+        ("null", "== p", "!= p"),
+        ("make", "::<i128>(n)", "::<i128>(n ^ 4)"),
+    ];
+    thumb_objects(
+        file,
+        "thumbv7em-none-eabi",
+        &["2", "s"],
+        |level, src, obj, image, report| {
+            if image.externals.values().any(|name| name.starts_with("__aeabi_mem")) {
+                // At -Os LLVM can call __aeabi_memmove8 even for one u128.
+                assert!(
+                    report
+                        .funcs
+                        .iter()
+                        .any(|f| matches!(&f.status, Status::Unsupported(why) if why.contains("__aeabi_mem")))
+                );
+                if let Some(why) = toolchain::arm_link_missing() {
+                    eprintln!("skipping linked transfers: {why}");
+                    return;
+                }
+                let linked = Image::from_elf(&minilib::read(obj)).unwrap();
+                let program = cverif::rust::parse_text(file, src).unwrap();
+                let r = verify(&program, &linked, &Options::default());
+                check_thumb_mutants(file, cases, level, src, &linked, &r);
+            } else {
+                check_thumb_mutants(file, cases, level, src, image, report);
+            }
+        },
+    );
+}
+
+#[test]
 fn thumb_pointer_addresses_and_alignment() {
     for target in ["thumbv6m-none-eabi", "thumbv7em-none-eabi"] {
         thumb_fixture_target("rust_pointer_addresses.rs", target, |level, src, image, report| {
@@ -1585,30 +1654,34 @@ fn thumb_mutants(file: &str, cases: &[(&str, &str, &str)]) {
     thumb_mutants_at(file, &["2", "s"], cases)
 }
 
+fn check_thumb_mutants(file: &str, cases: &[(&str, &str, &str)], level: &str, src: &str, image: &Image, r: &Report) {
+    let mut altered = src.to_owned();
+    for f in &r.funcs {
+        if f.status != Status::Proved {
+            eprintln!("{}: {:?}", f.name, f.status);
+        }
+    }
+    for &(name, from, to) in cases {
+        let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(f.status, Status::Proved, "{name} at {level}");
+        assert!(altered.contains(from));
+        altered = altered.replace(from, to);
+    }
+    let p = cverif::rust::parse_text(file, &altered).unwrap();
+    let r = verify(&p, image, &Options::default());
+    for &(name, _, _) in cases {
+        let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(
+            matches!(f.status, Status::Mismatch(_)),
+            "{name} at {level}: {:?}",
+            f.status
+        );
+    }
+}
+
 fn thumb_mutants_at(file: &str, levels: &[&str], cases: &[(&str, &str, &str)]) {
     let check = |level: &str, src: &str, image: &Image, r: &Report| {
-        let mut altered = src.to_owned();
-        for f in &r.funcs {
-            if f.status != Status::Proved {
-                eprintln!("{}: {:?}", f.name, f.status);
-            }
-        }
-        for &(name, from, to) in cases {
-            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
-            assert_eq!(f.status, Status::Proved, "{name} at {level}");
-            assert!(altered.contains(from));
-            altered = altered.replace(from, to);
-        }
-        let p = cverif::rust::parse_text(file, &altered).unwrap();
-        let r = verify(&p, image, &Options::default());
-        for &(name, _, _) in cases {
-            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
-            assert!(
-                matches!(f.status, Status::Mismatch(_)),
-                "{name} at {level}: {:?}",
-                f.status
-            );
-        }
+        check_thumb_mutants(file, cases, level, src, image, r);
     };
     thumb_levels(file, "thumbv7em-none-eabi", levels, check);
     if levels.contains(&"z") {

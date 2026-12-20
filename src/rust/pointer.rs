@@ -183,7 +183,7 @@ impl Parser<'_, '_> {
             ("cast_mut" | "cast_const", None) => Ok(ptr),
             ("addr" | "expose_provenance", None) => Ok(cast(ptr, UINT)),
             ("is_null", None) => self.binary("==", cast(ptr, UINT), expr(loc, UINT, EK::Const(0))),
-            ("swap", Some(other)) if self.prog.is_arith(elem) => {
+            ("swap", Some(other)) if self.prog.is_arith(elem) || wide::is_wide(self.prog, elem) => {
                 let other = self.matching_pointer(other, elem)?;
                 let one = expr(loc, UINT, EK::Const(1));
                 self.prog.strict_aliasing_off = true;
@@ -193,7 +193,7 @@ impl Parser<'_, '_> {
                     vec![ptr, one.clone(), other, one],
                 ))
             }
-            ("replace", Some(value)) if self.prog.is_arith(elem) => {
+            ("replace", Some(value)) if self.prog.is_arith(elem) || wide::is_wide(self.prog, elem) => {
                 self.prog.strict_aliasing_off = true;
                 let value = self.resolve(value, elem)?;
                 let (a, ptr) = self.save("<replace pointer>", ptr);
@@ -256,7 +256,7 @@ impl<'a> Parser<'_, 'a> {
             return Err("expected a raw address of a place".into());
         };
         if self.prog.types.get(x.ty as usize).is_none()
-            || !(self.prog.is_arith(x.ty) || memory::numeric_array(self.prog, x.ty))
+            || !(self.prog.is_arith(x.ty) || wide::is_wide(self.prog, x.ty) || memory::numeric_array(self.prog, x.ty))
         {
             return Err("expected a scalar or numeric array for a raw address".into());
         }
@@ -299,7 +299,7 @@ impl<'a> Parser<'_, 'a> {
         mut args: Cursor<'a>,
         depth: usize,
     ) -> Result<Expr> {
-        if !self.prog.is_arith(elem) {
+        if !self.prog.is_arith(elem) && !wide::is_wide(self.prog, elem) {
             return Err("expected a scalar pointer operation".into());
         }
         let arg = self.parse_expr(&mut args, 1, depth + 1)?;
@@ -425,7 +425,7 @@ impl<'a> Parser<'_, 'a> {
         if matches!(path, "ptr::null" | "ptr::null_mut") {
             args.done()?;
             let ty = expected
-                .filter(|&t| self.prog.is_arith(t))
+                .filter(|&t| self.prog.is_arith(t) || wide::is_wide(self.prog, t))
                 .ok_or("expected a scalar pointer target")?;
             return Ok(expr(args.loc(), self.prog.ptr_to(ty), EK::Const(0)));
         }
@@ -440,7 +440,7 @@ impl<'a> Parser<'_, 'a> {
             args.eat(",");
             args.done()?;
             let ty = expected
-                .filter(|&t| self.prog.is_arith(t))
+                .filter(|&t| self.prog.is_arith(t) || wide::is_wide(self.prog, t))
                 .ok_or("expected a scalar pointer target")?;
             return Ok(cast(self.resolve(ptr, UINT)?, self.prog.ptr_to(ty)));
         }
@@ -452,14 +452,7 @@ impl<'a> Parser<'_, 'a> {
         let Some(elem) = elem.filter(|&ty| {
             self.prog.is_arith(ty)
                 || wide::is_wide(self.prog, ty)
-                    && matches!(
-                        path,
-                        "slice::from_raw_parts"
-                            | "slice::from_raw_parts_mut"
-                            | "ptr::read_unaligned"
-                            | "ptr::write_unaligned"
-                    )
-                || (memory::numeric_array(self.prog, ty) || wide::is_wide(self.prog, ty))
+                || memory::numeric_array(self.prog, ty)
                     && matches!(
                         path,
                         "ptr::read" | "ptr::write" | "ptr::from_ref" | "ptr::from_mut" | "ptr::eq" | "ptr::addr_eq"

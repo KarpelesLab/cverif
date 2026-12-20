@@ -2004,6 +2004,12 @@ requirements.
   library. A local declaration, import or dependency that shadows the
   root prevents this lookup. These operations include
   constructing slices from raw parts, copies, swaps and replacements.
+  For `u128` and `i128`, raw pointer copies, `write_bytes`, `swap` and
+  `replace` cover all 16 bytes per element. If two inputs to
+  `ptr::swap` partly overlap, the overlapping bytes take their final
+  values from the first input. The explicitly nonoverlapping operations
+  require disjoint ranges. A compiler-generated call to a memory routine
+  such as `__aeabi_memmove8` needs its implementation in the image.
   Size and alignment queries require known layouts. The verifier
   recognizes the unshadowed prelude names `size_of`, `align_of`,
   `size_of_val` and `align_of_val`, including the unit type `()` in
