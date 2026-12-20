@@ -238,6 +238,45 @@ fn pointer_address_operations_require_valid_arguments() {
 }
 
 #[test]
+fn raw_address_of_dereference_preserves_unaligned_and_null_pointers() {
+    let ret = &[0x70, 0x47]; // bx lr
+    for (ty, address) in [
+        ("u32", "core::ptr::addr_of!(*p)"),
+        ("u64", "&raw mut *p"),
+        ("[u32;3]", "&raw const *p"),
+        ("[u16;2]", "core::ptr::addr_of_mut!(*p)"),
+    ] {
+        let source = format!("#[no_mangle] fn f(p:*mut {ty})->usize {{ ({address}).addr() }}");
+        assert_eq!(raw(&source, ret), Status::Proved, "{ty}");
+        for mask in ["p.addr() & 1", "p.is_null() as usize"] {
+            let changed = source.replace(".addr()", &format!(".addr() ^ ({mask})"));
+            let status = raw(&changed, ret);
+            assert!(matches!(status, Status::Mismatch(_)), "{ty}: {mask}: {status:?}");
+        }
+    }
+    // Projecting a field or an array element also forms a raw pointer.
+    for (ty, address, offset) in [
+        ("Fields", "core::ptr::addr_of!((*p).b)", 8),
+        ("[u32;3]", "&raw mut (*p)[1]", 4),
+    ] {
+        let code = &[offset, 0x30, 0x70, 0x47]; // adds r0, #offset; bx lr
+        let source = format!(
+            "#[repr(C)] struct Fields {{ a:u64, b:u32 }}
+             #[no_mangle] unsafe fn f(p:*mut {ty})->usize {{ ({address}).addr() }}"
+        );
+        assert_eq!(raw(&source, code), Status::Proved, "{ty}");
+        let changed = source.replace(".addr()", ".addr() ^ (p.addr() & 1)");
+        let status = raw(&changed, code);
+        assert!(matches!(status, Status::Mismatch(_)), "{ty}: {status:?}");
+    }
+    // Creating an ordinary reference still requires alignment.
+    let borrow = "#[no_mangle] unsafe fn f(p:*const u32)->usize {
+        let q = &*p; core::ptr::from_ref(q).addr() ^ (p.addr() & 1)
+    }";
+    assert_eq!(raw(borrow, ret), Status::Proved);
+}
+
+#[test]
 fn fixed_array_reference_cannot_wrap_but_a_raw_pointer_can() {
     let code = &[1, 0x20, 0x70, 0x47]; // movs r0, #1; bx lr
     let src = "#[no_mangle] fn f(a:&[u32;3])->bool {

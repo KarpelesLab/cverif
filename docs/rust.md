@@ -1977,7 +1977,9 @@ requirements.
   image so the verifier can execute its instructions.
   The `core::ptr::addr_of!` and `addr_of_mut!` macros work like
   `&raw const` and `&raw mut` for scalar and fixed numeric array
-  places. They evaluate the place without loading its value.
+  places. They evaluate the place without loading its value. Forming
+  `&raw const *p` does not require `p` to be aligned or non-null.
+  Projecting a field or array element still requires an in-bounds offset.
   Raw pointer reads and writes can also be unaligned.
   An aligned volatile `f32` read or write is a single four-byte event.
   The verifier checks the bits exactly, including NaN payloads. Volatile

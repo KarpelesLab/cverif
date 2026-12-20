@@ -8658,6 +8658,19 @@ impl<'a> CExec<'a> {
     }
 
     fn lvalue(&mut self, ctx: &mut Ctx, e: &Expr) -> R<(T, Bounds)> {
+        self.place_address(ctx, e, false)
+    }
+
+    // Rust raw borrows and references have distinct pointer types. A raw
+    // borrow can project a field or element from an unaligned base. Keep
+    // this distinction only along the place, never in a load used to
+    // compute the pointer or index.
+    fn borrowed_place(&mut self, ctx: &mut Ctx, lv: &Expr, ty: TypeId) -> R<(T, Bounds)> {
+        let raw = self.rust_body() && self.prog().rust_refs.get(&lv.ty) != Some(&ty);
+        self.place_address(ctx, lv, raw)
+    }
+
+    fn place_address(&mut self, ctx: &mut Ctx, e: &Expr, raw: bool) -> R<(T, Bounds)> {
         let p = self.prog();
         // Also catches projections through temporary references, e.g. get().field.
         if !p.rust_layouts.is_empty() && p.rust_layouts.contains_key(&e.ty) {
@@ -8736,6 +8749,11 @@ impl<'a> CExec<'a> {
                     Some((base, size)) => Some((ctx.settle(base)?, size)),
                     None => None,
                 };
+                if raw {
+                    // Forming a raw address evaluates the pointer, but
+                    // makes no typed access to the pointed-to object.
+                    return Ok((a, bounds));
+                }
                 // Rust volatile operations may address a device register
                 // outside any allocation, including at address zero. Do
                 // not apply the ordinary C null-dereference rule to them.
@@ -8897,7 +8915,7 @@ impl<'a> CExec<'a> {
                     let base = ctx.tm.konst(32, addr as u64);
                     return Ok((ctx.tm.add_const(base, (total - o) as u64), Some((base, n))));
                 }
-                let (a, bounds) = self.lvalue(ctx, b)?;
+                let (a, bounds) = self.place_address(ctx, b, raw)?;
                 let m = ctx.tm.add_const(a, *off as u64);
                 // (A member of `*p` is in the object `p` points into.)
                 self.access_root = match self.access_root {
@@ -8930,7 +8948,7 @@ impl<'a> CExec<'a> {
                 let n = self.deref_roots.len();
                 self.forming = true;
                 self.access_root = None;
-                let r = self.lvalue(ctx, lv);
+                let r = self.borrowed_place(ctx, lv, e.ty);
                 self.forming = false;
                 self.deref_roots.truncate(n);
                 // The address of a member of `*p` (an array member decays to it: `p->a[i]`)
@@ -9293,7 +9311,7 @@ impl<'a> CExec<'a> {
                 let n = self.deref_roots.len();
                 self.forming = true;
                 self.access_root = None;
-                let r = self.lvalue(ctx, lv);
+                let r = self.borrowed_place(ctx, lv, e.ty);
                 self.forming = false;
                 self.deref_roots.truncate(n);
                 // The address of a member of `*p` past its first lies above `p` (as in
