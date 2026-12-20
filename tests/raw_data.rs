@@ -539,6 +539,55 @@ fn objects_outside_the_image() {
     }
 }
 
+/// A linker label at the start of a table can be declared as an extern
+/// word. Its writable span splits the table for execution, but every
+/// initial byte is still present and must be compared.
+#[test]
+fn initial_data_across_a_linker_label() {
+    if !toolchain() {
+        return;
+    }
+    let d = dir("initial-split");
+    let src = "extern int _panel_start;
+               const unsigned panel[] = { 0x12345678, 0x34567890 };
+               unsigned width = 12;
+               unsigned get(unsigned x) { return x + width; }";
+    let ld = "SECTIONS {
+        .text 0x8000000 : { *(.text*) }
+        .data 0x20000000 : AT(0x8000100) { *(.data*) }
+        .flash2 0xd1c00000 : AT(0x8000200) { _panel_start = .; *(.rodata*) }
+    }";
+    let units = [("panel.c", src)];
+    let linked = link(&d, "panel", ld, &units);
+    let base = 0xd1c00000;
+    let image = elf(&linked);
+    let good = check(image.clone(), &d, &units);
+    assert!(good.data_issues.is_empty(), "{:?}", good.data_issues);
+    assert_eq!(good.data_checked, 2);
+    for off in [0, 3, 4, 7] {
+        let mut changed = image.clone();
+        let table = changed.segments.iter_mut().find(|s| s.addr == base).unwrap();
+        table.data[off] ^= 1;
+        let report = check(changed, &d, &units);
+        assert_eq!(report.data_issues.len(), 1, "{:?}", report.data_issues);
+        assert!(
+            report.data_issues[0].contains(&format!("panel: initial value differs at offset {off}:")),
+            "{:?}",
+            report.data_issues
+        );
+    }
+    let mut gap = image;
+    assert!(gap.set_unknown(base, base + 4));
+    gap.segments.iter_mut().find(|s| s.addr == base + 4).unwrap().addr += 1;
+    let report = check(gap, &d, &units);
+    assert!(
+        report
+            .data_issues
+            .iter()
+            .any(|s| s.contains("panel: object") && s.contains("outside the image"))
+    );
+}
+
 /// Issue #66: a store through a pointer, then a read of a constant the source only declares.
 const STORE_THEN_CONST: &str = "#include <stdint.h>
 extern const uint16_t kw;

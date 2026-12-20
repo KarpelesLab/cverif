@@ -1173,6 +1173,7 @@ raw_data	a_missing_table_symbol_does_not_credit_an_undefined_path	0.0
 raw_data	constant_object_at_address_zero	6.8
 raw_data	constant_object_at_address_zero_mutants	0.4
 raw_data	contents_of_objects_that_may_change	0.6
+raw_data	initial_data_across_a_linker_label	0.1
 raw_data	initial_data_must_differ_under_every_reading	0.0
 raw_data	literal_bytes_not_in_the_binary	0.6
 raw_data	objects_outside_the_image	0.6

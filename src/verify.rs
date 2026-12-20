@@ -16741,6 +16741,36 @@ fn asm_suggestion(insns: &[String]) -> Option<String> {
     )
 }
 
+/// Initial bytes survive the boundaries that `Image::set_unknown` creates.
+/// For example, a linker label declared as an extern word can make just
+/// the first four bytes of a larger table writable. Only join adjacent
+/// pieces at such boundaries, and only for comparing the initializer.
+/// Reads during execution must still respect each piece's permissions.
+fn initial_data(image: &Image, addr: u32, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+    use std::borrow::Cow;
+    let n = u32::try_from(len).ok()?;
+    if let Some(bytes) = image.read(addr, n) {
+        return Some(Cow::Borrowed(bytes));
+    }
+    let first = image.segment_at(addr)?;
+    let mut bytes = Vec::new();
+    let mut piece = &first.data[(addr - first.addr) as usize..];
+    while piece.len() < len - bytes.len() {
+        let at = addr.checked_add((bytes.len() + piece.len()) as u32)?;
+        if !image.unknown.iter().any(|&(lo, hi)| at == lo || at == hi) {
+            return None;
+        }
+        let next = image.segment_at(at)?;
+        if next.addr != at || next.name != first.name {
+            return None;
+        }
+        bytes.extend_from_slice(piece);
+        piece = &next.data;
+    }
+    bytes.extend_from_slice(&piece[..len - bytes.len()]);
+    Some(Cow::Owned(bytes))
+}
+
 /// Compare the initial contents of every source-defined object with the binary.
 fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32, Vec<u32>>, report: &mut Report) {
     let mut observed = HashMap::new();
@@ -16768,7 +16798,7 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32
         }) else {
             continue;
         };
-        let Some(got) = image.read(addr, expect.len() as u32) else {
+        let Some(got) = initial_data(image, addr, expect.len()) else {
             if env.is_synthetic(addr) {
                 // The compiler folded every use of the object: it has no storage to compare.
                 continue;
@@ -16797,6 +16827,7 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32
             differs(format!("{}: object at {addr:#x} is outside the image", g.name));
             continue;
         };
+        let got = got.as_ref();
         report.data_checked += 1;
         // The order in which equally good bodies were bound is not
         // evidence for an address. Compare the whole relocation, including
