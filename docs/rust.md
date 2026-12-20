@@ -2080,9 +2080,11 @@ requirements.
   `swap_with_slice`, `copy_from_slice` or `clone_from_slice`, the verifier
   follows its machine code, including the range calculation for
   `copy_within`. Even a short copy can then require a linked `memmove`.
-  A local Arm wrapper can call or jump to `compiler_builtins::mem::memmove`.
-  For a short fixed length, the verifier can execute that code directly without
-  establishing the routine's separate contract for all lengths.
+  For a short copy or rotation, the verifier can follow a local Arm
+  wrapper into `compiler_builtins::mem::memcpy` or
+  `compiler_builtins::mem::memmove`. It checks the actual instructions
+  for the lengths used by the caller. A separate proof of the routine
+  for all lengths can still reach a bound.
   Short copies are checked byte by byte. For longer or variable-length
   `copy_from_slice`, `clone_from_slice` and `copy_within` operations,
   the verifier can compare the source and destination addresses and byte

@@ -4094,6 +4094,38 @@ fn rust_local_memcpy_wrapper_requires_its_body() {
     check_local_memcpy_wrapper("dst.copy_from_slice(src);");
 }
 
+/// A short copy can execute a local wrapper and its target directly.
+/// Corrupting the target must still invalidate the caller.
+#[test]
+fn rust_short_copy_executes_the_local_wrapper() {
+    let src = "#[no_mangle] fn copy(dst:&mut [u8;3], src:&[u8;3]) { dst.copy_from_slice(src); }";
+    let prog = cverif::rust::parse_text("copy.rs", src).unwrap();
+    let mut opts = Options::default();
+    opts.only.push("copy".into());
+    let check = |wrapper: [u16; 4], store: u16| {
+        let code = [
+            0x2203, 0xe7ff, // movs r2, #3; b __aeabi_memcpy
+            wrapper[0], wrapper[1], wrapper[2], wrapper[3], 0x2a00, 0xd005, // cmp r2, #0; beq done
+            0x780b, store, // ldrb r3, [r1]; strb r3, [r0]
+            0x3101, 0x3001, 0x3a01, 0xd1f9, // advance, decrement, repeat
+            0x4770, // bx lr
+        ];
+        let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+        let symbols = "1000 T copy\n1004 t __aeabi_memcpy\n100c t _RNvNtCs1TB6rWNpcUQ_17compiler_builtins3mem6memcpy\n";
+        let image = Image::from_raw(&bytes, 0x1000, symbols).unwrap();
+        let report = verify(&prog, &image, &opts);
+        assert_eq!(report.funcs.len(), 1, "{:?}", report.funcs);
+        report.funcs.into_iter().next().unwrap().status
+    };
+    for wrapper in [
+        [0xb510, 0xf000, 0xf801, 0xbd10], // push; bl 0x100c; pop
+        [0xe002, 0xbf00, 0xbf00, 0xbf00], // b 0x100c
+    ] {
+        assert_eq!(check(wrapper, 0x7003), Status::Proved);
+        assert!(matches!(check(wrapper, 0x7002), Status::Mismatch(_)));
+    }
+}
+
 /// The name of a jump target alone does not say that the binary
 /// replaced a loop with a call to the ABI copy routine.
 #[test]

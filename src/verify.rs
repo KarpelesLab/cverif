@@ -8857,17 +8857,23 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     hold_ub(ctx, job, &cx, 0, 0, 0)?;
     // --- binary side ---
     // Thumbv6-M can keep a local call-and-return wrapper around
-    // compiler_builtins' memmove, where Thumbv7-M uses a tail jump.
-    // For short, directly modeled moves, follow the actual instructions
-    // in either case. Keep a source memory event matched to its contract.
+    // compiler_builtins' memory routines, where Thumbv7-M uses a tail
+    // jump. For short, directly modeled copies and moves, execute the
+    // actual instructions, including copies via a temporary on the
+    // stack during a rotation. Keep source events matched to contracts.
     let no_events = cx.events.is_empty();
-    let direct_move = |s: &crate::image::Symbol| {
+    let direct_copy = |s: &crate::image::Symbol| {
         no_events
             && !s.global
-            && matches!(
+            && (matches!(
                 s.name.as_str(),
-                "__aeabi_memmove" | "__aeabi_memmove4" | "__aeabi_memmove8"
-            )
+                "__aeabi_memmove"
+                    | "__aeabi_memmove4"
+                    | "__aeabi_memmove8"
+                    | "__aeabi_memcpy"
+                    | "__aeabi_memcpy4"
+                    | "__aeabi_memcpy8"
+            ) || crate::rust::symbols::compiler_memcpy(&s.name))
     };
     let classify = |addr: u32| -> Callee {
         // (A call to a linker stub is a call to where the stub goes.)
@@ -8942,7 +8948,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     || (p.rust.contains_key(&job.fid)
                         && s.addr & !1 == addr
                         && code_at(job.image, addr)
-                        && (crate::rust::symbols::follow_code(&s.name) || direct_move(s)))
+                        && (crate::rust::symbols::follow_code(&s.name) || direct_copy(s)))
                     || crate::discover::is_anonymous(&s.name)
                     || (s.addr & !1 == addr && is_nested_out_of_line(p, &s.name))
                 {

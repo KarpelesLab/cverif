@@ -854,6 +854,13 @@ fn legacy_slice_helper(symbol: &str) -> bool {
     ) && legacy_hash(suffix)
 }
 
+/// The target of a local Arm memcpy wrapper. Only follow this code
+/// directly when the source has no copy event to match at the wrapper.
+pub(crate) fn compiler_memcpy(symbol: &str) -> bool {
+    symbol.contains("17compiler_builtins3mem6memcpy")
+        && decode(symbol).is_some_and(|(name, method)| method != Some(true) && name == "compiler_builtins::mem::memcpy")
+}
+
 /// Operations modeled by the source frontend can remain out of line
 /// in the binary. They require the actual code at the target address.
 pub(crate) fn runtime_helper(symbol: &str) -> bool {
@@ -1290,6 +1297,12 @@ mod tests {
             assert!(!runtime_helper(&symbol.replace("3mem", "3app")));
             assert!(!runtime_helper(&symbol.replace("17compiler_builtins", "4user")));
             assert!(!runtime_helper(&format!("{symbol}.llvm")));
+            let copy = symbol.replace("7memmove", "6memcpy");
+            assert!(compiler_memcpy(&copy));
+            assert!(!runtime_helper(&copy));
+            assert!(!compiler_memcpy(&copy.replace("3mem", "3app")));
+            assert!(!compiler_memcpy(&copy.replace("17compiler_builtins", "4user")));
+            assert!(!compiler_memcpy(&format!("{copy}.llvm")));
         }
     }
 
