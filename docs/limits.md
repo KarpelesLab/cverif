@@ -259,7 +259,7 @@ types, calling conventions, overflow assumptions and source constructs.
   f(), t[1] = g() };`) is `UNSUPPORTED`: the items are evaluated in an
   unspecified order (C11 6.7.9p23), and a read of the object, or a write of
   another element, could see or leave either order's result.
-- Variable-length arrays with more than one variable bound, and pointers to
+- Local arrays with more than one variable bound, and local pointers to
   variable-length array types (see [below](#variable-length-arrays-and-alloca)).
 - Volatile objects wider than 32 bits other than 64-bit integers (a `double`,
   structures), and atomic accesses to 64-bit objects. A volatile 64-bit
@@ -635,9 +635,11 @@ space. Only the outermost bound of a local array may be variable, and the
 only type name that may have a variable bound is the operand of
 `sizeof(T[n])` (the bound is evaluated, the result is `n * sizeof(T)`; this is
 also how an assertion written `(void)sizeof(char[1 - 2 * !(cond)])` on a
-condition the compiler folds is read). Arrays of variable-length arrays,
-pointers to and typedefs of variable-length array types and casts to them
-make the function `UNSUPPORTED` with the construct named. A loop that creates such objects is explored to a bound
+condition the compiler folds is read). A function parameter can be a pointer
+to a row of variable length, written `T a[m][n]`, `T a[][n]` or `T (*a)[n]`.
+Local arrays of variable-length arrays, local pointers to variable-length
+arrays, typedefs of variable-length array types and casts to them make the
+function `UNSUPPORTED` with the construct named. A loop that creates such objects is explored to a bound
 (eight per path) and reported `BOUNDED`. A proof by induction with such an
 object live at a loop head needs the object to be of the function itself (not
 of a function the source follows into), its size to be the same term at every

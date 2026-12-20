@@ -53,12 +53,19 @@ struct Spec {
     is_atomic: bool,
 }
 
+/// The declared parameter type still contains array bounds that its adjusted
+/// (pointer) type loses. Only a definition evaluates them, on function entry.
+struct Param {
+    name: Option<Rc<str>>,
+    declared: TypeId,
+}
+
 struct Declarator {
     ty: TypeId,
     name: Option<Rc<str>>,
     loc: Loc,
-    /// Parameter names when the declarator declares a function.
-    params: Vec<Option<Rc<str>>>,
+    /// Parameters when the declarator declares a function.
+    params: Vec<Param>,
     /// Which parameters are `restrict`-qualified pointers.
     restrict: Vec<bool>,
     /// Which parameters carry `__attribute__((cverif_secret))` (`MARK_SECRET`) or
@@ -79,7 +86,14 @@ pub struct Parser<'a> {
     locals: Vec<Local>,
     cur_ret: TypeId,
     cur_fn_name: Rc<str>,
-    last_params: Vec<Option<Rc<str>>>,
+    last_params: Vec<Param>,
+    /// Earlier parameters can hide file-scope constants in array bounds.
+    param_scope: Vec<Param>,
+    /// First token of each variable array bound in a parameter declaration,
+    /// keyed by a distinct array type so two rows can have different strides.
+    param_bounds: HashMap<TypeId, usize>,
+    /// Row type -> hidden local holding its size in bytes in this function.
+    row_sizes: HashMap<TypeId, u32>,
     last_param_restrict: Vec<bool>,
     last_param_secret: Vec<u8>,
     /// `cverif_secret` / `cverif_public` (`MARK_SECRET` / `MARK_PUBLIC`) and
@@ -759,6 +773,9 @@ pub(crate) fn parse_unit_decls(
         cur_ret: VOID,
         cur_fn_name: "".into(),
         last_params: Vec::new(),
+        param_scope: Vec::new(),
+        param_bounds: HashMap::new(),
+        row_sizes: HashMap::new(),
         last_param_restrict: Vec::new(),
         last_param_secret: Vec::new(),
         secret_seen: 0,
@@ -2649,7 +2666,7 @@ impl<'a> Parser<'a> {
             // whose own declarations come after).
             let nonsecure = std::mem::take(&mut self.nonsecure_seen);
             let mut params = Vec::new();
-            let mut names = Vec::new();
+            let scope = self.param_scope.len();
             let mut restricts = Vec::new();
             let mut secrets = Vec::new();
             let mut variadic = false;
@@ -2662,7 +2679,8 @@ impl<'a> Parser<'a> {
                 // Old-style identifier list; the types follow the declarator (int by default).
                 proto = false;
                 loop {
-                    names.push(Some(self.ident()?));
+                    let name = Some(self.ident()?);
+                    self.param_scope.push(Param { name, declared: INT });
                     params.push(INT);
                     if !self.eat(",") {
                         break;
@@ -2707,7 +2725,10 @@ impl<'a> Parser<'a> {
                     let pty = self.take_may_alias(pty);
                     self.may_alias_pending = outer_may_alias;
                     params.push(pty);
-                    names.push(d.name);
+                    self.param_scope.push(Param {
+                        name: d.name,
+                        declared: d.ty,
+                    });
                     if !self.eat(",") {
                         self.expect(")")?;
                         break;
@@ -2716,7 +2737,7 @@ impl<'a> Parser<'a> {
             }
             self.char_spelled = char_spelled;
             let ret = self.type_suffix(ty)?;
-            self.last_params = names;
+            self.last_params = self.param_scope.split_off(scope);
             self.last_param_restrict = restricts;
             self.last_param_secret = secrets;
             return Ok(self.prog.intern(Type::Func(Rc::new(FuncType {
@@ -2730,6 +2751,7 @@ impl<'a> Parser<'a> {
         if self.eat("[") {
             while self.eat_kw("static") || self.eat_kw("const") || self.eat_kw("restrict") || self.eat_kw("volatile") {}
             let mut outer_vla = false;
+            let mut param_bound = None;
             let n = if self.is("]") {
                 None
             } else if self.in_params > 0 && self.is("*") && self.peek_at(1).is_punct("]") {
@@ -2742,8 +2764,9 @@ impl<'a> Parser<'a> {
                 match self.const_expr() {
                     Ok(n) => Some(n as u32),
                     Err(_) if self.in_params > 0 => {
-                        // A parameter declared with a variable bound is a pointer; the bound
-                        // (which may name other parameters) says nothing the model uses.
+                        // Defer parsing until we know whether this is a definition.
+                        // Its earlier parameters will then be in scope.
+                        param_bound = Some(start);
                         self.pos = start;
                         let mut depth = 0;
                         loop {
@@ -2801,7 +2824,13 @@ impl<'a> Parser<'a> {
             if char_spelled && matches!(self.prog.unqual(elem), UCHAR | SCHAR) {
                 self.made_typeless = true;
             }
-            return Ok(self.prog.intern(Type::Array(elem, n)));
+            let ty = self.prog.intern(Type::Array(elem, n));
+            if let Some(start) = param_bound {
+                let ty = self.prog.distinct_copy(ty);
+                self.param_bounds.insert(ty, start);
+                return Ok(ty);
+            }
+            return Ok(ty);
         }
         Ok(ty)
     }
@@ -2935,7 +2964,7 @@ impl<'a> Parser<'a> {
                                 }
                                 _ => pd.ty,
                             };
-                            let Some(i) = d.params.iter().position(|n| n.as_ref() == Some(&pname)) else {
+                            let Some(i) = d.params.iter().position(|p| p.name.as_ref() == Some(&pname)) else {
                                 return err(pd.loc, format!("{pname} is not a parameter"));
                             };
                             self.knr_types.insert(pname, pty);
@@ -3940,6 +3969,84 @@ impl<'a> Parser<'a> {
         self.initializer(ty, off, items, false)
     }
 
+    /// A row keeps its byte size even when the variables in its bound change.
+    fn row_size(&mut self, ty: TypeId, loc: Loc) -> Option<Expr> {
+        let &var = self.row_sizes.get(&ty)?;
+        Some(self.rval(Expr {
+            kind: EK::Local(var),
+            ty: UINT,
+            loc,
+        }))
+    }
+
+    /// C11 6.7.6.3p7, 6.9.1p10: an array parameter adjusts to a pointer
+    /// to its first element. Evaluate bounds in the definition, capturing
+    /// the size of every variable row behind that pointer (#216).
+    fn param_rows(&mut self, ty: TypeId, adjusted: bool, init: &mut Vec<Stmt>) -> Res<()> {
+        let (elem, count) = match *self.prog.ty(ty) {
+            Type::Ptr(to) => return self.param_rows(to, false, init),
+            Type::Array(elem, count) => (elem, count),
+            _ => return Ok(()),
+        };
+        self.param_rows(elem, false, init)?;
+        let bound = if let Some(&start) = self.param_bounds.get(&ty) {
+            let body = std::mem::replace(&mut self.pos, start);
+            let e = self.assign()?;
+            self.expect("]")?;
+            self.pos = body;
+            let e = self.rval(e);
+            if !self.prog.is_integer(e.ty) {
+                return err(e.loc, "array bound is not an integer");
+            }
+            Some(e)
+        } else {
+            None
+        };
+        if adjusted {
+            // The outermost bound contributes no factor to the stride.
+            if let Some(e) = bound
+                && !matches!(&e.kind, EK::Load(l) if matches!(l.kind, EK::Local(_)) && !self.prog.is_volatile(l.ty))
+            {
+                init.push(Stmt {
+                    loc: e.loc,
+                    kind: SK::Expr(e),
+                });
+            }
+            return Ok(());
+        }
+        let loc = bound.as_ref().map_or_else(|| self.loc(), |e| e.loc);
+        let row = self.row_size(elem, loc);
+        if bound.is_none() && row.is_none() {
+            return Ok(());
+        }
+        let n = match (bound, count) {
+            (Some(e), _) => self.conv(e, UINT),
+            (_, Some(n)) => self.konst(n as u64, UINT, loc),
+            _ => return err(loc, "variable row of unknown length"),
+        };
+        let scale = match (row, self.prog.size_of(elem)) {
+            (Some(e), _) => e,
+            (_, Some(s)) => self.konst(s as u64, UINT, loc),
+            _ => return err(loc, "variable row with incomplete element type"),
+        };
+        let bytes = self.binop("*", n, scale, loc)?;
+        let var = self.locals.len() as u32;
+        self.locals.push(Local {
+            name: "<row-size>".into(),
+            ty: UINT,
+        });
+        init.push(Stmt {
+            loc,
+            kind: SK::Init {
+                var,
+                zero: false,
+                items: vec![(0, bytes)],
+            },
+        });
+        self.row_sizes.insert(ty, var);
+        Ok(())
+    }
+
     fn func_body(&mut self, id: u32, ft: &Rc<FuncType>, d: &Declarator) -> Res<()> {
         if self.prog.funcs[id as usize].body.is_some() {
             return err(d.loc, format!("redefinition of {}", self.prog.funcs[id as usize].name));
@@ -3953,6 +4060,8 @@ impl<'a> Parser<'a> {
         self.prog.stmt_exprs.clear();
         self.literal_locals.clear();
         self.vla_sizes.clear();
+        self.row_sizes.clear();
+        self.param_scope.clear();
         self.vla_live.clear();
         (self.vla_total, self.in_params, self.vla_ok, self.vla_dim) = (0, 0, false, None);
         self.local_regs.clear();
@@ -3963,7 +4072,11 @@ impl<'a> Parser<'a> {
         self.cur_fn_name = self.prog.funcs[id as usize].name.clone();
         self.enter();
         for (i, &pty) in ft.params.iter().enumerate() {
-            let name: Rc<str> = d.params.get(i).cloned().flatten().unwrap_or_else(|| "".into());
+            let name: Rc<str> = d
+                .params
+                .get(i)
+                .and_then(|p| p.name.clone())
+                .unwrap_or_else(|| "".into());
             let pty = self.knr_types.get(&name).copied().unwrap_or(pty);
             self.locals.push(Local {
                 name: name.clone(),
@@ -3972,12 +4085,23 @@ impl<'a> Parser<'a> {
             if d.restrict.get(i) == Some(&true) && self.prog.is_ptr(pty) {
                 self.prog.restrict_params.insert((id, i as u32));
             }
-            if !name.is_empty() {
-                self.declare(name, Sym::Local(i as u32));
+        }
+        // Reserve the parameter slots first so hidden locals do not change
+        // their indices. Each bound sees only the preceding declarations.
+        let mut entry = Vec::new();
+        for (i, p) in d.params.iter().enumerate() {
+            self.param_rows(p.declared, true, &mut entry)?;
+            if let Some(name) = &p.name {
+                self.declare(name.clone(), Sym::Local(i as u32));
             }
         }
         let loc = self.loc();
-        let body = self.block()?;
+        let mut body = self.block()?;
+        if !entry.is_empty()
+            && let SK::Block(stmts) = &mut body
+        {
+            stmts.splice(..0, entry);
+        }
         self.leave();
         let f = &mut self.prog.funcs[id as usize];
         f.ty = ft.clone();
@@ -4063,7 +4187,11 @@ impl<'a> Parser<'a> {
         self.enter();
         let mut params = Vec::with_capacity(ft.params.len());
         for (i, &pty) in ft.params.iter().enumerate() {
-            let pname: Rc<str> = d.params.get(i).cloned().flatten().unwrap_or_else(|| "".into());
+            let pname: Rc<str> = d
+                .params
+                .get(i)
+                .and_then(|p| p.name.clone())
+                .unwrap_or_else(|| "".into());
             let v = self.locals.len() as u32;
             self.locals.push(Local {
                 name: pname.clone(),
@@ -5623,6 +5751,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn pointer_add(&mut self, ptr: Expr, index: Expr, loc: Loc) -> Res<Expr> {
+        let ty = ptr.ty;
+        let elem = self.prog.pointee(ty).unwrap();
+        let (offset, scale) = if let Some(bytes) = self.row_size(elem, loc) {
+            // Compute the byte offset modulo the address width. Preserve
+            // the sign of the index for steps backwards into the array.
+            let count = index.ty;
+            let offset = self.binop("*", index, bytes, loc)?;
+            (self.conv(offset, count), 1)
+        } else if let Some(size) = self.prog.size_of(elem) {
+            (index, size.max(1))
+        } else {
+            return err(loc, "pointer arithmetic on an element of unknown size");
+        };
+        Ok(Expr {
+            kind: EK::PtrAdd(Box::new(ptr), Box::new(offset), scale),
+            ty,
+            loc,
+        })
+    }
+
     fn binop(&mut self, op: &str, l: Expr, r: Expr, loc: Loc) -> Res<Expr> {
         let (l, r) = (self.rval(l), self.rval(r));
         if self.prog.is_vector(l.ty) || self.prog.is_vector(r.ty) {
@@ -5638,7 +5787,6 @@ impl<'a> Parser<'a> {
             return Ok(Expr { kind, ty: INT, loc });
         }
         let (lp, rp) = (self.prog.is_ptr(l.ty), self.prog.is_ptr(r.ty));
-        let elem = |s: &Self, t: TypeId| s.prog.pointee(t).and_then(|p| s.prog.size_of(p)).unwrap_or(1).max(1);
         // The count of `p + n` keeps the value of its type: an `unsigned int` is not read as
         // an `int` (whose negative values step back), so that `p + u` stays apart from
         // `p + (int)u` (see the count in `CExec::pointer`).
@@ -5658,7 +5806,6 @@ impl<'a> Parser<'a> {
         };
         match op {
             "+" | "-" if lp && !rp => {
-                let es = elem(self, l.ty);
                 let mut idx = if op == "+" { count(self, r) } else { self.conv(r, INT) };
                 if op == "-" {
                     idx = Expr {
@@ -5667,30 +5814,30 @@ impl<'a> Parser<'a> {
                         loc,
                     };
                 }
-                let ty = l.ty;
-                return Ok(Expr {
-                    kind: EK::PtrAdd(bx(l), bx(idx), es),
-                    ty,
-                    loc,
-                });
+                return self.pointer_add(l, idx, loc);
             }
             "+" if rp && !lp => {
-                let es = elem(self, r.ty);
                 let idx = count(self, l);
-                let ty = r.ty;
-                return Ok(Expr {
-                    kind: EK::PtrAdd(bx(r), bx(idx), es),
-                    ty,
-                    loc,
-                });
+                return self.pointer_add(r, idx, loc);
             }
             "-" if lp && rp => {
-                let es = elem(self, l.ty);
-                return Ok(Expr {
+                let elem = self.prog.pointee(l.ty).unwrap();
+                let row = self.row_size(elem, loc);
+                let es = match (self.prog.size_of(elem), &row) {
+                    (Some(s), _) => s.max(1),
+                    (_, Some(_)) => 1,
+                    _ => return err(loc, "pointer subtraction on an element of unknown size"),
+                };
+                let diff = Expr {
                     kind: EK::PtrDiff(bx(l), bx(r), es),
                     ty: INT,
                     loc,
-                });
+                };
+                if let Some(bytes) = row {
+                    let divisor = self.conv(bytes, INT);
+                    return self.binop("/", diff, divisor, loc);
+                }
+                return Ok(diff);
             }
             "==" | "!=" | "<" | ">" | "<=" | ">=" => {
                 let (l, r) = if lp || rp {
@@ -5975,6 +6122,14 @@ impl<'a> Parser<'a> {
             } else {
                 let e = self.unary()?;
                 // The size of a variable-length array is what its declaration computed.
+                if !align && let Some(size) = self.row_size(e.ty, loc) {
+                    // Unlike a constant-size operand, this expression is evaluated.
+                    return Ok(Expr {
+                        kind: EK::Comma(Box::new(self.rval(e)), Box::new(size)),
+                        ty: UINT,
+                        loc,
+                    });
+                }
                 if !align
                     && let EK::Deref(p) = &e.kind
                     && let EK::Load(l) = &p.kind
@@ -6733,6 +6888,9 @@ impl<'a> Parser<'a> {
                         });
                     }
                     _ => {}
+                }
+                if self.in_params > 0 && self.param_scope.iter().any(|p| p.name.as_ref() == Some(name)) {
+                    return err(loc, "array bound depends on an earlier parameter");
                 }
                 let sym = match self.lookup(name) {
                     Some(s) => s.clone(),

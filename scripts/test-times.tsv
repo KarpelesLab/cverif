@@ -2140,6 +2140,7 @@ veneer	a_stub_that_is_not_a_jump_to_the_callee_is_not_proved	0.6
 vfp_qemu	vfp_semantics_match_qemu	3.0
 vla_asm	accesses_below_the_stack_pointer_are_hazards	29.9
 vla_asm	alloca_live_across_two_loops	110.3
+vla_asm	array_parameters_keep_their_row_size_at_entry	7.0
 vla_asm	below_the_stack_pointer_with_a_realigned_local	0.3
 vla_asm	endless_loops_are_proved	9.3
 vla_asm	frame_mistakes_are_rejected	0.8

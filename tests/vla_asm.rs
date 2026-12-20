@@ -545,6 +545,47 @@ const CLANG_M4: Toolchain = Toolchain {
     cc: "clang",
     flags: &["--target=armv7m-none-eabi", "-mcpu=cortex-m4", "-mthumb"],
 };
+
+#[test]
+fn array_parameters_keep_their_row_size_at_entry() {
+    let file = "vla_params.c";
+    let src = corpus(file);
+    for tc in [GCC_M4, CLANG_M4] {
+        if !tc.builds(file) {
+            continue;
+        }
+        for level in ["-Os", "-O2"] {
+            let ctx = format!("{} {level}", tc.name);
+            for mutant in [false, true] {
+                let flags: &[&str] = if mutant { &["-DMUTANT"] } else { &[] };
+                let r = check(&tc.compile(&src, level, flags), &src);
+                for name in [
+                    "rows",
+                    "second",
+                    "saved",
+                    "previous",
+                    "offset",
+                    "distinct",
+                    "cube",
+                    "shadow",
+                    "evaluated",
+                    "distance",
+                ] {
+                    let s = status(&r, name);
+                    let ok = if mutant && matches!(name, "second" | "saved") {
+                        matches!(s, Status::Mismatch(_))
+                    } else if name == "rows" && !tc.is_gcc() {
+                        accepted(s)
+                    } else {
+                        *s == Status::Proved
+                    };
+                    assert!(ok, "{ctx} mutant={mutant}: {name} {s:?}\n{}", describe(&r));
+                }
+            }
+        }
+    }
+}
+
 const LOOP_TOOLCHAINS: &[Toolchain] = &[GCC_M0P, GCC_M4, CLANG_M0P, CLANG_M4];
 const LOOP_LEVELS: &[&str] = &["-Os", "-O2"];
 

@@ -2082,9 +2082,13 @@ out. A variable-length array lives until its scope is left (by falling out,
 `break`, `goto`, or by reaching the declaration again); an `alloca` block
 lives until the function returns. `sizeof` of a variable-length array is the
 value computed at its declaration. A parameter declared `int a[n]`,
-`int a[static n]` or `int a[*]` is a pointer, as in C. Indexing inside the
-array, a bound of at least one element and a size that fits the stack are
-assumptions of defined behaviour, like any other.
+`int a[static n]` or `int a[*]` is a pointer, as in C. In a declaration such
+as `int a[m][n]`, only the outer dimension adjusts to a pointer. Each row
+still has `n * sizeof(int)` bytes. Indexing, pointer arithmetic and
+`sizeof *a` use the row size computed on function entry even if the body
+later changes `n`. Indexing inside the array, a bound of at least one
+element and a size that fits the stack for a local array are assumptions
+of defined behaviour, like any other.
 
 In the binary the stack pointer moves by a computed amount and the function
 continues through a frame pointer. Nothing is assumed about that frame:
