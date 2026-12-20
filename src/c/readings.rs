@@ -308,7 +308,7 @@ pub(super) struct Other {
     pub users: BTreeSet<Rc<str>>,
     /// What it reads otherwise, as text: readings that read the same are the same.
     pub diff: String,
-    /// Per name it reads otherwise, what that name reads in it (its declarations and those
+    /// Per function it reads otherwise, what that function reads in it (its declarations and those
     /// of the names it mentions that it reads otherwise, transitively): a function whose
     /// verification reads nothing else reads the same in two readings where this is the
     /// same.
@@ -360,7 +360,7 @@ fn merge_hints(hints: &mut Vec<(String, Dep)>, more: &[(String, Dep)]) {
     }
 }
 
-/// Every reading of unit `unit` that the functions and objects `names` of it need (see
+/// Every reading of unit `unit` that its `funcs` and `objects` need (see
 /// the module's comment), from its first reading `base` (made with the atoms `base_flips`
 /// flipped).  `statics`: its objects with internal linkage.  `preprocess` reads the unit
 /// with other atoms flipped, `parse` parses a reading alone.
@@ -370,7 +370,8 @@ pub(super) fn explore(
     base: &Pre,
     base_flips: Dep,
     base_decls: &UnitDecls,
-    names: &[Rc<str>],
+    funcs: &[Rc<str>],
+    objects: &[Rc<str>],
     statics: &[Rc<str>],
     preprocess: &(dyn Fn(usize, &Atoms, Dep) -> Result<Pre, Fail> + Sync),
     parse: &ParseAlone,
@@ -419,7 +420,7 @@ pub(super) fn explore(
             s = (s - 1) & d;
         }
     };
-    for name in names {
+    for name in funcs.iter().chain(objects) {
         let d = bv.dep_of(&bd, name);
         explored.insert(name.clone(), d);
         add(name, d, &atoms, &mut pending, &done, &mut unsupported);
@@ -508,7 +509,7 @@ pub(super) fn explore(
             refuted.push((p, why));
             continue;
         }
-        for name in names {
+        for name in funcs.iter().chain(objects) {
             // (A name the reading does not declare, that the first reading did: it is gone
             // because of the answers it depended on there, and those the text that names it
             // depends on.)
@@ -570,10 +571,12 @@ pub(super) fn explore(
                 }
             }
         }
-        // Per changed name, what it reads: its declarations and those of the changed names
-        // it mentions, transitively.
+        // Only functions defined in this unit are ever looked up in sigs
+        // (see plan). Still follow all changed declarations they mention,
+        // including types and objects. A file-scope asm change makes every
+        // function use the whole diff.
         let mut sigs = BTreeMap::new();
-        for n in &changed {
+        for n in funcs.iter().filter(|n| !all && changed.contains(*n)) {
             let mut seen: BTreeSet<&Rc<str>> = BTreeSet::from([n]);
             let mut work = vec![n];
             while let Some(m) = work.pop() {
@@ -1379,7 +1382,10 @@ fn same_reading(a: &[&str], b: &[&str]) -> bool {
         return a.iter().zip(b).all(|(x, y)| std::ptr::eq(*x, *y) || x == y);
     }
     fn bytes<'a>(parts: &'a [&str]) -> impl Iterator<Item = u8> + 'a {
-        parts.iter().flat_map(|s| s.bytes().chain(std::iter::once(b'\n')))
+        parts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| (i > 0).then_some(b'\n').into_iter().chain(s.bytes()))
     }
     bytes(a).eq(bytes(b))
 }
@@ -1504,6 +1510,8 @@ pub(super) fn plan<'a>(
             }
         }
     }
+    let func_keys: u64 = seen.values().flatten().map(|s| s.len() as u64).sum();
+    let mut caller_keys = 0u64;
     drop(seen);
     crate::timing::mark("readings: find callers");
     // Per function: the other units' readings that change a function it may follow.
@@ -1584,7 +1592,7 @@ pub(super) fn plan<'a>(
     // for every caller. A single large unit can have thousands of both. Keep
     // slices of the texts instead, and forget them at the next unit: only
     // readings of the same unit were ever compared.
-    let mut seen: HashMap<(u32, usize), Vec<Vec<&str>>> = HashMap::new();
+    let mut seen: HashMap<(u32, u64), Vec<Vec<&str>>> = HashMap::new();
     let mut unit = None;
     for (&r, of) in &follows {
         if unit != Some(r.0) {
@@ -1603,11 +1611,12 @@ pub(super) fn plan<'a>(
                     _ => &o.diff,
                 })
                 .collect();
-            let len = reads.iter().map(|s| s.len() + 1).sum();
+            let len = reads.iter().map(|s| s.len() as u64 + 1).sum::<u64>().saturating_sub(1);
             let keys = seen.entry((c, len)).or_default();
             if keys.iter().any(|key| same_reading(key, &reads)) {
                 continue;
             }
+            caller_keys += len;
             keys.push(reads);
             // (Verified where its own unit is read first, and so is what else it may follow.)
             let forbid: Vec<(u16, usize)> = (followed.get(&c).into_iter().flatten())
@@ -1625,6 +1634,9 @@ pub(super) fn plan<'a>(
     }
     drop(seen);
     drop(followed);
+    if std::env::var_os("CVERIF_DEBUG_READINGS").is_some() {
+        eprintln!("readings: logical text bytes {func_keys} for functions, {caller_keys} for callers");
+    }
     crate::timing::mark("readings: schedule callers");
     // A function's readings, in words: those of its unit it is verified under.
     let describe = |key: &(u16, usize), first: bool| -> String {
@@ -1791,6 +1803,8 @@ mod tests {
     #[test]
     fn caller_readings_compare_exactly_as_joined() {
         let texts: &[&[&str]] = &[
+            &[],
+            &[""],
             &["a", "b", "c"],
             &["a\nb", "c"],
             &["a", "b\nc"],

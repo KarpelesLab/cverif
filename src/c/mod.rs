@@ -1627,7 +1627,7 @@ fn with_readings(
         Ok((d, p))
     };
     type Names = Vec<std::sync::Arc<str>>;
-    let names = |u: usize| -> (Names, Names) {
+    let names = |u: usize| -> (Names, Names, Names) {
         let unit = Some(u as u16);
         let funcs = (prog.funcs.iter().enumerate())
             .filter(|(f, func)| func.body.is_some() && prog.func_def_unit.get(*f).copied().flatten() == unit)
@@ -1639,7 +1639,7 @@ fn with_readings(
             .filter(|(g, glob)| glob.is_static && prog.global_unit.get(*g).copied() == unit)
             .map(|(_, glob)| glob.name.clone())
             .collect();
-        (funcs.chain(objects).collect(), statics)
+        (funcs.collect(), objects.collect(), statics)
     };
     let refutations = readings::Refutations::default();
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1667,7 +1667,7 @@ fn with_readings(
                             hints: Vec::new(),
                         }
                     } else {
-                        let (names, statics) = names(i);
+                        let (funcs, objects, statics) = names(i);
                         // (One unit's tokens at a time as a vector.)
                         let base_decls = parse::UnitDecls {
                             toks: decls[i].1.to_vec(),
@@ -1678,7 +1678,8 @@ fn with_readings(
                             pre,
                             *base,
                             &base_decls,
-                            &names,
+                            &funcs,
+                            &objects,
                             &statics,
                             preprocess,
                             &parse,

@@ -212,9 +212,10 @@ fn many_units_are_read_under_a_memory_limit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A large alternative body reached from many callers. Planning used to
-/// keep its full token text once per caller (over 250 MiB here). The
-/// selected caller must still be checked against both readings.
+/// One compiler query changes a large body and hundreds of small static
+/// functions. Planning used to copy the text for each static and for each
+/// caller of the large body (over 500 MiB here). The selected caller must
+/// still be checked against both readings.
 #[test]
 fn callers_share_the_text_of_an_alternative_reading() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("reading-memory-{}", std::process::id()));
@@ -229,6 +230,10 @@ fn callers_share_the_text_of_an_alternative_reading() {
     );
     for i in 0..512 {
         writeln!(text, "unsigned paint{i}(unsigned x) {{ return leaf(x); }}").unwrap();
+    }
+    text.push_str("#if __has_builtin(__builtin_test_widget)\n#define WIDTH 2\n#else\n#define WIDTH 3\n#endif\n");
+    for i in 0..512 {
+        writeln!(text, "static unsigned width{i}(unsigned x) {{ return x + WIDTH; }}").unwrap();
     }
     std::fs::write(&source, text).unwrap();
     let object = source.with_extension("o");
