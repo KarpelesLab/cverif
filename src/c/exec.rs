@@ -12110,11 +12110,24 @@ impl<'a> CExec<'a> {
                 // out, and that changes no memory (see `silent_output`).
                 let silent = !noreturn && !twice && self.silent_output(ctx, &f.name, &vals);
                 self.pending_pure |= silent;
-                let r = self.event(ctx, &f.name, vals, ret, noreturn);
-                self.events.last_mut().expect("the call event").copy_member = member;
-                self.events.last_mut().expect("the call event").can_elide |= silent;
+                let mut r = self.event(ctx, &f.name, vals, ret, noreturn);
+                let event = self.events.last_mut().expect("the call event");
+                event.copy_member = member;
+                event.can_elide |= silent;
                 if opaque {
-                    self.events.last_mut().expect("the call event").origin = Some((fid, e.loc));
+                    event.origin = Some((fid, e.loc));
+                    // Keep the call, its argument checks and the dependency on the
+                    // callee's proof. Both executions get the same quotient (#227).
+                    if !library
+                        && !twice
+                        && !noreturn
+                        && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
+                        && self.env.writes_nothing.get(fid as usize).copied().unwrap_or(false)
+                        && let Some(q) = quotient_result(ctx, p, f, args, &pure_args)
+                    {
+                        event.ret = Some((q, false));
+                        r = Some(q);
+                    }
                 }
                 if pure.is_some() || own_pure {
                     let counts = (self.mem.stores, self.mem.private_stores.clone());
@@ -15607,6 +15620,31 @@ fn leading_return(p: &Program, fid: u32) -> Option<(&Expr, bool)> {
         (false, true) => Some((c, false)),
         _ => None,
     }
+}
+
+/// An immediate unsigned division of word parameters by a known nonzero
+/// divisor. Use the already evaluated arguments, even across translation
+/// units. Repeated quotients then simplify just as in an inlined expression.
+fn quotient_result(ctx: &mut Ctx, p: &Program, f: &Func, args: &[Expr], vals: &[T]) -> Option<T> {
+    let entry = f.body.as_ref()?.blocks.first()?;
+    let Term::Ret(Some(e)) = &entry.term else { return None };
+    let EK::Bin(BinOp::Div, x, d) = &e.kind else {
+        return None;
+    };
+    let word = |t| p.is_integer(t) && !p.is_signed(t) && p.bits(t) == 32 && !p.is_volatile(t);
+    if !entry.ops.is_empty() || !word(f.ty.ret) || !word(e.ty) || args.len() != f.nparams || vals.len() != f.nparams {
+        return None;
+    }
+    let operand = |e: &Expr| {
+        let EK::Load(l) = &e.kind else { return None };
+        let EK::Local(i) = l.kind else { return None };
+        let i = i as usize;
+        let v = *vals.get(i)?;
+        (word(f.locals[i].ty) && word(args[i].ty) && word(e.ty) && ctx.tm.width(v) == 32).then_some(v)
+    };
+    let x = operand(x)?;
+    let d = operand(d)?;
+    (ctx.tm.as_const(d)? != 0).then(|| ctx.tm.udiv(x, d))
 }
 
 /// An argument made only of what `plain` allows, reading any non-volatile local.

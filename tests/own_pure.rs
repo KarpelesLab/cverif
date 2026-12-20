@@ -413,6 +413,77 @@ fn status<'a>(r: &'a [(String, Status)], name: &str) -> &'a Status {
     &r.iter().find(|f| f.0 == name).expect("verified").1
 }
 
+/// Ten divisions by ten exhaust a word, but nine can leave a nonzero
+/// quotient. Keep the real out-of-bounds path and the call checks (#227).
+#[test]
+fn repeated_quotients_across_units_bound_the_loop() {
+    let root = dir().join(format!("quotient-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let src = [root.join("divide.c"), root.join("median.c")];
+    let elf = root.join("demo.elf");
+    let caller = r#"
+        unsigned divide(unsigned x, unsigned d);
+        unsigned median(unsigned x) {
+            unsigned values[10], n = 0;
+            do {
+                values[n++] = x;
+                x = divide(x, 10);
+            } while (x);
+            return values[n / 2];
+        }
+    "#;
+    std::fs::write(&src[0], "unsigned divide(unsigned x, unsigned d) { return x / d; }").unwrap();
+    std::fs::write(&src[1], caller).unwrap();
+    if toolchain::run_or_skip(
+        Command::new("arm-none-eabi-gcc")
+            .args([
+                "-mcpu=cortex-m4",
+                "-mthumb",
+                "-g",
+                "-Os",
+                "-ffreestanding",
+                "-nostdlib",
+                "-Wl,-e,median",
+            ])
+            .args(&src)
+            .arg("-o")
+            .arg(&elf),
+        "arm-none-eabi-gcc",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let image = cverif::image::Image::from_elf(&std::fs::read(elf).unwrap()).unwrap();
+    let check = |text: &str| {
+        std::fs::write(&src[1], text).unwrap();
+        let prog = cverif::c::parse_files(&src, &cverif::c::Options::for_image(&image)).unwrap();
+        let r = verify(&prog, &image, &Options::default());
+        r.funcs.into_iter().find(|f| f.name == "median").unwrap()
+    };
+    for (len, undefined) in [(10, 0), (9, 1)] {
+        let f = check(&caller.replace("[10]", &format!("[{len}]")));
+        assert!(matches!(f.status, Status::Proved), "{f:?}");
+        assert_eq!((f.paths, f.undefined_paths), (len, undefined));
+        assert!(
+            f.modulo
+                .iter()
+                .any(|(name, status)| name == "divide" && status == "PROVED")
+        );
+    }
+    let changed = check(&caller.replace("divide(x, 10)", "divide(x, 11)"));
+    assert!(matches!(changed.status, Status::Mismatch(_)), "{changed:?}");
+    std::fs::write(&src[0], "unsigned divide(unsigned x, unsigned d) { return x / d + 1; }").unwrap();
+    let wrong_callee = check(caller);
+    assert!(!wrong_callee.unconditional);
+    assert!(
+        wrong_callee
+            .modulo
+            .iter()
+            .any(|(name, status)| name == "divide" && status == "MISMATCH")
+    );
+}
+
 #[test]
 fn a_pure_call_made_once_or_three_times_is_proved() {
     let fmt = PURE_S.find("fmt:\n").expect("fmt");
