@@ -91,6 +91,20 @@ def check_crate(binary, root, work, cfg, panic_abort, runtime):
             "return;",
         ))
     if panic_abort and name in ("byteorder", "byteorder_lite"):
+        # Make each empty enum inhabited so that default() can return
+        # normally instead of panicking. No value crosses the ABI.
+        for marker in ("BigEndian", "LittleEndian"):
+            definition = (
+                f"pub enum {marker} {{}}\n\n"
+                f"impl Default for {marker} {{\n"
+                f"    fn default() -> {marker} {{\n"
+            )
+            mutations.append((
+                f"<{marker} as core::default::Default>::default", "lib.rs",
+                definition + f'        panic!("{marker} default")',
+                definition.replace("{}", "{ /** Test value. */ Value }") + f"        {marker}::Value",
+            ))
+
         # Rejecting a four-byte input changes only the panic boundary.
         read = "u32::from_be_bytes(buf[..4].try_into().unwrap())"
         mutations.append((
