@@ -214,7 +214,7 @@ fn a_missing_table_symbol_does_not_credit_an_undefined_path() {
     for count in [1u32, 32, 2] {
         bytes.extend(count.to_le_bytes());
     }
-    for table in ["", "08001000 0000000c R counts\n"] {
+    for table in ["", "08001000 0000000c R counts\n", "08001000 c R counts\n"] {
         let nm = format!("08000000 10 T scale\n{table}");
         for i in 0..3 {
             let image = Image::from_raw(&bytes, 0x08000000, &nm).unwrap();

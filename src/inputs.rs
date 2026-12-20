@@ -485,7 +485,16 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
                 && (posix_addr.is_none() || f[0].len() >= 8)
             {
                 // BSD: address [size] type name
-                let sized = !one(f[1]);
+                // An unpadded hex size can itself be a class letter:
+                // "08001000 c R counts". Require both a class and a name
+                // after it. A tag, provenance or nm -l location can also
+                // follow an unsized one-letter symbol.
+                let sized = !one(f[1])
+                    || (hex(f[1]).is_some()
+                        && one(f[2])
+                        && f.get(3).is_some_and(|w| {
+                            !w.starts_with('#') && !w.contains([':', '=']) && !matches!(*w, "ct" | "secret" | "public")
+                        }));
                 addr = a;
                 size = if sized { hex(f[1]).unwrap() } else { 0 };
                 class = f[1 + sized as usize].chars().next().unwrap();
@@ -1106,6 +1115,12 @@ mod tests {
 
     #[test]
     fn nm_one_letter_symbols_and_file_prefixes() {
+        let compact = parse_symbols("08001000 c R counts\n20000000 B x public\n20000004 d y src/a.c:3\n").unwrap();
+        assert_eq!(compact.symbols[0].name, "counts");
+        assert_eq!(compact.symbols[0].size, 12);
+        assert_eq!(compact.symbols[1].name, "x");
+        assert_eq!(compact.symbols[2].name, "y");
+        assert_eq!(compact.tags[0].name, "x");
         for table in [
             "a B 20000000 4\nx U\nf T 8000000 e\n",
             "fw.elf: a B 20000000 4\nfw.elf: x U\nfw.elf: f T 8000000 e\n",
