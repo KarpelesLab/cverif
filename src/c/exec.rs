@@ -3346,6 +3346,18 @@ impl<'a> CEnv<'a> {
                 return ctx.tm.load(0, addr, size);
             }
         }
+        // At a fixed address the image may supply the bytes even though
+        // no named source object does (#225). Keep the source load symbolic
+        // but check the completed path against those bytes before crediting it.
+        if !ctx.symbolic_rom_read
+            && ctx.tm.as_const(addr).is_some()
+            && self
+                .ro_segments
+                .iter()
+                .any(|&(lo, hi)| u64::from(lo) <= k && k < u64::from(hi))
+        {
+            ctx.symbolic_rom_read = true;
+        }
         ctx.tm.load(epoch, addr, size)
     }
 }

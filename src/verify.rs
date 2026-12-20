@@ -14265,7 +14265,7 @@ fn verify_attempt(
             ctx.restart(&pre);
             crate::explain::report::begin_path(pre.len());
             explored += 1;
-            let res = match run_path(&mut ctx, &job) {
+            let mut res = match run_path(&mut ctx, &job) {
                 // A difference in the shape of the two executions (one side calls or returns
                 // where the other does not) comes without a witness.  Branches are followed
                 // without asking whether the path as a whole is still feasible, so make sure
@@ -14282,25 +14282,30 @@ fn verify_attempt(
                 }
                 r => r,
             };
-            crate::explain::report::end_path(&ctx, Some(prog), fid, &res);
-            // Audit aid (`CVERIF_CHECK_VACUOUS=1`): a path counted as proved although no input
-            // takes it under the assumptions made is reported; it proves nothing.
-            if res.is_ok() && vacuity_audit() {
+            // A source load from an unnamed table can become constant only
+            // in the solver. Its value may rule out the entire path (#225).
+            // The optional audit extends the check to every completed path.
+            let audit = vacuity_audit();
+            if res.is_ok() && (audit || (ctx.symbolic_rom_read && (!ctx.ub.is_empty() || ctx.pc.len() > pre.len()))) {
                 let never = ctx.tm.fals();
                 if ctx.check(never).is_ok() {
-                    let pc = ctx.pc.clone();
-                    let plain = matches!(ctx.prover.prove(&mut ctx.tm, &pc, never), crate::bv::Verdict::Proved);
-                    eprintln!(
-                        "vacuous: {}: a proved path that no input takes ({})",
-                        f.name,
-                        if plain {
-                            "its branch conditions contradict each other"
-                        } else {
-                            "only because of what the source is assumed not to do"
-                        }
-                    );
+                    res = Err(Stop::Undefined);
+                    if audit {
+                        let pc = ctx.pc.clone();
+                        let plain = matches!(ctx.prover.prove(&mut ctx.tm, &pc, never), crate::bv::Verdict::Proved);
+                        eprintln!(
+                            "vacuous: {}: excluded a path that no input takes ({})",
+                            f.name,
+                            if plain {
+                                "its branch conditions contradict each other"
+                            } else {
+                                "only because of what the source is assumed not to do"
+                            }
+                        );
+                    }
                 }
             }
+            crate::explain::report::end_path(&ctx, Some(prog), fid, &res);
             // A difference on a path where the order of evaluation the language leaves open
             // could be told apart: the path's subtree again, in the other order there (see
             // `Ctx::flip_order`). A different callee usually calls for following its

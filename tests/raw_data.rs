@@ -201,6 +201,47 @@ fn describe(r: &Report) -> String {
         .collect()
 }
 
+/// A shift count known only through the image still decides whether
+/// the source has any defined execution (#225).
+#[test]
+fn a_missing_table_symbol_does_not_credit_an_undefined_path() {
+    let dir = dir("unnamed-counts");
+    // movs r0, #1; ldr r3, =0x08001000; ldr r3, [r3]; lsls r0, r3; bx lr
+    let mut bytes = vec![
+        1, 0x20, 2, 0x4b, 0x1b, 0x68, 0x98, 0x40, 0x70, 0x47, 0xc0, 0x46, 0, 0x10, 0, 8,
+    ];
+    bytes.resize(4096, 0);
+    for count in [1u32, 32, 2] {
+        bytes.extend(count.to_le_bytes());
+    }
+    for table in ["", "08001000 0000000c R counts\n"] {
+        let nm = format!("08000000 10 T scale\n{table}");
+        for i in 0..3 {
+            let image = Image::from_raw(&bytes, 0x08000000, &nm).unwrap();
+            let src = format!(
+                "const unsigned counts[] = {{1,32,2}};\nunsigned scale(void) {{
+                const unsigned *p = (const unsigned *)0x08001000u;
+                return 1u << p[{i}];
+            }}"
+            );
+            let r = check(image, &dir, &[("scale.c", &src)]);
+            let f = r.funcs.iter().find(|f| f.name == "scale").unwrap();
+            if i == 2 {
+                assert!(matches!(f.status, Status::Mismatch(_)), "{}", describe(&r));
+            } else {
+                assert_eq!(f.status, Status::Proved, "{}", describe(&r));
+            }
+            assert_eq!((f.paths, f.undefined_paths), ((i == 0) as usize, (i == 1) as usize));
+            assert_eq!(r.src.0 > 0, i == 0);
+            let code = r
+                .bin_ranges
+                .iter()
+                .any(|b| b.start < 0x08000010 && b.end > 0x08000000 && b.state == cverif::verify::ByteState::Proved);
+            assert_eq!(code, i == 0);
+        }
+    }
+}
+
 const VECTORS: &str = "extern void reset(void);
 void (*const vectors[4])(void) __attribute__((section(\".vectors\"))) =
     { (void (*)(void))0x20002000u, reset, reset, reset };

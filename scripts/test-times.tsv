@@ -1155,6 +1155,7 @@ randprog	fixed_seeds	786.0
 randprog	generator_is_deterministic_and_clean	2.5
 ranges	a_reflected_quote_state_is_proved	3.8
 ranges	quote_state_mutants_are_mismatches	52.8
+raw_data	a_missing_table_symbol_does_not_credit_an_undefined_path	0.0
 raw_data	constant_object_at_address_zero	6.8
 raw_data	constant_object_at_address_zero_mutants	0.4
 raw_data	contents_of_objects_that_may_change	0.6

@@ -413,6 +413,9 @@ pub struct Ctx {
     pub(crate) ub_held: Vec<(usize, T, u32, u32)>,
     /// Some condition was held back on the current segment (see `ub_held`).
     pub(crate) ub_delayed: bool,
+    /// A concrete read-only address was left as a symbolic load on the
+    /// source side. The solver may yet fix it to the image's bytes.
+    pub(crate) symbolic_rom_read: bool,
     /// Conditions of `ub` the solver is asked without until a counterexample breaks one
     /// (see `prove_lazily`): a store through a pointer misses each read-only object, one
     /// condition per object and store, of which a question about anything else needs none.
@@ -851,6 +854,7 @@ impl Ctx {
             sample_prover: None,
             ub_held: Vec::new(),
             ub_delayed: false,
+            symbolic_rom_read: false,
             follow_model: false,
             free: Vec::new(),
             goals_at: None,
@@ -1082,6 +1086,7 @@ impl Ctx {
         self.pc.clear();
         self.pc.extend_from_slice(pre);
         self.ub.clear();
+        self.symbolic_rom_read = false;
         self.ub_held.clear();
         self.model.clear();
         self.model_sat = None;
