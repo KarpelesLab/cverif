@@ -896,6 +896,10 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   a fixed array such as `[T; N]`. For example, `let a: [u16; 4] = fill(7);`
   determines both arguments of `fn fill<T: Copy, const N: usize>(x: T) -> [T; N]`.
   This works for a direct initializer, explicit return or final expression.
+  A direct argument to an ordinary free function in the same crate can
+  also use the parameter type. For example, in `consume(fill(7))` with
+  `fn consume(a: [usize; 4])`, the inner call gets `T = usize` and `N = 4`.
+  Type aliases in the parameter resolve in the module declaring `consume`.
   A cast, operator, index or method after the call stops result inference.
   Use `fold::<u32, 4>(a)` when inference cannot determine both arguments.
   Type aliases preserve the distinction between `usize` and `u32` for

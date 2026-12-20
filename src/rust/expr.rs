@@ -1179,7 +1179,7 @@ impl<'a> Parser<'_, 'a> {
         &mut self,
         c: &mut Cursor<'a>,
         depth: usize,
-        expected: Option<generic::Expected<'a>>,
+        expected: Option<generic::Expected<'_>>,
     ) -> Result<Expr> {
         let want = expected.map(|e| e.ty);
         c.skip_lints()?;
@@ -1716,7 +1716,7 @@ impl<'a> Parser<'_, 'a> {
         min: u8,
         depth: usize,
         borrowing: bool,
-        expected: Option<generic::Expected<'a>>,
+        expected: Option<generic::Expected<'_>>,
     ) -> Result<Expr> {
         check_depth(depth)?;
         let want = expected.map(|e| e.ty);
@@ -1911,7 +1911,7 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn typed_value(
         &mut self,
         c: &mut Cursor<'a>,
-        expected: Option<generic::Expected<'a>>,
+        expected: Option<generic::Expected<'_>>,
         depth: usize,
     ) -> Result<Expr> {
         check_depth(depth)?;

@@ -458,15 +458,7 @@ impl<'a> Parser<'_, 'a> {
                 return self.bind_closure(name, c);
             }
             let value = if let Some(ty) = ty {
-                self.typed_value(
-                    c,
-                    Some(generic::Expected {
-                        ty,
-                        spelling,
-                        tail: false,
-                    }),
-                    0,
-                )?
+                self.typed_value(c, Some(generic::Expected::binding(ty, spelling)), 0)?
             } else {
                 let value = self.parse_expr(c, 1, 0)?;
                 let ty = value.ty;

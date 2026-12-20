@@ -947,6 +947,119 @@ fn rustc_generic_result_annotations_select_scalar_types_and_array_lengths() {
 }
 
 #[test]
+fn ordinary_parameter_types_use_the_callee_scope_and_argument_position() {
+    let src = r#"
+        mod sink {
+            type Item = isize;
+            pub fn combine(left: Item, right: i32) -> i32 { left as i32 ^ right }
+        }
+        use crate::sink::combine as join;
+        fn pick<T>(v: T) -> T { v }
+        fn outer<Item>(v: Item) -> i32 { join(pick(4), pick(7)) }
+        #[no_mangle] pub fn f() -> i32 { outer::<i32>(1) }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    assert!(p.funcs.iter().all(|f| f.unsupported.is_none()));
+    for name in ["app::pick::<isize>", "app::pick::<i32>"] {
+        assert_eq!(p.funcs.iter().filter(|f| &*f.name == name).count(), 1, "{name}");
+    }
+    assert_eq!(check(src, &[3, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(check(src, &[4, 0x20, 0x70, 0x47]), Status::Mismatch(_)));
+}
+
+#[test]
+fn ordinary_parameter_types_only_constrain_direct_matching_calls() {
+    for call in [
+        "consume(pick(7) as u32)",
+        "consume(pick(7).wrapping_add(1))",
+        "consume(pick(7) + 1)",
+        "consume({ pick(7); 1 })",
+        "consume(pick(x))",
+        "array(fill::<usize, _>(7))",
+        "array(fill::<_, 3>(7))",
+        "array(fill(x))",
+    ] {
+        let src = format!(
+            r#"
+            fn pick<T>(x: T) -> T {{ x }}
+            fn fill<T: Copy, const N: usize>(x: T) -> [T; N] {{ [x; N] }}
+            fn consume(x: u32) -> u32 {{ x }}
+            fn array(x: [u32; 4]) -> u32 {{ x[0] }}
+            #[no_mangle] pub fn f(x: usize) -> u32 {{ {call} }}
+            "#
+        );
+        let p = cverif::rust::parse_text("app.rs", &src).unwrap();
+        assert!(
+            p.funcs.iter().any(|f| &*f.name == "f" && f.unsupported.is_some()),
+            "{call}"
+        );
+        assert!(!p.funcs.iter().any(|f| f.name.contains("::<")), "{call}");
+    }
+}
+
+#[test]
+fn ordinary_parameter_types_do_not_leak_through_a_link_name() {
+    let src = r#"
+        #[no_mangle] pub extern "C" fn consume(x: u32) -> u32 { x }
+        unsafe extern "C" { #[link_name="consume"] fn imported(x: usize) -> usize; }
+        fn pick<T>(v: T) -> T { v }
+        #[no_mangle] pub unsafe fn f() -> usize { unsafe { imported(pick(7)) } }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    assert!(p.funcs.iter().any(|f| &*f.name == "f" && f.unsupported.is_some()));
+    assert!(!p.funcs.iter().any(|f| f.name.contains("pick::<")));
+    let explicit = src.replace("pick(7)", "pick::<usize>(7)");
+    assert_eq!(check(&explicit, &[7, 0x20, 0x70, 0x47]), Status::Proved);
+}
+
+#[test]
+fn rustc_generic_calls_in_ordinary_arguments_preserve_word_types_and_lengths() {
+    let source = include_str!("corpus/rust_generic_parameters.rs");
+    let parse = |src: &str| cverif::rust::parse_text("rust_generic_parameters.rs", src).unwrap();
+    let p = parse(source);
+    for name in [
+        "choose::<usize>",
+        "choose::<u32>",
+        "repeat::<usize,4usize>",
+        "make::<4usize>",
+    ] {
+        assert_eq!(
+            p.funcs
+                .iter()
+                .filter(|f| f.name.ends_with(name) && f.unsupported.is_none())
+                .count(),
+            1,
+            "{name}"
+        );
+    }
+    rust_source::check_fixture_with_flags(
+        "rust_generic_parameters",
+        5,
+        &Default::default(),
+        &["-Csymbol-mangling-version=v0"],
+        |image| {
+            for (from, to, changed) in [
+                ("choose(9, 4", "choose(8, 4", "nested_choice"),
+                ("repeat(27)", "repeat(21)", "nested_repeat"),
+                ("[13; N]", "[14; N]", "nested_make"),
+            ] {
+                let mutant = parse(&source.replace(from, to));
+                let results = verify(&mutant, image, &Default::default()).funcs;
+                assert_eq!(results.len(), 5);
+                assert!(results.iter().any(|f| f.name.ends_with("::repeat::<usize,4usize>")));
+                for f in results {
+                    if f.name == changed {
+                        assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
+                    } else {
+                        assert_eq!(f.status, Status::Proved, "{}", f.name);
+                    }
+                }
+            }
+        },
+    );
+}
+
+#[test]
 fn rustc_associated_type_inference_uses_the_selected_impl() {
     let source = include_str!("corpus/rust_associated_inference.rs");
     let parse = |src: &str| cverif::rust::parse_text("rust_associated_inference.rs", src).unwrap();

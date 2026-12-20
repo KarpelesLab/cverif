@@ -913,7 +913,8 @@ impl<'a> Parser<'_, 'a> {
             if i > 0 {
                 args.expect(",")?;
             }
-            values.push(self.value_at(&mut args, Some(ty), depth + 1)?);
+            let expected = self.parameter_type(id, path, values.len(), ty);
+            values.push(self.typed_value(&mut args, Some(expected), depth + 1)?);
         }
         args.eat(",");
         args.done()?;

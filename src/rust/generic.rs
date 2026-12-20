@@ -8,10 +8,15 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Templates<'a> {
     by_path: HashMap<String, Template<'a>>,
-    // Rust usize/u32 and isize/i32 have equal layouts on this target.
-    // Keep a direct parameter's declared spelling for symbol matching.
-    spellings: HashMap<u32, Vec<Cursor<'a>>>,
-    results: HashMap<u32, Cursor<'a>>,
+    signatures: HashMap<u32, Signature<'a>>,
+}
+
+// Rust usize/u32 and isize/i32 have equal layouts on this target.
+// Retain the source types to distinguish them during specialization.
+struct Signature<'a> {
+    free_path: Option<String>,
+    params: Vec<Cursor<'a>>,
+    result: Option<Cursor<'a>>,
 }
 
 pub(super) struct Template<'a> {
@@ -178,24 +183,33 @@ impl<'a> Templates<'a> {
         self.by_path.contains_key(path)
     }
 
-    pub fn record_parameters(&mut self, id: u32, mut head: Cursor<'a>) {
+    fn parameter(&self, id: u32, slot: u32) -> Option<Cursor<'a>> {
+        self.signatures.get(&id)?.params.get(slot as usize).copied()
+    }
+
+    pub fn record_signature(&mut self, id: u32, mut head: Cursor<'a>, free_path: Option<String>) {
         let Ok(mut args) = head.group("(") else { return };
-        if head.eat("->") {
-            self.results.insert(id, head);
-        }
-        let mut spellings = Vec::new();
+        let result = head.eat("->").then_some(head);
+        let mut params = Vec::new();
         while !args.t.is_empty() {
             let Ok(mut param) = bounds::take_type(&mut args) else {
                 return;
             };
             // A receiver without a colon still occupies a local slot.
             param.t = param.t.splitn(2, |t| t.text == ":").nth(1).unwrap_or_default();
-            spellings.push(param);
+            params.push(param);
             if !args.eat(",") && !args.t.is_empty() {
                 return;
             }
         }
-        self.spellings.insert(id, spellings);
+        self.signatures.insert(
+            id,
+            Signature {
+                free_path,
+                params,
+                result,
+            },
+        );
     }
 
     pub fn next(
@@ -209,7 +223,7 @@ impl<'a> Templates<'a> {
         let def = &self.by_path[&instance.path];
         let names = def.bind(root, &instance.args)?;
         let result = (def.module.clone(), instance.id, def.body, names);
-        self.record_parameters(instance.id, def.signature);
+        self.record_signature(instance.id, def.signature, None);
         Ok(Some(result))
     }
 }
@@ -388,16 +402,27 @@ pub(super) fn constant_arg(ty: &str, n: u64) -> Result<Argument> {
 #[derive(Clone, Copy)]
 pub(super) struct Expected<'a> {
     pub ty: TypeId,
-    pub spelling: Option<Cursor<'a>>,
-    pub tail: bool,
+    spelling: Option<Cursor<'a>>,
+    origin: Origin<'a>,
 }
 
-impl Expected<'_> {
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    Local,
+    Tail,
+    Parameter(&'a str),
+}
+
+impl<'a> Expected<'a> {
     pub fn plain(ty: TypeId) -> Self {
+        Self::binding(ty, None)
+    }
+
+    pub fn binding(ty: TypeId, spelling: Option<Cursor<'a>>) -> Self {
         Self {
             ty,
-            spelling: None,
-            tail: false,
+            spelling,
+            origin: Origin::Local,
         }
     }
 }
@@ -758,7 +783,7 @@ impl<'a> Calls<'_, 'a> {
     fn spelling(&self, value: &Expr) -> Option<Cursor<'a>> {
         let EK::Load(lv) = &value.kind else { return None };
         let EK::Local(id) = lv.kind else { return None };
-        self.templates.spellings.get(&self.caller)?.get(id as usize).copied()
+        self.templates.parameter(self.caller, id)
     }
 
     pub fn instance_name(&self, path: &str, args: &[Argument]) -> String {
@@ -847,7 +872,7 @@ impl Parser<'_, '_> {
                 if let Some(param) = calls.receivers.get(id) {
                     param.as_str()
                 } else {
-                    let mut ty = *calls.templates.spellings.get(&calls.caller)?.get(*id as usize)?;
+                    let mut ty = calls.templates.parameter(calls.caller, *id)?;
                     if ty.peek() == "&" {
                         borrow(&mut ty).ok()?;
                     }
@@ -887,8 +912,29 @@ impl<'a> Parser<'_, 'a> {
             .generics
             .as_ref()
             .filter(|_| self.control.closure.is_none())
-            .and_then(|calls| calls.templates.results.get(&calls.caller).copied());
-        Expected { ty, spelling, tail }
+            .and_then(|calls| calls.templates.signatures.get(&calls.caller)?.result);
+        let origin = if tail { Origin::Tail } else { Origin::Local };
+        Expected { ty, spelling, origin }
+    }
+
+    pub(super) fn parameter_type<'s>(&self, id: u32, path: &'s str, slot: usize, ty: TypeId) -> Expected<'s>
+    where
+        'a: 's,
+    {
+        // Two Rust declarations can share a linker symbol and function ID.
+        // Only use the signature of this exact local free function.
+        let spelling = self
+            .generics
+            .as_ref()
+            .and_then(|calls| calls.templates.signatures.get(&id))
+            .filter(|sig| sig.free_path.as_deref() == Some(path))
+            .and_then(|sig| sig.params.get(slot).copied());
+        let module = path.rsplit_once("::").map_or("", |(module, _)| module);
+        Expected {
+            ty,
+            spelling,
+            origin: Origin::Parameter(module),
+        }
     }
 
     // Ordinary calls and future construction infer the same Rust arguments.
@@ -898,7 +944,7 @@ impl<'a> Parser<'_, 'a> {
         def: &Template<'_>,
         c: &mut Cursor<'a>,
         depth: usize,
-        expected: Option<Expected<'a>>,
+        expected: Option<Expected<'_>>,
     ) -> Result<(Vec<Argument>, Vec<Expr>)> {
         let mut args = vec![None; def.params.len()];
         if c.eat("<") {
@@ -989,14 +1035,20 @@ impl<'a> Parser<'_, 'a> {
             params.done()?;
             // Only the complete expression is constrained by its annotation.
             // A cast, operator, subscript or method may change the result type.
-            if let Some(Expected { ty, spelling, tail }) = expected
-                && (!tail || c.t.is_empty())
+            if let Some(Expected { ty, spelling, origin }) = expected
+                && (!matches!(origin, Origin::Tail) || c.t.is_empty())
                 && expr::precedence(c.peek()) == 0
                 && signature.eat("->")
                 && inference.prog.types.get(ty as usize).is_some()
                 && (signature.t.len() == 1 && inference.prog.is_arith(ty)
                     || signature.peek() == "[" && memory::fixed(inference.prog, ty).is_some())
             {
+                // A free function's parameter belongs to its defining module.
+                // Neither a caller's local imports nor generic bindings apply.
+                if let Origin::Parameter(module) = origin {
+                    inference.caller = inference.root;
+                    inference.module = module;
+                }
                 inference.infer(signature, Actual { ty, spelling })?;
             }
             inference.associated_types()?;
@@ -1014,7 +1066,7 @@ impl<'a> Parser<'_, 'a> {
         path: &str,
         c: &mut Cursor<'a>,
         depth: usize,
-        expected: Option<Expected<'a>>,
+        expected: Option<Expected<'_>>,
     ) -> Result<Expr> {
         let calls = self.generics.as_ref().ok_or("generic call in a const expression")?;
         let def = &calls.templates.by_path[path];

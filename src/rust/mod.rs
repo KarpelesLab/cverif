@@ -1276,7 +1276,8 @@ fn functions<'a>(
         if let Some(body) = export.derived_body {
             krate.derived_bodies.insert(id, body);
         }
-        krate.templates.record_parameters(id, original);
+        let free_path = owner.is_none().then(|| modules::join(module, name));
+        krate.templates.record_signature(id, original, free_path);
         krate.items.push(Item {
             bindings,
             trait_default,
