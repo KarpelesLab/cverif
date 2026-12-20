@@ -702,6 +702,28 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
         globals: Vec::new(),
         ambiguous: Vec::new(),
     };
+    // A generated unit can define tens of thousands of objects. Index the
+    // exact and LTO spellings in symbol-table order, listing a symbol only
+    // once under each spelling. The file and size checks below still decide
+    // which of the symbols of a name can belong to this definition.
+    let mut functions: HashMap<&str, Vec<&crate::image::Symbol>> = HashMap::new();
+    let mut objects_by_name = HashMap::new();
+    for s in &image.symbols {
+        let func = s.kind == SymKind::Func;
+        let names = if func { &mut functions } else { &mut objects_by_name };
+        names.entry(&s.name).or_default().push(s);
+        let plain = strip_unique(&s.name, func);
+        if plain != s.name {
+            names.entry(plain).or_default().push(s);
+        }
+    }
+    let mut func_defs: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, f) in prog.funcs.iter().enumerate() {
+        if f.body.is_some() {
+            let unit = prog.func_unit.get(i).copied().unwrap_or(0) as usize;
+            func_defs.entry(&f.name).or_default().push(unit);
+        }
+    }
     let rust = crate::rust::symbols::roots(prog, image);
     for (i, f) in prog.funcs.iter().enumerate() {
         if f.body.is_none() {
@@ -719,10 +741,11 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             continue;
         }
         let unit = prog.func_unit.get(i).copied().unwrap_or(0) as usize;
-        let cands: Vec<&crate::image::Symbol> = image
-            .symbols
-            .iter()
-            .filter(|s| s.kind == SymKind::Func && (s.name == *f.name || strip_unique(&s.name, true) == &*f.name))
+        let cands: Vec<&crate::image::Symbol> = functions
+            .get(&*f.name)
+            .into_iter()
+            .flatten()
+            .copied()
             .filter(|s| f.is_static || !others_static(s, unit))
             .collect();
         let exact_global: Vec<&&crate::image::Symbol> =
@@ -734,16 +757,13 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
         } else if cands.is_empty() {
             None
         } else {
-            let defs: Vec<usize> = (0..prog.funcs.len())
-                .filter(|&j| j == i || (prog.funcs[j].body.is_some() && prog.funcs[j].name == f.name))
-                .map(|j| prog.func_unit.get(j).copied().unwrap_or(0) as usize)
-                .collect();
+            let defs = &func_defs[&*f.name];
             let locals: Vec<&crate::image::Symbol> = if f.is_static && cands.iter().any(|s| !s.global) {
                 cands.iter().copied().filter(|s| !s.global).collect()
             } else {
                 cands.clone()
             };
-            match pick_static(&locals, unit, &defs) {
+            match pick_static(&locals, unit, defs) {
                 Ok(a) => a,
                 Err(c) => {
                     out.ambiguous.push((i as u32, c));
@@ -752,6 +772,15 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             }
         };
         out.funcs.push(a);
+    }
+    drop(functions);
+    drop(func_defs);
+    let mut static_defs: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, g) in prog.globals.iter().enumerate() {
+        if g.is_static && !g.is_local_static {
+            let unit = prog.global_unit.get(i).copied().unwrap_or(0) as usize;
+            static_defs.entry(&g.name).or_default().push(unit);
+        }
     }
     // The function a local static is declared in: the last one starting before it in its file.
     let enclosing = |g: &Global| -> Option<&Func> {
@@ -876,8 +905,11 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                 }
             }
         } else {
-            let cands: Vec<&crate::image::Symbol> = objects()
-                .filter(|s| s.name == *g.name || strip_unique(&s.name, false) == &*g.name)
+            let cands: Vec<&crate::image::Symbol> = objects_by_name
+                .get(&*g.name)
+                .into_iter()
+                .flatten()
+                .copied()
                 .filter(|s| g.is_static || !others_static(s, unit))
                 .collect();
             let exact_global: Vec<&&crate::image::Symbol> =
@@ -889,13 +921,7 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             } else if cands.is_empty() || !g.is_static {
                 None
             } else {
-                let defs: Vec<usize> = (0..prog.globals.len())
-                    .filter(|&j| {
-                        let h = &prog.globals[j];
-                        j == i || (h.is_static && !h.is_local_static && h.name == g.name)
-                    })
-                    .map(|j| prog.global_unit.get(j).copied().unwrap_or(0) as usize)
-                    .collect();
+                let defs = &static_defs[&*g.name];
                 let size = prog.size_of(g.ty);
                 let locals: Vec<&crate::image::Symbol> = (if cands.iter().any(|s| !s.global) {
                     cands.iter().copied().filter(|s| !s.global).collect()
@@ -907,11 +933,16 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                 .collect();
                 // What the unit's code accesses decides, among the candidates its file and
                 // size leave, if it accesses any (see the comment of this function).
-                let (sure, unknown) = classify(&locals, unit, &defs);
+                let (sure, unknown) = classify(&locals, unit, defs);
                 let open: Vec<&crate::image::Symbol> = (locals.iter().copied())
                     .filter(|s| sure.contains(&s.addr) || unknown.contains(&s.addr))
                     .collect();
-                let users: Vec<usize> = if open.is_empty() {
+                // A code hit can only select an address in `open`. If
+                // every hit would confirm the unique choice, avoid walking
+                // every function body just to confirm it.
+                let choice = pick_static(&locals, unit, defs);
+                let decided = matches!(choice, Ok(Some(a)) if open.iter().all(|s| s.addr == a));
+                let users: Vec<usize> = if open.is_empty() || decided {
                     Vec::new()
                 } else {
                     (0..prog.funcs.len())
@@ -922,7 +953,7 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                         .collect()
                 };
                 let hits = code_hits(image, &out.funcs, &users, &open);
-                match pick_static(&locals, unit, &defs) {
+                match choice {
                     _ if !hits.is_empty() => {
                         // Several: the one of exactly the object's size, if only one is.
                         let exact: Vec<u32> = (hits.iter().copied())
@@ -965,6 +996,8 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
         };
         out.globals.push(a);
     }
+    drop(objects_by_name);
+    drop(static_defs);
     bind_literals(prog, image, &mut out.globals, &unit_of);
     // No object of the binary is two of the source's: a static (at file scope or in a
     // function) whose place overlaps the place of another object the source defines stays
@@ -2774,13 +2807,17 @@ impl<'a> CEnv<'a> {
             != Some(false);
         let (escaping, holders, borrowed_statics) = escapes(prog, &present, hosted);
         let flag_stores = single_constant_stores(prog);
+        let mut smallest = HashMap::new();
+        for s in &image.symbols {
+            if s.kind == SymKind::Object && s.size != 0 {
+                let size = smallest.entry(s.addr).or_insert(s.size);
+                *size = (*size).min(s.size);
+            }
+        }
         for (i, g) in prog.globals.iter().enumerate() {
             let Some(a) = global_addr[i] else { continue };
             let Some(size) = prog.size_of(g.ty) else { continue };
-            let smaller = image
-                .symbols
-                .iter()
-                .any(|s| s.addr == a && s.kind == SymKind::Object && s.size > 0 && s.size < size);
+            let smaller = smallest.get(&a).is_some_and(|&n| n < size);
             // A linker-script boundary declared as an extern word can share
             // its address with a one-byte object at the start of a section.
             // That object's size says nothing about the boundary. Require
@@ -2807,6 +2844,7 @@ impl<'a> CEnv<'a> {
                 global_addr[i] = None;
             }
         }
+        drop(smallest);
         let touched = touched_globals(prog);
         let frozen_ids: Vec<usize> = (0..prog.globals.len())
             .filter(|&i| {
@@ -16232,6 +16270,48 @@ fn split_globals(
 mod tests {
     use super::exclude_read_only;
     use crate::sym::{Ctx, Limits};
+
+    #[test]
+    fn symbol_index_keeps_exact_names_and_lto_candidates_in_order() {
+        use crate::image::{Image, SymKind, Symbol};
+        let prog = crate::c::parse_text(
+            "screen.c",
+            "int width = 1; static int height = 2; int pixel = 3;
+             int draw(void) { return width; } static int clear(void) { return height; }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sym = |name: &str, addr, kind, global| Symbol {
+            name: name.to_string(),
+            addr,
+            size: 4,
+            kind,
+            global,
+            file: None,
+        };
+        let image = Image {
+            symbols: vec![
+                sym("draw.7", 12, SymKind::Func, true),
+                sym("draw", 16, SymKind::Func, true),
+                sym("clear.llvm.28.3", 20, SymKind::Func, false),
+                sym("width.lto_priv.1", 24, SymKind::Object, false),
+                sym("width", 32, SymKind::Object, true),
+                sym("width", 28, SymKind::Object, true),
+                sym("height.llvm.8", 36, SymKind::Object, false),
+                sym("pixel.3", 40, SymKind::Object, true),
+                sym("pixel", 44, SymKind::Func, true),
+            ],
+            ..Default::default()
+        };
+        let bound = super::bind_symbols(&prog, &image);
+        let func = |name: &str| bound.funcs[prog.funcs.iter().position(|f| &*f.name == name).unwrap()];
+        let object = |name: &str| bound.globals[prog.globals.iter().position(|g| &*g.name == name).unwrap()];
+        assert_eq!(func("draw"), Some(16));
+        assert_eq!(func("clear"), Some(20));
+        assert_eq!(object("width"), Some(32));
+        assert_eq!(object("height"), Some(36));
+        assert_eq!(object("pixel"), None);
+    }
 
     #[test]
     fn repeated_read_only_ranges_preserve_gaps() {
