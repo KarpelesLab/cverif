@@ -227,6 +227,107 @@ fn track_caller_preserves_abort_conditions_and_prior_writes() {
 }
 
 #[test]
+fn uninhabited_results_require_the_abort_and_prior_effects() {
+    let src = r#"#![no_std]
+        pub enum Empty {}
+        pub type Alias = Empty;
+
+        impl Empty {
+            #[unsafe(no_mangle)]
+            pub fn fail() -> Self { panic!("empty") }
+        }
+
+        #[unsafe(no_mangle)]
+        pub fn stop(out: &mut u32) -> ! {
+            *out = 23;
+            panic!("stopped");
+        }
+
+        #[unsafe(no_mangle)]
+        pub fn choose(n: u32) -> Alias {
+            if n == 0 { panic!("zero") } else { panic!("nonzero") }
+        }
+    "#;
+    let Some((image, _)) = compile("uninhabited", src) else {
+        return;
+    };
+    let mut opts = Options::default();
+    for enabled in [false, true] {
+        opts.rust_panic_abort = enabled;
+        let r = check(&image, src, &opts);
+        assert_eq!(r.funcs.len(), 3, "{r:?}");
+        for f in r.funcs {
+            if enabled {
+                assert_eq!(f.status, Status::Proved, "{f:?}");
+                assert!(f.assumes.iter().any(|s| s.contains("panic=abort")), "{f:?}");
+            } else {
+                assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+            }
+        }
+    }
+
+    let changed = src
+        .replace(r#"-> Self { panic!("empty") }"#, "{}")
+        .replace("*out = 23", "*out = 24")
+        .replace("-> Alias", "")
+        .replace(r#"panic!("nonzero")"#, "return");
+    let (mutant, _) = compile("uninhabited-mutant", &changed).unwrap();
+    let r = check(&mutant, src, &opts);
+    assert_eq!(r.funcs.len(), 3, "{r:?}");
+    for f in r.funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+
+    // A signature alone cannot establish that a body diverges.
+    opts.only = vec!["choose".into()];
+    for body in ["()", "return", "return; panic!()"] {
+        let changed = src.replace(r#"panic!("nonzero")"#, body);
+        let r = check(&image, &changed, &opts);
+        assert!(matches!(r.funcs[0].status, Status::Unsupported(_)), "{r:?}");
+    }
+}
+
+#[test]
+fn diverging_calls_execute_on_the_selected_branch() {
+    let src = r#"#![no_std]
+        #[inline(always)]
+        fn fail<const N: u32>(out: &mut u32) -> ! {
+            *out = N;
+            panic!("bad")
+        }
+
+        #[inline(always)]
+        fn report(out: &mut u32) -> ! {
+            fail::<17>(out)
+        }
+
+        #[unsafe(no_mangle)]
+        pub fn checked(n: u32, out: &mut u32) -> u32 {
+            if n == 9 { report(out) } else { n ^ 7 }
+        }
+    "#;
+    let Some((image, _)) = compile("diverging", src) else {
+        return;
+    };
+    let mut opts = Options::default();
+    opts.only = vec!["checked".into()];
+    opts.rust_panic_abort = true;
+    let status = |source: &str| {
+        let mut r = check(&image, source, &opts);
+        assert_eq!(r.funcs.len(), 1, "{r:?}");
+        r.funcs.remove(0).status
+    };
+    assert_eq!(status(src), Status::Proved);
+    for changed in [
+        src.replace("n == 9", "n == 10"),
+        src.replace("fail::<17>", "fail::<18>"),
+        src.replace("n ^ 7", "n ^ 3"),
+    ] {
+        assert!(matches!(status(&changed), Status::Mismatch(_)), "{changed}");
+    }
+}
+
+#[test]
 fn linked_panic_must_reach_a_terminal_spin() {
     let src = format!(
         "#![no_main]\n{SRC}\n#[panic_handler] fn fatal(_: &core::panic::PanicInfo) -> ! {{ loop {{ core::hint::spin_loop() }} }}"

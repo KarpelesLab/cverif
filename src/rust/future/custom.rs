@@ -213,7 +213,7 @@ pub(in crate::rust) fn install(prog: &mut Program, krate: &mut Crate<'_>) {
         let ty = f.ty.clone();
         f.body = Some(Body::default());
         prog.funcs.push(f);
-        register_function(prog, id, Abi::Native, true, true, vec![]);
+        register_function(prog, id, Abi::Native, true, true, Signature::default());
         prog.rust.get_mut(&id).unwrap().pin_poll = true;
         krate.items.push(Item {
             bindings: method.bindings.clone(),

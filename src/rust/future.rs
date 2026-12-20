@@ -258,7 +258,7 @@ pub(super) fn function<'a>(
     loc: Loc,
 ) -> Result<Function<'a>> {
     let mut f = declaration("<async>".into(), loc);
-    signature(prog, &mut f, &mut head, false, names, module)?;
+    signature(prog, &mut f, &mut head, false, names, module)?.returning()?;
     head.done()?;
     Ok(Function {
         module: module.into(),

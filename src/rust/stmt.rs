@@ -104,6 +104,11 @@ impl<'a> Parser<'_, 'a> {
             loc,
         };
         if depth == 0 {
+            // Inspect the tail before type inference converts never
+            // expressions to statements with no result.
+            if self.control.nonreturning && !block_expr::jumps(&tree) {
+                return Err("expected a diverging Rust body for an uninhabited result".into());
+            }
             self.finish_futures(&mut tree)?;
             self.finish_numbers(&mut tree)?;
             self.finish_control()?;

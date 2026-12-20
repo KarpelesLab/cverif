@@ -7,6 +7,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Control {
+    pub nonreturning: bool,
     pub value_depth: usize,
     pub target: Option<loops::Target>,
     pub closure: Option<closure::Exit>,

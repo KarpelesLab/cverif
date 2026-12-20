@@ -113,6 +113,9 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn return_to_caller(&mut self, loc: Loc, value: Option<Expr>) -> Result<SK> {
         let Some(mut exit) = self.control.closure.take() else {
+            if self.control.nonreturning {
+                return Err("explicit return from a Rust function with an uninhabited result".into());
+            }
             return Ok(match value {
                 Some(effect) if effect.ty == VOID => SK::Block(vec![
                     Stmt {

@@ -163,7 +163,7 @@ impl<'a> Functions<'a> {
             let mut head = d.head;
             let mut f = declaration(d.path.as_str().into(), d.loc);
             let result = d.in_scope(names, |scoped| {
-                signature(prog, &mut f, &mut head, d.c_abi, scoped, &d.module)
+                signature(prog, &mut f, &mut head, d.c_abi, scoped, &d.module)?.returning()
             });
             if result.is_err()
                 || !head.t.is_empty()

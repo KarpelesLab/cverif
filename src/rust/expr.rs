@@ -565,7 +565,11 @@ impl<'a> Parser<'_, 'a> {
         let ty = self.prog.intern(Type::Func(ft));
         let f = expr(loc, ty, EK::Func(id));
         let ptr = expr(loc, self.prog.ptr_to(ty), EK::Addr(Box::new(f)));
-        self.ordered_call(loc, ret, ptr, args)
+        let call = self.ordered_call(loc, ret, ptr, args);
+        if self.prog.rust.get(&id).is_some_and(|a| a.nonreturning) {
+            return block_expr::sequence(call, expr(loc, NEVER, EK::Const(0)));
+        }
+        call
     }
 
     /// Use the executor's bit-vector primitives. Only these internal names

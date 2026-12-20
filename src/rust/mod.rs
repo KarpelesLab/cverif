@@ -115,6 +115,9 @@ pub(crate) struct Assumptions {
     // A private generic definition with a single direct reference in
     // the expanded source. Its binary may use a specialized interface.
     pub private_generic: bool,
+    // A checked body with an uninhabited result. This controls the type
+    // of a direct call expression. The call still executes in full.
+    nonreturning: bool,
     pub mangled: bool,
     pub method: bool,
 }
@@ -577,6 +580,23 @@ fn declaration(name: Arc<str>, loc: Loc) -> Func {
     Func::declaration(name, Arc::new(empty), false, false, loc)
 }
 
+#[derive(Default)]
+struct Signature {
+    borrows: Vec<(usize, bool)>,
+    nonreturning: bool,
+}
+
+impl Signature {
+    // Contexts that cannot check the body for divergence must not
+    // mistake an uninhabited result for a unit result.
+    fn returning(self) -> Result<()> {
+        if self.nonreturning {
+            return Err("unsupported Rust uninhabited result in this context".into());
+        }
+        Ok(())
+    }
+}
+
 fn signature(
     prog: &mut Program,
     f: &mut Func,
@@ -584,7 +604,7 @@ fn signature(
     c_abi: bool,
     names: &Names,
     module: &str,
-) -> Result<Vec<(usize, bool)>> {
+) -> Result<Signature> {
     let mut args = head.group("(")?;
     let mut params = Vec::new();
     let mut borrows = Vec::new();
@@ -626,9 +646,15 @@ fn signature(
             args.done()?;
         }
     }
+    let mut nonreturning = false;
     let ret = if head.eat("->") {
         if head.peek() == "(" && head.t.get(1).is_some_and(|t| t.text == ")") {
             head.group("(")?.done()?;
+            VOID
+        } else if head.eat("!") || head.marker_type(names, module).is_some() {
+            // No result crosses the ABI. Keep the source distinction
+            // from () until the body and its calls have been checked.
+            nonreturning = true;
             VOID
         } else {
             tagged::signature_type(head, prog, names, module, c_abi)?
@@ -710,7 +736,7 @@ fn signature(
         variadic: false,
         nonsecure: false,
     });
-    Ok(borrows)
+    Ok(Signature { borrows, nonreturning })
 }
 
 /// Match the exact export spelling. Attributes that may select or rewrite the
@@ -930,7 +956,11 @@ fn imports<'a>(
         }
         let name = block.ident()?;
         let mut f = declaration(link.unwrap_or(name).into(), loc);
-        if signature(prog, &mut f, &mut block, true, names, module).is_err() || !block.eat(";") {
+        if signature(prog, &mut f, &mut block, true, names, module)
+            .and_then(Signature::returning)
+            .is_err()
+            || !block.eat(";")
+        {
             break;
         }
         if f.ty.params.iter().any(|&t| memory::slice_elem(prog, t).is_some()) {
@@ -1242,24 +1272,27 @@ fn functions<'a>(
                 }
             }
         };
-        let signature = signature(prog, &mut f, &mut head, c_abi, names, module).and_then(|borrows| {
+        let signature = signature(prog, &mut f, &mut head, c_abi, names, module).and_then(|sig| {
             head.done()?;
+            if sig.nonreturning && (export.naked || export.derived_body.is_some()) {
+                return Err("uninhabited Rust result needs an explicit body".into());
+            }
             if let (Some(owner), Some(path)) = (owner, interface.as_deref())
                 && let Some(op) = operators::standard(methods::base(path))
             {
                 op.signature(prog, names, owner, path, &f.ty)?;
             }
-            Ok(borrows)
+            Ok(sig)
         });
-        let borrows = match signature {
-            Ok(borrows) => {
+        let signature = match signature {
+            Ok(sig) => {
                 f.unsupported = export.unsupported;
-                borrows
+                sig
             }
             Err(e) => {
                 f.locals.clear();
                 f.unsupported = Some(e);
-                Vec::new()
+                Signature::default()
             }
         };
         f.body = Some(Body::default());
@@ -1273,7 +1306,7 @@ fn functions<'a>(
             prog.funcs.push(f);
             id
         };
-        register_function(prog, id, abi, export.symbol.is_none(), owner.is_some(), borrows);
+        register_function(prog, id, abi, export.symbol.is_none(), owner.is_some(), signature);
         if interface.as_deref().is_some_and(|path| {
             path == drops::TRAIT
                 || derive::standard(path)
@@ -1322,7 +1355,7 @@ fn register_constructor(
         prog.funcs.push(f);
         id
     };
-    register_function(prog, id, abi, !exported, method, vec![]);
+    register_function(prog, id, abi, !exported, method, Signature::default());
     if let Some(tree) = constructor {
         let cfg = lower::lower(prog, id, &tree).map_err(|e| e.msg)?;
         prog.funcs[id as usize].body = Some(cfg);
@@ -1330,7 +1363,8 @@ fn register_constructor(
     Ok(())
 }
 
-fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, method: bool, borrows: Vec<(usize, bool)>) {
+fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, method: bool, signature: Signature) {
+    let Signature { borrows, nonreturning } = signature;
     let c_abi = abi == Abi::C;
     if borrows.len() > 1 && borrows.iter().any(|&(_, mutable)| mutable) {
         prog.rust_input_borrows.insert(id, borrows);
@@ -1402,6 +1436,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
         id,
         Assumptions {
             panic_abort: false,
+            nonreturning,
             pin_drop: false,
             pin_poll: false,
             unchecked: false,
@@ -1685,7 +1720,10 @@ pub(crate) fn parse_unit(
         } else {
             let naked = f.opaque;
             let mut parser = Parser {
-                control: Default::default(),
+                control: block_expr::Control {
+                    nonreturning: prog.rust[&id].nonreturning,
+                    ..Default::default()
+                },
                 futures: future::State::new(&f.locals, names),
                 async_fns: Some(&krate.async_fns),
                 poll_methods: Some(&krate.poll_methods),

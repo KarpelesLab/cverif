@@ -171,7 +171,7 @@ pub(super) fn install<'a>(
         let id = prog.funcs.len() as u32;
         let ty = f.ty.clone();
         prog.funcs.push(f);
-        register_function(prog, id, Abi::Native, true, true, vec![]);
+        register_function(prog, id, Abi::Native, true, true, Signature::default());
         let assumptions = prog.rust.get_mut(&id).unwrap();
         assumptions.core_paths = true;
         assumptions.pin_drop = true;

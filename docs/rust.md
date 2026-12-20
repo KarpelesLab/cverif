@@ -579,6 +579,14 @@ operands still requires a proof that the failing branch is unreachable.
 The abort contract is unavailable for constant-time checks. An unknown
 external call or an unrecognized panic handler can prevent a proof.
 
+For a function returning `!` or an empty enum such as `enum Empty {}`,
+cverif checks that the body diverges. A final `panic!("bad")` works,
+as do branches that both panic. A direct call to such a helper can
+appear in one branch of an expression that returns a value in the other.
+The verifier checks the call and any writes before the panic, even when
+the compiler inlines the helper. Explicit `return` statements in these
+functions and imports without a body are unsupported.
+
 ## Inline Thumb assembly
 
 For `core::arch::asm!` and named imports of that macro, cverif substitutes
