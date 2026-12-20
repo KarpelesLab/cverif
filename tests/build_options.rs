@@ -610,7 +610,7 @@ fn recorded_no_strict_aliasing() {
 #[test]
 fn unrecorded_strict_aliasing_is_not_sure() {
     let src = write("aliasing-nog.c", ALIASING);
-    let Some(strict) = compile(&src, "nog-O2", &["-O2", "-g0"]) else {
+    let Some(strict) = compile(&src, "nog-O2", &["-O2", "-g0", "-fno-ident"]) else {
         return;
     };
     for given in [None, Some("-O2")] {
@@ -818,7 +818,7 @@ fn gcc_strict_aliasing_follows_the_records() {
     });
     assert_ne!(func(&r, "f").status, Status::Proved, "clang recorded\n{}", describe(&r));
     // No records: cverif's command line.
-    let bare = compile(&src, "Os-g0", &["-Os", "-g0"]).unwrap();
+    let bare = compile(&src, "Os-g0", &["-Os", "-g0", "-fno-ident"]).unwrap();
     let given = |options: &str, compiler: Option<&str>| {
         let options: Vec<String> = options.split_whitespace().map(String::from).collect();
         let compiler = compiler.and_then(cverif::c::target::Compiler::parse);
@@ -864,6 +864,103 @@ fn gcc_strict_aliasing_follows_the_records() {
             .any(|n| n.contains("compilation database") && n.contains("the record is taken")),
         "{notes:?}"
     );
+}
+
+/// Issue #224. GCC loads the second element of p before storing the first
+/// element of x. Its rule permits x == p and excludes a partial overlap.
+/// Without debug records the unit's own GCC command establishes the rule,
+/// or a sole GCC in the image supplies a named assumption.
+#[test]
+fn gcc_strict_aliasing_without_debug_records() {
+    use cverif::c::ccdb;
+    use cverif::verify::{ASSUMED_COMPILER, GCC_ALIASING};
+
+    let src = write(
+        "sub2.c",
+        r#"
+typedef struct { unsigned val[3]; } bn;
+void sub2(bn *x, const bn *p, unsigned c) {
+    x->val[0] -= p->val[0] * c;
+    x->val[1] -= p->val[1] * c;
+}
+"#,
+    );
+    // arm-none-eabi-gcc 10.2.1 -mcpu=cortex-m4 -mthumb -O3
+    let image = |mutant: bool, comment: Option<&str>| {
+        let mut words: [u16; 13] = [
+            0xb410, 0xe9d1, 0x3400, 0x6801, 0xfb03, 0x1312, 0x6841, 0x6003, 0xfb04, 0x1212, 0x6042, 0xbc10, 0x4770,
+        ];
+        if mutant {
+            words[10] = 0x6002; // store the second result over the first
+        }
+        let binary: Vec<u8> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+        let mut image = Image::from_raw(&binary, 0x8000, "00008000 0000001a T sub2\n").unwrap();
+        image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m4").unwrap();
+        image.comment = comment.map(String::from);
+        image
+    };
+    let run = |image: Image, options: &str, command: Option<&str>| {
+        let options = (!options.is_empty()).then(|| ccdb::split_command(options));
+        let file = src.clone();
+        let unit = command.map(|cl| ccdb::unit_options(&ccdb::split_command(cl), src.parent().unwrap()).unwrap());
+        check_as(image, &src, move |c| {
+            c.command_line = options;
+            if let Some(unit) = unit {
+                c.per_file.push((file, unit));
+            }
+        })
+        .unwrap()
+        .0
+    };
+    let gcc = Some("GCC: (GNU Arm Embedded Toolchain 10-2020-q4-major) 10.2.1 20201103 (release)");
+    let db = Some("arm-none-eabi-gcc -O3 -c sub2.c");
+    for (comment, options, command) in [
+        (gcc, "-O3", None),
+        (gcc, "", db),
+        (None, "-O1", db),
+        (None, "", Some("ccache arm-none-eabi-gcc -O3 -c sub2.c")),
+        (
+            None,
+            "-O1",
+            Some("/bin/arm-none-eabi-gcc-10 -O1 -fstrict-aliasing -c sub2.c"),
+        ),
+    ] {
+        let r = run(image(false, comment), options, command);
+        expect(&r, &["sub2"], true, "GCC with strict aliasing");
+        let a = &func(&r, "sub2").assumes;
+        assert!(a.iter().any(|s| s == GCC_ALIASING), "{}", describe(&r));
+        assert_eq!(
+            a.iter().any(|s| s.ends_with(ASSUMED_COMPILER)),
+            comment.is_some(),
+            "{a:?}"
+        );
+        let bad = run(image(true, comment), options, command);
+        expect(&bad, &["sub2"], false, "wrong destination");
+    }
+    for (options, command) in [
+        ("-O3 -fno-strict-aliasing", None),
+        ("-O3", Some("gcc -O3 -fstrict-aliasing -fno-strict-aliasing -c sub2.c")),
+    ] {
+        let r = run(image(false, gcc), options, command);
+        assert_eq!(r.aliasing, "off");
+        expect(&r, &["sub2"], false, "explicit -fno-strict-aliasing");
+    }
+    for (comment, command) in [
+        (gcc, Some("arm-none-eabi-gcc -O3 -O1 -c sub2.c")),
+        (gcc, Some("clang-18 -O3 -c sub2.c")),
+        (None, Some("cc -O3 -c sub2.c")),
+        (None, Some("cc -I/tools/gcc -O3 -c sub2.c")),
+        (None, None),
+        (Some("GCC: (GNU) 10.2.1; clang version 18.1.8"), None),
+    ] {
+        let r = run(image(false, comment), "-O3", command);
+        assert_ne!(
+            func(&r, "sub2").status,
+            Status::Proved,
+            "{comment:?} {command:?}\n{}",
+            describe(&r)
+        );
+    }
 }
 
 /// A function may have options of its own, which GCC records nowhere: `optimize("O1")`

@@ -125,6 +125,7 @@ build_options	an_identifier_called_optimize_is_no_function_option	0.5
 build_options	function_options_keep_gcc_strict_aliasing_out	0.3
 build_options	gcc_nested_record_access_requires_matching_offsets	0.1
 build_options	gcc_strict_aliasing_follows_the_records	1.2
+build_options	gcc_strict_aliasing_without_debug_records	0.2
 build_options	record_assignment_and_sibling_scalar_aliases	0.2
 build_options	recorded_no_strict_aliasing	1.2
 build_options	recorded_types_decide	0.1

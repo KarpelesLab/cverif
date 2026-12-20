@@ -98,8 +98,9 @@ OPTIONS:
                            whether signed overflow wraps (-fwrapv), and the type of
                            unsuffixed floating constants (-fsingle-precision-constant, GCC
                            only); strict aliasing where -f[no-]strict-aliasing is named, or
-                           in units GCC built (as recorded, or as --compiler names) at -O2,
-                           -O3 or -Os; -ffp-contract only where named.  What it does not
+                           at -O2, -O3, -Os, -Oz or -Ofast for GCC (from records, --compiler,
+                           a GCC driver in --compile-commands, or assumed from the image).
+                           -ffp-contract only where named.  What it does not
                            settle is verified both ways
     -fshort-enums          Enumerated types take the smallest type that fits
     -fno-short-enums       Enumerated types are at least int (default: what the ELF records)

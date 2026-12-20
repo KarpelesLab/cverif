@@ -218,6 +218,9 @@ pub struct UnitOptions {
     pub auto_var_init: Option<AutoVarInit>,
     /// `-ffp-contract=` (or `-ffast-math`, which implies `fast`).
     pub fp_contract: Option<FpContract>,
+    /// Whether the compiler driver in the database identifies GCC or clang.
+    /// Keep the executable name out of the list of options.
+    pub(crate) gcc_driver: Option<bool>,
     /// The whole command line, when known (a compilation database's entry): what it says
     /// decides the predefined macros that depend on the options (see
     /// [`target::Target::with_command_line`]).
@@ -535,10 +538,10 @@ pub(crate) enum FactSource {
     CommandLine,
 }
 
-/// The facts about what GCC does that are taken as known, and only of a unit GCC
-/// built (as its own `DW_AT_producer` records, or, where the image records no compiler for
-/// it, as `--compiler` names): no other compiler's behaviour is taken, and nothing of a
-/// unit whose compiler or options are not known.  Each with where it was read.
+/// GCC facts established by the unit's `DW_AT_producer` or `--compiler`.
+/// For strict aliasing a GCC driver in the unit's compilation command
+/// also suffices. A sole GCC in the image can supply a named assumption
+/// about the compiler when the user supplies the build options (#224).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GccFacts {
     /// GCC's strict aliasing holds, its rule beyond ISO C's effective types included (two
@@ -573,8 +576,9 @@ pub(crate) struct GccFacts {
     pub compiler_by: target::CompilerBy,
     /// The unit's reading rests on a compiler that is only assumed (`compiler_by` is
     /// `CompilerBy::Image`): its source (the headers it includes too) names a macro that
-    /// compiler predefines otherwise than another would, or something else whose meaning
-    /// is the compiler's (see `ASSUMED_BY_NAME`).  The results of its functions say so.
+    /// compiler predefines otherwise than another would, names something whose meaning
+    /// is the compiler's (see `ASSUMED_BY_NAME`), or is read with that compiler's alias
+    /// rules. The results of its functions say so.
     pub compiler_assumed: bool,
 }
 
@@ -667,6 +671,7 @@ fn rests_on_assumed(facts: &GccFacts, pp: &lex::Preprocessor, toks: &[lex::Token
     facts.compiler_by == target::CompilerBy::Image
         && facts.compiler != target::Compiler::Unknown
         && (pp.compiler_consulted()
+            || facts.aliasing.is_some()
             || auto_fill
             || (toks.iter()).any(|t| t.ident().is_some_and(|s| ASSUMED_BY_NAME.contains(&&**s))))
 }
@@ -695,8 +700,9 @@ impl GccFacts {
 }
 
 /// The GCC facts of the unit `path`, whose own compile unit records `own` (None: no unit
-/// found for it), with its compilation database entry's command line `unit_cl`.
-fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &Options) -> GccFacts {
+/// found for it), with its compilation database entry `unit`.
+fn gcc_facts(path: &Path, own: Option<&str>, unit: Option<&UnitOptions>, opts: &Options) -> GccFacts {
+    let unit_cl = unit.and_then(|u| u.command_line.as_deref());
     let mut facts = GccFacts::default();
     (facts.compiler, facts.compiler_by) = unit_compiler(own, opts);
     let file = path.display();
@@ -707,7 +713,30 @@ fn gcc_facts(path: &Path, own: Option<&str>, unit_cl: Option<&[String]>, opts: &
         // instance, records a build that is not one of those: nothing is taken of it.)
         (target::Compiler::Unknown, _) if own.is_some() => return facts,
         (target::Compiler::Unknown, Some(c)) => (c, FactSource::CommandLine),
-        (target::Compiler::Unknown, None) => return facts,
+        (target::Compiler::Unknown, None) => {
+            // No unit producer or --compiler. Its own GCC command still
+            // establishes the alias rule, even without a version. Otherwise
+            // a sole GCC in the image is the same named assumption as for
+            // the predefined macros. Never import another unit's options
+            // or use this inference to settle other GCC defaults (#224).
+            let driver = unit
+                .and_then(|u| u.gcc_driver)
+                .or_else(|| unit_cl.and_then(ccdb::gcc_driver));
+            let image_gcc = matches!(facts.compiler, target::Compiler::Gcc(..));
+            if facts.compiler_by == target::CompilerBy::Image && driver.is_some_and(|gcc| gcc != image_gcc) {
+                // A different driver contradicts the image-wide guess.
+                facts.compiler = target::Compiler::Unknown;
+            }
+            if driver.unwrap_or(image_gcc && facts.compiler_by == target::CompilerBy::Image)
+                && unit_cl
+                    .or(opts.command_line.as_deref())
+                    .is_some_and(target::gcc_strict_aliasing)
+            {
+                facts.aliasing = Some(FactSource::CommandLine);
+                facts.char_array_typeless = target::gcc_char_array_typeless(facts.compiler, None);
+            }
+            return facts;
+        }
         (r, given) => {
             if let Some(c) = given.filter(|c| *c != r) {
                 facts.notes.push(format!(
@@ -1152,7 +1181,7 @@ fn parse_units_collect(
             ..Default::default()
         };
         let own = target::unit_producer(&opts.units, path);
-        let facts = gcc_facts(path, own, unit.command_line.as_deref(), opts);
+        let facts = gcc_facts(path, own, Some(unit), opts);
         if let Some(producer) = own {
             names.build_maps = target::producer_prefix_maps(producer);
         }

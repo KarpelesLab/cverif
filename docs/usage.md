@@ -193,11 +193,11 @@ the unit (see [how-it-works.md](how-it-works.md#signed-overflow-and--fwrapv)).
 `--options` is the build's whole command line, a fact about the build as the image's
 records are, and it also says what the source means where it settles it: signed overflow
 is undefined unless it names `-fwrapv`, and unsuffixed floating constants are `double`
-unless it names `-fsingle-precision-constant` (taken where the compiler is GCC); strict
-aliasing holds or not where it names `-fstrict-aliasing` or `-fno-strict-aliasing`, and,
-GCC's default, in a unit GCC built (as its records say, or `--compiler gcc-...` where the
-image does not name the compiler) at `-O2`, `-O3`, `-Os`, `-Oz` or `-Ofast` (see
-[how-it-works.md](how-it-works.md#strict-aliasing)). Floating-point contraction follows
+unless it names `-fsingle-precision-constant` (taken where the compiler is GCC).
+The last explicit `-fstrict-aliasing` or `-fno-strict-aliasing` decides strict aliasing.
+GCC enables [its rule](how-it-works.md#strict-aliasing) by default at `-O2`, `-O3`,
+`-Os`, `-Oz` and `-Ofast`. The unit's own recorded options take precedence, followed
+by its compilation database entry and then `--options`. Floating-point contraction follows
 `-ffp-contract=` (or `-ffast-math`) or the [GCC dialect default](floating-point.md)
 where the compiler and options are known. `-ffp-contract=` given to cverif alone does the same
 for every unit. What neither the image nor the command line settles is not known: a
@@ -208,21 +208,26 @@ again with all of them read the way that asks most (`-fwrapv`, `-fno-strict-alia
 Wrong options give wrong results, as a wrong `-D` does; the results name them
 (`assumptions: options`).
 
-**A raw image** (`--base`, `--symbols`), a memory dump or an ELF built without `-g`
-records none of this: give the compiler and the build's command line (whole, since an
-option it does not name counts as not given):
+**Without debug records** a GCC driver in `--compile-commands` establishes
+GCC's aliasing rule for that unit when its options enable it. If the compiler
+is otherwise unknown and the image names only GCC (e.g. in `.comment`), cverif
+assumes that GCC built the unit and says so in the results. This also works
+with `--options "-O3"` alone. Use `--compiler` to supply the exact version.
+
+For a **raw image** (`--base`, `--symbols`), a memory dump or an ELF stripped
+of compiler information, give the compiler and the complete build options.
 
 ```
 cverif --base 0x100000 --cpu cortex-m0 --symbols fw.nm \
        --compiler gcc-13.2.1 --options "-Os -std=gnu11" fw.bin src/
 ```
 
-Without `--compiler`, `--options "-Os"` does not settle strict aliasing (that `-Os` turns
-it on is GCC's default, not the language's): name it (`-fstrict-aliasing`) or the
-compiler. Issue #132 was such a function: GCC at `-Os` keeps a count read at a fixed
-address (`*(unsigned int *)0x200010e4`) in a register across stores of pointers into a
-fixed-address array, where the source reads the count again after them; without strict
-aliasing one of those stores may land on the count. With nothing given it is
+With no evidence of the compiler, `--options "-Os"` leaves strict aliasing
+undecided. Name it (`-fstrict-aliasing`) or the compiler. In issue #132,
+GCC at `-Os` keeps a count read at a fixed address (`*(unsigned int *)0x200010e4`)
+in a register across stores of pointers into a fixed-address array. The source
+reads the count again after the stores. Without strict aliasing one of those
+stores may land on the count. With nothing given it is
 INCONCLUSIVE (`not_sure: proved where accesses through incompatible types do not meet
 (strict aliasing), but where they may (-fno-strict-aliasing): ...`); with `--compiler
 gcc-... --options "-Os"` it is proved. A source that reads the count once into a local,

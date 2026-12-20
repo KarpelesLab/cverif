@@ -287,10 +287,12 @@ default, in two tiers:
    with no later `-fno-strict-aliasing`), it is a fact of the build and is
    relied on (the result says `assuming strict-aliasing (GCC's rule: the
    units' options turn it on)`, and the "source read as" line names the
-   units). The same holds where the image records nothing of the unit and
-   cverif's command line says it: `--compiler gcc-...` with the options of
-   `--options` or of the unit's compilation database entry; where both say
-   something, the records are taken, and the difference is listed. Elsewhere
+   units). Where the unit records no options, cverif reads its compilation
+   database entry or, failing that, `--options`. Where these disagree with
+   recorded options, cverif takes the records and lists the difference.
+   Without a producer, `--compiler gcc-...` or a GCC driver in that unit's
+   compilation database entry suffices. A sole GCC in the image can also
+   establish the rule under a named assumption (see below). Elsewhere
    (clang, GCC at `-O1`, `-Og` or without `-O`, options not known, or a
    unit where an `optimize` attribute or `#pragma GCC optimize` gives a
    function options the records do not show; an identifier merely called
@@ -518,8 +520,9 @@ GCC up to 14.2 reads such a structure or union as any other: it keeps an `int`
 across a store to a `char` member of the structure, and `u->i` across
 `*f = 0` where the union's other member is an array of `char`. A unit is read
 the way its own GCC reads it, by the version in its debug records
-(`DW_AT_producer`) or the one `--compiler` names. Between two accesses made in
-units of both kinds the later reading is taken, which assumes less. A snapshot
+(`DW_AT_producer`), the one `--compiler` names or the one assumed from the image.
+Between two accesses made in units of both kinds the later reading is taken,
+which assumes less. A snapshot
 of the 14 branch after 14.2 (`14.2.1`) is told by the date its records give
 after the version. Where there is none (`--compiler gcc-14.2.1`), neither
 reading is known to be the build's: an access to such a structure or union is
@@ -528,12 +531,15 @@ under ISO C's rules alone, where a member of character type and an access
 through a union may alias any other. It is proved only if proved both ways,
 otherwise `INCONCLUSIVE` (`not_sure`), never a difference.
 
-Whether GCC is known to have built a unit comes from the unit's debug records
-(`DW_AT_producer`) or from `--compiler gcc-X.Y.Z`. `--options` alone gives the
-options, not the compiler: an object built without `-g` and verified with
-`--options -fstrict-aliasing` only is read with what either compiler takes to
-alias, and a binary in which GCC kept a value across a vector or union access
-that clang would read again is a `MISMATCH` until `--compiler` names GCC.
+For a unit without `DW_AT_producer` or `--compiler`, a compiler driver such
+as `arm-none-eabi-gcc` in its compilation database entry identifies the
+family. The driver alone leaves version-specific rules undecided. Where the
+image names a single GCC version (in `.comment` or other units' records)
+and the driver agrees or is unknown, cverif assumes that version and names
+the assumption. It still needs the unit's own build options to apply GCC's
+strict aliasing. A clang driver blocks this inference. With no compiler
+identified, or several in the image and no identified driver, cverif keeps
+the accesses that either compiler allows to alias.
 
 A program one of whose units records (or is
 given with `--options`) `-fno-strict-aliasing` gets no type-based assumption

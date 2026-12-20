@@ -1364,12 +1364,15 @@ fn a_member_access_says_what_the_compilers_take_of_it() {
         expect(&r, PATHS_BOTH, false, "GCC, an object not read again");
         // The same build with no record of its compiler: what either compiler takes to
         // alias counts, so what GCC alone keeps is not proved.
-        let unknown = compile(GCC, &[&src], "paths-unknown", &["-g0"]).unwrap();
+        let unknown = compile(GCC, &[&src], "paths-unknown", &["-g0", "-fno-ident"]).unwrap();
         let r = check(&unknown, &[&src]);
         expect(&r, PATHS_BOTH, true, "compiler not known, built as written");
-        expect(&r, PATHS_KEPT, true, "compiler not known, built as written");
+        // Without even a .comment, long may also alias int (Program::distinct_long).
+        let kept: Vec<_> = PATHS_KEPT.iter().copied().filter(|&n| n != "other_type").collect();
+        expect(&r, &kept, true, "compiler not known, built as written");
+        expect(&r, &["other_type"], false, "compiler not known, long may alias int");
         expect(&r, PATHS_GCC_KEEPS, false, "compiler not known, what GCC alone keeps");
-        let folded = compile(GCC, &[&src], "paths-unknown-folded", &["-g0", "-DFOLDED"]).unwrap();
+        let folded = compile(GCC, &[&src], "paths-unknown-folded", &["-g0", "-fno-ident", "-DFOLDED"]).unwrap();
         let r = check(&folded, &[&src]);
         expect(&r, PATHS_BOTH, false, "compiler not known, an object not read again");
     }

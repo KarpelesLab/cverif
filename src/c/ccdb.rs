@@ -110,11 +110,34 @@ pub fn split_command(s: &str) -> Vec<String> {
     out
 }
 
+/// The driver can establish the GCC family without telling the version.
+/// An unqualified `cc`, or an unfamiliar wrapper, says neither way.
+pub(crate) fn gcc_driver(args: &[String]) -> Option<bool> {
+    let name = args
+        .iter()
+        .take_while(|arg| !arg.starts_with('-'))
+        .map(|arg| {
+            let name = arg.rsplit(['/', '\\']).next().unwrap_or_default();
+            name.strip_suffix(".exe").unwrap_or(name)
+        })
+        .find(|name| !matches!(*name, "ccache" | "sccache" | "distcc"))?;
+    let name = match name.rsplit_once('-') {
+        Some((name, v)) if !v.is_empty() && v.split('.').all(|n| n.parse::<u32>().is_ok()) => name,
+        _ => name,
+    };
+    match name.rsplit('-').next()? {
+        "gcc" => Some(true),
+        "clang" | "armclang" => Some(false),
+        _ => None,
+    }
+}
+
 /// What a compiler command line (`args[0]` is the compiler) says to the preprocessor.
 /// Response files (`@file`) are read relative to `dir`.
 pub fn unit_options(args: &[String], dir: &Path) -> Result<UnitOptions, String> {
     let mut u = UnitOptions {
         directory: Some(dir.to_path_buf()),
+        gcc_driver: gcc_driver(args),
         ..Default::default()
     };
     let mut args: Vec<String> = args.iter().skip(1).cloned().collect();
