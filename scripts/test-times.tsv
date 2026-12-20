@@ -1050,6 +1050,7 @@ may_alias	a_vector_access_aliases_what_its_compiler_says	0.1
 may_alias	an_access_through_a_may_alias_lvalue_may_alias_any_other	0.0
 may_alias	an_access_through_a_union_aliases_what_its_compiler_says	0.5
 may_alias	scalar_fields_of_an_exposed_local_in_a_recorded_unit	0.1
+may_alias	standard_aliasing_excludes_gcc_size_rule_for_exposed_locals	0.1
 memory2	memory_model_clang_m0plus_ropi	170.6
 memory2	memory_model_clang_m35p_rwpi	112.5
 memory2	memory_model_clang_m3_rwpi	106.7

@@ -7190,10 +7190,11 @@ impl<'a> CExec<'a> {
                 }
                 let g = p.size_of(a.base).is_some_and(|n| n > e.size) || !may_reach_object(p, a, decl, true);
                 let c = !may_reach_object(p, a, decl, false);
-                // (Some(true): GCC's rule alone, in code GCC built.)
+                // The unit's flags establish GCC's rule only in compiler
+                // mode. An explicit ISO-only comparison excludes it (#226).
                 match (a.gcc, g, c) {
                     (_, true, true) => Some(false),
-                    (true, true, false) => Some(true),
+                    (true, true, false) if x.aliasing() == Aliasing::Compiler => Some(true),
                     _ => None,
                 }
             };

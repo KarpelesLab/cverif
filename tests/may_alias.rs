@@ -166,6 +166,58 @@ unsigned peek(const any_word *p)
 }
 "#;
 
+/// The address passed to fill can be returned through a pointer to a
+/// larger structure. Only GCC's model rules out the store to the first
+/// member overlapping the exposed scalar (#226).
+#[test]
+fn standard_aliasing_excludes_gcc_size_rule_for_exposed_locals() {
+    use cverif::c::exec::Aliasing;
+    let src = write(
+        "exposed-size.c",
+        r#"
+        struct pair { unsigned value, next; };
+        extern struct pair *fill(unsigned *);
+        unsigned delta(void) {
+            unsigned value;
+            struct pair *record = fill(&value);
+            unsigned old = value;
+            record->value = 17;
+        #ifdef KEEP
+            return 0;
+        #else
+            return value - old;
+        #endif
+        }
+    "#,
+    );
+    for debug in ["-g", "-g0"] {
+        let Some(obj) = compile(GCC_M4, &[&src], "exposed-size", &[debug, "-DKEEP"]) else {
+            return;
+        };
+        let image = Image::from_elf(&minilib::read(&obj)).unwrap();
+        let mut options = cverif::c::Options::for_image(&image);
+        if debug == "-g0" {
+            options.compiler = Some(cverif::c::target::Compiler::parse("gcc-16.2.1").unwrap());
+            options.command_line = Some(vec!["-fstrict-aliasing".into()]);
+        }
+        let p = cverif::c::parse_files(std::slice::from_ref(&src), &options).unwrap();
+        for mode in [Aliasing::Compiler, Aliasing::Standard, Aliasing::Off] {
+            let mut opts = Options::default();
+            opts.aliasing = mode;
+            let r = verify(&p, &image, &opts);
+            let gcc = mode == Aliasing::Compiler;
+            expect(&r, &["delta"], gcc, &format!("{debug} {mode:?}"));
+            let f = r.funcs.iter().find(|f| f.name == "delta").unwrap();
+            assert_eq!(
+                f.assumes.iter().any(|s| s.contains("GCC's rule")),
+                gcc,
+                "{:?}",
+                f.assumes
+            );
+        }
+    }
+}
+
 /// A local with a bit-field, and an ordinary field whose value GCC keeps
 /// across a store through a pointer returned by a call. An unrelated unit
 /// without a debug record says nothing about the code that accesses the local.
