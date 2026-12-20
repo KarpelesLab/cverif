@@ -1037,6 +1037,36 @@ fn dump_summarises_every_path_of_both_sides() {
 }
 
 #[test]
+fn binary_summary_keeps_completed_paths_at_the_term_limit() {
+    // cmp r0, #0; beq done; 96 x adds r1, #1; done: bx lr.
+    // The short path finishes before the other one reaches the cap (#234).
+    let mut code = vec![0x00, 0x28, 95, 0xd0];
+    code.extend([0x01, 0x31].repeat(96));
+    code.extend([0x70, 0x47]);
+    let image = Image::from_raw(&code, 0x1000, "00001000 T f\n").unwrap();
+    let end = 0x1000 + code.len() as u32;
+    let mut budget = Budget::default();
+    budget.max_terms = 100;
+    let (detail, partial) = binary::summarize(&image, 0x1000, end, &budget);
+    assert!(partial);
+    assert_eq!(detail.paths.len(), 1);
+    assert_eq!(detail.paths[0].outcome, "returns");
+    assert_eq!(detail.explanation.unwrap().outcome, "bounded");
+    let text = binary::dump_binary(&image, "f", Style::default(), &budget).unwrap();
+    assert!(text.contains("1 path, NOT ALL PATHS EXPLORED"), "{text}");
+    assert!(text.contains("memory limit (100 term nodes)"), "{text}");
+
+    // A limit during setup must not reuse the previous summary's notes.
+    budget.max_terms = 1;
+    let (detail, partial) = binary::summarize(&image, 0x1000, end, &budget);
+    assert!(partial && detail.paths.is_empty());
+    assert!(detail.explanation.unwrap().reason.contains("memory limit"));
+    let (detail, partial) = binary::summarize(&image, 0x1000, end, &Budget::default());
+    assert!(!partial && detail.explanation.is_none());
+    assert_eq!(detail.paths.len(), 2);
+}
+
+#[test]
 fn dump_binary_summarises_machine_code_alone() {
     if !have_gcc() {
         eprintln!("skipping: {GCC} not installed");

@@ -167,6 +167,8 @@ pub struct Budget {
     pub max_paths: usize,
     pub limits: Limits,
     pub work_limit: u64,
+    /// Bound the memory used by terms, as in `verify::Options::max_terms`.
+    pub max_terms: usize,
     pub time_limit: Duration,
 }
 
@@ -179,6 +181,7 @@ impl Default for Budget {
                 ..Limits::default()
             },
             work_limit: 200_000,
+            max_terms: 20_000_000,
             time_limit: Duration::from_secs(30),
         }
     }
@@ -189,10 +192,46 @@ impl Default for Budget {
 /// memory and the calls made.  Calls and jumps that leave `[start, end)` are events (their
 /// results are fresh unknowns); `true` in the result says that not every path was explored.
 pub fn summarize(image: &Image, start: u32, end: u32, budget: &Budget) -> (FuncDetail, bool) {
+    use crate::verify::{self, Failure};
+
+    // The term cap can interrupt any instruction, even during setup. Keep
+    // only finished path dumps, which already own their terms. Discard the
+    // unfinished path's notes before another summary runs on this thread.
+    report::begin_function(budget.max_paths);
+    let result = verify::caught_limit(|| explore(image, start, end, budget));
+    let (paths, skipped_paths) = report::take_paths();
+    report::forget();
+    let mut detail = FuncDetail {
+        explanation: None,
+        paths,
+        skipped_paths,
+    };
+    let failure = match result {
+        Ok(partial) => return (detail, partial),
+        Err(failure) => failure,
+    };
+    detail.explanation = Some(match failure {
+        Failure::Memory(cap) => report::limit_only(&verify::memory_limit(cap)),
+        Failure::Exhausted => report::limit_only(crate::mem::STOPPED),
+        Failure::Panic(what) => report::Explanation {
+            outcome: "inconclusive".into(),
+            goal: "other".into(),
+            reason: verify::internal_error(&what),
+            ..Default::default()
+        },
+    });
+    (detail, true)
+}
+
+fn explore(image: &Image, start: u32, end: u32, budget: &Budget) -> bool {
     // (`CVERIF_WORKPROF`: a run of its own, not the work of the function under way.)
     let _prof = crate::workprof::begin();
     let mut ctx = Ctx::new(budget.limits);
-    ctx.set_budget(budget.work_limit, 20_000_000, Some(Instant::now() + budget.time_limit));
+    ctx.set_budget(
+        budget.work_limit,
+        budget.max_terms,
+        Some(Instant::now() + budget.time_limit),
+    );
     ctx.prover.rom = image
         .segments
         .iter()
@@ -227,7 +266,6 @@ pub fn summarize(image: &Image, start: u32, end: u32, budget: &Budget) -> (FuncD
             None => Callee::External(format!("{a:#x}")),
         }
     };
-    report::begin_function(budget.max_paths);
     let mut explored = 0usize;
     let mut partial = false;
     loop {
@@ -298,16 +336,7 @@ pub fn summarize(image: &Image, start: u32, end: u32, budget: &Budget) -> (FuncD
             break;
         }
     }
-    let (paths, skipped) = report::take_paths();
-    report::begin_function(0);
-    (
-        FuncDetail {
-            explanation: None,
-            paths,
-            skipped_paths: skipped,
-        },
-        partial,
-    )
+    partial
 }
 
 /// `cverif --dump-binary`: the listing of the code `spec` designates and its path summaries.
@@ -335,6 +364,9 @@ pub fn summary_text(image: &Image, names: &Names, start: u32, end: u32, style: S
         if detail.paths.len() == 1 { "" } else { "s" },
         if partial { ", NOT ALL PATHS EXPLORED" } else { "" }
     );
+    if let Some(e) = &detail.explanation {
+        let _ = writeln!(o, "  summary stopped: {}", e.reason);
+    }
     o.push_str(&detail.dump_text(names, style));
     o
 }

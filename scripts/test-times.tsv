@@ -375,6 +375,7 @@ exec_diff	qemu_regressions	0.0
 exec_diff	random_32bit_encodings	4.6
 exec_diff	signed_saturating_dsp_arithmetic	0.1
 explain	addresses_and_memory_use_the_symbol_table	0.0
+explain	binary_summary_keeps_completed_paths_at_the_term_limit	0.1
 explain	bounded_results_name_the_limit	0.1
 explain	diff_shows_the_common_skeleton_once	0.0
 explain	dump_binary_summarises_machine_code_alone	0.1

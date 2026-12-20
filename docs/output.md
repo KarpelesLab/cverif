@@ -219,7 +219,9 @@ accesses to volatile objects, the value returned.
 `--dump-binary <symbol | address | start-end>` needs no source: it disassembles the
 code and executes it symbolically with every register and all of memory unknown. Calls
 that leave the range are events whose results are fresh unknowns; a summary that does
-not cover every path says so.
+not cover every path says so. If the summary reaches its memory limit, it
+names the limit and shows only completed paths. The same applies to binary
+summaries printed by `--explain`. These limits leave verification results unchanged.
 
 ```
 $ cverif firmware.elf --dump-binary m_cmp
