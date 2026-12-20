@@ -1976,7 +1976,7 @@ fn loop_pairs<'a>(
     // The same addresses can all appear to match on a short sample.
     // Prefer the earliest since the preceding event. At a loop head,
     // first prefer addresses on a cycle over those just before it.
-    let acyclic = flow::acyclic(job.image, chains.range);
+    let (acyclic, _) = flow::acyclic(job.image, chains.range);
     let mut arrivals: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
     let mut progress: HashMap<u32, usize> = HashMap::new();
     for (i, (ex, _)) in samples.iter().enumerate() {

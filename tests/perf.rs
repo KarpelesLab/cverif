@@ -102,6 +102,33 @@ fn parallel_runs_are_deterministic() {
     }
 }
 
+/// rustc -Copt-level=2 for thumbv6m-none-eabi fully unrolls this loop.
+/// At +0x40 a BEQ jumps back to +0x3a, a shared continuation from
+/// which there is no path back to the branch.
+#[test]
+fn unrolled_loop_with_a_backward_branch() {
+    let code = [
+        0xb5f0, 0xaf03, 0x4601, 0x6802, 0x2a3b, 0xd107, 0x684d, 0x2d3b, 0xd107, 0x6888, 0x283b, 0xd125, 0x203d, 0xbdf0,
+        0x2304, 0x4615, 0xe000, 0x2308, 0x58cc, 0x42a5, 0x462e, 0xd800, 0x4626, 0x2000, 0x2c3b, 0x462c, 0xd004, 0x4634,
+        0xd103, 0x2a3b, 0xd104, 0xe007, 0xd0fb, 0x4628, 0x2a3b, 0xd003, 0x18c9, 0x684a, 0x2a3b, 0xd101, 0x4621, 0xe006,
+        0x4294, 0x4621, 0xd800, 0x4611, 0x2219, 0x41d0, 0x4060, 0x4048, 0xbdf0,
+    ];
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    let image = Image::from_raw(&bytes, 0x1000, "00001000 T compare_filtered\n").unwrap();
+    let mut opts = budgeted(1);
+    opts.only.push("compare_filtered".into());
+    let check = |src: &str| {
+        let p = cverif::rust::parse_text("iter.rs", src).unwrap();
+        verify(&p, &image, &opts).funcs.remove(0)
+    };
+    let src = include_str!("corpus/rust_iterator_selection.rs");
+    let f = check(src);
+    assert_eq!(f.status, Status::Proved);
+    assert!(f.work < 3000, "used {} work", f.work);
+    let changed = src.replace("log.rotate_left(7) ^ x", "log.rotate_left(7) ^ y");
+    assert!(matches!(check(&changed).status, Status::Mismatch(_)));
+}
+
 /// A function that cannot be finished stops at the work limit, not at the clock, and
 /// reports how far it got.
 #[test]

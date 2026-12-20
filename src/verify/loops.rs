@@ -14176,12 +14176,14 @@ pub(super) fn prove(
 ) -> Result<Proof, Failure> {
     // (A jump backwards between instructions on no cycle goes round no loop: see
     // `flow::acyclic`.)
-    job.acyclic
-        .get_or_init(|| std::sync::Arc::new(flow::acyclic(job.image, range)));
+    let (acyclic, loop_free) = flow::acyclic(job.image, range);
+    job.acyclic.get_or_init(|| std::sync::Arc::new(acyclic));
     // (a loop in a function called from here is a loop of this function only where the
     // binary has the callee inline: where it calls it, it is a call on both sides)
     // (What the report names as the obstacle when there is no loop to cut.)
-    let calls = super::binary_callees(job.image, &job.env.veneers, range).unwrap_or_default();
+    let calls = super::binary_callees(job.image, &job.env.veneers, range);
+    let acyclic_leaf = loop_free && calls.as_ref().is_some_and(BTreeSet::is_empty);
+    let calls = calls.unwrap_or_default();
     let called = |g: u32| {
         let name = &*job.prog.funcs[g as usize].name;
         let addr = job.env.func_addr.get(g as usize).copied().flatten();
@@ -14245,6 +14247,17 @@ pub(super) fn prove(
     }
     if own.is_empty() && inlined.is_empty() {
         return Err(no_loop());
+    }
+    // A fully unrolled loop may still jump backwards to shared code.
+    // In an acyclic leaf there is no instruction to pair with successive
+    // iterations. Resume ordinary path exploration instead of trying to
+    // invent an invariant at such a jump.
+    if acyclic_leaf {
+        return Err(Failure::new(
+            "no-looping-path",
+            "the machine code has no cycle where the source loops",
+            0,
+        ));
     }
     chains.cut_max = cut_max(own.len() + inlined.len());
     if lazy_ok(job, &chains) && !own.is_empty() && !inlined.is_empty() {
@@ -15713,6 +15726,19 @@ fn prove_loops(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loop_and_an_indirect_jump_keep_induction_available() {
+        let flow = |code: &[u8]| {
+            let image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+            flow::acyclic(&image, Code::span(0x1000, 0x1000 + code.len() as u32))
+        };
+        // A self-loop and a computed jump both have no known acyclic
+        // instructions. Neither case can rule out a loop.
+        assert_eq!(flow(&[0xfe, 0xe7]), (vec![], false)); // b .
+        assert_eq!(flow(&[0x18, 0x47]), (vec![], false)); // bx r3
+        assert_eq!(flow(&[0x70, 0x47]), (vec![0x1000], true)); // bx lr
+    }
 
     /// What a failure is reported as where a limit on the loops looked at was reached: the
     /// limit and its value, then the failure.

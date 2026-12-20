@@ -258,7 +258,8 @@ fn cycle_without(g: &BTreeMap<u32, Vec<u32>>, part: &BTreeSet<u32>, without: u32
     peeled < nodes.len()
 }
 
-/// The instructions of the function's code that lie on no cycle of it, in order.  A jump
+/// The instructions of the function's code that lie on no cycle of it, in order,
+/// and whether the entire graph is known to be acyclic.  A jump
 /// backwards from one of them to another goes round no loop (`Machine::acyclic`).  gcc -Os
 /// places code shared by several arms (the tail that boxes a result and returns, in
 /// MicroPython's `mp_binary_op`) or the preheader of a loop tested once before it is entered
@@ -277,12 +278,13 @@ fn cycle_without(g: &BTreeMap<u32, Vec<u32>>, part: &BTreeSet<u32>, without: u32
 /// the code cannot be followed so (a jump to a register, say), nothing is returned, and every
 /// jump backwards counts.  Only a choice of where to cut (see the module comment): no cut
 /// point is assumed, and a wrong graph costs a proof at most.
-pub(super) fn acyclic(image: &Image, range: Code) -> Vec<u32> {
+pub(super) fn acyclic(image: &Image, range: Code) -> (Vec<u32>, bool) {
     let Some((g, _)) = graph(image, range, true) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let cyclic = on_cycles(&g);
-    g.keys().copied().filter(|a| !cyclic.contains(a)).collect()
+    let addresses = g.keys().copied().filter(|a| !cyclic.contains(a)).collect();
+    (addresses, cyclic.is_empty())
 }
 
 /// The instructions of `g` that lie on a cycle: those of its strongly connected parts with
