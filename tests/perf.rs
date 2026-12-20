@@ -169,6 +169,54 @@ fn two_exit_countdown_preserves_wraparound_priority_and_flags() {
     assert_eq!(f.constant_time.as_ref().unwrap().claim, "violation");
 }
 
+/// The Thumb-1 countdown decrements two addresses and an offset by
+/// four per iteration. Keep the scratch register live at the top exit.
+#[test]
+fn countdown_with_addresses_preserves_all_written_registers() {
+    let mut code = [
+        0xb530, 0x461c, 0x2304, 0x460d, 0x3504, // save r4,r5,lr; n=r3; i=4; t=b+4
+        0x2c00, 0xd006, // cmp n, #0; beq done
+        0x1f1b, 0x18cd, 0x1e64, // i-=4; t=b+i; n-=1
+        0x1f00, 0x1f12, 0x2d00, 0xd1f6, // x-=4; y-=4; cmp t, #0; bne head
+        0x4600, 0xbd30, // mov r0, selected register; pop r4,r5,pc
+    ];
+    let src = r#"
+        #[no_mangle] pub fn f(x: u32, b: u32, y: u32, n: u32) -> u32 {
+            let limit = (b >> 2) + 1;
+            let trips = if b & 3 == 0 && n > limit { limit } else { n };
+            let distance = trips.wrapping_mul(4);
+            let i = 4u32.wrapping_sub(distance);
+            RESULT
+        }
+    "#;
+    let check = |src: &str, code: &[u16]| {
+        let bytes: Vec<_> = code.iter().copied().flat_map(u16::to_le_bytes).collect();
+        let image = Image::from_raw(&bytes, 0x1000, "00001000 T f\n").unwrap();
+        let prog = cverif::rust::parse_text("addresses.rs", src).unwrap();
+        let mut opts = budgeted(1);
+        opts.certify = true;
+        opts.limits.max_depth = 10;
+        verify(&prog, &image, &opts).funcs.remove(0).status
+    };
+    for (reg, result) in [
+        (0, "x.wrapping_sub(distance)"),
+        (2, "y.wrapping_sub(distance)"),
+        (3, "i"),
+        (4, "n - trips"),
+        (5, "b.wrapping_add(i)"),
+    ] {
+        code[14] = 0x4600 | (reg << 3);
+        let expected = src.replace("RESULT", result);
+        assert_eq!(check(&expected, &code), Status::Proved, "r{reg}");
+    }
+    code[14] = 0x4610; // mov r0, r2
+    let expected = src.replace("RESULT", "y.wrapping_sub(distance)");
+    let unaligned = expected.replace("b & 3 == 0 && ", "");
+    assert!(matches!(check(&unaligned, &code), Status::Mismatch(_)));
+    code[11] = 0x1f52; // y-=5
+    assert!(matches!(check(&expected, &code), Status::Mismatch(_)));
+}
+
 /// A function that cannot be finished stops at the work limit, not at the clock, and
 /// reports how far it got.
 #[test]

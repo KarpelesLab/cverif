@@ -1499,7 +1499,7 @@ fn thumb_mutants(file: &str, cases: &[(&str, &str, &str)]) {
 }
 
 fn thumb_mutants_at(file: &str, levels: &[&str], cases: &[(&str, &str, &str)]) {
-    thumb_levels(file, "thumbv7em-none-eabi", levels, |level, src, image, r| {
+    let check = |level: &str, src: &str, image: &Image, r: &Report| {
         let mut altered = src.to_owned();
         for f in &r.funcs {
             if f.status != Status::Proved {
@@ -1522,7 +1522,12 @@ fn thumb_mutants_at(file: &str, levels: &[&str], cases: &[(&str, &str, &str)]) {
                 f.status
             );
         }
-    });
+    };
+    thumb_levels(file, "thumbv7em-none-eabi", levels, check);
+    if levels.contains(&"z") {
+        // Thumb-1 can use different helpers and address countdowns.
+        thumb_levels(file, "thumbv6m-none-eabi", &["z"], check);
+    }
 }
 
 #[test]
