@@ -16,6 +16,8 @@ pub(super) fn legacy(symbol: &str) -> bool {
     }
     if let Some((owner, interface, method)) = implementation(path) {
         const ITER: &str = "core..slice..iter..Iter$LT$T$GT$";
+        const CHUNKS: &str = "core..slice..iter..ChunksExact$LT$T$GT$";
+        const CHUNKS_MUT: &str = "core..slice..iter..ChunksExactMut$LT$T$GT$";
         const COPIED: &str = "core..iter..adapters..copied..Copied$LT$I$GT$";
         const MAP: &str = "core..iter..adapters..map..Map$LT$I$C$F$GT$";
         const REV: &str = "core..iter..adapters..rev..Rev$LT$I$GT$";
@@ -29,7 +31,7 @@ pub(super) fn legacy(symbol: &str) -> bool {
                     | (COPIED | ZIP, "4next")
                     | (ITER | COPIED, "3nth")
                     | (COPIED, "9size_hint")
-                    | (COPIED | SKIP, "24__iterator_get_unchecked")
+                    | (COPIED | SKIP | CHUNKS | CHUNKS_MUT, "24__iterator_get_unchecked")
             ),
             "core..iter..traits..double_ended..DoubleEndedIterator" => matches!(
                 (owner, method),
@@ -128,6 +130,16 @@ mod tests {
             (copied, forward, "size_hint"),
             (copied, forward, "__iterator_get_unchecked"),
             (skip, forward, "__iterator_get_unchecked"),
+            (
+                "core..slice..iter..ChunksExact$LT$T$GT$",
+                forward,
+                "__iterator_get_unchecked",
+            ),
+            (
+                "core..slice..iter..ChunksExactMut$LT$T$GT$",
+                forward,
+                "__iterator_get_unchecked",
+            ),
             (zip, forward, "next"),
             (copied, reverse, "rfold"),
             (map, reverse, "next_back"),

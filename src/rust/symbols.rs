@@ -426,12 +426,19 @@ impl<'s> V0<'s> {
                 (true, "copy_within") => {}
                 _ => return None,
             }
-        } else if self.namespace()? != "core::slice::index" {
-            return None;
         } else {
-            match (generic, self.ident()?) {
-                (false, "into_slice_range" | "try_into_slice_range") => return self.end_of_core_helper(),
-                (true, "range") => {}
+            match (self.namespace()?.as_str(), generic, self.ident()?) {
+                ("core::slice", true, "copy_from_slice_impl") => {
+                    self.scalar(false)?;
+                    if !self.eat("E") {
+                        return None;
+                    }
+                    return self.end_of_core_helper();
+                }
+                ("core::slice::index", false, "into_slice_range" | "try_into_slice_range") => {
+                    return self.end_of_core_helper();
+                }
+                ("core::slice::index", true, "range") => {}
                 _ => return None,
             }
         }
@@ -806,6 +813,9 @@ fn legacy_slice_helper(symbol: &str) -> bool {
             .is_some_and(|(name, suffix)| super::string::ascii_method(name) && legacy_hash(suffix));
     }
     if let Some(suffix) = symbol.strip_prefix("_ZN4core3ptr25swap_nonoverlapping_bytes26swap_nonoverlapping_chunks") {
+        return legacy_hash(suffix);
+    }
+    if let Some(suffix) = symbol.strip_prefix("_ZN4core5slice20copy_from_slice_impl") {
         return legacy_hash(suffix);
     }
     if let Some(rest) = symbol.strip_prefix("_ZN4core5slice5index") {
@@ -1361,7 +1371,9 @@ mod tests {
         let copy = "_RINvMNtCsaFjvQsOnSLx_4core5sliceSm11copy_withinINtNtNtB5_3ops5range5RangejEEC3app";
         let range = "_RINvNtNtCsaFjvQsOnSLx_4core5slice5index5rangeINtNtNtB6_3ops5range7RangeTojEEC3app";
         let swap = "_RNvMNtCsaFjvQsOnSLx_4core5sliceSm15swap_with_sliceC3app";
-        for name in [legacy, index, copy, range, swap] {
+        let copy_impl = "_RINvNtCs77lLW6x7EPN_4core5slice20copy_from_slice_implhEC3app";
+        let old_impl = "_ZN4core5slice20copy_from_slice_impl17h07a92d18df226cc2E";
+        for name in [legacy, index, copy, range, swap, copy_impl, old_impl] {
             assert!(runtime_helper(name), "{name}");
             assert!(follow_code(name));
             assert!(!runtime_helper(&name.replace("4core", "4user")));
@@ -1385,6 +1397,10 @@ mod tests {
             &copy.replace("INtNtNtB5_3ops5range5RangejE", "NtNtNtB5_3ops5range9RangeFull")
         ));
         for bad in [
+            copy_impl.replace("implhE", "implE"),
+            copy_impl.replace("implhE", "implhhE"),
+            copy_impl.replace("implhE", "implRhE"),
+            old_impl.replace("20copy", "19copy"),
             legacy.replace("$T$", "$U$"),
             legacy.replace("17h8", "17hx"),
             legacy.replace("11copy_within", "4copy"),

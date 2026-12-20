@@ -1663,7 +1663,10 @@ requirements.
   A size-optimized build can emit separate helper functions for these
   operations. For recognized iterator helpers, reductions, reverse
   traversal and slice searches, cverif follows the instructions at the
-  call target.
+  call target. This includes the helpers for
+  `src.iter().zip(dst.chunks_exact_mut(4))`. If the loop copies a
+  temporary array into each chunk and rustc leaves `copy_from_slice_impl`
+  and `__aeabi_memcpy` out of line, supply the linked code for both.
   A name alone supplies no proof. An unrecognized or missing helper can
   prevent a proof.
 - Arrays, slices and iterators support `is_sorted`, `is_sorted_by` and

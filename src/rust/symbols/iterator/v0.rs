@@ -161,7 +161,11 @@ impl<'s> Graph<'s> {
                 return false;
             }
             let path = match (name, args) {
-                ("Iter" | "IterMut", [elem]) if matches!(self.nodes[*elem], Node::Scalar(_)) => "core::slice::iter",
+                ("Iter" | "IterMut" | "ChunksExact" | "ChunksExactMut", [elem])
+                    if matches!(self.nodes[*elem], Node::Scalar(_)) =>
+                {
+                    "core::slice::iter"
+                }
                 ("Range" | "RangeInclusive", [elem]) if matches!(self.nodes[*elem], Node::Scalar(_)) => {
                     "core::ops::range"
                 }
@@ -274,6 +278,17 @@ impl<'s> Graph<'s> {
         if !self.iterator(owner, module) {
             return false;
         }
+        if name == "size" && args.is_empty() && module.is_none() {
+            return self.path(interface, "core::iter::adapters::zip::TrustedRandomAccessNoCoerce");
+        }
+        if name == "new" && args.is_empty() && module.is_some() {
+            // ZipImpl<A, B> must use the same two adapters as Zip<A, B>.
+            let (zip, inputs) = self.instance(owner);
+            let (implementation, params) = self.instance(interface);
+            return self.path(zip, "core::iter::adapters::zip::Zip")
+                && self.path(implementation, "core::iter::adapters::zip::ZipImpl")
+                && inputs == params;
+        }
         let callback = |call: Id| matches!(self.nodes[self.instance(call).0], Node::Closure(_) | Node::Function(..));
         if self.path(interface, "core::iter::traits::double_ended::DoubleEndedIterator") && module.is_some() {
             return match (name, args) {
@@ -322,6 +337,7 @@ pub(in crate::rust::symbols) fn matches(symbol: &str) -> bool {
     }
     (symbol.starts_with("INv")
         || symbol.starts_with("NvX")
+        || symbol.starts_with("NvY")
         || symbol.starts_with("NvM")
         || symbol.starts_with("NCINvM"))
         && (symbol.contains("4iter") || symbol.contains("12is_sorted_by") || symbol.contains("15partition_point"))
@@ -395,6 +411,41 @@ mod tests {
             zip.replace("BV_", "BW_"),
             zip.replace("BV_", ""),
             zip.replace("4next", "9next_back"),
+        ] {
+            assert!(!runtime_helper(&bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn chunk_helpers_check_the_zip_inputs_and_trait() {
+        let new = concat!(
+            "_RNvXs3_NtNtNtCs77lLW6x7EPN_4core4iter8adapters3zipINtB5_3ZipINtNtNtBb_5slice4iter",
+            "4ItermEINtBZ_14ChunksExactMuthEEINtB5_7ZipImplBW_B1o_E3newC3app"
+        );
+        let size = concat!(
+            "_RNvYINtNtNtCs77lLW6x7EPN_4core5slice4iter14ChunksExactMuthE",
+            "NtNtNtNtB9_4iter8adapters3zip27TrustedRandomAccessNoCoerce4sizeC3app"
+        );
+        let get = concat!(
+            "_RNvXs1y_NtNtCs77lLW6x7EPN_4core5slice4iterINtB6_14ChunksExactMuthE",
+            "NtNtNtNtBa_4iter6traits8iterator8Iterator24___iterator_get_uncheckedC3app"
+        );
+        for name in [new, size, get] {
+            assert!(runtime_helper(name), "{name}");
+            assert!(runtime_helper(&name.replace("14ChunksExactMut", "11ChunksExact")));
+            assert!(!runtime_helper(&name.replace("4core", "4user")));
+            assert!(!runtime_helper(&name.replace("5slice", "5other")));
+            assert!(!runtime_helper(&name.replace("MuthE", "MutRhE")));
+            assert!(!runtime_helper(&format!("{name}.llvm")));
+        }
+        for bad in [
+            new.replace("BW_B1o_", "B1o_BW_"),
+            new.replace("BW_B1o_", "BW_BW_"),
+            new.replace("7ZipImpl", "7ZipFake"),
+            new.replace("3new", "4size"),
+            size.replace("NoCoerce", "NoBorrow"),
+            size.replace("4size", "3new"),
+            get.replace("8Iterator", "8Consumer"),
         ] {
             assert!(!runtime_helper(&bad), "{bad}");
         }

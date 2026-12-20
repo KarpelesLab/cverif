@@ -690,6 +690,7 @@ lib	rust::symbols::iterator::tests::legacy_iterator_owners_constrain_the_method	
 lib	rust::symbols::iterator::tests::legacy_reverse_and_zip_helpers_require_complete_paths	0.0
 lib	rust::symbols::iterator::tests::legacy_sorted_and_callback_helpers_require_complete_paths	0.0
 lib	rust::symbols::iterator::v0::tests::adapter_helpers_check_the_entire_receiver_chain	0.0
+lib	rust::symbols::iterator::v0::tests::chunk_helpers_check_the_zip_inputs_and_trait	0.0
 lib	rust::symbols::tests::compound_arguments_preserve_type_boundaries	0.0
 lib	rust::symbols::tests::conversion_impl_paths_include_the_input_type	0.0
 lib	rust::symbols::tests::derived_methods_and_reference_equality_have_distinct_paths	0.0
@@ -1656,6 +1657,7 @@ rust_memory	thumb_pointer_addresses_and_alignment	1.4
 rust_memory	thumb_range_adapters	1.2
 rust_memory	thumb_raw_numeric_arrays_and_borrowed_temporaries	0.4
 rust_memory	thumb_references_and_arrays	2.4
+rust_memory	thumb_size_optimized_zip_follows_the_chunk_copy_helpers	0.8
 rust_memory	thumb_slice_chunk_views	0.6
 rust_memory	thumb_slice_conversions	0.5
 rust_memory	thumb_slice_range_lookup	0.5

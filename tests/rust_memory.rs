@@ -3654,6 +3654,51 @@ fn thumb_big_endian_chunk_writes_use_a_fresh_array_each_iteration() {
 }
 
 #[test]
+fn thumb_size_optimized_zip_follows_the_chunk_copy_helpers() {
+    if let Some(why) = toolchain::arm_link_missing() {
+        eprintln!("skipping linked Rust zip test: {why}");
+        return;
+    }
+    thumb_objects(
+        "rust_zip_encode.rs",
+        "thumbv7em-none-eabi",
+        &["z"],
+        |_, src, obj, _, unlinked| {
+            // At -Oz rustc calls ZipImpl::new and copy_from_slice_impl.
+            // The latter still needs the actual __aeabi_memcpy code.
+            let mut image = Image::from_elf(&minilib::read(obj)).unwrap();
+            let good = memory_report(src, &image);
+            let wrong = memory_report(&src.replace("to_be_bytes", "to_le_bytes"), &image);
+            for name in ["encode16", "encode32", "encode64", "encode128"] {
+                assert_ne!(slice_status(unlinked, name), Status::Proved, "{name}");
+                assert_eq!(slice_status(&good, name), Status::Proved, "{name}");
+                assert!(matches!(slice_status(&wrong, name), Status::Mismatch(_)), "{name}");
+            }
+            // A helper's symbol lets us follow its code, even if the code
+            // returns without copying any bytes.
+            let Some(helper) = image.symbols.iter().find(|s| {
+                s.name.contains("20copy_from_slice_impl") && !s.name.contains("len_mismatch_fail") && s.size > 0
+            }) else {
+                return;
+            };
+            let addr = helper.addr & !1;
+            let segment = image
+                .segments
+                .iter_mut()
+                .find(|s| s.addr <= addr && (addr - s.addr) < s.data.len() as u32)
+                .unwrap();
+            let i = (addr - segment.addr) as usize;
+            segment.data[i..i + 2].copy_from_slice(&0x4770u16.to_le_bytes()); // bx lr
+            let broken = memory_report(src, &image);
+            assert!(
+                matches!(slice_status(&broken, "encode32"), Status::Mismatch(_)),
+                "{broken:?}"
+            );
+        },
+    );
+}
+
+#[test]
 fn thumb_zipped_copies_compare_the_shorter_length_and_byte_order() {
     if let Some(why) = toolchain::arm_link_missing() {
         eprintln!("skipping linked Rust zip test: {why}");
