@@ -2076,8 +2076,10 @@ requirements.
   values in order and leaves `n` unchanged for an empty slice. The
   receiver is evaluated once, before the closure captures its inputs.
   The verifier follows the loop even when rustc puts it in a separate
-  helper. Long stateful fills may reach the loop bound. A literal such
-  as `dst.fill_with(|| 0x5a)` can use the same memory helpers as `fill`.
+  helper. Long stateful fills may reach the loop bound. A repeated
+  byte can also use a linked `memset` helper. This includes a literal
+  such as `dst.fill_with(|| 0x5a)` and a captured byte that stays
+  unchanged throughout the loop.
 - Swaps and reversals need provable bounds and small lengths.
   If rustc emits a separate scalar slice method for `copy_within`,
   `swap_with_slice`, `copy_from_slice` or `clone_from_slice`, the verifier

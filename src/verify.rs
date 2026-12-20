@@ -12422,6 +12422,7 @@ fn verify_ct(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options
 }
 
 const RUST_COPIES: &[&str] = &["memcpy", "__aeabi_memcpy", "__aeabi_memcpy4", "__aeabi_memcpy8"];
+const ARM_FILLS: &[&str] = &["__aeabi_memset", "__aeabi_memset4", "__aeabi_memset8"];
 
 /// Direct calls and jumps in a symbol, including tail calls through linker
 /// stubs. This scan only chooses work to try. The proof uses the executed code.
@@ -12456,6 +12457,7 @@ fn idiom_calls(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Vec<&'sta
         crate::c::idioms::IDIOM_FUNCS
             .iter()
             .chain(RUST_COPIES)
+            .chain(ARM_FILLS)
             .copied()
             .find(|&n| n == name)
     };
@@ -12496,6 +12498,17 @@ fn idiom_attempt(
 ) -> Option<(Option<FuncOutcome>, Effort)> {
     let called: Vec<&'static str> = (idiom_calls(image, env, fid, opts).into_iter())
         .filter(|n| library_code(image, env, n))
+        // For Rust's fill_with, LLVM can replace the whole loop with
+        // an Arm runtime call. Try the ordinary memset rewrite only
+        // after checking that the actual entry point has code. Call
+        // comparison checks the ABI argument order and the dependency.
+        .filter_map(|n| {
+            if ARM_FILLS.contains(&n) {
+                prog.rust.contains_key(&fid).then_some("memset")
+            } else {
+                Some(n)
+            }
+        })
         .collect();
     let mut want = crate::c::idioms::rewritable(prog, &called);
     let copy = want.iter().any(|n| RUST_COPIES.contains(n))

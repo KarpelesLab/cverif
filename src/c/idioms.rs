@@ -432,7 +432,13 @@ fn memset_loop(p: &Program, f: &Func, preds: &[usize], addressed: &HashSet<u32>,
     if !h.ops.is_empty() {
         return None;
     }
-    let EK::Bin(BinOp::Lt, x, n) = &c.kind else { return None };
+    // Rust converts the comparison's zero or one to bool. The
+    // conversion leaves the choice of branch unchanged.
+    let test = match &c.kind {
+        EK::Cast(inner) if matches!(p.ty(c.ty), Type::Bool) => &inner.kind,
+        kind => kind,
+    };
+    let EK::Bin(BinOp::Lt, x, n) = test else { return None };
     if !p.is_integer(x.ty) || p.bits(x.ty) != 32 || matches!(p.ty(x.ty), Type::Bool) {
         return None;
     }

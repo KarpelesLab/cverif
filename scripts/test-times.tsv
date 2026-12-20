@@ -1648,6 +1648,7 @@ rust_memory	strides_count_only_items_that_reach_them	0.1
 rust_memory	thumb_array_rest_bindings	0.3
 rust_memory	thumb_array_windows	0.5
 rust_memory	thumb_big_endian_chunk_writes_use_a_fresh_array_each_iteration	1.8
+rust_memory	thumb_captured_byte_fills	0.3
 rust_memory	thumb_dynamic_slice_copies_need_a_verified_memory_helper	5.5
 rust_memory	thumb_dynamic_slice_fills_need_a_verified_memory_helper	0.9
 rust_memory	thumb_explicit_conversions	0.2

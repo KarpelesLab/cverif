@@ -3656,6 +3656,57 @@ fn thumb_fill_with() {
 }
 
 #[test]
+fn thumb_captured_byte_fills() {
+    if let Some(why) = toolchain::arm_link_missing() {
+        eprintln!("skipping linked Rust fills: {why}");
+        return;
+    }
+    let file = "rust_captured_fill.rs";
+    // At -O2 rustc calls __aeabi_memset. At -Oz it can instead
+    // keep the loop, including inside an outlined slice helper.
+    thumb_objects(
+        file,
+        "thumbv7em-none-eabi",
+        &["2", "z"],
+        |level, src, obj, _, unlinked| {
+            let image = Image::from_elf(&minilib::read(obj)).unwrap();
+            let report = memory_report(src, &image);
+            let cases = &[
+                ("captured", "|| x);", "|| x ^ 1);"),
+                ("moved", "wrapping_add(3)", "wrapping_add(4)"),
+                ("last", "x ^ 7", "x ^ 6"),
+            ];
+            check_thumb_mutants(file, cases, level, src, &image, &report);
+            if let Some(helper) = image.func("__aeabi_memset")
+                && report
+                    .funcs
+                    .iter()
+                    .any(|f| f.name == "captured" && f.modulo.iter().any(|(n, _)| n == &helper.name))
+            {
+                assert!(matches!(slice_status(unlinked, "captured"), Status::Unsupported(_)));
+                let addr = helper.addr & !1;
+                let mut broken = image.clone();
+                let seg = broken
+                    .segments
+                    .iter_mut()
+                    .find(|s| s.addr <= addr && addr - s.addr < s.data.len() as u32)
+                    .unwrap();
+                let at = (addr - seg.addr) as usize;
+                seg.data[at..at + 2].copy_from_slice(&0x4770u16.to_le_bytes()); // bx lr
+                assert_ne!(slice_status(&memory_report(src, &broken), "captured"), Status::Proved);
+            }
+            // The first byte agrees, then the callback changes its
+            // capture. A single memset cannot represent this loop.
+            let changing = src
+                .replace("x: u8", "mut x: u8")
+                .replace("|| x);", "|| { let y = x; x = x.wrapping_add(1); y });");
+            let wrong = memory_report(&changing, &image);
+            assert!(matches!(slice_status(&wrong, "captured"), Status::Mismatch(_)));
+        },
+    );
+}
+
+#[test]
 fn fill_with_requires_a_known_method_and_safe_callback() {
     let src = "#[no_mangle] fn f(a:&mut [u32;2], i:usize) { a[..0].fill_with(|| [7u32][i]); }";
     let ret = &[0x70, 0x47];
