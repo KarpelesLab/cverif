@@ -3873,6 +3873,54 @@ fn thumb_zipped_copies_compare_the_shorter_length_and_byte_order() {
 }
 
 #[test]
+fn thumb_size_optimized_zip_uses_the_shorter_input() {
+    if let Some(why) = toolchain::arm_link_missing() {
+        eprintln!("skipping linked Rust zip test: {why}");
+        return;
+    }
+    thumb_objects(
+        "rust_zip_copy.rs",
+        "thumbv7em-none-eabi",
+        &["z"],
+        |_, src, obj, _, _| {
+            // At -Oz these loops compare the lengths once and keep
+            // the minimum throughout the loop.
+            let mut image = Image::from_elf(&minilib::read(obj)).unwrap();
+            let good = memory_report(src, &image);
+            let short = memory_report(&src.replace(".zip(", ".take(5).zip("), &image);
+            for name in ["decode", "encode", "words", "signed_bytes", "signed_words"] {
+                assert_eq!(slice_status(&good, name), Status::Proved, "{name}");
+                assert!(matches!(slice_status(&short, name), Status::Mismatch(_)), "{name}");
+            }
+
+            // The chunk count may discard bit 31 of a slice length.
+            // Dropping bit 30 too would skip valid copies over 1 GiB.
+            let f = image.func("encode").unwrap();
+            let addr = f.addr & !1;
+            let Some(offset) = image
+                .read(addr, f.size)
+                .unwrap()
+                .windows(4)
+                .position(|w| w == 0x7fff_fffeu32.to_le_bytes())
+            else {
+                return;
+            };
+            let segment = image
+                .segments
+                .iter_mut()
+                .find(|s| s.addr <= addr && (addr - s.addr) < s.data.len() as u32)
+                .unwrap();
+            segment.data[(addr - segment.addr) as usize + offset + 3] = 0x3f;
+            let mut opts = Options::default();
+            opts.only.push("encode".into());
+            let prog = cverif::rust::parse_text("zip.rs", src).unwrap();
+            let wrong = slice_status(&verify(&prog, &image, &opts), "encode");
+            assert!(matches!(wrong, Status::Mismatch(_)), "{wrong:?}");
+        },
+    );
+}
+
+#[test]
 fn zip_copy_checks_names_and_hygiene() {
     fn annotated(src: &str) -> bool {
         let p = cverif::rust::parse_text("zip-names.rs", src).unwrap();

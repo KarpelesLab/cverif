@@ -649,8 +649,8 @@ enum VFact {
     /// the location says it.  Sound as every fact: only assumed at the start of a step, and
     /// checked at every arrival of the base case and of every step.
     Truth(VRef, VRef),
-    /// `c ? a == x : a == y`, with `x` and `y` constants and `c` a condition on the function's
-    /// inputs alone (see `input_facts`): which of the two values of an `Either` the variable
+    /// `c ? a == x : a == y`, with `x` and `y` constants or operands of the input
+    /// comparison `c` (see `input_facts`). For constants, which value of an `Either` the variable
     /// holds, by the test of the inputs that chose it (`if (num < 0) sign = '-';`), where the
     /// binary does not keep the variable and tests the input again (clang keeps `num` as it
     /// was entered in the frame and tests `if (num_in < 0)` where the source tests `if
@@ -7428,6 +7428,33 @@ fn has_load(ctx: &Ctx, t: T) -> bool {
     false
 }
 
+/// The two operands of an unsigned comparison, ordered as seen on
+/// two paths. A slice helper can clear the high bit of a byte length
+/// before counting chunks. Try the full operand even then. Every
+/// arrival must still prove equality, including the cleared bits.
+fn compared_inputs(ctx: &Ctx, condition: T, first: T, second: T) -> Option<(T, T)> {
+    let cmp = match *ctx.tm.node(condition) {
+        Node::Not(t) => t,
+        _ => condition,
+    };
+    let Node::Ult(x, y) = *ctx.tm.node(cmp) else {
+        return None;
+    };
+    if ctx.tm.width(first) != ctx.tm.width(x) || ctx.tm.width(second) != ctx.tm.width(y) {
+        return None;
+    }
+    let origin = |value| match *ctx.tm.node(value) {
+        Node::ZExt(low) => match *ctx.tm.node(low) {
+            Node::Extract(base, shift) => (base, shift),
+            _ => (value, 0),
+        },
+        _ => (value, 0),
+    };
+    [(x, y), (y, x)]
+        .into_iter()
+        .find(|&(a, b)| origin(first) == origin(a) && origin(second) == origin(b))
+}
+
 fn input_facts(ctx: &Ctx, job: &Job, ex: &Explored, at: &CutSnap) -> Vec<(T, bool)> {
     use crate::term::Node;
     let mut entry: HashSet<T> = job.regs.iter().chain(job.fregs.iter()).copied().collect();
@@ -9023,11 +9050,14 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
     // refutes the invariant, and checked from this arrival on like every fact of the
     // relation (the round is repeated with it); a third value refutes it in turn.
     for &(a, va, ga) in &lost {
-        if ctx.tm.as_const(va).is_none() || ctx.tm.as_const(ga).is_none() || va == ga {
+        if va == ga {
             continue;
         }
+        let constants = ctx.tm.as_const(va).is_some() && ctx.tm.as_const(ga).is_some();
         let f = VFact::Either(a, va, ga);
-        if !cut.vfacts.contains(&f) && cut.vfacts.iter().filter(|f| matches!(f, VFact::Either(..))).count() < EITHER_MAX
+        if constants
+            && !cut.vfacts.contains(&f)
+            && cut.vfacts.iter().filter(|f| matches!(f, VFact::Either(..))).count() < EITHER_MAX
         {
             if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                 eprintln!("    one of two: {f:?}");
@@ -9035,12 +9065,22 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             cut.vfacts.push(f);
             cut.grew = true;
         }
-        // Which of the two, by a condition on the inputs the explored arrival (the one that
-        // gave the invariant `va`) had and this one, where the location holds `ga`, refutes
-        // (see `VFact::EitherIf`).  Only plain conditions (not of the compilers' model, so
-        // that a proof that needs one still says so), and only one this arrival shows false.
+        // Which of the two, by a condition on the inputs (see
+        // `VFact::EitherIf`). Only use plain conditions so that a proof
+        // relying on the compilers' model still says so.
         for k in 0..cut.inputs.len() {
             let (c, model) = cut.inputs[k];
+            // A zip loop keeps the shorter length. When the path into the
+            // loop changes, the bound can change from one operand of the
+            // comparison to the other. Only use the fixed input terms as
+            // candidates, never a value local to the induction step.
+            let (va, ga) = if constants {
+                (va, ga)
+            } else if let Some(pair) = compared_inputs(ctx, c, va, ga) {
+                pair
+            } else {
+                continue;
+            };
             let n = |b: Option<VRef>| {
                 (cut.vfacts.iter())
                     .filter(|f| matches!(f, VFact::EitherIf(r, ..) if b.is_none_or(|b| b == *r)))
@@ -9049,12 +9089,21 @@ fn arrive(ctx: &mut Ctx, job: &Job, cut: &mut Cut, end: &mut SegEnd) -> R<()> {
             if n(Some(a)) >= 2 || n(None) >= 2 * EITHER_MAX {
                 break;
             }
-            let f = VFact::EitherIf(a, va, ga, c);
-            if model || cut.fail_inputs.contains(&k) || ctx.model.contains(&c) || cut.vfacts.contains(&f) {
+            if model || cut.fail_inputs.contains(&k) || ctx.model.contains(&c) {
                 continue;
             }
             let nc = ctx.tm.not(c);
-            if !(ctx.tm.is_true(nc) || ctx.implied(nc)) {
+            let f = if ctx.tm.is_true(nc) || ctx.implied(nc) {
+                VFact::EitherIf(a, va, ga, c)
+            } else if !constants && ctx.implied(c) {
+                // The explored path can be a tie. A minimum computed
+                // with < and one computed with <= may then keep opposite
+                // operands. Use the operand seen on this distinct path.
+                VFact::EitherIf(a, ga, va, c)
+            } else {
+                continue;
+            };
+            if cut.vfacts.contains(&f) {
                 continue;
             }
             if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
@@ -14650,7 +14699,7 @@ fn show_cut(ctx: &Ctx, cut: &Cut) {
 /// without `n <= 0x3fffffff` at the fourth, the step from the fourth leaves the source in the
 /// fifth and the binary past it, `4 * n` wrapping round to 0.)  Like every fact, a guess the
 /// base case and the step prove, dropped where an arrival refutes it.
-/// Which of two constants a source variable holds by a condition on the inputs
+/// Which of two fixed values a source variable holds by a condition on the inputs
 /// (`VFact::EitherIf`), guessed at one cut point, guessed at every other cut point of the
 /// attempt that has the variable among its locations.  A later loop's arrivals come from the
 /// steps of the one before, where the variable is an unknown of which only the guess speaks:

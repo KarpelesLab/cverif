@@ -1659,6 +1659,7 @@ rust_memory	thumb_range_adapters	1.2
 rust_memory	thumb_raw_numeric_arrays_and_borrowed_temporaries	0.4
 rust_memory	thumb_references_and_arrays	2.4
 rust_memory	thumb_size_optimized_zip_follows_the_chunk_copy_helpers	0.8
+rust_memory	thumb_size_optimized_zip_uses_the_shorter_input	3.0
 rust_memory	thumb_slice_chunk_views	0.6
 rust_memory	thumb_slice_conversions	0.5
 rust_memory	thumb_slice_range_lookup	0.5
