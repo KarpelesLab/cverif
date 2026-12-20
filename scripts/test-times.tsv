@@ -73,6 +73,7 @@ asm_src	immediates_as_substitutes_and_location_assignments	0.6
 asm_src	linked_address_operands_in_naked_assembly	0.3
 asm_src	literal_loads_written_with_their_offset	0.7
 asm_src	long_multiplies_and_bit_fields	0.1
+asm_src	naked_c_copies_include_changed_instructions	0.0
 asm_src	naked_calls_without_a_return_sequence	0.3
 asm_src	parenthesised_arguments_names_set_later_and_halves	0.5
 asm_src	raw_assembly_copies_are_compared_at_each_distinct_address	0.0

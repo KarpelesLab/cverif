@@ -1534,3 +1534,32 @@ fn a_weak_definition_gives_way_to_the_global_one() {
     let image = link_files(&[&both, table]);
     each(&image, b, g, false, "the weak definition's code");
 }
+
+#[test]
+fn naked_c_copies_include_changed_instructions() {
+    let source = r#"__attribute__((naked)) unsigned answer(void) {
+        __asm__ volatile("movs r0, #7\n\tbx lr");
+    }"#;
+    let nm = "8004 4 T answer\n8000 4 T answer\n8000 4 T answer\n";
+    for (a, b) in [(7, 7), (7, 9), (8, 7), (8, 9)] {
+        let code = [a, 0x20, 0x70, 0x47, b, 0x20, 0x70, 0x47];
+        let mut image = Image::from_raw(&code, 0x8000, nm).unwrap();
+        image.profile = image.profile.declared(Some("cortex-m0"), None).unwrap();
+        let prog = cverif::c::parse_text("naked.c", source, &cverif::c::Options::for_image(&image)).unwrap();
+        let mut opts = Options::default();
+        opts.only.push("answer".into());
+        let r = verify(&prog, &image, &opts);
+        assert!(r.absent.is_empty() && r.unmatched_only.is_empty());
+        assert_eq!(r.funcs.len(), 2, "{}", describe(&r));
+        for (f, (addr, value)) in r.funcs.iter().zip([(0x8000, a), (0x8004, b)]) {
+            assert_eq!(f.addr, addr);
+            assert!(f.assembly);
+            if value == 7 {
+                assert_eq!(f.status, Status::Proved);
+            } else {
+                assert!(matches!(f.status, Status::Mismatch(_)));
+            }
+        }
+        assert_eq!(r.bin, (4 * (usize::from(a == 7) + usize::from(b == 7)), 8));
+    }
+}

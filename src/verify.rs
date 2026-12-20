@@ -11042,6 +11042,15 @@ fn not_started(prog: &Program, image: &Image, env: &CEnv, fid: u32, at: Option<u
     o
 }
 
+/// Use the same assembler for a whole body of basic assembly during
+/// symbol resolution and for each address in the final report.
+fn assembly_body(image: &Image, name: &str, addr: u32, text: &str) -> FuncOutcome {
+    match crate::thumb::asm::parse(text) {
+        Ok(src) => assembly_outcome(image, name, addr, assembly_compare(image, addr, &src)),
+        Err(e) => assembly_report(image, name, addr, Status::Unsupported(format!("assembly: {e}")), &[]),
+    }
+}
+
 /// The comparison of the routine at `addr` with the whole of the assembly text `src` (a
 /// function of a C file made of assembly statements).
 fn assembly_compare(
@@ -18075,13 +18084,38 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
         defer_library: true,
         ..opts.clone()
     };
+    let unique = |fid: u32| {
+        let name = &prog.funcs[fid as usize].name;
+        prog.funcs
+            .iter()
+            .filter(|g| g.body.is_some() && g.name == *name)
+            .count()
+            == 1
+    };
     // Per function: the candidates the short trial finds to be the function, and those it
     // leaves undecided (a function too large for the trial, or one the model cannot execute).
     let check = |env: &mut CEnv, (fid, cands): &(u32, Vec<u32>)| {
         let (mut ok, mut open) = (Vec::new(), Vec::new());
+        let f = &prog.funcs[*fid as usize];
+        // A single assembly definition names every exact copy. A changed
+        // instruction must get a verdict too, as with a standalone .s file.
+        let all_asm = f.asm.is_some() && unique(*fid);
         for &a in cands {
-            env.func_addr[*fid as usize] = Some(a);
-            let o = verify_function(prog, image, env, *fid, &trial);
+            if all_asm
+                && image
+                    .symbols
+                    .iter()
+                    .any(|s| s.kind == SymKind::Func && s.addr == a && s.name == *f.name)
+            {
+                open.push(a);
+                continue;
+            }
+            let o = if let Some(text) = &f.asm {
+                assembly_body(image, &f.name, a, text)
+            } else {
+                env.func_addr[*fid as usize] = Some(a);
+                verify_function(prog, image, env, *fid, &trial)
+            };
             match o.report.status {
                 Status::Proved => ok.push(a),
                 Status::Bounded(_) if o.report.paths > 0 => ok.push(a),
@@ -18113,14 +18147,6 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
     }
     // The only function of its name, with candidates the trial could not decide: one of
     // them is where the function is verified in full, rather than nowhere.
-    let unique = |fid: u32| {
-        let name = &prog.funcs[fid as usize].name;
-        prog.funcs
-            .iter()
-            .filter(|g| g.body.is_some() && g.name == *name)
-            .count()
-            == 1
-    };
     for (fid, _, open) in &fits {
         if env.func_addr[*fid as usize].is_none()
             && unique(*fid)
@@ -19254,10 +19280,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             return None;
         };
         let name = &prog.funcs[fid as usize].name;
-        Some(match crate::thumb::asm::parse(text) {
-            Ok(src) => assembly_outcome(image, name, addr, assembly_compare(image, addr, &src)),
-            Err(e) => assembly_report(image, name, addr, Status::Unsupported(format!("assembly: {e}")), &[]),
-        })
+        Some(assembly_body(image, name, addr, text))
     };
     // A function the run deadline leaves no time to start says so, and is
     // not verified at all: nothing is claimed of it, and nothing is kept (#181).
@@ -19485,10 +19508,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             not_started(prog, image, &env, fid, Some(a), opts)
         } else if let Some(text) = &prog.funcs[fid as usize].asm {
             let name = copy_name(&prog.funcs[fid as usize].name, a);
-            match crate::thumb::asm::parse(text) {
-                Ok(src) => assembly_outcome(image, &name, a, assembly_compare(image, a, &src)),
-                Err(e) => assembly_report(image, &name, a, Status::Unsupported(format!("assembly: {e}")), &[]),
-            }
+            assembly_body(image, &name, a, text)
         } else {
             let at = Options {
                 at: Some(a),
