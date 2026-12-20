@@ -822,6 +822,7 @@ lib	verify::tests::an_outcome_the_clock_may_have_decided_says_so	0.0
 lib	verify::tests::clone_trials_find_the_same_on_any_number_of_threads	0.0
 lib	verify::tests::clone_trials_leave_time_for_the_runtime_queue	0.0
 lib	verify::tests::clone_trials_run_on_the_worker_threads	0.0
+lib	verify::tests::conditional_byte_loads_need_every_store_to_miss	0.0
 lib	verify::tests::division_depends_on_one_read	0.0
 lib	verify::tests::every_thread_local_is_accounted_for	0.0
 lib	verify::tests::focused_runtime_queue_follows_calls_and_tail_jumps	0.0
@@ -1661,7 +1662,7 @@ rust_memory	thumb_slice_searches	2.8
 rust_memory	thumb_sorted_slices_and_iterators	3.3
 rust_memory	thumb_tuple_pattern_borrows	0.3
 rust_memory	thumb_unrolled_in_place_swaps	2.5
-rust_memory	thumb_unrolled_little_endian_u128_writes_check_the_high_bytes	2.5
+rust_memory	thumb_unrolled_little_endian_u128_writes_check_the_high_bytes	3.0
 rust_memory	thumb_unrolled_loops_inside_inlined_calls	8.0
 rust_memory	thumb_wide_views_and_string_boundaries	0.4
 rust_memory	thumb_zipped_copies_compare_the_shorter_length_and_byte_order	16.4

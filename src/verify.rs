@@ -3260,6 +3260,71 @@ fn same_quotient_inputs(ctx: &mut Ctx, c: T, b: T) -> bool {
     ctx.check(same_address).is_ok()
 }
 
+/// After a loop writes one slice and reads another, each byte of a load can
+/// have a long chain of choices, one per possible alias. Try proving that
+/// all those stores miss, and that the remaining loads read the same address
+/// in the same snapshot. Otherwise compare the original values as usual.
+fn same_unaliased_loads(ctx: &mut Ctx, c: T, b: T) -> bool {
+    use crate::term::{Node, Terms};
+
+    // Only remove choices guarded by the same address difference equalling
+    // a constant. Collect an interval containing every one of those offsets.
+    fn strip(tm: &mut Terms, mut t: T, range: &mut Option<(T, i32, i32)>, left: &mut usize) -> Option<T> {
+        while let Node::Ite(cond, _, rest) = *tm.node(t) {
+            *left = left.checked_sub(1)?;
+            let Node::Eq(d, k) = *tm.node(cond) else { return None };
+            let offset = tm.as_const(k)? as i32;
+            let (delta, low, high) = range.get_or_insert((d, offset, offset));
+            if tm.width(d) != 32 || *delta != d {
+                return None;
+            }
+            *low = (*low).min(offset);
+            *high = (*high).max(offset);
+            t = rest;
+        }
+        match *tm.node(t) {
+            Node::Concat(hi, lo) => {
+                let hi = strip(tm, hi, range, left)?;
+                let lo = strip(tm, lo, range, left)?;
+                Some(tm.concat(hi, lo))
+            }
+            Node::Load(..) => Some(t),
+            _ => None,
+        }
+    }
+
+    if !ctx.rust_seen || ![c, b].iter().any(|&v| matches!(ctx.tm.node(v), Node::Concat(..))) {
+        return false;
+    }
+    // Bound the scan and reserve the extra query for long chains.
+    const MAX_CHOICES: usize = 512;
+    let mut range = None;
+    let mut left = MAX_CHOICES;
+    let Some(x) = strip(&mut ctx.tm, c, &mut range, &mut left) else {
+        return false;
+    };
+    let Some(y) = strip(&mut ctx.tm, b, &mut range, &mut left) else {
+        return false;
+    };
+    let Some((delta, low, high)) = range else { return false };
+    let (&Node::Load(mx, ax), &Node::Load(my, ay)) = (ctx.tm.node(x), ctx.tm.node(y)) else {
+        return false;
+    };
+    if MAX_CHOICES - left < 8 || mx != my || ctx.tm.width(x) != ctx.tm.width(y) || ctx.tm.width(ax) != ctx.tm.width(ay)
+    {
+        return false;
+    }
+    // For each possible hit, delta - low lies in [0, high - low] modulo
+    // 2^32, even when the signed offsets straddle zero.
+    let first = ctx.tm.konst(32, low as u64);
+    let span = ctx.tm.konst(32, (i64::from(high) - i64::from(low)) as u64);
+    let shift = ctx.tm.sub(delta, first);
+    let apart = ctx.tm.ult(span, shift);
+    let same = ctx.tm.eq(ax, ay);
+    let required = ctx.tm.and(apart, same);
+    ctx.implied_briefly(required)
+}
+
 /// Prove that the source's value `c` and the binary's `b` are the same.  For a value of a
 /// C floating-point type (`float`) they are when the bits are the same or both are NaN.
 /// After entering Rust, compare the results of the shared arithmetic model bit for bit.
@@ -3292,7 +3357,9 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
     if ctx.merge && !float && ctx.prove_eq_by_cases(c, b, &mut budget, true) {
         return Ok(());
     }
-    if !float && (same_nonnegative_quotient(ctx, c, b) || same_quotient_inputs(ctx, c, b)) {
+    if !float
+        && (same_nonnegative_quotient(ctx, c, b) || same_quotient_inputs(ctx, c, b) || same_unaliased_loads(ctx, c, b))
+    {
         return Ok(());
     }
     match ctx.check(e) {
@@ -20988,6 +21055,48 @@ mod tests {
         let same = ctx.tm.eq(x, y);
         ctx.assume(same).unwrap();
         assert!(same_nonnegative_quotient(&mut ctx, source, other));
+    }
+
+    #[test]
+    fn conditional_byte_loads_need_every_store_to_miss() {
+        use super::{Ctx, Limits, Stop, prove_eq, same_unaliased_loads};
+
+        // A halfword whose high byte may have been overwritten. The offsets
+        // straddle zero, and both endpoints are possible overwrites.
+        for offset in [-5i32, -4, -1, 0, 3, 4] {
+            let mut ctx = Ctx::new(Limits::default());
+            ctx.rust_seen = true;
+            let a = ctx.tm.sym("a", 32);
+            let b = ctx.tm.sym("b", 32);
+            let delta = ctx.tm.sym("delta", 32);
+            let addr = ctx.tm.add_const(a, 1);
+            let mut hi = ctx.tm.load(0, addr, 1);
+            let new = ctx.tm.konst(8, 42);
+            for d in -4i32..=3 {
+                let k = ctx.tm.konst(32, d as u64);
+                let guard = ctx.tm.eq(delta, k);
+                hi = ctx.tm.ite(guard, new, hi);
+            }
+            let lo = ctx.tm.load(0, a, 1);
+            let value = ctx.tm.concat(hi, lo);
+            let expected = ctx.tm.load(0, b, 2);
+            let later = ctx.tm.load(1, b, 2);
+            let k = ctx.tm.konst(32, offset as u64);
+            let fixed = ctx.tm.eq(delta, k);
+            ctx.assume(fixed).unwrap();
+            assert!(!same_unaliased_loads(&mut ctx, value, expected));
+            let same = ctx.tm.eq(a, b);
+            ctx.assume(same).unwrap();
+            assert!(!same_unaliased_loads(&mut ctx, value, later));
+            let hit = (-4..=3).contains(&offset);
+            assert_eq!(same_unaliased_loads(&mut ctx, value, expected), !hit);
+            let result = prove_eq(&mut ctx, value, expected, "halfword");
+            if hit {
+                assert!(matches!(result, Err(Stop::Mismatch(..))));
+            } else {
+                result.unwrap();
+            }
+        }
     }
 
     #[test]
