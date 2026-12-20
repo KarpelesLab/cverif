@@ -495,7 +495,11 @@ types, calling conventions, overflow assumptions and source constructs.
   `-fshort-wchar`, which the build attributes record, while nothing in the image records
   this one): a build with it then differs from its source as read, and the option is
   given with `--options` (and `--compiler`).
-- **Registers a callee keeps** (gcc's `-fipa-ra`). A caller is proved to keep
+- **Registers a callee keeps** (gcc's `-fipa-ra`). For a straight-line
+  leaf that never uses the stack pointer and returns with `bx lr`,
+  cverif can check independently that a register is never written.
+  This check needs no assumption about the incoming words. In general,
+  a caller is proved to keep
   a value in r0-r3 or r12 across a call from the machine code of the callee
   alone, under one assumption about the code that ran before: what the callee
   is handed (its registers, the words of its caller's frame it reads, the

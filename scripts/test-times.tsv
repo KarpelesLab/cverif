@@ -588,7 +588,9 @@ joins	cuts_do_not_hide_differences_gcc_m4_os	76.2
 joins	joined_paths_are_proved	368.4
 joins	joins_beyond_jump_tables	0.2
 keeps	a_caller_relying_on_a_register_the_callee_changes_is_not_proved	0.1
+keeps	a_local_byte_does_not_hide_a_clobber_in_the_callee	0.1
 keeps	a_loop_keeping_registers_across_a_callee_with_a_loop_is_proved	0.2
+keeps	a_loop_passing_a_local_byte_at_a_symbolic_offset_keeps_both_pointers	0.2
 keeps	a_loop_relying_on_a_register_a_looping_callee_changes_is_not_proved	24.4
 keeps	callers_that_rely_on_registers_a_callee_keeps_are_proved	0.2
 lib	bv::tests::arithmetic_identities	0.0
@@ -821,6 +823,7 @@ lib	verify::tests::division_depends_on_one_read	0.0
 lib	verify::tests::every_thread_local_is_accounted_for	0.0
 lib	verify::tests::focused_runtime_queue_follows_calls_and_tail_jumps	0.0
 lib	verify::tests::ill_formed_term_names_its_caller	0.0
+lib	verify::tests::leaf_registers_independent_of_incoming_stack_words	0.0
 lib	verify::tests::library_code_fallback_respects_both_deadlines	0.1
 lib	verify::tests::one_pool_makes_the_checks_and_the_other_functions	0.1
 lib	verify::tests::other_functions_take_the_workers_the_first_part_leaves_idle	0.0

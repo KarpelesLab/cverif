@@ -489,7 +489,7 @@ fn it_block(image: &Image, a: u32) -> Option<(Insn, u32, u32)> {
 
 /// An instruction that goes on to the next one: no branch, call, load into the pc or
 /// exception, what `region_step` lets a merged region contain.
-fn plain_op(op: &Op) -> bool {
+pub(crate) fn plain_op(op: &Op) -> bool {
     match *op {
         Op::B { .. }
         | Op::Cbz { .. }

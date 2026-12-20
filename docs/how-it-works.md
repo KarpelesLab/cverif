@@ -1865,10 +1865,15 @@ cverif checks it where the machine code that hands the word over is at hand.
 A caller followed by this analysis must not hand its callee, in a register, in
 the flags or in a word of its frame the callee reads, a frame address or a word
 of unknown stack contents, and must have stored to every word of its frame the
-callee reads. The function under verification may rely on no register at a call
-where it hands the callee a word of unknown stack contents (a callee that reads
-the word on top of its caller's stack is taken at its word only where the
-caller stored that word). No bound of an object is assumed in this analysis: a
+callee reads. If the function under verification hands a callee a word
+of unknown stack contents, it can still rely on registers that a separate
+instruction check shows the callee never writes. This check requires a
+straight-line leaf ending in `bx lr` without any use of the stack pointer.
+For example, `ldr r3,[r0]`, `add r3,r1`, `str r3,[r0]` leaves `r0` and
+`r2` alone even when `r1` came from a local array at a variable index.
+Address writeback counts as a write. A register saved and restored
+through the stack still requires the original checks on incoming words.
+No bound of an object is assumed in this analysis: a
 routine that hands a callee the address of a local array, or leaves a frame
 address in world memory, keeps nothing (a caller compiled to rely on it is then
 proved, where it can be, by following the callee on both sides). What is not

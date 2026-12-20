@@ -1728,8 +1728,9 @@ fn nonsecure_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event) -> R<()
 /// is at hand, the caller: a caller analysed here is refused where a register, the flags or
 /// a word of its frame that the callee reads (`Kept::args`) holds a frame address or an
 /// arbitrary word, or where the callee reads a word of the frame the caller never stored to;
-/// and the function under verification may rely on nothing where it hands the routine such
-/// a word (`keeps_at_call`).  It is not checked of world memory as the routine finds it, nor
+/// and the function under verification may rely only on registers independently shown
+/// untouched where it hands the routine such a word (`keeps_at_call`). It is not checked
+/// of world memory as the routine finds it, nor
 /// of what the caller's own caller handed it: there it rests on the program (a pointer to an
 /// object whose lifetime ended, or to no object, is no pointer a C program may use, and the
 /// stack below the stack pointer holds no object).  No bound of an object is assumed: a
@@ -1785,6 +1786,9 @@ pub(crate) struct Kept {
     /// The registers among r0-r3 and r12 (a bit each) that every return leaves as they were
     /// at the entry.
     pub(crate) keep: u16,
+    /// Subset of `keep` proved without any assumption on the incoming
+    /// words. Used only at calls from the function under verification.
+    untouched: u16,
     /// Where a return may leave an address of the stack (see `code_keeps`, "What a callee
     /// hands back"): a bit for each of r0-r3, r12 and lr, `Kept::FLAGS`, `Kept::WORLD`.
     loose: u16,
@@ -1804,6 +1808,7 @@ impl Kept {
     /// Nothing is known of the routine: it keeps no register, and may store anywhere.
     const NOTHING: Kept = Kept {
         keep: 0,
+        untouched: 0,
         loose: !0,
         args: !0,
         writes: !0,
@@ -1837,13 +1842,49 @@ fn caller_words_changed(ctx: &mut Ctx, m: &Machine, sp0: T) -> u32 {
     out
 }
 
-/// The registers of `kept.keep` a caller may rely on at a call whose state is `m`: none
-/// where the caller hands the routine a word of unknown stack contents (`stack_garbage`), in
+/// A straight-line leaf can leave a register alone regardless of what
+/// its arguments point to (#203). Check the instruction destinations,
+/// including address writeback, independently of the symbolic run.
+/// A register saved and restored through memory is *written*, so it
+/// still needs the ordinary checks on what can alias the saved slot.
+fn untouched_leaf(image: &Image, addr: u32, mut keep: u16) -> Option<u16> {
+    use crate::thumb::{assembler::regs_of, decode::Op, decode::decode, exec::plain_op};
+
+    let size = image.func_at(addr)?.size;
+    let end = addr.checked_add(size)?;
+    // Use the same bytes as each individual instruction fetch, even
+    // when the image has overlapping segments or embedded data.
+    if u64::from(end) > image.code_span(addr)?.1 {
+        return None;
+    }
+    let mut code = image.read_const(addr, size)?;
+    let mut pc = addr;
+    while pc < end {
+        let insn = decode(code, pc, false)?;
+        if matches!(insn.op, Op::Bx { rm: 14 }) {
+            return Some(keep);
+        }
+        let (read, written) = regs_of(&insn.op)?;
+        if !plain_op(&insn.op) || read & (1 << 13) != 0 || written >> 13 != 0 {
+            return None;
+        }
+        keep &= !written;
+        code = code.get(insn.len as usize..)?;
+        pc += u32::from(insn.len);
+    }
+    None
+}
+
+/// The registers of `kept.keep` a caller may rely on at a call whose state is `m`: only
+/// `untouched` where the caller hands the routine a word of unknown stack contents, in
 /// a register or in a word of its frame the routine reads (`Kept::args`).  The analysis of
 /// the routine took what it is handed for words that are no address of its frame.
 fn keeps_at_call(ctx: &mut Ctx, image: &Image, m: &Machine, kept: Kept) -> u16 {
-    if kept.keep == 0 || kept.args >> 31 != 0 {
+    if kept.args >> 31 != 0 {
         return 0;
+    }
+    if kept.keep == kept.untouched {
+        return kept.keep;
     }
     let mut handed: Vec<T> = m.regs[..13].to_vec();
     handed.extend(m.fregs);
@@ -1857,7 +1898,7 @@ fn keeps_at_call(ctx: &mut Ctx, image: &Image, m: &Machine, kept: Kept) -> u16 {
         handed.push(ctx.mem_read(&m.mem, a, 4, &mut init));
     }
     if stack_garbage_among(ctx, m.sp0, &Loose::default(), &handed) {
-        return 0;
+        return kept.untouched;
     }
     kept.keep
 }
@@ -1897,11 +1938,12 @@ fn code_keeps_at(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, dept
     // nothing of its caller's frame.)
     let mut assumed = Kept {
         keep: 0x100f,
+        untouched: 0,
         loose: 0,
         args: 0,
         writes: 0,
     };
-    let k = loop {
+    let mut k = loop {
         let mut recursive = false;
         let kept = code_keeps_run(image, memo, addr, certify, depth, assumed, &mut recursive);
         if !recursive || kept.keep == 0 {
@@ -1911,6 +1953,7 @@ fn code_keeps_at(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, dept
         // when the run that assumed it finds no more.)
         let next = Kept {
             keep: kept.keep,
+            untouched: 0,
             loose: assumed.loose | kept.loose,
             args: assumed.args | kept.args,
             writes: assumed.writes | kept.writes,
@@ -1920,6 +1963,9 @@ fn code_keeps_at(image: &Image, memo: &KeepsMemo, addr: u32, certify: bool, dept
         }
         assumed = next;
     };
+    if depth == 0 && k.keep != 0 && k.args == 0 && k.writes == 0 {
+        k.untouched = untouched_leaf(image, addr, k.keep).unwrap_or(0);
+    }
     if std::env::var_os("CVERIF_DEBUG_KEEPS").is_some() {
         eprintln!(
             "keeps {addr:#x} depth {depth}: {:#06x} loose {:#06x} args {:#x} writes {:#x}",
@@ -2327,6 +2373,7 @@ fn code_keeps_run(
     }
     Kept {
         keep,
+        untouched: 0,
         loose: hands,
         args,
         writes,
@@ -20441,6 +20488,37 @@ mod tests {
         })
         .join()
         .expect("the checks");
+    }
+
+    #[test]
+    fn leaf_registers_independent_of_incoming_stack_words() {
+        use super::{Image, code_keeps, untouched_leaf};
+        let image = |words: &[u16]| {
+            let bytes: Vec<_> = words.iter().copied().flat_map(u16::to_le_bytes).collect();
+            Image::from_raw(&bytes, 0x1000, "00001000 T helper\n").unwrap()
+        };
+        // ldr r3,[r0]; add r3,r1; str r3,[r0]; bx lr
+        let add = image(&[0x6803, 0x440b, 0x6003, 0x4770]);
+        let kept = code_keeps(&add, &Default::default(), 0x1000, true);
+        assert_eq!(kept.keep, 0x1007);
+        assert_eq!(kept.untouched, kept.keep);
+        // stmia r2!,{r0}; subs r2,#4; bx lr. Writeback counts even
+        // when the symbolic proof sees the original value at return.
+        let update = image(&[0xc201, 0x3a04, 0x4770]);
+        let kept = code_keeps(&update, &Default::default(), 0x1000, true);
+        assert_ne!(kept.keep & 4, 0);
+        assert_eq!(kept.untouched, kept.keep & !4);
+        for words in [
+            &[0xb401, 0x600a, 0xbc01, 0x4770][..], // save r0; str r2,[r1]; restore r0
+            &[0x9800, 0x4770],                     // load from caller's frame
+            &[0x468e, 0x4770],                     // mov lr,r1
+            &[0xd000, 0x2001, 0x4770],             // conditional branch
+            &[0xbf08, 0x4770],                     // IT EQ; BXEQ LR
+            &[0xf000, 0xf800, 0x4770],             // call
+            &[0x6803],                             // no return
+        ] {
+            assert_eq!(untouched_leaf(&image(words), 0x1000, 0x100f), None, "{words:x?}");
+        }
     }
 
     /// A loop can carry a frame address in r3 back to the entry. Treating
