@@ -1060,6 +1060,110 @@ fn rustc_generic_calls_in_ordinary_arguments_preserve_word_types_and_lengths() {
 }
 
 #[test]
+fn rustc_private_generic_helpers_are_checked_only_as_actually_called() {
+    let source = include_str!("corpus/rust_private_generic.rs");
+    let parse = |src: &str| cverif::rust::parse_text("rust_private_generic.rs", src).unwrap();
+    let choose = "rust_private_generic::choose::<u32>";
+    let repeat = "rust_private_generic::repeat::<u32,4usize>";
+    rust_source::check_fixture_with_flags(
+        "rust_private_generic",
+        4,
+        &Default::default(),
+        &["-Csymbol-mangling-version=v0"],
+        |image| {
+            let program = parse(source);
+            let result = verify(&program, image, &Default::default());
+            for (name, caller) in [(choose, "pick"), (repeat, "read")] {
+                let helper = result.funcs.iter().find(|f| f.name == name).unwrap();
+                assert!(
+                    helper
+                        .given
+                        .as_ref()
+                        .is_some_and(|g| g.starts_with(&format!("as called from {caller}:")))
+                );
+                assert!(helper.modulo.iter().any(|(f, _)| f == caller));
+                assert!(helper.unconditional);
+                // Selecting the helper alone requests a standalone check.
+                let mut opts = cverif::verify::Options::default();
+                opts.only.push(name.into());
+                let alone = verify(&program, image, &opts);
+                assert_eq!(alone.funcs.len(), 1);
+                assert!(matches!(alone.funcs[0].status, Status::Mismatch(_)));
+            }
+
+            for (from, to, helper, caller) in [
+                ("repeat(27)", "repeat(28)", repeat, "read"),
+                ("if flag { x } else { y }", "if flag { y } else { x }", choose, "pick"),
+            ] {
+                let wrong = verify(&parse(&source.replace(from, to)), image, &Default::default());
+                for name in [helper, caller] {
+                    let f = wrong.funcs.iter().find(|f| f.name == name).unwrap();
+                    assert!(matches!(f.status, Status::Mismatch(_)), "{name}: {:?}", f.status);
+                    assert!(f.given.is_none());
+                }
+            }
+
+            let standalone = |src: &str, image: &Image| {
+                let r = verify(&parse(src), image, &Default::default());
+                let f = r.funcs.iter().find(|f| f.name == choose).unwrap();
+                assert!(matches!(f.status, Status::Mismatch(_)), "{src}: {:?}", f.status);
+                assert!(f.given.is_none());
+            };
+            // Even an uninstantiated template can take the helper's address or call it.
+            for other in [
+                source.replace("fn choose", "pub fn choose"),
+                source.replace("fn choose", "pub(crate) fn choose"),
+                format!("{source} fn address<U>() -> fn(u32,u32,bool)->u32 {{ choose::<u32> }}"),
+                format!("{source} fn another<U>(b: bool) -> u32 {{ choose(7, 5, b) }}"),
+                format!("{source} fn unread() -> u32 {{ missing() }}"),
+                source.replace("choose(9, 4, b)", "choose((b as u32) + 8, (b as u32) + 4, b)"),
+            ] {
+                standalone(&other, image);
+            }
+            let addr = result.funcs.iter().find(|f| f.name == choose).unwrap().addr;
+            let mut exposed = image.clone();
+            let helper = exposed
+                .symbols
+                .iter_mut()
+                .find(|s| s.addr == addr && s.name.contains("choose"))
+                .unwrap();
+            helper.global = true;
+            standalone(source, &exposed);
+            let mut alias = image.clone();
+            let mut extra = alias
+                .symbols
+                .iter()
+                .find(|s| s.addr == addr && s.name.contains("choose"))
+                .unwrap()
+                .clone();
+            extra.name = "another_entry".into();
+            alias.symbols.push(extra.clone());
+            standalone(source, &alias);
+            let mut unknown = image.clone();
+            extra.addr = addr + 2;
+            extra.size = 2;
+            unknown.symbols.push(extra);
+            standalone(source, &unknown);
+            let mut linked = image.clone();
+            linked.relocatable = false;
+            standalone(source, &linked);
+
+            // A caller that computes the answer without entering the
+            // helper cannot establish anything about that helper's body.
+            let mut folded = image.clone();
+            let read = result.funcs.iter().find(|f| f.name == "read").unwrap();
+            let code = folded.segments.iter_mut().find(|s| s.addr == read.addr).unwrap();
+            // movs r1, #27; eors r0, r1; bx lr
+            code.data[..6].copy_from_slice(&[27, 0x21, 0x48, 0x40, 0x70, 0x47]);
+            let folded = verify(&program, &folded, &Default::default());
+            let status = |name| &folded.funcs.iter().find(|f| f.name == name).unwrap().status;
+            assert_eq!(status("read"), &Status::Proved);
+            assert!(matches!(status(repeat), Status::Mismatch(_)));
+        },
+    );
+}
+
+#[test]
 fn rustc_associated_type_inference_uses_the_selected_impl() {
     let source = include_str!("corpus/rust_associated_inference.rs");
     let parse = |src: &str| cverif::rust::parse_text("rust_associated_inference.rs", src).unwrap();

@@ -111,6 +111,9 @@ pub(crate) struct Assumptions {
     pub native_enum_abi: bool,
     pub native_tagged_abi: bool,
     pub c_enum_abi: bool,
+    // A private generic definition with a single direct reference in
+    // the expanded source. Its binary may use a specialized interface.
+    pub private_generic: bool,
     pub mangled: bool,
     pub method: bool,
 }
@@ -710,6 +713,7 @@ fn signature(
 /// item (including cfg and procedural macros) preclude a verdict on that body.
 #[derive(Default)]
 struct Export<'a> {
+    private: bool,
     derives: Vec<String>,
     derived_body: Option<derive::GeneratedBody>,
     naked: bool,
@@ -982,7 +986,8 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         return Err("Rust module nesting limit".into());
     }
     while !src.t.is_empty() {
-        let export = src.attributes(module, &mut krate.name)?;
+        let mut export = src.attributes(module, &mut krate.name)?;
+        export.private = src.peek() != "pub";
         if src.t.is_empty() {
             break;
         }
@@ -1149,7 +1154,7 @@ fn functions<'a>(
                     }
                 }
             } else {
-                krate.templates.register(name, template)?;
+                krate.templates.register(name, template, export.private)?;
             }
             continue;
         }
@@ -1488,6 +1493,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             array_abi: c_abi && arrays,
             native_array_abi: !c_abi && arrays,
             native_record_abi: !c_abi && ty.params.iter().chain([&ty.ret]).any(|&t| tagged::copy_record(prog, t)),
+            private_generic: false,
             mangled,
             method,
         },
@@ -1616,6 +1622,7 @@ pub(crate) fn parse_unit(
         .filter(|(path, _)| path.ends_with(future::SUFFIX))
         .collect::<std::collections::BTreeMap<_, _>>();
     functions(prog, externs, &mut krate, &mut layouts)?;
+    krate.templates.check_private_references(&tokens);
     if krate.async_fns.keys().any(|path| krate.templates.contains(path)) {
         return Err("ambiguous generic Rust async function".into());
     }

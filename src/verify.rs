@@ -20067,6 +20067,55 @@ pub(crate) fn direct_callees(prog: &Program, fid: u32) -> BTreeSet<u32> {
     out
 }
 
+/// Only consider Rust specializations in a complete relocatable object.
+/// Every function symbol needs a source body. Keep just local entries
+/// with no aliases and ignore objects that may have assembly callers.
+fn private_rust_entries(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> HashSet<u32> {
+    if !image.relocatable
+        || !opts.asm_sources.is_empty()
+        || !prog.file_asm.is_empty()
+        || prog.funcs.iter().any(|f| f.asm.is_some() || !f.asm_blocks.is_empty())
+    {
+        return HashSet::new();
+    }
+    let starts: HashSet<_> = env
+        .func_addr
+        .iter()
+        .zip(&prog.funcs)
+        .filter_map(|(&a, f)| f.body.as_ref().and(a))
+        .collect();
+    let mut local = HashSet::new();
+    let mut seen = HashSet::new();
+    for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
+        if !starts.contains(&s.addr) {
+            return HashSet::new();
+        }
+        if seen.insert(s.addr) && !s.global {
+            local.insert(s.addr);
+        } else {
+            local.remove(&s.addr);
+        }
+    }
+    local
+}
+
+/// Rustc can specialize a private generic helper for constant arguments
+/// without renaming it. Require one known, selected direct caller. The
+/// C linkage and argument assumptions do not apply to Rust functions.
+fn private_rust_call(prog: &Program, env: &CEnv, fid: u32, todo: &[u32]) -> bool {
+    let i = fid as usize;
+    let [caller] = env.callers.callers[i].as_slice() else {
+        return false;
+    };
+    prog.rust.get(&fid).is_some_and(|r| r.private_generic)
+        && env.callers.called_directly[i]
+        && env.callers.direct_in_read[i]
+        && todo.contains(caller)
+        && prog.rust.contains_key(caller)
+        && env.func_addr[*caller as usize] != env.func_addr[i]
+        && !env.copies.values().any(|f| f == caller || *f == fid)
+}
+
 /// Functions with internal linkage that differ from their source when compared on their own.
 ///
 /// How a function is called that only the calls of its translation unit can enter is the
@@ -20096,6 +20145,7 @@ fn private_conventions(
     outs: &mut [FuncOutcome],
     only: Option<&[u32]>,
 ) {
+    let rust_entries = std::cell::LazyCell::new(|| private_rust_entries(prog, image, env, opts));
     let info = &env.callers;
     let verified = |f: u32| prog.funcs[f as usize].body.is_some() && env.func_addr[f as usize].is_some();
     // (`only`: the positions in `todo` to look at, and the only results to replace: the
@@ -20118,10 +20168,12 @@ fn private_conventions(
             _ if bounded => String::new(),
             _ => continue,
         };
-        let local = env.func_addr[fid as usize]
-            .and_then(|a| image.func_at(a))
-            .is_some_and(|s| !s.global);
-        if !local || !info.private.get(fid as usize).copied().unwrap_or(false) {
+        let Some(addr) = env.func_addr[fid as usize] else {
+            continue;
+        };
+        let local = image.func_at(addr).is_some_and(|s| !s.global);
+        let rust = local && private_rust_call(prog, env, fid, todo) && rust_entries.contains(&addr);
+        if !local || !(rust || info.private.get(fid as usize).copied().unwrap_or(false)) {
             continue;
         }
         // The callers that exist in the binary; a caller that does not (it was inlined) is
@@ -20164,7 +20216,17 @@ fn private_conventions(
         // (Whether the result is replaced may then depend on the clock: it says so.)
         let struck = again.iter().any(|o| o.1);
         let again: Vec<FuncOutcome> = again.into_iter().map(|o| o.0).collect();
-        if bounded && !again.iter().all(|o| matches!(o.report.status, Status::Proved)) {
+        // A compiler can optimize the entire call away. For a private
+        // Rust instance, require a successful replay that reached both
+        // the helper's source body and its actual machine entry.
+        let proved = again.iter().all(|o| o.report.status == Status::Proved);
+        let reached = |o: &FuncOutcome| {
+            o.bytes.contains(&addr)
+                && o.cov
+                    .iter()
+                    .any(|&p| prog.cov_info.get(p as usize).is_some_and(|&(f, _)| f == fid))
+        };
+        if (bounded || rust) && !proved || rust && !again.iter().all(reached) {
             if struck {
                 time_limited(&mut outs[i].report, true);
             }
@@ -20180,7 +20242,7 @@ fn private_conventions(
             .iter()
             .map(|&c| prog.funcs[c as usize].name.to_string())
             .collect();
-        if again.iter().all(|o| matches!(o.report.status, Status::Proved)) {
+        if proved {
             let mut modulo: Vec<(String, String)> = Vec::new();
             let mut call_align: Vec<(String, u32)> = Vec::new();
             let mut widen_non_snan = true;

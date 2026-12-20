@@ -960,6 +960,16 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   `no_mangle` alone does not specify a C ABI. If rustc removes unused
   arguments from a private function, checking its standalone symbol
   against the full source signature can report a mismatch.
+- Rustc can specialize a private generic helper for a constant passed by
+  its only caller. In a relocatable object with source for every function,
+  cverif can retry a standalone mismatch by following that call in both
+  source and machine code. A result marked `as called from read` covers
+  the helper in that caller only. Both bodies must be reached and the
+  caller must be proved. This requires one direct reference in the expanded
+  crate, a local symbol with no aliases and an ordinary free function as
+  the caller. Public helpers, address-taken helpers, unread functions and
+  assembly can prevent the retry. Selecting the helper alone with `--only`
+  retains the standalone check.
 - For native functions and methods with `#[track_caller]`, cverif assumes
   rustc passes the caller location in an extra word after the declared
   arguments. Its value remains unconstrained. Implementations inherit the

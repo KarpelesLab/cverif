@@ -26,6 +26,7 @@ pub(super) struct Template<'a> {
     pub module: String,
     pub loc: Loc,
     abi: Abi,
+    private_name: Option<&'a str>,
     params: Vec<Param<'a>>,
 }
 
@@ -165,18 +166,53 @@ impl<'a> Template<'a> {
             module: module.to_owned(),
             loc,
             abi,
+            private_name: None,
             params,
         })
     }
 }
 
 impl<'a> Templates<'a> {
-    pub fn register(&mut self, name: &str, def: Template<'a>) -> Result<()> {
+    pub fn register(&mut self, name: &'a str, mut def: Template<'a>, private: bool) -> Result<()> {
         let path = modules::join(&def.module, name);
+        def.private_name = (private && def.abi == Abi::Native).then_some(name);
         if self.by_path.insert(path, def).is_some() {
             return Err(format!("ambiguous generic Rust function '{name}'"));
         }
         Ok(())
+    }
+
+    // Bodies of generic functions need not have been instantiated. The
+    // lowered call graph alone cannot exclude an escape or a second caller
+    // in one of them. Require just the declaration and one reference in
+    // the entire expanded crate. A use alias is not a direct reference.
+    pub fn check_private_references(&mut self, files: &[Vec<Token<'_>>]) {
+        let mut counts: HashMap<&str, usize> = self
+            .by_path
+            .values()
+            .filter_map(|def| Some((def.private_name?, 0)))
+            .collect();
+        if counts.is_empty() {
+            return;
+        }
+        for file in files {
+            for (i, token) in file.iter().enumerate() {
+                let name = token.text.trim_start_matches("r#");
+                let Some(count) = counts.get_mut(name) else { continue };
+                let next = file.get(i + 1).map(|t| t.text);
+                if (i > 0 && file[i - 1].text == "fn")
+                    || next == Some("(")
+                    || next == Some("::") && file.get(i + 2).is_some_and(|t| t.text == "<")
+                {
+                    *count += 1;
+                } else {
+                    counts.remove(name);
+                }
+            }
+        }
+        for def in self.by_path.values_mut() {
+            def.private_name = def.private_name.filter(|name| counts.get(name) == Some(&2));
+        }
     }
 
     pub fn contains(&self, path: &str) -> bool {
@@ -1070,6 +1106,13 @@ impl<'a> Parser<'_, 'a> {
     ) -> Result<Expr> {
         let calls = self.generics.as_ref().ok_or("generic call in a const expression")?;
         let def = &calls.templates.by_path[path];
+        let private = def.private_name.is_some()
+            && calls
+                .templates
+                .signatures
+                .get(&calls.caller)
+                .is_some_and(|s| s.free_path.is_some())
+            && self.control.closure.is_none();
         let expected = expected.filter(|e| e.spelling.is_some());
         let (args, values) = self.generic_arguments(def, c, depth, expected)?;
         let id = self.generics.as_mut().unwrap().specialize(self.prog, path, args)?;
@@ -1080,6 +1123,12 @@ impl<'a> Parser<'_, 'a> {
         let mut resolved = Vec::new();
         for (value, ty) in values.into_iter().zip(&ft.params) {
             resolved.push(self.resolve(value, *ty)?);
+        }
+        // A single lexical reference in another template could be
+        // instantiated by several callers. Only accept ordinary free
+        // functions passing at least one constant directly.
+        if private && resolved.iter().any(|v| matches!(v.kind, EK::Const(_))) {
+            self.prog.rust.get_mut(&id).unwrap().private_generic = true;
         }
         Ok(self.call(loc, id, ft, resolved))
     }
