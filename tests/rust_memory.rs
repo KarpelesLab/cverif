@@ -82,6 +82,14 @@ fn thumb_fixture_target(file: &str, target: &str, check: impl FnMut(&str, &str, 
 }
 
 fn thumb_levels(file: &str, target: &str, levels: &[&str], mut check: impl FnMut(&str, &str, &Image, &Report)) {
+    thumb_objects(file, target, levels, |level, src, _, image, report| {
+        check(level, src, image, report)
+    });
+}
+
+// Linking must use the same object we verified, including its unique
+// name and optimization level, before it is overwritten or removed.
+fn thumb_objects(file: &str, target: &str, levels: &[&str], mut check: impl FnMut(&str, &str, &Path, &Image, &Report)) {
     if !thumb_installed(target) {
         return;
     }
@@ -100,7 +108,7 @@ fn thumb_levels(file: &str, target: &str, levels: &[&str], mut check: impl FnMut
         compile_thumb_object(target, level, &source, &path);
         let image = Image::from_elf(&std::fs::read(&path).unwrap()).unwrap();
         let r = verify(&p, &image, &Options::default());
-        check(level, &src, &image, &r);
+        check(level, &src, &path, &image, &r);
     }
     std::fs::remove_file(path).unwrap();
 }
@@ -3344,29 +3352,33 @@ mod minilib;
 mod toolchain;
 
 fn thumb_memory_helpers(file: &str, names: &[&str], mut test: impl FnMut(&str, &str, &Image, &Report)) {
-    thumb_fixture(file, |level, src, _, report| {
-        for &name in names {
-            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
-            assert!(
-                matches!(&f.status, Status::Unsupported(why) if why.contains("mem")),
-                "{level}: {f:?}"
-            );
-        }
-        if let Some(why) = toolchain::arm_link_missing() {
-            eprintln!("skipping linked Rust memory test: {why}");
-            return;
-        }
-        let obj = Path::new(env!("CARGO_TARGET_TMPDIR")).join(file).with_extension("o");
-        let image = Image::from_elf(&minilib::read(&obj)).unwrap();
-        let r = memory_report(src, &image);
-        for f in &r.funcs {
-            assert_eq!(f.status, Status::Proved, "{level}: {f:?}");
-        }
-        for &name in names {
-            assert!(r.funcs.iter().any(|f| f.name == name));
-        }
-        test(level, src, &image, &r);
-    });
+    thumb_objects(
+        file,
+        "thumbv7em-none-eabi",
+        &["2", "s"],
+        |level, src, obj, _, report| {
+            for &name in names {
+                let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+                assert!(
+                    matches!(&f.status, Status::Unsupported(why) if why.contains("mem")),
+                    "{level}: {f:?}"
+                );
+            }
+            if let Some(why) = toolchain::arm_link_missing() {
+                eprintln!("skipping linked Rust memory test: {why}");
+                return;
+            }
+            let image = Image::from_elf(&minilib::read(obj)).unwrap();
+            let r = memory_report(src, &image);
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{level}: {f:?}");
+            }
+            for &name in names {
+                assert!(r.funcs.iter().any(|f| f.name == name));
+            }
+            test(level, src, &image, &r);
+        },
+    );
 }
 
 fn memory_report(src: &str, image: &Image) -> Report {
@@ -3506,14 +3518,13 @@ fn thumb_zipped_copies_compare_the_shorter_length_and_byte_order() {
         eprintln!("skipping linked Rust zip test: {why}");
         return;
     }
-    thumb_fixture("rust_zip_copy.rs", |level, src, _, report| {
+    let check_object = |level: &str, src: &str, obj: &Path, _: &Image, report: &Report| {
         let names = ["decode", "encode", "words"];
         for name in names {
             let f = report.funcs.iter().find(|f| f.name == name).unwrap();
             assert_ne!(f.status, Status::Proved, "{level}: {f:?}");
         }
-        let obj = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust_zip_copy.o");
-        let image = Image::from_elf(&minilib::read(&obj)).unwrap();
+        let image = Image::from_elf(&minilib::read(obj)).unwrap();
         let check = |source: &str| {
             let prog = cverif::rust::parse_text("zip.rs", source).unwrap();
             verify(&prog, &image, &Options::default())
@@ -3557,7 +3568,8 @@ fn thumb_zipped_copies_compare_the_shorter_length_and_byte_order() {
             let f = r.funcs.iter().find(|f| f.name == "decode").unwrap();
             assert_ne!(f.status, Status::Proved, "{level}: {after} {f:?}");
         }
-    });
+    };
+    thumb_objects("rust_zip_copy.rs", "thumbv7em-none-eabi", &["2", "s"], check_object);
 }
 
 #[test]
