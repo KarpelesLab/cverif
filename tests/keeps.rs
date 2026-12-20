@@ -548,6 +548,86 @@ fn a_recursive_clobber_invalidates_the_caller_even_when_the_callee_proves() {
     }
 }
 
+/// #203. GCC 16 at -Os on Cortex-M3 passes a byte of a local array in r1,
+/// keeps the next pointer in r2 across both calls and reuses r0 for the
+/// second. Use the linked halfwords to pin that register allocation.
+fn local_byte(add: [u16; 4], n: u16) -> Report {
+    let src = format!(
+        r#"
+        extern void fill(unsigned char *);
+        __attribute__((noinline, noclone)) void add(unsigned *p, unsigned v) {{ *p += v; }}
+        void process(unsigned *p) {{
+            unsigned char v[8];
+            fill(v);
+            for (unsigned i = 0; i < {n}; ++i) {{
+                if (p[i] & 1) add(p + i, v[i]);
+                if (p[i] & 2) add(p + i, v[i]);
+                p[i] += 5;
+            }}
+        }}
+    "#
+    );
+    let end = 0x0500 | (4 * n);
+    let process = [
+        0xb537, 0x4604, 0x4668, // push {r0-r2,r4,r5,lr}, mov r4,r0, mov r0,sp
+        0xf000, 0xf81f, // bl fill
+        0x4622, 0x466c, 0xf102, end, // mov r2,r4, mov r4,sp, add r5,r2,#(4*n)
+        0x4610, 0x6803, 0x3204, // loop: mov r0,r2, ldr r3,[r0], adds r2,#4
+        0x07d9, 0xd502, // lsls r1,r3,#31, bpl second
+        0x7821, 0xf7ff, 0xffeb, // ldrb r1,[r4], bl add
+        0xf852, 0x3c04, 0x079b, 0xd502, // second: ldr r3,[r2,#-4], lsls r3,r3,#30, bpl update
+        0x7821, 0xf7ff, 0xffe4, // ldrb r1,[r4], bl add
+        0xf852, 0x3c04, 0x42aa, // update: ldr r3,[r2,#-4], cmp r2,r5
+        0xf103, 0x0305, 0xf842, 0x3c04, // add r3,r3,#5, str r3,[r2,#-4]
+        0xf104, 0x0401, 0xd1e6, // add r4,r4,#1, bne loop
+        0xb003, 0xbd30, // add sp,#12, pop {r4,r5,pc}
+    ];
+    let code: Vec<u8> = add.iter().chain(&process).flat_map(|w| w.to_le_bytes()).collect();
+    let mut image = Image::from_raw(&code, 0x10000, "00010000 T add\n00010008 T process\n").unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
+    image.externals.insert(0x10050, "fill".into());
+    let mut read = cverif::c::Options::for_image(&image);
+    read.hosted = Some(false);
+    let prog = cverif::c::parse_text("loop.c", &src, &read).unwrap();
+    let mut opts = Options::default();
+    opts.jobs = 1;
+    opts.work_limit = 100_000;
+    verify(&prog, &image, &opts)
+}
+
+const ADD: [u16; 4] = [0x6803, 0x440b, 0x6003, 0x4770]; // ldr r3,[r0], add r3,r1, str r3,[r0], bx lr
+
+#[test]
+fn a_loop_passing_a_local_byte_at_a_symbolic_offset_keeps_both_pointers() {
+    let r = local_byte(ADD, 8);
+    for name in ["add", "process"] {
+        assert_eq!(*status(&r, name), Status::Proved, "{}", describe(&r));
+    }
+    let caller = r.funcs.iter().find(|f| f.name == "process").unwrap();
+    assert_eq!(caller.paths, 9);
+    assert!(
+        caller.modulo.iter().any(|(name, _)| name == "add"),
+        "{:?}",
+        caller.modulo
+    );
+}
+
+#[test]
+fn a_local_byte_does_not_hide_a_clobber_in_the_callee() {
+    // One iteration suffices to exhibit both differences without exploring
+    // all the call sequences of eight iterations after induction fails.
+    let r = local_byte(ADD, 1);
+    assert_eq!(*status(&r, "process"), Status::Proved, "{}", describe(&r));
+    for add in [
+        [0x6803, 0x440b, 0xc008, 0x4770], // stmia r0!,{r3} advances r0 after the store
+        [0x6802, 0x440a, 0x6002, 0x4770], // use r2 in place of r3
+    ] {
+        let r = local_byte(add, 1);
+        assert_eq!(*status(&r, "add"), Status::Proved, "{}", describe(&r));
+        assert!(matches!(status(&r, "process"), Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
 /// A callee that saves r0 on the stack, pushes and pops inside its loop, and restores r0
 /// from the slot it pushed at its entry: GCC, which takes r0 as an input of the assembly
 /// statement only, keeps `product`'s address there across the call (issue #194, micro-ecc's
