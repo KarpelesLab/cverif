@@ -13403,24 +13403,39 @@ impl<'a> CExec<'a> {
             return;
         }
         let null = ctx.tm.as_const(y) == Some(0);
-        let found: Vec<T> = (self.forward.iter())
-            .filter(|f| f.1 == x && (null || f.0 == y))
-            .map(|f| f.0)
-            .collect();
-        for from in found {
-            let ok = ctx.tm.ule(from, x);
-            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
-                ctx.ub.push(ok);
+        // Follow a null test through *all* the steps taken on this path.
+        // For &p->data + n, equality with null implies &p->data was null,
+        // which the nonzero member offset rules out (#223). Increments
+        // followed by decrements may lead back to the same term.
+        let mut pending = vec![x];
+        let mut i = 0;
+        while i < pending.len() {
+            let ptr = pending[i];
+            i += 1;
+            for &(from, to) in &self.forward {
+                if to != ptr || (!null && from != y) {
+                    continue;
+                }
+                let ok = ctx.tm.ule(from, ptr);
+                if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                    ctx.ub.push(ok);
+                }
             }
-        }
-        if null {
-            let found: Vec<T> = (self.steps.iter()).filter(|f| f.1 == x).map(|f| f.0).collect();
-            for from in found {
+            if !null {
+                break;
+            }
+            for &(from, to) in &self.steps {
+                if to != ptr {
+                    continue;
+                }
                 let a = ctx.tm.eq(from, y);
-                let b = ctx.tm.eq(x, y);
+                let b = ctx.tm.eq(ptr, y);
                 let ok = ctx.tm.eq(a, b);
                 if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
                     ctx.ub.push(ok);
+                }
+                if !pending.contains(&from) {
+                    pending.push(from);
                 }
             }
         }

@@ -1831,6 +1831,7 @@ fn null_test_after_a_constant_step() {
         "new_msg",
         "new_msg_not",
         "member_addr",
+        "member_step",
         "above_base",
         "plain",
         "step_zero",

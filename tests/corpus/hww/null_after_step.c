@@ -90,6 +90,12 @@ struct str *step_back(const char *msg) {
   return o;
 }
 
+/* A variable step from the address of a member, as in #223. */
+int member_step(struct str *p, unsigned n) {
+  const char *data = (const char *)&p->data;
+  return &data[n] == NULL;
+}
+
 struct str *var_step(const char *msg, unsigned n) {
   struct str *o = (struct str *)(emg_buf + n);
 #if MUTANT != 3
