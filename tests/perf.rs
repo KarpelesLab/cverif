@@ -329,6 +329,42 @@ fn check_fills(code: &[u16], body: &str, opts: &Options) -> cverif::verify::Func
 }
 
 #[test]
+fn packed_byte_fills_preserve_overlap_and_order() {
+    let body = "for (unsigned i=0; i<256; ++i) p[i]=1;
+                for (unsigned i=0; i<256; ++i) q[i]=2;";
+    let mut opts = budgeted(1);
+    opts.work_limit = 145_000;
+    opts.certify = true;
+    let f = check_fills(TWO_FILLS, body, &opts);
+    assert_eq!(f.status, Status::Proved);
+    assert!(f.work < 10_000, "used {} work", f.work);
+
+    // GCC unrolls the same fills at 12 bytes. Swapping the loops
+    // changes the result only where their destinations overlap.
+    let short = [
+        0xf04f, 0x3201, 0xf04f, 0x3302, 0x6002, 0x6042, 0x6082, 0x600b, 0x604b, 0x608b, 0x4770,
+    ];
+    let body = body.replace("256", "12");
+    assert_eq!(check_fills(&short, &body, &opts).status, Status::Proved);
+    for wrong in [
+        body.lines().rev().collect::<String>(),
+        body.replace("q[i]=2", "q[i]=i==11 ? 3 : 2"),
+        body.replace("p[i]", "p[i+1]"),
+        body.replace("i<12; ++i) q", "i<11; ++i) q"),
+    ] {
+        let f = check_fills(&short, &wrong, &opts);
+        assert!(matches!(f.status, Status::Mismatch(_)), "{wrong}: {f:?}");
+    }
+    // The bytes of a wider store need not be identical. Load a
+    // literal, store it at p and return.
+    let word = [0x4901, 0x6001, 0x4770, 0xbf00, 0x0201, 0x0403];
+    let bytes = "p[0]=1; p[1]=2; p[2]=3; p[3]=4;";
+    assert_eq!(check_fills(&word, bytes, &opts).status, Status::Proved);
+    let f = check_fills(&word, "p[0]=4; p[1]=3; p[2]=2; p[3]=1;", &opts);
+    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+}
+
+#[test]
 fn work_limit_during_memory_comparison() {
     // Reverse the second traversal so an ordered comparison cannot
     // settle the question. Reading the first region back through the
@@ -344,6 +380,21 @@ fn work_limit_during_memory_comparison() {
     );
     assert_eq!(f.paths, 0);
     assert!(f.work < 40_000, "used {} work", f.work);
+
+    // With 1024 bytes even a single read through the second fill
+    // can exceed the remaining budget. Stop partway through it.
+    let mut code = TWO_FILLS.to_vec();
+    code[3] = 0x6380; // add.w r3, r0, #1024
+    code[11] = 0x6380; // add.w r3, r1, #1024
+    let body = body.replace("256", "1024").replace("255-i", "1023-i");
+    opts.work_limit = 24_000;
+    let f = check_fills(&code, &body, &opts);
+    assert!(
+        matches!(&f.status, Status::Bounded(s) if s.starts_with("work limit")),
+        "{f:?}"
+    );
+    assert_eq!(f.paths, 0);
+    assert!(f.work < 25_000, "used {} work", f.work);
 }
 
 /// A function that cannot be finished stops at the work limit, not at the clock, and

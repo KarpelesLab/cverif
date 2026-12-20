@@ -3541,12 +3541,45 @@ fn compare_world(
     compare_world_besides(ctx, job, c_log, c_epoch, exposed, m, (&[], &mut None), what, eq)
 }
 
+/// A compiler can pack a run of byte stores into wider stores. Compare
+/// each little-endian byte in order, including its address. This also
+/// checks which store wins where two runs overlap. A failed match says
+/// nothing about the final memory, which is then checked as usual.
+fn same_packed_bytes(ctx: &mut Ctx, bytes: &[Write], packed: &[Write]) -> R<bool> {
+    let mut bytes = bytes.iter();
+    for w in packed {
+        ctx.check_deadline()?;
+        if w.guard.is_some() || w.havoc.is_some() || !(1..=8).contains(&w.size) || ctx.tm.width(w.val) != w.size * 8 {
+            return Ok(false);
+        }
+        for i in 0..w.size {
+            let Some(b) = bytes.next() else { return Ok(false) };
+            if b.size != 1
+                || b.guard.is_some()
+                || b.havoc.is_some()
+                || ctx.tm.width(b.addr) != ctx.tm.width(w.addr)
+                || ctx.tm.const_diff_by_forms(b.addr, w.addr) != Ok(Some(u64::from(i)))
+                || ctx.tm.extract(w.val, i * 8, 8) != b.val
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(bytes.next().is_none())
+}
+
 /// A sufficient test before reading every cell back through both logs. If
 /// the stores agree in order, every written byte has the same last writer
 /// even when several symbolic addresses overlap. The usual comparison
 /// handles different store orders, widths and inconclusive equalities.
 fn same_stores(ctx: &mut Ctx, source: &[Write], binary: &[Write]) -> R<bool> {
-    if source.len() != binary.len() || source.len() < 2 {
+    if source.len() > binary.len() {
+        return same_packed_bytes(ctx, source, binary);
+    }
+    if source.len() < binary.len() {
+        return same_packed_bytes(ctx, binary, source);
+    }
+    if source.len() < 2 {
         return Ok(false);
     }
     // Fixed offsets into a single object are cheap to read back. Avoid
@@ -3661,10 +3694,10 @@ fn compare_world_besides(
         ctx.alias_split_indexed(&m.mem.world, &m_idx, addr, size)?;
         let env = job.env;
         let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, c_epoch);
-        let cv = ctx.read_world_indexed(c_log, &c_idx, addr, size, &mut c_init);
+        let cv = ctx.read_world_indexed(c_log, &c_idx, addr, size, &mut c_init)?;
         ctx.check_deadline()?;
         let mut b_init = image_init(job.image, m.mem.epoch, None);
-        let bv = ctx.read_world_indexed(&m.mem.world, &m_idx, addr, size, &mut b_init);
+        let bv = ctx.read_world_indexed(&m.mem.world, &m_idx, addr, size, &mut b_init)?;
         ctx.check_deadline()?;
         if size == 4 && cv != bv && same_literal(ctx, job, cv, bv) {
             continue;
@@ -3758,6 +3791,8 @@ fn hang_world(ctx: &mut Ctx, job: &Job, ev: &Event, m: &Machine) -> R<()> {
     let entries: Vec<(T, u8, bool)> = (ev.writes.iter().map(|w| (w.addr, w.size, true)))
         .chain(m.mem.world.iter().map(|w| (w.addr, w.size, false)))
         .collect();
+    let c_idx = LogIndex::new(&ctx.tm, &ev.writes);
+    let m_idx = LogIndex::new(&ctx.tm, &m.mem.world);
     for (addr, size, source) in entries {
         ctx.check_deadline()?;
         if !seen.insert((addr, size)) || ctx.region(addr).is_some() {
@@ -3765,10 +3800,10 @@ fn hang_world(ctx: &mut Ctx, job: &Job, ev: &Event, m: &Machine) -> R<()> {
         }
         let (env, epoch) = (job.env, ev.epoch);
         let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
-        let cv = ctx.read_world(&ev.writes, addr, size, &mut c_init);
+        let cv = ctx.read_world_indexed(&ev.writes, &c_idx, addr, size, &mut c_init)?;
         ctx.check_deadline()?;
         let mut b_init = image_init(job.image, m.mem.epoch, None);
-        let bv = ctx.read_world(&m.mem.world, addr, size, &mut b_init);
+        let bv = ctx.read_world_indexed(&m.mem.world, &m_idx, addr, size, &mut b_init)?;
         ctx.check_deadline()?;
         if cv == bv || (size == 4 && same_literal(ctx, job, cv, bv)) {
             continue;

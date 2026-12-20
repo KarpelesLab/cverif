@@ -3881,9 +3881,9 @@ impl Ctx {
         addr: T,
         size: u8,
         init: &mut dyn FnMut(&mut Ctx, T, u8) -> T,
-    ) -> T {
+    ) -> R<T> {
         let n = self.log_start(idx, addr, size).unwrap_or(log.len());
-        self.read_log(log, n, addr, size, init)
+        self.read_log_inner::<true>(log, n, addr, size, init)
     }
 
     /// `alias_split` of `log`, with an index of it (`LogIndex::new(log)`): nothing to do,
@@ -3920,11 +3920,30 @@ impl Ctx {
         size: u8,
         init: &mut dyn FnMut(&mut Ctx, T, u8) -> T,
     ) -> T {
+        self.read_log_inner::<false>(log, n, addr, size, init)
+            .expect("an ordinary read cannot be interrupted")
+    }
+
+    /// Comparing memory can read through the whole log for a single
+    /// byte, asking the prover about each possibly overlapping store.
+    /// Stop those reads within the log. Never supply a partial value.
+    /// Ordinary expression reads retain their infallible interface.
+    fn read_log_inner<const CHECK: bool>(
+        &mut self,
+        log: &[Write],
+        n: usize,
+        addr: T,
+        size: u8,
+        init: &mut dyn FnMut(&mut Ctx, T, u8) -> T,
+    ) -> R<T> {
         let mut slow_at = None;
         // (The entry at `slow_at` is a store whose relation to the read is unknown, rather
         // than one that partly overlaps it at a known offset, or a havocked range.)
         let mut unplaced = false;
         for i in (0..n).rev() {
+            if CHECK && i % 8 == 0 {
+                self.check_deadline()?;
+            }
             self.log_scans += 1;
             let e = &log[i];
             if let Some(h) = e.havoc {
@@ -3941,7 +3960,7 @@ impl Ctx {
                 let off = self.tm.sub(addr, base);
                 let ca = self.tm.add(h.canon, off);
                 if self.implied(inside) {
-                    return self.tm.load(h.mem, ca, size);
+                    return Ok(self.tm.load(h.mem, ca, size));
                 }
                 if size > 1 {
                     // Straddles the boundary, or cannot be placed: byte by byte.
@@ -3949,8 +3968,8 @@ impl Ctx {
                     break;
                 }
                 let fresh = self.tm.load(h.mem, ca, 1);
-                let rest = self.read_log(log, i, addr, 1, init);
-                return self.tm.ite(inside, fresh, rest);
+                let rest = self.read_log_inner::<CHECK>(log, i, addr, 1, init)?;
+                return Ok(self.tm.ite(inside, fresh, rest));
             }
             // A store that can only have landed in another object.
             if let Some((gbase, gsize)) = e.guard
@@ -3978,12 +3997,12 @@ impl Ctx {
                         continue;
                     }
                     if d >= 0 && d + size as i64 <= e.size as i64 {
-                        return self.tm.extract(e.val, d as u8 * 8, size * 8);
+                        return Ok(self.tm.extract(e.val, d as u8 * 8, size * 8));
                     }
                     // Part of the read, at a known offset: those bytes from the store, the
                     // others from the older entries, read once for the whole access.
                     let (ev, esize) = (e.val, e.size as i64);
-                    let rest = self.read_log(log, i, addr, size, init);
+                    let rest = self.read_log_inner::<CHECK>(log, i, addr, size, init)?;
                     // (Taken a run of bytes at a time, from the store or from the older
                     // entries: the pieces are words where the accesses are, which is what
                     // the normal forms of terms built in words meet.)
@@ -4006,11 +4025,11 @@ impl Ctx {
                         });
                         k += n;
                     }
-                    return acc.expect("a partial overlap is more than one byte");
+                    return Ok(acc.expect("a partial overlap is more than one byte"));
                 }
                 None => {
                     match self.layout((addr, size as u32), (e.addr, e.size as u32)) {
-                        crate::ranges::Overlap::Same if e.size == size => return e.val,
+                        crate::ranges::Overlap::Same if e.size == size => return Ok(e.val),
                         crate::ranges::Overlap::Apart => continue,
                         _ => {}
                     }
@@ -4022,7 +4041,7 @@ impl Ctx {
                     if e.size == size {
                         let same = self.tm.eq(addr, e.addr);
                         if self.implied_briefly(same) {
-                            return e.val;
+                            return Ok(e.val);
                         }
                     }
                     // (Not asked again of a pair of accesses the path condition has twice
@@ -4049,8 +4068,8 @@ impl Ctx {
                         let aligned = self.tm.eq(low, zero);
                         if (self.aligned(addr, size) && self.aligned(ea, size)) || self.implied(aligned) {
                             let same = self.tm.eq(addr, ea);
-                            let rest = self.read_log(log, i, addr, size, init);
-                            return self.tm.ite(same, ev, rest);
+                            let rest = self.read_log_inner::<CHECK>(log, i, addr, size, init)?;
+                            return Ok(self.tm.ite(same, ev, rest));
                         }
                     }
                     slow_at = Some(i);
@@ -4060,7 +4079,7 @@ impl Ctx {
             }
         }
         let Some(i) = slow_at else {
-            return init(self, addr, size);
+            return Ok(init(self, addr, size));
         };
         if size > 1 && unplaced {
             // A store whose place relative to the read is unknown: each byte read is the
@@ -4076,7 +4095,7 @@ impl Ctx {
                 }
                 None => e,
             };
-            let rest = self.read_log(log, i, addr, size, init);
+            let rest = self.read_log_inner::<CHECK>(log, i, addr, size, init)?;
             let mut acc: Option<T> = None;
             for k in 0..size {
                 let a = self.tm.add_const(addr, k as u64);
@@ -4087,20 +4106,20 @@ impl Ctx {
                     Some(lo) => self.tm.concat(b, lo),
                 });
             }
-            return acc.expect("size > 1");
+            return Ok(acc.expect("size > 1"));
         }
         if size > 1 {
             // Assemble from single bytes.
             let mut acc: Option<T> = None;
             for k in 0..size {
                 let a = self.tm.add_const(addr, k as u64);
-                let b = self.read_log(log, i + 1, a, 1, init);
+                let b = self.read_log_inner::<CHECK>(log, i + 1, a, 1, init)?;
                 acc = Some(match acc {
                     None => b,
                     Some(lo) => self.tm.concat(b, lo),
                 });
             }
-            return acc.unwrap();
+            return Ok(acc.unwrap());
         }
         // One byte against an entry whose relation is unknown.
         let e = &log[i];
@@ -4134,7 +4153,7 @@ impl Ctx {
             let (mut acc, top) = if self.implied(inside) {
                 (byte(&mut self.tm, esize - 1), esize - 1)
             } else {
-                (self.read_log(log, i, addr, 1, init), esize)
+                (self.read_log_inner::<CHECK>(log, i, addr, 1, init)?, esize)
             };
             for j in (0..top).rev() {
                 let k = self.tm.konst(w, j);
@@ -4142,7 +4161,7 @@ impl Ctx {
                 let b = byte(&mut self.tm, j);
                 acc = self.tm.ite(at, b, acc);
             }
-            return acc;
+            return Ok(acc);
         }
         let sel = if e.size == 1 {
             e.val
@@ -4162,10 +4181,10 @@ impl Ctx {
             sel
         };
         if self.implied(inside) {
-            return sel;
+            return Ok(sel);
         }
-        let rest = self.read_log(log, i, addr, 1, init);
-        self.tm.ite(inside, sel, rest)
+        let rest = self.read_log_inner::<CHECK>(log, i, addr, 1, init)?;
+        Ok(self.tm.ite(inside, sel, rest))
     }
 
     /// The byte at `a` after the store `e` (a plain store whose place relative to `a` is not
