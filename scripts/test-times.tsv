@@ -861,6 +861,7 @@ library	guarded_divisions	94.8
 library	libgcc_64bit_division_has_one_verdict_per_code	694.5
 library	library_routines_have_verdicts_of_their_own	25.6
 library	linker_boundary_at_byte_object	0.2
+library	library_work_limit_is_separate_from_caller_budget	42.0
 library	linker_stubs_are_calls_to_their_targets	0.5
 library	loops_the_binary_makes_library_calls_of	7.7
 library	memory_contract_fallback_honors_deadline	0.3

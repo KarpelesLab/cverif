@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 891;
+const FORMAT: u32 = 892;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -584,7 +584,7 @@ fn tool(opts: &Options) -> std::io::Result<Digest> {
         &opts.limits,
         opts.time_limit,
         &opts.mmio,
-        opts.work_limit,
+        (opts.work_limit, opts.library_work_limit),
         opts.max_terms,
         opts.check_solver,
         opts.modular,

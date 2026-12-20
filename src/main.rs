@@ -173,6 +173,9 @@ OPTIONS:
                            the callee is marked constant time
     --work-limit <UNITS>   Effort budget per function, in terms built plus thousands of
                            solver propagations: same result on any machine (default 500000)
+    --library-work-limit <UNITS>
+                           Override the work budget for each library contract attempt,
+                           without changing the budgets of its callers
     --timeout <SECS>       Stop everything after this long; unfinished functions are BOUNDED
     --certify              Check every UNSAT answer of the SAT solver with an independent proof
                            checker (LRAT-style clausal proofs); a function whose proof fails to
@@ -568,6 +571,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.opts.caller_frames.push((name.to_string(), n));
             }
             "--work-limit" => a.opts.work_limit = num(it.next(), "--work-limit")?,
+            "--library-work-limit" => a.opts.library_work_limit = Some(num(it.next(), "--library-work-limit")?),
             "--certify" => a.opts.certify = true,
             "--cache" => a.opts.cache = Some(it.next().ok_or("--cache needs a directory")?.into()),
             "--timeout" => {

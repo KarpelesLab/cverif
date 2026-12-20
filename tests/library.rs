@@ -2978,3 +2978,29 @@ fn math_stub_keeps_its_library_dependency() {
         }
     }
 }
+
+/// A bounded memcpy can leave many callers inconclusive. Give just the
+/// library a larger budget and require the proof behind the wrapper (#213).
+#[test]
+fn library_work_limit_is_separate_from_caller_budget() {
+    let Some(elf) = memory_contracts_image(false) else {
+        return;
+    };
+    let mut opts = Options::default();
+    opts.only = vec!["copy".into(), "leaf".into()];
+    opts.jobs = 2;
+    opts.work_limit = 30_000;
+    for (work, proved) in [(1, false), (600_000, true)] {
+        opts.library_work_limit = Some(work);
+        let r = check_with_options(&elf, "ct_contracts.c", &[], &opts);
+        let d = describe(&r);
+        assert!(func(&r, "leaf").unconditional, "{d}");
+        assert_eq!(func(&r, "copy").unconditional, proved, "{d}");
+        if proved {
+            assert_eq!(rests_on(&r, "copy", "memcpy"), "PROVED", "{d}");
+        } else {
+            assert!(matches!(func(&r, "memcpy").status, Status::Bounded(_)), "{d}");
+            assert!(matches!(func(&r, "copy").status, Status::Inconclusive(_)), "{d}");
+        }
+    }
+}

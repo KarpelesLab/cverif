@@ -57,6 +57,9 @@ pub struct Options {
     /// thousand solver propagations.  Unlike `time_limit` it gives the same result on a
     /// fast and on a slow machine; `time_limit` remains as a safety net.
     pub work_limit: u64,
+    /// Optional work budget per library contract attempt, including comparisons
+    /// with a reference body. None keeps the routine-specific defaults.
+    pub library_work_limit: Option<u64>,
     /// Cap on the terms per function (memory guard), in units of a term node (a sum counts
     /// one more per operand): held at every term built, a function that reaches it is
     /// `BOUNDED` with `memory limit` (see `term::Terms::set_weight_cap`).  It counts what is
@@ -437,6 +440,7 @@ impl Default for Options {
             time_limit: Duration::from_secs(300),
             jobs: 0,
             work_limit: 500_000,
+            library_work_limit: None,
             max_terms: 20_000_000,
             dump: 0,
             deadline: None,
@@ -16974,6 +16978,7 @@ fn library_routine(
         };
         let contracts = qualify::contracts_at(image, known.addr, None);
         let contracts = if contracts.contains(&c) { contracts } else { vec![c] };
+        let work = opts.library_work_limit.unwrap_or(work);
         let status = match qualified(image, known.addr, &contracts, work, deadline, kept) {
             Ok(()) => Status::Proved,
             Err(why) if why.contains("time limit") => Status::Bounded(why),
@@ -17029,9 +17034,14 @@ fn library_routine(
         Vec::new()
     };
     let divides = contracts.iter().any(|c| matches!(c, qualify::Contract::Divide { .. }));
+    // With an explicit library budget, try the specialized proof first
+    // for block routines. Otherwise the reference byte loop can spend
+    // the entire shared time limit on a word-copy implementation (#213).
+    let blocks = opts.library_work_limit.is_some() && contracts.iter().any(|&c| !qualify::block_args(c).is_empty());
     let mut unproved = None;
-    if divides && opts.ct_spec.is_none() {
-        let why = qualified(image, known.addr, &contracts, DIVIDE_WORK, deadline, kept).err();
+    if (divides || blocks) && opts.ct_spec.is_none() {
+        let work = opts.library_work_limit.unwrap_or(DIVIDE_WORK);
+        let why = qualified(image, known.addr, &contracts, work, deadline, kept).err();
         let Some(why) = why else {
             let mut o = assembly_report(image, name, known.addr, Status::Proved, &[]);
             o.report.assembly = false;
@@ -17066,13 +17076,13 @@ fn library_routine(
         dump: 0,
         at: None,
         deadline,
-        work_limit: if named {
+        work_limit: opts.library_work_limit.unwrap_or(if named {
             opts.work_limit
         } else if wide_float {
             opts.work_limit.min(WIDE_FLOAT_WORK)
         } else {
             opts.work_limit.min(LIBRARY_WORK)
-        },
+        }),
         // An absolute-value routine is checked as constant time with its parameter
         // secret: a constant-time caller may give it secrets (see
         // `ct_hooks::ct_value_routine`), and its claim rests on this one.
@@ -17139,7 +17149,8 @@ fn library_routine(
     // This proves only the functional contract. A timing claim the comparison left
     // bounded gets a proof of its own (`timing_by_contract`); any other is kept as it is
     // for callers that gave the routine secrets.
-    if let Some(why) = unproved
+    if divides
+        && let Some(why) = unproved.take()
         && !matches!(
             r.report.status,
             Status::Proved | Status::Mismatch(_) | Status::CtViolation(_)
@@ -17151,6 +17162,7 @@ fn library_routine(
             Status::Inconclusive(format!("not proved to meet its contract: {why}"))
         };
     }
+    let work = opts.library_work_limit.unwrap_or(QUALIFY_WORK);
     let mut why = None;
     if !matches!(
         r.report.status,
@@ -17165,10 +17177,14 @@ fn library_routine(
             &contracts,
             None,
             marked.as_ref(),
+            work,
             deadline,
             kept,
         );
-        match timed.unwrap_or_else(|| qualified(image, known.addr, &contracts, QUALIFY_WORK, deadline, kept)) {
+        match timed
+            .or_else(|| unproved.map(Err))
+            .unwrap_or_else(|| qualified(image, known.addr, &contracts, work, deadline, kept))
+        {
             Ok(()) => {
                 r.report.status = Status::Proved;
                 r.report.assumes.clear();
@@ -17215,10 +17231,11 @@ fn library_routine(
                 &given,
                 Some(align),
                 marked.as_ref(),
+                work,
                 deadline,
                 kept,
             );
-            match timed.unwrap_or_else(|| qualified(image, known.addr, &given, QUALIFY_WORK, deadline, kept)) {
+            match timed.unwrap_or_else(|| qualified(image, known.addr, &given, work, deadline, kept)) {
                 Ok(()) => {
                     r.report.status = Status::Proved;
                     r.report.assumes.clear();
@@ -17299,6 +17316,7 @@ fn timing_by_contract(
     contracts: &[qualify::Contract],
     aligned: Option<u32>,
     marked: Option<&crate::ct::Need>,
+    work: u64,
     deadline: Option<Instant>,
     store: Option<&crate::cache::Qualified>,
 ) -> Option<Result<(), String>> {
@@ -17345,7 +17363,7 @@ fn timing_by_contract(
     let (proof, clocked) = crate::timing::clocked(|| {
         let mut constant = true;
         for &c in contracts {
-            constant &= qualify::constant_time(image, addr, c, QUALIFY_WORK, deadline)?;
+            constant &= qualify::constant_time(image, addr, c, work, deadline)?;
         }
         Ok(constant)
     });
@@ -17354,7 +17372,7 @@ fn timing_by_contract(
     }
     let outcome = proof.as_ref().map(|_| ()).map_err(String::clone);
     if let Some(c) = store {
-        c.put(addr, &contracts, QUALIFY_WORK, &outcome);
+        c.put(addr, &contracts, work, &outcome);
     }
     if proof == Ok(true) {
         ct.claim = "proved";
@@ -17591,14 +17609,15 @@ fn library_qualified(
     image: &Image,
     fid: u32,
     at: &[u32],
-    deadline: Option<Instant>,
+    opts: &Options,
     store: Option<&crate::cache::Qualified>,
 ) -> bool {
     let name = &*prog.funcs[fid as usize].name;
     !at.is_empty()
         && at.iter().all(|&a| {
             let contracts = qualify::contracts_at(image, a, Some(name));
-            qualified(image, a, &contracts, QUALIFY_WORK, deadline, store).is_ok()
+            let work = opts.library_work_limit.unwrap_or(QUALIFY_WORK);
+            qualified(image, a, &contracts, work, opts.deadline, store).is_ok()
         })
 }
 
@@ -17685,7 +17704,7 @@ fn library_outcomes(
                 image,
                 fid,
                 code.get(&fid).map_or(&[], |v| v.as_slice()),
-                opts.deadline,
+                opts,
                 kept.as_ref(),
             )
         {
@@ -17804,7 +17823,7 @@ fn library_contract(
             dump: 0,
             // (Bounded in work, not in time, so that the outcome does not depend on the
             // machine's load: see `TRIAL_WORK`.)
-            work_limit: opts.work_limit.min(2 * TRIAL_WORK),
+            work_limit: opts.library_work_limit.unwrap_or(opts.work_limit.min(2 * TRIAL_WORK)),
             ..opts.clone()
         };
         let r = verify_function(prog, &reference, &renv, fid, &o).report;

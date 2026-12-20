@@ -589,6 +589,14 @@ proved so far (default 500000). `--time-limit` (per function, default 300 s) and
 nets on top. Retries within a function share its time limit, including checks
 under different build options and attempts to follow callees.
 
+Use `--library-work-limit 4000000` to give each library contract attempt
+four million work units while keeping the usual budget for callers. This
+overrides the routine-specific budgets for reference comparisons and
+contract proofs, including aligned retries. All attempts for one routine
+still share its time limit. Without the option, an implicit `memcpy`
+check gets up to 10000 units for the reference text and 600000 for the
+contract proof. A caller still needs the contract to be proved.
+
 A function that the binary only has as a compiler-generated clone (`f.isra.0`,
 `f.constprop.0`) first gets a short preliminary check for each interface the
 clone may have. These checks run on the `-j` workers before the main queue
@@ -888,7 +896,7 @@ unknown mark rather than ignored.
 | `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
 | `--unknown` | [Raw images](#raw-images-memory-whose-contents-may-change) |
 | `--cpu`, `--fpu`, `--unalign-trp-clear` | [The core](#the-core) |
-| `-j`, `--work-limit`, `--time-limit`, `--timeout`, `--memory-limit`, `--max-paths`, `--max-depth`, `--max-steps`, `--only` | [Speed and limits](#speed-and-limits) |
+| `-j`, `--work-limit`, `--library-work-limit`, `--time-limit`, `--timeout`, `--memory-limit`, `--max-paths`, `--max-depth`, `--max-steps`, `--only` | [Speed and limits](#speed-and-limits) |
 | `--certify` | [Certified answers](#certified-answers) |
 | `--cache` | [`--cache`](#keeping-proofs-between-runs---cache) |
 | `-fshort-enums`, `-fno-short-enums`, `--list-unsupported`, `--explain-flags` | [Other options](#other-options) |
