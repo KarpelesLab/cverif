@@ -681,6 +681,8 @@ lib	rust::macros::rules::tests::macro_bindings_keep_their_context_after_substitu
 lib	rust::number::tests::carry_bits_match_full_width_arithmetic	0.0
 lib	rust::number::tests::rounded_division_and_midpoint_boundaries	0.0
 lib	rust::number::tests::saturation_matches_integer_methods_at_boundaries	0.0
+lib	rust::symbols::iterator::tests::legacy_iterator_owners_constrain_the_method	0.0
+lib	rust::symbols::iterator::tests::legacy_sorted_and_callback_helpers_require_complete_paths	0.0
 lib	rust::symbols::tests::compound_arguments_preserve_type_boundaries	0.0
 lib	rust::symbols::tests::conversion_impl_paths_include_the_input_type	0.0
 lib	rust::symbols::tests::derived_methods_and_reference_equality_have_distinct_paths	0.0

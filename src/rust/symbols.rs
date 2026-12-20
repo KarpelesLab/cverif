@@ -1,6 +1,8 @@
 //! Match complete Rust paths. All module names, the category of a v0
 //! function, and each generic argument belong to the symbol's identity.
 
+mod iterator;
+
 use crate::c::ast::Program;
 use crate::image::{Image, SymKind};
 use std::collections::HashMap;
@@ -876,7 +878,7 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
         symbol,
         "__aeabi_uread4" | "__aeabi_uread8" | "__aeabi_uwrite4" | "__aeabi_uwrite8"
     ) || legacy_slice_helper(symbol)
-        || symbol.strip_prefix("_ZN4core4iter6traits8iterator8Iterator12is_sorted_by").is_some_and(legacy_hash)
+        || iterator::legacy(symbol)
         // A local Arm memmove wrapper can tail-call this implementation.
         // Execute its bytes for short copies with concrete lengths.
         || (symbol.contains("17compiler_builtins")
