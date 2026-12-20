@@ -77,6 +77,10 @@ pub(super) fn byte_view(prog: &Program, ty: TypeId) -> bool {
                 .is_some_and(|(elem, _)| elem == UCHAR)
 }
 
+pub(super) fn ascii_trim(name: &str) -> bool {
+    matches!(name, "trim_ascii" | "trim_ascii_start" | "trim_ascii_end")
+}
+
 impl<'a> Parser<'_, 'a> {
     pub(super) fn string_literal(&mut self, loc: Loc, token: &str) -> Result<Expr> {
         let (data, bytes) = literal(token)?;
@@ -121,6 +125,7 @@ impl<'a> Parser<'_, 'a> {
                 args.done()?;
                 self.as_slice_value(x)
             }
+            name if ascii_trim(name) => self.array_method(x, name, args, depth),
             "get"
             | "len"
             | "is_empty"
@@ -135,6 +140,61 @@ impl<'a> Parser<'_, 'a> {
             | "eq_ignore_ascii_case" => self.array_method(x, name, args, depth),
             _ => Err(format!("unsupported Rust str method '{name}'")),
         }
+    }
+
+    /// Scan the same subview from the front, the back, or both, using
+    /// Rust's byte predicate. Stripping ASCII preserves UTF-8 boundaries.
+    pub(super) fn trim_ascii(&mut self, x: Expr, name: &str) -> Result<Expr> {
+        let loc = x.loc;
+        let ty = if memory::is_str(self.prog, x.ty) {
+            x.ty
+        } else {
+            memory::slice_type(self.prog, UCHAR)
+        };
+        let (data, len) = self.array_parts(x)?;
+        self.prog.strict_aliasing_off = true;
+        let stmt = |kind| Stmt { loc, kind };
+        let assign = |target: &Expr, value: Expr| {
+            let EK::Load(place) = &target.kind else { unreachable!() };
+            stmt(SK::Expr(expr(
+                loc,
+                target.ty,
+                EK::Assign(place.clone(), Box::new(value)),
+            )))
+        };
+        let (save_data, data) = self.save("<trim data>", data);
+        let (save_len, len) = self.save("<trim length>", len);
+        let mut setup = vec![stmt(SK::Expr(save_data)), stmt(SK::Expr(save_len))];
+        // trim_ascii starts at the front. On an all-whitespace input
+        // the empty result therefore points one byte past the last byte.
+        for front in [true, false] {
+            if front && name == "trim_ascii_end" || !front && name == "trim_ascii_start" {
+                continue;
+            }
+            let nonempty = self.binary("!=", len.clone(), expr(loc, UINT, EK::Const(0)))?;
+            let one = expr(loc, UINT, EK::Const(1));
+            let shorter = expr(
+                loc,
+                UINT,
+                EK::Bin(BinOp::Sub, Box::new(len.clone()), Box::new(one.clone())),
+            );
+            let addr = if front {
+                data.clone()
+            } else {
+                self.offset(loc, data.clone(), shorter.clone(), 1)
+            };
+            let place = expr(loc, UCHAR, EK::Deref(Box::new(addr)));
+            let byte = expr(loc, UCHAR, EK::Load(Box::new(place)));
+            let space = self.builtin("__builtin_rust.char.is_ascii_whitespace".into(), BOOL, vec![byte]);
+            let test = self.binary("&&", nonempty, space)?;
+            let mut body = vec![assign(&len, shorter)];
+            if front {
+                body.push(assign(&data, self.offset(loc, data.clone(), one, 1)));
+            }
+            setup.push(stmt(SK::While(test, Box::new(stmt(SK::Block(body))))));
+        }
+        let view = self.aggregate(loc, ty, vec![(0, data), (4, len)]);
+        Ok(self.control_value(setup, view))
     }
 
     pub(super) fn bytes_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {

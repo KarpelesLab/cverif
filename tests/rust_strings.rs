@@ -319,3 +319,67 @@ fn strip_views_preserve_evaluation_order_and_absence() {
         assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
     }
 }
+
+#[test]
+fn rustc_ascii_trim_views() {
+    for level in ["2", "s", "z"] {
+        let Some((program, image)) = compare_fixture("rust_trim_ascii", level, 6) else {
+            continue;
+        };
+        // Reversing the two passes changes only the pointer of an
+        // all-whitespace result. Also reverse each one-sided scan.
+        let wrong = program
+            .replace("trim_ascii_start()", "TRAIL()")
+            .replace("trim_ascii_end()", "trim_ascii_start()")
+            .replace("TRAIL()", "trim_ascii_end()")
+            .replace("s.trim_ascii()", "s.trim_ascii_end().trim_ascii_start()");
+        let r = run(&wrong, &image);
+        assert_eq!(r.funcs.len(), 6);
+        for f in &r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{level} {f:?}");
+        }
+        // If core's byte helper was outlined, replace it with bx lr.
+        // Keeping its original name must not preserve the proof.
+        if let Some(helper) = image.symbols.iter().find(|s| s.name.ends_with("5asciiSh10trim_ascii")) {
+            let mut mutant = image.clone();
+            let seg = mutant
+                .segments
+                .iter_mut()
+                .find(|s| helper.addr >= s.addr && ((helper.addr - s.addr) as usize) < s.data.len())
+                .unwrap();
+            let off = (helper.addr - seg.addr) as usize;
+            seg.data[off..off + 2].copy_from_slice(&0x4770u16.to_le_bytes());
+            let r = run(&program, &mutant);
+            assert!(
+                r.funcs.iter().any(|f| matches!(f.status, Status::Mismatch(_))),
+                "{level}"
+            );
+        }
+    }
+}
+
+#[test]
+fn trim_ascii_checks_bytes_and_receiver_evaluation() {
+    for body in [
+        r#""".trim_ascii().len()"#,
+        r#"b" \t\n\x0c\r".trim_ascii().len()"#,
+        r#"b" \x0b\xff\0 ".trim_ascii().len() ^ 3"#,
+        r#"" \u{a0} ".trim_ascii().as_bytes().len() ^ 2"#,
+        r#"let mut i = 0usize;
+           let v = { i += 1; " a " }.trim_ascii();
+           (i ^ 1) | (v.len() ^ 1)"#,
+        r#"let x = [9u8, 65, 10]; x.trim_ascii()[0] as usize ^ 65"#,
+    ] {
+        let src = format!("#[no_mangle] fn f()->usize {{ {body} }}");
+        assert_eq!(zero(&src), Status::Proved, "{body}");
+    }
+    for src in [
+        "#[no_mangle] fn f(x:&[u16])->usize { x.trim_ascii().len() }",
+        "#[no_mangle] fn f(x:&str)->usize { x.trim_ascii(0).len() }",
+        "trait Other { fn trim_ascii(self) -> Self; }
+         impl Other for &[u8; 2] { fn trim_ascii(self) -> Self { self } }
+         #[no_mangle] fn f(x:&[u8; 2])->usize { x.trim_ascii().len() }",
+    ] {
+        assert!(matches!(zero(src), Status::Unsupported(_)), "{src}");
+    }
+}

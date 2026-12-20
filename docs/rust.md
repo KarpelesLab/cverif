@@ -1429,6 +1429,13 @@ requirements.
   including an empty view when the pattern consumes the entire input.
   For example, `s.strip_prefix("GET ")` returns `None` on a shorter input.
   Strings also accept a constant character pattern such as `'猫'`.
+  Strings, byte slices and byte arrays support `trim_ascii_start`,
+  `trim_ascii_end` and `trim_ascii`. These remove spaces, horizontal tabs,
+  line feeds, form feeds and carriage returns. A vertical tab stays in
+  the result. When every byte is whitespace, the empty result points
+  to the end of the input for `trim_ascii` and `trim_ascii_start`, and
+  to the beginning for `trim_ascii_end`. The usual loop bounds apply.
+  Size-optimized builds may require the code of a separate trim helper.
   A `match` can select string and byte string literals.
   If rustc introduces a `memcmp` call, the verifier
   needs the corresponding library contract. Slicing a string requires

@@ -405,8 +405,15 @@ impl<'s> V0<'s> {
             if self.eat("s") {
                 self.number()?;
             }
-            if self.namespace()? != "core::slice" || !self.eat("S") {
-                return None;
+            match self.namespace()?.as_str() {
+                "core::slice" if self.eat("S") => {}
+                "core::slice::ascii" if !generic && self.eat("Sh") && super::string::ascii_trim(self.ident()?) => {
+                    return self.end_of_core_helper();
+                }
+                "core::str" if !generic && self.eat("e") && super::string::ascii_trim(self.ident()?) => {
+                    return self.end_of_core_helper();
+                }
+                _ => return None,
             }
             self.scalar(false)?;
             match (generic, self.ident()?) {
@@ -790,8 +797,12 @@ fn legacy_slice_helper(symbol: &str) -> bool {
         return legacy_hash(suffix);
     }
     if let Some(rest) = symbol.strip_prefix("_ZN4core3str21_$LT$impl$u20$str$GT$") {
-        return ident(rest, false)
-            .is_some_and(|(name, suffix)| matches!(name, "strip_prefix" | "strip_suffix") && legacy_hash(suffix));
+        return ident(rest, false).is_some_and(|(name, suffix)| {
+            (matches!(name, "strip_prefix" | "strip_suffix") || super::string::ascii_trim(name)) && legacy_hash(suffix)
+        });
+    }
+    if let Some(rest) = symbol.strip_prefix("_ZN4core5slice5ascii30_$LT$impl$u20$$u5b$u8$u5d$$GT$") {
+        return ident(rest, false).is_some_and(|(name, suffix)| super::string::ascii_trim(name) && legacy_hash(suffix));
     }
     if let Some(suffix) = symbol.strip_prefix("_ZN4core3ptr25swap_nonoverlapping_bytes26swap_nonoverlapping_chunks") {
         return legacy_hash(suffix);
@@ -1314,6 +1325,26 @@ mod tests {
         assert!(runtime_helper(equal));
         assert!(!runtime_helper(&equal.replace("Eqh", "Eqm")));
         assert!(!runtime_helper(&equal.replace("4core", "4user")));
+    }
+
+    #[test]
+    fn outlined_trim_helpers_require_str_or_bytes() {
+        let bytes = "_RNvMNtNtCs77lLW6x7EPN_4core5slice5asciiSh10trim_ascii";
+        let string = "_RNvMNtCs77lLW6x7EPN_4core3stre10trim_ascii";
+        let old_bytes = "_ZN4core5slice5ascii30_$LT$impl$u20$$u5b$u8$u5d$$GT$10trim_ascii17hdb91708b328e3a00E";
+        let old_string = "_ZN4core3str21_$LT$impl$u20$str$GT$10trim_ascii17hbe6d369d14568977E";
+        for name in [bytes, string, old_bytes, old_string] {
+            assert!(runtime_helper(name));
+            assert!(runtime_helper(&name.replace("10trim_ascii", "16trim_ascii_start")));
+            assert!(runtime_helper(&name.replace("10trim_ascii", "14trim_ascii_end")));
+            assert!(!runtime_helper(&name.replace("4core", "4user")));
+            assert!(!runtime_helper(&name.replace("trim_ascii", "trim_other")));
+            assert!(!runtime_helper(&format!("{name}.llvm")));
+        }
+        assert!(!runtime_helper(&bytes.replace("Sh", "Sm")));
+        assert!(!runtime_helper(&bytes.replace("5ascii", "5other")));
+        assert!(!runtime_helper(&string.replace("stre", "strh")));
+        assert!(!runtime_helper(&old_bytes.replace("$u8$", "$i8$")));
     }
 
     #[test]

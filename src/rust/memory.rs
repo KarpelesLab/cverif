@@ -1207,6 +1207,12 @@ impl<'a> Parser<'_, 'a> {
             };
             return Ok(block_expr::sequence(x, expr(loc, ty, EK::Const(bits))));
         }
+        if string::ascii_trim(name)
+            && (string::byte_view(self.prog, x.ty) || matches!(fixed(self.prog, x.ty), Some((UCHAR, _))))
+        {
+            args.done()?;
+            return self.trim_ascii(x, name);
+        }
         if matches!(
             name,
             "is_ascii" | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "eq_ignore_ascii_case"
