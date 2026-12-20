@@ -12258,7 +12258,6 @@ fn idiom_calls(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Vec<&'sta
         return Vec::new();
     };
     let named = |t: u32| -> Option<&'static str> {
-        let t = env.veneers.get(&t).copied().unwrap_or(t);
         let name = (image.externals.get(&t).or_else(|| image.externals.get(&(t | 1))))
             .map(String::as_str)
             .or_else(|| image.func_at(t).filter(|f| f.addr == t).map(|f| f.name.as_str()))?;
@@ -12270,10 +12269,15 @@ fn idiom_calls(image: &Image, env: &CEnv, fid: u32, opts: &Options) -> Vec<&'sta
     };
     let mut out = Vec::new();
     branch_targets(image, s, |target| {
-        if let Some(n) = named(target)
-            && !out.contains(&n)
-        {
-            out.push(n);
+        // A Rust ABI wrapper can be a veneer whose target has only a
+        // mangled name. The call still reaches the wrapper, and its
+        // library contract is checked through the jump (see stub_name).
+        for at in std::iter::once(target).chain(env.veneers.get(&target).copied()) {
+            if let Some(n) = named(at)
+                && !out.contains(&n)
+            {
+                out.push(n);
+            }
         }
     });
     out

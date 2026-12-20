@@ -3607,10 +3607,23 @@ fn zip_copy_checks_names_and_hygiene() {
 /// entry reached and follow its jump into the implementation.
 #[test]
 fn rust_local_memcpy_wrapper_requires_its_body() {
-    let src = "#[no_mangle] pub fn copy(dst: &mut [u8], src: &[u8]) {
-        if dst.len() == src.len() { dst.copy_from_slice(src); }
-    }";
-    let prog = cverif::rust::parse_text("copy.rs", src).unwrap();
+    check_local_memcpy_wrapper("dst.copy_from_slice(src);");
+}
+
+/// The name of a jump target alone does not say that the binary
+/// replaced a loop with a call to the ABI copy routine.
+#[test]
+fn rust_zipped_copy_through_a_local_memcpy_wrapper() {
+    check_local_memcpy_wrapper("for (a, b) in src.iter().zip(dst.iter_mut()) { *b = *a; }");
+}
+
+fn check_local_memcpy_wrapper(body: &str) {
+    let src = format!(
+        "#[no_mangle] pub fn copy(dst: &mut [u8], src: &[u8]) {{
+            if dst.len() == src.len() {{ {body} }}
+        }}"
+    );
+    let prog = cverif::rust::parse_text("copy.rs", &src).unwrap();
     let check = |store: u16, extra: &str| {
         let code = [
             0x4299, 0xd102, // cmp r1,r3 / bne return
