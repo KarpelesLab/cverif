@@ -207,6 +207,7 @@ impl<'a> Cache<'a> {
         // change to any of these discards every result.)
         base.debug(&(
             &env.ranges,
+            &env.borrowed_statics,
             {
                 let mut v: Vec<_> = env.sealed.iter().collect();
                 v.sort();

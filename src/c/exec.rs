@@ -166,6 +166,9 @@ pub struct CEnv<'a> {
     /// (address, size).  No valid pointer to them can exist, so an access through a pointer of
     /// unknown origin does not touch them (compilers rely on it).
     pub sealed: HashMap<u32, (u32, u32)>,
+    /// Statics whose addresses are only borrowed, e.g. by a hosted memcpy.
+    /// Unknown pointers cannot reach them, but the call itself can write them.
+    pub(crate) borrowed_statics: std::collections::BTreeSet<u32>,
     /// Local pointers that hold addresses of sealed objects, by (function, local): an access
     /// through one of them may reach those objects (see `escapes`).
     pub holders: HashMap<(u32, u32), Vec<u32>>,
@@ -323,6 +326,7 @@ impl CEnv<'_> {
             ghosts,
             unobservable,
             sealed,
+            borrowed_statics,
             holders,
             ranges,
             ghost_funcs,
@@ -369,7 +373,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{asm_target:?};{profile:?};{ghosts:?};{unobservable:?};{:?};",
+            "{asm_target:?};{profile:?};{ghosts:?};{unobservable:?};{borrowed_statics:?};{:?};",
             sorted(sealed)
         )?;
         write!(
@@ -1659,7 +1663,15 @@ fn readable_globals(prog: &Program, present: &[bool]) -> HashSet<u32> {
 /// `&g` (or `&g.m`, `&g[i]`) and used only to access memory through it or to be assigned again
 /// keeps the address to itself.  Holders are keyed by (function, local).
 #[allow(clippy::type_complexity)]
-fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32), Vec<u32>>) {
+fn escapes(
+    prog: &Program,
+    present: &[bool],
+    hosted: bool,
+) -> (
+    HashSet<u32>,
+    HashMap<(u32, u32), Vec<u32>>,
+    std::collections::BTreeSet<u32>,
+) {
     /// The global whose address `e` is (through casts and pointer arithmetic), if any.
     fn addr_global(e: &Expr) -> Option<u32> {
         let mut q = e;
@@ -1681,6 +1693,9 @@ fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32
     }
     struct W<'a> {
         f: u32,
+        prog: &'a Program,
+        hosted: bool,
+        borrowed: &'a mut std::collections::BTreeSet<u32>,
         out: &'a mut HashSet<u32>,
         cand: &'a mut HashMap<(u32, u32), Vec<u32>>,
         dirty: &'a mut HashSet<(u32, u32)>,
@@ -1738,6 +1753,47 @@ fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32
                 None => self.rv(x),
             }
         }
+        fn borrow(&mut self, e: &Expr) {
+            if let Some(g) = addr_global(e) {
+                self.borrowed.insert(g);
+                self.held(e);
+            } else {
+                self.rv(e);
+            }
+        }
+        fn call(&mut self, callee: &Expr, args: &[Expr], discarded: bool) {
+            // A direct call to the hosted library does not publish its
+            // pointer arguments. memcpy, memmove and memset do return their
+            // destination, which may escape via the result (#219).
+            if self.hosted
+                && args.len() == 3
+                && let EK::Addr(target) = &callee.kind
+                && let EK::Func(id) = target.kind
+                && let f = &self.prog.funcs[id as usize]
+                && !f.is_static
+                && f.body.is_none()
+                && f.ty.proto
+                && !f.ty.variadic
+                && f.ty.params.len() == 3
+                && matches!(&*f.name, "memcpy" | "memmove" | "memset" | "memcmp")
+            {
+                for (i, a) in args.iter().enumerate() {
+                    let borrowed = match i {
+                        0 => discarded || &*f.name == "memcmp",
+                        1 => &*f.name != "memset",
+                        _ => false,
+                    };
+                    if borrowed && self.prog.is_ptr(a.ty) {
+                        self.borrow(a);
+                    } else {
+                        self.rv(a);
+                    }
+                }
+                return;
+            }
+            self.rv(callee);
+            args.iter().for_each(|x| self.rv(x));
+        }
         fn rv(&mut self, e: &Expr) {
             match &e.kind {
                 EK::Global(g) => {
@@ -1786,6 +1842,12 @@ fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32
                 | EK::VaStart(a)
                 | EK::VaArg(a)
                 | EK::LogNot(a) => self.rv(a),
+                EK::Bin(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le, a, b)
+                    if self.prog.is_ptr(a.ty) && self.prog.is_ptr(b.ty) =>
+                {
+                    self.borrow(a);
+                    self.borrow(b);
+                }
                 EK::Bin(_, a, b)
                 | EK::PtrAdd(a, b, _)
                 | EK::PtrDiff(a, b, _)
@@ -1801,14 +1863,12 @@ fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32
                     self.rv(c);
                 }
                 EK::Compound { items, .. } => items.iter().for_each(|(_, x)| self.rv(x)),
-                EK::Call(f, args) => {
-                    self.rv(f);
-                    args.iter().for_each(|x| self.rv(x));
-                }
+                EK::Call(f, args) => self.call(f, args, false),
             }
         }
     }
     let mut out = HashSet::new();
+    let mut borrowed = std::collections::BTreeSet::new();
     let mut cand: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
     let mut dirty = HashSet::new();
     // An address in the initialiser of an object that can be read escapes; the addresses in an
@@ -1824,6 +1884,9 @@ fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32
         let Some(body) = &f.body else { continue };
         let mut w = W {
             f: fid as u32,
+            prog,
+            hosted: hosted && !prog.rust.contains_key(&(fid as u32)),
+            borrowed: &mut borrowed,
             out: &mut out,
             cand: &mut cand,
             dirty: &mut dirty,
@@ -1831,6 +1894,10 @@ fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32
         for b in &body.blocks {
             for op in &b.ops {
                 match &op.kind {
+                    OpKind::Eval(Expr {
+                        kind: EK::Call(f, args),
+                        ..
+                    }) => w.call(f, args, true),
                     OpKind::Eval(e) => w.rv(e),
                     OpKind::Init { var, items, .. } => match &items[..] {
                         [(0, x)] => w.hold(*var, x),
@@ -1852,7 +1919,15 @@ fn escapes(prog: &Program, present: &[bool]) -> (HashSet<u32>, HashMap<(u32, u32
             holders.insert(k, gs);
         }
     }
-    (out, holders)
+    // Maintain the stricter original set for range invariants and for
+    // keeping statics unchanged across a library write. Only the test
+    // for access through an unknown pointer can use the weaker property.
+    borrowed.retain(|g| {
+        let gl = &prog.globals[*g as usize];
+        gl.is_static && gl.defined && !out.contains(g)
+    });
+    out.extend(&borrowed);
+    (out, holders, borrowed)
 }
 
 /// Globals that the program writes by name only, always with the same integer constant: global
@@ -2629,7 +2704,12 @@ impl<'a> CEnv<'a> {
         // For a one-byte object the flag has the object's size; it shows by its initial value
         // (the flag starts clear) or by the stores (one constant, which the flag cannot hold).
         let present: Vec<bool> = func_addr.iter().map(Option::is_some).collect();
-        let (escaping, holders) = escapes(prog, &present);
+        let hosted = prog
+            .hosted
+            .or(crate::c::target::Target::for_image(image).hosted)
+            .or(prog.fallback_hosted)
+            != Some(false);
+        let (escaping, holders, borrowed_statics) = escapes(prog, &present, hosted);
         let flag_stores = single_constant_stores(prog);
         for (i, g) in prog.globals.iter().enumerate() {
             let Some(a) = global_addr[i] else { continue };
@@ -2779,6 +2859,7 @@ impl<'a> CEnv<'a> {
             ghosts,
             unobservable,
             sealed,
+            borrowed_statics,
             holders,
             ranges,
             split,
@@ -2820,11 +2901,7 @@ impl<'a> CEnv<'a> {
             veneers: HashMap::new(),
             library_proved: Vec::new(),
             library_differs: Vec::new(),
-            hosted: prog
-                .hosted
-                .or(crate::c::target::Target::for_image(image).hosted)
-                .or(prog.fallback_hosted)
-                != Some(false),
+            hosted,
             lib_code: (image.symbols.iter())
                 .filter(|s| {
                     s.kind == crate::image::SymKind::Func
@@ -8705,7 +8782,7 @@ impl<'a> CExec<'a> {
                     && !self.named.iter().any(|x| x.0 == base)
                     && self.named.len() < 64
                 {
-                    let sealed = self.env.sealed.contains_key(g);
+                    let sealed = self.env.sealed.contains_key(g) || self.env.borrowed_statics.contains(g);
                     self.named.push((base, size, sealed, gty, *g));
                     for i in 0..self.unknown_derefs.len() {
                         let (a, n, lty, holder) = self.unknown_derefs[i];

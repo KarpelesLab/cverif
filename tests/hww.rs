@@ -2431,6 +2431,25 @@ fn structure_return_via_a_stack_temporary() {
     }
 }
 
+/// The hosted library borrows a static for its memory operation (#219).
+/// Returning memcpy's destination, however, hands the address to the caller.
+#[test]
+fn statics_borrowed_by_memory_functions() {
+    if !have(&GCC_M4) {
+        return;
+    }
+    let src = corpus("borrowed_statics.c");
+    let run = |flag| check(&build(&GCC_M4, &src, &["-O3", "-g", flag]), &src);
+    let r = run("-DMUTANT=0");
+    for name in ["get_event", "get_count", "reset", "set_count", "publish", "clear"] {
+        assert_eq!(func(&r, name).status, Status::Proved, "{}", describe(&r));
+    }
+    for (flag, name) in [("-DMUTANT=1", "get_event"), ("-DMUTANT=2", "clear")] {
+        let r = run(flag);
+        assert!(matches!(func(&r, name).status, Status::Mismatch(_)), "{}", describe(&r));
+    }
+}
+
 /// A `static` whose address the program never takes is reached by no pointer: GCC keeps it
 /// in a register across a `memcpy` into memory a pointer argument or another object
 /// designates (KeepKey's `tiny_msg_poll_and_buffer`, Trezor One's `msg_read_common`), and a

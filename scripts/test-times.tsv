@@ -564,6 +564,7 @@ hww	stack_protector_record_member_and_word	0.1
 hww	stack_protector_sibling_after_exposure	0.2
 hww	statement_expressions_with_control_flow	25.6
 hww	static_function_fitted_to_array_lengths	4.6
+hww	statics_borrowed_by_memory_functions	0.2
 hww	statics_of_other_units	1.1
 hww	statics_of_units_with_one_base_name	6.5
 hww	store_kept_across_a_copy_after_it	11.3
