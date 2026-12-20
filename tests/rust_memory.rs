@@ -877,6 +877,38 @@ fn absence_is_a_value_until_unwrapped() {
 }
 
 #[test]
+fn volatile_f32_accesses_preserve_word_width_order_and_nan_payloads() {
+    let read = "#[no_mangle] unsafe fn f(p:*const f32)->u32 { p.read_volatile().to_bits() }";
+    // ldr r0, [r0] versus ldrh r0, [r0]
+    assert_eq!(raw(read, &[0, 0x68, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(read, &[0, 0x88, 0x70, 0x47]), Status::Mismatch(_)));
+
+    let pair = read.replace(
+        "p.read_volatile().to_bits()",
+        "core::ptr::read_volatile(p).to_bits() ^ p.add(1).read_volatile().to_bits()",
+    );
+    // Both orders give the same xor, but only one has the right events.
+    assert_eq!(
+        raw(&pair, &[1, 0x68, 0x40, 0x68, 0x48, 0x40, 0x70, 0x47]),
+        Status::Proved
+    );
+    let reversed = raw(&pair, &[0x41, 0x68, 0, 0x68, 0x48, 0x40, 0x70, 0x47]);
+    assert!(matches!(reversed, Status::Mismatch(_)), "{reversed:?}");
+
+    let write = "#[no_mangle] unsafe fn f(p:*mut f32,b:u32) { core::ptr::write_volatile(p, f32::from_bits(b)); }";
+    let store = &[1, 0x60, 0x70, 0x47]; // str r1, [r0]
+    assert_eq!(raw(write, store), Status::Proved);
+    let changed = write.replace(
+        "from_bits(b)",
+        "from_bits(if b == 0x7fc01234 { 0x7fc01235 } else { b })",
+    );
+    let status = raw(&changed, store);
+    assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    let double = "#[no_mangle] unsafe fn f(p:*mut f64) { p.write_volatile(1.0); }";
+    assert!(matches!(raw(double, store), Status::Unsupported(_)));
+}
+
+#[test]
 fn volatile_accesses_are_observable() {
     let load = &[0, 0x68, 0x70, 0x47]; // ldr r0, [r0]; bx lr
     let store = &[1, 0x60, 0x70, 0x47]; // str r1, [r0]; bx lr

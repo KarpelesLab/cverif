@@ -1971,7 +1971,11 @@ requirements.
   The `core::ptr::addr_of!` and `addr_of_mut!` macros work like
   `&raw const` and `&raw mut` for scalar and fixed numeric array
   places. They evaluate the place without loading its value.
-  Loads and stores include unaligned and volatile operations.
+  Raw pointer reads and writes can also be unaligned.
+  An aligned volatile `f32` read or write is a single four-byte event.
+  The verifier checks the bits exactly, including NaN payloads. Volatile
+  operations also support integers up to 64 bits. Volatile `f64` and
+  128-bit integer accesses remain unsupported.
   Pointers to nonempty fixed arrays of integers and floats
   support casts and ordinary aligned reads and writes, including
   `p.cast::<[u8; 4]>().read()`. A borrow such as `&x.to_be()` saves

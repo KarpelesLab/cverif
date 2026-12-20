@@ -213,8 +213,10 @@ impl Parser<'_, '_> {
                         && matches!(name, "read" | "write") =>
             {
                 let access = if name.ends_with("_volatile") {
-                    if !integer(elem) {
-                        return Err("expected an integer volatile access".into());
+                    // A single f32 uses one word event. Rust compares the
+                    // stored bits exactly, including the sign and payload of a NaN.
+                    if !integer(elem) && elem != FLOAT {
+                        return Err("expected an integer or f32 volatile access".into());
                     }
                     self.prog.volatile_of(elem)
                 } else if name.ends_with("_unaligned") {
