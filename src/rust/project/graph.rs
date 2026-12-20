@@ -303,24 +303,44 @@ pub(super) fn resolve(
             selected.get_mut(&path).unwrap().options.instance = Some(label);
         }
     }
-    // Keep dependency order independent of both the source argument order
-    // and the interleaving of Cargo's parallel compilation messages.
-    let mut result = Vec::new();
+    dependency_order(selected)
+}
+
+/// Visit targets in path order, starting another pass for dependents
+/// whose paths have already gone by. This preserves the order of scanning
+/// all remaining paths on each pass without repeatedly visiting blocked
+/// crates in a long chain. Each alias adds an edge in both directions.
+fn dependency_order(selected: BTreeMap<PathBuf, Target>) -> Result<Vec<Target>, String> {
+    let indices: BTreeMap<_, _> = selected.keys().enumerate().map(|(i, path)| (path, i)).collect();
+    let mut users = vec![Vec::new(); selected.len()];
+    let mut pending = Vec::with_capacity(selected.len());
     let mut ready = BTreeSet::new();
-    while !selected.is_empty() {
-        let count = selected.len();
-        selected.retain(|path, target| {
-            if target.options.dependencies.values().all(|p| ready.contains(p)) {
-                ready.insert(path.clone());
-                result.push(target.clone());
-                false
-            } else {
-                true
-            }
-        });
-        if selected.len() == count {
-            return Err("cyclic Cargo library dependencies".into());
+    for (i, target) in selected.values().enumerate() {
+        let deps = &target.options.dependencies;
+        pending.push(deps.len());
+        if deps.is_empty() {
+            ready.insert((0, i));
         }
+        for dep in deps.values() {
+            let Some(&library) = indices.get(dep) else {
+                return Err(format!("missing Cargo library dependency '{}'", dep.display()));
+            };
+            users[library].push(i);
+        }
+    }
+    let mut targets = selected.into_values().map(Some).collect::<Vec<_>>();
+    let mut result = Vec::with_capacity(targets.len());
+    while let Some((pass, library)) = ready.pop_first() {
+        result.push(targets[library].take().unwrap());
+        for &user in &users[library] {
+            pending[user] -= 1;
+            if pending[user] == 0 {
+                ready.insert((pass + usize::from(user < library), user));
+            }
+        }
+    }
+    if result.len() != targets.len() {
+        return Err("cyclic Cargo library dependencies".into());
     }
     Ok(result)
 }

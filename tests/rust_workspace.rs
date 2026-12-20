@@ -65,6 +65,40 @@ fn crate_roots_select_their_own_modules_and_features() {
 }
 
 #[test]
+fn dependencies_keep_the_same_path_order_across_passes_and_aliases() {
+    let dir = fixture("cargo-order");
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"a","deps":[{"name":"d","pkg":"d","dep_kinds":[{"kind":null}]}]},
+        {"id":"b","deps":[
+            {"name":"one","pkg":"c","dep_kinds":[{"kind":null}]},
+            {"name":"two","pkg":"c","dep_kinds":[{"kind":null}]}
+        ]},
+        {"id":"c","deps":[]},
+        {"id":"d","deps":[{"name":"b","pkg":"b","dep_kinds":[{"kind":null}]}]},
+        {"id":"e","deps":[
+            {"name":"c","pkg":"c","dep_kinds":[{"kind":null}]},
+            {"name":"d","pkg":"d","dep_kinds":[{"kind":null}]}
+        ]},
+        {"id":"f","deps":[]}
+    ]}}"#;
+    let mut messages =
+        ["a", "b", "c", "d", "e", "f"].map(|name| artifact(&dir.join(format!("{name}.rs")), name, name, "lib"));
+    for _ in 0..2 {
+        let targets = parse_with_metadata(&messages.join("\n"), Some(graph), &Default::default(), None).unwrap();
+        // c unlocks b after its turn. On the next pass b, d and e
+        // unlock in order, but a must wait for one more pass.
+        assert_eq!(
+            targets
+                .iter()
+                .map(|t| t.options.crate_name.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["c", "f", "b", "d", "e", "a"]
+        );
+        messages.reverse();
+    }
+}
+
+#[test]
 fn only_links_compiled_libraries_in_the_resolved_graph() {
     let dir = fixture("cargo-graph");
     let root = dir.join("app.rs");
