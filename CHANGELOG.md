@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.6](https://github.com/KarpelesLab/cverif/compare/v0.2.5...v0.2.6) - 2026-12-20
+
+### Fixed
+
+- *(verify)* compare initial bytes across memory splits at linker labels
+- *(c)* share alternative source text while planning caller checks
+- *(ct)* check the binary's timing on source paths cut by the depth limit
+- *(explain)* keep binary summaries partial at the term memory limit
+
+### Performance
+
+- *(explain)* keep string labels only for symbols in each report graph
+- *(c)* share changed declarations across function signatures
+- *(verify)* leave room for growing workers under an 8 GiB scheduling target
+- *(c)* retain source comparison records only for defined functions
+- *(c)* index names and object sizes when binding large firmware images
+- *(c)* avoid copying generated token streams and release parser scratch memory
+
 ## [0.2.5](https://github.com/KarpelesLab/cverif/compare/v0.2.4...v0.2.5) - 2026-12-20
 
 ### Added
