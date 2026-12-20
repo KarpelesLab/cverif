@@ -806,6 +806,7 @@ lib	verify::leaf_writes::tests::writes_through_the_first_argument	0.0
 lib	verify::loops::joins::tests::conditional_move_reuses_local_flags	0.0
 lib	verify::loops::joins::tests::machine_points_follow_absolute_jump_table	0.0
 lib	verify::loops::joins::tests::sampled_join_representatives	0.0
+lib	verify::loops::tests::a_loop_and_an_indirect_jump_keep_induction_available	0.0
 lib	verify::qualify::divider_proof_allows_retry_and_bounds_waiting	0.0
 lib	verify::tests::a_panic_in_the_pool_is_raised_where_the_pool_is_used	0.0
 lib	verify::tests::a_run_that_unwinds_keeps_what_the_clock_struck	0.0
@@ -1071,6 +1072,7 @@ perf	checked_solver_agrees	0.5
 perf	global_deadline_stops_everything	0.1
 perf	parallel_runs_are_deterministic	53.8
 perf	term_cap_is_a_bound_not_a_failure	0.1
+perf	unrolled_loop_with_a_backward_branch	0.1
 perf	work_limit_bounds_open_ended_loops	0.0
 prepro	compiler_macros_of_an_unidentified_compiler	0.1
 prepro	compilers_own_stddef	0.0
