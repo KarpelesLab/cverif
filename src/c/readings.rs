@@ -1354,7 +1354,6 @@ struct Plan {
     forbid: BTreeSet<(u16, usize)>,
     funcs: Vec<u32>,
     callers: Vec<(u32, Vec<u32>, (u16, usize))>,
-    data: bool,
 }
 
 /// One function to verify under a reading: the reading of its unit (`read`), the units
@@ -1597,11 +1596,6 @@ pub(super) fn plan(
         p.read.insert(u, k);
         p.first.extend(job.first.iter().copied());
         p.forbid.extend(job.forbid.iter().copied());
-        // (The objects' initial values are compared where a reading changes one.)
-        let o = &explored[u as usize].others[k];
-        p.data |= o.all
-            || (prog.globals.iter().enumerate())
-                .any(|(g, glob)| glob.defined && prog.global_unit.get(g) == Some(&u) && o.changed.contains(&glob.name));
         match job.what {
             Kind::Func(f) => p.funcs.push(f),
             Kind::Caller(c, gs, r) => p.callers.push((c, gs, r)),
@@ -1700,13 +1694,26 @@ pub(super) fn plan(
             .flat_map(|(&u, &k)| changes.get(&(u, k)).into_iter().flatten())
             .map(|&f| entry(f))
             .collect();
+        // Check each object once per program, even if many functions
+        // require the same reading of its unit.
+        let data = prog
+            .globals
+            .iter()
+            .enumerate()
+            .filter_map(|(g, glob)| {
+                let u = *prog.global_unit.get(g)?;
+                let &k = p.read.get(&u)?;
+                let o = &explored[u as usize].others[k];
+                (glob.defined && (o.all || o.changed.contains(&glob.name))).then_some(g)
+            })
+            .collect();
         let assemble = assemble.clone();
         readings.push(Reading {
             prog: Rc::new(move || assemble(&key)),
             what: what.join("; "),
             funcs,
             callers,
-            data: p.data,
+            data,
             changed,
         });
     }

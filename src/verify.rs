@@ -654,6 +654,9 @@ pub struct Report {
     pub src_no_code: Vec<(String, u32, String)>,
     /// Initialised data that differs between source and binary.
     pub data_issues: Vec<String>,
+    /// Source global for each difference. Two local objects in different
+    /// units can have the same name, and the name can contain punctuation.
+    data_issue_objects: Vec<usize>,
     /// Number of source-defined objects whose initial contents were compared.
     pub data_checked: usize,
     /// Incomplete data comparisons, including unsupported Rust static initializers
@@ -15064,7 +15067,8 @@ fn verify_attempt(
 /// compiler took); a difference only if a difference under both; otherwise INCONCLUSIVE (or
 /// UNSUPPORTED where cverif cannot verify the other reading), naming the readings, and
 /// nothing of it counts as proved.  The objects' initial values are compared under each
-/// reading too: a difference under any is reported, naming it.
+/// reading too. Only an object that differs under every reading is a
+/// definite difference, even if the differing offsets vary (#212).
 ///
 /// Then the callers.  A function that calls a changed one (directly or not, in any unit)
 /// may have been proved following that callee's code, or what its source says (the range of
@@ -15079,7 +15083,7 @@ fn verify_attempt(
 /// (`Program::not_sure`) is UNSUPPORTED.
 #[allow(clippy::too_many_arguments)]
 fn readings(
-    prog: &Program,
+    env: &CEnv,
     image: &Image,
     opts: &Options,
     preset: &Preset,
@@ -15087,10 +15091,23 @@ fn readings(
     outs: &mut [FuncOutcome],
     fids: &[u32],
     report: &mut Report,
-) {
-    if prog.readings.is_empty() && prog.not_sure.is_empty() {
-        return;
+) -> HashSet<usize> {
+    let prog = env.prog;
+    if prog.readings.is_empty() && prog.not_sure.is_empty() && prog.not_sure_data.is_empty() {
+        return HashSet::new();
     }
+    // A global's index may change between readings. Use the unit and
+    // name to compare verdicts, independent of the bytes or offsets.
+    let key_of = |p: &Program, i: usize| (p.global_unit.get(i).copied().unwrap_or(0), p.globals[i].name.clone());
+    let differences = |p: &Program, r: &Report| {
+        r.data_issue_objects
+            .iter()
+            .map(|&i| key_of(p, i))
+            .collect::<BTreeSet<_>>()
+    };
+    let first_data = differences(prog, report);
+    let mut unsettled = BTreeMap::new();
+    let mut unread = prog.not_sure_data.clone();
     let unit_of = |f: u32| prog.func_def_unit.get(f as usize).copied().flatten();
     let ok = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
     // Verify `names` under the program `other` (a reading) and keep for each of `outs`
@@ -15132,9 +15149,23 @@ fn readings(
         };
         let other = verify_with(other_prog, image, &other_opts, &other_preset);
         if let Some(what) = data {
-            for d in &other.data_issues {
-                if !report.data_issues.contains(d) {
-                    report.data_issues.push(format!("not_sure: where {what}: {d}"));
+            let other_data = differences(other_prog, &other);
+            for key in first_data.symmetric_difference(&other_data) {
+                unsettled.entry(key.clone()).or_insert_with(|| {
+                    let result = if first_data.contains(key) {
+                        "no difference established"
+                    } else {
+                        "initial value differs"
+                    };
+                    format!(
+                        "{}: not_sure: readings disagree on initial data ({result} where {what})",
+                        key.1
+                    )
+                });
+            }
+            for d in &other.data_unverified {
+                if !report.data_unverified.contains(d) {
+                    report.data_unverified.push(d.clone());
                 }
             }
         }
@@ -15344,7 +15375,7 @@ fn readings(
             let mut which: Vec<(&str, u16, &str, &str)> = (due.iter())
                 .map(|c| (&*c.name, c.unit, c.what.as_str(), c.first.as_str()))
                 .collect();
-            let data = first_round && r.data;
+            let data = first_round && !r.data.is_empty();
             if first_round {
                 which.extend(
                     (r.funcs.iter())
@@ -15368,6 +15399,10 @@ fn readings(
             match (r.prog)() {
                 Ok(other) => merge(&other, &r.changed, &which, data.then_some(r.what.as_str()), outs),
                 Err(e) => {
+                    if data {
+                        let why = format!("not_sure: where {}, cverif cannot read the program: {e}", r.what);
+                        unread.extend(r.data.iter().map(|&i| (i, why.clone())));
+                    }
                     for (o, fid) in outs.iter_mut().zip(fids) {
                         let unit = unit_of(*fid);
                         if let Some(w) = which.iter().find(|w| Some(w.1) == unit && w.0 == &*o.report.name) {
@@ -15390,6 +15425,28 @@ fn readings(
             unsupported(o, why.clone());
         }
     }
+    for (i, why) in unread {
+        if env.global_addr[i].is_some_and(|a| !env.is_synthetic(a)) {
+            let key = key_of(prog, i);
+            let message = format!("{}: {why}", key.1);
+            unsettled.entry(key).or_insert(message);
+        }
+    }
+    if unsettled.is_empty() {
+        return HashSet::new();
+    }
+    let uncertain: HashSet<_> = (0..prog.globals.len())
+        .filter(|&i| unsettled.contains_key(&key_of(prog, i)))
+        .collect();
+    let owners = std::mem::take(&mut report.data_issue_objects);
+    for (i, d) in owners.into_iter().zip(std::mem::take(&mut report.data_issues)) {
+        if !uncertain.contains(&i) {
+            report.data_issue_objects.push(i);
+            report.data_issues.push(d);
+        }
+    }
+    report.data_unverified.extend(unsettled.into_values());
+    uncertain
 }
 
 /// Where the code reads the stack protector's guard, in an image built with one (that calls
@@ -16397,6 +16454,7 @@ fn asm_suggestion(insns: &[String]) -> Option<String> {
 fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32, Vec<u32>>, report: &mut Report) {
     let mut observed = HashMap::new();
     report.data_issues.extend(env.data_notes.iter().cloned());
+    report.data_issue_objects.extend_from_slice(&env.data_note_objects);
     report
         .data_unverified
         .extend(prog.rust_unverified_statics.iter().cloned());
@@ -16405,6 +16463,10 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32
             continue;
         }
         let Some(addr) = env.global_addr[i] else { continue };
+        let mut differs = |message| {
+            report.data_issue_objects.push(i);
+            report.data_issues.push(message);
+        };
         let mut pointers = Vec::new();
         let Some((expect, labels)) = env.init_bytes_except(i as u32, |off, fid, add| {
             let Some(addresses) = uncertain.get(&fid) else {
@@ -16441,9 +16503,7 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32
             {
                 continue;
             }
-            report
-                .data_issues
-                .push(format!("{}: object at {addr:#x} is outside the image", g.name));
+            differs(format!("{}: object at {addr:#x} is outside the image", g.name));
             continue;
         };
         report.data_checked += 1;
@@ -16459,14 +16519,14 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32
             let ptr = u32::from_le_bytes(word.try_into().unwrap()).wrapping_sub(add as u32);
             let name = &prog.funcs[fid as usize].name;
             if !addresses.iter().any(|a| a | 1 == ptr) {
-                report.data_issues.push(format!(
+                differs(format!(
                     "{}: function pointer at offset {off} gives {ptr:#x} for `{name}`, outside its candidate addresses",
                     g.name
                 ));
             } else if let Some(&other) = observed.get(&fid)
                 && other != ptr
             {
-                report.data_issues.push(format!(
+                differs(format!(
                     "{}: function pointer at offset {off} gives {ptr:#x} for `{name}`, another pointer gives {other:#x}",
                     g.name
                 ));
@@ -16514,7 +16574,7 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32
             // (One label has one address: the compiler does not duplicate a statement whose
             // address is taken.)
             if let Some(&(o2, w2, _)) = seen.iter().find(|x| x.2 == (*f, &**label) && x.1 != w) {
-                report.data_issues.push(format!(
+                differs(format!(
                     "{}: the words at offsets {o2} and {off} differ ({w2:#x}, {w:#x}) where both hold \
                      the address of label `{label}`",
                     g.name
@@ -16527,7 +16587,7 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32
             } else if code.iter().any(|&(lo, hi)| w >= lo && w <= hi) {
                 unverified.push((*off, format!("&&{label}")));
             } else {
-                report.data_issues.push(format!(
+                differs(format!(
                     "{}: the word at offset {off} is {w:#x}, which is not in the code of {fname}, where its \
                      initializer's label `{label}` is",
                     g.name
@@ -16545,7 +16605,7 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32
             ));
         }
         if let Some(off) = (expect.iter().zip(got).enumerate()).position(|(k, (a, b))| !skip[k] && a != b) {
-            report.data_issues.push(format!(
+            differs(format!(
                 "{}: initial value differs at offset {off}: source has {:#04x}, binary has {:#04x}",
                 g.name, expect[off], got[off]
             ));
@@ -18929,10 +18989,10 @@ fn both_placements(mut first: Report, second: Report, moved: &crate::image::Move
     first.bin_ranges = ranges;
     // (A difference in an object's initial value both find is reported once, as the first
     // placement has it.)
-    let object = |d: &str| d.split(':').next().unwrap_or_default().to_string();
-    let had: HashSet<String> = first.data_issues.iter().map(|d| object(d)).collect();
-    for d in second.data_issues {
-        if !had.contains(&object(&d)) && !first.data_issues.contains(&d) {
+    let had: HashSet<_> = first.data_issue_objects.iter().copied().collect();
+    for (i, d) in second.data_issue_objects.into_iter().zip(second.data_issues) {
+        if !had.contains(&i) {
+            first.data_issue_objects.push(i);
             first.data_issues.push(d);
         }
     }
@@ -19715,7 +19775,8 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             ((prog.funcs[f as usize].name.to_string(), unit), o)
         })
         .collect();
-    readings(prog, image, opts, preset, &known, &mut outs, &fids, &mut report);
+    check_data(prog, image, &env, &uncertain, &mut report);
+    let uncertain_data = readings(&env, image, opts, preset, &known, &mut outs, &fids, &mut report);
     for o in outs {
         cov.extend(o.cov);
         bytes.extend(o.bytes);
@@ -19823,7 +19884,6 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         }
         report.cert = Some(total);
     }
-    check_data(prog, image, &env, &uncertain, &mut report);
     report.asm_lints = asm_lints(prog, &env, &todo);
     crate::timing::mark("check data");
 
@@ -19956,6 +20016,17 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     for (addr, expect) in &env.rom {
         if image.read(*addr, expect.len() as u32) == Some(&expect[..]) {
             constants.extend(*addr..*addr + expect.len() as u32);
+        }
+    }
+    // An initializer that only the first reading matches cannot account
+    // for code bytes, even when also present in the read-only map.
+    for i in uncertain_data {
+        if let (Some(addr), Some(size)) = (env.global_addr[i], prog.size_of(prog.globals[i].ty))
+            && image.read(addr, size).is_some()
+        {
+            for a in addr..addr.saturating_add(size) {
+                constants.remove(&a);
+            }
         }
     }
     constants.retain(|a| !bytes.contains(a));

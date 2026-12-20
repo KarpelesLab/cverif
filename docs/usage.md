@@ -427,8 +427,9 @@ function is `PROVED` only if it is proved under every reading of its source.
   `MISMATCH` only if a difference under every one, and otherwise `INCONCLUSIVE`
   (`not_sure: proved where __has_builtin(x) is 0, but where __has_builtin(x) is nonzero:
   MISMATCH ...`) or `UNSUPPORTED`, with nothing of it counted as proved. The objects'
-  initial values are compared under each reading too (`not_sure: where ...` in the data
-  differences).
+  initial values are compared under each reading too. An object counts as different
+  only if every reading shows a difference. If the readings disagree or a reading
+  cannot be checked, the object is listed as unverified with a `not_sure` explanation.
 - Where a fact cverif may be given would decide an answer, the result says which, after
   the reason: the build's options (`--options`) for a macro they decide, the compiler
   (`--compiler`) for one only the compiler defines, and the toolchain's include directories

@@ -857,3 +857,67 @@ fn unrecorded_strict_aliasing_names_both_readings() {
         );
     }
 }
+
+/// The first reading of an unknown query is arbitrary. Each object
+/// needs its own verdict even when several depend on the same query.
+#[test]
+fn initial_data_must_differ_under_every_reading() {
+    let src = r#"
+#if __has_builtin(__builtin_example)
+const unsigned arch = 7;
+const unsigned pair[2] = {4, 2};
+#else
+const unsigned arch = 6;
+const unsigned pair[2] = {1, 5};
+#endif
+const unsigned independent = 3;
+"#;
+    let symbols = "8000 4 R arch\n8004 8 R pair\n800c 4 R independent\n";
+    for arch in [6u32, 7, 8] {
+        let data: Vec<_> = [arch, 1, 2, 3].into_iter().flat_map(u32::to_le_bytes).collect();
+        let image = Image::from_raw(&data, 0x8000, symbols).unwrap();
+        let prog = cverif::c::parse_text("init.c", src, &cverif::c::Options::for_image(&image)).unwrap();
+        let r = verify(&prog, &image, &Options::default());
+        assert_eq!(r.data_checked, 3);
+        assert_eq!(
+            r.data_issues.len(),
+            1 + usize::from(arch == 8),
+            "{arch}: {:?}",
+            r.data_issues
+        );
+        assert!(r.data_issues.iter().any(|d| d.starts_with("pair:")));
+        assert_eq!(
+            r.data_unverified.len(),
+            usize::from(arch != 8),
+            "{:?}",
+            r.data_unverified
+        );
+        assert!(
+            r.data_unverified
+                .iter()
+                .all(|d| d.starts_with("arch:") && d.contains("not_sure"))
+        );
+        assert_eq!(r.bin_constants, 4);
+    }
+}
+
+#[test]
+fn unreadable_alternative_does_not_decide_initial_data() {
+    let src = r#"
+#if __has_builtin(__builtin_example)
+#include "unavailable-alternative.h"
+const unsigned arch = 7;
+#else
+const unsigned arch = 6;
+#endif
+"#;
+    for arch in [6u32, 7] {
+        let image = Image::from_raw(&arch.to_le_bytes(), 0x8000, "8000 4 R arch\n").unwrap();
+        let prog = cverif::c::parse_text("init.c", src, &cverif::c::Options::for_image(&image)).unwrap();
+        let r = verify(&prog, &image, &Options::default());
+        assert!(r.data_issues.is_empty(), "{:?}", r.data_issues);
+        assert_eq!(r.data_unverified.len(), 1);
+        assert!(r.data_unverified[0].contains("unavailable-alternative.h"));
+        assert_eq!(r.bin_constants, 0);
+    }
+}

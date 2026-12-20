@@ -1146,10 +1146,12 @@ ranges	quote_state_mutants_are_mismatches	52.8
 raw_data	constant_object_at_address_zero	6.8
 raw_data	constant_object_at_address_zero_mutants	0.4
 raw_data	contents_of_objects_that_may_change	0.6
+raw_data	initial_data_must_differ_under_every_reading	0.0
 raw_data	literal_bytes_not_in_the_binary	0.6
 raw_data	objects_outside_the_image	0.6
 raw_data	stores_miss_constants_among_many_pieces	0.5
 raw_data	stores_miss_declared_constants	1.1
+raw_data	unreadable_alternative_does_not_decide_initial_data	0.0
 raw_data	unrecorded_strict_aliasing_names_both_readings	19.6
 realworld	clang_m0plus_ropi_size_levels_and_o0	422.4
 realworld	clang_m0plus_ropi_speed_levels	344.8

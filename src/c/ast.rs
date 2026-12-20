@@ -805,8 +805,8 @@ pub(crate) struct Reading {
     /// following their code: verified again under it where one of those is not proved under
     /// every reading.
     pub callers: Vec<ReadingCaller>,
-    /// The objects' initial values are compared under it.
-    pub data: bool,
+    /// Indices in the first program of objects whose initializers may change.
+    pub data: Vec<usize>,
     /// Every function it changes (of every unit it reads otherwise), as (name, unit).
     pub changed: Vec<(Rc<str>, u16)>,
 }
@@ -971,6 +971,8 @@ pub struct Program {
     /// Functions whose source depends on more not_sure answers than cverif reads it under,
     /// or that a reading cverif could not read changes: (function, why).  UNSUPPORTED.
     pub(crate) not_sure: Vec<(u32, String)>,
+    /// Likewise for initializers the front end could not read every way.
+    pub(crate) not_sure_data: Vec<(usize, String)>,
     /// Some translation unit was built without strict aliasing (`-fno-strict-aliasing`, or
     /// GCC below `-O2`, which does not turn it on): the whole program is held to no
     /// type-based aliasing rule (see `exec::effective_aliasing`).

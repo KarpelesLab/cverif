@@ -70,6 +70,8 @@ pub struct CEnv<'a> {
     pub several: Vec<(u32, String)>,
     /// Initialised pointers to string literals that do not point to the literal's bytes.
     pub data_notes: Vec<String>,
+    /// Object owning each diagnostic, to compare readings across units.
+    pub(crate) data_note_objects: Vec<usize>,
     /// Objects with internal linkage that the program never writes and whose address it never
     /// takes: (address, initial bytes).  Nothing can change them, so both sides may rely on
     /// their initial contents although they are not `const`.
@@ -293,6 +295,7 @@ impl CEnv<'_> {
             one_name,
             several,
             data_notes,
+            data_note_objects: _,
             frozen,
             callable,
             library,
@@ -2503,6 +2506,7 @@ impl<'a> CEnv<'a> {
         let foreign = image.foreign_ranges();
         let mut str_addr: Vec<Option<u32>> = vec![None; prog.strings.len()];
         let mut data_notes: Vec<String> = Vec::new();
+        let mut data_note_objects = Vec::new();
         for (i, g) in prog.globals.iter().enumerate() {
             let (Some(addr), Some(init), true) = (global_addr[i], &g.init, g.defined) else {
                 continue;
@@ -2517,6 +2521,7 @@ impl<'a> CEnv<'a> {
                 if holds_literal(image, &foreign, at, lit) {
                     str_addr[*sid as usize] = Some(at);
                 } else {
+                    data_note_objects.push(i);
                     data_notes.push(format!(
                         "{}: the pointer at offset {off} does not point to the string literal \"{}\"",
                         g.name,
@@ -2798,6 +2803,7 @@ impl<'a> CEnv<'a> {
             one_name: HashMap::new(),
             several: Vec::new(),
             data_notes,
+            data_note_objects,
             callable: Vec::new(),
             library: Vec::new(),
             callers: Default::default(),

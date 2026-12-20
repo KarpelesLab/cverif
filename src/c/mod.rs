@@ -1633,6 +1633,14 @@ fn with_readings(
     let (readings, not_sure) = readings::plan(&prog, &explored, std::sync::Arc::new(assemble_with));
     prog.readings = readings;
     prog.not_sure = not_sure;
+    for (i, g) in prog.globals.iter().enumerate() {
+        if g.defined
+            && let Some(e) = prog.global_unit.get(i).and_then(|&u| explored.get(u as usize))
+            && let Some((_, why)) = e.unsupported.iter().find(|(name, _)| *name == g.name)
+        {
+            prog.not_sure_data.push((i, why.clone()));
+        }
+    }
     // (A function the first reading cannot read, whose source depends on not_sure answers:
     // the results say which reading that is, and what would decide them.  Words only.)
     for (f, func) in prog.funcs.iter_mut().enumerate() {
