@@ -13955,7 +13955,7 @@ impl<'a> CExec<'a> {
         assume: &[(usize, &Expr, bool)],
     ) -> R<BodyEnd> {
         let r = if cut_chain(start) != 0 && args.is_none() {
-            self.resume_at(ctx, fid, start, assume)
+            self.resume_at(ctx, fid, start, Some(assume))
         } else {
             if assume.iter().any(|a| a.0 != 0) {
                 return Err(Stop::Unsupported(
@@ -13971,6 +13971,12 @@ impl<'a> CExec<'a> {
             let r = self.run_body(ctx, body, f.ty.ret, start, args.is_none(), None);
             self.leave(ctx, r)
         };
+        self.segment_end(r)
+    }
+
+    /// A stop inside a call unwinds the evaluator, leaving all the
+    /// activations live for the proof to examine or resume.
+    fn segment_end(&self, r: R<BodyEnd>) -> R<BodyEnd> {
         match r {
             Err(Stop::Truncated(w)) if self.stopped_inside && w == AT_CUT => {
                 let b = self.cut_snaps.last().expect("stopped at a cut point").block;
@@ -13989,7 +13995,17 @@ impl<'a> CExec<'a> {
     /// arguments besides, or stored in a local variable, so that nothing of that operation
     /// but the call has been done before it, and doing the rest afterwards is what the source
     /// does.
-    fn resume_at(&mut self, ctx: &mut Ctx, fid: u32, start: usize, assume: &[(usize, &Expr, bool)]) -> R<BodyEnd> {
+    ///
+    /// With `Some(assume)` this starts an induction step, rebuilding the
+    /// activations. With `None` it continues a segment that has reached
+    /// this cut, keeping every actual local and effect of the prefix.
+    fn resume_at(
+        &mut self,
+        ctx: &mut Ctx,
+        fid: u32,
+        start: usize,
+        assume: Option<&[(usize, &Expr, bool)]>,
+    ) -> R<BodyEnd> {
         let p = self.prog();
         let k = cut_chain(start);
         let block = start & ((1 << CHAIN_SHIFT) - 1);
@@ -14011,17 +14027,37 @@ impl<'a> CExec<'a> {
             calls.push(call);
             fids.push(callee);
         }
-        if assume.iter().any(|a| a.0 > chain.len()) {
-            return Err(Stop::Unsupported(
-                "loop proof: a condition on an activation that is not live".into(),
-            ));
-        }
-        let at = |i: usize| -> Vec<(&Expr, bool)> { assume.iter().filter(|a| a.0 == i).map(|a| (a.1, a.2)).collect() };
-        self.enter(ctx, fid, None, None, &at(0))?;
-        for (i, site) in chain.iter().enumerate() {
-            self.at.last_mut().expect("an activation").0 = site.block;
-            self.at.last_mut().expect("an activation").1 = site.op;
-            self.enter(ctx, fids[i + 1], None, Some(*site), &at(i + 1))?;
+        if let Some(assume) = assume {
+            if assume.iter().any(|a| a.0 > chain.len()) {
+                return Err(Stop::Unsupported(
+                    "loop proof: a condition on an activation that is not live".into(),
+                ));
+            }
+            let at =
+                |i: usize| -> Vec<(&Expr, bool)> { assume.iter().filter(|a| a.0 == i).map(|a| (a.1, a.2)).collect() };
+            self.enter(ctx, fid, None, None, &at(0))?;
+            for (i, site) in chain.iter().enumerate() {
+                self.at.last_mut().expect("an activation").0 = site.block;
+                self.at.last_mut().expect("an activation").1 = site.op;
+                self.enter(ctx, fids[i + 1], None, Some(*site), &at(i + 1))?;
+            }
+        } else {
+            // Resume only the exact stack for this cut. A return must
+            // be substituted at the same operation in the same caller.
+            if self.frames.len() != fids.len()
+                || self.frames.last().and_then(|f| f.chain) != Some(k)
+                || !self.frames.iter().map(|f| f.func).eq(fids.iter().copied())
+                || chain
+                    .iter()
+                    .enumerate()
+                    .any(|(i, site)| self.at[i] != (site.block, site.op))
+                || !self.pre.is_empty()
+            {
+                return Err(Stop::Unsupported(
+                    "loop proof: cannot resume this live call stack".into(),
+                ));
+            }
+            self.stopped_inside = false;
         }
         let inner = &p.funcs[*fids.last().unwrap() as usize];
         let mut r = self.run_body(
@@ -14058,29 +14094,26 @@ impl<'a> CExec<'a> {
         self.leave(ctx, r)
     }
 
-    /// Continue a segment that stopped at cut block `block` of the outermost function (see
-    /// `run_segment`), until it returns or arrives at a cut block for the `cut_stop`-th time
-    /// (counting all arrivals so far).  The arrival it stopped at is not counted again.
+    /// Continue a segment that stopped at cut block `block` (see
+    /// `run_segment`), until it returns or arrives at a cut block for
+    /// the `cut_stop`-th time. Do not count the same arrival twice.
     pub fn resume(&mut self, ctx: &mut Ctx, block: usize) -> R<BodyEnd> {
-        if cut_chain(block) != 0 || self.frames.len() != 1 {
-            return Err(Stop::Unsupported(
-                "loop proof: going on from a cut point inside a followed function".into(),
-            ));
-        }
-        let p = self.prog();
-        let fid = self.frames.last().expect("a live frame").func;
-        let f = &p.funcs[fid as usize];
-        let body = f.body.as_ref().expect("a function with a body");
-        let (block, op) = point_parts(block);
-        self.start_op = op;
-        let r = self.run_body(ctx, body, f.ty.ret, block, true, None);
-        match self.leave(ctx, r) {
-            Err(Stop::Truncated(w)) if self.stopped_inside && w == AT_CUT => {
-                let b = self.cut_snaps.last().expect("stopped at a cut point").block;
-                Ok(BodyEnd::Cut(b))
-            }
-            r => r,
-        }
+        let Some(fid) = self.frames.first().map(|f| f.func) else {
+            return Err(Stop::Unsupported("loop proof: no live frame to resume".into()));
+        };
+        let r = if cut_chain(block) != 0 {
+            self.resume_at(ctx, fid, block, None)
+        } else if self.frames.len() == 1 {
+            let f = &self.prog().funcs[fid as usize];
+            let body = f.body.as_ref().expect("a function with a body");
+            let (block, op) = point_parts(block);
+            self.start_op = op;
+            let r = self.run_body(ctx, body, f.ty.ret, block, true, None);
+            self.leave(ctx, r)
+        } else {
+            return Err(Stop::Unsupported("loop proof: cut outside the live function".into()));
+        };
+        self.segment_end(r)
     }
 
     /// Evaluate `e` among the locals of the `depth`-th live activation (0: the outermost).

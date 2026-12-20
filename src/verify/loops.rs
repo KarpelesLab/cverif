@@ -85,7 +85,9 @@
 //! callee's, and locals of any of them may be visible to external code (`exposed`).  The
 //! activations of a cut point's call stack name their locals after it (see
 //! `CExec::run_segment`), so that every arrival sees the same objects.  The step starts with
-//! those activations made again (`CExec::resume_at`): when the callee returns, its caller goes on
+//! those activations made again (`CExec::resume_at`). Where the source runs on past a cut
+//! to finish an unrolled loop's remainder, it keeps the live activations instead, checking
+//! every call site against the chain. In both cases, when the callee returns its caller goes on
 //! with the operation of the call, done again with the call's value in its place.  That is
 //! the source's behaviour only if nothing else of the operation was done before the call, so
 //! the calls followed are those whose value is converted, tested against a constant, returned

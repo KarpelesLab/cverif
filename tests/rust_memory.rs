@@ -3512,6 +3512,35 @@ fn rust_dynamic_copies_require_representable_and_disjoint_byte_ranges() {
     assert_eq!(raw(no_op, ret), Status::Proved);
 }
 
+/// LLVM unrolls both inner loops four times, with up to three
+/// remaining elements to handle before returning to the caller.
+/// Keep the caller's bias live across two inlined functions.
+#[test]
+fn thumb_unrolled_loops_inside_inlined_calls() {
+    thumb_levels(
+        "rust_unrolled_calls.rs",
+        "thumbv7em-none-eabi",
+        &["3"],
+        |_, src, image, report| {
+            let check = |name: &str, from: &str, to: &str| {
+                let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+                assert_eq!(f.status, Status::Proved, "{f:?}");
+                let changed = src.replace(from, to);
+                let prog = cverif::rust::parse_text("unrolled.rs", &changed).unwrap();
+                let mut opts = Options::default();
+                opts.only.push(name.into());
+                let wrong = verify(&prog, image, &opts);
+                let f = wrong.funcs.iter().find(|f| f.name == name).unwrap();
+                assert!(matches!(f.status, Status::Mismatch(_)), "{from}: {f:?}");
+            };
+            check("encode_signed", "to_be_bytes", "to_le_bytes");
+            check("adjust", "wrapping_add(*n)", "wrapping_sub(*n)");
+            check("adjust", "wrapping_add(7)", "wrapping_add(8)");
+            check("adjust", "rotate_left(3)", "rotate_left(4)");
+        },
+    );
+}
+
 #[test]
 fn thumb_big_endian_chunk_writes_use_a_fresh_array_each_iteration() {
     for target in ["thumbv6m-none-eabi", "thumbv7em-none-eabi"] {
