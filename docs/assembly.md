@@ -119,6 +119,12 @@ sdiv umull umlal umaal smull smlal ubfx sbfx bfi bfc`, loads and stores,
 `push pop ldm ldmdb stm stmdb`, branches, `cbz cbnz tbb tbh`, `it` blocks, `adr`, extends, `rev*`, `clz`, `rbit`, and
 the system instructions of the table below.
 
+For `uxtb uxth sxtb sxth` and the corresponding extend-and-add forms
+(`uxtab uxtah sxtab sxtah`), the reader compares the optional right
+rotation of the source register. The allowed amounts are 0, 8, 16 and
+24 bits. For example, `uxtb r1, r0, ror #8` extracts the second byte of
+`r0`. The same rotation applies to `uxtb16 sxtb16 uxtab16 sxtab16`.
+
 For `ldrd` and `strd`, the reader checks both registers, the immediate
 offset and any writeback. GNU spelling can omit the second register
 when it follows the first, as in `ldrd r0, [r1]`. For `tbb` and `tbh`,

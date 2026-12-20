@@ -33,7 +33,8 @@
 //! udiv sdiv`, `ldr ldrb ldrh ldrsb ldrsh str strb strh` with every addressing mode, PC-relative
 //! labels and `=value`, `ldrd strd push pop ldm ldmdb stm`, `b bl bx blx cbz cbnz tbb tbh`
 //! and conditional branches,
-//! `it` blocks, `adr`, `uxtb uxth sxtb sxth rev rev16 revsh clz rbit`, `nop bkpt svc udf wfi
+//! `it` blocks, `adr`, signed and unsigned extends (including rotation, add and paired bytes),
+//! `rev rev16 revsh clz rbit`, `nop bkpt svc udf wfi
 //! wfe sev yield dsb dmb isb cpsid cpsie mrs msr`.
 
 use super::decode::*;
@@ -150,6 +151,14 @@ fn cond(s: &str) -> Option<Cond> {
 /// Mnemonics, longest first where one is a prefix of another.  The flag says whether an `s`
 /// suffix is allowed.
 const BASES: &[(&str, bool)] = &[
+    ("uxtab16", false),
+    ("sxtab16", false),
+    ("uxtb16", false),
+    ("sxtb16", false),
+    ("uxtab", false),
+    ("uxtah", false),
+    ("sxtab", false),
+    ("sxtah", false),
     ("cpsid", false),
     ("cpsie", false),
     ("umull", false),
@@ -895,17 +904,6 @@ impl Parser {
                 }
             })
         };
-        let extend = |signed: bool, size: u8| -> Result<Item, String> {
-            let (rd, rm) = if a.len() == 1 { (r(0)?, r(0)?) } else { (r(0)?, r(1)?) };
-            plain(Op::Extend {
-                signed,
-                size,
-                rd,
-                rn: None,
-                rm,
-                rotation: 0,
-            })
-        };
         let two = |f: fn(Reg, Reg) -> Op| -> Result<Item, String> { plain(f(r(0)?, r(1)?)) };
         let small = |max: u32| -> Result<u8, String> {
             let v = self.imm(a.first().ok_or("operand expected")?)?;
@@ -1127,10 +1125,55 @@ impl Parser {
                 Op::Adr { rd: r(0)?, target: 0 },
                 Some(self.value(a.get(1).ok_or("label expected")?)?),
             )),
-            "uxtb" => extend(false, 1),
-            "uxth" => extend(false, 2),
-            "sxtb" => extend(true, 1),
-            "sxth" => extend(true, 2),
+            "uxtb" | "uxth" | "sxtb" | "sxth" | "uxtab" | "uxtah" | "sxtab" | "sxtah" | "uxtb16" | "sxtb16"
+            | "uxtab16" | "sxtab16" => {
+                let signed = base.starts_with('s');
+                let rd = r(0)?;
+                let (rn, rm, used) = if base.contains("xta") {
+                    (Some(r(1)?), r(2)?, 3)
+                } else if a.len() == 1 && !base.ends_with("16") {
+                    (None, rd, 1)
+                } else {
+                    (None, r(1)?, 2)
+                };
+                if rd == 15 || rm == 15 || rn == Some(15) || rest.trim_end().ends_with(',') {
+                    return bad("extend operands");
+                }
+                let rotation = match &a[used..] {
+                    [] => 0,
+                    [rot] => {
+                        // GNU as also accepts the compact spelling `ror#8`.
+                        let n = rot
+                            .strip_prefix("ror")
+                            .filter(|n| n.starts_with('#') || n.starts_with(char::is_whitespace))
+                            .ok_or("expected ror")?;
+                        match self.imm(n.trim_start())? {
+                            bits @ (0 | 8 | 16 | 24) => bits as u8,
+                            _ => return bad("extend rotation"),
+                        }
+                    }
+                    _ => return bad("extend operands"),
+                };
+                if base.ends_with("16") {
+                    plain(Op::Extend16 {
+                        signed,
+                        rd,
+                        rn,
+                        rm,
+                        rotation,
+                    })
+                } else {
+                    let size = if base.ends_with('b') { 1 } else { 2 };
+                    plain(Op::Extend {
+                        signed,
+                        size,
+                        rd,
+                        rn,
+                        rm,
+                        rotation,
+                    })
+                }
+            }
             "rev" => two(|rd, rm| Op::Rev { rd, rm }),
             "rev16" => two(|rd, rm| Op::Rev16 { rd, rm }),
             "revsh" => two(|rd, rm| Op::Revsh { rd, rm }),

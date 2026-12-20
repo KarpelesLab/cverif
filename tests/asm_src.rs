@@ -684,6 +684,76 @@ fn immediates_as_substitutes_and_location_assignments() {
     assert!(matches!(status(&r, "f0"), Status::Mismatch(_)), "{}", describe(&r));
 }
 
+#[test]
+fn rotated_extends_compare_the_rotation() {
+    use cverif::thumb::asm::{Fail, compare, parse};
+    // The four extends of #204, including a high register and a narrow
+    // instruction. Changing just the rotation must be observable.
+    let code = [
+        0x5f, 0xfa, 0x90, 0xf1, 0x5f, 0xfa, 0xa0, 0xf2, 0x5f, 0xfa, 0xb9, 0xfa, 0xc3, 0xb2,
+    ];
+    let image = Image::from_raw(&code, 0x800c, "0000800c T ext\n").unwrap();
+    let text = "uxtb r1, r0, ror #8\nuxtb r2, r0, ror #16\nuxtb r10, r9, ror #24\nuxtb r3, r0";
+    let check = |s: &str| compare(&image, &parse(s).unwrap().lines, 0x800c, false);
+    check(text).unwrap();
+    check(&text.replace("ror #8", "ROR#8").replace("ror #24", "ror #(3*8)")).unwrap();
+    for (old, new) in [
+        (", ror #8", ""),
+        ("#16", "#24"),
+        ("#24", "#8"),
+        ("r3, r0", "r3, r0, ror #8"),
+    ] {
+        assert!(matches!(check(&text.replace(old, new)), Err(Fail::Differs(_))), "{old}");
+    }
+    for invalid in [
+        "uxtb r1, r0, lsl #8",
+        "sxtb r1, r0, ror #1",
+        "uxth r1, r0, ror #32",
+        "sxth r1, r0, ror r2",
+        "uxtb r1, r0, ror #8, r1",
+        "uxtb r1, r0, ror #8,",
+        "uxtab r1, r0",
+        "sxtah r1, pc, r0",
+        "uxtab16 r0, r1, r2, ror",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn rotated_extends_match_gnu_as() {
+    if !have_gcc() {
+        return;
+    }
+    let mut text = String::from(".syntax unified\n.thumb\n.text\n.global ext\n.type ext, %function\next:\n");
+    for m in [
+        "sxtb", "sxth", "uxtb", "uxth", "sxtab", "sxtah", "uxtab", "uxtah", "sxtb16", "uxtb16", "sxtab16", "uxtab16",
+    ] {
+        let regs = if m.contains("xta") { "r1, r2, r0" } else { "r1, r0" };
+        for rot in ["", ", ror #0", ", ror #8", ", ror #16", ", ror #24"] {
+            text.push_str(&format!("  {m} {regs}{rot}\n"));
+        }
+    }
+    text.push_str("  bx lr\n.size ext, .-ext\n");
+    let image = build(&text, "s", &["-mcpu=cortex-m4"]);
+    let result = |s: &str| check(&image, &no_c(), &[("extend.s", s)]);
+    let r = result(&text);
+    assert_eq!(*status(&r, "ext"), Status::Proved, "{}", describe(&r));
+    for (old, new) in [
+        ("sxtah r1, r2, r0, ror #8", "sxtah r1, r3, r0, ror #8"),
+        ("uxtb16 r1, r0, ror #16", "uxtb16 r1, r0, ror #8"),
+        ("uxtab16", "sxtab16"),
+        ("sxtab ", "sxtah "),
+    ] {
+        let r = result(&text.replacen(old, new, 1));
+        assert!(
+            matches!(status(&r, "ext"), Status::Mismatch(_)),
+            "{old}\n{}",
+            describe(&r)
+        );
+    }
+}
+
 /// Long multiplies and bit-field instructions (libsecp256k1's `field_10x26_arm.s`, issue
 /// #21): compared operand by operand.
 #[test]

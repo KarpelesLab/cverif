@@ -77,6 +77,8 @@ asm_src	naked_calls_without_a_return_sequence	0.3
 asm_src	parenthesised_arguments_names_set_later_and_halves	0.5
 asm_src	raw_assembly_copies_are_compared_at_each_distinct_address	0.0
 asm_src	repeated_assembly_sections_have_separate_branch_targets_and_pools	0.1
+asm_src	rotated_extends_compare_the_rotation	0.0
+asm_src	rotated_extends_match_gnu_as	0.1
 asm_src	routines_made_by_macros	0.2
 asm_src	the_location_counter	0.6
 asm_src	what_the_front_end_does_not_know_is_unsupported	0.0
