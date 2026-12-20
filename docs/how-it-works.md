@@ -472,6 +472,16 @@ known to have built with strict aliasing. What clang alone assumes is never
 taken: a clang build that relies on it (two members of a structure that holds
 an array of `char`, through two pointers) is a `MISMATCH`.
 
+For a local passed to another function, the call stack can establish
+that GCC compiled both the declaration and a later scalar access with
+strict aliasing. An unrelated file with no build record does not prevent
+this check. In a struct containing bit-fields, an ordinary scalar
+store can still change any matching field. For example, a store through
+an `unsigned short *` can reach an `unsigned short` count, even when
+GCC can keep an `unsigned` length in a register. This use of GCC's rule
+excludes unions and types marked `may_alias`. If a bit-field could
+match the store, the verifier keeps the possible overlap.
+
 One thing no compiler assumes is kept, in C code that stores to no memory at
 all (the function verified and everything it calls store to their own locals
 only): two structures of one type that such code reads through two pointers

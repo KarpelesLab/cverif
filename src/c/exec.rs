@@ -7157,7 +7157,7 @@ impl<'a> CExec<'a> {
             if e.dyn_size.is_none()
                 && let Some(&decl) = self.obj_types.get(&e.base)
                 && self.prog().size_of(decl) == Some(e.size)
-                && self.scalar_in_aggregate(ctx, (addr, size, ty), (e.base, e.size, decl))
+                && self.scalar_in_aggregate(ctx, (addr, size, ty), (e.base, e.size, decl), noted)?
             {
                 continue;
             }
@@ -7311,7 +7311,7 @@ impl<'a> CExec<'a> {
             }
             return Ok(());
         }
-        if self.scalar_in_aggregate(ctx, (a, n, lty), (base, size, gty)) {
+        if self.scalar_in_aggregate(ctx, (a, n, lty), (base, size, gty), None)? {
             return Ok(());
         }
         inside_or_apart(ctx, a, n, base, size, false, None)
@@ -7364,18 +7364,43 @@ impl<'a> CExec<'a> {
         ctx: &mut Ctx,
         (a, n, lty): (T, u32, TypeId),
         (base, size, gty): (T, u32, TypeId),
-    ) -> bool {
+        local_access: Option<&Access>,
+    ) -> R<bool> {
         let p = self.prog();
-        let typed = self.aliasing() != Aliasing::Off
-            && !p.aliases_all(lty)
-            && !p.aliases_all(gty)
-            && !open_union(p, gty, gcc_everywhere(p));
+        if self.aliasing() == Aliasing::Off || p.aliases_all(lty) || p.aliases_all(gty) {
+            return Ok(false);
+        }
+        let model = open_union(p, gty, gcc_everywhere(p));
+        if model {
+            // A bit-field anywhere in the object prevents using clang's
+            // type tags. For a local of a live frame the access tells us
+            // which compiler built the declaration too: x.gcc covers
+            // every frame on the call stack. An unrelated unit without
+            // build records need not hide the ordinary scalar fields.
+            let Some(x) = local_access else { return Ok(false) };
+            if self.aliasing() != Aliasing::Compiler
+                || !x.gcc
+                || x.guessed
+                || x.union.is_some()
+                || x.via.bits
+                || through_may_alias(p, x, true)
+                || p.typeless(gty)
+                || self.rust_body()
+                || !self.frames.iter().any(|f| f.locals.contains(&base))
+            {
+                return Ok(false);
+            }
+            let mut unions = Vec::new();
+            unions_in(p, gty, 0, &mut unions);
+            if !unions.is_empty() {
+                return Ok(false);
+            }
+        }
         // A scalar access inside a declared object reaches a member of a type it may be
         // read with (C11 6.5p6-7: a declared object's effective type is its declared type,
         // and each of its members has its own): it lies at one of those members' places, or
         // the object is apart.  (Where the places are not known, inside anywhere.)
-        if typed
-            && matches!(p.ty(p.unqual(gty)), Type::Record(_) | Type::Array(..))
+        if matches!(p.ty(p.unqual(gty)), Type::Record(_) | Type::Array(..))
             && let c = class(p, lty)
             && !matches!(c, Class::Char | Class::Other)
             && let Some(at) = scalar_places(p, gty, c, n)
@@ -7409,12 +7434,14 @@ impl<'a> CExec<'a> {
                 };
                 ok = ctx.tm.or(ok, here);
             }
-            if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+            if model {
+                ctx.assume_model_backed(ok)?;
+            } else if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
                 ctx.ub.push(ok);
             }
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
     fn note_access(

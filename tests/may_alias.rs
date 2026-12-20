@@ -166,6 +166,76 @@ unsigned peek(const any_word *p)
 }
 "#;
 
+/// A local with a bit-field, and an ordinary field whose value GCC keeps
+/// across a store through a pointer returned by a call. An unrelated unit
+/// without a debug record says nothing about the code that accesses the local.
+#[test]
+fn scalar_fields_of_an_exposed_local_in_a_recorded_unit() {
+    let src = write(
+        "local-fields.c",
+        r#"
+struct state {
+    unsigned flags : 3, used : 29;
+    unsigned length;
+    unsigned short count;
+};
+extern unsigned short *expose(struct state *);
+unsigned length_change(void) {
+    struct state s;
+    unsigned short *out = expose(&s);
+    unsigned before = s.length;
+    *out = 12;
+#ifdef KEEP_LENGTH
+    return 0;
+#else
+    return s.length - before;
+#endif
+}
+unsigned count_change(void) {
+    struct state s;
+    unsigned short *out = expose(&s);
+    unsigned before = s.count;
+    *out = 12;
+#ifdef KEEP_COUNT
+    return 0;
+#else
+    return s.count - before;
+#endif
+}
+"#,
+    );
+    let other = write("unrecorded.c", "unsigned other(void) { return 1; }");
+    let Some(obj) = compile(GCC_M4, &[&src], "local-fields", &["-g"]) else {
+        return;
+    };
+    let names = &["length_change", "count_change"];
+    for files in [[src.as_path(), other.as_path()], [other.as_path(), src.as_path()]] {
+        expect(&check(&obj, &files), names, true, "GCC, an unrelated unit");
+    }
+    // A pointer to count is possible, and with strict aliasing off a
+    // store into length must also be considered.
+    let kept = compile(GCC_M4, &[&src], "local-count", &["-g", "-DKEEP_COUNT"]).unwrap();
+    expect(
+        &check(&kept, &[&src, &other]),
+        &["count_change"],
+        false,
+        "a compatible store",
+    );
+    let off = compile(
+        GCC_M4,
+        &[&src],
+        "local-off",
+        &["-g", "-fno-strict-aliasing", "-DKEEP_LENGTH"],
+    )
+    .unwrap();
+    expect(
+        &check(&off, &[&src, &other]),
+        &["length_change"],
+        false,
+        "strict aliasing off",
+    );
+}
+
 /// Issue #184.  GCC folds the load of `*counter` (an `unsigned short` store does not change
 /// an `unsigned`), and `sample` is proved, whether or not another unit declares a `may_alias`
 /// type, in either order of the source files.
