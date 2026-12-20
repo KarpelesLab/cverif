@@ -2050,6 +2050,7 @@ thumb_decode	vfp_hand_assembly_matches_objdump	0.0
 thumb_decode	vfp_random_encodings_match_objdump	1.2
 ub_order	a_pure_library_call_is_no_point_of_stopping	0.1
 ub_order	compiled_code_is_proved	1.1
+ub_order	indexed_static_before_a_volatile_access	0.0
 ub_order	undefined_behaviour_later_excuses_nothing_before_a_call_or_volatile_access	0.0
 ub_order	what_follows_the_point_is_excused	0.1
 unit_memory	many_units_are_read_under_a_memory_limit	9.8

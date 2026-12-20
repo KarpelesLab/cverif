@@ -2072,6 +2072,12 @@ fn expr_range(p: &Program, e: &Expr) -> Option<(i128, i128)> {
             (v, v)
         }
         EK::Cast(x) => expr_range(p, x).filter(|&r| fits(r)).unwrap_or(full),
+        // A signed sentinel such as -1 in an otherwise bounded index.
+        // The final fits check also excludes negation of the minimum.
+        EK::Neg(x) if p.is_signed(e.ty) => {
+            let (lo, hi) = expr_range(p, x)?;
+            (-hi, -lo)
+        }
         EK::Bin(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le, ..) | EK::LogAnd(..) | EK::LogOr(..) | EK::LogNot(_) => {
             (0, 1)
         }
@@ -2106,6 +2112,51 @@ fn shifted_right(p: &Program, v: &Expr) -> bool {
     matches!(x.kind, EK::Prev)
 }
 
+/// In `array[i].field = value; index = i;`, a defined execution of
+/// the first store bounds the value of the second (#230). Only use
+/// consecutive operations in the same block, a fixed array and the
+/// unchanged value of a non-volatile integer parameter. Conversions
+/// on the subscript must preserve the parameter's entire range.
+fn stored_index_range(p: &Program, f: &Func, prev: &Op, rhs: &Expr) -> Option<(i128, i128)> {
+    let EK::Load(local) = &rhs.kind else { return None };
+    let EK::Local(i) = local.kind else { return None };
+    if i as usize >= f.nparams || p.is_volatile(local.ty) || p.unqual(local.ty) != p.unqual(rhs.ty) {
+        return None;
+    }
+    let (lo, hi) = type_range(p, local.ty)?;
+    let OpKind::Eval(op) = &prev.kind else { return None };
+    let EK::Assign(lhs, value) = &op.kind else { return None };
+    if !plain_arg(p, value) {
+        return None;
+    }
+    let mut lv = &**lhs;
+    while let EK::Member(base, _) = &lv.kind {
+        lv = base;
+    }
+    let EK::Deref(ptr) = &lv.kind else { return None };
+    let EK::PtrAdd(base, idx, stride) = &ptr.kind else {
+        return None;
+    };
+    let EK::Addr(arr) = &base.kind else { return None };
+    let Type::Array(elem, Some(n)) = *p.ty(p.unqual(arr.ty)) else {
+        return None;
+    };
+    let EK::Global(g) = arr.kind else { return None };
+    if p.unqual(arr.ty) != p.unqual(p.globals[g as usize].ty) || n == 0 || *stride == 0 || *stride != p.size_of(elem)? {
+        return None;
+    }
+    let mut idx = &**idx;
+    while let EK::Cast(x) = &idx.kind {
+        let (a, b) = type_range(p, idx.ty)?;
+        if a > lo || b < hi {
+            return None;
+        }
+        idx = x;
+    }
+    let EK::Load(subscript) = &idx.kind else { return None };
+    matches!(subscript.kind, EK::Local(j) if j == i).then_some((0, hi.min(i128::from(n - 1))))
+}
+
 /// Statics that only stores by name write (their address does not escape and no local pointer
 /// holds it), with the range of values those stores and the initial value span: at the entry
 /// of every function the object holds a value in that range.  Compilers rely on it (clang
@@ -2116,7 +2167,7 @@ fn static_ranges(
     escaping: &HashSet<u32>,
     holders: &HashMap<(u32, u32), Vec<u32>>,
 ) -> HashMap<u32, (i128, i128)> {
-    fn walk(p: &Program, e: &Expr, seen: &mut HashMap<u32, Option<(i128, i128)>>) {
+    fn walk(p: &Program, e: &Expr, prev: Option<(&Func, &Op)>, seen: &mut HashMap<u32, Option<(i128, i128)>>) {
         let mut note = |g: u32, r: Option<(i128, i128)>| {
             let e = seen.entry(g).or_insert(r);
             *e = match (*e, r) {
@@ -2127,7 +2178,8 @@ fn static_ranges(
         match &e.kind {
             EK::Assign(a, b) => {
                 if let EK::Global(g) = a.kind {
-                    note(g, expr_range(p, b));
+                    let range = prev.and_then(|(f, op)| stored_index_range(p, f, op, b));
+                    note(g, range.or_else(|| expr_range(p, b)));
                 }
             }
             EK::AssignOp(a, b, _) => {
@@ -2138,22 +2190,25 @@ fn static_ranges(
             _ => {}
         }
         for x in subexprs(e) {
-            walk(p, x, seen);
+            walk(p, x, None, seen);
         }
     }
     let held: HashSet<u32> = holders.values().flatten().copied().collect();
     let mut seen: HashMap<u32, Option<(i128, i128)>> = HashMap::new();
-    for f in &prog.funcs {
+    for (fid, f) in prog.funcs.iter().enumerate() {
         let Some(body) = &f.body else { continue };
+        let c = !prog.rust.contains_key(&(fid as u32));
         for b in &body.blocks {
+            let mut prev = None;
             for op in &b.ops {
                 match &op.kind {
-                    OpKind::Eval(e) => walk(prog, e, &mut seen),
-                    OpKind::Init { items, .. } => items.iter().for_each(|(_, x)| walk(prog, x, &mut seen)),
+                    OpKind::Eval(e) => walk(prog, e, prev, &mut seen),
+                    OpKind::Init { items, .. } => items.iter().for_each(|(_, x)| walk(prog, x, None, &mut seen)),
                 }
+                prev = c.then_some((f, op));
             }
             if let Term::Br(e, ..) | Term::Switch(e, ..) | Term::Ret(Some(e)) = &b.term {
-                walk(prog, e, &mut seen);
+                walk(prog, e, None, &mut seen);
             }
         }
     }
@@ -8381,6 +8436,60 @@ impl<'a> CExec<'a> {
         }
     }
 
+    /// Globals named in the active source functions.
+    fn named_globals(&self) -> Vec<u32> {
+        let p = self.prog();
+        let mut named: Vec<u32> = Vec::new();
+        fn walk(e: &Expr, out: &mut Vec<u32>) {
+            if let EK::Global(g) = e.kind
+                && !out.contains(&g)
+            {
+                out.push(g);
+            }
+            e.children().into_iter().for_each(|c| walk(c, out));
+        }
+        for f in &self.frames {
+            if let Some(b) = &p.funcs[f.func as usize].body {
+                b.exprs().for_each(|e| walk(e, &mut named));
+            }
+        }
+        named.sort_unstable();
+        named
+    }
+
+    /// A register address read from a handle before a volatile access
+    /// already came from outside every sealed static (#230). Establish
+    /// this at the read, even if the first use of the static comes later.
+    /// The later access's own conditions (notably array bounds) must
+    /// stay behind the volatile event, as required by `Ctx::ub_held`.
+    fn volatile_pointer_source(&self, ctx: &mut Ctx, addr: T) -> R<()> {
+        if self.env.sealed.is_empty() || self.rust_body() || self.volatile.last().is_some_and(|v| v.addr == addr) {
+            return Ok(());
+        }
+        let (terms, _) = ctx.tm.linear(addr);
+        let [(pointer, 1)] = terms[..] else { return Ok(()) };
+        let crate::term::Node::Load(_, src) = *ctx.tm.node(pointer) else {
+            return Ok(());
+        };
+        if ctx.tm.width(pointer) != 32 || !self.unknown_derefs.iter().any(|&(a, n, _, _)| a == src && n >= 4) {
+            return Ok(());
+        }
+        for g in self.named_globals() {
+            let Some(&(at, size)) = self.env.sealed.get(&g) else {
+                continue;
+            };
+            if NO_BINARY_ADDRESS.contains(&at)
+                || self.env.split.contains_key(&g)
+                || self.env.holders.values().any(|gs| gs.contains(&g))
+            {
+                continue;
+            }
+            let base = ctx.tm.konst(32, u64::from(at));
+            inside_or_apart(ctx, src, 4, base, size, true, None)?;
+        }
+        Ok(())
+    }
+
     fn volatile_read(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T) -> R<T> {
         let size = self.volatile_size(lv)?;
         let val = if size == 8 {
@@ -8392,6 +8501,7 @@ impl<'a> CExec<'a> {
         } else {
             ctx.event_sym(&format!("vol{}.{size}", self.volatile.len()), size * 8)
         };
+        self.volatile_pointer_source(ctx, addr)?;
         self.push_volatile(ctx, false, addr, size, val, false);
         if self.prog().unqual(lv.ty) == BOOL {
             let two = ctx.tm.konst(8, 2);
@@ -8408,6 +8518,7 @@ impl<'a> CExec<'a> {
         let size = self.volatile_size(lv)?;
         let float = self.prog().is_float(lv.ty);
         let first = self.volatile.len();
+        self.volatile_pointer_source(ctx, addr)?;
         self.push_volatile(ctx, true, addr, size, val, float);
         // A store to an object this path has accessed through an ordinary lvalue: the object
         // is not defined volatile (an ordinary access to one that is is undefined, C11
@@ -13745,21 +13856,7 @@ impl<'a> CExec<'a> {
             return Vec::new();
         }
         let p = self.prog();
-        let mut named: Vec<u32> = Vec::new();
-        fn walk(e: &Expr, out: &mut Vec<u32>) {
-            if let EK::Global(g) = e.kind
-                && !out.contains(&g)
-            {
-                out.push(g);
-            }
-            e.children().into_iter().for_each(|c| walk(c, out));
-        }
-        for f in &self.frames {
-            if let Some(b) = &p.funcs[f.func as usize].body {
-                b.exprs().for_each(|e| walk(e, &mut named));
-            }
-        }
-        named.sort_unstable();
+        let named = self.named_globals();
         let zero = ctx.tm.konst(32, 0);
         let empty = ctx.tm.eq(n, zero);
         let mut out = Vec::new();

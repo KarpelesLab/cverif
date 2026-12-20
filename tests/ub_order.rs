@@ -132,6 +132,56 @@ fn what_follows_the_point_is_excused() {
     }
 }
 
+/// The binary loads the register pointer after the store into slots
+/// (#230). On entry the index is bounded by a prior store in select_slot.
+/// No bound from an operation after the volatile access can justify it.
+#[test]
+fn indexed_static_before_a_volatile_access() {
+    let source = r#"
+        struct Handle { volatile unsigned *reg; };
+        struct Slot { unsigned char state; unsigned value; };
+        static signed char current;
+        static struct Slot slots[2];
+        void select_slot(signed char i) {
+            slots[i].state = 1;
+            current = i;
+        }
+        void update(struct Handle *h) {
+            *h->reg &= ~1u;
+            slots[current].state = 2;
+        }
+    "#;
+    // mov.w ip,#2 / ldr r3,=slots / ldrsb r1,[r3,#16] / strb ip,[r3,r1,lsl #3]
+    // ldr r2,[r0] / ldr r3,[r2] / bic r3,r3,#1 / str r3,[r2] / bx lr / nop
+    let code = [
+        0xf04f, 0x0c02, 0x4b05, 0xf993, 0x1010, 0xf803, 0xc031, 0x6802, 0x6813, 0xf023, 0x0301, 0x6013, 0x4770, 0xbf00,
+        0x9000, 0x0000,
+    ];
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    let nm = "8000 20 T update\n9000 10 b slots\n9010 01 b current\n";
+    let mut image = Image::from_raw(&bytes, 0x8000, nm).unwrap();
+    image.profile = image.profile.declared(Some("cortex-m33"), None).unwrap();
+    let check = |text: &str| {
+        let p = cverif::c::parse_text("slots.c", text, &cverif::c::Options::for_image(&image)).unwrap();
+        let mut opts = Options::default();
+        opts.only = vec!["update".into()];
+        opts.aliasing = cverif::c::exec::Aliasing::Off;
+        let r = verify(&p, &image, &opts);
+        assert_eq!(r.funcs.len(), 1, "{}", describe(&r));
+        r.funcs.into_iter().next().unwrap().status
+    };
+    assert_eq!(check(source), Status::Proved);
+    for changed in [
+        format!("{source} struct Slot *publish(int i) {{ return &slots[i]; }}"),
+        format!("{source} void reset(void) {{ current = -1; }}"),
+        source.replace("slots[i]", "slots[i & 1]"),
+        source.replace("current = i", "current = i + 1"),
+        source.replace("state = 2", "state = 3"),
+    ] {
+        assert!(matches!(check(&changed), Status::Mismatch(_)), "{changed}");
+    }
+}
+
 /// The compilers' code is proved.
 #[test]
 fn compiled_code_is_proved() {
