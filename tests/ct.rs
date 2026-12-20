@@ -3301,6 +3301,9 @@ fn borrowed_stack_secrets() {
         let obj = cc.try_compile(&src, "cortex-m4", "-Os").unwrap();
         for (caller, helper) in [
             ("entry", "consume"),
+            ("field", "reset_count"),
+            ("forwarded_field", "reset_count"),
+            ("secret_field", "read_count"),
             ("leak_direct", "direct"),
             ("leak_offset", "through_pointer"),
             ("leak_overlap", "through_pointer"),
@@ -3316,7 +3319,7 @@ fn borrowed_stack_secrets() {
             for name in [caller, helper] {
                 let f = func(&r, name);
                 assert!(f.paths > 0, "{} {caller} {name} {:?}", cc.name, f.status);
-                if caller == "entry" || name == "write_other" {
+                if matches!(caller, "entry" | "field" | "forwarded_field") || name == "write_other" {
                     assert_eq!(f.status, Status::Proved, "{} {caller} {name}", cc.name);
                     assert_eq!(claim(f), "proved", "{} {caller} {name}", cc.name);
                 } else {

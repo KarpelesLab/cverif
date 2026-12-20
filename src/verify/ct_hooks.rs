@@ -233,8 +233,8 @@ fn secret_words_in_memory(ctx: &mut Ctx, ct: &mut Checker, m: &Machine, ev: &Eve
 /// of `exposed` only if it was never handed over and the call only
 /// borrows its address. Another route to the local (even bits of its
 /// address in another object or argument) would expose it. Require a
-/// single direct argument for each local, and fall back for any other
-/// possible source of secrets in memory.
+/// single direct argument for each local, possibly pointing at one
+/// of its fields, and fall back for other sources of secrets in memory.
 fn borrowed_secrets(
     ctx: &mut Ctx,
     job: &Job,
@@ -269,12 +269,20 @@ fn borrowed_secrets(
         return None;
     }
     let borrowed = job.env.borrowed.get(fid as usize)?;
+    let blocks = &f.body.as_ref()?.blocks;
     let mut marks = vec![false; vals.len()];
     for obj in &ev.escaped {
-        if obj.dynamic.is_some() || obj.pre.iter().any(|p| p.2.is_none()) {
+        // With several objects, keep requiring their complete contents
+        // so we can rule out an address passed through another object.
+        if obj.dynamic.is_some() || (ev.escaped.len() > 1 && obj.pre.iter().any(|p| p.2.is_none())) {
             return None;
         }
-        let i = ev.args.iter().position(|a| a.0 == obj.base)?;
+        // A field address still gives the callee a single route to the
+        // same private object (#228). The pointee mark follows every
+        // address derived from it, including offsets back to earlier fields.
+        let i = ev.args.iter().position(|&(a, _)| {
+            ctx.tm.width(a) == 32 && ctx.tm.const_diff(a, obj.base).is_some_and(|k| k < u64::from(obj.size))
+        })?;
         let v = vals[i];
         if !*borrowed.get(i)?
             || unused_param(job.env, fid, i)
@@ -289,7 +297,9 @@ fn borrowed_secrets(
         {
             return None;
         }
-        marks[i] = obj.pre.iter().filter_map(|p| p.2).any(|v| ct.mentions(ctx, v));
+        // Unwritten bytes can still hold secrets. Only public_mask,
+        // which checks the actual stack contents, can exempt a word.
+        marks[i] = obj.pre.iter().any(|p| p.2.is_none_or(|v| ct.mentions(ctx, v)));
         // A pointee mark reapplies after each call. For a record of
         // several fields a nested call can initialize one and leave a
         // different one secret. Keep the word-by-word memory summary
@@ -297,9 +307,8 @@ fn borrowed_secrets(
         if marks[i]
             && let Type::Record(r) = job.prog.ty(obj.ty?)
             && job.prog.records[*r as usize].fields.len() > 1
-            && f.body
-                .as_ref()?
-                .blocks
+            && !only_forwards_call(blocks)
+            && blocks
                 .iter()
                 .any(|b| (0..=b.ops.len()).any(|k| !crate::c::exec::site_calls(b, k).is_empty()))
         {
@@ -307,6 +316,17 @@ fn borrowed_secrets(
         }
     }
     marks.contains(&true).then_some(marks)
+}
+
+/// A wrapper ending with its only call has no subsequent access that
+/// needs the word-by-word contents of the record after that call.
+fn only_forwards_call(blocks: &[crate::c::ast::Block]) -> bool {
+    use crate::c::ast::{EK, OpKind, Term};
+    let [b] = blocks else { return false };
+    let [op] = &b.ops[..] else { return false };
+    matches!(b.term, Term::Ret(None))
+        && matches!(&op.kind, OpKind::Eval(e) if matches!(e.kind, EK::Call(..)))
+        && crate::c::exec::site_calls(b, 0).len() == 1
 }
 
 /// A caller can also lend an uninitialized output. A helper may fill

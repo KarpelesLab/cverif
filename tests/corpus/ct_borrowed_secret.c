@@ -24,6 +24,55 @@ void entry(unsigned key)
     consume(&r);
 }
 
+/* A borrowed field in a partly initialized record does not make
+ * the separate device pointer secret, even through a wrapper (#228). */
+volatile unsigned *device;
+
+NI void reset_count(unsigned *count)
+{
+    volatile unsigned *port = device;
+    *count = 0;
+    *port |= 4;
+}
+
+NI void forward_count(Record *r)
+{
+    reset_count(&r->other);
+}
+
+/* Keep the store to the first field even when clang can see that the
+ * other field is the only one the helper uses. */
+#if defined(__clang__) && !defined(__CVERIF__)
+#define KEEP_STORE __attribute__((optnone))
+#else
+#define KEEP_STORE
+#endif
+
+KEEP_STORE void field(unsigned data)
+{
+    Record r;
+    r.key = data;
+    reset_count(&r.other);
+}
+
+KEEP_STORE void forwarded_field(unsigned data)
+{
+    Record r;
+    r.key = data;
+    forward_count(&r);
+}
+
+NI void read_count(const unsigned *count)
+{
+    if (*count) sink = 1;
+}
+
+void secret_field(unsigned data)
+{
+    Record r = {0, data};
+    read_count(&r.other);
+}
+
 NI void direct(const Record *r)
 {
     if (r->key) sink = 1;

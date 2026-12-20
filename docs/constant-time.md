@@ -386,9 +386,16 @@ For example, an HMAC initializer can write a secret to a static key pad and to p
 of a hash context. The count in a separate field stays public when the caller passes
 that context on. Reading the pad or an address that may overlap it still reads a
 secret. The same limit of 256 words applies across nested calls and copies.
-A secret stored at an address that
-depends on the secrets, or into a local object the helper can reach, still makes all of
-memory secret for it.
+When the only secret stores are in private stack objects, a helper can
+borrow a pointer to an object or to a field at a fixed offset. The
+checker follows addresses derived from that pointer, including addresses
+of earlier fields. An unrelated global stays public. This also works
+through a wrapper whose only operation is the call. The checker requires
+a single route to each object and checks the actual stack contents before
+treating any word as public. An escaped address, an extra alias or a
+secret-dependent store address keeps the conservative check with all
+memory secret.
+
 A call passes the helper every register, not only those its parameters take: where one that
 carries no parameter may hold a secret (what an earlier call given secrets left in r1, a
 secret the caller keeps in r5), the helper is checked with that register secret at its entry.
