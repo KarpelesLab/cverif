@@ -29,12 +29,16 @@ fn corpus(name: &str) -> PathBuf {
 }
 
 fn compile(test: &str, file: &str, level: &str) -> Image {
+    compile_for_cpu(test, file, level, "cortex-m3")
+}
+
+fn compile_for_cpu(test: &str, file: &str, level: &str, cpu: &str) -> Image {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("perf");
     std::fs::create_dir_all(&dir).unwrap();
     let obj = dir.join(format!("{test}-{file}{level}.o"));
     let out = cc_cache::output(
         Command::new(GCC)
-            .args(["-mthumb", "-mcpu=cortex-m3", "-ffreestanding", "-c", level])
+            .args(["-mthumb", &format!("-mcpu={cpu}"), "-ffreestanding", "-c", level])
             .arg(corpus(file))
             .arg("-o")
             .arg(&obj),
@@ -346,14 +350,24 @@ fn packed_byte_fills_preserve_overlap_and_order() {
     ];
     let body = body.replace("256", "12");
     assert_eq!(check_fills(&short, &body, &opts).status, Status::Proved);
+    let mut reordered = short;
+    reordered.swap(4, 6); // p[8..12] first
+    reordered.swap(7, 8); // q[4..8] first
+    assert_eq!(check_fills(&reordered, &body, &opts).status, Status::Proved);
+    let mut missing = reordered;
+    missing[5] = missing[4]; // repeat one word, omit another
+    let f = check_fills(&missing, &body, &opts);
+    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
     for wrong in [
         body.lines().rev().collect::<String>(),
         body.replace("q[i]=2", "q[i]=i==11 ? 3 : 2"),
         body.replace("p[i]", "p[i+1]"),
         body.replace("i<12; ++i) q", "i<11; ++i) q"),
     ] {
-        let f = check_fills(&short, &wrong, &opts);
-        assert!(matches!(f.status, Status::Mismatch(_)), "{wrong}: {f:?}");
+        for code in [&short, &reordered] {
+            let f = check_fills(code, &wrong, &opts);
+            assert!(matches!(f.status, Status::Mismatch(_)), "{wrong}: {f:?}");
+        }
     }
     // The bytes of a wider store need not be identical. Load a
     // literal, store it at p and return.
@@ -362,6 +376,45 @@ fn packed_byte_fills_preserve_overlap_and_order() {
     assert_eq!(check_fills(&word, bytes, &opts).status, Status::Proved);
     let f = check_fills(&word, "p[0]=4; p[1]=3; p[2]=2; p[3]=1;", &opts);
     assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+}
+
+#[test]
+fn reordered_byte_fills_keep_distinct_destinations() {
+    // Like clang on Thumb-1, store the bytes of each block out of
+    // order. Both logs have the same length.
+    let mut code = vec![0x2201, 0x2302]; // movs r2, #1; movs r3, #2
+    for store in [0x7002, 0x700b] {
+        // strb r2, [r0, #i]; strb r3, [r1, #i]
+        code.extend((0..32).rev().map(|i| store | i << 6));
+    }
+    code.push(0x4770);
+    let body = "for (unsigned i=0; i<32; ++i) p[i]=1;
+                for (unsigned i=0; i<32; ++i) q[i]=2;";
+    let mut opts = budgeted(1);
+    opts.work_limit = 4_000;
+    let f = check_fills(&code, body, &opts);
+    assert_eq!(f.status, Status::Proved, "{f:?}");
+    code[2] = code[3];
+    let f = check_fills(&code, body, &Options::default());
+    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+}
+
+#[test]
+fn alignment_branches_before_induction() {
+    if !have_gcc() {
+        return;
+    }
+    // GCC on Cortex-M0 peels up to three bytes to align each word
+    // loop. All sixteen pairs of alignments fit in six decisions.
+    let file = "packed_fills.c";
+    let image = compile_for_cpu("alignment", file, "-O3", "cortex-m0");
+    let mut opts = budgeted(1);
+    opts.work_limit = 145_000;
+    opts.certify = true;
+    let report = run(file, &image, &opts);
+    let f = report.funcs.iter().find(|f| f.name == "fill").unwrap();
+    assert_eq!(f.status, Status::Proved, "{f:?}");
+    assert!(f.work < 30_000, "{f:?}");
 }
 
 #[test]

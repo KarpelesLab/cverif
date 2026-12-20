@@ -1080,6 +1080,7 @@ paths	merging_does_not_hide_differences_clang_m0plus_ropi	904.3
 paths	merging_does_not_hide_differences_gcc_m0plus	1021.0
 paths	merging_does_not_hide_differences_gcc_m3	45.9
 paths	merging_does_not_hide_differences_gcc_m4	49.5
+perf	alignment_branches_before_induction	0.3
 perf	candidate_shortcut_matches_exhaustive_truth	0.6
 perf	candidates_respect_read_only_memory	0.0
 perf	checked_solver_agrees	0.5
@@ -1090,6 +1091,7 @@ perf	merge_rotated_thumb1_byte_loop	0.5
 perf	missing_scan_finds_a_short_counterexample	0.1
 perf	packed_byte_fills_preserve_overlap_and_order	0.1
 perf	parallel_runs_are_deterministic	53.8
+perf	reordered_byte_fills_keep_distinct_destinations	0.1
 perf	term_cap_is_a_bound_not_a_failure	0.1
 perf	two_exit_countdown_preserves_wraparound_priority_and_flags	0.2
 perf	unrolled_loop_with_a_backward_branch	0.1

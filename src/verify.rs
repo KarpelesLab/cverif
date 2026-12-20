@@ -3541,31 +3541,69 @@ fn compare_world(
     compare_world_besides(ctx, job, c_log, c_epoch, exposed, m, (&[], &mut None), what, eq)
 }
 
-/// A compiler can pack a run of byte stores into wider stores. Compare
-/// each little-endian byte in order, including its address. This also
-/// checks which store wins where two runs overlap. A failed match says
-/// nothing about the final memory, which is then checked as usual.
-fn same_packed_bytes(ctx: &mut Ctx, bytes: &[Write], packed: &[Write]) -> R<bool> {
-    let mut bytes = bytes.iter();
-    for w in packed {
-        ctx.check_deadline()?;
-        if w.guard.is_some() || w.havoc.is_some() || !(1..=8).contains(&w.size) || ctx.tm.width(w.val) != w.size * 8 {
-            return Ok(false);
+/// A compiler can pack a run of byte stores into wider stores or
+/// reorder the stores within the run. Its bytes have distinct addresses,
+/// so it suffices to check each byte exactly once. Keep the runs in
+/// order: a later run may overlap an earlier one at any offset.
+fn same_packed_bytes(ctx: &mut Ctx, mut bytes: &[Write], packed: &[Write]) -> R<bool> {
+    let mut stores = packed.iter();
+    let mut seen = Vec::new();
+    while let Some(first) = bytes.first() {
+        let base = first.addr;
+        seen.clear();
+        for b in bytes {
+            if seen.len().is_multiple_of(64) {
+                ctx.check_deadline()?;
+            }
+            if b.size != 1 || b.guard.is_some() || b.havoc.is_some() || ctx.tm.width(b.addr) != 32 {
+                return Ok(false);
+            }
+            if ctx.tm.const_diff_by_forms(b.addr, base) != Ok(Some(seen.len() as u64)) {
+                break;
+            }
+            seen.push(false);
         }
-        for i in 0..w.size {
-            let Some(b) = bytes.next() else { return Ok(false) };
-            if b.size != 1
-                || b.guard.is_some()
-                || b.havoc.is_some()
-                || ctx.tm.width(b.addr) != ctx.tm.width(w.addr)
-                || ctx.tm.const_diff_by_forms(b.addr, w.addr) != Ok(Some(u64::from(i)))
-                || ctx.tm.extract(w.val, i * 8, 8) != b.val
+        let (run, rest) = bytes.split_at(seen.len());
+        let mut done = 0;
+        while done < run.len() {
+            ctx.check_deadline()?;
+            let Some(w) = stores.next() else { return Ok(false) };
+            if w.guard.is_some()
+                || w.havoc.is_some()
+                || !(1..=8).contains(&w.size)
+                || ctx.tm.width(w.val) != w.size * 8
+                || ctx.tm.width(w.addr) != 32
             {
                 return Ok(false);
             }
+            let offset = match ctx.tm.const_diff_by_forms(w.addr, base) {
+                Ok(Some(k)) if k < run.len() as u64 => k as usize,
+                Ok(Some(_)) => return Ok(false),
+                _ => {
+                    // An alignment prefix can leave the first word's
+                    // offset fixed only by the path condition.
+                    let next = ctx.tm.eq(w.addr, run[done].addr);
+                    if !ctx.implied_briefly(next) {
+                        return Ok(false);
+                    }
+                    done
+                }
+            };
+            if usize::from(w.size) > run.len() - offset {
+                return Ok(false);
+            }
+            for i in 0..w.size {
+                let at = offset + usize::from(i);
+                if seen[at] || ctx.tm.extract(w.val, i * 8, 8) != run[at].val {
+                    return Ok(false);
+                }
+                seen[at] = true;
+            }
+            done += usize::from(w.size);
         }
+        bytes = rest;
     }
-    Ok(bytes.next().is_none())
+    Ok(stores.next().is_none())
 }
 
 /// A sufficient test before reading every cell back through both logs. If
@@ -3607,7 +3645,7 @@ fn same_stores(ctx: &mut Ctx, source: &[Write], binary: &[Write]) -> R<bool> {
             ctx.check_deadline()?;
             let eq = ctx.tm.eq(x, y);
             if !ctx.implied_briefly(eq) {
-                return Ok(false);
+                return same_packed_bytes(ctx, source, binary);
             }
         }
     }
@@ -14251,19 +14289,24 @@ fn verify_attempt(
         // shallow paths have shown no difference.
         let last = round + 1 == schedule.len();
         if !tried_induction && bounded.is_none() && inconclusive.is_none() && (depth >= induction_depth || last) {
-            // A missing scan (e.g. trimming only the front of a slice)
-            // can take two more decisions to expose than the first
-            // scan. Check those shallow paths before trying to pair
-            // the source loop with either machine loop. Leave the
-            // attempt where it is if the path limit is too small for
-            // the two rounds at depths four and six.
+            // Before guessing a loop relation, try depths four and
+            // six if there is room for both rounds. Forward branches
+            // alone can be alignment prefixes and tails around a
+            // fixed-count loop. A missing second Rust scan can also
+            // take two more decisions to expose than the first scan.
+            let forward_only = out.report.paths > 0
+                && ctx.forks[crate::sym::BIN_FORWARD] != 0
+                && ctx
+                    .forks
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &n)| i == crate::sym::BIN_FORWARD || n == 0);
             if depth == 3
                 && !last
                 && !ctx.merge
                 && job.ct.is_none()
                 && opts.limits.max_paths.saturating_sub(explored) > (1 << 4) + (1 << 6)
-                && prog.rust.contains_key(&fid)
-                && loops::extra_machine_loop(&job, sym)
+                && (forward_only || (prog.rust.contains_key(&fid) && loops::extra_machine_loop(&job, sym)))
             {
                 induction_depth = 6;
                 continue;

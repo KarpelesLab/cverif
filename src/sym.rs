@@ -279,6 +279,9 @@ pub const FORK_KINDS: [&str; 12] = [
     "bin-in-callee",
 ];
 
+/// Index in `FORK_KINDS` for a forward branch of the machine code.
+pub(crate) const BIN_FORWARD: usize = 7;
+
 /// The left side of a simple assignment is evaluated before the right side (the default
 /// is the right side first).  C leaves the order of the two open (C11 6.5.16p3).
 pub const ORDER_ASSIGN: u8 = 1;

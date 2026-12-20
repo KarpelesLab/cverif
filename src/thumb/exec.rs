@@ -7,7 +7,7 @@
 use super::arch::{Arch, Need, Profile};
 use super::decode::{Addr, Cond, DpOp, Insn, Offset, Op, Operand, ParOp, Reg, Shift, SysOp, decode};
 use crate::image::Image;
-use crate::sym::{Arm, Ctx, Mem, Open, R, Stop, UNINIT_EPOCH};
+use crate::sym::{Arm, BIN_FORWARD, Ctx, Mem, Open, R, Stop, UNINIT_EPOCH};
 use crate::term::{Node, T, Terms};
 use std::collections::{HashMap, HashSet};
 
@@ -3399,7 +3399,7 @@ impl Machine {
                     None
                 };
                 self.leader(next);
-                ctx.fork_kind = if target > self.pc { 7 } else { 8 };
+                ctx.fork_kind = if target > self.pc { BIN_FORWARD } else { 8 };
                 let known = ctx.pc.len();
                 let taken = ctx.branch(c)?;
                 let fresh = self.watch_cond.is_some() && ctx.pc.len() > known;
@@ -3436,7 +3436,7 @@ impl Machine {
                     format!("the condition of the branch `{insn}` depends on secrets")
                 });
                 self.leader(next);
-                ctx.fork_kind = if target > self.pc { 7 } else { 8 };
+                ctx.fork_kind = if target > self.pc { BIN_FORWARD } else { 8 };
                 let known = ctx.pc.len();
                 let taken = ctx.branch(c)?;
                 let fresh = self.watch_cond.is_some() && ctx.pc.len() > known;
@@ -4820,7 +4820,7 @@ impl Machine {
         let n = groups.len();
         for (i, (at, g, m)) in groups.into_iter().enumerate() {
             if i + 1 < n {
-                ctx.fork_kind = 7;
+                ctx.fork_kind = BIN_FORWARD;
                 if !ctx.branch(g)? {
                     continue;
                 }
