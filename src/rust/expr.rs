@@ -1834,7 +1834,11 @@ impl<'a> Parser<'_, 'a> {
                     } else if self.is_array(x.ty)
                         && matches!(
                             name,
-                            "first_chunk"
+                            "as_chunks"
+                                | "as_chunks_mut"
+                                | "as_rchunks"
+                                | "as_rchunks_mut"
+                                | "first_chunk"
                                 | "first_chunk_mut"
                                 | "last_chunk"
                                 | "last_chunk_mut"
@@ -1860,7 +1864,11 @@ impl<'a> Parser<'_, 'a> {
                         c.eat(",");
                         c.expect(">")?;
                         c.group("(")?.done()?;
-                        self.end_view(x, name, Some(n))?
+                        if name.starts_with("as_") {
+                            self.chunk_views(x, n, name.starts_with("as_r"))?
+                        } else {
+                            self.end_view(x, name, Some(n))?
+                        }
                     } else if name == "cast" && c.eat("::") {
                         let to = c
                             .type_argument(self.prog, &self.names, self.module, false)?

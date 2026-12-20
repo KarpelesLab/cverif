@@ -1995,7 +1995,17 @@ requirements.
   or the corresponding `split_first_chunk` and `split_last_chunk` methods
   to borrow a fixed-size array. The mutable variants retain the same
   storage. A zero-length chunk succeeds even on an empty slice.
-  Swaps and reversals need provable bounds and small lengths.
+- For integer and floating-point elements, `as_chunks::<N>()` partitions
+  a slice into a slice of complete arrays and a shorter remainder. For
+  example, `let (pairs, tail) = a.as_chunks::<2>();` on five elements gives
+  two pairs and a one-element tail. `as_rchunks::<N>()` puts the remainder
+  first and keeps the complete arrays in their original order. Both
+  support mutable views through `as_chunks_mut` and `as_rchunks_mut`.
+  The verifier accepts widths from 1 through 16,384. A borrowed array
+  slice such as `&[[u16; 3]]` can also be a parameter or a native Rust
+  result. `as_flattened` and `as_flattened_mut` expose the individual
+  elements of these arrays without copying them.
+- Swaps and reversals need provable bounds and small lengths.
   If rustc emits a separate scalar slice method for `copy_within`,
   `swap_with_slice`, `copy_from_slice` or `clone_from_slice`, the verifier
   follows its machine code, including the range calculation for

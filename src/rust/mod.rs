@@ -337,21 +337,24 @@ impl<'s> Tokens<'_, 's> {
         }
         let ty = if self.peek() == "[" {
             let mut array = self.group("[")?;
-            let elem = if let Some(ty) = nonzero::optional(&mut array, prog, names, module, 0) {
+            let elem = if borrow && array.peek() == "[" {
+                array.ty(prog, names, module)?
+            } else if let Some(ty) = nonzero::optional(&mut array, prog, names, module, 0) {
                 ty
             } else if let Some(ty) = aliases::read(&mut array, prog, names, module)? {
                 ty
             } else {
                 array.scalar_type(names, module)?
             };
-            if !prog.is_scalar(elem) && !wide::is_wide(prog, elem) {
+            let scalar = prog.is_scalar(elem) || wide::is_wide(prog, elem);
+            if borrow && array.t.is_empty() && (scalar || memory::numeric_array(prog, elem)) {
+                return Ok(memory::slice_type(prog, elem));
+            }
+            if !scalar {
                 if !names.types.is_struct(elem) || array.peek() != ";" {
                     return Err("expected scalar or fixed-layout struct array elements".into());
                 }
                 names.types.require_layout(elem)?;
-            }
-            if borrow && array.t.is_empty() {
-                return Ok(memory::slice_type(prog, elem));
             }
             array.expect(";")?;
             let (len, _) = constant::length(prog, names, module, array)?;

@@ -831,6 +831,52 @@ impl<'a> Parser<'_, 'a> {
         self.branch(loc, valid, some, none)
     }
 
+    /// Both views borrow the same storage. Only the complete chunks
+    /// change element type. For as_rchunks the short remainder comes
+    /// first, and the chunks after it stay in their original order.
+    pub(super) fn chunk_views(&mut self, x: Expr, n: u32, reverse: bool) -> Result<Expr> {
+        let loc = x.loc;
+        let (base, len) = self.array_parts(x)?;
+        let elem = self.prog.pointee(base.ty).unwrap();
+        let chunk = array_type(self.prog, elem, n)?;
+        if !numeric_array(self.prog, chunk) {
+            return Err("expected a nonempty numeric Rust chunk".into());
+        }
+        let stride = self.prog.size_of(elem).unwrap();
+        let (init_data, data) = self.save("<slice data>", base);
+        let (init_len, len) = self.save("<slice length>", len);
+        let width = expr(loc, UINT, EK::Const(u64::from(n)));
+        let count = self.binary("/", len.clone(), width.clone())?;
+        // Keep the low bits visible in addresses. For a power-of-two
+        // width, expanding len % n into len - (len / n) * n can make
+        // disjoint stores through the two views hard to distinguish.
+        let remainder = if n.is_power_of_two() {
+            self.binary("&", len.clone(), expr(loc, UINT, EK::Const(u64::from(n - 1))))?
+        } else {
+            self.binary("%", len.clone(), width)?
+        };
+        let (groups, rest) = if reverse {
+            (self.offset(loc, data.clone(), remainder.clone(), stride), data)
+        } else {
+            let used = expr(
+                loc,
+                UINT,
+                EK::Bin(BinOp::Sub, Box::new(len), Box::new(remainder.clone())),
+            );
+            (data.clone(), self.offset(loc, data, used, stride))
+        };
+        let groups = expr::cast(groups, self.prog.ptr_to(chunk));
+        let groups = self.slice_value(groups, count);
+        let rest = self.slice_value(rest, remainder);
+        let views = if reverse {
+            vec![rest, groups]
+        } else {
+            vec![groups, rest]
+        };
+        let pair = self.tuple(loc, views)?;
+        Ok(block_expr::sequence(init_data, block_expr::sequence(init_len, pair)))
+    }
+
     /// Return a reference to an element or fixed-size chunk, optionally
     /// paired with the rest of the slice. The size check guards both
     /// subtraction and pointer arithmetic, including on an empty slice.
@@ -1187,7 +1233,14 @@ impl<'a> Parser<'_, 'a> {
         }
         if !matches!(
             name,
-            "len" | "is_empty" | "as_slice" | "as_mut_slice" | "as_ptr" | "as_mut_ptr"
+            "len"
+                | "is_empty"
+                | "as_slice"
+                | "as_mut_slice"
+                | "as_ptr"
+                | "as_mut_ptr"
+                | "as_flattened"
+                | "as_flattened_mut"
         ) {
             return self.slice_write(x, name, args, depth + 1, None);
         }
@@ -1198,6 +1251,18 @@ impl<'a> Parser<'_, 'a> {
         }
         let (base, len) = self.array_parts(x)?;
         match name {
+            "as_flattened" | "as_flattened_mut" => {
+                let chunk = self.prog.pointee(base.ty).unwrap();
+                let (elem, n) = fixed(self.prog, chunk)
+                    .filter(|_| numeric_array(self.prog, chunk))
+                    .ok_or("expected a slice of nonempty numeric Rust arrays")?;
+                // Each element occupies at least one byte. The flat length
+                // fits because the original slice fits in isize::MAX bytes.
+                let width = expr(loc, UINT, EK::Const(u64::from(n)));
+                let count = expr(loc, UINT, EK::Bin(BinOp::Mul, Box::new(len), Box::new(width)));
+                let data = expr::cast(base, self.prog.ptr_to(elem));
+                Ok(self.slice_value(data, count))
+            }
             "as_ptr" | "as_mut_ptr" => {
                 self.prog.strict_aliasing_off = true;
                 Ok(base)

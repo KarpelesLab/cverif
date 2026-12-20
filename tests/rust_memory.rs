@@ -3949,6 +3949,55 @@ fn thumb_optional_slice_splits() {
 }
 
 #[test]
+fn thumb_slice_chunk_views() {
+    thumb_mutants_at(
+        "rust_chunk_views.rs",
+        &["2", "s", "z"],
+        &[
+            ("lengths", "::<WIDTH>()", "::<2>()"),
+            ("forward", "g[1] ^ tail", "g[0] ^ tail"),
+            ("backward", "groups[1][2]", "groups[0][2]"),
+            ("fill_front", "tail[1] =", "tail[0] ="),
+            ("fill_end", "groups[0][0] =", "groups[0][1] ="),
+            ("words", "as_rchunks::<4>().1", "as_chunks::<4>().0"),
+            ("tail", "as_chunks::<4>().1", "as_chunks::<2>().1"),
+            ("flatten", "[[u16; 3]]", "[[u16; 2]]"),
+            ("flatten_mut", "as_flattened_mut()[3]", "as_flattened_mut()[2]"),
+            ("once", "calls.wrapping_add(1)", "calls.wrapping_add(2)"),
+            ("decode", "from_be_bytes", "from_le_bytes"),
+            ("update_pairs", "pair[1].wrapping_add(43)", "pair[1].wrapping_add(47)"),
+        ],
+    );
+}
+
+#[test]
+fn chunk_view_bounds_and_empty_addresses() {
+    let zero = &[0, 0x20, 0x70, 0x47];
+    for body in [
+        "let (chunks, rest) = a.as_chunks::<5>(); chunks.len() | (rest.len() ^ 4)",
+        "let (head, chunks) = a.as_rchunks::<5>(); chunks.len() | (head.len() ^ 4)",
+        "let (_, tail) = a.as_chunks::<2>(); (tail.as_ptr() as usize) ^ (a[4..].as_ptr() as usize)",
+        "let (_, chunks) = a.as_rchunks::<5>(); (chunks.as_ptr() as usize) ^ (a[4..].as_ptr() as usize)",
+        "let (chunks, rest) = a[0..0].as_chunks::<1>(); chunks.len() | rest.len()",
+    ] {
+        let src = format!("#[no_mangle] fn f(a:&[u32;4])->usize {{ {body} }}");
+        assert_eq!(raw(&src, zero), Status::Proved, "{body}");
+    }
+    for body in [
+        "a.as_chunks::<0>(); 0",
+        "a.as_rchunks::<0>(); 0",
+        "a.as_chunks::<16385>(); 0",
+        "a.as_chunks::<2>().0[2][0]",
+        "a.as_chunks::<2>().1[0]",
+        "a.as_rchunks::<3>().0[1]",
+        "a.as_chunks::<2>().0.as_flattened()[4]",
+    ] {
+        let src = format!("#[no_mangle] fn f(a:&[u32;4])->u32 {{ {body} }}");
+        assert!(matches!(raw(&src, zero), Status::Unsupported(_)), "{body}");
+    }
+}
+
+#[test]
 fn checked_split_bounds_and_tuple_patterns() {
     let zero = &[0, 0x20, 0x70, 0x47];
     for body in [
@@ -3968,7 +4017,7 @@ fn checked_split_bounds_and_tuple_patterns() {
         );
         assert!(matches!(raw(&src, zero), Status::Unsupported(_)), "{pattern}");
     }
-    for method in ["first_chunk::<5>", "split_first", "split_at_checked"] {
+    for method in ["first_chunk::<5>", "split_first", "split_at_checked", "as_chunks::<2>"] {
         let (name, arg) = if method == "split_at_checked" {
             (method, "2")
         } else {

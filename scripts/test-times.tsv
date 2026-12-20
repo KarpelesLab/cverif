@@ -1548,6 +1548,7 @@ rust_memory	array_copies_have_distinct_storage	0.0
 rust_memory	c_callers_cannot_inherit_external_rust_slice_assumptions	0.0
 rust_memory	cached_slice_proof_depends_on_parameter_mutability	0.4
 rust_memory	checked_split_bounds_and_tuple_patterns	0.1
+rust_memory	chunk_view_bounds_and_empty_addresses	0.0
 rust_memory	consuming_range_checks	0.0
 rust_memory	copy_with_overlap_preserves_the_original_source	0.0
 rust_memory	core_memory_paths_and_aliases	0.7
@@ -1644,6 +1645,7 @@ rust_memory	thumb_pointer_addresses_and_alignment	1.4
 rust_memory	thumb_range_adapters	1.2
 rust_memory	thumb_raw_numeric_arrays_and_borrowed_temporaries	0.4
 rust_memory	thumb_references_and_arrays	2.4
+rust_memory	thumb_slice_chunk_views	0.6
 rust_memory	thumb_slice_conversions	0.5
 rust_memory	thumb_slice_range_lookup	0.5
 rust_memory	thumb_slice_searches	2.8
