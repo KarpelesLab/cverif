@@ -557,6 +557,7 @@ hww	registers_at_addresses_read_from_memory	13.5
 hww	registers_of_a_handle_compared_with_constants	10.2
 hww	rounded_argument_of_a_sibling_call	0.1
 hww	sha2_rounds	2.1
+hww	skipped_length_before_an_inlined_call	0.3
 hww	stack_protector	39.9
 hww	stack_protector_at_nested_returns	0.2
 hww	stack_protector_before_a_sibling_call	4.1

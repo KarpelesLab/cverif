@@ -7121,6 +7121,17 @@ fn skippable(job: &Job, ev: &Event) -> bool {
             || pure_library(job, &ev.name) && crate::c::exec::PURE_WRITES_NOTHING.iter().any(|x| x.0 == ev.name))
 }
 
+/// At a return or loop cut, move past any pure calls the binary left
+/// out. Keep the retry position in step with the comparison: the next
+/// call may have been inlined even if other calls to it remain (#233).
+fn skip_at_end(job: &Job, events: &[Event], mut k: usize) -> usize {
+    while events.get(k).is_some_and(|ev| skippable(job, ev)) {
+        k += 1;
+    }
+    job.trace.borrow_mut().1 = k;
+    k
+}
+
 /// Where the binary calls `name` and the source's next event `k` is a call of the same pure
 /// library function that the binary may leave out (see `skippable`), followed (after other
 /// such calls only) by another call of it, `j`, between which the source stored to world
@@ -9552,6 +9563,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     k += 1;
                     k = skip_pure(job, &cx.events, k, &name, false, false);
                 }
+                // As at a return, retry at the event after the skipped calls.
+                job.trace.borrow_mut().1 = k;
                 // (the callee reads its arguments: where it is the function the source calls
                 // here, those in the registers its words take, r0 to r3 otherwise)
                 let words = cx.events.get(k).filter(|ev| ev.name == name).and_then(|ev| {
@@ -10540,10 +10553,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         b = next;
                     }
                 }
-                // (Calls of pure library functions the binary leaves out: see `skippable`.)
-                while cx.events.get(k).is_some_and(|ev| skippable(job, ev)) {
-                    k += 1;
-                }
+                k = skip_at_end(job, &cx.events, k);
                 if k != cx.events.len() {
                     if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
                         eprintln!(
@@ -10693,10 +10703,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     job.cut_miss.set((c_cut, None));
                     return Err(cut_error("the binary returns where the source reaches a loop head"));
                 }
-                // (Calls of pure library functions the binary leaves out: see `skippable`.)
-                while cx.events.get(k).is_some_and(|ev| skippable(job, ev)) {
-                    k += 1;
-                }
+                k = skip_at_end(job, &cx.events, k);
                 if let Some(ev) = cx.events.get(k) {
                     if bind_at_parting(ctx, job, &cx, &mut esc, &m, Some(ev), src_pc) {
                         return Err(Stop::Undefined);

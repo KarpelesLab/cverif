@@ -7387,3 +7387,30 @@ fn strcat_at_a_known_terminator() {
         }
     }
 }
+
+/// After skipping strlen on an early return, the first of two calls
+/// to the same helper still needs to be checked by following it (#233).
+#[test]
+fn skipped_length_before_an_inlined_call() {
+    let src = corpus("skipped_length.c");
+    for cc in [&GCC_M33, &CLANG_M4] {
+        if !have(cc) {
+            continue;
+        }
+        for mutant in 0..=2 {
+            let image = build(cc, &src, &["-O2", "-DEXPANDED", &format!("-DMUTANT={mutant}")]);
+            let r = check(&image, &src);
+            let status = &func(&r, "select_length").status;
+            if mutant == 0 {
+                assert_eq!(*status, Status::Proved, "{}\n{}", cc.name, describe(&r));
+            } else {
+                assert!(
+                    matches!(status, Status::Mismatch(_)),
+                    "{} {mutant}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
