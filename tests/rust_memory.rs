@@ -58,7 +58,7 @@ fn thumb_installed(target: &str) -> bool {
     true
 }
 
-fn compile_thumb_object(target: &str, level: &str, source: &Path, path: &Path) {
+fn compile_thumb_object(target: &str, level: &str, source: &Path, path: &Path, extra: &[&str]) {
     let output = Command::new("rustc")
         .args([
             "--edition=2024",
@@ -69,6 +69,7 @@ fn compile_thumb_object(target: &str, level: &str, source: &Path, path: &Path) {
             "-C",
             &format!("opt-level={level}"),
         ])
+        .args(extra)
         .arg(source)
         .arg("-o")
         .arg(path)
@@ -105,7 +106,7 @@ fn thumb_objects(file: &str, target: &str, levels: &[&str], mut check: impl FnMu
     let src = std::fs::read_to_string(&source).unwrap().replace("\r\n", "\n");
     let p = cverif::rust::parse_text(file, &src).unwrap();
     for &level in levels {
-        compile_thumb_object(target, level, &source, &path);
+        compile_thumb_object(target, level, &source, &path, &[]);
         let image = Image::from_elf(&std::fs::read(&path).unwrap()).unwrap();
         let r = verify(&p, &image, &Options::default());
         check(level, &src, &path, &image, &r);
@@ -634,7 +635,7 @@ fn thumb_size_optimized_slice_helpers() {
         for level in ["s", "z"] {
             // Preserve the object code, including helpers that rustc would
             // otherwise inline away when building a small standalone binary.
-            compile_thumb_object(target, level, &path, &object);
+            compile_thumb_object(target, level, &path, &object, &[]);
             let flags = [
                 "-Clink-arg=--entry=overlap_right",
                 "-Clink-arg=-uexchange_halves",
@@ -3566,6 +3567,37 @@ fn thumb_unrolled_loops_inside_inlined_calls() {
             check("adjust", "rotate_left(3)", "rotate_left(4)");
         },
     );
+}
+
+#[test]
+fn thumb_unrolled_little_endian_u128_writes_check_the_high_bytes() {
+    let target = "thumbv7em-none-eabi";
+    if !thumb_installed(target) {
+        return;
+    }
+    let file = "rust_unrolled_u128.rs";
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(file);
+    let src = std::fs::read_to_string(&source).unwrap();
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-unrolled-u128.o", std::process::id()));
+    // With dead code retained rustc emits a four-way unroll plus a
+    // remainder, as in byteorder, instead of calling __aeabi_memcpy.
+    compile_thumb_object(target, "3", &source, &path, &["-Clink-dead-code=yes"]);
+    let image = Image::from_elf(&std::fs::read(&path).unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let name = "write_u128_into";
+    let mut opts = Options::default();
+    opts.only.push(name.into());
+    opts.rust_panic_abort = true;
+    let check = |source: &str| {
+        let prog = cverif::rust::parse_text(file, source).unwrap();
+        slice_status(&verify(&prog, &image, &opts), name)
+    };
+    assert_eq!(check(&src), Status::Proved);
+    for i in [8, 15] {
+        let changed = src.replace("bytes());", &format!("bytes()); chunk[{i}] ^= 1;"));
+        let status = check(&changed);
+        assert!(matches!(status, Status::Mismatch(_)), "byte {i}: {status:?}");
+    }
 }
 
 #[test]
