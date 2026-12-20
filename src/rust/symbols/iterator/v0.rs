@@ -20,8 +20,11 @@ enum Node<'s> {
     },
     Instance(Id, Vec<Id>),
     Slice(Id),
-    Scalar,
-    Reference,
+    Scalar(u8),
+    Shared(Id),
+    Mutable,
+    Placeholder,
+    Tuple,
 }
 
 #[derive(Default)]
@@ -51,6 +54,12 @@ impl<'s> Graph<'s> {
             Node::Function(child(v)?, v.ident()?)
         } else if v.eat("NC") {
             let parent = child(v)?;
+            if !matches!(
+                self.nodes[self.instance(parent).0],
+                Node::Function(..) | Node::Closure(_)
+            ) {
+                return None;
+            }
             if v.eat("s") {
                 v.number()?;
             }
@@ -86,16 +95,27 @@ impl<'s> Graph<'s> {
                 owner,
                 interface,
             }
+        } else if v.eat("T") {
+            while !v.eat("E") {
+                child(v)?;
+            }
+            Node::Tuple
         } else if v.eat("S") {
             Node::Slice(child(v)?)
-        } else if v.eat("R") || v.eat("Q") {
+        } else if v.eat("R") {
+            Node::Shared(child(v)?)
+        } else if v.eat("Q") {
             child(v)?;
-            Node::Reference
+            Node::Mutable
+        } else if v.eat("p") {
+            // A nested callback can name an unspecialized adapter.
+            Node::Placeholder
         } else {
+            let tag = *v.rest.as_bytes().first()?;
             if !v.eat("u") {
                 v.scalar(false)?;
             }
-            Node::Scalar
+            Node::Scalar(tag)
         };
         let id = self.nodes.len();
         self.nodes.push(node);
@@ -125,38 +145,86 @@ impl<'s> Graph<'s> {
 
     /// Check each link in the receiver chain, including the defining
     /// module of the outer impl when the symbol names one.
-    fn iterator(&self, mut owner: Id, mut module: Option<Id>) -> bool {
-        loop {
-            let (base, args) = self.instance(owner);
+    fn iterator(&self, owner: Id, mut module: Option<Id>) -> bool {
+        let mut pending = vec![owner];
+        // A zip can refer to the same adapter chain on both sides.
+        let mut visited = vec![false; self.nodes.len()];
+        while let Some(id) = pending.pop() {
+            if std::mem::replace(&mut visited[id], true) {
+                continue;
+            }
+            let (base, args) = self.instance(id);
             let Node::Module(parent, name) = self.nodes[base] else {
                 return false;
             };
             if module.take().is_some_and(|m| m != parent) {
                 return false;
             }
-            match (name, args) {
-                ("Iter" | "IterMut", [elem]) => {
-                    return self.path(parent, "core::slice::iter") && matches!(self.nodes[*elem], Node::Scalar);
+            let path = match (name, args) {
+                ("Iter" | "IterMut", [elem]) if matches!(self.nodes[*elem], Node::Scalar(_)) => "core::slice::iter",
+                ("Range" | "RangeInclusive", [elem]) if matches!(self.nodes[*elem], Node::Scalar(_)) => {
+                    "core::ops::range"
                 }
-                ("Range" | "RangeInclusive", [elem]) => {
-                    return self.path(parent, "core::ops::range") && matches!(self.nodes[*elem], Node::Scalar);
+                ("Zip", [a, b]) => {
+                    pending.extend([*a, *b]);
+                    "core::iter::adapters::zip"
                 }
-                ("Rev", [inner]) if self.path(parent, "core::iter::adapters::rev") => owner = *inner,
-                ("Copied", [inner]) if self.path(parent, "core::iter::adapters::copied") => owner = *inner,
-                ("Map" | "Filter", [inner, key]) if matches!(self.nodes[*key], Node::Closure(_)) => {
-                    let path = if name == "Map" {
-                        "core::iter::adapters::map"
-                    } else {
-                        "core::iter::adapters::filter"
-                    };
-                    if !self.path(parent, path) {
-                        return false;
+                (_, [inner]) => {
+                    pending.push(*inner);
+                    match name {
+                        "Rev" => "core::iter::adapters::rev",
+                        "Copied" => "core::iter::adapters::copied",
+                        "Skip" => "core::iter::adapters::skip",
+                        "Take" => "core::iter::adapters::take",
+                        "Enumerate" => "core::iter::adapters::enumerate",
+                        _ => return false,
                     }
-                    owner = *inner;
+                }
+                (_, [inner, key]) if matches!(self.nodes[*key], Node::Closure(_)) => {
+                    pending.push(*inner);
+                    match name {
+                        "Map" => "core::iter::adapters::map",
+                        "Filter" => "core::iter::adapters::filter",
+                        "FilterMap" => "core::iter::adapters::filter_map",
+                        "Inspect" => "core::iter::adapters::inspect",
+                        "SkipWhile" => "core::iter::adapters::skip_while",
+                        "TakeWhile" => "core::iter::adapters::take_while",
+                        "MapWhile" => "core::iter::adapters::map_while",
+                        _ => return false,
+                    }
                 }
                 _ => return false,
+            };
+            if !self.path(parent, path) {
+                return false;
             }
         }
+        true
+    }
+
+    fn accumulator(&self, owner: Id, interface: Id, method: &str, args: &[Id]) -> bool {
+        let (base, params) = self.instance(interface);
+        let Node::Scalar(ty) = self.nodes[owner] else {
+            return false;
+        };
+        if matches!(ty, b'b' | b'c' | b'u') {
+            return false;
+        }
+        let [input] = args else { return false };
+        let expected = match method {
+            "sum" => "core::iter::traits::accum::Sum",
+            "product" => "core::iter::traits::accum::Product",
+            _ => return false,
+        };
+        // The borrowed implementation names its scalar type a second time.
+        let compatible = match params {
+            [] => true,
+            [r] => {
+                matches!(self.nodes[*r], Node::Shared(item) if matches!(self.nodes[item], Node::Scalar(other) if other == ty))
+            }
+            _ => false,
+        };
+        compatible && self.path(base, expected) && self.iterator(*input, None)
     }
 
     fn helper(&self, id: Id) -> bool {
@@ -173,11 +241,35 @@ impl<'s> Graph<'s> {
             return false;
         };
         let Some(interface) = interface else {
+            if name == "super_nth" && args.is_empty() {
+                return module.is_some_and(|m| self.path(m, "core::iter::adapters::zip"))
+                    && self.iterator(owner, module);
+            }
             return module.is_some_and(|m| self.path(m, "core::slice"))
-                && matches!(self.nodes[owner], Node::Slice(elem) if matches!(self.nodes[elem], Node::Scalar))
+                && matches!(self.nodes[owner], Node::Slice(elem) if matches!(self.nodes[elem], Node::Scalar(_)))
                 && matches!((name, args), ("is_sorted_by", [call]) if matches!(self.nodes[*call], Node::Closure(_)));
         };
-        if !self.path(interface, "core::iter::traits::iterator::Iterator") || !self.iterator(owner, module) {
+        if module.is_some_and(|m| self.path(m, "core::iter::traits::accum")) {
+            return self.accumulator(owner, interface, name, args);
+        }
+        if name == "spec_advance_by" && args.is_empty() {
+            return matches!(self.nodes[interface], Node::Module(parent, "SpecAdvanceBy")
+                if Some(parent) == module && matches!(self.nodes[parent], Node::Function(tr, "advance_by")
+                    if self.path(tr, "core::iter::traits::iterator::Iterator")))
+                && self.iterator(owner, None);
+        }
+        if !self.iterator(owner, module) {
+            return false;
+        }
+        let callback = |call: Id| matches!(self.nodes[self.instance(call).0], Node::Closure(_) | Node::Function(..));
+        if self.path(interface, "core::iter::traits::double_ended::DoubleEndedIterator") && module.is_some() {
+            return match (name, args) {
+                ("next_back", []) => true,
+                ("rfold", [_, call]) | ("try_rfold", [_, call, _]) => callback(*call),
+                _ => false,
+            };
+        }
+        if !self.path(interface, "core::iter::traits::iterator::Iterator") {
             return false;
         }
         match (name, args) {
@@ -195,10 +287,8 @@ impl<'s> Graph<'s> {
                 };
                 matches!(self.nodes[base], Node::Impl { module: None, owner: this, interface: Some(tr) } if this == owner && tr == interface)
             }
-            ("next", []) => module.is_some(),
-            ("fold", [_, call]) | ("try_fold", [_, call, _]) => {
-                module.is_some() && matches!(self.nodes[*call], Node::Closure(_) | Node::Function(..))
-            }
+            ("next" | "nth" | "__iterator_get_unchecked", []) => module.is_some(),
+            ("fold", [_, call]) | ("try_fold", [_, call, _]) => module.is_some() && callback(*call),
             _ => false,
         }
     }
@@ -217,14 +307,64 @@ pub(in crate::rust::symbols) fn matches(symbol: &str) -> bool {
         }
         Some(v.rest.is_empty() && graph.helper(id))
     }
-    (symbol.starts_with("INv") || symbol.starts_with("NvX"))
-        && (symbol.contains("8Iterator") || symbol.contains("12is_sorted_by"))
+    (symbol.starts_with("INv") || symbol.starts_with("NvX") || symbol.starts_with("NvM"))
+        && (symbol.contains("4iter") || symbol.contains("12is_sorted_by"))
         && parse(symbol) == Some(true)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::rust::symbols::runtime_helper;
+
+    #[test]
+    fn accumulators_check_method_trait_and_borrowed_item() {
+        let sum = concat!(
+            "_RINvXsA_NtNtNtCs77lLW6x7EPN_4core4iter6traits5accummINtB6_3SumRmE",
+            "3sumINtNtNtBc_5slice4iter4ItermEECsdFra4Yrmebh_13rust_iterator"
+        );
+        let product = concat!(
+            "_RINvXsz_NtNtNtCs77lLW6x7EPN_4core4iter6traits5accummNtB6_7Product7product",
+            "INtNtNtBa_8adapters6copied6CopiedINtNtNtBc_5slice4iter4ItermEEECsdFra4Yrmebh_13rust_iterator"
+        );
+        assert!(runtime_helper(sum));
+        assert!(runtime_helper(product));
+        for bad in [
+            sum.replace("3sum", "7product"),
+            sum.replace("Rm", "Rt"),
+            sum.replace("Rm", "Qm"),
+            sum.replace("B6_", "B_"),
+            sum.replace("5accum", "5other"),
+            product.replace("7Product", "3Sum"),
+            product.replace("accumm", "accumb"),
+            product.replace("6Copied", "6Custom"),
+        ] {
+            assert!(!runtime_helper(&bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reverse_and_zip_helpers_require_the_correct_trait_and_inputs() {
+        let reverse = concat!(
+            "_RNvXs0_NtNtNtCs77lLW6x7EPN_4core4iter8adapters6copiedINtB5_6CopiedINtNtNtBb_5slice4iter",
+            "4ItermEENtNtNtB9_6traits12double_ended19DoubleEndedIterator9next_backCshbYTySOMSsP_15rust_zip_inputs"
+        );
+        let zip = concat!(
+            "_RNvXs_NtNtNtCs77lLW6x7EPN_4core4iter8adapters3zipINtB4_3ZipINtNtNtBa_5slice4iter",
+            "4ItermEBV_ENtNtNtB8_6traits8iterator8Iterator4nextCs8i94aR7NH20_26rust_iterator_pair_lookups"
+        );
+        assert!(runtime_helper(reverse));
+        assert!(runtime_helper(zip));
+        for bad in [
+            reverse.replace("9next_back", "4next"),
+            reverse.replace("12double_ended19DoubleEndedIterator", "8iterator8Iterator"),
+            zip.replace("BV_", "B4_"),
+            zip.replace("BV_", "BW_"),
+            zip.replace("BV_", ""),
+            zip.replace("4next", "9next_back"),
+        ] {
+            assert!(!runtime_helper(&bad), "{bad}");
+        }
+    }
 
     #[test]
     fn adapter_helpers_check_the_entire_receiver_chain() {

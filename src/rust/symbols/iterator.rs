@@ -27,7 +27,8 @@ pub(super) fn legacy(symbol: &str) -> bool {
                 (ITER, "12is_sorted_by")
                     | (COPIED | MAP | REV, "4fold" | "8try_fold")
                     | (COPIED | ZIP, "4next")
-                    | (COPIED, "3nth" | "9size_hint")
+                    | (ITER | COPIED, "3nth")
+                    | (COPIED, "9size_hint")
                     | (COPIED | SKIP, "24__iterator_get_unchecked")
             ),
             "core..iter..traits..double_ended..DoubleEndedIterator" => matches!(
@@ -164,12 +165,13 @@ mod tests {
         let rev = "core..iter..adapters..rev..Rev$LT$I$GT$";
         let copied = "core..iter..adapters..copied..Copied$LT$I$GT$";
         for ty in [iter, map, rev, copied] {
-            for op in ["fold", "try_fold", "next", "is_sorted_by", "last"] {
+            for op in ["fold", "try_fold", "next", "nth", "is_sorted_by", "last"] {
                 let name = method(ty, "core..iter..traits..iterator..Iterator", op);
                 let expected = match op {
                     "is_sorted_by" => ty == iter,
                     "fold" | "try_fold" => ty != iter,
                     "next" => ty == copied,
+                    "nth" => ty == iter || ty == copied,
                     _ => false,
                 };
                 assert_eq!(runtime_helper(&name), expected, "{name}");
