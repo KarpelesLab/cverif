@@ -482,6 +482,18 @@ fn option_macros_of_a_build_whose_options_are_not_recorded() {
     let srcs = [corpus("options.c")];
     cverif::c::parse_files(&srcs, &d).expect("decided by -D, -U and -std");
     cverif::c::parse_files(&srcs, &gcc()).expect("options.c read both ways");
+    // An explicit dialect overrides the compiler's default at either boundary.
+    for (major, default) in [(7, 201112), (8, 201710), (10, 201710), (14, 201710), (15, 202311)] {
+        let mut t = gcc().target;
+        t.compiler = Compiler::Gcc(major, 1, 0);
+        for (opt, version) in [("-Os", default), ("-std=gnu99", 199901), ("-std=c11", 201112)] {
+            let defs = t.with_command_line(&[opt]).predefines();
+            assert!(
+                defs.contains(&format!("#define __STDC_VERSION__ {version}L\n")),
+                "GCC {major} {opt}"
+            );
+        }
+    }
     // Given: as GCC 13 defines them.
     let given = |o: &str| {
         let mut g = gcc();

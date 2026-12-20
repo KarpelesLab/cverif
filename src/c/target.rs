@@ -1968,13 +1968,12 @@ impl Reading {
     }
 }
 
-/// The standard a compiler reads C with when given no `-std=`, where cverif knows it (checked
-/// against GCC 16 and clang 22; the documented defaults of earlier releases): GCC 5 to 10
-/// gnu11, 11 to 14 gnu17, 15 and 16 gnu23; clang 3.6 to 10 gnu11, 11 to 22 gnu17.
+/// The default C dialect without `-std=`. GCC switched from gnu11 to gnu17 in GCC 8
+/// (c-family/c-opts.c), and to gnu23 in GCC 15. Clang switched to gnu17 in clang 11.
 fn default_std(c: Compiler) -> Option<Option<u32>> {
     Some(Some(match c {
-        Compiler::Gcc(5..=10, ..) => 201112,
-        Compiler::Gcc(11..=14, ..) => 201710,
+        Compiler::Gcc(5..=7, ..) => 201112,
+        Compiler::Gcc(8..=14, ..) => 201710,
         Compiler::Gcc(15..=16, ..) => 202311,
         Compiler::Clang(3, 6.., _) | Compiler::Clang(4..=10, ..) => 201112,
         Compiler::Clang(11..=22, ..) => 201710,
