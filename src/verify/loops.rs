@@ -1383,6 +1383,19 @@ pub(super) fn has_loop(body: &Body) -> bool {
     !c_loops(body).is_empty()
 }
 
+/// A single source scan with a conditional exit, but multiple loop
+/// heads in the binary. This only schedules the induction attempt.
+pub(super) fn extra_machine_loop(job: &Job, sym: &crate::image::Symbol) -> bool {
+    let Some(body) = &job.prog.funcs[job.fid as usize].body else {
+        return false;
+    };
+    let loops = c_loops(body);
+    let [scan] = loops.as_slice() else { return false };
+    scan.cands[0] != scan.head
+        && matches!(body.blocks[scan.cands[0]].term, Term::Br(..))
+        && flow::loop_headers(job.image, Code::of_job(job, sym)).len() > 1
+}
+
 /// Natural loops of the control-flow graph, by head.
 fn c_loops(body: &Body) -> Vec<CLoop> {
     let n = body.blocks.len();

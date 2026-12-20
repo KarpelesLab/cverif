@@ -196,6 +196,32 @@ fn merge_rotated_thumb1_byte_loop() {
     }
 }
 
+/// Rust 1.100, Thumbv6-M -Os, with the front and back scans of
+/// trim_ascii at 0x18 and 0x40. A non-space followed by a space
+/// distinguishes this from trim_ascii_start. It takes more than
+/// three branches to see that difference.
+#[test]
+fn missing_scan_finds_a_short_counterexample() {
+    let code = [
+        0xb5f0, 0xaf03, 0xb082, 0x460b, 0x2100, 0x2b00, 0xd010, 0x18c2, 0x9201, 0x425c, 0x4d13, 0x9000, 0x7806, 0x3e09,
+        0x2e17, 0xd809, 0x2201, 0x40b2, 0x422a, 0xd005, 0x1c40, 0x1c64, 0xd3f4, 0x9801, 0xb002, 0xbdf0, 0x9900, 0x18c9,
+        0x1e49, 0x9101, 0x1c62, 0x2300, 0x9901, 0x5cce, 0x3e09, 0x2e17, 0xd809, 0x2101, 0x40b1, 0x4229, 0xd005, 0x1e59,
+        0x429a, 0x460b, 0xd1f2, 0x2100, 0xe7e8, 0x1b19, 0xe7e6, 0x46c0, 0x001b, 0x0080,
+    ];
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    let mut image = Image::from_raw(&bytes, 0x1000, "00001000 T bytes\n").unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m0").unwrap();
+    let check = |method: &str| {
+        let src = format!("#[no_mangle] pub fn bytes(s:&[u8])->&[u8] {{ s.{method}() }}");
+        let p = cverif::rust::parse_text("scan.rs", &src).unwrap();
+        verify(&p, &image, &Options::default()).funcs.remove(0)
+    };
+    assert_eq!(check("trim_ascii").status, Status::Proved);
+    let f = check("trim_ascii_start");
+    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    assert!(f.work < 1_000, "used {} work", f.work);
+}
+
 /// Both exits return the counter and must set carry on equality.  All
 /// three parameters are symbolic, including ties (a == b + 1) and the
 /// case where the counter must wrap through zero to reach either exit.

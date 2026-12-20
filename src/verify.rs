@@ -13943,6 +13943,7 @@ fn verify_attempt(
     let mut best_paths = 0usize;
     let mut join_retry = None;
     let mut tried_induction = false;
+    let mut induction_depth = 3;
     let mut by_induction = false;
     let mut induction_failure: Option<loops::Failure> = None;
     rt_probe(&mut ctx, &job, &pre);
@@ -14186,7 +14187,24 @@ fn verify_attempt(
         // A loop whose trip count depends on the input: try a proof by induction once the
         // shallow paths have shown no difference.
         let last = round + 1 == schedule.len();
-        if !tried_induction && bounded.is_none() && inconclusive.is_none() && (depth >= 3 || last) {
+        if !tried_induction && bounded.is_none() && inconclusive.is_none() && (depth >= induction_depth || last) {
+            // A missing scan (e.g. trimming only the front of a slice)
+            // can take two more decisions to expose than the first
+            // scan. Check those shallow paths before trying to pair
+            // the source loop with either machine loop. Leave the
+            // attempt where it is if the path limit is too small for
+            // the two rounds at depths four and six.
+            if depth == 3
+                && !last
+                && !ctx.merge
+                && job.ct.is_none()
+                && opts.limits.max_paths.saturating_sub(explored) > (1 << 4) + (1 << 6)
+                && prog.rust.contains_key(&fid)
+                && loops::extra_machine_loop(&job, sym)
+            {
+                induction_depth = 6;
+                continue;
+            }
             tried_induction = true;
             // The attempt gets half of what is left of the budget in work.
             let saved = (ctx.work_limit, ctx.max_terms, ctx.deadline);
