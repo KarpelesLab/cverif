@@ -383,6 +383,37 @@ fn local_globs_resolve_types_traits_and_identical_reexports() {
 }
 
 #[test]
+fn trait_reexports_apply_only_in_the_importing_module() {
+    let src = r#"
+        mod storage {
+            #[repr(C)] pub struct Value(pub u32);
+            pub trait Read { fn get(&self)->u32; }
+            impl Read for Value { fn get(&self)->u32 { self.0 } }
+        }
+        mod facade { pub use crate::storage::Read as Renamed; }
+        mod users {
+            use crate::facade::Renamed as Alias;
+            pub fn renamed(x:&crate::storage::Value)->u32 { x.get() }
+            pub mod inner {
+                use crate::facade::*;
+                pub fn via_glob(x:&crate::storage::Value)->u32 { x.get() }
+            }
+            pub mod sibling {
+                use core::mem::size_of;
+                pub fn hidden(x:&crate::storage::Value)->u32 { x.get() }
+            }
+        }
+        pub fn root(x:&crate::storage::Value)->u32 { x.get() }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    let supported = |name: &str| p.funcs.iter().find(|f| &*f.name == name).unwrap().unsupported.is_none();
+    assert!(supported("app::users::renamed"));
+    assert!(supported("app::users::inner::via_glob"));
+    assert!(!supported("app::users::sibling::hidden"));
+    assert!(!supported("app::root"));
+}
+
+#[test]
 fn unresolved_or_competing_globs_cannot_fall_back_to_a_known_name() {
     for other in [
         "mod b { pub fn step(x:u32)->u32 { x+2 } } use b::*;",

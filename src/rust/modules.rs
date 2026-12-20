@@ -97,6 +97,9 @@ pub(super) struct Names {
     // Resolve aliases after all local declarations are known. An import
     // can itself name an alias, or refer to a dependency's extern name.
     aliases: HashMap<String, Alias>,
+    // Finalized after macro classification and glob expansion. Share the
+    // index across body and block scopes, which have separate imports.
+    aliases_by_module: Arc<HashMap<String, Vec<String>>>,
     globs: globs::Globs,
     macro_bindings: globs::MacroMembers,
     dependencies: HashMap<String, Option<Arc<Library>>>,
@@ -507,6 +510,10 @@ impl Names {
         .then_some(item)
     }
 
+    fn module_aliases(&self, module: &str) -> impl Iterator<Item = &String> {
+        self.aliases_by_module.get(module).into_iter().flatten()
+    }
+
     /// Keep the check for possible trait imports except for known items
     /// from the standard library. In particular
     /// a path under core::ptr could itself name a trait (e.g. Pointee).
@@ -516,13 +523,8 @@ impl Names {
 
     pub(super) fn may_import_trait_except(&self, module: &str, known: impl Fn(&str) -> bool) -> bool {
         self.anonymous_imports.contains(module)
-            || self.aliases.iter().any(|(name, alias)| {
-                // For a glob, alias.module is the base for resolving its
-                // target. The alias key identifies the importing scope.
-                if name.rsplit_once("::").map_or("", |(m, _)| m) != module {
-                    return false;
-                }
-                if alias.path == "std::str" && !self.std_shadowed {
+            || self.module_aliases(module).any(|name| {
+                if !self.std_shadowed && self.aliases[name].path == "std::str" {
                     return false;
                 }
                 let Ok(path) = self.resolve("", name) else { return true };
@@ -669,23 +671,19 @@ impl Names {
     // Implicit method lookup can only select a trait in scope. An alias
     // in a different module does not bring the trait into this scope.
     pub(super) fn visible_trait(&self, module: &str, definition: &str) -> bool {
-        fn parent(s: &str) -> &str {
-            s.rsplit_once("::").map_or("", |(m, _)| m)
-        }
         let definition = super::methods::base(definition);
         super::derive::standard(definition) && !self.core_shadowed
-            || parent(definition) == module
+            || definition.rsplit_once("::").map_or("", |(m, _)| m) == module
             || self
                 .block
                 .imports
                 .values()
                 .any(|path| super::operators::import(self, path).is_some_and(|op| op.interface == definition))
-            || self.aliases.keys().any(|alias| {
-                parent(alias) == module
-                    && self.resolve("", alias).is_ok_and(|path| {
-                        path == definition
-                            || super::operators::import(self, &path).is_some_and(|op| op.interface == definition)
-                    })
+            || self.module_aliases(module).any(|alias| {
+                self.resolve("", alias).is_ok_and(|path| {
+                    path == definition
+                        || super::operators::import(self, &path).is_some_and(|op| op.interface == definition)
+                })
             })
     }
 

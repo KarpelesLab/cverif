@@ -372,8 +372,13 @@ impl Names {
                 }
             }
         }
+        let aliases = Arc::make_mut(&mut self.aliases_by_module);
         for (key, alias) in &self.aliases {
-            if key.rsplit("::").next() == Some("str")
+            // For a glob, alias.module is the base for resolving its
+            // target. Only the key identifies the importing scope.
+            let (module, name) = key.rsplit_once("::").unwrap_or(("", key));
+            aliases.entry(module.into()).or_default().push(key.clone());
+            if name == "str"
                 && ((alias.path == "core::str" && self.core_shadowed)
                     || (alias.path == "std::str" && self.std_shadowed))
             {
