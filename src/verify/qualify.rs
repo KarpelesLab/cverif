@@ -158,8 +158,9 @@
 //!   a probe that runs one iteration from the base) holds its base value plus `k` times
 //!   that constant, one that it leaves alone its base value, and the others any value;
 //!   the stack frame is as at the base, except that unrolled copies can keep
-//!   initialized words at fixed stack offsets under the same rule as registers
-//!   (see `Q::spills`). The floating-point registers stay as at the base;
+//!   words at fixed stack offsets under the same rule as registers.
+//!   A word first written inside the loop starts unconstrained (see
+//!   `Q::spills`). The floating-point registers stay as at the base;
 //! * world memory is `M0` with one range overlaid by what the contract puts there (the copy
 //!   of the source, the fill byte): `[d, hi(k))` growing upwards, or `[lo(k), d + n)` growing
 //!   downwards. The moving end is a register's value plus a fixed offset, which can include
@@ -3686,15 +3687,15 @@ impl<'a> Q<'a> {
     }
 
     /// A copy loop may keep its moving source pointer and a temporary
-    /// word on the stack. Only consider initialized, disjoint, aligned
-    /// words at fixed offsets in the private frame. The base case and
-    /// each path back to the head must establish their proposed values.
+    /// word on the stack. Only consider disjoint, aligned words at fixed
+    /// offsets in the private frame. The base case and each path back to
+    /// the head must establish any proposed affine values.
     fn spills(&mut self, b: &Base, second: &End, k: T, memk: &mut Mem) -> Result<Vec<Spill>, String> {
         let mut slots = Vec::<Spill>::new();
         let sp0 = self.regs0[13];
         let bad = || "not a fixed word of the private frame".to_string();
         let low = self.ctx.tm.const_diff(b.regs[13], sp0).ok_or_else(bad)? as u32 as i32;
-        let log = b.mem.private.get(&sp0).ok_or_else(bad)?;
+        let log = b.mem.private.get(&sp0).map(Vec::as_slice).unwrap_or_default();
         for &(addr, size, write) in &second.accesses {
             if !write || self.ctx.region(addr).is_none() {
                 continue;
@@ -3707,16 +3708,21 @@ impl<'a> Q<'a> {
             if slots.iter().any(|s| s.addr == addr) {
                 continue;
             }
-            if !log
+            // A slot first written inside the loop has no initial value
+            // to extrapolate. Give it a fresh, independent value at the
+            // head, so even a read before its first store must work for
+            // every possible stack word.
+            let initialized = log
                 .iter()
-                .any(|w| w.addr == addr && w.size == 4 && w.havoc.is_none() && w.guard.is_none())
-            {
-                return Err(bad());
-            }
-            let init = self.read_at(&b.pc, &b.mem, addr, 4);
-            let next = self.read_at(&second.pc, &second.mem, addr, 4);
-            let delta = self.ctx.tm.const_diff(next, init);
-            let value = if let Some(n) = delta {
+                .any(|w| w.addr == addr && w.size == 4 && w.havoc.is_none() && w.guard.is_none());
+            let affine = if initialized {
+                let init = self.read_at(&b.pc, &b.mem, addr, 4);
+                let next = self.read_at(&second.pc, &second.mem, addr, 4);
+                self.ctx.tm.const_diff(next, init).map(|n| (init, n))
+            } else {
+                None
+            };
+            let value = if let Some((init, n)) = affine {
                 let step = self.ctx.tm.scale(k, n);
                 self.ctx.tm.add(init, step)
             } else {
@@ -3726,7 +3732,7 @@ impl<'a> Q<'a> {
             slots.push(Spill {
                 addr,
                 value,
-                fixed: delta.is_some(),
+                fixed: affine.is_some(),
             });
         }
         Ok(slots)

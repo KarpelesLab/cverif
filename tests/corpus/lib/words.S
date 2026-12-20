@@ -39,6 +39,35 @@ __aeabi_memclr4:
 	.type __aeabi_memcpy4, %function
 	.thumb_func
 __aeabi_memcpy4:
+#ifdef SPILL
+	/* Like the Rust 1.95 unrolled copy, the two paths to this loop
+	 * leave its temporary word uninitialized. */
+	sub	sp, #4
+	add.w	r12, r0, #1024
+	cmp	r2, #8
+	blo	6f
+	tst	r2, #4
+	beq	5f
+	ldmia	r1!, {r3}
+	stmia	r0!, {r3}
+	subs	r2, #4
+5:	ldmia	r1!, {r3}
+#if SPILL == 1
+	ldr	r3, [sp]	/* Read before writing the first word. */
+#elif SPILL == 2
+	cmp	r0, r12
+	beq	8f		/* Use a stale value after 1024 bytes. */
+#endif
+	str	r3, [sp]
+8:	ldr	r3, [sp]
+	stmia	r0!, {r3}
+	ldmia	r1!, {r3}
+	stmia	r0!, {r3}
+	subs	r2, #8
+	cmp	r2, #8
+	bhs	5b
+6:	add	sp, #4
+#endif
 #if MUTANT == 4
 	mov	r12, r0
 #endif

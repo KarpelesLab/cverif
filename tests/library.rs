@@ -1616,6 +1616,35 @@ fn memory_contract_fallback_honors_deadline() {
     }
 }
 
+/// The copy loop first initializes a scratch slot inside the loop.
+/// Reading it too soon or skipping one of its stores must invalidate
+/// the contract, even when the caller copies only a short block.
+#[test]
+fn unrolled_copy_with_a_private_scratch_word() {
+    let mut opts = Options::default();
+    let helper = "__aeabi_memcpy4";
+    opts.only = [helper, "copy_key"].map(String::from).into();
+    for variant in 0..=2 {
+        let mode = format!("-DSPILL={variant}");
+        let Some(elf) = link_plain(
+            "scratch",
+            "cortex-m4",
+            &[("aligned_ct_use.c", &[]), ("words.S", &[&mode])],
+        ) else {
+            return;
+        };
+        let r = check_with_options(&elf, "aligned_ct_use.c", &[], &opts);
+        for name in [helper, "copy_key"] {
+            assert_eq!(
+                func(&r, name).status == Status::Proved,
+                variant == 0,
+                "SPILL={variant}: {}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// An explicit timing request for an aligned routine is not discharged by proving its
 /// memory contract alone (#148): the proof must also show that the time depends on the
 /// addresses and the length alone, for the blocks the contract admits.  It does for a copy
