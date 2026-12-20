@@ -9559,6 +9559,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // the destination, which is undefined.  The size is the compiler's knowledge.
                 // (Not a call the source folded, which is not the source's next one: see
                 // `folded_string_call`.)
+                if name == "calloc" && !defined(job, &name) && m.indirect.is_none() {
+                    cx.calloc_call(ctx, k, m.regs[0]);
+                }
                 let folded = folded_string_call(ctx, job, &cx, &m, &name, k);
                 let differs = cx.events.get(k).filter(|ev| ev.name != name && !folded);
                 let mut map = differs.and_then(|ev| CallMap::of(&name, &ev.name, ev.args.len()));
@@ -14796,6 +14799,7 @@ fn verify_attempt(
         // suffices. The trial can remove a spurious counterexample, never
         // prove the caller: we cannot yet verify the allocator itself.
         as_library.trial_allocations = !ctx.allocators.is_empty();
+        as_library.trial_calloc = ctx.calloc_fold;
         as_library.hosted = true;
         let again = verify_function(prog, image, &as_library, fid, opts);
         let relied = again.report.assumes.iter().any(|a| a == HYPOTHETICAL);

@@ -100,3 +100,59 @@ fn fresh_storage_preserves_a_load_but_allocation_can_fail() {
         assert!(matches!(custom, Status::Mismatch(_)), "{custom:?}");
     }
 }
+
+#[test]
+fn a_full_zero_fill_of_malloc_can_be_folded_into_calloc() {
+    // movs r1, #1; b calloc (#218). The linked bx lr has no proof
+    // that it allocates and zeroes memory.
+    let code = [0x2101, 0xe7ff, 0x4770];
+    let nm = "8000 4 T f\n8004 2 T calloc\n";
+    let source = "
+        void *malloc(unsigned);
+        void *memset(void *, int, unsigned);
+        void *f(unsigned n) {
+            unsigned char *p = malloc(n);
+            memset(p, 0, n);
+            return p;
+        }";
+    for good in [
+        source.to_owned(),
+        source.replace("memset(p", "if (p) memset(p"),
+        source.replace("memset(p", "if (!p) return 0; memset(p"),
+        source.replace("memset(p", "return memset(p"),
+        source.replace("memset(p, 0", "memset(p, 256"),
+    ] {
+        let s = compare(&code, nm, &good, true);
+        assert!(
+            matches!(&s, Status::Inconclusive(m) if m.contains("calloc") && m.contains("PROVED")),
+            "{good}: {s:?}"
+        );
+    }
+    for bad in [
+        "memset(p, 1, n);",
+        "memset(p, 0, n-1);",
+        "memset(p+1, 0, n);",
+        "",
+        "p[0] = 1; memset(p, 0, n);",
+    ] {
+        let s = compare(&code, nm, &source.replace("memset(p, 0, n);", bad), true);
+        assert!(matches!(s, Status::Mismatch(_)), "{bad}: {s:?}");
+    }
+    let different_count = compare(&[0x2102, 0xe7ff, 0x4770], nm, source, true);
+    assert!(matches!(different_count, Status::Mismatch(_)), "{different_count:?}");
+    // mov r1, r0; movs r0, #1; b calloc
+    let reversed = compare(
+        &[0x4601, 0x2001, 0xe7ff, 0x4770],
+        "8000 6 T f\n8006 2 T calloc\n",
+        source,
+        true,
+    );
+    assert!(
+        matches!(&reversed, Status::Inconclusive(m) if m.contains("PROVED")),
+        "{reversed:?}"
+    );
+    let other = compare(&code, nm, &source.replace("return p;", "return p + 1;"), true);
+    assert!(matches!(other, Status::Mismatch(_)), "{other:?}");
+    let free = compare(&code, nm, source, false);
+    assert!(matches!(free, Status::Mismatch(_)), "{free:?}");
+}

@@ -134,6 +134,8 @@ pub struct CEnv<'a> {
     /// Retry a difference under C11 allocation contracts. No proof may
     /// rely on this trial (see verify_attempt).
     pub(crate) trial_allocations: bool,
+    /// Event at which the binary called calloc instead of malloc (#218).
+    pub(crate) trial_calloc: Option<usize>,
     /// Functions the image has code for and the program no definition of: the C library's
     /// routines, when they are, whose code a call of one of them reaches (see
     /// `library_here`).
@@ -322,6 +324,7 @@ impl CEnv<'_> {
             library_differs,
             hosted,
             trial_allocations,
+            trial_calloc,
             lib_code,
             lib_unresolved,
             rust_zip_copies,
@@ -373,7 +376,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{trial_allocations:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};",
+            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{trial_allocations:?};{trial_calloc:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};",
             sorted(veneers)
         )?;
         write!(
@@ -2926,6 +2929,7 @@ impl<'a> CEnv<'a> {
                 .collect(),
             unlinked_as_library: false,
             trial_allocations: false,
+            trial_calloc: None,
             rust_zip_copies: false,
             aliasing: effective_aliasing(prog, Aliasing::default()),
             keeps: Default::default(),
@@ -5655,6 +5659,9 @@ pub struct CExec<'a> {
     /// incoming pointers whose accesses must be apart from them.
     allocations: Vec<alloc::Allocation>,
     pointer_inputs: Vec<T>,
+    /// Memory and call counts immediately after a malloc that the binary
+    /// may have combined with a memset. See fold_zero_fill.
+    pending_malloc: Option<(Observed, u64)>,
     /// Pointers formed on this path by a step forward of a constant from another (`p + 3`,
     /// `&p->m`): (the operand, the result), the most recent `MAX_FORWARD`.  Pointer
     /// arithmetic stays within an object that does not wrap around the end of the address
@@ -6584,6 +6591,7 @@ impl<'a> CExec<'a> {
             loaded: Vec::new(),
             allocations: Vec::new(),
             pointer_inputs: Vec::new(),
+            pending_malloc: None,
             forward: Vec::new(),
             steps: Vec::new(),
             inline_mem: Vec::new(),
@@ -11563,6 +11571,9 @@ impl<'a> CExec<'a> {
                 return Ok(ctx.tm.ite(nz, c1, z));
             }
             "memset" | "memcpy" | "memmove" if vals.len() == 3 => {
+                if &*f.name == "memset" && self.pending_malloc.is_some() && self.fold_zero_fill(ctx, f, &vals)? {
+                    return Ok(vals[0].0);
+                }
                 // With a known length these are plain memory effects (the compiler may expand them inline).
                 // (A length that is a choice made by a merged region is one length on each
                 // side of it.)
@@ -12116,6 +12127,9 @@ impl<'a> CExec<'a> {
         }
         if let (Some(name), Some(r)) = (allocator, r) {
             self.allocation_result(ctx, name, &pure_args, r)?;
+            if name == "malloc" && self.env.trial_calloc.is_some_and(|k| k + 1 == self.events.len()) {
+                self.pending_malloc = Some((self.observed(), self.world_loads));
+            }
         }
         // The C library's searches return a null pointer or a pointer into what they search
         // (see `searched_at`).

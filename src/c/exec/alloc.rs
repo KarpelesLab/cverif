@@ -158,3 +158,72 @@ impl Allocation {
         ctx.assume(ok)
     }
 }
+
+impl CExec<'_> {
+    /// GCC combines malloc(n) and memset(p, 0, n) into calloc(n, 1).
+    /// On the trial only, at the allocation where the binary actually
+    /// called calloc, attach the zero fill to the allocation event. This
+    /// preserves the return symbol and makes later accesses read zero on
+    /// both sides. No world access, volatile, or other event may intervene.
+    pub(super) fn fold_zero_fill(&mut self, ctx: &mut Ctx, f: &Func, vals: &[(T, bool)]) -> R<bool> {
+        let Some(mark) = self.pending_malloc.take() else {
+            return Ok(false);
+        };
+        let p = self.prog();
+        if mark != (self.observed(), self.world_loads)
+            || f.body.is_some()
+            || f.is_static
+            || !f.ty.proto
+            || f.ty.variadic
+            || !matches!(p.ty(f.ty.ret), Type::Ptr(VOID))
+            || !matches!(f.ty.params.as_slice(), &[d, INT, n] if matches!(p.ty(d), Type::Ptr(VOID)) && size_arg(p, n))
+        {
+            return Ok(false);
+        }
+        let (dst, value, n) = (vals[0].0, vals[1].0, vals[2].0);
+        let byte = ctx.tm.trunc(value, 8);
+        let Some(ev) = self.events.last() else {
+            return Ok(false);
+        };
+        if ev.name != "malloc"
+            || ev.ret.map(|r| r.0) != Some(dst)
+            || !matches!(ev.args.as_slice(), [(size, _)] if *size == n)
+            || ctx.tm.as_const(byte) != Some(0)
+        {
+            return Ok(false);
+        }
+        self.allocation_range(ctx, dst, n)?;
+        let ev = self.events.last_mut().unwrap();
+        ev.fill = Some((dst, n, byte));
+        self.mem.fill = Some((self.mem.epoch, dst, n, byte));
+        Ok(true)
+    }
+
+    /// The trial still compares the actual call, including both size
+    /// arguments. Where a null check bypasses the memset on failure, the
+    /// failed allocation has no block to zero, so the calls also agree.
+    pub(crate) fn calloc_call(&mut self, ctx: &mut Ctx, k: usize, first: T) {
+        let Some(ev) = self.events.get_mut(k) else { return };
+        if ev.name != "malloc" || ev.args.len() != 1 || !ctx.allocators.contains("malloc") {
+            return;
+        }
+        if !self.env.trial_allocations {
+            ctx.calloc_fold = Some(k);
+            ctx.allocators.insert("calloc");
+            return;
+        }
+        if self.env.trial_calloc != Some(k) || !ev.library {
+            return;
+        }
+        let Some((dst, _)) = ev.ret else { return };
+        let zero = ctx.tm.konst(32, 0);
+        let failed = ctx.tm.eq(dst, zero);
+        if ev.fill.is_none() && !ctx.implied(failed) {
+            return;
+        }
+        let one = ctx.tm.konst(32, 1);
+        ev.name = "calloc".into();
+        ev.args.insert(usize::from(first != one), (one, false));
+        ev.fp.groups.push((1, None));
+    }
+}

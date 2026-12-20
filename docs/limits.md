@@ -294,7 +294,10 @@ types, calling conventions, overflow assumptions and source constructs.
   pointer fit and that successful allocations are separate from objects
   accessed through input pointers and named globals. It allows a null
   result and allows `realloc` to reuse its argument's storage. An unknown
-  call may release memory and ends this tracking. A comparison that needs
+  call may release memory and ends this tracking. The retry also recognizes
+  a direct `calloc(n, 1)` or `calloc(1, n)` in place of `malloc(n)` and a
+  zero fill of that whole block, with no intervening call, volatile access
+  or access to external memory. A comparison that needs
   these contracts is INCONCLUSIVE because the allocator's implementation
   has no independent proof of freshness.
 - **Output calls the compiler replaces** (`puts` for `printf("text\n")`, see

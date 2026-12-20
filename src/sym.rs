@@ -514,6 +514,8 @@ pub struct Ctx {
     pub unlinked_library: std::collections::BTreeSet<String>,
     /// Hosted allocation calls, whose freshness the compiler may use.
     pub(crate) allocators: std::collections::BTreeSet<&'static str>,
+    /// A binary calloc call replacing a source malloc, for a retry.
+    pub(crate) calloc_fold: Option<usize>,
     /// Whether the conditions of the current path are satisfiable together with the model
     /// conditions: (length of `pc`, length of `ub`, a checksum of both, answer).
     model_sat: Option<(usize, usize, u64, bool)>,
@@ -828,6 +830,7 @@ impl Ctx {
             abi_calls: Default::default(),
             unlinked_library: Default::default(),
             allocators: Default::default(),
+            calloc_fold: None,
             hang_dropped: false,
             overflow_guessed: false,
             rust: Default::default(),
