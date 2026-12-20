@@ -7349,3 +7349,41 @@ fn memcmp_after_a_local_copy() {
         }
     }
 }
+
+/// Issue #221: an append overwrites the terminator and writes a new
+/// one. Both the destination and what the call returns matter.
+#[test]
+fn strcat_at_a_known_terminator() {
+    let src = corpus("append.c");
+    for cc in [&GCC_M4, &CLANG_M4] {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-O0", "-O3", "-Os"] {
+            let r = check(&build(cc, &src, &[opt]), &src);
+            for name in ["empty", "after_prefix", "array_suffix"] {
+                assert_eq!(
+                    func(&r, name).status,
+                    Status::Proved,
+                    "{} {opt}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+            for (n, name) in [
+                (1, "empty"),
+                (2, "after_prefix"),
+                (3, "after_prefix"),
+                (4, "after_prefix"),
+            ] {
+                let r = check(&build(cc, &src, &[opt, &format!("-DMUTANT={n}")]), &src);
+                assert!(
+                    matches!(func(&r, name).status, Status::Mismatch(_)),
+                    "{} {opt} {n}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

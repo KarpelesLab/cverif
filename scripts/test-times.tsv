@@ -572,6 +572,7 @@ hww	statics_of_other_units	1.1
 hww	statics_of_units_with_one_base_name	6.5
 hww	store_kept_across_a_copy_after_it	11.3
 hww	stores_through_a_search_result_stay_in_what_was_searched	3.0
+hww	strcat_at_a_known_terminator	3.0
 hww	strchr_on_a_local_buffer_the_source_knows	3.5
 hww	string_comparisons_the_source_folds	2.7
 hww	string_copies_into_a_local	20.4

@@ -3378,6 +3378,21 @@ pub fn c_str(s: &[u8]) -> Option<&[u8]> {
     s.iter().position(|&b| b == 0).map(|n| &s[..n])
 }
 
+/// Locate the first NUL in a short string, only if the preceding bytes
+/// are all known to be nonzero. Read the source and machine independently
+/// so an append to a different offset is still a difference (#221).
+pub(crate) fn known_strlen(ctx: &mut Ctx, ptr: T, mut read: impl FnMut(&mut Ctx, T) -> T) -> Option<u64> {
+    for i in 0..MAX_MEM_INLINE {
+        let addr = ctx.tm.add_const(ptr, i);
+        let byte = read(ctx, addr);
+        let nonzero = ctx.tm.nonzero(byte);
+        if ctx.tm.as_const(nonzero)? == 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// Leading zeros of a 64-bit value as a 32-bit count.
 fn clz64(ctx: &mut Ctx, v: T) -> T {
     let hi = ctx.tm.extract(v, 32, 32);
@@ -11582,7 +11597,7 @@ impl<'a> CExec<'a> {
                 }
             }
             // A string literal copied, or formatted alone (see `literal_copy`).
-            "strcpy" | "sprintf" | "snprintf" if self.env.hosted => {
+            "strcpy" | "strcat" | "sprintf" | "snprintf" if self.env.hosted => {
                 if let Some(r) = self.literal_copy(ctx, &f.name, &vals) {
                     return Ok(r);
                 }
@@ -12432,15 +12447,30 @@ impl<'a> CExec<'a> {
     /// characters as they are, and a format without `%` is copied as it is.  Writing into the
     /// string literal is undefined (`not_const_object`).  None where the call is not one of
     /// these: it is then an event.
+    ///
+    /// `strcat(d, s)` with a known destination length copies the bytes of
+    /// `s` and its NUL starting at the old terminator, and returns the
+    /// original `d` (C11 7.24.3.1). GCC folds this into stores even when
+    /// the old terminator is from an array initializer (#221).
     fn literal_copy(&mut self, ctx: &mut Ctx, name: &str, vals: &[(T, bool)]) -> Option<T> {
-        let (dst, bound, fmt_at) = match (name, vals.len()) {
-            ("strcpy", 2) => (vals[0].0, None, None),
+        let (dest, bound, fmt_at) = match (name, vals.len()) {
+            ("strcpy" | "strcat", 2) => (vals[0].0, None, None),
             ("sprintf", 2 | 3) => (vals[0].0, None, Some(1)),
             ("snprintf", 3 | 4) => (vals[0].0, Some(ctx.tm.as_const(vals[1].0)?), Some(2)),
             _ => return None,
         };
         let text: &[u8] = match fmt_at {
-            None => c_str(self.literal(ctx, vals[1].0)?)?,
+            None => self.literal(ctx, vals[1].0).and_then(c_str).or_else(|| {
+                // A constant array may serve as the suffix, too.
+                if name != "strcat" {
+                    return None;
+                }
+                let a = ctx.tm.as_const(vals[1].0)? as u32;
+                self.env
+                    .rom
+                    .iter()
+                    .find_map(|(base, bytes)| c_str(bytes.get(a.checked_sub(*base)? as usize..)?))
+            })?,
             Some(at) => match (c_str(self.literal(ctx, vals[at].0)?)?, vals.len() - at) {
                 (b"%s", 2) => c_str(self.literal(ctx, vals[at + 1].0)?)?,
                 (f, 1) if !f.contains(&b'%') => f,
@@ -12458,6 +12488,12 @@ impl<'a> CExec<'a> {
             return None;
         }
         let written = written as u32;
+        let dst = if name == "strcat" {
+            let offset = known_strlen(ctx, dest, |ctx, addr| self.read_raw(ctx, addr, 1))?;
+            ctx.tm.add_const(dest, offset)
+        } else {
+            dest
+        };
         if written > 0 {
             if self.not_const_object(ctx, dst, written) {
                 // (Undefined: left to the call, which finds it as for any copy.)
@@ -12465,7 +12501,10 @@ impl<'a> CExec<'a> {
             }
             let _ = self.note_access(ctx, (dst, written), (UCHAR, None, None), UCHAR, true);
         }
-        // (The binary may call either for it: see `verify::run_seg`.)
+        // (The binary may keep strcat or lower it to a plain copy.)
+        if name == "strcat" {
+            self.inline_mem.push((self.events.len(), "strcat", written as u64));
+        }
         for routine in ["strcpy", "memcpy"] {
             self.inline_mem.push((self.events.len(), routine, written as u64));
         }
@@ -12479,7 +12518,7 @@ impl<'a> CExec<'a> {
             let v = ctx.tm.konst(8, byte as u64);
             ctx.mem_write(&mut self.mem, a, 1, v);
         }
-        Some(if name == "strcpy" { dst } else { ctx.tm.konst(32, len) })
+        Some(if fmt_at.is_none() { dest } else { ctx.tm.konst(32, len) })
     }
 
     /// What the C standard says of the result `r` of a call of the pure library function

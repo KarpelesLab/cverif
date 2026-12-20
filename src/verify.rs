@@ -6038,11 +6038,19 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
         "memcpy" | "memmove" | "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8" | "__aeabi_memmove"
         | "__aeabi_memmove4" | "__aeabi_memmove8" => (r0, r1, r2, false),
         // A string constant copied: its bytes and the terminator (see `c::exec::literal_copy`).
-        "strcpy" if job.env.hosted && !defined(job, name) => {
+        "strcpy" | "strcat" if job.env.hosted && !defined(job, name) => {
             let Some(n) = rom_string(ctx, job, r1) else {
                 return Ok(false);
             };
-            (r0, r1, ctx.tm.konst(32, n.len() as u64 + 1), false)
+            let dst = if name == "strcat" {
+                let Some(offset) = machine_strlen(ctx, job, m, r0) else {
+                    return Ok(false);
+                };
+                ctx.tm.add_const(r0, offset)
+            } else {
+                r0
+            };
+            (dst, r1, ctx.tm.konst(32, n.len() as u64 + 1), false)
         }
         _ => return Ok(false),
     };
@@ -6206,8 +6214,8 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
         }
     }
     *count += 1;
-    // mem* return the destination; the __aeabi_ variants return nothing.
-    let ret = if name.starts_with("__aeabi") { None } else { Some(dst) };
+    // Even strcat returns the original destination, not the append position.
+    let ret = if name.starts_with("__aeabi") { None } else { Some(r0) };
     m.finish_call(ctx, 1000 + *count, ret, None);
     Ok(true)
 }
@@ -6245,6 +6253,13 @@ fn rom_string<'i>(ctx: &mut Ctx, job: &Job<'i>, t: T) -> Option<&'i [u8]> {
     let a = ctx.unique_value(t)? as u32;
     let s = job.image.segment_at(a).filter(|s| !s.writable)?;
     crate::c::exec::c_str(s.data.get((a - s.addr) as usize..)?)
+}
+
+/// The length of a short string known from the binary's own stores.
+/// GCC sometimes lowers strcat to strlen and stores instead (#221).
+fn machine_strlen(ctx: &mut Ctx, job: &Job, m: &Machine, ptr: T) -> Option<u64> {
+    let mut init = image_init(job.image, m.mem.epoch, None);
+    crate::c::exec::known_strlen(ctx, ptr, |ctx, addr| ctx.mem_read(&m.mem, addr, 1, &mut init))
 }
 
 /// The binary calls `sprintf` or `snprintf` to format a string constant alone, which the
@@ -6433,8 +6448,8 @@ fn model_switch_helper(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, co
     Ok(true)
 }
 
-/// The binary calls a library string function on read-only constants (`strchr`: on any
-/// string whose bytes are known, see `string_call_value`) where the source side evaluated
+/// The binary calls a library string function on read-only constants (`strchr` and
+/// `strlen` also on known buffers, see `string_call_value`) where the source side evaluated
 /// the call itself (the compiler may fold such calls, or not).
 fn model_string_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
     let Some(v) = string_call_value(ctx, job, m, name) else {
@@ -6525,8 +6540,14 @@ fn string_call_value(ctx: &mut Ctx, job: &Job, m: &Machine, name: &str) -> Optio
     let (r0, r1, r2) = (m.regs[0], m.regs[1], m.regs[2]);
     let v = match name {
         "strlen" => {
-            let s = rom(ctx, r0).and_then(c_str)?;
-            ctx.tm.konst(32, s.len() as u64)
+            let n = rom(ctx, r0).and_then(c_str).map(|s| s.len() as u64).or_else(|| {
+                if job.env.hosted && !defined(job, name) {
+                    machine_strlen(ctx, job, m, r0)
+                } else {
+                    None
+                }
+            })?;
+            ctx.tm.konst(32, n)
         }
         "strchr" => {
             let (Some(c), Some(s)) = (ctx.unique_value(r1), known_str(ctx, r0)) else {
@@ -9882,9 +9903,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     {
                         return None;
                     }
-                    // (`strcpy` of a string constant: its length and terminator.)
+                    // (Copy or append a string constant: its length and terminator.)
                     let n = match name.as_str() {
-                        "strcpy" => rom_string(ctx, job, m.regs[1])?.len() as u64 + 1,
+                        "strcpy" | "strcat" => rom_string(ctx, job, m.regs[1])?.len() as u64 + 1,
                         _ => ctx.unique_value(len)?,
                     };
                     (cx.inline_mem.iter().enumerate())
