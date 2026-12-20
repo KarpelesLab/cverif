@@ -129,6 +129,36 @@ fn unrolled_loop_with_a_backward_branch() {
     assert!(matches!(check(&changed).status, Status::Mismatch(_)));
 }
 
+/// Rust 1.100 unrolls this conversion into four conditional ORs and
+/// three more in the remainder. Exploring them independently reaches
+/// the path limit before the merged proof can finish in a few thousand
+/// work units. Keep the machine code fixed across compiler versions.
+#[test]
+fn merge_predicated_byte_loops_first() {
+    let code = [
+        0x2900, 0xd060, 0xf001, 0x0c03, 0x088a, 0xf04f, 0x0100, 0xd03a, 0xb5f0, 0xaf03, 0xe92d, 0x0b00, 0xeba1, 0x0882,
+        0xf100, 0x0e01, 0xf06f, 0x0103, 0xeb0e, 0x0201, 0x3104, 0x78d4, 0x7915, 0xf1a4, 0x0341, 0x7956, 0x2b1a, 0xf892,
+        0x9006, 0xf1a5, 0x0341, 0xbf38, 0xf044, 0x0420, 0x2b1a, 0xf1a6, 0x0341, 0x70d4, 0xbf38, 0xf045, 0x0520, 0x2b1a,
+        0xf1a9, 0x0341, 0x7115, 0xbf38, 0xf046, 0x0620, 0x7156, 0x2b1a, 0xbf38, 0xf049, 0x0920, 0xf882, 0x9006, 0xeb08,
+        0x0201, 0x3204, 0xd1d6, 0xf1bc, 0x0f00, 0xe8bd, 0x0b00, 0xe8bd, 0x40f0, 0xd020, 0x3104, 0x5c42, 0xf1a2, 0x0341,
+        0x2b1a, 0xbf38, 0xf042, 0x0220, 0xf1bc, 0x0f01, 0x5442, 0xd014, 0x4408, 0x7841, 0xf1a1, 0x0241, 0x2a1a, 0xbf38,
+        0xf041, 0x0120, 0xf1bc, 0x0f02, 0x7041, 0xbf08, 0x4770, 0x7881, 0xf1a1, 0x0241, 0x2a1a, 0xbf38, 0xf041, 0x0120,
+        0x7081, 0x4770,
+    ];
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    let mut image = Image::from_raw(&bytes, 0x1000, "00001000 T bytes\n").unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m4").unwrap();
+    let check = |method: &str| {
+        let src = format!("#[no_mangle] pub fn bytes(s:&mut [u8]) {{ s.{method}(); }}");
+        let p = cverif::rust::parse_text("case.rs", &src).unwrap();
+        verify(&p, &image, &Options::default()).funcs.remove(0)
+    };
+    let f = check("make_ascii_lowercase");
+    assert_eq!(f.status, Status::Proved);
+    assert!(f.work < 5_000, "used {} work", f.work);
+    assert!(matches!(check("make_ascii_uppercase").status, Status::Mismatch(_)));
+}
+
 /// Both exits return the counter and must set carry on equality.  All
 /// three parameters are symbolic, including ties (a == b + 1) and the
 /// case where the counter must wrap through zero to reach either exit.

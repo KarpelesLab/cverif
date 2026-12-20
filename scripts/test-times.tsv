@@ -1084,6 +1084,7 @@ perf	candidates_respect_read_only_memory	0.0
 perf	checked_solver_agrees	0.5
 perf	countdown_with_addresses_preserves_all_written_registers	0.2
 perf	global_deadline_stops_everything	0.1
+perf	merge_predicated_byte_loops_first	0.1
 perf	parallel_runs_are_deterministic	53.8
 perf	term_cap_is_a_bound_not_a_failure	0.1
 perf	two_exit_countdown_preserves_wraparound_priority_and_flags	0.2
@@ -1864,7 +1865,7 @@ rust_strings	optional_str_views_preserve_panics_and_none	0.1
 rust_strings	rust_literals_have_no_terminator_and_str_checks_all_bytes	0.0
 rust_strings	rustc_ascii_trim_views	2.8
 rust_strings	rustc_byte_comparisons	0.2
-rust_strings	rustc_in_place_ascii_conversion	3.4
+rust_strings	rustc_in_place_ascii_conversion	0.3
 rust_strings	rustc_optional_str_views	0.6
 rust_strings	rustc_str_slicing_and_boundaries	0.2
 rust_strings	rustc_string_literals_and_views	0.5

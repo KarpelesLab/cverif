@@ -71,10 +71,9 @@ pub struct Options {
     /// Compare calls to functions that are verified on their own as events before falling
     /// back to following the callee on both sides.
     pub modular: bool,
-    /// Where the exploration path by path runs out of budget on a function whose paths
-    /// mostly come from small conditional regions without calls, try once more with those
-    /// regions merged into if-then-else terms on both sides (`--no-merge` turns it off; see
-    /// `verify_function`).
+    /// Allow merging small conditional regions into if-then-else terms on both sides.
+    /// Usually tried after path-by-path exploration runs out of budget. For Rust loops
+    /// with repeated IT blocks, try merging first (see `verify_in_order`).
     pub merge: bool,
     /// Explore with merged regions only, with the whole budget (`--merge-only`): what the
     /// merged exploration says by itself, for measurements and for the tests of merging.
@@ -11861,6 +11860,32 @@ thread_local! {
     static CONTRACT_SEEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+/// A loop unrolled four ways with one conditional instruction per
+/// element opens at least sixteen paths per group when the tests are
+/// independent. This scan only chooses which proof to try first.
+fn predicated_loop(image: &Image, s: &crate::image::Symbol) -> bool {
+    use crate::thumb::decode::{Op, decode};
+    let Some(code) = image.read(s.addr, s.size) else {
+        return false;
+    };
+    let mut sites = [None; 4];
+    let mut offset = 0;
+    while let Some(bytes) = code.get(offset..) {
+        let pc = s.addr.wrapping_add(offset as u32);
+        let Some(insn) = decode(bytes, pc, false) else { break };
+        match insn.op {
+            Op::It { mask: 8, .. } => {
+                sites.rotate_left(1);
+                sites[3] = Some(pc);
+            }
+            Op::B { target, .. } if target >= s.addr && sites[0].is_some_and(|at| target <= at) => return true,
+            _ => {}
+        }
+        offset += insn.len as usize;
+    }
+    false
+}
+
 fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let run = |opts: &Options| {
         guarded(prog, env, fid, opts, || {
@@ -11893,11 +11918,36 @@ fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             ..opts.clone()
         });
     }
+    // Rustc unrolls byte transformations with repeated IT blocks. Try
+    // the merged proof first there, with the same share it would get as
+    // a retry. A failure still leaves the full path-by-path budget and
+    // only that exploration can report a difference.
+    let try_merged = || {
+        run(&Options {
+            work_limit: opts.work_limit / MERGE_SHARE,
+            ..opts.clone()
+        })
+    };
+    let prefer_merge = opts.ct_spec.is_none()
+        && prog.rust.contains_key(&fid)
+        && prog.funcs[fid as usize]
+            .body
+            .as_ref()
+            .is_some_and(|b| b.blocks.len() > 1)
+        && opts
+            .at
+            .or(env.func_addr[fid as usize])
+            .and_then(|a| image.func_at(a))
+            .is_some_and(|s| predicated_loop(image, s));
+    let mut early = prefer_merge.then(try_merged);
+    if let Some(proved) = early.take_if(|o| o.report.status == Status::Proved) {
+        return proved;
+    }
     // Merging conditional regions trades paths for larger terms, and what is then asked of
     // the prover at once can be harder than the paths were one by one; a few things are
     // also only recognised on a path that pins a value down.  So the exploration path by
-    // path comes first, with the whole budget, and its verdict stands whenever it is one:
-    // a proof, a difference, something unsupported.  Only where it runs out of budget and
+    // path normally comes first, with the whole budget, and its verdict stands whenever it is one:
+    // a proof, a difference, something unsupported. Only where it runs out of budget and
     // at least two thirds of the paths it opened were opened at regions that merging joins
     // does an exploration with merging get a share of the budget on top (measured on
     // MicroPython: every function merging proves is of that kind, one function in ten of
@@ -11913,13 +11963,10 @@ fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         eprintln!("policy: {mergeable} of {forks} forks at regions merging joins; open {open}");
     }
-    if !open || mergeable * 3 < forks * 2 || mergeable == 0 {
+    if early.is_none() && (!open || mergeable * 3 < forks * 2 || mergeable == 0) {
         return plain;
     }
-    let merged = run(&Options {
-        work_limit: opts.work_limit / MERGE_SHARE,
-        ..opts.clone()
-    });
+    let merged = early.unwrap_or_else(try_merged);
     let further = |o: &FuncOutcome| o.cov.len() + o.bytes.len();
     let both_bounded =
         matches!(merged.report.status, Status::Bounded(_)) && matches!(plain.report.status, Status::Bounded(_));
