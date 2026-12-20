@@ -3648,6 +3648,8 @@ fn thumb_fill_with() {
             ("timestamps", "n.wrapping_add(17)", "n.wrapping_add(18)"),
             ("rotate", "n.rotate_left(32)", "n.rotate_right(32)"),
             ("ordered", "fill_with(move ||", "fill_with(||"),
+            ("inferred_range", "n.wrapping_add(9)", "n.wrapping_add(6)"),
+            ("inferred_fill", "a[1..3]", "a[1..4]"),
             ("skip_zero", "return 10", "return 11"),
         ],
     );
@@ -3668,6 +3670,29 @@ fn fill_with_requires_a_known_method_and_safe_callback() {
     ] {
         let status = raw(&bad, ret);
         assert!(matches!(status, Status::Unsupported(_)), "{bad}: {status:?}");
+    }
+}
+
+#[test]
+fn inferred_fills_require_consistent_types_and_bounds() {
+    let src = "#[no_mangle] fn f()->u32 { let mut a = [0; 4]; a[1..].fill_with(|| 7u16); a[3] as u32 }";
+    let code = &[7, 0x20, 0x70, 0x47];
+    for src in [src.to_string(), src.replace("fill_with(|| 7u16)", "fill(7u16)")] {
+        assert_eq!(raw(&src, code), Status::Proved);
+        assert!(matches!(
+            raw(&src.replace("[1..]", "[1..3]"), code),
+            Status::Mismatch(_)
+        ));
+        for bad in [
+            src.replace("[1..]", "[1..5]"),
+            src.replace("[0; 4]", "[0.0; 4]"),
+            src.replace("7u16", "true"),
+            src.replace("a[3] as u32", "u32::from_le_bytes(a)"),
+            format!("use external::T; {src}"),
+        ] {
+            let status = raw(&bad, code);
+            assert!(matches!(status, Status::Unsupported(_)), "{bad}: {status:?}");
+        }
     }
 }
 

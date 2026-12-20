@@ -221,7 +221,11 @@ pub(super) fn fixed(prog: &Program, ty: TypeId) -> Option<(TypeId, u32)> {
 // constants into IR. Array references do not need such an expansion.
 pub(super) const MAX_ELEMENTS: u32 = 16_384;
 
-pub(super) fn slice_transfer(name: &str) -> bool {
+pub(super) fn infers_destination(name: &str) -> bool {
+    slice_transfer(name) || matches!(name, "fill" | "fill_with")
+}
+
+fn slice_transfer(name: &str) -> bool {
     matches!(name, "copy_from_slice" | "clone_from_slice" | "swap_with_slice")
 }
 
@@ -1066,11 +1070,11 @@ impl<'a> Parser<'_, 'a> {
         Ok(())
     }
 
-    /// For an array like [0; N], the argument to copy_from_slice can
+    /// For an array like [0; N], the argument or the closure result can
     /// determine the element type needed to build the destination range.
     /// Parse the argument once. The emitted call evaluates the receiver
     /// first, including any side effects in the range bounds.
-    pub(super) fn inferred_transfer(
+    pub(super) fn inferred_write(
         &mut self,
         array: Expr,
         range: Option<Cursor<'a>>,
@@ -1079,7 +1083,9 @@ impl<'a> Parser<'_, 'a> {
         depth: usize,
     ) -> Result<Expr> {
         self.check_memory_method(name)?;
-        let shape = self.inferred_array(&array).ok_or("unknown Rust array length")?;
+        if matches!(name, "fill" | "fill_with") {
+            return self.slice_fill(array, range, name, args, depth);
+        }
         let source = self.parse_expr(&mut args, 1, depth)?;
         let elem = if is_ref(self.prog, source.ty) {
             fixed(self.prog, self.prog.pointee(source.ty).unwrap()).map(|(elem, _)| elem)
@@ -1087,18 +1093,26 @@ impl<'a> Parser<'_, 'a> {
             slice_elem(self.prog, source.ty)
         }
         .ok_or("expected a borrowed Rust array or slice")?;
+        let receiver = self.inferred_destination(array, range, elem, depth)?;
+        self.slice_write(receiver, name, args, depth, Some(source))
+    }
+
+    fn inferred_destination(
+        &mut self,
+        array: Expr,
+        range: Option<Cursor<'a>>,
+        elem: TypeId,
+        depth: usize,
+    ) -> Result<Expr> {
+        let shape = self.inferred_array(&array).ok_or("unknown Rust array length")?;
         let ty = array_type(self.prog, elem, shape.len)?;
         let array = self.resolve(array, ty)?;
-        let receiver = if let Some(bounds) = range {
-            let (view, sliced) = self.subscript(array, bounds, depth)?;
-            if !sliced {
-                return Err("expected a Rust array range".into());
-            }
-            view
-        } else {
-            array
-        };
-        self.slice_write(receiver, name, args, depth, Some(source))
+        let Some(bounds) = range else { return Ok(array) };
+        let (view, sliced) = self.subscript(array, bounds, depth)?;
+        if !sliced {
+            return Err("expected a Rust array range".into());
+        }
+        Ok(view)
     }
 
     /// Evaluate the view and the callback's captures once, even for
@@ -1131,6 +1145,53 @@ impl<'a> Parser<'_, 'a> {
         Ok(self.control_value(setup, expr(loc, VOID, EK::Const(0))))
     }
 
+    fn slice_fill(
+        &mut self,
+        array: Expr,
+        range: Option<Cursor<'a>>,
+        name: &str,
+        mut args: Cursor<'a>,
+        depth: usize,
+    ) -> Result<Expr> {
+        let mut captures = vec![];
+        let value = if name == "fill_with" {
+            let call = self.callback(args, &mut captures)?;
+            self.invoke(call, vec![], depth)?
+        } else {
+            let value = self.parse_expr(&mut args, 1, depth)?;
+            args.eat(",");
+            args.done()?;
+            value
+        };
+        let receiver = if array.ty == expr::INFER_ARRAY {
+            if !self.byte_number(value.ty) {
+                return Err("expected a typed Rust number for an inferred array fill".into());
+            }
+            self.inferred_destination(array, range, value.ty, depth)?
+        } else {
+            array
+        };
+        let (base, len) = self.array_parts(receiver)?;
+        let elem = self.prog.pointee(base.ty).unwrap();
+        let value = self.resolve(value, elem)?;
+        if name == "fill" {
+            self.check_clone(elem)?;
+        } else {
+            if !(self.byte_number(elem) || matches!(elem, BOOL | RUST_CHAR)) {
+                return Err("unsupported Rust fill_with element type".into());
+            }
+            // Only a literal is safe to evaluate once, even on an empty
+            // slice. Other callbacks run on every iteration.
+            if !captures.is_empty() || !matches!(value.kind, EK::Const(_)) {
+                return self.update_slice(base, len, captures, |_, place| {
+                    expr(place.loc, elem, EK::Assign(Box::new(place), Box::new(value)))
+                });
+            }
+        }
+        self.prog.strict_aliasing_off = true;
+        Ok(self.builtin("__builtin_rust.slice.fill".into(), VOID, vec![base, len, value]))
+    }
+
     fn slice_write(
         &mut self,
         x: Expr,
@@ -1139,27 +1200,12 @@ impl<'a> Parser<'_, 'a> {
         depth: usize,
         source: Option<Expr>,
     ) -> Result<Expr> {
+        if matches!(name, "fill" | "fill_with") {
+            return self.slice_fill(x, None, name, args, depth);
+        }
         let (base, len) = self.array_parts(x)?;
         let elem = self.prog.pointee(base.ty).unwrap();
-        if name == "fill_with" {
-            if !(self.byte_number(elem) || matches!(elem, BOOL | RUST_CHAR)) {
-                return Err("unsupported Rust fill_with element type".into());
-            }
-            let mut captures = vec![];
-            let call = self.callback(args, &mut captures)?;
-            let value = self.invoke(call, vec![], depth)?;
-            let value = self.resolve(value, elem)?;
-            // A literal has no effects, even on an empty slice. This
-            // also lets a long fill match a verified memset call.
-            if captures.is_empty() && matches!(value.kind, EK::Const(_)) {
-                self.prog.strict_aliasing_off = true;
-                return Ok(self.builtin("__builtin_rust.slice.fill".into(), VOID, vec![base, len, value]));
-            }
-            return self.update_slice(base, len, captures, |_, place| {
-                expr(place.loc, elem, EK::Assign(Box::new(place), Box::new(value)))
-            });
-        }
-        if matches!(name, "clone_from_slice" | "fill") {
+        if name == "clone_from_slice" {
             self.check_clone(elem)?;
         }
         let mut values = vec![base, len.clone()];
@@ -1197,10 +1243,6 @@ impl<'a> Parser<'_, 'a> {
                 args.expect(",")?;
                 let to = self.parse_expr(&mut args, 1, depth)?;
                 values.extend([start, end, self.resolve(to, UINT)?]);
-            }
-            "fill" => {
-                let value = self.parse_expr(&mut args, 1, depth)?;
-                values.push(self.resolve(value, elem)?);
             }
             "swap" => {
                 let a = self.parse_expr(&mut args, 1, depth)?;

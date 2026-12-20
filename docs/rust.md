@@ -1532,8 +1532,11 @@ requirements.
   `a.is_empty()` before the conversion. A typed slice passed to
   `copy_from_slice`, `clone_from_slice` or `swap_with_slice` can also
   determine the element type of a destination such as `a[2..]`.
-  An earlier read of an element
-  can still require an annotation such as `[0u8; 4]`.
+  A typed numeric value passed to `fill` or produced by the closure
+  in `fill_with` can do the same. For example, `a[1..].fill_with(|| 7u16)`
+  fixes the element type of `let mut a = [0; 4];` as `u16`.
+  An earlier read of an element can still require an annotation such
+  as `[0u8; 4]`.
 - A slice of scalar elements, including `i128` and `u128`, can supply an
   array or an array reference when the expected type fixes the length. For example,
   `u32::from_be_bytes(buf[..4].try_into().unwrap())` requires a proof

@@ -50,7 +50,7 @@ pub fn empty(dst: &mut [u32; 2], mut n: u32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub fn local(mut n: u32) -> u32 {
-    let mut dst = [0u32; 4];
+    let mut dst = [0; 4];
     dst.fill_with(|| {
         n = n.rotate_left(8);
         n
@@ -113,4 +113,28 @@ pub fn skip_zero(dst: &mut [u32; 4], mut n: u32) -> u32 {
         n
     });
     n
+}
+
+#[unsafe(no_mangle)]
+pub fn inferred_range(mut n: u16) -> u16 {
+    let mut a = [0; 4];
+    a[{
+        n = n.wrapping_add(9);
+        1
+    }..]
+        .fill_with(|| {
+            n = n.wrapping_add(13);
+            n
+        });
+    a[3] ^ a[0]
+}
+
+#[unsafe(no_mangle)]
+pub fn inferred_fill(mut n: u8) -> u32 {
+    let mut a = [0; 4];
+    a[1..3].fill({
+        n = n.wrapping_add(19);
+        n
+    });
+    u32::from_le_bytes(a) ^ n as u32
 }
