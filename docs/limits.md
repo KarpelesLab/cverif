@@ -288,8 +288,15 @@ types, calling conventions, overflow assumptions and source constructs.
   address kept across a store that may change it is a difference.
 - A local whose address was given away stays reachable, as far as the binary
   side is concerned, until the next external call even if its scope has ended.
-- `malloc` and friends are ordinary external functions: the freshness of the
-  memory they return is not known.
+- Calls to `malloc`, `calloc`, `aligned_alloc` and `realloc` are compared
+  as ordinary calls first. For hosted C, cverif retries differences under
+  the allocator contracts. It checks that accesses through the returned
+  pointer fit and that successful allocations are separate from objects
+  accessed through input pointers and named globals. It allows a null
+  result and allows `realloc` to reuse its argument's storage. An unknown
+  call may release memory and ends this tracking. A comparison that needs
+  these contracts is INCONCLUSIVE because the allocator's implementation
+  has no independent proof of freshness.
 - **Output calls the compiler replaces** (`puts` for `printf("text\n")`, see
   [how-it-works.md](how-it-works.md#output-calls-the-compiler-replaces)) are
   taken for the forms listed there only, and so are the calls they delete

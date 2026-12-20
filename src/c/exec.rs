@@ -8,6 +8,7 @@ use crate::sym::{Ctx, Escaped, Event, Mem, Open, R, Stop, UNINIT_EPOCH};
 use crate::term::{T, mask};
 use std::collections::{HashMap, HashSet};
 
+mod alloc;
 pub mod asm;
 mod rust_slice;
 
@@ -130,6 +131,9 @@ pub struct CEnv<'a> {
     pub library_differs: Vec<(u32, String)>,
     /// A hosted program: the compiler may rely on what the C library promises.
     pub hosted: bool,
+    /// Retry a difference under C11 allocation contracts. No proof may
+    /// rely on this trial (see verify_attempt).
+    pub(crate) trial_allocations: bool,
     /// Functions the image has code for and the program no definition of: the C library's
     /// routines, when they are, whose code a call of one of them reaches (see
     /// `library_here`).
@@ -317,6 +321,7 @@ impl CEnv<'_> {
             library_proved,
             library_differs,
             hosted,
+            trial_allocations,
             lib_code,
             lib_unresolved,
             rust_zip_copies,
@@ -368,7 +373,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};",
+            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{trial_allocations:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};",
             sorted(veneers)
         )?;
         write!(
@@ -2920,6 +2925,7 @@ impl<'a> CEnv<'a> {
                 .cloned()
                 .collect(),
             unlinked_as_library: false,
+            trial_allocations: false,
             rust_zip_copies: false,
             aliasing: effective_aliasing(prog, Aliasing::default()),
             keeps: Default::default(),
@@ -5618,6 +5624,10 @@ pub struct CExec<'a> {
     /// copy into the world keeps those of the current epoch outside its range (see
     /// `world_outside`), as it keeps the pieces stored to.
     loaded: Vec<(u32, T, u8)>,
+    /// In a trial under the allocator contracts: fresh objects and the
+    /// incoming pointers whose accesses must be apart from them.
+    allocations: Vec<alloc::Allocation>,
+    pointer_inputs: Vec<T>,
     /// Pointers formed on this path by a step forward of a constant from another (`p + 3`,
     /// `&p->m`): (the operand, the result), the most recent `MAX_FORWARD`.  Pointer
     /// arithmetic stays within an object that does not wrap around the end of the address
@@ -6545,6 +6555,8 @@ impl<'a> CExec<'a> {
             pending_world: None,
             pending_string: None,
             loaded: Vec::new(),
+            allocations: Vec::new(),
+            pointer_inputs: Vec::new(),
             forward: Vec::new(),
             steps: Vec::new(),
             inline_mem: Vec::new(),
@@ -7000,6 +7012,7 @@ impl<'a> CExec<'a> {
         if ctx.tm.width(addr) != 32 || ctx.tm.width(len) != 32 {
             return Ok(());
         }
+        self.allocation_range(ctx, addr, len)?;
         if let Some(n) = ctx.tm.as_const(len) {
             if n == 0 {
                 return Ok(());
@@ -7848,6 +7861,9 @@ impl<'a> CExec<'a> {
         let size = self.prog().size_of(lv.ty).unwrap_or(0);
         let union = access_union(self.prog(), lv);
         let via = self.via(ctx, lv, addr, size)?;
+        if !self.allocations.is_empty() && size > 0 {
+            self.allocation_access(ctx, via, addr, size)?;
+        }
         self.noted = self.note_via(
             ctx,
             (addr, size),
@@ -11911,6 +11927,8 @@ impl<'a> CExec<'a> {
             .then(|| self.pure_again(ctx, &f.name, &vals))
             .flatten();
         let pure_args: Vec<T> = vals.iter().map(|v| v.0).collect();
+        let allocator = self.allocation_call(ctx, f, &pure_args);
+        self.pending_library |= allocator.is_some();
         let r = match again {
             Some(r) => {
                 if let Some(&(_, what)) = pure {
@@ -12068,6 +12086,9 @@ impl<'a> CExec<'a> {
         };
         if noreturn {
             return Err(Stop::Halt);
+        }
+        if let (Some(name), Some(r)) = (allocator, r) {
+            self.allocation_result(ctx, name, &pure_args, r)?;
         }
         // The C library's searches return a null pointer or a pointer into what they search
         // (see `searched_at`).
@@ -13002,6 +13023,17 @@ impl<'a> CExec<'a> {
     ) -> Option<T> {
         let name = self.env.canon.get(name).map_or(name, |n| n.as_str());
         let k = self.events.len();
+        // An arbitrary callee may release storage. Do not carry the
+        // disjointness of a live allocation across such a call.
+        if !self.allocations.is_empty()
+            && !(self.pending_library
+                && matches!(
+                    name,
+                    "malloc" | "calloc" | "realloc" | "aligned_alloc" | "memcpy" | "memset" | "memmove" | "memcmp"
+                ))
+        {
+            self.allocations.clear();
+        }
         if (self.rt_seen || self.rt_watch_all) && !self.rt_model.is_empty() {
             // The callee may jump back to a call that may return twice: the binary must then
             // hold the values the modelled locals have now (see `verify::RtPath`).
@@ -14420,6 +14452,9 @@ impl<'a> CExec<'a> {
                 )));
             }
             let v = ctx.tm.resize(v, p.bits(ty), p.is_signed(ty));
+            if self.env.trial_allocations && self.frames.is_empty() && matches!(p.ty(ty), Type::Ptr(_)) {
+                self.pointer_inputs.push(v);
+            }
             let thin_return = crate::rust::tagged::thin_variant(p, f.ty.ret).is_some();
             if self.frames.is_empty()
                 && p.rust.contains_key(&fid)

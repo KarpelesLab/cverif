@@ -1,0 +1,160 @@
+//! A second reading of calls to hosted allocators (#217). A comparison
+//! that needs these promises is inconclusive until they can be verified
+//! against the callees. Ordinary calls which already match need none of them.
+
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Allocation {
+    pub(super) base: T,
+    /// Zero on allocation failure.
+    bytes: T,
+    epoch: u32,
+}
+
+fn size_arg(p: &Program, t: TypeId) -> bool {
+    matches!(p.unqual(t), UINT | ULONG)
+}
+
+fn allocator(p: &Program, f: &Func) -> Option<&'static str> {
+    if f.is_static || f.body.is_some() || f.ty.variadic || !f.ty.proto || !matches!(p.ty(f.ty.ret), Type::Ptr(VOID)) {
+        return None;
+    }
+    match (&*f.name, f.ty.params.as_slice()) {
+        ("malloc", &[n]) if size_arg(p, n) => Some("malloc"),
+        ("calloc", &[n, m]) if size_arg(p, n) && size_arg(p, m) => Some("calloc"),
+        ("aligned_alloc", &[a, n]) if size_arg(p, a) && size_arg(p, n) => Some("aligned_alloc"),
+        ("realloc", &[a, n]) if matches!(p.ty(a), Type::Ptr(VOID)) && size_arg(p, n) => Some("realloc"),
+        _ => None,
+    }
+}
+
+impl CExec<'_> {
+    pub(super) fn allocation_call(&self, ctx: &mut Ctx, f: &Func, args: &[T]) -> Option<&'static str> {
+        if !self.env.hosted
+            || self.rust_body()
+            || args.len() != f.ty.params.len()
+            || args.iter().any(|&a| ctx.tm.width(a) != 32)
+        {
+            return None;
+        }
+        let name = allocator(self.prog(), f)?;
+        ctx.allocators.insert(name);
+        self.env.trial_allocations.then_some(name)
+    }
+
+    /// A non-null result names an object of the requested size. No object
+    /// wraps around the address space. For calloc the product must fit
+    /// before it is narrowed. realloc may reuse its argument's storage.
+    pub(super) fn allocation_result(&mut self, ctx: &mut Ctx, name: &str, args: &[T], base: T) -> R<()> {
+        let zero = ctx.tm.konst(32, 0);
+        let failed = ctx.tm.eq(base, zero);
+        let n = match name {
+            "calloc" => {
+                let a = ctx.tm.zext(args[0], 64);
+                let b = ctx.tm.zext(args[1], 64);
+                let product = ctx.tm.mul(a, b);
+                let hi = ctx.tm.extract(product, 32, 32);
+                let fits = ctx.tm.eq(hi, zero);
+                let ok = ctx.tm.or(failed, fits);
+                ctx.assume(ok)?;
+                ctx.tm.trunc(product, 32)
+            }
+            "realloc" | "aligned_alloc" => args[1],
+            _ => args[0],
+        };
+        let bytes = ctx.tm.ite(failed, zero, n);
+        let end = ctx.tm.add(base, bytes);
+        let fits = ctx.tm.ule(base, end);
+        ctx.assume(fits)?;
+        let object = Allocation {
+            base,
+            bytes,
+            epoch: self.mem.epoch,
+        };
+        if name == "realloc" && ctx.tm.as_const(args[0]) != Some(0) {
+            // The old allocation's lifetime may have ended, even if its
+            // address is returned. Do not use earlier accesses against it.
+            self.allocations.clear();
+        } else {
+            for old in &self.allocations {
+                object.apart(ctx, old.base, old.bytes)?;
+            }
+            for x in &self.accesses {
+                if x.event + 1 == self.events.len() && x.guard.is_none() {
+                    let size = ctx.tm.konst(32, x.size.into());
+                    object.apart(ctx, x.addr, size)?;
+                }
+            }
+        }
+        self.allocations.push(object);
+        Ok(())
+    }
+
+    /// An access through an incoming pointer or a named object accesses
+    /// storage already live when the allocation was made. Also recognize
+    /// one indirection through the original pointer, before any intervening
+    /// unknown call. Reading the allocator result back from a store does
+    /// not qualify: that is a stored value, not a load from this snapshot.
+    pub(super) fn allocation_access(&self, ctx: &mut Ctx, via: Via, addr: T, size: u32) -> R<()> {
+        for object in &self.allocations {
+            let n = ctx.tm.konst(32, size.into());
+            if via.at == Some(object.base) {
+                object.contains(ctx, addr, n)?;
+            } else if via.named.is_some()
+                || via.at.is_some_and(|p| {
+                    if self.pointer_inputs.contains(&p) {
+                        return true;
+                    }
+                    let crate::term::Node::Load(epoch, at) = *ctx.tm.node(p) else {
+                        return false;
+                    };
+                    epoch == object.epoch
+                        && self
+                            .pointer_inputs
+                            .iter()
+                            .any(|&root| ctx.tm.const_diff(at, root).is_some())
+                })
+            {
+                object.apart(ctx, addr, n)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A string.h access made through an allocator result must fit,
+    /// including where the size is variable (#217).
+    pub(super) fn allocation_range(&self, ctx: &mut Ctx, addr: T, len: T) -> R<()> {
+        for object in &self.allocations {
+            if addr == object.base {
+                object.contains(ctx, addr, len)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Allocation {
+    fn apart(&self, ctx: &mut Ctx, addr: T, n: T) -> R<()> {
+        let d = ctx.tm.sub(addr, self.base);
+        let after = ctx.tm.ule(self.bytes, d);
+        let d = ctx.tm.sub(self.base, addr);
+        let before = ctx.tm.ule(n, d);
+        let apart = ctx.tm.and(after, before);
+        let a = ctx.tm.nonzero(self.bytes);
+        let b = ctx.tm.nonzero(n);
+        let both = ctx.tm.and(a, b);
+        let empty = ctx.tm.not(both);
+        let ok = ctx.tm.or(empty, apart);
+        ctx.assume(ok)
+    }
+
+    fn contains(&self, ctx: &mut Ctx, addr: T, n: T) -> R<()> {
+        let offset = ctx.tm.sub(addr, self.base);
+        let fits = ctx.tm.ule(n, self.bytes);
+        let room = ctx.tm.sub(self.bytes, n);
+        let low = ctx.tm.ule(offset, room);
+        let ok = ctx.tm.and(fits, low);
+        ctx.assume(ok)
+    }
+}

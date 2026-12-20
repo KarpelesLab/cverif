@@ -14760,16 +14760,31 @@ fn verify_attempt(
     // or bounded so is not one of this program (a freestanding program's calls may reach
     // another routine), and nothing is proved.
     if let Status::Mismatch(why) = &out.report.status
-        && !ctx.unlinked_library.is_empty()
+        && (!ctx.unlinked_library.is_empty() || !ctx.allocators.is_empty())
         && !env.unlinked_as_library
     {
         let mut as_library = env.clone();
         as_library.unlinked_as_library = true;
+        // Freshness is also a compiler-visible contract (#217). Keep a
+        // successful comparison as ordinary matched calls whenever it
+        // suffices. The trial can remove a spurious counterexample, never
+        // prove the caller: we cannot yet verify the allocator itself.
+        as_library.trial_allocations = !ctx.allocators.is_empty();
         as_library.hosted = true;
         let again = verify_function(prog, image, &as_library, fid, opts);
         let relied = again.report.assumes.iter().any(|a| a == HYPOTHETICAL);
         if let Status::Mismatch(_) = &again.report.status {
             out.report.status = again.report.status;
+        } else if as_library.trial_allocations {
+            let names: Vec<_> = ctx.allocators.iter().copied().collect();
+            out.report.status = Status::Inconclusive(format!(
+                "the comparison relies on unverified C library allocation contracts for {} ({} under those contracts)",
+                names.join(", "),
+                again.report.status.label()
+            ));
+            out.cov.clear();
+            out.bytes.clear();
+            ct_hooks::ct_unsettled(&mut out.report);
         } else if matches!(again.report.status, Status::Proved | Status::Bounded(_)) && !relied && env.hosted {
             // The source's calls read as the library's (what the standard says they mean),
             // and no binary call relied on code that is not here (the binary made none of

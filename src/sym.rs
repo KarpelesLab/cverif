@@ -509,6 +509,8 @@ pub struct Ctx {
     /// not given the library's meaning).  The compiler may have relied on what the library
     /// promises of them, which nothing here says.
     pub unlinked_library: std::collections::BTreeSet<String>,
+    /// Hosted allocation calls, whose freshness the compiler may use.
+    pub(crate) allocators: std::collections::BTreeSet<&'static str>,
     /// Whether the conditions of the current path are satisfiable together with the model
     /// conditions: (length of `pc`, length of `ub`, a checksum of both, answer).
     model_sat: Option<(usize, usize, u64, bool)>,
@@ -822,6 +824,7 @@ impl Ctx {
             order_scope: 0,
             abi_calls: Default::default(),
             unlinked_library: Default::default(),
+            allocators: Default::default(),
             hang_dropped: false,
             overflow_guessed: false,
             rust: Default::default(),
