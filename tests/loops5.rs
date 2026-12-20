@@ -326,6 +326,38 @@ fn block_runs_mutants_are_rejected() {
     });
 }
 
+/// The first iteration establishes the separation of the two structures through
+/// actual accesses. Check exits before the loop, on the first and second trips,
+/// and on an early break. With strict aliasing disabled the hoist itself is wrong.
+#[test]
+fn fields_loaded_before_the_first_iteration() {
+    let src = corpus("hoisted_fields.c");
+    for_each(RUNS_CONFIGS, |c| {
+        let mut bad = Vec::new();
+        for (mutant, flags, proved) in [
+            (0, &["-DHOIST=1"][..], true),
+            (1, &["-DHOIST=1"], false),
+            (2, &["-DHOIST=1"], false),
+            (3, &["-DHOIST=1"], false),
+            (4, &["-DHOIST=1"], false),
+            (0, &["-DHOIST=1", "-fno-strict-aliasing"], false),
+        ] {
+            let Some(obj) = c.compile_src_with(&src, mutant, flags) else {
+                continue;
+            };
+            let r = check_src(&obj, &src, Some("count"));
+            let f = r.funcs.iter().find(|f| f.name == "count").expect("count");
+            if !matches!(
+                (proved, &f.status),
+                (true, Status::Proved) | (false, Status::Mismatch(_))
+            ) {
+                bad.push(format!("{}: mutant {mutant} {flags:?}: {:?}", c.name, f.status));
+            }
+        }
+        bad
+    });
+}
+
 /// `dotted_join` (`tests/corpus/dotted_join.c`, MicroPython's `do_import_name`) at gcc -Os:
 /// the binary stores the `'.'` of its second loop before jumping back to the loop's head, so
 /// that the head goes with the source's block after the store (`loops::dyn_store_gap`).

@@ -1144,6 +1144,22 @@ impl Cut {
             || self.ct_fail_world
     }
 
+    /// A machine location still holds a load of the entry memory, but an arrival
+    /// refuted the guess that it also holds a field as the source would read it now.
+    fn lost_field_load(&self, ctx: &Ctx) -> bool {
+        self.fail_m.iter().any(|&(i, n)| {
+            let cands = &self.m_locs[i].cands;
+            let Cand::Val(k, View::Same) = cands[n] else {
+                return false;
+            };
+            matches!(&self.exprs[k].kind, EK::Load(x) if matches!(x.kind, EK::Member(..)))
+                && cands.iter().enumerate().any(|(j, c)| {
+                    matches!(c, Cand::Inv(v) if matches!(ctx.tm.node(*v), Node::Load(0, _)))
+                        && !self.fail_m.contains(&(i, j))
+                })
+        })
+    }
+
     /// What the arrivals of the current round refuted so far (see `restore_refutations`).
     fn refutations(&self) -> Refutations {
         Refutations {
@@ -11678,6 +11694,8 @@ fn rounds(
     let mut shared: Vec<(usize, VFact)> = Vec::new();
     // (whether the last round added cut points)
     let mut adding = false;
+    // Count the second arrival on both sides in the base case only (see below).
+    let mut second_arrival = false;
     let most = round_max(chains);
     for _round in 0..most {
         let round_w0 = ctx.work();
@@ -11920,6 +11938,7 @@ fn rounds(
                 }
                 // (the loops this round has given cut points: see `c::exec::PENDING`)
                 let pending_blocks = lazy.blocks.clone();
+                let extra = usize::from(second_arrival && start.is_none() && leads.is_empty());
                 let ctl = SegCtl {
                     chains: &chains.sites,
                     init: init.as_ref(),
@@ -11930,10 +11949,10 @@ fn rounds(
                     m_from: &from,
                     stop: match start {
                         None if cuts[0].sync || !leads.is_empty() => 1,
-                        None => cuts[0].lead,
+                        None => cuts[0].lead + extra,
                         Some(j) => cuts[j].ratio,
                     },
-                    m_stop: 1,
+                    m_stop: 1 + extra,
                     // A remainder (or the exit test a rotated loop makes before its head) is
                     // shorter than one round of the machine loop.  (With one iteration per
                     // round, letting the source run on mostly delays the failure of a wrong
@@ -11947,7 +11966,7 @@ fn rounds(
                     visits: false,
                     // (The base case stops at the first arrival at any cut point only when the
                     // first cut point's arrival is the first.)
-                    revisit: if start.is_some() || (cuts[0].lead == 1 && !cuts[0].sync) {
+                    revisit: if start.is_some() || (cuts[0].lead + extra == 1 && !cuts[0].sync) {
                         &watch_blocks
                     } else {
                         &[]
@@ -12422,6 +12441,31 @@ fn rounds(
                     break;
                 }
             }
+        }
+        // The binary may have loaded a field before stores that precede the loop, while
+        // the source first reads it in the body. At the first arrival those stores could
+        // still have changed the field: the type-based rule can tell two accesses apart
+        // only once both have happened. If the base case lost such a relation, try the
+        // second arrival on both sides before weakening it. As with a copy added below,
+        // this round proves nothing. The next checks every path from entry again, including
+        // paths that exit before either arrival. Every step still takes one iteration.
+        if _round == 0
+            && refuted_by.get(&0).is_some_and(|by| by.contains(&0))
+            && !eager
+            && !lazy.pending()
+            && job.ct.is_none()
+            && !job.rt_fn
+            && let [cut] = cuts.as_mut_slice()
+            && cut.lead == 1
+            && !cut.grew
+            && cut.lost_field_load(ctx)
+        {
+            if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
+                eprintln!("  base case: count second arrivals to check a hoisted field");
+            }
+            second_arrival = true;
+            cut.restore_refutations(Refutations::default());
+            continue;
         }
         // A copy entered by given ways (`Cut::m_from`) at which the round refuted every
         // candidate that tied a location of the binary to the source: the way in may not be

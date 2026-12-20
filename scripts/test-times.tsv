@@ -973,6 +973,7 @@ loops5	dotted_join_memcpy_freestanding_recorded	8.8
 loops5	dotted_join_memcpy_is_proved	2.9
 loops5	dotted_join_memcpy_mutants_are_rejected	2.8
 loops5	dotted_join_mutants_are_rejected	0.5
+loops5	fields_loaded_before_the_first_iteration	3.3
 loops5	jump_threaded_deep_mutants_are_not_proved	187.6
 loops5	jump_threaded_is_proved	30.8
 loops5	jump_threaded_mutants_are_rejected	72.2
