@@ -683,6 +683,7 @@ lib	rust::number::tests::rounded_division_and_midpoint_boundaries	0.0
 lib	rust::number::tests::saturation_matches_integer_methods_at_boundaries	0.0
 lib	rust::symbols::iterator::tests::legacy_iterator_owners_constrain_the_method	0.0
 lib	rust::symbols::iterator::tests::legacy_sorted_and_callback_helpers_require_complete_paths	0.0
+lib	rust::symbols::iterator::v0::tests::adapter_helpers_check_the_entire_receiver_chain	0.0
 lib	rust::symbols::tests::compound_arguments_preserve_type_boundaries	0.0
 lib	rust::symbols::tests::conversion_impl_paths_include_the_input_type	0.0
 lib	rust::symbols::tests::derived_methods_and_reference_equality_have_distinct_paths	0.0
@@ -1618,7 +1619,7 @@ rust_memory	thumb_irrefutable_let_patterns	0.4
 rust_memory	thumb_iterator_consumers	4.3
 rust_memory	thumb_iterator_pair_callbacks	1.5
 rust_memory	thumb_iterator_pair_lookups	1.0
-rust_memory	thumb_iterator_reduction_and_key_selection	3.4
+rust_memory	thumb_iterator_reduction_and_key_selection	5.5
 rust_memory	thumb_linked_compiler_builtins_copy	101.2
 rust_memory	thumb_mutable_slice_borrows	6.0
 rust_memory	thumb_native_slice_returns	1.2
@@ -1630,7 +1631,7 @@ rust_memory	thumb_raw_numeric_arrays_and_borrowed_temporaries	0.4
 rust_memory	thumb_references_and_arrays	2.4
 rust_memory	thumb_slice_conversions	0.5
 rust_memory	thumb_slice_range_lookup	0.5
-rust_memory	thumb_sorted_slices_and_iterators	1.5
+rust_memory	thumb_sorted_slices_and_iterators	2.5
 rust_memory	thumb_tuple_pattern_borrows	0.3
 rust_memory	thumb_wide_views_and_string_boundaries	0.4
 rust_memory	thumb_zipped_copies_compare_the_shorter_length_and_byte_order	16.4

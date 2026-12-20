@@ -2,6 +2,8 @@
 //! Legacy names erase the concrete types. Recognising an exact path
 //! permits following the instructions, with no assumption about the ABI.
 
+pub(super) mod v0;
+
 pub(super) fn legacy(symbol: &str) -> bool {
     let Some(rest) = symbol.strip_prefix("_ZN") else {
         return false;

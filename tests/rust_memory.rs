@@ -77,7 +77,11 @@ fn compile_thumb_object(target: &str, level: &str, source: &Path, path: &Path) {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
-fn thumb_fixture_target(file: &str, target: &str, mut check: impl FnMut(&str, &str, &Image, &Report)) {
+fn thumb_fixture_target(file: &str, target: &str, check: impl FnMut(&str, &str, &Image, &Report)) {
+    thumb_levels(file, target, &["2", "s"], check)
+}
+
+fn thumb_levels(file: &str, target: &str, levels: &[&str], mut check: impl FnMut(&str, &str, &Image, &Report)) {
     if !thumb_installed(target) {
         return;
     }
@@ -86,7 +90,7 @@ fn thumb_fixture_target(file: &str, target: &str, mut check: impl FnMut(&str, &s
     // Mutations can match a complete line. Normalize CRLF as rustc does.
     let src = std::fs::read_to_string(&source).unwrap().replace("\r\n", "\n");
     let p = cverif::rust::parse_text(file, &src).unwrap();
-    for level in ["2", "s"] {
+    for &level in levels {
         compile_thumb_object(target, level, &source, &path);
         let image = Image::from_elf(&std::fs::read(&path).unwrap()).unwrap();
         let r = verify(&p, &image, &Options::default());
@@ -1490,7 +1494,11 @@ fn thumb_range_adapters() {
 }
 
 fn thumb_mutants(file: &str, cases: &[(&str, &str, &str)]) {
-    thumb_fixture(file, |level, src, image, r| {
+    thumb_mutants_at(file, &["2", "s"], cases)
+}
+
+fn thumb_mutants_at(file: &str, levels: &[&str], cases: &[(&str, &str, &str)]) {
+    thumb_levels(file, "thumbv7em-none-eabi", levels, |level, src, image, r| {
         let mut altered = src.to_owned();
         for f in &r.funcs {
             if f.status != Status::Proved {
@@ -2080,8 +2088,9 @@ fn pair_lookups_stop_on_a_match_and_reject_unsupported_patterns() {
 
 #[test]
 fn thumb_iterator_reduction_and_key_selection() {
-    thumb_mutants(
+    thumb_mutants_at(
         "rust_iterator_selection.rs",
+        &["2", "s", "z"],
         &[
             ("reduce_word", "x.rotate_left(5)", "x.rotate_left(6)"),
             ("reduce_filtered", "v < 13", "v <= 13"),
@@ -2188,8 +2197,9 @@ fn iterator_comparators_see_the_previous_winner_and_skip_the_seed() {
 
 #[test]
 fn thumb_sorted_slices_and_iterators() {
-    thumb_mutants(
+    thumb_mutants_at(
         "rust_sorted.rs",
+        &["2", "s", "z"],
         &[
             ("ascending", "a.is_sorted()", "a.iter().rev().is_sorted()"),
             ("strict", "x < y", "x <= y"),

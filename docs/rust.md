@@ -1598,8 +1598,11 @@ requirements.
   the initial accumulator, or `()` for `try_for_each`. Fallible folds
   need a typed scalar or unit initializer. A closure can specify its
   result explicitly, as in `|n, &x| -> Result<u32, ()> { Ok(n ^ x) }`.
-  Some optimizations leave out-of-line iterator helpers in the binary.
-  A helper call without a matching implementation can prevent a proof.
+  A size-optimized build can emit separate helper functions for these
+  operations. For recognized `fold`, `try_fold` and `next` implementations
+  on iterator adapters, cverif follows the instructions at the call target.
+  A name alone supplies no proof. An unrecognized or missing helper can
+  prevent a proof.
 - Arrays, slices and iterators support `is_sorted`, `is_sorted_by` and
   `is_sorted_by_key` for scalar items or references. Empty and single-item
   inputs are sorted. A key closure runs once per visited item. A comparison

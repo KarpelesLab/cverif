@@ -447,56 +447,6 @@ impl<'s> V0<'s> {
         self.end_of_core_helper()
     }
 
-    // A size-optimized is_sorted_by_key can leave is_sorted_by on a
-    // mapped slice iterator out of line. Its comparator is the closure
-    // in is_sorted on exactly the same Map and Iterator trait.
-    fn mapped_sorted(mut self) -> Option<()> {
-        if !self.eat("INvY") {
-            return None;
-        }
-        let owner = self.size - self.rest.len();
-        if !self.eat("I")
-            || self.namespace()? != "core::iter::adapters::map::Map"
-            || !self.eat("I")
-            || !matches!(
-                self.namespace()?.as_str(),
-                "core::slice::iter::Iter" | "core::slice::iter::IterMut"
-            )
-        {
-            return None;
-        }
-        self.scalar(false)?;
-        if !self.eat("ENCNv") {
-            return None;
-        }
-        // The user's key closure introduces a separate crate root. Keep
-        // its path distinct from the core namespaces used by the trait.
-        let mut caller = Self::new(self.rest);
-        caller.namespace()?;
-        caller.ident()?;
-        // In the prefix encoding the crate root follows all enclosing Nt tags.
-        let root = self.size - self.rest.len() + *caller.paths.keys().max()?;
-        self.rest = caller.rest;
-        if self.eat("s") {
-            self.number()?;
-        }
-        if !self.eat("0E") {
-            return None;
-        }
-        let interface = self.size - self.rest.len();
-        (self.namespace()? == "core::iter::traits::iterator::Iterator"
-            && self.ident()? == "is_sorted_by"
-            && self.eat("NCNvYB")
-            && self.number()? == owner
-            && self.eat("B")
-            && self.number()? == interface
-            && self.ident()? == "is_sorted"
-            && self.eat("0EB")
-            && self.number()? == root
-            && self.rest.is_empty())
-        .then_some(())
-    }
-
     // A build of core can leave these scalar operations out of line.
     // Require the complete inherent impl, owner, argument and method.
     fn nonzero_helper(mut self) -> Option<()> {
@@ -892,7 +842,7 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
                 || V0::new(s).variant_helper().is_some()
                 || V0::new(s).align_offset_helper().is_some()
                 || V0::new(s).ordering_helper().is_some()
-                || V0::new(s).mapped_sorted().is_some()
+                || iterator::v0::matches(s)
         })
 }
 
