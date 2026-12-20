@@ -178,6 +178,11 @@ impl Parser<'_, '_> {
 
     pub(super) fn wide_method(&mut self, a: Expr, name: &str, b: Option<Expr>) -> Result<Expr> {
         let signed = a.ty == self.names.types.wide[1];
+        if matches!(name, "midpoint" | "abs_diff") {
+            let b = self.resolve(b.ok_or("expected a Rust 128-bit operand")?, a.ty)?;
+            let mode = if name == "abs_diff" { "unsigned" } else { "value" };
+            return self.wide_arithmetic(mode, name, a, b);
+        }
         if matches!(name, "rotate_left" | "rotate_right") {
             let count = self.resolve(b.ok_or("expected rotation count")?, UINT)?;
             return self.wide_arithmetic("wrapping", name, a, count);

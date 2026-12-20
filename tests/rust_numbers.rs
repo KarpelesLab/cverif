@@ -1270,6 +1270,60 @@ fn rustc_wide_integer_methods_and_options() {
 }
 
 #[test]
+fn rustc_wide_midpoints_and_absolute_differences() {
+    let src = r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn unsigned_midpoint(x:u128,y:u128)->u128{x.midpoint(y)}
+        #[unsafe(no_mangle)] pub fn signed_midpoint(x:i128,y:i128)->i128{i128::midpoint(x,y)}
+        #[unsafe(no_mangle)] pub fn unsigned_difference(x:u128,y:u128)->u128{u128::abs_diff(x,y)}
+        #[unsafe(no_mangle)] pub fn signed_difference(x:i128,y:i128)->u128{x.abs_diff(y)}
+        #[unsafe(no_mangle)] pub fn rounded(x:i128)->i128{x.midpoint(-1)}
+        #[unsafe(no_mangle)] pub fn last(x:i128)->u128{x.abs_diff(i128::MAX)}
+        #[unsafe(no_mangle)] pub fn saved(x:u128)->u128{let mut n=x; n.midpoint({n=7; n})}
+    "#;
+    for overflow in [false, true] {
+        let Some(image) = compile("wide_midpoints", src, "thumbv7em-none-eabi", overflow) else {
+            return;
+        };
+        let verify = if overflow { checked } else { check };
+        proved(verify(&image, src), src);
+        let changed = src
+            .replace("x.midpoint(y)", "x.midpoint(x)")
+            .replace("i128::midpoint(x,y)", "i128::midpoint(x,x)")
+            .replace("u128::abs_diff(x,y)", "u128::abs_diff(y,y)")
+            .replace("x.abs_diff(y)", "x.abs_diff(x)")
+            .replace("midpoint(-1)", "midpoint(1)")
+            .replace("abs_diff(i128::MAX)", "abs_diff(i128::MIN)")
+            .replace("n=7", "n=8");
+        let result = verify(&image, &changed);
+        assert_eq!(result.funcs.len(), 7);
+        for f in result.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    }
+}
+
+#[test]
+fn wide_midpoints_and_absolute_differences_require_matching_operands() {
+    for signature in [
+        "(x:u128)->u128{x.midpoint()}",
+        "(x:i128)->u128{x.abs_diff(1,2)}",
+        "(x:i128,y:u128)->i128{x.midpoint(y)}",
+        "(x:u128,y:i128)->u128{x.abs_diff(y)}",
+        "(x:i128)->i128{x.abs_diff(1)}",
+        "(x:u128)->i128{x.midpoint(1)}",
+        "(x:i128)->i128{x.wrapping_midpoint(2)}",
+        "(x:i128)->u128{x.checked_abs_diff(1)}",
+    ] {
+        let src = format!("#[no_mangle] pub fn f{signature}");
+        let p = cverif::rust::parse_text("numbers.rs", &src).unwrap();
+        assert!(
+            p.funcs.iter().any(|f| &*f.name == "f" && f.unsupported.is_some()),
+            "{signature}"
+        );
+    }
+}
+
+#[test]
 fn rustc_wide_bit_methods() {
     let src = r#"#![no_std]
         #[unsafe(no_mangle)] pub extern "C" fn rot(x:u64,y:u64,n:u32)->u64{(((x as u128)<<64)|y as u128).rotate_left(n) as u64}

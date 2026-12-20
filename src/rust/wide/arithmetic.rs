@@ -59,6 +59,50 @@ impl Words {
         (result, tm.not(overflow))
     }
 
+    fn midpoint(self, tm: &mut Terms, rhs: Self, signed: bool) -> Self {
+        // x + y = 2*(x & y) + (x ^ y). Halve the differing bits
+        // before adding, carrying bit 64 into the low limb.
+        let common = Self {
+            lo: tm.and(self.lo, rhs.lo),
+            hi: tm.and(self.hi, rhs.hi),
+        };
+        let different = Self {
+            lo: tm.xor(self.lo, rhs.lo),
+            hi: tm.xor(self.hi, rhs.hi),
+        };
+        let one = Self::constant(tm, 1);
+        let half = different.shift(tm, one, false, signed).0;
+        let floor = common.add(tm, half, false, signed).0;
+        if !signed {
+            return floor;
+        }
+        // Arithmetic shift rounds down. A negative odd sum needs
+        // one more to round toward zero, possibly across both limbs.
+        let odd = tm.trunc(different.lo, 1);
+        let adjustment = Self {
+            lo: tm.zext(odd, 64),
+            hi: one.hi,
+        };
+        let rounded = floor.add(tm, adjustment, false, true).0;
+        let negative = floor.sign(tm);
+        Self::select(tm, negative, rounded, floor)
+    }
+
+    fn abs_diff(self, tm: &mut Terms, rhs: Self, signed: bool) -> Self {
+        // The difference spans the full unsigned range, including
+        // i128::MAX - i128::MIN. Compare before choosing the magnitude.
+        let (delta, fits) = self.add(tm, rhs, true, signed);
+        let overflow = tm.not(fits);
+        let less = if signed {
+            let sign = delta.sign(tm);
+            tm.xor(sign, overflow)
+        } else {
+            overflow
+        };
+        let reverse = rhs.add(tm, self, true, false).0;
+        Self::select(tm, less, reverse, delta)
+    }
+
     fn magnitude(self, tm: &mut Terms) -> Self {
         let sign = self.sign(tm);
         self.with_sign(tm, sign)
@@ -191,6 +235,8 @@ pub(in crate::rust) fn checked(tm: &mut Terms, op: &str, args: &[(T, bool)]) -> 
     let (part, op) = saturating.unwrap_or(op).split_once('.')?;
     let (v, ok) = match op {
         "add" | "sub" => a.add(tm, b, op == "sub", signed),
+        "midpoint" => (a.midpoint(tm, b, signed), tm.tru()),
+        "abs_diff" => (a.abs_diff(tm, b, signed), tm.tru()),
         "mul" => a.multiply(tm, b, signed),
         "div" | "rem" => a.divide(tm, b, op == "rem", signed),
         "abs" if signed => {
@@ -282,6 +328,10 @@ mod tests {
                     (x.add(&mut tm, y, true, false), a.overflowing_sub(b)),
                     (x.add(&mut tm, y, false, true), signed(i.overflowing_add(j))),
                     (x.add(&mut tm, y, true, true), signed(i.overflowing_sub(j))),
+                    ((x.midpoint(&mut tm, y, false), tm.tru()), (a.midpoint(b), false)),
+                    ((x.midpoint(&mut tm, y, true), tm.tru()), (i.midpoint(j) as u128, false)),
+                    ((x.abs_diff(&mut tm, y, false), tm.tru()), (a.abs_diff(b), false)),
+                    ((x.abs_diff(&mut tm, y, true), tm.tru()), (i.abs_diff(j), false)),
                     (x.multiply(&mut tm, y, false), a.overflowing_mul(b)),
                     (x.multiply(&mut tm, y, true), signed(i.overflowing_mul(j))),
                     (

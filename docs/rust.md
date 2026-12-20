@@ -1465,7 +1465,10 @@ requirements.
 - Integer methods include `rotate_left`, `rotate_right`, `swap_bytes`,
   `to_le`, `to_be`, `from_le`, `from_be`, bit counts, `reverse_bits`, signed absolute values,
   `abs_diff` and saturating addition, subtraction and multiplication.
-  Through 64 bits, `midpoint` rounds toward zero without overflow.
+  Through 128 bits, `midpoint` rounds toward zero without overflow.
+  `abs_diff` returns the unsigned distance at the same width. For example,
+  `i128::MIN.midpoint(i128::MAX)` is zero and
+  `i128::MIN.abs_diff(i128::MAX)` is `u128::MAX`.
   `saturating_div` maps signed `MIN / -1` to `MAX`. The Euclidean
   operations `div_euclid` and `rem_euclid` include checked, wrapping and
   overflowing forms. Unsigned `div_ceil` rounds upward. A zero divisor
