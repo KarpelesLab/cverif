@@ -1692,6 +1692,8 @@ fn with_readings(
             });
         }
     });
+    drop(decls);
+    crate::timing::mark("explore source readings");
     let mut explored: Vec<readings::Explored> = (explored.into_iter())
         .map(|e| e.into_inner().unwrap().expect("every unit was explored"))
         .collect();

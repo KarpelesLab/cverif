@@ -211,3 +211,49 @@ fn many_units_are_read_under_a_memory_limit() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A large alternative body reached from many callers. Planning used to
+/// keep its full token text once per caller (over 250 MiB here). The
+/// selected caller must still be checked against both readings.
+#[test]
+fn callers_share_the_text_of_an_alternative_reading() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("reading-memory-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("paint.c");
+    let mut text = format!(
+        "static unsigned leaf(unsigned x) {{\n\
+         #if __has_builtin(__builtin_test_widget)\n\
+         return x + \"{}\"[0];\n\
+         #else\nreturn x;\n#endif\n}}\n",
+        "a".repeat(128 << 10)
+    );
+    for i in 0..512 {
+        writeln!(text, "unsigned paint{i}(unsigned x) {{ return leaf(x); }}").unwrap();
+    }
+    std::fs::write(&source, text).unwrap();
+    let object = source.with_extension("o");
+    let Some(compiled) = toolchain::compile_or_skip(
+        Command::new("arm-none-eabi-gcc")
+            .args(["-mcpu=cortex-m3", "-mthumb", "-Os", "-ffreestanding", "-c"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&object),
+        "arm-none-eabi-gcc",
+    ) else {
+        eprintln!("skipping: no GNU ARM tools");
+        return;
+    };
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let (code, out, err, peak) = measured(&object, &[source], &["--only", "paint1", "-j", "2"]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(
+        out.contains("INCONCLUSIVE paint1") && out.contains("__builtin_test_widget"),
+        "{out}\n{err}"
+    );
+    assert!(peak < 128 << 20, "peak {} MiB\n{err}", peak >> 20);
+    let _ = std::fs::remove_dir_all(dir);
+}

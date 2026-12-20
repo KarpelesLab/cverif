@@ -1372,11 +1372,23 @@ enum Kind {
     Data,
 }
 
+/// Exactly the comparison of the two texts joined with newlines, including
+/// the case where the boundaries between callees fall in different places.
+fn same_reading(a: &[&str], b: &[&str]) -> bool {
+    if a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.len() == y.len()) {
+        return a.iter().zip(b).all(|(x, y)| std::ptr::eq(*x, *y) || x == y);
+    }
+    fn bytes<'a>(parts: &'a [&str]) -> impl Iterator<Item = u8> + 'a {
+        parts.iter().flat_map(|s| s.bytes().chain(std::iter::once(b'\n')))
+    }
+    bytes(a).eq(bytes(b))
+}
+
 /// The readings to verify, from every unit's `explored` readings (see the module's
 /// comment), and the functions of `prog` (the first reading) not verified, with why.
-pub(super) fn plan(
+pub(super) fn plan<'a>(
     prog: &Program,
-    explored: &[Explored],
+    explored: &'a [Explored],
     assemble: Rc<Assembler>,
 ) -> (Vec<Reading>, Vec<(u32, String)>) {
     let mut not_sure: Vec<(u32, String)> = Vec::new();
@@ -1475,15 +1487,15 @@ pub(super) fn plan(
     // its source and what that mentions (`Other::sigs`); of any other (one with internal
     // linkage reads what its callers pass, one that names a changed object of the unit
     // what the others do with it), all of what the reading changes.
-    let what_it_reads = |f: u32, o: &Other| -> String {
+    let what_it_reads = |f: u32, o: &'a Other| -> &'a str {
         let name = &prog.funcs[f as usize].name;
         match o.sigs.get(name) {
-            Some(sig) if !o.all && !prog.funcs[f as usize].is_static && !o.users.contains(name) => sig.clone(),
-            _ => o.diff.clone(),
+            Some(sig) if !o.all && !prog.funcs[f as usize].is_static && !o.users.contains(name) => sig,
+            _ => &o.diff,
         }
     };
     let mut per: BTreeMap<u32, Vec<(u16, usize)>> = BTreeMap::new();
-    let mut seen: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    let mut seen: BTreeMap<u32, BTreeSet<&str>> = BTreeMap::new();
     for (&(u, k), set) in &changes {
         let e = &explored[u as usize];
         for &f in set {
@@ -1492,6 +1504,8 @@ pub(super) fn plan(
             }
         }
     }
+    drop(seen);
+    crate::timing::mark("readings: find callers");
     // Per function: the other units' readings that change a function it may follow.
     let mut followed: BTreeMap<u32, Vec<(u16, usize)>> = BTreeMap::new();
     for (&r, of) in &follows {
@@ -1499,9 +1513,36 @@ pub(super) fn plan(
             followed.entry(c).or_default().push(r);
         }
     }
-    let mut jobs: Vec<Job> = Vec::new();
+    // The programs: as few as the jobs allow.
+    let mut plans: Vec<Plan> = Vec::new();
+    let mut place = |job: Job| {
+        let (u, k) = job.read;
+        let fits = |p: &Plan| {
+            p.read.get(&u).is_none_or(|x| *x == k)
+                && !p.first.contains(&u)
+                && !p.forbid.contains(&(u, k))
+                && job.first.iter().all(|b| !p.read.contains_key(b))
+                && job.forbid.iter().all(|(x, kx)| p.read.get(x) != Some(kx))
+        };
+        let at = match plans.iter().position(fits) {
+            Some(i) => i,
+            None => {
+                plans.push(Plan::default());
+                plans.len() - 1
+            }
+        };
+        let p = &mut plans[at];
+        p.read.insert(u, k);
+        p.first.extend(job.first.iter().copied());
+        p.forbid.extend(job.forbid.iter().copied());
+        match job.what {
+            Kind::Func(f) => p.funcs.push(f),
+            Kind::Caller(c, gs, r) => p.callers.push((c, gs, r)),
+            Kind::Data => {}
+        }
+    };
     for (u, k) in data_only {
-        jobs.push(Job {
+        place(Job {
             read: (u, k),
             first: Vec::new(),
             forbid: Vec::new(),
@@ -1529,7 +1570,7 @@ pub(super) fn plan(
         // (Verified where what it may follow is read first.)
         let forbid: Vec<(u16, usize)> = followed.get(&f).cloned().unwrap_or_default();
         for &r in rs {
-            jobs.push(Job {
+            place(Job {
                 read: r,
                 first: Vec::new(),
                 forbid: forbid.clone(),
@@ -1539,34 +1580,42 @@ pub(super) fn plan(
     }
     // (A caller whose changed callees read alike in two readings of their unit is verified
     // under one.)
-    let mut seen: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    // The comparison key used to concatenate the entire text of each callee
+    // for every caller. A single large unit can have thousands of both. Keep
+    // slices of the texts instead, and forget them at the next unit: only
+    // readings of the same unit were ever compared.
+    let mut seen: HashMap<(u32, usize), Vec<Vec<&str>>> = HashMap::new();
+    let mut unit = None;
     for (&r, of) in &follows {
+        if unit != Some(r.0) {
+            seen.clear();
+            unit = Some(r.0);
+        }
         for (&c, gs) in of {
             if dropped.contains_key(&c) {
                 continue;
             }
             let o = &explored[r.0 as usize].others[r.1];
             // (What it may follow of them is their source and what that mentions.)
-            let reads: Vec<String> = (gs.iter())
+            let reads: Vec<&str> = (gs.iter())
                 .map(|&g| match o.sigs.get(&prog.funcs[g as usize].name) {
-                    Some(sig) if !o.all => sig.clone(),
-                    _ => o.diff.clone(),
+                    Some(sig) if !o.all => sig.as_str(),
+                    _ => &o.diff,
                 })
                 .collect();
-            if !seen
-                .entry(c)
-                .or_default()
-                .insert(format!("{}\n{}", r.0, reads.join("\n")))
-            {
+            let len = reads.iter().map(|s| s.len() + 1).sum();
+            let keys = seen.entry((c, len)).or_default();
+            if keys.iter().any(|key| same_reading(key, &reads)) {
                 continue;
             }
+            keys.push(reads);
             // (Verified where its own unit is read first, and so is what else it may follow.)
             let forbid: Vec<(u16, usize)> = (followed.get(&c).into_iter().flatten())
                 .copied()
                 .filter(|x| *x != r)
                 .collect();
             let first = def_unit(c).filter(|u| *u != r.0).into_iter().collect();
-            jobs.push(Job {
+            place(Job {
                 read: r,
                 first,
                 forbid,
@@ -1574,34 +1623,9 @@ pub(super) fn plan(
             });
         }
     }
-    // The programs: as few as the jobs allow.
-    let mut plans: Vec<Plan> = Vec::new();
-    for job in jobs {
-        let (u, k) = job.read;
-        let fits = |p: &Plan| {
-            p.read.get(&u).is_none_or(|x| *x == k)
-                && !p.first.contains(&u)
-                && !p.forbid.contains(&(u, k))
-                && job.first.iter().all(|b| !p.read.contains_key(b))
-                && job.forbid.iter().all(|(x, kx)| p.read.get(x) != Some(kx))
-        };
-        let at = match plans.iter().position(fits) {
-            Some(i) => i,
-            None => {
-                plans.push(Plan::default());
-                plans.len() - 1
-            }
-        };
-        let p = &mut plans[at];
-        p.read.insert(u, k);
-        p.first.extend(job.first.iter().copied());
-        p.forbid.extend(job.forbid.iter().copied());
-        match job.what {
-            Kind::Func(f) => p.funcs.push(f),
-            Kind::Caller(c, gs, r) => p.callers.push((c, gs, r)),
-            Kind::Data => {}
-        }
-    }
+    drop(seen);
+    drop(followed);
+    crate::timing::mark("readings: schedule callers");
     // A function's readings, in words: those of its unit it is verified under.
     let describe = |key: &(u16, usize), first: bool| -> String {
         let e = &explored[key.0 as usize];
@@ -1762,6 +1786,29 @@ mod tests {
         (p.not_sure.iter())
             .map(|(f, why)| format!("{}: {why}", p.funcs[*f as usize].name))
             .collect()
+    }
+
+    #[test]
+    fn caller_readings_compare_exactly_as_joined() {
+        let texts: &[&[&str]] = &[
+            &["a", "b", "c"],
+            &["a\nb", "c"],
+            &["a", "b\nc"],
+            &["b", "a", "c"],
+            &["a", "", "c"],
+            &["a\n", "c"],
+            &["a", "c"],
+            &["a", "cc"],
+        ];
+        for a in texts {
+            for b in texts {
+                assert_eq!(
+                    super::same_reading(a, b),
+                    a.join("\n") == b.join("\n"),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
     }
 
     /// A function whose source does not depend on a query is verified once; one that does is

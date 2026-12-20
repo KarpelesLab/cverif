@@ -647,6 +647,7 @@ lib	c::exec::tests::repeated_read_only_ranges_in_initializer	0.0
 lib	c::exec::tests::repeated_read_only_ranges_preserve_gaps	0.0
 lib	c::exec::tests::repeated_read_only_ranges_stop_at_a_different_object	0.0
 lib	c::lex::tests::new_and_shared_runs_consume_exactly_their_own_tokens	0.0
+lib	c::readings::tests::caller_readings_compare_exactly_as_joined	0.0
 lib	c::readings::tests::combination_bounds	0.0
 lib	c::readings::tests::declarations_that_differ	0.0
 lib	c::readings::tests::guarded_queries	0.0
@@ -2059,6 +2060,7 @@ ub_order	compiled_code_is_proved	1.1
 ub_order	indexed_static_before_a_volatile_access	0.0
 ub_order	undefined_behaviour_later_excuses_nothing_before_a_call_or_volatile_access	0.0
 ub_order	what_follows_the_point_is_excused	0.1
+unit_memory	callers_share_the_text_of_an_alternative_reading	0.1
 unit_memory	many_units_are_read_under_a_memory_limit	9.8
 unit_memory	many_units_with_one_device_header_fit_in_memory	3.0
 upy	backward_digit_buffer	4.8
