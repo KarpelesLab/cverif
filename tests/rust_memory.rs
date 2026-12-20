@@ -2091,6 +2091,9 @@ fn thumb_iterator_reduction_and_key_selection() {
             ("key_order", "x ^ calls", "x + calls"),
             ("bool_key", "v == 37", "v == 38"),
             ("reduced_range", "(1u32..4)", "(1u32..3)"),
+            ("compare_masked", "x & 15", "x & 31"),
+            ("compare_signed", "y.cmp(x)", "x.cmp(y)"),
+            ("compare_filtered", "log.rotate_left(7) ^ x", "log.rotate_left(7) ^ y"),
         ],
     );
 }
@@ -2147,6 +2150,39 @@ fn key_selection_computes_once_and_retains_the_correct_tie() {
         format!("trait T {{ fn min_by_key(self); }} {src}"),
     ] {
         assert!(matches!(raw(&invalid, code), Status::Unsupported(_)), "{invalid}");
+    }
+}
+
+#[test]
+fn iterator_comparators_see_the_previous_winner_and_skip_the_seed() {
+    let src = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut log = 0u32;
+            let best = [5u32, 9, 13].iter().min_by(|&&x, &&y| {
+                log = log * 10 + x;
+                (x & 3).cmp(&(y & 3))
+            });
+            best.copied().unwrap_or(7) + log
+        }
+    "#;
+    let check = |src: &str, n| assert_eq!(raw(src, &[n, 0x20, 0x70, 0x47]), Status::Proved, "{src}");
+    // Equal keys. min_by keeps 5 twice, max_by replaces it with 9 and then 13.
+    check(src, 60);
+    let max = src.replace(".min_by", ".max_by");
+    check(&max, 72);
+    check(&max.replace(".max_by", ".rev().max_by"), 144);
+    check(&src.replace(".min_by", ".take(0).min_by"), 7);
+    check(&src.replace(".min_by", ".take(1).min_by"), 5);
+    let panic = src.replace("x & 3", "x / (y - y)");
+    check(&panic.replace(".min_by", ".take(1).min_by"), 5);
+    for invalid in [
+        panic,
+        src.replace("(x & 3).cmp(&(y & 3))", "x < y"),
+        src.replace("|&&x, &&y|", "|&&x|"),
+        format!("trait T {{ fn min_by(self); }} {src}"),
+    ] {
+        let result = raw(&invalid, &[60, 0x20, 0x70, 0x47]);
+        assert!(matches!(result, Status::Unsupported(_)), "{invalid} {result:?}");
     }
 }
 

@@ -165,8 +165,21 @@ impl<'a> Parser<'_, 'a> {
                     Some(Box::new(stmt(SK::Block(store)))),
                 )));
             }
-            "min" | "max" | "min_by_key" | "max_by_key" => {
-                let (x, y) = if matches!(name, "min_by_key" | "max_by_key") {
+            "min" | "max" | "min_by" | "max_by" | "min_by_key" | "max_by_key" => {
+                let (x, y) = if matches!(name, "min_by" | "max_by") {
+                    // core::cmp compares the running selection with the new
+                    // item, in that order. The comparator may have effects.
+                    let call = self.callback(args, setup)?;
+                    args.t = &[];
+                    let current = self.item_reference(&best);
+                    let candidate = self.item_reference(&item);
+                    let order = self.invoke(call, vec![current, candidate], depth)?;
+                    if order.ty != self.names.types.ordering {
+                        return Err("expected an iterator comparator returning Ordering".into());
+                    }
+                    let equal = expr(loc, order.ty, EK::Const(0));
+                    (order, equal)
+                } else if matches!(name, "min_by_key" | "max_by_key") {
                     let call = self.callback(args, setup)?;
                     args.t = &[];
                     let arg = self.item_reference(&item);
@@ -180,19 +193,19 @@ impl<'a> Parser<'_, 'a> {
                     let saved = self.iter_binding(setup, "<best key>", empty);
                     let key = self.iter_binding(&mut body, "<current key>", key);
                     store.push(stmt(SK::Expr(assign(&saved, key.clone()))));
-                    (key, saved)
+                    (saved, key)
                 } else if memory::is_ref(self.prog, ty) {
-                    (self.copy_item(item, false)?, self.copy_item(best.clone(), false)?)
+                    (self.copy_item(best.clone(), false)?, self.copy_item(item, false)?)
                 } else {
-                    (item, best.clone())
+                    (best.clone(), item)
                 };
-                if !expr::integer(x.ty) && !matches!(x.ty, BOOL | RUST_CHAR) {
+                if !expr::integer(x.ty) && !matches!(x.ty, BOOL | RUST_CHAR) && x.ty != self.names.types.ordering {
                     return Err("unsupported iterator ordering".into());
                 }
                 // Rust min retains the first equal item, max the last.
-                // Short circuit before reading an uninitialized selection.
-                let min = matches!(name, "min" | "min_by_key");
-                let beats = self.binary(if min { "<" } else { ">=" }, x, y)?;
+                // Seed from the first item without running a comparator.
+                let min = matches!(name, "min" | "min_by" | "min_by_key");
+                let beats = self.binary(if min { ">" } else { "<=" }, x, y)?;
                 let empty = Self::boolean(loc, EK::LogNot(Box::new(found.clone())));
                 let better = self.binary("||", empty, beats)?;
                 body.push(stmt(SK::If(better, Box::new(stmt(SK::Block(store))), None)));
@@ -290,7 +303,9 @@ impl<'a> Parser<'_, 'a> {
         let item = self.apply_transforms(stages, pos, item, &mut iteration)?;
         let (body, result) = match name {
             "next" | "next_back" | "nth" | "nth_back" | "last" | "find" | "find_map" | "rfind" | "min" | "max"
-            | "min_by_key" | "max_by_key" | "reduce" => self.select_item(name, args, item, setup, depth)?,
+            | "min_by" | "max_by" | "min_by_key" | "max_by_key" | "reduce" => {
+                self.select_item(name, args, item, setup, depth)?
+            }
             "count" => {
                 args.done()?;
                 let n = self.iter_binding(setup, "<iterator count>", expr(loc, UINT, EK::Const(0)));

@@ -1582,6 +1582,11 @@ requirements.
   value and `max` chooses the last, including when iterating by reference.
   The same rule applies to `min_by_key` and `max_by_key`. They evaluate
   the closure once per item to get an integer, boolean or character key.
+  With `min_by` and `max_by`, a local comparator returns `Ordering` and
+  receives references to the running selection and the next item, in
+  that order. For example, `a.iter().copied().max_by(|x, y| y.cmp(x))`
+  selects the last minimum. Empty and single-item streams never call
+  the comparator.
   `reduce` uses the first item as its accumulator and calls the reducer
   for each remaining item. An empty input returns `None`.
   `try_fold`, `try_rfold` and `try_for_each` stop at the first `None`

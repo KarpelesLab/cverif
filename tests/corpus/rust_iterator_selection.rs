@@ -44,3 +44,23 @@ pub fn bool_key(a: &[u32; 3]) -> u32 {
 pub fn reduced_range(x: u32) -> u32 {
     (1u32..4).map(|i| x.rotate_left(i)).reduce(|v, w| v ^ w).unwrap_or(43)
 }
+
+#[unsafe(no_mangle)]
+pub fn compare_masked(a: &[u32; 3]) -> u32 {
+    a.iter().min_by(|&&x, &&y| (x & 15).cmp(&(y & 15))).copied().unwrap_or(47)
+}
+
+#[unsafe(no_mangle)]
+pub fn compare_signed(a: &[i32; 3]) -> i32 {
+    a.iter().rev().copied().max_by(|x, y| y.cmp(x)).unwrap_or(53)
+}
+
+#[unsafe(no_mangle)]
+pub fn compare_filtered(a: &[u32; 3]) -> u32 {
+    let mut log = 0u32;
+    let selected = a.iter().copied().filter(|&x| x != 59).max_by(|&x, &y| {
+        log = log.rotate_left(7) ^ x;
+        x.cmp(&y)
+    });
+    selected.unwrap_or(61) ^ log
+}
