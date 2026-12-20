@@ -1473,8 +1473,9 @@ fn zip_exact_chunks_drops_the_remainder_at_opposite_ends() {
 
 #[test]
 fn thumb_range_adapters() {
-    thumb_mutants(
+    thumb_mutants_at(
         "rust_range.rs",
+        &["2", "s", "z"],
         &[
             ("reverse_indices", "(0..4).rev()", "(0..3).rev()"),
             ("reverse_signed", "(-3i8..=2)", "(-3i8..=1)"),
@@ -1557,8 +1558,9 @@ fn range_adapter_bounds_are_evaluated_once_and_must_fit() {
 
 #[test]
 fn thumb_iterator_consumers() {
-    thumb_mutants(
+    thumb_mutants_at(
         "rust_iterator.rs",
+        &["2", "s", "z"],
         &[
             ("sum_words", "a.iter().sum::<u32>()", "a.iter().skip(1).sum::<u32>()"),
             (
@@ -1938,8 +1940,9 @@ fn strides_count_only_items_that_reach_them() {
 
 #[test]
 fn thumb_iterator_pair_callbacks() {
-    thumb_mutants(
+    thumb_mutants_at(
         "rust_iterator_pairs.rs",
+        &["2", "s", "z"],
         &[
             ("zipped_sum", "x.rotate_left(7)", "x.rotate_left(8)"),
             ("zipped_back", ".rfold(11u32", ".fold(11u32"),
@@ -1996,8 +1999,9 @@ fn pair_callbacks_keep_both_fields_and_short_circuit() {
 
 #[test]
 fn thumb_iterator_pair_lookups() {
-    thumb_mutants(
+    thumb_mutants_at(
         "rust_iterator_pair_lookups.rs",
+        &["2", "s", "z"],
         &[
             ("indexed", "i as u32 + 11", "i as u32 + 12"),
             ("last_common", ".zip(b).next_back()", ".zip(b).next()"),
@@ -2273,8 +2277,9 @@ fn sorted_slice_comparisons_borrow_the_actual_elements() {
 
 #[test]
 fn thumb_fallible_iterator_consumers() {
-    thumb_mutants(
+    thumb_mutants_at(
         "rust_iterator_try.rs",
+        &["2", "s", "z"],
         &[
             ("try_sum", "n.checked_add(x)", "n.checked_sub(x)"),
             ("try_back", "try_rfold(0u32", "try_fold(0u32"),
@@ -3849,8 +3854,9 @@ fn checked_split_bounds_and_tuple_patterns() {
 
 #[test]
 fn thumb_mapped_zip_inputs() {
-    thumb_mutants(
+    thumb_mutants_at(
         "rust_zip_inputs.rs",
+        &["2", "s", "z"],
         &[
             ("mapped_left", "x + 1", "x + 2"),
             ("mapped_right", "n * 19", "n * 17"),

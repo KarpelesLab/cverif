@@ -1447,6 +1447,17 @@ arguments are modelled; reading further is `BOUNDED`.
 
 ## Loops and recursion
 
+For one register-only Thumb countdown, cverif can compute the last
+iteration directly. Rust can emit this loop for `zip().nth_back(n)`
+when optimizing for size. The loop compares a counter `r` to `a`,
+exits on equality, decrements `r`, then loops if `r != b`. After
+observing a complete iteration, cverif compares the unsigned 32-bit
+distances `r - a` and `r - (b + 1)`, allowing wraparound. The smaller
+distance gives the number of full iterations left before an exit.
+It executes the last iteration normally, preserving the order of the
+tests and the condition flags. Constant-time checks still observe
+each branch.
+
 A loop whose trip count depends on the input is proved by
 induction when the binary loops the way the source does: cverif pairs a
 point in the source loop with one in the machine loop, finds a relation

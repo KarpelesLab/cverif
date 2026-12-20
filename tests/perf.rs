@@ -129,6 +129,46 @@ fn unrolled_loop_with_a_backward_branch() {
     assert!(matches!(check(&changed).status, Status::Mismatch(_)));
 }
 
+/// Both exits return the counter and must set carry on equality.  All
+/// three parameters are symbolic, including ties (a == b + 1) and the
+/// case where the counter must wrap through zero to reach either exit.
+#[test]
+fn two_exit_countdown_preserves_wraparound_priority_and_flags() {
+    let src = r#"
+        #[no_mangle] pub fn f(a: u32, b: u32, r: u32) -> u32 {
+            if r.wrapping_sub(b).wrapping_sub(1) < r.wrapping_sub(a) { b } else { a }
+        }
+    "#;
+    let code = [
+        0x4290, 0xd002, // cmp r0, r2; beq done
+        0x3a01, 0x4291, 0xd1fa, // subs r2, #1; cmp r1, r2; bne head
+        0xd300, 0x4610, 0x4770, // done: bcc return; mov r0, r2; return: bx lr
+    ];
+    let check = |src: &str, code: &[u16], ct: bool| {
+        let bytes: Vec<_> = code.iter().copied().flat_map(u16::to_le_bytes).collect();
+        let image = Image::from_raw(&bytes, 0x1000, "00001000 T f\n").unwrap();
+        let prog = cverif::rust::parse_text("countdown.rs", src).unwrap();
+        let mut opts = budgeted(1);
+        opts.certify = true;
+        opts.limits.max_depth = 8;
+        if ct {
+            opts.ct.funcs.push(("f".into(), vec!["r".into()]));
+        }
+        verify(&prog, &image, &opts).funcs.remove(0)
+    };
+    assert_eq!(check(src, &code, false).status, Status::Proved);
+    // A tie changes the answer only if the first exit is given priority.
+    for wrong in [src.replace(" < ", " <= "), src.replace(".wrapping_sub(1)", "")] {
+        assert!(matches!(check(&wrong, &code, false).status, Status::Mismatch(_)));
+    }
+    let mut changed = code;
+    changed[2] = 0x3a02; // decrement by two
+    let status = check(src, &changed, false).status;
+    assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    let f = check(src, &code, true);
+    assert_eq!(f.constant_time.as_ref().unwrap().claim, "violation");
+}
+
 /// A function that cannot be finished stops at the work limit, not at the clock, and
 /// reports how far it got.
 #[test]

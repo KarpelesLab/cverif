@@ -4320,6 +4320,72 @@ impl Machine {
         Ok(None)
     }
 
+    /// A size-optimized zip().nth_back(n) can leave a countdown even
+    /// though the index can be computed directly. After a complete trip
+    /// around this exact loop, skip to the head of its final iteration.
+    ///
+    ///     cmp a, r; beq done; subs r, #1; cmp b, r; bne head
+    ///
+    /// From the head, the first exit can be taken after r-a more full
+    /// trips. The second is reached from a head with r=b+1, after
+    /// r-(b+1) trips. Both distances are unsigned modulo 2^32. In
+    /// particular r=b at the head needs a full wrap to exit below.
+    /// Only r and the flags change. Execute the final iteration normally
+    /// so the first test wins ties and both exits set the exact flags.
+    fn countdown(&mut self, ctx: &mut Ctx, image: &Image, head: u32) {
+        if self.ct.is_some()
+            || self.remap.is_some()
+            || self.sampling
+            || self.asm_text
+            || self.itstate != 0
+            || !self.blocks.is_empty()
+            || !self.cuts.is_empty()
+            || self.halt_back.is_some()
+            || self.watch_back.is_some()
+            || !self.need.is_empty()
+            || self.dyn_end
+            || self.visits.is_some()
+            || self.stops.is_some()
+            || self.join.is_some()
+            || !self
+                .covered
+                .ends_with(&[(head, 2), (head + 2, 2), (head + 4, 2), (head + 6, 2), (head + 8, 2)])
+        {
+            return;
+        }
+        // The bytes must come from the same segment as all five
+        // instruction fetches, including in images with overlapping loads.
+        if !image.code_span(head).is_some_and(|(_, hi)| u64::from(head) + 10 <= hi) {
+            return;
+        }
+        let Some(bytes) = image.read_const(head, 10) else {
+            return;
+        };
+        let half = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        // CMP T1, BEQ T1, SUBS immediate T2, CMP T1, BNE T1 to head.
+        let sub = half(4);
+        if sub & 0xf8ff != 0x3801 || !(0xd002..=0xd07f).contains(&half(2)) || half(8) != 0xd1fa {
+            return;
+        }
+        let r = ((sub >> 8) & 7) as u8;
+        let cmp = |op: u16| {
+            let other = (op & 7) as u8;
+            (op & !7 == (0x4280 | (u16::from(r) << 3)) && other != r).then_some(other)
+        };
+        let (Some(a), Some(b)) = (cmp(half(0)), cmp(half(6))) else {
+            return;
+        };
+        let current = self.reg(ctx, r);
+        let a = self.reg(ctx, a);
+        let b = self.reg(ctx, b);
+        let one = ctx.tm.konst(32, 1);
+        let last = ctx.tm.add(b, one);
+        let first = ctx.tm.sub(current, a);
+        let second = ctx.tm.sub(current, last);
+        let before = ctx.tm.ule(first, second);
+        self.put(r, ctx.tm.ite(before, a, last));
+    }
+
     /// Perform a control transfer.  Returns Some(exit) if execution leaves the machine.
     fn jump(
         &mut self,
@@ -4377,7 +4443,11 @@ impl Machine {
         let addr = v as u32 & !1;
         // (The code a call of a piece is the call of: the function's entry, see below.)
         let mut called = addr;
-        let callee = match classify(addr) {
+        let target_kind = classify(addr);
+        if addr.checked_add(8) == Some(self.pc) && ret_to.is_none() && matches!(target_kind, Callee::Internal) {
+            self.countdown(ctx, image, addr);
+        }
+        let callee = match target_kind {
             Callee::OnCall(_) if ret_to.is_none() => Callee::Internal,
             // A piece of a function compared as a call: where the test the function makes at
             // its entry leads to the piece with the state as it is, calling (or jumping to) the
