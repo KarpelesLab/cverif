@@ -35,7 +35,7 @@ pub struct Options {
     /// (Set by the verifier.)  Verify the copy of the function that the image has at this
     /// address instead of the one the function is bound to: see `resolve_ambiguous`.
     pub at: Option<u32>,
-    /// Verify only these functions (all when empty).
+    /// Verify only these functions (all when empty). See [`Report::unmatched_only`].
     pub only: Vec<String>,
     /// Assembly source files (name, text): the routines they define are compared with the
     /// binary instruction by instruction.
@@ -619,6 +619,8 @@ pub struct AsmLint {
 #[non_exhaustive]
 pub struct Report {
     pub funcs: Vec<FuncReport>,
+    /// Names in [`Options::only`] that selected no function, once each in request order.
+    pub unmatched_only: Vec<String>,
     /// The aliasing rules the source was held to: `compiler`, `standard` or `off`.
     pub aliasing: &'static str,
     /// Source coverage points: (proved, total).
@@ -753,12 +755,40 @@ impl Report {
     }
 
     /// 0..=100: how much of the source and of the binary is accounted for by proofs.
-    /// Zero as soon as anything provably differs.
+    /// Zero if anything provably differs or the selection is incomplete.
     pub fn score(&self) -> f64 {
-        if self.has_mismatch() {
+        if self.has_mismatch() || !self.unmatched_only.is_empty() {
             return 0.0;
         }
         50.0 * (self.src_coverage() + self.bin_coverage())
+    }
+}
+
+/// Track original selectors, before display names acquire copy addresses.
+/// Additional checks of callees or alternate readings are not selections.
+pub(crate) struct Selection<'a> {
+    only: &'a [String],
+    missing: HashSet<&'a str>,
+}
+
+impl<'a> Selection<'a> {
+    pub(crate) fn new(only: &'a [String]) -> Self {
+        Self {
+            only,
+            missing: only.iter().map(String::as_str).collect(),
+        }
+    }
+
+    pub(crate) fn matched(&mut self, name: &str) {
+        self.missing.remove(name);
+    }
+
+    pub(crate) fn unmatched(mut self) -> Vec<String> {
+        self.only
+            .iter()
+            .filter(|n| self.missing.remove(n.as_str()))
+            .cloned()
+            .collect()
     }
 }
 
@@ -10866,7 +10896,13 @@ fn assembly_outcome(
 
 /// The routines of the assembly source files given: every label that is a function of the
 /// image and that the C sources do not define.
-fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> Vec<FuncOutcome> {
+fn assembly_files(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    selection: &mut Selection<'_>,
+) -> Vec<FuncOutcome> {
     use crate::thumb::asm::Item;
     let mut out = Vec::new();
     if opts.asm_sources.is_empty() {
@@ -10880,6 +10916,16 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
         addresses.sort_unstable();
         addresses.dedup();
     }
+    // An alias may select a routine whose first label and other definitions
+    // use a different name. Retain all its definitions for the linker rules.
+    let requested: HashSet<u32> = opts
+        .only
+        .iter()
+        .filter_map(|n| entries.get(n.as_str()))
+        .flatten()
+        .copied()
+        .collect();
+    let mut selected = HashSet::new();
     // The routine at an address is the first label found for it, and that label of the
     // files after it: a name several files define is one the linker kept one definition of.
     let mut seen: HashMap<u32, (usize, String)> = HashMap::new();
@@ -10982,8 +11028,22 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
                 if let Ok(m) = &m {
                     placed.extend(m.literals.iter().map(|&(k, a)| (i + k, a)));
                 }
-                if !(opts.only.is_empty() || opts.only.iter().any(|o| o == name)) {
-                    continue;
+                if !opts.only.is_empty() {
+                    if !requested.contains(&addr) {
+                        continue;
+                    }
+                    // Consecutive source labels at this entry are aliases.
+                    // A binary symbol alone does not select the routine.
+                    for line in &src.lines[i..j] {
+                        let Item::Label(label) = &line.item else { break };
+                        if opts.only.contains(label)
+                            && entries.get(label.as_str()).is_some_and(|v| v.contains(&addr))
+                            && !defined(label)
+                        {
+                            selection.matched(label);
+                            selected.insert(addr);
+                        }
+                    }
                 }
                 let display = if copy == 0 { name.clone() } else { copy_name(name, addr) };
                 found.push(Definition {
@@ -11000,6 +11060,9 @@ fn assembly_files(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> 
     let mut at: HashMap<u32, usize> = HashMap::new();
     let mut groups: Vec<Vec<Definition>> = Vec::new();
     for d in found {
+        if !opts.only.is_empty() && !selected.contains(&d.addr) {
+            continue;
+        }
         let g = *at.entry(d.addr).or_insert(groups.len());
         if g == groups.len() {
             groups.push(Vec::new());
@@ -18770,12 +18833,29 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     };
     let mut cov: BTreeSet<u32> = BTreeSet::new();
     let mut bytes: BTreeSet<u32> = BTreeSet::new();
+    let mut selection = Selection::new(&opts.only);
+    // A compatible declaration bound by aliases() to this definition
+    // selects the same check. Do not accept arbitrary symbols at its address.
+    let mut by_alias = HashSet::new();
+    if !opts.only.is_empty() {
+        for (f, def) in prog.funcs.iter().zip(&env.alias_of) {
+            if let Some(fid) = *def
+                && env.func_addr[fid as usize].is_some()
+                && opts.only.iter().any(|n| **n == *f.name)
+            {
+                by_alias.insert(fid);
+                selection.matched(&f.name);
+            }
+        }
+    }
     let todo: Vec<u32> = prog
         .funcs
         .iter()
         .enumerate()
         .filter(|(fid, f)| f.body.is_some() && env.func_addr[*fid].is_some())
-        .filter(|(_, f)| opts.only.is_empty() || opts.only.iter().any(|n| **n == *f.name))
+        .filter(|(fid, f)| {
+            opts.only.is_empty() || by_alias.contains(&(*fid as u32)) || opts.only.iter().any(|n| **n == *f.name)
+        })
         .map(|(fid, _)| fid as u32)
         .collect();
     // Results kept from earlier runs, where everything they can depend on is unchanged.
@@ -19259,7 +19339,10 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
     }
-    for o in assembly_files(prog, image, &env, opts) {
+    for &fid in &todo {
+        selection.matched(&prog.funcs[fid as usize].name);
+    }
+    for o in assembly_files(prog, image, &env, opts, &mut selection) {
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
     }
@@ -19292,9 +19375,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         .into_iter()
         .filter_map(|j| early.remove(&j).expect("every routine was checked"))
     {
+        selection.matched(&o.report.name);
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
     }
+    report.unmatched_only = selection.unmatched();
     crate::timing::mark("library routines");
     crate::timing::mark("verify functions");
     unproved_library(image, &env, &mut report.funcs);

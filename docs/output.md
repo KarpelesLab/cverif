@@ -68,7 +68,8 @@ Overall:
   [symbol ownership is ambiguous](usage.md) and Rust static initializers
   the verifier could not evaluate. The summary counts these objects separately.
 - **Score** — the mean of the two coverages, or 0 as soon as anything provably
-  differs or a function marked constant time is not.
+  differs, a function marked constant time is not, or a requested `--only` name
+  matches no function. The two coverages still show what was proved.
 - **Optimisation** — a best guess at the `-O` level from the shape of the
   code, with ties shown when levels produce indistinguishable code. Flags
   recorded in debug info are reported separately as *declared*, because they
@@ -78,6 +79,14 @@ Overall:
 
 The exit status is 0 when no difference was found, 1 when the binary provably
 differs from the source, and 2 for usage or input errors.
+
+Every explicit `--only` name must select a function. The report identifies
+each missing name and the top-level JSON array `unmatched_only` lists them
+once each in command-line order. The array is empty when all names match
+or no `--only` was given. A nonempty list gives the verdict `INCOMPLETE`
+(JSON `"incomplete selection"`) and exit status 2. A mismatch or a timing
+violation takes precedence and retains its verdict and status 1. In either
+case, the report includes the results for the functions that matched.
 
 ## Coverage output
 

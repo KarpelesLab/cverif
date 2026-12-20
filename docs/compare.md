@@ -34,7 +34,11 @@ peripheral registers (order, size and values written), r0, r4-r11, s0, s16-s31 a
 | `DATA` | an object both define whose initial contents differ (pointers compare by what they point to); objects only one image has are listed |
 
 The exit status is 0 when nothing differs, 1 when something is `DIFFERENT` or `MAY-DIFFER` or
-initialised data differs, 2 on errors.
+initialised data differs, 2 on errors. Each `--only` name must match a
+reported function, including those listed as `ADDED` or `REMOVED`. The
+report names missing selections, also listed in the JSON `unmatched_only`
+array. They make an otherwise successful comparison `INCOMPLETE` with
+exit status 2.
 
 **Two address spaces.**  The images lay their data out differently.  The new code runs in the
 address space of the old: the address of each of its data accesses is translated by symbol

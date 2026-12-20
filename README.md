@@ -69,7 +69,9 @@ MISMATCH     m_backdoor     28 bytes     2 paths       0 ms  return value: sourc
 A whole firmware works the same way, `cverif firmware.elf src/ -I include -D BOARD=2`, or
 with the build's own compilation database, `cverif firmware.elf --compile-commands
 build/compile_commands.json`. The exit status is 0 when no difference was found, 1 when
-the binary provably differs, 2 on usage or input errors.
+the binary provably differs, 2 on usage or input errors. Each `--only` name
+must select a function. A missing name makes an otherwise successful run
+exit 2, even if another name matched.
 
 To verify a Rust object, use `cverif mix.o mix.rs`. C and Rust files can be
 checked together, for example `cverif firmware.elf app.c mix.rs`. For Cargo builds,

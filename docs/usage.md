@@ -737,7 +737,22 @@ and on executed source blocks and machine instructions (`--max-steps`,
 default 20000). A long fixed-size loop can reach the step limit on a
 single path. For example, `cverif --max-steps 90000 steps.o steps.c`
 allows more steps while keeping the work and time limits in effect.
-`--only <function>` (repeatable) verifies only the functions named.
+
+`--only <function>` (repeatable) selects the functions to verify. Each name
+must match a function with code. Use the name shown in the report, including
+the [crate path or exported name for Rust](rust.md#function-names-and-calling-conventions).
+A compatible declaration bound to another definition as an alias selects
+that definition. Consecutive assembly labels naming the same entry select
+the same routine. Use the plain name to select all copies of a routine.
+The ` @ address` suffix distinguishes the copies in the report. Inspection
+with `--discover` or `--dump-binary` alone performs no verification, so
+`--only` requires source inputs or `--compare`.
+
+An unavailable function or a typo in any `--only` argument makes the selection
+[incomplete](output.md#exit-status). For example, `--only next_count --only next_cout`
+still verifies `next_count` and identifies the missing `next_cout`. A selected
+function counts as a match even if its verification is bounded, inconclusive
+or unsupported.
 
 ## Certified answers
 

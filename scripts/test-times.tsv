@@ -1038,6 +1038,13 @@ nlr	protected_loops_gcc_m3_os	79.1
 nlr	protected_loops_register_pointer_with_a_large_budget	4.9
 nlr	scan_back_from_the_end	54.2
 nlr	volatile_pointer_local	4.9
+only	assembly_selects_the_entry_including_its_aliases_and_copies	0.1
+only	compare_checks_every_requested_name	0.1
+only	empty_partial_and_cached_selections	0.1
+only	named_definitions_and_aliases_must_have_code	0.1
+only	requested_library_routines_count_in_both_queues	0.1
+only	rust_selects_the_source_path_or_exported_name	0.1
+only	source_free_inspection_does_not_ignore_only	0.1
 out_of_memory	a_request_for_memory_gives_one_function_up_and_the_run_goes_on	1.2
 out_of_memory	a_run_that_memory_ends_leaves_no_report	2.3
 out_of_memory	the_executable_gives_a_function_up_and_writes_its_report	2.3

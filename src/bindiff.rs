@@ -275,6 +275,8 @@ impl FuncDiff {
 #[non_exhaustive]
 pub struct Comparison {
     pub funcs: Vec<FuncDiff>,
+    /// Explicit selectors that matched no function in this comparison.
+    pub unmatched_only: Vec<String>,
     /// Data objects both images define, and those whose initial contents differ.
     pub data_checked: usize,
     pub data: Vec<(String, String)>,
@@ -486,6 +488,9 @@ impl Comparison {
         for what in MODEL_ASSUMPTIONS {
             let _ = writeln!(o, "  [x] {:<10} {what}", "(model)");
         }
+        for name in &self.unmatched_only {
+            let _ = writeln!(o, "unmatched --only {name:?}: no function selected");
+        }
         let _ = writeln!(
             o,
             "verdict:         {}",
@@ -493,6 +498,8 @@ impl Comparison {
                 "DIFFERENT - the two images do not behave the same"
             } else if self.may_differ() {
                 "MAY DIFFER - the images differ in registers or stack slots that nothing shows to be dead"
+            } else if !self.unmatched_only.is_empty() {
+                "INCOMPLETE - some --only names matched no function"
             } else if self
                 .funcs
                 .iter()
@@ -527,6 +534,11 @@ impl Comparison {
         }
         let _ = writeln!(o, "  }},");
         let list = |v: Vec<String>| format!("[{}]", v.join(", "));
+        let _ = writeln!(
+            o,
+            "  \"unmatched_only\": {},",
+            list(self.unmatched_only.iter().map(|s| json_str(s)).collect())
+        );
         let _ = writeln!(
             o,
             "  \"model_assumptions\": {},",
@@ -4738,6 +4750,13 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
             }
             d.explanation = Some(o);
         }
+    }
+    if !opts.verify.only.is_empty() {
+        let mut selection = crate::verify::Selection::new(&opts.verify.only);
+        for f in &diffs {
+            selection.matched(&f.name);
+        }
+        out.unmatched_only = selection.unmatched();
     }
     out.funcs = diffs;
     if opts.verify.certify {

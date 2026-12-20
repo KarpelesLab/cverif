@@ -117,7 +117,7 @@ OPTIONS:
                            --cpu. Instructions such as LDM and LDRD still require alignment.
     --fpu <NAME>           Its floating-point unit, as for gcc -mfpu: none, fpv4-sp-d16,
                            fpv5-sp-d16, fpv5-d16 (default: the build attributes)
-    --only <FUNCTION>      Verify only this function (may be repeated)
+    --only <FUNCTION>      Verify only this function (repeatable, every name must match)
     --cache <DIR>          Keep results in DIR and reuse those for which nothing a proof can
                            depend on has changed (tool, options, source, image); such lines
                            are marked (cached)
@@ -764,6 +764,11 @@ fn parse_args() -> Result<Option<Args>, String> {
         if pos.len() < 2 {
             return Err("--compare expects two binaries".into());
         }
+    } else if pos.len() == 1 && a.compile_commands.is_empty() && !a.opts.only.is_empty() {
+        return Err(format!(
+            "--only requires source files or --compare (requested {:?})",
+            a.opts.only
+        ));
     } else if pos.is_empty()
         || (pos.len() == 1 && a.compile_commands.is_empty() && a.dump_binary.is_empty() && !a.discover)
     {
@@ -853,6 +858,8 @@ fn run_compare(a: Args) -> Result<ExitCode, String> {
     }
     Ok(if cmp.differs() || cmp.may_differ() {
         ExitCode::from(1)
+    } else if !cmp.unmatched_only.is_empty() {
+        ExitCode::from(2)
     } else {
         ExitCode::SUCCESS
     })
@@ -937,6 +944,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if a.sources.is_empty() && a.compile_commands.is_empty() {
         return Ok(ExitCode::SUCCESS);
     }
+    let explicit_only = a.opts.only.len();
     if a.dump_all || !a.dump.is_empty() {
         a.opts.dump = if a.full { usize::MAX } else { 32 };
         if !a.dump_all {
@@ -1080,6 +1088,12 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         Some(r) => r,
         None => cverif::verify::verify_with(&prog, &image, &a.opts, &preset),
     };
+    // --dump adds implicit filters. Only explicit --only names are required.
+    if a.opts.only.len() > explicit_only {
+        report
+            .unmatched_only
+            .retain(|name| a.opts.only[..explicit_only].contains(name));
+    }
     // A data-only crate can still expose initialized storage. If every
     // object was folded away or left unmatched, there was nothing to check.
     if data_only_rust && report.data_checked == 0 && report.data_issues.is_empty() {
@@ -1285,6 +1299,8 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     }
     Ok(if report.has_mismatch() {
         ExitCode::from(1)
+    } else if !report.unmatched_only.is_empty() {
+        ExitCode::from(2)
     } else {
         ExitCode::SUCCESS
     })
@@ -1732,6 +1748,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
     for d in &r.library_differs {
         println!("library:         {d}: callers were compiled to rely on the library's meaning");
     }
+    for name in &r.unmatched_only {
+        println!("unmatched --only {name:?}: no function selected");
+    }
     println!("score:           {:.1} / 100", r.score());
     println!(
         "verdict:         {}",
@@ -1739,6 +1758,8 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
             "MISMATCH - the binary does not match the source"
         } else if r.has_mismatch() {
             "CT-VIOLATION - a function marked constant time is not"
+        } else if !r.unmatched_only.is_empty() {
+            "INCOMPLETE - some --only names matched no function"
         } else {
             "no difference found"
         }

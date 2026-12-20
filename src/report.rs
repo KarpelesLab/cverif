@@ -312,6 +312,8 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         "ct-violation"
     } else if r.has_mismatch() {
         "mismatch"
+    } else if !r.unmatched_only.is_empty() {
+        "incomplete selection"
     } else {
         "no difference found"
     };
@@ -321,6 +323,8 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         json_str(verdict),
         r.score()
     );
+    let missing: Vec<_> = r.unmatched_only.iter().map(|s| json_str(s)).collect();
+    let _ = writeln!(o, "  \"unmatched_only\": [{}],", missing.join(", "));
     let trusted: Vec<String> = (r.library_trusted.iter())
         .map(|(n, size)| format!("{{\"name\":{},\"size\":{size}}}", json_str(n)))
         .collect();
