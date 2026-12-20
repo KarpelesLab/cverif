@@ -310,6 +310,42 @@ fn countdown_with_addresses_preserves_all_written_registers() {
     assert!(matches!(check(&expected, &code), Status::Mismatch(_)));
 }
 
+// GCC 16.2, Cortex-M3 -O3 -ffreestanding (#206). Each loop uses 64
+// post-incrementing word stores. The two arguments may overlap.
+const TWO_FILLS: &[u16] = &[
+    0xf04f, 0x3201, 0xf500, 0x7380, 0xf840, 0x2b04, 0x4283, 0xd1fb, 0xf04f, 0x3202, 0xf501, 0x7380, 0xf841, 0x2b04,
+    0x428b, 0xd1fb, 0x4770,
+];
+
+fn check_fills(code: &[u16], body: &str, opts: &Options) -> cverif::verify::FuncReport {
+    let bytes: Vec<_> = code.iter().copied().flat_map(u16::to_le_bytes).collect();
+    let mut image = Image::from_raw(&bytes, 0x8000, "00008000 T fill\n").unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
+    // Match GCC's Tag_CPU_unaligned_access for these word stores.
+    image.profile.unaligned = true;
+    let src = format!("void fill(unsigned char *p, unsigned char *q) {{ {body} }}");
+    let program = cverif::c::parse_text("fill.c", &src, &cverif::c::Options::for_image(&image)).unwrap();
+    verify(&program, &image, opts).funcs.remove(0)
+}
+
+#[test]
+fn work_limit_during_memory_comparison() {
+    // Reverse the second traversal so an ordered comparison cannot
+    // settle the question. Reading the first region back through the
+    // second used to consume the entire budget several times over.
+    let body = "for (unsigned i=0; i<256; ++i) p[i]=1;
+                for (unsigned i=0; i<256; ++i) q[255-i]=2;";
+    let mut opts = budgeted(1);
+    opts.work_limit = 30_000;
+    let f = check_fills(TWO_FILLS, body, &opts);
+    assert!(
+        matches!(&f.status, Status::Bounded(s) if s.starts_with("work limit")),
+        "{f:?}"
+    );
+    assert_eq!(f.paths, 0);
+    assert!(f.work < 40_000, "used {} work", f.work);
+}
+
 /// A function that cannot be finished stops at the work limit, not at the clock, and
 /// reports how far it got.
 #[test]

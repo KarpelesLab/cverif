@@ -3545,9 +3545,9 @@ fn compare_world(
 /// the stores agree in order, every written byte has the same last writer
 /// even when several symbolic addresses overlap. The usual comparison
 /// handles different store orders, widths and inconclusive equalities.
-fn same_stores(ctx: &mut Ctx, source: &[Write], binary: &[Write]) -> bool {
+fn same_stores(ctx: &mut Ctx, source: &[Write], binary: &[Write]) -> R<bool> {
     if source.len() != binary.len() || source.len() < 2 {
-        return false;
+        return Ok(false);
     }
     // Fixed offsets into a single object are cheap to read back. Avoid
     // spending solver work on intermediate values for those writes.
@@ -3555,13 +3555,13 @@ fn same_stores(ctx: &mut Ctx, source: &[Write], binary: &[Write]) -> bool {
         .iter()
         .all(|w| matches!(ctx.tm.const_diff_by_forms(w.addr, source[0].addr), Ok(Some(_))))
     {
-        return false;
+        return Ok(false);
     }
     let pairs = source.iter().zip(binary);
     if !pairs.clone().all(|(a, b)| {
         a.size == b.size && a.guard.is_none() && b.guard.is_none() && a.havoc.is_none() && b.havoc.is_none()
     }) {
-        return false;
+        return Ok(false);
     }
     for (a, b) in pairs {
         for (x, y) in [(a.addr, b.addr), (a.val, b.val)] {
@@ -3569,15 +3569,16 @@ fn same_stores(ctx: &mut Ctx, source: &[Write], binary: &[Write]) -> bool {
                 continue;
             }
             if ctx.tm.width(x) != ctx.tm.width(y) {
-                return false;
+                return Ok(false);
             }
+            ctx.check_deadline()?;
             let eq = ctx.tm.eq(x, y);
             if !ctx.implied_briefly(eq) {
-                return false;
+                return Ok(false);
             }
         }
     }
-    true
+    Ok(true)
 }
 
 /// A cell of memory: its address and its size in bytes.
@@ -3604,7 +3605,7 @@ fn compare_world_besides(
     what: &str,
     eq: &mut dyn FnMut(&mut Ctx, T, T, &str) -> R<()>,
 ) -> R<()> {
-    if held.is_empty() && exposed.is_empty() && same_stores(ctx, c_log, &m.mem.world) {
+    if held.is_empty() && exposed.is_empty() && same_stores(ctx, c_log, &m.mem.world)? {
         return Ok(());
     }
     let mut seen: HashSet<(T, u8)> = HashSet::new();
@@ -3617,6 +3618,9 @@ fn compare_world_besides(
     // a fixed address leaves thousands, see `sym::LogIndex`.)
     let (c_idx, m_idx) = (LogIndex::new(&ctx.tm, c_log), LogIndex::new(&ctx.tm, &m.mem.world));
     for (addr, size) in entries {
+        // A read through a long log of possibly overlapping stores
+        // can itself build thousands of terms between instructions.
+        ctx.check_deadline()?;
         if !seen.insert((addr, size)) || ctx.region(addr).is_some() {
             continue;
         }
@@ -3658,8 +3662,10 @@ fn compare_world_besides(
         let env = job.env;
         let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, c_epoch);
         let cv = ctx.read_world_indexed(c_log, &c_idx, addr, size, &mut c_init);
+        ctx.check_deadline()?;
         let mut b_init = image_init(job.image, m.mem.epoch, None);
         let bv = ctx.read_world_indexed(&m.mem.world, &m_idx, addr, size, &mut b_init);
+        ctx.check_deadline()?;
         if size == 4 && cv != bv && same_literal(ctx, job, cv, bv) {
             continue;
         }
@@ -3753,14 +3759,17 @@ fn hang_world(ctx: &mut Ctx, job: &Job, ev: &Event, m: &Machine) -> R<()> {
         .chain(m.mem.world.iter().map(|w| (w.addr, w.size, false)))
         .collect();
     for (addr, size, source) in entries {
+        ctx.check_deadline()?;
         if !seen.insert((addr, size)) || ctx.region(addr).is_some() {
             continue;
         }
         let (env, epoch) = (job.env, ev.epoch);
         let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
         let cv = ctx.read_world(&ev.writes, addr, size, &mut c_init);
+        ctx.check_deadline()?;
         let mut b_init = image_init(job.image, m.mem.epoch, None);
         let bv = ctx.read_world(&m.mem.world, addr, size, &mut b_init);
+        ctx.check_deadline()?;
         if cv == bv || (size == 4 && same_literal(ctx, job, cv, bv)) {
             continue;
         }
@@ -14304,6 +14313,11 @@ fn verify_attempt(
         && opts.joins
         && !opts.merge
         && opts.work_limit != u64::MAX
+        // With no fork and no induction plan to retry, sampling paths
+        // for joins just repeats the one path that used up the budget.
+        && (join_retry.is_some()
+            || ctx.forks.iter().any(|&n| n != 0)
+            || !matches!(bounded.as_deref(), Some("work limit" | "time limit")))
     {
         let saved = (ctx.work_limit, ctx.max_terms, ctx.deadline);
         ctx.set_budget(ctx.work() + opts.work_limit / JOIN_SHARE, saved.1, saved.2);

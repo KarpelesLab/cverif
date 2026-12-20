@@ -1092,6 +1092,7 @@ perf	term_cap_is_a_bound_not_a_failure	0.1
 perf	two_exit_countdown_preserves_wraparound_priority_and_flags	0.2
 perf	unrolled_loop_with_a_backward_branch	0.1
 perf	work_limit_bounds_open_ended_loops	0.0
+perf	work_limit_during_memory_comparison	0.6
 prepro	compiler_macros_of_an_unidentified_compiler	0.1
 prepro	compilers_own_stddef	0.0
 prepro	conditionals_among_macro_arguments	0.2
