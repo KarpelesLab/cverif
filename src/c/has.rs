@@ -13,7 +13,8 @@
 //! the presence of an operator, `Target::has_defined` says so.  This says nothing about
 //! individual headers.  The unit is read under each answer an `#if` depends on, and
 //! a function is proved only if it is proved under every reading of its source (see
-//! `c::readings`).  The one thing known is `__has_include` of a header found in the
+//! `c::readings`).  A C unit's `__has_extension(cxx_static_assert)` is false on GCC
+//! and clang.  `__has_include` is true for a header found in the
 //! directories cverif was given (or the including file's own): it is there, so the
 //! compiler, which read the unit from them, found it too (1).  One not found is not_sure:
 //! the compiler may have had directories cverif was not told of.  And two facts about the
@@ -37,13 +38,9 @@ pub enum Answer {
     Unknown(String),
 }
 
-/// Formerly the queries cverif's tables answered, for tests that asked the compilers.  No
-/// table decides a reading any more: every query is not_sure.
+/// Formerly the queries cverif's tables answered, for tests that asked the compilers.
 #[doc(hidden)]
-#[deprecated(
-    since = "0.1.11",
-    note = "cverif answers no feature query from a table: every query is not_sure"
-)]
+#[deprecated(since = "0.1.11", note = "cverif no longer uses a table of compiler feature queries")]
 pub fn table() -> Vec<(&'static str, &'static str)> {
     Vec::new()
 }
@@ -76,6 +73,11 @@ impl Target {
             "__has_include" if self.stdc_version >= Some(202311) => Some(true),
             "__has_include" | "__has_include_next" => match self.compiler {
                 Compiler::Gcc(5.., ..) | Compiler::Clang(3.., ..) => Some(true),
+                _ => None,
+            },
+            "__has_feature" | "__has_extension" => match self.compiler {
+                Compiler::Gcc(major, ..) => Some(major >= 14),
+                Compiler::Clang(3.., ..) => Some(true),
                 _ => None,
             },
             _ => None,

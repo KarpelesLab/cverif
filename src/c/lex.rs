@@ -2716,10 +2716,24 @@ impl Preprocessor {
             .is_some_and(|m| !m.func && !self.model.get(a).is_some_and(|own| Rc::ptr_eq(m, own)))
     }
 
-    /// The value of the feature query `which(inner)` (`__has_builtin(x)`, `__has_include(<x.h>)`
-    /// ...), which only the compiler knows: not_sure, 0 or some nonzero value, an atom of the
-    /// unit (see [`Atoms`]) whatever the compiler, its version or its options.  Only
-    /// `__has_include` of a header found in the directories cverif was given is known: 1.
+    /// An operand of `__has_feature` or `__has_extension` known to give zero.
+    fn feature_off(&self, op: &str, name: &str) -> bool {
+        // C11's _Static_assert may be available as an extension in an older C
+        // dialect. That never enables the C++ feature queried by newlib (#214).
+        if name == "cxx_static_assert" {
+            return self.queries.has_defined(op) == Some(true);
+        }
+        // A sanitizer needs -fsanitize=, which the unit's recorded options
+        // would show. One GCC lacks is off whatever its options, where the
+        // unit's compiler is known or assumed (see c::unit_compiler).
+        SANITIZER_FEATURES.contains(&name)
+            && (self.queries.sanitize == Some(false)
+                || (NOT_GCC_SANITIZERS.contains(&name)
+                    && self.unit_gcc.is_some_and(|major| major <= GCC_SANITIZERS_KNOWN)))
+    }
+
+    /// The value of a feature query. Except for a header found or a feature
+    /// known to be off, it is an atom of the unit (see [`Atoms`]).
     fn query_opaque(&mut self, which: &str, inner: &[Token], cur: Option<&Path>) -> Opaque {
         let text = |ts: &[Token]| ts.iter().map(Token::text).collect::<Vec<_>>().join(" ");
         let mut key = format!("{which}({})", text(inner));
@@ -2752,22 +2766,9 @@ impl Preprocessor {
         } else if matches!(which, "__has_feature" | "__has_extension")
             && let [a] = inner
             && let Some(name) = a.ident()
-            && SANITIZER_FEATURES.contains(&&**name)
             && !self.operand_is_macro(name)
-            && (self.queries.sanitize == Some(false)
-                || (NOT_GCC_SANITIZERS.contains(&&**name)
-                    && self.unit_gcc.is_some_and(|major| major <= GCC_SANITIZERS_KNOWN)))
+            && self.feature_off(which, name)
         {
-            // A sanitizer is on only where the unit was built with `-fsanitize=` (or an option
-            // of that family), which the unit's own recorded options would show: they record
-            // none.  And one GCC does not have is on in no unit GCC built, whatever its
-            // options: where GCC is known to have built this unit, by its own
-            // `DW_AT_producer` or by `--compiler`, or assumed to as the one compiler the
-            // image names, which the results of such a unit then say (an object clang built
-            // with `-Qn` or `-fno-ident` and without `-g` leaves no trace of its compiler
-            // among GCC's, and clang has these sanitizers; see `c::unit_compiler`).  The only
-            // facts about a feature query answered from the build's records; the results
-            // say so (`c::Options::assumptions`).
             return Opaque {
                 text: key,
                 candidates: vec![Some(0)],

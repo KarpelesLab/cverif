@@ -473,6 +473,7 @@ has	built_in_or_fallback	16.6
 has	cmsis_fpscr	2.9
 has	guarded_include_uses_the_units_compiler	0.0
 has	library_headers_are_read	0.0
+has	newlib_static_assert_in_c	0.1
 has	queries_are_not_sure	0.1
 has	readings_the_command_line_refutes	0.6
 has	readings_the_image_refutes	0.3

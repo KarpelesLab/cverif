@@ -257,11 +257,15 @@ recorded options (no `-g`) it is 1: give `-mcmse` to cverif (or have it in a
 compilation database) to read the sources as built with it.
 **The feature queries** `__has_builtin(x)`, `__has_attribute(x)`, `__has_c_attribute(x)`,
 `__has_cpp_attribute(x)`, `__has_feature(x)`, `__has_extension(x)`, `__has_warning(x)`,
-`__has_embed(...)`, and whether `defined(__has_builtin)` and the like hold, are not_sure
-whatever the compiler: what GCC or clang answers is not something the image shows, and
-cverif keeps no table of it (such tables drift between releases). They decide only which
+`__has_embed(...)`, and whether `defined(__has_builtin)` and the like hold, are
+not_sure unless the compiler, language or build records settle them. They decide only which
 branch of the source is read, never what a built-in means (a function that uses one cverif
 does not model is `UNSUPPORTED`).
+GCC before 14 leaves **`__has_feature`** and **`__has_extension`** undefined.
+Headers such as newlib's `<sys/cdefs.h>` can then supply their own fallback.
+GCC 14 and later and clang 3 and later define both operators. In C they answer
+0 for `cxx_static_assert`, even when the C11 `_Static_assert` keyword is available
+as an extension. An operand that might expand as a macro stays not_sure.
 GCC 5 and later and clang 3 and later define **`__has_include`** and
 **`__has_include_next`**. C23 also guarantees `__has_include`. An `#ifdef` or
 `defined` test of these names follows the unit's compiler and standard, subject to
@@ -445,10 +449,9 @@ itself, in a unit built in a strict ISO mode of a standard before C23 (`-std=c99
 `-std=gnu99`, as its debug information records or, where it does not, as `--options` or a
 compilation database entry tells cverif), and the name is not one that standard reserves.
 The compiler had to emit that call, and the link could not have succeeded.
-(newlib's `<sys/cdefs.h>` in a C99 unit turns `_Static_assert` into a call of
-`static_assert` where `__has_extension(c_static_assert)` is 0 and
-`__has_extension(cxx_static_assert)` nonzero: MicroPython's `MP_STATIC_ASSERT` at the top
-of a function shows that this was not how it was built.) The same compiler with the same
+For example, if a header could turn `_Static_assert` into a call of `static_assert`,
+a function beginning with such an assertion can rule out that reading.
+The same compiler with the same
 options (units whose debug information records the same producer, options included, or
 the same producer and, where it records no options, the same command line cverif was told
 they were built with) answers the queries alike, so the answers of a refuted reading are refuted in every such

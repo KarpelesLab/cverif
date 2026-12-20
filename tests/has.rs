@@ -172,6 +172,76 @@ int f(void) { return CONF_VALUE; }
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// GCC added both operators in version 14. Before that, newlib's alias and
+/// zero fallback decide the feature checks. Neither case can turn a file-scope
+/// _Static_assert into the C++ spelling in a C translation unit (#214).
+#[test]
+fn newlib_static_assert_in_c() {
+    let src = unique("c");
+    let h = r#"#ifndef __has_extension
+#define __has_extension __has_feature
+#endif
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if !__has_extension(c_static_assert)
+#if (defined(__cplusplus) && __cplusplus >= 201103L) || __has_extension(cxx_static_assert)
+#define _Static_assert(x, y) static_assert(x, y)
+#endif
+#endif
+#define MSG_IN(id) _Static_assert((id) > 0, "id")
+MSG_IN(1);
+int f(void) { MSG_IN(2); return 7; }
+"#;
+    std::fs::write(&src, h).unwrap();
+    let (good, wrong) = (constant(7), constant(8));
+    let srcs = std::slice::from_ref(&src);
+    let run = |image: &Image, compiler| {
+        let mut copts = cverif::c::Options::for_image(image);
+        copts.compiler = Some(compiler);
+        copts.command_line = Some(vec!["-Os".into(), "-std=gnu99".into()]);
+        let prog = cverif::c::parse_files(srcs, &copts).expect("parse C");
+        verify(&prog, image, &Options::default()).funcs.remove(0).status
+    };
+    let old = Compiler::Gcc(10, 2, 1);
+    let new = Compiler::Gcc(14, 2, 1);
+    for c in [
+        old,
+        Compiler::Gcc(13, 3, 1),
+        new,
+        Compiler::Gcc(16, 2, 1),
+        Compiler::Clang(18, 1, 8),
+    ] {
+        assert_eq!(run(&good, c), Status::Proved, "{c:?}");
+        assert!(matches!(run(&wrong, c), Status::Mismatch(_)), "{c:?}");
+    }
+    assert!(matches!(
+        check_told(&good, srcs, None).funcs[0].status,
+        Status::Unsupported(_)
+    ));
+    // Distinguish when the header supplies its own fallback, including an
+    // arbitrary feature operand which the compiler does not settle.
+    std::fs::write(
+        &src,
+        "#ifndef __has_extension\n#define __has_extension __has_feature\n#endif\n\
+         #ifndef __has_feature\n#define __has_feature(x) 0\n#endif\n\
+         #if __has_extension(c_atomic)\nint f(void){return 8;}\n#else\nint f(void){return 7;}\n#endif\n",
+    )
+    .unwrap();
+    assert_eq!(run(&good, old), Status::Proved);
+    assert!(matches!(run(&good, new), Status::Inconclusive(_)));
+    // GCC expands an object-like macro used as the operand. The name alone
+    // cannot decide a query whose operand might mean another feature.
+    std::fs::write(
+        &src,
+        "#define cxx_static_assert address_sanitizer\n\
+         #if __has_feature(cxx_static_assert)\nint f(void){return 8;}\n#else\nint f(void){return 7;}\n#endif\n",
+    )
+    .unwrap();
+    assert!(matches!(run(&good, new), Status::Inconclusive(_)));
+    let _ = std::fs::remove_file(src);
+}
+
 /// A function that uses a built-in where the compiler has it and a fallback that means
 /// something else where it does not (`#if __has_builtin(__builtin_popcount)`, a query from
 /// a macro, `__has_attribute`, `__has_extension`, a query whose value does not matter):
@@ -208,16 +278,28 @@ int known(void) { return 3; }
             continue;
         }
         for (binary, what) in [(&src, "built-in"), (&fallback, "fallback")] {
-            let r = check(&build(cc, flags, binary), &src);
+            let image = build(cc, flags, binary);
+            let pre14 = matches!(
+                cverif::c::Options::for_image(&image).target.compiler,
+                Compiler::Gcc(..=13, ..)
+            );
+            let r = check(&image, &src);
             assert_eq!(r.funcs.len(), 4, "{cc} {flags:?}\n{}", describe(&r));
+            let mut proved = 0;
             for f in &r.funcs {
+                if pre14 && f.name == "clamp" {
+                    // GCC before 14 takes the header's zero fallback for __has_extension.
+                    assert_eq!(f.status, Status::Proved, "{}", describe(&r));
+                    proved += f.size as usize;
+                    continue;
+                }
                 assert!(
                     matches!(&f.status, Status::Inconclusive(why) if why.contains("not_sure") && why.contains("__has_")),
                     "{cc} {flags:?} {what}\n{}",
                     describe(&r)
                 );
             }
-            assert_eq!(r.bin.0, 0, "{cc} {flags:?} {what}: nothing proved\n{}", describe(&r));
+            assert_eq!(r.bin.0, proved, "{cc} {flags:?} {what}\n{}", describe(&r));
         }
         let r = check(&build(cc, flags, &neither), &src);
         for f in &r.funcs {
@@ -533,7 +615,7 @@ fn answered_built_ins_are_not_given_a_meaning() {
     }
 }
 
-/// A reading the image's bytes refute: where newlib's `_Static_assert` fallback makes a call
+/// A reading the image's bytes refute: where a newlib-style `_Static_assert` fallback makes a call
 /// of `static_assert`, a function whose code the image has would call it first thing, and
 /// the image neither defines nor refers to `static_assert`: no build of that reading was
 /// linked.  The reading is not verified, and the function is proved under the others.
@@ -780,11 +862,18 @@ fn sanitizer_queries_follow_the_recorded_options() {
     );
     let r = check(&image, &address);
     let f = r.funcs.iter().find(|f| f.name == "memzero").expect("memzero");
-    assert!(
-        matches!(&f.status, Status::Inconclusive(w) if w.contains("address_sanitizer")),
-        "{}",
-        describe(&r)
-    );
+    if matches!(
+        cverif::c::Options::for_image(&image).target.compiler,
+        Compiler::Gcc(..=13, ..)
+    ) {
+        assert_eq!(f.status, Status::Proved, "{}", describe(&r));
+    } else {
+        assert!(
+            matches!(&f.status, Status::Inconclusive(w) if w.contains("address_sanitizer")),
+            "{}",
+            describe(&r)
+        );
+    }
     let _ = std::fs::remove_file(&address);
     let (s, d, named) = status(&["-mthumb", "-mcpu=cortex-m3", "-Os", "-g", "-fsanitize=address"]);
     assert!(
@@ -914,7 +1003,12 @@ fn sanitizers_gcc_lacks_are_off() {
     // Mutant: a binary that also clears the memory with memset, as the source says only
     // where the sanitizer is on.
     let on = unique("c");
-    std::fs::write(&on, text.replace("__has_feature(memory_sanitizer)", "1")).unwrap();
+    std::fs::write(
+        &on,
+        text.replace("defined(__has_feature)", "1")
+            .replace("__has_feature(memory_sanitizer)", "1"),
+    )
+    .unwrap();
     let wrong = build("arm-none-eabi-gcc", &flags, &on);
     let r = check_told(&wrong, &srcs, gcc);
     assert!(matches!(memzero(&r), Status::Mismatch(_)), "{}", describe(&r));
