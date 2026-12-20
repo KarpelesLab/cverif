@@ -581,12 +581,15 @@ impl Actual<'_> {
                 fields.push(scalar(field.ty, next_field(&mut elements))?);
             }
             format!("({})", fields.join(","))
-        } else if memory::is_str(prog, ty) {
-            "&str".into()
         } else if let Some(elem) = memory::slice_elem(prog, ty) {
             let mut c = spelling.ok_or("unknown Rust slice mutability")?;
             let prefix = if borrow(&mut c)? { "&mut " } else { "&" };
-            format!("{prefix}[{}]", scalar(elem, Some(c.group("[")?))?)
+            if memory::is_str(prog, ty) {
+                c.expect("str")?;
+                format!("{prefix}str")
+            } else {
+                format!("{prefix}[{}]", scalar(elem, Some(c.group("[")?))?)
+            }
         } else if let Some(inner) = prog.pointee(ty) {
             let mut c = spelling.ok_or("unknown Rust pointer mutability")?;
             let prefix = if memory::is_ref(prog, ty) {

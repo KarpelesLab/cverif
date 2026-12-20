@@ -705,7 +705,7 @@ lib	rust::symbols::tests::only_complete_core_panic_imports	0.0
 lib	rust::symbols::tests::only_complete_function_paths_match	0.0
 lib	rust::symbols::tests::operator_symbols_check_the_exact_trait_rhs_and_method	0.0
 lib	rust::symbols::tests::ordering_helpers_require_complete_owners_traits_and_callbacks	0.0
-lib	rust::symbols::tests::outlined_trim_helpers_require_str_or_bytes	0.0
+lib	rust::symbols::tests::outlined_ascii_helpers_require_str_or_bytes	0.0
 lib	rust::symbols::tests::owner_paths_and_backreferences	0.0
 lib	rust::symbols::tests::recognize_only_complete_closure_symbols	0.0
 lib	rust::symbols::tests::sorted_helpers_require_the_same_owner_and_trait	0.0
@@ -1853,11 +1853,13 @@ rust_src	cli_uses_the_supplied_core_tree	0.0
 rust_src	default_requires_matching_core_source_and_verified_machine_code	0.1
 rust_src	reject_missing_conditional_or_changed_definitions	0.0
 rust_strings	beginning_of_str_assumption_is_local_to_slicing	0.0
+rust_strings	in_place_ascii_preserves_non_letters_and_evaluates_the_place_once	0.0
 rust_strings	invalid_literals_and_unchecked_string_access_fail_closed	0.1
 rust_strings	optional_str_views_preserve_panics_and_none	0.1
 rust_strings	rust_literals_have_no_terminator_and_str_checks_all_bytes	0.0
 rust_strings	rustc_ascii_trim_views	2.8
 rust_strings	rustc_byte_comparisons	0.2
+rust_strings	rustc_in_place_ascii_conversion	3.4
 rust_strings	rustc_optional_str_views	0.6
 rust_strings	rustc_str_slicing_and_boundaries	0.2
 rust_strings	rustc_string_literals_and_views	0.5

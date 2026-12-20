@@ -1190,9 +1190,9 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   one-past address must fit in 32 bits. This lets the verifier check
   copies that compare the current address with the end of the array.
   Raw pointers to arrays carry neither assumption.
-- When a verified function explicitly takes a `&mut [T]` of primitive
-  elements, its byte range must be disjoint from every other explicit
-  primitive slice or `&str` argument. This assumption appears in the
+- When a verified function explicitly takes a `&mut str` or a `&mut [T]`
+  of primitive elements, its byte range must be disjoint from every
+  other explicit string or primitive slice argument. This assumption appears in the
   report. Adjacent ranges are valid. Empty views can start anywhere
   within the other range, and two shared slices may overlap. The check
   uses the parameter types as written, including optional lifetimes and
@@ -1206,7 +1206,7 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   For example, `dst: &mut u128` and `src: &u128` must be at least 16 bytes
   apart. This assumption appears in the report. Shared references can
   still overlap each other, and raw pointers supply no such guarantee.
-- Native Rust `&[T]`, `&mut [T]` and `&str` results use `r0` for the
+- Native Rust `&[T]`, `&mut [T]`, `&str` and `&mut str` results use `r0` for the
   data pointer and `r1` for the element count or string byte length,
   under both base AAPCS and AAPCS-VFP. Even an empty subslice keeps its
   original address. A returned view must fit in `isize::MAX` bytes.
@@ -1443,7 +1443,11 @@ requirements.
   the result. When every byte is whitespace, the empty result points
   to the end of the input for `trim_ascii` and `trim_ascii_start`, and
   to the beginning for `trim_ascii_end`. The usual loop bounds apply.
-  Size-optimized builds may require the code of a separate trim helper.
+  The methods `make_ascii_uppercase` and `make_ascii_lowercase` modify
+  a mutable string, byte slice, byte array, `u8` or `char` in place.
+  They leave non-ASCII values unchanged. For example, uppercasing
+  `"café"` gives `"CAFé"` and preserves the original UTF-8 length.
+  Size-optimized builds may require the code of a separate ASCII helper.
   A `match` can select string and byte string literals.
   If rustc introduces a `memcmp` call, the verifier
   needs the corresponding library contract. Slicing a string requires

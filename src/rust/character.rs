@@ -118,6 +118,13 @@ impl<'a> Parser<'_, 'a> {
             self.prog.strict_aliasing_off = true;
             receiver = load(receiver);
         }
+        if let Some(conversion) = string::ascii_conversion(name) {
+            args.done()?;
+            let EK::Load(place) = receiver.kind else {
+                return Err("expected a place for in-place ASCII conversion".into());
+            };
+            return Ok(self.ascii_update(*place, conversion));
+        }
         let mut values = vec![receiver];
         let ret = match name {
             "len_utf8" | "len_utf16" => UINT,
@@ -164,6 +171,16 @@ impl<'a> Parser<'_, 'a> {
         };
         args.done()?;
         Ok(self.builtin(format!("__builtin_rust.char.{name}"), ret, values))
+    }
+
+    /// Read and write the same place, even when finding its address has
+    /// side effects. Only ASCII letters change, for both u8 and char.
+    pub(super) fn ascii_update(&mut self, place: Expr, method: &str) -> Expr {
+        let (loc, ty) = (place.loc, place.ty);
+        let prev = expr(loc, ty, EK::Prev);
+        let value = self.builtin(format!("__builtin_rust.char.{method}"), ty, vec![prev]);
+        let update = expr(loc, ty, EK::AssignOp(Box::new(place), Box::new(value), false));
+        expr::cast(update, VOID)
     }
 }
 

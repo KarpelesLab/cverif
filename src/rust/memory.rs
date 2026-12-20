@@ -66,8 +66,8 @@ pub(super) fn slice_type(prog: &mut Program, elem: TypeId) -> TypeId {
     ty
 }
 
-/// A shared str has the slice ABI. Keep its type distinct from &[u8]:
-/// Rust indexes str on UTF-8 boundaries and does not expose mutation.
+/// A str reference has the slice ABI. Keep its type distinct from &[u8]
+/// so indexing and in-place operations retain UTF-8 boundaries.
 pub(super) fn str_type(prog: &mut Program) -> TypeId {
     if let Some(id) = prog.records.iter().position(|r| r.name.as_deref() == Some(STRING)) {
         return prog.intern(Type::Record(id as u32));
@@ -111,7 +111,7 @@ pub(super) fn input_borrow(
     }
     let elem = slice_elem(prog, ty)?;
     if is_str(prog, ty) {
-        return (!mutable && src.eat("str") && src.t.is_empty()).then_some(false);
+        return (src.eat("str") && src.t.is_empty()).then_some(mutable);
     }
     let mut slice = src.group("[").ok()?;
     let name = slice.ident().ok()?;
@@ -1207,11 +1207,14 @@ impl<'a> Parser<'_, 'a> {
             };
             return Ok(block_expr::sequence(x, expr(loc, ty, EK::Const(bits))));
         }
-        if string::ascii_trim(name)
+        if string::ascii_method(name)
             && (string::byte_view(self.prog, x.ty) || matches!(fixed(self.prog, x.ty), Some((UCHAR, _))))
         {
             args.done()?;
-            return self.trim_ascii(x, name);
+            return match string::ascii_conversion(name) {
+                Some(conversion) => self.make_ascii_case(x, conversion),
+                None => self.trim_ascii(x, name),
+            };
         }
         if matches!(
             name,

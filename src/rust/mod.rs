@@ -323,7 +323,7 @@ impl<'s> Tokens<'_, 's> {
             if self.peek().starts_with('\'') {
                 self.next()?;
             }
-            let mutable = self.eat("mut");
+            self.eat("mut");
             if let Some(ty) = atomic::atomic_type(self, prog, names, module) {
                 return Ok(memory::reference(prog, ty));
             }
@@ -331,9 +331,6 @@ impl<'s> Tokens<'_, 's> {
                 return self.dyn_type(names, module);
             }
             if self.eat("str") {
-                if mutable {
-                    return Err("mutable str reference".into());
-                }
                 return Ok(memory::str_type(prog));
             }
         } else if ptr && !self.eat("const") {

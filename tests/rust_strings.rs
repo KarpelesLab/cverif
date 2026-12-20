@@ -338,7 +338,7 @@ fn rustc_ascii_trim_views() {
         for f in &r.funcs {
             assert!(matches!(f.status, Status::Mismatch(_)), "{level} {f:?}");
         }
-        check_trim_helper(&program, &image, level);
+        check_ascii_helper(&program, &image, level, "5asciiSh10trim_ascii");
     }
 }
 
@@ -356,14 +356,14 @@ fn rustc_trim_both_unbounded() {
         for f in &r.funcs {
             assert!(matches!(f.status, Status::Mismatch(_)), "{level} {f:?}");
         }
-        check_trim_helper(&program, &image, level);
+        check_ascii_helper(&program, &image, level, "5asciiSh10trim_ascii");
     }
 }
 
-fn check_trim_helper(program: &str, image: &Image, level: &str) {
+fn check_ascii_helper(program: &str, image: &Image, level: &str, suffix: &str) {
     // If core's byte helper was outlined, replace it with bx lr.
     // Keeping its original name must not preserve the proof.
-    if let Some(helper) = image.symbols.iter().find(|s| s.name.ends_with("5asciiSh10trim_ascii")) {
+    if let Some(helper) = image.symbols.iter().find(|s| s.name.ends_with(suffix)) {
         let mut mutant = image.clone();
         let seg = mutant
             .segments
@@ -423,5 +423,52 @@ fn shrinking_views_check_every_length() {
         for f in &r.funcs {
             assert!(matches!(f.status, Status::Mismatch(_)), "{level} {f:?}");
         }
+    }
+}
+
+#[test]
+fn rustc_in_place_ascii_conversion() {
+    for level in ["s", "z", "2"] {
+        let Some((program, image)) = compare_fixture("rust_make_ascii", level, 7) else {
+            continue;
+        };
+        let wrong = program
+            .replace("make_ascii_uppercase", "LOWER")
+            .replace("make_ascii_lowercase", "make_ascii_uppercase")
+            .replace("LOWER", "make_ascii_lowercase");
+        let r = run(&wrong, &image);
+        assert_eq!(r.funcs.len(), 7);
+        for f in &r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{level} {f:?}");
+        }
+        check_ascii_helper(&program, &image, level, "5asciiSh20make_ascii_lowercase");
+    }
+}
+
+#[test]
+fn in_place_ascii_preserves_non_letters_and_evaluates_the_place_once() {
+    for body in [
+        r#"let mut a = [0u8, 0x80, 0xff, 0x5b];
+           a.make_ascii_lowercase();
+           (a[0] | (a[1] ^ 0x80) | (a[2] ^ 0xff) | (a[3] ^ 0x5b)) as usize"#,
+        r#"let mut c = '猫'; c.make_ascii_uppercase(); (c as usize) ^ 0x732b"#,
+        r#"let mut i = 0usize; let mut a = [97u8, 98];
+           a[{ i += 1; 0 }].make_ascii_uppercase();
+           (i ^ 1) | ((a[0] ^ 65) as usize) | ((a[1] ^ 98) as usize)"#,
+        r#"let mut i = 0usize; let mut a = [97u8, 98];
+           a[{ i += 1; 1 }..1].make_ascii_uppercase();
+           (i ^ 1) | ((a[0] ^ 97) as usize) | ((a[1] ^ 98) as usize)"#,
+    ] {
+        let src = format!("#[no_mangle] fn f()->usize {{ {body} }}");
+        assert_eq!(zero(&src), Status::Proved, "{body}");
+    }
+    for src in [
+        "#[no_mangle] fn f(x:&mut [u16])->usize { x.make_ascii_lowercase(); 0 }",
+        "#[no_mangle] fn f(x:&mut str)->usize { x.make_ascii_uppercase(1); 0 }",
+        "trait Other { fn make_ascii_lowercase(self); }
+         impl Other for &mut [u8; 2] { fn make_ascii_lowercase(self) {} }
+         #[no_mangle] fn f(x:&mut [u8; 2])->usize { x.make_ascii_lowercase(); 0 }",
+    ] {
+        assert!(matches!(zero(src), Status::Unsupported(_)), "{src}");
     }
 }

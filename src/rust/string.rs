@@ -77,8 +77,16 @@ pub(super) fn byte_view(prog: &Program, ty: TypeId) -> bool {
                 .is_some_and(|(elem, _)| elem == UCHAR)
 }
 
-pub(super) fn ascii_trim(name: &str) -> bool {
-    matches!(name, "trim_ascii" | "trim_ascii_start" | "trim_ascii_end")
+pub(super) fn ascii_conversion(name: &str) -> Option<&'static str> {
+    match name {
+        "make_ascii_uppercase" => Some("to_ascii_uppercase"),
+        "make_ascii_lowercase" => Some("to_ascii_lowercase"),
+        _ => None,
+    }
+}
+
+pub(super) fn ascii_method(name: &str) -> bool {
+    matches!(name, "trim_ascii" | "trim_ascii_start" | "trim_ascii_end") || ascii_conversion(name).is_some()
 }
 
 impl<'a> Parser<'_, 'a> {
@@ -125,7 +133,7 @@ impl<'a> Parser<'_, 'a> {
                 args.done()?;
                 self.as_slice_value(x)
             }
-            name if ascii_trim(name) => self.array_method(x, name, args, depth),
+            name if ascii_method(name) => self.array_method(x, name, args, depth),
             "get"
             | "len"
             | "is_empty"
@@ -140,6 +148,31 @@ impl<'a> Parser<'_, 'a> {
             | "eq_ignore_ascii_case" => self.array_method(x, name, args, depth),
             _ => Err(format!("unsupported Rust str method '{name}'")),
         }
+    }
+
+    /// ASCII case changes preserve UTF-8. Walk the original storage,
+    /// evaluating the receiver once even when the view is empty.
+    pub(super) fn make_ascii_case(&mut self, x: Expr, name: &str) -> Result<Expr> {
+        let loc = x.loc;
+        let (data, len) = self.array_parts(x)?;
+        self.prog.strict_aliasing_off = true;
+        let (save_data, data) = self.save("<ASCII data>", data);
+        let (save_len, len) = self.save("<ASCII length>", len);
+        let id = self.locals.len() as u32;
+        let (init, index) = self.save("<ASCII index>", expr(loc, UINT, EK::Const(0)));
+        let test = self.binary("<", index.clone(), len)?;
+        let addr = self.offset(loc, data, index, 1);
+        let place = expr(loc, UCHAR, EK::Deref(Box::new(addr)));
+        let stmt = |kind| Stmt { loc, kind };
+        let body = stmt(SK::Expr(self.ascii_update(place, name)));
+        let step = stmt::range_step(id, UINT, loc, false);
+        let setup = vec![
+            stmt(SK::Expr(save_data)),
+            stmt(SK::Expr(save_len)),
+            stmt(SK::Expr(init)),
+            stmt(SK::For(None, Some(test), Some(step), Box::new(body))),
+        ];
+        Ok(self.control_value(setup, expr(loc, VOID, EK::Const(0))))
     }
 
     /// Scan the same subview from the front, the back, or both, using

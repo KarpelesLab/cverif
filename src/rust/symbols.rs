@@ -155,9 +155,6 @@ impl<'s> V0<'s> {
             return Some(format!("({})", fields.join(",")));
         }
         let prefix = if self.eat("R") {
-            if self.eat("e") {
-                return Some("&str".into());
-            }
             "&"
         } else if self.eat("Q") {
             "&mut "
@@ -168,7 +165,9 @@ impl<'s> V0<'s> {
         } else {
             ""
         };
-        let ty = if prefix.starts_with('&') && self.eat("S") {
+        let ty = if prefix.starts_with('&') && self.eat("e") {
+            "str".to_owned()
+        } else if prefix.starts_with('&') && self.eat("S") {
             format!("[{}]", self.scalar(false)?)
         } else if self.eat("A") {
             let elem = self.scalar(false)?;
@@ -407,10 +406,10 @@ impl<'s> V0<'s> {
             }
             match self.namespace()?.as_str() {
                 "core::slice" if self.eat("S") => {}
-                "core::slice::ascii" if !generic && self.eat("Sh") && super::string::ascii_trim(self.ident()?) => {
+                "core::slice::ascii" if !generic && self.eat("Sh") && super::string::ascii_method(self.ident()?) => {
                     return self.end_of_core_helper();
                 }
-                "core::str" if !generic && self.eat("e") && super::string::ascii_trim(self.ident()?) => {
+                "core::str" if !generic && self.eat("e") && super::string::ascii_method(self.ident()?) => {
                     return self.end_of_core_helper();
                 }
                 _ => return None,
@@ -798,11 +797,13 @@ fn legacy_slice_helper(symbol: &str) -> bool {
     }
     if let Some(rest) = symbol.strip_prefix("_ZN4core3str21_$LT$impl$u20$str$GT$") {
         return ident(rest, false).is_some_and(|(name, suffix)| {
-            (matches!(name, "strip_prefix" | "strip_suffix") || super::string::ascii_trim(name)) && legacy_hash(suffix)
+            (matches!(name, "strip_prefix" | "strip_suffix") || super::string::ascii_method(name))
+                && legacy_hash(suffix)
         });
     }
     if let Some(rest) = symbol.strip_prefix("_ZN4core5slice5ascii30_$LT$impl$u20$$u5b$u8$u5d$$GT$") {
-        return ident(rest, false).is_some_and(|(name, suffix)| super::string::ascii_trim(name) && legacy_hash(suffix));
+        return ident(rest, false)
+            .is_some_and(|(name, suffix)| super::string::ascii_method(name) && legacy_hash(suffix));
     }
     if let Some(suffix) = symbol.strip_prefix("_ZN4core3ptr25swap_nonoverlapping_bytes26swap_nonoverlapping_chunks") {
         return legacy_hash(suffix);
@@ -1328,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    fn outlined_trim_helpers_require_str_or_bytes() {
+    fn outlined_ascii_helpers_require_str_or_bytes() {
         let bytes = "_RNvMNtNtCs77lLW6x7EPN_4core5slice5asciiSh10trim_ascii";
         let string = "_RNvMNtCs77lLW6x7EPN_4core3stre10trim_ascii";
         let old_bytes = "_ZN4core5slice5ascii30_$LT$impl$u20$$u5b$u8$u5d$$GT$10trim_ascii17hdb91708b328e3a00E";
@@ -1338,6 +1339,12 @@ mod tests {
             assert!(runtime_helper(&name.replace("10trim_ascii", "16trim_ascii_start")));
             assert!(runtime_helper(&name.replace("10trim_ascii", "14trim_ascii_end")));
             assert!(!runtime_helper(&name.replace("4core", "4user")));
+            for method in ["20make_ascii_lowercase", "20make_ascii_uppercase"] {
+                let helper = name.replace("10trim_ascii", method);
+                assert!(runtime_helper(&helper));
+                assert!(!runtime_helper(&helper.replace("4core", "4user")));
+                assert!(!runtime_helper(&helper.replace("make_ascii", "make_other")));
+            }
             assert!(!runtime_helper(&name.replace("trim_ascii", "trim_other")));
             assert!(!runtime_helper(&format!("{name}.llvm")));
         }
@@ -1713,6 +1720,7 @@ mod tests {
             ("RSi", "&[isize]"),
             ("QSh", "&mut [u8]"),
             ("Re", "&str"),
+            ("Qe", "&mut str"),
             ("Pj", "*const usize"),
             ("Om", "*mut u32"),
             ("RINtB2_6BuffertKj4_E", "&Buffer<u16,4usize>"),

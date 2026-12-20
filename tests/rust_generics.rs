@@ -185,10 +185,11 @@ fn compound_arguments_survive_nested_calls_and_reject_unknown_mutability() {
         #[no_mangle] pub fn g(x:*const u32)->*const u32 { forward::<*const u32>(x) }
         #[no_mangle] pub fn h(x:(u32,Index))->(u32,Index) { forward::<(u32,Index)>(x) }
         #[no_mangle] pub fn i(x:&str)->&str { forward(x) }
+        #[no_mangle] pub fn j(x:&mut str)->&mut str { forward(x) }
     "#;
     let p = cverif::rust::parse_text("app.rs", src).unwrap();
     for name in ["forward", "id"] {
-        for ty in ["&[usize;3]", "*const u32", "(u32,usize)", "&str"] {
+        for ty in ["&[usize;3]", "*const u32", "(u32,usize)", "&str", "&mut str"] {
             let path = format!("app::{name}::<{ty}>");
             assert!(
                 p.funcs.iter().any(|f| *f.name == path && f.unsupported.is_none()),
