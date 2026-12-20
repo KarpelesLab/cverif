@@ -698,6 +698,7 @@ lib	rust::symbols::tests::operator_symbols_check_the_exact_trait_rhs_and_method	
 lib	rust::symbols::tests::ordering_helpers_require_complete_owners_traits_and_callbacks	0.0
 lib	rust::symbols::tests::owner_paths_and_backreferences	0.0
 lib	rust::symbols::tests::recognize_only_complete_closure_symbols	0.0
+lib	rust::symbols::tests::sorted_helpers_require_the_same_owner_and_trait	0.0
 lib	rust::wide::arithmetic::division::tests::quotient_remainder_and_overflow_match_rust	0.0
 lib	rust::wide::arithmetic::division::tests::symbolic_division_matches_native_values	0.1
 lib	rust::wide::arithmetic::tests::arithmetic_matches_rust_at_limb_and_sign_boundaries	0.0
@@ -1593,6 +1594,9 @@ rust_memory	slice_returns_check_both_registers_even_for_empty_views	0.1
 rust_memory	slice_returns_reject_expired_storage_and_invalid_byte_lengths	0.0
 rust_memory	slice_writes_require_all_bounds	0.0
 rust_memory	slices_keep_the_length_as_a_second_input	0.0
+rust_memory	sorted_helper_requires_its_actual_instructions	0.0
+rust_memory	sorted_slice_comparisons_borrow_the_actual_elements	0.0
+rust_memory	sortedness_skips_missing_pairs_and_stops_at_the_first_inversion	0.0
 rust_memory	split_point_can_equal_the_length	0.0
 rust_memory	standard_trait_paths_must_be_unshadowed	0.1
 rust_memory	static_initializers_and_persistent_storage	0.3
@@ -1624,6 +1628,7 @@ rust_memory	thumb_raw_numeric_arrays_and_borrowed_temporaries	0.4
 rust_memory	thumb_references_and_arrays	2.4
 rust_memory	thumb_slice_conversions	0.5
 rust_memory	thumb_slice_range_lookup	0.5
+rust_memory	thumb_sorted_slices_and_iterators	1.5
 rust_memory	thumb_tuple_pattern_borrows	0.3
 rust_memory	thumb_wide_views_and_string_boundaries	0.4
 rust_memory	thumb_zipped_copies_compare_the_shorter_length_and_byte_order	16.4

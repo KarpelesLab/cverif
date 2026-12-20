@@ -85,6 +85,8 @@ enum Item {
     Value,
     Range(TypeId),
     Reference,
+    // A slice method passes the element's actual address to its callback.
+    SliceElement,
     Slice(groups::Kind, Expr),
 }
 
@@ -140,7 +142,7 @@ impl<'a> Collection<'a> {
             return kind.view(parser, self.source.clone(), index, width.clone());
         }
         let item = parser.index(self.source.clone(), index)?;
-        if matches!(self.item, Item::Reference) && !by_ref {
+        if matches!(self.item, Item::Reference | Item::SliceElement) && !by_ref {
             parser.borrow(item)
         } else {
             Ok(item)

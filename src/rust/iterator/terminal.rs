@@ -17,6 +17,10 @@ fn lookup_pair(prog: &Program, ty: TypeId) -> bool {
     types::is_tuple(prog, ty) && fields.len() == 2 && fields.iter().all(|field| prog.is_scalar(field.ty))
 }
 
+fn sorted_method(name: &str) -> bool {
+    matches!(name, "is_sorted" | "is_sorted_by" | "is_sorted_by_key")
+}
+
 impl<'a> Parser<'_, 'a> {
     pub(in crate::rust) fn iterator_method(&self, ty: TypeId, c: Cursor<'a>) -> bool {
         let [dot, name, open, ..] = c.t else {
@@ -26,12 +30,23 @@ impl<'a> Parser<'_, 'a> {
             && open.text == "("
             && ((name.text == "bytes" && memory::is_str(self.prog, ty))
                 || ((matches!(name.text, "iter" | "iter_mut" | "into_iter")
+                    || sorted_method(name.text)
                     || groups::Kind::parse(name.text).is_some())
                     && self.is_array(ty)))
     }
 
     pub(in crate::rust) fn iterator_terminal(&mut self, value: Expr, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         self.reduce(c, depth, |parser, suffix, setup| {
+            if suffix.t.get(1).is_some_and(|name| sorted_method(name.text)) {
+                let value = if memory::fixed(parser.prog, value.ty).is_some() {
+                    parser.borrow(value)?
+                } else {
+                    value
+                };
+                let source = parser.iter_binding(setup, "<slice>", value);
+                let (_, hi) = parser.array_parts(source.clone())?;
+                return Ok((source, Item::SliceElement, hi, suffix));
+            }
             parser.array_receiver(value, suffix, setup)
         })
     }
@@ -232,6 +247,54 @@ impl<'a> Parser<'_, 'a> {
         Ok((SK::Block(body), self.wrap_option(best, found)?))
     }
 
+    /// The first item seeds the pair. A failed comparison stops all
+    /// further pulls, including any earlier map, filter or key callback.
+    fn sorted(
+        &mut self,
+        compare: Option<closure::Callback<'a>>,
+        slice: bool,
+        item: Expr,
+        setup: &mut Vec<Stmt>,
+        depth: usize,
+    ) -> Result<(SK, Expr)> {
+        let loc = item.loc;
+        let ty = item.ty;
+        if self.prog.types.get(ty as usize).is_none() || !(self.prog.is_arith(ty) || memory::is_ref(self.prog, ty)) {
+            return Err("expected scalar items or references for Rust sortedness".into());
+        }
+        let stmt = |kind| Stmt { loc, kind };
+        let flag = |b| expr(loc, BOOL, EK::Const(u64::from(b)));
+        let sorted = self.iter_binding(setup, "<sorted>", flag(true));
+        let seen = self.iter_binding(setup, "<has previous>", flag(false));
+        let empty = self.absent_payload(loc, ty);
+        let prev = self.iter_binding(setup, "<previous>", empty);
+        let mut body = Vec::new();
+        let curr = self.iter_binding(&mut body, "<current>", item);
+        let ordered = if let Some(call) = compare {
+            // slice::is_sorted_by takes &T directly. Iterator::is_sorted_by
+            // borrows each item, so a slice iterator instead passes &&T.
+            let args = if slice {
+                vec![prev.clone(), curr.clone()]
+            } else {
+                vec![self.item_reference(&prev), self.item_reference(&curr)]
+            };
+            let test = self.invoke(call, args, depth)?;
+            self.resolve(test, BOOL)?
+        } else {
+            self.binary("<=", prev.clone(), curr.clone())?
+        };
+        let fails = Self::boolean(loc, EK::LogNot(Box::new(ordered)));
+        let stop = self.binary("&&", seen.clone(), fails)?;
+        let exit = stmt(SK::Block(vec![
+            stmt(SK::Expr(assign(&sorted, flag(false)))),
+            stmt(SK::Break),
+        ]));
+        body.push(stmt(SK::If(stop, Box::new(exit), None)));
+        body.push(stmt(SK::Expr(assign(&prev, curr))));
+        body.push(stmt(SK::Expr(assign(&seen, flag(true)))));
+        Ok((SK::Block(body), sorted))
+    }
+
     fn consume(
         &mut self,
         mut iter: Collection<'a>,
@@ -276,6 +339,11 @@ impl<'a> Parser<'_, 'a> {
         // Materialize a pair inside the loop only when user code might
         // run for skipped or rejected items.
         iter.materialize_pair();
+        if name == "is_sorted_by_key" {
+            // Each key is computed once, even for a singleton.
+            iter.stages.push(transform::Transform::Map(self.callback(args, setup)?));
+            args.t = &[];
+        }
         if matches!(name, "find" | "rfind" | "find_map") {
             let call = self.callback(args, setup)?;
             iter.stages.push(if name == "find_map" {
@@ -302,6 +370,15 @@ impl<'a> Parser<'_, 'a> {
         };
         let item = self.apply_transforms(stages, pos, item, &mut iteration)?;
         let (body, result) = match name {
+            "is_sorted" | "is_sorted_by" | "is_sorted_by_key" => {
+                let compare = if name == "is_sorted_by" {
+                    Some(self.callback(args, setup)?)
+                } else {
+                    args.done()?;
+                    None
+                };
+                self.sorted(compare, matches!(iter.item, Item::SliceElement), item, setup, depth)?
+            }
             "next" | "next_back" | "nth" | "nth_back" | "last" | "find" | "find_map" | "rfind" | "min" | "max"
             | "min_by" | "max_by" | "min_by_key" | "max_by_key" | "reduce" => {
                 self.select_item(name, args, item, setup, depth)?

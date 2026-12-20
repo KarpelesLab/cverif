@@ -445,6 +445,56 @@ impl<'s> V0<'s> {
         self.end_of_core_helper()
     }
 
+    // A size-optimized is_sorted_by_key can leave is_sorted_by on a
+    // mapped slice iterator out of line. Its comparator is the closure
+    // in is_sorted on exactly the same Map and Iterator trait.
+    fn mapped_sorted(mut self) -> Option<()> {
+        if !self.eat("INvY") {
+            return None;
+        }
+        let owner = self.size - self.rest.len();
+        if !self.eat("I")
+            || self.namespace()? != "core::iter::adapters::map::Map"
+            || !self.eat("I")
+            || !matches!(
+                self.namespace()?.as_str(),
+                "core::slice::iter::Iter" | "core::slice::iter::IterMut"
+            )
+        {
+            return None;
+        }
+        self.scalar(false)?;
+        if !self.eat("ENCNv") {
+            return None;
+        }
+        // The user's key closure introduces a separate crate root. Keep
+        // its path distinct from the core namespaces used by the trait.
+        let mut caller = Self::new(self.rest);
+        caller.namespace()?;
+        caller.ident()?;
+        // In the prefix encoding the crate root follows all enclosing Nt tags.
+        let root = self.size - self.rest.len() + *caller.paths.keys().max()?;
+        self.rest = caller.rest;
+        if self.eat("s") {
+            self.number()?;
+        }
+        if !self.eat("0E") {
+            return None;
+        }
+        let interface = self.size - self.rest.len();
+        (self.namespace()? == "core::iter::traits::iterator::Iterator"
+            && self.ident()? == "is_sorted_by"
+            && self.eat("NCNvYB")
+            && self.number()? == owner
+            && self.eat("B")
+            && self.number()? == interface
+            && self.ident()? == "is_sorted"
+            && self.eat("0EB")
+            && self.number()? == root
+            && self.rest.is_empty())
+        .then_some(())
+    }
+
     // A build of core can leave these scalar operations out of line.
     // Require the complete inherent impl, owner, argument and method.
     fn nonzero_helper(mut self) -> Option<()> {
@@ -826,6 +876,7 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
         symbol,
         "__aeabi_uread4" | "__aeabi_uread8" | "__aeabi_uwrite4" | "__aeabi_uwrite8"
     ) || legacy_slice_helper(symbol)
+        || symbol.strip_prefix("_ZN4core4iter6traits8iterator8Iterator12is_sorted_by").is_some_and(legacy_hash)
         // A local Arm memmove wrapper can tail-call this implementation.
         // Execute its bytes for short copies with concrete lengths.
         || (symbol.contains("17compiler_builtins")
@@ -839,6 +890,7 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
                 || V0::new(s).variant_helper().is_some()
                 || V0::new(s).align_offset_helper().is_some()
                 || V0::new(s).ordering_helper().is_some()
+                || V0::new(s).mapped_sorted().is_some()
         })
 }
 
@@ -1364,6 +1416,33 @@ mod tests {
             format!("{name}.llvm"),
         ] {
             assert!(!follow_code(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn sorted_helpers_require_the_same_owner_and_trait() {
+        let name = concat!(
+            "_RINvYINtNtNtNtCs77lLW6x7EPN_4core4iter8adapters3map3MapINtNtNtBc_5slice4iter4ItermE",
+            "NCNvCsbFmaYd8lJJQ_11rust_sorted10count_keys0ENtNtNtBa_6traits8iterator8Iterator",
+            "12is_sorted_byNCNvYB3_B22_9is_sorted0EB1n_"
+        );
+        let legacy = "_ZN4core4iter6traits8iterator8Iterator12is_sorted_by17hca885e82ff66a107E";
+        for symbol in [name, legacy] {
+            assert!(runtime_helper(symbol));
+            assert!(!runtime_helper(&symbol.replace("4core", "4user")));
+            assert!(!runtime_helper(&symbol.replace("8Iterator", "8NotATrait")));
+            assert!(!runtime_helper(&symbol.replace("is_sorted_by", "is_sorted_in")));
+            assert!(!runtime_helper(&format!("{symbol}.llvm")));
+        }
+        for wrong in [
+            name.replace("B3_", "B4_"),
+            name.replace("B22_", "B23_"),
+            name.replace("B1n_", "B1o_"),
+            name.replace("3Map", "3Zip"),
+            name.replace("4Iter", "4Walk"),
+            name.replace("9is_sorted", "9unrelated"),
+        ] {
+            assert!(!runtime_helper(&wrong), "{wrong}");
         }
     }
 

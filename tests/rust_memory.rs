@@ -2187,6 +2187,81 @@ fn iterator_comparators_see_the_previous_winner_and_skip_the_seed() {
 }
 
 #[test]
+fn thumb_sorted_slices_and_iterators() {
+    thumb_mutants(
+        "rust_sorted.rs",
+        &[
+            ("ascending", "a.is_sorted()", "a.iter().rev().is_sorted()"),
+            ("strict", "x < y", "x <= y"),
+            ("reverse_keys", "x & 7", "x & 3"),
+            ("until_inversion", "x >= y", "x > y"),
+            ("filtered", "x != 17", "x != 18"),
+            ("count_keys", "calls += 1", "calls += 2"),
+        ],
+    );
+}
+
+#[test]
+fn sortedness_skips_missing_pairs_and_stops_at_the_first_inversion() {
+    let src = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut keys = 0u32;
+            let mut visits = 0u32;
+            let ok = [3u32, 3, 1, 9].iter().inspect(|_| { visits += 1; })
+                .is_sorted_by_key(|&x| { keys += 1; x });
+            visits * 10 + keys + ok as u32
+        }
+    "#;
+    let check = |src: &str, n| assert_eq!(raw(src, &[n, 0x20, 0x70, 0x47]), Status::Proved, "{src}");
+    check(src, 33);
+    check(&src.replace(".inspect", ".take(0).inspect"), 1);
+    check(&src.replace(".inspect", ".take(1).inspect"), 12);
+    let compare = src.replace(
+        "is_sorted_by_key(|&x| { keys += 1; x }",
+        "is_sorted_by(|&&x, &&y| { keys += 1; x <= y }",
+    );
+    check(&compare, 32);
+    check(&compare.replace(".inspect", ".take(1).inspect"), 11);
+    check(&compare.replace("x <= y", "x < y"), 21);
+    for invalid in [
+        compare.replace("x <= y", "x.cmp(&y)"),
+        compare.replace("x <= y", "x / (y - y) == 1"),
+        format!("trait Shadow {{ fn is_sorted_by_key(self); }} {src}"),
+    ] {
+        let result = raw(&invalid, &[33, 0x20, 0x70, 0x47]);
+        assert!(matches!(result, Status::Unsupported(_)), "{invalid} {result:?}");
+    }
+}
+
+#[test]
+fn sorted_helper_requires_its_actual_instructions() {
+    let src = "#[no_mangle] fn f()->bool { [3u32, 4].iter().is_sorted_by_key(|&x| x) }";
+    let prog = cverif::rust::parse_text("input.rs", src).unwrap();
+    let name = "_ZN4core4iter6traits8iterator8Iterator12is_sorted_by17hca885e82ff66a107E";
+    let names = format!("1000 8 T f\n1008 4 T {name}\n");
+    // push {r4,lr}; bl 0x1008; pop {r4,pc}; movs r0,#n; bx lr
+    let check = |n| {
+        let code = [0x10, 0xb5, 0, 0xf0, 1, 0xf8, 0x10, 0xbd, n, 0x20, 0x70, 0x47];
+        let image = Image::from_raw(&code, 0x1000, &names).unwrap();
+        verify(&prog, &image, &Options::default()).funcs.remove(0).status
+    };
+    assert_eq!(check(1), Status::Proved);
+    assert!(matches!(check(0), Status::Mismatch(_)));
+}
+
+#[test]
+fn sorted_slice_comparisons_borrow_the_actual_elements() {
+    let src = r#"
+        #[no_mangle] fn f(a: &[u32; 2])->u32 {
+            a.is_sorted_by(|x,y| core::ptr::eq(x,&a[0]) && core::ptr::eq(y,&a[1])) as u32
+        }
+    "#;
+    let one = &[1, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, one), Status::Proved);
+    assert!(matches!(raw(&src.replace("&a[0]", "&a[1]"), one), Status::Mismatch(_)));
+}
+
+#[test]
 fn thumb_fallible_iterator_consumers() {
     thumb_mutants(
         "rust_iterator_try.rs",

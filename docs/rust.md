@@ -1600,6 +1600,15 @@ requirements.
   result explicitly, as in `|n, &x| -> Result<u32, ()> { Ok(n ^ x) }`.
   Some optimizations leave out-of-line iterator helpers in the binary.
   A helper call without a matching implementation can prevent a proof.
+- Arrays, slices and iterators support `is_sorted`, `is_sorted_by` and
+  `is_sorted_by_key` for scalar items or references. Empty and single-item
+  inputs are sorted. A key closure runs once per visited item. A comparison
+  closure tests adjacent items in traversal order and stops the scan on
+  the first `false`. For a slice `a: &[u32]`, `a.is_sorted_by(|x, y| x < y)`
+  passes the actual element addresses. Using `a.iter().is_sorted_by`
+  instead gives the closure two `&&u32` arguments. When a size-optimized
+  build keeps a separate `Iterator::is_sorted_by` helper for a mapped
+  slice iterator, cverif needs the helper's machine code.
 - Before entering a loop or reducing a sequence of single items, a chain
   can apply `map`, `filter`, `filter_map` and `inspect` with local
   closures. A rejected item skips all following callbacks. For example,
