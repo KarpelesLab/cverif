@@ -1621,21 +1621,22 @@ fn memory_contract_fallback_honors_deadline() {
 /// the contract, even when the caller copies only a short block.
 #[test]
 fn unrolled_copy_with_a_private_scratch_word() {
-    check_stack_copy("SPILL");
+    check_stack_copy("SPILL", 2);
 }
 
 /// A word read ahead and carried on the stack must agree with the
-/// source both on the first arrival and on every back edge.
+/// source both on the first arrival and on every back edge. The
+/// copy must still handle every trailing byte.
 #[test]
 fn unrolled_copy_with_a_word_loaded_ahead() {
-    check_stack_copy("AHEAD");
+    check_stack_copy("AHEAD", 3);
 }
 
-fn check_stack_copy(kind: &str) {
+fn check_stack_copy(kind: &str, mutants: u32) {
     let mut opts = Options::default();
     let helper = "__aeabi_memcpy4";
     opts.only = [helper, "copy_key"].map(String::from).into();
-    for variant in 0..=2 {
+    for variant in 0..=mutants {
         let mode = format!("-D{kind}={variant}");
         let Some(elf) = link_plain(
             "scratch",

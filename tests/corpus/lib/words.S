@@ -41,7 +41,7 @@ __aeabi_memclr4:
 __aeabi_memcpy4:
 #ifdef AHEAD
 	/* Keep the next source word across iterations, as on Thumbv6-M.
-	 * The mutants corrupt the first arrival and the back edge. */
+	 * The mutants corrupt the first arrival, back edge or tail. */
 	cmp	r2, #8
 	blo	6f
 	sub	sp, #4
@@ -67,6 +67,10 @@ __aeabi_memcpy4:
 	str	r3, [sp]
 	b	5b
 8:	add	sp, #4
+#if AHEAD == 3
+	cmp	r2, #1
+	beq	3f		/* Drop a one-byte tail after the word loop. */
+#endif
 6:
 #elif defined(SPILL)
 	/* Like the Rust 1.95 unrolled copy, the two paths to this loop

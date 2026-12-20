@@ -1868,27 +1868,65 @@ impl<'a> Q<'a> {
                 let km = self.k32(m);
                 let inside = self.ctx.tm.ult(d, km);
                 a.push(self.ctx.tm.not(inside));
-                if let Contract::Copy { n, .. } = self.contract {
-                    // Does the run finish the copy? If proved, exclude
-                    // it in the same terms as the previous range and
-                    // the final byte. Even if p + m wraps, the resulting
-                    // disjunction holds (the two cases then overlap).
-                    let end = self.ctx.tm.add_const(p, m);
-                    let len = self.regs0[n];
-                    let last = self.ctx.tm.eq(end, len);
-                    if self.prove(assumptions, last) {
-                        let one = self.k32(1);
-                        let nonempty = self.ctx.tm.ule(one, p);
-                        let room = self.ctx.tm.sub(p, one);
-                        let low = self.ctx.tm.ule(var, room);
-                        let before = self.ctx.tm.and(nonempty, low);
-                        let after = self.ctx.tm.ule(len, var);
-                        a.push(self.ctx.tm.or(before, after));
-                    }
+                if let Some(bound) = self.copy_run_bound(assumptions, &a, var, points, p, m) {
+                    a.push(bound);
                 }
             }
         }
         self.prove(&a, goal)
+    }
+
+    /// In the case outside every store (`outside`), is the byte at
+    /// `var` either before this run or beyond the copy? Express the
+    /// result as the very guards of the old range and the final byte.
+    fn copy_run_bound(&mut self, assumptions: &[T], outside: &[T], var: T, points: &[T], p: T, m: u64) -> Option<T> {
+        let Contract::Copy { d, n, .. } = self.contract else {
+            return None;
+        };
+        let end = self.ctx.tm.add_const(p, m);
+        let len = self.regs0[n];
+        let base = self.regs0[d];
+        let cursor = self.ctx.tm.add(base, end);
+        let past = self.ctx.tm.ule(len, var);
+        // A word copy can have a separate tail of up to three bytes
+        // whose addresses use a rounded pointer. Try each as a boundary
+        // if the run does not itself reach the end of the copy.
+        let mut limits = vec![len];
+        if m >= 4 && points.len() as u64 <= m + 3 {
+            for &t in points {
+                if self.ctx.tm.const_diff(t, p).is_none_or(|x| x >= m) {
+                    limits.push(t);
+                }
+            }
+        }
+        for limit in limits {
+            // base <= base + limit <= base + end rules out wrap of
+            // both sums and establishes limit <= end. Compare the
+            // pointers here, as the machine code does.
+            let at = self.ctx.tm.add(base, limit);
+            let no_wrap = self.ctx.tm.ule(base, at);
+            let reached = self.ctx.tm.ule(at, cursor);
+            let covers = self.ctx.tm.and(no_wrap, reached);
+            if !self.prove(assumptions, covers) {
+                continue;
+            }
+            if limit != len {
+                let below = self.ctx.tm.ult(var, limit);
+                let tail_excluded = self.ctx.tm.or(below, past);
+                if !self.prove(outside, tail_excluded) {
+                    continue;
+                }
+            }
+            // Thus var < len implies var < limit <= end. Outside
+            // [p, p+m) this implies var < p, even if p+m wraps.
+            let one = self.k32(1);
+            let nonempty = self.ctx.tm.ule(one, p);
+            let room = self.ctx.tm.sub(p, one);
+            let low = self.ctx.tm.ule(var, room);
+            let before = self.ctx.tm.and(nonempty, low);
+            return Some(self.ctx.tm.or(before, past));
+        }
+        None
     }
 
     /// The bytes the stores of the world logs of `mems` write (havocked ranges apart): the
