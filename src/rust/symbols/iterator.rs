@@ -14,26 +14,67 @@ pub(super) fn legacy(symbol: &str) -> bool {
     if !super::legacy_hash(&rest[path.len()..]) {
         return false;
     }
-    // Match the encoded lengths as well as the names. Only Copied's
-    // next is needed here. The other adapters supply folds.
-    if let Some((owner, method)) = path.split_once("$u20$as$u20$core..iter..traits..iterator..Iterator$GT$") {
-        return match owner {
-            "91_$LT$core..slice..iter..Iter$LT$T$GT$" => method == "12is_sorted_by",
-            "104_$LT$core..iter..adapters..copied..Copied$LT$I$GT$" => {
-                matches!(method, "4next" | "4fold" | "8try_fold")
+    if let Some((owner, interface, method)) = implementation(path) {
+        const ITER: &str = "core..slice..iter..Iter$LT$T$GT$";
+        const COPIED: &str = "core..iter..adapters..copied..Copied$LT$I$GT$";
+        const MAP: &str = "core..iter..adapters..map..Map$LT$I$C$F$GT$";
+        const REV: &str = "core..iter..adapters..rev..Rev$LT$I$GT$";
+        const SKIP: &str = "core..iter..adapters..skip..Skip$LT$I$GT$";
+        const ZIP: &str = "core..iter..adapters..zip..Zip$LT$A$C$B$GT$";
+        return match interface {
+            "core..iter..traits..iterator..Iterator" => matches!(
+                (owner, method),
+                (ITER, "12is_sorted_by")
+                    | (COPIED | MAP | REV, "4fold" | "8try_fold")
+                    | (COPIED | ZIP, "4next")
+                    | (COPIED, "3nth" | "9size_hint")
+                    | (COPIED | SKIP, "24__iterator_get_unchecked")
+            ),
+            "core..iter..traits..double_ended..DoubleEndedIterator" => matches!(
+                (owner, method),
+                (COPIED, "5rfold") | (COPIED | MAP | SKIP, "9next_back") | (COPIED | MAP | SKIP | REV, "9try_rfold")
+            ),
+            "core..iter..traits..exact_size..ExactSizeIterator" => {
+                matches!(owner, COPIED | MAP | REV) && method == "3len"
             }
-            "102_$LT$core..iter..adapters..map..Map$LT$I$C$F$GT$"
-            | "98_$LT$core..iter..adapters..rev..Rev$LT$I$GT$" => matches!(method, "4fold" | "8try_fold"),
+            "core..iter..adapters..zip..ZipImpl$LT$A$C$B$GT$" => owner == ZIP && method == "3new",
+            "core..iter..traits..iterator..Iterator..advance_by..SpecAdvanceBy" => {
+                owner == "I" && method == "15spec_advance_by"
+            }
+            "core..iter..traits..accum..Sum" | "core..iter..traits..accum..Sum$LT$$RF$u32$GT$" => {
+                owner == "u32" && method == "3sum"
+            }
+            "core..iter..traits..accum..Product" => owner == "u32" && method == "7product",
             _ => false,
         };
     }
     matches!(
         path,
         "4core4iter6traits8iterator8Iterator12is_sorted_by"
+            | "4core4iter6traits8iterator8Iterator3sum"
+            | "4core4iter6traits8iterator8Iterator7product"
+            | "4core4iter8adapters3zip16Zip$LT$A$C$B$GT$9super_nth"
+            | "4core4iter8adapters3zip27TrustedRandomAccessNoCoerce4size"
             | "4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$12is_sorted_by"
             | "4core3ops8function5impls79_$LT$impl$u20$core..ops..function..FnMut$LT$A$GT$$u20$for$u20$$RF$mut$u20$F$GT$8call_mut"
             | "4core3ops8function5impls80_$LT$impl$u20$core..ops..function..FnOnce$LT$A$GT$$u20$for$u20$$RF$mut$u20$F$GT$9call_once"
     )
+}
+
+// One length-prefixed <Owner as Trait> component, followed by the
+// entire encoded method. Both the owner and trait can contain generics.
+fn implementation(path: &str) -> Option<(&str, &str, &str)> {
+    let digits = path.bytes().take_while(u8::is_ascii_digit).count();
+    if path.starts_with('0') {
+        return None;
+    }
+    let len = path[..digits].parse::<usize>().ok()?;
+    let (component, method) = path[digits..].split_at_checked(len)?;
+    let (owner, interface) = component
+        .strip_prefix("_$LT$")?
+        .strip_suffix("$GT$")?
+        .split_once("$u20$as$u20$")?;
+    Some((owner, interface, method))
 }
 
 #[cfg(test)]
@@ -44,6 +85,78 @@ mod tests {
         format!("_ZN{owner}{}{method}17ha1abaa35a76a92aeE", method.len())
     }
 
+    fn method(ty: &str, interface: &str, method: &str) -> String {
+        let owner = format!("_$LT${ty}$u20$as$u20${interface}$GT$");
+        symbol(&format!("{}{owner}", owner.len()), method)
+    }
+
+    #[test]
+    fn legacy_accumulators_require_the_exact_item_and_operation() {
+        let sum = "core..iter..traits..accum..Sum";
+        let by_ref = "core..iter..traits..accum..Sum$LT$$RF$u32$GT$";
+        let product = "core..iter..traits..accum..Product";
+        for (interface, op) in [(sum, "sum"), (by_ref, "sum"), (product, "product")] {
+            let name = method("u32", interface, op);
+            assert!(runtime_helper(&name), "{name}");
+            assert!(runtime_helper(&symbol("4core4iter6traits8iterator8Iterator", op)));
+            assert!(!runtime_helper(&name.replace("accum", "other")));
+            assert!(!runtime_helper(&method("App", interface, op)));
+            assert!(!runtime_helper(&method(
+                "u32",
+                interface,
+                if op == "sum" { "product" } else { "sum" }
+            )));
+        }
+        assert!(!runtime_helper(&method("u32", &by_ref.replace("u32", "u16"), "sum")));
+    }
+
+    #[test]
+    fn legacy_reverse_and_zip_helpers_require_complete_paths() {
+        let copied = "core..iter..adapters..copied..Copied$LT$I$GT$";
+        let rev = "core..iter..adapters..rev..Rev$LT$I$GT$";
+        let skip = "core..iter..adapters..skip..Skip$LT$I$GT$";
+        let map = "core..iter..adapters..map..Map$LT$I$C$F$GT$";
+        let zip = "core..iter..adapters..zip..Zip$LT$A$C$B$GT$";
+        let forward = "core..iter..traits..iterator..Iterator";
+        let reverse = "core..iter..traits..double_ended..DoubleEndedIterator";
+        let size = "core..iter..traits..exact_size..ExactSizeIterator";
+        let zip_impl = "core..iter..adapters..zip..ZipImpl$LT$A$C$B$GT$";
+        let advance = "core..iter..traits..iterator..Iterator..advance_by..SpecAdvanceBy";
+        for (ty, interface, op) in [
+            (copied, forward, "nth"),
+            (copied, forward, "size_hint"),
+            (copied, forward, "__iterator_get_unchecked"),
+            (skip, forward, "__iterator_get_unchecked"),
+            (zip, forward, "next"),
+            (copied, reverse, "rfold"),
+            (map, reverse, "next_back"),
+            (rev, reverse, "try_rfold"),
+            (skip, reverse, "try_rfold"),
+            (map, size, "len"),
+            (zip, zip_impl, "new"),
+            ("I", advance, "spec_advance_by"),
+        ] {
+            let name = method(ty, interface, op);
+            assert!(runtime_helper(&name), "{name}");
+            assert!(!runtime_helper(&method("other", interface, op)));
+            assert!(!runtime_helper(&method(ty, &interface.replace("core", "user"), op)));
+            assert!(!runtime_helper(&method(ty, interface, "other")));
+            assert!(!runtime_helper(&name.replacen("$GT$", "$LT$", 1)));
+        }
+        assert!(!runtime_helper(&method(copied, forward, "rfold")));
+        assert!(!runtime_helper(&method(copied, reverse, "fold")));
+        assert!(!runtime_helper(&method(zip, size, "len")));
+        assert!(!runtime_helper(&method(map, zip_impl, "new")));
+        for (owner, op) in [
+            ("4core4iter8adapters3zip16Zip$LT$A$C$B$GT$", "super_nth"),
+            ("4core4iter8adapters3zip27TrustedRandomAccessNoCoerce", "size"),
+        ] {
+            assert!(runtime_helper(&symbol(owner, op)));
+            assert!(!runtime_helper(&symbol(&owner.replace("3zip", "3map"), op)));
+            assert!(!runtime_helper(&symbol(owner, "next")));
+        }
+    }
+
     #[test]
     fn legacy_iterator_owners_constrain_the_method() {
         let iter = "core..slice..iter..Iter$LT$T$GT$";
@@ -51,11 +164,9 @@ mod tests {
         let rev = "core..iter..adapters..rev..Rev$LT$I$GT$";
         let copied = "core..iter..adapters..copied..Copied$LT$I$GT$";
         for ty in [iter, map, rev, copied] {
-            let owner = format!("_$LT${ty}$u20$as$u20$core..iter..traits..iterator..Iterator$GT$");
-            let owner = format!("{}{owner}", owner.len());
-            for method in ["fold", "try_fold", "next", "is_sorted_by", "last"] {
-                let name = symbol(&owner, method);
-                let expected = match method {
+            for op in ["fold", "try_fold", "next", "is_sorted_by", "last"] {
+                let name = method(ty, "core..iter..traits..iterator..Iterator", op);
+                let expected = match op {
                     "is_sorted_by" => ty == iter,
                     "fold" | "try_fold" => ty != iter,
                     "next" => ty == copied,
