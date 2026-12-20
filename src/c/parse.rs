@@ -158,7 +158,7 @@ pub struct Parser<'a> {
     /// are made through.  Another unit may declare it otherwise, and the definition may be of
     /// yet another type (see `CExec::call`).
     decl_ty: HashMap<u32, Rc<FuncType>>,
-    /// Likewise the scalar type each object is declared with in this unit: what an access
+    /// Likewise the type each object is declared with in this unit: what an access
     /// here reads and writes, whatever the object is defined as elsewhere.
     gdecl_ty: HashMap<u32, TypeId>,
     /// Likewise the `naked` and `returns_twice` attributes.
@@ -3364,6 +3364,18 @@ impl<'a> Parser<'a> {
         id
     }
 
+    /// An array expression decays to the address of its first element,
+    /// even when another unit declares the symbol as a pointer (#231).
+    /// Leave compatible arrays to the normal completion rules, including
+    /// an initializer that supplies the bound of an unsized declaration.
+    fn object_view(&mut self, id: u32, ty: TypeId) {
+        let p = &self.prog;
+        let shared = p.globals[id as usize].ty;
+        if p.is_scalar(ty) || (matches!(p.ty(ty), Type::Array(..)) && !p.may_be_compatible_strict(ty, shared, 0)) {
+            self.gdecl_ty.insert(id, ty);
+        }
+    }
+
     /// Declare global `name`, the symbol `label` when it has an asm label (as for functions).
     fn global_var(&mut self, name: &Rc<str>, label: Option<&Rc<str>>, d: &Declarator, spec: &Spec) -> Res<()> {
         let sym = label.unwrap_or(name);
@@ -3404,9 +3416,7 @@ impl<'a> Parser<'a> {
         if self.pinned_seen || label.is_some() {
             self.prog.pinned.insert(id);
         }
-        if self.prog.is_scalar(d.ty) {
-            self.gdecl_ty.insert(id, d.ty);
-        }
+        self.object_view(id, d.ty);
         if !self.prog.globals[id as usize].is_static {
             let sym = self.prog.globals[id as usize].name.clone();
             self.externs.insert(sym, Sym::Global(id));
@@ -3415,13 +3425,25 @@ impl<'a> Parser<'a> {
         if self.prog.size_of(self.prog.globals[id as usize].ty).is_none() {
             self.prog.globals[id as usize].ty = d.ty;
         }
-        if self.eat("=") {
-            let ty = self.global_init(id, d.ty)?;
+        let init = self.eat("=");
+        if init || !spec.is_extern {
+            let ty = if init { self.global_init(id, d.ty)? } else { d.ty };
+            // The definition owns the storage. In particular, an extern
+            // array of constant pointers cannot freeze a writable pointer
+            // defined in another unit. Preserve an already completed array.
+            let complete = self.prog.size_of(ty).is_some();
+            let volatile = self.prog.object_is_volatile(ty);
             let g = &mut self.prog.globals[id as usize];
-            g.ty = ty;
+            if init || !g.defined {
+                if complete {
+                    g.ty = ty;
+                }
+                g.is_const = d.is_const;
+                g.is_volatile = volatile;
+                g.loc = d.loc;
+                self.gdecl_ty.remove(&id);
+            }
             g.defined = true;
-        } else if !spec.is_extern {
-            self.prog.globals[id as usize].defined = true;
         }
         Ok(())
     }
@@ -4655,9 +4677,7 @@ impl<'a> Parser<'a> {
                 let gid = match self.scopes[0].get(&name).or_else(|| self.externs.get(&name)) {
                     Some(Sym::Global(g)) => {
                         let g = *g;
-                        if self.prog.is_scalar(d.ty) {
-                            self.gdecl_ty.insert(g, d.ty);
-                        }
+                        self.object_view(g, d.ty);
                         g
                     }
                     _ => {

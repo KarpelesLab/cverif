@@ -2170,3 +2170,4 @@ vla_asm	vla_mutants_are_rejected_gcc_m0plus	132.5
 vla_asm	vla_mutants_are_rejected_gcc_m3	70.5
 widths	bytes_widen_as_their_type_says	1.9
 widths	declarations_that_differ_between_units	2.2
+widths	external_array_views_are_local_to_the_accessing_unit	0.1

@@ -506,6 +506,9 @@ pub struct Ctx {
     /// with: the call was given the meaning the calling convention gives it (see
     /// `CExec::through_abi`), which the language leaves undefined.
     pub abi_calls: std::collections::BTreeSet<String>,
+    /// Incompatible external array and object declarations interpreted
+    /// using the accessing unit's own type (#231).
+    pub(crate) object_views: std::collections::BTreeSet<String>,
     /// Functions of the C library called on some path as functions of their own: their code
     /// is not in the input, which refers to it (an object file not linked with the library,
     /// see `c::exec::CEnv::library_here`), or the program is freestanding (whose calls are
@@ -828,6 +831,7 @@ impl Ctx {
             order_prefs: Vec::new(),
             order_scope: 0,
             abi_calls: Default::default(),
+            object_views: Default::default(),
             unlinked_library: Default::default(),
             allocators: Default::default(),
             calloc_fold: None,

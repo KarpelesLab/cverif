@@ -8931,6 +8931,31 @@ impl<'a> CExec<'a> {
                 Ok((base, p.size_of(e.ty).map(|s| (base, s))))
             }
             EK::Global(g) => {
+                let object = &p.globals[*g as usize];
+                let gty = object.ty;
+                // The declaration controls decay and indexing, while
+                // the definition controls storage. Relying on these
+                // distinct views is outside ISO C (6.2.7p2).
+                if e.ty != gty
+                    && (matches!(p.ty(e.ty), Type::Array(..)) || matches!(p.ty(gty), Type::Array(..)))
+                    && !p.may_be_compatible_strict(e.ty, gty, 0)
+                {
+                    let unit = self
+                        .frames
+                        .last()
+                        .and_then(|fr| p.func_def_unit.get(fr.func as usize).copied().flatten())
+                        .and_then(|u| p.units.get(u as usize))
+                        .or_else(|| p.files.get(e.loc.file as usize))
+                        .map_or("?", String::as_str);
+                    let other = p.files.get(object.loc.file as usize).map_or("?", String::as_str);
+                    ctx.object_views.insert(format!(
+                        "access to {} as {} in {unit} despite the incompatible declaration as {} at {other}:{}",
+                        object.name,
+                        p.type_name(e.ty),
+                        p.type_name(gty),
+                        object.loc.line
+                    ));
+                }
                 let base = self.global_addr(ctx, *g);
                 if !self.touched.contains(g) && self.touched.len() < 32 && ctx.region(base).is_none() {
                     self.touched.push(*g);
@@ -8939,7 +8964,6 @@ impl<'a> CExec<'a> {
                         self.not_inside_global(ctx, a, ty, *g, base);
                     }
                 }
-                let gty = p.globals[*g as usize].ty;
                 if let Some(size) = p.size_of(gty).filter(|&s| s > 0)
                     && ctx.region(base).is_none()
                     && !self.named.iter().any(|x| x.0 == base)

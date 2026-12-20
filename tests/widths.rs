@@ -205,6 +205,78 @@ fn declarations_that_differ_between_units() {
     }
 }
 
+/// The array declaration decays to the address of a pointer. The
+/// definition supplies writable storage for that pointer (#231).
+#[test]
+fn external_array_views_are_local_to_the_accessing_unit() {
+    use std::fs;
+    if !have_gcc() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("external-array-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let def = dir.join("table.c");
+    let user = dir.join("display.c");
+    let header = dir.join("table.h");
+    fs::write(
+        &def,
+        r#"
+        const char *const *table;
+        void set(const char *const *p) { table = p; }
+        unsigned values[] = { 3, 4, 5 };
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        &user,
+        r#"
+        #include "table.h"
+        extern unsigned values[];
+        unsigned value(void) { return values[1]; }
+        const char *title(void) { return GET(66); }
+        const char *slot;
+        void show(void) { slot = GET(66); }
+    "#,
+    )
+    .unwrap();
+    let array = "extern const char **const table[];\n#define GET(i) (*table)[i]\n";
+    let pointer = "extern const char *const *table;\n#define GET(i) table[i]\n";
+    fs::write(&header, array).unwrap();
+    let mut sources = [def.clone(), user.clone()];
+    let image = build(&sources, &["-O2", "-fno-strict-aliasing"]);
+    for _ in 0..2 {
+        for view in [array, pointer] {
+            fs::write(&header, view).unwrap();
+            let r = check(&image, &sources, true);
+            for name in ["title", "show", "set", "value"] {
+                let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+                assert_eq!(f.status, Status::Proved, "{}", describe(&r));
+                assert!(f.paths > 0, "{name} has no defined path");
+                let note = f.assumes.iter().find(|s| s.contains("incompatible declaration"));
+                if view == array && matches!(name, "title" | "show") {
+                    let note = note.expect("an incompatible external object view");
+                    for part in ["table as uint8_t**[]", "display.c", "as uint8_t** at", "table.c:"] {
+                        assert!(note.contains(part), "{note}");
+                    }
+                } else {
+                    assert!(note.is_none(), "{name}: {note:?}");
+                }
+            }
+        }
+        fs::write(&header, array.replace("[i]", "[(i) + 1]")).unwrap();
+        let changed = check(&image, &sources, true);
+        for name in ["title", "show"] {
+            assert!(
+                matches!(status(&changed, name), Status::Mismatch(_)),
+                "{}",
+                describe(&changed)
+            );
+        }
+        sources.reverse();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// Issue #173. The same binary and the same caller must get the same
 /// diagnostic regardless of the order of the two external prototypes.
 #[test]

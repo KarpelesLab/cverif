@@ -14914,6 +14914,7 @@ fn verify_attempt(
     } else if let Some(what) = library_assumption(env, &ctx.library_used) {
         unsettled_library(&mut out.report, what);
     }
+    out.report.assumes.extend(ctx.object_views.iter().cloned());
     if !ctx.abi_calls.is_empty() {
         let names: Vec<&str> = ctx.abi_calls.iter().map(|n| n.as_str()).collect();
         out.report.assumes.push(format!(
