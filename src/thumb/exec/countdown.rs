@@ -57,7 +57,9 @@ impl Machine {
         Ok(())
     }
 
-    ///     cmp a, r; beq done; subs r, #1; cmp b, r; bne head
+    /// ```text
+    /// cmp a, r; beq done; subs r, #1; cmp b, r; bne head
+    /// ```
     ///
     /// From the head, the first exit can be taken after r-a more full
     /// trips. The second is reached from a head with r=b+1, after
@@ -91,10 +93,12 @@ impl Machine {
 
     /// The Thumb-1 variant also walks two addresses backwards.
     ///
-    ///     cmp n, #0; beq done
-    ///     subs i, i, #4; adds t, b, i
-    ///     subs n, n, #1; subs x, x, #4; subs y, y, #4
-    ///     cmp t, #0; bne head
+    /// ```text
+    /// cmp n, #0; beq done
+    /// subs i, i, #4; adds t, b, i
+    /// subs n, n, #1; subs x, x, #4; subs y, y, #4
+    /// cmp t, #0; bne head
+    /// ```
     ///
     /// The second test fires on the first trip starting at b+i == 4.
     /// If b+i is unaligned, stepping by four will never reach it.
