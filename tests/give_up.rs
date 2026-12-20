@@ -21,7 +21,8 @@
 //! * every function whose result is not one of the run has the verdict, the detail, the
 //!   assumptions and the constant-time claim it has in a run where nothing is given up, to
 //!   the last counter, but for what it says of a function it rests on that was given up
-//!   (`modulo f: BOUNDED`; a callee not checked for the secrets of a caller given up);
+//!   (`modulo f: BOUNDED`, a callee not checked for the secrets of a caller given up,
+//!   or a violation inherited only from a callee whose timing check was given up);
 //! * and where the function has its second turn, so has that one: the whole report is the
 //!   one of a run where nothing happened.
 //!
@@ -337,6 +338,30 @@ fn disturbed(u: &Unit, first: usize, every: usize, turn: bool, bad: &mut Vec<Str
             && (was.status == f.status || matches!(f.status, Status::Bounded(_) | Status::Inconclusive(_)))
             && rank(claim(f)) >= rank(claim(was))
             && claim(f) != Some("violation")
+        {
+            continue;
+        }
+        // A violation inherited solely from callees given up (leak_key_callee in
+        // ct.c) can no longer be confirmed. Each such dependency must still be
+        // named as inconclusive. A violation in the caller itself must stand.
+        if matches!(was.status, Status::CtViolation(_))
+            && matches!(f.status, Status::Inconclusive(_))
+            && !f.unconditional
+            && was.assumes == f.assumes
+            && let (Some(old), Some(now)) = (&was.constant_time, &f.constant_time)
+            && old.claim == "violation"
+            && old.violation.is_none()
+            && !old.callee_violations.is_empty()
+            && now.claim == "inconclusive"
+            && now.violation.is_none()
+            && now.callee_violations.is_empty()
+            && old.callee_violations.iter().all(|(callee, _)| {
+                limited.contains(&callee.as_str())
+                    && now
+                        .rests_on
+                        .iter()
+                        .any(|(n, state)| n == callee && state == "inconclusive")
+            })
         {
             continue;
         }
