@@ -1410,6 +1410,53 @@ fn wipe_image(mutant: u32) -> Option<PathBuf> {
     )
 }
 
+/// Subsequent branches constrain the length of the compiler's VLA fill to
+/// part or all of an unrelated local (#205). Both calls must still match in
+/// order, including when the wipe wrapper is outside the selection.
+#[test]
+fn vla_fill_before_a_wipe() {
+    let src = "wipe_vla.c";
+    for (init, extra) in [
+        ("zero", ""),
+        ("pattern", ""),
+        ("uninitialized", ""),
+        ("zero", "-DSHORT_WIPE"),
+    ] {
+        let mut flags = vec!["-g", "-ffreestanding", "-fstack-protector-all"];
+        let init_flag = format!("-ftrivial-auto-var-init={init}");
+        flags.push(&init_flag);
+        if !extra.is_empty() {
+            flags.push(extra);
+        }
+        let Some(elf) = link_plain(
+            "wipe_vla",
+            "cortex-m4",
+            &[(src, &flags), ("nano_bzero.S", &[]), ("rust_thunks.S", &[])],
+        ) else {
+            return;
+        };
+        let image = cverif::inputs::load(&std::fs::read(elf).unwrap(), 0, &[], &[], None).unwrap();
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.auto_var_init = Some(cverif::c::AutoVarInit::parse("zero").unwrap());
+        let prog = cverif::c::parse_files(&[corpus(src)], &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = 30_000;
+        opts.only = vec!["wipe_vla".into()];
+        let r = verify(&prog, &image, &opts);
+        let status = &func(&r, "wipe_vla").status;
+        if init == "zero" && extra.is_empty() {
+            assert_eq!(status, &Status::Proved, "{}", describe(&r));
+            opts.only.push("memzero".into());
+            let r = verify(&prog, &image, &opts);
+            assert_eq!(func(&r, "wipe_vla").status, Status::Proved, "{}", describe(&r));
+            assert!(func(&r, "wipe_vla").unconditional, "{}", describe(&r));
+        } else {
+            assert!(matches!(status, Status::Mismatch(_)), "{flags:?}: {}", describe(&r));
+        }
+    }
+}
+
 fn wipe_options() -> Options {
     let mut opts = Options::default();
     opts.jobs = 2;

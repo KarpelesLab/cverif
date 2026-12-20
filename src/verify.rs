@@ -9742,12 +9742,28 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 let inlined = (cx.events.get(k).is_some_and(|ev| ev.name == name)
                     && cx.inline_mem.iter().enumerate().any(|(i, x)| candidate(i, x)))
                 .then(|| {
-                    // (`strcpy` of a string constant: its length and terminator; the run-time
-                    // ABI's fills take the length second.)
+                    // A branch *after* a VLA fill can pin its length to the size of
+                    // another local (or less, #205). Prefer the source event when
+                    // both calls pass the very same symbolic array length. The
+                    // ordinary call comparison still checks the destination, fill
+                    // byte and length, and binds the array to the binary's frame.
+                    let len = m.regs[if aeabi_fill { 1 } else { 2 }];
+                    let ev = &cx.events[k];
+                    if local_fill
+                        && ctx.tm.as_const(len).is_none()
+                        && let [(dst, _), _, (size, _)] = ev.args.as_slice()
+                        && *size == len
+                        && ev
+                            .escaped
+                            .iter()
+                            .any(|obj| obj.base == *dst && obj.dynamic.as_ref().is_some_and(|d| d.size == len))
+                    {
+                        return None;
+                    }
+                    // (`strcpy` of a string constant: its length and terminator.)
                     let n = match name.as_str() {
                         "strcpy" => rom_string(ctx, job, m.regs[1])?.len() as u64 + 1,
-                        _ if aeabi_fill => ctx.unique_value(m.regs[1])?,
-                        _ => ctx.unique_value(m.regs[2])?,
+                        _ => ctx.unique_value(len)?,
                     };
                     (cx.inline_mem.iter().enumerate())
                         .position(|(i, x)| candidate(i, x) && x.2 == n)
