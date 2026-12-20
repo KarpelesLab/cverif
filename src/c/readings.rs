@@ -291,6 +291,22 @@ fn affected(a: &View, b: &View) -> (BTreeSet<Rc<str>>, bool) {
     (changed, all)
 }
 
+/// Declarations in order, with a newline between each pair. A large
+/// initializer can be part of hundreds of functions' signatures. Store
+/// its text once and share it with the whole unit and all those functions.
+struct Text {
+    parts: Vec<Rc<str>>,
+    len: u64,
+}
+
+impl Text {
+    fn new(parts: Vec<Rc<str>>) -> Self {
+        debug_assert!(!parts.is_empty());
+        let len = parts.iter().map(|s| s.len() as u64 + 1).sum::<u64>() - 1;
+        Self { parts, len }
+    }
+}
+
 /// A reading of a unit that reads something otherwise than the first.
 pub(super) struct Other {
     /// The atoms whose value differs from the first reading's.
@@ -307,12 +323,12 @@ pub(super) struct Other {
     /// a changed declaration names (in either reading).
     pub users: BTreeSet<Rc<str>>,
     /// What it reads otherwise, as text: readings that read the same are the same.
-    pub diff: String,
+    diff: Text,
     /// Per function it reads otherwise, what that function reads in it (its declarations and those
     /// of the names it mentions that it reads otherwise, transitively): a function whose
     /// verification reads nothing else reads the same in two readings where this is the
     /// same.
-    pub sigs: BTreeMap<Rc<str>, String>,
+    sigs: BTreeMap<Rc<str>, Text>,
 }
 
 /// One unit, read under the readings its functions need.
@@ -535,20 +551,26 @@ pub(super) fn explore(
         if !all && changed.is_empty() {
             continue;
         }
-        let mut diff = String::new();
-        if all {
-            diff.push_str(&v.anonymous().join("\n"));
-        }
+        // Even without file-scope asm, the unit text starts with a
+        // newline before the first declaration.
+        let mut parts = vec![Rc::from(if all { v.anonymous().join("\n") } else { String::new() })];
+        let mut declarations = HashMap::new();
         for n in &changed {
-            diff.push_str(&format!(
-                "\n#{n}\n{}\n{}",
+            let text: Rc<str> = Rc::from(format!(
+                "#{n}\n{}\n{}",
                 v.texts_of(n, 0).join("\n"),
                 v.texts_of(n, 1).join("\n")
             ));
+            declarations.insert(n, text.clone());
+            parts.push(text);
         }
+        let diff = Text::new(parts);
         // (A reading that reads as another does stands for it.)
         let nat = native_view(&atoms, &pre, flips);
-        if let Some(o) = others.iter_mut().find(|o| o.diff == diff) {
+        if let Some(o) = others
+            .iter_mut()
+            .find(|o| o.diff.len == diff.len && same_reading(&[&o.diff], &[&diff]))
+        {
             o.masks.push((mask, nat));
             continue;
         }
@@ -588,10 +610,8 @@ pub(super) fn explore(
                     }
                 }
             }
-            let text: Vec<String> = (seen.into_iter())
-                .map(|m| format!("#{m}\n{}\n{}", v.texts_of(m, 0).join("\n"), v.texts_of(m, 1).join("\n")))
-                .collect();
-            sigs.insert(n.clone(), text.join("\n"));
+            let parts = seen.into_iter().map(|m| declarations[m].clone()).collect();
+            sigs.insert(n.clone(), Text::new(parts));
         }
         others.push(Other {
             flips: mask,
@@ -1376,14 +1396,16 @@ enum Kind {
 }
 
 /// Exactly the comparison of the two texts joined with newlines, including
-/// the case where the boundaries between callees fall in different places.
-fn same_reading(a: &[&str], b: &[&str]) -> bool {
-    if a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.len() == y.len()) {
-        return a.iter().zip(b).all(|(x, y)| std::ptr::eq(*x, *y) || x == y);
+/// the case where declaration or callee boundaries fall in different places.
+fn same_reading(a: &[&Text], b: &[&Text]) -> bool {
+    fn parts<'a>(texts: &'a [&Text]) -> impl Iterator<Item = &'a Rc<str>> + 'a {
+        texts.iter().flat_map(|t| &t.parts)
     }
-    fn bytes<'a>(parts: &'a [&str]) -> impl Iterator<Item = u8> + 'a {
-        parts
-            .iter()
+    if parts(a).map(|p| p.len()).eq(parts(b).map(|p| p.len())) {
+        return parts(a).zip(parts(b)).all(|(x, y)| Rc::ptr_eq(x, y) || x == y);
+    }
+    fn bytes<'a>(texts: &'a [&Text]) -> impl Iterator<Item = u8> + 'a {
+        parts(texts)
             .enumerate()
             .flat_map(|(i, s)| (i > 0).then_some(b'\n').into_iter().chain(s.bytes()))
     }
@@ -1493,7 +1515,7 @@ pub(super) fn plan<'a>(
     // its source and what that mentions (`Other::sigs`); of any other (one with internal
     // linkage reads what its callers pass, one that names a changed object of the unit
     // what the others do with it), all of what the reading changes.
-    let what_it_reads = |f: u32, o: &'a Other| -> &'a str {
+    let what_it_reads = |f: u32, o: &'a Other| -> &'a Text {
         let name = &prog.funcs[f as usize].name;
         match o.sigs.get(name) {
             Some(sig) if !o.all && !prog.funcs[f as usize].is_static && !o.users.contains(name) => sig,
@@ -1501,16 +1523,20 @@ pub(super) fn plan<'a>(
         }
     };
     let mut per: BTreeMap<u32, Vec<(u16, usize)>> = BTreeMap::new();
-    let mut seen: BTreeMap<u32, BTreeSet<&str>> = BTreeMap::new();
+    let mut seen: HashMap<(u32, u64), Vec<&Text>> = HashMap::new();
+    let mut func_keys = 0u64;
     for (&(u, k), set) in &changes {
         let e = &explored[u as usize];
         for &f in set {
-            if seen.entry(f).or_default().insert(what_it_reads(f, &e.others[k])) {
+            let text = what_it_reads(f, &e.others[k]);
+            let keys = seen.entry((f, text.len)).or_default();
+            if !keys.iter().any(|&key| same_reading(&[key], &[text])) {
+                keys.push(text);
+                func_keys += text.len;
                 per.entry(f).or_default().push((u, k));
             }
         }
     }
-    let func_keys: u64 = seen.values().flatten().map(|s| s.len() as u64).sum();
     let mut caller_keys = 0u64;
     drop(seen);
     crate::timing::mark("readings: find callers");
@@ -1592,7 +1618,7 @@ pub(super) fn plan<'a>(
     // for every caller. A single large unit can have thousands of both. Keep
     // slices of the texts instead, and forget them at the next unit: only
     // readings of the same unit were ever compared.
-    let mut seen: HashMap<(u32, u64), Vec<Vec<&str>>> = HashMap::new();
+    let mut seen: HashMap<(u32, u64), Vec<Vec<&Text>>> = HashMap::new();
     let mut unit = None;
     for (&r, of) in &follows {
         if unit != Some(r.0) {
@@ -1605,13 +1631,13 @@ pub(super) fn plan<'a>(
             }
             let o = &explored[r.0 as usize].others[r.1];
             // (What it may follow of them is their source and what that mentions.)
-            let reads: Vec<&str> = (gs.iter())
+            let reads: Vec<&Text> = (gs.iter())
                 .map(|&g| match o.sigs.get(&prog.funcs[g as usize].name) {
-                    Some(sig) if !o.all => sig.as_str(),
+                    Some(sig) if !o.all => sig,
                     _ => &o.diff,
                 })
                 .collect();
-            let len = reads.iter().map(|s| s.len() as u64 + 1).sum::<u64>().saturating_sub(1);
+            let len = reads.iter().map(|s| s.len + 1).sum::<u64>().saturating_sub(1);
             let keys = seen.entry((c, len)).or_default();
             if keys.iter().any(|key| same_reading(key, &reads)) {
                 continue;
@@ -1816,8 +1842,12 @@ mod tests {
         ];
         for a in texts {
             for b in texts {
+                // One function per part on the left, several declarations
+                // in one function on the right.
+                let left: Vec<_> = a.iter().map(|s| super::Text::new(vec![(*s).into()])).collect();
+                let right = (!b.is_empty()).then(|| super::Text::new(b.iter().map(|s| (*s).into()).collect()));
                 assert_eq!(
-                    super::same_reading(a, b),
+                    super::same_reading(&left.iter().collect::<Vec<_>>(), &right.iter().collect::<Vec<_>>()),
                     a.join("\n") == b.join("\n"),
                     "{a:?} vs {b:?}"
                 );

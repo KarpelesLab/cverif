@@ -2064,6 +2064,7 @@ ub_order	indexed_static_before_a_volatile_access	0.0
 ub_order	undefined_behaviour_later_excuses_nothing_before_a_call_or_volatile_access	0.0
 ub_order	what_follows_the_point_is_excused	0.1
 unit_memory	callers_share_the_text_of_an_alternative_reading	0.1
+unit_memory	functions_share_changed_initializers	0.1
 unit_memory	many_units_are_read_under_a_memory_limit	9.8
 unit_memory	many_units_with_one_device_header_fit_in_memory	3.0
 upy	backward_digit_buffer	4.8

@@ -218,9 +218,6 @@ fn many_units_are_read_under_a_memory_limit() {
 /// still be checked against both readings.
 #[test]
 fn callers_share_the_text_of_an_alternative_reading() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("reading-memory-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let source = dir.join("paint.c");
     let mut text = format!(
         "static unsigned leaf(unsigned x) {{\n\
          #if __has_builtin(__builtin_test_widget)\n\
@@ -235,6 +232,28 @@ fn callers_share_the_text_of_an_alternative_reading() {
     for i in 0..512 {
         writeln!(text, "static unsigned width{i}(unsigned x) {{ return x + WIDTH; }}").unwrap();
     }
+    check_alternative("callers", &text);
+}
+
+/// The changed declaration is part of each function's own signature.
+/// Copying its token text per function would take over 250 MiB.
+#[test]
+fn functions_share_changed_initializers() {
+    let mut text = format!(
+        "#if __has_builtin(__builtin_test_widget)\nconst char data[] = \"{}\";\n\
+         #else\nconst char data[] = \"xyz\";\n#endif\n",
+        "a".repeat(128 << 10)
+    );
+    for i in 0..512 {
+        writeln!(text, "unsigned paint{i}(unsigned x) {{ return x + sizeof(data); }}").unwrap();
+    }
+    check_alternative("initializer", &text);
+}
+
+fn check_alternative(case: &str, text: &str) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("reading-{case}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("paint.c");
     std::fs::write(&source, text).unwrap();
     let object = source.with_extension("o");
     let Some(compiled) = toolchain::compile_or_skip(
