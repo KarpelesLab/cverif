@@ -1625,6 +1625,7 @@ rust_memory	slice_disjointness_does_not_hide_valid_aliases	0.1
 rust_memory	slice_range_lookup_respects_empty_bounds_and_expression_order	0.1
 rust_memory	slice_returns_check_both_registers_even_for_empty_views	0.1
 rust_memory	slice_returns_reject_expired_storage_and_invalid_byte_lengths	0.0
+rust_memory	slice_rotation_endpoints_and_helper_code	0.1
 rust_memory	slice_search_observes_probe_order_and_evaluates_the_target_once	0.1
 rust_memory	slice_writes_require_all_bounds	0.0
 rust_memory	slices_keep_the_length_as_a_second_input	0.0
@@ -1668,6 +1669,7 @@ rust_memory	thumb_size_optimized_zip_uses_the_shorter_input	3.0
 rust_memory	thumb_slice_chunk_views	0.6
 rust_memory	thumb_slice_conversions	0.5
 rust_memory	thumb_slice_range_lookup	0.5
+rust_memory	thumb_slice_rotations	1.3
 rust_memory	thumb_slice_searches	2.8
 rust_memory	thumb_sorted_slices_and_iterators	3.3
 rust_memory	thumb_tuple_pattern_borrows	0.3

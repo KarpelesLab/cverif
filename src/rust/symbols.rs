@@ -419,7 +419,7 @@ impl<'s> V0<'s> {
                 (
                     false,
                     "swap_with_slice" | "copy_from_slice" | "clone_from_slice" | "starts_with" | "ends_with"
-                    | "split_at" | "binary_search",
+                    | "split_at" | "binary_search" | "rotate_left" | "rotate_right",
                 ) => {
                     return self.end_of_core_helper();
                 }
@@ -428,7 +428,7 @@ impl<'s> V0<'s> {
             }
         } else {
             match (self.namespace()?.as_str(), generic, self.ident()?) {
-                ("core::slice", true, "copy_from_slice_impl") => {
+                ("core::slice", true, "copy_from_slice_impl") | ("core::slice::rotate", true, "ptr_rotate") => {
                     self.scalar(false)?;
                     if !self.eat("E") {
                         return None;
@@ -818,6 +818,9 @@ fn legacy_slice_helper(symbol: &str) -> bool {
     if let Some(suffix) = symbol.strip_prefix("_ZN4core5slice20copy_from_slice_impl") {
         return legacy_hash(suffix);
     }
+    if let Some(suffix) = symbol.strip_prefix("_ZN4core5slice6rotate10ptr_rotate") {
+        return legacy_hash(suffix);
+    }
     if let Some(rest) = symbol.strip_prefix("_ZN4core5slice5index") {
         return ident(rest, false).is_some_and(|(name, suffix)| {
             matches!(name, "range" | "into_slice_range" | "try_into_slice_range") && legacy_hash(suffix)
@@ -836,6 +839,8 @@ fn legacy_slice_helper(symbol: &str) -> bool {
     matches!(
         name,
         "copy_within"
+            | "rotate_left"
+            | "rotate_right"
             | "swap_with_slice"
             | "copy_from_slice"
             | "clone_from_slice"
@@ -1373,7 +1378,11 @@ mod tests {
         let swap = "_RNvMNtCsaFjvQsOnSLx_4core5sliceSm15swap_with_sliceC3app";
         let copy_impl = "_RINvNtCs77lLW6x7EPN_4core5slice20copy_from_slice_implhEC3app";
         let old_impl = "_ZN4core5slice20copy_from_slice_impl17h07a92d18df226cc2E";
-        for name in [legacy, index, copy, range, swap, copy_impl, old_impl] {
+        let rotate = "_RINvNtNtCs77lLW6x7EPN_4core5slice6rotate10ptr_rotatetEC3app";
+        let old_rotate = "_ZN4core5slice6rotate10ptr_rotate17h07a92d18df226cc2E";
+        for name in [
+            legacy, index, copy, range, swap, copy_impl, old_impl, rotate, old_rotate,
+        ] {
             assert!(runtime_helper(name), "{name}");
             assert!(follow_code(name));
             assert!(!runtime_helper(&name.replace("4core", "4user")));
@@ -1386,6 +1395,8 @@ mod tests {
             "16clone_from_slice",
             "15swap_with_slice",
             "13binary_search",
+            "11rotate_left",
+            "12rotate_right",
         ] {
             assert!(runtime_helper(&swap.replace("15swap_with_slice", method)));
             assert!(runtime_helper(&legacy.replace("11copy_within", method)));
@@ -1400,6 +1411,9 @@ mod tests {
             copy_impl.replace("implhE", "implE"),
             copy_impl.replace("implhE", "implhhE"),
             copy_impl.replace("implhE", "implRhE"),
+            rotate.replace("6rotate", "6helper"),
+            rotate.replace("rotatetE", "rotateRtE"),
+            old_rotate.replace("10ptr_rotate", "11rotate_left"),
             old_impl.replace("20copy", "19copy"),
             legacy.replace("$T$", "$U$"),
             legacy.replace("17h8", "17hx"),

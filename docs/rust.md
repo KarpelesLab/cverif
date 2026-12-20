@@ -2060,6 +2060,13 @@ requirements.
   slice such as `&[[u16; 3]]` can also be a parameter or a native Rust
   result. `as_flattened` and `as_flattened_mut` expose the individual
   elements of these arrays without copying them.
+- `rotate_left(n)` and `rotate_right(n)` move whole elements in place.
+  The count must be at most the slice length. Both zero and the length
+  leave the slice unchanged, including for an empty slice. Other rotations
+  can cover up to 1,024 bytes with a known length and count. For a
+  variable length or count the verifier can explore up to 16 elements.
+  Size-optimized builds can use a separate rotation helper with calls to
+  `memcpy` and `memmove`. Supply the linked code for these calls.
 - Swaps and reversals need provable bounds and small lengths.
   If rustc emits a separate scalar slice method for `copy_within`,
   `swap_with_slice`, `copy_from_slice` or `clone_from_slice`, the verifier

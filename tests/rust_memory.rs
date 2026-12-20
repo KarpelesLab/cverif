@@ -950,12 +950,18 @@ fn slice_writes_require_all_bounds() {
         "a.copy_within(.., 0);",
         "a.copy_within(4.., 4);",
         "a.swap(3, 3);",
+        "a.rotate_left(0);",
+        "a.rotate_right(4);",
+        "a[2..2].rotate_left(0);",
         "a[..0].fill(3);",
     ] {
         assert_eq!(test(stmt), Status::Proved, "{stmt}");
     }
     for stmt in [
         "a.swap(0, i);",
+        "a.rotate_left(5);",
+        "a.rotate_right(i);",
+        "a[2..2].rotate_right(1);",
         "a.copy_within(..2, 3);",
         "a.copy_within(..2, usize::MAX);",
         "a.copy_within(2..1, 1);",
@@ -966,6 +972,63 @@ fn slice_writes_require_all_bounds() {
     ] {
         let status = test(stmt);
         assert!(matches!(status, Status::Unsupported(_)), "{stmt}: {status:?}");
+    }
+}
+
+#[test]
+fn slice_rotation_endpoints_and_helper_code() {
+    let ret = &[0x70, 0x47];
+    let src = "#[no_mangle] fn f(a:&mut [u16]) { a.rotate_left(a.len()); a.rotate_right(0); }";
+    assert_eq!(raw(src, ret), Status::Proved);
+    let unbounded = src.replace("a.rotate_left(a.len());", "if a.len()>1 { a.rotate_left(1); }");
+    assert!(matches!(raw(&unbounded, ret), Status::Unsupported(_)));
+
+    // A helper name permits execution of its code. It does not
+    // establish that the two words really changed places.
+    let src = "#[no_mangle] fn f(a:&mut [u32;2]) { a.rotate_left(1); }";
+    let symbol = "_RNvMNtCs77lLW6x7EPN_4core5sliceSm11rotate_leftC3app";
+    let mut code = vec![0x10, 0xb5, 0x00, 0xf0, 0x01, 0xf8, 0x10, 0xbd]; // push; bl 0x1008; pop
+    let mut missing = Image::from_raw(&code, 0x1000, "00001000 T f\n").unwrap();
+    missing.externals.insert(0x1008, symbol.into());
+    assert!(matches!(
+        slice_status(&memory_report(src, &missing), "f"),
+        Status::Unsupported(_)
+    ));
+    let names = format!("00001000 T f\n00001008 t {symbol}\n");
+    code.extend([0x01, 0x68, 0x42, 0x68, 0x02, 0x60, 0x41, 0x60, 0x70, 0x47]);
+    let status = |code: &[u8]| {
+        let image = Image::from_raw(code, 0x1000, &names).unwrap();
+        slice_status(&memory_report(src, &image), "f")
+    };
+    assert_eq!(status(&code), Status::Proved);
+    code[8..10].copy_from_slice(ret);
+    assert!(matches!(status(&code), Status::Mismatch(_)));
+}
+
+#[test]
+fn thumb_slice_rotations() {
+    if let Some(why) = toolchain::arm_link_missing() {
+        eprintln!("skipping linked Rust rotations: {why}");
+        return;
+    }
+    let file = "rust_rotations.rs";
+    let cases = &[
+        ("bytes", "a.rotate_left(1)", "a.rotate_right(1)"),
+        ("words", "w.rotate_right(1)", "w.rotate_right(2)"),
+        ("middle", "[1..5]", "[2..6]"),
+        ("wide", "w.rotate_left(2);", "w.rotate_left(2); w[1] ^= 1u128 << 120;"),
+        ("doublewords", "a.rotate_left(3)", "a.rotate_right(3)"),
+        ("short", "a.len() <= 5", "a.len() < 5"),
+        ("bounded", "a.rotate_right(n)", "a.rotate_left(n)"),
+        ("halves", "a.len() == 4", "a.len() == 3"),
+        ("once", "wrapping_add(1)", "wrapping_add(5)"),
+    ];
+    for target in ["thumbv7em-none-eabi", "thumbv6m-none-eabi"] {
+        thumb_objects(file, target, &["2", "z"], |level, src, obj, _, _| {
+            let image = Image::from_elf(&minilib::read(obj)).unwrap();
+            let report = memory_report(src, &image);
+            check_thumb_mutants(file, cases, level, src, &image, &report);
+        });
     }
 }
 

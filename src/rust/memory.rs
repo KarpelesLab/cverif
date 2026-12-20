@@ -1161,6 +1161,10 @@ impl<'a> Parser<'_, 'a> {
                 values.push(checked(self.resolve(a, UINT)?, len.clone(), false));
                 values.push(checked(self.resolve(b, UINT)?, len, false));
             }
+            "rotate_left" | "rotate_right" => {
+                let count = self.value_at(&mut args, Some(UINT), depth)?;
+                values.push(count);
+            }
             "reverse" => {}
             _ => return Err(format!("unsupported array method '{name}'")),
         }

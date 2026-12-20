@@ -410,6 +410,44 @@ impl CExec<'_> {
                     self.swap_elements(ctx, a, b, size);
                 }
             }
+            ("rotate_left" | "rotate_right", &[(count, _)]) => {
+                // Slice rotations panic past the end. Both endpoints
+                // leave even an unbounded slice unchanged.
+                let fits = ctx.tm.ule(count, len);
+                if !self.rust_guard(ctx, fits)? {
+                    return self.unsupported("Rust slice rotation may exceed its length", e);
+                }
+                let zero = ctx.tm.konst(32, 0);
+                let first = ctx.tm.eq(count, zero);
+                let last = ctx.tm.eq(count, len);
+                let unchanged = ctx.tm.or(first, last);
+                if ctx.implied(unchanged) {
+                    return Ok(zero);
+                }
+                let bytes = byte_count(ctx, len, stride)?;
+                let shift = byte_count(ctx, count, stride)?;
+                if shift > bytes {
+                    // A speculative split can still be infeasible.
+                    return self.unsupported("inconsistent Rust slice rotation bounds", e);
+                }
+                if shift == 0 || shift == bytes {
+                    return Ok(zero);
+                }
+                // Snapshot the whole slice before writing either part.
+                // A 128-bit element moves as two adjacent doublewords.
+                let width = size.min(8);
+                let mut parts = Vec::new();
+                for off in (0..bytes).step_by(width as usize) {
+                    let addr = ctx.tm.add_const(base, u64::from(off));
+                    parts.push(self.read(ctx, addr, width));
+                }
+                let cut = if method == "rotate_left" { shift } else { bytes - shift };
+                parts.rotate_left(cut as usize / width as usize);
+                for (i, value) in parts.into_iter().enumerate() {
+                    let addr = ctx.tm.add_const(base, i as u64 * u64::from(width));
+                    ctx.mem_write(&mut self.mem, addr, width, value);
+                }
+            }
             ("fill", &[(lo, _), (mid, _), (top, _)]) if stride == 16 => {
                 // event_arg snapshots an aligned 16-byte record as one
                 // doubleword and two words before any destination write.
