@@ -1587,7 +1587,12 @@ fn stub_name(job: &Job, called: Option<u32>, event: Option<&Event>, target: Stri
     }
     let mut own = (job.image.symbols.iter())
         .filter(|s| s.kind == SymKind::Func && s.global && s.addr & !1 == at && s.name != target);
-    let known = |n: &str| crate::library::spec(n).is_some() || n.starts_with("__aeabi_");
+    // The source evaluates modeled math calls directly, so there need
+    // not be a matching call event. Keep the dependency on the named
+    // entry even when its target is a private implementation (#209).
+    let known = |n: &str| {
+        crate::library::spec(n).is_some() || crate::fp::math_signature(n).is_some() || n.starts_with("__aeabi_")
+    };
     match event {
         Some(ev) if own.clone().any(|s| s.name == ev.name) => ev.name.clone(),
         _ => own.find(|s| known(&s.name)).map_or(target, |s| s.name.clone()),

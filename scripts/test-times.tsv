@@ -864,6 +864,7 @@ library	loops_the_binary_makes_library_calls_of	7.7
 library	memory_contract_fallback_honors_deadline	0.3
 library	memory_contracts_do_not_prove_constant_time	4.8
 library	memory_routines_given_secrets_are_checked	0.2
+library	math_stub_keeps_its_library_dependency	0.0
 library	misaligned_word_copy_is_proved	117.5
 library	newlib_doubleword_memchr_mutants_are_not_proved	1.3
 library	newlib_routines_qualified	765.2

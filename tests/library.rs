@@ -2939,3 +2939,42 @@ fn guarded_divisions() {
         eprintln!("skipping: no arm-none-eabi-gcc");
     }
 }
+
+/// The compiler_builtins wrapper has a public math name. Its private
+/// target is only a stand-in here, with no proof of the math contract.
+#[test]
+fn math_stub_keeps_its_library_dependency() {
+    // push {r3,lr}; bl 0x8008; pop {r3,pc}
+    // push {r7,lr}; mov r7,sp; pop.w {r7,lr}; b.w 0x8014
+    // bx lr
+    let code: Vec<_> = [
+        0xb508u16, 0xf000, 0xf801, 0xbd08, 0xb580, 0x466f, 0xe8bd, 0x4080, 0xf000, 0xb800, 0x4770,
+    ]
+    .into_iter()
+    .flat_map(u16::to_le_bytes)
+    .collect();
+    for name in ["floorf", "ceilf", "roundf", "truncf"] {
+        let nm = format!("8000 8 T g\n8008 000c T {name}\n8014 2 t implementation\n");
+        let mut image = cverif::image::Image::from_raw(&code, 0x8000, &nm).unwrap();
+        image.profile = image.profile.declared(Some("cortex-m4"), None).unwrap();
+        for changed in [false, true] {
+            let expr = if changed { "0.0f" } else { "x" };
+            let source = format!("float {name}(float); float g(float x) {{ return {name}({expr}); }}");
+            let prog = cverif::c::parse_text("math.c", &source, &cverif::c::Options::for_image(&image)).unwrap();
+            let r = verify(&prog, &image, &Options::default());
+            let g = func(&r, "g");
+            assert_eq!(r.veneers, 1, "{}", describe(&r));
+            if changed {
+                assert!(matches!(g.status, Status::Mismatch(_)), "{}", describe(&r));
+            } else {
+                assert!(
+                    matches!(&g.status, Status::Inconclusive(s) if s.contains(name)),
+                    "{}",
+                    describe(&r)
+                );
+                assert_eq!(rests_on(&r, "g", name), "NOT VERIFIED");
+                assert!(!g.unconditional);
+            }
+        }
+    }
+}
