@@ -636,7 +636,13 @@ fn compiler_names(facts: &GccFacts, assumed: &target::Target, unknown: &target::
     let (ta, tu) = (facts.predefines(assumed), facts.predefines(unknown));
     let (a, u) = (defs(&ta), defs(&tu));
     let mut names: Vec<String> = (lex::COMPILER_MACROS.iter().copied())
-        .chain(["__FILE_NAME__", "__has_feature", "__has_extension"])
+        .chain([
+            "__FILE_NAME__",
+            "__has_feature",
+            "__has_extension",
+            "__has_include",
+            "__has_include_next",
+        ])
         .chain(target::compiler_type_macros())
         .map(str::to_string)
         .collect();

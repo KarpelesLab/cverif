@@ -7,10 +7,11 @@
 //! __has_builtin(__builtin_popcount)` ... `#else` a hand-written version `#endif`).  What the
 //! compiler that built the image answers is not something the image shows: cverif verifies
 //! bytes, and a table of what GCC or clang answer is a belief about them (one that drifts:
-//! clang releases disagree with each other on their own predefined macros).  So no answer is
-//! ever looked up: every query is *not_sure*, 0 or some nonzero value, whatever the compiler,
-//! its release or its options, and so is whether the compiler has the operator at all
-//! (`defined(__has_builtin)`).  The unit is read under each answer an `#if` depends on, and
+//! clang releases disagree with each other on their own predefined macros).  By default a
+//! query is *not_sure*, 0 or some nonzero value, and so is whether the compiler has the
+//! operator at all (`defined(__has_builtin)`).  Where the compiler or standard establishes
+//! the presence of an operator, `Target::has_defined` says so.  This says nothing about
+//! individual headers.  The unit is read under each answer an `#if` depends on, and
 //! a function is proved only if it is proved under every reading of its source (see
 //! `c::readings`).  The one thing known is `__has_include` of a header found in the
 //! directories cverif was given (or the including file's own): it is there, so the
@@ -24,7 +25,7 @@
 //! No built-in is given a meaning by its name either: a function that uses one cverif does
 //! not model is UNSUPPORTED.
 
-use super::target::Target;
+use super::target::{Compiler, Target};
 
 /// The answer to one query.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,16 +69,17 @@ pub fn is_query(name: &str) -> bool {
 }
 
 impl Target {
-    /// Whether the compiler defines the query operator `op` (`#ifdef __has_builtin`): never
-    /// known (None).  That is compiler knowledge, not something the image shows: the unit is
-    /// read both ways (see the module's comment).
-    #[deprecated(
-        since = "0.1.11",
-        note = "whether the compiler has a query operator is not_sure: the preprocessor reads both answers"
-    )]
+    /// Whether the unit's compiler predefines the query operator `op`.  None leaves both
+    /// answers open.  The source and command line can still define or undefine the name.
     pub fn has_defined(&self, op: &str) -> Option<bool> {
-        let _ = op;
-        None
+        match op {
+            "__has_include" if self.stdc_version >= Some(202311) => Some(true),
+            "__has_include" | "__has_include_next" => match self.compiler {
+                Compiler::Gcc(5.., ..) | Compiler::Clang(3.., ..) => Some(true),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// What `op(arg)` gives in an `#if`: never known (`Answer::Unknown`), whatever the

@@ -177,9 +177,8 @@ fn enum_abi_follows_the_binary() {
 }
 
 /// #include_next, __has_include, __COUNTER__, _Pragma, variadic macros (GNU and C23 forms),
-/// digraphs, #line, -U and -include.  (`__has_include` of a header cverif does not find, and
-/// whether the compiler has `__has_include` at all, are not_sure: the function that depends
-/// on them is not proved, whichever binary.)
+/// digraphs, #line, -U and -include.  (`__has_include` of a header cverif does not find
+/// remains not_sure even where the compiler is known to define the operator.)
 #[test]
 fn preprocessor_agrees_with_compilers() {
     let src = corpus("fe_preproc.c");

@@ -469,6 +469,7 @@ has	a_query_is_read_both_ways	0.5
 has	answered_built_ins_are_not_given_a_meaning	2.9
 has	built_in_or_fallback	16.6
 has	cmsis_fpscr	2.9
+has	guarded_include_uses_the_units_compiler	0.0
 has	library_headers_are_read	0.0
 has	queries_are_not_sure	0.1
 has	readings_the_command_line_refutes	0.6

@@ -262,7 +262,12 @@ whatever the compiler: what GCC or clang answers is not something the image show
 cverif keeps no table of it (such tables drift between releases). They decide only which
 branch of the source is read, never what a built-in means (a function that uses one cverif
 does not model is `UNSUPPORTED`).
-**`__has_include(<x>)`** (and `__has_include_next`) is 1 when cverif finds the header in
+GCC 5 and later and clang 3 and later define **`__has_include`** and
+**`__has_include_next`**. C23 also guarantees `__has_include`. An `#ifdef` or
+`defined` test of these names follows the unit's compiler and standard, subject to
+the source's own definitions and `-D` or `-U`. Where the compiler is inferred from
+the rest of the image, the result names that assumption.
+`__has_include(<x>)` (and `__has_include_next`) is 1 when cverif finds the header in
 the directories it was given (`-I`, a compilation database's, the file's own directory) or
 it is one of the headers every C implementation has (`stdint.h`, `stddef.h`, `limits.h`,
 `stdbool.h`, `stdarg.h`, `float.h`...): it is there. One not found is not_sure, never

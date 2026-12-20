@@ -2799,7 +2799,7 @@ impl Preprocessor {
     /// `defined(id)` in an `#if`: None where whether the compiler predefines `id` is not
     /// known (see `compiler_dependent`; the `#if` is then not_sure as a whole).  Whether the
     /// compiler has a query operator (`defined(__has_builtin)`), or `__FILE_NAME__`, is an
-    /// atom of the unit: compiler knowledge, not something the image shows.
+    /// atom of the unit unless established by the unit's compiler or standard.
     fn defined_opaque(&mut self, id: &Rc<str>) -> Option<Opaque> {
         let tainted = self.mdep.get(id).copied().unwrap_or(0);
         let text = format!("defined({id})");
@@ -2808,7 +2808,9 @@ impl Preprocessor {
         // source or -U undefined it, which `settled` and `tainted` say, as for any macro.)
         let file_name = &**id == "__FILE_NAME__";
         let file_name_known = file_name && self.file_name_known && self.file_name_macro;
-        if !defined && (super::has::is_query(id) || (file_name && !file_name_known)) {
+        let query = super::has::is_query(id);
+        let builtin = self.queries.has_defined(id);
+        if !defined && !self.settled.contains(id) && ((query && builtin.is_none()) || (file_name && !file_name_known)) {
             let (i, bit) = self.atoms.atom(&text);
             let v = self.atoms.value(i, self.flips);
             return Some(Opaque {
@@ -2820,11 +2822,11 @@ impl Preprocessor {
                 native: Some(text),
             });
         }
-        if !defined && self.compiler_dependent(id) {
+        if !defined && !query && self.compiler_dependent(id) {
             return None;
         }
         let d = defined
-            || (file_name_known && !self.settled.contains(id))
+            || ((file_name_known || builtin == Some(true)) && !self.settled.contains(id))
             || matches!(
                 &**id,
                 "__COUNTER__" | "__FILE__" | "__LINE__" | "__BASE_FILE__" | "__INCLUDE_LEVEL__"
@@ -2832,7 +2834,7 @@ impl Preprocessor {
         // (A user's fallback for a query operator, `#define __has_builtin(x) 0` under
         // `#ifndef __has_builtin`, is there where the compiler has no such operator.)
         let mut dep = tainted;
-        if super::has::is_query(id) && tainted != 0 {
+        if query && builtin.is_none() && tainted != 0 {
             dep |= self.atoms.atom(&text).1;
         }
         Some(Opaque {

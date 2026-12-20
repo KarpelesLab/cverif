@@ -113,6 +113,65 @@ fn describe(r: &Report) -> String {
         .collect()
 }
 
+/// A Thumb function returning `value`, with no record of its compiler.
+fn constant(value: u8) -> Image {
+    Image::from_raw(&[value, 0x20, 0x70, 0x47], 0x8000, "00008000 T f\n").unwrap()
+}
+
+/// LVGL checks the operator before asking about a header (#207). The fallback
+/// path to the header need not exist in a build that took the first path.
+#[test]
+fn guarded_include_uses_the_units_compiler() {
+    let dir = unique("dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("a.c");
+    std::fs::write(dir.join("conf.h"), "#define CONF_VALUE 7\n").unwrap();
+    std::fs::write(
+        &src,
+        r#"#ifdef __has_include
+#if __has_include("conf.h")
+#define SIMPLE
+#endif
+#endif
+#if defined(__has_include) && defined(SIMPLE)
+#include "conf.h"
+#else
+#include "missing/conf.h"
+#endif
+int f(void) { return CONF_VALUE; }
+"#,
+    )
+    .unwrap();
+    let srcs = std::slice::from_ref(&src);
+    let (good, wrong) = (constant(7), constant(8));
+    for c in [
+        Compiler::Gcc(10, 3, 1),
+        Compiler::Gcc(12, 2, 0),
+        Compiler::Clang(18, 1, 8),
+    ] {
+        let r = check_told(&good, srcs, Some(c));
+        assert_eq!(r.funcs[0].status, Status::Proved, "{c:?} {}", describe(&r));
+        let r = check_told(&wrong, srcs, Some(c));
+        assert!(
+            matches!(r.funcs[0].status, Status::Mismatch(_)),
+            "{c:?} {}",
+            describe(&r)
+        );
+    }
+    let r = check_told(&good, srcs, None);
+    assert!(matches!(&r.funcs[0].status, Status::Unsupported(w) if w.contains("defined(__has_include)")));
+    let r = check_given(&good, &src, &["-std=c23"], false);
+    assert_eq!(r.funcs[0].status, Status::Proved, "{}", describe(&r));
+    std::fs::write(
+        &src,
+        "#undef __has_include\n#ifdef __has_include\n#define V 8\n#else\n#define V 7\n#endif\nint f(void){return V;}\n",
+    )
+    .unwrap();
+    let r = check_told(&good, srcs, Some(Compiler::Gcc(12, 2, 0)));
+    assert_eq!(r.funcs[0].status, Status::Proved, "{}", describe(&r));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A function that uses a built-in where the compiler has it and a fallback that means
 /// something else where it does not (`#if __has_builtin(__builtin_popcount)`, a query from
 /// a macro, `__has_attribute`, `__has_extension`, a query whose value does not matter):
