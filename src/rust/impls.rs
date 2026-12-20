@@ -78,6 +78,33 @@ pub(super) fn bind(names: &Names, module: &str, bindings: &Bindings<'_>) -> Resu
     Ok(scoped)
 }
 
+/// Read an associated declaration with the right Self and trait context.
+/// A concrete impl has no substitutions, so borrow the crate's name
+/// tables instead of cloning them for every constant or projection.
+/// A failed lookup can be retried after other declarations resolve.
+pub(super) fn with_scope<R>(
+    names: &mut Names,
+    module: &str,
+    bindings: &Bindings<'_>,
+    owner: TypeId,
+    context: Option<(String, bool)>,
+    read: impl FnOnce(&Names) -> Result<R>,
+) -> Result<R> {
+    let mut bound;
+    let scoped = if bindings.is_empty() {
+        names
+    } else {
+        bound = bind(names, module, bindings)?;
+        &mut bound
+    };
+    let previous_owner = scoped.current_impl.replace(owner);
+    let previous_context = std::mem::replace(&mut scoped.associated.context, context);
+    let result = read(scoped);
+    scoped.associated.context = previous_context;
+    scoped.current_impl = previous_owner;
+    result
+}
+
 pub(super) fn parameters<'a>(src: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
     let params = generic::parameters(src)?;
     if params.iter().any(|p| !matches!(p.constant, None | Some("usize"))) {

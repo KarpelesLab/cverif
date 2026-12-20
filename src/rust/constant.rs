@@ -41,18 +41,15 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    fn scope<'p>(&self, names: &'p Names) -> Result<std::borrow::Cow<'p, Names>> {
+    fn in_scope<R>(&self, names: &mut Names, read: impl FnOnce(&Names) -> Result<R>) -> Result<R> {
         if self.path.starts_with(LOCAL_PREFIX) {
             let mut scoped = nested(names)?;
             scoped.current_impl = None;
-            return Ok(std::borrow::Cow::Owned(scoped));
+            return read(&scoped);
         }
-        if self.owner.is_none() {
-            return Ok(std::borrow::Cow::Borrowed(names));
-        }
-        let mut scoped = impls::bind(names, &self.module, &self.bindings)?;
-        scoped.current_impl = self.owner;
-        Ok(std::borrow::Cow::Owned(scoped))
+        let Some(owner) = self.owner else { return read(names) };
+        let context = names.associated.context.clone();
+        impls::with_scope(names, &self.module, &self.bindings, owner, context, read)
     }
 }
 
@@ -165,11 +162,10 @@ impl<'a> Functions<'a> {
         for d in std::mem::take(&mut self.signatures) {
             let mut head = d.head;
             let mut f = declaration(d.path.as_str().into(), d.loc);
-            let Ok(scoped) = d.scope(names) else {
-                self.signatures.push(d);
-                continue;
-            };
-            if signature(prog, &mut f, &mut head, d.c_abi, &scoped, &d.module).is_err()
+            let result = d.in_scope(names, |scoped| {
+                signature(prog, &mut f, &mut head, d.c_abi, scoped, &d.module)
+            });
+            if result.is_err()
                 || !head.t.is_empty()
                 || f.ty.params.iter().any(|&t| !supported(prog, t))
                 || f.ty.ret != VOID && !supported(prog, f.ty.ret)
@@ -187,23 +183,29 @@ impl<'a> Functions<'a> {
             self.bodies.push((d, f));
         }
         self.bodies.retain(|(d, f)| {
-            let Ok(scoped) = d.scope(names) else { return true };
-            let mut parser = parser(prog, &scoped, &d.module, f.ty.ret, f.locals.clone());
-            let Ok(tree) = parser.block(d.body, true, 0) else {
+            let Ok((body, nested)) = d.in_scope(names, |scoped| {
+                let mut parser = parser(prog, scoped, &d.module, f.ty.ret, f.locals.clone());
+                let tree = parser.block(d.body, true, 0)?;
+                let body = Body {
+                    tree,
+                    locals: parser.locals.len(),
+                    control: parser.control,
+                    core_paths: parser.core_paths,
+                };
+                // Calls in this body refer to private paths. Preserve the
+                // nested functions without exporting their lexical aliases.
+                let nested = match parser.names {
+                    std::borrow::Cow::Owned(inner) => Some(inner.const_functions),
+                    _ => None,
+                };
+                Ok((body, nested))
+            }) else {
                 return true;
             };
-            let body = Body {
-                tree,
-                locals: parser.locals.len(),
-                control: parser.control,
-                core_paths: parser.core_paths,
-            };
-            // Calls in this body refer to private paths. Preserve the
-            // nested functions without exporting their lexical aliases.
-            if let std::borrow::Cow::Owned(inner) = parser.names
-                && inner.const_functions.len() > names.const_functions.len()
+            if let Some(nested) = nested
+                && nested.len() > names.const_functions.len()
             {
-                names.const_functions.extend(inner.const_functions);
+                names.const_functions.extend(nested);
             }
             names.const_functions.get_mut(&d.path).unwrap().body = Some(Arc::new(body));
             false

@@ -52,6 +52,45 @@ fn qualified_projections_keep_the_declaring_scope_and_rust_type() {
 }
 
 #[test]
+fn concrete_constants_and_const_functions_restore_their_impl_scope() {
+    let src = r#"
+        #[repr(C)] struct A(u32);
+        #[repr(C)] struct B(u32);
+        trait Read {
+            type Word;
+            const BASE:u32;
+            const EXTRA:u32 = Self::BASE + core::mem::size_of::<Self::Word>() as u32;
+        }
+        impl Read for A { type Word = u32; const BASE:u32=7; }
+        impl Read for B { type Word = u16; const BASE:u32=11; }
+        impl A { const fn get()->u32 { Self::BASE } const BASE:u32=3; }
+        impl B { const fn get()->u32 { Self::BASE } const BASE:u32=5; }
+        const RESULT:u32 = A::get() + B::get() + <A as Read>::EXTRA + <B as Read>::EXTRA;
+        #[no_mangle] pub fn f()->u32 { RESULT }
+    "#;
+    // The inherent functions return 3 and 5. The defaults use the
+    // trait's constants and each implementation's own Word.
+    let code = &[32, 0x20, 0x70, 0x47];
+    assert_eq!(check(src, code), Status::Proved);
+    for changed in [src.replace("u32=3", "u32=4"), src.replace("Word = u16", "Word = u8")] {
+        assert!(matches!(check(&changed, code), Status::Mismatch(_)));
+    }
+    // The next pass retries unresolved free items. Even after a failed
+    // lookup in an impl they must have no Self.
+    for extra in [
+        "",
+        "impl B { const BAD:u32=MISSING; }",
+        "impl B { const fn bad()->u32 { MISSING } }",
+    ] {
+        let invalid = src.replace("A::get()", "Self::BASE");
+        assert!(matches!(
+            check(&format!("{invalid} {extra}"), code),
+            Status::Unsupported(_)
+        ));
+    }
+}
+
+#[test]
 fn generic_impl_items_keep_owner_bindings_and_array_lengths() {
     let src = r#"
         #[repr(C)] struct Buffer<T,const N:usize>([T;N]);

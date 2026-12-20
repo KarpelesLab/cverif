@@ -369,6 +369,27 @@ pub(super) fn collect<'a>(
     Ok(pending)
 }
 
+enum Resolved {
+    Value(constant::Item),
+    Type(TypeId, Option<String>),
+}
+
+impl Pending<'_> {
+    fn read(&self, prog: &mut Program, names: &Names) -> Result<Resolved> {
+        let mut head = self.definition.head;
+        match self.definition.kind {
+            Kind::Value => constant::definition(prog, names, &self.module, head).map(Resolved::Value),
+            Kind::Type => {
+                head.expect("=")?;
+                let target = head;
+                let ty = head.ty(prog, names, &self.module)?;
+                head.done()?;
+                Ok(Resolved::Type(ty, primitive_target(names, &self.module, target)))
+            }
+        }
+    }
+}
+
 pub(super) fn resolve(prog: &mut Program, names: &mut Names, pending: &mut Vec<Pending<'_>>) {
     pending.retain(|item| {
         if let Some((module, bindings)) = &item.required_impl
@@ -376,35 +397,20 @@ pub(super) fn resolve(prog: &mut Program, names: &mut Names, pending: &mut Vec<P
         {
             return true;
         }
-        let Ok(mut scoped) = impls::bind(names, &item.module, &item.bindings) else {
-            return true;
-        };
-        scoped.current_impl = Some(item.owner);
-        scoped.associated.context = item.interface.clone().map(|path| (path, item.default));
-        let mut head = item.definition.head;
-        let path = &item.path;
-        match item.definition.kind {
-            Kind::Value => {
-                let Ok(value) = constant::definition(prog, &scoped, &item.module, head) else {
-                    return true;
-                };
-                names.constants.insert(path.clone(), value);
+        let context = item.interface.clone().map(|path| (path, item.default));
+        let result = impls::with_scope(names, &item.module, &item.bindings, item.owner, context, |scoped| {
+            item.read(prog, scoped)
+        });
+        match result {
+            Err(_) => return true,
+            Ok(Resolved::Value(value)) => {
+                names.constants.insert(item.path.clone(), value);
             }
-            Kind::Type => {
-                if !head.eat("=") {
-                    return true;
+            Ok(Resolved::Type(ty, spelling)) => {
+                if let Some(name) = spelling {
+                    names.primitive_names.insert(item.path.clone(), name);
                 }
-                let target = head;
-                let Ok(ty) = head.ty(prog, &scoped, &item.module) else {
-                    return true;
-                };
-                if !head.t.is_empty() {
-                    return true;
-                }
-                if let Some(name) = primitive_target(&scoped, &item.module, target) {
-                    names.primitive_names.insert(path.clone(), name);
-                }
-                names.types.named.insert(path.clone(), ty);
+                names.types.named.insert(item.path.clone(), ty);
             }
         }
         false
