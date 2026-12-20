@@ -7298,3 +7298,34 @@ fn stack_protector_sibling_after_exposure() {
         }
     }
 }
+
+/// The value of an inlined memcmp still constrains whether the next
+/// call is made, including when the bytes came from memcpy (#222).
+#[test]
+fn memcmp_after_a_local_copy() {
+    let src = corpus("local_compare.c");
+    for cc in [&GCC_M4, &CLANG_M4] {
+        if !have(cc) {
+            continue;
+        }
+        for opt in ["-O3", "-Os"] {
+            let r = check(&build(cc, &src, &[opt]), &src);
+            assert_eq!(
+                func(&r, "check_selector").status,
+                Status::Proved,
+                "{} {opt}\n{}",
+                cc.name,
+                describe(&r)
+            );
+            for d in ["-DMUTANT=1", "-DMUTANT=2"] {
+                let r = check(&build(cc, &src, &[opt, d]), &src);
+                assert!(
+                    matches!(func(&r, "check_selector").status, Status::Mismatch(_)),
+                    "{} {opt} {d}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

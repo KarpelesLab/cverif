@@ -9456,12 +9456,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         helper_calls - pure_repeats,
                     )
                     .is_some();
-                    // (A memory routine or a run-time helper may stand for what the source
-                    // does inline.)
-                    let expanded = cx
-                        .inline_mem
-                        .iter()
-                        .any(|x| x.0 == k && !crate::c::exec::is_local_fill(x.1))
+                    // A memory routine or run-time helper may stand for what
+                    // the source does inline. Only a possible implementation
+                    // of that effect blocks elision: after a local memcpy an
+                    // unrelated call can follow an inlined memcmp (#222).
+                    let expanded = cx.inline_mem.iter().any(|x| x.0 == k && x.1 == name)
                         || name.starts_with("__")
                         || matches!(name.as_str(), "memcpy" | "memmove" | "memset");
                     k = skip_stale_pure(ctx, job, &m, &cx.events, k, &name, repeat || expanded);
