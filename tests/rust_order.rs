@@ -32,6 +32,11 @@ fn arguments_comparisons_and_assignment_places() {
         ("x += bump(&mut x); x", 16, 15),
         ("let mut a=[2u32;1]; a[index(&mut x)]=x; a[0]", 7, 42),
         ("let mut a=[2u32;1]; a[index(&mut x)]+=x; a[0]", 9, 44),
+        (
+            "let mut a=[0u8;4]; a[index(&mut x)..].copy_from_slice(&bump(&mut x).to_le_bytes()); a[0] as u32",
+            43,
+            8,
+        ),
     ] {
         let src = format!(r#"{HELPERS} #[no_mangle] pub extern "C" fn f()->u32 {{let mut x=7u32; {body}}}"#);
         let status = |n| check(&src, &[n, 0x20, 0x70, 0x47]);

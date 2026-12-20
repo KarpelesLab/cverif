@@ -3513,6 +3513,27 @@ fn rust_dynamic_copies_require_representable_and_disjoint_byte_ranges() {
 }
 
 #[test]
+fn thumb_big_endian_chunk_writes_use_a_fresh_array_each_iteration() {
+    for target in ["thumbv6m-none-eabi", "thumbv7em-none-eabi"] {
+        thumb_levels("rust_zip_encode.rs", target, &["s"], |_, src, image, report| {
+            let changed = src.replace("to_be_bytes", "to_le_bytes");
+            let prog = cverif::rust::parse_text("encode.rs", &changed).unwrap();
+            let wrong = verify(&prog, image, &Options::default());
+            for name in ["encode16", "encode32", "encode64", "encode128"] {
+                let good = report.funcs.iter().find(|f| f.name == name).unwrap();
+                let bad = wrong.funcs.iter().find(|f| f.name == name).unwrap();
+                assert_eq!(good.status, Status::Proved, "{target} {name}");
+                assert!(
+                    matches!(bad.status, Status::Mismatch(_)),
+                    "{target} {name}: {:?}",
+                    bad.status
+                );
+            }
+        });
+    }
+}
+
+#[test]
 fn thumb_zipped_copies_compare_the_shorter_length_and_byte_order() {
     if let Some(why) = toolchain::arm_link_missing() {
         eprintln!("skipping linked Rust zip test: {why}");

@@ -42,17 +42,18 @@ impl Parser<'_, '_> {
     }
 
     /// A call starts after evaluating every argument. Sequence the
-    /// receiver and arguments except the last, which can remain in place.
+    /// receiver and arguments except the last nonconstant one, which
+    /// can remain in place even when followed by literal arguments.
     pub(super) fn ordered_call(&mut self, loc: Loc, ret: TypeId, ptr: Expr, args: Vec<Expr>) -> Expr {
-        let n = args.len();
         let call = |args| expr(loc, ret, EK::Call(Box::new(ptr), args));
-        if n < 2 || !args.iter().any(|x| self.effects(x)) {
+        if args.len() < 2 || !args.iter().any(|x| self.effects(x)) {
             return call(args);
         }
+        let last = args.iter().rposition(|x| !matches!(x.kind, EK::Const(_)));
         let mut saves = Vec::new();
-        let mut values = Vec::with_capacity(n);
+        let mut values = Vec::with_capacity(args.len());
         for (i, x) in args.into_iter().enumerate() {
-            if i + 1 == n || matches!(x.kind, EK::Const(_) | EK::Prev) {
+            if Some(i) == last || matches!(x.kind, EK::Const(_) | EK::Prev) {
                 values.push(x);
             } else {
                 let (save, read) = self.save("<argument>", x);

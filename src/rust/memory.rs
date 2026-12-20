@@ -1073,7 +1073,20 @@ impl<'a> Parser<'_, 'a> {
                     Some(src) => self.resolve(src, ty)?,
                     None => self.value_at(&mut args, Some(ty), depth)?,
                 };
-                let (src, n) = self.array_parts(src)?;
+                // An array coerced to a slice just for this call has a
+                // constant length. Pass its pointer expression directly:
+                // it runs once, after the receiver, and there is no
+                // need to carry a pointer to a temporary array around
+                // the next iteration of a loop.
+                let (src, n) = if let EK::Load(place) = &src.kind
+                    && let EK::Compound { zero: false, items, .. } = &place.kind
+                    && let [(0, data), (4, len)] = items.as_slice()
+                    && matches!(len.kind, EK::Const(_))
+                {
+                    (data.clone(), len.clone())
+                } else {
+                    self.array_parts(src)?
+                };
                 values.extend([src, n]);
             }
             "copy_within" => {
