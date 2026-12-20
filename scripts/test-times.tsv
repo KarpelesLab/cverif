@@ -41,6 +41,7 @@ arith2	gcc_m3_mutants	3.5
 arith2	gcc_m3_proved	72.2
 arith2	gcc_m4_mutants	4.4
 arith2	gcc_m4_proved	75.4
+asm	assertion_records_pc_and_return_address	1.1
 asm	cmsis_core_header_is_proved	1.1
 asm	cmsis_core_mutants_are_rejected	6.4
 asm	cmsis_core_needs_the_toolchain_headers	0.2
@@ -50,6 +51,7 @@ asm	file_scope_register_inputs_are_not_linker_symbols	0.4
 asm	immediate_expressions	0.4
 asm	json_has_lints_and_notes	3.0
 asm	mutants_are_rejected	118.9
+asm	pc_reads_use_the_executed_instruction_address	0.0
 asm	real_cmsis_header	0.0
 asm	stack_limit_registers	1.8
 asm	svc_local_array	0.4

@@ -16,12 +16,12 @@
 //! declares as outputs or clobbers (see [`svc_name`]).
 //!
 //! What cannot be given a meaning this way is refused: an instruction that reads or writes sp,
-//! lr or pc (other than a branch inside the text), a reference to a symbol, an access to a
-//! peripheral register, exclusive accesses, operands wider than a register.
+//! lr or pc (except a branch inside the text or `mov Rd, pc`), a reference to a symbol,
+//! an access to a peripheral register, exclusive accesses, operands wider than a register.
 
 use super::*;
 use crate::thumb::assembler::{self as tasm, Kind, Opnd, Stmt, Syntax, Target};
-use crate::thumb::decode::{Addr, Op, Reg, SysOp, decode};
+use crate::thumb::decode::{Addr, Insn, Op, Reg, SysOp, decode};
 use crate::thumb::exec::{Callee, Exit, Machine};
 use crate::thumb::vfp::VReg;
 
@@ -200,11 +200,14 @@ fn fp_clobber(name: &str) -> Option<u32> {
     (n < 8).then(|| 15 << (4 * n))
 }
 
-/// [`check_insn`], for the text of an `asm` statement of C: the instructions of the
-/// floating-point unit on its registers and on core registers are ordinary ones as well.
-/// (Not those that access memory, nor the FPSCR but to copy the flags of a comparison.)
-fn check_insn_fp(op: &Op, base: u32, end: u32) -> Result<Kind, String> {
+/// [`check_insn`] for C inline assembly. A PC read is an event. Floating-point operations
+/// on registers are ordinary instructions, including copying comparison flags from FPSCR.
+fn check_inline(i: &Insn, base: u32, end: u32) -> Result<Kind, String> {
     use crate::thumb::vfp::VfpOp;
+    if i.mov_from_pc().is_some() {
+        return Ok(Kind::System);
+    }
+    let op = &i.op;
     let Op::Vfp(v) = op else {
         return check_insn(op, base, end);
     };
@@ -499,8 +502,7 @@ impl<'a> CExec<'a> {
         let end = code.end;
         for &(addr, _, _) in &code.insns {
             let o = (addr - ASM_BASE) as usize;
-            let op = decode(&code.bytes[o..], addr, false).map(|i| i.op);
-            match op.as_ref().map(|op| check_insn_fp(op, ASM_BASE, end)) {
+            match decode(&code.bytes[o..], addr, false).map(|i| check_inline(&i, ASM_BASE, end)) {
                 Some(Ok(Kind::Ordinary | Kind::System)) => {}
                 Some(Ok(Kind::Control)) => {
                     return unsupported(format!(
@@ -559,6 +561,9 @@ impl<'a> CExec<'a> {
             }
         }
         m.asm_text = true;
+        // Give each PC read an event result. Its value comes from where
+        // the binary executes the instruction, never from ASM_BASE.
+        m.match_pc = true;
         m.asm_range = (ASM_BASE, end);
         // The text runs on the binary's core: what that core lacks traps there too.
         m.profile = self.env.profile;
@@ -918,7 +923,7 @@ pub fn check_meaning(a: &Asm) -> Result<(), String> {
             for &(addr, _, _) in &code.insns {
                 let o = (addr - ASM_BASE) as usize;
                 let checked = match decode(&code.bytes[o..], addr, false) {
-                    Some(i) => check_insn_fp(&i.op, ASM_BASE, code.end),
+                    Some(i) => check_inline(&i, ASM_BASE, code.end),
                     None => Err("truncated instruction".into()),
                 };
                 match checked {

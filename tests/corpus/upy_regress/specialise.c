@@ -15,7 +15,7 @@ extern int sink(int value, int mode);
  * unit's internal functions reachable in ways the source does not show. */
 static inline void *never_used(int n) {
     (void)n;
-    return __builtin_return_address(0);
+    return __builtin_frame_address(0);
 }
 
 NOINLINE static int emit(int n, const int *a, unsigned char flags) {

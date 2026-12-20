@@ -242,6 +242,13 @@ writes inline assembly for Thumb-1 targets (Cortex-M0) in the old *divided* synt
 `add r0, r1` sets the flags; clang, and GCC for Thumb-2, use unified syntax; `.syntax`
 directives in the text are honoured. The assembler is tested against GNU as in both syntaxes.
 
+For a Thumb `mov Rd, pc` into `r0` through `r12`, cverif pairs the read
+with the instruction reached on that path in the binary. The result is the
+instruction address plus four, even at a halfword offset. An assertion
+handler can also record `__builtin_return_address(0)`, the entry value of
+the function's link register. Higher levels and reads inside a call whose
+body the verifier follows remain unsupported.
+
 An operand can live in a register of the floating-point unit, with GCC's ARM constraints
 `t` (s0-s31), `w` (the same registers; d0-d15 for a `double`) and `x` (s0-s15, d0-d7), alone
 or tied to such an output by a matching digit:
@@ -352,7 +359,7 @@ The summary line counts them and the JSON report lists them under `"asm_lints"` 
 ## Not modelled
 
 Not modelled (`UNSUPPORTED`, with the text of the statement and the reason): an
-instruction that reads or writes sp, lr or pc other than a branch inside the text (in a
+instruction that reads or writes sp, lr or pc other than `mov Rd, pc` or a branch inside the text (in a
 function that is not naked), an `msr` to `MSP`, `PSP` or `CONTROL` (which change the stack
 under the running function) or to the flags, an `mrs` of `APSR` or `xPSR` (CMSIS
 `__get_APSR`: the flags the compiler's code left, which the source does not say), special

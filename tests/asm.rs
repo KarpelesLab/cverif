@@ -1215,6 +1215,93 @@ fn cmsis_core_needs_the_toolchain_headers() {
     let _ = std::fs::remove_file(bare);
 }
 
+/// The Thumb PC is the address of this execution of the instruction plus
+/// four. In particular a halfword offset survives and two reads can differ.
+#[test]
+fn pc_reads_use_the_executed_instruction_address() {
+    fn status(body: &str, code: &[u16]) -> Status {
+        let bytes: Vec<_> = code.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let image = Image::from_raw(&bytes, 0x8000, "00008000 T f\n").unwrap();
+        let src = format!("unsigned f(void) {{ {body} }}");
+        let p = cverif::c::parse_text("pc.c", &src, &cverif::c::Options::for_image(&image)).unwrap();
+        verify(&p, &image, &Options::default()).funcs.remove(0).status
+    }
+    // nop; mov r3, pc; movs r0, #6; bx lr
+    let read = r#"unsigned a; asm volatile("mov %0, pc" : "=r"(a)); return a & 255;"#;
+    let mut code = [0xbf00, 0x467b, 0x2006, 0x4770];
+    assert_eq!(status(read, &code), Status::Proved);
+    let full = read.replace("a & 255", "a");
+    // mov r12, pc; mov r0, r12; bx lr
+    assert_eq!(status(&full, &[0x46fc, 0x4660, 0x4770]), Status::Proved);
+    assert!(matches!(status(&full, &[0x46fc, 0x2004, 0x4770]), Status::Mismatch(_)));
+    let branch = read.replace("return a & 255;", "if (a == 0x8006) return 6; return 4;");
+    assert_eq!(status(&branch, &code), Status::Proved);
+    code[2] = 0x2004;
+    assert!(matches!(status(read, &code), Status::Mismatch(_)));
+    assert!(matches!(status(&branch, &code), Status::Mismatch(_)));
+    code[2] = 0x2006;
+    code[1] = 0x4673; // mov r3, lr
+    assert!(matches!(status(read, &code), Status::Mismatch(_)));
+    let two = r#"unsigned a, b; asm volatile("mov %0, pc" : "=r"(a));
+        asm volatile("mov %0, pc" : "=r"(b)); return b - a;"#;
+    assert_eq!(status(two, &[0x467b, 0x467a, 0x2002, 0x4770]), Status::Proved);
+    assert!(matches!(status(two, &[0x467b, 0x2002, 0x4770]), Status::Mismatch(_)));
+    let lr = "return (unsigned)__builtin_return_address(0);";
+    assert_eq!(status(lr, &[0x4670, 0x4770]), Status::Proved);
+    assert!(matches!(status(lr, &[0x4678, 0x4770]), Status::Mismatch(_)));
+    assert!(matches!(
+        status(&lr.replace("(0)", "(1)"), &[0x4670, 0x4770]),
+        Status::Unsupported(_)
+    ));
+}
+
+/// Issue #208. The assertion only reads PC and LR on the failure path.
+/// With -Os the caller is folded to a constant and has neither read.
+#[test]
+fn assertion_records_pc_and_return_address() {
+    let src = tmp("assert_pc.c");
+    std::fs::write(
+        &src,
+        r#"
+        #ifndef MUTANT
+        #define MUTANT 0
+        #endif
+        volatile unsigned last_pc;
+        void assert_handler(unsigned pc, unsigned lr) { last_pc = pc ^ lr; }
+        int g(int x) {
+            if (!(x < 100)) {
+                void *pc;
+                __asm volatile("mov %0, pc" : "=r"(pc));
+                unsigned lr = (unsigned)__builtin_return_address(0);
+                assert_handler((unsigned)pc, lr + MUTANT);
+            }
+            return x + 1;
+        }
+        int main(void) { return g(3); }
+    "#,
+    )
+    .unwrap();
+    for (cc, cpu) in [(GCC, "cortex-m0"), (GCC, "cortex-m4"), (CLANG, "armv7em")] {
+        if !have(cc) {
+            continue;
+        }
+        for level in ["-O0", "-Os"] {
+            let r = check(&compile(cc, &src, cpu, level, &[]), &src);
+            for name in ["assert_handler", "g", "main"] {
+                let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+                assert_eq!(f.status, Status::Proved, "{cc} {cpu} {level}: {name}\n{}", describe(&r));
+            }
+            let r = check(&compile(cc, &src, cpu, level, &["-DMUTANT=1"]), &src);
+            let f = r.funcs.iter().find(|f| f.name == "g").unwrap();
+            assert!(
+                matches!(f.status, Status::Mismatch(_)),
+                "{cc} {cpu} {level}: {:?}",
+                f.status
+            );
+        }
+    }
+}
+
 #[test]
 fn file_scope_register_inputs_are_not_linker_symbols() {
     let check = |src: &str, image: &Image| {

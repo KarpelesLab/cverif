@@ -10,7 +10,7 @@ use crate::hardfp::Word;
 use crate::image::{Image, SymKind};
 use crate::sym::{ArgLoc, Ctx, Event, Exposed, Limits, LogIndex, Mem, R, Stop, WordLoc, Write, arg_locs, arg_words};
 use crate::term::{Env, T};
-use crate::thumb::exec::{Callee, Exit, Machine, image_init};
+use crate::thumb::exec::{Callee, Exit, MOV_PC, Machine, image_init};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -8756,6 +8756,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     let m_stop = if ctl.m_stop == 0 { usize::MAX } else { ctl.m_stop };
     // --- source side ---
     let mut cx = CExec::new(job.env);
+    cx.return_address = Some(job.lr0);
     if p.register_inputs.contains(&job.fid) {
         cx.register_inputs = Some(std::array::from_fn(|i| job.regs[i + 4]));
     }
@@ -9230,6 +9231,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
             m.dyn_end = dyn_here;
             stop_pos = ctx.pos;
         }
+        m.match_pc = cx
+            .events
+            .get(k)
+            .is_some_and(|ev| ev.asm.is_some() && ev.name.strip_prefix("asm:") == Some(MOV_PC));
         let run = m.run(ctx, job.image, job.lr0, &classify);
         if let Some(block) = c_cut
             && (m.first_back.is_some() || m.cond_hit.is_some())
@@ -9391,7 +9396,15 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             None,
                         ));
                     };
-                    m.regs[rd as usize] = ctx.tm.resize(sym, 32, false);
+                    if name == MOV_PC {
+                        // The source ran at a synthetic address. Bind its
+                        // fresh result to this instruction's Thumb PC (+4),
+                        // including bit 1, wherever this path reached it.
+                        let same = ctx.tm.eq(sym, m.regs[rd as usize]);
+                        ctx.pc.push(same);
+                    } else {
+                        m.regs[rd as usize] = ctx.tm.resize(sym, 32, false);
+                    }
                 }
                 // What the handler of an `svc` hands back, the same unknowns as in the source.
                 for (j, r) in svc_out.into_iter().enumerate() {

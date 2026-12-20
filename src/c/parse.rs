@@ -6737,7 +6737,11 @@ impl<'a> Parser<'a> {
                 let sym = match self.lookup(name) {
                     Some(s) => s.clone(),
                     None => {
-                        if let Some(&(bn, ret, params)) = BUILTINS.iter().find(|b| b.0 == &**name) {
+                        let builtin = BUILTINS.iter().find(|b| b.0 == &**name).copied().or_else(|| {
+                            (&**name == "__builtin_return_address")
+                                .then(|| ("__builtin_return_address", self.prog.ptr_to(VOID), &[UINT][..]))
+                        });
+                        if let Some((bn, ret, params)) = builtin {
                             let ft = Rc::new(FuncType {
                                 ret,
                                 params: params.to_vec(),

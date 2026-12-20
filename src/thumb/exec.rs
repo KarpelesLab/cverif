@@ -37,6 +37,8 @@ pub(crate) fn unknown_stack(mem: u32) -> bool {
 mod countdown;
 mod fpu;
 
+pub(crate) const MOV_PC: &str = "mov Rd, pc";
+
 #[non_exhaustive]
 pub enum Exit {
     /// Control returned to the caller (jump to the initial LR symbol).
@@ -368,6 +370,9 @@ pub struct Machine {
     /// The machine runs the text of an `asm` statement for the source side: an access to a
     /// peripheral register there has no meaning (rather than being a difference).
     pub asm_text: bool,
+    /// Stop on a `mov Rd, pc` requested by an inline assembly statement.
+    /// Otherwise PC reads are ordinary arithmetic in the binary.
+    pub(crate) match_pc: bool,
     /// With `asm_text`: the text, `start..=end` (its end is where it falls through).  A table
     /// branch, whose target is only known as it runs, must stay in it.
     pub asm_range: (u32, u32),
@@ -1155,6 +1160,7 @@ impl Machine {
         );
         Machine {
             asm_text: false,
+            match_pc: false,
             asm_range: (0, 0),
             regs,
             fregs,
@@ -3027,6 +3033,17 @@ impl Machine {
 
     fn exec_inner(&mut self, ctx: &mut Ctx, image: &Image, insn: Insn) -> R<Flow> {
         let next = self.pc.wrapping_add(insn.len as u32);
+        if self.match_pc
+            && let Some(rd) = insn.mov_from_pc()
+        {
+            let pc = self.reg(ctx, 15);
+            self.put(rd, pc);
+            return Ok(Flow::Exit(Exit::Asm {
+                name: MOV_PC.into(),
+                arg: None,
+                out: Some(rd),
+            }));
+        }
         Ok(match insn.op {
             Op::Dp { op, s, rd, rn, src } => self.dp(ctx, op, s, rd, rn, src),
             Op::ShiftReg { shift, s, rd, rn, rm } => self.shift_reg(ctx, shift, s, rd, rn, rm),

@@ -13,7 +13,7 @@ NOINLINE static int emit(int n, const int *a, unsigned char flags) {
 
 static inline void *unreadable(int n) {
     (void)n;
-    return __builtin_return_address(0);
+    return __builtin_frame_address(0);
 }
 
 void use_it(int n) {

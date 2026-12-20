@@ -627,6 +627,23 @@ pub struct Insn {
     pub op: Op,
 }
 
+impl Insn {
+    /// The narrow Thumb `mov Rd, pc` into an ordinary register. The wide
+    /// shifted-register encoding does not permit PC as its source.
+    pub(crate) fn mov_from_pc(&self) -> Option<Reg> {
+        match self.op {
+            Op::Dp {
+                op: DpOp::Mov,
+                s: false,
+                rd: Some(rd @ 0..=12),
+                rn: None,
+                src,
+            } if self.len == 2 && src == reg_op(15) => Some(rd),
+            _ => None,
+        }
+    }
+}
+
 /// Decode one instruction. `bytes` starts at the instruction (little-endian halfwords) and may be longer than needed.
 /// `pc` is the instruction's address (bit 0 clear). `in_it` says whether the instruction is inside an IT block:
 /// the 16-bit data-processing encodings set flags (s=true) only OUTSIDE an IT block (CMP/CMN/TST always set flags;

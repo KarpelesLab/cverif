@@ -5452,6 +5452,8 @@ pub struct CExec<'a> {
     pub env: &'a CEnv<'a>,
     /// Values of r4-r11 at the entry of the function under verification.
     pub(crate) register_inputs: Option<[T; 8]>,
+    /// Value of LR at the entry of the function under verification.
+    pub(crate) return_address: Option<T>,
     pub mem: Mem,
     pub events: Vec<Event>,
     /// The final event on this path is a failed Rust runtime check.
@@ -6434,6 +6436,7 @@ impl<'a> CExec<'a> {
         CExec {
             env,
             register_inputs: None,
+            return_address: None,
             mem: Mem::default(),
             events: Vec::new(),
             rust_panicked: false,
@@ -11276,6 +11279,17 @@ impl<'a> CExec<'a> {
                     return Ok(v);
                 }
                 return self.unsupported("unknown Rust numeric method", e);
+            }
+            "__builtin_return_address" => {
+                if vals.len() != 1 || ctx.tm.as_const(vals[0].0) != Some(0) {
+                    return self.unsupported("only __builtin_return_address(0) is modelled", e);
+                }
+                if self.frames.len() == 1
+                    && let Some(lr) = self.return_address
+                {
+                    return Ok(lr);
+                }
+                return self.unsupported("__builtin_return_address in a followed call", e);
             }
             "__builtin_unreachable" => return Err(Stop::Undefined),
             // The value itself; that it may be revealed concerns only constant-time checking.
