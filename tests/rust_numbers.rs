@@ -1158,7 +1158,8 @@ fn wide_layouts_and_conversions_fail_closed() {
         "fn f(x:u128)->u64{x as u64}",
         "fn f(x:u64)->i128{x as i128}",
         "fn f(x:*const u128)->u64{unsafe{x.read_volatile() as u64}}",
-        "fn f(x:*const u128)->u64{unsafe{x.read_unaligned() as u64}}",
+        "fn f(x:*mut i128){unsafe{core::ptr::write_volatile(x,0i128)}}",
+        "fn f(x:*const u128)->u64{unsafe{core::ptr::read_unaligned::<i128>(x) as u64}}",
         "fn f(x:f32)->u64{x as i128 as u64}",
         "fn f(x:i32)->f32{x as i128 as f32}",
     ] {
@@ -3108,6 +3109,43 @@ fn rustc_int128_addresses_and_layout() {
     for name in ["store", "update", "at", "init", "size", "alignment"] {
         let f = r.funcs.iter().find(|f| f.name == name).unwrap();
         assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn rustc_int128_unaligned_accesses() {
+    let src = r#"#![no_std]
+        use core::ptr;
+        #[unsafe(no_mangle)] pub fn read_u(p:*const u8)->u128 { unsafe { p.cast::<u128>().read_unaligned() } }
+        #[unsafe(no_mangle)] pub fn read_i(p:*const i128)->i64 { unsafe { (ptr::read_unaligned::<i128>(p) >> 64) as i64 } }
+        #[unsafe(no_mangle)] pub fn write_i(p:*mut i128, x:i128) { unsafe { p.write_unaligned(x); } }
+        #[unsafe(no_mangle)] pub fn write_u(p:*mut u8, x:u128) { unsafe { ptr::write_unaligned(p.cast::<u128>(), x); } }
+        #[unsafe(no_mangle)] pub fn shifted(p:*mut u8) { unsafe { p.add(1).cast::<u128>().write_unaligned(p.cast::<u128>().read_unaligned()) } }
+        #[unsafe(no_mangle)] pub fn once(p:*mut u8)->u32 { let mut n=0u32; unsafe { p.add({n+=1;0}).cast::<u128>().write_unaligned({n+=1;n as u128}); } n }
+    "#;
+    let Some(image) = compile("int128-unaligned", src, "thumbv7em-none-eabi", false) else {
+        return;
+    };
+    proved(check(&image, src), src);
+    for (name, old, replacement) in [
+        // The first two changes differ only for odd addresses. Assuming
+        // natural alignment on either limb would hide the mismatch.
+        (
+            "read_u",
+            "read_unaligned()",
+            "read_unaligned() ^ (p.addr() as u128 & 1)",
+        ),
+        (
+            "write_i",
+            "write_unaligned(x)",
+            "write_unaligned(x ^ ((p.addr() as i128 & 1) << 120))",
+        ),
+        ("read_i", ">> 64", ">> 63"),
+        ("write_u", ", x);", ", x ^ 1);"),
+        ("shifted", "p.add(1)", "p.add(0)"),
+        ("once", "{n+=1;0}", "{n+=2;0}"),
+    ] {
+        changed_function_mismatches(&image, src, name, old, replacement);
     }
 }
 

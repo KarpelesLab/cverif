@@ -203,6 +203,9 @@ impl Parser<'_, '_> {
                 let write = expr(loc, elem, EK::Assign(place, Box::new(value)));
                 Ok(sequence([a, b, read, write], old))
             }
+            ("read_unaligned", arg @ None) | ("write_unaligned", arg @ Some(_)) if wide::is_wide(self.prog, elem) => {
+                self.wide_unaligned(ptr, elem, arg)
+            }
             ("read" | "read_volatile" | "read_unaligned", arg @ None)
             | ("write" | "write_volatile" | "write_unaligned", arg @ Some(_))
                 if self.prog.is_arith(elem)
@@ -446,7 +449,14 @@ impl<'a> Parser<'_, 'a> {
             .and_then(|_| self.prog.pointee(ptr.ty));
         let Some(elem) = elem.filter(|&ty| {
             self.prog.is_arith(ty)
-                || wide::is_wide(self.prog, ty) && matches!(path, "slice::from_raw_parts" | "slice::from_raw_parts_mut")
+                || wide::is_wide(self.prog, ty)
+                    && matches!(
+                        path,
+                        "slice::from_raw_parts"
+                            | "slice::from_raw_parts_mut"
+                            | "ptr::read_unaligned"
+                            | "ptr::write_unaligned"
+                    )
                 || (memory::numeric_array(self.prog, ty) || wide::is_wide(self.prog, ty))
                     && matches!(
                         path,

@@ -1344,11 +1344,14 @@ requirements.
   order. A result uses a private, 8-byte aligned 16-byte buffer passed
   in `r0`. This convention is an explicit assumption. References and
   aligned raw pointer reads and writes use the same 16-byte layout,
-  including in compound assignments. Arrays and slices of these types
-  support indexing, copies, fills and bounded swap and reverse operations.
-  Passing a 128-bit integer by value
-  under the C ABI, unaligned or volatile pointer methods, and conversion
-  to or from floating point remain unsupported.
+  including in compound assignments. The raw pointer methods
+  `read_unaligned` and `write_unaligned` and their `core::ptr` equivalents
+  can access all 16 bytes at any byte alignment. A read supplies the
+  entire value before a following write, even when the ranges overlap.
+  Arrays and slices of these types support indexing, copies, fills and
+  bounded swap and reverse operations. Passing a 128-bit integer by
+  value under the C ABI, volatile pointer methods and conversion to or
+  from floating point remain unsupported.
 - Standard `From` and `Into` conversions accept a typed input and a known
   destination. Examples include `i64::from(x)`, `let n: u32 = x.into();`,
   `<i32 as From<i8>>::from(x)` and `Into::<u32>::into(x)`. A function item

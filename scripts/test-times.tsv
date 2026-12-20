@@ -1750,6 +1750,7 @@ rust_numbers	rustc_inferred_slice_destinations	0.3
 rust_numbers	rustc_infers_local_number_types	0.2
 rust_numbers	rustc_int128_addresses_and_layout	0.2
 rust_numbers	rustc_int128_arrays_and_slices	0.1
+rust_numbers	rustc_int128_unaligned_accesses	0.1
 rust_numbers	rustc_integer_methods	2.2
 rust_numbers	rustc_integer_rounding_and_logs	2.4
 rust_numbers	rustc_integer_rounding_preserves_panics_and_wrapping	0.3

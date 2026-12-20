@@ -79,6 +79,30 @@ impl Parser<'_, '_> {
         (init, limb(0), limb(8))
     }
 
+    /// A wide integer uses a record for storage, but reading through a
+    /// raw pointer gives a value. Access the two limbs with alignment one
+    /// and snapshot the whole value before either store, even for partially
+    /// overlapping reads and writes.
+    pub(super) fn wide_unaligned(&mut self, ptr: Expr, ty: TypeId, value: Option<Expr>) -> Result<Expr> {
+        self.prog.strict_aliasing_off = true;
+        let loc = ptr.loc;
+        let access = self.prog.aligned_of(ULLONG, 1);
+        let ptr = cast(ptr, self.prog.ptr_to(access));
+        let (base, ptr) = self.save("<unaligned pointer>", ptr);
+        let next = self.offset(loc, ptr.clone(), expr(loc, UINT, EK::Const(1)), 8);
+        let place = |p| Box::new(expr(loc, access, EK::Deref(Box::new(p))));
+        let result = if let Some(value) = value {
+            let value = self.resolve(value, ty)?;
+            let (init, lo, hi) = self.split_wide(value);
+            let store = |p, v| expr(loc, ULLONG, EK::Assign(place(p), Box::new(v)));
+            sequence(init, sequence(store(ptr, lo), cast(store(next, hi), VOID)))
+        } else {
+            let load = |p| expr(loc, ULLONG, EK::Load(place(p)));
+            self.aggregate(loc, ty, vec![(0, load(ptr)), (8, load(next))])
+        };
+        Ok(sequence(base, result))
+    }
+
     pub(super) fn wide_cast(&mut self, x: Expr, to: TypeId) -> Result<Expr> {
         let loc = x.loc;
         if self.names.types.is_wide(x.ty) {
