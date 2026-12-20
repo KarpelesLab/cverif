@@ -116,7 +116,7 @@ impl<'a> Parser<'_, 'a> {
             source.loc,
             abi,
         )?;
-        let (args, values) = self.generic_arguments(&def, c, depth, want)?;
+        let (args, values) = self.generic_arguments(&def, c, depth, want.map(generic::Expected::plain))?;
         if args
             .iter()
             .any(|arg| !self.prog.is_arith(arg.ty) || arg.value.is_some() && self.prog.is_float(arg.ty))

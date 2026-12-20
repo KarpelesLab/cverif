@@ -272,7 +272,6 @@ fn lifetimes_alone_do_not_require_instantiation() {
 #[test]
 fn unresolved_types_and_trait_calls_are_not_guessed() {
     for (definition, call) in [
-        ("fn pick<T>(x:T)->T{x}", "pick(7)"),
         ("fn pick<T>(x:T)->T{x}", "pick::<u32,u32>(7)"),
         ("fn pick<T: Custom>(x:T)->T{x.swap_bytes()}", "pick::<u32>(x)"),
         (
@@ -845,6 +844,107 @@ fn mutable_impl_trait_parameter_uses_the_declared_receiver() {
 
 #[path = "support/rust_source.rs"]
 mod rust_source;
+
+#[test]
+fn declared_scalar_results_constrain_unsuffixed_arguments() {
+    let src = r#"
+        type Index = usize;
+        fn pick<T>(v: T) -> T { v }
+        #[no_mangle] pub fn f() -> u32 { pick(7) }
+        #[no_mangle] pub fn g() -> Index { return pick(7); }
+        #[no_mangle] pub fn h() -> i32 { let x: i32 = pick(7); x }
+        #[no_mangle] pub fn i() -> isize { let x: isize = pick::<_>(7); x }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", src).unwrap();
+    assert!(p.funcs.iter().all(|f| f.unsupported.is_none()));
+    for ty in ["u32", "usize", "i32", "isize"] {
+        let name = format!("app::pick::<{ty}>");
+        assert!(p.funcs.iter().any(|f| f.name.as_ref() == name), "{name}");
+    }
+    assert_eq!(check(src, &[7, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(check(src, &[8, 0x20, 0x70, 0x47]), Status::Mismatch(_)));
+}
+
+#[test]
+fn result_inference_stops_at_expression_boundaries_and_checks_conflicts() {
+    for body in [
+        "pick(7); x",
+        "let f = || -> i32 { return pick(7); }; f() as u32",
+        "pick(7) as u32",
+        "pick(7) + x",
+        "pick(7).wrapping_add(x)",
+        "let a: u32 = pick(7) as u32; a",
+        "let a: u32 = fill(7)[0]; a",
+        "let a: [u8; 2] = fill(x); x",
+        "let a: [usize; 2] = fill(x); x",
+        "let a: [u32; 2] = fill::<_, 3>(x); x",
+        "let a: [u32; 2] = fill::<u16, _>(7); x",
+    ] {
+        let src = format!(
+            r#"
+            fn pick<T>(x:T)->T {{ x }}
+            fn fill<T:Copy,const N:usize>(x:T)->[T;N] {{ [x;N] }}
+            #[no_mangle] pub fn f(x:u32)->u32 {{ {body} }}
+            "#
+        );
+        let p = cverif::rust::parse_text("app.rs", &src).unwrap();
+        assert!(
+            p.funcs.iter().any(|f| &*f.name == "f" && f.unsupported.is_some()),
+            "{body}"
+        );
+        assert!(!p.funcs.iter().any(|f| f.name.contains("::<")), "{body}");
+    }
+}
+
+#[test]
+fn rustc_generic_result_annotations_select_scalar_types_and_array_lengths() {
+    let source = include_str!("corpus/rust_generic_results.rs");
+    let parse = |src: &str| cverif::rust::parse_text("rust_generic_results.rs", src).unwrap();
+    let p = parse(source);
+    for name in [
+        "choose::<usize>",
+        "choose::<isize>",
+        "fill::<u16,2usize>",
+        "fill::<u32,4usize>",
+        "table::<u32,4usize>",
+    ] {
+        assert_eq!(
+            p.funcs
+                .iter()
+                .filter(|f| f.name.ends_with(name) && f.unsupported.is_none())
+                .count(),
+            1,
+            "{name}"
+        );
+    }
+    rust_source::check_fixture_with_flags(
+        "rust_generic_results",
+        6,
+        &Default::default(),
+        &["-Csymbol-mangling-version=v0"],
+        |image| {
+            for (from, to, changed) in [
+                (
+                    "if flag { x } else { y }",
+                    "if flag { y } else { x }",
+                    &["test_choose", "test_return"][..],
+                ),
+                ("fill(42)", "fill(43)", &["test_direct"][..]),
+            ] {
+                let mutant = parse(&source.replace(from, to));
+                let results = verify(&mutant, image, &Default::default()).funcs;
+                assert_eq!(results.len(), 6);
+                for f in results {
+                    if changed.contains(&f.name.as_str()) {
+                        assert!(matches!(f.status, Status::Mismatch(_)), "{} {:?}", f.name, f.status);
+                    } else {
+                        assert_eq!(f.status, Status::Proved, "{}", f.name);
+                    }
+                }
+            }
+        },
+    );
+}
 
 #[test]
 fn rustc_associated_type_inference_uses_the_selected_impl() {

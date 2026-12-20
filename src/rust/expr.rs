@@ -1175,7 +1175,13 @@ impl<'a> Parser<'_, 'a> {
         Ok(expr(loc, ty, EK::Const(n)))
     }
 
-    pub(super) fn atom(&mut self, c: &mut Cursor<'a>, depth: usize, want: Option<TypeId>) -> Result<Expr> {
+    pub(super) fn atom(
+        &mut self,
+        c: &mut Cursor<'a>,
+        depth: usize,
+        expected: Option<generic::Expected<'a>>,
+    ) -> Result<Expr> {
+        let want = expected.map(|e| e.ty);
         c.skip_lints()?;
         let loc = c.loc();
         if self.futures.active()
@@ -1528,7 +1534,7 @@ impl<'a> Parser<'_, 'a> {
                             }
                             return Err(format!("unknown generic function '{name}'"));
                         }
-                        return self.generic_call(loc, &path, c, depth);
+                        return self.generic_call(loc, &path, c, depth, expected);
                     }
                     name.push_str("::");
                     name.push_str(c.ident()?);
@@ -1630,7 +1636,7 @@ impl<'a> Parser<'_, 'a> {
                     return self.inline_asm(loc, c.group("(")?, depth);
                 }
                 if c.peek() == "(" && self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
-                    return self.generic_call(loc, &path, c, depth);
+                    return self.generic_call(loc, &path, c, depth, expected);
                 }
                 if let Some(id) = self.names.static_id(&path)? {
                     let ty = self.prog.globals[id as usize].ty;
@@ -1710,15 +1716,16 @@ impl<'a> Parser<'_, 'a> {
         min: u8,
         depth: usize,
         borrowing: bool,
-        want: Option<TypeId>,
+        expected: Option<generic::Expected<'a>>,
     ) -> Result<Expr> {
         check_depth(depth)?;
+        let want = expected.map(|e| e.ty);
         let operand = *c;
         let x = if c.eat("const") {
             let body = c.group("{")?;
             self.inline_constant(body, want.filter(|_| precedence(c.peek()) < min))?
         } else {
-            self.atom(c, depth, want)?
+            self.atom(c, depth, expected)?
         };
         self.expression_tail(c, (operand, x), min, depth, borrowing, want)
     }
@@ -1898,7 +1905,17 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn value_at(&mut self, c: &mut Cursor<'a>, want: Option<TypeId>, depth: usize) -> Result<Expr> {
+        self.typed_value(c, want.map(generic::Expected::plain), depth)
+    }
+
+    pub(super) fn typed_value(
+        &mut self,
+        c: &mut Cursor<'a>,
+        expected: Option<generic::Expected<'a>>,
+        depth: usize,
+    ) -> Result<Expr> {
         check_depth(depth)?;
+        let want = expected.map(|e| e.ty);
         let x = if let Some(ty) = want
             && let Some(literal) = self.expected_array(c, ty, depth, false)?
         {
@@ -1908,7 +1925,7 @@ impl<'a> Parser<'_, 'a> {
         {
             value
         } else {
-            self.expression(c, 1, depth, false, want)?
+            self.expression(c, 1, depth, false, expected)?
         };
         let ty = want.unwrap_or(x.ty);
         self.resolve(x, ty)

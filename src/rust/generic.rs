@@ -11,6 +11,7 @@ pub(super) struct Templates<'a> {
     // Rust usize/u32 and isize/i32 have equal layouts on this target.
     // Keep a direct parameter's declared spelling for symbol matching.
     spellings: HashMap<u32, Vec<Cursor<'a>>>,
+    results: HashMap<u32, Cursor<'a>>,
 }
 
 pub(super) struct Template<'a> {
@@ -179,6 +180,9 @@ impl<'a> Templates<'a> {
 
     pub fn record_parameters(&mut self, id: u32, mut head: Cursor<'a>) {
         let Ok(mut args) = head.group("(") else { return };
+        if head.eat("->") {
+            self.results.insert(id, head);
+        }
         let mut spellings = Vec::new();
         while !args.t.is_empty() {
             let Ok(mut param) = bounds::take_type(&mut args) else {
@@ -376,6 +380,26 @@ pub(super) fn constant_arg(ty: &str, n: u64) -> Result<Argument> {
         ty: primitive(ty).ok_or("unsupported const parameter type")?,
         value: Some(n),
     })
+}
+
+/// The direct result of an expression. Runtime instantiations need the
+/// annotation itself to distinguish, for example, usize from u32. A tail
+/// expression receives the function result only if it ends the block.
+#[derive(Clone, Copy)]
+pub(super) struct Expected<'a> {
+    pub ty: TypeId,
+    pub spelling: Option<Cursor<'a>>,
+    pub tail: bool,
+}
+
+impl Expected<'_> {
+    pub fn plain(ty: TypeId) -> Self {
+        Self {
+            ty,
+            spelling: None,
+            tail: false,
+        }
+    }
 }
 
 /// The type ID describes the layout, and a directly passed parameter
@@ -858,6 +882,15 @@ impl Parser<'_, '_> {
 }
 
 impl<'a> Parser<'_, 'a> {
+    pub(super) fn result_type(&self, ty: TypeId, tail: bool) -> Expected<'a> {
+        let spelling = self
+            .generics
+            .as_ref()
+            .filter(|_| self.control.closure.is_none())
+            .and_then(|calls| calls.templates.results.get(&calls.caller).copied());
+        Expected { ty, spelling, tail }
+    }
+
     // Ordinary calls and future construction infer the same Rust arguments.
     // Keep the evaluated operands so a future can save them exactly once.
     pub(super) fn generic_arguments(
@@ -865,7 +898,7 @@ impl<'a> Parser<'_, 'a> {
         def: &Template<'_>,
         c: &mut Cursor<'a>,
         depth: usize,
-        want: Option<TypeId>,
+        expected: Option<Expected<'a>>,
     ) -> Result<(Vec<Argument>, Vec<Expr>)> {
         let mut args = vec![None; def.params.len()];
         if c.eat("<") {
@@ -954,19 +987,17 @@ impl<'a> Parser<'_, 'a> {
                 params.eat(",");
             }
             params.done()?;
-            // A return of T or [T; N] can constrain an unsuffixed value
-            // and a repeat count. A cast or another operator
-            // after the call can change its type, so stop at that boundary.
-            // Only constant expressions supply this hint. Runtime calls
-            // also need a precise source spelling for the linker.
-            if let Some(ty) = want
+            // Only the complete expression is constrained by its annotation.
+            // A cast, operator, subscript or method may change the result type.
+            if let Some(Expected { ty, spelling, tail }) = expected
+                && (!tail || c.t.is_empty())
                 && expr::precedence(c.peek()) == 0
                 && signature.eat("->")
                 && inference.prog.types.get(ty as usize).is_some()
                 && (signature.t.len() == 1 && inference.prog.is_arith(ty)
                     || signature.peek() == "[" && memory::fixed(inference.prog, ty).is_some())
             {
-                inference.infer(signature, Actual { ty, spelling: None })?;
+                inference.infer(signature, Actual { ty, spelling })?;
             }
             inference.associated_types()?;
         }
@@ -977,10 +1008,18 @@ impl<'a> Parser<'_, 'a> {
         Ok((args, values))
     }
 
-    pub(super) fn generic_call(&mut self, loc: Loc, path: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+    pub(super) fn generic_call(
+        &mut self,
+        loc: Loc,
+        path: &str,
+        c: &mut Cursor<'a>,
+        depth: usize,
+        expected: Option<Expected<'a>>,
+    ) -> Result<Expr> {
         let calls = self.generics.as_ref().ok_or("generic call in a const expression")?;
         let def = &calls.templates.by_path[path];
-        let (args, values) = self.generic_arguments(def, c, depth, None)?;
+        let expected = expected.filter(|e| e.spelling.is_some());
+        let (args, values) = self.generic_arguments(def, c, depth, expected)?;
         let id = self.generics.as_mut().unwrap().specialize(self.prog, path, args)?;
         let ft = self.prog.funcs[id as usize].ty.clone();
         if ft.params.len() != values.len() {

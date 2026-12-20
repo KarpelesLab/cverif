@@ -310,7 +310,7 @@ impl<'a> Parser<'_, 'a> {
             }
             None
         } else if let Some(ty) = expected {
-            Some(self.value_at(c, Some(ty), depth)?)
+            Some(self.typed_value(c, Some(self.result_type(ty, false)), depth)?)
         } else {
             Some(self.parse_expr(c, 1, depth)?)
         };
@@ -390,11 +390,13 @@ impl<'a> Parser<'_, 'a> {
             }
             c.eat("mut");
             let name = c.binding_name()?;
-            let (ty, joint) = if c.eat(":") {
+            let (ty, joint, spelling) = if c.eat(":") {
+                let mut annotation = *c;
                 let (ty, joint) = self.binding_type(c)?;
-                (Some(ty), joint)
+                annotation.t = &annotation.t[..annotation.t.len() - c.t.len()];
+                (Some(ty), joint, (!joint).then_some(annotation))
             } else {
-                (None, false)
+                (None, false, None)
             };
             if let Some(ty @ (UINT | INT)) = ty
                 && !joint
@@ -418,8 +420,16 @@ impl<'a> Parser<'_, 'a> {
             if ty.is_none() && closure::starts(*c) {
                 return self.bind_closure(name, c);
             }
-            let value = if ty.is_some() {
-                self.value(c, ty)?
+            let value = if let Some(ty) = ty {
+                self.typed_value(
+                    c,
+                    Some(generic::Expected {
+                        ty,
+                        spelling,
+                        tail: false,
+                    }),
+                    0,
+                )?
             } else {
                 let value = self.parse_expr(c, 1, 0)?;
                 let ty = value.ty;
@@ -591,7 +601,7 @@ impl<'a> Parser<'_, 'a> {
         } else if tail && let Some(record) = self.contextual_record(c, self.ret, 0, true)? {
             record
         } else {
-            self.expression(c, 1, 0, false, tail.then_some(self.ret))?
+            self.expression(c, 1, 0, false, tail.then(|| self.result_type(self.ret, true)))?
         };
         if Self::assignment_op(c) {
             return self.assignment(c, left, saved.loc());

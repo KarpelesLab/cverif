@@ -891,10 +891,16 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   `Poll<T>` and `Result<T, E>` types. Shared and mutable slice arguments
   can supply the element type in `&[T]` and `&mut [T]`. Generic bodies
   can use `len()` and `is_empty()` on these slices. Only fixed arrays
-  supply a compile-time length. For example, use `fold::<u32, 4>(a)`
-  when inference cannot determine both arguments. Type aliases preserve
-  the distinction between `usize` and `u32` for symbol lookup. Lifetime
-  parameters do not affect the machine calling convention.
+  supply a compile-time length. A typed binding or a function's declared
+  return type can also constrain a call whose result is a scalar `T` or
+  a fixed array such as `[T; N]`. For example, `let a: [u16; 4] = fill(7);`
+  determines both arguments of `fn fill<T: Copy, const N: usize>(x: T) -> [T; N]`.
+  This works for a direct initializer, explicit return or final expression.
+  A cast, operator, index or method after the call stops result inference.
+  Use `fold::<u32, 4>(a)` when inference cannot determine both arguments.
+  Type aliases preserve the distinction between `usize` and `u32` for
+  symbol lookup. Lifetime parameters do not affect the machine calling
+  convention.
   A type argument can itself be a fixed array, native scalar tuple,
   reference, raw pointer or a supported tagged `Option`, `Poll` or `Result`.
   For example, `pass::<[u8; 4]>(a, b, flag)` and `pass::<&mut [u8]>(a, b, flag)`
