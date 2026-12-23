@@ -520,6 +520,7 @@ fn image_key(image: &Image) -> String {
         tags,
         changing,
         unknown,
+        cuts,
         placement: _,
     } = image;
     let mut d = crate::cache::Digest::new();
@@ -534,7 +535,8 @@ fn image_key(image: &Image) -> String {
         format!(
             "{objects:?};{ext:?};{comment:?};{producer:?};{short_enums:?};{static_base:?};{rwpi:?};\
              {needs_static_base:?};{relocatable:?};{owners:?};{meta:?};{hard_float:?};{soft_bounds:?};\
-             {set_aside:?};{profile:?};{lines:?};{units:?};{undef_relocs:?};{tags:?};{changing:?};{unknown:?}"
+             {set_aside:?};{profile:?};{lines:?};{units:?};{undef_relocs:?};{tags:?};{changing:?};{unknown:?};\
+             {cuts:?}"
         )
         .as_bytes(),
     );

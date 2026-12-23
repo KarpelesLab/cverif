@@ -101,8 +101,13 @@ pub struct Image {
     /// `const` (see `verify::unknown_objects`).
     pub(crate) changing: Vec<u32>,
     /// The ranges [`Image::set_unknown`] made writable: bytes of the file that may change, not
-    /// memory the image describes as RAM (see `verify::check_data`).
+    /// memory the image describes as RAM (see `verify::check_data`).  As a set of bytes: no
+    /// two of them overlap or touch.
     pub(crate) unknown: Vec<(u32, u32)>,
+    /// Where [`Image::set_unknown`] cut a segment in two, in order: on one side the bytes it
+    /// made writable, on the other what the segment still holds unchanged (once both sides
+    /// are writable the two are one segment again, and the cut is no more).
+    pub(crate) cuts: Vec<u32>,
     /// Of a relocatable object: where cverif placed its sections and the relocations it
     /// applied, to place them elsewhere (see [`Image::relaid`]).
     pub(crate) placement: Option<Box<Placement>>,
@@ -1176,6 +1181,12 @@ impl Image {
     ///
     /// This only takes away knowledge: a proof that holds for any contents of the range holds
     /// for the image's.  Code in the range is code no more (it is data that may change).
+    ///
+    /// What the image becomes depends on the bytes that were made unknown, not on the calls
+    /// that named them: ranges that overlap or touch, in any order, give the segments that
+    /// one call for all their bytes gives.  (Every reader of the image takes a word or an
+    /// object to lie in one segment: a segment for each range would put one that lies across
+    /// two of them outside the image, issue #240.)
     pub fn set_unknown(&mut self, lo: u32, hi: u32) -> bool {
         let meets = |s: &Segment| {
             !s.writable && (s.addr as u64) < hi as u64 && (lo as u64) < s.addr as u64 + s.data.len() as u64
@@ -1204,10 +1215,49 @@ impl Image {
                     out.push(piece(from, to, rw));
                 }
             }
+            self.cuts.extend(
+                [a, b]
+                    .into_iter()
+                    .filter(|&c| (s.addr as u64) < c && c < end)
+                    .map(|c| c as u32),
+            );
         }
         out.sort_by_key(|s| s.addr);
-        self.segments = out;
+        self.cuts.sort_unstable();
+        self.cuts.dedup();
+        // What an earlier call cut off a segment and this one made unknown as well is one
+        // run of unknown bytes of that segment: one piece, as one call for both makes it.
+        // (Only across a cut made here: two segments the image came with stay two.  The
+        // pieces of one segment have its name and are placed and loaded one after the other.)
+        self.segments = Vec::with_capacity(out.len());
+        for s in out {
+            let cut = self.cuts.binary_search(&s.addr).ok();
+            match (self.segments.last_mut(), cut) {
+                (Some(p), Some(cut))
+                    if p.writable
+                        && s.writable
+                        && !p.exec
+                        && !s.exec
+                        && p.name == s.name
+                        && p.addr as u64 + p.data.len() as u64 == s.addr as u64
+                        && p.load_addr.map(|l| l.wrapping_add(p.data.len() as u32)) == s.load_addr =>
+                {
+                    p.data.extend_from_slice(&s.data);
+                    self.cuts.remove(cut);
+                }
+                _ => self.segments.push(s),
+            }
+        }
         self.unknown.push((lo, hi));
+        self.unknown.sort_unstable();
+        let mut union: Vec<(u32, u32)> = Vec::with_capacity(self.unknown.len());
+        for (lo, hi) in std::mem::take(&mut self.unknown) {
+            match union.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                _ => union.push((lo, hi)),
+            }
+        }
+        self.unknown = union;
         // (Relocations name their segment by its index: find it again from the place.)
         for r in &mut self.undef_relocs.0 {
             if let Some(i) =
@@ -1480,6 +1530,8 @@ impl Image {
         let span = |(a, b): (u32, u32)| (moved.there(a), moved.there(a) + (b - a));
         img.data_ranges = self.data_ranges.iter().map(|&r| span(r)).collect();
         img.unknown = self.unknown.iter().map(|&r| span(r)).collect();
+        img.cuts = self.cuts.iter().map(|&c| moved.there(c)).collect();
+        img.cuts.sort_unstable();
         img.set_aside = (self.set_aside.iter())
             .map(|(a, b, w)| {
                 let (a, b) = span((*a, *b));

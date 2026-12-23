@@ -526,6 +526,13 @@ are listed as *declared*, like those of `--data`. On an object the source
 defines `const` that is a difference: the source says its value is its
 initialiser.
 
+What counts is the bytes the ranges name, not how they are divided into
+ranges: ranges may touch or overlap, come in any order, and cover part of an
+object that is unknown anyway. `--unknown 0x8100-0x8106 --unknown 0x8106-0x8110`
+verifies and counts as `--unknown 0x8100-0x8110` does, also a word or an
+object that lies across 0x8106 (the summary lists each range as it was
+declared). A byte that no range names is what it was without them.
+
 ## The core
 
 Machine code is verified for the core it runs on: an instruction that core does not
