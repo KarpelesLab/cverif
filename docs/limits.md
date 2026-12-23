@@ -221,8 +221,11 @@ types, calling conventions, overflow assumptions and source constructs.
   says (clang records no options, GCC none without `-g`) it is the program's function,
   and a hosted binary whose compiler computed `strcmp("a", "c")` is a `MISMATCH` with a
   `strcmp` that returns another negative value than -1: tell cverif `-fhosted`. In a
-  program known to be hosted, every caller of a definition that is not proved to be the
-  library's function is `INCONCLUSIVE`, also where the binary only calls it. In a unit
+  program known to be hosted, a caller of a definition that is not proved to be the
+  library's function is `INCONCLUSIVE` wherever the call was read as the library's (the
+  compiler computed it, or the binary's call was given the library's meaning); it is
+  proved only where the source's call was followed into the definition and the binary does
+  what that says. In a unit
   built `-ffreestanding` of a program with a hosted unit, a call of the program's `strcmp`
   on two string literals is `UNSUPPORTED` (the source computes it, the binary calls).
 - A function proved with its calls compared as calls (the default) is right

@@ -298,14 +298,6 @@ impl CEnv<'_> {
             }
     }
 
-    /// One of the functions `is_library` takes for the library's only in a program known to
-    /// be hosted (`memcmp`, `strcmp`, `strcpy`, `strchr`), there.  A result that read a call
-    /// of one rests on its definition being the library's function also where the call was
-    /// followed into the body (see `CExec::call`).
-    fn is_library_where_hosted(&self, f: &crate::c::ast::Func) -> bool {
-        matches!(&*f.name, "memcmp" | "strcmp" | "strcpy" | "strchr") && self.is_library(f)
-    }
-
     /// Everything the environment holds besides the program, written to `out` in an order
     /// that does not depend on how its hash maps lay out their entries: two environments over
     /// the same program that write the same text place everything alike (discovery keys the
@@ -11499,13 +11491,16 @@ impl<'a> CExec<'a> {
         // the library function of that name; followed, it is what its body says.
         let library = opaque && self.env.is_library(f) && self.string_builtin_on(f);
         // (Followed, or in a unit that does not take it for the built-in, a `strcmp` of the
-        // program's own is what its body says.  A hosted program's call means that only
-        // where the definition is the library's function, and the binary's calls of it
-        // are given the library's meaning by the unit of the function being verified, not
-        // call by call (`verify::taken_for_library`): the result rests on the definition
-        // being the library's function whichever way the call is read, so that one that is
-        // not proved to be leaves its callers not proved.)
-        if library || self.env.is_library_where_hosted(f) {
+        // program's own is what its body says, and a result got so rests on that body and
+        // on nothing the name promises: the binary computes the same or calls the function,
+        // and is compared with what the definition does.  So a caller is proved where the
+        // definition is not the library's function, or has no code here to be compared with
+        // it (upy's `split_search_arms`: a `memcmp` of another unit, of which GCC expanded
+        // the comparison of one byte), as it is with a function of any other name.  Where
+        // the binary's call is given the library's meaning instead, the result rests on the
+        // definition being the library's function, and that is recorded where it is given,
+        // call by call: `verify::note_meaning`.)
+        if library {
             ctx.library_used.insert(fid);
         }
         // (A name of the C library has its meaning only where its code is here.)

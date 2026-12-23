@@ -1479,13 +1479,19 @@ known of the code the call is in:
 - the options of the unit the call is written in (and of those it is inlined
   into) are known, from the unit's own records (GCC with `-g`), from
   `--options`, or because cverif was told `-fhosted`, and they leave the
-  built-in on. A result that reads a call of one of the four in such a program
+  built-in on. A result that reads a call of one of the four as the library's
   rests on the program's definition being the library's function, settled
   against the [reference routine](#the-reference-routines-of-memcmp-strcmp-strcpy-and-strchr):
   proved to be, the caller is `PROVED` whether the compiler computed the call
   itself or left it to the function; not proved to be (a `strcmp` on `signed
-  char`, a `memcmp` over `n - 1` bytes), the caller is `INCONCLUSIVE` (`rests
-  on the library's meaning for a function the program defines`);
+  char`, a `memcmp` over `n - 1` bytes, a definition whose code is not in the
+  file), the caller is `INCONCLUSIVE` (`rests on the library's meaning for a
+  function the program defines`). A call that is followed into the
+  definition instead is what the definition's body says, as with a function
+  of any other name, and rests on nothing more: where the binary does what
+  that body does (it calls the function, or the compiler expanded a
+  comparison of one byte that the body computes alike), the caller is
+  `PROVED` whatever the definition is;
 - in a unit built `-ffreestanding`, `-fno-builtin` or `-fno-builtin-strcmp`
   (any of the four turns off all four), the call is a call of the program's
   function, which is what its body returns: code that returns the -1 of the

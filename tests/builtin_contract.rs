@@ -950,8 +950,12 @@ fn a_weak_alias_of_an_object_file_is_not_the_builtin() {
 /// is.  With definitions that are the library's functions (one returns the difference of the
 /// bytes, the other -1 and 1) the callers are proved, where the program's functions read as
 /// what their bodies return gave a difference; with a `strcmp` on signed bytes and a `memcmp`
-/// over `n - 1` bytes they are not, and say what they rest on, whether the compiler computed
-/// the call itself or left it to the function.
+/// over `n - 1` bytes they are not, and say what they rest on, wherever the call was read as
+/// the library's: the compiler computed it, or the binary's call was given the library's
+/// meaning.  (Where the compiler left `memcmp(a, b, 1)` to the function and the source's call
+/// is followed into the same function, the two agree whatever the function does: that caller
+/// is proved, with nothing of the library in it.  It is compared with the function the
+/// binary has: the binary of the other definitions is not proved.)
 ///
 /// In a freestanding program the call is a call of the program's function, whatever that
 /// does: built so, the callers are proved with the wrong definitions as with the right ones,
@@ -976,20 +980,36 @@ int same(const char *a, const char *b) { return strcmp(a, b) == 0; }
         &format!("{PROTOTYPES}{}\n{}\n", STRCMP.wrong[0].1, MEMCMP.wrong[0].1),
     );
     for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
-        for (ok, def) in [(true, &right), (false, &wrong)] {
+        for (ok, def, other) in [(true, &right, &wrong), (false, &wrong, &right)] {
             let which = if ok { "right" } else { "wrong" };
-            let Some((obj, _)) = link(b, &format!("ordinary-{which}"), &[&user, def]) else {
+            let Some((obj, user_obj)) = link(b, &format!("ordinary-{which}"), &[&user, def]) else {
                 continue;
             };
             let ctx = format!("{} with the {which} definitions", b.tag());
             let r = check(&obj, &[&user, def], b.hosted);
             assert!(r.library_differs.is_empty(), "{ctx}: {:?}", r.library_differs);
+            // (The compiler left the comparison of one byte to the function.)
+            let called = refers_to(&user_obj, "memcmp");
             for name in ["lit", "one", "same"] {
                 if ok || !b.hosted {
                     proved(&r, name, &ctx);
+                } else if name == "one" && called && *status(&r, name) == Status::Proved {
+                    // Followed on both sides: the function's own source against its code.
+                    proved(&r, "memcmp", &ctx);
                 } else {
                     rests_on_the_definition(&r, name, &ctx);
                 }
+            }
+            // The same binary against the sources with the other definitions: where `one`
+            // calls the function, what it returns is what the `memcmp` of the binary returns,
+            // which is not theirs, and nothing is claimed of it outright.
+            if called {
+                let r = check(&obj, &[&user, other], b.hosted);
+                assert!(
+                    !func(&r, "one").unconditional,
+                    "{ctx}, against the other sources: one is proved outright\n{}",
+                    describe(&r)
+                );
             }
             if ok && b.hosted {
                 // The same binary, as that of a freestanding program: `strcmp("a", "c")`
