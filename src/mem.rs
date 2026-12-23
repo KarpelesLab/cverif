@@ -571,6 +571,8 @@ pub fn test_terms_left() -> usize {
 /// starts, and for how long (milliseconds; 0: no such test).
 static TEST_HOLD: Mutex<Option<String>> = Mutex::new(None);
 static TEST_HOLD_MS: AtomicU64 = AtomicU64::new(0);
+/// How many more times it waits (`u64::MAX`: every time), see [`hold_attempts`].
+static TEST_HOLD_LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// For tests (`CVERIF_TEST_ADMIT_WAIT` of the executable): each time the verification of
 /// the function `name` is about to start, in every way it is tried (see [`enter`]), it
@@ -582,10 +584,29 @@ pub fn hold_admission_of(name: &str, ms: u64) {
     TEST_HOLD_MS.store(ms, Relaxed);
 }
 
+/// For tests (`CVERIF_TEST_ADMIT_WAITS` of the executable): the function of
+/// [`hold_admission_of`] waits only the next `attempts` times that its verification is
+/// about to start, and starts at once after that: what the run does with a function once it
+/// has waited (it is tried again later, in another way) is then seen with the function
+/// verified.
+#[doc(hidden)]
+pub fn hold_attempts(attempts: u64) {
+    TEST_HOLD_LEFT.store(attempts, Relaxed);
+}
+
 /// [`enter`] under [`hold_admission_of`].
 #[cold]
 fn hold(name: &str) {
-    let held = TEST_HOLD.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(name);
+    let held = {
+        let of = TEST_HOLD.lock().unwrap_or_else(|e| e.into_inner());
+        // (Counted down under `hold_attempts`, with the name held: no wait once none is left.)
+        let left = TEST_HOLD_LEFT.load(Relaxed);
+        let held = of.as_deref() == Some(name) && left != 0;
+        if held && left != u64::MAX {
+            TEST_HOLD_LEFT.store(left - 1, Relaxed);
+        }
+        held
+    };
     if held {
         let end = std::time::Instant::now() + std::time::Duration::from_millis(TEST_HOLD_MS.load(Relaxed));
         // (As `admit` waits: not past the deadline of the run.)

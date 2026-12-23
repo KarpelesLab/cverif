@@ -278,6 +278,11 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   [Speed and limits](usage.md#speed-and-limits)). A check given up for memory says `out of
   memory`, like any function given up, and is not taken for one that the clock cut: a
   later round that makes it again gives it the time it had.
+* Where the marked functions' part of the run was over before the checks of callees could
+  start (a marked function that waited through it for memory is verified with the other
+  functions), these checks are made after the other functions, with the time the run has
+  left. They count if they end before the deadline; otherwise the results are those above,
+  of checks that had no time.
 * Under `--timeout`, the marked functions and the functions they give secrets to are
   checked before the other functions (see [Speed and limits](usage.md#speed-and-limits)).
 * The checks of callers and callees are repeated until they settle, and a violation found

@@ -2256,6 +2256,9 @@ fn facts_apply(prog: &Program, env: &CEnv, spec: &crate::ct::Spec, n: &str) -> b
 ///
 /// `outs[i]` is the result for function `fids[i]`, at address `ats[i]` for a further copy; new
 /// results replace the old ones or are added (a callee that was not verified, under `--only`).
+///
+/// Whether the checks did not get the time to end (`--timeout`): some were not made, and
+/// what rests on those says so.
 pub(super) fn ct_auto(
     prog: &Program,
     image: &Image,
@@ -2264,8 +2267,8 @@ pub(super) fn ct_auto(
     outs: &mut Vec<FuncOutcome>,
     fids: &mut Vec<u32>,
     ats: &mut Vec<Option<u32>>,
-) {
-    ct_pass(prog, image, env, opts, outs, fids, ats, None);
+) -> bool {
+    let cut = ct_pass(prog, image, env, opts, outs, fids, ats, None);
     let mut late = BTreeMap::new();
     let mut callers = Vec::new();
     for (i, o) in outs.iter().enumerate() {
@@ -2281,22 +2284,23 @@ pub(super) fn ct_auto(
         }
     }
     if late.is_empty() {
-        return;
+        return cut;
     }
     // A single additional fixed point covers the union of these
     // uncertain contexts, including nested callbacks. Nothing from
     // it enters the ordinary summaries, proof or coverage.
     let mut checks = Vec::new();
-    ct_pass(
-        prog,
-        image,
-        env,
-        opts,
-        &mut checks,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        Some(&late),
-    );
+    let cut = cut
+        | ct_pass(
+            prog,
+            image,
+            env,
+            opts,
+            &mut checks,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(&late),
+        );
     let mut diagnostics: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for o in &checks {
@@ -2342,6 +2346,7 @@ pub(super) fn ct_auto(
             }
         }
     }
+    cut
 }
 
 /// The checks of `ct_pass` that are made once more with a function's own time limit, the
@@ -2406,6 +2411,8 @@ fn check_limit(left: Option<Duration>, limit: Duration, slow: bool) -> Duration 
     }
 }
 
+/// The fixed point of `ct_auto`, for the functions marked (or, with `late`, for those that
+/// later calls give secrets to).  Whether its time ran out before the checks had settled.
 #[allow(clippy::too_many_arguments)]
 fn ct_pass(
     prog: &Program,
@@ -2416,8 +2423,8 @@ fn ct_pass(
     fids: &mut Vec<u32>,
     ats: &mut Vec<Option<u32>>,
     late: Option<&BTreeMap<String, crate::ct::Need>>,
-) {
-    let Some(spec) = opts.ct_spec.clone() else { return };
+) -> bool {
+    let Some(spec) = opts.ct_spec.clone() else { return false };
     fn base(n: &str) -> &str {
         n.split_once(" @ 0x").map_or(n, |s| s.0)
     }
@@ -3098,6 +3105,7 @@ fn ct_pass(
             format!("{}, checked for caller {list}", ct.note)
         };
     }
+    cut
 }
 
 #[cfg(test)]

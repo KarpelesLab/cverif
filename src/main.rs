@@ -1937,11 +1937,18 @@ fn main() -> ExitCode {
         cverif::mem::give_up_after(parts.next().and_then(|p| p.parse().ok()).unwrap_or(0));
     }
     // (`CVERIF_TEST_ADMIT_WAIT=name:ms`: the verification of that function waits before it
-    // starts, as under a limit on memory, see `cverif::mem::hold_admission_of`.)
+    // starts, as under a limit on memory, see `cverif::mem::hold_admission_of`; with
+    // `CVERIF_TEST_ADMIT_WAITS=n`, only the first `n` times.)
     if let Ok(v) = std::env::var("CVERIF_TEST_ADMIT_WAIT")
         && let Some((name, ms)) = v.rsplit_once(':')
     {
         cverif::mem::hold_admission_of(name, ms.parse().unwrap_or(0));
+        if let Some(n) = std::env::var("CVERIF_TEST_ADMIT_WAITS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            cverif::mem::hold_attempts(n);
+        }
     }
     let args = match parse_args() {
         Ok(Some(a)) => a,

@@ -740,6 +740,17 @@ every worker once the first part is over, and all the time that is left. A
 function it verified that the checks of callees also settled keeps the result
 of those checks. The order of the report does not depend on the queues.
 
+The first part's half can be over before the checks of callees start: the
+marked functions took it, or one of them waited through it for memory and is
+verified in the second queue. No callee was then checked for the secrets a
+marked function gives it. Once the second queue is over, these checks are made
+with the time the run has left, as a run without `--timeout` makes them, after
+every function. If they end before the deadline, the report is the one a run
+with more time gives; if not, the results stay those of checks that had no time
+(`constant time not checked: no time left under --timeout`, see
+[constant-time.md](constant-time.md#results)). Checks that the end of the first
+part cut once they had started are not made again.
+
 A function that `--timeout` left no time to start is `BOUNDED` with
 `time limit; not started: run deadline reached`, 0 paths and 0 ms, and the
 summary counts these functions (also one that waited for memory until then,

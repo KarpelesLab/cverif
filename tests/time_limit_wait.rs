@@ -27,19 +27,23 @@
 //!   the share, and no line reads as if the check had been made;
 //! * a marked function that never ran names the functions it calls: they were not checked
 //!   for the secrets it gives them;
+//! * one that waited through the first part of the run and is verified with the other
+//!   functions has the checks of its callees made after those, and its real result;
 //! * a function given up for memory and verified once more (its second turn) has the time
 //!   of the turn it was given up in back, and no more;
 //! * a constant-time check given up for memory is not taken for a slow one: checked again,
 //!   it has the limit it had, and a result that says `time limit` is one the clock decided.
 //!
 //! The waits are made by the executable's `CVERIF_TEST_ADMIT_WAIT` (the function waits as
-//! it does for memory, for a time that is given) and the shares by `CVERIF_TEST_SHARE_MS`
-//! (a function's first one) and `CVERIF_CT_SHARE_MS` (those of the constant-time checks).
-//! `CVERIF_TEST_GIVE_UP` gives a function up as memory that runs out does, after a time
-//! that is given, and `CVERIF_CT_GIVE_UP` a constant-time check that is named.  So no
-//! result depends on how fast the machine is: a wait is longer than the limit by
-//! construction, and the work it is compared with takes milliseconds, or the limit many
-//! times over.  The clock itself is tested in `src/timing.rs`.
+//! it does for memory, for a time that is given; `CVERIF_TEST_ADMIT_WAITS`: only so many
+//! times) and the shares by `CVERIF_TEST_SHARE_MS` (a function's first one),
+//! `CVERIF_CT_SHARE_MS` (those of the constant-time checks) and `CVERIF_TEST_FIRST_PART_MS`
+//! (how long the marked functions go first).  `CVERIF_TEST_GIVE_UP` gives a function up as
+//! memory that runs out does, after a time that is given, and `CVERIF_CT_GIVE_UP` a
+//! constant-time check that is named.  So no result depends on how fast the machine is: a
+//! wait is longer than the limit by construction, and the work it is compared with takes
+//! milliseconds, or the limit many times over.  The clock itself is tested in
+//! `src/timing.rs`.
 //!
 //! The tests skip themselves when the cross compiler is not installed.
 
@@ -168,9 +172,11 @@ impl Run {
 }
 
 /// The names of the test hooks of the executable that these tests use.
-const HOOKS: [&str; 6] = [
+const HOOKS: [&str; 8] = [
     "CVERIF_TEST_ADMIT_WAIT",
+    "CVERIF_TEST_ADMIT_WAITS",
     "CVERIF_TEST_SHARE_MS",
+    "CVERIF_TEST_FIRST_PART_MS",
     "CVERIF_TEST_GIVE_UP",
     "CVERIF_CT_SHARE_MS",
     "CVERIF_CT_CUT_AFTER",
@@ -835,6 +841,164 @@ fn a_second_turn_that_uses_up_its_own_limit_is_time_limit_and_not_kept() {
         again.entry("quick").contains("\"cached\":true"),
         "{}",
         again.entry("quick")
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The verdicts of the corpus of `marked` in a run that nothing disturbs.
+const MARKED: [(&str, &str); 7] = [
+    ("ct_fold", "PROVED"),
+    ("h_fold", "PROVED"),
+    ("leak_index", "CT-VIOLATION"),
+    ("h_index", "CT-VIOLATION"),
+    ("app_next", "PROVED"),
+    ("app_mix", "PROVED"),
+    ("app_sum", "PROVED"),
+];
+
+/// A marked function that waits through the whole first part of the run (the half of the
+/// time in which the marked functions and the checks of their callees go first) is verified
+/// with the other functions, in the later queue.  By then the checks of callees have had no
+/// time: none was made, for any marked function.  They are made once the later queue is
+/// over, with the time the run has left, and the report is that of a run that nothing
+/// disturbs: the function has its real result, the violation that its helper has for the
+/// secret it gives it, and the other marked function is constant time with its helper
+/// checked for it.  The same where the first part has no time at all, and every marked
+/// function is verified in the later queue.  A source that differs is still a mismatch.
+/// (The first part lasts half a second here, of a run that has an hour, and the function
+/// waits ten minutes if nothing ends its wait, the first time only.)
+#[test]
+fn a_marked_function_that_waited_through_the_first_part_has_its_callees_checked() {
+    let Some((d, image, source)) = marked("later") else {
+        return;
+    };
+    let log = d.join("progress");
+    let args = [
+        "--time-limit",
+        "600",
+        "--timeout",
+        "3600",
+        "--progress",
+        log.to_str().unwrap(),
+    ];
+    let waits = [
+        ("CVERIF_TEST_FIRST_PART_MS", "500"),
+        ("CVERIF_TEST_ADMIT_WAIT", "leak_index:600000"),
+        ("CVERIF_TEST_ADMIT_WAITS", "1"),
+    ];
+    let plain = run(&image, &source, &args, &[]);
+    for (name, verdict) in MARKED {
+        assert!(plain.line(name).starts_with(verdict), "{name}: {}", plain.out);
+    }
+    assert!(
+        plain
+            .line("h_fold")
+            .contains("[constant time, checked for caller ct_fold]"),
+        "{}",
+        plain.out
+    );
+    assert!(
+        plain
+            .line("leak_index")
+            .contains("gives secrets to h_index, which is not constant time"),
+        "{}",
+        plain.out
+    );
+    let held = run(&image, &source, &args, &waits);
+    assert!(
+        held.took >= Duration::from_millis(500) && held.took < Duration::from_secs(300),
+        "{:?}",
+        held.took
+    );
+    assert_eq!(held.said(), plain.said(), "{}\n{}", held.out, held.err);
+    assert_eq!(held.timeless(), plain.timeless());
+    // The function was not started in the first part, and then verified.
+    let text = std::fs::read_to_string(&log).unwrap();
+    let results = done(&text, "leak_index");
+    assert_eq!(results.len(), 2, "{text}");
+    assert!(
+        results[0].contains(
+            "\"status\":\"bounded\",\"detail\":\"time limit; not started: run deadline reached while the function \
+             waited for memory\""
+        ),
+        "{text}"
+    );
+    assert!(results[1].contains("\"status\":\"proved\""), "{text}");
+    let none = run(&image, &source, &args, &[("CVERIF_TEST_FIRST_PART_MS", "0")]);
+    assert_eq!(none.said(), plain.said(), "{}\n{}", none.out, none.err);
+    assert_eq!(none.timeless(), plain.timeless());
+    // The helper of the other marked function, with a source that says something else: the
+    // difference is found, and the marked function is not constant time through a helper
+    // that differs.  (The report is that of a run with one queue, without `--timeout`,
+    // which is how these checks are made: after every function was verified.)
+    let other = d.join("differs.c");
+    let text = std::fs::read_to_string(&source).unwrap();
+    assert!(text.contains("0x9e3779b9u + (a >> 3)"));
+    std::fs::write(&other, text.replace("0x9e3779b9u + (a >> 3)", "0x9e3779b9u + (a >> 5)")).unwrap();
+    let differs = run(&image, &other, &["--time-limit", "600"], &[]);
+    let held = run(&image, &other, &args, &waits);
+    for r in [&differs, &held] {
+        assert!(r.line("h_fold").starts_with("MISMATCH"), "{}", r.out);
+        let line = r.line("ct_fold");
+        assert!(
+            line.starts_with("INCONCLUSIVE") && line.contains("constant time not established: it rests on h_fold"),
+            "{}",
+            r.out
+        );
+        assert!(r.line("leak_index").starts_with("CT-VIOLATION"), "{}", r.out);
+    }
+    assert_eq!(held.said(), differs.said(), "{}\n{}", held.out, held.err);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Where the run has no time for those checks after the other functions either (here they
+/// stop before their first round, as at the deadline), nothing is claimed, and the results
+/// are those of the checks that had no time in the first part: the function that waited
+/// rests on a helper that is not checked, the other marked function was not checked for
+/// what its helper does with the secret, no violation is reported, and the helpers keep
+/// the results they have as functions.
+#[test]
+fn checks_with_no_time_after_the_other_functions_either_claim_nothing() {
+    let Some((d, image, source)) = marked("later-cut") else {
+        return;
+    };
+    let args = ["--time-limit", "600", "--timeout", "3600"];
+    let hooks = [
+        ("CVERIF_TEST_FIRST_PART_MS", "500"),
+        ("CVERIF_TEST_ADMIT_WAIT", "leak_index:600000"),
+        ("CVERIF_TEST_ADMIT_WAITS", "1"),
+        ("CVERIF_CT_CUT_AFTER", "0"),
+    ];
+    let cut = run(&image, &source, &args, &hooks);
+    let line = cut.line("leak_index");
+    assert!(
+        line.starts_with("INCONCLUSIVE")
+            && line.contains("constant time not established: it rests on h_index: not checked"),
+        "{}",
+        cut.out
+    );
+    let line = cut.line("ct_fold");
+    assert!(
+        line.starts_with("INCONCLUSIVE")
+            && line.contains("constant time not checked: no time left under --timeout")
+            && line.contains("not checked either, for the secrets it may give them: h_fold"),
+        "{}",
+        cut.out
+    );
+    for helper in ["h_fold", "h_index"] {
+        let line = cut.line(helper);
+        assert!(
+            line.starts_with("PROVED") && !line.contains("constant time"),
+            "{}",
+            cut.out
+        );
+    }
+    assert!(!cut.out.contains("CT-VIOLATION"), "{}", cut.out);
+    assert!(
+        cut.out
+            .contains("0 proved, 0 bounded, 0 violations, 2 not established (1 not checked)"),
+        "{}",
+        cut.out
     );
     let _ = std::fs::remove_dir_all(&d);
 }

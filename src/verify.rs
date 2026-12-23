@@ -11208,6 +11208,16 @@ struct FuncOutcome {
     bytes: BTreeSet<u32>,
 }
 
+impl FuncOutcome {
+    fn copy(&self) -> FuncOutcome {
+        FuncOutcome {
+            report: self.report.clone(),
+            cov: self.cov.clone(),
+            bytes: self.bytes.clone(),
+        }
+    }
+}
+
 fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges: &[(u32, u32)]) -> FuncOutcome {
     FuncOutcome {
         report: FuncReport {
@@ -20114,9 +20124,14 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     queued.store(now.len() as isize, std::sync::atomic::Ordering::Relaxed);
     // The marked functions and the checks of their callees get at most half of the
     // time left: the other functions keep the rest, and what the first leave unused.
+    // (For tests: `CVERIF_TEST_FIRST_PART_MS=n` ends this first part `n` milliseconds after
+    // it starts, whatever time the run has.)
+    let test_first = (std::env::var("CVERIF_TEST_FIRST_PART_MS").ok())
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis);
     let ct_end = (opts.deadline.filter(|_| !later.is_empty())).map(|end| {
         let start = Instant::now();
-        start + end.saturating_duration_since(start) / 2
+        start + test_first.unwrap_or(end.saturating_duration_since(start) / 2)
     });
     let ct_opts = Options {
         deadline: ct_end.or(opts.deadline),
@@ -20289,7 +20304,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             logged[i as usize].store(true, Relaxed);
             found.lock().unwrap().push((i, late(fid)));
         };
-        let rest_set = std::thread::scope(|s| {
+        let (rest_set, unchecked) = std::thread::scope(|s| {
             let workers: Vec<_> = (0..jobs)
                 .map(|k| {
                     verification_thread(format!("{WORKER}{}", k + 1), WORKER_STACK)
@@ -20306,6 +20321,16 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 }
             }
             let first_part = Release(&spare);
+            // (The first part's time is over before its checks start: they are made after
+            // the other functions if the run has time then, see `unchecked` below, from the
+            // results the functions have here.)
+            let unchecked = (callee_checks && run_deadline_reached(&stage)).then(|| {
+                let own = |k: usize| (fids[k], ats[k], outs[k].copy());
+                (0..outs.len())
+                    .filter(|&k| !waiting(&outs[k]))
+                    .map(own)
+                    .collect::<Vec<_>>()
+            });
             if callee_checks {
                 ct_hooks::ct_auto(prog, image, &env, &stage, &mut outs, &mut fids, &mut ats);
             }
@@ -20330,7 +20355,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 }
             }
             spare.finish();
-            rest_set
+            (rest_set, unchecked)
         });
         let mut done = found.into_inner().unwrap();
         done.retain(|(i, _)| waiting(&outs[*i as usize]));
@@ -20361,6 +20386,30 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         outs.extend(run_jobs(&addrs, opts.jobs, copy));
         fids.extend(more.iter().map(|c| c.1));
         ats.extend(more.iter().map(|c| Some(c.0)));
+        // The first part's time was over before its checks of callers and callees could
+        // start (`unchecked`: the marked functions had taken it, or one of them had waited
+        // through it for memory and was verified in the later queue only): no callee was
+        // checked for the secrets a marked function gives it, and each of those functions
+        // said that its constant time was not established, in a run that may have most of
+        // its time left (issue #237).  With the later queue over and the deadline of the
+        // run not reached, the checks are made now, as a run with one queue makes them:
+        // from the results the marked functions had before the checks that had no time
+        // wrote on them, and those of the later queue.  They count if they got the time to
+        // end; else nothing changes.
+        if let Some(own) = unchecked
+            && !run_deadline_reached(opts)
+        {
+            let kept = (outs.iter().map(FuncOutcome::copy).collect(), fids.clone(), ats.clone());
+            for (fid, at, o) in own {
+                if let Some(k) = (0..outs.len()).find(|&k| fids[k] == fid && ats[k] == at) {
+                    outs[k] = o;
+                }
+            }
+            if ct_hooks::ct_auto(prog, image, &env, opts, &mut outs, &mut fids, &mut ats) {
+                (outs, fids, ats) = kept;
+            }
+            crate::timing::mark("constant-time callees, after the other functions");
+        }
         // The report's order is that of a run with one queue: the functions, their
         // copies by address, then what the checks of callees added.
         let mut tail: Vec<_> = (outs.drain(n..).zip(fids.drain(n..)).zip(ats.drain(n..))).collect();
