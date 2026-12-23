@@ -26,13 +26,16 @@
 //!   violation it finds is reported; where the run has no time for that, the result names
 //!   the share, and no line reads as if the check had been made;
 //! * a marked function that never ran names the functions it calls: they were not checked
-//!   for the secrets it gives them.
+//!   for the secrets it gives them;
+//! * a constant-time check given up for memory is not taken for a slow one: checked again,
+//!   it has the limit it had, and a result that says `time limit` is one the clock decided.
 //!
 //! The waits are made by the executable's `CVERIF_TEST_ADMIT_WAIT` (the function waits as
 //! it does for memory, for a time that is given) and the shares by `CVERIF_TEST_SHARE_MS`
-//! (a function's first one) and `CVERIF_CT_SHARE_MS` (those of the constant-time checks),
-//! so that no result depends on how fast the machine is: a wait is longer than the limit by
-//! construction, and the work it is compared with takes milliseconds, or the limit many
+//! (a function's first one) and `CVERIF_CT_SHARE_MS` (those of the constant-time checks).
+//! `CVERIF_CT_GIVE_UP` gives a constant-time check that is named up as memory that runs out
+//! does.  So no result depends on how fast the machine is: a wait is longer than the limit
+//! by construction, and the work it is compared with takes milliseconds, or the limit many
 //! times over.  The clock itself is tested in `src/timing.rs`.
 //!
 //! The tests skip themselves when the cross compiler is not installed.
@@ -127,6 +130,24 @@ impl Run {
             .unwrap_or_else(|| panic!("no entry for {name} in\n{}", self.json))
     }
 
+    /// How many times the run says that it gave a function up for memory.
+    fn given_up(&self) -> usize {
+        let key = "the verification of a function was given up ";
+        (self.err.split_once(key)).map_or(0, |(_, rest)| rest.split(' ').next().unwrap().parse().unwrap())
+    }
+
+    /// The JSON report but for the time each function took.
+    fn timeless(&self) -> String {
+        let mut text = String::new();
+        for (i, part) in self.json.split("\"ms\":").enumerate() {
+            if i > 0 {
+                text.push_str("\"ms\":-");
+            }
+            text.push_str(part.trim_start_matches(|c: char| i > 0 && c.is_ascii_digit()));
+        }
+        text
+    }
+
     /// The report lines but for the time each function took.
     fn said(&self) -> Vec<String> {
         (self.out.lines())
@@ -144,11 +165,12 @@ impl Run {
 }
 
 /// The names of the test hooks of the executable that these tests use.
-const HOOKS: [&str; 4] = [
+const HOOKS: [&str; 5] = [
     "CVERIF_TEST_ADMIT_WAIT",
     "CVERIF_TEST_SHARE_MS",
     "CVERIF_CT_SHARE_MS",
     "CVERIF_CT_CUT_AFTER",
+    "CVERIF_CT_GIVE_UP",
 ];
 
 fn run(image: &Path, source: &Path, args: &[&str], hooks: &[(&str, &str)]) -> Run {
@@ -543,5 +565,135 @@ fn a_marked_function_that_never_ran_names_the_callees_left_unchecked() {
         late.out
     );
     assert!(late.took < Duration::from_secs(300), "{:?}", late.took);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Two marked functions and the helpers they give secrets to.  `top` gives `mid` a secret
+/// as its first argument, and `top2` gives one to `via`, which gives it to `mid` as its
+/// second: `mid` is checked for the secret of `top`, and again once the check of `via` has
+/// shown what `via` gives it.  `TABLE` and `SECOND`: see `chain`.
+const CHAIN: &str = "#include <stdint.h>
+#include \"cverif.h\"
+
+#if defined(__clang__) || defined(__CVERIF__)
+#define NI __attribute__((noinline))
+#else
+#define NI __attribute__((noipa))
+#endif
+TABLE
+NI uint32_t mid(uint32_t a, uint32_t b)
+{
+    return (a ^ SECOND) * 0x9e3779b9u + (a >> 3);
+}
+
+NI uint32_t via(uint32_t a, uint32_t b)
+{
+    return mid(a, b) + 1;
+}
+
+CT uint32_t top(SECRET uint32_t k, uint32_t x)
+{
+    return mid(k, x);
+}
+
+CT uint32_t top2(uint32_t x, SECRET uint32_t k)
+{
+    return via(x, k) ^ 5;
+}
+
+uint32_t app_next(uint32_t x)
+{
+    return x + 1;
+}
+";
+
+/// `CHAIN` linked.  With `leaks`, `mid` looks up a table with its second argument: it is
+/// not constant time for the secret that `via` gives it, which only the check of `mid`
+/// that is made after the one of `via` can find.
+fn chain(test: &str, leaks: bool) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let d = dir(test);
+    let source = d.join("chain.c");
+    let (table, second) = match leaks {
+        true => (
+            "\nstatic const uint8_t tbl[16] = {7, 3, 9, 12, 0, 5, 14, 1, 8, 2, 15, 6, 11, 4, 10, 13};\n",
+            "tbl[b & 15]",
+        ),
+        false => ("", "b"),
+    };
+    std::fs::write(&source, CHAIN.replace("TABLE", table).replace("SECOND", second)).unwrap();
+    let image = link(&source, "-Os", "top")?;
+    Some((d, image, source))
+}
+
+/// A constant-time check given up for memory is not a slow one, though its result names the
+/// time limit as any result of the run does.  Here every share is no time at all, so each
+/// check is cut and then made with the function's own limit; that one of `mid` is given up
+/// for memory, and `mid` is checked once more when `via` gives it another secret.  That
+/// check has the function's limit again, not a share whose result reads `time limit` for a
+/// limit the function never had: the report is that of a run where nothing is cut or given
+/// up.  So is the violation that only this last check can find.
+/// (One thread: the check given up is the one that builds the next term.)
+#[test]
+fn a_check_given_up_for_memory_is_checked_again_with_the_limit_it_had() {
+    for (test, leaks) in [("memory", false), ("memory-leak", true)] {
+        let Some((d, image, source)) = chain(test, leaks) else {
+            return;
+        };
+        let args = ["-j", "1", "--time-limit", "600", "--timeout", "3600"];
+        let plain = run(&image, &source, &args, &[]);
+        let verdict = if leaks { "CT-VIOLATION" } else { "PROVED" };
+        for name in ["mid", "via", "top", "top2"] {
+            assert!(plain.line(name).starts_with(verdict), "{name}: {}", plain.out);
+        }
+        assert_eq!(plain.given_up(), 0, "{}", plain.err);
+        let hooks = [("CVERIF_CT_SHARE_MS", "0"), ("CVERIF_CT_GIVE_UP", "mid:2")];
+        let given = run(&image, &source, &args, &hooks);
+        assert_eq!(given.given_up(), 1, "{}", given.err);
+        assert_eq!(given.said(), plain.said(), "{}\n{}", given.out, given.err);
+        assert_eq!(given.timeless(), plain.timeless());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Given up for memory every time it is made from then on, the check says what ended it:
+/// `out of memory`, in the words of any function given up, counted as one, and not `time
+/// limit` as a check that the clock cut.  Nothing is claimed of it or through it: it is not
+/// constant time "checked for" its callers, they rest on a function that is not
+/// established, and the violation that its check would find is not reported as found.
+#[test]
+fn a_check_given_up_for_memory_every_time_says_out_of_memory() {
+    let Some((d, image, source)) = chain("memory-all", true) else {
+        return;
+    };
+    let args = ["-j", "1", "--time-limit", "600", "--timeout", "3600"];
+    let hooks = [("CVERIF_CT_SHARE_MS", "0"), ("CVERIF_CT_GIVE_UP", "mid:2-99")];
+    let r = run(&image, &source, &args, &hooks);
+    assert!(r.given_up() >= 2, "{}", r.err);
+    let (line, entry) = (r.line("mid"), r.entry("mid"));
+    assert!(line.starts_with("BOUNDED") && line.contains(" 0 paths "), "{}", r.out);
+    assert!(entry.contains("\"detail\":\"out of memory: "), "{entry}");
+    let note = "[constant time not checked: the verification of the function did not end, for the secrets of caller \
+                top, via]";
+    assert!(line.contains(note), "{line}");
+    for no in ["a share of", "not started", "checked for caller"] {
+        assert!(!line.contains(no), "{no}: {line}");
+    }
+    for (caller, callee) in [("via", "mid"), ("top", "mid"), ("top2", "via")] {
+        let rests = format!("constant time not established: it rests on {callee}: inconclusive");
+        let line = r.line(caller);
+        assert!(line.starts_with("INCONCLUSIVE") && line.contains(&rests), "{line}");
+    }
+    assert!(!r.out.contains("CT-VIOLATION"), "{}", r.out);
+    assert!(
+        r.out
+            .contains("1 of the bounded given up: the process ran out of memory"),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.out.contains("0 violations, 4 not established (1 not checked)"),
+        "{}",
+        r.out
+    );
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -275,7 +275,9 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   short, and not the function's own `--time-limit`, says so (`time limit (a share of the
   time left under --timeout: ...)`), and the check is made once more with the function's
   own time limit once the other checks have settled, if the run has the time (see
-  [Speed and limits](usage.md#speed-and-limits)).
+  [Speed and limits](usage.md#speed-and-limits)). A check given up for memory says `out of
+  memory`, like any function given up, and is not taken for one that the clock cut: a
+  later round that makes it again gives it the time it had.
 * Under `--timeout`, the marked functions and the functions they give secrets to are
   checked before the other functions (see [Speed and limits](usage.md#speed-and-limits)).
 * The checks of callers and callees are repeated until they settle, and a violation found

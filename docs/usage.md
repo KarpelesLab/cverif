@@ -731,6 +731,10 @@ a share can be seconds, where the function has `--time-limit` of its own: so
 once the rounds have settled, each check that its share cut short (its result
 says so, see below) is made once more with the function's own time limit, and
 the rounds go on with what it finds, such as the callees it gives secrets to.
+A check given up for memory (see below) is not one the clock cut short: it says
+`out of memory`, and a later round that makes it again gives it the time it
+had, its share or the function's own limit, not the smaller share of a check
+that the clock cut.
 The first part's half of the time still bounds all of it. The second queue has
 every worker once the first part is over, and all the time that is left. A
 function it verified that the checks of callees also settled keeps the result

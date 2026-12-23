@@ -2376,6 +2376,23 @@ fn whole_again(
     jobs
 }
 
+/// Whether the result of a check says that the check is slow (see `check_limit`): the clock
+/// cut it short.  A check given up for memory is not one: that it was says what else the run
+/// held at that moment, and nothing of how long the check takes.  Its result names the time
+/// limit all the same, as another limit of the run (`mem::STOPPED`: so that no cache keeps
+/// it and it replaces no result), and a check was taken for slow on those words: given a
+/// sixty-fourth of the time left from then on, and, where the attempt given up was the one
+/// it had with the function's own time limit (`whole_again`), with a result that read
+/// `time limit` for a limit the function never had (issue #237).
+///
+/// `given_up`: the worker's job says that the function was given up for memory in it
+/// (`mem::stopped`), whatever the result reads: it may be that of another way the function
+/// was tried, which the clock is then said to have decided.
+fn cut_by_clock(r: &FuncReport, given_up: bool) -> bool {
+    let detail = r.status.detail();
+    crate::timing::of_the_run(detail) && !given_up && !detail.contains(crate::mem::STOPPED)
+}
+
 /// The time limit of one check of a round of `ct_pass`, a function's own being `limit`.
 /// Without a run deadline it is that.  With one (`left`: the time left of the checks'
 /// part of the run), a check gets at most an eighth of the time left, so that the rounds
@@ -2438,6 +2455,16 @@ fn ct_pass(
     let test_share = (std::env::var("CVERIF_CT_SHARE_MS").ok())
         .and_then(|v| v.parse().ok())
         .map(Duration::from_millis);
+    // (For tests: `CVERIF_CT_GIVE_UP=name:n` gives the `n`-th check of function `name` that
+    // these rounds make up as memory that runs out does (`mem::give_up_at_term`: at the
+    // next term a function builds, so on one thread, `-j 1`), and `name:n-m` every one from
+    // the `n`-th to the `m`-th.)
+    let test_give_up = std::env::var("CVERIF_CT_GIVE_UP").ok().and_then(|v| {
+        let (name, checks) = v.rsplit_once(':')?;
+        let (first, last) = checks.split_once('-').unwrap_or((checks, checks));
+        Some((name.to_string(), first.parse::<usize>().ok()?..=last.parse().ok()?))
+    });
+    let test_checks = std::sync::atomic::AtomicUsize::new(0);
     let mut made = 0;
     // (The checks the clock cut short, under a deadline: see the share of a check below.)
     let mut slow: HashSet<(u32, Option<u32>)> = HashSet::new();
@@ -2861,6 +2888,8 @@ fn ct_pass(
         jobs.dedup();
         crate::timing::mark(&format!("constant-time checks: round {rounds}, {} to make", jobs.len()));
         let idx: Vec<u32> = (0..jobs.len() as u32).collect();
+        // (The checks of this round that were given up for memory: see `cut_by_clock`.)
+        let given_up: std::sync::Mutex<HashSet<(u32, Option<u32>)>> = Default::default();
         // A check that `--timeout` leaves no time to start says nothing: it
         // must not replace a result (#181).
         // (With other functions in progress, the workers that verify those make the
@@ -2871,6 +2900,12 @@ fn ct_pass(
                 return None;
             }
             let job = (fid, at);
+            if let Some((name, checks)) = &test_give_up
+                && *name == *prog.funcs[fid as usize].name
+                && checks.contains(&(test_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1))
+            {
+                crate::mem::give_up_at_term(1, 0, false);
+            }
             // (Once more with a function's own time limit, and from then on while that
             // lets the check end: see `whole_again`.)
             let limit = if whole.contains(&job) && !slow.contains(&job) {
@@ -2890,6 +2925,9 @@ fn ct_pass(
             } else {
                 verify_function(prog, image, env, fid, &o)
             };
+            if crate::mem::stopped() {
+                given_up.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
+            }
             // (A check that waited for memory until the deadline was not made either.)
             (!o.report.not_started()).then_some(o)
         };
@@ -2899,8 +2937,9 @@ fn ct_pass(
         };
         made += 1;
         cut |= results.iter().any(|o| o.is_none());
+        let given_up = given_up.into_inner().unwrap_or_else(|e| e.into_inner());
         for (job, o) in jobs.iter().zip(&results) {
-            if (o.as_ref()).is_some_and(|o| o.report.status.detail().contains("time limit")) {
+            if (o.as_ref()).is_some_and(|o| cut_by_clock(&o.report, given_up.contains(job))) {
                 slow.insert(*job);
             }
         }
@@ -3077,6 +3116,46 @@ mod tests {
         assert_eq!(check_limit(Some(secs(6400)), secs(1800), false), secs(800));
         assert_eq!(check_limit(Some(secs(6400)), secs(1800), true), secs(100));
         assert_eq!(check_limit(Some(secs(0)), secs(1800), true), secs(0));
+    }
+
+    /// A check is slow when the clock cut it short: by the function's own limit, by a share
+    /// of the run, or in the middle of the analysis.  One given up for memory is not
+    /// (issue #237), whether its result is that of a function given up, which names the time
+    /// limit as another limit of the run, or the job says so of a result that reads
+    /// otherwise; nor is one that a limit of its own ended.
+    #[test]
+    fn a_check_given_up_for_memory_is_not_a_slow_one() {
+        use super::super::{Status, assembly_report};
+        use super::cut_by_clock;
+        use crate::timing::{shared_limit, time_limited};
+        use std::time::Duration;
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n").unwrap();
+        let result = |status: Status| assembly_report(&image, "helper", 0x1000, status, &[]).report;
+        let own = "time limit; 0 paths proved; induction not-attempted: time limit reached first";
+        let share = shared_limit(own, Duration::from_secs(18), Duration::from_secs(1800));
+        for cut in [
+            Status::Bounded(own.into()),
+            Status::Bounded(share),
+            Status::Inconclusive(time_limited("the prover gave up", false)),
+        ] {
+            assert!(cut_by_clock(&result(cut.clone()), false), "{cut:?}");
+            assert!(
+                !cut_by_clock(&result(cut.clone()), true),
+                "given up in its job: {cut:?}"
+            );
+        }
+        let given_up = Status::Bounded(crate::mem::STOPPED.into());
+        assert!(given_up.detail().contains("time limit"), "the words a slow check has");
+        assert!(crate::timing::of_the_run(given_up.detail()));
+        for other in [
+            given_up,
+            Status::Bounded("work limit; 3 paths proved".into()),
+            Status::Proved,
+        ] {
+            for job in [false, true] {
+                assert!(!cut_by_clock(&result(other.clone()), job), "{other:?}");
+            }
+        }
     }
 
     use super::StoreCheckpoint;
