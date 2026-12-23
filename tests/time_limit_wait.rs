@@ -366,6 +366,12 @@ fn a_function_its_share_of_the_run_cut_short_is_verified_once_more() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The time `entry`, the entry of a function in the JSON report, says the function took.
+fn millis(entry: &str) -> u64 {
+    let (_, ms) = entry.split_once("\"ms\":").expect("a time");
+    ms.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+}
+
 /// The second time, a function has its own time limit where the run has the time, and one
 /// whose work uses that up is `time limit` as any other: the result does not name a share,
 /// it is not proved, and the function is not verified a third time.
@@ -389,11 +395,16 @@ fn a_function_verified_once_more_that_uses_up_its_own_limit_is_time_limit() {
         !entry.contains("a share of") && !entry.contains("not started"),
         "{entry}"
     );
+    // (The limit it reached was its own, by its own work: at least half of its second,
+    // where a second attempt with a share like the first would have had no time.)
+    let took = millis(entry);
+    assert!(took >= 500, "{took} ms: {entry}");
     assert!(r.line("quick").starts_with("PROVED"), "{}", r.out);
     let text = std::fs::read_to_string(&log).unwrap();
     let results = done(&text, "slow");
     assert_eq!(results.len(), 2, "{text}");
     assert!(results[0].contains("a share of the time left under --timeout: 0.0 s of the 1.0 s of --time-limit"));
+    assert!(results[1].contains("\"detail\":\"time limit; "), "{text}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
