@@ -622,6 +622,19 @@ proved so far (default 500000). `--time-limit` (per function, default 300 s) and
 nets on top. Retries within a function share its time limit, including checks
 under different build options and attempts to follow callees.
 
+The time limit counts a function's own work. What a worker waits for while it
+has the function is not taken from it: the wait before the function is let
+start while memory is short under a limit on the run's memory (see below), the
+turn in which it was given up for memory and the wait for its second one, and
+the wait for a division proof that another worker is making. Such a wait can be
+long in a large run, and depends on what else the run is doing, not on the
+function. `--timeout` stays the wall clock: no wait moves it, and every such
+wait ends there. A function that waited for memory until the deadline of the
+run was not started, and says so: `time limit; not started: run deadline
+reached while the function waited for memory`. The wait for a division proof
+lasts at most the time the function has left; a proof that comes within it
+costs the function nothing.
+
 Use `--library-work-limit 4000000` to give each library contract attempt
 four million work units while keeping the usual budget for callers. This
 overrides the routine-specific budgets for reference comparisons and
@@ -699,26 +712,43 @@ before the checks are over.
 This first part gets at most half of the time left when it starts. Each check
 of a callee gets at most an eighth of what is left of that half. A check that
 the clock cut short gets an eighth of that when a later round makes it again,
-so that one slow function does not hold up every round. The second queue has
+so that one slow function does not hold up every round. Late in a long run such
+a share can be seconds, where the function has `--time-limit` of its own: so
+once the rounds have settled, each check that its share cut short (its result
+says so, see below) is made once more with the function's own time limit, and
+the rounds go on with what it finds, such as the callees it gives secrets to.
+The first part's half of the time still bounds all of it. The second queue has
 every worker once the first part is over, and all the time that is left. A
 function it verified that the checks of callees also settled keeps the result
 of those checks. The order of the report does not depend on the queues.
 
 A function that `--timeout` left no time to start is `BOUNDED` with
 `time limit; not started: run deadline reached`, 0 paths and 0 ms, and the
-summary counts these functions. Nothing is verified or cached for them. See
+summary counts these functions (also one that waited for memory until then,
+whose detail goes on with `while the function waited for memory`). Nothing is
+verified or cached for them. See
 [constant-time.md](constant-time.md#results) for what their constant-time
 claim says.
 
 For application functions under `--timeout`, one started while n functions of its queue
 (itself included) are still to start, on j threads, gets at most j/n of the time left
 (what it leaves unused goes to the functions after it), so a few slow functions cannot
-take the whole run. These are the only decisions that depend on the clock, so the statuses,
+take the whole run. Such a share can be much less than `--time-limit`. A result that the
+share cut short, and not the function's own limit, names both: `time limit (a share of the
+time left under --timeout: 18 s of the 1800 s of --time-limit); 0 paths proved; ...`. When
+its queue is over, a function with such a result is verified once more, with its share of
+what the run has left by then: its whole time limit, unless there are many of them. The
+second result is the one reported, unless the clock cut that one short as well and it
+explored less (the progress log has both). So a plain `time limit` means that the function
+worked for its own time limit, or that the deadline of the run came; a function that needs
+a minute is not reported like one that was tried for half an hour because the run was busy
+when its turn came. These are the only decisions that depend on the clock, so the statuses,
 paths and work of a run are the same whatever `-j` and however busy the machine,
 unless one of them is reached: then every result the clock may have decided says
 `time limit` in its detail, wherever the clock struck (a solver query it stopped as much as
 the exploration), and the cache does not keep it. Library contract checks, including retries for aligned memory
-blocks, and callers waiting for a shared division proof also honor these limits. A proof or a difference found stands
+blocks, also honor these limits, and a caller waits for a shared division proof no longer than the time it has left.
+A proof or a difference found stands
 however long it took. Discovery (`--discover`) also stops trying further candidates once
 `--timeout` has passed; the functions it did not find then say so.
 The terms a function's verification builds are capped as well (20 million term nodes,
@@ -768,7 +798,9 @@ third of L):
   enough. A function given up so is
   verified once more, from the start, by the worker that has it, after the
   functions given up before it; during that second turn every other function in
-  progress is given up before it is. So functions that fit in the limit one at a
+  progress is given up before it is. It has its time limit from the start as
+  well: neither the turn it was given up in nor the wait for the second one is
+  taken from it. So functions that fit in the limit one at a
   time but not together are all verified, one after the other where they must
   be, and a function ends `BOUNDED` with `out of memory` only when its
   verification did not fit in what the limit left with nothing else in progress

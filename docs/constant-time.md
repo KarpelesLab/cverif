@@ -259,6 +259,23 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   its callers give it`). A violation found before the deadline stays. The summary line
   counts these functions: `5 not established (3 not checked)`; the count also includes
   the functions whose binary differs from the source.
+* A function whose check did not run gave the functions it calls nothing, so they are not
+  checked for the secrets it gives them, and their own lines cannot say so: they are
+  `PROVED`, or constant time for the callers whose checks did run. The function's result
+  names them: `[constant time not checked: ...; not checked either, for the secrets it may
+  give them: f, g]` (the first eight, and how many more), `"callees_not_checked": [names]`
+  in its `"constant_time"` entry in the JSON, and a line of the summary (`2 of the not
+  checked call functions that are not checked for the secrets they may give them`). They
+  are the functions with code in the image that the source of the function calls, also
+  through functions that have no code of their own; which of them it gives secrets, only
+  its check could tell. A check of a callee that did not run names the caller that asked
+  for it (`[constant time not checked: ..., for the secrets of caller f]`), and does not
+  read `checked for caller f`.
+* Under `--timeout` a check has a share of the time left. A result that this share cut
+  short, and not the function's own `--time-limit`, says so (`time limit (a share of the
+  time left under --timeout: ...)`), and the check is made once more with the function's
+  own time limit once the other checks have settled, if the run has the time (see
+  [Speed and limits](usage.md#speed-and-limits)).
 * Under `--timeout`, the marked functions and the functions they give secrets to are
   checked before the other functions (see [Speed and limits](usage.md#speed-and-limits)).
 * The checks of callers and callees are repeated until they settle, and a violation found
@@ -274,10 +291,13 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   caller ...`); a run with more time may check it for more callers.
 * The JSON entry of a function checked as constant time has `"constant_time": {"claim": "proved" | "bounded" |
   "violation" | "inconclusive" | "unsupported", "note", "rests_on": [{"name", "claim"}],
-  "checked_for": [callers], "public_return_of": [callees], "violation": {"reason", "address",
+  "checked_for": [callers], "callees_not_checked": [callees], "public_return_of": [callees],
+  "violation": {"reason", "address",
   "symbol", "symbol_offset", "file", "line", "witness"}, "violations": [{...}],
   "callee_violations": [{"name", "reason"}]}` (`"checked_for"` only for a function checked for
-  the secrets its callers give it, `"public_return_of"` only for one that took the value a
+  the secrets its callers give it, `"callees_not_checked"` only for a function whose check
+  did not run and that calls functions with code in the image, see above,
+  `"public_return_of"` only for one that took the value a
   callee returns as public, see below; `"violations"`, every violation of the function's own
   code in the form of `"violation"`, the first being it, and `"callee_violations"`, every
   callee given secrets that is not constant time, only when there are some; and

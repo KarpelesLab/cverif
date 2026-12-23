@@ -60,8 +60,12 @@ types, calling conventions, overflow assumptions and source constructs.
     Library contract checks, clone trials and discovery are not given up either.
   - A function in its second turn is verified from the start, with the time a
     function has (`--time-limit`, and its share under `--timeout`) once more: it can
-    take up to twice that, plus the time it waited for its turn. The deadline of
-    `--timeout` itself stands.
+    take up to twice that, plus the time it waited for its turn. The wait before a
+    function is let start while memory is short is not taken from its time limit
+    either. The deadline of `--timeout` itself stands: these waits end there, a
+    function that reaches it while waiting for its second turn stays given up, and
+    one that reaches it before it was ever let start was not started (`time limit;
+    not started: run deadline reached while the function waited for memory`).
   - Which functions are given up depends on what ran at the same time, so on `-j`
     and on the machine: two runs under a limit they reach need not give the same
     functions up. Every result the run did not decide is the one a run without the

@@ -45,7 +45,7 @@ Per function:
 | Status | Meaning |
 |---|---|
 | `PROVED` | Every path through the function was explored on both sides and every effect was proved equal. |
-| `BOUNDED` | No difference exists on the explored paths, but exploration stopped at a limit — typically a loop that could not be proved by induction. The proof covers the explored trip counts only. With `time limit; not started: run deadline reached` the function was never started under `--timeout`: nothing was explored (`"not_started": true` in the JSON, counted under the `functions:` line of the summary). With `out of memory` the process had no more memory and gave this function's verification up to finish the others (also counted under the `functions:` line; see [usage.md](usage.md#speed-and-limits)). |
+| `BOUNDED` | No difference exists on the explored paths, but exploration stopped at a limit — typically a loop that could not be proved by induction. The proof covers the explored trip counts only. With `time limit; not started: run deadline reached` the function was never started under `--timeout`: nothing was explored (`"not_started": true` in the JSON, counted under the `functions:` line of the summary); the detail goes on with `while the function waited for memory` where the deadline came while the function waited to be let start under a limit on the run's memory. With `time limit (a share of the time left under --timeout: 18 s of the 1800 s of --time-limit)` the limit that was reached was the function's share of the run, not its own time limit, and the run had no time left to verify it once more (see [usage.md](usage.md#speed-and-limits)). A plain `time limit` is the function's own, used up by its own work, or the deadline of the run. With `out of memory` the process had no more memory and gave this function's verification up to finish the others (also counted under the `functions:` line; see [usage.md](usage.md#speed-and-limits)). |
 | `MISMATCH` | The machine code provably behaves differently. The message gives a concrete input. |
 | `INCONCLUSIVE` | The prover ran out of budget on some obligation. Nothing is claimed either way. |
 | `UNSUPPORTED` | The function uses something cverif does not model yet. |
@@ -105,7 +105,9 @@ once, as the run goes: `{"event":"start","name":...,"address":...}` when the
 verification of a function starts, `{"event":"done","name":...,"address":...,"status":...,
 "detail":...,"work":...,"ms":...,"cached":...}` when it ends, and `{"event":"end"}` once
 every function is done. With `--timeout` and constant-time marks, a function checked
-only as a callee given secrets gets its two lines once that check is settled. A run that is stopped (killed for its memory, interrupted) leaves
+only as a callee given secrets gets its two lines once that check is settled. A function
+that is verified once more when its queue is over, because its share of the run cut it
+short, has its two lines again. A run that is stopped (killed for its memory, interrupted) leaves
 the results it reached, and the functions with a `start` and no `done` are those that were
 running.
 
