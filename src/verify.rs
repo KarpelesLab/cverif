@@ -19759,7 +19759,13 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
 /// code does for a null address would never be compared.  Each result is the worst of them.
 pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
     let report = verify_placements(prog, image, opts, preset);
-    let cases = match image.weak_cases() {
+    // (A symbol no relocation applies makes cases where the source's function or object of
+    // that symbol takes its address from the symbol table: `CEnv::null_funcs`.)
+    let bound = |sym: &str| {
+        (prog.funcs.iter()).any(|f| !f.is_static && *f.name == *sym)
+            || (prog.globals.iter()).any(|g| !g.is_static && *g.name == *sym)
+    };
+    let cases = match image.weak_cases(&bound) {
         Ok(cases) => cases,
         Err(e) => return unplaced(report, &e),
     };

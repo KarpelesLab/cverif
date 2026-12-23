@@ -952,6 +952,8 @@ link	patched_images	161.5
 link	per_object_coverage	45.5
 link	rwpi_static_base	29.9
 link	split_images	1.6
+literal_nonnull	a_weak_symbol_only_named_by_a_relocation_that_applies_nothing	0.2
+literal_nonnull	a_weak_symbol_the_source_takes_from_the_symbol_table	0.1
 local_place	another_limit_or_top_is_a_mismatch	0.2
 local_place	any_place_in_the_frame_will_do	0.1
 local_place	local_of_an_inlined_callee_is_placed_in_the_callers_frame	0.0

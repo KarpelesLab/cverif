@@ -156,6 +156,13 @@ fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
         .status
 }
 
+/// Does the result of `name` say that it is the one of a link that leaves `sym` undefined?
+fn left_undefined(r: &Report, name: &str, sym: &str) -> bool {
+    let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+    let there = format!("where the link leaves `{sym}` undefined");
+    f.note.as_deref().is_some_and(|n| n.contains(&there))
+}
+
 /// Every function of `file` is proved for every compiler and level, and each mutant (the
 /// binary built with `-DMUTANT=n`, the source read without) is a mismatch of `victim` alone.
 ///
@@ -543,6 +550,80 @@ fn an_object_file_with_a_relative_weak_reference_is_not_proved() {
         describe(&r)
     );
     assert_eq!(r.bin.0, 0, "{:?}", r.bin);
+}
+
+/// The cases are of the symbols something depends on.  `weak_none.S` refers to five
+/// undefined weak symbols, two of them by `R_ARM_NONE` only, which applies nothing: the
+/// object's bytes are the same wherever the link puts those two, so it is verified for the
+/// three its code tests (it was refused for five).  A binary wrong where one of the three
+/// is left undefined is still a mismatch there; with words that hold the addresses of the
+/// other two (`-DAPPLIED`), or a source that has objects of those symbols (`NAMED`, whose
+/// addresses are the symbol table's), the five all count, and nothing is proved.
+#[test]
+fn a_weak_symbol_only_named_by_a_relocation_that_applies_nothing() {
+    let cc = &GCC;
+    if !have(cc) {
+        eprintln!("skipping {}: not available", cc.name);
+        return;
+    }
+    let (asm, src) = (corpus("weak_none.S"), corpus("weak_none.c"));
+    let r = check(&build(cc, &asm, &[]), &src, &[]);
+    assert_eq!(r.funcs.len(), 3);
+    for f in &r.funcs {
+        assert_eq!(f.status, Status::Proved, "{}\n{}", f.name, describe(&r));
+    }
+    assert_eq!(r.bin.0, r.bin.1, "{:?}\n{}", r.bin, describe(&r));
+    let r = check(&build(cc, &asm, &["-DMUTANT"]), &src, &[]);
+    assert!(
+        matches!(status(&r, "third"), Status::Mismatch(_)) && left_undefined(&r, "third", "c"),
+        "{}",
+        describe(&r)
+    );
+    for f in r.funcs.iter().filter(|f| f.name != "third") {
+        assert_eq!(f.status, Status::Proved, "mutant: {}\n{}", f.name, describe(&r));
+    }
+    let refused = |r: &Report, what: &str| {
+        assert_eq!(r.funcs.len(), 3);
+        for f in &r.funcs {
+            assert!(
+                matches!(&f.status, Status::Inconclusive(why) if why.contains("5 undefined weak symbols")),
+                "{what}: {}\n{}",
+                f.name,
+                describe(r)
+            );
+        }
+        assert_eq!(r.bin.0, 0, "{what}: {:?}", r.bin);
+    };
+    refused(&check(&build(cc, &asm, &["-DAPPLIED"]), &src, &[]), "applied");
+    refused(&check(&build(cc, &asm, &[]), &src, &["NAMED"]), "named");
+}
+
+/// A symbol no relocation applies still counts where the source takes its address from the
+/// symbol table: `weak_named.S` has `hook` and `flag` in its table (for an `R_ARM_NONE`, or
+/// for a word of a section that is not loaded), and code that returns its argument whatever
+/// the link does, where the source returns 81 and 82 once the link leaves them undefined.
+/// With the reference in a section that is not loaded, the object was verified only as a
+/// link that defines them has it, and both functions were proved.
+#[test]
+fn a_weak_symbol_the_source_takes_from_the_symbol_table() {
+    let cc = &GCC;
+    if !have(cc) {
+        eprintln!("skipping {}: not available", cc.name);
+        return;
+    }
+    let (asm, src) = (corpus("weak_named.S"), corpus("weak_named.c"));
+    for flags in [&[][..], &["-DUNLOADED"]] {
+        let r = check(&build(cc, &asm, flags), &src, &[]);
+        assert_eq!(r.funcs.len(), 3);
+        for (name, sym) in [("called", "hook"), ("tested", "flag")] {
+            assert!(
+                matches!(status(&r, name), Status::Mismatch(_)) && left_undefined(&r, name, sym),
+                "{flags:?}: {name}\n{}",
+                describe(&r)
+            );
+        }
+        assert_eq!(*status(&r, "plain"), Status::Proved, "{flags:?}\n{}", describe(&r));
+    }
 }
 
 /// A function with internal linkage is verified for what its callers pass, and the address

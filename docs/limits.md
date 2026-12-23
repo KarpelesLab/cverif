@@ -169,7 +169,10 @@ types, calling conventions, overflow assumptions and source constructs.
   [Relocatable objects](how-it-works.md#relocatable-objects-undefined-weak-symbols)).
   One that refers to more than four such symbols is not proved, any function
   of it (`INCONCLUSIVE`, `relocatable object: it refers to 5 undefined weak
-  symbols ...`), nor is one with a relocation against such a symbol that is
+  symbols ...`; a symbol counts where a relocation applies its address or
+  branches to it, or where the source has a function or object of it, not
+  where only an `R_ARM_NONE` or a section that is not loaded names it), nor
+  is one with a relocation against such a symbol that is
   neither absolute nor a branch (one relative to the place or to the static
   base): verify the linked image instead. There, in a linked image that
   leaves such a symbol undefined, a function that tests its address is

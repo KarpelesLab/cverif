@@ -121,10 +121,17 @@ pub struct Image {
     /// applied, to place them elsewhere (see [`Image::relaid`]).
     pub(crate) placement: Option<Box<Placement>>,
     /// Of a relocatable object: the symbols it refers to without defining them that its
-    /// symbol table binds weakly (`STB_WEAK`), in the order of its relocations.  The link
-    /// gives such a symbol the address of a definition or, where nothing defines it, zero
-    /// (see [`Image::weak_cases`]).
+    /// symbol table binds weakly (`STB_WEAK`) and that some relocation of a loaded section
+    /// depends on (one that applies something, or a branch), in the order of those
+    /// relocations.  The link gives such a symbol the address of a definition or, where
+    /// nothing defines it, zero (see [`Image::weak_cases`]).
     pub(crate) weak_undefined: Vec<String>,
+    /// The other undefined symbols its symbol table binds weakly, in the order of the
+    /// table: no byte of the object depends on where the link puts them, or on whether it
+    /// defines them (they are named by an `R_ARM_NONE`, which applies nothing, by a section
+    /// that is not loaded, or by nothing).  What is verified against the object may still
+    /// take such a symbol's address from the table (see [`Image::weak_cases`]).
+    pub(crate) weak_unapplied: Vec<String>,
     /// Those of `weak_undefined` that this image has as a link that finds no definition
     /// leaves them, at address zero (see [`Image::weak_cases`]); the others have the slot
     /// of an undefined symbol, as a link that defines them has them somewhere.
@@ -614,6 +621,9 @@ impl Image {
                         a
                     });
                     img.externals.insert(addr, name.clone());
+                    if relocatable && info >> 4 == 2 && !img.weak_unapplied.contains(&name) {
+                        img.weak_unapplied.push(name.clone());
+                    }
                     if ty == 2 || ty == 0 {
                         addr |= 1;
                     }
@@ -725,10 +735,18 @@ impl Image {
                         return Err("relocation refers to a bad symbol".into());
                     };
                     let rs = &raw_syms[symi];
+                    // R_ARM_NONE applies nothing: it has no place, and nothing of the object
+                    // depends on its symbol (a reference that only keeps a section in the
+                    // link, as an unwinding table's to its personality routine).
+                    if rty == 0 {
+                        continue;
+                    }
                     let is_func = rs.info & 0xf == 2 || (rs.shndx == 0 && rs.info & 0xf == 0);
                     let _ = rs.value;
-                    // (An undefined symbol bound `STB_WEAK`: see `Image::weak_cases`.)
-                    let weak = (rs.shndx == 0 && symi != 0 && rs.info >> 4 == 2).then(|| {
+                    // (An undefined symbol bound `STB_WEAK`, which this relocation makes the
+                    // object depend on: see `Image::weak_cases`.  R_ARM_V4BX marks an
+                    // instruction, and applies nothing of its symbol either.)
+                    let weak = (rs.shndx == 0 && symi != 0 && rs.info >> 4 == 2 && rty != 40).then(|| {
                         let known = img.weak_undefined.iter().position(|n| *n == rs.name);
                         known.unwrap_or_else(|| {
                             img.weak_undefined.push(rs.name.clone());
@@ -775,6 +793,9 @@ impl Image {
                 }
             }
         }
+        let applied = std::mem::take(&mut img.weak_undefined);
+        img.weak_unapplied.retain(|n| !applied.contains(n));
+        img.weak_undefined = applied;
         img.needs_static_base = !relocatable;
         img.relocatable = relocatable;
         if relocatable {
@@ -1759,23 +1780,38 @@ impl Image {
     ///
     /// The cases are two for each symbol, so an object that refers to more than
     /// [`MAX_WEAK_UNDEFINED`] of them is not verified for all: an error too.
-    pub(crate) fn weak_cases(&self) -> Result<Vec<Image>, String> {
+    ///
+    /// Which symbols: those something depends on.  The object's bytes depend on a symbol
+    /// through a relocation that applies its address, and what the object is verified
+    /// against through a branch to it (a call no source makes where the function is
+    /// undefined): `weak_undefined`.  A symbol the table binds weakly that no such
+    /// relocation names (`weak_unapplied`) leaves the object the same bytes in every link,
+    /// so it makes cases only where the other side takes its address from the table:
+    /// `bound` says of a symbol whether it does (the source's function or object of that
+    /// symbol, whose address is the loader's slot or, left undefined, null:
+    /// `CEnv::null_funcs`).  Of any other, each case would be the same image verified
+    /// against the same source again.
+    pub(crate) fn weak_cases(&self, bound: &dyn Fn(&str) -> bool) -> Result<Vec<Image>, String> {
         let Some(pl) = self.placement.as_ref().filter(|p| p.second.is_none()) else {
             return Ok(Vec::new());
         };
-        let n = self.weak_undefined.len();
+        let names: Vec<&String> = (self.weak_undefined.iter())
+            .chain(self.weak_unapplied.iter().filter(|n| bound(n)))
+            .collect();
+        let n = names.len();
         if n == 0 || !self.weak_null.is_empty() {
             return Ok(Vec::new());
         }
         if n > MAX_WEAK_UNDEFINED {
-            let some = self.weak_undefined[..MAX_WEAK_UNDEFINED].join("`, `");
+            let some: Vec<&str> = names[..MAX_WEAK_UNDEFINED].iter().map(|n| n.as_str()).collect();
             return Err(format!(
-                "it refers to {n} undefined weak symbols (`{some}`...), each of which the link may leave at \
-                 address zero: verified for at most {MAX_WEAK_UNDEFINED}"
+                "it refers to {n} undefined weak symbols (`{}`...), each of which the link may leave at \
+                 address zero: verified for at most {MAX_WEAK_UNDEFINED}",
+                some.join("`, `")
             ));
         }
         (1..1usize << n)
-            .map(|mask| self.weak_left_undefined(pl, mask))
+            .map(|mask| self.weak_left_undefined(pl, mask, &names))
             .collect()
     }
 
@@ -1787,15 +1823,17 @@ impl Image {
         let mask = (self.weak_undefined.iter().enumerate())
             .filter(|(_, n)| names.contains(n))
             .fold(0usize, |m, (w, _)| m | 1 << w);
+        let all: Vec<&String> = self.weak_undefined.iter().collect();
         match self.placement.as_ref().filter(|p| p.second.is_none()) {
-            Some(pl) if mask != 0 && self.weak_null.is_empty() => self.weak_left_undefined(pl, mask),
+            Some(pl) if mask != 0 && self.weak_null.is_empty() => self.weak_left_undefined(pl, mask, &all),
             _ => Ok(self.clone()),
         }
     }
 
-    /// The object with the undefined weak symbols of `mask` (bit `i`: `weak_undefined[i]`)
-    /// at address zero: see `weak_cases`.
-    fn weak_left_undefined(&self, pl: &Placement, mask: usize) -> Result<Image, String> {
+    /// The object with the undefined weak symbols of `mask` (bit `i`: `names[i]`) at
+    /// address zero: see `weak_cases`.  `names`: `weak_undefined`, which the relocations
+    /// count in, then any others of the symbol table.
+    fn weak_left_undefined(&self, pl: &Placement, mask: usize, names: &[&String]) -> Result<Image, String> {
         let left = |r: &Reloc| r.weak.filter(|w| mask >> w & 1 == 1);
         let absolute = |rty: u32| matches!(rty, 2 | 38 | 47 | 48);
         let mut img = self.clone();
@@ -1803,10 +1841,10 @@ impl Image {
         for k in 0..relocs.len() {
             let r = relocs[k].clone();
             let Some(w) = left(&r) else { continue };
-            let name = &self.weak_undefined[w];
+            let name = names[w];
             match r.rty {
-                // (Nothing to apply; and the branches, left as they are.)
-                0 | 40 | 10 | 30 | 51 | 102 | 103 => continue,
+                // (The branches, left as they are.)
+                10 | 30 | 51 | 102 | 103 => continue,
                 rty if absolute(rty) => {}
                 other => {
                     return Err(format!(
@@ -1836,9 +1874,9 @@ impl Image {
             place_reloc(&mut s.data, o, r.rty, 0, false, r.p)?;
             (relocs[k].sv, relocs[k].is_func) = (0, false);
         }
-        img.weak_null = (self.weak_undefined.iter().enumerate())
+        img.weak_null = (names.iter().enumerate())
             .filter(|(w, _)| mask >> w & 1 == 1)
-            .map(|(_, n)| n.clone())
+            .map(|(_, n)| (*n).clone())
             .collect();
         // (No place of such a symbol is left for `with_extern_objects` to give an object's
         // address to: the object is nowhere.)

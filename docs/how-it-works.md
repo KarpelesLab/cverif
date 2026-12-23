@@ -2994,7 +2994,16 @@ undefined"); a source point or a code byte counts as proved where one of them
 proves it and the function is proved in all, since each takes its own path
 through the same code.
 
-An object that refers to more than four undefined weak symbols, or has a
+The symbols that make cases are those something depends on: one whose address
+a relocation of a loaded section applies or branches to, and one the source has
+a function or an object of, whose address is then the symbol table's (the
+loader's slot, or null where the link leaves it undefined). A symbol the table
+binds weakly that only an `R_ARM_NONE` names (a relocation that applies
+nothing), or only a section that is not loaded, and that the source does not
+name, leaves the object's bytes and the source the same in every link: it makes
+no case and does not count.
+
+An object that refers to more than four such symbols, or has a
 relocation against one that is neither absolute nor a branch, is not verified
 for every link: none of its functions is proved, and the reason says so. The
 linked image has every address fixed.
