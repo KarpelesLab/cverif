@@ -104,14 +104,31 @@ Three optional files describe exactly what the proofs cover:
 once, as the run goes: `{"event":"start","name":...,"address":...}` when the
 verification of a function starts, `{"event":"done","name":...,"address":...,"status":...,
 "detail":...,"work":...,"ms":...,"cached":...}` when it ends, and `{"event":"end"}` once
-every function is done. With `--timeout` and constant-time marks, a function checked
-only as a callee given secrets gets its two lines once that check is settled. A function
-that is verified once more when its queue is over, because its share of the run cut it
-short, has its two lines again. So has a function that had only the two lines of its
-check as a callee, when the checks of callees are made again after the other functions
-(see [usage.md](usage.md#speed-and-limits)): it is verified as a function first, by a
-worker, and so is each further copy of it, which has its two lines then. A run that is
-stopped (killed for its memory, interrupted) leaves
+every function is done.
+
+Every result of the report has its two lines before that `end`, under the name and the
+address the report gives it: a function, each further copy of a function that the image
+has more than once (`name @ 0x...`), a routine of an assembly file. So the `done` lines
+are as many as the results, or more where something is verified once more (below). The
+routines of the run-time library are the exception (the results with `"library"` in the
+JSON report): their contracts are checked apart from the functions, some of them after
+`end`, and the log has no lines for them.
+
+A result that no worker verified as a function has its two lines like the others, once.
+With `--timeout` and constant-time marks, a function checked only as a callee given
+secrets gets its two lines once that check is settled, and so does each further copy of
+it. Under `--only`, a callee given secrets that is not one of the functions of the run is
+a result all the same, checked for those secrets, and so is a copy of it: they have
+their lines when the checks of callees are over. A routine of an assembly file, which is
+compared with its text, has its lines when the functions are done.
+
+A function that is verified once more when its queue is over, because its share of the
+run cut it short, has its two lines again. So has a function that had only the two lines
+of its check as a callee, when the checks of callees are made again after the other
+functions (see [usage.md](usage.md#speed-and-limits)): it is verified as a function
+first, by a worker. So is each further copy of it, which has its two lines then and not
+before; and what those checks add under `--only` has its lines when they are over. A run
+that is stopped (killed for its memory, interrupted) leaves
 the results it reached, and the functions with a `start` and no `done` are those that were
 running.
 
@@ -122,8 +139,9 @@ overflowed its stack`). The function that thread was verifying is the one whose 
 line names it and has no `done` line (a worker verifies one function at a time, and both
 lines of a function name the same worker); it can be tried again alone with `--only`.
 The field is left out where no worker verifies the function: for a result taken from the
-cache (`"cached":true`), and for the two lines of a function settled as a callee given
-secrets, which are written once that check is over. A worker whose last `start` line has
+cache (`"cached":true`), for the two lines of a function or a copy settled as a callee
+given secrets, which are written once that check is over, and for a routine of an
+assembly file. A worker whose last `start` line has
 its `done` line was not verifying a function of the log (it was between two of them, or
 making such a check). `N` is at most the `-j` of the run, and less where the system let
 fewer threads start (the run says so on the standard error). Threads of other names verify nothing the log has lines for (see
@@ -135,9 +153,11 @@ it names the functions it was verifying on the standard error before it ends.) T
 threads; a run that verifies more than once (a relocatable object, in its two placements,
 and in each way a link may leave its undefined weak symbols; `--discover`, in its rounds)
 has a round of lines, ending in `end`, for each. A `done` line
-is the function's result as its own verification gave it: what the run does once every
+is the function's result as its own verification gave it, or the check of its own code
+for the secrets it is given: what the run does once every
 function is done (the other readings of the source, the library's contracts, an internal
-function verified again as its callers call it) may still change it. The final report
+function verified again as its callers call it, the violation of a function that gives
+secrets to one that is not constant time) may still change it. The final report
 (`--json`, the text report) is the run's result.
 
 For a relocatable object, addresses are positions in cverif's own layout of the
