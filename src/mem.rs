@@ -26,7 +26,16 @@
 //! watches what it uses and backs off before an allocation fails or the system ends it, by
 //! starting less at once and by giving functions up in the same way.
 //!
+//! Where the system's allocator is not fit for such a run (the C library of the `musl`
+//! targets: each group of a few blocks is a memory mapping of its own there, and a run over
+//! a large image reached the most mappings Linux gives a process with most of its memory
+//! free), [`Reserve`] serves the blocks itself, out of large pieces it takes from the
+//! system (see `heap`).
+//!
 //! Nothing here decides a result but the one of the function given up, which says so.
+
+mod heap;
+mod pool;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -238,7 +247,8 @@ fn press() {
     PRESSED.store(true, Relaxed);
 }
 
-/// The global allocator of the `cverif` executable: the system's, with what the module
+/// The global allocator of the `cverif` executable: the system's (on the `musl` targets
+/// one of its own, that takes memory from the system in large pieces), with what the module
 /// describes when an allocation fails.
 ///
 /// ```ignore
@@ -266,6 +276,10 @@ impl Reserve {
     #[cold]
     fn failed(&self, size: usize, again: &dyn Fn() -> *mut u8) -> *mut u8 {
         release();
+        if OWN_HEAP {
+            // (What the heap keeps free can serve another size, or the system.)
+            HEAP.trim();
+        }
         press();
         let p = again();
         if !p.is_null() {
@@ -303,50 +317,116 @@ impl Reserve {
     }
 }
 
-// SAFETY: every request is passed to the system allocator as it is, and what it returns is
-// returned as it is; a failed request is only made again, with the same arguments.
+/// Whether [`Reserve`] serves blocks from a heap of its own (see the module `heap`: every
+/// block of up to 8 MiB) in place of the system's allocator.
+///
+/// On the `musl` targets, whose C library gives each group of a few small blocks, and each
+/// block of 128 KiB or more, a memory mapping of its own, and has one lock for all blocks.
+/// Measured with `-j 4` on the first 150 s of a run over an image (2 GB): 3143 mappings and
+/// 656 functions proved with it, 78 mappings and 759 proved with the heap; and on four
+/// functions that build many terms: 2611 mappings and 37 s, against 41 mappings and 3 s.
+/// Not with the GNU C library, whose allocator keeps small blocks in a few large arenas,
+/// raises the size from which a block is mapped on its own as such blocks are freed, and
+/// has a cache for each thread: there the same runs hold 119 and 88 mappings and take the
+/// time they take with the heap.  (The heap's locks are `std`'s, which on Linux allocate
+/// nothing: a target where they do must not be added here.)
+const OWN_HEAP: bool = cfg!(all(target_os = "linux", target_env = "musl"));
+
+static HEAP: heap::Heap = heap::Heap::new();
+
+/// The four functions of an allocator, from the heap or from the system (see [`OWN_HEAP`]).
+///
+/// # Safety
+///
+/// Those of the functions of [`GlobalAlloc`] they are named after; a block is freed or
+/// resized by these functions only if it came from them.
+#[inline]
+unsafe fn alloc(l: Layout) -> *mut u8 {
+    // SAFETY: the caller's contract.
+    unsafe { if OWN_HEAP { HEAP.alloc(l) } else { System.alloc(l) } }
+}
+
+#[inline]
+unsafe fn alloc_zeroed(l: Layout) -> *mut u8 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if OWN_HEAP {
+            HEAP.alloc_zeroed(l)
+        } else {
+            System.alloc_zeroed(l)
+        }
+    }
+}
+
+#[inline]
+unsafe fn dealloc(p: *mut u8, l: Layout) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if OWN_HEAP {
+            HEAP.dealloc(p, l)
+        } else {
+            System.dealloc(p, l)
+        }
+    }
+}
+
+#[inline]
+unsafe fn realloc(p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if OWN_HEAP {
+            HEAP.realloc(p, l, n)
+        } else {
+            System.realloc(p, l, n)
+        }
+    }
+}
+
+// SAFETY: every request is passed as it is to the system's allocator, or to the heap (which
+// has the contract of one: see `heap`), always the same of the two in a process, and what it
+// returns is returned as it is; a failed request is only made again, with the same arguments.
 unsafe impl GlobalAlloc for Reserve {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let mode = MODE.load(Relaxed);
         let fail = mode != READY && self.unusual(mode, l.size());
-        // SAFETY: the caller's contract is that of `System.alloc`.
+        // SAFETY: the caller's contract is that of `alloc`.
         let p = if fail {
             std::ptr::null_mut()
         } else {
-            unsafe { System.alloc(l) }
+            unsafe { alloc(l) }
         };
         if !p.is_null() {
             count(l.size() as isize);
             return p;
         }
         // SAFETY: as above.
-        counted(l.size(), self.failed(l.size(), &|| unsafe { System.alloc(l) }))
+        counted(l.size(), self.failed(l.size(), &|| unsafe { alloc(l) }))
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        // SAFETY: the caller's contract is that of `System.alloc_zeroed`.
-        let p = unsafe { System.alloc_zeroed(l) };
+        // SAFETY: the caller's contract is that of `alloc_zeroed`.
+        let p = unsafe { alloc_zeroed(l) };
         if !p.is_null() {
             count(l.size() as isize);
             return p;
         }
         // SAFETY: as above.
-        counted(l.size(), self.failed(l.size(), &|| unsafe { System.alloc_zeroed(l) }))
+        counted(l.size(), self.failed(l.size(), &|| unsafe { alloc_zeroed(l) }))
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         count(-(l.size() as isize));
-        // SAFETY: the caller's contract is that of `System.dealloc`.
-        unsafe { System.dealloc(p, l) }
+        // SAFETY: the caller's contract is that of `dealloc`.
+        unsafe { dealloc(p, l) }
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        // SAFETY: the caller's contract is that of `System.realloc`; a failed `realloc`
-        // leaves the block as it was, so it may be asked again.
-        let mut q = unsafe { System.realloc(p, l, n) };
+        // SAFETY: the caller's contract is that of `realloc`; a failed `realloc` leaves the
+        // block as it was, so it may be asked again.
+        let mut q = unsafe { realloc(p, l, n) };
         if q.is_null() {
             // SAFETY: as above.
-            q = self.failed(n, &|| unsafe { System.realloc(p, l, n) });
+            q = self.failed(n, &|| unsafe { realloc(p, l, n) });
         }
         if !q.is_null() {
             count(n as isize - l.size() as isize);
@@ -672,9 +752,9 @@ fn marks(limit: usize) -> (usize, usize) {
 ///   that has it, after those given up before it, and is then the last one asked (see
 ///   `second_turn`): it ends `out of memory` only if the limit is too small for it with
 ///   nothing else in progress that could be given up;
-/// * with glibc, memory the allocator holds free is given back to the system
-///   (`malloc_trim`) when resident memory is above the first mark and well above what is
-///   allocated.
+/// * with glibc (`malloc_trim`) and with the heap of the `musl` targets, memory the
+///   allocator holds free is given back to the system when resident memory is above the
+///   first mark and well above what is allocated.
 ///
 /// Nothing is promised: the memory in use between two looks, what a single function or the
 /// reading of a single source file needs before it can be stopped (the reading of the
@@ -741,9 +821,19 @@ pub fn in_use() -> usize {
 }
 
 /// Give the memory the allocator holds free back to the system, where that can be asked
-/// (the GNU C library's `malloc_trim`; nothing elsewhere).
+/// (the GNU C library's `malloc_trim`, and the heap of [`Reserve`] on the `musl` targets;
+/// nothing elsewhere).
 pub fn release_free() {
-    os::trim();
+    trim();
+}
+
+/// See [`release_free`].  Whether it could be asked.
+fn trim() -> bool {
+    if OWN_HEAP {
+        HEAP.trim();
+        return true;
+    }
+    os::trim()
 }
 
 /// The marks of the limit set (see [`set_limit`]): the memory in use above which nothing
@@ -788,7 +878,7 @@ fn watch_limit() {
         let apart = if used > high { ASK_MS / 2 } else { 500 };
         let pressure = used > gate && used.saturating_sub(live) > limit / 32;
         let idle_pages = budget != 0 && used > budget / 2 && used.saturating_sub(live) > budget / 8;
-        if (pressure || idle_pages) && now.saturating_sub(trimmed) >= apart && os::trim() {
+        if (pressure || idle_pages) && now.saturating_sub(trimmed) >= apart && trim() {
             trimmed = now_ms();
             used = in_use();
         }
