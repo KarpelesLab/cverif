@@ -1055,6 +1055,9 @@ struct CallMap {
     /// `printf("...\n")`, `fwrite` for `fputs` of a string literal (see `output_call`, which
     /// checks what is written and says where the binary passes the source's arguments).
     output: bool,
+    /// `strcpy(d + k, s)` for `strcat(d, s)` where the path shows the string at `d` to be
+    /// `k` characters long when the source makes the call (see `appended_at`).
+    append: bool,
 }
 
 /// See `CallMap::pos`.
@@ -1092,6 +1095,7 @@ impl CallMap {
                     printf_copy: false,
                     terminator: false,
                     output: false,
+                    append: false,
                 });
             }
             // `strchr(s, 0)` is `s + strlen(s)`: the null character searched for is the
@@ -1106,6 +1110,7 @@ impl CallMap {
                     printf_copy: false,
                     terminator: true,
                     output: false,
+                    append: false,
                 });
             }
             // (Which call it is, and that it writes the same, is `output_call`'s to say.)
@@ -1119,6 +1124,7 @@ impl CallMap {
                     printf_copy: false,
                     terminator: false,
                     output: true,
+                    append: false,
                 });
             }
             "strncmp" if n == 3 && name == "strcmp" => {
@@ -1131,6 +1137,7 @@ impl CallMap {
                     printf_copy: false,
                     terminator: false,
                     output: false,
+                    append: false,
                 });
             }
             // The string copied comes after the destination; the bound and a format of
@@ -1152,6 +1159,22 @@ impl CallMap {
                     printf_copy: true,
                     terminator: false,
                     output: false,
+                    append: false,
+                });
+            }
+            // To the end of the string at the destination, where the source knows it
+            // (checked at the call: see `appended_at`).
+            "strcat" if n == 2 && name == "strcpy" => {
+                return Some(CallMap {
+                    pos: vec![0, 1],
+                    void: true,
+                    flag: None,
+                    whole_string: false,
+                    beyond_literal: false,
+                    printf_copy: false,
+                    terminator: false,
+                    output: false,
+                    append: true,
                 });
             }
             _ => {
@@ -1173,8 +1196,34 @@ impl CallMap {
             printf_copy: false,
             terminator: false,
             output: false,
+            append: false,
         })
     }
+}
+
+/// The binary calls `strcpy` where the source calls the library's `strcat(d, s)`
+/// (`CallMap::append`), and the path shows the string at `d` to be `k` characters long when
+/// the source makes the call (`Event::appends_at`): `k`.
+///
+/// `strcat` appends a copy of the string `s`, its terminator included, to the end of the
+/// string at `d`, the first character of `s` overwriting the null character there (C11
+/// 7.24.3.1p2): with `strlen(d) == k` it writes what `strcpy(d + k, s)` writes (7.24.2.3p2),
+/// and a copy between overlapping objects is undefined for both.  GCC makes
+/// `strcpy(p, "ab"); strcat(p, s);` the stores of `'a'` and `'b'` and `strcpy(p + 2, s)`.
+///
+/// The call is compared as any call matched with the source's, the destination the binary
+/// passes with `d + k` (`match_call`), the string with `s`, and the memory the callee sees;
+/// what the call does to memory is the source's event on both sides.  One byte is not
+/// compared, the terminator at `d + k`: `strcpy` writes it (the first character of `s`, or
+/// its terminator) and does not read it, where `strcat` reads it to find the end, so the
+/// binary need not have stored it, and GCC's does not (see `overwritten`).  The `k`
+/// characters before it are compared like the rest of memory.  The result differs (`d`, and
+/// `d + k` for the routine the binary calls, which is verified to be `strcpy` like any routine
+/// given the library's meaning): the binary is given its own destination (`CallMap::void`).
+fn appended_at(job: &Job, ev: &Event) -> Option<u64> {
+    job.call_map.borrow().as_ref().filter(|map| map.append)?;
+    let strcat = ev.library && ev.asm.is_none() && ev.name == "strcat" && ev.args.len() == 2;
+    ev.appends_at.filter(|_| strcat)
 }
 
 impl Job<'_> {
@@ -5843,6 +5892,11 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
                 (val, ctx.tm.concat(hi, lo))
             }
         };
+        // (`strcpy` to the end of the string for `strcat`: see `appended_at`.)
+        let expect = match appended_at(job, ev).filter(|_| i == 0) {
+            Some(end) => ctx.tm.add_const(expect, end),
+            None => expect,
+        };
         let what = format!("argument {} of call #{} to {}", i + 1, k + 1, ev.name);
         let (expect, got) = match ev.arg_masks.iter().find(|m| m.0 == i) {
             Some(&(_, mask)) => {
@@ -5892,7 +5946,15 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
 /// it returns, and both sides continue with the same contents (see `after_escaped`).  So
 /// they need not be the same at the call: GCC drops a store to them (`b[4] = 0` before
 /// `strncpy(b + 4, s, 8)`).  (Not `memmove`, which may read them.)
+///
+/// Likewise the terminator of the string a `strcat` appends to, where the binary calls
+/// `strcpy` to the end of that string (see `appended_at`): the byte at the end.
 fn overwritten(ctx: &mut Ctx, job: &Job, ev: &Event) -> Option<(T, u32, u32)> {
+    if let Some(end) = appended_at(job, ev) {
+        let (base, off) = ctx.private_split(ev.args[0].0)?;
+        let lo = u32::try_from(ctx.tm.as_const(off)?.checked_add(end)?).ok()?;
+        return Some((base, lo, lo.checked_add(1)?));
+    }
     let copy = job.env.hosted
         && ev.keeps_world
         && ev.asm.is_none()
@@ -5921,14 +5983,21 @@ fn match_memory(
 ) -> R<()> {
     let sp = m.regs[13];
     esc.sp = Some(sp);
+    // (The terminator a `strcpy` to the end of a string overwrites, see `appended_at`: here
+    // for a string in world memory, below for one in a local.)
+    let end: Vec<Cell> = (appended_at(job, ev).filter(|_| ctx.region(ev.args[0].0).is_none()))
+        .map(|end| (ctx.tm.add_const(ev.args[0].0, end), 1))
+        .into_iter()
+        .collect();
     // World memory first: a pointer to a local stored there tells where the binary keeps the local.
-    compare_world(
+    compare_world_besides(
         ctx,
         job,
         &ev.writes,
         ev.epoch,
         &ev.exposed,
         m,
+        (&end, &mut None),
         &format!("memory at {}", call_desc(ev, k)),
         &mut |ctx, c, b, what| match_value(ctx, job, cx, esc, ev, (c, b), what),
     )?;
@@ -9774,6 +9843,17 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 let folded = folded_string_call(ctx, job, &cx, &m, &name, k);
                 let differs = cx.events.get(k).filter(|ev| ev.name != name && !folded);
                 let mut map = differs.and_then(|ev| CallMap::of(&name, &ev.name, ev.args.len()));
+                // `strcpy` for `strcat`: only to the end of a string the source's call knows
+                // (`appended_at`), and not where the call may be the copy of a string
+                // literal that the source made by itself just before (`model_mem_call`).
+                if let Some(ev) = differs.filter(|_| map.as_ref().is_some_and(|map| map.append)) {
+                    let known = ev.library && ev.appends_at.is_some();
+                    let copied = cx.inline_mem.iter().any(|x| x.0 == k && x.1 == name)
+                        && rom_string(ctx, job, m.regs[1]).is_some();
+                    if !known || copied {
+                        map = None;
+                    }
+                }
                 // Another output function of the library than the source's: the same call
                 // only if it writes the same (`output_call`); otherwise the call of another
                 // function, with why it is not taken for the source's.
@@ -9909,7 +9989,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 let void = map.as_ref().is_some_and(|m| m.void);
                 // `strcpy` and `memcpy` return their destination (C11 7.24.2.3, 7.24.2.1),
                 // which GCC uses where it folded a `printf` call to them (see `printf_copy`).
-                let dest = map.as_ref().is_some_and(|map| map.printf_copy).then_some(m.regs[0]);
+                // (And where it is called for `strcat`: see `appended_at`.)
+                let dest = (map.as_ref())
+                    .is_some_and(|map| map.printf_copy || map.append)
+                    .then_some(m.regs[0]);
                 *job.call_map.borrow_mut() = map;
                 check_caller_slots(ctx, job, &m)?;
                 // (The library's `abs` with code in the image, called where the source computes

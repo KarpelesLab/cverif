@@ -4728,6 +4728,10 @@ pub struct Event {
     /// `const` array), with the string as it is when the call is made, without its
     /// terminator.
     pub(crate) strings: Vec<(usize, Vec<u8>)>,
+    /// For a call of the library's `strcat`: the length of the string at its destination
+    /// when the call is made, where the path shows it (`CExec::string_end`).  The binary may
+    /// call `strcpy` to that end (see `verify::appended_at`).
+    pub(crate) appends_at: Option<u64>,
 }
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.

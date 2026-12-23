@@ -10515,6 +10515,7 @@ impl<'a> CExec<'a> {
                         ub_len: ctx.ub.len(),
                         builtins_off: (u8::MAX, false),
                         strings: Vec::new(),
+                        appends_at: None,
                     });
                     ret.map(|r| r.0)
                 };
@@ -10580,6 +10581,7 @@ impl<'a> CExec<'a> {
                 ub_len: ctx.ub.len(),
                 builtins_off: (u8::MAX, false),
                 strings: Vec::new(),
+                appends_at: None,
             });
             ret.map(|r| r.0)
         };
@@ -13848,6 +13850,10 @@ impl<'a> CExec<'a> {
                 }
             }
         }
+        // Where the string the library's `strcat` appends to ends (before `escapes` makes
+        // the local it may be in unknown).
+        let strcat = name == "strcat" && args.len() == 2 && self.pending_library && ctx.tm.width(args[0].0) == 32;
+        let appends_at = strcat.then(|| self.string_end(ctx, args[0].0)).flatten();
         let escaped = self.escapes(ctx, &args, k, noreturn);
         self.pending_world = None;
         // A library function that writes only a local, or nothing at all: world memory is
@@ -13888,6 +13894,7 @@ impl<'a> CExec<'a> {
             ub_len: ctx.ub.len(),
             builtins_off: self.builtins_off(),
             strings,
+            appends_at,
         });
         if !keeps_world {
             // The callee may have changed any world memory.
@@ -13909,6 +13916,46 @@ impl<'a> CExec<'a> {
             }
         }
         ret.map(|r| r.0)
+    }
+
+    /// The length of the string at `d` where the path shows it: the index of the first byte
+    /// that is a null constant, every byte before it being shown not to be null, by its
+    /// value or by what the path leaves possible for it (`'0' + v % 10`), as `strlen_lead`
+    /// takes a byte to be.  A byte the path did not store ends the search without a length.
+    ///
+    /// For the destination of the library's `strcat(d, s)`: with a length of `k` the call
+    /// writes what `strcpy(d + k, s)` writes (C11 7.24.3.1p2, 7.24.2.3p2), which GCC calls
+    /// (see `verify::appended_at`).
+    ///
+    /// The bytes are read as memory holds them (`read_raw`: contents a merged region left
+    /// indeterminate on one of its ways are not known), at most 256 of them and at most
+    /// `ASKED` asked of the solver; these reads are not the program's, and are not counted.
+    fn string_end(&mut self, ctx: &mut Ctx, d: T) -> Option<u64> {
+        const ASKED: u32 = 8;
+        let counts = (self.loads, self.world_loads, ctx.exposed_accesses);
+        let mut asked = 0;
+        let mut end = None;
+        for i in 0..256u64 {
+            let a = ctx.tm.add_const(d, i);
+            let b = self.read_raw(ctx, a, 1);
+            let nz = ctx.tm.nonzero(b);
+            match ctx.tm.as_const(nz) {
+                Some(0) => {
+                    end = Some(i);
+                    break;
+                }
+                Some(_) => {}
+                None => {
+                    let stored = !matches!(ctx.tm.node(b), crate::term::Node::Load(..));
+                    if !stored || asked == ASKED || !ctx.implied_briefly(nz) {
+                        break;
+                    }
+                    asked += 1;
+                }
+            }
+        }
+        (self.loads, self.world_loads, ctx.exposed_accesses) = counts;
+        end
     }
 
     /// The rest of the string literal `ptr` points into, if it is a constant pointer into one.
