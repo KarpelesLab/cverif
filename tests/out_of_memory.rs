@@ -283,3 +283,86 @@ fn a_run_that_memory_ends_leaves_no_report() {
         }
     }
 }
+
+/// Under a limit on the address space that a function which builds many terms reaches:
+/// the function is given up, and the ones verified after it are verified.  What it held is
+/// free again, and the reserve is set aside from that; while it cannot be, every function
+/// that builds a term is given up in its turn, down to the smallest.
+///
+/// For the executable of a build for a `musl` target, whose allocator holds the memory
+/// freed in large pieces and seldom has a whole one to give back to the system (issue
+/// #241): this one if it is such a build, and the one `CVERIF_TEST_MUSL` names (see
+/// `tests/map_count.rs`).  With the allocator of the GNU C library the reserve is
+/// address space of the system, and whether that is there again depends on what the
+/// library gave back.  (Which of these limits a run reaches depends on the machine: the
+/// stacks of its threads and the reserve take some 190 MB of address space here, and the
+/// function 80 MB.)
+#[cfg(target_os = "linux")]
+#[test]
+fn the_functions_after_one_given_up_are_verified() {
+    let mut executables: Vec<(String, PathBuf)> = Vec::new();
+    if cfg!(target_env = "musl") {
+        executables.push(("this build".to_string(), PathBuf::from(env!("CARGO_BIN_EXE_cverif"))));
+    }
+    if let Some(other) = std::env::var_os("CVERIF_TEST_MUSL") {
+        executables.push((format!("CVERIF_TEST_MUSL ({})", other.to_string_lossy()), other.into()));
+    }
+    if executables.is_empty() {
+        eprintln!("skipping: no executable of a build for a musl target");
+        return;
+    }
+    // Two functions that build many terms, each followed by a small one.
+    let text = std::fs::read_to_string(heavy_source())
+        .expect("read the corpus")
+        .replace("\r\n", "\n");
+    let from = text.find("void heavy(").expect("the function");
+    let to = text.find("uint32_t small_after").expect("the function after it");
+    let mut two = String::from("#include <stdint.h>\n");
+    for i in 0..2 {
+        two.push_str(&text[from..to].replace("void heavy(", &format!("void heavy{i}(")));
+        two.push_str(&format!(
+            "uint32_t small{i}(uint32_t a, uint32_t b) {{ return (a ^ b) + (a & {}); }}\n",
+            i + 1
+        ));
+    }
+    let source = dir().join(format!("two-{}.c", std::process::id()));
+    std::fs::write(&source, two).unwrap();
+    let Some(obj) = build(&source, "two") else {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    };
+    for (name, executable) in &executables {
+        let mut given_up = 0;
+        for kb in [220_000, 250_000, 280_000] {
+            let command = format!("ulimit -v {kb} && exec \"$0\" \"$1\" \"$2\" -j 1 --max-paths 2000");
+            let o = Command::new("sh")
+                .arg("-c")
+                .arg(&command)
+                .arg(executable)
+                .arg(&obj)
+                .arg(&source)
+                .output()
+                .expect("run sh");
+            let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            // (A run that the limit did not let start, or end, says nothing of this.)
+            if o.status.code() != Some(0) {
+                continue;
+            }
+            let lines = result_lines(&out);
+            assert_eq!(lines.len(), 4, "{name}, {kb} KiB:\n{out}\n{err}");
+            if !lines.iter().any(|l| l.2.contains("out of memory")) {
+                continue;
+            }
+            given_up += 1;
+            for (status, function, line) in lines {
+                if function.starts_with("small") {
+                    assert_eq!(
+                        status, "PROVED",
+                        "{name}, {kb} KiB: a function verified after one was given up: {line}\n{out}"
+                    );
+                }
+            }
+        }
+        eprintln!("{name}: {given_up} run(s) gave a function up");
+    }
+}
