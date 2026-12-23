@@ -13916,7 +13916,8 @@ impl<'a> CExec<'a> {
     /// `c` converted to a character (its low byte), below `n` for `memchr` and within the
     /// array `s` designates where that is known for the string searches (`array_extent`, as
     /// for `strlen`), and at most `PTRDIFF_MAX - 1`, and `s + o` is not null; on the first,
-    /// `c`'s low byte is not zero for the string searches.
+    /// `c`'s low byte is not zero for the string searches, and none of the `n` bytes is `c`
+    /// for `memchr` with a short constant `n`.
     ///
     /// Sound: C11 7.24.5.1, 7.24.5.2 and 7.24.5.5 say each returns a pointer to the character
     /// it located (the terminating null being part of the string, so a search for it finds
@@ -13948,6 +13949,20 @@ impl<'a> CExec<'a> {
             if string {
                 let not_terminator = ctx.tm.ne(byte, zb);
                 ctx.assume(not_terminator)?;
+            } else if let Some(n) = ctx.tm.as_const(vals[2]).filter(|&n| n <= 32) {
+                // `memchr` returns a null pointer only where the character does not occur in
+                // the `n` characters it is given (C11 7.24.5.1p3), all of which it has then
+                // read: none of them is `c`.  (For a short constant length: the bytes are read
+                // here, as memory is now, which the routine does not change.)  clang makes
+                // `memchr(s, c, 1)` a test of `s[0]`.
+                let loads = self.loads;
+                for i in 0..n {
+                    let a = ctx.tm.add_const(vals[0], i);
+                    let b = self.read(ctx, a, 1);
+                    let other = ctx.tm.ne(b, byte);
+                    ctx.assume(other)?;
+                }
+                self.loads = loads;
             }
             if let Some(ev) = self.events.last_mut() {
                 ev.ret = Some((zero, false));

@@ -2287,3 +2287,71 @@ fn what_a_called_builtin_promises_holds_in_a_freestanding_program() {
         }
     }
 }
+
+/// Searches of a few bytes with `memchr`, ordinary calls and the built-in.
+const SEARCHED: &str = "
+void *chr1(const char *s) { return memchr(s, 'a', 1); }
+int has1(const char *s) { return memchr(s, 'a', 1) != 0; }
+void *bchr1(const char *s) { return __builtin_memchr(s, 'a', 1); }
+int has4(const char *s) { return memchr(s, 'a', 4) != 0; }
+";
+
+/// `SEARCHED` with each search changed: another character, the answer turned round, a
+/// search that starts one byte further, and one that reads a byte more.
+const MISSEARCHED: &str = "
+void *chr1(const char *s) { return memchr(s, 'b', 1); }
+int has1(const char *s) { return memchr(s, 'a', 1) == 0; }
+void *bchr1(const char *s) { return __builtin_memchr(s + 1, 'a', 1); }
+int has4(const char *s) { return memchr(s, 'a', 5) != 0; }
+";
+
+/// `memchr(s, c, 1)` is `s` where `s[0]` is `c` and a null pointer where it is not (C11
+/// 7.24.5.1: a pointer to the located character, or a null pointer if the character does
+/// not occur in the object), which is what clang makes of it from `-O1`: a test of the one
+/// byte, without a call.  The null result was given no meaning (any byte could be there),
+/// so that code was a false `MISMATCH` (#242).  Proved as the compilers make it, at every
+/// level, with a call (GCC, `-O0`, the longer search) and without.
+#[test]
+fn a_search_of_one_byte_is_a_test_of_that_byte() {
+    let dir = Dir::of("searched");
+    let src = dir.write("searched.c", &format!("{PROTOTYPES}{SEARCHED}"));
+    let mut inlined = 0;
+    for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+        let Some(obj) = compile(b, &src) else {
+            continue;
+        };
+        inlined += usize::from(calls_of(&obj, "memchr") < 4);
+        // (An ordinary call of a freestanding program is the program's function: read as
+        // what it was built as.  The built-in is the library's either way.)
+        all_proved(&check(&obj, &[&src], b.hosted), &b.tag());
+        proved(
+            &check(&obj, &[&src], !b.hosted),
+            "bchr1",
+            &format!("{} read the other way", b.tag()),
+        );
+    }
+    assert!(inlined > 0, "no compiler made the search a test of the byte");
+}
+
+/// A search for another character, an answer turned round, a search one byte further and
+/// one of a byte more are each found to differ, however the compiler made them.
+#[test]
+fn another_search_is_found_to_differ() {
+    let dir = Dir::of("missearched");
+    let src = dir.write("searched.c", &format!("{PROTOTYPES}{SEARCHED}"));
+    let wrong = dir.write("missearched.c", &format!("{PROTOTYPES}{MISSEARCHED}"));
+    for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+        let Some(obj) = compile(b, &wrong) else {
+            continue;
+        };
+        let r = check(&obj, &[&src], b.hosted);
+        for f in ["chr1", "has1", "bchr1", "has4"] {
+            mismatch(&r, f, &b.tag());
+        }
+        not_proved(
+            &check(&obj, &[&src], !b.hosted),
+            "bchr1",
+            &format!("{} read the other way", b.tag()),
+        );
+    }
+}
