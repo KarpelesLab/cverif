@@ -4013,7 +4013,7 @@ pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &O
                     // (The cap on terms reached is a limit, like the work limit.)
                     verdict: match failure {
                         crate::verify::Failure::Memory(cap) => Verdict::Bounded(crate::verify::memory_limit(cap)),
-                        crate::verify::Failure::Exhausted => Verdict::Bounded(crate::mem::STOPPED.to_string()),
+                        crate::verify::Failure::Exhausted => Verdict::Bounded(crate::mem::stopped_detail()),
                         crate::verify::Failure::Panic(what) => {
                             Verdict::Inconclusive(crate::verify::internal_error(&what))
                         }

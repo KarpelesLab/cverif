@@ -22,6 +22,11 @@
 //!    process.  Before that a line on the standard error names the functions that were
 //!    being verified ([`enter`]), written without allocating.
 //!
+//! On Linux an allocation also fails where the process has as many memory mappings as the
+//! kernel gives one (`vm.max_map_count`), whatever memory is free.  Each allocation that
+//! fails looks at that, and where it is so everything that says "out of memory" says that
+//! too, and what to do about it ([`mappings_exhausted`]).
+//!
 //! A process can also be told to keep its memory under a limit ([`set_limit`]): it then
 //! watches what it uses and backs off before an allocation fails or the system ends it, by
 //! starting less at once and by giving functions up in the same way.
@@ -64,6 +69,97 @@ pub const STOPPED: &str = "out of memory: the process could not get more memory,
 
 /// The payload of the panic that gives a function up (see [`pressed`]).
 pub(crate) struct Exhausted;
+
+/// The memory mappings the process had when functions were last asked to give their memory
+/// up, if that was for an allocation that failed with as many as the kernel gives a process
+/// (0: it was not, see `note_mappings` and `press`); the same for the first allocation that
+/// failed so in this process; and that many.
+static REFUSED: AtomicUsize = AtomicUsize::new(0);
+static EXHAUSTED: AtomicUsize = AtomicUsize::new(0);
+static MOST_MAPPINGS: AtomicUsize = AtomicUsize::new(0);
+/// For tests ([`pretend_mapping_limit`]): what is taken as the most mappings the kernel
+/// gives a process (0: what it gives).
+static TEST_MAPPINGS: AtomicUsize = AtomicUsize::new(0);
+
+/// What follows the numbers where the mappings ran out.
+const RAISE: &str = "), not memory: raise that limit with `sysctl -w vm.max_map_count=1048576`";
+
+/// An allocation failed: whether the process has as many memory mappings as the kernel
+/// gives one, which is then why (looked at before anything is freed for the allocation):
+/// how many it has, or 0 if not so many.
+///
+/// As many: within a thousandth of the limit.  Linux refuses a new mapping above the limit
+/// and the growth or the split of one a little below it, the count read has one line that
+/// is no mapping of the process on some machines, and other threads map and unmap
+/// meanwhile; a process that close to the limit is refused mappings in any case.
+#[cold]
+fn note_mappings() -> usize {
+    let at_the_limit = os::mappings().and_then(|(count, most)| {
+        let most = match TEST_MAPPINGS.load(Relaxed) {
+            0 => most,
+            pretended => pretended,
+        };
+        full(count, most).then_some((count, most))
+    });
+    let Some((count, most)) = at_the_limit else {
+        return 0;
+    };
+    MOST_MAPPINGS.store(most, Relaxed);
+    let _ = EXHAUSTED.compare_exchange(0, count, Relaxed, Relaxed);
+    count
+}
+
+/// Whether `count` mappings are as many as a process that may have `most` gets (see
+/// `note_mappings`).
+fn full(count: usize, most: usize) -> bool {
+    count.saturating_add(most / 1024 + 4) >= most
+}
+
+/// Whether an allocation failed in this process because the process had as many memory
+/// mappings as the kernel gives one (Linux: `vm.max_map_count`), whatever memory was free:
+/// the mappings it had then, and the most it may have.  The remedy is to raise that limit
+/// (`sysctl -w vm.max_map_count=1048576`), not to give the run more memory.
+pub fn mappings_exhausted() -> Option<(usize, usize)> {
+    match EXHAUSTED.load(Relaxed) {
+        0 => None,
+        count => Some((count, MOST_MAPPINGS.load(Relaxed))),
+    }
+}
+
+/// The memory mappings the process has now, and the most the kernel gives it (Linux: the
+/// lines of `/proc/self/maps`, and `vm.max_map_count`); None where that is not known.
+/// Read without allocating, as it is when an allocation has failed (the tests check that).
+#[doc(hidden)]
+pub fn mappings_now() -> Option<(usize, usize)> {
+    os::mappings()
+}
+
+/// What is said where the mappings ran out: how many of how many, and what to do.
+pub fn mappings_exhausted_note(count: usize, most: usize) -> String {
+    format!("memory mappings exhausted ({count} of vm.max_map_count {most}{RAISE}")
+}
+
+/// For the tests of the executable (`CVERIF_TEST_MAP_LIMIT`): take `most` as the most
+/// memory mappings the kernel gives a process, whatever that is (0: what it is).
+#[doc(hidden)]
+pub fn pretend_mapping_limit(most: usize) {
+    TEST_MAPPINGS.store(most, Relaxed);
+}
+
+/// The detail of a function given up for memory on this thread: [`STOPPED`], and, where
+/// the allocation that failed did so for the memory mappings of the process, that (see
+/// [`mappings_exhausted`]; not where the watch of a limit asked for the function, which is
+/// no failed allocation).  It starts with the words of [`STOPPED`], and has all of them.
+pub(crate) fn stopped_detail() -> String {
+    let asked = JOB.with(|j| j.get()) & JOB_ASKED != 0;
+    match REFUSED.load(Relaxed) {
+        count if count != 0 && !asked => {
+            let note = mappings_exhausted_note(count, MOST_MAPPINGS.load(Relaxed));
+            format!("{STOPPED}; {note}")
+        }
+        _ => STOPPED.to_string(),
+    }
+}
 
 static RESERVED: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 /// 0 until the first allocation through [`Reserve`], which sets the reserve aside; then
@@ -244,6 +340,9 @@ fn press() {
     let _ = PRESSED_AT.compare_exchange(0, now_ms(), Relaxed, Relaxed);
     // (Any function may answer, not the one the watch of a limit last chose.)
     TARGET.store(0, Relaxed);
+    // (What an allocation that failed before found is not why this is asked: `failed` says
+    // what its own found.)
+    REFUSED.store(0, Relaxed);
     PRESSED.store(true, Relaxed);
 }
 
@@ -275,12 +374,14 @@ impl Reserve {
     /// An allocation of `size` bytes failed; `again` tries it again.
     #[cold]
     fn failed(&self, size: usize, again: &dyn Fn() -> *mut u8) -> *mut u8 {
+        let refused = note_mappings();
         release();
         if OWN_HEAP {
             // (What the heap keeps free can serve another size, or the system.)
             HEAP.trim();
         }
         press();
+        REFUSED.store(refused, Relaxed);
         let p = again();
         if !p.is_null() {
             return p;
@@ -303,6 +404,7 @@ impl Reserve {
                 asked = waited / 250;
                 release();
                 press();
+                REFUSED.store(refused, Relaxed);
             }
         }
         drop(waiting);
@@ -310,7 +412,7 @@ impl Reserve {
         // the first of them returns.)
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !*said {
-            say(size);
+            say(size, refused);
             *said = true;
         }
         std::ptr::null_mut()
@@ -1031,6 +1133,38 @@ mod os {
             .map_or(0, |kb| kb.saturating_mul(1024))
     }
 
+    /// The memory mappings of the process (the lines of `/proc/self/maps`) and the most
+    /// the kernel gives a process (`vm.max_map_count`), read without allocating: opening
+    /// a file of a short name and reading it into an array do not (`std` builds the name
+    /// for the system on the stack up to 384 bytes).  None if either cannot be read.
+    pub(super) fn mappings() -> Option<(usize, usize)> {
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        let mut maps = std::fs::File::open("/proc/self/maps").ok()?;
+        let mut count = 0;
+        loop {
+            match maps.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => count += buf[..n].iter().filter(|&&b| b == b'\n').count(),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        let mut most = std::fs::File::open("/proc/sys/vm/max_map_count").ok()?;
+        let n = most.read(&mut buf).ok()?;
+        Some((count, number(&buf[..n])?))
+    }
+
+    /// The number `text` starts with.
+    fn number(text: &[u8]) -> Option<usize> {
+        let digits = text.iter().take_while(|b| b.is_ascii_digit()).count();
+        let mut n = 0usize;
+        for b in &text[..digits] {
+            n = n.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+        }
+        (digits != 0).then_some(n)
+    }
+
     /// The number after `key` at the start of a line of `text`.
     fn field(text: &str, key: &str) -> Option<usize> {
         let line = text.lines().find_map(|l| l.strip_prefix(key))?;
@@ -1100,6 +1234,10 @@ mod os {
 mod os {
     pub(super) fn resident() -> usize {
         0
+    }
+
+    pub(super) fn mappings() -> Option<(usize, usize)> {
+        None
     }
 
     pub(super) fn trim() -> bool {
@@ -1223,20 +1361,9 @@ impl Drop for Entered {
     }
 }
 
-/// The line of the last resort, written to the standard error without allocating.
-fn say(size: usize) {
-    use std::io::Write;
-    let mut buf = [0u8; 4096];
-    let mut at = 0;
-    let mut put = |bytes: &[u8]| {
-        let n = bytes.len().min(buf.len() - at);
-        buf[at..at + n].copy_from_slice(&bytes[..n]);
-        at += n;
-    };
-    put(b"cverif: out of memory: an allocation of ");
-    let mut digits = [0u8; 20];
+/// The digits of `v`, in `digits`.
+fn decimal(mut v: usize, digits: &mut [u8; 20]) -> &[u8] {
     let mut k = digits.len();
-    let mut v = size;
     loop {
         k -= 1;
         digits[k] = b'0' + (v % 10) as u8;
@@ -1245,26 +1372,64 @@ fn say(size: usize) {
             break;
         }
     }
-    put(&digits[k..]);
-    put(
+    &digits[k..]
+}
+
+/// What [`say`] writes, as far as it fits.
+struct Said {
+    text: [u8; 4096],
+    len: usize,
+}
+
+impl Said {
+    fn put(&mut self, bytes: &[u8]) {
+        let n = bytes.len().min(self.text.len() - self.len);
+        self.text[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+    }
+}
+
+/// The line of the last resort, written to the standard error without allocating; and a
+/// second one where it is the memory mappings that ran out (`refused` of them, see
+/// `note_mappings`; 0: not those).
+fn say(size: usize, refused: usize) {
+    use std::io::Write;
+    let mut said = Said {
+        text: [0; 4096],
+        len: 0,
+    };
+    let mut digits = [0u8; 20];
+    said.put(b"cverif: out of memory: an allocation of ");
+    said.put(decimal(size, &mut digits));
+    said.put(
         b" bytes failed, and no function's verification could be given up for it. If the run ends here it \
           writes no report: what it had established is in the --progress log, if one was asked for. \
           Functions being verified:",
     );
+    // (Room is kept for the second line, whatever the names take.)
+    let names = said.text.len() - 256;
     let mut any = false;
     for slot in SLOTS.iter() {
         let Ok(s) = slot.try_lock() else { continue };
-        if s.len != 0 {
-            put(if any { b", " } else { b" " });
-            put(&s.name[..s.len]);
+        if s.len != 0 && said.len + 2 + s.len <= names {
+            said.put(if any { b", " } else { b" " });
+            said.put(&s.name[..s.len]);
             any = true;
         }
     }
     if !any {
-        put(b" none (the sources were being read, or the report written)");
+        said.put(b" none (the sources were being read, or the report written)");
     }
-    put(b"\n");
-    let _ = std::io::stderr().write_all(&buf[..at]);
+    said.put(b"\n");
+    if refused != 0 {
+        said.put(b"cverif: memory mappings exhausted (");
+        said.put(decimal(refused, &mut digits));
+        said.put(b" of vm.max_map_count ");
+        said.put(decimal(MOST_MAPPINGS.load(Relaxed), &mut digits));
+        said.put(RAISE.as_bytes());
+        said.put(b"\n");
+    }
+    let _ = std::io::stderr().write_all(&said.text[..said.len]);
 }
 
 #[cfg(test)]
@@ -1286,5 +1451,56 @@ mod tests {
     fn the_words_say_the_result_is_of_the_run() {
         assert!(STOPPED.starts_with("out of memory"));
         assert!(crate::timing::of_the_run(STOPPED));
+        // (No allocation failed for the mappings in the tests of this library.)
+        assert_eq!(super::stopped_detail(), STOPPED);
+    }
+
+    #[test]
+    fn mappings_are_exhausted_at_the_limit_and_a_little_below_only() {
+        use super::full;
+        // Linux refuses a new mapping above the limit, and other changes a little below.
+        for count in [65_463, 65_527, 65_530, 65_531, 65_532, 70_000] {
+            assert!(full(count, 65_530), "{count}");
+        }
+        for count in [0, 60, 30_216, 60_000, 65_400] {
+            assert!(!full(count, 65_530), "{count}");
+        }
+        assert!(full(1_048_000, 1_048_576) && !full(1_040_000, 1_048_576));
+        assert!(full(60, 10) && !full(3, 10));
+        assert_eq!(
+            super::mappings_exhausted_note(65_531, 65_530),
+            "memory mappings exhausted (65531 of vm.max_map_count 65530), not memory: raise that limit with \
+             `sysctl -w vm.max_map_count=1048576`"
+        );
+        let mut digits = [0u8; 20];
+        assert_eq!(super::decimal(0, &mut digits), b"0");
+        assert_eq!(super::decimal(65_530, &mut digits), b"65530");
+        assert_eq!(
+            super::decimal(usize::MAX, &mut digits),
+            usize::MAX.to_string().as_bytes()
+        );
+    }
+
+    /// What is read of the process is what the system says of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_mappings_of_the_process_are_counted() {
+        // (Where `/proc` cannot be read, nothing is said of the mappings.)
+        let (Ok(maps), Ok(most)) = (
+            std::fs::read_to_string("/proc/self/maps"),
+            std::fs::read_to_string("/proc/sys/vm/max_map_count"),
+        ) else {
+            assert_eq!(super::os::mappings(), None);
+            return;
+        };
+        let (count, read) = super::os::mappings().expect("both files can be read");
+        assert_eq!(read, most.trim().parse::<usize>().unwrap());
+        // (Other tests of this process map and unmap memory meanwhile.)
+        let lines = maps.lines().count();
+        assert!(
+            count >= 10 && count.abs_diff(lines) <= lines / 2 + 500,
+            "{count} against {lines}"
+        );
+        assert!(!super::full(count, read), "{count} of {read}");
     }
 }

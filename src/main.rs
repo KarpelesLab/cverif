@@ -1305,6 +1305,13 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
              -j needs less memory"
         );
     }
+    if let Some((count, most)) = cverif::mem::mappings_exhausted() {
+        eprintln!(
+            "cverif: warning: {} (an allocation failed because the process had as many memory mappings as the \
+             kernel gives one, whatever memory was free)",
+            cverif::mem::mappings_exhausted_note(count, most)
+        );
+    }
     Ok(if report.has_mismatch() {
         ExitCode::from(1)
     } else if !report.unmatched_only.is_empty() {
@@ -1958,6 +1965,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // (For the tests of what is said where the memory mappings of the process ran out:
+    // what is taken as the most it may have.)
+    if let Some(most) = std::env::var("CVERIF_TEST_MAP_LIMIT").ok().and_then(|v| v.parse().ok()) {
+        cverif::mem::pretend_mapping_limit(most);
+    }
+
     // The memory the run keeps under: what is asked for, or else what the system allows
     // this process (see `cverif::mem::set_limit`).
     let limit = match args.memory_limit {

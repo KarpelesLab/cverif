@@ -12690,7 +12690,7 @@ const THREAD_LOCALS: &[(&str, &str, &str)] = &[
 pub(crate) fn caught<R>(run: impl FnOnce() -> R) -> Result<R, String> {
     caught_limit(run).map_err(|e| match e {
         Failure::Memory(cap) => memory_limit(cap),
-        Failure::Exhausted => crate::mem::STOPPED.to_string(),
+        Failure::Exhausted => crate::mem::stopped_detail(),
         Failure::Panic(what) => what,
     })
 }
@@ -12872,7 +12872,7 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, opts: &Options, run: impl Fn() 
                     // nothing was proved or refuted past it.
                     status: match failure {
                         Failure::Memory(cap) => Status::Bounded(memory_limit(cap)),
-                        Failure::Exhausted => Status::Bounded(crate::mem::STOPPED.to_string()),
+                        Failure::Exhausted => Status::Bounded(crate::mem::stopped_detail()),
                         Failure::Panic(what) => Status::Inconclusive(internal_error(&what)),
                     },
                     paths: 0,
