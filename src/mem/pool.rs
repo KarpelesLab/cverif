@@ -614,6 +614,32 @@ mod tests {
         unsafe { System.dealloc(memory, l) };
     }
 
+    /// Nothing changes outside the bytes `discard` is given.  (The system rounds the length
+    /// of a range up to whole pages: a range that ends inside a page, as a unit does where
+    /// the pages are larger than one, would take what follows it in that page too.)
+    #[test]
+    fn nothing_is_discarded_past_the_range() {
+        let l = Layout::from_size_align(2 * UNIT, UNIT).unwrap();
+        // SAFETY: a nonzero size; freed below with the same layout.
+        let memory = unsafe { System.alloc(l) };
+        assert!(!memory.is_null());
+        // SAFETY: inside the two units allocated above, which are this test's alone.
+        unsafe {
+            memory.write_bytes(0xa5, 2 * UNIT);
+            let whole = |from: usize, to: usize| (from..to).all(|at| memory.add(at).read() == 0xa5);
+            // Ranges that end, or start, inside a page (no page has 100 bytes).
+            discard(memory, 100);
+            assert!(whole(100, 2 * UNIT), "the bytes after a range that ends inside a page");
+            discard(memory.add(UNIT - 100), 100);
+            discard(memory.add(100), UNIT - 100);
+            assert!(whole(0, 2 * UNIT), "a range that is not made of whole pages");
+            // A unit: whatever became of what it held, the next one holds what it did.
+            discard(memory, UNIT);
+            assert!(whole(UNIT, 2 * UNIT), "the unit after the one discarded");
+            System.dealloc(memory, l);
+        }
+    }
+
     /// What the first word of each unit of a run is given: its address and the run's number.
     fn fill(p: *mut u8, n: usize, tag: usize) {
         for at in (0..n * UNIT).step_by(UNIT) {
