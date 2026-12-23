@@ -15005,7 +15005,7 @@ fn plans_of(
     ex: &Explored,
     loops: &[CLoop],
     by_loop: &[Vec<Pair>],
-    side: bool,
+    side: &[(usize, Explored)],
     plain: bool,
 ) -> Vec<Vec<Pair>> {
     let per_loop: Vec<Vec<Pair>> = by_loop.iter().filter(|p| !p.is_empty()).cloned().collect();
@@ -15081,10 +15081,19 @@ fn plans_of(
         // cut: the plan is checked as every other.)
         let mine: Vec<usize> = (0..loops.len()).filter(|&i| !by_loop[i].is_empty()).collect();
         let width = mine.first().map_or(0, |&i| loops[i].cands.len());
+        // (how many such plans are put first)
+        let mut alike = 0;
         if mine.len() >= 3 && mine.iter().all(|&i| loops[i].cands.len() == width) {
             let kind = |i: usize, p: &Pair| {
                 let place = loops[i].cands.iter().position(|&b| b == p.block);
-                (place, ex.back.contains(&p.pc), p.lead, p.ratio, p.sync)
+                // (The first arrival of a pairing found by value is found by value in the base
+                // case too, and which arrival it was on the path explored is of that path:
+                // the remainder gcc runs before each of three fills is as long as the count
+                // on the path round that fill.  Whether the address is the target of a
+                // backward jump is known on the path the loop is paired from.)
+                let lead = if p.sync { 0 } else { p.lead };
+                let of = side.iter().find(|s| s.0 == i).map_or(ex, |s| &s.1);
+                (place, of.back.contains(&p.pc), lead, p.ratio, p.sync)
             };
             for t in by_loop[mine[0]].iter().take(4) {
                 let want = kind(mine[0], t);
@@ -15101,6 +15110,7 @@ fn plans_of(
                     plans.retain(|p| !same(p, &diag));
                     plans.insert(front, diag);
                     front += 1;
+                    alike += 1;
                 }
             }
         }
@@ -15120,13 +15130,15 @@ fn plans_of(
             combos = next;
             combos.truncate(24);
         }
-        if side || loops.iter().any(|l| l.head >> CHAIN_SHIFT != 0) {
+        if !side.is_empty() || loops.iter().any(|l| l.head >> CHAIN_SHIFT != 0) {
             // (Loops of callees are mostly inside the function's own, or the other way
             // round: one loop alone is unrolled in the other, without end.  A loop
             // paired from another path is one the path explored does not go round,
             // which a plan without it has to unroll, query by query, until it is cut
             // (see `Lazy`).)
-            let lone = plans.len() - usize::from(leading);
+            // (The plans of one kind of pairing for every loop stay first with those before
+            // them: they are plans of several loops too.)
+            let lone = plans.len() - if alike > 0 { front } else { usize::from(leading) };
             let tail: Vec<Vec<Pair>> = plans.drain(plans.len() - lone..).collect();
             plans.extend(combos);
             plans.extend(tail);
@@ -15638,6 +15650,12 @@ fn prove_loops(
                     k != i && (loops[k].inside.contains(&loops[i].head) || loops[i].inside.contains(&loops[k].head))
                 })
             };
+            // (Several such loops where a loop the path went round is paired first with
+            // several of its rounds for one of the binary's, or by value: an attempt with such
+            // a cut point cuts no other loop when it gets there (see `Lazy`), so that the
+            // loops on the other sides of a `switch` are cut from their own paths or not at
+            // all.)
+            let several = by_loop.iter().any(|v| v.first().is_some_and(|p| p.ratio > 1 || p.sync));
             for (i, d, back, leaders, seed) in ex.others.clone() {
                 let l = &loops[i];
                 let mut entries = ex.c.iter().filter(|s| s.block == l.head);
@@ -15649,8 +15667,8 @@ fn prove_loops(
                 // Repeated tests with no iteration can be visits from an enclosing loop.
                 // The path that actually goes round the inner loop shows its own back edge.
                 let skipped = repeated && !visits(&ex);
-                if !own_only || (!skipped && (missing != [i] || reached || nested(i))) || ctx.check_deadline().is_err()
-                {
+                let alone = missing == [i] || (several && missing.contains(&i));
+                if !own_only || (!skipped && (!alone || reached || nested(i))) || ctx.check_deadline().is_err() {
                     continue;
                 }
                 let mut targets = leaders;
@@ -15672,7 +15690,7 @@ fn prove_loops(
                     }
                 }
             }
-            let plans = plans_of(job, chains, &ex, &loops, &by_loop, !side.is_empty(), plain);
+            let plans = plans_of(job, chains, &ex, &loops, &by_loop, &side, plain);
             if plans.is_empty() && ex.alt.is_none() {
                 let f = Failure::new(
                     "no-cut-pair",
@@ -15717,7 +15735,7 @@ fn prove_loops(
                             .collect();
                         let by_alt: Vec<Vec<Pair>> =
                             alt_scored.iter().map(|v| v.iter().map(|p| p.1).collect()).collect();
-                        let more = plans_of(job, chains, &e, &loops, &by_alt, false, plain);
+                        let more = plans_of(job, chains, &e, &loops, &by_alt, &[], plain);
                         let more: Vec<Vec<Pair>> = (more.into_iter())
                             .filter(|p| !tried.contains(p) && !plans.iter().any(|q| q.0 == *p))
                             .take(64)

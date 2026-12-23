@@ -1934,6 +1934,20 @@ such a path gives is one round with one, and with a small work limit the
 budget was gone in its attempt before the long path was explored: a single
 unrolled fill was `BOUNDED` with `--work-limit 45000` and proved with 95000.
 
+A function that fills one of three ways, chosen by a `switch`, has two loops
+that the path explored does not reach. Usually only one such loop gets its
+pairings from a path of its own, and an attempt cuts the others when it gets
+to them; an attempt with an unrolled cut point does not, so where the loop the
+path went round is paired by value, every loop on another branch is paired
+from the path steered round it. The plan tried right after the likeliest
+pairing of each loop takes the same kind of pairing for every loop; where the
+first arrival is found by value, whichever arrival it was on each path, which
+depends on the count that path happens to have. The base case finds that
+arrival by one variable of the source and the place the binary keeps it in,
+those of the first cut point: the three fills are proved where they walk the
+same variable and the binary keeps it in the same register in each, as gcc
+does, and stay `BOUNDED` where one of them walks a pointer of its own.
+
 A function that calls functions with loops relies on their own proofs: the
 calls are compared as calls (see [micropython.md](micropython.md#what-the-numbers-say)) when the binary makes them rather
 than inlining the callee. A callee the source calls (or calls from what it

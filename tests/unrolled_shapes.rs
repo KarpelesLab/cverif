@@ -26,6 +26,10 @@
 //! with a small budget the long path was never explored.  As gcc builds it, it is proved as
 //! the two fills of the reproducer are.
 //!
+//! Three fills chosen by a `switch` (`shade.c`) are proved with all three cut.  The path
+//! explored goes round one of them; the other two are paired from the paths steered round
+//! them, and the plan that proves gcc's code has every loop's first arrival found by value.
+//!
 //! The binaries are the compilers' assembly (`corpus/unrolled_shapes/*.s`), assembled by the
 //! GNU assembler, so that the code does not depend on the compilers installed.  Each shape is
 //! verified as the issue ran it (merged regions only, five branches per path) and with the
@@ -54,6 +58,8 @@ type Shape = (&'static str, &'static str, &'static str);
 
 const STRIPE_GCC: Shape = ("stripe.c", "stripe-gcc16.s", "paint");
 const BANDS_CLANG: Shape = ("bands.c", "bands-clang22.s", "bands");
+const SHADE_CLANG: Shape = ("shade.c", "shade-clang22.s", "shade");
+const SHADE_GCC: Shape = ("shade.c", "shade-gcc16.s", "shade");
 const BLIT_CLANG: Shape = ("blit.c", "blit-clang22.s", "blit");
 const BLIT_GCC: Shape = ("blit.c", "blit-gcc16.s", "blit");
 
@@ -174,6 +180,76 @@ const BANDS_CLANG_MUTANTS: &[Mutant] = &[
                 0,
                 "\tstrb\tr2, [r0]\n",
                 concat!(late!("r3", "r2", "11"), "\tstrb\tr2, [r0]\n"),
+            ),
+        ],
+    ),
+];
+
+/// Mutants of `SHADE_CLANG`.  (`.LBB0_4` is the loop of the fill with 10, `.LBB0_9` that of
+/// the fill with 5, `.LBB0_14` that of the fill with 20; the value is in `r2`, and `r1` is
+/// where the fill ends.)
+const SHADE_CLANG_MUTANTS: &[Mutant] = &[
+    (
+        "the third copy of the fill with 5 stores another value",
+        &[(".LBB0_9:", 2, "\tstrb\tr2, [r0]\n", "\tstrb\tr1, [r0]\n")],
+    ),
+    (
+        "the last copy of the fill with 20 stores another value",
+        &[(".LBB0_14:", 3, "\tstrb\tr2, [r0]\n", "\tstrb\tr1, [r0]\n")],
+    ),
+    (
+        "the fill with 10 goes round once more",
+        &[(".LBB0_4:", 0, "\tblo\t.LBB0_4\n", "\tbls\t.LBB0_4\n")],
+    ),
+    (
+        "the fill with 20 stores another value from the thousandth pixel on",
+        &[
+            (
+                ".LBB0_13:",
+                0,
+                "\tmovs\tr2, #20\n",
+                "\tmovs\tr2, #20\n\tmovs\tr3, #250\n",
+            ),
+            (
+                ".LBB0_14:",
+                0,
+                "\tstrb\tr2, [r0]\n",
+                concat!(late!("r3", "r2", "21"), "\tstrb\tr2, [r0]\n"),
+            ),
+        ],
+    ),
+];
+
+/// Mutants of `SHADE_GCC`.  (`.L6` is the loop of the fill with 5, which `.L3` leads to,
+/// `.L7` that of the fill with 10, `.L8` that of the fill with 20; `.L89` to `.L100` are the
+/// copies their remainders run through; the value is in `r3`, and `r1` is where the fill
+/// ends.)
+const SHADE_GCC_MUTANTS: &[Mutant] = &[
+    (
+        "the third copy of the fill with 5 stores another value",
+        &[(".L6:\n", 0, "\tstrb\tr3, [r0, #2]\n", "\tstrb\tr1, [r0, #2]\n")],
+    ),
+    (
+        "a copy of the remainder of the fill with 10 stores another value",
+        &[(".L92:\n", 0, "\tstrb\tr3, [r0]\n", "\tstrb\tr1, [r0]\n")],
+    ),
+    (
+        "the fill with 20 goes round once more",
+        &[(".L8:\n", 0, "\tbhi\t.L8\n", "\tbhs\t.L8\n")],
+    ),
+    (
+        "a remainder of two of the fill with 5 run as one of three",
+        &[(".L3:\n", 0, "\tbeq\t.L96\n", "\tbeq\t.L97\n")],
+    ),
+    (
+        "the fill with 5 stores another value from the thousandth pixel on",
+        &[
+            (".L3:\n", 0, "\tands\tr2, r4\n", "\tands\tr2, r4\n\tmovs\tr4, #125\n"),
+            (
+                ".L6:\n",
+                0,
+                "\tstrb\tr3, [r0, #7]\n",
+                concat!("\tstrb\tr3, [r0, #7]\n", late!("r4", "r3", "6")),
             ),
         ],
     ),
@@ -439,6 +515,26 @@ fn two_fills_in_a_row_by_clang_are_proved_at_every_budget() {
 #[test]
 fn mutants_of_two_fills_in_a_row_by_clang_are_not_proved() {
     none_proved("bands-clang-mutants", BANDS_CLANG, BANDS_CLANG_MUTANTS);
+}
+
+#[test]
+fn three_fills_by_clang_are_proved_at_every_budget() {
+    proved("shade-clang", SHADE_CLANG);
+}
+
+#[test]
+fn mutants_of_three_fills_by_clang_are_not_proved() {
+    none_proved("shade-clang-mutants", SHADE_CLANG, SHADE_CLANG_MUTANTS);
+}
+
+#[test]
+fn three_fills_by_gcc_are_proved_at_every_budget() {
+    proved("shade-gcc", SHADE_GCC);
+}
+
+#[test]
+fn mutants_of_three_fills_by_gcc_are_not_proved() {
+    none_proved("shade-gcc-mutants", SHADE_GCC, SHADE_GCC_MUTANTS);
 }
 
 #[test]
