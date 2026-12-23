@@ -37,7 +37,9 @@
 //! (`&p->first`, which is `p` itself) counts only where `p` is known to be nonzero: compilers
 //! do not drop a null test for it, and code passing `&p->first` for a null `p` is common
 //! enough that assuming it away would hide a difference.  The verdict says so: `value != 0
-//! (an object's address)`.
+//! (an object's address)`.  The address of a symbol that may be weak does not count either
+//! (`Program::may_be_weak`): it is null where the link leaves the symbol undefined, and
+//! compilers keep the callee's test for it.
 //!
 //! Soundness.  The claim made for the function is "for these argument values" and is
 //! reported as such.  It is the whole truth because the binary's callers are verified
@@ -172,7 +174,9 @@ enum Nz {
 /// Soundness of each case, for the value cverif's model of the source computes (which the
 /// caller's proof shows the binary passes):
 /// - `&x` of a local, a global, a string literal, a compound literal or a function: the
-///   address of an object or function, which is not null (C11 6.3.2.3p3);
+///   address of an object or function, which is not null (C11 6.3.2.3p3); but for a global
+///   or function that some declaration makes weak (`Program::may_be_weak`), whose address is
+///   zero where the link leaves it undefined: compilers keep the callee's test for it;
 /// - a member, or an element at a constant index of at least zero, of such an object:
 ///   inside it, so not null either;
 /// - a member at a total constant offset `k` other than zero into `*p`: the model computes
@@ -226,7 +230,10 @@ fn lvalue_nonzero(prog: &Program, lv: &Expr, off: u64, facts: &HashSet<u32>) -> 
         return false;
     }
     match &lv.kind {
-        EK::Local(_) | EK::Global(_) | EK::Str(_) | EK::Func(_) | EK::Compound { .. } => true,
+        EK::Local(_) | EK::Str(_) | EK::Compound { .. } => true,
+        // (Not one that may be weak: left undefined by the link, it is at address zero.)
+        EK::Global(g) => !prog.may_be_weak(&prog.globals[*g as usize].name),
+        EK::Func(f) => !prog.may_be_weak(&prog.funcs[*f as usize].name),
         EK::Member(x, k) => lvalue_nonzero(prog, x, off + *k as u64, facts),
         EK::Deref(p) => off != 0 || pointer_nonzero(prog, p, 0, facts),
         _ => false,

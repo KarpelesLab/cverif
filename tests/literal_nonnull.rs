@@ -89,14 +89,40 @@ fn build(cc: &Cc, src: &Path, flags: &[&str]) -> Image {
     image
 }
 
+/// The units `srcs` linked into an executable: a weak symbol none of them defines is left
+/// undefined, at address zero.  None (after a `skipping` line) without the GNU linker.
+fn link(cc: &Cc, srcs: &[PathBuf], flags: &[&str]) -> Option<Image> {
+    let objs: Vec<PathBuf> = srcs.iter().map(|s| compile(cc, s, flags)).collect();
+    let elf = scratch("elf");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/lib/link.ld");
+    let linked = toolchain::run_or_skip(
+        Command::new("arm-none-eabi-ld")
+            .arg("-T")
+            .arg(script)
+            .args(&objs)
+            .arg("-o")
+            .arg(&elf),
+        "the linked image",
+    )
+    .is_some();
+    let image = linked.then(|| Image::from_elf(&std::fs::read(&elf).unwrap()).expect("load ELF"));
+    for f in objs.iter().chain([&elf]) {
+        let _ = std::fs::remove_file(f);
+    }
+    image
+}
+
 /// Verify `image` against `src` read with the macros `defines`.
 fn check(image: &Image, src: &Path, defines: &[&str]) -> Report {
-    let srcs = [src.to_path_buf()];
+    check_all(image, &[src.to_path_buf()], defines)
+}
+
+fn check_all(image: &Image, srcs: &[PathBuf], defines: &[&str]) -> Report {
     let mut copts = cverif::c::Options::for_image(image);
     for d in defines {
         copts.defines.push((d.to_string(), "1".into()));
     }
-    let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+    let prog = cverif::c::parse_files(srcs, &copts).expect("parse C");
     let opts = {
         let mut built = Options::default();
         built.work_limit = 30_000;
@@ -286,6 +312,62 @@ fn the_address_of_a_weak_symbol_may_be_null() {
                     describe(&r)
                 );
             }
+        }
+    }
+}
+
+/// A function with internal linkage is verified for what its callers pass, and the address
+/// of an object is not null (`for p != 0 (an object's address)`); that of a weak symbol may
+/// be, so a callee that one caller gives such an address is verified for a null pointer
+/// too.  In a linked image that leaves the symbol undefined the pointer is null, and a
+/// binary that returns another value there (mutant 1) is not proved.
+#[test]
+fn a_callee_given_the_address_of_a_weak_symbol() {
+    let srcs = [corpus("weak_callers.c"), corpus("weak_defs.c")];
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        for &flags in cc.levels.iter().filter(|l| l[0] != "-O0") {
+            let callee = |r: &Report| {
+                (r.funcs.iter().find(|f| f.name == "callee"))
+                    .map(|f| (f.status.clone(), f.given.clone()))
+                    .unwrap_or_else(|| panic!("no callee\n{}", describe(r)))
+            };
+            // An ordinary symbol: its address is not null, and the callee is verified so.
+            let Some(image) = link(cc, &srcs, &[flags, &["-DSTRONG"]].concat()) else {
+                return;
+            };
+            let r = check_all(&image, &srcs, &["STRONG"]);
+            let (status, given) = callee(&r);
+            assert_eq!(status, Status::Proved, "{} {flags:?}\n{}", cc.name, describe(&r));
+            assert!(
+                given
+                    .as_deref()
+                    .is_some_and(|g| g.contains("p != 0 (an object's address)")),
+                "{} {flags:?}: {given:?}",
+                cc.name
+            );
+            // A weak one, which the link leaves undefined.
+            let image = link(cc, &srcs, flags).unwrap();
+            let r = check_all(&image, &srcs, &[]);
+            let (status, given) = callee(&r);
+            assert_eq!(status, Status::Proved, "{} {flags:?}\n{}", cc.name, describe(&r));
+            assert!(
+                !given.as_deref().is_some_and(|g| g.contains("p != 0")),
+                "{} {flags:?}: {given:?}",
+                cc.name
+            );
+            let image = link(cc, &srcs, &[flags, &["-DMUTANT=1"]].concat()).unwrap();
+            let r = check_all(&image, &srcs, &[]);
+            let (status, _) = callee(&r);
+            assert!(
+                !matches!(status, Status::Proved | Status::Bounded(_)),
+                "{} {flags:?} mutant\n{}",
+                cc.name,
+                describe(&r)
+            );
         }
     }
 }

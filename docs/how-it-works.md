@@ -720,7 +720,8 @@ every way to the call and has not assigned since), for nonzero values,
 first test; where every call passes a pointer that cannot be null in C (the
 address of an object, a string literal or an array object, or of a member at a
 nonzero offset into what a pointer points to, `&msg->field` or the array
-`msg->buf`, since `msg->field` with `msg` null is undefined), for non-null
+`msg->buf`, since `msg->field` with `msg` null is undefined; not the address
+of a weak symbol, which is null where the link leaves it undefined), for non-null
 pointers, `PROVED (for value != 0 (an object's address): all callers)`: GCC then
 drops the callee's `!value` test (a member at offset zero, `&p->first`, which is
 `p` itself, does not count unless `p` is known to be nonzero); its
