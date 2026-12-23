@@ -688,6 +688,7 @@ lib	fp::tests::single_precision_matches_the_host	0.6
 lib	fp::tests::widening_formula_preserves_payload_and_quiets_signalling_nans	0.0
 lib	fp::tests::word_conversion_formulas_match_software_arithmetic	0.2
 lib	hardfp::tests::back_filling	0.0
+lib	image::tests::a_range_across_sections_is_moved_section_by_section	0.0
 lib	image::tests::code_span_agrees_with_the_checks_it_stands_for	0.0
 lib	inputs::tests::hex_and_srec	0.0
 lib	inputs::tests::marks_in_every_nm_format	0.0
@@ -2091,6 +2092,7 @@ unit_memory	many_units_are_read_under_a_memory_limit	9.8
 unit_memory	many_units_with_one_device_header_fit_in_memory	3.0
 unknown_split	a_binary_that_reads_another_word_is_rejected	0.2
 unknown_split	a_byte_that_several_ranges_name_counts_once	0.2
+unknown_split	a_range_across_two_sections_is_a_range_in_each	0.2
 unknown_split	a_range_ends_where_code_meets_bytes_declared_unknown	0.1
 unknown_split	a_range_ends_with_its_section	0.1
 unknown_split	a_range_of_a_raw_image_is_code_or_is_not	0.1

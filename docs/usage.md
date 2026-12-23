@@ -546,7 +546,9 @@ ranges: ranges may touch or overlap, come in any order, and cover part of an
 object that is unknown anyway. `--unknown 0x8100-0x8106 --unknown 0x8106-0x8110`
 verifies and counts as `--unknown 0x8100-0x8110` does, also a word or an
 object that lies across 0x8106. A byte that no range names is what it was
-without them.
+without them. A range may lie across two sections, also those of a relocatable
+object, which cverif places twice: it names each section's share of it, as a
+range for each section does, and nothing of what lies between them.
 
 The summary lists each range as it was declared, `--data` and `--unknown`
 alike, with the bytes of that range that rest on a declaration. A byte that

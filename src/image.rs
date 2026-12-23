@@ -1579,18 +1579,32 @@ impl Image {
         img.externals = (self.externals.iter())
             .map(|(&a, n)| (moved.there(a), n.clone()))
             .collect();
-        let span = |(a, b): (u32, u32)| (moved.there(a), moved.there(a) + (b - a));
-        img.data_ranges = self.data_ranges.iter().map(|&r| span(r)).collect();
-        img.unknown = self.unknown.iter().map(|&r| span(r)).collect();
+        // A range of addresses is not moved as a whole: the sections move one by one, each
+        // by an amount of its own, so a range that lies across two of them (`--unknown` and
+        // `--data` take any range) is no range of this placement.  Each section's share of
+        // it is where that section is, and what it names between two sections, which is no
+        // byte of the object, is nowhere.  (Moved with its first byte, such a range named
+        // here the space after the first of its sections and none of the bytes of the
+        // others: they were unknown as the segments have them, and known to these lists.)
+        let shares = |lo: u32, hi: u32| {
+            (pl.sections.iter()).filter_map(move |&(s, size, _)| {
+                let (a, b) = (lo.max(s), hi.min(s + size));
+                (a < b).then(|| (mv(a), mv(a) + (b - a)))
+            })
+        };
+        let all = |ranges: &[(u32, u32)]| -> Vec<(u32, u32)> {
+            let mut all: Vec<_> = ranges.iter().flat_map(|&(a, b)| shares(a, b)).collect();
+            all.sort_unstable();
+            all
+        };
+        img.data_ranges = all(&self.data_ranges);
+        img.unknown = all(&self.unknown);
+        img.unknown_code = all(&self.unknown_code);
         img.cuts = self.cuts.iter().map(|&c| moved.there(c)).collect();
         img.cuts.sort_unstable();
-        // (Each within one section, as no two sections of an object touch: it moves whole.)
-        img.unknown_code = self.unknown_code.iter().map(|&r| span(r)).collect();
+        // (In the order they were given in: where two overlap, the first says why.)
         img.set_aside = (self.set_aside.iter())
-            .map(|(a, b, w)| {
-                let (a, b) = span((*a, *b));
-                (a, b, w.clone())
-            })
+            .flat_map(|(a, b, w)| shares(*a, *b).map(move |(a, b)| (a, b, w.clone())))
             .collect();
         img.owners = (self.owners.iter())
             .map(|(a, n)| (moved.there(*a), n.clone()))
@@ -1939,6 +1953,188 @@ mod tests {
                     None => assert!(!ok(a), "{a}"),
                 }
             }
+        }
+    }
+
+    /// A relocatable ELF object with the sections given, each as (name, flags, contents)
+    /// and aligned to 4, and nothing else: no symbol and no relocation.
+    fn object(sections: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let mut names = vec![0u8];
+        let mut name = |n: &str| {
+            let at = names.len() as u32;
+            names.extend_from_slice(n.as_bytes());
+            names.push(0);
+            at
+        };
+        // (name, type, flags, offset, size) of each section header after the null one.
+        let mut headers: Vec<[u32; 5]> = Vec::new();
+        let mut file = vec![0u8; 52];
+        for (n, flags, data) in sections {
+            file.resize(file.len().next_multiple_of(4), 0);
+            headers.push([name(n), SHT_PROGBITS, *flags, file.len() as u32, data.len() as u32]);
+            file.extend_from_slice(data);
+        }
+        let strings = name(".shstrtab");
+        headers.push([strings, 3, 0, file.len() as u32, names.len() as u32]);
+        file.extend_from_slice(&names);
+        file.resize(file.len().next_multiple_of(4), 0);
+        let shoff = file.len() as u32;
+        file.extend_from_slice(&[0; 40]);
+        for h in &headers {
+            // (name, type, flags, address, offset, size, link, info, alignment, entry size)
+            for v in [h[0], h[1], h[2], 0, h[3], h[4], 0, 0, 4, 0] {
+                file.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        file[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        file[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        file[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+        file[20..24].copy_from_slice(&1u32.to_le_bytes());
+        file[32..36].copy_from_slice(&shoff.to_le_bytes());
+        file[40..42].copy_from_slice(&52u16.to_le_bytes());
+        file[46..48].copy_from_slice(&40u16.to_le_bytes());
+        file[48..50].copy_from_slice(&(headers.len() as u16 + 1).to_le_bytes());
+        file[50..52].copy_from_slice(&(headers.len() as u16).to_le_bytes());
+        file
+    }
+
+    /// What an image says of the byte at `a`, for the comparison of two placements: whether
+    /// it is in a segment and what that segment is (writable, executable, code that was
+    /// made unknown), whether the lists of `set_unknown` have it, whether it is where a
+    /// segment was cut, and why it is set aside.
+    type Said = (Option<(bool, bool, bool)>, bool, bool, bool, Option<String>);
+
+    fn said(image: &Image, a: u32) -> Said {
+        let within = |ranges: &[(u32, u32)]| ranges.iter().any(|r| r.0 <= a && a < r.1);
+        let aside = image.set_aside.iter().find(|r| r.0 <= a && a < r.1);
+        (
+            image.segment_at(a).map(|s| (s.writable, s.exec, image.was_code(s))),
+            within(&image.unknown),
+            within(&image.unknown_code),
+            image.cuts.contains(&a),
+            aside.map(|r| r.2.clone()),
+        )
+    }
+
+    /// The second placement of a relocatable object says of each byte what the first says
+    /// of it, also for a range that lies across two sections: the segments are moved one
+    /// by one, and the lists that `set_unknown` and the declarations keep (the bytes made
+    /// unknown, those that were code, the cuts, the ranges set aside with their reasons)
+    /// name the same bytes after the move.  A range moved as a whole with its first byte
+    /// left its share of the second section behind: those bytes were unknown as segments
+    /// and known to the lists.  And one range across two sections gives what a range for
+    /// each of them gives.
+    #[test]
+    fn a_range_across_sections_is_moved_section_by_section() {
+        const CODE: u32 = SHF_ALLOC | SHF_EXEC;
+        let bytes: Vec<u8> = (0..40u8).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
+        let file = object(&[
+            (".text", CODE, &bytes[..32]),
+            (".second", CODE, &bytes[4..28]),
+            (".third", CODE, &bytes[8..40]),
+            (".data", SHF_ALLOC | SHF_WRITE, &bytes[..8]),
+        ]);
+        let base = Image::from_elf(&file).expect("a relocatable object");
+        assert!(base.relocatable && base.segments.len() == 4, "{:?}", base.segments);
+        let at: Vec<u32> = base.segments.iter().map(|s| s.addr).collect();
+        let end = |i: usize| at[i] + base.segments[i].data.len() as u32;
+        assert!(end(0) < at[1] && end(1) < at[2] && end(2) < at[3], "{at:x?}");
+        // (An image with these ranges declared: unknown, and set aside for a reason each.)
+        let declared = |ranges: &[(u32, u32, &str)]| -> Image {
+            let mut image = base.clone();
+            for &(lo, hi, why) in ranges {
+                // (Nothing changes where an earlier range has made all of it unknown.)
+                image.set_unknown(lo, hi);
+                image.set_aside.push((lo, hi, why.to_string()));
+            }
+            image
+        };
+        // Every byte of the first placement, and those between its sections.
+        let all = at[0] - 8..end(3) + 8;
+        // (The ranges of a case, each with its reason: across sections, then one in each.)
+        type Ranges<'a> = &'a [(u32, u32, &'a str)];
+        let cases: [(Ranges, Ranges); 3] = [
+            // From the middle of the first section to the middle of the second.
+            (
+                &[(at[0] + 20, at[1] + 8, "one")],
+                &[(at[0] + 20, end(0), "one"), (at[1], at[1] + 8, "one")],
+            ),
+            // From between two sections, across the whole of the second, into the third,
+            // with a range of another reason inside the first.
+            (
+                &[(at[0] + 4, at[0] + 12, "two"), (end(0) + 4, at[2] + 6, "one")],
+                &[
+                    (at[0] + 4, at[0] + 12, "two"),
+                    (at[1], end(1), "one"),
+                    (at[2], at[2] + 6, "one"),
+                ],
+            ),
+            // Two ranges across the same sections that overlap, each for its reason.
+            (
+                &[(at[0] + 28, at[1] + 4, "one"), (at[0] + 30, at[1] + 10, "two")],
+                &[
+                    (at[0] + 28, end(0), "one"),
+                    (at[1], at[1] + 4, "one"),
+                    (at[0] + 30, end(0), "two"),
+                    (at[1], at[1] + 10, "two"),
+                ],
+            ),
+        ];
+        for (across, each) in cases {
+            let first = declared(across);
+            let (second, moved) = first.relaid().expect("an object").expect("placed again");
+            assert_eq!(second.segments.len(), first.segments.len());
+            for (s, t) in first.segments.iter().zip(&second.segments) {
+                assert_eq!(
+                    (moved.there(s.addr), s.data.len(), s.writable, s.exec),
+                    (t.addr, t.data.len(), t.writable, t.exec),
+                    "{across:x?}"
+                );
+            }
+            let mut unknown = 0;
+            for a in all.clone() {
+                let here = said(&first, a);
+                if here.0.is_none() {
+                    continue;
+                }
+                assert_eq!(said(&second, moved.there(a)), here, "{across:x?}: {a:#x}");
+                // (The segments and the list agree: a byte is in the list where its segment
+                // is one that `set_unknown` made, in each placement.)
+                let made = base.segment_at(a).is_some_and(|s| !s.writable) && here.0.is_some_and(|s| s.0);
+                assert_eq!(here.1, made, "{across:x?}: {a:#x}");
+                unknown += made as u32;
+            }
+            assert!(unknown > 0, "{across:x?}");
+            // Nothing else is named in the second placement: its lists hold as many bytes
+            // of its segments as those of the first hold of the first's.
+            let held = |image: &Image, ranges: &[(u32, u32)]| -> usize {
+                let bytes = ranges.iter().flat_map(|r| r.0..r.1);
+                bytes.filter(|&a| image.segment_at(a).is_some()).count()
+            };
+            let aside = |image: &Image| -> Vec<(u32, u32)> { image.set_aside.iter().map(|r| (r.0, r.1)).collect() };
+            assert_eq!(
+                held(&second, &second.unknown),
+                held(&first, &first.unknown),
+                "{across:x?}"
+            );
+            assert_eq!(
+                held(&second, &aside(&second)),
+                held(&first, &aside(&first)),
+                "{across:x?}"
+            );
+            assert!(
+                second.unknown.windows(2).all(|w| w[0].1 < w[1].0),
+                "{:x?}",
+                second.unknown
+            );
+            // One range for each section: the same second placement, byte for byte.
+            let (other, there) = declared(each).relaid().expect("an object").expect("placed again");
+            assert_eq!(there.units, moved.units);
+            for a in all.clone().map(|a| moved.there(a)) {
+                assert_eq!(said(&second, a), said(&other, a), "{across:x?}: {a:#x}");
+            }
+            assert_eq!(second.cuts, other.cuts, "{across:x?}");
+            assert_eq!(second.unknown_code, other.unknown_code, "{across:x?}");
         }
     }
 }

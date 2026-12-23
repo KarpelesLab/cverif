@@ -1188,6 +1188,222 @@ fn reasons_are_kept_apart_in_both_placements() {
     assert_eq!(r.funcs[0].status, cverif::verify::Status::Proved);
 }
 
+/// The words that [`build_sections`] puts in `.text` and in `.second` where a test does
+/// not change one.
+const IN_TEXT: [u32; 4] = [0x11111111, 0x22222222, 0x33333333, 0x44444444];
+const IN_SECOND: [u32; 4] = [0x55555555, 0x66666666, 0x77777777, 0x88888888];
+
+/// A relocatable object with three sections of code: `.text` holds `words` and nothing
+/// else, `.second` holds `others` and nothing else, and `sample`, which returns `value`,
+/// is in `.third`.  So a range from inside `words` to inside `others` lies across two
+/// sections, with bytes of nothing between them, and names no code of the function.  The
+/// bytes of the object file, and where cverif places `words` and `others`.  None (the test
+/// skips) without the compiler.
+fn build_sections(dir: &Path, value: &str, words: [u32; 4], others: [u32; 4]) -> Option<(Vec<u8>, u32, u32)> {
+    let held = |name: &str, section: &str, v: [u32; 4]| {
+        format!(
+            "__asm__(\"{section}\\n.balign 4\\n.global {name}\\n.type {name}, %object\\n{name}:\\n\
+             .word {:#x}, {:#x}, {:#x}, {:#x}\\n.size {name}, 16\\n.text\\n\");\n",
+            v[0], v[1], v[2], v[3]
+        )
+    };
+    let built = format!(
+        "{}{}extern unsigned words[4];\nextern unsigned others[4];\n\n\
+         __attribute__((section(\".third\"))) unsigned sample(void)\n{{\n    return {value};\n}}\n",
+        held("words", ".text", words),
+        held("others", ".section .second,\\\"ax\\\",%progbits", others),
+    );
+    let file = |name: &str| dir.join(name);
+    std::fs::write(file("built.c"), built).unwrap();
+    toolchain::compile_or_skip(
+        Command::new("clang")
+            .args(["--target=arm-none-eabi", "-mcpu=cortex-m0", "-mthumb"])
+            .args(["-ffreestanding", "-Os", "-c"])
+            .arg(file("built.c"))
+            .arg("-o")
+            .arg(file("built.o")),
+        "clang",
+    )?;
+    let object = std::fs::read(file("built.o")).unwrap();
+    let image = cverif::inputs::load(&object, 0, &[], &[], None).expect("an object file");
+    assert!(image.relocatable, "a relocatable object");
+    // Each object is the whole of its section, which is code that cannot be written.
+    let place = |name: &str, section: &str, v: [u32; 4]| -> u32 {
+        let symbol = image.symbols.iter().find(|s| s.name == name);
+        let at = symbol.unwrap_or_else(|| panic!("no `{name}`")).addr;
+        let s = image
+            .segment_at(at)
+            .unwrap_or_else(|| panic!("`{name}` is in no section"));
+        assert_eq!(
+            (s.name.as_str(), s.addr, s.data.len(), s.exec, s.writable),
+            (section, at, 16, true, false),
+            "{name}"
+        );
+        let bytes: Vec<u8> = v.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(s.data, bytes, "{name}");
+        at
+    };
+    let (w, o) = (place("words", ".text", words), place("others", ".second", others));
+    assert!(w + 16 < o, "{w:#x} {o:#x}");
+    Some((object, w, o))
+}
+
+/// The source of [`build_sections`] for `value`, with `words` and `others` declared or
+/// defined, with the words they hold.
+fn of_sections(value: &str, defined: bool) -> String {
+    let object = |name: &str, v: [u32; 4]| match defined {
+        true => format!(
+            "unsigned {name}[4] = {{{:#x}, {:#x}, {:#x}, {:#x}}};\n",
+            v[0], v[1], v[2], v[3]
+        ),
+        false => format!("extern unsigned {name}[4];\n"),
+    };
+    let (words, others) = (object("words", IN_TEXT), object("others", IN_SECOND));
+    format!("{words}{others}\nunsigned sample(void)\n{{\n    return {value};\n}}\n")
+}
+
+/// A range may lie across two sections of a relocatable object, whose sections cverif
+/// places twice, each moved by an amount of its own: the range is each section's share of
+/// it, in both placements, and one range from the middle of `words` to the middle of
+/// `others` gives what a range for each of the two gives, the JSON report whole and the
+/// text report but for the lines of the ranges.  (The second placement moved the range as
+/// a whole with its first byte: the share of the second section was unknown in its
+/// segments and known in the list of what was declared, so an object of the source there
+/// was reported as outside the image, and bytes were reported as unaccounted for.)
+///
+/// And what must not follow: the bytes of each section that the range names are unknown
+/// in both placements and those beside them are not, and a byte that differs from the
+/// source's initial value just outside the range, and just inside it, in either section,
+/// is reported under the one range as under the two.
+#[test]
+fn a_range_across_two_sections_is_a_range_in_each() {
+    let dir = dir("object-two-sections");
+    let reads = "words[1] + others[2]";
+    let Some((object, w, o)) = build_sections(&dir, reads, IN_TEXT, IN_SECOND) else {
+        return;
+    };
+    let options = |option: &str, ranges: &[(u32, u32)]| -> Vec<String> {
+        let range = |r: &(u32, u32)| [option.to_string(), format!("{:#x}-{:#x}", r.0, r.1)];
+        ranges.iter().flat_map(range).collect()
+    };
+    let run = |object: &[u8], source: &str, options: &[String]| check_file(&dir, "sample.o", object, source, options);
+    // The second half of `words` and the first half of `others`: as one range, which has
+    // the bytes of nothing between the sections as well, and as a range in each section.
+    let across = [(w + 8, o + 8)];
+    let each = [(w + 8, w + 16), (o, o + 8)];
+    for (defined, option) in [
+        (false, "--unknown"),
+        (true, "--unknown"),
+        (false, "--data"),
+        (true, "--data"),
+    ] {
+        let what = format!("{option}, defined: {defined}");
+        let source = of_sections(reads, defined);
+        let (one, two) = (options(option, &across), options(option, &each));
+        let (r, s) = (run(&object, &source, &one), run(&object, &source, &two));
+        for (x, given) in [(&r, &one), (&s, &two)] {
+            assert_eq!((x.code, x.status.as_str()), (0, "proved"), "{what}: {}", x.out);
+            assert_eq!(placements(x), ["proved", "proved"], "{what}: {:?}", x.rounds);
+            let compared = format!("\"compared\": {}, \"issues\": [],", if defined { 2 } else { 0 });
+            assert!(x.data.contains(&compared), "{what}: {}", x.data);
+            let given: Vec<&str> = given.iter().map(String::as_str).collect();
+            reasons_hold(x, &given);
+            // (Nothing is unaccounted for: the text report says so in a line of its own.)
+            assert!(!x.out.contains("unaccounted"), "{what}: {}", x.out);
+        }
+        assert_eq!(r.rounds, s.rounds, "{what}");
+        assert_eq!(r.json, s.json, "{what}");
+        assert_eq!(text_but_declared(&r), text_but_declared(&s), "{what}");
+        if !defined {
+            // The bytes that are named and that nothing accounts for are set aside, in each
+            // section, and listed: of the 16 bytes between the sections there is nothing.
+            let why = declared(&[option, "0-0"])[0].2;
+            assert_eq!(
+                r.aside(),
+                [(w + 8, w + 16, why), (o, o + 8, why)],
+                "{what}: {}",
+                r.coverage
+            );
+            let (one, two): (Vec<&str>, Vec<&str>) = (
+                one.iter().map(String::as_str).collect(),
+                two.iter().map(String::as_str).collect(),
+            );
+            assert_eq!(r.lines("  not counted:"), not_counted(&one, &[16]), "{what}");
+            let mut lines = s.lines("  not counted:");
+            lines.sort();
+            assert_eq!(lines, not_counted(&two, &[8, 8]), "{what}");
+        }
+    }
+    // What the range names is unknown in both placements, in each section, and nothing
+    // else is: an object that returns the sum of the two words as a constant is the
+    // source's function where neither word is named, and is not where one of them is.
+    let cases = [
+        (1, 2, false),
+        (0, 3, false),
+        (2, 2, true),
+        (1, 1, true),
+        (3, 0, true),
+        (2, 1, true),
+    ];
+    for (i, j, named) in cases {
+        let what = format!("words[{i}] + others[{j}]");
+        let sum = format!("{:#x}", IN_TEXT[i].wrapping_add(IN_SECOND[j]));
+        let (constant, ..) = build_sections(&dir, &sum, IN_TEXT, IN_SECOND).expect("the compiler built the first");
+        let source = of_sections(&what, false);
+        let none = run(&constant, &source, &[]);
+        assert_eq!(
+            (none.code, placements(&none)),
+            (0, ["proved", "proved"]),
+            "{what}: {}",
+            none.out
+        );
+        for ranges in [&across[..], &each[..]] {
+            let r = run(&constant, &source, &options("--unknown", ranges));
+            let (code, status) = if named { (1, "mismatch") } else { (0, "proved") };
+            assert_eq!(
+                (r.code, r.status.as_str()),
+                (code, status),
+                "{what}, {ranges:x?}: {}",
+                r.out
+            );
+            assert_eq!(placements(&r), [status, status], "{what}, {ranges:x?}: {:?}", r.rounds);
+            if named {
+                assert_eq!(r.proved, 0, "{what}, {ranges:x?}: {}", r.coverage);
+            }
+        }
+    }
+    // Words that the function reads inside the range, one in each section: the one range
+    // is the two ranges there too.
+    let inside = "words[2] + others[1]";
+    let (object, ..) = build_sections(&dir, inside, IN_TEXT, IN_SECOND).expect("the compiler built the first");
+    let source = of_sections(inside, false);
+    let r = run(&object, &source, &options("--unknown", &across));
+    let s = run(&object, &source, &options("--unknown", &each));
+    assert_eq!((r.code, placements(&r)), (0, ["proved", "proved"]), "{}", r.out);
+    assert_eq!((&r.json, &r.rounds), (&s.json, &s.rounds));
+    assert_eq!(text_but_declared(&r), text_but_declared(&s));
+    // A byte of the object that is not the source's, beside the range and inside it, in
+    // each section: the initial value is compared there whatever the ranges are.
+    let source = of_sections(reads, true);
+    for (name, offset) in [("words", 7), ("words", 8), ("others", 7), ("others", 8)] {
+        let (mut words, mut others) = (IN_TEXT, IN_SECOND);
+        let held = if name == "words" { &mut words } else { &mut others };
+        let was = held[offset / 4].to_le_bytes()[offset % 4];
+        held[offset / 4] ^= 0x80 << (8 * (offset % 4));
+        let (wrong, ..) = build_sections(&dir, reads, words, others).expect("the compiler built the first");
+        let issues = format!(
+            "\"compared\": 2, \"issues\": [\"{name}: initial value differs at offset {offset}: \
+             source has {was:#04x}, binary has {:#04x}\"],",
+            was ^ 0x80
+        );
+        for ranges in [&[][..], &across[..], &each[..]] {
+            let r = run(&wrong, &source, &options("--unknown", ranges));
+            assert_eq!(r.code, 1, "{name} at {offset}, {ranges:x?}: {}", r.out);
+            assert!(r.data.contains(&issues), "{name} at {offset}, {ranges:x?}: {}", r.data);
+        }
+    }
+}
+
 /// What a segment is to the comparisons below: its name, where it is, whether it is
 /// writable and executable, where it is loaded from, and its bytes.
 type Shape = (String, u32, bool, bool, Option<u32>, Vec<u8>);
