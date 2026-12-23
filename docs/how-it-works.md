@@ -860,6 +860,10 @@ own locals, no volatile access, no call but of such functions: its result is a
 function of its arguments and the memory it reads) and it is defined in the
 caller's translation unit, whose compiler sees that: GCC calls
 `arg_looks_integer` twice where `mp_obj_str_format_helper` calls it three times.
+Which function the binary's call is of is read from the code it reaches (the
+address the image binds the call to), not from its name: a call of an unknown
+function is not taken for a `static` function of that name in another unit,
+and a call made through an alias is a call of the function whose code it is.
 That rests on nothing but the callee's code standing for its source, as every
 call compared as a call does. Nothing of the kind is done where a store or
 another call lies between: a value reused there, or calls made in another order,

@@ -521,3 +521,264 @@ fn pure_call_mutants_are_not_proved() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+const GCC: &[&str] = &["arm-none-eabi-gcc", "-mcpu=cortex-m3", "-mthumb"];
+const CLANG: &[&str] = &["clang", "--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb"];
+const LEVELS: &[&str] = &["-O0", "-O1", "-Os", "-O2"];
+
+/// The units `units` (name, text) compiled by `cc` at `level` and linked into one object,
+/// which still refers to what none of them defines; with the sources as written to disk.
+/// `built` replaces the text a unit is compiled from (the source the result is compared
+/// with stays the one of `units`).  None when the toolchain is missing.
+fn build_units(
+    tag: &str,
+    cc: &[&str],
+    level: &str,
+    units: &[(&str, &str)],
+    built: &[(&str, &str)],
+) -> Option<(Vec<PathBuf>, PathBuf)> {
+    let root = dir().join(format!("{tag}-{}{level}-{}", cc[0], std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (mut srcs, mut objs) = (Vec::new(), Vec::new());
+    for &(name, text) in units {
+        let src = root.join(name);
+        std::fs::write(&src, text).unwrap();
+        let from = match built.iter().find(|b| b.0 == name) {
+            Some(&(_, other)) => {
+                let p = root.join(format!("built-{name}"));
+                std::fs::write(&p, other).unwrap();
+                p
+            }
+            None => src.clone(),
+        };
+        let obj = src.with_extension("o");
+        toolchain::run_or_skip(
+            Command::new(cc[0])
+                .args(&cc[1..])
+                .args([level, "-w", "-c", "-o"])
+                .arg(&obj)
+                .arg(&from),
+            cc[0],
+        )?;
+        srcs.push(src);
+        objs.push(obj);
+    }
+    let out = root.join("all.o");
+    toolchain::run_or_skip(
+        Command::new("arm-none-eabi-ld")
+            .args(["--no-warn-mismatch", "-r", "-o"])
+            .arg(&out)
+            .args(&objs),
+        "arm-none-eabi-ld",
+    )?;
+    Some((srcs, out))
+}
+
+/// The verdict on each function of the object `obj` (as it is: what it only refers to has
+/// no code in the input) against the units `srcs`.
+fn check_units(obj: &Path, srcs: &[PathBuf]) -> Vec<(String, Status)> {
+    let image = cverif::image::Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF");
+    let prog = cverif::c::parse_files(srcs, &cverif::c::Options::for_image(&image)).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.jobs = 1;
+    let r = verify(&prog, &image, &opts);
+    r.funcs.into_iter().map(|f| (f.name, f.status)).collect()
+}
+
+/// A unit that calls a function `probe` it only declares: one the input has no code of.
+const CALLS_UNKNOWN: &str = "extern int probe(const int *o);
+int g(const int *a) { return probe(a); }
+";
+
+/// The same, calling it twice.
+const CALLS_UNKNOWN_TWICE: &str = "extern int probe(const int *o);
+int g(const int *a) { probe(a); return probe(a); }
+";
+
+/// Another unit, with a function of its own that is also named `probe`, and changes nothing.
+const OWN_PROBE: &str = "__attribute__((noinline)) static int probe(const int *o)
+{
+    int depth = 0;
+    while (*o != 0) {
+        depth += *o;
+        o++;
+    }
+    return depth;
+}
+int user(const int *o) { return probe(o) + 1; }
+";
+
+/// Which function a call is of is read from where the call goes, never from its name
+/// (#242).  `g` calls a `probe` that is not in the input; another unit has a `static`
+/// function of that name whose source changes nothing.  A binary that calls the unknown
+/// `probe` twice where the source calls it once was PROVED: the callee was looked up by
+/// name, the first function called `probe` with a body was the other unit's, and the second
+/// call was taken for the value of the first.  It is a call of a function nothing is known
+/// of, which the source does not make: a difference, in whichever order the units come.
+#[test]
+fn a_call_is_of_the_function_it_reaches_not_of_another_of_its_name() {
+    for cc in [GCC, CLANG] {
+        for level in LEVELS {
+            for (tag, order) in [("unknown-first", [0, 1]), ("unknown-last", [1, 0])] {
+                let all = [("calls.c", CALLS_UNKNOWN), ("own.c", OWN_PROBE)];
+                let units = [all[order[0]], all[order[1]]];
+                let ctx = format!("{} {level} {tag}", cc[0]);
+                // As written: one call.
+                let Some((srcs, obj)) = build_units(tag, cc, level, &units, &[]) else {
+                    return;
+                };
+                let r = check_units(&obj, &srcs);
+                for f in ["g", "probe", "user"] {
+                    let s = status(&r, f);
+                    assert!(matches!(s, Status::Proved), "{ctx}: {f}: {} {}", s.label(), s.detail());
+                }
+                // Built with a second call of the unknown function.
+                let twice = [("calls.c", CALLS_UNKNOWN_TWICE)];
+                let Some((srcs, obj)) = build_units(&format!("{tag}-twice"), cc, level, &units, &twice) else {
+                    return;
+                };
+                let r = check_units(&obj, &srcs);
+                let s = status(&r, "g");
+                assert!(
+                    matches!(s, Status::Mismatch(_)),
+                    "{ctx}, called twice: g: {} {}",
+                    s.label(),
+                    s.detail()
+                );
+            }
+        }
+    }
+}
+
+/// A unit with a function `looks_int` of its own that counts its calls, which the compiler
+/// has inline wherever it is called.
+const COUNTING_LOOKS: &str = "extern int counter;
+__attribute__((always_inline)) static inline int looks_int(const int *o)
+{
+    counter++;
+    return *o > 2;
+}
+int other(const int *o) { return looks_int(o); }
+";
+
+/// Another unit, whose `looks_int` changes nothing and is called by another name, `looks`,
+/// an alias of it.
+const ALIASED_LOOKS: &str = "struct obj {
+    const void *type;
+    int v;
+    const struct obj *parent;
+};
+extern const int int_type;
+extern void emit(int what, int how);
+__attribute__((noinline)) int looks_int(const struct obj *o)
+{
+    int depth = 0;
+    while (o != 0 && o->type != &int_type) {
+        o = o->parent;
+        depth += o->v;
+    }
+    return depth;
+}
+int looks(const struct obj *o) __attribute__((alias(\"looks_int\")));
+
+int fmt(const struct obj *o, int flags)
+{
+    int align = looks(o) ? '>' : '<';
+    if (flags & 4) {
+        align = '=';
+    }
+    if (looks(o) > 2) {
+        emit(1, align);
+        return 1;
+    }
+    emit(3, align);
+    return 3;
+}
+";
+
+/// `ALIASED_LOOKS` with a `looks_int` that counts its calls, called once by `fmt`.
+const ALIASED_COUNTS: &str = "struct obj {
+    const void *type;
+    int v;
+    const struct obj *parent;
+};
+extern const int int_type;
+extern void emit(int what, int how);
+extern int counter;
+__attribute__((noinline)) int looks_int(const struct obj *o)
+{
+    counter++;
+    return ((unsigned)o & 1) != 0 || o->type == &int_type;
+}
+int looks(const struct obj *o) __attribute__((alias(\"looks_int\")));
+
+int fmt(const struct obj *o, int flags)
+{
+    int is = looks(o);
+    int align = is ? '>' : '<';
+    if (flags & 4) {
+        align = '=';
+    }
+    if (is) {
+        emit(1, align);
+        return 1;
+    }
+    emit(3, align);
+    return 3;
+}
+";
+
+/// The same reached through an alias: `fmt` calls `looks`, another name of the unit's
+/// `looks_int`, twice with the same argument, and the binary calls it twice (`-O0`) or once.
+/// The function called changes nothing, so the second call is the value of the first on
+/// both sides.  With another unit's `looks_int` first in the program (one that counts its
+/// calls, and has no code of its own in the binary), the lookup by name took that one, and
+/// `fmt` was explored through the callee's loop to a bound instead of being proved.
+///
+/// And where the function reached does count its calls, a binary that calls it twice for
+/// the source's one call is found to differ, whatever the other unit's function is.
+#[test]
+fn an_alias_is_the_function_its_code_is_not_another_of_that_name() {
+    let mut twice = 0;
+    for cc in [GCC, CLANG] {
+        for level in LEVELS {
+            let ctx = format!("{} {level}", cc[0]);
+            let units = [("count.c", COUNTING_LOOKS), ("fmt.c", ALIASED_LOOKS)];
+            let Some((srcs, obj)) = build_units("alias", cc, level, &units, &[]) else {
+                return;
+            };
+            let relocs = Command::new("arm-none-eabi-objdump")
+                .arg("-r")
+                .arg(&obj)
+                .output()
+                .unwrap();
+            let calls = String::from_utf8_lossy(&relocs.stdout)
+                .lines()
+                .filter(|l| l.contains("R_ARM_THM_") && l.split_whitespace().last() == Some("looks"))
+                .count();
+            twice += usize::from(calls == 2);
+            let r = check_units(&obj, &srcs);
+            for f in ["other", "looks_int", "fmt"] {
+                let s = status(&r, f);
+                assert!(matches!(s, Status::Proved), "{ctx}: {f}: {} {}", s.label(), s.detail());
+            }
+            // A callee that counts its calls, called twice where the source calls it once.
+            let units = [("count.c", COUNTING_LOOKS), ("fmt.c", ALIASED_COUNTS)];
+            let built = [("fmt.c", ALIASED_COUNTS.replace("if (is) {", "if (looks(o)) {"))];
+            let built = [(built[0].0, built[0].1.as_str())];
+            let Some((srcs, obj)) = build_units("alias-counts", cc, level, &units, &built) else {
+                return;
+            };
+            let r = check_units(&obj, &srcs);
+            let s = status(&r, "fmt");
+            assert!(
+                !matches!(s, Status::Proved | Status::Bounded(_)),
+                "{ctx}, a counting callee called twice: fmt: {} {}",
+                s.label(),
+                s.detail()
+            );
+        }
+    }
+    assert!(twice > 0, "no build calls the alias twice");
+}

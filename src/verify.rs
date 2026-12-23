@@ -7203,7 +7203,7 @@ fn taken_for_library(job: &Job, i: usize) -> bool {
             .is_some_and(|off| off & bit == 0)
 }
 
-/// Is `name` a function of the program whose source computes a value from its arguments and
+/// Is `fid` a function of the program whose source computes a value from its arguments and
 /// the memory it reads and changes nothing, compared as a call here (the binary side of
 /// `CExec::own_pure`: what the source's code says, never its name)?  The binary's code for
 /// it stands for that source, as for every call compared as a call (the result rests on it,
@@ -7212,26 +7212,50 @@ fn taken_for_library(job: &Job, i: usize) -> bool {
 /// repeated call so only where the callee is in the caller's translation unit; the binary's
 /// repeated call is taken so for any such callee: what makes it true is the callee, not
 /// what the compiler of the caller saw.
-fn own_pure_callee(job: &Job, name: &str) -> bool {
-    let p = job.prog;
-    let Some(fid) = p.funcs.iter().position(|f| &*f.name == name && f.body.is_some()) else {
+fn own_pure_fid(job: &Job, fid: u32) -> bool {
+    let (p, fid) = (job.prog, fid as usize);
+    let Some(f) = p.funcs.get(fid).filter(|f| f.body.is_some()) else {
         return false;
     };
-    let f = &p.funcs[fid];
     job.opaque.get(fid).copied().unwrap_or(false)
         && !taken_for_library(job, fid)
         && !job.env.replaceable.get(fid).copied().unwrap_or(false)
         && job.env.writes_nothing.get(fid).copied().unwrap_or(false)
         && !p.noreturn.contains(&f.name)
         && !p.returns_twice.contains(&f.name)
-        && !crate::c::exec::RETURNS_TWICE.contains(&name)
+        && !crate::c::exec::RETURNS_TWICE.contains(&&*f.name)
+}
+
+/// Does the binary's call to `called` reach such a function (`own_pure_fid`)?  Which
+/// function it is is read from where the call goes: the definition whose code the image
+/// has at that address (`own_definition`, through a linker stub and at a further copy).
+/// Never from the name the call goes by: another function of the program may have it (a
+/// `static` one of another unit, where the call is of a function the input has no code
+/// of, #242), and a symbol may be another name of a definition (an alias).  A call that
+/// reaches no code of the program's is of a function nothing is known of.
+fn own_pure_callee(job: &Job, called: Option<u32>) -> bool {
+    own_definition(job, called).is_some_and(|fid| own_pure_fid(job, fid))
 }
 
 /// A function whose second call with the same arguments over the same memory returns what
-/// the first did: one of the C library's pure functions (`pure_library`) or one of the
-/// program's (`own_pure_callee`).
-fn pure_callee(job: &Job, name: &str) -> bool {
-    pure_library(job, name) || own_pure_callee(job, name)
+/// the first did: one of the C library's pure functions (`pure_library`), which the
+/// binary's call named `name` is where the code it reaches is verified to be
+/// (`library_meaning`, asked by the callers), or one of the program's that the call to
+/// `called` reaches (`own_pure_callee`).
+fn pure_callee(job: &Job, name: &str, called: Option<u32>) -> bool {
+    pure_library(job, name) || own_pure_callee(job, called)
+}
+
+/// Is the source's event `e` a call that changes nothing: of one of the C library's pure
+/// functions, or of one of the program's (the function the source's call is of,
+/// `Event::origin`, or a call the source itself read as one that may be left out,
+/// `Event::can_elide`)?
+fn pure_event(job: &Job, e: &Event) -> bool {
+    e.asm.is_none()
+        && (pure_library(job, &e.name)
+            || pure_builtin(e)
+            || (e.can_elide && e.keeps_world)
+            || e.origin.is_some_and(|(fid, _)| own_pure_fid(job, fid)))
 }
 
 /// The binary calls a pure library function again with the same arguments where the source,
@@ -7252,12 +7276,12 @@ fn pure_repeat(
     ctx: &mut Ctx,
     job: &Job,
     m: &mut Machine,
-    name: &str,
+    (name, called): (&str, Option<u32>),
     (k, events): (usize, &[Event]),
     seen: &[PureSeen],
     (count, repeats): (&mut usize, &mut usize),
 ) -> bool {
-    let Some(s) = pure_repeat_of(ctx, job, m, name, (k, events), seen, *count - *repeats) else {
+    let Some(s) = pure_repeat_of(ctx, job, m, (name, called), (k, events), seen, *count - *repeats) else {
         return false;
     };
     // (What the library's function is relied on for; the program's own rests on its code,
@@ -7340,30 +7364,25 @@ fn not_its_memory(ctx: &mut Ctx, job: &Job, m: &Machine, ev: &Event) -> bool {
     false
 }
 
-/// The earlier call whose value a call of `name` the binary makes now is (see `pure_repeat`),
-/// with `helpers` routines modelled so far that were no such call.
+/// The earlier call whose value a call of `name` the binary makes now to `called` is (see
+/// `pure_repeat`), with `helpers` routines modelled so far that were no such call.
 fn pure_repeat_of<'s>(
     ctx: &Ctx,
     job: &Job,
     m: &Machine,
-    name: &str,
+    (name, called): (&str, Option<u32>),
     (k, events): (usize, &[Event]),
     seen: &'s [PureSeen],
     helpers: usize,
 ) -> Option<&'s PureSeen> {
     // (Or a call the binary made for the compiler's built-in, in a freestanding program
     // too: see `pure_builtin`.)
-    let pure = pure_callee(job, name);
+    let pure = pure_callee(job, name, called);
     if !pure && !seen.iter().any(|s| s.builtin && s.name == name) {
         return None;
     }
     // (The source's events since are calls of pure functions too, which change nothing.)
-    let only_pure = |from: usize| {
-        (events.get(from..k)).is_some_and(|e| {
-            e.iter()
-                .all(|e| e.asm.is_none() && (pure_callee(job, &e.name) || pure_builtin(e)))
-        })
-    };
+    let only_pure = |from: usize| (events.get(from..k)).is_some_and(|e| e.iter().all(|e| pure_event(job, e)));
     // (The private objects the call can read.)
     let reach = |n: usize| {
         let mut r: Vec<T> = (m.mem.exposed.iter()).filter_map(|e| ctx.region(e.base)).collect();
@@ -9883,7 +9902,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         ctx,
                         job,
                         &m,
-                        &name,
+                        (&name, m.call_addr),
                         (k, &cx.events),
                         &pure_seen,
                         helper_calls - pure_repeats,
@@ -10259,7 +10278,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             ctx,
                             job,
                             &m,
-                            &name,
+                            (&name, called),
                             (k, &cx.events),
                             &pure_seen,
                             helper_calls - pure_repeats,
@@ -10269,14 +10288,14 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     }
                     _ => true,
                 };
-                let own = !meaning && own_pure_callee(job, &name);
+                let own = !meaning && own_pure_callee(job, called);
                 if other
                     && (meaning || own)
                     && pure_repeat(
                         ctx,
                         job,
                         &mut m,
-                        &name,
+                        (&name, called),
                         (k, &cx.events),
                         &pure_seen,
                         (&mut helper_calls, &mut pure_repeats),
@@ -10895,7 +10914,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if let Some(r) = lo
                     && ev.args.len() <= 4
                     && hi.is_none()
-                    && (pure_callee(job, &name) || pure_builtin(ev))
+                    && (pure_callee(job, &name, called) || pure_builtin(ev))
                 {
                     pure_seen.push(PureSeen {
                         name: name.clone(),
