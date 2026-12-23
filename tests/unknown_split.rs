@@ -20,7 +20,10 @@
 //! - a byte that several ranges name is left out of the totals once, while the summary
 //!   lists each range as it was declared, with the bytes of it that rest on a declaration;
 //! - in a relocatable object, which is verified with its sections placed in two ways, the
-//!   reports and the result of each placement are those of the one range.
+//!   reports and the result of each placement are those of the one range;
+//! - in an ELF file or an object, whose coverage is that of the code sections, the bytes of
+//!   a code section that a range names are listed as declared, not left out of the total
+//!   without a word, and no other section starts to count for being named.
 //!
 //! The reproducer is the issue's: clang for a Cortex-M0, GNU ld, objcopy and nm.  Skipped
 //! without them.
@@ -861,21 +864,31 @@ fn build_object(dir: &Path, source: &str) -> Option<(Vec<u8>, u32)> {
 /// which are written for `words` at [`WORDS`] and given for `words` at `at`.  With a
 /// progress log, for the result of each of the two placements.
 fn check_object(dir: &Path, object: &[u8], at: u32, source: &str, ranges: &[&str]) -> Run {
-    let dir = run_dir(dir);
-    std::fs::write(dir.join("sample.o"), object).unwrap();
-    std::fs::write(dir.join("sample.c"), source).unwrap();
-    let ranges: Vec<String> = (ranges.chunks(2))
+    check_file(dir, "sample.o", object, source, &moved(ranges, at))
+}
+
+/// The options `ranges`, which are written for `words` at [`WORDS`], for `words` at `at`.
+fn moved(ranges: &[&str], at: u32) -> Vec<String> {
+    (ranges.chunks(2))
         .zip(declared(ranges))
         .flat_map(|(option, (lo, hi, _))| {
             let moved = format!("{:#x}-{:#x}", lo - WORDS + at, hi - WORDS + at);
             [option[0].to_string(), moved]
         })
-        .collect();
+        .collect()
+}
+
+/// Verify the ELF file or relocatable object `bytes`, written as `name`, against `source`
+/// with the options `options` as they are.  With a progress log.
+fn check_file(dir: &Path, name: &str, bytes: &[u8], source: &str, options: &[String]) -> Run {
+    let dir = run_dir(dir);
+    std::fs::write(dir.join(name), bytes).unwrap();
+    std::fs::write(dir.join("sample.c"), source).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cverif"));
     cmd.args(["-j", "1", "--only", "sample", "--json", "report.json"])
         .args(["--progress", "progress.log"])
-        .args(&ranges)
-        .args(["sample.o", "sample.c"]);
+        .args(options)
+        .args([name, "sample.c"]);
     report(&dir, &mut cmd)
 }
 
@@ -886,11 +899,31 @@ fn placements(r: &Run) -> [&str; 2] {
     [r.rounds[0].1.as_str(), r.rounds[1].1.as_str()]
 }
 
+/// The text report of `r` without the times it gives and without the lines of the ranges
+/// that were declared, which the summary has as they were declared.
+fn text_but_declared(r: &Run) -> String {
+    let text = r.text();
+    let lines = text.lines().filter(|l| !l.starts_with("not counted:"));
+    lines.map(|l| format!("{l}\n")).collect()
+}
+
+/// The lines of the summary for the ranges `ranges` (written for `words` at [`WORDS`],
+/// given for `words` at `at`) when every byte of each rests on its declaration.
+fn all_not_counted(ranges: &[&str], at: u32) -> Vec<String> {
+    let options = moved(ranges, at);
+    let named: Vec<&str> = options.iter().map(String::as_str).collect();
+    let sizes: Vec<u32> = declared(&named).iter().map(|d| d.1 - d.0).collect();
+    not_counted(&named, &sizes)
+}
+
 /// A relocatable object is verified with its sections placed in two ways, and the ranges
 /// are moved with them: in both placements, ranges inside `.text` that name the same bytes
-/// give what the one range gives, the text report and the JSON report whole.  And what must
-/// not follow: an object that reads another word than the source is rejected in each of the
-/// two placements whatever the ranges are.
+/// give what the one range gives, the JSON report whole and the text report but for the
+/// lines of the ranges, which the summary lists as they were declared (all sixteen bytes
+/// are listed, the word that is read with them: see
+/// [`code_declared_unknown_is_listed`]).  And what must not follow: an object that reads
+/// another word than the source is rejected in each of the two placements whatever the
+/// ranges are.
 #[test]
 fn a_relocatable_object_depends_only_on_the_unknown_bytes() {
     let dir = dir("object");
@@ -922,7 +955,10 @@ fn a_relocatable_object_depends_only_on_the_unknown_bytes() {
         assert_eq!(split.rounds, whole.rounds, "{ranges:?}");
         assert_eq!(split.coverage, whole.coverage, "{ranges:?}");
         assert_eq!(split.json, whole.json, "{ranges:?}");
-        assert_eq!(split.text(), whole.text(), "{ranges:?}");
+        assert_eq!(text_but_declared(&split), text_but_declared(&whole), "{ranges:?}");
+        let mut lines = split.lines("  not counted:");
+        lines.sort();
+        assert_eq!(lines, all_not_counted(ranges, at), "{ranges:?}");
     }
     // The object reads `words[2]` where the source reads `words[1]`.
     let reads_word_2 = READS_WORD_1.replace("words[1]", "words[2]");
@@ -950,13 +986,15 @@ fn a_relocatable_object_depends_only_on_the_unknown_bytes() {
         "{}",
         whole.out
     );
-    let split = run(
-        &other,
-        &reads_word_2,
-        &["--unknown", "0x8100-0x810a", "--unknown", "0x810a-0x8110"],
-    );
+    let halves: &[&str] = &["--unknown", "0x8100-0x810a", "--unknown", "0x810a-0x8110"];
+    let split = run(&other, &reads_word_2, halves);
     assert_eq!((split.code, &split.rounds), (0, &whole.rounds), "{}", split.out);
-    assert_eq!((&split.json, split.text()), (&whole.json, whole.text()));
+    assert_eq!(
+        (&split.json, text_but_declared(&split)),
+        (&whole.json, text_but_declared(&whole))
+    );
+    assert_eq!(whole.lines("  not counted:"), all_not_counted(WHOLE, at));
+    assert_eq!(split.lines("  not counted:"), all_not_counted(halves, at));
 }
 
 /// In both placements the bytes the ranges name are unknown, also in a piece that several
@@ -1170,4 +1208,352 @@ fn the_segments_depend_only_on_the_unknown_bytes() {
     let both = after(&[(c, d), (a, b)]);
     assert_eq!(shape(&both), shape(&after(&[(a, b), (lo, d), (c, lo)])));
     assert_eq!(shape(&both), shape(&after(&[(c, b)])));
+}
+
+/// `source` as an ELF file linked at 0x8000, with `words` in `.text` as [`build_object`]
+/// has it, and one object for each of the sections that are not code, which no function
+/// uses: `table` in `.rodata`, `counter` in `.data`, `zeroed` in `.bss`.  The bytes of the
+/// file and the image cverif loads from it.  None (the test skips) without the tools.
+fn build_elf(dir: &Path, source: &str) -> Option<(Vec<u8>, Image)> {
+    let sections = "const unsigned table[4] = {0xa1a1a1a1, 0xb2b2b2b2, 0xc3c3c3c3, 0xd4d4d4d4};\n\
+                    unsigned counter[2] = {0x51515151, 0x62626262};\nunsigned zeroed[2];\n";
+    build_object(dir, &format!("{sections}{source}"))?;
+    toolchain::run_or_skip(
+        Command::new("arm-none-eabi-ld")
+            .args(["-e", "sample", "-Ttext=0x8000", "-Tdata=0x20000000"])
+            .arg(dir.join("built.o"))
+            .arg("-o")
+            .arg(dir.join("built.elf")),
+        "arm-none-eabi-ld",
+    )?;
+    let elf = std::fs::read(dir.join("built.elf")).unwrap();
+    let image = cverif::inputs::load(&elf, 0, &[], &[], None).expect("an ELF file");
+    assert!(
+        !image.relocatable && !image.soft_bounds,
+        "a linked file that says what is code"
+    );
+    Some((elf, image))
+}
+
+/// Where the symbol `name` of `image` is.
+fn address(image: &Image, name: &str) -> u32 {
+    let symbol = image.symbols.iter().find(|s| s.name == name);
+    symbol.unwrap_or_else(|| panic!("no symbol `{name}`")).addr
+}
+
+/// The bytes that the report of `r` has in a range, whatever its state.
+fn listed(r: &Run) -> Vec<u32> {
+    r.ranges.iter().flat_map(|x| x.0..x.1).collect()
+}
+
+/// The number of bytes that the report of `r` has in the state `state`.
+fn bytes_in(r: &Run, state: &str) -> u32 {
+    (r.ranges.iter()).filter(|x| x.2 == state).map(|x| x.1 - x.0).sum()
+}
+
+/// What the report of a run with declarations (`r`) owes the report of the run without
+/// (`none`): every byte that one has is in a range of this one too, so that none left the
+/// report for being declared and none joined it; the totals are those of the ranges; and
+/// no byte is proved that was not proved without the declarations.
+fn nothing_is_dropped(r: &Run, none: &Run, what: &str) {
+    assert_eq!(listed(r), listed(none), "{what}: {}", r.coverage);
+    let (proved, unproved) = (bytes_in(r, "proved"), bytes_in(r, "unproved"));
+    assert_eq!(
+        (r.proved, r.total),
+        (proved, proved + unproved),
+        "{what}: {}",
+        r.coverage
+    );
+    for a in listed(r) {
+        if r.at(a).0 == "proved" {
+            assert_eq!(none.at(a).0, "proved", "{what}: {a:#x}\n{}", r.coverage);
+        }
+    }
+}
+
+/// How one of the files below is verified: with these options, as they are.
+type Verify<'a> = &'a dyn Fn(&[String]) -> Run;
+
+/// A file whose coverage is that of its code sections (`run`: an ELF file or an object that
+/// reads `words[1]`, with `words` at `at` in the section of the code and the instructions
+/// of `sample` at `code`), and the same file built to read `words[2]` (`wrong`), both
+/// verified against the source that reads `words[1]`.
+///
+/// The bytes of the code section that `--unknown` names are code no more, and were left
+/// out of the report without a word: no range in the JSON report, no line in the summary,
+/// and a total that had lost them, so that naming all that was not proved made the
+/// coverage complete.  They are listed: set aside on the declaration, each range for its
+/// reason, as `--data` lists the same bytes and as a raw image does.  What must not follow:
+/// no byte leaves the report and none joins it, none is proved that was not proved without
+/// the declaration (the word a proved path reads is listed with the rest), instructions
+/// that are declared unknown are listed and their function is not verified, and the file
+/// that reads another word is rejected with nothing proved.
+fn code_declared_unknown_is_listed(run: Verify, wrong: Verify, at: u32, code: u32, placements: usize) {
+    let placed = |r: &Run, status: &str| {
+        assert_eq!(r.rounds.len(), placements, "{:?}", r.rounds);
+        assert!(r.rounds.iter().all(|x| x.1 == status), "{status}: {:?}", r.rounds);
+    };
+    let none = run(&[]);
+    assert_eq!((none.code, none.status.as_str()), (0, "proved"), "{}", none.out);
+    placed(&none, "proved");
+    assert!(none.lines("  not counted:").is_empty(), "{}", none.out);
+    // Without a declaration: the word that is read, between words nothing accounts for.
+    let words = ["unproved", "proved", "unproved"];
+    assert_eq!(none.states(at, at + 16), words, "{}", none.coverage);
+    assert_eq!(none.states(at + 4, at + 8), ["proved"], "{}", none.coverage);
+    assert_eq!(none.total - none.proved, 12, "{}", none.coverage);
+    // (What a run with the options `ranges` says, the report checked against `none`.)
+    let declare = |options: Vec<String>| -> (Run, Vec<String>) {
+        let r = run(&options);
+        let what = format!("{options:?}");
+        nothing_is_dropped(&r, &none, &what);
+        let named: Vec<&str> = options.iter().map(String::as_str).collect();
+        reasons_hold(&r, &named);
+        (r, options)
+    };
+    let lines = |r: &Run, options: &[String], counted: &[u32]| {
+        let named: Vec<&str> = options.iter().map(String::as_str).collect();
+        let mut lines = r.lines("  not counted:");
+        lines.sort();
+        assert_eq!(lines, not_counted(&named, counted), "{options:?}:\n{}", r.out);
+    };
+    // The bytes beside the ranges are what they were.
+    let beside = |r: &Run, lo: u32, hi: u32| {
+        for a in listed(&none).into_iter().filter(|a| !(lo..hi).contains(a)) {
+            assert_eq!(r.at(a), none.at(a), "{a:#x}:\n{}", r.coverage);
+        }
+    };
+
+    // The sixteen bytes: all listed, none counted, and the word that is read with them.
+    let (whole, options) = declare(moved(WHOLE, at));
+    assert_eq!((whole.code, whole.status.as_str()), (0, "proved"), "{}", whole.out);
+    placed(&whole, "proved");
+    assert_eq!(whole.aside(), [(at, at + 16, UNKNOWN)], "{}", whole.coverage);
+    assert_eq!((whole.proved, whole.total), (none.proved - 4, none.total - 16));
+    lines(&whole, &options, &[16]);
+    beside(&whole, at, at + 16);
+    // However the ranges divide them.
+    for ranges in [SAME_BYTES[0], SAME_BYTES[3]] {
+        let (split, _) = declare(moved(ranges, at));
+        assert_eq!(split.coverage, whole.coverage, "{ranges:?}");
+    }
+    // A part of them: the rest is what it was.
+    let (part, options) = declare(moved(&["--unknown", "0x8108-0x8110"], at));
+    assert_eq!((part.code, part.status.as_str()), (0, "proved"), "{}", part.out);
+    assert_eq!(part.aside(), [(at + 8, at + 16, UNKNOWN)], "{}", part.coverage);
+    assert_eq!((part.proved, part.total), (none.proved, none.total - 8));
+    lines(&part, &options, &[8]);
+    beside(&part, at + 8, at + 16);
+    // `--data` for the same bytes lists those that nothing reads, and the two kinds side by
+    // side are listed each for its reason.
+    let (data, options) = declare(moved(&["--data", "0x8100-0x8110"], at));
+    assert_eq!(data.aside(), [(at, at + 4, DATA), (at + 8, at + 16, DATA)]);
+    assert_eq!((data.proved, data.total), (none.proved, none.total - 12));
+    lines(&data, &options, &[12]);
+    let (kinds, options) = declare(moved(&["--data", "0x8100-0x8108", "--unknown", "0x8108-0x8110"], at));
+    assert_eq!(kinds.aside(), [(at, at + 4, DATA), (at + 8, at + 16, UNKNOWN)]);
+    assert_eq!((kinds.proved, kinds.total), (none.proved, none.total - 12));
+    lines(&kinds, &options, &[4, 8]);
+
+    // Everything that was not proved, declared unknown: the figure is complete, and the
+    // summary and the JSON report say of which bytes it is not a figure.
+    let unproved: Vec<(u32, u32)> = (none.ranges.iter())
+        .filter(|x| x.2 == "unproved")
+        .map(|x| (x.0, x.1))
+        .collect();
+    assert_eq!(unproved, [(at, at + 4), (at + 8, at + 16)], "{}", none.coverage);
+    let options = (unproved.iter())
+        .flat_map(|&(lo, hi)| ["--unknown".to_string(), format!("{lo:#x}-{hi:#x}")])
+        .collect();
+    let (all, options) = declare(options);
+    assert_eq!((all.code, all.status.as_str()), (0, "proved"), "{}", all.out);
+    assert_eq!((all.proved, all.total), (none.proved, none.proved), "{}", all.out);
+    assert_eq!(all.aside(), [(at, at + 4, UNKNOWN), (at + 8, at + 16, UNKNOWN)]);
+    assert_eq!(bytes_in(&all, "set-aside"), none.total - none.proved);
+    lines(&all, &options, &[4, 8]);
+
+    // Instructions of the function: it is not verified, they are listed, and nothing of
+    // the file is proved.
+    let (code_gone, options) = declare(vec!["--unknown".into(), format!("{code:#x}-{:#x}", code + 2)]);
+    assert_eq!((code_gone.code, code_gone.status.as_str()), (0, "unsupported"));
+    placed(&code_gone, "unsupported");
+    assert_eq!(code_gone.aside(), [(code, code + 2, UNKNOWN)], "{}", code_gone.coverage);
+    assert_eq!(code_gone.proved, 0, "{}", code_gone.coverage);
+    lines(&code_gone, &options, &[2]);
+
+    // The file that reads `words[2]`: a difference with the ranges and without them, and
+    // what is declared is listed there too, beside nothing that is proved.
+    let none = wrong(&[]);
+    assert_eq!((none.code, none.status.as_str()), (1, "mismatch"), "{}", none.out);
+    for ranges in [WHOLE, &["--unknown", "0x8108-0x810c"], SAME_BYTES[0]] {
+        let options = moved(ranges, at);
+        let r = wrong(&options);
+        assert_eq!((r.code, r.status.as_str()), (1, "mismatch"), "{ranges:?}: {}", r.out);
+        placed(&r, "mismatch");
+        nothing_is_dropped(&r, &none, &format!("{ranges:?}"));
+        assert_eq!((r.proved, bytes_in(&r, "proved")), (0, 0), "{ranges:?}: {}", r.coverage);
+        let named: u32 = if ranges.len() == 2 && ranges != WHOLE { 4 } else { 16 };
+        assert_eq!(bytes_in(&r, "set-aside"), named, "{ranges:?}: {}", r.coverage);
+        assert_eq!(r.total, none.total - named, "{ranges:?}: {}", r.coverage);
+        assert!(r.aside().iter().all(|x| x.2 == UNKNOWN), "{ranges:?}: {}", r.coverage);
+        assert!(!r.lines("  not counted:").is_empty(), "{ranges:?}: {}", r.out);
+    }
+}
+
+/// A linked ELF file: see [`code_declared_unknown_is_listed`].
+#[test]
+fn code_declared_unknown_is_listed_in_an_elf_file() {
+    let dir = dir("elf");
+    let Some((elf, image)) = build_elf(&dir, READS_WORD_1) else {
+        return;
+    };
+    let reads_word_2 = READS_WORD_1.replace("words[1]", "words[2]");
+    let (other, there) = build_elf(&dir, &reads_word_2).expect("the tools built the first");
+    let (at, code) = (address(&image, "words"), address(&image, "sample"));
+    assert_eq!((address(&there, "words"), address(&there, "sample")), (at, code));
+    let run = |options: &[String]| check_file(&dir, "sample.elf", &elf, READS_WORD_1, options);
+    let wrong = |options: &[String]| check_file(&dir, "sample.elf", &other, READS_WORD_1, options);
+    code_declared_unknown_is_listed(&run, &wrong, at, code, 1);
+}
+
+/// A relocatable object, in both placements: see [`code_declared_unknown_is_listed`].
+#[test]
+fn code_declared_unknown_is_listed_in_a_relocatable_object() {
+    let dir = dir("object-listed");
+    let Some((object, at)) = build_object(&dir, READS_WORD_1) else {
+        return;
+    };
+    let image = cverif::inputs::load(&object, 0, &[], &[], None).expect("an object file");
+    let code = address(&image, "sample");
+    let reads_word_2 = READS_WORD_1.replace("words[1]", "words[2]");
+    let (other, there) = build_object(&dir, &reads_word_2).expect("the compiler built the first");
+    assert_eq!(there, at);
+    let run = |options: &[String]| check_file(&dir, "sample.o", &object, READS_WORD_1, options);
+    let wrong = |options: &[String]| check_file(&dir, "sample.o", &other, READS_WORD_1, options);
+    code_declared_unknown_is_listed(&run, &wrong, at, code, 2);
+}
+
+/// What was never code does not count for being declared unknown: a range over `.rodata`,
+/// over `.data` or over `.bss` of an ELF file changes nothing in its report, which has no
+/// range and no line for it, and of a range that begins in the code section and ends in
+/// `.rodata` the bytes of the code section are listed, and no other.
+#[test]
+fn other_sections_do_not_count_for_being_declared_unknown() {
+    let dir = dir("elf-sections");
+    let Some((elf, image)) = build_elf(&dir, READS_WORD_1) else {
+        return;
+    };
+    let run = |options: &[String]| check_file(&dir, "sample.elf", &elf, READS_WORD_1, options);
+    let none = run(&[]);
+    assert_eq!((none.code, none.status.as_str()), (0, "proved"), "{}", none.out);
+    // (The section of an object: where it is, and whether it is code and writable.)
+    let section = |name: &str| -> (u32, u32, bool, bool) {
+        let at = address(&image, name);
+        let s = image
+            .segment_at(at)
+            .unwrap_or_else(|| panic!("`{name}` is in no section"));
+        (s.addr, s.addr + s.data.len() as u32, s.exec, s.writable)
+    };
+    let (text, rodata) = (section("sample"), section("table"));
+    assert!(text.2 && !text.3 && !rodata.2 && !rodata.3, "{text:x?} {rodata:x?}");
+    assert!(text.1 <= rodata.0, "{text:x?} {rodata:x?}");
+    for name in ["table", "counter", "zeroed"] {
+        let (lo, hi, exec, writable) = section(name);
+        assert!(!exec && writable == (name != "table"), "{name}: {lo:#x}-{hi:#x}");
+        assert!(
+            !listed(&none).iter().any(|a| (lo..hi).contains(a)),
+            "{name}: {}",
+            none.coverage
+        );
+        for options in [
+            vec!["--unknown".to_string(), format!("{lo:#x}-{hi:#x}")],
+            vec!["--unknown".to_string(), format!("{:#x}-{:#x}", lo + 1, hi - 1)],
+        ] {
+            let r = run(&options);
+            assert_eq!((r.code, r.status.as_str()), (0, "proved"), "{options:?}: {}", r.out);
+            assert_eq!(r.coverage, none.coverage, "{options:?}");
+            assert!(r.lines("  not counted:").is_empty(), "{options:?}: {}", r.out);
+            for start in ["binary coverage:", "score:", "verdict:"] {
+                assert_eq!(r.lines(start), none.lines(start), "{options:?}");
+            }
+        }
+    }
+    // From the last word of the code section (the address `sample` loads `words` from, so
+    // that it is not proved any more) into `.rodata`.
+    let options = vec![
+        "--unknown".to_string(),
+        format!("{:#x}-{:#x}", text.1 - 4, rodata.0 + 8),
+    ];
+    let r = run(&options);
+    assert_ne!(r.status, "proved", "{}", r.out);
+    nothing_is_dropped(&r, &none, "across two sections");
+    assert_eq!(r.aside(), [(text.1 - 4, text.1, UNKNOWN)], "{}", r.coverage);
+    assert_eq!((r.proved, r.total), (0, bytes_in(&r, "unproved")), "{}", r.coverage);
+    let size = rodata.0 + 8 - (text.1 - 4);
+    let line = format!(
+        "  not counted: 4 of the {size} bytes at {:#x}-{:#x}, taken to be data: {UNKNOWN}",
+        text.1 - 4,
+        rodata.0 + 8
+    );
+    assert_eq!(r.lines("  not counted:"), [line.as_str()], "{}", r.out);
+}
+
+/// A byte of the code section that is declared unknown counts where it is the initial
+/// value of the object the source defines there, as it does without the declaration and on
+/// a raw image: the file holds what the source says.  In a relocatable object that is so in
+/// both placements (a byte that one of them did not look at would not be proved: each
+/// counts what the other counts).  And not where the file holds another value: the object
+/// with one byte of `words` changed has a difference in its initial values, and the bytes
+/// are listed as declared, none of them proved.
+#[test]
+fn initial_values_in_code_declared_unknown_count_in_both_placements() {
+    let dir = dir("object-defined");
+    let Some((object, at)) = build_object(&dir, READS_WORD_1) else {
+        return;
+    };
+    let source = READS_WORD_1.replace(
+        "extern unsigned words[4];",
+        "unsigned words[4] = {0x11111111, 0x22222222, 0x33333333, 0x44444444};",
+    );
+    let constants = |r: &Run| field(&r.coverage, "constants").map(str::to_string);
+    let run = |object: &[u8], ranges: &[&str]| check_file(&dir, "sample.o", object, &source, &moved(ranges, at));
+    let none = run(&object, &[]);
+    assert_eq!((none.code, none.status.as_str()), (0, "proved"), "{}", none.out);
+    assert_eq!(none.states(at, at + 16), ["proved"], "{}", none.coverage);
+    assert_eq!(constants(&none).as_deref(), Some("12"), "{}", none.coverage);
+    let whole = run(&object, WHOLE);
+    assert_eq!((whole.code, whole.status.as_str()), (0, "proved"), "{}", whole.out);
+    assert_eq!(placements(&whole), ["proved", "proved"], "{:?}", whole.rounds);
+    nothing_is_dropped(&whole, &none, "the initial values");
+    assert_eq!(whole.states(at, at + 16), ["proved"], "{}", whole.coverage);
+    assert_eq!((whole.proved, whole.total), (none.proved, none.total));
+    // (All sixteen as the object's initial value: the word that is read is not counted as
+    // read once it is declared unknown.)
+    assert_eq!(constants(&whole).as_deref(), Some("16"), "{}", whole.coverage);
+    assert!(whole.aside().is_empty() && whole.lines("  not counted:").is_empty());
+    assert!(whole.data.contains("\"compared\": 1, \"issues\": []"), "{}", whole.data);
+
+    // One byte of `words[3]` is another one in the file.
+    let held: Vec<u8> = [0x11111111u32, 0x22222222, 0x33333333, 0x44444444]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let places: Vec<usize> = (0..object.len() - 15)
+        .filter(|&i| object[i..i + 16] == held[..])
+        .collect();
+    assert_eq!(places.len(), 1, "`words` is in the file once");
+    let mut changed = object.clone();
+    changed[places[0] + 13] ^= 0x40;
+    let issue = "words: initial value differs at offset 13:";
+    let none = run(&changed, &[]);
+    assert_eq!(none.code, 1, "{}", none.out);
+    assert!(none.data.contains(issue), "{}", none.data);
+    assert_eq!(none.states(at, at + 16), ["unproved", "proved", "unproved"]);
+    let whole = run(&changed, WHOLE);
+    assert_eq!(whole.code, 1, "{}", whole.out);
+    assert!(whole.data.contains(issue), "{}", whole.data);
+    nothing_is_dropped(&whole, &none, "another value");
+    assert_eq!(whole.aside(), [(at, at + 16, UNKNOWN)], "{}", whole.coverage);
+    assert_eq!((whole.proved, whole.total), (none.proved - 4, none.total - 16));
+    assert_eq!(constants(&whole).as_deref(), Some("0"), "{}", whole.coverage);
 }

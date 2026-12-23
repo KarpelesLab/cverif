@@ -20506,8 +20506,14 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         }
     }
     constants.retain(|a| !bytes.contains(a));
+    // What is looked at: the executable segments, and every loaded byte where the image does
+    // not say what is code.  Also what `Image::set_unknown` took out of an executable segment:
+    // it is code no more, and no less a byte of the image's code that the report owes an
+    // account of (left out here, it left the total without a word: `--unknown` over what was
+    // not proved made the coverage complete).
+    let counted = |s: &&crate::image::Segment| s.exec || image.soft_bounds || image.was_code(s);
     report.bin_constants = (image.segments.iter())
-        .filter(|s| s.exec || image.soft_bounds)
+        .filter(counted)
         .map(|s| {
             constants
                 .iter()
@@ -20524,10 +20530,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     bytes.extend(constants);
     // Why the last byte of the last range is set aside, if it is.
     let mut reason: Option<&str> = None;
-    for seg in image.segments.iter().filter(|s| s.exec || image.soft_bounds) {
+    for seg in image.segments.iter().filter(counted) {
         // Zero-initialised memory is not in the files.  (Bytes of a raw image that are data
-        // whose contents may change are: they count as other bytes of the image do.)
-        if !seg.exec && seg.writable && seg.load_addr.is_none() && seg.name != "raw" {
+        // whose contents may change are, and so is what was code: they count as other bytes
+        // of the image do.)
+        if !seg.exec && seg.writable && seg.load_addr.is_none() && seg.name != "raw" && !image.was_code(seg) {
             continue;
         }
         let in_func = |a: u32| {

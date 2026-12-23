@@ -527,6 +527,17 @@ are listed as *declared*, like those of `--data`. On an object the source
 defines `const` that is a difference: the source says its value is its
 initialiser.
 
+An ELF file and a relocatable object take the option too (for an object the
+addresses are those of cverif's layout, which the JSON report gives). Their
+binary coverage is that of the code sections, and a byte of a code section
+that a range names is code no more: nothing executes it (a function with an
+instruction there is `UNSUPPORTED`), and it is listed as *declared* like the
+others, never dropped from the total unmentioned. It counts only where it is
+the initial value of an object the source defines there; a word of the range
+that a proved path reads is listed with the rest (on a raw image it counts
+as read). Bytes of the other sections (`.rodata`, `.data`, `.bss`) are not
+part of the binary coverage, whether a range names them or not.
+
 What counts is the bytes the ranges name, not how they are divided into
 ranges: ranges may touch or overlap, come in any order, and cover part of an
 object that is unknown anyway. `--unknown 0x8100-0x8106 --unknown 0x8106-0x8110`

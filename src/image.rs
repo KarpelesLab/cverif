@@ -108,6 +108,10 @@ pub struct Image {
     /// made writable, on the other what the segment still holds unchanged (once both sides
     /// are writable the two are one segment again, and the cut is no more).
     pub(crate) cuts: Vec<u32>,
+    /// The bytes [`Image::set_unknown`] took out of executable segments, as ranges that
+    /// neither overlap nor touch: code as the image came, memory that may change since.  A
+    /// report still accounts for them (see [`Image::was_code`]).
+    pub(crate) unknown_code: Vec<(u32, u32)>,
     /// Of a relocatable object: where cverif placed its sections and the relocations it
     /// applied, to place them elsewhere (see [`Image::relaid`]).
     pub(crate) placement: Option<Box<Placement>>,
@@ -1221,6 +1225,9 @@ impl Image {
                     .filter(|&c| (s.addr as u64) < c && c < end)
                     .map(|c| c as u32),
             );
+            if s.exec {
+                self.unknown_code.push((a as u32, b as u32));
+            }
         }
         out.sort_by_key(|s| s.addr);
         self.cuts.sort_unstable();
@@ -1249,15 +1256,17 @@ impl Image {
             }
         }
         self.unknown.push((lo, hi));
-        self.unknown.sort_unstable();
-        let mut union: Vec<(u32, u32)> = Vec::with_capacity(self.unknown.len());
-        for (lo, hi) in std::mem::take(&mut self.unknown) {
-            match union.last_mut() {
-                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
-                _ => union.push((lo, hi)),
+        for ranges in [&mut self.unknown, &mut self.unknown_code] {
+            ranges.sort_unstable();
+            let mut union: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+            for (lo, hi) in std::mem::take(ranges) {
+                match union.last_mut() {
+                    Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                    _ => union.push((lo, hi)),
+                }
             }
+            *ranges = union;
         }
-        self.unknown = union;
         // (Relocations name their segment by its index: find it again from the place.)
         for r in &mut self.undef_relocs.0 {
             if let Some(i) =
@@ -1268,6 +1277,16 @@ impl Image {
             }
         }
         true
+    }
+
+    /// Whether `seg` is bytes that [`Image::set_unknown`] took out of an executable segment:
+    /// what the image describes as code, and someone declared to be memory that may change.
+    /// They are not code any more and nothing executes them, but they are no less bytes of
+    /// the image's code sections: a report counts or lists them as it does on an image that
+    /// does not say what is code, where every loaded byte is looked at.
+    pub(crate) fn was_code(&self, seg: &Segment) -> bool {
+        let end = seg.addr as u64 + seg.data.len() as u64;
+        !seg.exec && (self.unknown_code.iter()).any(|&(lo, hi)| lo <= seg.addr && end <= hi as u64)
     }
 }
 
@@ -1532,6 +1551,8 @@ impl Image {
         img.unknown = self.unknown.iter().map(|&r| span(r)).collect();
         img.cuts = self.cuts.iter().map(|&c| moved.there(c)).collect();
         img.cuts.sort_unstable();
+        // (Each within one section, as no two sections of an object touch: it moves whole.)
+        img.unknown_code = self.unknown_code.iter().map(|&r| span(r)).collect();
         img.set_aside = (self.set_aside.iter())
             .map(|(a, b, w)| {
                 let (a, b) = span((*a, *b));
