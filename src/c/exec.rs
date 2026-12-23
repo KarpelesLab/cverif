@@ -189,6 +189,14 @@ pub struct CEnv<'a> {
     /// and removed), by id: an address of their own in `GHOST_FUNCS`, so that a constant table
     /// pointing to them has contents and a call through it runs their source.
     pub ghost_funcs: HashMap<u32, u32>,
+    /// The functions and objects with external linkage that are undefined weak symbols of
+    /// a relocatable object which this image has as a link that defines none of them leaves
+    /// them (`Image::weak_null`, see `Image::weak_cases`), by id: their address is zero, a
+    /// null pointer, in the source as in the machine code's relocations.  Calling such a
+    /// function is undefined (`CExec::call_inner`); an access to such an object, which is
+    /// undefined too, is run as an access at that address, as the machine code makes it.
+    pub(crate) null_funcs: std::collections::BTreeSet<u32>,
+    pub(crate) null_globals: std::collections::BTreeSet<u32>,
     /// Which type-based aliasing rules the source is held to.
     pub aliasing: Aliasing,
     /// What `verify::code_keeps` found for the routines of the image, by (address, level of
@@ -367,6 +375,8 @@ impl CEnv<'_> {
             holders,
             ranges,
             ghost_funcs,
+            null_funcs,
+            null_globals,
             aliasing,
             keeps: _,
             dividers: _,
@@ -415,7 +425,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{:?};{ranges:?};{:?};{aliasing:?}",
+            "{:?};{ranges:?};{:?};{aliasing:?};{null_funcs:?};{null_globals:?}",
             sorted(holders),
             sorted(ghost_funcs)
         )
@@ -3010,6 +3020,14 @@ impl<'a> CEnv<'a> {
             frozen: Vec::new(),
             ambiguous: binding.ambiguous,
             ghost_funcs,
+            null_funcs: (prog.funcs.iter().enumerate())
+                .filter(|(_, f)| !f.is_static && image.weak_null.iter().any(|n| **n == *f.name))
+                .map(|(i, _)| i as u32)
+                .collect(),
+            null_globals: (prog.globals.iter().enumerate())
+                .filter(|(_, g)| !g.is_static && image.weak_null.iter().any(|n| **n == *g.name))
+                .map(|(i, _)| i as u32)
+                .collect(),
             copies: HashMap::new(),
             one_name: HashMap::new(),
             several: Vec::new(),
@@ -3306,6 +3324,8 @@ impl<'a> CEnv<'a> {
                     let lit = &self.prog.strings[*s as usize];
                     self.holds_literal(image, w, lit)
                 }
+                SymRef::Global(i) if self.null_globals.contains(i) => w == 0,
+                SymRef::Func(i) if self.null_funcs.contains(i) => w == 0,
                 SymRef::Global(i) => self.global_addr[*i as usize] == Some(w),
                 SymRef::Func(i) => self.func_addr[*i as usize].map(|a| a | 1) == Some(w),
                 // (Somewhere in code: which place is not known, see `SymRef::Label`.)
@@ -3372,6 +3392,9 @@ impl<'a> CEnv<'a> {
                     labels.push((*off, *f, l.clone()));
                     continue;
                 }
+                // (An undefined weak symbol the link leaves undefined: `null_funcs`.)
+                SymRef::Global(i) if self.null_globals.contains(i) => 0,
+                SymRef::Func(i) if self.null_funcs.contains(i) => 0,
                 SymRef::Global(i) => self.global_addr[*i as usize]?,
                 SymRef::Func(i) if skip_func(*off, *i, *add) => {
                     bytes.get(*off as usize..*off as usize + 4)?;
@@ -8911,6 +8934,10 @@ impl<'a> CExec<'a> {
     // ----- addresses --------------------------------------------------------
 
     fn global_addr(&mut self, ctx: &mut Ctx, g: u32) -> T {
+        // (An undefined weak symbol the link leaves undefined: `CEnv::null_funcs`.)
+        if self.env.null_globals.contains(&g) {
+            return ctx.tm.konst(32, 0);
+        }
         let a = self.global_place(ctx, g);
         if self.env.global_addr[g as usize].is_none() {
             let gl = &self.prog().globals[g as usize];
@@ -8973,6 +9000,10 @@ impl<'a> CExec<'a> {
     }
 
     fn func_addr(&mut self, ctx: &mut Ctx, f: u32) -> T {
+        // (An undefined weak symbol the link leaves undefined: `CEnv::null_funcs`.)
+        if self.env.null_funcs.contains(&f) {
+            return ctx.tm.konst(32, 0);
+        }
         match self.env.func_addr[f as usize].or_else(|| self.env.ghost_funcs.get(&f).copied()) {
             Some(a) => ctx.tm.konst(32, (a | 1) as u64),
             None => {
@@ -9159,6 +9190,10 @@ impl<'a> CExec<'a> {
                     ));
                 }
                 let base = self.global_addr(ctx, *g);
+                if self.env.null_globals.contains(g) {
+                    // (No object is there: nothing is said of what other pointers reach.)
+                    return Ok((base, None));
+                }
                 if !self.touched.contains(g) && self.touched.len() < 32 && ctx.region(base).is_none() {
                     self.touched.push(*g);
                     for i in 0..self.claims.len() {
@@ -11347,6 +11382,15 @@ impl<'a> CExec<'a> {
         };
         if let Some(why) = &p.funcs[fid as usize].return_conflict {
             return Err(Stop::Unsupported(why.clone()));
+        }
+        // A function the link leaves undefined has a null address (`CEnv::null_funcs`):
+        // calling it is undefined (C11 6.3.2.3p3: a null pointer points to no function),
+        // once the arguments are evaluated (what they do comes before the call, and stands).
+        if self.env.null_funcs.contains(&fid) {
+            for a in args {
+                self.eval(ctx, a)?;
+            }
+            return Err(Stop::Undefined);
         }
         let fid = (self.env.alias_of.get(fid as usize).copied().flatten()).unwrap_or(fid);
         let f = &p.funcs[fid as usize];

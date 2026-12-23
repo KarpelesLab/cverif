@@ -153,10 +153,17 @@ types, calling conventions, overflow assumptions and source constructs.
   an object or function the image does
   not hold is reported `UNSUPPORTED` (`uses g, which could not be located in
   the binary`). The address of a weak symbol may be null and keeps its test.
-  In an object file, though, an undefined weak symbol is given a place like
-  any other undefined symbol, so the code is verified for the symbol being
-  defined only; in a linked image that leaves it undefined, a function that
-  tests its address is `UNSUPPORTED` (the symbol could not be located).
+  An object file does not say whether the link defines the weak symbols it
+  refers to, so it is verified once for each way the link may leave them: two
+  for each symbol (see
+  [Relocatable objects](how-it-works.md#relocatable-objects-undefined-weak-symbols)).
+  One that refers to more than four such symbols is not proved, any function
+  of it (`INCONCLUSIVE`, `relocatable object: it refers to 5 undefined weak
+  symbols ...`), nor is one with a relocation against such a symbol that is
+  neither absolute nor a branch (one relative to the place or to the static
+  base): verify the linked image instead. There, in a linked image that
+  leaves such a symbol undefined, a function that tests its address is
+  `UNSUPPORTED` (the symbol could not be located).
 - **Loops made library calls.** Only the `strlen` and `memset` loop shapes of
   [Loops the compiler makes library calls of](how-it-works.md#loops-the-compiler-makes-library-calls-of)
   are matched with a call the binary makes; a copy loop made `memcpy` or `memmove`, a loop

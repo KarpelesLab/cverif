@@ -19595,7 +19595,26 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
 /// a value the object holds as a constant where the source has an address that only one of
 /// the placements happens to give is found out by the other.  Each result is the worse of
 /// the two, and what each counts as proved (source points, code bytes) is what both prove.
+///
+/// And a relocatable object that refers to undefined weak symbols is verified once more for
+/// each way a link may leave some of them undefined, at address zero (see
+/// `Image::weak_cases`): the object as loaded has them all defined somewhere, and what its
+/// code does for a null address would never be compared.  Each result is the worst of them.
 pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
+    let report = verify_placements(prog, image, opts, preset);
+    let cases = match image.weak_cases() {
+        Ok(cases) => cases,
+        Err(e) => return unplaced(report, &e),
+    };
+    cases.iter().fold(report, |report, case| {
+        let other = verify_placements(prog, case, opts, preset);
+        weak_case(report, other, image, &case.weak_null)
+    })
+}
+
+/// [`verify_with`] for one way the link resolves the object's undefined weak symbols: in
+/// the two placements of its sections.
+fn verify_placements(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
     let first = verify_placed(prog, image, opts, preset);
     let Some(second) = image.relaid() else {
         return first;
@@ -19609,7 +19628,70 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         globals: preset.globals.iter().map(|&(g, a)| (g, moved.there(a))).collect(),
     };
     let second = verify_placed(prog, &other, opts, &preset);
-    both_placements(first, second, &moved, image)
+    both_placements(first, second, &moved, image, ELSEWHERE)
+}
+
+/// What says of a result that it is the one of the object's second placement.
+const ELSEWHERE: &str = "with the sections of the object placed elsewhere";
+
+/// The results of a relocatable object as one link has it (`first`) and as a link that
+/// leaves the undefined weak symbols `left` undefined has it (`other`, see
+/// `Image::weak_cases`), as one: each function's status is the worse of its two, as for the
+/// two placements of the sections.  The two take different paths of the same code (where it
+/// tests the symbol's address), and a function proved in one has every path that link can
+/// take proved: so a source point or a code byte of a function proved in both is proved
+/// where either proves it (it is on no path of the other); of any other function, where
+/// both do.
+fn weak_case(first: Report, other: Report, image: &Image, left: &[String]) -> Report {
+    let (points, bytes) = (first.src_points.clone(), first.bin_ranges.clone());
+    let (their_points, their_bytes) = (other.src_points.clone(), other.bin_ranges.clone());
+    let how = format!("where the link leaves `{}` undefined", left.join("`, `"));
+    let mut r = both_placements(first, other, &crate::image::Moved::default(), image, &how);
+    let good = |f: &FuncReport| f.status == Status::Proved;
+    let sound: HashSet<&str> = (r.funcs.iter())
+        .map(|f| f.name.as_str())
+        .filter(|n| r.funcs.iter().filter(|f| f.name == *n).all(good))
+        .collect();
+    if points.len() == their_points.len() && points.len() == r.src_points.len() {
+        for (p, (a, b)) in r.src_points.iter_mut().zip(points.iter().zip(&their_points)) {
+            p.proved |= (a.proved || b.proved) && sound.contains(p.func.as_str());
+        }
+    }
+    let spans: Vec<(u32, u32, bool)> = (r.funcs.iter())
+        .map(|f| (f.addr & !1, (f.addr & !1) + f.size, good(f)))
+        .collect();
+    let within = |a: u32| {
+        let mut over = spans.iter().filter(|s| s.0 <= a && a < s.1).peekable();
+        over.peek().is_some() && over.all(|s| s.2)
+    };
+    let proved_in = |ranges: &[BinRange], a: u32| {
+        let i = ranges.partition_point(|r| r.end <= a);
+        (ranges.get(i)).is_some_and(|r| r.start <= a && r.state == ByteState::Proved)
+    };
+    let mut ranges: Vec<BinRange> = Vec::with_capacity(r.bin_ranges.len());
+    for x in &r.bin_ranges {
+        for a in x.start..x.end {
+            let either = proved_in(&bytes, a) || proved_in(&their_bytes, a);
+            let state = match x.state {
+                ByteState::Unproved if either && within(a) => ByteState::Proved,
+                state => state,
+            };
+            // (The ranges end where those of `both_placements` do: one set aside where it
+            // did, any other where the image does not describe its two sides alike.)
+            let cut = a == x.start && (state == ByteState::SetAside || !image.runs_on(a));
+            match ranges.last_mut() {
+                Some(l) if l.end == a && l.state == state && !cut => l.end += 1,
+                _ => ranges.push(BinRange {
+                    start: a,
+                    end: a + 1,
+                    state,
+                }),
+            }
+        }
+    }
+    r.bin_ranges = ranges;
+    recount(&mut r);
+    r
 }
 
 /// How bad a status is, for the worse of two.
@@ -19647,8 +19729,8 @@ fn unplaced(mut r: Report, why: &str) -> Report {
 /// The results of the two placements of a relocatable object (`second` with the addresses
 /// of the second placement, which `moved` relates to the first, the placement of `image`),
 /// as one: each function's status is the worse of its two, and a source point or a code
-/// byte is proved where both prove it.
-fn both_placements(mut first: Report, second: Report, moved: &crate::image::Moved, image: &Image) -> Report {
+/// byte is proved where both prove it.  `how` says of a result that it is the second's.
+fn both_placements(mut first: Report, second: Report, moved: &crate::image::Moved, image: &Image, how: &str) -> Report {
     let key = |name: &str, addr: u32, back: bool| {
         let a = if back { moved.back(addr) } else { addr };
         let base = name.strip_suffix(&format!(" @ {addr:#x}")).map(|b| copy_name(b, a));
@@ -19675,7 +19757,7 @@ fn both_placements(mut first: Report, second: Report, moved: &crate::image::Move
                 Some(Some(_)) => {}
                 _ if rank(mine) < 2 => {
                     mine.claim = "inconclusive";
-                    mine.note = "constant time not checked with the sections of the object placed elsewhere".into();
+                    mine.note = format!("constant time not checked {how}");
                 }
                 _ => {}
             }
@@ -19702,13 +19784,12 @@ fn both_placements(mut first: Report, second: Report, moved: &crate::image::Move
                     f.status = o.status.clone();
                     f.detail = o.detail.clone();
                     f.note = Some(match &o.note {
-                        Some(n) => format!("{n}; with the sections of the object placed elsewhere"),
-                        None => "with the sections of the object placed elsewhere".to_string(),
+                        Some(n) => format!("{n}; {how}"),
+                        None => how.to_string(),
                     });
                 }
                 None => {
-                    f.status =
-                        Status::Inconclusive("not verified with the sections of the object placed elsewhere".into());
+                    f.status = Status::Inconclusive(format!("not verified {how}"));
                     f.detail = None;
                 }
             }

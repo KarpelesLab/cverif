@@ -131,8 +131,9 @@ making such a check). Threads of other names verify nothing the log has lines fo
 (A run whose own allocation fails does not stop there: it gives one function up,
 `BOUNDED` with `out of memory`, and writes its report. If it cannot go on all the same,
 it names the functions it was verifying on the standard error before it ends.) The lines come in the order the functions start and end, which depends on the
-threads; a run that verifies more than once (a relocatable object, in its two placements;
-`--discover`, in its rounds) has a round of lines, ending in `end`, for each. A `done` line
+threads; a run that verifies more than once (a relocatable object, in its two placements,
+and in each way a link may leave its undefined weak symbols; `--discover`, in its rounds)
+has a round of lines, ending in `end`, for each. A `done` line
 is the function's result as its own verification gave it: what the run does once every
 function is done (the other readings of the source, the library's contracts, an internal
 function verified again as its callers call it) may still change it. The final report

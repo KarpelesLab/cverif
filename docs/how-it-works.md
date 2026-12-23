@@ -2889,6 +2889,42 @@ What two placements cannot tell apart is code that tests where it was placed
 source does only in these two placements. A linked image has its addresses
 fixed and is verified once.
 
+## Relocatable objects: undefined weak symbols
+
+An object refers to a symbol it declares weak and does not define
+(`extern void hook(void) __attribute__((weak));`) through relocations, like any
+other undefined symbol, and its symbol table says that the reference is weak
+(`STB_WEAK`). The link need not find a definition for it: where nothing defines
+the symbol, its address is zero, and code tests that (`if (hook) hook();`).
+The object does not say which it will be. cverif gives every undefined symbol
+a slot of its own, at an address that is not zero, which is the object as a
+link that defines the symbol has it: what the code does for a null address
+would never run, and a binary that differs from the source there would be
+proved.
+
+So an object that refers to undefined weak symbols is verified once more for
+each way a link may leave some of them undefined, in both placements of its
+sections: with one such symbol twice, with two of them four times, and so on up
+to four symbols. Where the symbol is left undefined, an absolute relocation
+against it (`R_ARM_ABS32`, `R_ARM_TARGET1`, `R_ARM_THM_MOVW_ABS_NC`,
+`R_ARM_THM_MOVT_ABS`) is applied for the address zero, as GNU ld and lld do,
+and the source's address of the function or object is a null pointer: the
+source takes the path its test of the address gives. A branch to such a symbol
+is the linker's choice (GNU ld makes the `bl` a `nop.w`, lld a `bl` to the next
+instruction, which changes `lr`), so it is left a call of the function: the
+machine code may only reach it where the source calls the function too, which
+is undefined behaviour with a null address, and then it does not matter what
+the linker made of the instruction. Each function's result is the worst of
+them all, and says which one it comes from ("where the link leaves `hook`
+undefined"); a source point or a code byte counts as proved where one of them
+proves it and the function is proved in all, since each takes its own path
+through the same code.
+
+An object that refers to more than four undefined weak symbols, or has a
+relocation against one that is neither absolute nor a branch, is not verified
+for every link: none of its functions is proved, and the reason says so. The
+linked image has every address fixed.
+
 ## Linker stubs
 
 Where a call instruction cannot reach its target the linker puts a stub in between

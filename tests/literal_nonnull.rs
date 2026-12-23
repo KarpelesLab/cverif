@@ -367,6 +367,184 @@ fn a_cached_result_is_not_reused_for_weak_declarations() {
     let _ = std::fs::remove_dir_all(&cache);
 }
 
+/// An object file says which of the symbols it refers to are weak, not whether the link
+/// defines them: where nothing does, their address is zero.  The object's code is compared
+/// with the source for each way the link may leave them (`weak_object.c`: four symbols,
+/// tested, called, read, two in one function, used without a test, kept as a value and in
+/// the initial contents of objects).  A binary that differs from the source where a symbol is left undefined
+/// (it returns 78 for 77: mutants 1, 3, 5, 7, 9, 14, 16) was proved, because the loader gave
+/// every undefined symbol an address that is not zero; one that differs where the symbol
+/// is defined is rejected as before, and so is one that differs only where the link
+/// defines one symbol and not another (12, 13).  Mutant 20 has other addresses in a
+/// constant table: a difference in the object's initial contents.
+#[test]
+fn an_object_file_is_verified_with_its_weak_symbols_left_undefined() {
+    const MUTANTS: &[(u32, &str)] = &[
+        (1, "weak_obj"),
+        (2, "weak_obj"),
+        (3, "weak_fn"),
+        (4, "weak_fn"),
+        (5, "weak_fn_reversed"),
+        (6, "weak_fn_reversed"),
+        (7, "pragma_obj"),
+        (8, "pragma_obj"),
+        (9, "pragma_fn"),
+        (10, "pragma_fn"),
+        (11, "two_symbols"),
+        (12, "two_symbols"),
+        (13, "two_symbols"),
+        (14, "two_symbols"),
+        (15, "address"),
+        (16, "kept"),
+        (17, "kept"),
+        (18, "untested_call"),
+        (19, "untested_read"),
+    ];
+    let src = corpus("weak_object.c");
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        for &flags in cc.levels {
+            let r = check(&build(cc, &src, flags), &src, &[]);
+            assert_eq!(r.funcs.len(), 10);
+            assert!(r.data_issues.is_empty(), "{} {flags:?}: {:?}", cc.name, r.data_issues);
+            for f in &r.funcs {
+                assert_eq!(
+                    f.status,
+                    Status::Proved,
+                    "{} {flags:?}: {}\n{}",
+                    cc.name,
+                    f.name,
+                    describe(&r)
+                );
+            }
+            // (Every path of each function is one some link takes: all of the code is proved.)
+            assert_eq!(r.bin.0, r.bin.1, "{} {flags:?}: {:?}\n{}", cc.name, r.bin, describe(&r));
+            // (The mutants at one level: each is verified sixteen times in two placements.)
+            if flags != cc.levels[0] {
+                continue;
+            }
+            for &(n, victim) in MUTANTS {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[flags, &[&d]].concat()), &src, &[]);
+                assert!(
+                    matches!(status(&r, victim), Status::Mismatch(_)),
+                    "{} {flags:?} mutant {n}: {victim}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+                for f in r.funcs.iter().filter(|f| f.name != victim) {
+                    assert_eq!(
+                        f.status,
+                        Status::Proved,
+                        "{} {flags:?} mutant {n}: {}\n{}",
+                        cc.name,
+                        f.name,
+                        describe(&r)
+                    );
+                }
+            }
+            let r = check(&build(cc, &src, &[flags, &["-DMUTANT=20"]].concat()), &src, &[]);
+            assert!(
+                r.data_issues.iter().any(|d| d.contains("kept_table")),
+                "{} {flags:?} mutant 20: {:?}\n{}",
+                cc.name,
+                r.data_issues,
+                describe(&r)
+            );
+        }
+    }
+}
+
+/// A call of a weak function is left a call where the link leaves the function undefined
+/// (what the linker makes of the instruction is its own choice): machine code that makes it
+/// where the source does not (`weak_call.c` built with `-DDROPPED`, which calls without
+/// testing the address) differs from the source there.  Its bytes are the same for both
+/// links, so only what the source says tells them apart, and which symbols the link leaves
+/// undefined is part of what a cached result rests on: with the proof cache cold or warm,
+/// the result for one link is not given for the other.
+#[test]
+fn a_call_the_source_does_not_make_where_the_link_leaves_the_function_undefined() {
+    let src = corpus("weak_call.c");
+    let srcs = [src.clone()];
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        let (good, bad) = (scratch("cache"), scratch("cache"));
+        let image = build(cc, &src, cc.levels[0]);
+        let dropped = build(cc, &src, &[cc.levels[0], &["-DDROPPED"]].concat());
+        for round in 0..2 {
+            let r = check_cached(&image, &srcs, &[], Some(&good));
+            assert!(
+                r.funcs.len() == 1 && r.funcs[0].status == Status::Proved && r.funcs[0].cached == (round == 1),
+                "{} round {round}\n{}",
+                cc.name,
+                describe(&r)
+            );
+            let r = check_cached(&dropped, &srcs, &[], Some(&bad));
+            assert!(
+                matches!(status(&r, "call"), Status::Mismatch(_)),
+                "{} round {round}\n{}",
+                cc.name,
+                describe(&r)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&good);
+        let _ = std::fs::remove_dir_all(&bad);
+    }
+}
+
+/// The cases are two for each symbol: an object file that refers to more undefined weak
+/// symbols than it is verified for is not proved, any function of it, and says why.
+#[test]
+fn an_object_file_with_many_undefined_weak_symbols_is_not_proved() {
+    let src = corpus("weak_many.c");
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        let r = check(&build(cc, &src, cc.levels[0]), &src, &[]);
+        assert_eq!(r.funcs.len(), 3);
+        for f in &r.funcs {
+            assert!(
+                matches!(&f.status, Status::Inconclusive(why) if why.contains("undefined weak symbols")),
+                "{}: {}\n{}",
+                cc.name,
+                f.name,
+                describe(&r)
+            );
+        }
+        assert_eq!(r.bin.0, 0, "{}: {:?}", cc.name, r.bin);
+    }
+}
+
+/// So is an object with a relocation against an undefined weak symbol that is neither
+/// absolute nor a branch: what the link makes of it where it leaves the symbol undefined
+/// is not modelled.
+#[test]
+fn an_object_file_with_a_relative_weak_reference_is_not_proved() {
+    let cc = &GCC;
+    if !have(cc) {
+        eprintln!("skipping {}: not available", cc.name);
+        return;
+    }
+    let image = build(cc, &corpus("weak_relative.S"), cc.levels[0]);
+    let r = check(&image, &corpus("weak_relative.c"), &[]);
+    assert_eq!(r.funcs.len(), 1);
+    assert!(
+        matches!(&r.funcs[0].status, Status::Inconclusive(why)
+            if why.contains("relocation of type 3 against the undefined weak symbol `elsewhere`")),
+        "{}",
+        describe(&r)
+    );
+    assert_eq!(r.bin.0, 0, "{:?}", r.bin);
+}
+
 /// A function with internal linkage is verified for what its callers pass, and the address
 /// of an object is not null (`for p != 0 (an object's address)`); that of a weak symbol may
 /// be, so a callee that one caller gives such an address is verified for a null pointer

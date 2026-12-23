@@ -120,6 +120,15 @@ pub struct Image {
     /// Of a relocatable object: where cverif placed its sections and the relocations it
     /// applied, to place them elsewhere (see [`Image::relaid`]).
     pub(crate) placement: Option<Box<Placement>>,
+    /// Of a relocatable object: the symbols it refers to without defining them that its
+    /// symbol table binds weakly (`STB_WEAK`), in the order of its relocations.  The link
+    /// gives such a symbol the address of a definition or, where nothing defines it, zero
+    /// (see [`Image::weak_cases`]).
+    pub(crate) weak_undefined: Vec<String>,
+    /// Those of `weak_undefined` that this image has as a link that finds no definition
+    /// leaves them, at address zero (see [`Image::weak_cases`]); the others have the slot
+    /// of an undefined symbol, as a link that defines them has them somewhere.
+    pub(crate) weak_null: Vec<String>,
 }
 
 /// Relocations against undefined symbols (opaque).
@@ -718,6 +727,14 @@ impl Image {
                     let rs = &raw_syms[symi];
                     let is_func = rs.info & 0xf == 2 || (rs.shndx == 0 && rs.info & 0xf == 0);
                     let _ = rs.value;
+                    // (An undefined symbol bound `STB_WEAK`: see `Image::weak_cases`.)
+                    let weak = (rs.shndx == 0 && symi != 0 && rs.info >> 4 == 2).then(|| {
+                        let known = img.weak_undefined.iter().position(|n| *n == rs.name);
+                        known.unwrap_or_else(|| {
+                            img.weak_undefined.push(rs.name.clone());
+                            img.weak_undefined.len() - 1
+                        })
+                    });
                     let p = target.addr + off;
                     let o = off as usize;
                     let data = &img.segments[seg].data;
@@ -753,6 +770,7 @@ impl Image {
                         is_func,
                         orig,
                         width: width as u8,
+                        weak,
                     });
                 }
             }
@@ -1502,6 +1520,8 @@ pub(crate) struct Reloc {
     /// The bytes of the place before it was applied.
     orig: [u8; 4],
     width: u8,
+    /// It is against an undefined weak symbol: which of `Image::weak_undefined`.
+    weak: Option<usize>,
 }
 
 /// How cverif placed the sections of a relocatable object, and the relocations it applied.
@@ -1646,6 +1666,8 @@ impl Image {
             if o + r.width as usize > s.data.len() {
                 return None;
             }
+            // (The address zero of a weak symbol the link leaves undefined, see
+            // `weak_cases`, is no place of the object and does not move: `Moved::there`.)
             place_reloc(&mut s.data, o, r.rty, mv(r.sv), r.is_func, p).ok()?;
         }
         for s in &mut img.symbols {
@@ -1703,7 +1725,123 @@ impl Image {
         img.finish();
         Some((img, moved))
     }
+
+    /// The same relocatable object as the other links may have it: one image for each way
+    /// of leaving some of its undefined weak symbols undefined.  None for a linked image,
+    /// for an object that refers to no such symbol, and for one of these images itself.
+    ///
+    /// Why this is needed: an object refers to a symbol it binds weakly and does not define
+    /// (`extern int x __attribute__((weak));`) through relocations, like any other
+    /// undefined symbol, but the link need not find a definition.  Where nothing defines
+    /// the symbol its address is zero, and the code tests it (`if (&x)`, `if (hook)
+    /// hook();`).  The loader gives every undefined symbol a slot, at an address that is
+    /// not zero: that is the object as a link that defines the symbol has it, and what the
+    /// code does for the address zero is never run.  The symbol table says which undefined
+    /// symbols are weak; which of them the link defines, nothing says.  So the object is
+    /// verified for each choice (`verify::verify_with`): as loaded, with all of them
+    /// defined, and as each image returned here has it, with some of them at address zero
+    /// (`weak_null`).  A result is as good as the worst of them.
+    ///
+    /// What a link does with a relocation against a symbol it leaves undefined (measured,
+    /// GNU ld 2.47 and lld 20; ELF for the Arm Architecture, "weak references"):
+    ///
+    /// * an absolute one (`R_ARM_ABS32`, `R_ARM_TARGET1`, `R_ARM_THM_MOVW_ABS_NC`,
+    ///   `R_ARM_THM_MOVT_ABS`) is applied for the address zero, with no Thumb bit: so here;
+    /// * a branch (`R_ARM_THM_CALL`, `R_ARM_THM_JUMP24` and the shorter ones) is the
+    ///   linker's choice: GNU ld makes the instruction a `nop.w`, lld a branch to the next
+    ///   instruction, which for a `bl` changes `lr`.  It is left as the loader applied it,
+    ///   a branch to the symbol's slot, which is a call of that name: no source makes one
+    ///   where the function's address is null (`CEnv::null_funcs`: the call is undefined
+    ///   there), so machine code that runs the branch where the source's behaviour is
+    ///   defined differs from it, whatever the linker made of the instruction;
+    /// * any other (relative to the place or to the static base) is not modelled: an
+    ///   error, and the object is not proved.
+    ///
+    /// The cases are two for each symbol, so an object that refers to more than
+    /// [`MAX_WEAK_UNDEFINED`] of them is not verified for all: an error too.
+    pub(crate) fn weak_cases(&self) -> Result<Vec<Image>, String> {
+        let Some(pl) = self.placement.as_ref().filter(|p| p.second.is_none()) else {
+            return Ok(Vec::new());
+        };
+        let n = self.weak_undefined.len();
+        if n == 0 || !self.weak_null.is_empty() {
+            return Ok(Vec::new());
+        }
+        if n > MAX_WEAK_UNDEFINED {
+            let some = self.weak_undefined[..MAX_WEAK_UNDEFINED].join("`, `");
+            return Err(format!(
+                "it refers to {n} undefined weak symbols (`{some}`...), each of which the link may leave at \
+                 address zero: verified for at most {MAX_WEAK_UNDEFINED}"
+            ));
+        }
+        (1..1usize << n)
+            .map(|mask| self.weak_left_undefined(pl, mask))
+            .collect()
+    }
+
+    /// The object with the undefined weak symbols of `mask` (bit `i`: `weak_undefined[i]`)
+    /// at address zero: see `weak_cases`.
+    fn weak_left_undefined(&self, pl: &Placement, mask: usize) -> Result<Image, String> {
+        let left = |r: &Reloc| r.weak.filter(|w| mask >> w & 1 == 1);
+        let absolute = |rty: u32| matches!(rty, 2 | 38 | 47 | 48);
+        let mut img = self.clone();
+        let mut relocs = pl.relocs.clone();
+        for k in 0..relocs.len() {
+            let r = relocs[k].clone();
+            let Some(w) = left(&r) else { continue };
+            let name = &self.weak_undefined[w];
+            match r.rty {
+                // (Nothing to apply; and the branches, left as they are.)
+                0 | 40 | 10 | 30 | 51 | 102 | 103 => continue,
+                rty if absolute(rty) => {}
+                other => {
+                    return Err(format!(
+                        "a relocation of type {other} against the undefined weak symbol `{name}` is not modelled \
+                         where the link leaves the symbol undefined"
+                    ));
+                }
+            }
+            // The bytes of the place as the file has them, and the relocation again for the
+            // address zero.  (No other relocation shares them: each is applied to the bytes
+            // of the file.)
+            let (from, to) = (r.p as u64, r.p as u64 + r.width as u64);
+            let shared =
+                |o: &Reloc| (o.p as u64) < to && from < o.p as u64 + o.width as u64 && !matches!(o.rty, 0 | 40);
+            if relocs.iter().enumerate().any(|(j, o)| j != k && shared(o)) {
+                return Err(format!(
+                    "two relocations share the place of one against the undefined weak symbol `{name}`"
+                ));
+            }
+            let lost = || format!("a relocation against the undefined weak symbol `{name}` is outside its section");
+            let i = (img.segments.iter())
+                .position(|s| r.p >= s.addr && ((r.p - s.addr) as usize) < s.data.len())
+                .ok_or_else(lost)?;
+            let s = &mut img.segments[i];
+            let o = (r.p - s.addr) as usize;
+            (s.data.get_mut(o..o + r.width as usize).ok_or_else(lost)?).copy_from_slice(&r.orig[..r.width as usize]);
+            place_reloc(&mut s.data, o, r.rty, 0, false, r.p)?;
+            (relocs[k].sv, relocs[k].is_func) = (0, false);
+        }
+        img.weak_null = (self.weak_undefined.iter().enumerate())
+            .filter(|(w, _)| mask >> w & 1 == 1)
+            .map(|(_, n)| n.clone())
+            .collect();
+        // (No place of such a symbol is left for `with_extern_objects` to give an object's
+        // address to: the object is nowhere.)
+        let null = &img.weak_null;
+        img.undef_relocs
+            .0
+            .retain(|u| !(absolute(u.rty) && null.contains(&u.name)));
+        if let Some(p) = &mut img.placement {
+            p.relocs = relocs;
+        }
+        Ok(img)
+    }
 }
+
+/// The most undefined weak symbols a relocatable object may refer to and still be verified
+/// for every way a link may leave them undefined (`Image::weak_cases`: two for each).
+const MAX_WEAK_UNDEFINED: usize = 4;
 
 fn apply_reloc(d: &mut [u8], o: usize, rty: u32, s: u32, t: u32, p: u32) -> Result<(), String> {
     let rd16 = |d: &[u8], o: usize| u16::from_le_bytes([d[o], d[o + 1]]) as u32;
