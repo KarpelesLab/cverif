@@ -13024,7 +13024,8 @@ impl<'a> CExec<'a> {
     ///   variable or a member followed by another, not a trailing member that may be used as
     ///   a flexible one).  And greater than `i` exactly when the first `i + 1` characters are
     ///   not null, for the characters that follow ones the path shows not to be
-    ///   (`strlen_lead`).
+    ///   (`strlen_lead`).  And the length an earlier call found plus that of what the path
+    ///   appended since (`strlen_grown`).
     /// * `strnlen(s, n)` is `strlen(s)` but at most `n` (POSIX), so at most `n`, and zero
     ///   exactly when `n` is zero or `s[0]` is null.  And greater than `i` exactly when `i`
     ///   is below `n` and the first `i + 1` characters are not null, likewise (`strlen_lead`).
@@ -13065,7 +13066,9 @@ impl<'a> CExec<'a> {
                     f = ctx.tm.and(f, le);
                 }
                 let lead = self.strlen_lead(ctx, vals[0], b, r, extent, None);
-                Some(ctx.tm.and(f, lead))
+                let f = ctx.tm.and(f, lead);
+                let grown = self.strlen_grown(ctx, vals[0], r);
+                Some(ctx.tm.and(f, grown))
             }
             ("strnlen", 2) => {
                 let le = ctx.tm.ule(r, vals[1]);
@@ -13110,6 +13113,130 @@ impl<'a> CExec<'a> {
             Some(f) => ctx.assume(f),
             None => Ok(()),
         }
+    }
+
+    /// What a call of `strlen(s)` returning `r` says where an earlier call of `strlen(s)`
+    /// returned `n` and the path has only appended to the string since: GCC returns `n + 1`
+    /// for `n = strlen(p); p[n] = 'x'; p[n + 1] = 0; return strlen(p);` and makes one call.
+    ///
+    /// The `n` bytes from `s` were not null when the earlier call returned (C11 7.24.6.3).
+    /// Where nothing has stored to them since, the string still starts with them, and its
+    /// length is `n` plus the length of the string at `s + n`: `r` is at least `n`, it is
+    /// `n` exactly when the byte at `s + n` is null, and `r - n` is what `strlen(s + n)`
+    /// would return, with what `strlen_lead` says of that from the bytes the path stored
+    /// there.
+    ///
+    /// Nothing has stored to them, where all of this holds:
+    ///
+    /// * the earlier call is one of the library's function (`Event::library`: in a program
+    ///   where `strlen` is another function, its value says nothing of the bytes), `s`
+    ///   points into world memory (no address of a local is in it), and every event since
+    ///   that call is a call of a pure function (as `pure_again` asks), so world memory is
+    ///   that of the same snapshot;
+    /// * world memory is what it was when the earlier call returned with the path's stores
+    ///   since on top: the log of then (`Event::writes`) is the first part of the log of
+    ///   now, entry for entry.  (Memory is read from the log alone, so this holds however
+    ///   the log came to be what it is; where a store since replaced an older entry, the
+    ///   logs differ and nothing is said.)
+    /// * each of those stores is at `s + n + c` for a constant `c` from 0, by the form of its
+    ///   address and not by what the solver could find equal: it lies above the `n` bytes,
+    ///   no object wrapping around the end of the address space and `n` being below 2^31
+    ///   (the fact is stated for such an `n` only);
+    /// * a local that a pointer of unknown origin may point into (the string may be in one)
+    ///   was stored to only by those stores, which are noted in its log too where their
+    ///   pointer may point into it: its log holds as many of them as it has had stores
+    ///   since the earlier call (the counts `pure_again` compares).  Each of them was made
+    ///   since: its address has the earlier call's value in it, a symbol that did not exist
+    ///   before.  So a store to the local by its name, or one that replaced its contents,
+    ///   leaves the count greater;
+    /// * nothing was accessed through a volatile lvalue: such a store is kept out of the log.
+    ///
+    /// A store through another pointer, a store below the end, a call that may write, and a
+    /// local changed in between each fail one of them, and the call is then given nothing
+    /// here; so is a string in a local array (GCC calls `strlen` again for an array).  The
+    /// `n` bytes are not read: the fact is about the earlier call's value, which is what
+    /// says they are not null.
+    fn strlen_grown(&mut self, ctx: &mut Ctx, s: T, r: T) -> T {
+        let tru = ctx.tm.tru();
+        // (Only at the call's own event: a value taken from an earlier call has that call's.)
+        let Some(k) = self.events.len().checked_sub(1) else {
+            return tru;
+        };
+        if self.events[k].ret.map(|x| x.0) != Some(r) || ctx.mentions_private(s) {
+            return tru;
+        }
+        let mut next = self.events.len();
+        let mut earlier = None;
+        for (j, _, private) in self.pure_calls.iter().rev() {
+            if j + 1 != next {
+                break;
+            }
+            next = *j;
+            let ev = &self.events[*j];
+            if *j != k
+                && ev.name == "strlen"
+                && ev.library
+                && ev.asm.is_none()
+                && ev.args.len() == 1
+                && ev.args[0].0 == s
+                && let Some((n, _)) = ev.ret
+                && ctx.tm.width(n) == 32
+            {
+                earlier = Some((*j, n, private));
+                break;
+            }
+        }
+        let Some((j, n, private)) = earlier else {
+            return tru;
+        };
+        // (A store through a volatile lvalue is not in the log of world memory.)
+        if self.volatile.iter().any(|v| v.event > j) {
+            return tru;
+        }
+        // (The earlier call's value is a symbol of its own, which no address formed before
+        // the call returned has in it.)
+        if self.events[j].epoch != self.mem.epoch || !matches!(ctx.tm.node(n), crate::term::Node::Sym(..)) {
+            return tru;
+        }
+        let end = ctx.tm.add(s, n);
+        // A store at `s + n + c`.
+        let above = |ctx: &Ctx, w: &crate::sym::Write| {
+            w.havoc.is_none() && matches!(ctx.tm.const_diff_by_forms(w.addr, end), Ok(Some(c)) if c < 1 << 30)
+        };
+        let (then, now) = (&self.events[j].writes, &self.mem.world);
+        let same = |a: &crate::sym::Write, b: &crate::sym::Write| {
+            (a.addr, a.size, a.val, a.guard, a.havoc, a.float) == (b.addr, b.size, b.val, b.guard, b.havoc, b.float)
+        };
+        let appended = now.len() > then.len()
+            && then.iter().zip(now).all(|(a, b)| same(a, b))
+            && now[then.len()..].iter().all(|w| above(ctx, w));
+        // The locals the string may be in: as many stores to each since the earlier call
+        // as its log has stores at `s + n + c` through a pointer that may point into it.
+        let count = |m: &HashMap<T, u64>, r: &T| m.get(r).copied().unwrap_or(0);
+        let mut reached = (self.escaped.iter().copied()).chain(self.mem.exposed.iter().map(|e| e.base));
+        let untouched = reached.all(|b| {
+            ctx.region(b).is_some_and(|r| {
+                let log = self.mem.private.get(&r).map_or(&[][..], Vec::as_slice);
+                let through = log.iter().filter(|w| w.guard.is_some() && above(ctx, w)).count();
+                count(private, &r) + through as u64 == count(&self.mem.private_stores, &r)
+            })
+        });
+        if !appended || !untouched {
+            return tru;
+        }
+        let rest = ctx.tm.sub(r, n);
+        let grew = ctx.tm.ule(n, r);
+        let b = self.read(ctx, end, 1);
+        let z = ctx.tm.konst(8, 0);
+        let ends = ctx.tm.eq(b, z);
+        let as_it_was = ctx.tm.eq(r, n);
+        let iff = ctx.tm.eq(as_it_was, ends);
+        let lead = self.strlen_lead(ctx, end, b, rest, None, None);
+        let fact = ctx.tm.and(grew, iff);
+        let fact = ctx.tm.and(fact, lead);
+        let most = ctx.tm.konst(32, i32::MAX as u64);
+        let long = ctx.tm.ult(most, n);
+        ctx.tm.or(long, fact)
     }
 
     /// What the definition of `strlen` says of the result `r` of `strlen(s)` for the bytes
