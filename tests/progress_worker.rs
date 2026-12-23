@@ -502,6 +502,67 @@ fn a_run_goes_on_with_the_workers_it_could_start() {
     }
 }
 
+/// A hosted program's own `memcpy` and a function that calls it, as a raw image (GCC's
+/// `-Os` code for a Cortex-M3: no compiler is needed).  The call is read as the library's
+/// function, which the definition is then checked to be: a library contract.
+fn own_memcpy(dir: &Path) -> Command {
+    // memcpy: push {r4, lr}; subs r3, r0, #1; add r2, r1; 1: cmp r1, r2; bne 2f;
+    //         pop {r4, pc}; 2: ldrb r4, [r1], #1; strb r4, [r3, #1]!; b 1b
+    // copy4:  movs r2, #4; b.w memcpy
+    let code = [
+        0x10, 0xb5, 0x43, 0x1e, 0x0a, 0x44, 0x91, 0x42, 0x00, 0xd1, 0x10, 0xbd, 0x11, 0xf8, 0x01, 0x4b, 0x03, 0xf8,
+        0x01, 0x4f, 0xf7, 0xe7, 0x04, 0x22, 0xff, 0xf7, 0xf2, 0xbf,
+    ];
+    std::fs::write(dir.join("own.bin"), code).unwrap();
+    std::fs::write(
+        dir.join("own.nm"),
+        "00010000 00000016 T memcpy\n00010016 00000006 T copy4\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("own.c"),
+        "void *memcpy(void *d, const void *s, unsigned n)\n{\n    unsigned char *p = d;\n    \
+         const unsigned char *q = s;\n    while (n--)\n        *p++ = *q++;\n    return d;\n}\n\
+         void copy4(unsigned char *d, const unsigned char *s) { memcpy(d, s, 4); }\n",
+    )
+    .unwrap();
+    let mut c = cverif();
+    c.current_dir(dir)
+        .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "own.nm"])
+        .args(["own.bin", "own.c", "-fhosted"]);
+    c
+}
+
+/// The library contracts are checked on a thread of their own while the functions are
+/// verified (with more than one worker).  Where the system has no room for that thread,
+/// as it may have none for a worker, the run does not end there: they are checked once the
+/// functions are, and the report is the one of a run that got the thread
+/// (`CVERIF_TEST_NO_LIBRARY_THREAD` refuses it as the system does).
+#[test]
+fn the_library_contracts_are_checked_without_a_thread_of_their_own() {
+    let dir = dir("library-thread");
+    let with = own_memcpy(&dir).args(["-j", "2"]).output().expect("run cverif");
+    let err = String::from_utf8_lossy(&with.stderr);
+    assert_eq!(with.status.code(), Some(0), "{err}");
+    assert_eq!(verdicts(&with), ["PROVED memcpy", "PROVED copy4"], "{err}");
+    let without = own_memcpy(&dir)
+        .args(["-j", "2"])
+        .env("CVERIF_TEST_NO_LIBRARY_THREAD", "1")
+        .output()
+        .expect("run cverif");
+    let err = String::from_utf8_lossy(&without.stderr);
+    assert_eq!(without.status.code(), Some(0), "{err}");
+    assert!(!err.contains("panicked") && !err.contains("internal error"), "{err}");
+    assert_eq!(verdicts(&without), verdicts(&with), "{err}");
+    // (All that the report says but the times: what each result rests on too.)
+    let said = |o: &Output| -> Vec<String> {
+        (String::from_utf8_lossy(&o.stdout).lines())
+            .map(|l| l.split(" ms").last().unwrap_or(l).to_string())
+            .collect()
+    };
+    assert_eq!(said(&without), said(&with));
+}
+
 /// A run that can start no worker thread at all has nothing to verify with: it says so,
 /// writes no report, and ends with the status of a run that could not be made.  That is
 /// no defect of the verifier, and is not reported as one: no panic, no internal error.

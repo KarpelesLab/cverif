@@ -1184,6 +1184,7 @@ progress_worker	a_run_that_can_start_no_worker_says_so_and_ends	0.1
 progress_worker	a_run_that_cannot_start_its_own_thread_says_so_and_ends	0.1
 progress_worker	every_function_names_the_worker_that_verifies_it	0.2
 progress_worker	lines_written_once_a_check_is_settled_name_no_worker	0.2
+progress_worker	the_library_contracts_are_checked_without_a_thread_of_their_own	0.2
 ptrwrap	mutants_are_rejected	2.4
 ptrwrap	pointers_formed_are_proved	2.8
 pure_callee	loops_are_proved	29.1

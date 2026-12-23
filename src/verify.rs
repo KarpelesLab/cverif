@@ -20548,11 +20548,23 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     *queue_end.lock().unwrap() = ct_opts.deadline;
     let cheap_first = opts.deadline.is_some();
     let ((mut outs, mut early), contracts) = std::thread::scope(|s| {
+        // (On a thread of their own, which the system may refuse where it has no room for
+        // one more, as it may a worker's: see `start_workers`.  They are then checked here
+        // once the functions are, which changes nothing in what a result says.  For tests,
+        // `CVERIF_TEST_NO_LIBRARY_THREAD` refuses the thread as the system does.)
         let contracts = concurrent.then(|| {
-            s.spawn(|| library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, false))
+            if std::env::var_os("CVERIF_TEST_NO_LIBRARY_THREAD").is_some() {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            std::thread::Builder::new().spawn_scoped(s, || {
+                library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, false)
+            })
         });
         let outs = run_scheduled(&now, opts.jobs, cheap_first, estimate, one, &priority, runtime);
-        let contracts = contracts.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        let contracts = contracts.map(|started| match started {
+            Ok(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            Err(_) => library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, true),
+        });
         (outs, contracts.or(first))
     });
     share_again(&now, &mut outs, &one);
