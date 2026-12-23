@@ -12712,6 +12712,9 @@ const THREAD_LOCALS: &[(&str, &str, &str)] = &[
     ("mem.rs", "JOB", "scope"),
     ("mem.rs", "SLOT", "scope"),
     ("mem.rs", "UNCOUNTED", "count"),
+    // (Which of the heap's locks the thread's blocks are under: given at its first
+    // allocation and kept, whatever the thread verifies.)
+    ("mem/heap.rs", "SHARD", "fixed"),
     ("sym.rs", "ON", "fixed"),
     // (A function's clock: started and ended by `timing::function_clock`.)
     ("timing.rs", "CLOCK", "scope"),
