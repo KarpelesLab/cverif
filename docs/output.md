@@ -188,6 +188,11 @@ range that ends where an `--unknown` range begins), and bytes that touch and
 are set aside for one reason are one range, however many options or findings
 name them. A byte that several reasons apply to is listed under one of them.
 
+The ranges are listed in the order of their addresses, whatever the order of
+the sections in the file and whatever is declared: also the bytes of an ELF
+file's executable load segment that no section describes (the headers of the
+file, where the linker loads them with the code), which are before the code.
+
 The JSON also says where a range is, and that is so of every byte of the
 range. `"section"` is the section it lies in (in an image without sections:
 the piece of the image that the symbol table, the link map or discovery

@@ -20737,7 +20737,15 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     bytes.extend(constants);
     // Why the last byte of the last range is set aside, if it is.
     let mut reason: Option<&str> = None;
-    for seg in image.segments.iter().filter(counted) {
+    // In the order of their addresses, which is not always the order the image has them in:
+    // the bytes of an ELF file's load segment that no section describes (its headers, where
+    // the linker maps them before the code) come after the sections, and
+    // `Image::set_unknown` puts the segments in order.  So the ranges of a report are in one
+    // order, that of the addresses, whatever was declared; and two that touch follow one
+    // another, which is where one may run on into the next.
+    let mut in_order: Vec<&crate::image::Segment> = image.segments.iter().filter(counted).collect();
+    in_order.sort_by_key(|s| s.addr);
+    for seg in in_order {
         // Zero-initialised memory is not in the files.  (Bytes of the file that were declared
         // to be data whose contents may change are, what was code among them: they count as
         // other bytes of the image do.  The image records which those are: a name would not

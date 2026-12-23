@@ -1550,12 +1550,29 @@ fn the_segments_depend_only_on_the_unknown_bytes() {
 /// has it, and one object for each of the sections that are not code, which no function
 /// uses: `table` in `.rodata`, `counter` in `.data`, `zeroed` in `.bss`.  The bytes of the
 /// file and the image cverif loads from it.  None (the test skips) without the tools.
+///
+/// The file's load segment of code begins with its code: see [`build_elf_paged`].
 fn build_elf(dir: &Path, source: &str) -> Option<(Vec<u8>, Image)> {
+    let (elf, image) = build_elf_paged(dir, source, 0x1000)?;
+    let below = image.segments.iter().filter(|s| s.addr < 0x8000).count();
+    assert_eq!(below, 0, "a file whose code is all that it loads there");
+    Some((elf, image))
+}
+
+/// [`build_elf`] for a linker whose pages are of `page` bytes.  The linker loads the file
+/// by pages, so that the code at 0x8000 is at an offset of the file that is 0x8000 modulo
+/// `page`: with pages of 0x1000 the load segment begins with the code, and with pages of
+/// 0x10000 (what the GNU linker of some systems has for this target, and of others not)
+/// it begins at the address 0 with the headers of the file, which are then bytes of an
+/// executable segment that no section describes.  Each test says which it is about: the
+/// figures of a report are not the same for the two.
+fn build_elf_paged(dir: &Path, source: &str, page: u32) -> Option<(Vec<u8>, Image)> {
     let sections = "const unsigned table[4] = {0xa1a1a1a1, 0xb2b2b2b2, 0xc3c3c3c3, 0xd4d4d4d4};\n\
                     unsigned counter[2] = {0x51515151, 0x62626262};\nunsigned zeroed[2];\n";
     build_object(dir, &format!("{sections}{source}"))?;
     toolchain::run_or_skip(
         Command::new("arm-none-eabi-ld")
+            .args(["-z", &format!("max-page-size={page:#x}")])
             .args(["-e", "sample", "-Ttext=0x8000", "-Tdata=0x20000000"])
             .arg(dir.join("built.o"))
             .arg("-o")
@@ -2063,6 +2080,70 @@ fn a_section_called_raw_is_a_section_like_another() {
         assert_eq!((wrong.code, wrong.status.as_str()), (1, "mismatch"), "{}", wrong.out);
         assert_eq!((wrong.proved, bytes_in(&wrong, "proved")), (0, 0), "{}", wrong.coverage);
     }
+}
+
+/// The ranges of a report are in the order of their addresses, whatever is declared: in a
+/// file whose load segment begins with its headers (see [`build_elf_paged`]), the image has
+/// those bytes after the sections, and a range of unknown bytes puts its segments in
+/// order.  The report without a range listed the code and then the headers, the one with a
+/// range the headers and then the code: every byte was there, in another order, and the
+/// two reports of bytes that a declaration does not concern were not the same.
+#[test]
+fn ranges_are_in_the_order_of_their_addresses_whatever_is_declared() {
+    let dir = dir("elf-headers");
+    let Some((elf, image)) = build_elf_paged(&dir, READS_WORD_1, 0x10000) else {
+        return;
+    };
+    // (What this is about: bytes of the load segment before the code, in no section.)
+    let headers: Vec<(u32, usize, bool)> = (image.segments.iter())
+        .filter(|s| s.addr < 0x8000)
+        .map(|s| (s.addr, s.data.len(), s.exec))
+        .collect();
+    assert_eq!(
+        headers,
+        [(0, 0x8000, true)],
+        "the headers of the file are loaded with its code"
+    );
+    let at = address(&image, "words");
+    let run = |options: &[String]| check_file(&dir, "sample.elf", &elf, READS_WORD_1, options);
+    let in_order = |r: &Run, what: &str| {
+        let ranges: Vec<(u32, u32)> = r.ranges.iter().map(|x| (x.0, x.1)).collect();
+        assert!(ranges.windows(2).all(|w| w[0].1 <= w[1].0), "{what}: {}", r.coverage);
+        assert_eq!(ranges.first().map(|x| x.0), Some(0), "{what}: {}", r.coverage);
+    };
+    let none = run(&[]);
+    assert_eq!((none.code, none.status.as_str()), (0, "proved"), "{}", none.out);
+    in_order(&none, "no range");
+    // The headers are bytes of the report, none of them proved; the word that is read is.
+    assert!(
+        listed(&none).contains(&0) && listed(&none).contains(&at),
+        "{}",
+        none.coverage
+    );
+    assert!(!none.states(0, 0x8000).contains(&"proved"), "{}", none.coverage);
+    assert_eq!(
+        none.states(at, at + 16),
+        ["unproved", "proved", "unproved"],
+        "{}",
+        none.coverage
+    );
+    for ranges in [WHOLE, &["--unknown", "0x8108-0x8110"], SAME_BYTES[0], SAME_BYTES[3]] {
+        let options = moved(ranges, at);
+        let r = run(&options);
+        let what = format!("{options:?}");
+        assert_eq!((r.code, r.status.as_str()), (0, "proved"), "{what}: {}", r.out);
+        in_order(&r, &what);
+        nothing_is_dropped(&r, &none, &what);
+        // The bytes that the ranges do not name are what they were: the headers too.
+        for a in listed(&none).into_iter().filter(|a| !(at..at + 16).contains(a)) {
+            assert_eq!(r.at(a), none.at(a), "{what}: {a:#x}:\n{}", r.coverage);
+        }
+    }
+    // A range over a section that was never code changes nothing, as in a file that loads
+    // no headers (`other_sections_do_not_count_for_being_declared_unknown`).
+    let table = address(&image, "table");
+    let r = run(&["--unknown".to_string(), format!("{table:#x}-{:#x}", table + 16)]);
+    assert_eq!(r.coverage, none.coverage);
 }
 
 /// What was never code does not count for being declared unknown: a range over `.rodata`,
