@@ -523,3 +523,74 @@ fn the_functions_after_one_given_up_are_verified() {
         eprintln!("{name}: {given_up} run(s) gave a function up");
     }
 }
+
+/// Under limits on the address space that a run on several threads reaches while it
+/// verifies, with the memory that is really not there (what `CVERIF_TEST_STARVE` cannot
+/// show: the allocator of the build, and what it has left when the system gives no more):
+/// whatever the limit, the run goes on to its report, with each function proved or given
+/// up for memory, and the words of a result of the run.  Issue #241: with four threads the
+/// run ended, `no function's verification could be given up`, or with `spawn verification
+/// thread`; with two, every function was given up, down to the smallest.
+///
+/// Only what holds at any limit is asked for.  How many functions are given up depends on
+/// the machine and on the threads.  A run that the limit does not let start its threads
+/// says so; one that an allocation ends when no function is being verified (the report is
+/// being written) names none, and nothing could be given up for it.
+///
+/// For the executable of a build for a `musl` target, as
+/// `the_functions_after_one_given_up_are_verified` is.
+#[cfg(target_os = "linux")]
+#[test]
+fn under_a_limit_on_the_address_space_the_run_goes_on_to_its_report() {
+    let mut executables: Vec<(String, PathBuf)> = Vec::new();
+    if cfg!(target_env = "musl") {
+        executables.push(("this build".to_string(), PathBuf::from(env!("CARGO_BIN_EXE_cverif"))));
+    }
+    if let Some(other) = std::env::var_os("CVERIF_TEST_MUSL") {
+        executables.push((format!("CVERIF_TEST_MUSL ({})", other.to_string_lossy()), other.into()));
+    }
+    if executables.is_empty() {
+        eprintln!("skipping: no executable of a build for a musl target");
+        return;
+    }
+    let Some((source, obj)) = heavies(4, "limited") else {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    };
+    for (name, executable) in &executables {
+        let (mut reports, mut given_up) = (0, 0);
+        for (jobs, kb) in [(4, 340_000), (4, 400_000), (4, 460_000), (2, 280_000), (1, 220_000)] {
+            let command = format!("ulimit -v {kb} && exec \"$0\" \"$1\" \"$2\" -j {jobs} --max-paths 2000");
+            let o = Command::new("sh")
+                .arg("-c")
+                .arg(&command)
+                .arg(executable)
+                .arg(&obj)
+                .arg(&source)
+                .output()
+                .expect("run sh");
+            let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            let what = format!("{name}, -j {jobs}, {kb} KiB");
+            assert!(!err.contains("panicked"), "{what}:\n{out}\n{err}");
+            match o.status.code() {
+                Some(0 | 1) => {
+                    reports += 1;
+                    given_up += report_of_a_run_that_went_on(&out, &err, 8, &what).len();
+                }
+                // (The limit leaves no room for the stack of a thread.)
+                Some(2) => assert!(err.contains("could be started"), "{what}:\n{out}\n{err}"),
+                _ => {
+                    assert!(
+                        err.contains("cverif: out of memory: an allocation of"),
+                        "{what}: it says what ended it\n{out}\n{err}"
+                    );
+                    assert!(
+                        err.contains("Functions being verified: none"),
+                        "{what}: a function was being verified, and could have been given up\n{out}\n{err}"
+                    );
+                }
+            }
+        }
+        eprintln!("{name}: {reports} run(s) of 5 went on to their report, {given_up} function(s) given up");
+    }
+}
