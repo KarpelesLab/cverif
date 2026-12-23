@@ -13026,7 +13026,8 @@ impl<'a> CExec<'a> {
     ///   not null, for the characters that follow ones the path shows not to be
     ///   (`strlen_lead`).
     /// * `strnlen(s, n)` is `strlen(s)` but at most `n` (POSIX), so at most `n`, and zero
-    ///   exactly when `n` is zero or `s[0]` is null.
+    ///   exactly when `n` is zero or `s[0]` is null.  And greater than `i` exactly when `i`
+    ///   is below `n` and the first `i + 1` characters are not null, likewise (`strlen_lead`).
     /// * `memcmp(a, b, n)` is zero exactly when the first `n` bytes are equal (7.24.4.1), and
     ///   `strcmp(s, t)` when the strings are (7.24.4.2): with a string literal `t`, the first
     ///   `strlen(t) + 1` bytes; `strncmp(s, t, n)` likewise up to `n` (7.24.4.4).  (For a short
@@ -13063,7 +13064,7 @@ impl<'a> CExec<'a> {
                     let le = ctx.tm.ule(r, most);
                     f = ctx.tm.and(f, le);
                 }
-                let lead = self.strlen_lead(ctx, vals[0], b, r, extent);
+                let lead = self.strlen_lead(ctx, vals[0], b, r, extent, None);
                 Some(ctx.tm.and(f, lead))
             }
             ("strnlen", 2) => {
@@ -13074,7 +13075,10 @@ impl<'a> CExec<'a> {
                 let none = ctx.tm.eq(vals[1], zero32);
                 let empty = ctx.tm.or(none, first);
                 let iff = ctx.tm.eq(is_zero, empty);
-                Some(ctx.tm.and(le, iff))
+                let f = ctx.tm.and(le, iff);
+                let extent = args.first().and_then(|a| self.array_extent(a)).filter(|&n| n > 0);
+                let lead = self.strlen_lead(ctx, vals[0], b, r, extent, Some(vals[1]));
+                Some(ctx.tm.and(f, lead))
             }
             ("memcmp" | "bcmp", 3) => match ctx.tm.as_const(vals[2]) {
                 Some(n) if n as usize <= MAX => {
@@ -13129,10 +13133,29 @@ impl<'a> CExec<'a> {
     /// are shown not to be null, so the function reads it as well; only bytes of the array
     /// `s` designates where that is known (`extent`, see `array_extent`: the string ends in
     /// it), at most `MAX_MEM_INLINE` of them, and at most `STRLEN_ASKED` are asked about.
-    fn strlen_lead(&mut self, ctx: &mut Ctx, s: T, first: T, r: T, extent: Option<u32>) -> T {
+    ///
+    /// With `limit`, `r` is the result of `strnlen(s, limit)`, the least of the length and
+    /// `limit` (POSIX): greater than `i` exactly when `i` is below `limit` and the bytes
+    /// `s[0]` to `s[i]` are all non-zero.  GCC returns 2 for `strnlen(p, 2)` after three
+    /// stores of bytes that are not null, and the least of `n` and 2 for `strnlen(p, n)`
+    /// after `p[0] = 'f'; p[1] = 'g'; p[2] = 0;`.  No byte at or beyond a constant `limit`
+    /// is read; with another, a byte counts in its fact only where its index is below it,
+    /// where the function reads it too.
+    fn strlen_lead(&mut self, ctx: &mut Ctx, s: T, first: T, r: T, extent: Option<u32>, limit: Option<T>) -> T {
         /// Most bytes whose being non-zero is asked of the solver for one call.
         const STRLEN_ASKED: u32 = 32;
-        let most = extent.map_or(MAX_MEM_INLINE, |n| u64::from(n).min(MAX_MEM_INLINE));
+        let mut most = extent.map_or(MAX_MEM_INLINE, |n| u64::from(n).min(MAX_MEM_INLINE));
+        if let Some(n) = limit.and_then(|n| ctx.tm.as_const(n)) {
+            most = most.min(n);
+        }
+        // `i` is below the limit.
+        let inside = |ctx: &mut Ctx, i: u64| match limit {
+            Some(n) => {
+                let ki = ctx.tm.konst(32, i);
+                ctx.tm.ult(ki, n)
+            }
+            None => ctx.tm.tru(),
+        };
         let mut fact = ctx.tm.tru();
         let mut byte = first;
         // The bytes `s[0]` to `s[i]` are all non-zero.
@@ -13149,9 +13172,14 @@ impl<'a> CExec<'a> {
                 } else {
                     let ki = ctx.tm.konst(32, i);
                     let longer = ctx.tm.ult(ki, r);
-                    let e = ctx.tm.eq(longer, all);
+                    let within = inside(ctx, i);
+                    let counted = ctx.tm.and(within, all);
+                    let e = ctx.tm.eq(longer, counted);
                     fact = ctx.tm.and(fact, e);
                 }
+            }
+            if i + 1 == most {
+                break;
             }
             let known = ctx.tm.is_true(all) || {
                 let stored = !matches!(ctx.tm.node(byte), crate::term::Node::Load(..));
@@ -13159,16 +13187,26 @@ impl<'a> CExec<'a> {
                 asked += u32::from(ask);
                 ask && ctx.implied_briefly(all)
             };
-            if !known || i + 1 == most {
+            if !known {
                 break;
             }
             let a = ctx.tm.add_const(s, i + 1);
             byte = self.read(ctx, a, 1);
         }
         if let Some(i) = plain {
+            // (The facts of every index up to `i` in one: beyond `i` where the limit is, the
+            // limit itself where it is not, the result being at most the limit.)
             let ki = ctx.tm.konst(32, i);
             let longer = ctx.tm.ult(ki, r);
-            fact = ctx.tm.and(fact, longer);
+            let f = match limit {
+                Some(n) => {
+                    let within = inside(ctx, i);
+                    let whole = ctx.tm.eq(r, n);
+                    ctx.tm.ite(within, longer, whole)
+                }
+                None => longer,
+            };
+            fact = ctx.tm.and(fact, f);
         }
         fact
     }
