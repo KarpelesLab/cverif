@@ -1453,6 +1453,74 @@ fn ct_not_rechecked(old: &mut FuncOutcome) {
     }
 }
 
+/// The checks of `ct_pass` did not get the time to end, and the violations left in `outs`
+/// are the established ones: those that the first check of a marked function found for its
+/// own marks (see `own_violation`).  A marked function whose first check gives secrets to
+/// a function that has one is a violation too, whatever became of its later checks: that
+/// it gives them is what its first check found (`Outcome::confirmed`: no later check
+/// makes these callees fewer), and the callee's violation stays one under any secrets
+/// added to its marks.  A complete run reports it (`ct_callees`), so a run that was cut
+/// does: a violation that was established is a fact about the code, and "not checked" is
+/// for what was not established.
+///
+/// Such a function may have been left without the callees of its first check: its check
+/// was to be made again and was not (`ct_not_rechecked`, which keeps nothing of it), or
+/// the clock cut the check made again before the call.  It then read `constant time not
+/// checked` beside the violation it gives its secrets to, and a run cut later could lose
+/// what a run cut earlier had reported (the function is checked again only once a callee
+/// was).  Here it is given back the callees of its first check that have an established
+/// violation, with what it gives them: `ct_callees` makes the function a violation by
+/// them, in the words of a complete run.  Only those: what it gives the other callees is
+/// not known to be all of it, and no claim of theirs is to rest on it.  `first(i)`: the
+/// result `outs[i]` had before the checks.  Repeated, for the callers of such a function.
+fn ct_established<'a>(outs: &mut [FuncOutcome], first: impl Fn(usize) -> Option<&'a FuncOutcome>) {
+    fn base(n: &str) -> &str {
+        n.split_once(" @ 0x").map_or(n, |s| s.0)
+    }
+    let violation = |o: &FuncOutcome| matches!(o.report.status, Status::CtViolation(_));
+    let mut bad: HashSet<String> = (outs.iter().filter(|o| violation(o)))
+        .map(|o| base(&o.report.name).to_string())
+        .collect();
+    loop {
+        let mut grew = false;
+        for (i, o) in outs.iter_mut().enumerate() {
+            if matches!(o.report.status, Status::CtViolation(_) | Status::Mismatch(_)) {
+                continue;
+            }
+            let Some(c) = &mut o.report.constant_time else { continue };
+            let Some(before) = first(i) else { continue };
+            let Some(checked) = &before.report.constant_time else {
+                continue;
+            };
+            let gives = |n: &String| c.confirmed.as_ref().is_some_and(|given| given.contains(n)) && bad.contains(n);
+            let through: Vec<&(String, String)> = checked.rests_on.iter().filter(|r| gives(&r.0)).collect();
+            if through.is_empty() {
+                continue;
+            }
+            // (The paths its first check proved are proved: they count again, as they do
+            // for any function with a violation.)
+            if c.claim == "inconclusive" && c.note == CT_NOT_STARTED && o.cov.is_empty() && o.bytes.is_empty() {
+                o.cov.clone_from(&before.cov);
+                o.bytes.clone_from(&before.bytes);
+            }
+            for (name, _) in through {
+                if !c.rests_on.iter().any(|r| r.0 == *name) {
+                    c.rests_on.push((name.clone(), String::new()));
+                }
+                if !c.needs.iter().any(|d| d.0 == *name)
+                    && let Some(d) = checked.needs.iter().find(|d| d.0 == *name)
+                {
+                    c.needs.push(d.clone());
+                }
+            }
+            grew |= bad.insert(base(&o.report.name).to_string());
+        }
+        if !grew {
+            break;
+        }
+    }
+}
+
 /// Fold what the checker found into the result of the function.
 pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
     let Some(ct) = &job.ct else { return };
@@ -1824,6 +1892,12 @@ fn leaf_claim(leaf: &FuncReport, original: &FuncReport, c: &Outcome, report: &Re
 /// How the note of a check that did not run starts, whatever kept it from running.
 const CT_NOT_CHECKED: &str = "constant time not checked";
 
+/// What the line of further violations says (`Outcome::cut_short`) of a function whose
+/// violation is the one its first check established, its check with the secrets of its
+/// callers and callees not having been made again (see `ct_established`); what the note of
+/// that check says after `CT_NOT_STARTED` follows.
+const CT_AGAIN: &str = "further violations not checked: no time left under --timeout to check the function again";
+
 /// A function whose constant-time check did not run gave no callee anything: the functions
 /// it calls were not checked for the secrets it gives them.  Nothing on their lines says
 /// so: they are `PROVED`, or constant time for the callers whose checks did run, and the
@@ -2034,6 +2108,16 @@ pub(super) fn ct_callees(prog: &Program, image: &Image, env: &CEnv, opts: &Optio
                 weakest = weakest.max(r);
             }
             if let Some(why) = bad {
+                // (Its own check was not made again for want of time, and the violation is
+                // the one its first check established, see `ct_established`: what else it
+                // has was not checked, and its line of further violations says so, with the
+                // callees that were not checked for it.)
+                if o.claim == "inconclusive"
+                    && let Some(why) = o.note.strip_prefix(CT_NOT_STARTED)
+                {
+                    o.cut_short = Some(format!("{CT_AGAIN}{why}"));
+                    o.not_reached.clear();
+                }
                 f.status = Status::CtViolation(why);
                 o.claim = "violation";
                 o.note = "not constant time".into();
@@ -3205,6 +3289,10 @@ fn ct_pass(
                 c.confirmed = Some(given);
             }
         }
+        ct_established(outs, |i| {
+            let k = (0..first.len()).find(|&k| first_fids[k] == fids[i] && first_ats[k] == ats[i])?;
+            Some(&first[k])
+        });
     }
     // Who each function was checked for.
     let mut callers: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -3594,6 +3682,123 @@ mod tests {
         let c = o.report.constant_time.as_ref().unwrap();
         assert_eq!((c.claim, c.note.as_str()), ("inconclusive", CT_UNCONFIRMED));
         assert!(c.violation.is_none() && c.violations.is_empty() && o.bytes.is_empty());
+    }
+
+    /// Where the checks were cut, a function whose first check gives secrets to a function
+    /// with an established violation is a violation whatever became of its own later
+    /// check, and so is a caller of it in turn (issue #237).  Only through the callees its
+    /// first check is known to give secrets to (`confirmed`), and only by a violation that
+    /// stands: one that is not confirmed, or a callee that is constant time, makes nothing
+    /// a violation, and no claim comes back with the callee.
+    #[test]
+    fn a_caller_of_an_established_violation_is_one_whatever_was_cut() {
+        use super::super::{FuncOutcome, Report, Status, assembly_report};
+        use super::{CEnv, CT_NOT_STARTED, ct_callees, ct_established, ct_not_rechecked, ct_unchecked};
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n").unwrap();
+        let result = |name: &str, status: Status| assembly_report(&image, name, 0x1000, status, &[(0x1000, 0x1002)]);
+        // (The first check of a function: proved, constant time but for what it gives.)
+        let checked = |name: &str, gives: &[&str]| {
+            let mut o = result(name, Status::Proved);
+            let mut c = ct_unchecked("constant time");
+            c.claim = "proved";
+            c.rests_on = gives.iter().map(|n| (n.to_string(), String::new())).collect();
+            c.needs = (gives.iter())
+                .map(|n| (n.to_string(), crate::ct::Need::default()))
+                .collect();
+            o.report.constant_time = Some(c);
+            o
+        };
+        // (Its check was to be made again, and was not; `known`: what its first check is
+        // known to give secrets to.)
+        let cut = |first: &FuncOutcome, known: &[&str]| {
+            let mut o = first.copy();
+            ct_not_rechecked(&mut o);
+            let c = o.report.constant_time.as_mut().unwrap();
+            assert!(c.rests_on.is_empty() && c.needs.is_empty() && o.bytes.is_empty());
+            c.confirmed = Some(known.iter().map(|n| n.to_string()).collect());
+            o
+        };
+        let mut leak = result("leak", Status::CtViolation("a branch on the secret".into()));
+        let mut c = ct_unchecked("not constant time");
+        c.claim = "violation";
+        leak.report.constant_time = Some(c);
+        let first = [
+            leak.copy(),
+            checked("gives", &["clean", "leak"]),
+            checked("above", &["gives"]),
+            checked("unknown", &["leak"]),
+            checked("other", &["clean"]),
+            checked("clean", &[]),
+        ];
+        let mut outs = vec![
+            leak,
+            cut(&first[1], &["clean", "leak"]),
+            cut(&first[2], &["gives"]),
+            // (A first check that took bytes for secret for want of the words a callee
+            // writes: it is not known to give anything.)
+            cut(&first[3], &[]),
+            cut(&first[4], &["clean"]),
+            first[5].copy(),
+        ];
+        ct_established(&mut outs, |i| first.get(i));
+        let gives = |o: &FuncOutcome| -> Vec<String> {
+            let c = o.report.constant_time.as_ref().unwrap();
+            assert_eq!(c.rests_on.len(), c.needs.len());
+            c.rests_on.iter().map(|r| r.0.clone()).collect()
+        };
+        assert_eq!(gives(&outs[1]), ["leak"]);
+        assert_eq!(gives(&outs[2]), ["gives"]);
+        assert!(gives(&outs[3]).is_empty() && gives(&outs[4]).is_empty());
+        // (The paths the first check proved count again, for these only.)
+        assert!(!outs[1].bytes.is_empty() && !outs[2].bytes.is_empty());
+        assert!(outs[3].bytes.is_empty() && outs[4].bytes.is_empty());
+        for o in &outs[1..5] {
+            let c = o.report.constant_time.as_ref().unwrap();
+            assert_eq!((c.claim, c.note.as_str()), ("inconclusive", CT_NOT_STARTED));
+        }
+        let p = crate::c::ast::Program::new();
+        let env = CEnv::new(&p, &image);
+        let mut report = Report::default();
+        report.funcs.extend(outs.into_iter().map(|o| o.report));
+        ct_callees(&p, &image, &env, &Default::default(), &mut report);
+        let said = |i: usize| {
+            (
+                report.funcs[i].status.label(),
+                report.funcs[i].status.detail().to_string(),
+            )
+        };
+        let leaks = "gives secrets to leak, which is not constant time for the secrets its callers give it: a branch on \
+                     the secret";
+        assert_eq!(said(1), ("CT-VIOLATION", leaks.to_string()));
+        let above =
+            format!("gives secrets to gives, which is not constant time for the secrets its callers give it: {leaks}");
+        assert_eq!(said(2), ("CT-VIOLATION", above));
+        for i in [1, 2] {
+            let c = report.funcs[i].constant_time.as_ref().unwrap();
+            assert_eq!((c.claim, c.note.as_str()), ("violation", "not constant time"));
+            let again = "further violations not checked: no time left under --timeout to check the function again";
+            assert_eq!(c.cut_short.as_deref(), Some(again));
+        }
+        for i in [3, 4] {
+            let f = &report.funcs[i];
+            assert!(matches!(&f.status, Status::Inconclusive(why) if why.starts_with(CT_NOT_STARTED)));
+            let c = f.constant_time.as_ref().unwrap();
+            assert_eq!(c.claim, "inconclusive");
+            assert!(c.cut_short.is_none() && c.callee_violations.is_empty());
+        }
+        assert_eq!(report.funcs[5].status, Status::Proved);
+        assert_eq!(report.funcs[5].constant_time.as_ref().unwrap().claim, "proved");
+
+        // A violation that the checks did not confirm is not one a caller is a violation
+        // by: nothing is given back.
+        let mut found = result("leak", Status::CtViolation("a branch on the secret".into()));
+        let mut c = ct_unchecked("not constant time");
+        c.claim = "violation";
+        found.report.constant_time = Some(c);
+        super::ct_unconfirmed(&mut found);
+        let mut outs = vec![found, cut(&first[1], &["clean", "leak"])];
+        ct_established(&mut outs, |i| first.get(i));
+        assert!(gives(&outs[1]).is_empty() && outs[1].bytes.is_empty());
     }
 
     #[test]

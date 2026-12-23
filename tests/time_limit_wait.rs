@@ -1767,3 +1767,307 @@ fn the_checks_of_the_copies_of_a_function_are_made_after_the_other_functions_too
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A marked function, `leak_top`, that gives its secret to a marked function that is not
+/// constant time in its own code, `leak_mid`, which leaves the secret in memory through a
+/// helper.  That it does is known once the helper was checked (the first round) and
+/// `leak_mid` again with that (the second): only then is `leak_top` to be checked again, in
+/// the third round.  `RETURNED`: what `leak_mid` returns, the table lookup that makes it a
+/// violation.
+const LATE: &str = "#include <stdint.h>
+#include \"cverif.h\"
+
+#if defined(__clang__) || defined(__CVERIF__)
+#define NI __attribute__((noinline))
+#else
+#define NI __attribute__((noipa))
+#endif
+
+static const uint8_t tbl[16] = {7, 3, 9, 12, 0, 5, 14, 1, 8, 2, 15, 6, 11, 4, 10, 13};
+uint32_t kept;
+
+NI void h_keep(uint32_t s)
+{
+    kept = s;
+}
+
+NI CT uint32_t leak_mid(SECRET uint32_t k)
+{
+    h_keep(k);
+    return RETURNED;
+}
+
+CT uint32_t leak_top(SECRET uint32_t k)
+{
+    return leak_mid(k) ^ 5;
+}
+
+uint32_t app_next(uint32_t x)
+{
+    return x + 1;
+}
+";
+
+/// The lookup of `LATE`, and what `leak_mid` returns where it is constant time instead.
+const LOOKUP: &str = "tbl[k & 15]";
+const NO_LOOKUP: &str = "(k * 0x9e3779b9u + 7)";
+
+/// The corpus of `LATE`, `leak_mid` returning `returned`, linked.
+fn late(test: &str, returned: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let d = dir(test);
+    let source = d.join("late.c");
+    std::fs::write(&source, LATE.replace("RETURNED", returned)).unwrap();
+    let image = link(&source, "-Os", "leak_top")?;
+    Some((d, image, source))
+}
+
+/// The lines of the functions of a report, by name, without their times.
+fn lines(r: &Run) -> Vec<(String, String)> {
+    (r.said().into_iter())
+        .filter(|l| l.contains(" paths "))
+        .map(|l| (l.split_whitespace().nth(1).expect("a name").to_string(), l))
+        .collect()
+}
+
+/// The callers a JSON entry says the function was checked for.
+fn checked_for(entry: &str) -> Vec<&str> {
+    let Some((_, rest)) = entry.split_once("\"checked_for\":[") else {
+        return Vec::new();
+    };
+    let list = rest.split(']').next().unwrap();
+    list.split(',').map(|n| n.trim_matches('"')).collect()
+}
+
+/// What a run whose checks of callees were cut (`cut`, at `at`) may say, `plain` being the
+/// run that nothing cut.  No result is better for the cut: the line of each function is
+/// the one it has in `plain`, or it claims less.  So
+///
+/// * a violation is one of `plain`, in its words;
+/// * a function reads `PROVED` and constant time only where it does in `plain`, and its
+///   entry names no caller that the one of `plain` does not (a marked function may be
+///   constant time for its own marks only, where `plain` has it checked for a caller too);
+/// * any other line says that constant time was not checked, or not established, with a
+///   claim that is `inconclusive`, or is the line of a function with no claim at all (one
+///   that no check gave secrets to: verified as a function, which says nothing of its
+///   timing).
+///
+/// Returns the functions that `cut` says are not constant time.
+fn claims_what_the_whole_run_does(cut: &Run, plain: &Run, at: &str) -> Vec<String> {
+    let whole = lines(plain);
+    let constant_time = |line: &str| line.contains("[constant time") && !line.contains("[constant time not ");
+    let mut violations = Vec::new();
+    for (name, line) in lines(cut) {
+        let said = (whole.iter().find(|l| l.0 == name)).unwrap_or_else(|| panic!("{at}: {name} in\n{}", plain.out));
+        let entry = cut.entry(&name);
+        for caller in checked_for(entry) {
+            assert!(
+                checked_for(plain.entry(&name)).contains(&caller),
+                "{at}: {name} for {caller}:\n{}",
+                cut.out
+            );
+        }
+        if line.starts_with("CT-VIOLATION") {
+            violations.push(name.clone());
+        }
+        if line == said.1 {
+            continue;
+        }
+        assert!(!line.starts_with("CT-VIOLATION"), "{at}: {name}:\n{}", cut.out);
+        if constant_time(&line) {
+            assert!(
+                line.starts_with("PROVED") && said.1.starts_with("PROVED") && constant_time(&said.1),
+                "{at}: {name}:\n{}",
+                cut.out
+            );
+        } else if entry.contains("\"constant_time\":") {
+            assert!(
+                entry.contains("\"constant_time\":{\"claim\":\"inconclusive\"")
+                    && (line.contains("constant time not checked") || line.contains("constant time not established")),
+                "{at}: {name}:\n{}",
+                cut.out
+            );
+        }
+    }
+    violations
+}
+
+/// The reports of the runs of a corpus whose checks of callees are cut after each number
+/// of rounds, in one pass (`one`: no deadline) and, with a deadline (`two`), in the first
+/// part of the run after `n` rounds and after the other functions after `m`, for every `n`
+/// and `m`.  For each of them: `claims_what_the_whole_run_does`; the violations a run
+/// reports are those of the run cut one round sooner, and more; and the run in two parts
+/// says what the run in one pass says that is cut after as many rounds as the longer of
+/// its two.  Returns the violations of the runs in one pass, by the number of rounds, the
+/// last being that of the run that nothing cut.
+fn cut_after_each_round(image: &Path, source: &Path, one: &[&str], two: &[&str], test: &str) -> Vec<Vec<String>> {
+    let plain = run(image, source, one, &[]);
+    // (The rounds that have checks to make: the one after them finds all settled.)
+    let whole = run(image, source, two, &[("CVERIF_TIMING", "1")]);
+    let rounds = passes(&whole.err);
+    assert_eq!(rounds.len(), 1, "{test}: {}", whole.err);
+    let settled = rounds[0].len() - 1;
+    assert_eq!(whole.said(), plain.said(), "{test}");
+    let mut reports = Vec::new();
+    let mut all: Vec<Vec<String>> = Vec::new();
+    for n in 0..=settled {
+        let at = format!("{test}, after {n}");
+        let cut = run(image, source, one, &[("CVERIF_CT_CUT_AFTER", &n.to_string())]);
+        let violations = claims_what_the_whole_run_does(&cut, &plain, &at);
+        if let Some(sooner) = all.last() {
+            assert!(sooner.iter().all(|v| violations.contains(v)), "{at}: {}", cut.out);
+        }
+        all.push(violations);
+        reports.push((cut.said(), cut.timeless()));
+    }
+    assert_eq!(reports[settled].0, plain.said(), "{test}");
+    assert_eq!(reports[settled].1, plain.timeless(), "{test}");
+    for n in 0..=settled {
+        for m in 0..=settled {
+            let after = format!("{n},{m}");
+            let cut = run(image, source, two, &[("CVERIF_CT_CUT_AFTER", &after)]);
+            let same = &reports[n.max(m)];
+            assert_eq!(cut.said(), same.0, "{test}, after {after}: {}\n{}", cut.out, cut.err);
+            assert_eq!(cut.timeless(), same.1, "{test}, after {after}");
+        }
+    }
+    all
+}
+
+/// A violation that the checks established stands wherever the rounds of checks are cut
+/// after it: it is a fact about the code, and a cut withdraws none.  A marked function
+/// whose own check gives its secret to a marked function that is not constant time in its
+/// own code is a violation by that alone, before any round, and reads so, in the words of
+/// the run that nothing cut, also where its check was to be made again (a callee of it had
+/// been checked meanwhile) and the time ran out first.  It read `constant time not checked`
+/// there: in the corpus of `rounds`, `leak_gives` after no round and after one, beside the
+/// violation of `leak_own`; and in the corpus of `late`, `leak_top` after two rounds, where
+/// the runs cut after none and after one had reported it.  Its line of further violations
+/// says that it was not checked again, and names what was not checked for it.
+///
+/// For every number of rounds the checks are cut after, in one pass and in the two parts of
+/// a run under `--timeout`, no result is better for the cut and the violations reported are
+/// those of the run cut sooner, and more (`cut_after_each_round`).  So nothing is a
+/// violation that the whole run does not report: a function that gives its secret to one
+/// that is constant time is never one, and says `constant time not checked` where its check
+/// was not made again; and a function whose binary differs from its source is a mismatch,
+/// whatever the cut, with nothing constant time through it.
+#[test]
+fn a_violation_that_was_established_stands_wherever_the_rounds_are_cut() {
+    let one = ["--time-limit", "600"];
+    let two = ["--time-limit", "600", "--timeout", "3600"];
+    const AGAIN: &str =
+        "also: further violations not checked: no time left under --timeout to check the function again";
+
+    let Some((d, image, source)) = rounds("stands-rounds") else {
+        return;
+    };
+    let violations = cut_after_each_round(&image, &source, &one, &two, "rounds");
+    // (The chain of helpers three calls down is settled by the sixth round.)
+    assert_eq!(violations.len(), 7, "{violations:?}");
+    for found in &violations[..6] {
+        assert_eq!(found, &["leak_own", "leak_gives"], "{violations:?}");
+    }
+    assert_eq!(violations[6].len(), 6, "{violations:?}");
+    for n in ["0", "1"] {
+        let cut = run(&image, &source, &one, &[("CVERIF_CT_CUT_AFTER", n)]);
+        let line = cut.line("leak_gives");
+        assert!(
+            line.starts_with("CT-VIOLATION")
+                && line.contains("gives secrets to leak_own, which is not constant time for the secrets its callers"),
+            "after {n}: {}",
+            cut.out
+        );
+        let also = format!("{AGAIN}; not checked either, for the secrets it may give them: g_leaf");
+        assert!(
+            cut.out.lines().any(|l| l.trim_start() == also),
+            "after {n}: {}",
+            cut.out
+        );
+        let entry = cut.entry("leak_gives");
+        assert!(
+            entry.contains("\"rests_on\":[{\"name\":\"leak_own\",\"claim\":\"violation\"}]")
+                && entry.contains(&format!("\"violations_cut_short\":\"{}", &also["also: ".len()..]))
+                && !entry.contains("\"callees_not_checked\""),
+            "after {n}: {entry}"
+        );
+        assert!(
+            cut.out.contains(" 2 violations (1 not all listed), "),
+            "after {n}: {}",
+            cut.out
+        );
+        // (The helper that was not checked for it says so, and is not constant time for it.)
+        let helper = cut.line("g_leaf");
+        assert!(
+            helper.starts_with("INCONCLUSIVE") && helper.contains("constant time not checked"),
+            "after {n}: {}",
+            cut.out
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+
+    let Some((d, image, source)) = marked("stands-marked") else {
+        return;
+    };
+    let violations = cut_after_each_round(&image, &source, &one, &two, "marked");
+    assert_eq!(violations.len(), 3, "{violations:?}");
+    assert!(violations[0].is_empty() && violations[1].is_empty(), "{violations:?}");
+    assert_eq!(violations[2], ["h_index", "leak_index"], "{violations:?}");
+    let _ = std::fs::remove_dir_all(&d);
+
+    let Some((d, image, source)) = late("stands-late", LOOKUP) else {
+        return;
+    };
+    let violations = cut_after_each_round(&image, &source, &one, &two, "late");
+    assert_eq!(violations.len(), 4, "{violations:?}");
+    for found in &violations {
+        assert_eq!(found, &["leak_mid", "leak_top"], "{violations:?}");
+    }
+    let cut = run(&image, &source, &one, &[("CVERIF_CT_CUT_AFTER", "2")]);
+    assert!(
+        cut.line("leak_top")
+            .contains("gives secrets to leak_mid, which is not constant time for the secrets its callers give it"),
+        "{}",
+        cut.out
+    );
+    assert!(cut.out.lines().any(|l| l.trim_start() == AGAIN), "{}", cut.out);
+    // A source that says something else of the function that is not constant time: it is a
+    // mismatch whatever the cut, and nothing is a violation or constant time through it.
+    let other = d.join("differs.c");
+    std::fs::write(&other, LATE.replace("RETURNED", "tbl[k & 7]")).unwrap();
+    for n in 0..4 {
+        let cut = run(&image, &other, &one, &[("CVERIF_CT_CUT_AFTER", &n.to_string())]);
+        assert!(cut.line("leak_mid").starts_with("MISMATCH"), "after {n}: {}", cut.out);
+        let line = cut.line("leak_top");
+        assert!(
+            !line.starts_with("CT-VIOLATION") && !line.starts_with("PROVED") && !line.contains("[constant time"),
+            "after {n}: {}",
+            cut.out
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+
+    // The same functions with nothing that depends on the secret: no violation at any cut,
+    // and the function whose check was not made again says so.
+    let Some((d, image, source)) = late("stands-clean", NO_LOOKUP) else {
+        return;
+    };
+    let plain = run(&image, &source, &one, &[]);
+    for name in ["leak_mid", "leak_top"] {
+        let line = plain.line(name);
+        assert!(
+            line.starts_with("PROVED") && line.contains("[constant time"),
+            "{}",
+            plain.out
+        );
+    }
+    let violations = cut_after_each_round(&image, &source, &one, &two, "clean");
+    assert!(violations.iter().all(|found| found.is_empty()), "{violations:?}");
+    let cut = run(&image, &source, &one, &[("CVERIF_CT_CUT_AFTER", "2")]);
+    let line = cut.line("leak_top");
+    assert!(
+        line.starts_with("INCONCLUSIVE") && line.contains("constant time not checked: no time left under --timeout"),
+        "{}",
+        cut.out
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

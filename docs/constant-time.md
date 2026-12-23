@@ -296,7 +296,16 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   buffer as secret until the words its callee writes are known. When `--timeout` stops the
   checks before they settle, a violation is reported only for a marked function whose
   check for its own marks found it and no word a callee writes could take it back, and for
-  a marked caller whose own check gives secrets to such a function. Every other violation
+  a marked caller whose own check gives secrets to such a function. Such a violation is
+  established before any of these checks, and is reported wherever they stop: it is a fact
+  about the code, and `not checked` is for what was not established. Where the caller's
+  own check was to be made again (one of its callees had been checked meanwhile) and was
+  not, its line is still the violation, in the same words, and the line of its further
+  violations says what was not checked: `also: further violations not checked: no time
+  left under --timeout to check the function again; not checked either, for the secrets
+  it may give them: g` (`"violations_cut_short"` in the JSON, and `1 not all listed` in
+  the summary). So the violations a run reports are those of the same run with less time,
+  and more. Every other violation
   found so far is `INCONCLUSIVE` with `constant time not established: no time left under
   --timeout to settle the checks of its callers and callees (not confirmed: ...)`, and a
   caller resting on it says `it rests on f: violation, not confirmed for this caller`. A
