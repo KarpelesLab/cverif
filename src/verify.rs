@@ -129,6 +129,9 @@ pub struct Options {
     /// (`sym::CONTRACT_*`): a difference found without contraction is reported only if no
     /// plan proves the function (see `verify_function`).
     contract: u8,
+    /// (Set by the verifier.)  The function's `int` result is compared by its sign alone:
+    /// negative, zero or positive (see `sign_of_result`).
+    result_sign: bool,
     /// (Set by the verifier.)  The entry stack pointer is a multiple of `2^bits` plus
     /// `phase` (see `verify_function`): (bits, phase).
     sp_phase: Option<(u8, u32)>,
@@ -468,6 +471,7 @@ impl Default for Options {
             caller_frames: Vec::new(),
             defer_library: false,
             contract: crate::sym::CONTRACT_NONE,
+            result_sign: false,
             sp_phase: None,
             known_library: None,
             spare: None,
@@ -953,6 +957,8 @@ struct Job<'a> {
     /// The result of the function under verification is used by none of its callers and is
     /// not compared.
     result_unused: bool,
+    /// The result is compared by its sign alone (`Options::result_sign`).
+    result_sign: bool,
     /// What the paths explored so far do to the stack frame after calls that may return twice.
     rt: std::cell::RefCell<Vec<RtPath>>,
     /// The volatile locals of the source some path reads or writes after such a call (see
@@ -4202,6 +4208,26 @@ fn frame_depth(image: &Image, addr: u32) -> i64 {
         a += insn.len as u32;
     }
     depth
+}
+
+/// The sign of the 32-bit value `v` as a value of its own: -1 where `v` is negative, 0 where
+/// it is zero, 1 where it is positive.
+///
+/// What the result of a function is compared by where C gives the result a sign and no
+/// more (`Options::result_sign`): `memcmp` and `strcmp` return "an integer greater than,
+/// equal to, or less than zero" (C11 7.24.4.1, 7.24.4.2), so two of them that agree on the
+/// sign for every argument are the same function to every caller the standard describes,
+/// and one that returns -1 and 1 is the library's as much as one that returns the
+/// difference of the two bytes.  Set only where a definition of the program's is compared
+/// with the reference routine of the library's function (`library_contract`), never where
+/// a function is compared with its own code.
+fn sign_of_result(ctx: &mut Ctx, v: T) -> T {
+    let zero = ctx.tm.konst(32, 0);
+    let negative = ctx.tm.slt(v, zero);
+    let nonzero = ctx.tm.nonzero(v);
+    let positive = ctx.tm.zext(nonzero, 32);
+    let minus = ctx.tm.konst(32, 0xffff_ffff);
+    ctx.tm.ite(negative, minus, positive)
 }
 
 /// Compare a value the function leaves behind, which may depend on where a local lives.
@@ -11109,6 +11135,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                                     None,
                                 ));
                             }
+                        } else if job.result_sign && !float {
+                            let (want, got) = (sign_of_result(ctx, expect), sign_of_result(ctx, m.regs[0]));
+                            prove_eq(ctx, want, got, "sign of the return value")?;
                         } else if !same_literal(ctx, job, expect, m.regs[0]) {
                             if float {
                                 prove_eq_as(ctx, expect, m.regs[0], "return value", true)?;
@@ -14482,6 +14511,7 @@ fn verify_attempt(
         hypothetical: Default::default(),
         call_map: Default::default(),
         result_unused,
+        result_sign: opts.result_sign,
         protector: protector(prog, image, fid),
         rt: Default::default(),
         rt_volatile: Default::default(),
@@ -18076,7 +18106,28 @@ fn unproved_library(image: &Image, env: &CEnv, funcs: &mut [FuncReport]) {
 /// for any core: what the C library promises of `memset`, `memmove` and `strlen` for every
 /// argument, and of `memcpy` for blocks that do not overlap (copying forwards, or as
 /// `memmove` does).
-const LIBRARY_REFERENCE: [(&str, &[u16]); 5] = [
+///
+/// And of the comparisons, the string copy and the search (#242), each a loop over the
+/// bytes in the order C describes:
+///
+/// * `memcmp(a, b, n)` (C11 7.24.4.1) compares the first `n` bytes, and `strcmp(a, b)`
+///   (7.24.4.2) the two strings, up to the first pair of bytes that differ or, for `strcmp`,
+///   the terminator both have at the same place.  The value has the sign of the difference of
+///   those two bytes, "both interpreted as unsigned char" (7.24.4p1), and is zero where none
+///   differ; how large it is C does not say, so a definition is compared with the routine by
+///   the sign alone (`reference_by_sign`).  The routine returns the difference of the bytes
+///   zero-extended, which has that sign.
+/// * `strcpy(d, s)` (7.24.2.3) copies the string, its terminator included, and returns `d`.
+///   The routine copies forwards, one byte at a time, which is what the library's function
+///   does where the two do not overlap, and one of the things it may do where they do
+///   (undefined, 7.24.2.3p2): a definition that does something else there is not proved to
+///   be the library's, and no difference is claimed of it (`reference_differs`).
+/// * `strchr(s, c)` (7.24.5.2) returns the first byte of the string that is `c` converted to
+///   `char`, the terminator being part of the string (so `strchr(s, 0)` finds it), or a null
+///   pointer.  The routine compares each byte with the low byte of `c`, which is `(char)c`
+///   compared with a `char` whether `char` is signed or not, before it tests the byte for
+///   the terminator.
+const LIBRARY_REFERENCE: [(&str, &[u16]); 9] = [
     // r3 = 0; while (r3 != n) { d[r3] = c; r3++; } return d;
     ("memset", &[0x2300, 0x4293, 0xd100, 0x4770, 0x54c1, 0x3301, 0xe7f9]),
     // r3 = 0; while (r3 != n) { d[r3] = s[r3]; r3++; } return d;
@@ -18099,9 +18150,54 @@ const LIBRARY_REFERENCE: [(&str, &[u16]); 5] = [
         "strlen",
         &[0x0003, 0x781a, 0x2a00, 0xd001, 0x3301, 0xe7fa, 0x1a18, 0x4770],
     ),
+    // r3 = 0; while (r3 != n) { x = a[r3]; y = b[r3]; r3++; if (x != y) return x - y; } return 0;
+    (
+        "memcmp",
+        &[
+            0xb530, 0x2300, 0x4293, 0xd006, 0x5cc4, 0x5ccd, 0x3301, 0x42ac, 0xd0f8, 0x1b60, 0xbd30, 0x2000, 0xbd30,
+        ],
+    ),
+    // r3 = 0; for (;;) { x = a[r3]; y = b[r3]; if (x != y) return x - y; r3++; if (!x) return 0; }
+    (
+        "strcmp",
+        &[
+            0xb510, 0x2300, 0x5cc2, 0x5ccc, 0x42a2, 0xd104, 0x3301, 0x2a00, 0xd1f8, 0x2000, 0xbd10, 0x1b10, 0xbd10,
+        ],
+    ),
+    // r3 = 0; do { x = s[r3]; d[r3] = x; r3++; } while (x); return d;
+    ("strcpy", &[0x2300, 0x5cca, 0x54c2, 0x3301, 0x2a00, 0xd1fa, 0x4770]),
+    // c = (unsigned char)c; for (;; s++) { x = *s; if (x == c) return s; if (!x) return 0; }
+    (
+        "strchr",
+        &[0xb2c9, 0x7802, 0x428a, 0xd003, 0x3001, 0x2a00, 0xd1f9, 0x2000, 0x4770],
+    ),
 ];
 
+/// Is the reference routine of the library function `name` one whose result is specified by
+/// its sign alone (see `LIBRARY_REFERENCE`, `sign_of_result`)?  The name says which
+/// specification the definition is tried against, as it says which routine.
+fn reference_by_sign(name: &str) -> bool {
+    matches!(name, "memcmp" | "strcmp")
+}
+
+/// Is a difference found between the program's `name` and the reference routine a
+/// difference from the library's function?
+///
+/// It is where the routine does, for every argument, the one thing the library's function
+/// may do: `memset`, `memmove`, `strlen`.  Not for `memcpy` and `strcpy`, which may do what
+/// they like with blocks that overlap, where the routine does one thing of many.  Nor,
+/// for now, for the comparisons and the search: the routine is compared for every argument,
+/// a null pointer among them, for which C defines none of these functions (C11 7.24.1p2),
+/// and a definition that tests for one differs there from a routine that does not; nothing
+/// tells such a difference from one that matters, so none is claimed, and the definition is
+/// only not proved to be the library's.
+fn reference_differs(name: &str) -> bool {
+    matches!(name, "memset" | "memmove" | "strlen")
+}
+
 /// Does the program's own `memcpy`, `memmove`, `memset` or `strlen` do what the C library's does?
+/// (And its `memcmp`, `strcmp`, `strcpy` or `strchr`, where a call of the compiler's built-in
+/// of that name may reach it: `library_fids`.)
 ///
 /// Callers of these names were compiled for the library's meaning (see `CEnv::is_library`),
 /// and their calls are compared as the library's.  That is an assumption about the program's
@@ -18109,7 +18205,8 @@ const LIBRARY_REFERENCE: [(&str, &[u16]); 5] = [
 /// against its code, against a plain implementation of the library function.  Proved, the
 /// assumption is a fact; a difference found is reported with every result that relied on the
 /// function; anything else leaves the assumption standing.  (No difference is claimed for
-/// `memcpy`, which may do as it likes with overlapping blocks.)
+/// `memcpy`, which may do as it likes with overlapping blocks, nor for the others
+/// `reference_differs` leaves out.)
 fn library_contracts(prog: &Program, image: &Image, env: &mut CEnv, opts: &Options) -> Vec<(u32, (bool, Vec<String>))> {
     let fids = library_fids(prog, env);
     let code = library_code_of(env, &fids);
@@ -18426,13 +18523,14 @@ fn library_contract(
             // (Bounded in work, not in time, so that the outcome does not depend on the
             // machine's load: see `TRIAL_WORK`.)
             work_limit: opts.library_work_limit.unwrap_or(opts.work_limit.min(2 * TRIAL_WORK)),
+            result_sign: reference_by_sign(name),
             ..opts.clone()
         };
         let r = verify_function(prog, &reference, &renv, fid, &o).report;
         clocked |= r.status.detail().contains("time limit");
         match r.status {
             Status::Proved if r.assumes.is_empty() => return ((true, Vec::new()), clocked),
-            Status::Mismatch(why) if name != "memcpy" && !LIBRARY_REFERENCE[i].1.is_empty() => {
+            Status::Mismatch(why) if reference_differs(name) && !LIBRARY_REFERENCE[i].1.is_empty() => {
                 differs.push(format!("the program's {name} differs from the library's ({why})"));
             }
             _ => {}
