@@ -903,6 +903,25 @@ first `i + 1` bytes are not null. GCC returns 2 for `strnlen(p, 2)` after
 three stores of bytes that are not null, and the least of `n` and 2 for
 `strnlen(p, n)` after `p[0] = 'f'; p[1] = 'g'; p[2] = 0;`.
 
+The length taken again after the function appended to the string is the first
+length plus what was appended: GCC returns `n + 1` for `n = strlen(p); p[n] =
+'x'; p[n + 1] = 0; return strlen(p);` and makes one call. The `n` bytes the
+first call counted were not null when it returned, so where nothing has stored
+to them since, the second call's result is at least `n`, is `n` exactly when
+the byte at `p + n` is null, and beyond `n` is the length of the string at
+`p + n`, with the facts above for the bytes stored there. Nothing has stored
+to them where every store since the first call is at `p + n` or above it by
+the form of its address (`p[n]`, `e[1]` for `e = p + n`, a literal copied to
+`p + n` by `memcpy` or `strcpy`), no function that may write memory was called
+in between, nothing was stored through a volatile lvalue, and a local the
+string may be in (one a callee was given) was stored to by those stores alone.
+Anything else leaves the second call with what the bytes say by themselves: a
+store through another pointer or below the end, a call in between, a store to
+such a local by its name, a first length taken of another string. Code that
+returns `n + 1` there without calling is a `MISMATCH`, as is a length one off
+or one more on the path that appended nothing. A string in a local array is
+not followed this way (GCC calls `strlen` again for an array).
+
 The searches `strchr`, `strrchr` and `memchr` return a null pointer or a
 pointer to the character they found, in what they searched. The source's call
 has the two outcomes on two paths: null, or the pointer passed plus an unknown

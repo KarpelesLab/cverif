@@ -206,10 +206,14 @@ types, calling conventions, overflow assumptions and source constructs.
   them at most), then for up to 32 bytes from the first that is not, and up to
   the first byte that may be null (the terminator stored after such a byte is
   not looked for).
+  A length taken again after the function appended to the string is the first
+  one plus what was appended for a string a pointer designates, where every
+  store since is at its end or above; for a string in a local array it is not
+  (GCC calls `strlen` again there).
   What GCC's string-length pass does beyond that is still a `MISMATCH` on
-  correct code: the length after `p[n] = 'x'; p[n + 1] = 0;` returned as
-  `n + 1` for `n = strlen(p)`; and `strcat(p, s)` after `strcpy(p, "ab")` made
-  `strcpy(p + 2, s)`. A
+  correct code: `strcat(p, s)` after `strcpy(p, "ab")` made
+  `strcpy(p + 2, s)`; and `strcat(p, "xy")` whose length is taken afterwards,
+  made a call of `strlen(p)` and stores of the characters at the end. A
   binary that calls `strlen(p + k)` and adds `k` for the `k` bytes it stored
   (no compiler tried does) is a `MISMATCH` on the call's argument.
 - **An ordinary call of a `memcmp`, `strcmp`, `strcpy` or `strchr` the program defines**
