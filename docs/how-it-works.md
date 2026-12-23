@@ -1912,6 +1912,21 @@ went round too: gcc places the code of one of two fills after the function's
 return, from where it jumps backwards on its way out, and a path that only
 makes that jump pairs the loop with an address that is no loop head.
 
+Of the long paths found, one on which the binary goes round as many loops of
+its own as the source does of its loops is kept first: with two fills one
+after the other, a path that leaves the second after two rounds shows no
+period for it. Where the values show one round of a loop of the binary's to be
+several rounds of the source at a block, the pairing of one round with one
+there is not tried, and the loop's other pairings of one round with one come
+after those found by value. (A loop of the binary's own: an address it comes
+back to without going round another loop in between. An address of a loop
+around the one the path goes round is passed once for several rounds of the
+inner loop, which is no unrolling.) On a path that goes round a loop a few
+times the counts of the pairings of one round with one differ little from the
+binary's, so they ranked first, and the plan that cuts both loops was made of
+them: its step fails one relation at a time, for many times what the proof
+costs.
+
 A function that calls functions with loops relies on their own proofs: the
 calls are compared as calls (see [micropython.md](micropython.md#what-the-numbers-say)) when the binary makes them rather
 than inlining the callee. A callee the source calls (or calls from what it

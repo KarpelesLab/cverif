@@ -562,7 +562,7 @@ pub(super) fn steered<'a>(
             let mut shown: Option<usize> = None;
             let ended = steer_runs(ctx, job, pre, &steer, &ctl, allow, None, &mut |ctx, end, seed| {
                 if end.cx.steer.as_ref().is_some_and(|st| st.next == st.goals.len()) {
-                    shown = shown.max(Some(machine_rounds(end, range)));
+                    shown = shown.max(Some(machine_rounds(end, range).0));
                 }
                 consider(ctx, end, seed)
             })?;

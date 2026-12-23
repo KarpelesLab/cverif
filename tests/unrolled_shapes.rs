@@ -15,13 +15,20 @@
 //! source; the path for the fill that the first path does not go through is one steered
 //! round that fill alone, to as many arrivals as it takes for the binary to go round.
 //!
+//! Two fills one after the other (`bands.c`, by clang: each loop unrolled four times with a
+//! test after each copy) are proved with both cut, each paired by value.  The path they are
+//! read off is one on which the binary goes round both of its loops, and the pairings of one
+//! round with one, which rank first where the counts differ little, come after those found by
+//! value: the plan made of them took the budget and proved nothing.
+//!
 //! The binaries are the compilers' assembly (`corpus/unrolled_shapes/*.s`), assembled by the
 //! GNU assembler, so that the code does not depend on the compilers installed.  Each shape is
 //! verified as the issue ran it (merged regions only, five branches per path) and with the
 //! defaults, with the budgets of the issue, one above them and the default one.  Not proved
 //! with any of them: binaries that store another value in one copy of an unrolled body or of
 //! a remainder, that run a remainder or a loop once too often, that start a pixel late, and
-//! one that is wrong only from the thousandth pixel on, further than any path explored goes.
+//! binaries that are wrong only from the thousandth pixel on, further than any path explored
+//! goes.
 //!
 //! The tests skip themselves when a cross compiler is not installed.
 
@@ -41,6 +48,7 @@ use std::process::Command;
 type Shape = (&'static str, &'static str, &'static str);
 
 const STRIPE_GCC: Shape = ("stripe.c", "stripe-gcc16.s", "paint");
+const BANDS_CLANG: Shape = ("bands.c", "bands-clang22.s", "bands");
 
 /// One change of an assembly text: the label it comes after, which occurrence after the
 /// label, the text, what it becomes.
@@ -108,6 +116,61 @@ const STRIPE_GCC_BORDER: &[Mutant] = &[(
     "a border from seven pixels on",
     &[("paint:\n", 0, "\tcmp\tr1, #5\n", "\tcmp\tr1, #6\n")],
 )];
+
+/// What a counter added to a loop does when it gets to zero, after a thousand pixels: store
+/// in `reg` the value `to`.  (The flags it leaves are set again before they are used.)
+macro_rules! late {
+    ($count:literal, $reg:literal, $to:literal) => {
+        concat!(
+            "\tsubs\t",
+            $count,
+            ", #1\n\tbne\t1f\n\tmovs\t",
+            $reg,
+            ", #",
+            $to,
+            "\n1:\n"
+        )
+    };
+}
+
+/// Mutants of `BANDS_CLANG`.  (`.LBB0_2` is the loop of the first fill, whose value is in
+/// `r3`, `.LBB0_9` that of the second, whose value is in `r2`; `r1` is where the fill ends;
+/// `.LBB0_6` is where the first fill leaves from inside a round.)
+const BANDS_CLANG_MUTANTS: &[Mutant] = &[
+    (
+        "the third copy of the first fill stores another value",
+        &[(".LBB0_2:", 0, "\tstrb\tr3, [r0, #2]\n", "\tstrb\tr1, [r0, #2]\n")],
+    ),
+    (
+        "the third copy of the second fill stores another value",
+        &[(".LBB0_9:", 2, "\tstrb\tr2, [r0]\n", "\tstrb\tr1, [r0]\n")],
+    ),
+    (
+        "the first fill goes round once more",
+        &[(".LBB0_2:", 0, "\tblo\t.LBB0_2\n", "\tbls\t.LBB0_2\n")],
+    ),
+    (
+        "the second fill starts a pixel late where the first ends inside a round",
+        &[(".LBB0_6:", 0, "\tmov\tr0, r4\n", "\tadds\tr0, r4, #1\n")],
+    ),
+    (
+        "the second fill stores another value from the thousandth pixel on",
+        &[
+            (
+                ".LBB0_7:",
+                0,
+                "\tmovs\tr2, #10\n",
+                "\tmovs\tr2, #10\n\tmovs\tr3, #250\n",
+            ),
+            (
+                ".LBB0_9:",
+                0,
+                "\tstrb\tr2, [r0]\n",
+                concat!(late!("r3", "r2", "11"), "\tstrb\tr2, [r0]\n"),
+            ),
+        ],
+    ),
+];
 
 /// The work budgets: those of the issue, one above them, and the default one.
 const BUDGETS: [Option<u64>; 4] = [Some(45_000), Some(95_000), Some(200_000), None];
@@ -269,4 +332,21 @@ fn mutants_of_two_fills_by_gcc_are_not_proved_with_the_defaults() {
         &BUDGETS[1..2],
         false,
     );
+}
+
+/// No mutant of `shape` is proved: as the issue ran it with every budget, and with the
+/// defaults with one.
+fn none_proved(test: &str, shape: Shape, mutants: &[Mutant]) {
+    not_proved(test, shape, mutants, &BUDGETS, true);
+    not_proved(test, shape, mutants, &BUDGETS[1..2], false);
+}
+
+#[test]
+fn two_fills_in_a_row_by_clang_are_proved_at_every_budget() {
+    proved("bands-clang", BANDS_CLANG);
+}
+
+#[test]
+fn mutants_of_two_fills_in_a_row_by_clang_are_not_proved() {
+    none_proved("bands-clang-mutants", BANDS_CLANG, BANDS_CLANG_MUTANTS);
 }

@@ -2991,16 +2991,17 @@ const NO_PATH: &str = "no explored path goes round a loop of the source twice";
 
 /// How often the binary arrived, at most, at the target of one of its backward jumps inside
 /// `range` on the path that ended in `end`: twice or more where it went round a loop of its
-/// own.  0 where its arrivals were not counted (`SegCtl::visits`: on a long path only).
-fn machine_rounds(end: &SegEnd, range: Code) -> usize {
+/// own.  And at how many of those targets it arrived twice or more: how many loops of its own
+/// it went round.  0 where its arrivals were not counted (`SegCtl::visits`: on a long path
+/// only).
+fn machine_rounds(end: &SegEnd, range: Code) -> (usize, usize) {
     let Some(visits) = end.m.visits.as_ref() else {
-        return 0;
+        return (0, 0);
     };
-    (end.m.back_targets.iter())
+    let at = (end.m.back_targets.iter())
         .filter(|t| range.contains(**t))
-        .map(|t| visits.get(t).map_or(0, |&n| n as usize))
-        .max()
-        .unwrap_or(0)
+        .map(|t| visits.get(t).map_or(0, |&n| n as usize));
+    (at.clone().max().unwrap_or(0), at.filter(|&n| n >= 2).count())
 }
 
 /// One complete path of the function on which the loops iterate, with the state of both sides
@@ -3099,7 +3100,7 @@ fn explore_paths(
         let within = |a: &u32| range.contains(*a);
         let targets: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
         let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
-        let rounds = machine_rounds(end, range);
+        let (rounds, gone) = machine_rounds(end, range);
         // (the first path that goes round each loop, kept for a loop the best path does not
         // go round: see `Explored::others`)
         // (On a long path, the first on which the binary went round a loop of its own as
@@ -3127,8 +3128,12 @@ fn explore_paths(
         // one on which it went round a loop more than once (an unrolled loop
         // entered in the middle jumps backwards once before it loops).
         let new = avoid.is_empty() || targets.iter().any(|t| !avoid.contains(t));
+        // (And before that, one on which it went round as many loops of its own as the
+        // source did of its loops: on a path round two loops one after the other that leaves
+        // the second after two rounds, the binary's second loop, unrolled, is not gone round
+        // at all, and that loop is paired with whatever address was passed as often.)
         let score = if long {
-            twice * 3 + rounds.min(3)
+            (twice * (loops.len() + 1) + gone.min(twice)) * 4 + rounds.min(3)
         } else {
             twice * 2 + targets.len().min(want)
         };
@@ -13851,6 +13856,10 @@ fn loop_pairs(ctx: &mut Ctx, job: &Job, ex: &Explored, l: &CLoop, plain: bool, s
 /// Score advantage of a candidate reached by a backward jump.
 const BACK_EDGE_BONUS: usize = 3;
 
+/// What the rank of a pairing of one round with one is raised by where the loop has a pairing
+/// found by value (see `loop_pairs_scored`): more than those rank at.
+const ONE_TO_ONE_AFTER: usize = 70;
+
 /// `loop_pairs` with the rank of each pairing (lower first): how well the counts of
 /// arrivals and the events at them agree, whether the address is a loop head of the binary,
 /// and the like, read off the path alone.  Pairings of different paths compare by it.
@@ -13863,6 +13872,24 @@ fn loop_pairs_scored(
     stage: usize,
 ) -> Vec<(usize, Pair)> {
     let mut pairs: Vec<(usize, Pair)> = Vec::new();
+    // (the blocks and addresses paired by value, several rounds of the loop with one of the
+    // binary's, at the head of a loop of the binary's: see `own`)
+    let mut by_value: Vec<(usize, u32)> = Vec::new();
+    // Did the binary go from its first arrival at `pc` to its second without going round
+    // another loop of its own?  Then `pc` is where a loop of its own goes round, and the rounds
+    // of the source between the two are rounds of that loop.  An address of a loop around
+    // the one the path went round is passed once for several rounds of the inner loop, and
+    // the values show as much: that is no unrolled loop (`fmt_out`'s padding loops, each
+    // inside the loop over the format).
+    let own = |pc: u32| {
+        let mut at = (0..ex.m.len()).filter(|&i| ex.m[i].pc == pc);
+        let (Some(a), Some(b)) = (at.next(), at.next()) else {
+            return false;
+        };
+        !ex.back
+            .iter()
+            .any(|&t| t != pc && ex.m[a..b].iter().filter(|s| s.pc == t).count() >= 2)
+    };
     // (see `out_of_step`)
     let mut prover = crate::bv::Prover::new();
     prover.set_limits(OUT_OF_STEP_PROPS, None);
@@ -13965,6 +13992,9 @@ fn loop_pairs_scored(
             {
                 // Unrolled, possibly with a remainder loop before or after: the iterations of
                 // the source the machine's arrivals correspond to, found by value.
+                if own(pc) {
+                    by_value.push((block, pc));
+                }
                 for sync in [false, true] {
                     let pair = Pair {
                         block,
@@ -13995,6 +14025,21 @@ fn loop_pairs_scored(
                     }
                 }
             }
+        }
+    }
+    // Where the values show a round of a loop of the binary's to be several of the loop's at
+    // a block (`own`), the pairing of one round with one at that address and block is not tried:
+    // the path explored contradicts it, and its step fails one relation at a time, a round of
+    // the binary against one of the source, at many times the cost of the proof.  The other
+    // pairings of one round with one come after those found by value: on a path that goes
+    // round the loop a few times only their counts differ little, they are several (one for
+    // each address the binary jumps back to, the heads of its other loops too), and ranked
+    // first they leave the plans that cut every loop no place for the pairings found by
+    // value.  (Only which cut points are tried, and in what order.)
+    if !by_value.is_empty() {
+        pairs.retain(|p| p.1.ratio > 1 || !by_value.contains(&(p.1.block, p.1.pc)));
+        for p in pairs.iter_mut().filter(|p| p.1.ratio == 1) {
+            p.0 += ONE_TO_ONE_AFTER;
         }
     }
     pairs.sort_by_key(|p| (p.0, p.1.pc, p.1.ratio, p.1.lead));
