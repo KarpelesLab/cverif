@@ -129,8 +129,8 @@ making such a check). `N` is at most the `-j` of the run, and less where the sys
 fewer threads start (the run says so on the standard error). Threads of other names verify nothing the log has lines for (see
 [usage.md](usage.md#speed-and-limits)).
 
-(A run whose own allocation fails does not stop there: it gives one function up,
-`BOUNDED` with `out of memory`, and writes its report. If it cannot go on all the same,
+(A run that has no memory for an allocation of its own does not stop there: it gives one
+function up, `BOUNDED` with `out of memory`, and writes its report. If it cannot go on all the same,
 it names the functions it was verifying on the standard error before it ends.) The lines come in the order the functions start and end, which depends on the
 threads; a run that verifies more than once (a relocatable object, in its two placements,
 and in each way a link may leave its undefined weak symbols; `--discover`, in its rounds)
