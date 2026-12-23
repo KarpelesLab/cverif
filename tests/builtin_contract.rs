@@ -1,0 +1,724 @@
+//! An explicit `__builtin_NAME` call is a call of the compiler's built-in: the C library's
+//! function of that name, with its contract (`__builtin_memcpy` is C11 7.24.2.1's `memcpy`,
+//! undefined where the objects overlap), in a hosted program and in a freestanding one,
+//! whatever the program defines under the plain name (#242).
+//!
+//! The source side: the call never means the body of the program's function of the name.  A
+//! `memcpy` of the program's own that is a forward byte loop does not make the built-in a
+//! forward byte loop, and one that copies a byte less does not make it a short copy.
+//!
+//! The binary side stays verified from its bytes.  Where the compiler expands the built-in,
+//! the expansion is compared with the contract.  Where it calls the symbol of the plain name,
+//! the code there is what the call does: the result is a proof only where that code is proved
+//! to be the library's function (the program's definition against the reference routine or
+//! the contract, a routine without source against the contract), never because of its name.
+//!
+//! An ordinary call `memcpy(d, s, n)` of a function the program defines keeps its meaning: in
+//! a freestanding program, what the definition's body does.
+//!
+//! The tests skip themselves when a cross compiler is not installed.
+
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
+#[path = "support/toolchain.rs"]
+mod toolchain;
+
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const GCC: &[&str] = &["arm-none-eabi-gcc", "-mcpu=cortex-m3", "-mthumb"];
+const CLANG: &[&str] = &["clang", "--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb"];
+const LEVELS: &[&str] = &["-O1", "-Os", "-O2"];
+
+/// The function of issue #242: a copy of 32 bytes written with the built-in, which the
+/// compilers expand (GCC) or hand to the run-time library (clang).
+const TILE: &str = "
+struct tile {
+    unsigned shape;
+    unsigned char pixels[32];
+};
+
+struct tile tiles[32];
+
+int paint(unsigned i, unsigned char *out, unsigned len)
+{
+    if (i >= 32 || !out || len < 32)
+        return 1;
+    __builtin_memcpy(out, tiles[i].pixels, sizeof tiles[i].pixels);
+    return 0;
+}
+";
+
+/// A copy of a length the compiler does not know: it calls `memcpy`.
+const VARIABLE: &str = "
+int paint(unsigned char *out, const unsigned char *in, unsigned len)
+{
+    if (!out || !in)
+        return 1;
+    __builtin_memcpy(out, in, len);
+    return 0;
+}
+";
+
+/// A copy of a known length too long to expand: it calls `memcpy`.
+const LONG: &str = "
+struct big { unsigned char b[300]; };
+void paint(struct big *d, const struct big *s) { __builtin_memcpy(d, s, sizeof *d); }
+";
+
+/// The same copy as an assignment: the compiler's own call of `memcpy`.
+const ASSIGNED: &str = "
+struct big { unsigned char b[300]; };
+void paint(struct big *d, const struct big *s) { *d = *s; }
+";
+
+/// The program's own `memcpy`: a forward byte loop, as in the issue.
+const FORWARD: &str = "
+void *memcpy(void *dest, const void *src, __SIZE_TYPE__ len)
+{
+    unsigned char *d = dest;
+    const unsigned char *s = src;
+    for (__SIZE_TYPE__ i = 0; i != len; ++i)
+        d[i] = s[i];
+    return dest;
+}
+";
+
+/// Another `memcpy` that is the library's: it copies from the last byte down.
+const BACKWARD: &str = "
+void *memcpy(void *dest, const void *src, __SIZE_TYPE__ len)
+{
+    unsigned char *d = dest;
+    const unsigned char *s = src;
+    while (len--)
+        d[len] = s[len];
+    return dest;
+}
+";
+
+/// A `memcpy` that is not the library's: it leaves the last byte out.
+const SHORT: &str = "
+void *memcpy(void *dest, const void *src, __SIZE_TYPE__ len)
+{
+    unsigned char *d = dest;
+    const unsigned char *s = src;
+    for (__SIZE_TYPE__ i = 0; i + 1 < len; ++i)
+        d[i] = s[i];
+    return dest;
+}
+";
+
+/// Another that is not: it copies from the last byte down, from one byte too far.
+const SHIFTED: &str = "
+void *memcpy(void *dest, const void *src, __SIZE_TYPE__ len)
+{
+    unsigned char *d = dest;
+    const unsigned char *s = src;
+    while (len--)
+        d[len] = s[len + 1];
+    return dest;
+}
+";
+
+fn tmp(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("builtin_contract");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+/// Write `text` to the file `name` of the test directory.
+fn write(name: &str, text: &str) -> PathBuf {
+    let p = tmp(name);
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+/// A build: the compiler, the level, and whether the program is hosted.
+#[derive(Clone, Copy)]
+struct Build {
+    cc: &'static [&'static str],
+    level: &'static str,
+    hosted: bool,
+}
+
+impl Build {
+    fn tag(&self) -> String {
+        format!(
+            "{}{}-{}",
+            self.cc[0],
+            self.level,
+            if self.hosted { "hosted" } else { "freestanding" }
+        )
+    }
+}
+
+/// The builds of `ccs` at every level, hosted and freestanding.
+fn builds(ccs: &[&'static [&'static str]]) -> Vec<Build> {
+    let mut all = Vec::new();
+    for &cc in ccs {
+        for &level in LEVELS {
+            for hosted in [true, false] {
+                all.push(Build { cc, level, hosted });
+            }
+        }
+    }
+    all
+}
+
+/// Compile `src` for `b`; None (after a `skipping` line) when the compiler is missing.
+fn compile(b: Build, src: &Path) -> Option<PathBuf> {
+    let obj = tmp(&format!("{}-{}.o", src.file_stem().unwrap().to_string_lossy(), b.tag()));
+    toolchain::compile_or_skip(
+        Command::new(b.cc[0])
+            .args(&b.cc[1..])
+            .args([b.level, "-w", "-c"])
+            .args((!b.hosted).then_some("-ffreestanding"))
+            // (GCC would make the loop of a `memcpy` of the program's own a call of `memcpy`.)
+            .args((!b.cc[0].contains("clang")).then_some("-fno-tree-loop-distribute-patterns"))
+            .arg(src)
+            .arg("-o")
+            .arg(&obj),
+        "the built-in tests",
+    )?;
+    Some(obj)
+}
+
+/// The units `srcs` compiled for `b` and linked into one object named after `tag`; with the
+/// object of the first unit.
+fn link(b: Build, tag: &str, srcs: &[&Path]) -> Option<(PathBuf, PathBuf)> {
+    let mut objs = Vec::new();
+    for src in srcs {
+        objs.push(compile(b, src)?);
+    }
+    let out = tmp(&format!("{tag}-{}.o", b.tag()));
+    toolchain::run_or_skip(
+        Command::new("arm-none-eabi-ld")
+            .args(["--no-warn-mismatch", "-r", "-o"])
+            .arg(&out)
+            .args(&objs),
+        "the built-in tests",
+    )?;
+    Some((out, objs.swap_remove(0)))
+}
+
+/// Does the object `obj` refer to `name` without defining it (its code calls it)?
+fn refers_to(obj: &Path, name: &str) -> bool {
+    let out = Command::new("arm-none-eabi-nm")
+        .arg("-u")
+        .arg(obj)
+        .output()
+        .expect("arm-none-eabi-nm");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|l| l.split_whitespace().last() == Some(name))
+}
+
+/// The results of the functions of `srcs` in `obj` (linked with the routines of the small
+/// library and of libgcc it calls, see `support/minilib.rs`), read as a hosted program or a
+/// freestanding one.
+fn check(obj: &Path, srcs: &[&Path], hosted: bool) -> Report {
+    let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
+    let srcs: Vec<PathBuf> = srcs.iter().map(|s| s.to_path_buf()).collect();
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let copts = {
+                let mut built = cverif::c::Options::default().with_target(&image);
+                built.short_enums = image.short_enums;
+                built.hosted = Some(hosted);
+                built
+            };
+            let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+            let opts = {
+                let mut built = Options::default();
+                built.jobs = 2;
+                built.work_limit = 30_000;
+                built.time_limit = Duration::from_secs(900);
+                built
+            };
+            let mut r = verify(&prog, &image, &opts);
+            r.funcs.retain(|f| f.library.is_none());
+            r
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn describe(r: &Report) -> String {
+    (r.funcs.iter())
+        .map(|f| {
+            format!(
+                "  {} {}: {} modulo {:?}\n",
+                f.status.label(),
+                f.name,
+                f.status.detail(),
+                f.modulo
+            )
+        })
+        .collect()
+}
+
+fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
+    &(r.funcs.iter())
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{name} has no result\n{}", describe(r)))
+        .status
+}
+
+/// Every function of the sources is proved.
+fn all_proved(r: &Report, ctx: &str) {
+    assert!(!r.funcs.is_empty(), "{ctx}: nothing verified");
+    assert!(
+        r.funcs.iter().all(|f| f.status == Status::Proved),
+        "{ctx}: not proved\n{}",
+        describe(r)
+    );
+}
+
+/// `name` is proved.
+fn proved(r: &Report, name: &str, ctx: &str) {
+    assert!(
+        *status(r, name) == Status::Proved,
+        "{ctx}: {name} is not proved\n{}",
+        describe(r)
+    );
+}
+
+/// `name` is no proof: neither proved nor proved up to a bound.
+fn not_proved(r: &Report, name: &str, ctx: &str) {
+    assert!(
+        !matches!(status(r, name), Status::Proved | Status::Bounded(_)),
+        "{ctx}: {name} is taken for proved\n{}",
+        describe(r)
+    );
+}
+
+/// `name` is found to differ.
+fn mismatch(r: &Report, name: &str, ctx: &str) {
+    assert!(
+        matches!(status(r, name), Status::Mismatch(_)),
+        "{ctx}: {name} is not found to differ\n{}",
+        describe(r)
+    );
+}
+
+/// No difference is claimed of `name`.
+fn no_mismatch(r: &Report, name: &str, ctx: &str) {
+    assert!(
+        !matches!(status(r, name), Status::Mismatch(_)),
+        "{ctx}: a difference is claimed of {name}\n{}",
+        describe(r)
+    );
+}
+
+/// Issue #242: the built-in the compiler expands is proved with the program's own `memcpy`
+/// among the sources as without it, hosted and freestanding.  That `memcpy` is a forward byte
+/// loop, which on ranges that overlap (the destination one byte after the source) stores
+/// something else than the expansion: the built-in leaves those inputs undefined, and the
+/// program's function is not what the source calls.  Nor is one that copies a byte less.
+///
+/// A `paint` that copies 31 bytes, or from another offset, is found to differ either way.
+#[test]
+fn an_expanded_builtin_is_not_the_programs_function() {
+    let tile = write("tile.c", TILE);
+    let short = write("tile_31.c", &TILE.replace("sizeof tiles[i].pixels", "31"));
+    let offset = write(
+        "tile_offset.c",
+        &TILE.replace("tiles[i].pixels, sizeof", "tiles[i].pixels + 1, sizeof"),
+    );
+    for (which, text) in [("forward", FORWARD), ("short", SHORT)] {
+        let copy = write(&format!("tile_memcpy_{which}.c"), text);
+        for b in builds(&[GCC, CLANG]) {
+            let Some((obj, _)) = link(b, &format!("tile-{which}"), &[&tile, &copy]) else {
+                continue;
+            };
+            let ctx = format!("{} with a {which} memcpy", b.tag());
+            // With the program's `memcpy` among the sources, and without it (the routine is
+            // then code without source, which `paint` does not call).
+            let with_source = check(&obj, &[&tile, &copy], b.hosted);
+            proved(&with_source, "paint", &ctx);
+            // (The definition is verified against its own source, whatever that says.)
+            no_mismatch(&with_source, "memcpy", &ctx);
+            all_proved(&check(&obj, &[&tile], b.hosted), &ctx);
+            for wrong in [&short, &offset] {
+                mismatch(&check(&obj, &[wrong, &copy], b.hosted), "paint", &ctx);
+                mismatch(&check(&obj, &[wrong], b.hosted), "paint", &ctx);
+            }
+        }
+    }
+}
+
+/// Where the compiler calls `memcpy` for the built-in (a length it does not know, a long
+/// one, an assignment of a structure), the routine called is the code at that address: the
+/// program's own definition here.  One that is the library's function (the forward loop, a
+/// backward one) is proved to be, and the caller with it; one that is not (a byte short,
+/// from another base) is verified against its own source all the same, and the caller that
+/// leaves the copy to it is no proof: the built-in is not what that code does.
+///
+/// The same with the routine as code without source: verified against the contract.
+#[test]
+fn a_called_builtin_rests_on_what_the_code_called_is_proved_to_do() {
+    let users = [
+        ("variable", write("copy_variable.c", VARIABLE)),
+        ("long", write("copy_long.c", LONG)),
+        ("assigned", write("copy_assigned.c", ASSIGNED)),
+    ];
+    let right = [("forward", FORWARD), ("backward", BACKWARD)];
+    let wrong = [("short", SHORT), ("shifted", SHIFTED)];
+    for b in builds(&[GCC]) {
+        for (use_tag, user) in &users {
+            for (ok, (def_tag, text)) in (right.iter().map(|d| (true, d))).chain(wrong.iter().map(|d| (false, d))) {
+                let def = write(&format!("copy_memcpy_{def_tag}.c"), text);
+                let Some((obj, user_obj)) = link(b, &format!("copy-{use_tag}-{def_tag}"), &[user, &def]) else {
+                    continue;
+                };
+                let ctx = format!("{} {use_tag} copy with a {def_tag} memcpy", b.tag());
+                assert!(refers_to(&user_obj, "memcpy"), "{ctx}: the compiler made no call");
+                let with_source = check(&obj, &[user, &def], b.hosted);
+                let without = check(&obj, &[user], b.hosted);
+                if ok {
+                    all_proved(&with_source, &ctx);
+                    all_proved(&without, &ctx);
+                } else {
+                    not_proved(&with_source, "paint", &ctx);
+                    not_proved(&without, "paint", &ctx);
+                }
+            }
+        }
+    }
+}
+
+/// An ordinary call of a function the program defines is a call of that function: in a
+/// freestanding program, `memcpy(p + 1, p, 8)` with the program's forward loop is what the
+/// loop does on those overlapping bytes (every one becomes the first).  Code that does so is
+/// proved, and code that moves the bytes up as `memmove` would is found to differ.  The
+/// built-in changes none of that.
+#[test]
+fn an_ordinary_call_of_the_programs_memcpy_is_its_body() {
+    let source = write(
+        "smear.c",
+        &format!(
+            "void *memcpy(void *, const void *, __SIZE_TYPE__);\nvoid smear(unsigned char *p) {{ memcpy(p + 1, p, 8); }}\n{FORWARD}"
+        ),
+    );
+    let forward = write(
+        "smear_forward.c",
+        &format!("void smear(unsigned char *p) {{ for (int i = 0; i < 8; i++) p[i + 1] = p[i]; }}\n{FORWARD}"),
+    );
+    let moved = write(
+        "smear_moved.c",
+        &format!("void smear(unsigned char *p) {{ for (int i = 8; i > 0; i--) p[i] = p[i - 1]; }}\n{FORWARD}"),
+    );
+    for b in builds(&[GCC, CLANG]).into_iter().filter(|b| !b.hosted) {
+        let ctx = b.tag();
+        if let Some(obj) = compile(b, &forward) {
+            all_proved(&check(&obj, &[&source], false), &ctx);
+        }
+        if let Some(obj) = compile(b, &moved) {
+            mismatch(&check(&obj, &[&source], false), "smear", &ctx);
+        }
+    }
+    // The function of the issue with an ordinary call, built hosted (the compiler expands
+    // the call, or hands it to the run-time library) and read as a freestanding program
+    // whose `memcpy` is the forward loop: the call is the loop, which the binary's code is
+    // not where the ranges overlap.
+    let plain = write(
+        "tile_plain.c",
+        &format!(
+            "void *memcpy(void *, const void *, __SIZE_TYPE__);\n{}",
+            TILE.replace("__builtin_memcpy", "memcpy")
+        ),
+    );
+    let copy = write("tile_plain_memcpy.c", FORWARD);
+    for b in builds(&[GCC, CLANG]).into_iter().filter(|b| b.hosted) {
+        let Some((obj, _)) = link(b, "tile-plain", &[&plain, &copy]) else {
+            continue;
+        };
+        mismatch(&check(&obj, &[&plain, &copy], false), "paint", &b.tag());
+        // (Read as the hosted program it was built as, the call is the library's function.)
+        all_proved(&check(&obj, &[&plain, &copy], true), &b.tag());
+    }
+    // And one that leaves the copy to a `memcpy` of the program's that is a byte short does
+    // what the source says, in a freestanding program: a call of that function.
+    let variable = write(
+        "plain_variable.c",
+        &format!(
+            "void *memcpy(void *, const void *, __SIZE_TYPE__);\n{}",
+            VARIABLE.replace("__builtin_memcpy", "memcpy")
+        ),
+    );
+    let short = write("plain_memcpy_short.c", SHORT);
+    for b in builds(&[GCC]).into_iter().filter(|b| !b.hosted) {
+        let Some((obj, _)) = link(b, "plain-short", &[&variable, &short]) else {
+            continue;
+        };
+        all_proved(&check(&obj, &[&variable, &short], false), &b.tag());
+    }
+}
+
+/// One built-in and a function of its name that the program defines: the use, the name, a
+/// definition that is the library's function and one that is not, and the levels at which
+/// the code of the right definition is proved to be the library's function (all of them
+/// where its source is compared with a reference routine, those whose code the contract's
+/// proof follows where it is the code that is verified, none where cverif has no contract
+/// for the function).
+struct Case {
+    name: &'static str,
+    user: &'static str,
+    right: &'static str,
+    wrong: &'static str,
+    proved: &'static [&'static str],
+}
+
+const PROTOTYPES: &str = "
+typedef __SIZE_TYPE__ size_t;
+void *memcpy(void *, const void *, size_t);
+void *memmove(void *, const void *, size_t);
+void *memset(void *, int, size_t);
+int memcmp(const void *, const void *, size_t);
+void *memchr(const void *, int, size_t);
+size_t strlen(const char *);
+char *strcpy(char *, const char *);
+char *strchr(const char *, int);
+int strcmp(const char *, const char *);
+";
+
+const CASES: &[Case] = &[
+    Case {
+        name: "memset",
+        user: "void paint(unsigned char *p, size_t n) { __builtin_memset(p, 0x5a, n); }",
+        right: "void *memset(void *d, int c, size_t n) { unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }",
+        wrong: "void *memset(void *d, int c, size_t n) { unsigned char *p = d; while (n-- > 1) *p++ = (unsigned char)c; return d; }",
+        proved: LEVELS,
+    },
+    // A fill of a known length.
+    Case {
+        name: "memset",
+        user: "struct t { unsigned char b[24]; };\nvoid paint(struct t *p) { __builtin_memset(p->b, 0, sizeof p->b); }",
+        right: "void *memset(void *d, int c, size_t n) { unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }",
+        wrong: "void *memset(void *d, int c, size_t n) { unsigned char *p = d; while (n-- > 1) *p++ = (unsigned char)c; return d; }",
+        proved: LEVELS,
+    },
+    // A `memmove` that is really a forward loop is no `memmove`.
+    Case {
+        name: "memmove",
+        user: "void paint(unsigned char *d, const unsigned char *s, size_t n) { __builtin_memmove(d, s, n); }",
+        right: "void *memmove(void *d, const void *s, size_t n) {
+            unsigned char *p = d; const unsigned char *q = s;
+            if (p < q) { while (n--) *p++ = *q++; } else { p += n; q += n; while (n--) *--p = *--q; }
+            return d; }",
+        wrong: "void *memmove(void *d, const void *s, size_t n) {
+            unsigned char *p = d; const unsigned char *q = s;
+            while (n--) *p++ = *q++;
+            return d; }",
+        proved: LEVELS,
+    },
+    // The same on ranges that do overlap, of a length the compiler knows.
+    Case {
+        name: "memmove",
+        user: "void paint(unsigned char *d) { __builtin_memmove(d + 1, d, 16); }",
+        right: "void *memmove(void *d, const void *s, size_t n) {
+            unsigned char *p = d; const unsigned char *q = s;
+            if (p < q) { while (n--) *p++ = *q++; } else { p += n; q += n; while (n--) *--p = *--q; }
+            return d; }",
+        wrong: "void *memmove(void *d, const void *s, size_t n) {
+            unsigned char *p = d; const unsigned char *q = s;
+            while (n--) *p++ = *q++;
+            return d; }",
+        proved: LEVELS,
+    },
+    Case {
+        name: "strlen",
+        user: "size_t paint(const char *s) { return __builtin_strlen(s) + 1; }",
+        right: "size_t strlen(const char *s) { const char *p = s; while (*p) p++; return (size_t)(p - s); }",
+        wrong: "size_t strlen(const char *s) { const char *p = s; while (*p && *p != ' ') p++; return (size_t)(p - s); }",
+        proved: LEVELS,
+    },
+    // (The length of a string literal is a constant: the program's `strlen` is not called.)
+    Case {
+        name: "strlen",
+        user: "size_t paint(void) { return __builtin_strlen(\"hello\"); }",
+        right: "size_t strlen(const char *s) { const char *p = s; while (*p) p++; return (size_t)(p - s); }",
+        wrong: "size_t strlen(const char *s) { const char *p = s; while (*p && *p != 'l') p++; return (size_t)(p - s); }",
+        proved: LEVELS,
+    },
+    Case {
+        name: "memchr",
+        user: "int paint(const unsigned char *a, size_t n) { return __builtin_memchr(a, 7, n) != 0; }",
+        right: "void *memchr(const void *a, int c, size_t n) {
+            const unsigned char *p = a;
+            for (; n; n--, p++) if (*p == (unsigned char)c) return (void *)p;
+            return 0; }",
+        wrong: "void *memchr(const void *a, int c, size_t n) {
+            const unsigned char *p = a;
+            for (; n > 1; n--, p++) if (*p == (unsigned char)c) return (void *)p;
+            return 0; }",
+        proved: LEVELS,
+    },
+    // (Verified as code against the contract, which the proof follows for the loop GCC makes
+    // at `-Os`; with its other loops the caller rests on a definition not proved either way.)
+    Case {
+        name: "strchr",
+        user: "int paint(const char *a) { return __builtin_strchr(a, ':') != 0; }",
+        right: "char *strchr(const char *s, int c) { for (;; s++) { if (*s == (char)c) return (char *)s; if (!*s) return 0; } }",
+        wrong: "char *strchr(const char *s, int c) { for (; *s; s++) { if (*s == (char)c && s[1]) return (char *)s; } return 0; }",
+        proved: &["-Os"],
+    },
+    // Functions cverif has no contract for: a definition of the program's is never proved to
+    // be the library's, so a call left to it is no proof, right or wrong.
+    Case {
+        name: "memcmp",
+        user: "int paint(const unsigned char *a, const unsigned char *b, size_t n) { return __builtin_memcmp(a, b, n) == 0; }",
+        right: "int memcmp(const void *a, const void *b, size_t n) {
+            const unsigned char *p = a, *q = b;
+            for (; n; n--, p++, q++) if (*p != *q) return *p < *q ? -1 : 1;
+            return 0; }",
+        wrong: "int memcmp(const void *a, const void *b, size_t n) {
+            const unsigned char *p = a, *q = b;
+            for (; n > 1; n--, p++, q++) if (*p != *q) return *p < *q ? -1 : 1;
+            return 0; }",
+        proved: &[],
+    },
+    Case {
+        name: "strcpy",
+        user: "void paint(char *d, const char *s) { __builtin_strcpy(d, s); }",
+        right: "char *strcpy(char *d, const char *s) { char *p = d; while ((*p++ = *s++)) ; return d; }",
+        wrong: "char *strcpy(char *d, const char *s) { char *p = d; while (*s) *p++ = *s++; return d; }",
+        proved: &[],
+    },
+    // (Copies of a string literal, comparisons with one: the compiler may do them itself.)
+    Case {
+        name: "strcpy",
+        user: "void paint(char *d) { __builtin_strcpy(d, \"hello\"); }",
+        right: "char *strcpy(char *d, const char *s) { char *p = d; while ((*p++ = *s++)) ; return d; }",
+        wrong: "char *strcpy(char *d, const char *s) { char *p = d; while (*s) *p++ = *s++; return d; }",
+        proved: &[],
+    },
+    Case {
+        name: "memcmp",
+        user: "int paint(const char *a) { return __builtin_memcmp(a, \"ab\", 1) == 0; }",
+        right: "int memcmp(const void *a, const void *b, size_t n) {
+            const unsigned char *p = a, *q = b;
+            for (; n; n--, p++, q++) if (*p != *q) return *p < *q ? -1 : 1;
+            return 0; }",
+        wrong: "int memcmp(const void *a, const void *b, size_t n) {
+            const unsigned char *p = a, *q = b;
+            for (; n > 1; n--, p++, q++) if (*p != *q) return *p < *q ? -1 : 1;
+            return 0; }",
+        proved: &[],
+    },
+    Case {
+        name: "strcmp",
+        user: "int paint(const char *a) { return __builtin_strcmp(a, \"\") != 0; }",
+        right: "int strcmp(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return (unsigned char)*a - (unsigned char)*b; }",
+        wrong: "int strcmp(const char *a, const char *b) {
+            while (*a && *b && *a == *b) a++, b++;
+            return *a && *b ? (unsigned char)*a - (unsigned char)*b : 0; }",
+        proved: &[],
+    },
+    Case {
+        name: "strcmp",
+        user: "int paint(const char *a, const char *b) { return __builtin_strcmp(a, b) == 0; }",
+        right: "int strcmp(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return (unsigned char)*a - (unsigned char)*b; }",
+        wrong: "int strcmp(const char *a, const char *b) {
+            while (*a && *b && *a == *b) a++, b++;
+            return *a && *b ? (unsigned char)*a - (unsigned char)*b : 0; }",
+        proved: &[],
+    },
+];
+
+/// The class, not one name: each built-in the front end reads as the library's function of
+/// its name, with a function of that name in the program.
+///
+/// Where the binary calls the program's function for the built-in, the result is a proof only
+/// with a definition proved to be the library's function: one that is not (a fill or a
+/// search a byte short, a `memmove` that is a forward loop, a `strlen` that stops at a
+/// space) is no proof, and no difference is claimed of one that is.  Where the compiler
+/// did the work itself (a constant length, a string literal), the program's function is not
+/// called and what it does changes nothing.
+#[test]
+fn each_builtin_is_the_librarys_function_whatever_the_program_defines() {
+    for (i, case) in CASES.iter().enumerate() {
+        let user = write(
+            &format!("class_{i}_{}.c", case.name),
+            &format!("{PROTOTYPES}{}\n", case.user),
+        );
+        for (ok, text) in [(true, case.right), (false, case.wrong)] {
+            let which = if ok { "right" } else { "wrong" };
+            let def = write(
+                &format!("class_{i}_{}_{which}.c", case.name),
+                &format!("{PROTOTYPES}{text}\n"),
+            );
+            for b in builds(&[GCC]) {
+                let Some((obj, user_obj)) = link(b, &format!("class-{i}-{which}"), &[&user, &def]) else {
+                    continue;
+                };
+                let ctx = format!("{} `{}` with a {which} {}", b.tag(), case.user, case.name);
+                let r = check(&obj, &[&user, &def], b.hosted);
+                let called = refers_to(&user_obj, case.name);
+                // (The definition is verified against its own source, whatever that says.)
+                no_mismatch(&r, case.name, &ctx);
+                if !called {
+                    // The compiler did the work itself: the program's function, right or
+                    // wrong, is not what the binary runs.
+                    no_mismatch(&r, "paint", &ctx);
+                    // (A freestanding program's calls are given the library's meaning for
+                    // the three functions a compiler requires of it only.)
+                    if b.hosted || matches!(case.name, "memcpy" | "memmove" | "memset") {
+                        proved(&r, "paint", &ctx);
+                    }
+                } else if !ok {
+                    not_proved(&r, "paint", &ctx);
+                } else if case.proved.contains(&b.level) {
+                    proved(&r, "paint", &ctx);
+                } else {
+                    no_mismatch(&r, "paint", &ctx);
+                }
+            }
+        }
+    }
+}
+
+/// A function that has the built-in's name only as another name (an alias) is not taken for
+/// the library's function of that name: the expanded built-in is proved as without it, a
+/// long copy left to it is compared with the code it runs, and a call of a length the
+/// compiler does not know is no proof with a definition that copies a byte less.
+#[test]
+fn another_name_of_a_function_is_not_the_builtin() {
+    let alias = |body: &str| {
+        format!(
+            "{}\nvoid *memcpy(void *, const void *, __SIZE_TYPE__) __attribute__((alias(\"my_copy\")));\n",
+            body.replace("void *memcpy(", "void *my_copy(")
+        )
+    };
+    let right = write("alias_right.c", &alias(FORWARD));
+    let wrong = write("alias_wrong.c", &alias(SHORT));
+    let tile = write("alias_tile.c", TILE);
+    let variable = write("alias_variable.c", VARIABLE);
+    let long = write("alias_long.c", LONG);
+    for b in builds(&[GCC]) {
+        let ctx = b.tag();
+        if let Some((obj, _)) = link(b, "alias-tile", &[&tile, &right]) {
+            all_proved(&check(&obj, &[&tile, &right], b.hosted), &ctx);
+        }
+        if let Some((obj, _)) = link(b, "alias-long", &[&long, &right]) {
+            all_proved(&check(&obj, &[&long, &right], b.hosted), &ctx);
+        }
+        if let Some((obj, _)) = link(b, "alias-long-wrong", &[&long, &wrong]) {
+            not_proved(&check(&obj, &[&long, &wrong], b.hosted), "paint", &ctx);
+        }
+        if let Some((obj, _)) = link(b, "alias-variable", &[&variable, &right]) {
+            no_mismatch(&check(&obj, &[&variable, &right], b.hosted), "paint", &ctx);
+        }
+        if let Some((obj, _)) = link(b, "alias-variable-wrong", &[&variable, &wrong]) {
+            not_proved(&check(&obj, &[&variable, &wrong], b.hosted), "paint", &ctx);
+        }
+    }
+}
