@@ -4696,6 +4696,12 @@ pub struct Event {
     pub library: bool,
     /// A Rust copy or fill checked through a linked memory helper.
     pub(crate) rust_memory: bool,
+    /// The call is one of the compiler's built-in function (`c::ast::Func::builtin`, the
+    /// source's `__builtin_NAME`): the function the compiler documents, not the function the
+    /// program may define under the plain name.  Where the binary's call reaches a
+    /// definition of the program's, the result rests on that definition being the library's
+    /// function (see `verify::own_definition`).
+    pub(crate) builtin: bool,
     /// The value returned is a pointer into the bytes an argument points to: (the argument,
     /// the offset `o`), `ret` being that argument plus `o` (see `CExec::searched_at`).  The
     /// binary's value is the argument it passed plus `o`.

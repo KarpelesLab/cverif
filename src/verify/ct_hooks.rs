@@ -109,7 +109,12 @@ fn other_registers(m: &Machine, carry: &[bool; 16], scarry: &[bool; 32]) -> Vec<
 /// function, of which the call's arguments are all that is checked, as for any.
 fn program_arg_regs(job: &Job, name: &str) -> Option<[bool; 16]> {
     let p = job.prog;
-    let mut shapes = (p.funcs.iter()).filter(|f| *f.name == *name).map(|f| &f.ty);
+    // (The compiler's built-in of that name is no declaration of the program's function:
+    // `c::ast::Func::builtin`.)
+    let own = p.funcs.iter().any(|f| *f.name == *name && !f.builtin);
+    let mut shapes = (p.funcs.iter())
+        .filter(|f| *f.name == *name && !(own && f.builtin))
+        .map(|f| &f.ty);
     let first = shapes.next()?;
     if !first.proto || first.variadic || shapes.any(|t| t.params != first.params || !t.proto || t.variadic) {
         return None;

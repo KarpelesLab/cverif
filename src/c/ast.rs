@@ -276,6 +276,12 @@ pub struct Func {
     /// of its own (`name.N`) reached through a static chain, whose calls are then followed
     /// (see `verify::is_nested_out_of_line`).
     pub(crate) nested: Vec<Rc<str>>,
+    /// The compiler's built-in function of this name, which the source calls as
+    /// `__builtin_NAME` (see `parse::Parser::builtin_function`): the function the compiler
+    /// documents, with the C library's contract, whatever the program defines under the
+    /// plain name.  Never the program's function of that name: it has no body, takes none
+    /// from a definition, and is no other name of one (`verify::aliases`).
+    pub(crate) builtin: bool,
 }
 
 impl Func {
@@ -298,6 +304,7 @@ impl Func {
             naked: false,
             auto_filled: Vec::new(),
             nested: Vec::new(),
+            builtin: false,
         }
     }
 }

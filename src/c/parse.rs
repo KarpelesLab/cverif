@@ -82,6 +82,9 @@ pub struct Parser<'a> {
     tags: Vec<HashMap<Rc<str>, TypeId>>,
     /// External-linkage names shared between translation units.
     externs: &'a mut HashMap<Rc<str>, Sym>,
+    /// The compiler's built-in functions this unit calls as `__builtin_NAME`, by plain name
+    /// (see `builtin_function`).
+    builtin_funcs: HashMap<Rc<str>, u32>,
     // Current function state.
     locals: Vec<Local>,
     cur_ret: TypeId,
@@ -769,6 +772,7 @@ pub(crate) fn parse_unit_decls(
         scopes: vec![HashMap::new()],
         tags: vec![HashMap::new()],
         externs: &mut externs.0,
+        builtin_funcs: HashMap::new(),
         locals: Vec::new(),
         cur_ret: VOID,
         cur_fn_name: "".into(),
@@ -4436,8 +4440,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The compiler knows the library prototype even without `<string.h>`. Use the
-    /// external symbol without looking up or declaring the ordinary name in C scope.
+    /// The compiler knows the library prototype even without `<string.h>`: the built-in,
+    /// without looking up or declaring the ordinary name in C scope.
     fn memory_builtin(&mut self, plain: &str, loc: Loc) -> Expr {
         let vp = self.prog.ptr_to(VOID);
         let ft = Rc::new(FuncType {
@@ -4447,15 +4451,32 @@ impl<'a> Parser<'a> {
             proto: true,
             nonsecure: false,
         });
-        let id = match self.externs.get(plain) {
-            Some(Sym::Func(id)) => *id,
-            _ => {
+        self.builtin_function(plain, ft, loc)
+    }
+
+    /// The compiler's built-in function `__builtin_<plain>`, called through the type `ft`.
+    ///
+    /// What the source means by it is the function the compiler documents: the C library's
+    /// function of that name, with its contract (`__builtin_memcpy` is C11 7.24.2.1's
+    /// `memcpy`, undefined where the objects overlap), in a hosted program and in a
+    /// freestanding one, and whatever the program defines under the plain name: a `memcpy`
+    /// of the program's own is another function, which a call of the built-in does not
+    /// make (#242).  So the built-in is a function of its own (`Func::builtin`) that never
+    /// has a body: it is not in the C scope, nor among the external names, where a
+    /// declaration or a definition of the plain name would find it.  It keeps the plain
+    /// name, which is the symbol the compiler calls where it does not expand the built-in
+    /// itself: what the code there is proved to do decides what such a call does (see
+    /// `verify::own_definition`).
+    fn builtin_function(&mut self, plain: &str, ft: Rc<FuncType>, loc: Loc) -> Expr {
+        let id = match self.builtin_funcs.get(plain) {
+            Some(&id) => id,
+            None => {
                 let name: Rc<str> = plain.into();
                 let id = self.prog.funcs.len() as u32;
-                self.prog
-                    .funcs
-                    .push(Func::declaration(name.clone(), ft.clone(), false, false, loc));
-                self.externs.entry(name).or_insert(Sym::Func(id));
+                let mut f = Func::declaration(name.clone(), ft.clone(), false, false, loc);
+                f.builtin = true;
+                self.prog.funcs.push(f);
+                self.builtin_funcs.insert(name, id);
                 id
             }
         };
@@ -6744,7 +6765,17 @@ impl<'a> Parser<'a> {
                         // From the comma before the first dropped argument up to the end of the last.
                         self.toks.drain(ends[drop.start - 1]..ends[drop.end - 1]);
                         self.pos -= 1;
-                        self.toks[self.pos].tok = Tok::Ident(plain.into());
+                        // (The plain call is the built-in's too, `__builtin_memcpy` for
+                        // `__builtin___memcpy_chk`, not a call of the program's function of
+                        // that name; of a function the unit does not declare, the call of
+                        // an undeclared function it was before.)
+                        let known = matches!(plain, "memcpy" | "memmove" | "memset")
+                            || matches!(self.lookup(plain), Some(Sym::Func(_)));
+                        self.toks[self.pos].tok = Tok::Ident(if known {
+                            format!("__builtin_{plain}").into()
+                        } else {
+                            plain.into()
+                        });
                         return self.primary();
                     }
                     // GCC's `__atomic_*` and `__sync_*` built-ins and clang's `__c11_atomic_*`:
@@ -6933,9 +6964,17 @@ impl<'a> Parser<'a> {
                         {
                             return Ok(self.memory_builtin(plain, loc));
                         } else if let Some(plain) = name.strip_prefix("__builtin_")
-                            && let Some(s) = self.lookup(plain)
+                            && let Some(s) = self.lookup(plain).cloned()
                         {
-                            s.clone()
+                            // The built-in of a function the unit declares, with the type
+                            // declared here: the library's function, never the one the
+                            // program defines under that name (see `builtin_function`).
+                            if let Sym::Func(id) = s {
+                                let ft = (self.decl_ty.get(&id).cloned())
+                                    .unwrap_or_else(|| self.prog.funcs[id as usize].ty.clone());
+                                return Ok(self.builtin_function(plain, ft, loc));
+                            }
+                            s
                         } else if self.is("(") && !name.starts_with("__builtin_") {
                             // A call of a function never declared: `int name()`, as the
                             // compilers that accept it read it.  (Not a built-in this

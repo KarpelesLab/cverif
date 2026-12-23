@@ -582,7 +582,7 @@ fn param_names(f: &crate::c::ast::Func) -> Vec<String> {
 /// Check that what the command line names exists in the program.
 pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
     for (name, params) in &opts.funcs {
-        let Some(f) = prog.funcs.iter().find(|f| *f.name == **name) else {
+        let Some(f) = prog.funcs.iter().find(|f| *f.name == **name && !f.builtin) else {
             return Err(format!("--constant-time: no function {name} in the sources"));
         };
         let names = param_names(f);
@@ -685,7 +685,7 @@ fn records_named(prog: &Program, name: &str) -> Vec<u32> {
 fn resolve_public(prog: &Program, name: &str) -> Result<PublicName, String> {
     let bad = |why: String| Err(format!("--public {name}: {why}"));
     if let Some((func, param)) = name.split_once(':') {
-        let Some(fid) = prog.funcs.iter().position(|f| *f.name == *func) else {
+        let Some(fid) = prog.funcs.iter().position(|f| *f.name == *func && !f.builtin) else {
             return bad(format!("no function {func} in the sources"));
         };
         let f = &prog.funcs[fid];

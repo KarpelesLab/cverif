@@ -930,6 +930,13 @@ struct Job<'a> {
     /// Library routines the image has code for and no source, whose meaning some path relied
     /// on (see `library`).
     lib_used: std::cell::RefCell<BTreeSet<String>>,
+    /// The program's own definitions that a binary call given the meaning of the library's
+    /// function reached, on some path (see `note_own_library`): the result rests on each
+    /// being the library's function, like the source's `Ctx::library_used`.
+    own_library: std::cell::RefCell<BTreeSet<u32>>,
+    /// By name: where the image has code of the program's under a function symbol of that
+    /// name, as found the first time (see `Job::own_code_named`).
+    own_named: std::cell::RefCell<HashMap<String, Vec<u32>>>,
     /// For each routine of `lib_used` with blocks for arguments: the alignment the binary's
     /// calls of it are proved to pass them with, the least over the calls (see
     /// `note_call_align`).
@@ -1165,6 +1172,23 @@ impl CallMap {
 }
 
 impl Job<'_> {
+    /// The addresses at which the image has, under a function symbol named `name`, the code
+    /// of a definition of the program's.  What a call of the compiler's built-in `name`
+    /// reaches there, where the compiler does not expand the built-in itself: the symbol
+    /// says where the call goes, never what the code there does (see `own_definition`).
+    fn own_code_named(&self, name: &str) -> Vec<u32> {
+        if let Some(at) = self.own_named.borrow().get(name) {
+            return at.clone();
+        }
+        let at: Vec<u32> = (self.image.symbols.iter())
+            .filter(|s| s.kind == SymKind::Func && s.name == name)
+            .map(|s| s.addr & !1)
+            .filter(|a| self.env.addr_to_func.contains_key(a) || self.env.copies.contains_key(a))
+            .collect();
+        self.own_named.borrow_mut().insert(name.to_string(), at.clone());
+        at
+    }
+
     /// Where the stack the function owns ends, as an offset from the entry stack pointer:
     /// above its incoming stack arguments, or above the caller frame declared for it
     /// (`Options::caller_frames`), whichever is higher.  Everything below is the function's
@@ -1267,7 +1291,9 @@ fn aliases(prog: &Program, image: &Image, env: &mut CEnv) {
     }
     env.alias_of = vec![None; prog.funcs.len()];
     for (fid, f) in prog.funcs.iter().enumerate() {
-        if f.body.is_some() || f.is_static || weak(&f.name) {
+        // (Nor the compiler's built-in: a call of it is never a call of the function the
+        // program defines under its name, see `c::ast::Func::builtin`.)
+        if f.body.is_some() || f.is_static || f.builtin || weak(&f.name) {
             continue;
         }
         if count.get(&*f.name) != Some(&1) {
@@ -5691,7 +5717,8 @@ fn unused_param(env: &CEnv, f: u32, i: usize) -> bool {
 /// linkage that only its translation unit can call and the binary has it under its own
 /// name, as a local symbol: the one function of that name with a body.
 fn called_private(job: &Job, ev: &Event) -> Option<u32> {
-    if ev.asm.is_some() {
+    // (Nor a call of the compiler's built-in, which is no function of the program's.)
+    if ev.asm.is_some() || ev.builtin {
         return None;
     }
     let p = job.prog;
@@ -9028,15 +9055,16 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         *job.targets.borrow_mut() = cx.indirect.clone();
         // Note a dependency on an optional call or a particular copy of a function when
         // the binary's call is matched.
+        // (A call of the compiler's built-in is no call of the program's function of its
+        // name, `Event::builtin`: what it rests on is the code the binary calls for it.)
+        let own = |ev: &Event| (job.opaque_names.get(ev.name.as_str()).copied()).filter(|_| !ev.builtin);
         job.used.borrow_mut().extend(
             (cx.events.iter())
                 .filter(|ev| !ev.can_elide)
-                .filter_map(|ev| job.opaque_names.get(ev.name.as_str()).copied())
+                .filter_map(own)
                 .filter(|f| !job.env.copies.values().any(|c| c == f)),
         );
-        job.trace.borrow_mut().0 = (cx.events.iter())
-            .map(|ev| job.opaque_names.get(ev.name.as_str()).copied())
-            .collect();
+        job.trace.borrow_mut().0 = cx.events.iter().map(own).collect();
     }
     // Arrivals of the source at cut points when it stopped.
     let stopped_at = cx.cut_snaps.len();
@@ -9065,6 +9093,13 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     | "__aeabi_memcpy8"
             ) || crate::rust::symbols::compiler_memcpy(&s.name))
     };
+    // Where the source's path calls a built-in of the compiler's (`Event::builtin`) and the
+    // image has code of the program's under the symbol of its name: a call there may be the
+    // built-in's, see `own_definition`.
+    let builtin_at: Vec<u32> = (cx.events.iter())
+        .filter(|ev| ev.builtin)
+        .flat_map(|ev| job.own_code_named(&ev.name))
+        .collect();
     let classify = |addr: u32| -> Callee {
         // (A call to a linker stub is a call to where the stub goes.)
         let addr = job.env.veneers.get(&addr).copied().unwrap_or(addr);
@@ -9084,8 +9119,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         }
         // (Also at any further address the image has that function's code under its name:
         // the call is the one the source makes whichever copy it reaches.)
+        // (Or one this attempt follows, where the binary may be calling it for a built-in
+        // of the compiler's that the source's path calls: the call is looked at where it is
+        // made, and followed there unless it is the built-in's, see `Exit::Call` below.)
         if let Some(&fid) = (job.env.addr_to_func.get(&addr)).or_else(|| job.env.copies.get(&addr))
-            && job.opaque[fid as usize]
+            && (job.opaque[fid as usize] || builtin_at.contains(&addr))
         {
             return Callee::External(p.funcs[fid as usize].name.to_string());
         }
@@ -9636,6 +9674,19 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     name
                 };
                 let called = m.call_addr.take();
+                // A function of the program that this attempt follows, called at the symbol
+                // the source's path calls a built-in of the compiler's by: the call is compared
+                // as a call where the built-in's is the source's next one (see
+                // `own_definition`).  Anywhere else its code is followed, as the attempt
+                // follows it (`classify` left the choice to this point).
+                if let Some(at) = call_target(job, called)
+                    && builtin_at.contains(&at)
+                    && own_definition(job, called).is_some_and(|fid| !job.opaque[fid as usize])
+                    && !(cx.events.get(k)).is_some_and(|ev| ev.builtin && job.own_code_named(&ev.name).contains(&at))
+                {
+                    m.follow_call(at);
+                    continue;
+                }
                 // (A call through a linker stub held in writable memory is a call of the
                 // stub's target on the terms any code there is run: see `RAM_CODE`.)
                 ctx.ram_code |= called.map(|a| a & !1).is_some_and(|a| {
@@ -9653,7 +9704,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 };
                 // (The source's callee folded into one of the same definition: see
                 // `same_code_call`.)
-                let name = match cx.events.get(k).filter(|ev| ev.name != name && ev.asm.is_none()) {
+                let name = match (cx.events.get(k)).filter(|ev| ev.name != name && ev.asm.is_none() && !ev.builtin) {
                     Some(ev) => match same_code_call(job, &ev.name, &name) {
                         Some(t) => {
                             job.used.borrow_mut().insert(t);
@@ -9683,6 +9734,18 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         Ok(()) => map = Some(out),
                         Err(why) => output_why = Some(why),
                     }
+                }
+                // The symbol the source's built-in is called by, at code of the program's
+                // that the classifier names otherwise (another name of a definition, an
+                // alias): what that definition has to be for the two to agree is the
+                // library's function of the built-in's name, which nothing verifies of a
+                // function of another name (see `own_definition`).
+                if map.is_none()
+                    && let Some(ev) = differs.filter(|ev| ev.builtin)
+                    && let Some(at) = call_target(job, called)
+                    && job.own_code_named(&ev.name).contains(&at)
+                {
+                    return Err(not_the_builtin(&name, &ev.name));
                 }
                 let plain = (name.strip_prefix("__").and_then(|n| n.strip_suffix("_chk"))).map(str::to_string);
                 let plain = plain.as_deref();
@@ -10232,7 +10295,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 } else if (ev.name != name && !(ev.asm.is_none() && copy_apart(ctx, &ev.name, &name, &m)))
                     || ev.asm.is_some()
                 {
-                    if !job.opaque_names.contains_key(ev.name.as_str()) {
+                    if ev.builtin || !job.opaque_names.contains_key(ev.name.as_str()) {
                         job.stray.set(job.opaque_names.get(name.as_str()).copied());
                     }
                     if name.starts_with("__") && name.ends_with("_chk") {
@@ -10286,8 +10349,25 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         note_call_align(ctx, job, &m, &entry);
                     }
                 }
+                // The compiler's built-in, where the code the binary calls for it is a
+                // definition of the program's: see `own_definition`.
+                // (Not where the symbol the binary calls is code without source, a stub
+                // of the library's that jumps there: that code is verified under its name,
+                // `library_code`.)
+                if ev.builtin
+                    && !library_code(job.image, job.env, &entry)
+                    && let Some(fid) = own_definition(job, called)
+                {
+                    if *job.prog.funcs[fid as usize].name != *entry {
+                        return Err(not_the_builtin(&job.prog.funcs[fid as usize].name, &entry));
+                    }
+                    job.own_library.borrow_mut().insert(fid);
+                    job.used.borrow_mut().insert(fid);
+                }
                 // Which code the proof rests on, where the name stands for several addresses.
-                if let Some(&fid) = job.opaque_names.get(name.as_str()) {
+                if !ev.builtin
+                    && let Some(&fid) = job.opaque_names.get(name.as_str())
+                {
                     let has_copies = job.env.copies.values().any(|&c| c == fid);
                     match called {
                         _ if !has_copies => {
@@ -14385,6 +14465,8 @@ fn verify_attempt(
         acyclic: Default::default(),
         has_func: Default::default(),
         lib_used: Default::default(),
+        own_library: Default::default(),
+        own_named: Default::default(),
         lib_align: Default::default(),
         widen_non_snan: Default::default(),
         hypothetical: Default::default(),
@@ -15087,6 +15169,8 @@ fn verify_attempt(
     }
     // The program defines the function itself and its calls were compared as the library's:
     // an assumption unless the definition was proved to be the library function.
+    // (The source's calls, and the binary's: see `note_own_library`, `own_definition`.)
+    ctx.library_used.extend(job.own_library.borrow().iter().copied());
     if opts.defer_library {
         if !ctx.library_used.is_empty() {
             let used = ctx.library_used.iter().copied().collect();
@@ -17071,12 +17155,69 @@ const TRIAL_WORK: u64 = 100_000;
 fn note_meaning(job: &Job, name: &str) {
     if library_code(job.image, job.env, name) {
         job.lib_used.borrow_mut().insert(name.to_string());
+    } else if note_own_library(job, name) {
+        // (Settled by `library_contracts`: the result says so where it is not.)
     } else if job.env.unlinked_as_library && !library_verified(job, name) {
         // (Only under `CEnv::unlinked_as_library`, whose results are never proofs: see
         // `HYPOTHETICAL`.  Anywhere else the meaning is not given: `library_meaning`, and the
         // source's reading of the call, `CEnv::library_here`.)
         job.hypothetical.set(true);
     }
+}
+
+/// The binary's call of `name` was given the library's meaning through the program's own
+/// definitions of that name, which their callers take for the library's (`CEnv::is_library`,
+/// see `library_verified`): each is recorded in `Job::own_library`, and the result rests on
+/// its being the library's function, which `library_contracts` settles and the result says
+/// where it is not settled (`library_assumption`).  Returns whether there is one.
+///
+/// The source's reading of a call of such a function records the same (`Ctx::library_used`),
+/// but the binary may call it where the source calls nothing: the compiler's own call for a
+/// structure assignment, or for a built-in the source expands itself.  The definition is
+/// verified against its own source, which need not be the library's function (a `memcpy`
+/// that leaves the last byte out is its source all the same), so the model of the
+/// library's function applied to the binary's call is what its code does only where it is
+/// proved to be that function.
+fn note_own_library(job: &Job, name: &str) -> bool {
+    let mut any = false;
+    for (fid, _) in job.env.library.iter().enumerate().filter(|l| *l.1) {
+        if *job.prog.funcs[fid].name == *name {
+            job.own_library.borrow_mut().insert(fid as u32);
+            any = true;
+        }
+    }
+    any
+}
+
+/// The definition of the program's whose code the binary's call to `called` reaches, if it
+/// reaches one (also at a further copy of it, and through a linker stub).
+///
+/// What it is for: the source's call of the compiler's built-in (`Event::builtin`, written
+/// `__builtin_memcpy`) is a call of the C library's function, never of the function the
+/// program defines under the plain name (see `c::parse::Parser::builtin_function`).  Where
+/// the compiler does not expand the built-in itself, the binary calls the symbol of the
+/// plain name, and the code there may be the program's own: that code then stands for the
+/// library's function, which is a claim about it, never a consequence of its name.  The
+/// result rests on the definition being proved to be the library's function
+/// (`Job::own_library`, `library_contracts`: its source against a reference routine, or
+/// its code against the contract, `qualify`), like a hosted program's call of a `memcpy` of
+/// its own; a definition that does something else (copies one byte less) is not proved to
+/// be, and the result says what it rests on instead of being a proof.
+fn own_definition(job: &Job, called: Option<u32>) -> Option<u32> {
+    let at = call_target(job, called)?;
+    (job.env.addr_to_func.get(&at))
+        .or_else(|| job.env.copies.get(&at))
+        .copied()
+}
+
+/// The binary's call for the compiler's built-in `builtin` reaches the program's function
+/// `own`, which has that name as another one (an alias, a symbol of the linker script):
+/// nothing verifies a function against the library's function of another name than its own
+/// (`library_contracts` tries the one its name proposes), so the call is not compared.
+fn not_the_builtin(own: &str, builtin: &str) -> Stop {
+    Stop::Unsupported(format!(
+        "binary calls the program's {own} under the name {builtin}, where the source calls the compiler's built-in {builtin}: {own} is not verified to be the library's {builtin}"
+    ))
 }
 
 /// The binary calls `name`, a routine of the library whose code is in the image: where its
@@ -18082,10 +18223,18 @@ fn library_qualified(
         })
 }
 
-/// The functions `library_contracts` checks.
+/// The functions `library_contracts` checks: those whose callers take them for the library's
+/// (`CEnv::is_library`), and the definitions a call of the compiler's built-in of their name
+/// may reach (the program calls `__builtin_NAME` somewhere: see `own_definition`), in a
+/// hosted program and in a freestanding one.
 fn library_fids(prog: &Program, env: &CEnv) -> Vec<u32> {
+    let builtins: HashSet<&str> = (prog.funcs.iter()).filter(|f| f.builtin).map(|f| &*f.name).collect();
     (0..prog.funcs.len() as u32)
-        .filter(|&f| env.library.get(f as usize).copied().unwrap_or(false))
+        .filter(|&f| {
+            let own = &prog.funcs[f as usize];
+            env.library.get(f as usize).copied().unwrap_or(false)
+                || (own.body.is_some() && builtins.contains(&*own.name))
+        })
         .collect()
 }
 

@@ -10303,6 +10303,7 @@ impl<'a> CExec<'a> {
                         fill: None,
                         library: false,
                         rust_memory: false,
+                        builtin: false,
                         ret_at: None,
                         ub_len: ctx.ub.len(),
                         builtins_off: (u8::MAX, false),
@@ -10367,6 +10368,7 @@ impl<'a> CExec<'a> {
                 fill: None,
                 library: false,
                 rust_memory: false,
+                builtin: false,
                 ret_at: None,
                 ub_len: ctx.ub.len(),
                 builtins_off: (u8::MAX, false),
@@ -11795,6 +11797,16 @@ impl<'a> CExec<'a> {
                         if &*f.name != "memset" {
                             self.range_in_object(ctx, vals[1].0, nk)?;
                         }
+                        // (Neither wraps around the end of the address space, as no object
+                        // does: the library's contract has it, `verify::qualify`, like a
+                        // load or a store of the bytes, `no_wrap`.  A `memmove` that chooses
+                        // its direction by comparing the pointers is the library's on
+                        // these blocks only.)
+                        for a in [Some(dst), (&*f.name != "memset").then_some(vals[1].0)] {
+                            if let Some(a) = a.filter(|&a| ctx.tm.width(a) == 32) {
+                                self.no_wrap(ctx, a, n as u32, None);
+                            }
+                        }
                         if self.not_const_object(ctx, dst, n as u32) {
                             return Err(Stop::Undefined);
                         }
@@ -12065,6 +12077,7 @@ impl<'a> CExec<'a> {
             self.pending_fp.groups.insert(0, (1, None));
             self.pending_borrow.insert(0, true);
             self.event(ctx, &f.name, vals, None, false);
+            self.events.last_mut().expect("the call event").builtin = f.builtin;
             self.escaped.retain(|&b| b != t);
             self.objs.remove(&t);
             return Ok(t);
@@ -12315,6 +12328,9 @@ impl<'a> CExec<'a> {
                 let event = self.events.last_mut().expect("the call event");
                 event.copy_member = member;
                 event.can_elide |= silent;
+                // (A call of the compiler's built-in, not of the program's function of the
+                // name: see `Event::builtin`.)
+                event.builtin = f.builtin;
                 if opaque {
                     event.origin = Some((fid, e.loc));
                     // Keep the call, its argument checks and the dependency on the
@@ -13402,6 +13418,7 @@ impl<'a> CExec<'a> {
             fill: fill.filter(|_| !keeps_world),
             library: std::mem::take(&mut self.pending_library),
             rust_memory: false,
+            builtin: false,
             ret_at: None,
             ub_len: ctx.ub.len(),
             builtins_off: self.builtins_off(),
