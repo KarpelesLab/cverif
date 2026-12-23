@@ -46,6 +46,10 @@
 //!    lock of the slab's shard, through the address of the record (never through a
 //!    reference to the whole record, which would claim `shard` too).
 
+#[cfg(test)]
+#[path = "../../tests/support/alloc_model.rs"]
+mod model;
+
 use super::pool::{Pool, UNIT};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -926,6 +930,61 @@ mod tests {
         assert!(HEAP.pool.consistent());
         HEAP.trim();
         assert_eq!(HEAP.held(), (0, 0, 0), "every block was freed");
+    }
+
+    impl super::model::Allocator for Heap {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            // SAFETY: the caller's contract.
+            unsafe { Heap::alloc(self, l) }
+        }
+
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            // SAFETY: the caller's contract.
+            unsafe { Heap::alloc_zeroed(self, l) }
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            // SAFETY: the caller's contract.
+            unsafe { Heap::realloc(self, p, l, n) }
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            // SAFETY: the caller's contract.
+            unsafe { Heap::dealloc(self, p, l) }
+        }
+
+        fn trim(&self) {
+            Heap::trim(self);
+        }
+    }
+
+    /// The heap against a model of its blocks (`tests/support/alloc_model.rs`): no two
+    /// blocks held at once share a byte, each is aligned and holds what was written to it
+    /// until it is freed, by whichever thread, and through every resizing; with a thread
+    /// to a shard, and with more threads than shards.
+    #[test]
+    fn blocks_held_at_once_share_no_byte() {
+        static HEAP: Heap = Heap::new();
+        let steps = if cfg!(debug_assertions) { 6_000 } else { 30_000 };
+        for (threads, steps, most) in [(12, steps, 24 << 20), (SHARDS + 16, steps / 8, 4 << 20)] {
+            let done = super::model::run(&HEAP, threads, steps, most, 0x0241_5eed_0000_0001 + threads as u64);
+            // (The sequence did what it is for.)
+            assert!(
+                done.allocated > threads * steps / 4 && done.zeroed > done.allocated / 12,
+                "{done:?}"
+            );
+            assert!(
+                done.resized > threads * steps / 8 && done.resized_in_place > done.resized / 20,
+                "{done:?}"
+            );
+            assert!(
+                done.freed_by_another > threads * steps / 40 && done.trimmed > 0,
+                "{done:?}"
+            );
+            assert!(HEAP.pool.consistent());
+            HEAP.trim();
+            assert_eq!(HEAP.held(), (0, 0, 0), "every block was freed");
+        }
     }
 
     /// The lines of `/proc/self/maps`: the memory mappings of this process.

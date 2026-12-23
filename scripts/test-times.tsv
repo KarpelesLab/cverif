@@ -10,6 +10,7 @@ align	loop_accesses_on_armv6m	0.6
 align	misaligned_accesses_fault_on_armv6m	0.1
 align	misaligned_accesses_without_the_attribute_may_fault_on_armv7m	0.0
 align	raw_mainline_unalign_trp_clear	0.2
+alloc_model	the_blocks_of_the_process_are_apart_and_keep_what_they_hold	3.4
 allocation	a_fresh_allocation_cannot_overwrite_an_input_pointer	0.1
 allocation	a_full_zero_fill_of_malloc_can_be_folded_into_calloc	0.1
 allocation	fresh_storage_preserves_a_load_but_allocation_can_fail	0.1

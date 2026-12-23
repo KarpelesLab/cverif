@@ -112,8 +112,13 @@ and every header it read, and shared by all test binaries across runs;
 `cargo clean` empties it and `CVERIF_TEST_CC_CACHE=0` turns it off.
 The build for the `musl` targets has an allocator of its own (`src/mem/heap.rs`,
 see [limits.md](limits.md#general)), which CI does not build into an executable:
-its unit tests run on every target (`cargo test --release --lib mem::`), and
-`tests/map_count.rs` measures the memory mappings of a run of a second
+its unit tests run on every target (`cargo test --release --lib mem::`; one of
+them checks every block of threads that allocate, resize and free in no order
+against a model of the blocks held, `tests/support/alloc_model.rs`), the same
+sequence runs on the allocator of a whole process in `tests/alloc_model.rs`
+(which is that allocator when the test itself is built for such a target:
+`cargo test --release --target x86_64-unknown-linux-musl --test alloc_model`),
+and `tests/map_count.rs` measures the memory mappings of a run of a second
 executable too where `CVERIF_TEST_MUSL` names one (`cargo build --release --bin
 cverif --target x86_64-unknown-linux-musl`, then
 `CVERIF_TEST_MUSL=$PWD/target/x86_64-unknown-linux-musl/release/cverif cargo
