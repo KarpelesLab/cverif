@@ -705,25 +705,37 @@ fn each_builtin_is_the_librarys_function_whatever_the_program_defines() {
     }
 }
 
-/// A function that has the built-in's name only as another name (an alias) is not taken for
-/// the library's function of that name: the expanded built-in is proved as without it, a
-/// long copy left to it is compared with the code it runs, and a call of a length the
-/// compiler does not know is no proof with a definition that copies a byte less.
+/// A definition of the program's that has a built-in's name as another name: `own`, with
+/// `name` an alias of it (`weak`: a weak one).  `text` defines the function under the name.
+fn aliased(text: &str, name: &str, own: &str, weak: bool) -> String {
+    let (head, _) = text.split_once('{').expect("a definition");
+    let at = head.find(&format!("{name}(")).expect("the definition's name");
+    let (ret, params) = (&head[..at], &head[at + name.len()..]);
+    assert_eq!(text.matches(&format!("{name}(")).count(), 1, "{text}");
+    format!(
+        "{}\n{ret}{name}{params} __attribute__(({}alias(\"{own}\")));\n",
+        text.replacen(&format!("{name}("), &format!("{own}("), 1),
+        if weak { "weak, " } else { "" },
+        ret = ret.trim_start(),
+        params = params.trim_end()
+    )
+}
+
+/// A function that has the built-in's name only as another name (an alias) is tried against
+/// the library's function of that name, by its source and its bytes, as a function named so
+/// is: neither name says what it does.  With a `my_copy` that is `memcpy`, the call of a
+/// length the compiler does not know is a proof that rests on it; with one that copies a
+/// byte less it is none, and says what it rests on.  The expanded built-in is proved as
+/// without the alias, and a long copy left to the function likewise only with the right one.
 #[test]
-fn another_name_of_a_function_is_not_the_builtin() {
+fn a_function_under_the_builtins_name_is_tried_as_the_builtin() {
     let dir = Dir::of("alias");
-    let alias = |body: &str| {
-        format!(
-            "{}\nvoid *memcpy(void *, const void *, __SIZE_TYPE__) __attribute__((alias(\"my_copy\")));\n",
-            body.replace("void *memcpy(", "void *my_copy(")
-        )
-    };
-    let right = dir.write("alias_right.c", &alias(FORWARD));
-    let wrong = dir.write("alias_wrong.c", &alias(SHORT));
+    let right = dir.write("alias_right.c", &aliased(FORWARD, "memcpy", "my_copy", false));
+    let wrong = dir.write("alias_wrong.c", &aliased(SHORT, "memcpy", "my_copy", false));
     let tile = dir.write("alias_tile.c", TILE);
     let variable = dir.write("alias_variable.c", VARIABLE);
     let long = dir.write("alias_long.c", LONG);
-    for b in builds(&[GCC]) {
+    for b in builds_at(&[GCC], ALL_LEVELS) {
         let ctx = b.tag();
         if let Some((obj, _)) = link(b, "alias-tile", &[&tile, &right]) {
             all_proved(&check(&obj, &[&tile, &right], b.hosted), &ctx);
@@ -734,11 +746,179 @@ fn another_name_of_a_function_is_not_the_builtin() {
         if let Some((obj, _)) = link(b, "alias-long-wrong", &[&long, &wrong]) {
             not_proved(&check(&obj, &[&long, &wrong], b.hosted), "paint", &ctx);
         }
-        if let Some((obj, _)) = link(b, "alias-variable", &[&variable, &right]) {
-            no_mismatch(&check(&obj, &[&variable, &right], b.hosted), "paint", &ctx);
+        if let Some((obj, user)) = link(b, "alias-variable", &[&variable, &right]) {
+            assert!(refers_to(&user, "memcpy"), "{ctx}: no call of memcpy");
+            let r = check(&obj, &[&variable, &right], b.hosted);
+            all_proved(&r, &ctx);
+            assert!(r.library_differs.is_empty(), "{ctx}: {:?}", r.library_differs);
+            let paint = func(&r, "paint");
+            assert!(
+                paint.unconditional,
+                "{ctx}: paint is proved on a condition\n{}",
+                describe(&r)
+            );
         }
         if let Some((obj, _)) = link(b, "alias-variable-wrong", &[&variable, &wrong]) {
-            not_proved(&check(&obj, &[&variable, &wrong], b.hosted), "paint", &ctx);
+            let r = check(&obj, &[&variable, &wrong], b.hosted);
+            // (The definition is its own source all the same.)
+            no_mismatch(&r, "my_copy", &ctx);
+            rests_on_the_definition(&r, "paint", &ctx);
+        }
+    }
+}
+
+/// `name` is no proof, and says that it rests on a function of the program's being the
+/// library's.
+fn rests_on_the_definition(r: &Report, name: &str, ctx: &str) {
+    not_proved(r, name, ctx);
+    assert!(
+        (status(r, name).detail()).contains("rests on the library's meaning for a function the program defines"),
+        "{ctx}: {name} does not say what it rests on\n{}",
+        describe(r)
+    );
+}
+
+/// The same for the functions compared with a reference routine alone, with GCC and clang:
+/// a `my_cmp` reached as `memcmp`, a `my_len` reached as `strlen`.  Their own names propose
+/// nothing; each is the library's function of the name the built-in's call reaches it by
+/// only where its source is proved to be.
+#[test]
+fn an_alias_is_tried_against_the_reference_of_the_name_it_is_reached_by() {
+    const STRLEN_USER: &str = "size_t paint(const char *s) { return __builtin_strlen(s) + 1; }";
+    const STRLEN: &str = "size_t strlen(const char *s) { const char *p = s; while (*p) p++; return p - s; }";
+    const STRLEN_WRONG: &str =
+        "size_t strlen(const char *s) { const char *p = s; while (*p && *p != ' ') p++; return p - s; }";
+    let dir = Dir::of("alias_reference");
+    let cases = [
+        (
+            "memcmp",
+            "my_cmp",
+            MEMCMP.user,
+            MEMCMP.right[0],
+            MEMCMP.wrong[1].1,
+            None,
+        ),
+        (
+            "strlen",
+            "my_len",
+            STRLEN_USER,
+            STRLEN,
+            STRLEN_WRONG,
+            Some("the program's my_len differs from the library's strlen"),
+        ),
+    ];
+    for (name, own, user, right, wrong, differs) in cases {
+        let user = dir.write(&format!("{name}_user.c"), &format!("{PROTOTYPES}{user}\n"));
+        for (ok, text) in [(true, right), (false, wrong)] {
+            let which = if ok { "right" } else { "wrong" };
+            let def = dir.write(
+                &format!("{name}_{which}.c"),
+                &format!("{PROTOTYPES}{}", aliased(text, name, own, false)),
+            );
+            for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+                let Some((obj, user_obj)) = link(b, &format!("{name}-{which}"), &[&user, &def]) else {
+                    continue;
+                };
+                let ctx = format!("{} {name} as an alias of a {which} {own}", b.tag());
+                assert!(refers_to(&user_obj, name), "{ctx}: no call of {name}");
+                let r = check(&obj, &[&user, &def], b.hosted);
+                no_mismatch(&r, own, &ctx);
+                if ok {
+                    proved(&r, "paint", &ctx);
+                    assert!(r.library_differs.is_empty(), "{ctx}: {:?}", r.library_differs);
+                    assert!(
+                        func(&r, "paint").unconditional || *status(&r, own) != Status::Proved,
+                        "{ctx}: paint is proved on a condition\n{}",
+                        describe(&r)
+                    );
+                } else {
+                    rests_on_the_definition(&r, "paint", &ctx);
+                    match differs {
+                        Some(how) => assert!(
+                            r.library_differs.iter().any(|d| d.starts_with(how)),
+                            "{ctx}: {:?}",
+                            r.library_differs
+                        ),
+                        None => assert!(r.library_differs.is_empty(), "{ctx}: {:?}", r.library_differs),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a function is under its own name says nothing of what it is under another: a
+/// forward loop is the library's `memcpy`, and with `memmove` an alias of it, a call of
+/// `__builtin_memmove` reaches a function that is not the library's `memmove` (the blocks
+/// may overlap).  The caller of the one is proved, the caller of the other is not, and the
+/// report says how the function differs from the `memmove` it is called as.
+#[test]
+fn an_alias_is_not_what_the_function_is_under_its_own_name() {
+    const USER: &str = "
+int paint(unsigned char *out, const unsigned char *in, unsigned len)
+{
+    if (!out || !in)
+        return 1;
+    __builtin_memmove(out, in, len);
+    return 0;
+}
+int stamp(unsigned char *out, const unsigned char *in, unsigned len)
+{
+    if (!out || !in)
+        return 1;
+    __builtin_memcpy(out, in, len);
+    return 0;
+}
+";
+    let dir = Dir::of("alias_other");
+    let user = dir.write("other_user.c", USER);
+    let def = dir.write(
+        "other_def.c",
+        &format!("{FORWARD}\nvoid *memmove(void *, const void *, __SIZE_TYPE__) __attribute__((alias(\"memcpy\")));\n"),
+    );
+    for b in builds_at(&[GCC], ALL_LEVELS) {
+        let Some((obj, user_obj)) = link(b, "other", &[&user, &def]) else {
+            continue;
+        };
+        let ctx = b.tag();
+        assert!(
+            refers_to(&user_obj, "memmove") && refers_to(&user_obj, "memcpy"),
+            "{ctx}: no call of memmove and memcpy"
+        );
+        let r = check(&obj, &[&user, &def], b.hosted);
+        proved(&r, "memcpy", &ctx);
+        proved(&r, "stamp", &ctx);
+        rests_on_the_definition(&r, "paint", &ctx);
+        assert!(
+            (r.library_differs.iter())
+                .any(|d| d.starts_with("the program's memcpy differs from the library's memmove")),
+            "{ctx}: {:?}",
+            r.library_differs
+        );
+    }
+}
+
+/// Under a weak symbol of an object file the linker may still put other code: a call of the
+/// built-in that reaches a function by a weak alias is not compared, right or wrong the
+/// function.
+#[test]
+fn a_weak_alias_of_an_object_file_is_not_the_builtin() {
+    let dir = Dir::of("alias_weak");
+    let variable = dir.write("weak_variable.c", VARIABLE);
+    let right = dir.write("weak_right.c", &aliased(FORWARD, "memcpy", "my_copy", true));
+    let wrong = dir.write("weak_wrong.c", &aliased(SHORT, "memcpy", "my_copy", true));
+    for b in builds(&[GCC]) {
+        for (which, def) in [("weak-right", &right), ("weak-wrong", &wrong)] {
+            let Some((obj, _)) = link(b, which, &[&variable, def]) else {
+                continue;
+            };
+            let r = check(&obj, &[&variable, def], b.hosted);
+            assert!(
+                matches!(status(&r, "paint"), Status::Unsupported(why) if why.contains("under the name memcpy")),
+                "{} {which}: paint\n{}",
+                b.tag(),
+                describe(&r)
+            );
         }
     }
 }
