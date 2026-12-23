@@ -959,11 +959,12 @@ fn a_marked_function_that_waited_through_the_first_part_has_its_callees_checked(
 }
 
 /// Where the run has no time for those checks after the other functions either (here they
-/// stop before their first round, as at the deadline), nothing is claimed, and the results
-/// are those of the checks that had no time in the first part: the function that waited
-/// rests on a helper that is not checked, the other marked function was not checked for
-/// what its helper does with the secret, no violation is reported, and the helpers keep
-/// the results they have as functions.
+/// stop before their first round, as at the deadline), nothing is claimed, and every
+/// function says what was not checked, as where the checks of any run are cut: a marked
+/// function was not checked for what its helper does with the secret and names the helper,
+/// a helper was not checked for the secret its caller gives it (it is proved as a function,
+/// which says nothing of its timing: it does not read `PROVED`), and no violation is
+/// reported.  It is the report of a run with one queue whose checks stop there.
 #[test]
 fn checks_with_no_time_after_the_other_functions_either_claim_nothing() {
     let Some((d, image, source)) = marked("later-cut") else {
@@ -977,25 +978,19 @@ fn checks_with_no_time_after_the_other_functions_either_claim_nothing() {
         ("CVERIF_CT_CUT_AFTER", "0"),
     ];
     let cut = run(&image, &source, &args, &hooks);
-    let line = cut.line("leak_index");
-    assert!(
-        line.starts_with("INCONCLUSIVE")
-            && line.contains("constant time not established: it rests on h_index: not checked"),
-        "{}",
-        cut.out
-    );
-    let line = cut.line("ct_fold");
-    assert!(
-        line.starts_with("INCONCLUSIVE")
-            && line.contains("constant time not checked: no time left under --timeout")
-            && line.contains("not checked either, for the secrets it may give them: h_fold"),
-        "{}",
-        cut.out
-    );
-    for helper in ["h_fold", "h_index"] {
-        let line = cut.line(helper);
+    const NO_TIME: &str = "constant time not checked: no time left under --timeout";
+    for (caller, helper) in [("leak_index", "h_index"), ("ct_fold", "h_fold")] {
+        let line = cut.line(caller);
+        let names = format!("not checked either, for the secrets it may give them: {helper}");
         assert!(
-            line.starts_with("PROVED") && !line.contains("constant time"),
+            line.starts_with("INCONCLUSIVE") && line.contains(NO_TIME) && line.contains(&names),
+            "{}",
+            cut.out
+        );
+        let line = cut.line(helper);
+        let asked = format!("{NO_TIME} for the check with the secrets its callers give it");
+        assert!(
+            line.starts_with("INCONCLUSIVE") && line.contains(&asked) && !line.contains("[constant time"),
             "{}",
             cut.out
         );
@@ -1003,9 +998,131 @@ fn checks_with_no_time_after_the_other_functions_either_claim_nothing() {
     assert!(!cut.out.contains("CT-VIOLATION"), "{}", cut.out);
     assert!(
         cut.out
-            .contains("0 proved, 0 bounded, 0 violations, 2 not established (1 not checked)"),
+            .contains("0 proved, 0 bounded, 0 violations, 4 not established (4 not checked)"),
         "{}",
         cut.out
     );
+    let one = run(
+        &image,
+        &source,
+        &["--time-limit", "600"],
+        &[("CVERIF_CT_CUT_AFTER", "0")],
+    );
+    assert_eq!(cut.said(), one.said(), "{}\n{}", cut.out, cut.err);
+    assert_eq!(cut.timeless(), one.timeless());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The corpus of the checks that take several rounds (`tests/corpus/ct_resume.c`): the
+/// secret of `leak_deep` reaches a table lookup three calls down, in `r_leaf`, which the
+/// check of the third round finds; `ct_deep` is constant time through three helpers;
+/// `leak_gives` gives its secret to `leak_own`, marked and not constant time in its own
+/// code, and to `g_leaf`, which is.
+fn rounds(test: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let d = dir(test);
+    let source = d.join("ct_resume.c");
+    std::fs::copy(root().join("tests/corpus/ct_resume.c"), &source).unwrap();
+    let image = link(&source, "-Os", "ct_deep")?;
+    Some((d, image, source))
+}
+
+/// The source of `rounds` with another constant in `c_leaf`: the binary differs from it.
+fn differing(d: &Path, source: &Path) -> PathBuf {
+    let other = d.join("differs.c");
+    let text = std::fs::read_to_string(source).unwrap();
+    assert!(text.contains("0x9e3779b9u + (s >> 3)"));
+    std::fs::write(&other, text.replace("0x9e3779b9u + (s >> 3)", "0x9e3779b9u + (s >> 5)")).unwrap();
+    other
+}
+
+/// What a report of the corpus of `rounds` must say whatever the checks of callees got the
+/// time for, `plain` being the run that nothing disturbs: a violation is one of that run,
+/// and a function reads `PROVED` and constant time only where that run says so.
+fn claims_no_more(r: &Run, plain: &Run) {
+    for line in r.out.lines() {
+        let Some(name) = line.split_whitespace().nth(1) else {
+            continue;
+        };
+        if line.starts_with("CT-VIOLATION") {
+            assert!(plain.line(name).starts_with("CT-VIOLATION"), "{name}: {}", r.out);
+        }
+        if line.starts_with("PROVED") && line.contains("[constant time") {
+            let whole = plain.line(name);
+            assert!(
+                whole.starts_with("PROVED") && whole.contains("[constant time"),
+                "{name}: {}",
+                r.out
+            );
+        }
+    }
+}
+
+/// Where the deadline of the run cuts the checks made after the other functions, what they
+/// found by then is in the report.  Here the first part had no time for any check (a marked
+/// function waited through it, and is verified with the other functions), and the checks,
+/// all made after the other functions, are cut after their second round.  The marked
+/// function that gives its secret to one that is not constant time is a violation, which
+/// the results there were before these checks did not say (it was not checked at all in
+/// the first part); the helper it is checked with is constant time for it; and the helpers
+/// whose checks were not made say so, where their results as functions read `PROVED`.  It
+/// is the report of a run with one queue whose checks stop after as many rounds.  A source
+/// that differs is still a mismatch.
+#[test]
+fn checks_made_only_after_the_other_functions_keep_what_they_found_when_cut() {
+    let Some((d, image, source)) = rounds("later-found") else {
+        return;
+    };
+    let args = ["--time-limit", "600", "--timeout", "3600"];
+    let one = ["--time-limit", "600"];
+    let waits = |after: &'static str| {
+        [
+            ("CVERIF_TEST_FIRST_PART_MS", "500"),
+            ("CVERIF_TEST_ADMIT_WAIT", "leak_deep:600000"),
+            ("CVERIF_TEST_ADMIT_WAITS", "1"),
+            ("CVERIF_CT_CUT_AFTER", after),
+        ]
+    };
+    let plain = run(&image, &source, &args, &[]);
+    let cut = run(&image, &source, &args, &waits("2"));
+    assert!(
+        cut.took >= Duration::from_millis(500) && cut.took < Duration::from_secs(300),
+        "{:?}",
+        cut.took
+    );
+    assert!(cut.line("leak_own").starts_with("CT-VIOLATION"), "{}", cut.out);
+    let line = cut.line("leak_gives");
+    assert!(
+        line.starts_with("CT-VIOLATION") && line.contains("gives secrets to leak_own, which is not constant time"),
+        "{}",
+        cut.out
+    );
+    let helper = cut.line("g_leaf");
+    assert!(
+        helper.starts_with("PROVED") && helper.contains("[constant time, checked for caller leak_gives]"),
+        "{}",
+        cut.out
+    );
+    for name in ["r_leaf", "r_mid", "r_top", "c_leaf", "c_mid", "c_top"] {
+        let line = cut.line(name);
+        assert!(
+            line.starts_with("INCONCLUSIVE")
+                && line.contains(
+                    "constant time not checked: no time left under --timeout for the check with the secrets its \
+                     callers give it"
+                ),
+            "{name}: {}",
+            cut.out
+        );
+    }
+    claims_no_more(&cut, &plain);
+    let same = run(&image, &source, &one, &[("CVERIF_CT_CUT_AFTER", "2")]);
+    assert_eq!(cut.said(), same.said(), "{}\n{}", cut.out, cut.err);
+    assert_eq!(cut.timeless(), same.timeless());
+    let other = differing(&d, &source);
+    let cut = run(&image, &other, &args, &waits("3"));
+    let same = run(&image, &other, &one, &[("CVERIF_CT_CUT_AFTER", "3")]);
+    assert!(cut.line("c_leaf").starts_with("MISMATCH"), "{}", cut.out);
+    assert!(!cut.line("c_mid").starts_with("PROVED"), "{}", cut.out);
+    assert_eq!(cut.said(), same.said(), "{}\n{}", cut.out, cut.err);
     let _ = std::fs::remove_dir_all(&d);
 }

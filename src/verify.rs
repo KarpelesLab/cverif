@@ -20400,20 +20400,22 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         // its time left (issue #237).  With the later queue over and the deadline of the
         // run not reached, the checks are made now, as a run with one queue makes them:
         // from the results the marked functions had before the checks that had no time
-        // wrote on them, and those of the later queue.  They count if they got the time to
-        // end; else nothing changes.
+        // wrote on them, and those of the later queue.
+        //
+        // Their results stand, whether they got the time to end or not: cut by the
+        // deadline, they say what was checked and what was not as the checks of any run do
+        // (`ct_hooks::ct_pass`), and a violation that a check made by then established is
+        // among them.  (The results there were before said nothing of any callee: taking
+        // those back when the deadline came dropped what these checks had found.)
         if let Some(own) = unchecked
             && !run_deadline_reached(opts)
         {
-            let kept = (outs.iter().map(FuncOutcome::copy).collect(), fids.clone(), ats.clone());
             for (fid, at, o) in own {
                 if let Some(k) = (0..outs.len()).find(|&k| fids[k] == fid && ats[k] == at) {
                     outs[k] = o;
                 }
             }
-            if ct_hooks::ct_auto(prog, image, &env, opts, &mut outs, &mut fids, &mut ats) {
-                (outs, fids, ats) = kept;
-            }
+            ct_hooks::ct_auto(prog, image, &env, opts, &mut outs, &mut fids, &mut ats);
             crate::timing::mark("constant-time callees, after the other functions");
         }
         // The report's order is that of a run with one queue: the functions, their
