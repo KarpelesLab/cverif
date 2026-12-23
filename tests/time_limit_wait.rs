@@ -1,0 +1,536 @@
+//! The time limit of a function counts the function's own work (`--time-limit`, issue #237).
+//!
+//! In whole-image runs, functions that are verified in seconds on their own ended `time
+//! limit; 0 paths proved; induction not-attempted: time limit reached first`, with a limit
+//! of half an hour and a run that ended long before its deadline.  What took their limit
+//! was not their work:
+//!
+//! * the wait before a function is let start under a limit on the run's memory, and the
+//!   turn it was given up in and the wait for its second one;
+//! * under `--timeout`, a share of the time left that was a small part of the limit, cut
+//!   to an eighth of that again once a check had been cut short, and reported as `time
+//!   limit` like the limit itself.
+//!
+//! So here,
+//!
+//! * a function that waits longer than its whole limit before it starts is verified, and a
+//!   difference in it is still found;
+//! * one whose own work uses up its limit is still `time limit`, is not proved, and is not
+//!   kept in the cache, whatever it waited;
+//! * one that waits until the deadline of the run was not started, and says so;
+//! * a function that its share of the run cut short is verified once more when its queue
+//!   is over, with what the run has left, and a difference in it is still found; one that
+//!   then uses up its own limit is `time limit`, and is not tried a third time;
+//! * a constant-time check that its share of the run cut short before any path is made
+//!   again with the function's own limit once nothing else is left to settle, and the
+//!   violation it finds is reported; where the run has no time for that, the result names
+//!   the share, and no line reads as if the check had been made;
+//! * a marked function that never ran names the functions it calls: they were not checked
+//!   for the secrets it gives them.
+//!
+//! The waits are made by the executable's `CVERIF_TEST_ADMIT_WAIT` (the function waits as
+//! it does for memory, for a time that is given) and the shares by `CVERIF_TEST_SHARE_MS`
+//! (a function's first one) and `CVERIF_CT_SHARE_MS` (those of the constant-time checks),
+//! so that no result depends on how fast the machine is: a wait is longer than the limit by
+//! construction, and the work it is compared with takes milliseconds, or the limit many
+//! times over.  The clock itself is tested in `src/timing.rs`.
+//!
+//! The tests skip themselves when the cross compiler is not installed.
+
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("time_limit_wait-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// `source` linked for a Cortex-M3 (one image: every function is verified once), or None
+/// (the test skips) without the GNU ARM tools.
+fn link(source: &Path, level: &str, entry: &str) -> Option<PathBuf> {
+    let image = source.with_extension("elf");
+    toolchain::run_or_skip(
+        Command::new("arm-none-eabi-gcc")
+            .args(["-mcpu=cortex-m3", "-mthumb", level, "-ffreestanding", "-nostdlib", "-g"])
+            .arg("-I")
+            .arg(root().join("include"))
+            .arg(format!("-Wl,-e,{entry},-Ttext=0x10000"))
+            .arg(source)
+            .arg("-o")
+            .arg(&image),
+        "arm-none-eabi-gcc",
+    )?;
+    Some(image)
+}
+
+const QUICK: &str = "#include <stdint.h>
+uint32_t quick(uint32_t a, uint32_t b) { return (a ^ b) + (a & 3); }
+uint32_t other(uint32_t a) { return a * 7u + 1; }
+";
+
+/// `quick`, and a function with 2^16 paths: its verification takes the limit of the tests
+/// (a second) many times over on any machine.
+fn slow() -> String {
+    let mut text = String::from("#include <stdint.h>\nvoid slow(uint32_t *s, const uint32_t *k, uint32_t p)\n{\n");
+    for i in 0..16u32 {
+        let _ = writeln!(
+            text,
+            "    if (p & {}u) {{ s[{}] += (s[{}] ^ k[{}]) * {}u; }} else {{ s[{}] ^= k[{}] >> {}; }}",
+            1u32 << i,
+            i % 8,
+            (i + 1) % 8,
+            i % 4,
+            201 + 2 * i,
+            (i + 3) % 8,
+            (i + 1) % 4,
+            i % 7 + 1
+        );
+    }
+    text.push_str("}\nuint32_t quick(uint32_t a, uint32_t b) { return (a ^ b) + (a & 3); }\n");
+    text
+}
+
+/// What a run of the executable gave.
+struct Run {
+    out: String,
+    err: String,
+    json: String,
+    took: Duration,
+}
+
+impl Run {
+    /// The report line of function `name`.
+    fn line(&self, name: &str) -> &str {
+        (self.out.lines())
+            .find(|l| l.split_whitespace().nth(1) == Some(name))
+            .unwrap_or_else(|| panic!("no line for {name} in\n{}\n{}", self.out, self.err))
+    }
+
+    /// The entry of function `name` in the JSON report.
+    fn entry(&self, name: &str) -> &str {
+        let key = format!("{{\"name\":\"{name}\",");
+        (self.json.lines())
+            .find(|l| l.trim_start().starts_with(&key))
+            .unwrap_or_else(|| panic!("no entry for {name} in\n{}", self.json))
+    }
+
+    /// The report lines but for the time each function took.
+    fn said(&self) -> Vec<String> {
+        (self.out.lines())
+            .map(|l| {
+                let mut words: Vec<&str> = l.split(' ').collect();
+                if let Some(ms) = words.iter().position(|w| *w == "ms")
+                    && ms > 0
+                {
+                    words[ms - 1] = "-";
+                }
+                words.join(" ")
+            })
+            .collect()
+    }
+}
+
+/// The names of the test hooks of the executable that these tests use.
+const HOOKS: [&str; 4] = [
+    "CVERIF_TEST_ADMIT_WAIT",
+    "CVERIF_TEST_SHARE_MS",
+    "CVERIF_CT_SHARE_MS",
+    "CVERIF_CT_CUT_AFTER",
+];
+
+fn run(image: &Path, source: &Path, args: &[&str], hooks: &[(&str, &str)]) -> Run {
+    let json = image.with_extension("json");
+    let _ = std::fs::remove_file(&json);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cverif"));
+    command
+        .arg(image)
+        .arg(source)
+        .arg("-I")
+        .arg(root().join("include"))
+        .args(["-j", "2", "--memory-limit", "0", "--json"])
+        .arg(&json)
+        .args(args);
+    for hook in HOOKS {
+        command.env_remove(hook);
+    }
+    for (hook, value) in hooks {
+        assert!(HOOKS.contains(hook), "{hook}");
+        command.env(hook, value);
+    }
+    let start = Instant::now();
+    let out = command.output().expect("run cverif");
+    let took = start.elapsed();
+    let (text, err) = (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    );
+    // (0: no difference; 1: one was found, or something is not proved.)
+    assert!(
+        out.status.code().is_some_and(|c| c < 2),
+        "{:?}\n{text}\n{err}",
+        out.status
+    );
+    let report = std::fs::read_to_string(&json).unwrap_or_else(|e| panic!("{}: {e}\n{text}\n{err}", json.display()));
+    let _ = std::fs::remove_file(&json);
+    Run {
+        out: text,
+        err,
+        json: report,
+        took,
+    }
+}
+
+/// A function that waits before it is let start, for longer than its whole time limit, is
+/// verified as if it had not waited: the wait is not its work.  (Its work takes
+/// milliseconds, and the limit is two seconds.)  And what it is verified for is the same: a
+/// source that differs is still a mismatch.
+#[test]
+fn a_wait_before_a_function_starts_is_not_taken_from_its_time_limit() {
+    let d = dir("wait");
+    let source = d.join("quick.c");
+    std::fs::write(&source, QUICK).unwrap();
+    let Some(image) = link(&source, "-O1", "quick") else {
+        return;
+    };
+    let waited = [("CVERIF_TEST_ADMIT_WAIT", "quick:2500")];
+    let plain = run(&image, &source, &["--time-limit", "2"], &[]);
+    let held = run(&image, &source, &["--time-limit", "2"], &waited);
+    assert!(plain.line("quick").starts_with("PROVED"), "{}", plain.out);
+    assert_eq!(held.said(), plain.said(), "{}\n{}", held.out, held.err);
+    assert!(
+        held.took >= Duration::from_millis(2500),
+        "the function did wait: {:?}",
+        held.took
+    );
+    // The same wait, and a source that says something else.
+    let other = d.join("differs.c");
+    std::fs::write(&other, QUICK.replace("(a & 3)", "(a & 5)")).unwrap();
+    let differs = run(&image, &other, &["--time-limit", "2"], &waited);
+    assert!(differs.line("quick").starts_with("MISMATCH"), "{}", differs.out);
+    assert!(differs.line("other").starts_with("PROVED"), "{}", differs.out);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A function whose own work uses up its time limit is still `time limit`: a wait gives it
+/// no more time than the wait took.  It is not proved, it does not read as one that was not
+/// started or that had a share of the run only, and the cache does not keep its result.
+#[test]
+fn a_function_that_uses_up_its_own_limit_is_still_time_limit_and_not_kept() {
+    let d = dir("own");
+    let source = d.join("slow.c");
+    std::fs::write(&source, slow()).unwrap();
+    let Some(image) = link(&source, "-O1", "slow") else {
+        return;
+    };
+    let cache = d.join("cache");
+    let args = ["--max-paths", "200000", "--cache", cache.to_str().unwrap()];
+    let limited = |limit: &str, hooks: &[(&str, &str)]| {
+        let mut all = args.to_vec();
+        all.extend(["--time-limit", limit]);
+        run(&image, &source, &all, hooks)
+    };
+    let check = |r: &Run, what: &str| {
+        let (line, entry) = (r.line("slow"), r.entry("slow"));
+        assert!(line.starts_with("BOUNDED"), "{what}: {}", r.out);
+        assert!(entry.contains("\"detail\":\"time limit; "), "{what}: {entry}");
+        for no in ["not started", "a share of", "\"cached\":true", "\"not_started\":true"] {
+            assert!(!entry.contains(no), "{what}: {no}: {entry}");
+        }
+    };
+    // No time at all, and a wait: nothing of the wait is the function's to use.
+    let none = limited("0", &[("CVERIF_TEST_ADMIT_WAIT", "slow:300")]);
+    check(&none, "no time");
+    assert!(none.entry("slow").contains("\"paths\":0,"), "{}", none.entry("slow"));
+    assert!(!none.line("quick").starts_with("PROVED"), "{}", none.out);
+    // A second of its own, after a wait longer than that, and then again with what the
+    // first run kept: the result of the clock is not there, the proof of `quick` is.
+    let first = limited("1", &[("CVERIF_TEST_ADMIT_WAIT", "slow:1500")]);
+    check(&first, "a second");
+    assert!(first.line("quick").starts_with("PROVED"), "{}", first.out);
+    assert!(!first.json.contains("\"cached\":true"), "{}", first.json);
+    let again = limited("1", &[]);
+    check(&again, "a second, again");
+    assert!(again.line("quick").starts_with("PROVED"), "{}", again.out);
+    assert!(
+        again.entry("quick").contains("\"cached\":true"),
+        "{}",
+        again.entry("quick")
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A function that waits until the deadline of the run was not started: it says so, in
+/// the words of a function that `--timeout` left no time to start and with what it waited
+/// for, the JSON report marks it, nothing of it is kept, and the wait ends with the run.
+#[test]
+fn a_function_that_waits_until_the_run_deadline_was_not_started() {
+    let d = dir("deadline");
+    let source = d.join("quick.c");
+    std::fs::write(&source, QUICK).unwrap();
+    let Some(image) = link(&source, "-O1", "quick") else {
+        return;
+    };
+    let cache = d.join("cache");
+    let cache = ["--cache", cache.to_str().unwrap(), "--time-limit", "600"];
+    let mut args = cache.to_vec();
+    args.extend(["--timeout", "2"]);
+    // (A wait of ten minutes, if nothing ended it.)
+    let late = run(&image, &source, &args, &[("CVERIF_TEST_ADMIT_WAIT", "quick:600000")]);
+    let (line, entry) = (late.line("quick"), late.entry("quick"));
+    assert!(
+        line.starts_with("BOUNDED")
+            && line.contains(" 0 paths ")
+            && line.contains("time limit; not started: run deadline reached while the function waited for memory"),
+        "{}",
+        late.out
+    );
+    assert!(entry.contains("\"not_started\":true"), "{entry}");
+    assert!(
+        late.out
+            .contains("1 of the bounded not started: run deadline reached (--timeout)"),
+        "{}",
+        late.out
+    );
+    assert!(late.line("other").starts_with("PROVED"), "{}", late.out);
+    assert!(late.took < Duration::from_secs(300), "{:?}", late.took);
+    // The next run has it to verify, and `other` from the cache.
+    let next = run(&image, &source, &cache, &[]);
+    assert!(next.line("quick").starts_with("PROVED"), "{}", next.out);
+    assert!(!next.entry("quick").contains("\"cached\":true"), "{}", next.json);
+    assert!(next.entry("other").contains("\"cached\":true"), "{}", next.json);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The `done` lines of function `name` in a progress log.
+fn done<'a>(log: &'a str, name: &str) -> Vec<&'a str> {
+    let key = format!("{{\"event\":\"done\",\"name\":\"{name}\",");
+    log.lines().filter(|l| l.starts_with(&key)).collect()
+}
+
+/// Under `--timeout` a function has a share of the time the run has left, which may be a
+/// small part of its own time limit.  One that its share cut short is verified once more
+/// when its queue is over: here the first share of every function is no time at all, and
+/// the report is that of a run where none was cut.  The progress log has both results of
+/// a function, and the first names the share and the limit it was a part of.  A source
+/// that differs is still a mismatch.
+#[test]
+fn a_function_its_share_of_the_run_cut_short_is_verified_once_more() {
+    let d = dir("share");
+    let source = d.join("quick.c");
+    std::fs::write(&source, QUICK).unwrap();
+    let Some(image) = link(&source, "-O1", "quick") else {
+        return;
+    };
+    let log = d.join("progress");
+    let args = [
+        "--time-limit",
+        "600",
+        "--timeout",
+        "3600",
+        "--progress",
+        log.to_str().unwrap(),
+    ];
+    let plain = run(&image, &source, &args, &[]);
+    assert!(plain.line("quick").starts_with("PROVED"), "{}", plain.out);
+    let shared = run(&image, &source, &args, &[("CVERIF_TEST_SHARE_MS", "0")]);
+    assert_eq!(shared.said(), plain.said(), "{}\n{}", shared.out, shared.err);
+    let text = std::fs::read_to_string(&log).unwrap();
+    let results = done(&text, "quick");
+    assert_eq!(results.len(), 2, "{text}");
+    assert!(
+        results[0].contains(
+            "\"status\":\"bounded\",\"detail\":\"time limit (a share of the time left under --timeout: 0.0 s of the \
+             600 s of --time-limit); 0 paths proved; induction not-attempted: time limit reached first\""
+        ),
+        "{text}"
+    );
+    assert!(results[1].contains("\"status\":\"proved\""), "{text}");
+    let other = d.join("differs.c");
+    std::fs::write(&other, QUICK.replace("(a & 3)", "(a & 5)")).unwrap();
+    let differs = run(&image, &other, &args, &[("CVERIF_TEST_SHARE_MS", "0")]);
+    assert!(differs.line("quick").starts_with("MISMATCH"), "{}", differs.out);
+    assert!(differs.line("other").starts_with("PROVED"), "{}", differs.out);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The second time, a function has its own time limit where the run has the time, and one
+/// whose work uses that up is `time limit` as any other: the result does not name a share,
+/// it is not proved, and the function is not verified a third time.
+#[test]
+fn a_function_verified_once_more_that_uses_up_its_own_limit_is_time_limit() {
+    let d = dir("twice");
+    let source = d.join("slow.c");
+    std::fs::write(&source, slow()).unwrap();
+    let Some(image) = link(&source, "-O1", "slow") else {
+        return;
+    };
+    let log = d.join("progress");
+    let args = ["--max-paths", "200000", "--time-limit", "1", "--timeout", "3600"];
+    let mut all = args.to_vec();
+    all.extend(["--progress", log.to_str().unwrap()]);
+    let r = run(&image, &source, &all, &[("CVERIF_TEST_SHARE_MS", "0")]);
+    let (line, entry) = (r.line("slow"), r.entry("slow"));
+    assert!(line.starts_with("BOUNDED"), "{}", r.out);
+    assert!(entry.contains("\"detail\":\"time limit; "), "{entry}");
+    assert!(
+        !entry.contains("a share of") && !entry.contains("not started"),
+        "{entry}"
+    );
+    assert!(r.line("quick").starts_with("PROVED"), "{}", r.out);
+    let text = std::fs::read_to_string(&log).unwrap();
+    let results = done(&text, "slow");
+    assert_eq!(results.len(), 2, "{text}");
+    assert!(results[0].contains("a share of the time left under --timeout: 0.0 s of the 1.0 s of --time-limit"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The corpus of the constant-time checks under a run deadline (see `tests/ct.rs`): marked
+/// functions, one of which gives its secret to a helper that looks up a table with it.
+fn marked(test: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let d = dir(test);
+    let source = d.join("ct_deadline.c");
+    std::fs::copy(root().join("tests/corpus/ct_deadline.c"), &source).unwrap();
+    let image = link(&source, "-Os", "ct_fold")?;
+    Some((d, image, source))
+}
+
+/// Under `--timeout` a constant-time check has a share of the time left, so that the rounds
+/// of checks go on.  A check that its share cut short before any path is made again with
+/// the function's own time limit once nothing else is left to settle: here every check
+/// has no time at all as its share, and the report is that of a run where none was cut,
+/// with the violation of the helper and of the function that gives it the secret.
+#[test]
+fn a_check_its_share_of_the_run_cut_short_is_made_again_with_the_function_s_limit() {
+    let Some((d, image, source)) = marked("again") else {
+        return;
+    };
+    let args = ["--time-limit", "600", "--timeout", "3600"];
+    let plain = run(&image, &source, &args, &[]);
+    for (name, verdict) in [
+        ("ct_fold", "PROVED"),
+        ("h_fold", "PROVED"),
+        ("leak_index", "CT-VIOLATION"),
+        ("h_index", "CT-VIOLATION"),
+        ("app_sum", "PROVED"),
+    ] {
+        assert!(plain.line(name).starts_with(verdict), "{name}: {}", plain.out);
+    }
+    assert!(
+        plain
+            .line("h_fold")
+            .contains("[constant time, checked for caller ct_fold]"),
+        "{}",
+        plain.out
+    );
+    let shared = run(&image, &source, &args, &[("CVERIF_CT_SHARE_MS", "0")]);
+    assert_eq!(shared.said(), plain.said(), "{}\n{}", shared.out, shared.err);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Where the run has no time left for that (here the checks stop after their first round,
+/// as at the deadline), the result of a check that its share cut short names the share and
+/// the function's own limit, and nothing reads as if the check had been made: the helper is
+/// not constant time "checked for" its caller, the caller rests on a helper that is not
+/// established, and no violation is reported that the complete run does not report.
+#[test]
+fn a_check_its_share_cut_short_says_so_where_no_time_is_left_for_another() {
+    let Some((d, image, source)) = marked("cut") else {
+        return;
+    };
+    let args = ["--time-limit", "600", "--timeout", "3600"];
+    let cut = run(
+        &image,
+        &source,
+        &args,
+        &[("CVERIF_CT_SHARE_MS", "0"), ("CVERIF_CT_CUT_AFTER", "1")],
+    );
+    for (helper, caller) in [("h_fold", "ct_fold"), ("h_index", "leak_index")] {
+        let (line, entry) = (cut.line(helper), cut.entry(helper));
+        assert!(line.starts_with("BOUNDED") && line.contains(" 0 paths "), "{}", cut.out);
+        assert!(
+            entry.contains(
+                "\"detail\":\"time limit (a share of the time left under --timeout: 0.0 s of the 600 s of \
+                 --time-limit); 0 paths proved; induction not-attempted: time limit reached first\""
+            ),
+            "{entry}"
+        );
+        let note = format!(
+            "[constant time not checked: time limit reached before any path was explored, for the secrets of caller \
+             {caller}]"
+        );
+        assert!(line.contains(&note), "{line}");
+        assert!(!line.contains("checked for caller"), "{line}");
+        assert!(entry.contains("\"claim\":\"inconclusive\""), "{entry}");
+        let rests = format!("constant time not established: it rests on {helper}: inconclusive");
+        let line = cut.line(caller);
+        assert!(line.starts_with("INCONCLUSIVE") && line.contains(&rests), "{line}");
+    }
+    assert!(!cut.out.contains("CT-VIOLATION"), "{}", cut.out);
+    assert!(
+        cut.out.contains("0 violations, 4 not established (2 not checked)"),
+        "{}",
+        cut.out
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A marked function that never ran (it waited until the deadline of the run) gave its
+/// helper nothing: the helper's own line cannot say that it was not checked for the secret,
+/// so the function's result names it, in the text report, in the JSON report and in the
+/// summary.  Nothing claims that the helper is constant time, and nothing of the function.
+#[test]
+fn a_marked_function_that_never_ran_names_the_callees_left_unchecked() {
+    let Some((d, image, source)) = marked("never") else {
+        return;
+    };
+    let args = ["--time-limit", "600", "--timeout", "3"];
+    let late = run(
+        &image,
+        &source,
+        &args,
+        &[("CVERIF_TEST_ADMIT_WAIT", "leak_index:600000")],
+    );
+    let (line, entry) = (late.line("leak_index"), late.entry("leak_index"));
+    assert!(
+        line.starts_with("BOUNDED")
+            && line.contains("time limit; not started: run deadline reached while the function waited for memory")
+            && line.contains(
+                "[constant time not checked: no time left under --timeout; not checked either, for the secrets it \
+                 may give them: h_index]"
+            ),
+        "{}",
+        late.out
+    );
+    assert!(
+        entry.contains("\"not_started\":true")
+            && entry.contains("\"claim\":\"inconclusive\"")
+            && entry.contains("\"callees_not_checked\":[\"h_index\"]"),
+        "{entry}"
+    );
+    let helper = late.line("h_index");
+    assert!(
+        !helper.starts_with("CT-VIOLATION") && !helper.contains("[constant time"),
+        "{helper}"
+    );
+    assert!(
+        late.out
+            .contains("of the not checked call functions that are not checked for the secrets they may give them"),
+        "{}",
+        late.out
+    );
+    assert!(late.took < Duration::from_secs(300), "{:?}", late.took);
+    let _ = std::fs::remove_dir_all(&d);
+}
