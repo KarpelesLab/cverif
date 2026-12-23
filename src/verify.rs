@@ -21003,8 +21003,10 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // as a function and that has none yet, with the result that the checks of callees gave
     // it (issue #237: the further copies of the callees given secrets had no lines in a run
     // with a deadline, nor had under `--only` what those checks add to the functions of the
-    // run, so the log had fewer `done` lines than the report has results).
-    for o in &outs {
+    // run, so the log had fewer `done` lines than the report has results).  And so have the
+    // routines of the assembly files, which are compared with their text here for that.
+    let assembled = assembly_files(prog, image, &env, opts, &mut selection);
+    for o in outs.iter().chain(&assembled) {
         progress.settled(&o.report);
     }
     progress.end();
@@ -21048,7 +21050,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     for &fid in &todo {
         selection.matched(&prog.funcs[fid as usize].name);
     }
-    for o in assembly_files(prog, image, &env, opts, &mut selection) {
+    for o in assembled {
         bytes.extend(o.bytes);
         report.funcs.push(o.report);
     }

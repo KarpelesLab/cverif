@@ -7,7 +7,11 @@
 //! * both lines of a function name the same worker, and a worker verifies one function at a
 //!   time;
 //! * the field is left out where no worker verifies the function: a result taken from the
-//!   cache, and the lines written once a check made for a caller is settled;
+//!   cache, the lines written once a check made for a caller is settled, and those of a
+//!   routine of an assembly file;
+//! * every result of the report has its two lines, whether a worker verified it or not
+//!   (issue #237: see also `every_result_of_the_report_has_its_lines_in_the_progress_log`
+//!   in `time_limit_wait.rs`);
 //! * the fields the lines always had are as they were.
 //!
 //! The tests that build C skip themselves without `arm-none-eabi-gcc`.
@@ -658,4 +662,49 @@ fn a_run_that_cannot_start_its_own_thread_says_so_and_ends() {
         verdicts(&out).is_empty() && !text.contains("functions:"),
         "no report: {text}"
     );
+}
+
+/// A routine of an assembly file is a result of the report like the functions of the C
+/// sources, and has its two lines like them, before the `end` of its round (issue #237: it
+/// had none, so the log of this run had two `done` lines for three results).  It is
+/// compared with its text by the thread that runs the workers: the lines name none.
+#[test]
+fn a_routine_of_an_assembly_file_has_its_lines() {
+    let dir = dir("assembly");
+    let mut c = three_functions(&dir);
+    // (`twice` is no longer a function of the C source: the assembly file has it.)
+    std::fs::write(
+        dir.join("three.c"),
+        "unsigned inc(unsigned x) { return x + 1; }\n\
+         unsigned dec(unsigned x) { return x - 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("twice.s"),
+        "        .syntax unified\n        .thumb\n        .global twice\n        .thumb_func\n\
+         twice:\n        lsls    r0, r0, #1\n        bx      lr\n",
+    )
+    .unwrap();
+    c.args(["twice.s", "-j", "2"]);
+    let (out, rounds) = run(&mut c, &dir.join("three.progress"));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let results: Vec<&str> = text.lines().filter(|l| l.starts_with("PROVED")).collect();
+    assert_eq!(results.len(), 3, "{text}");
+    assert!(
+        results[2].contains(" twice ") && results[2].contains("(assembly:"),
+        "{text}"
+    );
+    assert_eq!(rounds.len(), 1);
+    let by = workers(&rounds[0], 2);
+    let mut named: Vec<(&str, bool)> = by.iter().map(|(f, w)| (f.0.as_str(), w.is_some())).collect();
+    named.sort();
+    assert_eq!(named, [("dec", true), ("inc", true), ("twice", false)]);
+    let done = rounds[0].iter().rfind(|l| l.event() == "done").unwrap();
+    assert_eq!(
+        done.subject(),
+        ("twice".to_string(), 0x10008.to_string()),
+        "{}",
+        done.text
+    );
+    assert_eq!(done.get("status"), Some("proved"), "{}", done.text);
 }

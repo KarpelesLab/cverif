@@ -127,7 +127,8 @@ impl Progress {
 
     /// `r` is a result of the run that no worker verified as a function: a check made for a
     /// caller that gives the function secrets settled it (the further copy of such a callee,
-    /// or a callee that `--only` leaves out of the functions of the run).  It has its
+    /// or a callee that `--only` leaves out of the functions of the run), or it costs
+    /// nothing to have (a routine of an assembly file, compared with its text).  It has its
     /// two lines here, which name no worker, unless the log has its `done` line already: a
     /// result has its lines once, and every result has them before the round's `end`, so
     /// that the `done` lines of a round are at least as many as its results (#237).
