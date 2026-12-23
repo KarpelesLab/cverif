@@ -96,7 +96,7 @@ Three optional files describe exactly what the proofs cover:
 |---|---|---|
 | `--lcov <file>` | LCOV tracefile | Source side, for `genhtml`, CI coverage services and editor plugins. A line is hit only when every statement and branch condition on it lies on a proved path; lines with several coverage points also get one branch record per point. |
 | `--drcov <file>` | drcov (version 2) | Binary side, for disassembler coverage plugins: one block per proved address range. |
-| `--json <file>` | cverif's own | Everything: per-function status and counterexample, source line ranges (`proved` / `partial` / `unproved`), binary address ranges (`proved` / `unproved` / `padding` / `set-aside`) with section, enclosing function and offsets, and the data comparison. |
+| `--json <file>` | cverif's own | Everything: per-function status and counterexample, source line ranges (`proved` / `partial` / `unproved`), binary address ranges (`proved` / `unproved` / `padding` / `set-aside`) with section, the function of the first byte and offsets, and the data comparison. |
 
 ### Progress log
 
@@ -173,7 +173,8 @@ a literal pool inside a proved function, and a separately marked zero byte that
 aligns a proved Thumb byte jump table are excluded. A lone zero byte between
 functions that aligns a constant and ranges explicitly set aside as data are
 also excluded. Everything else is unproved and
-appears in the JSON with its section, function and offset. 100% on both sides
+appears in the JSON with its section and its offset there, and with the
+function its first byte is in (see below). 100% on both sides
 therefore means: every statement that has code is on a proved path, and every
 byte of the code sections is proved code, a proved constant, or padding.
 
@@ -198,6 +199,26 @@ symbol table has them; bytes that `--unknown` names are not. A range
 therefore ends where its section ends and where code meets bytes that are
 declared unknown, also between bytes that are in one state and set aside for
 one reason.
+
+`"symbol"` and `"symbol_offset"` are not of that kind: they are those of the
+range's **first byte** only, the function whose symbol holds that byte and
+the offset of the byte in it (both are left out where no function symbol
+holds it). A range is a run of bytes in one state, not a function. It does
+not end where a function ends: it runs on through the functions that follow
+in the section for as long as their bytes are in that state, and bytes
+between two functions that are in that state are part of it. One unproved
+range of 52 bytes with `"symbol":"m_add"` can be all of `m_add`, of `m_cmp`
+and of `m_const` and the first bytes, or all, of the function after them. So
+the size of a range is not a number of bytes of its symbol, and a function
+that no range names can have unproved bytes. To count the bytes of a
+function in a state, take the function's own `"address"` and `"size"` from
+`"functions"` and add up what the ranges in that state have between
+`address` and `address + size` (`"start"` is the first byte of a range,
+`"end"` the one after its last); `scripts/scoreboard.py` does so for the
+unproved bytes. The report gives no address for what it did not verify
+(`"unreached_binary_functions"`, `"library_trusted"`): bytes that no entry
+of `"functions"` holds can be told apart by the symbol table of the image
+only.
 
 An indexed load into the program counter can read several entries of an
 absolute jump table that all select the same target. For a read-only table
@@ -235,8 +256,13 @@ counterexample with the value of each side:
 For INCONCLUSIVE and BOUNDED results the same block names the goal that was left
 undecided, both terms, and the limit that stopped the proof (and whether a proof by
 induction over the loop was attempted, with the obstacle it met). `--explain` and `-v` also print the text of
-every unproved source line and a disassembly of every unproved range of machine code,
-with its symbolic summary when the range is a whole function.
+every unproved source line and a disassembly of every unproved range of machine code.
+The heading of a range (`unproved machine code 0x10000-0x10034 <m_add> (52 bytes)`) names
+the function of its first byte, as `<name>` or `<name+0x12>`, and the range may run on
+through the functions that follow: the listing has a line `<name>:` where each begins. The
+symbolic summary printed after it is that of the function the range begins with, when the
+range begins at that function's first byte and holds it all (or all but its last four
+bytes at most); the other functions of the range have none.
 
 `--dump <function>` (verifies only that function) and `--dump-all` print, for every
 path, its condition (with the source line or the instruction that decided each branch)
