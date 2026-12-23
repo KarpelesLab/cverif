@@ -9,18 +9,35 @@
 //! With [`Reserve`] as its global allocator (the `cverif` executable installs it), a process
 //! instead does this when an allocation fails:
 //!
-//! 1. It frees a reserve of address space set aside at the first allocation, and tries
-//!    again.  The allocation that failed, and those that follow, are served from it.
-//! 2. It asks for a function's verification to be given up ([`pressed`]).  The function that
-//!    answers (one that has built many terms; any, after a second) stops as it does at its
-//!    cap on terms, by unwinding: it is `BOUNDED`, `out of memory` (see [`STOPPED`]), what it
-//!    held is freed, the reserve is set aside again, and the run goes on with every other
-//!    function.  Its result says that another run may end otherwise, and no cache keeps it.
-//! 3. An allocation that still fails waits for that memory, a few seconds at most, asking
-//!    again as it waits.
-//! 4. If nothing comes, the allocation fails for good, which for most of them ends the
-//!    process.  Before that a line on the standard error names the functions that were
-//!    being verified ([`enter`]), written without allocating.
+//! 1. It frees the first part of a reserve of address space set aside at the first
+//!    allocation, and tries again.  The allocation that failed, and those that follow, are
+//!    served from it, and no function is given up yet: the functions in progress may all
+//!    end in what the reserve gave.
+//! 2. An allocation that still fails (the first part of the reserve is used up, or cannot
+//!    serve it) waits for memory, a few seconds at most, and the function in progress that
+//!    holds the most memory gives its verification up for it ([`pressed`]).  It stops at
+//!    its next term as it does at its cap on terms, by unwinding: it is `BOUNDED`, `out of
+//!    memory` (see [`STOPPED`]), what it held is freed, the allocations that waited are
+//!    served, the reserve is set aside again, and the run goes on with every other
+//!    function.  Its result says that another run may end otherwise, and no cache keeps
+//!    it.  If that was not enough, the next allocation that waits has the function that
+//!    then holds the most.
+//! 3. The function that holds the most may itself be waiting in a failed allocation, which
+//!    nothing unwinds from (every function in progress is, where they run out of memory
+//!    together).  Its allocation, and those it still makes that have no memory, are then
+//!    served from the last part of the reserve, which is kept for that alone (see `Last`):
+//!    it leaves its allocation with that, and gives up at its next term.
+//! 4. If nothing comes (no function is in progress, or none that can give up: the
+//!    allocation that one waits for is larger than what is left of the last part of the
+//!    reserve), the allocation fails for good, which for most of them ends the process.
+//!    Before that a line on the standard error names the functions that were being
+//!    verified ([`enter`]), written without allocating.
+//!
+//! A function is given up for nothing else: not for having built few terms or many, not
+//! for the time a request has waited, not for the first allocation that fails (the reserve
+//! serves it), and not because the reserve could not be set aside again after another one
+//! (it is, as soon as memory is free; until then an allocation that fails is one of step
+//! 2).  See `choice`, which decides.
 //!
 //! On Linux an allocation also fails where the process has as many memory mappings as the
 //! kernel gives one (`vm.max_map_count`), whatever memory is free.  Each allocation that
@@ -37,7 +54,7 @@
 //! free), [`Reserve`] serves the blocks itself, out of large pieces it takes from the
 //! system (see `heap`).  What a function given up frees is then free in the heap, and
 //! seldom a whole piece that could go back to the system: where the system has no room
-//! for the reserve again, it is set aside in the heap (see `Aside`).
+//! for the first part of the reserve again, it is set aside in the heap (see `Aside`).
 //!
 //! Nothing here decides a result but the one of the function given up, which says so.
 
@@ -47,20 +64,33 @@ mod pool;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize,
+    Ordering::{Relaxed, SeqCst},
+};
 
-/// The reserve: enough for the functions in progress to reach their next look at
-/// [`pressed`], and for one of them to unwind.  (A whole number of the heap's pieces: see
-/// [`Aside`].)
+/// The reserve, in two parts.
+///
+/// The first is released when an allocation fails, for the functions in progress to go on
+/// in, and to end in if it is enough: the room of one more chunk of the heap where the
+/// heap serves the blocks (32 MiB, which the system gives in a little more), or of the
+/// stack of a worker.  The last, of [`LAST`] bytes, is never released: the function that
+/// is to give up while it waits in a failed allocation itself is served from it, and no
+/// other (see `Last`).  It is what such a function takes from there to its next look at
+/// [`pressed`]: the allocation it waits for, which is often a table that grows to twice
+/// its size, and what follows (9 MiB at most where it was measured, on functions that
+/// hold 45 MiB each).  What is kept so is not there for the functions to be verified in,
+/// which is why it is no larger.
 const RESERVE: usize = 64 << 20;
+const LAST: usize = 16 << 20;
 
 /// How long a failed allocation waits for a function to give its memory up.
 const WAIT_MS: u64 = 10_000;
 
-/// A function with at least this many term nodes answers a request at once; a smaller one
-/// only once the request is this old (giving a small one up frees little).
-const BIG: usize = 200_000;
-const SMALL_AFTER_MS: u64 = 1_000;
+/// How long a function asked for an allocation that waits has to answer, before another one
+/// is asked in its place (a function looks as it builds a term, and builds none for a while
+/// in some of its work).
+const ANSWER_MS: u64 = 50;
 
 /// The detail of a function given up for memory.  (It names the time limit on purpose:
 /// like a result the clock decided, this one is a fact about the run, not about the
@@ -164,50 +194,200 @@ pub(crate) fn stopped_detail() -> String {
     }
 }
 
-static RESERVED: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 /// 0 until the first allocation through [`Reserve`], which sets the reserve aside; then
 /// [`READY`].  Above that, for the tests of the executable: `2 + n`, where the next
 /// allocation of at least `n` bytes by a thread that verifies a function fails once (see
-/// [`fail_one_allocation_of`]).
+/// [`fail_one_allocation_of`]); and [`STARVING`], where every one does (see
+/// [`starve_from_term`]).
 static MODE: AtomicUsize = AtomicUsize::new(0);
 const READY: usize = 1;
-/// A function's verification is to be given up.
+const STARVING: usize = usize::MAX;
+/// Something is asked of a function in progress, or may be: each looks as it builds a term
+/// (see [`pressed`], [`answer`] and `rest`).
 static PRESSED: AtomicBool = AtomicBool::new(false);
-/// When it was first asked for (milliseconds since the first event; 0: not asked).
-static PRESSED_AT: AtomicU64 = AtomicU64::new(0);
+/// The function asked to give up for a failed allocation (its `token`; 0: none; see
+/// `choose`), and when it was asked ([`now_ms`]).
+static CHOSEN: AtomicUsize = AtomicUsize::new(0);
+static CHOSEN_AT: AtomicU64 = AtomicU64::new(0);
+/// [`ask`] was called, and no function is chosen for it yet.
+static OPEN: AtomicBool = AtomicBool::new(false);
+/// Functions that answered and have not unwound yet: what they hold is not freed yet.
+static UNWINDING: AtomicUsize = AtomicUsize::new(0);
+/// Counts the functions that are over, given up or not: memory was freed since a value read.
+static OVER_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Functions given up.
 static GIVEN_UP: AtomicUsize = AtomicUsize::new(0);
 /// The emergency line was written.
 static SAID: Mutex<bool> = Mutex::new(false);
-/// Threads that verify a function and wait in a failed allocation (see `Reserve::failed`).
+/// Threads that wait in a failed allocation (see `Reserve::failed`).
 static WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// When the reserve was last tried to be set aside again at the end of a function.
+static RESTORED_AT: AtomicU64 = AtomicU64::new(0);
 
-/// A thread waiting in a failed allocation.
-struct Waiting(bool);
+/// A thread waiting in a failed allocation; `.0`: the slot, plus one, of the function it
+/// verifies (0: none).
+struct Waiting(usize);
 
 impl Waiting {
-    fn new(verifying: bool) -> Waiting {
-        if verifying {
-            WAITERS.fetch_add(1, Relaxed);
+    fn new(own: usize, size: usize) -> Waiting {
+        if WAITERS.fetch_add(1, SeqCst) == 0 {
+            // (No allocation waited: who did not answer the last one in time is asked as
+            // any other for this one.)
+            for flags in &FLAGS {
+                flags.fetch_and(!PASSED, Relaxed);
+            }
         }
-        Waiting(verifying)
-    }
-
-    /// Whether some function is in progress on a thread that is not waiting: one that can
-    /// still be given up.
-    fn for_some(&self) -> bool {
-        let in_progress = (SLOTS.iter())
-            .filter(|s| s.try_lock().map_or(true, |s| s.len != 0))
-            .count();
-        in_progress > WAITERS.load(Relaxed)
+        if own != 0 {
+            WANTS[own - 1].store(size.max(1), SeqCst);
+        }
+        Waiting(own)
     }
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        if self.0 {
-            WAITERS.fetch_sub(1, Relaxed);
+        if self.0 != 0 {
+            WANTS[self.0 - 1].store(0, SeqCst);
+            FLAGS[self.0 - 1].fetch_and(!STUCK, Relaxed);
         }
+        WAITERS.fetch_sub(1, SeqCst);
+    }
+}
+
+/// What names a function in progress to the others: the slot of the thread that verifies
+/// it, plus one (`slot`, the low bits: at most [`SLOT_COUNT`]), and above that the turn of
+/// that slot (see `TURNS`).  0: none.  A request made of a function is made of its token,
+/// so one that was meant for a function is never answered by the next one in that slot,
+/// which holds nothing yet.
+fn token(slot: usize) -> usize {
+    match slot {
+        0 => 0,
+        slot => token_of(slot, TURNS[slot - 1].load(SeqCst)),
+    }
+}
+
+/// The token of the function in the slot `slot` less one at the turn `turn` of that slot.
+fn token_of(slot: usize, turn: usize) -> usize {
+    slot | (turn << TOKEN_SLOT_BITS)
+}
+const TOKEN_SLOT_BITS: u32 = 10;
+const _: () = assert!(SLOT_COUNT < 1 << TOKEN_SLOT_BITS);
+
+/// The slot, plus one, of the function that `token` names (0: none).
+fn slot_of(token: usize) -> usize {
+    token & ((1 << TOKEN_SLOT_BITS) - 1)
+}
+
+/// A function in progress, as the choice of the one to give up sees it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Candidate {
+    /// Its `token`.
+    token: usize,
+    /// The bytes its verification holds (see `HELD`).
+    held: isize,
+    /// The bytes of the allocation its thread waits for in `Reserve::failed` (0: it does
+    /// not wait, and gives up at its next term if asked).
+    wants: usize,
+    /// It waited, was to be served from the last part of the reserve, and that has not the
+    /// room: nothing gets it to its next term.
+    stuck: bool,
+    /// Asked after the others: it has its second turn (see [`second_turn`]), or was asked
+    /// for the allocation that waits and did not answer in time.
+    later: bool,
+}
+
+/// Who gives up for an allocation that has no memory and waits for some (or for [`ask`]),
+/// of the functions in progress `all`: the one that holds the most memory, whatever that
+/// is, of those that can give up (ones that are to be asked later only if there is no
+/// other; of two that hold as much, the first); None: no one can.
+///
+/// What a function holds is all that counts.  Not how many terms it built, nor since when
+/// memory is short: a function that has just started and holds nothing is asked last, and
+/// giving it up would free nothing (that was the cascade of issue #241: each function a
+/// worker started was given up at its first term).  Not whether it is the one whose
+/// allocation waits: the others are not there to pay for the largest one.
+///
+/// `last`: the largest allocation that the last part of the reserve can serve now (0:
+/// none).  A function that waits in a failed allocation cannot unwind, and can give up only
+/// if it is got out of there: it is chosen if the last part can serve what it waits for,
+/// and is then served from it (see `Reserve::failed`).  Where every function in progress
+/// waits, that is the only way on.
+fn choice(all: impl Iterator<Item = Candidate>, last: usize) -> Option<Candidate> {
+    let mut best: Option<Candidate> = None;
+    for c in all {
+        if c.stuck || c.wants > last {
+            continue;
+        }
+        if best.is_none_or(|b| (!c.later, c.held) > (!b.later, b.held)) {
+            best = Some(c);
+        }
+    }
+    best
+}
+
+/// The functions in progress (see [`enter`]), as `choice` takes them.  Allocates nothing.
+fn in_progress() -> impl Iterator<Item = Candidate> {
+    let protected = PROTECTED.load(Relaxed);
+    (0..SLOT_COUNT).filter_map(move |i| {
+        // (The turn of a slot is odd while a function is in it.  Read first and last: what
+        // is read between is of that function, or the slot is passed over.)
+        let turn = TURNS[i].load(SeqCst);
+        if turn & 1 == 0 {
+            return None;
+        }
+        let flags = FLAGS[i].load(Relaxed);
+        let candidate = Candidate {
+            token: token_of(i + 1, turn),
+            held: HELD[i].load(Relaxed),
+            wants: WANTS[i].load(SeqCst),
+            stuck: flags & STUCK != 0,
+            later: i + 1 == protected || flags & PASSED != 0,
+        };
+        (TURNS[i].load(SeqCst) == turn).then_some(candidate)
+    })
+}
+
+/// Ask the function that `choice` names to give up, if none is asked.  Whether one is asked
+/// then.
+fn choose() -> bool {
+    if CHOSEN.load(SeqCst) != 0 {
+        return true;
+    }
+    let Some(c) = choice(in_progress(), LAST_PART.serves()) else {
+        return false;
+    };
+    if FLAGS[slot_of(c.token) - 1].load(Relaxed) & PASSED != 0 {
+        // (Every one that can give up was asked and did not in time: once more, in the
+        // same order.)
+        for flags in &FLAGS {
+            flags.fetch_and(!PASSED, Relaxed);
+        }
+    }
+    if CHOSEN.compare_exchange(0, c.token, SeqCst, SeqCst).is_ok() {
+        CHOSEN_AT.store(now_ms(), Relaxed);
+        if token(slot_of(c.token)) != c.token {
+            // (It was over meanwhile, and what it held is free: the allocation is tried
+            // again before another one is asked.  `Entered::drop` ends the turn first and
+            // takes the request back then, so one of the two sees the other.)
+            let _ = CHOSEN.compare_exchange(c.token, 0, SeqCst, SeqCst);
+        }
+    }
+    PRESSED.store(true, SeqCst);
+    true
+}
+
+/// Nothing may be asked of the functions any more: they stop looking as they build terms,
+/// unless something is.  (Whoever asks says what, then sets [`PRESSED`]: a request made
+/// while this runs is seen here, or sets it after this cleared it.)
+fn rest() {
+    PRESSED.store(false, SeqCst);
+    if CHOSEN.load(SeqCst) != 0
+        || OPEN.load(SeqCst)
+        || TARGET.load(SeqCst) != 0
+        || TEST_TERMS.load(SeqCst) != 0
+        || STARVE_AT.load(SeqCst) != 0
+    {
+        PRESSED.store(true, SeqCst);
     }
 }
 
@@ -298,36 +478,30 @@ pub fn peak_bytes() -> usize {
     PEAK.load(Relaxed).max(0) as usize
 }
 
-fn layout() -> Layout {
-    Layout::from_size_align(RESERVE, 4096).expect("a valid layout")
-}
-
 fn now_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-/// The reserve where the heap serves the blocks ([`OWN_HEAP`]) and the system has no
-/// address space for one: memory of the heap, in pieces that no block is served from while
-/// they are set aside.
+/// A part of the reserve where the heap serves the blocks ([`OWN_HEAP`]) and the system
+/// has no address space for it: memory of the heap, in pieces that no block is served from
+/// while they are set aside.
 ///
 /// The heap takes address space in chunks, and gives a chunk back only when no block is
 /// left in it.  After an allocation failed for want of address space, the reserve was
 /// given up and a function with it, what the function freed is free in the heap, but the
-/// system seldom has the room of a reserve again: it would be asked for after every
-/// function given up, in vain, and each time another function would be given up for it
-/// (see [`given_up`]), to the end of the run.  Set aside in the heap, the reserve is there
-/// as soon as the function's blocks are freed; given back to the heap, it serves the
+/// system seldom has the room of a reserve again.  Set aside in the heap, the reserve is
+/// there as soon as the function's blocks are freed; given back to the heap, it serves the
 /// blocks that had no memory (those of up to 8 MiB: a larger one is the system's).
 ///
 /// Each piece is in its slot or with the one call that took it out or has not put it in
 /// yet, so calls on several threads give no piece back twice; they can leave a part of the
 /// reserve set aside, which the next call completes or gives back.
-struct Aside([AtomicPtr<u8>; RESERVE / heap::PIECE]);
+struct Aside<const N: usize>([AtomicPtr<u8>; N]);
 
-impl Aside {
-    const fn new() -> Aside {
-        Aside([const { AtomicPtr::new(std::ptr::null_mut()) }; RESERVE / heap::PIECE])
+impl<const N: usize> Aside<N> {
+    const fn new() -> Aside<N> {
+        Aside([const { AtomicPtr::new(std::ptr::null_mut()) }; N])
     }
 
     /// Set aside the pieces that are not.  Whether all are then: if one cannot be, none
@@ -375,56 +549,224 @@ impl Aside {
     }
 }
 
-const _: () = assert!(RESERVE.is_multiple_of(heap::PIECE));
+const _: () = assert!((RESERVE - LAST).is_multiple_of(heap::PIECE) && LAST < RESERVE);
 
-static ASIDE: Aside = Aside::new();
-
-/// Set the reserve aside, if it is not.  Whether it is there.
-fn reserve() -> bool {
-    if !RESERVED.load(Relaxed).is_null() || (OWN_HEAP && ASIDE.whole()) {
-        return true;
-    }
-    // SAFETY: the layout has a nonzero size.
-    let p = unsafe { System.alloc(layout()) };
-    if p.is_null() {
-        // (No address space for it: from the memory of the heap, where there is one.)
-        return OWN_HEAP && ASIDE.fill(&HEAP);
-    }
-    if RESERVED
-        .compare_exchange(std::ptr::null_mut(), p, Relaxed, Relaxed)
-        .is_err()
-    {
-        // SAFETY: `p` was allocated just above with this layout, and nothing else has it.
-        unsafe { System.dealloc(p, layout()) };
-    } else if OWN_HEAP {
-        // (What part of it was set aside in the heap before is not needed any more.)
-        ASIDE.empty(&HEAP);
-    }
-    true
+/// The first part of the reserve, of `N` pieces of the heap ([`heap::PIECE`] bytes each):
+/// one block of the system's allocator, or, where the heap serves the blocks
+/// ([`OWN_HEAP`]) and the system has no room, pieces of the heap (see [`Aside`]).
+struct Part<const N: usize> {
+    /// The block of the system (null: none).
+    block: AtomicPtr<u8>,
+    aside: Aside<N>,
 }
 
-/// Give the reserve back to the system, and to the heap what was set aside in it.
-/// Whether there was one.
-fn release() -> bool {
-    let aside = OWN_HEAP && ASIDE.empty(&HEAP);
-    let p = RESERVED.swap(std::ptr::null_mut(), Relaxed);
-    if p.is_null() {
-        return aside;
+impl<const N: usize> Part<N> {
+    const fn new() -> Part<N> {
+        Part {
+            block: AtomicPtr::new(std::ptr::null_mut()),
+            aside: Aside::new(),
+        }
     }
-    // SAFETY: `p` came from `System.alloc(layout())` in `reserve`, and the swap gave it to
-    // this call alone.
-    unsafe { System.dealloc(p, layout()) };
-    true
+
+    fn layout() -> Layout {
+        Layout::from_size_align(N * heap::PIECE, 4096).expect("a valid layout")
+    }
+
+    /// Whether it is set aside.
+    fn there(&self) -> bool {
+        !self.block.load(Relaxed).is_null() || (OWN_HEAP && self.aside.whole())
+    }
+
+    /// Set it aside, if it is not.  Whether it is there.
+    fn set_aside(&self) -> bool {
+        if self.there() {
+            return true;
+        }
+        // SAFETY: the layout has a nonzero size.
+        let p = unsafe { System.alloc(Self::layout()) };
+        if p.is_null() {
+            // (No address space for it: from the memory of the heap, where there is one.)
+            return OWN_HEAP && self.aside.fill(&HEAP);
+        }
+        if self
+            .block
+            .compare_exchange(std::ptr::null_mut(), p, Relaxed, Relaxed)
+            .is_err()
+        {
+            // SAFETY: `p` was allocated just above with this layout, and nothing else has it.
+            unsafe { System.dealloc(p, Self::layout()) };
+        } else if OWN_HEAP {
+            // (What part of it was set aside in the heap before is not needed any more.)
+            self.aside.empty(&HEAP);
+        }
+        true
+    }
+
+    /// Give it back: to the system, and to the heap what was set aside in it.  Whether
+    /// there was something of it.
+    fn release(&self) -> bool {
+        let aside = OWN_HEAP && self.aside.empty(&HEAP);
+        let p = self.block.swap(std::ptr::null_mut(), Relaxed);
+        if p.is_null() {
+            return aside;
+        }
+        // SAFETY: `p` came from `System.alloc(Self::layout())` in `set_aside`, and the swap
+        // gave it to this call alone.
+        unsafe { System.dealloc(p, Self::layout()) };
+        true
+    }
 }
 
-fn press() {
-    let _ = PRESSED_AT.compare_exchange(0, now_ms(), Relaxed, Relaxed);
-    // (Any function may answer, not the one the watch of a limit last chose.)
-    TARGET.store(0, Relaxed);
-    // (What an allocation that failed before found is not why this is asked: `failed` says
-    // what its own found.)
-    REFUSED.store(0, Relaxed);
-    PRESSED.store(true, Relaxed);
+/// The last part of the reserve: memory that only a function that has to give up while it
+/// waits in a failed allocation is served from.
+///
+/// Such a function cannot unwind from its allocation, so it must be given the memory it
+/// waits for, and what it still needs to reach its next term and to unwind.  Memory given
+/// back to the allocator for it would not do: the other threads take it as well (and where
+/// the heap serves the blocks, what the function frees as it unwinds is then seldom next to
+/// each other again, so the part could not be set aside a second time), and the C library
+/// may keep it for the thread that gave it back.  So this part is one block of the system
+/// that is never given back, and [`Reserve`] serves the blocks out of it itself: one after
+/// the other, without a record for each.  A block freed gives its memory back only where
+/// it is the last one handed out; when every block is freed the part is whole again.  The
+/// function unwinds and frees what it took, so that is what happens.
+///
+/// A block is of this part exactly when its address is within it (`owns`), whatever its
+/// layout: the heap and the system never see one.
+///
+/// What a function wrote in it stays resident memory (at most [`LAST`] bytes: nothing
+/// gives it back to the system).  A block that would outlive the function that took it
+/// (none did where this was measured: a function frees what it allocated) keeps its bytes
+/// and what precedes them until it is freed, and the part serves that much less.
+struct Last {
+    /// The block ([`LAST`] bytes; null: none could be set aside yet).
+    base: AtomicPtr<u8>,
+    /// Where the next block handed out starts, from `base` (the high half), and how many
+    /// blocks are handed out and not freed (the low half).
+    state: AtomicU64,
+}
+
+impl Last {
+    /// The largest alignment of a block it serves (that of its own block).
+    const ALIGN: usize = 4096;
+
+    const fn new() -> Last {
+        Last {
+            base: AtomicPtr::new(std::ptr::null_mut()),
+            state: AtomicU64::new(0),
+        }
+    }
+
+    fn layout() -> Layout {
+        Layout::from_size_align(LAST, Self::ALIGN).expect("a valid layout")
+    }
+
+    /// Set it aside, if it is not.
+    fn set_aside(&self) {
+        if !self.base.load(Relaxed).is_null() {
+            return;
+        }
+        // SAFETY: the layout has a nonzero size.
+        let p = unsafe { System.alloc(Self::layout()) };
+        if !p.is_null()
+            && self
+                .base
+                .compare_exchange(std::ptr::null_mut(), p, SeqCst, SeqCst)
+                .is_err()
+        {
+            // SAFETY: `p` was allocated just above with this layout, and nothing else has it.
+            unsafe { System.dealloc(p, Self::layout()) };
+        }
+    }
+
+    /// The largest allocation it can serve now, of any alignment it serves (0: none).
+    fn serves(&self) -> usize {
+        if self.base.load(Relaxed).is_null() {
+            return 0;
+        }
+        let next = (self.state.load(SeqCst) >> 32) as usize;
+        (LAST - next).saturating_sub(Self::ALIGN)
+    }
+
+    /// A block of layout `l` out of it, of unspecified contents; null if it has not the
+    /// room, or does not serve that alignment.
+    fn take(&self, l: Layout) -> *mut u8 {
+        let base = self.base.load(Relaxed);
+        if base.is_null() || l.align() > Self::ALIGN {
+            return std::ptr::null_mut();
+        }
+        let mut state = self.state.load(SeqCst);
+        loop {
+            let (next, live) = ((state >> 32) as usize, state as u32);
+            let at = next.next_multiple_of(l.align());
+            let Some(end) = at.checked_add(l.size()).filter(|&end| end <= LAST && live < u32::MAX) else {
+                return std::ptr::null_mut();
+            };
+            let taken = ((end as u64) << 32) | u64::from(live + 1);
+            match self.state.compare_exchange_weak(state, taken, SeqCst, SeqCst) {
+                // SAFETY: `at + l.size() <= LAST`, the size of the block at `base`.
+                Ok(_) => return unsafe { base.add(at) },
+                Err(now) => state = now,
+            }
+        }
+    }
+
+    /// Whether the block at `p` is one of this part.
+    #[inline]
+    fn owns(&self, p: *mut u8) -> bool {
+        let base = self.base.load(Relaxed) as usize;
+        base != 0 && (p as usize).wrapping_sub(base) < LAST
+    }
+
+    /// The block of `size` bytes at `p`, which `take` returned (`owns(p)`), is freed.
+    fn give(&self, p: *mut u8, size: usize) {
+        let at = p as usize - self.base.load(Relaxed) as usize;
+        let mut state = self.state.load(SeqCst);
+        loop {
+            let (next, live) = ((state >> 32) as usize, state as u32);
+            if live == 0 {
+                // (Not a block handed out: nothing the process computes can be trusted.)
+                pool::corrupt();
+            }
+            let left = if live == 1 {
+                0
+            } else {
+                // (The last one handed out: its memory is free again.)
+                let next = if at + size == next { at } else { next };
+                ((next as u64) << 32) | u64::from(live - 1)
+            };
+            match self.state.compare_exchange_weak(state, left, SeqCst, SeqCst) {
+                Ok(_) => return,
+                Err(now) => state = now,
+            }
+        }
+    }
+}
+
+/// The first part of the reserve: memory of the system where it has the room (the heap can
+/// take a chunk from it, and a block too large for the heap is served from it).
+static FIRST_PART: Part<{ (RESERVE - LAST) / heap::PIECE }> = Part::new();
+static LAST_PART: Last = Last::new();
+
+/// For tests ([`lose_the_reserve`]): the first part of the reserve is not set aside again.
+static TEST_NO_FIRST: AtomicBool = AtomicBool::new(false);
+
+/// Set aside what is not of the reserve, its last part first.
+fn reserve() {
+    LAST_PART.set_aside();
+    if !(TEST_NO_FIRST.load(Relaxed) && MODE.load(Relaxed) != 0) {
+        FIRST_PART.set_aside();
+    }
+}
+
+/// Set the reserve aside again, if there is memory for it, unless an allocation waits for
+/// memory: what is free is for that one first, and the reserve is set aside again when the
+/// last of them has left (see `Reserve::failed`).  (Its last part is never released: only
+/// its first part is to set aside.)
+fn restore() {
+    if WAITERS.load(SeqCst) == 0 {
+        reserve();
+    }
 }
 
 /// The global allocator of the `cverif` executable: the system's (on the `musl` targets
@@ -447,46 +789,92 @@ impl Reserve {
             let _ = MODE.compare_exchange(0, READY, Relaxed, Relaxed);
             return false;
         }
-        size >= mode - 2
-            && SLOT.try_with(|s| s.get()).unwrap_or(0) != 0
-            && MODE.compare_exchange(mode, READY, Relaxed, Relaxed).is_ok()
+        let own = SLOT.try_with(|s| s.get()).unwrap_or(0);
+        if mode == STARVING {
+            return starved(own);
+        }
+        size >= mode - 2 && own != 0 && MODE.compare_exchange(mode, READY, Relaxed, Relaxed).is_ok()
     }
 
-    /// An allocation of `size` bytes failed; `again` tries it again.
+    /// An allocation of `size` bytes failed; `again` tries it again, and `last` makes it out
+    /// of the last part of the reserve (null: that has not the room).
+    ///
+    /// Nothing unwinds from here, and nothing is allocated: a function gives up at its
+    /// next term, on its own thread (see [`answer`]).
     #[cold]
-    fn failed(&self, size: usize, again: &dyn Fn() -> *mut u8) -> *mut u8 {
+    fn failed(&self, size: usize, again: &dyn Fn() -> *mut u8, last: &dyn Fn() -> *mut u8) -> *mut u8 {
+        let own = SLOT.try_with(|s| s.get()).unwrap_or(0);
+        // (For tests: memory that is not there when the allocation is tried again either.)
+        let again = &|| {
+            if starved(own) { std::ptr::null_mut() } else { again() }
+        };
         let refused = note_mappings();
-        release();
+        REFUSED.store(refused, Relaxed);
+        // The first part of the reserve serves this allocation and those that follow, and
+        // no function is given up for it.  (If it was not there, memory may have been freed
+        // since the allocation failed.)
+        FIRST_PART.release();
         if OWN_HEAP {
             // (What the heap keeps free can serve another size, or the system.)
             HEAP.trim();
         }
-        press();
-        REFUSED.store(refused, Relaxed);
         let p = again();
         if !p.is_null() {
             return p;
         }
-        // Wait for a function to give its memory up: while one is in progress on a thread
-        // that is not itself waiting here (a thread cannot unwind out of its allocation).
-        let own = SLOT.try_with(|s| s.get()).unwrap_or(0);
-        let waiting = Waiting::new(own != 0);
+        // There is no memory for it: it waits for what a function frees, and one gives up
+        // for it now.
+        let waiting = Waiting::new(own, size);
+        let me = token(own);
         let start = std::time::Instant::now();
-        let mut asked = 0;
-        while waiting.for_some() && (start.elapsed().as_millis() as u64) < WAIT_MS {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        loop {
+            let over = OVER_COUNT.load(SeqCst);
             let p = again();
             if !p.is_null() {
-                return p;
+                return served(waiting, p);
             }
-            // (Each function given up answers one request: ask again while it lasts.)
-            let waited = start.elapsed().as_millis() as u64;
-            if waited / 250 > asked {
-                asked = waited / 250;
-                release();
-                press();
-                REFUSED.store(refused, Relaxed);
+            // (A function that has answered and whose unwinding waits here is served as
+            // the one that is asked.)
+            let answered = own != 0 && FLAGS[own - 1].load(SeqCst) & ANSWERED != 0;
+            // Who gives up for it.  (Not while a function that answered has not freed what
+            // it held, nor if one was over since the allocation was tried: once more first.)
+            if !answered && UNWINDING.load(SeqCst) == 0 && OVER_COUNT.load(SeqCst) == over {
+                let asked = CHOSEN.load(SeqCst);
+                let waited = now_ms().saturating_sub(CHOSEN_AT.load(Relaxed));
+                if asked != 0 && asked != me {
+                    let slot = slot_of(asked);
+                    if token(slot) != asked {
+                        // (It is over.)
+                        let _ = CHOSEN.compare_exchange(asked, 0, SeqCst, SeqCst);
+                    } else if waited >= ANSWER_MS && WANTS[slot - 1].load(SeqCst) == 0 {
+                        // (It builds no term at present: another one, and this one after
+                        // the others.)
+                        FLAGS[slot - 1].fetch_or(PASSED, Relaxed);
+                        let _ = CHOSEN.compare_exchange(asked, 0, SeqCst, SeqCst);
+                    }
+                }
+                if !choose() {
+                    // (No function is in progress, or none that can give up.)
+                    break;
+                }
             }
+            if answered || (own != 0 && CHOSEN.load(SeqCst) == me) {
+                // It is this one, which cannot unwind from here: it is served from the
+                // last part of the reserve, to leave with and to reach its next term.
+                let p = last();
+                if !p.is_null() {
+                    return served(waiting, p);
+                }
+                // (That has not the room: it is not one that can give up.)
+                if FLAGS[own - 1].fetch_or(STUCK, Relaxed) & STUCK == 0 {
+                    let _ = CHOSEN.compare_exchange(me, 0, SeqCst, SeqCst);
+                    continue;
+                }
+            }
+            if start.elapsed().as_millis() as u64 >= WAIT_MS {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         drop(waiting);
         // (One thread writes the line, and the others wait for it: the process ends when
@@ -498,6 +886,52 @@ impl Reserve {
         }
         std::ptr::null_mut()
     }
+
+    /// `realloc` of a block of the last part of the reserve (see `Last`), which has no
+    /// record of its own: it stays where it is if it is to be smaller, and else becomes a
+    /// block as any other.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`GlobalAlloc::realloc`], and `LAST_PART.owns(p)`.
+    #[cold]
+    unsafe fn moved(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if n <= l.size() {
+            count(n as isize - l.size() as isize);
+            return p;
+        }
+        // SAFETY: the caller's contract: `n` is not 0 and fits a layout of this alignment.
+        let q = unsafe { self.alloc(Layout::from_size_align_unchecked(n, l.align())) };
+        if !q.is_null() {
+            // SAFETY: both blocks have `l.size()` bytes or more, and are not the same one;
+            // then the caller's contract for `dealloc`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(p, q, l.size());
+                self.dealloc(p, l);
+            }
+        }
+        q
+    }
+}
+
+/// An allocation that waited has `p`: if it was the last one that waited, the reserve is
+/// set aside again (see `restore`).
+fn served(waiting: Waiting, p: *mut u8) -> *mut u8 {
+    drop(waiting);
+    restore();
+    p
+}
+
+/// For tests ([`starve_from_term`]): whether an allocation of the thread that verifies the
+/// function of slot `own` less one (0: none) is to fail.
+fn starved(own: usize) -> bool {
+    MODE.load(Relaxed) == STARVING && own != 0
+}
+
+/// [`starved`], of this thread.
+#[inline]
+fn starved_here() -> bool {
+    MODE.load(Relaxed) == STARVING && starved(SLOT.try_with(|s| s.get()).unwrap_or(0))
 }
 
 /// Whether [`Reserve`] serves blocks from a heap of its own (see the module `heap`: every
@@ -567,7 +1001,11 @@ unsafe fn realloc(p: *mut u8, l: Layout, n: usize) -> *mut u8 {
 
 // SAFETY: every request is passed as it is to the system's allocator, or to the heap (which
 // has the contract of one: see `heap`), always the same of the two in a process, and what it
-// returns is returned as it is; a failed request is only made again, with the same arguments.
+// returns is returned as it is; a failed request is only made again, with the same arguments,
+// or served from the last part of the reserve (see `Last`: a block of the size and alignment
+// asked for, within one allocation of the system that is never freed, which no other block
+// handed out and not freed overlaps).  A block of that part is known by its address, and is
+// never passed to the system's allocator or to the heap.
 unsafe impl GlobalAlloc for Reserve {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let mode = MODE.load(Relaxed);
@@ -583,33 +1021,76 @@ unsafe impl GlobalAlloc for Reserve {
             return p;
         }
         // SAFETY: as above.
-        counted(l.size(), self.failed(l.size(), &|| unsafe { alloc(l) }))
+        let again = || unsafe { alloc(l) };
+        counted(l.size(), self.failed(l.size(), &again, &|| LAST_PART.take(l)))
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         // SAFETY: the caller's contract is that of `alloc_zeroed`.
-        let p = unsafe { alloc_zeroed(l) };
+        let p = if starved_here() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { alloc_zeroed(l) }
+        };
         if !p.is_null() {
             count(l.size() as isize);
             return p;
         }
         // SAFETY: as above.
-        counted(l.size(), self.failed(l.size(), &|| unsafe { alloc_zeroed(l) }))
+        let again = || unsafe { alloc_zeroed(l) };
+        let last = || {
+            let p = LAST_PART.take(l);
+            if !p.is_null() {
+                // SAFETY: a block of `l.size()` bytes, which nothing else has.  (That part
+                // may have held other blocks before.)
+                unsafe { p.write_bytes(0, l.size()) };
+            }
+            p
+        };
+        counted(l.size(), self.failed(l.size(), &again, &last))
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         count(-(l.size() as isize));
+        if LAST_PART.owns(p) {
+            return LAST_PART.give(p, l.size());
+        }
         // SAFETY: the caller's contract is that of `dealloc`.
         unsafe { dealloc(p, l) }
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if LAST_PART.owns(p) {
+            // SAFETY: the caller's contract, and the block is of that part.
+            return unsafe { self.moved(p, l, n) };
+        }
         // SAFETY: the caller's contract is that of `realloc`; a failed `realloc` leaves the
         // block as it was, so it may be asked again.
-        let mut q = unsafe { realloc(p, l, n) };
+        let mut q = if starved_here() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { realloc(p, l, n) }
+        };
         if q.is_null() {
             // SAFETY: as above.
-            q = self.failed(n, &|| unsafe { realloc(p, l, n) });
+            let again = || unsafe { realloc(p, l, n) };
+            // (Out of the last part of the reserve: a new block, what the old one held,
+            // and the old one freed, as `realloc` does where it moves a block.)
+            let last = || {
+                // SAFETY: the caller's contract: `n` is not 0 and fits a layout of this
+                // alignment.
+                let q = LAST_PART.take(unsafe { Layout::from_size_align_unchecked(n, l.align()) });
+                if !q.is_null() {
+                    // SAFETY: both blocks have that many bytes and are not the same one;
+                    // `p` is a block of layout `l` of the allocator below, freed once.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(p, q, l.size().min(n));
+                        dealloc(p, l);
+                    }
+                }
+                q
+            };
+            q = self.failed(n, &again, &last);
         }
         if !q.is_null() {
             count(n as isize - l.size() as isize);
@@ -633,39 +1114,76 @@ pub(crate) fn pressed() -> bool {
     PRESSED.load(Relaxed)
 }
 
-/// A function that has built `weight` term nodes saw [`pressed`]: give it up (a panic whose
+/// A function saw [`pressed`] as it was about to build a term: give it up (a panic whose
 /// payload is [`Exhausted`], which `verify::caught_limit` turns into its result) if this
-/// thread verifies one (see [`enter`]) and it is the one to answer.
+/// thread verifies one (see [`enter`]) and it is the one asked.
+///
+/// The one asked for a failed allocation is chosen by the thread of that allocation (see
+/// `choose`), or here for a request of [`ask`]; the watch of a limit names its own.  The
+/// others go on, and stop looking when nothing is asked any more.
 #[cold]
-pub(crate) fn answer(weight: usize) {
+pub(crate) fn answer() {
     let own = SLOT.with(|s| s.get());
     if own == 0 {
         return;
     }
+    if STARVE_AT.load(Relaxed) != 0 {
+        starve_at_this_term();
+    }
     if TEST_TERMS.load(Relaxed) != 0 {
         return answer_test();
     }
-    // (The watch of a limit names the function: that one answers, at once.)
-    let target = TARGET.load(Relaxed);
-    if target != 0 {
-        if target == own && TARGET.compare_exchange(target, 0, Relaxed, Relaxed).is_ok() {
-            PRESSED.store(false, Relaxed);
-            JOB.with(|j| j.set(j.get() | JOB_ASKED));
-            std::panic::panic_any(Exhausted);
-        }
-        return;
+    if OPEN.load(SeqCst) && CHOSEN.load(SeqCst) == 0 && OPEN.swap(false, SeqCst) {
+        // (This function is in progress: there is one to choose.)
+        choose();
     }
-    let since = PRESSED_AT.load(Relaxed);
-    if weight < BIG && now_ms().saturating_sub(since) < SMALL_AFTER_MS {
-        return;
+    let chosen = CHOSEN.load(SeqCst);
+    if chosen != 0 && chosen == token(own) && CHOSEN.compare_exchange(chosen, 0, SeqCst, SeqCst).is_ok() {
+        rest();
+        give_up(own);
     }
-    if PRESSED.swap(false, Relaxed) {
-        std::panic::panic_any(Exhausted);
+    // (The watch of a limit names the function: that one answers, and has a second turn.)
+    let target = TARGET.load(SeqCst);
+    if target == own && TARGET.compare_exchange(target, 0, SeqCst, SeqCst).is_ok() {
+        rest();
+        JOB.with(|j| j.set(j.get() | JOB_ASKED));
+        give_up(own);
+    }
+    if target == 0 && CHOSEN.load(SeqCst) == 0 && !OPEN.load(SeqCst) {
+        rest();
     }
 }
 
-/// A function was given up and what it held is freed: set the reserve aside again.  While
-/// that cannot be done, another one is asked for.
+/// The function of slot `own` less one, which this thread verifies, gives up: unwind.
+/// Until [`given_up`] says that what it held is freed, no other function is asked for an
+/// allocation that waits.
+fn give_up(own: usize) -> ! {
+    if FLAGS[own - 1].fetch_or(ANSWERED, SeqCst) & ANSWERED == 0 {
+        UNWINDING.fetch_add(1, SeqCst);
+    }
+    std::panic::panic_any(Exhausted)
+}
+
+/// The function of slot `own` less one is over (0: of no slot): if it had answered, it has
+/// unwound.
+fn over(own: usize) {
+    // (Counted first: an allocation that waits sees that one is over, or that it has not
+    // unwound yet, and in neither case asks another function before it has tried again.)
+    OVER_COUNT.fetch_add(1, SeqCst);
+    if own != 0 && FLAGS[own - 1].fetch_and(!ANSWERED, SeqCst) & ANSWERED != 0 {
+        UNWINDING.fetch_sub(1, SeqCst);
+    }
+}
+
+/// A function was given up and what it held is freed: set the reserve aside again (see
+/// `restore`).
+///
+/// Where the reserve cannot be set aside again (neither the system nor the heap has that
+/// much free while other functions are in progress), no other function is given up for
+/// it: one that held little would free nothing, and each in its turn would be asked, to
+/// the smallest.  It is set aside when a function is over and there is room; until then an
+/// allocation that fails has no first part to be served from, waits, and the function that
+/// holds the most gives up for it (see `Reserve::failed`).
 pub(crate) fn given_up() {
     GIVEN_UP.fetch_add(1, Relaxed);
     JOB.with(|j| {
@@ -673,15 +1191,14 @@ pub(crate) fn given_up() {
             j.set(j.get() | JOB_STOPPED);
         }
     });
+    // (For tests: the memory is there again, before the allocations that wait are tried.)
+    let _ = MODE.compare_exchange(STARVING, READY, Relaxed, Relaxed);
+    over(SLOT.with(|s| s.get()));
     if MODE.load(Relaxed) == 0 {
         // (Another allocator: there is no reserve.)
         return;
     }
-    if reserve() {
-        PRESSED_AT.store(0, Relaxed);
-    } else {
-        PRESSED.store(true, Relaxed);
-    }
+    restore();
 }
 
 /// A worker starts a job (the verification of one function, in every way it is tried):
@@ -752,18 +1269,73 @@ pub fn functions_given_up() -> usize {
     GIVEN_UP.load(Relaxed)
 }
 
-/// Ask for a function's verification to be given up, as a failed allocation does (for a
-/// program that watches its own memory, and for tests).
+/// Ask for a function's verification to be given up, as an allocation that has no memory
+/// does (for a program that watches its own memory, and for tests): the function in
+/// progress that holds the most memory gives up at its next term, whatever it holds; if
+/// none is in progress, the first that builds a term then.
 pub fn ask() {
-    press();
+    // (What an allocation that failed before found is not why this is asked.)
+    REFUSED.store(0, Relaxed);
+    OPEN.store(true, SeqCst);
+    PRESSED.store(true, SeqCst);
 }
 
 /// For the tests of the executable (`CVERIF_TEST_ALLOC_FAIL`): the next allocation of at
 /// least `bytes` bytes made through [`Reserve`] by a thread that verifies a function fails,
-/// once, as if the system had no memory for it.
+/// once, as if the system had no memory for it.  (Tried again it is served, and the first
+/// part of the reserve is released for it: no function is given up for an allocation that
+/// the reserve serves, see the module's description.)
 #[doc(hidden)]
 pub fn fail_one_allocation_of(bytes: usize) {
-    MODE.store(bytes.saturating_add(2), Relaxed);
+    MODE.store(bytes.saturating_add(2).min(STARVING - 1), Relaxed);
+}
+
+/// For tests ([`starve_from_term`]): the terms still to build, by threads that verify a
+/// function, before their allocations fail (0: no such test).
+static STARVE_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// For the tests of the executable (the second field of `CVERIF_TEST_STARVE`): the first
+/// part of the reserve, once released, is not set aside again, as where neither the system
+/// nor the heap has the room for it after a function was given up.
+#[doc(hidden)]
+pub fn lose_the_reserve() {
+    TEST_NO_FIRST.store(true, Relaxed);
+}
+
+/// For the tests of the executable (`CVERIF_TEST_STARVE`): from the `term`-th new term
+/// built from now on, counting those of every thread that verifies a function, every
+/// allocation made through [`Reserve`] by such a thread fails, also when it is tried again,
+/// as where the system has no memory at all and none comes back: the threads that verify
+/// functions all come to wait in a failed allocation, at once.  The one that gives up is
+/// served from the last part of the reserve alone, to its next term and as it unwinds (see
+/// `Reserve::failed`).  It lasts until a function has been given up.  `term` 0 ends it.
+#[doc(hidden)]
+pub fn starve_from_term(term: usize) {
+    if term == 0 {
+        let _ = MODE.compare_exchange(STARVING, READY, Relaxed, Relaxed);
+    }
+    STARVE_AT.store(term, SeqCst);
+    PRESSED.store(true, SeqCst);
+    if term == 0 {
+        rest();
+    }
+}
+
+/// [`answer`] under [`starve_from_term`].
+#[cold]
+fn starve_at_this_term() {
+    let mut left = STARVE_AT.load(SeqCst);
+    while left != 0 {
+        match STARVE_AT.compare_exchange(left, left - 1, SeqCst, SeqCst) {
+            Ok(_) => {
+                if left == 1 {
+                    MODE.store(STARVING, Relaxed);
+                }
+                break;
+            }
+            Err(now) => left = now,
+        }
+    }
 }
 
 /// For tests ([`give_up_at_term`]): the terms still to build, by threads that verify a
@@ -788,16 +1360,16 @@ fn answer_test() {
         return;
     }
     let every = TEST_EVERY.load(Relaxed);
-    TEST_TERMS.store(every, Relaxed);
+    TEST_TERMS.store(every, SeqCst);
     if every == 0 {
-        PRESSED.store(false, Relaxed);
+        rest();
     }
     if TEST_ASKED.load(Relaxed) {
         JOB.with(|j| j.set(j.get() | JOB_ASKED));
     }
     // (The function had worked for that long: `give_up_after`.)
     std::thread::sleep(std::time::Duration::from_millis(TEST_TURN_MS.load(Relaxed)));
-    std::panic::panic_any(Exhausted);
+    give_up(SLOT.with(|s| s.get()));
 }
 
 /// For tests (`CVERIF_TEST_GIVE_UP` of the executable): the function whose verification
@@ -810,8 +1382,11 @@ fn answer_test() {
 pub fn give_up_at_term(term: usize, every: usize, asked: bool) {
     TEST_EVERY.store(every, Relaxed);
     TEST_ASKED.store(asked, Relaxed);
-    TEST_TERMS.store(term, Relaxed);
-    PRESSED.store(term != 0, Relaxed);
+    TEST_TERMS.store(term, SeqCst);
+    PRESSED.store(true, SeqCst);
+    if term == 0 {
+        rest();
+    }
 }
 
 /// For tests (the fourth field of `CVERIF_TEST_GIVE_UP`): a function that
@@ -1344,8 +1919,21 @@ static SLOTS: [Mutex<Slot>; SLOT_COUNT] = [const { Mutex::new(Slot { name: [0; 9
 /// was entered: what the function's verification holds (a thread frees what it allocated).
 static HELD: [AtomicIsize; SLOT_COUNT] = [const { AtomicIsize::new(0) }; SLOT_COUNT];
 /// The slot, plus one, of the function the watch of the limit asks to give up (0: none; a
-/// request made for a failed allocation is for any function, see [`answer`]).
+/// failed allocation asks with `CHOSEN`, see [`answer`]).
 static TARGET: AtomicUsize = AtomicUsize::new(0);
+/// For each slot, how many times a function was entered in it or left it: odd while one is
+/// in progress there (see `token`).
+static TURNS: [AtomicUsize; SLOT_COUNT] = [const { AtomicUsize::new(0) }; SLOT_COUNT];
+/// For each slot, the bytes of the allocation its thread waits for in `Reserve::failed`
+/// (0: it does not wait there).
+static WANTS: [AtomicUsize; SLOT_COUNT] = [const { AtomicUsize::new(0) }; SLOT_COUNT];
+/// For each slot, what is noted of its function while allocations fail (see `Candidate`):
+/// it is `STUCK`; it was `PASSED` over, having not answered in time; it has `ANSWERED` and
+/// not unwound yet (see `give_up`).
+static FLAGS: [AtomicU8; SLOT_COUNT] = [const { AtomicU8::new(0) }; SLOT_COUNT];
+const STUCK: u8 = 1;
+const PASSED: u8 = 2;
+const ANSWERED: u8 = 4;
 
 /// Ask the function in progress that holds the most memory to give up.  Whether there is
 /// one that holds at least `least` bytes (giving up one that holds less frees nothing to
@@ -1360,8 +1948,8 @@ fn press_largest(least: usize) -> bool {
     let Some(i) = largest.filter(|&i| HELD[i].load(Relaxed) >= least as isize) else {
         return false;
     };
-    TARGET.store(i + 1, Relaxed);
-    PRESSED.store(true, Relaxed);
+    TARGET.store(i + 1, SeqCst);
+    PRESSED.store(true, SeqCst);
     true
 }
 
@@ -1402,6 +1990,9 @@ pub(crate) fn enter(name: &str) -> Entered {
         s.len = n;
         settle();
         HELD[i].store(0, Relaxed);
+        WANTS[i].store(0, SeqCst);
+        FLAGS[i].store(0, SeqCst);
+        TURNS[i].fetch_add(1, SeqCst);
         SLOT.with(|c| c.set(i + 1));
         if JOB.with(|j| j.get()) & JOB_TURN != 0 {
             PROTECTED.store(i + 1, Relaxed);
@@ -1431,13 +2022,28 @@ impl Drop for Entered {
     fn drop(&mut self) {
         settle();
         if self.slot != 0 {
-            // (A request for this function has no one to answer it any more.)
-            if TARGET.compare_exchange(self.slot, 0, Relaxed, Relaxed).is_ok() {
-                PRESSED.store(false, Relaxed);
+            // (A request for this function has no one to answer it any more; what it held
+            // is freed as it ends, which is what a failed allocation asked it for.)
+            let target = TARGET.compare_exchange(self.slot, 0, SeqCst, SeqCst).is_ok();
+            // (The turn ends first, and the request is taken back then: see `choose`.)
+            let was = token(self.slot);
+            TURNS[self.slot - 1].fetch_add(1, SeqCst);
+            let chosen = CHOSEN.compare_exchange(was, 0, SeqCst, SeqCst).is_ok();
+            if target || chosen {
+                rest();
             }
+            over(self.slot);
             let _ = PROTECTED.compare_exchange(self.slot, 0, Relaxed, Relaxed);
             SLOTS[self.slot - 1].lock().unwrap_or_else(|e| e.into_inner()).len = 0;
             SLOT.with(|c| c.set(self.outer));
+            // The reserve, if a part of it was released and could not be set aside since:
+            // there may be room now.  (Not at the end of each of many small functions.)
+            if MODE.load(Relaxed) != 0 && !FIRST_PART.there() {
+                let (last, now) = (RESTORED_AT.load(Relaxed), now_ms());
+                if now.saturating_sub(last) >= 20 && RESTORED_AT.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+                    restore();
+                }
+            }
         }
     }
 }
@@ -1516,6 +2122,8 @@ fn say(size: usize, refused: usize) {
 #[cfg(test)]
 mod tests {
     use super::STOPPED;
+    use std::alloc::Layout;
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 
     #[test]
     fn worker_budget_leaves_room_for_growth_and_always_admits_one() {
@@ -1534,6 +2142,218 @@ mod tests {
         assert!(crate::timing::of_the_run(STOPPED));
         // (No allocation failed for the mappings in the tests of this library.)
         assert_eq!(super::stopped_detail(), STOPPED);
+    }
+
+    /// Who gives up for an allocation that waits (`choice`): the function that holds the
+    /// most, and one that waits itself only where the last part of the reserve gets it
+    /// out of its allocation.
+    #[test]
+    fn the_function_that_holds_the_most_gives_up() {
+        use super::{Candidate, choice};
+        let running = |token: usize, held: isize| Candidate {
+            token,
+            held,
+            wants: 0,
+            stuck: false,
+            later: false,
+        };
+        let waiting = |token, held, wants| Candidate {
+            wants,
+            ..running(token, held)
+        };
+        let pick = |all: &[Candidate], last: usize| choice(all.iter().copied(), last).map(|c| c.token);
+        assert_eq!(pick(&[], 1 << 20), None, "no function in progress");
+        // The one that holds the most, wherever it is among them; of two, the first.
+        assert_eq!(pick(&[running(1, 10), running(2, 30), running(3, 20)], 0), Some(2));
+        assert_eq!(pick(&[running(1, 30), running(2, 10)], 0), Some(1));
+        assert_eq!(pick(&[running(4, 8), running(5, 8)], 0), Some(4));
+        // Whatever it holds: the allocation waits, and nothing else frees memory.
+        assert_eq!(pick(&[running(7, 0)], 0), Some(7));
+        // Not one that has just started, while another holds something (issue #241: every
+        // function started after one was given up was given up at its first term).
+        assert_eq!(pick(&[running(1, 0), running(2, 0), running(3, 5 << 20)], 0), Some(3));
+        assert_eq!(pick(&[running(1, 0), running(2, 1)], 0), Some(2));
+        // One that waits in a failed allocation: only if the last part serves what it
+        // waits for.  It is not passed over for the others because it waits.
+        assert_eq!(pick(&[waiting(1, 50, 4096), running(2, 10)], 4096), Some(1));
+        assert_eq!(pick(&[waiting(1, 50, 4097), running(2, 10)], 4096), Some(2));
+        assert_eq!(pick(&[waiting(1, 50, 4096), running(2, 10)], 0), Some(2));
+        // Every function in progress waits (they ran out of memory together): the one
+        // that holds the most of those that can be served; without the last part, no one.
+        let all = [
+            waiting(1, 20, 100),
+            waiting(2, 40, 100),
+            waiting(3, 30, 100),
+            waiting(4, 60, 1 << 30),
+        ];
+        assert_eq!(pick(&all, 1 << 20), Some(2));
+        assert_eq!(pick(&all, 99), None);
+        assert_eq!(pick(&all, 0), None);
+        // Never one that the last part could not serve.
+        let stuck = Candidate {
+            stuck: true,
+            ..waiting(2, 40, 100)
+        };
+        assert_eq!(pick(&[waiting(1, 20, 100), stuck], 1 << 20), Some(1));
+        assert_eq!(pick(&[stuck], 1 << 20), None);
+        // One that is asked after the others: only where there is no other that can.
+        let later = Candidate {
+            later: true,
+            ..running(1, 90)
+        };
+        assert_eq!(pick(&[later, running(2, 1)], 0), Some(2));
+        assert_eq!(pick(&[later], 0), Some(1));
+        assert_eq!(pick(&[later, waiting(2, 5, 100)], 0), Some(1));
+        assert_eq!(pick(&[later, waiting(2, 5, 100)], 100), Some(2));
+    }
+
+    /// A request names a function by its slot and the turn of that slot (`token`): the
+    /// next function in the slot is another one, and no function is none.
+    #[test]
+    fn a_request_is_made_of_one_function_not_of_its_slot() {
+        use super::{SLOT_COUNT, slot_of, token, token_of};
+        assert_eq!((token(0), slot_of(0)), (0, 0));
+        for slot in [1, 2, SLOT_COUNT] {
+            let mut seen = Vec::new();
+            for turn in [1, 3, 5, 1001] {
+                let t = token_of(slot, turn);
+                assert_ne!(t, 0);
+                assert_eq!(slot_of(t), slot, "turn {turn}");
+                assert!(!seen.contains(&t), "turn {turn}");
+                seen.push(t);
+            }
+            assert_ne!(token_of(slot, 1), token_of(slot % SLOT_COUNT + 1, 1));
+        }
+    }
+
+    /// The last part of the reserve (`Last`): blocks of the layouts asked for, apart from
+    /// each other and within it; whole again when all are freed.
+    #[test]
+    fn the_last_part_of_the_reserve_serves_blocks_and_is_whole_when_they_are_freed() {
+        use super::{LAST, Last};
+        static PART: Last = Last::new();
+        let layout = |size, align| Layout::from_size_align(size, align).unwrap();
+        let state = |next: u64, live: u64| (next << 32) | live;
+        // Not set aside: it serves nothing, and no block is its own.
+        assert_eq!(PART.serves(), 0);
+        assert!(PART.take(layout(16, 8)).is_null());
+        assert!(!PART.owns(std::ptr::null_mut()) && !PART.owns(std::ptr::dangling_mut::<u64>().cast()));
+        PART.set_aside();
+        let base = PART.base.load(Relaxed);
+        assert!(!base.is_null() && (base as usize).is_multiple_of(Last::ALIGN));
+        PART.set_aside();
+        assert_eq!(PART.base.load(Relaxed), base, "set aside once");
+        assert_eq!(PART.serves(), LAST - Last::ALIGN);
+        // Blocks: where their alignment puts them, one after the other.
+        let a = PART.take(layout(100, 1));
+        let b = PART.take(layout(4096, 4096));
+        let c = PART.take(layout(24, 8));
+        assert_eq!(
+            (a as usize, b as usize, c as usize),
+            (base as usize, base as usize + 4096, base as usize + 8192)
+        );
+        assert_eq!(PART.state.load(SeqCst), state(8192 + 24, 3));
+        for (p, n) in [(a, 100), (b, 4096), (c, 24)] {
+            assert!(PART.owns(p) && PART.owns(p.wrapping_add(n - 1)));
+            // SAFETY: a block of `n` bytes that `take` returned.
+            unsafe { p.write_bytes(0xa5, n) };
+        }
+        assert!(!PART.owns(base.wrapping_sub(1)) && !PART.owns(base.wrapping_add(LAST)));
+        assert!(PART.owns(base.wrapping_add(LAST - 1)));
+        // What it does not serve: a larger alignment than its own, more than it has left.
+        assert!(PART.take(layout(8, 2 * Last::ALIGN)).is_null());
+        assert!(PART.take(layout(LAST - 8192, 1)).is_null());
+        assert_eq!(PART.state.load(SeqCst), state(8192 + 24, 3), "nothing was taken");
+        assert_eq!(PART.serves(), LAST - (8192 + 24) - Last::ALIGN);
+        // Freed: the last one handed out gives its memory back, another one does not.
+        PART.give(a, 100);
+        assert_eq!(PART.state.load(SeqCst), state(8192 + 24, 2));
+        PART.give(c, 24);
+        assert_eq!(PART.state.load(SeqCst), state(8192, 1));
+        let d = PART.take(layout(8, 8));
+        assert_eq!(d, c);
+        PART.give(d, 8);
+        // The last block freed: the part is whole.
+        PART.give(b, 4096);
+        assert_eq!(PART.state.load(SeqCst), 0);
+        assert_eq!(PART.serves(), LAST - Last::ALIGN);
+        // All of it in one block.
+        let all = PART.take(layout(LAST, Last::ALIGN));
+        assert_eq!(all, base);
+        assert_eq!(PART.serves(), 0);
+        assert!(PART.take(layout(1, 1)).is_null());
+        PART.give(all, LAST);
+        assert_eq!(PART.state.load(SeqCst), 0);
+        // Threads at once: the blocks of each are its own (what it wrote is there when it
+        // frees them), and the part is whole when all are freed.  (A block freed gives its
+        // memory back only if it is the last one handed out, which with four threads is
+        // seldom: each takes a block in two rounds of three, of 700 bytes and what aligns
+        // it at most, so the part has the room in every order.)
+        const _: () = assert!(4 * (6_000 * 2 / 3) * (700 + 16) < LAST);
+        std::thread::scope(|s| {
+            for t in 0..4u8 {
+                s.spawn(move || {
+                    let mut held: Vec<(*mut u8, usize)> = Vec::new();
+                    let mut x = 0x9e37_79b9_u32.wrapping_mul(u32::from(t) + 1);
+                    for round in 0..6_000 {
+                        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let size = 1 + (x >> 8) as usize % 700;
+                        if round % 3 != 2 {
+                            let p = PART.take(layout(size, 1 << ((x >> 4) % 5)));
+                            assert!(!p.is_null(), "the part has the room for these");
+                            assert!((p as usize).is_multiple_of(1 << ((x >> 4) % 5)));
+                            // SAFETY: a block of `size` bytes that `take` returned.
+                            unsafe { p.write_bytes(t + 1, size) };
+                            held.push((p, size));
+                        }
+                        if round % 3 == 2 || held.len() > 64 {
+                            let (p, size) = held.swap_remove((x >> 20) as usize % held.len());
+                            // SAFETY: as written above, by this thread alone.
+                            let whole = unsafe { std::slice::from_raw_parts(p, size) };
+                            assert!(whole.iter().all(|&b| b == t + 1), "another block was written over it");
+                            PART.give(p, size);
+                        }
+                    }
+                    for (p, size) in held {
+                        PART.give(p, size);
+                    }
+                });
+            }
+        });
+        assert_eq!(PART.state.load(SeqCst), 0, "whole again");
+    }
+
+    /// The allocator frees and resizes a block of the last part of the reserve itself: the
+    /// allocator below never sees one.
+    #[test]
+    fn a_block_of_the_last_part_is_freed_and_resized_as_any_other() {
+        use super::{LAST_PART, Reserve};
+        use std::alloc::GlobalAlloc;
+        let layout = |size| Layout::from_size_align(size, 8).unwrap();
+        // (As the first allocation of a process with this allocator does.)
+        LAST_PART.set_aside();
+        let p = LAST_PART.take(layout(1000));
+        assert!(LAST_PART.owns(p));
+        // SAFETY: blocks of the sizes given, each passed on once with the layout it has.
+        unsafe {
+            for i in 0..1000 {
+                p.add(i).write(i as u8);
+            }
+            // Smaller: it stays where it is.
+            let q = Reserve.realloc(p, layout(1000), 600);
+            assert_eq!(q, p);
+            // Larger: a block as any other, with what it held.
+            let r = Reserve.realloc(q, layout(600), 100_000);
+            assert!(!r.is_null() && !LAST_PART.owns(r));
+            assert!((0..600).all(|i| r.add(i).read() == i as u8));
+            assert_eq!(LAST_PART.state.load(SeqCst), 0, "and the part has its memory back");
+            Reserve.dealloc(r, layout(100_000));
+            // Freed through the allocator.
+            let p = LAST_PART.take(layout(64));
+            assert_ne!(LAST_PART.state.load(SeqCst), 0);
+            Reserve.dealloc(p, layout(64));
+            assert_eq!(LAST_PART.state.load(SeqCst), 0);
+        }
     }
 
     #[test]
@@ -1569,7 +2389,7 @@ mod tests {
     fn the_reserve_of_a_heap_is_set_aside_in_it_and_given_back() {
         use super::{Aside, RESERVE, heap};
         static HEAP: heap::Heap = heap::Heap::new();
-        static ASIDE: Aside = Aside::new();
+        static ASIDE: Aside<{ RESERVE / heap::PIECE }> = Aside::new();
         let units = RESERVE / (64 << 10);
         assert!(!ASIDE.empty(&HEAP), "none yet");
         assert!(!ASIDE.whole() && ASIDE.fill(&HEAP) && ASIDE.whole());

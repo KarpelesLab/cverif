@@ -806,19 +806,35 @@ function cannot take the machine's memory between two looks at its work.
 
 When the process itself has no more memory (an allocation fails: the machine's
 memory, or a limit such as `ulimit -d` or `ulimit -v`, is reached), the `cverif`
-command gives the verification of one function in progress up to go on with the
-others: one that has built many terms, and another one if that was not enough.
+command first frees a reserve of address space it had set aside (48 MiB), and
+the functions in progress go on in it: no function is given up for the first
+allocation that fails, and they may all end in what the reserve gave. When an
+allocation still has no memory, the verification of one function in progress is
+given up to go on with the others: the one that holds the most memory, and,
+if that was not enough, the one that holds the most of those left. Nothing else
+decides which: not how many terms a function has built, not how long memory has
+been short, and no function is given up because the reserve could not be set
+aside again (a function that has just started holds nothing, and giving it up
+would free nothing).
 That function is `BOUNDED` with `out of memory` in its detail, which says that the
 result is a limit of this run (with more memory, or fewer threads, it may end
 otherwise); the cache does not keep it, the summary counts such functions, and
 the report is written as usual. The memory a run needs grows with `-j` (each
-thread verifies one function at a time), so a lower `-j` is the remedy. Where no
-function can be given up (while the sources are read, or once every function in
-progress has been asked) the process ends as any program out of memory does, with
-no report; before that it names the functions it was verifying on the standard
-error. A process that the system kills outright for its memory (a cgroup limit,
-the kernel's out-of-memory killer) can say nothing: there the progress log is
-what is left.
+thread verifies one function at a time), so a lower `-j` is the remedy.
+
+The function that holds the most may be the one whose allocation has no memory,
+and where the functions in progress run out of memory together every one of them
+is: such a function cannot stop where it is, so its allocations are served from
+a second reserve (16 MiB, kept for that alone) until it reaches the next point
+where it can, and it is given up there like any other. Where no function can be
+given up the process ends as any program out of memory does, with no report;
+before that it names the functions it was verifying on the standard error. That
+is so while the sources are read or the report is written, and where the only
+functions left each wait for a block larger than the second reserve has room
+for (the tables of a function grow in one piece: one that holds some hundred MB
+may ask for more than that at once). A process that the system kills outright
+for its memory (a cgroup limit, the kernel's out-of-memory killer) can say
+nothing: there the progress log is what is left.
 
 On Linux an allocation also fails when the process has as many memory mappings as
 the kernel gives one (`vm.max_map_count`, 65530 by default on many systems),

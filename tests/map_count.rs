@@ -244,8 +244,9 @@ fn a_run_holds_few_memory_mappings() {
     }
 }
 
-/// What the executable says when an allocation fails (the first one a verifying thread
-/// makes, see `CVERIF_TEST_ALLOC_FAIL`) and the process then has as many memory mappings
+/// What the executable says when a function is given up for allocations that fail (those
+/// of the thread that verifies it, from one term on: see `CVERIF_TEST_STARVE`) and the
+/// process then has as many memory mappings
 /// as it may (`CVERIF_TEST_MAP_LIMIT` is taken as the limit: 10 is below what any process
 /// has, a thousand million above): the function given up, the warning and the report say
 /// that the mappings ran out, with the numbers and the remedy, and still that the result is
@@ -264,7 +265,7 @@ fn a_failed_allocation_at_the_limit_on_mappings_says_so() {
             .arg(corpus())
             .args(["-j", "1", "--json"])
             .arg(&json)
-            .env("CVERIF_TEST_ALLOC_FAIL", "1")
+            .env("CVERIF_TEST_STARVE", "2000")
             .env("CVERIF_TEST_MAP_LIMIT", limit)
             .output()
             .expect("run cverif");

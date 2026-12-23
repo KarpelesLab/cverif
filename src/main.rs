@@ -1933,6 +1933,18 @@ fn main() -> ExitCode {
     {
         cverif::mem::fail_one_allocation_of(bytes);
     }
+    // (For the tests of a run whose functions all run out of memory at once:
+    // `term[,lost]`, from that term on, see `cverif::mem::starve_from_term`; with `lost`
+    // not 0 the reserve is not set aside again after it, see `lose_the_reserve`.)
+    if let Ok(v) = std::env::var("CVERIF_TEST_STARVE") {
+        let mut fields = v.split(',').map(|f| f.parse::<usize>().ok());
+        if let Some(Some(term)) = fields.next() {
+            if fields.next().flatten().is_some_and(|lost| lost != 0) {
+                cverif::mem::lose_the_reserve();
+            }
+            cverif::mem::starve_from_term(term);
+        }
+    }
     // (For the tests of what a function given up leaves behind: `term[,every[,turn[,ms]]]`;
     // `ms`: the turn in which a function is given up lasts that long first, see
     // `cverif::mem::give_up_after`.)

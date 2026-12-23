@@ -364,7 +364,7 @@ impl Terms {
                 }
                 if crate::mem::pressed() {
                     // (Likewise: the process is out of memory, see `mem`.)
-                    crate::mem::answer(self.weight);
+                    crate::mem::answer();
                 }
                 self.weight = weight;
                 let t = self.nodes.len() as T;

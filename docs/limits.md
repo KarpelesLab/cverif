@@ -43,8 +43,16 @@ types, calling conventions, overflow assumptions and source constructs.
 - **The allocator of the build for the `musl` targets** is the program's own
   (`src/mem/heap.rs`), not the C library's. It takes memory in pieces of 32 MiB,
   so a limit on the address space or the data of the process (`ulimit -v`,
-  `ulimit -d`) is reached up to one piece earlier than the memory in use says;
-  it rounds a block of up to 128 KiB up to one of 48 sizes (15 bytes or a
+  `ulimit -d`) is reached up to one piece earlier than the memory in use says.
+  Once such a limit lets it take no further piece, a block of some MiB (a
+  table of a function that grows) may find no room although much of the
+  pieces is free: the small blocks of the threads lie between each other, and
+  what one function frees is seldom in one stretch (measured with four
+  threads under `ulimit -v`: a block of 4 MiB found no room with 66 of
+  128 MiB free). The function that asks for it is then given up as for any
+  allocation that fails, also where it is the only one left; with one thread
+  the same functions are verified in less memory. It
+  rounds a block of up to 128 KiB up to one of 48 sizes (15 bytes or a
   quarter more than asked at most) and a larger one up to a multiple of 64 KiB,
   which the bytes counted as allocated do not show and the resident memory
   does; it keeps up to 64 MiB, and an eighth of what is in use, of freed memory

@@ -69,9 +69,8 @@ fn a_request_for_memory_gives_one_function_up_and_the_run_goes_on() {
     let free = statuses(&obj, &source);
     assert_eq!(cverif::mem::functions_given_up(), 0);
     cverif::mem::ask();
-    // (A request this old is answered by the first function that builds a term, however
-    // small it is.)
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // (No function is in progress: the first one that builds a term answers, whatever it
+    // holds, as the only one in progress does for an allocation that waits.)
     let pressed = statuses(&obj, &source);
     assert_eq!(cverif::mem::functions_given_up(), 1, "one request, one function");
     assert_eq!(pressed.len(), free.len(), "every function has a result");
@@ -116,10 +115,63 @@ fn result_lines(out: &str) -> Vec<(&str, &str, &str)> {
         .collect()
 }
 
-/// The executable, when an allocation fails while it verifies a function (here the first
-/// one a verifying thread makes, see `CVERIF_TEST_ALLOC_FAIL`): the function in progress
-/// that takes long is given up, the others are proved, and the report is written, with
-/// the count of the functions given up in the summary and a warning on the standard error.
+/// `count` functions that build many terms, each followed by a small one (`heavy0`,
+/// `small0`, ...), built for a Cortex-M3: the source and the object, or None (the test
+/// skips) without the GNU ARM tools.  `tag` names the files of one test.
+fn heavies(count: usize, tag: &str) -> Option<(PathBuf, PathBuf)> {
+    let text = std::fs::read_to_string(heavy_source())
+        .expect("read the corpus")
+        .replace("\r\n", "\n");
+    let from = text.find("void heavy(").expect("the function");
+    let to = text.find("uint32_t small_after").expect("the function after it");
+    let mut all = String::from("#include <stdint.h>\n");
+    for i in 0..count {
+        // (Other constants in each, so that no two are one function to the linker.)
+        let own = (text[from..to].replace("void heavy(", &format!("void heavy{i}(")))
+            .replace("101u", &format!("{}u", 201 + 2 * i));
+        all.push_str(&own);
+        all.push_str(&format!(
+            "uint32_t small{i}(uint32_t a, uint32_t b) {{ return (a ^ b) + (a & {}); }}\n",
+            i + 1
+        ));
+    }
+    let source = dir().join(format!("{tag}-{}.c", std::process::id()));
+    std::fs::write(&source, all).unwrap();
+    let obj = build(&source, tag)?;
+    Some((source, obj))
+}
+
+/// What a run of the executable printed is the report of a run that went on to its end:
+/// a result for each of `count` functions, each `PROVED` or given up for memory with the
+/// words of a result of the run, and nothing that failed.  The names of those given up.
+fn report_of_a_run_that_went_on<'a>(out: &'a str, err: &str, count: usize, what: &str) -> Vec<&'a str> {
+    assert!(
+        !err.contains("panicked") && !err.contains("memory allocation of") && !err.contains("internal error"),
+        "{what}:\n{out}\n{err}"
+    );
+    let lines = result_lines(out);
+    assert_eq!(lines.len(), count, "{what}: every function has a result\n{out}\n{err}");
+    let mut given_up = Vec::new();
+    for (status, name, line) in lines {
+        if status == "PROVED" {
+            continue;
+        }
+        assert_eq!(status, "BOUNDED", "{what}: {line}");
+        assert!(
+            line.contains(" out of memory: ") && line.contains("another run") && line.contains("time limit"),
+            "{what}: {line}"
+        );
+        given_up.push(name);
+    }
+    assert!(out.contains("functions:"), "{what}: the summary is written\n{out}");
+    given_up
+}
+
+/// The executable, when the function it verifies has no memory any more (from one term
+/// on every allocation of the thread fails, see `CVERIF_TEST_STARVE`: the function waits
+/// in an allocation, from which nothing unwinds): it is given up all the same, the others
+/// are proved, and the report is written, with the count of the functions given up in the
+/// summary and a warning on the standard error.
 #[test]
 fn the_executable_gives_a_function_up_and_writes_its_report() {
     let Some(obj) = build(&heavy_source(), "heavy") else {
@@ -133,7 +185,7 @@ fn the_executable_gives_a_function_up_and_writes_its_report() {
         .arg(heavy_source())
         .args(["-j", "1", "--json"])
         .arg(&json)
-        .env("CVERIF_TEST_ALLOC_FAIL", "1")
+        .env("CVERIF_TEST_STARVE", "2000")
         .output()
         .expect("run cverif");
     let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
@@ -156,6 +208,110 @@ fn the_executable_gives_a_function_up_and_writes_its_report() {
     let report = std::fs::read_to_string(&json).expect("the report is written");
     assert!(report.contains("out of memory"), "{report}");
     assert!(report.trim_end().ends_with('}'), "the report is whole");
+}
+
+/// One allocation that fails while a function is verified (the first one a verifying
+/// thread makes, see `CVERIF_TEST_ALLOC_FAIL`) and that the reserve serves gives no
+/// function up: the run is the one it is without it.  (A function is given up for an
+/// allocation that has no memory, not for the first sign that memory is short: the
+/// function that takes long here is alone, and nothing would be gained.)
+#[test]
+fn an_allocation_that_the_reserve_serves_gives_no_function_up() {
+    let Some(obj) = build(&heavy_source(), "served") else {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    };
+    let run = |fail: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cverif"));
+        command.arg(&obj).arg(heavy_source()).args(["-j", "1"]);
+        if fail {
+            command.env("CVERIF_TEST_ALLOC_FAIL", "1");
+        }
+        let o = command.output().expect("run cverif");
+        let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert_eq!(o.status.code(), Some(0), "{fail}:\n{out}\n{err}");
+        assert!(!err.contains("out of memory"), "{fail}: {err}");
+        assert!(!out.contains("given up"), "{fail}: {out}");
+        let results: Vec<(String, String)> = (result_lines(&out).iter())
+            .map(|l| (l.1.to_string(), l.0.to_string()))
+            .collect();
+        assert_eq!(results.len(), 3, "{fail}: {out}");
+        assert!(results.iter().all(|r| r.1 == "PROVED"), "{fail}: {out}");
+        results
+    };
+    assert_eq!(run(true), run(false));
+}
+
+/// Functions that run out of memory together: from one term on, every allocation of every
+/// thread that verifies a function fails, and fails again when it is tried again
+/// (`CVERIF_TEST_STARVE`), so each of them comes to wait in an allocation, which nothing
+/// unwinds from, and no function is left that could answer at its next term (issue #241:
+/// the run then ended there, `no function's verification could be given up`, with every
+/// function still to verify).  One of them is given up, exactly one, and the run goes on
+/// to its report with every other function proved.  With one worker the function is alone,
+/// and is the one.
+#[test]
+fn functions_out_of_memory_together_give_one_up_and_the_run_goes_on() {
+    let Some((source, obj)) = heavies(4, "together") else {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    };
+    for jobs in ["4", "1"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .arg(&obj)
+            .arg(&source)
+            .args(["-j", jobs, "--max-paths", "2000"])
+            .env("CVERIF_TEST_STARVE", "20000")
+            .output()
+            .expect("run cverif");
+        let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        let what = format!("-j {jobs}");
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{what}: the run ends with its report\n{out}\n{err}"
+        );
+        let given_up = report_of_a_run_that_went_on(&out, &err, 8, &what);
+        assert_eq!(
+            given_up.len(),
+            1,
+            "{what}: one function is given up, and only one\n{out}"
+        );
+        assert!(given_up[0].starts_with("heavy"), "{what}: one that held memory\n{out}");
+        assert!(
+            out.contains("1 of the bounded given up: the process ran out of memory"),
+            "{what}: {out}"
+        );
+        assert!(err.contains("cverif: warning: out of memory"), "{what}: {err}");
+    }
+}
+
+/// After a function was given up for memory, no other is given up because the reserve
+/// could not be set aside again (the second field of `CVERIF_TEST_STARVE`: it cannot,
+/// as where what the function freed is free in the heap and nowhere 64 MiB at once).
+/// Issue #241: every function that a worker started from then on was given up at its
+/// first term, down to the smallest, which held nothing.
+#[test]
+fn no_function_is_given_up_for_the_reserve() {
+    let Some((source, obj)) = heavies(4, "reserve") else {
+        eprintln!("skipping: no arm-none-eabi-gcc");
+        return;
+    };
+    let o = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .arg(&obj)
+        .arg(&source)
+        .args(["-j", "2", "--max-paths", "2000"])
+        .env("CVERIF_TEST_STARVE", "20000,1")
+        .output()
+        .expect("run cverif");
+    let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.status.code(), Some(0), "{out}\n{err}");
+    let given_up = report_of_a_run_that_went_on(&out, &err, 8, "-j 2");
+    assert_eq!(
+        given_up.len(),
+        1,
+        "the functions verified after the one given up are verified\n{out}"
+    );
 }
 
 /// The executable, with a function given up at one term of its run after another
@@ -286,8 +442,9 @@ fn a_run_that_memory_ends_leaves_no_report() {
 
 /// Under a limit on the address space that a function which builds many terms reaches:
 /// the function is given up, and the ones verified after it are verified.  What it held is
-/// free again, and the reserve is set aside from that; while it cannot be, every function
-/// that builds a term is given up in its turn, down to the smallest.
+/// free again, and the reserve is set aside from that.  (While it could not be, every
+/// function that built a term was given up in its turn, down to the smallest; no function
+/// is given up for the reserve any more: see `no_function_is_given_up_for_the_reserve`.)
 ///
 /// For the executable of a build for a `musl` target, whose allocator holds the memory
 /// freed in large pieces and seldom has a whole one to give back to the system (issue
