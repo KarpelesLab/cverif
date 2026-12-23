@@ -2093,6 +2093,9 @@ stdio_calls	rewrites_follow_what_is_known_of_the_build	0.1
 stdio_calls	rewritten_output_calls_are_proved	0.2
 steer	steered_loop_mutants_are_not_proved	32.3
 steer	steered_loops_are_proved	71.2
+strlen_offset	bounded_length_is_the_librarys	0.4
+strlen_offset	bounded_length_one_off_is_rejected	0.4
+strlen_offset	bounded_lengths_are_proved	3.0
 strlen_offset	compiled_lengths_are_proved	4.0
 strlen_offset	folded_length_is_the_sources	0.3
 strlen_offset	freestanding_gives_no_length	0.4

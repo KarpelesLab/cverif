@@ -14,6 +14,9 @@
 //! the terminator, clang 18, 20 and 22 everywhere), and such a call is not matched with the
 //! source's (`docs/limits.md`), so only the wrong ones are asserted here.
 //!
+//! `strnlen` is computed the same way, the least of the length and its bound: `nlen.c` and
+//! `nlen.S`.
+//!
 //! Needs `arm-none-eabi-gcc` (and uses clang when it can target ARMv7-M); skipped without.
 
 #[path = "support/cc_cache.rs"]
@@ -110,7 +113,12 @@ fn compile(dir: &Scratch, name: &str, cc: &str, target: &[&str], flags: &[&str],
 
 /// `lead.S` assembled with `defs`.
 fn fixture(dir: &Scratch, name: &str, defs: &[&str]) -> PathBuf {
-    compile(dir, name, GCC, GCC_M4, defs, &corpus("lead.S")).expect("assemble the fixture")
+    assembled(dir, name, "lead.S", defs)
+}
+
+/// The assembly file `file` of the corpus assembled with `defs`.
+fn assembled(dir: &Scratch, name: &str, file: &str, defs: &[&str]) -> PathBuf {
+    compile(dir, name, GCC, GCC_M4, defs, &corpus(file)).expect("assemble the fixture")
 }
 
 fn load(obj: &Path) -> Image {
@@ -130,17 +138,22 @@ fn linked(dir: &Scratch, cc: &str, target: &[&str], obj: &Path) -> Image {
 /// loops would else be made calls of the routines themselves); with `-g0` among `flags` the
 /// image does not record it, and is a hosted program's unless cverif is told otherwise.
 fn with_mini(dir: &Scratch, obj: &Path, flags: &[&str]) -> Image {
-    let tag = flags.concat();
+    with_routines(dir, obj, &mini(), flags)
+}
+
+/// `with_mini`, the routines those of `src`.
+fn with_routines(dir: &Scratch, obj: &Path, src: &Path, flags: &[&str]) -> Image {
+    let tag = format!("{}{}", src.file_stem().unwrap().to_string_lossy(), flags.concat());
     let lib = compile(
         dir,
-        &format!("mini{tag}.o"),
+        &format!("{tag}.o"),
         GCC,
         GCC_M4,
         &[&["-Os", "-ffreestanding", "-fno-tree-loop-distribute-patterns"], flags].concat(),
-        &mini(),
+        src,
     )
-    .expect("compile the small library");
-    let with = dir.file(&format!("{}.mini{tag}.o", obj.file_name().unwrap().to_string_lossy()));
+    .expect("compile the routines");
+    let with = dir.file(&format!("{}.{tag}.o", obj.file_name().unwrap().to_string_lossy()));
     let out = Command::new("arm-none-eabi-ld")
         .arg("-r")
         .arg("-o")
@@ -212,6 +225,23 @@ fn mismatch(r: &Report, names: &[&str], what: &str) {
     for name in names {
         assert!(
             matches!(func(r, name).status, Status::Mismatch(_)),
+            "{what}: {name}\n{}",
+            describe(r)
+        );
+    }
+}
+
+/// The result of `name` rests on the routine `on` of the image, which is `how`.
+fn rests(r: &Report, name: &str, on: &str, how: &str) -> bool {
+    func(r, name).modulo.iter().any(|m| m.0 == on && m.1 == how)
+}
+
+/// The result of `name` is not a proof, and says that it rests on the routine `on`.
+fn unproved_on(r: &Report, names: &[&str], on: &str, what: &str) {
+    for name in names {
+        let f = func(r, name);
+        assert!(
+            matches!(&f.status, Status::Inconclusive(m) if m.contains(on)) && !f.unconditional,
             "{what}: {name}\n{}",
             describe(r)
         );
@@ -529,4 +559,170 @@ fn unlinked_object() {
         "{}",
         describe(&r)
     );
+}
+
+// ----- strnlen: the least of the length and a bound ------------------------------------
+
+/// The functions of `nlen.c` whose code in `nlen.S` returns the result without a call.
+const N_FOLDED: &[&str] = &["n_below", "n_term", "n_equal", "n_var", "n_above", "n_copied"];
+/// Those whose code calls `strnlen`; the last leaves out a test the bytes stored decide.
+const N_CALLING: &[&str] = &["n_open", "n_maybe", "n_bound"];
+
+/// `strnlen(p, n)` computed from the stores before the call, as `strlen(p)` is: the bound
+/// where the bytes below it are not null, the length where the terminator is below the
+/// bound, the least of the two for a bound that is not a constant.  The compilers' code
+/// and the fixture's are proved, the code that makes no call resting on no routine.
+#[test]
+fn bounded_lengths_are_proved() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("bounded");
+    let src = corpus("nlen.c");
+    for (cc, target) in [(GCC, GCC_M4), ("clang", CLANG_M3)] {
+        for opt in ["-O2", "-O3", "-Os"] {
+            let name = format!("{cc}{opt}.o");
+            let Some(obj) = compile(&dir, &name, cc, target, &["-std=gnu11", opt], &src) else {
+                continue;
+            };
+            let r = check(
+                &linked(&dir, cc, target, &obj),
+                std::slice::from_ref(&src),
+                &Given::default(),
+            );
+            assert!(!r.funcs.is_empty());
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{cc} {opt}: {}\n{}", f.name, describe(&r));
+            }
+        }
+    }
+    let obj = assembled(&dir, "nlen.o", "nlen.S", &[]);
+    let r = check(
+        &linked(&dir, GCC, GCC_M4, &obj),
+        std::slice::from_ref(&src),
+        &Given::default(),
+    );
+    for f in &r.funcs {
+        assert_eq!(f.status, Status::Proved, "{}\n{}", f.name, describe(&r));
+    }
+    for name in N_FOLDED.iter().chain(&["n_cmp"]) {
+        assert!(
+            func(&r, name).modulo.iter().all(|m| m.0 != "strnlen"),
+            "{name}\n{}",
+            describe(&r)
+        );
+    }
+    for name in N_CALLING {
+        assert!(rests(&r, name, "strnlen", "PROVED"), "{name}\n{}", describe(&r));
+        assert!(func(&r, name).unconditional, "{name}\n{}", describe(&r));
+    }
+    // Not linked: the code that makes no call is proved all the same, and the code that
+    // leaves out a test of what the routine it calls returns is not, without the routine.
+    let r = check(&load(&obj), std::slice::from_ref(&src), &Given::default());
+    assert!(!r.has_mismatch(), "{}", describe(&r));
+    proved(&r, N_FOLDED, "unlinked");
+    proved(&r, &["n_cmp", "n_open", "n_maybe"], "unlinked");
+    unproved_on(&r, &["n_bound"], "strnlen", "unlinked");
+}
+
+/// A result one too many or one too few is a difference, with a constant bound and with
+/// another (the least of the bound and 3, or 1, where the length is 2).  So is a result
+/// returned without a call where the bytes do not give it: the bound is above the bytes
+/// stored and no terminator is (`n_open`), or the second byte may be null (`n_maybe`).  And
+/// the code is not the code of a source with another bound, or that compares the result
+/// with another one.
+#[test]
+fn bounded_length_one_off_is_rejected() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("bounded_one_off");
+    let src = corpus("nlen.c");
+    for bad in ["1", "2"] {
+        let obj = assembled(&dir, &format!("bad{bad}.o"), "nlen.S", &[&format!("-DBAD={bad}")]);
+        for link in [true, false] {
+            let image = if link {
+                linked(&dir, GCC, GCC_M4, &obj)
+            } else {
+                load(&obj)
+            };
+            let what = format!("BAD={bad} linked={link}");
+            let r = check(&image, std::slice::from_ref(&src), &Given::default());
+            mismatch(&r, N_FOLDED, &what);
+            mismatch(&r, &["n_open", "n_maybe"], &what);
+            if bad == "1" {
+                mismatch(&r, &["n_cmp"], &what);
+            }
+        }
+    }
+    let obj = assembled(&dir, "nlen.o", "nlen.S", &[]);
+    let image = linked(&dir, GCC, GCC_M4, &obj);
+    for (variant, wrong) in [("1", "n_below"), ("2", "n_cmp"), ("3", "n_bound")] {
+        let defines = [("SRC", variant)];
+        let given = Given {
+            defines: &defines,
+            ..Given::default()
+        };
+        let r = check(&image, std::slice::from_ref(&src), &given);
+        let what = format!("SRC={variant}");
+        mismatch(&r, &[wrong], &what);
+        let rest: Vec<&str> = (N_FOLDED.iter().chain(N_CALLING).chain(&["n_cmp"]))
+            .copied()
+            .filter(|n| *n != wrong)
+            .collect();
+        proved(&r, &rest, &what);
+    }
+}
+
+/// These results are those of the library's `strnlen`.  A routine of that name in the image
+/// that is not one (it counts the terminator) is a difference from what its name promises,
+/// and no function that calls it is proved; in a freestanding program the code that returns
+/// a result without calling the function is not proved, right or wrong.
+#[test]
+fn bounded_length_is_the_librarys() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("bounded_library");
+    let src = corpus("nlen.c");
+    let obj = assembled(&dir, "nlen.o", "nlen.S", &[]);
+    let r = check(
+        &with_routines(&dir, &obj, &corpus("routines.c"), &["-g0", "-DWRONG=1"]),
+        std::slice::from_ref(&src),
+        &Given::default(),
+    );
+    let routine = func(&r, "strnlen");
+    assert!(routine.library.is_some(), "{}", describe(&r));
+    assert!(matches!(routine.status, Status::Mismatch(_)), "{}", describe(&r));
+    unproved_on(&r, N_CALLING, "strnlen", "wrong routine");
+    // The same with a routine that is one.
+    let r = check(
+        &with_routines(&dir, &obj, &corpus("routines.c"), &["-g0"]),
+        std::slice::from_ref(&src),
+        &Given::default(),
+    );
+    assert_eq!(func(&r, "strnlen").status, Status::Proved, "{}", describe(&r));
+    proved(&r, N_FOLDED, "right routine");
+    proved(&r, N_CALLING, "right routine");
+
+    let freestanding = Given {
+        hosted: Some(false),
+        ..Given::default()
+    };
+    let r = check(
+        &linked(&dir, GCC, GCC_M4, &obj),
+        std::slice::from_ref(&src),
+        &freestanding,
+    );
+    not_proved(&r, N_FOLDED, "freestanding");
+    not_proved(&r, &["n_cmp", "n_bound"], "freestanding");
+    proved(&r, &["n_open", "n_maybe"], "freestanding");
+    let bad = assembled(&dir, "bad1.o", "nlen.S", &["-DBAD=1"]);
+    let r = check(
+        &linked(&dir, GCC, GCC_M4, &bad),
+        std::slice::from_ref(&src),
+        &freestanding,
+    );
+    not_proved(&r, N_FOLDED, "freestanding BAD=1");
+    not_proved(&r, &["n_open", "n_maybe", "n_cmp"], "freestanding BAD=1");
 }
