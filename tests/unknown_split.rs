@@ -18,7 +18,9 @@
 //!   bytes set aside for different reasons are listed apart where they touch, and no byte
 //!   changes state for that;
 //! - a byte that several ranges name is left out of the totals once, while the summary
-//!   lists each range as it was declared, with the bytes of it that rest on a declaration.
+//!   lists each range as it was declared, with the bytes of it that rest on a declaration;
+//! - in a relocatable object, which is verified with its sections placed in two ways, the
+//!   reports and the result of each placement are those of the one range.
 //!
 //! The reproducer is the issue's: clang for a Cortex-M0, GNU ld, objcopy and nm.  Skipped
 //! without them.
@@ -110,6 +112,12 @@ struct Run {
     /// The differences found in the initial values.
     data: String,
     out: String,
+    /// The JSON report, whole, without the times it gives.
+    json: String,
+    /// Where a progress log was asked for: the address `sample` was verified at and its
+    /// status there, for each round of the log (a relocatable object has one for each of
+    /// its two placements).
+    rounds: Vec<(u32, String)>,
 }
 
 impl Run {
@@ -139,6 +147,21 @@ impl Run {
     /// The lines of the text report that begin with `start`.
     fn lines(&self, start: &str) -> Vec<&str> {
         self.out.lines().filter(|l| l.starts_with(start)).collect()
+    }
+
+    /// The text report without the times it gives (`12 ms`), word by word.
+    fn text(&self) -> String {
+        let mut text = String::new();
+        for line in self.out.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            for (i, w) in words.iter().enumerate() {
+                let time = words.get(i + 1) == Some(&"ms") && w.bytes().all(|b| b.is_ascii_digit());
+                text.push_str(if time { "-" } else { w });
+                text.push(' ');
+            }
+            text.push('\n');
+        }
+        text
     }
 }
 
@@ -205,6 +228,25 @@ fn report(dir: &Path, cmd: &mut Command) -> Run {
         .find(|l| l.starts_with("  \"data\":"))
         .expect("the data comparison")
         .to_string();
+    // (The rounds of the progress log: each ends with a line `{"event":"end"}`.)
+    let mut rounds = Vec::new();
+    if let Ok(log) = std::fs::read_to_string(dir.join("progress.log")) {
+        let done = |l: &&str| field(l, "event") == Some("done") && field(l, "name") == Some("sample");
+        for l in log.lines().filter(done) {
+            let status = field(l, "status").expect("a status").to_string();
+            rounds.push((number(l, "address"), status));
+        }
+        let ends = log.lines().filter(|l| field(l, "event") == Some("end")).count();
+        assert_eq!(rounds.len(), ends, "`sample` once in each round:\n{log}");
+    }
+    // (The times of the JSON report: `"ms":12`.)
+    let mut timeless = String::with_capacity(json.len());
+    let mut rest = json.as_str();
+    while let Some(at) = rest.find("\"ms\":") {
+        timeless.push_str(&rest[..at + 5]);
+        rest = rest[at + 5..].trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    timeless.push_str(rest);
     Run {
         code,
         status: field(function, "status").expect("a status").to_string(),
@@ -214,6 +256,8 @@ fn report(dir: &Path, cmd: &mut Command) -> Run {
         ranges,
         data,
         out,
+        json: timeless,
+        rounds,
     }
 }
 
@@ -811,6 +855,157 @@ fn build_object(dir: &Path, source: &str) -> Option<(Vec<u8>, u32)> {
         .collect();
     assert_eq!(image.read_const(at, 16), Some(&held[..]));
     Some((object, at))
+}
+
+/// Verify the relocatable object `object` against `source` with the options `ranges`,
+/// which are written for `words` at [`WORDS`] and given for `words` at `at`.  With a
+/// progress log, for the result of each of the two placements.
+fn check_object(dir: &Path, object: &[u8], at: u32, source: &str, ranges: &[&str]) -> Run {
+    let dir = run_dir(dir);
+    std::fs::write(dir.join("sample.o"), object).unwrap();
+    std::fs::write(dir.join("sample.c"), source).unwrap();
+    let ranges: Vec<String> = (ranges.chunks(2))
+        .zip(declared(ranges))
+        .flat_map(|(option, (lo, hi, _))| {
+            let moved = format!("{:#x}-{:#x}", lo - WORDS + at, hi - WORDS + at);
+            [option[0].to_string(), moved]
+        })
+        .collect();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cverif"));
+    cmd.args(["-j", "1", "--only", "sample", "--json", "report.json"])
+        .args(["--progress", "progress.log"])
+        .args(&ranges)
+        .args(["sample.o", "sample.c"]);
+    report(&dir, &mut cmd)
+}
+
+/// The statuses of the two placements of a relocatable object, which are apart.
+fn placements(r: &Run) -> [&str; 2] {
+    assert_eq!(r.rounds.len(), 2, "two placements: {:?}", r.rounds);
+    assert_ne!(r.rounds[0].0, r.rounds[1].0, "{:?}", r.rounds);
+    [r.rounds[0].1.as_str(), r.rounds[1].1.as_str()]
+}
+
+/// A relocatable object is verified with its sections placed in two ways, and the ranges
+/// are moved with them: in both placements, ranges inside `.text` that name the same bytes
+/// give what the one range gives, the text report and the JSON report whole.  And what must
+/// not follow: an object that reads another word than the source is rejected in each of the
+/// two placements whatever the ranges are.
+#[test]
+fn a_relocatable_object_depends_only_on_the_unknown_bytes() {
+    let dir = dir("object");
+    let Some((object, at)) = build_object(&dir, READS_WORD_1) else {
+        return;
+    };
+    let run = |object: &[u8], source: &str, ranges: &[&str]| check_object(&dir, object, at, source, ranges);
+    let whole = run(&object, READS_WORD_1, WHOLE);
+    assert_eq!((whole.code, whole.status.as_str()), (0, "proved"), "{}", whole.out);
+    assert_eq!(placements(&whole), ["proved", "proved"], "{:?}", whole.rounds);
+    // (Proved without a range as well, with another report: the range changes what the
+    // bytes are, see the next test.)
+    let none = run(&object, READS_WORD_1, &[]);
+    assert_eq!(
+        (none.code, placements(&none)),
+        (0, ["proved", "proved"]),
+        "{}",
+        none.out
+    );
+    assert_ne!(none.coverage, whole.coverage);
+    for ranges in SAME_BYTES {
+        let split = run(&object, READS_WORD_1, ranges);
+        assert_eq!(
+            (split.code, split.status.as_str()),
+            (0, "proved"),
+            "{ranges:?}: {}",
+            split.out
+        );
+        assert_eq!(split.rounds, whole.rounds, "{ranges:?}");
+        assert_eq!(split.coverage, whole.coverage, "{ranges:?}");
+        assert_eq!(split.json, whole.json, "{ranges:?}");
+        assert_eq!(split.text(), whole.text(), "{ranges:?}");
+    }
+    // The object reads `words[2]` where the source reads `words[1]`.
+    let reads_word_2 = READS_WORD_1.replace("words[1]", "words[2]");
+    let (other, there) = build_object(&dir, &reads_word_2).expect("the compiler built the first");
+    assert_eq!(there, at);
+    let more: &[&[&str]] = &[
+        &[],
+        WHOLE,
+        &["--unknown", "0x8100-0x810a", "--unknown", "0x810a-0x8110"],
+        &["--unknown", "0x8108-0x810c"],
+    ];
+    for ranges in more.iter().chain(SAME_BYTES) {
+        let r = run(&other, READS_WORD_1, ranges);
+        assert_eq!((r.code, r.status.as_str()), (1, "mismatch"), "{ranges:?}: {}", r.out);
+        assert_eq!(placements(&r), ["mismatch", "mismatch"], "{ranges:?}: {:?}", r.rounds);
+        assert_eq!(r.proved, 0, "{ranges:?}: {}", r.coverage);
+        assert!(r.ranges.iter().all(|x| x.2 != "proved"), "{ranges:?}: {}", r.coverage);
+    }
+    // It is the object of the source that reads `words[2]`, with the word that is read
+    // across the other boundary.
+    let whole = run(&other, &reads_word_2, WHOLE);
+    assert_eq!(
+        (whole.code, placements(&whole)),
+        (0, ["proved", "proved"]),
+        "{}",
+        whole.out
+    );
+    let split = run(
+        &other,
+        &reads_word_2,
+        &["--unknown", "0x8100-0x810a", "--unknown", "0x810a-0x8110"],
+    );
+    assert_eq!((split.code, &split.rounds), (0, &whole.rounds), "{}", split.out);
+    assert_eq!((&split.json, split.text()), (&whole.json, whole.text()));
+}
+
+/// In both placements the bytes the ranges name are unknown, also in a piece that several
+/// ranges made, and the bytes beside them are what the object holds.  The object returns
+/// the constant that it has in `words[1]`, in the section of its code: that is the source's
+/// function for this object.  It is not once the word may change, in whole or in part,
+/// under one range or under two that meet in it, and each placement says so; ranges on
+/// both sides of the word, each made of two, leave the word what it is.
+#[test]
+fn unknown_bytes_of_a_relocatable_object_are_unknown_in_both_placements() {
+    let dir = dir("object-constant");
+    let constant = "unsigned sample(void)\n{\n    return 0x22222222;\n}\n";
+    let Some((object, at)) = build_object(&dir, constant) else {
+        return;
+    };
+    let run = |ranges: &[&str]| check_object(&dir, &object, at, READS_WORD_1, ranges);
+    let known: [&[&str]; 3] = [
+        &[],
+        &["--unknown", "0x8100-0x8104", "--unknown", "0x8108-0x8110"],
+        &[
+            "--unknown",
+            "0x8100-0x8102",
+            "--unknown",
+            "0x8102-0x8104",
+            "--unknown",
+            "0x810c-0x8110",
+            "--unknown",
+            "0x8108-0x810c",
+        ],
+    ];
+    for ranges in known {
+        let r = run(ranges);
+        assert_eq!((r.code, r.status.as_str()), (0, "proved"), "{ranges:?}: {}", r.out);
+        assert_eq!(placements(&r), ["proved", "proved"], "{ranges:?}: {:?}", r.rounds);
+    }
+    let unknown: &[&[&str]] = &[
+        WHOLE,
+        &["--unknown", "0x8104-0x8108"],
+        &["--unknown", "0x8104-0x8106"],
+        &["--unknown", "0x8107-0x8108"],
+        &["--unknown", "0x8104-0x8106", "--unknown", "0x8106-0x8108"],
+        &["--unknown", "0x8100-0x8105", "--unknown", "0x8107-0x8110"],
+    ];
+    for ranges in unknown.iter().chain(SAME_BYTES) {
+        let r = run(ranges);
+        assert_eq!((r.code, r.status.as_str()), (1, "mismatch"), "{ranges:?}: {}", r.out);
+        assert_eq!(placements(&r), ["mismatch", "mismatch"], "{ranges:?}: {:?}", r.rounds);
+        assert_eq!(r.proved, 0, "{ranges:?}: {}", r.coverage);
+    }
 }
 
 /// The report of a relocatable object is made of those of its two placements, byte by
