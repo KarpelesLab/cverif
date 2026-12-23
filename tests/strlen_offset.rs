@@ -15,7 +15,8 @@
 //! source's (`docs/limits.md`), so only the wrong ones are asserted here.
 //!
 //! `strnlen` is computed the same way, the least of the length and its bound: `nlen.c` and
-//! `nlen.S`.
+//! `nlen.S`.  A string built in a local array of which the rest is never stored, and handed
+//! to a callee after its length is taken: `local.c` and `local.S`.
 //!
 //! Needs `arm-none-eabi-gcc` (and uses clang when it can target ARMv7-M); skipped without.
 
@@ -725,4 +726,153 @@ fn bounded_length_is_the_librarys() {
     );
     not_proved(&r, N_FOLDED, "freestanding BAD=1");
     not_proved(&r, &["n_open", "n_maybe", "n_cmp"], "freestanding BAD=1");
+}
+
+// ----- a local array of which the bytes after the string are never stored -----------------
+
+/// The functions of `local.c` whose code in `local.S` makes no call of `strlen`.
+const L_FOLDED: &[&str] = &["l_len", "l_pass", "l_two", "l_later"];
+
+fn check_local(image: &Image, given: &Given) -> Report {
+    check(image, &[corpus("local.c")], given)
+}
+
+/// The string is built in the first bytes of a local array, its length taken, and the array
+/// handed to a callee: the bytes after the terminator are indeterminate, before the call of
+/// `strlen` and after it, whether the code makes that call or not, and the callee is given
+/// the same on both sides.  The compilers' code and the fixture's are proved; so is code
+/// that stores into those bytes before the first callee is given the array.
+#[test]
+fn local_array_lengths_are_proved() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("local");
+    let src = corpus("local.c");
+    for (cc, target) in [(GCC, GCC_M4), ("clang", CLANG_M3)] {
+        for opt in ["-O2", "-O3", "-Os"] {
+            let name = format!("{cc}{opt}.o");
+            let Some(obj) = compile(&dir, &name, cc, target, &["-std=gnu11", opt], &src) else {
+                continue;
+            };
+            let r = check_local(&linked(&dir, cc, target, &obj), &Given::default());
+            assert!(!r.funcs.is_empty());
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{cc} {opt}: {}\n{}", f.name, describe(&r));
+            }
+        }
+    }
+    for defs in [&[][..], &["-DSTRAY=1"]] {
+        let obj = assembled(&dir, &format!("local{}.o", defs.concat()), "local.S", defs);
+        let r = check_local(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{defs:?}: {}\n{}", f.name, describe(&r));
+        }
+        for name in L_FOLDED {
+            assert!(
+                func(&r, name).modulo.iter().all(|m| m.0 != "strlen"),
+                "{defs:?}: {name}\n{}",
+                describe(&r)
+            );
+        }
+        assert!(rests(&r, "l_kept", "strlen", "PROVED"), "{defs:?}\n{}", describe(&r));
+        // Not linked: nothing is a difference (what calls a function the object only names
+        // is not proved where the source's `strlen` had to be read as the library's).
+        let r = check_local(&load(&obj), &Given::default());
+        assert!(!r.has_mismatch(), "{defs:?} unlinked\n{}", describe(&r));
+        proved(&r, &["l_cmp", "l_kept"], "unlinked");
+    }
+}
+
+/// Every byte the source stored is what the callee must be given: a digit one too many, a
+/// terminator that is not stored, a byte stored after the length is taken that the code
+/// leaves out or stores elsewhere, and a store between two callees, of which the first may
+/// have left there what the second reads, are differences.  So is a length one too many
+/// passed or returned.  And the code is not the code of a source that stores one more byte,
+/// or another value.
+#[test]
+fn local_array_bytes_are_compared() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("local_bytes");
+    for (bad, wrong, right) in [
+        (
+            "1",
+            &["l_len", "l_pass", "l_two", "l_later", "l_cmp", "l_kept"][..],
+            &[][..],
+        ),
+        ("2", &["l_len", "l_pass", "l_two", "l_later"], &["l_cmp", "l_kept"]),
+    ] {
+        let obj = assembled(&dir, &format!("bad{bad}.o"), "local.S", &[&format!("-DBAD={bad}")]);
+        for link in [true, false] {
+            let image = if link {
+                linked(&dir, GCC, GCC_M4, &obj)
+            } else {
+                load(&obj)
+            };
+            let what = format!("BAD={bad} linked={link}");
+            let r = check_local(&image, &Given::default());
+            mismatch(&r, wrong, &what);
+            proved(&r, right, &what);
+        }
+    }
+    let obj = assembled(&dir, "stray2.o", "local.S", &["-DSTRAY=2"]);
+    let r = check_local(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+    mismatch(&r, &["l_two"], "STRAY=2");
+    proved(&r, &["l_len", "l_pass", "l_later", "l_cmp", "l_kept"], "STRAY=2");
+
+    let obj = assembled(&dir, "local.o", "local.S", &[]);
+    let image = linked(&dir, GCC, GCC_M4, &obj);
+    for (variant, wrong) in [("1", "l_len"), ("2", "l_later")] {
+        let defines = [("SRC", variant)];
+        let given = Given {
+            defines: &defines,
+            ..Given::default()
+        };
+        let r = check_local(&image, &given);
+        let what = format!("SRC={variant}");
+        mismatch(&r, &[wrong], &what);
+        let rest: Vec<&str> = (L_FOLDED.iter().chain(&["l_cmp", "l_kept"]))
+            .copied()
+            .filter(|n| *n != wrong)
+            .collect();
+        proved(&r, &rest, &what);
+    }
+}
+
+/// The length the code computes is that of the library's `strlen`: where the image's routine
+/// of that name is not one, the function that calls it is not proved; and in a freestanding
+/// program the code that makes no call of the function the source calls is not proved,
+/// right or wrong.
+#[test]
+fn local_array_length_is_the_librarys() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("local_library");
+    let obj = assembled(&dir, "local.o", "local.S", &[]);
+    let r = check_local(&with_mini(&dir, &obj, &["-g0", "-DMUTANT=2"]), &Given::default());
+    assert!(
+        matches!(func(&r, "strlen").status, Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+    unproved_on(&r, &["l_kept"], "strlen", "wrong routine");
+    proved(&r, L_FOLDED, "wrong routine");
+    let r = check_local(&with_mini(&dir, &obj, &["-g0"]), &Given::default());
+    proved(&r, L_FOLDED, "right routine");
+    proved(&r, &["l_cmp", "l_kept", "strlen"], "right routine");
+
+    let freestanding = Given {
+        hosted: Some(false),
+        ..Given::default()
+    };
+    let r = check_local(&linked(&dir, GCC, GCC_M4, &obj), &freestanding);
+    not_proved(&r, L_FOLDED, "freestanding");
+    proved(&r, &["l_kept"], "freestanding");
+    let bad = assembled(&dir, "bad1.o", "local.S", &["-DBAD=1"]);
+    let r = check_local(&linked(&dir, GCC, GCC_M4, &bad), &freestanding);
+    not_proved(&r, L_FOLDED, "freestanding BAD=1");
+    not_proved(&r, &["l_cmp", "l_kept"], "freestanding BAD=1");
 }

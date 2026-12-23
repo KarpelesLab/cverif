@@ -2101,6 +2101,9 @@ strlen_offset	folded_length_is_the_sources	0.3
 strlen_offset	freestanding_gives_no_length	0.4
 strlen_offset	length_after_the_stored_bytes	0.5
 strlen_offset	length_one_off_is_rejected	0.3
+strlen_offset	local_array_bytes_are_compared	0.4
+strlen_offset	local_array_length_is_the_librarys	0.4
+strlen_offset	local_array_lengths_are_proved	3.0
 strlen_offset	program_strlen_decides	0.5
 strlen_offset	source_of_another_length_is_rejected	0.3
 strlen_offset	unlinked_object	0.2
