@@ -115,6 +115,21 @@ types, calling conventions, overflow assumptions and source constructs.
   a pointer is compared, with null or with the pointer it was formed from; an
   integer sum (`(uintptr_t)p + 36`) is not pointer arithmetic and is not
   covered.
+- **Addresses the image does not give.** The address of an object or function
+  that has no place in the image (a string literal or a constant the compiler
+  folded away, an object defined elsewhere) is known not to be null, and so is
+  the address of each of its bytes; see
+  [String literals](how-it-works.md#string-literals). Nothing else is known of
+  it: a pointer one past the end of such a string literal, or moved by an
+  amount that may take it out of the literal (`"abc" + n`), keeps its test for
+  null, which a compiler deletes, and the function is then a `MISMATCH`; and
+  a difference in a function that names an object or function the image does
+  not hold is reported `UNSUPPORTED` (`uses g, which could not be located in
+  the binary`). The address of a weak symbol may be null and keeps its test.
+  In an object file, though, an undefined weak symbol is given a place like
+  any other undefined symbol, so the code is verified for the symbol being
+  defined only; in a linked image that leaves it undefined, a function that
+  tests its address is `UNSUPPORTED` (the symbol could not be located).
 - **Loops made library calls.** Only the `strlen` and `memset` loop shapes of
   [Loops the compiler makes library calls of](how-it-works.md#loops-the-compiler-makes-library-calls-of)
   are matched with a call the binary makes; a copy loop made `memcpy` or `memmove`, a loop

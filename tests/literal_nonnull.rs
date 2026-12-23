@@ -1,0 +1,319 @@
+//! The address of an object or of a function is not a null pointer (C11 6.3.2.3p3), also
+//! where the image has no copy of the object: a string literal whose only use was a test
+//! the compiler deleted (issue #238), a constant folded into the code, an object defined
+//! elsewhere.  The source then has a symbol of its own for the address, and a test of it
+//! for null is decided as C decides it.  A weak symbol's address may be null, and nothing
+//! is said of a pointer that left the object.  Each case comes with a wrong binary that
+//! must still be rejected.
+//!
+//! Needs `arm-none-eabi-gcc` (and uses clang when it can target ARMv7-M); skipped without.
+
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
+#[path = "support/toolchain.rs"]
+mod toolchain;
+
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+struct Cc {
+    name: &'static str,
+    flags: &'static [&'static str],
+    /// The optimisation levels the tests build at, each with the options it needs.
+    levels: &'static [&'static [&'static str]],
+}
+
+/// (A core that divides: the reproducer's `v % 10` is then no call of a libgcc routine,
+/// whose verification would take most of the time.  `-fno-optimize-strlen`: at `-O2` GCC
+/// works out the `strlen` of the bytes `fmt` has just stored, which is another matter than
+/// the one tested here.)
+const GCC: Cc = Cc {
+    name: "arm-none-eabi-gcc",
+    flags: &["-mthumb", "-mcpu=cortex-m3"],
+    levels: &[&["-Os"], &["-O2", "-fno-optimize-strlen"], &["-O1"], &["-O0"]],
+};
+const CLANG: Cc = Cc {
+    name: "clang",
+    flags: &["--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb"],
+    levels: &[&["-Os"], &["-O2"], &["-O0"]],
+};
+
+fn have(cc: &Cc) -> bool {
+    toolchain::available(cc.name, cc.flags, cc.name)
+}
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/literal_nonnull")
+        .join(name)
+}
+
+/// A file name of its own, so that tests running at the same time share nothing.
+fn scratch(ext: &str) -> PathBuf {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("literal_nonnull");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(format!(
+        "{}-{}.{ext}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn compile(cc: &Cc, src: &Path, flags: &[&str]) -> PathBuf {
+    let obj = scratch("o");
+    let out = cc_cache::output(
+        Command::new(cc.name)
+            .args(cc.flags)
+            .args(["-std=gnu11", "-w", "-c"])
+            .args(flags)
+            .arg(src)
+            .arg("-o")
+            .arg(&obj),
+    )
+    .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    obj
+}
+
+/// The object file of `src`, with the library routines it calls (`support/minilib.rs`).
+fn build(cc: &Cc, src: &Path, flags: &[&str]) -> Image {
+    let obj = compile(cc, src, flags);
+    let image = Image::from_elf(&minilib::read(&obj)).expect("load ELF");
+    let _ = std::fs::remove_file(&obj);
+    image
+}
+
+/// Verify `image` against `src` read with the macros `defines`.
+fn check(image: &Image, src: &Path, defines: &[&str]) -> Report {
+    let srcs = [src.to_path_buf()];
+    let mut copts = cverif::c::Options::for_image(image);
+    for d in defines {
+        copts.defines.push((d.to_string(), "1".into()));
+    }
+    let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+    let opts = {
+        let mut built = Options::default();
+        built.work_limit = 30_000;
+        built.jobs = 2;
+        built
+    };
+    // (The results of the library routines linked in, see `support/minilib.rs`, are what
+    // the results that rest on them name, in `modulo`.)
+    let mut r = verify(&prog, image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
+}
+
+fn describe(r: &Report) -> String {
+    (r.funcs.iter())
+        .map(|f| format!("  {:?} {}: {}\n", f.status, f.name, f.status.detail()))
+        .collect()
+}
+
+fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
+    &r.funcs
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("no {name}"))
+        .status
+}
+
+/// Every function of `file` is proved for every compiler and level, and each mutant (the
+/// binary built with `-DMUTANT=n`, the source read without) is a mismatch of `victim` alone.
+///
+/// `unlocated`: the functions that name an object or function defined elsewhere, of which
+/// the object file says nothing where the compiler deleted the function's only use of it,
+/// or a static the compiler removed.  A difference in such a function is reported as one
+/// that cannot be judged (`uses `g`, which could not be located in the binary`), as every
+/// difference that involves such an object is.
+fn all_proved_and_mutants_rejected(file: &str, mutants: &[(u32, &str)], unlocated: &[&str]) {
+    let src = corpus(file);
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        for &flags in cc.levels {
+            let r = check(&build(cc, &src, flags), &src, &[]);
+            assert!(!r.funcs.is_empty());
+            for f in &r.funcs {
+                assert_eq!(
+                    f.status,
+                    Status::Proved,
+                    "{} {flags:?}: {}\n{}",
+                    cc.name,
+                    f.name,
+                    describe(&r)
+                );
+            }
+            for &(n, victim) in mutants {
+                let d = format!("-DMUTANT={n}");
+                let r = check(&build(cc, &src, &[flags, &[&d]].concat()), &src, &[]);
+                let rejected = match status(&r, victim) {
+                    Status::Mismatch(_) => true,
+                    Status::Unsupported(why) => {
+                        unlocated.contains(&victim) && why.contains("which could not be located in the binary")
+                    }
+                    _ => false,
+                };
+                assert!(rejected, "{} {flags:?} mutant {n}: {victim}\n{}", cc.name, describe(&r));
+                for f in r.funcs.iter().filter(|f| f.name != victim) {
+                    assert_eq!(
+                        f.status,
+                        Status::Proved,
+                        "{} {flags:?} mutant {n}: {}\n{}",
+                        cc.name,
+                        f.name,
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Issue #238: `to_str` returns `"Buffer too small"` or a null pointer, and `fmt`, which has
+/// it inline, returns 0 where the result is not null.  The compiler knows which it is on
+/// each path and keeps neither the test nor the literal; the source's path where the
+/// literal's address would be null (`"Buffer too small" == 0`) was left open, and went on to
+/// `strlen` where the binary returns 0.  A binary that returns another value where the
+/// literal is returned (mutants 1, 3) or where the null pointer is (2, 4) is still a
+/// mismatch: both of the caller's paths are compared.  The same where the result is kept
+/// in a variable and tested later, as a choice between the two (5, 6).
+#[test]
+fn a_literal_or_null_tested_by_the_caller() {
+    all_proved_and_mutants_rejected(
+        "fmt.c",
+        &[
+            (1, "fmt"),
+            (2, "fmt"),
+            (3, "fmt_plain"),
+            (4, "fmt_plain"),
+            (5, "kept"),
+            (6, "chosen"),
+        ],
+        &[],
+    );
+}
+
+/// The same of every kind of object and of functions: a string literal (tested with `!`,
+/// `==`, `!=`, `?:`, converted to `_Bool` or to an integer; a byte inside it), an object
+/// defined elsewhere, a member, an array that decays, an element, a function, a constant
+/// the compiler folded away, a static nothing reads, a local, a compound literal.  Mutant
+/// `n` makes function `n` behave as if the address had been null.
+#[test]
+fn the_address_of_an_object_or_function_is_not_null() {
+    const FUNCS: &[&str] = &[
+        "lit_not",
+        "lit_eq",
+        "lit_eq_reversed",
+        "lit_ne",
+        "lit_choice",
+        "lit_bool",
+        "lit_value",
+        "lit_integer",
+        "lit_second",
+        "lit_terminator",
+        "global",
+        "member",
+        "member_element",
+        "decays",
+        "element",
+        "function",
+        "function_not",
+        "constant",
+        "constant_element",
+        "unread_static",
+        "local",
+        "compound",
+    ];
+    let mutants: Vec<(u32, &str)> = (FUNCS.iter().enumerate()).map(|(i, f)| (i as u32 + 1, *f)).collect();
+    let unlocated = [
+        "global",
+        "member",
+        "member_element",
+        "decays",
+        "element",
+        "function",
+        "function_not",
+        "unread_static",
+    ];
+    all_proved_and_mutants_rejected("addresses.c", &mutants, &unlocated);
+}
+
+/// The address of a weak symbol is null where the link leaves the symbol undefined, so its
+/// test stays: against a binary built from ordinary declarations (`-DSTRONG`), where the
+/// compiler deleted the test, the source with the weak declarations (the attribute in each
+/// place and spelling, on a later declaration, `weakref`, `#pragma weak`, an asm label) is
+/// not proved, since it returns 77 where the symbol is undefined.  Read with the same
+/// ordinary declarations, it is.
+#[test]
+fn the_address_of_a_weak_symbol_may_be_null() {
+    let src = corpus("weak.c");
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        for &flags in cc.levels.iter().filter(|l| l[0] != "-O0") {
+            let image = build(cc, &src, &[flags, &["-DSTRONG"]].concat());
+            let r = check(&image, &src, &["STRONG"]);
+            assert_eq!(r.funcs.len(), 15);
+            for f in &r.funcs {
+                assert_eq!(
+                    f.status,
+                    Status::Proved,
+                    "{} {flags:?}: {}\n{}",
+                    cc.name,
+                    f.name,
+                    describe(&r)
+                );
+            }
+            let r = check(&image, &src, &[]);
+            assert_eq!(r.funcs.len(), 15);
+            for f in &r.funcs {
+                assert!(
+                    !matches!(f.status, Status::Proved | Status::Bounded(_)),
+                    "{} {flags:?}: {}\n{}",
+                    cc.name,
+                    f.name,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
+/// Only the bytes of an object have addresses C says are not null: a pointer one past the
+/// end of a literal points to no object, and arithmetic that leaves the literal is
+/// undefined.  Nothing is said of such a pointer, and its test stays open, so the function
+/// is not proved against a binary whose compiler deleted the test.
+#[test]
+fn nothing_is_said_outside_the_object() {
+    let src = corpus("outside.c");
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        for &flags in cc.levels.iter().filter(|l| l[0] != "-O0") {
+            let r = check(&build(cc, &src, flags), &src, &[]);
+            assert_eq!(r.funcs.len(), 3);
+            for f in &r.funcs {
+                assert!(
+                    !matches!(f.status, Status::Proved | Status::Bounded(_)),
+                    "{} {flags:?}: {}\n{}",
+                    cc.name,
+                    f.name,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}

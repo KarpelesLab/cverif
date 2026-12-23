@@ -435,6 +435,11 @@ pub struct Ctx {
     /// private object that stands for it (see `CExec::str_addr`): what never-written memory
     /// of that object holds (see `literal_initial`).
     pub(crate) literals: FxHashMap<T, Vec<u8>>,
+    /// The objects and functions of the program that the image gives no address, by the
+    /// symbol their address is to the source (see `CExec::note_placeless`): the size of
+    /// each in bytes, 1 for a function and for an object whose size is not known.  The
+    /// address of every byte of one is not null (`CExec::not_null`).
+    pub(crate) placeless: FxHashMap<T, u32>,
     /// Assumption `no-snan`: floating-point values that enter from outside are not signalling
     /// NaNs (a precondition recorded with the undefined-behaviour conditions).
     pub no_snan: bool,
@@ -803,6 +808,7 @@ impl Ctx {
             lazy_bits: TermBits::default(),
             lazy_plain: TermBits::default(),
             literals: FxHashMap::default(),
+            placeless: FxHashMap::default(),
             no_snan: false,
             snan_assumed: false,
             model: HashSet::new(),

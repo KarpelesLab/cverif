@@ -1159,6 +1159,7 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         prog.files = pre.files.iter().map(|f| f.display().to_string()).collect();
         let decls = parse::parse_unit_decls(&mut prog, &mut externs, pre.toks.to_vec(), None)
             .map_err(|e| vec![(Some(0), fmt_err(&pre.files, &e))])?;
+        prog.weak_syms.extend(pre.weak_names.iter().map(|n| n.as_str().into()));
         let mut facts = pre.facts.clone();
         facts.compiler_assumed |= std::mem::take(&mut prog.enum_rule_used) && assumed;
         prog.units.push(name.to_string());
@@ -1624,6 +1625,7 @@ fn with_readings(
         p.pack_struct = pre.pack_struct;
         let d = parse::parse_unit_decls(&mut p, &mut externs, pre.toks.to_vec(), pre.auto_fill)
             .map_err(|e| fmt_err(&pre.files, &e))?;
+        p.weak_syms.extend(pre.weak_names.iter().map(|n| n.as_str().into()));
         Ok((d, p))
     };
     type Names = Vec<std::sync::Arc<str>>;
@@ -1923,6 +1925,8 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
                 kept_decls(d, pool)
             });
         }
+        // (What a `#pragma weak` of the unit names: see `Program::weak_syms`.)
+        prog.weak_syms.extend(pre.weak_names.iter().map(|n| n.as_str().into()));
         // Everything created while parsing this file belongs to its translation unit.
         let unit = prog.units.len() as u16;
         prog.units.push(path.display().to_string());

@@ -1100,6 +1100,27 @@ found in the image at all, are one object (as GCC folds `"ab" == "ab"` to 1):
 a binary that keeps two of them apart and compares their addresses is a
 `MISMATCH`, never proved both ways.
 
+A literal the image holds no copy of is an object of the source's own, at an
+address the source gives no value. That address is still not a null pointer:
+a null pointer compares unequal to a pointer to any object or function (C11
+6.3.2.3p3). So a function that returns a literal or `NULL`, inline in a
+caller that tests its result, takes the literal's side of the test only, as the
+compiler has it (which deletes the test, and the literal with it when nothing
+else uses it, #238). The same holds for every object and function whose address
+the source forms and the image does not give: a constant folded into the code, a
+`static` nothing reads, an object or a function defined elsewhere that the
+image does not hold. It holds for the address of each byte of the object
+(`"abc" + 1`, `&s.member`); of a pointer one past its end or outside it, which
+points to no object, it says nothing (what pointer arithmetic is taken to give
+is in [limits.md](limits.md)). And it does not hold for a symbol that some
+declaration makes weak (`__attribute__((weak))`, `weakref`, a `#pragma weak`
+of the name; a symbol declared with an asm label counts as one, since the pragma
+may name either of its names): the link may leave it undefined, at address
+zero, so `if (&x)` and `if (f)` stay tests, in the source as in the compilers'
+code. This says what the source means and nothing about the image: an object
+the image has a place for has that address in the source too, and what the
+machine code compares is computed from its own bytes.
+
 ### Stack protector
 
 Code built with `-fstack-protector`, `-strong`, `-explicit` or `-all` (GCC or clang)

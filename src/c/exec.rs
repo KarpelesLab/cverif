@@ -8864,6 +8864,15 @@ impl<'a> CExec<'a> {
     // ----- addresses --------------------------------------------------------
 
     fn global_addr(&mut self, ctx: &mut Ctx, g: u32) -> T {
+        let a = self.global_place(ctx, g);
+        if self.env.global_addr[g as usize].is_none() {
+            let gl = &self.prog().globals[g as usize];
+            self.note_placeless(ctx, a, &gl.name, self.prog().size_of(gl.ty));
+        }
+        a
+    }
+
+    fn global_place(&mut self, ctx: &mut Ctx, g: u32) -> T {
         match self.env.global_addr[g as usize] {
             Some(a) => ctx.tm.konst(32, a as u64),
             None => {
@@ -8919,7 +8928,88 @@ impl<'a> CExec<'a> {
     fn func_addr(&mut self, ctx: &mut Ctx, f: u32) -> T {
         match self.env.func_addr[f as usize].or_else(|| self.env.ghost_funcs.get(&f).copied()) {
             Some(a) => ctx.tm.konst(32, (a | 1) as u64),
-            None => ctx.named_sym(&format!("&{}#f{f}", self.prog().funcs[f as usize].name), 32),
+            None => {
+                let name = &self.prog().funcs[f as usize].name;
+                let a = ctx.named_sym(&format!("&{name}#f{f}"), 32);
+                self.note_placeless(ctx, a, name, None);
+                a
+            }
+        }
+    }
+
+    /// The source formed the address `a` of an object (of `size` bytes, where that is known)
+    /// or of a function, whose symbol is `sym` and which the image gives no address: `a` is
+    /// a symbol of the source's own.  Remember what it stands for (`Ctx::placeless`): the
+    /// address of an object or function is not a null pointer (see `not_null`).
+    ///
+    /// Not for a symbol that may be weak (`Program::may_be_weak`): one that the link leaves
+    /// undefined has the address zero, and compilers keep the test of it.
+    fn note_placeless(&self, ctx: &mut Ctx, a: T, sym: &str, size: Option<u32>) {
+        if !self.prog().may_be_weak(sym) {
+            ctx.placeless.entry(a).or_insert(size.unwrap_or(1).max(1));
+        }
+    }
+
+    /// Is `v` the address of a byte of an object, or of a function, that the image gives no
+    /// address (`Ctx::placeless`): the symbol that stands for it, plus a constant offset
+    /// inside the object?  (One past its end is not: see `not_null`.)
+    fn in_placeless(&self, ctx: &Ctx, v: T) -> bool {
+        if ctx.placeless.is_empty() {
+            return false;
+        }
+        let (terms, off) = ctx.tm.linear(v);
+        matches!(terms[..], [(base, 1)] if ctx.placeless.get(&base).is_some_and(|&size| off < size as u64))
+    }
+
+    /// `v` is tested for null or compared: of every object and function without an address
+    /// in the image whose address it is computed from (`Ctx::placeless`), say that no byte
+    /// of it is at address zero.
+    ///
+    /// In C the address of an object or function is never a null pointer: a null pointer
+    /// compares unequal to a pointer to any object or function (C11 6.3.2.3p3), and `&x`,
+    /// an array or function designator and a string literal yield pointers to the object or
+    /// function they designate (6.5.3.2p3, 6.3.2.1p3-4, 6.4.5p6).  Every byte of an object
+    /// is an object a pointer may point to (6.3.2.3p7), so for an object of `size` bytes at
+    /// `base`, `base + d` is not zero for any `d` below `size`: `1 <= base <= 2^32 - size`.
+    /// GCC and clang rely on it and delete `if ("text" == NULL)`, with the literal itself
+    /// when nothing else uses it (issue #238).  Nothing is said of one past the end (which
+    /// points to no object), of an offset outside the object, or of a symbol that may be
+    /// weak (`note_placeless`).
+    ///
+    /// The fact is one about the source's own symbol: an object the image has a place for
+    /// has that address in the source too, and what the machine code compares is computed
+    /// from its own bytes either way.  It is recorded with the conditions for defined
+    /// behaviour, where a comparison needs it (as `forward_compared` does), and holds
+    /// whatever the form of `v` (a choice between an address and a null pointer that a
+    /// merged region left, an address converted to an integer).
+    fn not_null(&mut self, ctx: &mut Ctx, v: T) {
+        if ctx.placeless.is_empty() {
+            return;
+        }
+        let mut seen = crate::fxhash::FxHashSet::default();
+        let mut stack = vec![v];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 4096 {
+                continue;
+            }
+            if let Some(&size) = ctx.placeless.get(&x) {
+                let ok = if size == 1 {
+                    ctx.tm.nonzero(x)
+                } else {
+                    let first = ctx.tm.add_const(x, u32::MAX as u64);
+                    let last = ctx.tm.konst(32, (u32::MAX - size) as u64);
+                    ctx.tm.ule(first, last)
+                };
+                if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                    ctx.ub.push(ok);
+                }
+                continue;
+            }
+            // (What is loaded from memory is its contents, not the address it was read at.)
+            let n = ctx.tm.node(x);
+            if !matches!(n, crate::term::Node::Load(..)) {
+                crate::bv::Prover::push_children(n, &mut stack);
+            }
         }
     }
 
@@ -8941,6 +9031,7 @@ impl<'a> CExec<'a> {
         // read only where something reads them.
         let bytes = &self.prog().strings[s as usize];
         ctx.literals.entry(base).or_insert_with(|| bytes.to_vec());
+        ctx.placeless.entry(base).or_insert((bytes.len() as u32).max(1));
         base
     }
 
@@ -9688,7 +9779,12 @@ impl<'a> CExec<'a> {
                     return self.float_cast(ctx, e, x, v);
                 }
                 if e.ty == BOOL {
-                    let nz = ctx.tm.nonzero(v);
+                    let nz = if self.in_placeless(ctx, v) {
+                        ctx.tm.tru()
+                    } else {
+                        self.not_null(ctx, v);
+                        ctx.tm.nonzero(v)
+                    };
                     return Ok(ctx.tm.zext(nz, 8));
                 }
                 Ok(ctx.tm.resize(v, w, p.is_signed(x.ty)))
@@ -9758,6 +9854,17 @@ impl<'a> CExec<'a> {
                 if matches!(op, BinOp::Eq | BinOp::Ne) && p.is_ptr(a.ty) {
                     self.distinct_objects(ctx, va, vb)?;
                     self.distinct_objects(ctx, vb, va)?;
+                }
+                if matches!(op, BinOp::Eq | BinOp::Ne) && !ctx.placeless.is_empty() {
+                    // The address of an object or function the image gives no address is
+                    // not null (`not_null`).
+                    for (x, y) in [(va, vb), (vb, va)] {
+                        if ctx.tm.as_const(y) == Some(0) && self.in_placeless(ctx, x) {
+                            return Ok(ctx.tm.konst(32, matches!(op, BinOp::Ne) as u64));
+                        }
+                    }
+                    self.not_null(ctx, va);
+                    self.not_null(ctx, vb);
                 }
                 if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le) && p.is_ptr(a.ty) && p.is_ptr(b.ty) {
                     self.forward_compared(ctx, va, vb);
@@ -10399,6 +10506,11 @@ impl<'a> CExec<'a> {
             {
                 return ctx.tm.tru();
             }
+            // So is that of an object or function the image gives no address (`not_null`).
+            if self.in_placeless(ctx, v) {
+                return ctx.tm.tru();
+            }
+            self.not_null(ctx, v);
             if self.prog().is_ptr(ty) {
                 let zero = ctx.tm.konst(32, 0);
                 self.forward_compared(ctx, v, zero);

@@ -138,6 +138,9 @@ pub struct Parser<'a> {
     gnu_inline_seen: bool,
     /// `__attribute__((weak))` seen in the current external declaration.
     weak_seen: bool,
+    /// `weak` or `weakref` seen in the current external declaration: what is declared may be
+    /// left undefined, its address null (see `Program::weak_syms`).
+    weak_sym_seen: bool,
     /// Reads of `const` objects with a constant initializer fold to their value (see
     /// `fold_const_object`): set while the initializer of a static object is evaluated.
     init_fold: bool,
@@ -801,6 +804,7 @@ pub(crate) fn parse_unit_decls(
         in_fields: 0,
         gnu_inline_seen: false,
         weak_seen: false,
+        weak_sym_seen: false,
         init_fold: false,
         file_literals: HashMap::new(),
         literal_count: 0,
@@ -1415,7 +1419,10 @@ impl<'a> Parser<'a> {
             }
             "noreturn" => self.noreturn_seen = true,
             "gnu_inline" => self.gnu_inline_seen = true,
-            "weak" => self.weak_seen = true,
+            "weak" => {
+                self.weak_seen = true;
+                self.weak_sym_seen = true;
+            }
             "naked" => self.naked_seen = true,
             "returns_twice" => self.returns_twice_seen = true,
             "no_stack_protector" => self.no_ssp_seen = true,
@@ -1426,7 +1433,11 @@ impl<'a> Parser<'a> {
             "cverif_constant_time" => self.ct_seen = true,
             // Another name of a definition: a function's is modelled (see `CExec::alias_of`),
             // an object's is refused where the declaration is read (`alias_seen`).
-            "alias" | "weakref" => self.alias_seen = true,
+            "alias" => self.alias_seen = true,
+            "weakref" => {
+                self.alias_seen = true;
+                self.weak_sym_seen = true;
+            }
             // The function may be entered from code the source does not show (assembly that
             // names it, the startup code, the vector table, the non-secure state): its
             // callers are not only those of the source (see `Program::entered_elsewhere`).
@@ -2888,6 +2899,7 @@ impl<'a> Parser<'a> {
         self.noreturn_seen = false;
         self.gnu_inline_seen = false;
         self.weak_seen = false;
+        self.weak_sym_seen = false;
         self.naked_seen = false;
         self.returns_twice_seen = false;
         self.no_ssp_seen = false;
@@ -3014,6 +3026,7 @@ impl<'a> Parser<'a> {
                 if self.weak_seen {
                     self.weak_decl.insert(id);
                 }
+                self.note_weak(&name, label.is_some());
                 if self.ct_seen {
                     self.prog.constant_time.insert(name.clone());
                 }
@@ -3368,6 +3381,15 @@ impl<'a> Parser<'a> {
         id
     }
 
+    /// The declaration being read of the object or function `sym` (its symbol; `labelled`:
+    /// named by an asm label) is one that leaves its address possibly null: see
+    /// `Program::weak_syms`.
+    fn note_weak(&mut self, sym: &Rc<str>, labelled: bool) {
+        if self.weak_sym_seen || labelled {
+            self.prog.weak_syms.insert(sym.clone());
+        }
+    }
+
     /// An array expression decays to the address of its first element,
     /// even when another unit declares the symbol as a pointer (#231).
     /// Leave compatible arrays to the normal completion rules, including
@@ -3420,6 +3442,8 @@ impl<'a> Parser<'a> {
         if self.pinned_seen || label.is_some() {
             self.prog.pinned.insert(id);
         }
+        let sym = self.prog.globals[id as usize].name.clone();
+        self.note_weak(&sym, label.is_some());
         self.object_view(id, d.ty);
         if !self.prog.globals[id as usize].is_static {
             let sym = self.prog.globals[id as usize].name.clone();
@@ -4693,12 +4717,16 @@ impl<'a> Parser<'a> {
             } else if let Type::Func(ft) = self.prog.ty(d.ty).clone() {
                 let id = self.declare_func(&name, None, ft, &spec, d.loc);
                 self.declared_under_pragma(id);
+                let sym = self.prog.funcs[id as usize].name.clone();
+                self.note_weak(&sym, false);
                 self.declare(name, Sym::Func(id));
             } else if spec.is_extern {
                 let gid = match self.scopes[0].get(&name).or_else(|| self.externs.get(&name)) {
                     Some(Sym::Global(g)) => {
                         let g = *g;
                         self.object_view(g, d.ty);
+                        let sym = self.prog.globals[g as usize].name.clone();
+                        self.note_weak(&sym, false);
                         g
                     }
                     _ => {

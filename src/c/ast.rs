@@ -1076,6 +1076,14 @@ pub struct Program {
     /// Objects declared with an attribute that lets the linker or code the unit does not show
     /// see them (`used`, `section`, `retain`, `alias`, ...) or with an asm label, by global id.
     pub(crate) pinned: std::collections::HashSet<u32>,
+    /// The symbols of the objects and functions whose address may be a null pointer: those a
+    /// declaration of some unit makes weak (`__attribute__((weak))`, `weakref`, a
+    /// `#pragma weak` of the name), which the link may leave undefined, at address zero (GCC
+    /// and clang keep `if (&x)` and `if (f)` for them).  Those declared with an asm label
+    /// count too: a `#pragma weak` names the symbol for GCC and the identifier for clang,
+    /// and only the symbol is kept.  The address of any other object or function is not
+    /// null (C11 6.3.2.3p3), wherever the definition is.  See `Program::may_be_weak`.
+    pub(crate) weak_syms: std::collections::HashSet<Rc<str>>,
     /// The strings in attributes of the program (`alias("x")`, `section(".s")`...): an object
     /// of one of these names may be referred to by them.
     pub(crate) attr_names: std::collections::HashSet<Rc<str>>,
@@ -1521,6 +1529,12 @@ impl Program {
             .or_else(|| self.unqualified.get(&t))
             .copied()
             .unwrap_or(t)
+    }
+
+    /// May the address of the object or function whose symbol is `sym` be a null pointer:
+    /// is it weak for some declaration (see `weak_syms`)?
+    pub(crate) fn may_be_weak(&self, sym: &str) -> bool {
+        self.weak_syms.contains(sym)
     }
 
     /// The type a declaration with the attribute `may_alias` gives, for the type `t` it
