@@ -107,7 +107,22 @@ verification of a function starts, `{"event":"done","name":...,"address":...,"st
 every function is done. With `--timeout` and constant-time marks, a function checked
 only as a callee given secrets gets its two lines once that check is settled. A run that is stopped (killed for its memory, interrupted) leaves
 the results it reached, and the functions with a `start` and no `done` are those that were
-running. (A run whose own allocation fails does not stop there: it gives one function up,
+running.
+
+The `start` and `done` lines of a function end with one more field,
+`"worker":"cverif-worker-N"`, when a worker thread verifies it: the name of that thread,
+which is the name a failure on it is reported under (`thread 'cverif-worker-8' has
+overflowed its stack`). The function that thread was verifying is the one whose `start`
+line names it and has no `done` line (a worker verifies one function at a time, and both
+lines of a function name the same worker); it can be tried again alone with `--only`.
+The field is left out where no worker verifies the function: for a result taken from the
+cache (`"cached":true`), and for the two lines of a function settled as a callee given
+secrets, which are written once that check is over. A worker whose last `start` line has
+its `done` line was not verifying a function of the log (it was between two of them, or
+making such a check). Threads of other names verify nothing the log has lines for (see
+[usage.md](usage.md#speed-and-limits)).
+
+(A run whose own allocation fails does not stop there: it gives one function up,
 `BOUNDED` with `out of memory`, and writes its report. If it cannot go on all the same,
 it names the functions it was verifying on the standard error before it ends.) The lines come in the order the functions start and end, which depends on the
 threads; a run that verifies more than once (a relocatable object, in its two placements;

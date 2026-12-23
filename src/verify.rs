@@ -18720,6 +18720,16 @@ fn several_addresses(prog: &Program, image: &Image, env: &mut CEnv, uncertain: &
 const MAIN_STACK: usize = 64 << 20;
 const WORKER_STACK: usize = 32 << 20;
 
+/// The names of the threads that verify the functions, before the number each has in its
+/// pool (from 1): what a panic or a stack overflow on one is reported under, and what the
+/// progress log gives for the function it is verifying (`Progress::worker`).  In a run, one
+/// thread has a name at a time: the pools that verify functions are made one after the other.
+const WORKER: &str = "cverif-worker-";
+/// The same for a pool that runs beside those (the program's own library routines against
+/// their references, see `library_outcomes`): a name of their own, so that a failure there
+/// is not taken for the function the worker of the same number is verifying (#236).
+const LIBRARY_WORKER: &str = "cverif-library-";
+
 fn verification_stack(minimum: usize, configured: Option<&str>) -> usize {
     configured.and_then(|s| s.parse().ok()).unwrap_or(0).max(minimum)
 }
@@ -18795,10 +18805,12 @@ fn run_jobs_with_state<I: Sync, S, R: Send>(
     let cap = jobs.max(cpus);
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<R>>> = Mutex::new(items.iter().map(|_| None).collect());
+    // (A pool that holds no permits is one that runs beside the queue of functions.)
+    let name = if permits { WORKER } else { LIBRARY_WORKER };
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..jobs)
             .map(|i| {
-                verification_thread(format!("cverif-worker-{}", i + 1), WORKER_STACK)
+                verification_thread(format!("{name}{}", i + 1), WORKER_STACK)
                     .spawn_scoped(s, || {
                         let mut state = None;
                         loop {
@@ -19717,17 +19729,22 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let one = |fid: u32| {
         let shared = fair_share();
         let fopts = shared.as_ref().unwrap_or(&fopts);
-        if let Some(o) = assembly(&env, fid) {
-            return o;
-        }
+        let f = &prog.funcs[fid as usize];
+        // (The function's start and end in the progress log, as they happen, with the worker
+        // that verifies it.  A result the cache had is no worker's: looked for first.)
+        let started = |worker: Option<&str>| {
+            if progress.on() {
+                progress.start(&f.name, env.func_addr[fid as usize].unwrap_or(0), worker);
+            }
+        };
         // (Not kept for a function with assembly blocks: their literals may lie outside
-        // the code the key covers.)
+        // the code the key covers.  Nor for a routine written in assembly: see `assembly`.)
         let key = (cache.as_ref())
-            .filter(|_| prog.funcs[fid as usize].asm_blocks.is_empty() && !env.clones.contains_key(&fid))
+            .filter(|_| f.asm.is_none() && f.asm_blocks.is_empty() && !env.clones.contains_key(&fid))
             .and_then(|c| c.key(fid));
         if let (Some(c), Some(k)) = (&cache, &key)
             && let Some(e) = c.get(k)
-            && *e.report.name == *prog.funcs[fid as usize].name
+            && *e.report.name == *f.name
         {
             let mut report = e.report;
             // (The limit that was hit is kept; the terms left undecided are not.)
@@ -19739,11 +19756,19 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                     skipped_paths: 0,
                 }));
             }
+            started(None);
+            progress.done(&report, None);
             return FuncOutcome {
                 report,
                 cov: e.cov,
                 bytes: e.bytes,
             };
+        }
+        let worker = progress.worker();
+        started(worker.as_deref());
+        if let Some(o) = assembly(&env, fid) {
+            progress.done(&o.report, worker.as_deref());
+            return o;
         }
         let (o, struck) = crate::timing::clocked(|| attempt(&env, fid, fopts));
         // A difference or an undecided proof comes with an explanation that is not stored:
@@ -19767,6 +19792,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 },
             );
         }
+        progress.done(&o.report, worker.as_deref());
         o
     };
     // The time each function is expected to take, so that the long ones are started first
@@ -19783,15 +19809,6 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         Some(ms) => ms * 1000,
         None if millis > 0 && size > 0 => code_size(image, &env, fid) as u64 * millis * 1000 / size,
         None => code_size(image, &env, fid) as u64,
-    };
-    // (Each function's start and end in the progress log, as they happen.)
-    let one = |fid: u32| {
-        if progress.on() {
-            progress.start(&prog.funcs[fid as usize].name, env.func_addr[fid as usize].unwrap_or(0));
-        }
-        let o = one(fid);
-        progress.done(&o.report);
-        o
     };
     let plain = Options {
         ct_spec: None,
@@ -19916,8 +19933,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let addrs: Vec<u32> = more.iter().map(|c| c.0).collect();
     let copy = |a: u32| {
         let fid = env.copies[&a];
+        let worker = progress.worker();
         if progress.on() {
-            progress.start(&copy_name(&prog.funcs[fid as usize].name, a), a);
+            progress.start(&copy_name(&prog.funcs[fid as usize].name, a), a, worker.as_deref());
         }
         // (A routine written in assembly is compared with its text there as well.)
         let end = *queue_end.lock().unwrap();
@@ -19937,7 +19955,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             };
             verify_function(prog, image, &env, fid, &at)
         };
-        progress.done(&o.report);
+        progress.done(&o.report, worker.as_deref());
         o
     };
     let copies = run_jobs(&addrs, opts.jobs, copy);
@@ -19980,19 +19998,21 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             }
             let fid = todo[i as usize];
             logged[i as usize].store(true, Relaxed);
+            let worker = progress.worker();
             if progress.on() {
-                progress.start(&prog.funcs[fid as usize].name, env.func_addr[fid as usize].unwrap_or(0));
+                let addr = env.func_addr[fid as usize].unwrap_or(0);
+                progress.start(&prog.funcs[fid as usize].name, addr, worker.as_deref());
             }
             let shared = share_until(opts.deadline);
             let fopts = shared.as_ref().unwrap_or(&fopts);
             let o = assembly(&env, fid).unwrap_or_else(|| attempt(&env, fid, fopts));
-            progress.done(&o.report);
+            progress.done(&o.report, worker.as_deref());
             found.lock().unwrap().push((i, o));
         };
         let rest_set = std::thread::scope(|s| {
             let workers: Vec<_> = (0..jobs)
                 .map(|k| {
-                    verification_thread(format!("cverif-worker-{}", k + 1), WORKER_STACK)
+                    verification_thread(format!("{WORKER}{}", k + 1), WORKER_STACK)
                         .spawn_scoped(s, || spare.serve(other))
                         .expect("spawn verification thread")
                 })
@@ -20012,13 +20032,14 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             crate::timing::mark("constant-time functions and callees");
             *queue_end.lock().unwrap() = opts.deadline;
             let rest_set: Vec<u32> = (0..todo.len() as u32).filter(|&i| waiting(&outs[i as usize])).collect();
-            // (The callees settled with the marked functions are done: the log says so.)
+            // (The callees settled with the marked functions are done: the log says so.
+            // Written here once they are, not by a worker at work on them: it names none.)
             for (i, (o, &fid)) in outs.iter().zip(&todo).enumerate() {
                 if !marked(fid) && !waiting(o) {
                     settled[i].store(true, Relaxed);
                     if progress.on() && !logged[i].load(Relaxed) {
-                        progress.start(&o.report.name, o.report.addr);
-                        progress.done(&o.report);
+                        progress.start(&o.report.name, o.report.addr, None);
+                        progress.done(&o.report, None);
                     }
                 }
             }

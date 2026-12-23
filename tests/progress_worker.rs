@@ -1,0 +1,443 @@
+//! The progress log (`--progress`) names the worker thread that verifies each function
+//! (issue #236): a thread that fails (a stack overflow, a panic) is reported under its name,
+//! and the function it was verifying is the one whose `start` line names that thread and has
+//! no `done` line.
+//!
+//! * the field is the name of the thread, as the run time reports a failure on it;
+//! * both lines of a function name the same worker, and a worker verifies one function at a
+//!   time;
+//! * the field is left out where no worker verifies the function: a result taken from the
+//!   cache, and the lines written once a check made for a caller is settled;
+//! * the fields the lines always had are as they were.
+//!
+//! The tests that build C skip themselves without `arm-none-eabi-gcc`.
+
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+#[path = "support/toolchain.rs"]
+mod toolchain;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// One line of the log: its fields, as written (a string without its quotes).
+#[derive(Debug)]
+struct Line {
+    text: String,
+    fields: Vec<(String, String)>,
+}
+
+impl Line {
+    /// The fields of a line: one JSON object of strings, numbers and booleans.
+    fn parse(text: &str) -> Line {
+        let inner = (text.strip_prefix('{').and_then(|t| t.strip_suffix('}')))
+            .unwrap_or_else(|| panic!("not an object: {text}"));
+        let mut fields = Vec::new();
+        let mut rest = inner;
+        while !rest.is_empty() {
+            let (key, after) = string(rest).unwrap_or_else(|| panic!("no field name in {text}"));
+            let after = after.strip_prefix(':').unwrap_or_else(|| panic!("no value in {text}"));
+            let (value, after) = match string(after) {
+                Some(s) => s,
+                None => {
+                    let end = after.find(',').unwrap_or(after.len());
+                    (after[..end].to_string(), &after[end..])
+                }
+            };
+            fields.push((key, value));
+            rest = after.strip_prefix(',').unwrap_or(after);
+        }
+        Line {
+            text: text.to_string(),
+            fields,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.fields.iter().find(|f| f.0 == key).map(|f| f.1.as_str())
+    }
+
+    fn event(&self) -> &str {
+        self.get("event").unwrap_or_else(|| panic!("no event: {}", self.text))
+    }
+
+    /// What a line is about: the function's name and address.
+    fn subject(&self) -> (String, String) {
+        let field = |k: &str| self.get(k).unwrap_or_else(|| panic!("no {k}: {}", self.text));
+        (field("name").to_string(), field("address").to_string())
+    }
+
+    fn worker(&self) -> Option<&str> {
+        self.get("worker")
+    }
+}
+
+/// The JSON string `text` starts with, and what follows it.
+fn string(text: &str) -> Option<(String, &str)> {
+    let body = text.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = body.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, &body[i + 1..])),
+            '\\' => out.push(chars.next()?.1),
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// The rounds of a log (a relocatable object is verified in two placements): the lines of
+/// each, without the `end` that closes it.
+fn rounds(log: &Path) -> Vec<Vec<Line>> {
+    let text = std::fs::read_to_string(log).unwrap_or_else(|e| panic!("{}: {e}", log.display()));
+    let mut all = vec![Vec::new()];
+    for line in text.lines().map(Line::parse) {
+        if line.event() == "end" {
+            assert_eq!(line.text, r#"{"event":"end"}"#);
+            all.push(Vec::new());
+        } else {
+            all.last_mut().unwrap().push(line);
+        }
+    }
+    assert_eq!(all.pop().map(|r| r.len()), Some(0), "the log ends with `end`:\n{text}");
+    assert!(!all.is_empty(), "no round:\n{text}");
+    all
+}
+
+/// What every round of a log must be, whoever verified its functions: a `start` and then a
+/// `done` for each, the fields the lines always had first and in their order, and the worker
+/// of a line, where it has one, the last.  The worker is a thread `-j jobs` makes, the same
+/// on both lines, and has started nothing else between them.  Returns each function's
+/// worker.
+fn workers(round: &[Line], jobs: usize) -> HashMap<(String, String), Option<String>> {
+    let mut by: HashMap<(String, String), Option<String>> = HashMap::new();
+    // (What each worker has started and not ended.)
+    let mut busy: HashMap<String, (String, String)> = HashMap::new();
+    let mut ended = 0;
+    for line in round {
+        let keys: Vec<&str> = line.fields.iter().map(|f| f.0.as_str()).collect();
+        let (own, last) = match line.worker() {
+            Some(_) => (&keys[..keys.len() - 1], keys.last().copied()),
+            None => (&keys[..], None),
+        };
+        assert!(matches!(last, None | Some("worker")), "{}", line.text);
+        let subject = line.subject();
+        if let Some(w) = line.worker() {
+            let number: usize = (w.strip_prefix("cverif-worker-"))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("not a worker's name: {}", line.text));
+            assert!((1..=jobs).contains(&number), "-j {jobs}: {}", line.text);
+            assert_eq!(number.to_string(), &w["cverif-worker-".len()..], "{}", line.text);
+        }
+        match line.event() {
+            "start" => {
+                assert_eq!(own, ["event", "name", "address"], "{}", line.text);
+                let worker = line.worker().map(str::to_string);
+                if let Some(w) = &worker {
+                    let before = busy.insert(w.clone(), subject.clone());
+                    assert_eq!(before, None, "{w} starts {subject:?} before it ends another");
+                }
+                assert!(by.insert(subject, worker).is_none(), "started twice: {}", line.text);
+            }
+            "done" => {
+                let fields = ["event", "name", "address", "status", "detail", "work", "ms", "cached"];
+                assert_eq!(own, fields, "{}", line.text);
+                let started = by
+                    .get(&subject)
+                    .unwrap_or_else(|| panic!("ends unstarted: {}", line.text));
+                assert_eq!(started.as_deref(), line.worker(), "{}", line.text);
+                if let Some(w) = line.worker() {
+                    assert_eq!(busy.remove(w), Some(subject), "{}", line.text);
+                }
+                ended += 1;
+            }
+            other => panic!("event {other}: {}", line.text),
+        }
+    }
+    assert_eq!(ended, by.len(), "a start and an end each");
+    assert!(busy.is_empty(), "{busy:?}");
+    by
+}
+
+fn dir(tag: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("progress_worker").join(tag);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus").join(name)
+}
+
+/// The corpus file built for a Cortex-M3, or None (the test skips) without the GNU ARM tools.
+fn build(dir: &Path, name: &str) -> Option<PathBuf> {
+    let obj = dir.join(Path::new(name).with_extension("o"));
+    toolchain::compile_or_skip(
+        Command::new("arm-none-eabi-gcc")
+            .args(["-mcpu=cortex-m3", "-mthumb", "-Os", "-ffreestanding", "-c", "-I"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("include"))
+            .arg(corpus(name))
+            .arg("-o")
+            .arg(&obj),
+        "arm-none-eabi-gcc",
+    )?;
+    Some(obj)
+}
+
+fn cverif() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_cverif"));
+    c.env_remove("CVERIF_DEBUG").env_remove("CVERIF_TEST_PANIC");
+    c
+}
+
+/// Run to the end (whatever the verdict), and the log read.
+fn run(cmd: &mut Command, log: &Path) -> (Output, Vec<Vec<Line>>) {
+    let out = cmd.arg("--progress").arg(log).output().expect("run cverif");
+    assert!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "{cmd:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out, rounds(log))
+}
+
+/// Three functions of four bytes each, as a raw image: no compiler is needed.
+fn three_functions(dir: &Path) -> Command {
+    // adds r0, #1; bx lr / subs r0, #1; bx lr / lsls r0, r0, #1; bx lr
+    let code = [0x01, 0x30, 0x70, 0x47, 0x01, 0x38, 0x70, 0x47, 0x40, 0x00, 0x70, 0x47];
+    std::fs::write(dir.join("three.bin"), code).unwrap();
+    std::fs::write(
+        dir.join("three.nm"),
+        "00010000 00000004 T inc\n00010004 00000004 T dec\n00010008 00000004 T twice\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("three.c"),
+        "unsigned inc(unsigned x) { return x + 1; }\n\
+         unsigned dec(unsigned x) { return x - 1; }\n\
+         unsigned twice(unsigned x) { return x << 1; }\n",
+    )
+    .unwrap();
+    let mut c = cverif();
+    c.current_dir(dir)
+        .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "three.nm"])
+        .args(["three.bin", "three.c"]);
+    c
+}
+
+/// The use the field is for: the thread the run time reports a failure on is the worker
+/// that the `start` line of the function it was verifying names.  (A panic, which the run
+/// survives; a stack overflow is reported under the same name and ends the process, leaving
+/// the `start` line without its `done`.)
+#[test]
+fn a_failure_is_reported_on_the_thread_the_start_line_names() {
+    let dir = dir("failure");
+    let log = dir.join("three.progress");
+    for jobs in [1, 3] {
+        let (out, rounds) = run(
+            three_functions(&dir)
+                .args(["-j", &jobs.to_string()])
+                .env("CVERIF_TEST_PANIC", "dec")
+                // (The run time's own report of the panic, on the standard error.)
+                .env("CVERIF_DEBUG", "1"),
+            &log,
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        let failed: Vec<&str> = (err.lines())
+            .filter(|l| l.starts_with("thread '") && l.contains("panicked at"))
+            .map(|l| l["thread '".len()..].split('\'').next().unwrap())
+            .collect();
+        assert!(!failed.is_empty(), "no panic was reported:\n{err}");
+        assert_eq!(rounds.len(), 1);
+        let by = workers(&rounds[0], jobs);
+        assert_eq!(by.len(), 3, "{by:?}");
+        let victim = by[&("dec".to_string(), 0x10004.to_string())].as_deref();
+        assert!(victim.is_some(), "{by:?}");
+        for thread in failed {
+            assert_eq!(Some(thread), victim, "-j {jobs}:\n{err}");
+        }
+        // Every function was verified by a worker, and says which.
+        assert!(by.values().all(|w| w.is_some()), "{by:?}");
+        let done = (rounds[0].iter())
+            .find(|l| l.event() == "done" && l.get("name") == Some("dec"))
+            .unwrap();
+        assert_eq!(done.get("status"), Some("inconclusive"), "{}", done.text);
+        assert!(
+            done.get("detail").unwrap().contains("CVERIF_TEST_PANIC"),
+            "{}",
+            done.text
+        );
+    }
+}
+
+/// With several workers, every function of a corpus names the worker that verifies it on
+/// both of its lines, and the report is what it is without the log.
+#[test]
+fn every_function_names_the_worker_that_verifies_it() {
+    let dir = dir("corpus");
+    let Some(obj) = build(&dir, "arith.c") else { return };
+    let report = |out: &Output| -> Vec<String> {
+        // (Without the times.)
+        (String::from_utf8_lossy(&out.stdout).lines())
+            .map(|l| l.split_whitespace().take(2).collect::<Vec<_>>())
+            .filter(|w| {
+                matches!(
+                    w[..],
+                    ["PROVED" | "BOUNDED" | "MISMATCH" | "INCONCLUSIVE" | "UNSUPPORTED", _]
+                )
+            })
+            .map(|w| w.join(" "))
+            .collect()
+    };
+    let base = |jobs: usize| {
+        let mut c = cverif();
+        c.arg(&obj)
+            .arg(corpus("arith.c"))
+            .args(["--work-limit", "30000", "-j", &jobs.to_string()]);
+        c
+    };
+    let plain = base(3).output().expect("run cverif");
+    let functions = report(&plain);
+    assert!(functions.len() > 10, "{functions:?}");
+    for jobs in [1, 3] {
+        let log = dir.join(format!("arith-{jobs}.progress"));
+        let (out, rounds) = run(&mut base(jobs), &log);
+        assert_eq!(report(&out), functions, "-j {jobs}");
+        // (A relocatable object: verified in two placements.)
+        assert_eq!(rounds.len(), 2, "-j {jobs}");
+        for round in &rounds {
+            let by = workers(round, jobs);
+            assert_eq!(by.len(), functions.len(), "-j {jobs}: {by:?}");
+            for (function, worker) in &by {
+                assert!(worker.is_some(), "-j {jobs}: {function:?} names no worker");
+            }
+        }
+    }
+}
+
+/// A result the cache had was verified by no worker of this run: neither of its lines
+/// names one.  The functions verified beside it do.
+#[test]
+fn a_result_of_the_cache_names_no_worker() {
+    let dir = dir("cache");
+    let Some(obj) = build(&dir, "cache.c") else { return };
+    let cache = dir.join("kept");
+    let base = || {
+        let mut c = cverif();
+        c.arg(&obj)
+            .arg(corpus("cache.c"))
+            .args(["--work-limit", "30000", "-j", "2", "--cache"])
+            .arg(&cache);
+        c
+    };
+    let cached = |round: &[Line]| -> HashMap<String, bool> {
+        (round.iter())
+            .filter(|l| l.event() == "done")
+            .map(|l| (l.get("name").unwrap().to_string(), l.get("cached") == Some("true")))
+            .collect()
+    };
+    // First one function alone, then all four: the one is in the cache, the others not.
+    let (_, first) = run(base().args(["--only", "alone"]), &dir.join("first.progress"));
+    for round in &first {
+        let by = workers(round, 2);
+        assert_eq!(by.len(), 1, "{by:?}");
+        assert!(by.values().all(|w| w.is_some()), "{by:?}");
+        assert_eq!(cached(round), [("alone".to_string(), false)].into());
+    }
+    let (_, second) = run(&mut base(), &dir.join("second.progress"));
+    let (_, third) = run(&mut base(), &dir.join("third.progress"));
+    for (rounds, fresh) in [(&second, 3), (&third, 0)] {
+        assert_eq!(rounds.len(), 2);
+        for round in rounds {
+            let by = workers(round, 2);
+            let cached = cached(round);
+            assert_eq!(by.len(), 4, "{by:?}");
+            assert!(cached["alone"], "{cached:?}");
+            assert_eq!(cached.values().filter(|c| !**c).count(), fresh, "{cached:?}");
+            for ((name, _), worker) in &by {
+                assert_eq!(worker.is_none(), cached[name], "{name}: {worker:?}");
+            }
+        }
+    }
+}
+
+/// With a run deadline and one thread, a helper that a function marked constant time gives
+/// secrets to is checked for that caller before the other functions start, and gets its two
+/// lines once the check is settled: they are written by the thread that runs the workers, and
+/// name none.  The functions the workers verify one by one name theirs.
+#[test]
+fn lines_written_once_a_check_is_settled_name_no_worker() {
+    let dir = dir("deadline");
+    let Some(obj) = build(&dir, "ct_deadline.c") else {
+        return;
+    };
+    let base = |jobs: usize| {
+        let mut c = cverif();
+        c.arg(&obj)
+            .arg(corpus("ct_deadline.c"))
+            .arg("-I")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("include"))
+            .args(["--cpu", "cortex-m3", "--timeout", "3600", "-j", &jobs.to_string()]);
+        c
+    };
+    let (_, rounds) = run(&mut base(1), &dir.join("one.progress"));
+    assert_eq!(rounds.len(), 2);
+    for round in &rounds {
+        let by = workers(round, 1);
+        let mut named: Vec<(&str, Option<&str>)> = by.iter().map(|(f, w)| (f.0.as_str(), w.as_deref())).collect();
+        named.sort();
+        let worker = Some("cverif-worker-1");
+        let expected = [
+            ("app_mix", worker),
+            ("app_next", worker),
+            ("app_sum", worker),
+            ("ct_fold", worker),
+            ("h_fold", None),
+            ("h_index", None),
+            ("leak_index", worker),
+        ];
+        assert_eq!(named, expected);
+    }
+    // With more threads the helpers are verified either way (by an idle worker, or for
+    // their caller): every line is still well formed, and the marked functions and those
+    // given no secret, which only workers verify, name theirs.
+    let (_, rounds) = run(&mut base(3), &dir.join("three.progress"));
+    for round in &rounds {
+        let by = workers(round, 3);
+        assert_eq!(by.len(), 7, "{by:?}");
+        for ((name, _), worker) in &by {
+            assert!(worker.is_some() || name.starts_with("h_"), "{name}: {worker:?}");
+        }
+    }
+}
+
+/// A further copy of a function (the same name at a second address) is verified by a worker
+/// as well, under the name the report lists it by.
+#[test]
+fn a_copy_of_a_function_names_its_worker() {
+    let dir = dir("copy");
+    let code = [0x01, 0x30, 0x70, 0x47, 0x01, 0x30, 0x70, 0x47];
+    std::fs::write(dir.join("copy.bin"), code).unwrap();
+    std::fs::write(
+        dir.join("copy.nm"),
+        "00010000 00000004 T inc\n00010004 00000004 T inc\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("copy.c"), "unsigned inc(unsigned x) { return x + 1; }\n").unwrap();
+    let mut c = cverif();
+    c.current_dir(&dir)
+        .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "copy.nm"])
+        .args(["-j", "2", "copy.bin", "copy.c"]);
+    let (out, rounds) = run(&mut c, &dir.join("copy.progress"));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.lines().filter(|l| l.starts_with("PROVED")).count(), 2, "{text}");
+    assert_eq!(rounds.len(), 1);
+    let by = workers(&rounds[0], 2);
+    let mut names: Vec<&str> = by.keys().map(|f| f.0.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["inc", "inc @ 0x10004"]);
+    assert!(by.values().all(|w| w.is_some()), "{by:?}");
+}

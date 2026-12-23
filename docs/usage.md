@@ -641,6 +641,17 @@ and 32 MiB for each `cverif-worker-N`. To increase either minimum, set
 128 MiB per thread and limits the number of verification workers to two.
 Smaller values leave each larger default in place.
 
+The message names the thread. The workers that verify the functions are
+`cverif-worker-1` to `cverif-worker-N` for `-j N`, and one thread has a
+given name at a time: with `--progress`, the function a worker was
+verifying is the one whose `start` line names that worker and has no
+`done` line (see [output.md](output.md#progress-log)), and `--only` tries
+it again alone. With more than one worker, the program's own definitions
+of library routines (`memcpy` and the like) are compared with their
+references on threads of their own, `cverif-library-N`, with the same
+32 MiB, while the workers verify the first functions; those comparisons
+have no lines in the progress log.
+
 Under `--timeout`, workers start linked runtime routines first, in order of
 increasing code size. These include helpers checked against a contract, such
 as 64-bit division. With `--only`, the early queue covers named routines

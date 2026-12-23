@@ -1146,6 +1146,11 @@ prepro	unidentified_compiler_does_not_prove_the_non_gnu_branch	0.3
 prepro	unidentified_compiler_may_be_tis	0.1
 prepro	unit_the_debug_information_does_not_name	0.1
 prepro	unrecorded_options_do_not_prove_the_guessed_branch	0.3
+progress_worker	a_copy_of_a_function_names_its_worker	0.1
+progress_worker	a_failure_is_reported_on_the_thread_the_start_line_names	0.1
+progress_worker	a_result_of_the_cache_names_no_worker	0.2
+progress_worker	every_function_names_the_worker_that_verifies_it	0.2
+progress_worker	lines_written_once_a_check_is_settled_name_no_worker	0.2
 ptrwrap	mutants_are_rejected	2.4
 ptrwrap	pointers_formed_are_proved	2.8
 pure_callee	loops_are_proved	29.1
