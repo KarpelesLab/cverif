@@ -108,7 +108,10 @@ pub struct Image {
     pub(crate) unknown: Vec<(u32, u32)>,
     /// Where [`Image::set_unknown`] cut a segment in two, in order: on one side the bytes it
     /// made writable, on the other what the segment still holds unchanged (once both sides
-    /// are writable the two are one segment again, and the cut is no more).
+    /// are writable the two are one segment again, and the cut is no more).  The two sides
+    /// of a cut are pieces of one segment of the image as it came, and this record is what
+    /// says so (not their names, which two segments may share): what cuts the image again
+    /// at such a place takes the cut out of the record (`discover::rebuild`).
     pub(crate) cuts: Vec<u32>,
     /// The bytes [`Image::set_unknown`] took out of executable segments, as ranges that
     /// neither overlap nor touch: code as the image came, memory that may change since.  A
@@ -1238,7 +1241,10 @@ impl Image {
         // What an earlier call cut off a segment and this one made unknown as well is one
         // run of unknown bytes of that segment: one piece, as one call for both makes it.
         // (Only across a cut made here: two segments the image came with stay two.  The
-        // pieces of one segment have its name and are placed and loaded one after the other.)
+        // pieces of one segment have its name and are placed and loaded one after the other.
+        // The recorded cut is what decides.  The name is compared on top of it, as one more
+        // thing that the pieces of one segment share: it can only keep two segments apart,
+        // and two that have one name, as two sections may, are not joined for it.)
         self.segments = Vec::with_capacity(out.len());
         for s in out {
             let cut = self.cuts.binary_search(&s.addr).ok();
@@ -1320,6 +1326,12 @@ impl Image {
     /// follow one another under its name, each from a cut).  A report gives the offset of a
     /// byte in its section from there: what was declared unknown before the byte does not
     /// move it.
+    ///
+    /// The recorded cut is what says that two segments are pieces of one (here, in
+    /// [`Image::runs_on`] and in [`Image::read_across_cuts`]).  The name is compared on top
+    /// of it, here and in `runs_on`, as one more thing that such pieces share: it can only
+    /// keep two segments apart, and never makes one section of two that have one name
+    /// without a cut between them.
     pub(crate) fn section_start(&self, addr: u32) -> Option<u32> {
         let mut seg = self.segment_at(addr)?;
         while self.cuts.binary_search(&seg.addr).is_ok()
@@ -1346,6 +1358,43 @@ impl Image {
         }
         let before = addr.checked_sub(1).and_then(|a| self.segment_at(a));
         before.is_some_and(|b| b.exec == seg.exec && b.name == seg.name) && self.cuts.binary_search(&addr).is_ok()
+    }
+
+    /// The bytes [addr, addr + n) where one segment of the image as it came holds them all:
+    /// those [`Image::read`] gives, also where [`Image::set_unknown`] has cut that segment
+    /// since.  For what the bytes are, whatever the code may do with them (the comparison of
+    /// an object's initial value: a linker label declared as a word of its own makes the
+    /// first four bytes of a larger table writable, and every byte of the table is still its
+    /// initial value).  A read during execution is a read of one piece, with its permissions.
+    ///
+    /// Two segments are put together where the image records that `set_unknown` cut one
+    /// segment there, and where they are what the pieces of one segment are: one after the
+    /// other in memory and where they are loaded from (checked, not taken from the record,
+    /// which a caller that moves a segment leaves behind).  Nothing else says it.  Not the
+    /// name: two segments may have one, as two sections of an ELF file may.  Nor the end of
+    /// a range of unknown bytes, which is also where the segment it was taken from ends.  An
+    /// object that lies across two segments is in neither, with a range declared up to
+    /// their boundary as without one: the answer is that of the image as it came.
+    pub(crate) fn read_across_cuts(&self, addr: u32, n: u32) -> Option<std::borrow::Cow<'_, [u8]>> {
+        use std::borrow::Cow;
+        if let Some(bytes) = self.read(addr, n) {
+            return Some(Cow::Borrowed(bytes));
+        }
+        let mut last = self.segment_at(addr)?;
+        let mut piece = &last.data[(addr - last.addr) as usize..];
+        let mut bytes = Vec::new();
+        while piece.len() < n as usize - bytes.len() {
+            let at = addr.checked_add((bytes.len() + piece.len()) as u32)?;
+            self.cuts.binary_search(&at).ok()?;
+            let next = self.segment_at(at)?;
+            if next.addr != at || last.load_addr.map(|l| l.wrapping_add(last.data.len() as u32)) != next.load_addr {
+                return None;
+            }
+            bytes.extend_from_slice(piece);
+            (last, piece) = (next, &next.data);
+        }
+        bytes.extend_from_slice(&piece[..n as usize - bytes.len()]);
+        Some(Cow::Owned(bytes))
     }
 }
 
@@ -1982,6 +2031,78 @@ mod tests {
         }
     }
 
+    /// `read_across_cuts` gives of an image with bytes made unknown what `read` gives of the
+    /// image as it came: the bytes where one segment held them all, and nothing where none
+    /// did, whatever was made unknown since.  The segments here touch.  Some have the name
+    /// of the one before them and are loaded right after it too, as two sections of a file
+    /// may be: the bytes of two of them are not read as one run for that, with a range that
+    /// ends where they meet as without one.  (Taken for a piece of the segment before it,
+    /// by its name and for beginning at an end of a range, the second of two gave an object
+    /// that lies across them an initial value to compare, which the image does not hold.)
+    #[test]
+    fn what_was_cut_is_read_whole_and_nothing_else_is() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        // (name, address, size, executable, writable, where it is loaded from)
+        type Part = (&'static str, u32, u8, bool, bool, Option<u32>);
+        let parts: [Part; 8] = [
+            (".rodata", 0x100, 16, false, false, None),
+            (".rodata", 0x110, 12, false, false, None),
+            (".text", 0x11c, 20, true, false, None),
+            (".text", 0x130, 8, true, false, None),
+            (".rodata", 0x138, 8, false, false, Some(0x900)),
+            (".rodata", 0x140, 8, false, false, Some(0x908)),
+            (".data", 0x148, 8, false, true, Some(0x910)),
+            (".rodata", 0x160, 8, false, false, None),
+        ];
+        let mut base = Image::default();
+        for (i, &(name, addr, size, exec, writable, load)) in parts.iter().enumerate() {
+            let bytes = (0..size).map(|k| (i as u8 + 1).wrapping_mul(37).wrapping_add(k));
+            let mut s = Segment::new(name, addr, bytes.collect());
+            (s.exec, s.writable, s.load_addr) = (exec, writable, load);
+            base.segments.push(s);
+        }
+        let edges: Vec<u32> = (parts.iter()).flat_map(|p| [p.1, p.1 + p.2 as u32]).collect();
+        let mut joined = 0;
+        for _ in 0..300 {
+            let mut image = base.clone();
+            let mut ranges = Vec::new();
+            for _ in 0..next(5) {
+                // (As often as not at the ends of the segments.)
+                let mut place = || match next(2) {
+                    0 => edges[next(edges.len() as u64) as usize],
+                    _ => 0xf8 + next(0x78) as u32,
+                };
+                let (a, b) = (place(), place());
+                image.set_unknown(a.min(b), a.max(b));
+                ranges.push((a.min(b), a.max(b)));
+            }
+            for a in 0xf8..0x170u32 {
+                for n in 1..=36u32 {
+                    let got = image.read_across_cuts(a, n);
+                    assert_eq!(got.as_deref(), base.read(a, n), "{ranges:x?}: {n} bytes at {a:#x}");
+                    joined += matches!(got, Some(std::borrow::Cow::Owned(_))) as u32;
+                }
+            }
+        }
+        assert!(joined > 1000, "bytes are read across cuts: {joined}");
+        // The pieces of one segment are loaded one after the other: one that says it is
+        // loaded from elsewhere is not the rest of the one before it.
+        let mut image = base.clone();
+        assert!(image.set_unknown(0x138, 0x13c));
+        assert_eq!(image.read_across_cuts(0x138, 8).as_deref(), base.read(0x138, 8));
+        let rest = image.segments.iter_mut().find(|s| s.addr == 0x13c).unwrap();
+        assert_eq!(rest.load_addr, Some(0x904));
+        rest.load_addr = None;
+        assert_eq!(image.read_across_cuts(0x138, 8), None);
+        assert_eq!(image.read_across_cuts(0x13c, 4).as_deref(), base.read(0x13c, 4));
+    }
+
     /// A relocatable ELF object with the sections given, each as (name, flags, contents)
     /// and aligned to 4, and nothing else: no symbol and no relocation.
     fn object(sections: &[(&str, u32, &[u8])]) -> Vec<u8> {
@@ -2132,6 +2253,15 @@ mod tests {
                 unknown += made as u32;
             }
             assert!(unknown > 0, "{across:x?}");
+            // Each section is read whole across what was cut out of it, where each placement
+            // has it, and no further.  (The bytes of the file: it has no relocation.)
+            for s in &base.segments {
+                let (n, there) = (s.data.len() as u32, moved.there(s.addr));
+                let whole = Some(&s.data[..]);
+                assert_eq!(first.read_across_cuts(s.addr, n).as_deref(), whole, "{across:x?}");
+                assert_eq!(second.read_across_cuts(there, n).as_deref(), whole, "{across:x?}");
+                assert_eq!(second.read_across_cuts(there, n + 1), None, "{across:x?}");
+            }
             // Nothing else is named in the second placement: its lists hold as many bytes
             // of its segments as those of the first hold of the first's.
             let held = |image: &Image, ranges: &[(u32, u32)]| -> usize {

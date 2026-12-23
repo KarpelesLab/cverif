@@ -2598,7 +2598,10 @@ pub fn rebuild(img: &Image, d: &Discovery) -> Image {
                     data: seg.data[(a - seg.addr) as usize..(b - seg.addr) as usize].to_vec(),
                     writable: false,
                     exec,
-                    load_addr: None,
+                    // (Where the memory it is cut from is loaded from: a piece said to be
+                    // loaded at its own address was not the rest, in the file, of the bytes
+                    // `Image::set_unknown` made writable beside it, which say where they are.)
+                    load_addr: seg.load_addr.map(|l| l.wrapping_add(a - seg.addr)),
                 });
             }
         };
@@ -2609,6 +2612,14 @@ pub fn rebuild(img: &Image, d: &Discovery) -> Image {
         }
         piece(at, end, false, &mut out);
     }
+    // Where code begins or ends, the memory is cut here, whatever `Image::set_unknown` cut
+    // there before: the bytes it made writable and the code beside them are two pieces of
+    // this image, as they are where nothing was made unknown, and not what is left of one
+    // (which the record of a cut says of its two sides: `Image::read_across_cuts`).
+    out.cuts.retain(|&c| {
+        let ends = |s: &Segment| s.addr == c || s.addr as u64 + s.data.len() as u64 == c as u64;
+        !out.segments.iter().any(|s| s.exec && ends(s))
+    });
     for r in &d.ranges {
         let aside = match r.kind {
             Kind::Vectors => true,
@@ -3498,5 +3509,106 @@ mod provenance_tests {
         assert_eq!(firm, [true, false, false, true, false]);
         // The marks of a function come between its name and the provenance.
         assert_eq!((p[4].0, p[4].1.as_str()), (0x0800_0150, "m"));
+    }
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    use super::*;
+
+    /// A function the table gives at `code`, with a literal pool after it if it has one.
+    fn func(code: (u32, u32), pool: Option<(u32, u32)>) -> Func {
+        Func {
+            addr: code.0,
+            size: pool.map_or(code.1, |p| p.1) - code.0,
+            name: format!("f_{:x}", code.0),
+            provenance: Provenance::Given,
+            why: String::new(),
+            code: vec![code],
+            pools: pool.into_iter().collect(),
+            calls: Vec::new(),
+            noreturn: false,
+            notes: Vec::new(),
+            consts: Vec::new(),
+        }
+    }
+
+    /// The image `rebuild` makes of memory with bytes declared unknown holds, in one piece or
+    /// across the cuts it records, what its image of the same memory without them holds in
+    /// one piece: the bytes between two functions, and no run of bytes across the place
+    /// where code begins or ends.  `Image::set_unknown` runs first and records where it cut
+    /// the memory, and `rebuild` cuts what is left into code and the rest:
+    /// - where bytes made unknown end at a function, the record said that they and the code
+    ///   are what is left of one piece, which they are not in this image (they were kept
+    ///   apart by the names `rebuild` gives its pieces, and by nothing else);
+    /// - a piece of memory that is loaded from elsewhere said that it is loaded where it
+    ///   is, so that it was not the rest, in the file, of the unknown bytes beside it.
+    #[test]
+    fn memory_cut_into_code_and_the_rest_holds_what_it_does_without_unknown_bytes() {
+        const AT: u32 = 0x2000_1000;
+        const FROM: u32 = 0x0800_4000;
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n) as u32
+        };
+        let bytes = (0..0x80u8).map(|k| k.wrapping_mul(29).wrapping_add(7));
+        let mut memory = Segment::new("raw", AT, bytes.collect());
+        (memory.exec, memory.load_addr) = (true, Some(FROM));
+        let mut flat = Image::default();
+        flat.segments.push(memory);
+        flat.soft_bounds = true;
+        let d = Discovery {
+            funcs: vec![
+                func((AT + 0x20, AT + 0x30), None),
+                func((AT + 0x50, AT + 0x58), Some((AT + 0x58, AT + 0x5c))),
+            ],
+            ..Default::default()
+        };
+        let plain = rebuild(&flat, &d);
+        let pieces: Vec<(u32, usize, bool)> = (plain.segments.iter())
+            .map(|s| (s.addr - AT, s.data.len(), s.exec))
+            .collect();
+        let expected = [
+            (0, 0x20, false),
+            (0x20, 0x10, true),
+            (0x30, 0x20, false),
+            (0x50, 0xc, true),
+            (0x5c, 0x24, false),
+        ];
+        assert_eq!(pieces, expected);
+        // (Ranges of the bytes that are not code, as often as not from or to their ends.)
+        let rest = [(0u32, 0x20u32), (0x30, 0x50), (0x5c, 0x80)];
+        let mut joined = 0;
+        for _ in 0..200 {
+            let mut image = flat.clone();
+            let mut ranges = Vec::new();
+            for _ in 0..1 + next(4) {
+                let (lo, hi) = rest[next(3) as usize];
+                let mut place = || match next(3) {
+                    0 => lo,
+                    1 => hi,
+                    _ => lo + next((hi - lo) as u64),
+                };
+                let (a, b) = (place(), place());
+                image.set_unknown(AT + a.min(b), AT + a.max(b));
+                ranges.push((a.min(b), a.max(b)));
+            }
+            let with = rebuild(&image, &d);
+            for s in &with.segments {
+                assert_eq!(s.load_addr, Some(FROM + (s.addr - AT)), "{ranges:x?}: {:#x}", s.addr);
+                assert!(!s.exec || !s.writable, "{ranges:x?}: {:#x}", s.addr);
+            }
+            for a in AT - 4..AT + 0x84 {
+                for n in 1..=0x30u32 {
+                    let got = with.read_across_cuts(a, n);
+                    assert_eq!(got.as_deref(), plain.read(a, n), "{ranges:x?}: {n} bytes at {a:#x}");
+                    joined += matches!(got, Some(std::borrow::Cow::Owned(_))) as u32;
+                }
+            }
+        }
+        assert!(joined > 1000, "bytes are read across cuts: {joined}");
     }
 }

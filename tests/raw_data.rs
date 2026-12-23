@@ -17,7 +17,11 @@
 //! - memory that is in no file (a `.bss` that a link map describes) is not among the bytes
 //!   a report counts, whatever the linker script calls its section: under the name `raw`,
 //!   which the loaders give the bytes nothing describes, it was taken for bytes of the file
-//!   that `Image::set_unknown` had made unknown (a follow-up of issue #240).
+//!   that `Image::set_unknown` had made unknown (a follow-up of issue #240);
+//! - an object is compared with the bytes one section holds of it, across what
+//!   `Image::set_unknown` cut out of that section and not into the next section: two
+//!   sections that touch were read as one where they had one name and a range of unknown
+//!   bytes ended between them (a follow-up of issue #240).
 //!
 //! Each comes with wrong binaries that must be rejected.  Needs the `arm-none-eabi` toolchain;
 //! skipped without.
@@ -789,6 +793,166 @@ fn initial_data_across_a_linker_label() {
             .iter()
             .any(|s| s.contains("panel: object") && s.contains("outside the image"))
     );
+}
+
+/// Two read-only sections that touch: `panel` in the first, eight bytes of it, and `rest`
+/// in the second.  `SIZE` is the size the symbol table gives `panel`.
+const TWO_SECTIONS_S: &str = "\t.section .one,\"a\",%progbits
+\t.global panel
+\t.type panel, %object
+panel:
+\t.word 0x12345678
+\t.word 0x34567890
+\t.size panel, SIZE
+\t.section .two,\"a\",%progbits
+\t.global rest
+\t.type rest, %object
+rest:
+\t.word 0x56789012
+\t.size rest, 4
+";
+
+/// The name of a section does not make it part of another (a follow-up of issue #240).
+/// The comparison of an initial value puts together the pieces that `Image::set_unknown`
+/// cut a section into, and took a section for such a piece where it began at an end of a
+/// range of unknown bytes under the name of the section before it.  Two sections of an ELF
+/// file may have one name (`objcopy --rename-section` makes the second of two that touch
+/// a namesake of the first), and a range ends with its section as well as inside one.
+///
+/// What is right: an object is in the image where one section of the file holds all its
+/// bytes, and what is compared is those bytes.  Declaring bytes unknown changes neither.
+/// - `panel` as the file has it (eight bytes, to the end of its section) is compared whole
+///   whatever is declared unknown, across the cut in the middle of it, and a byte changed
+///   on either side of the cut is a difference at its offset;
+/// - `panel` as a source of twelve bytes has it lies across the two sections: no section
+///   holds it, with or without a range and under either name, and it is reported as
+///   outside the image.  It was compared, and found equal, where the sections had one
+///   name and a range ended or began at their boundary.
+///
+/// And the pieces of a section are put together where the image has them one after the
+/// other in memory and in the file: a piece that is loaded from elsewhere is not the rest
+/// of the one before it.
+#[test]
+fn initial_data_is_not_joined_across_sections_of_one_name() {
+    if !toolchain() {
+        return;
+    }
+    let d = dir("initial-two-sections");
+    const BASE: u32 = 0xd1c0_0000;
+    let code = "unsigned width = 12;\nunsigned get(unsigned x) { return x + width; }\n";
+    let ld = "SECTIONS {
+        .text 0x8000000 : { *(.text*) }
+        .data 0x20000000 : AT(0x8000100) { *(.data*) }
+        .one 0xd1c00000 : AT(0x8000200) { *(.one) }
+        .two : { *(.two) }
+    }";
+    // (The file whose table gives `panel` `size` bytes, as it is linked and with its second
+    // section called as the first is.)
+    let build = |tag: &str, size: u32| -> [Image; 2] {
+        let data = TWO_SECTIONS_S.replace("SIZE", &size.to_string());
+        let linked = link(&d, tag, ld, &[("panel.c", code), ("tables.s", &data)]);
+        let renamed = d.join(format!("{tag}-one-name.elf"));
+        run(Command::new("arm-none-eabi-objcopy")
+            .args(["--rename-section", ".two=.one"])
+            .arg(d.join(format!("{tag}.elf")))
+            .arg(&renamed));
+        let same = Image::from_elf(&std::fs::read(&renamed).unwrap()).expect("load ELF");
+        let images = [elf(&linked), same];
+        for (image, second) in images.iter().zip([".two", ".one"]) {
+            let (one, two) = (image.segment_at(BASE).unwrap(), image.segment_at(BASE + 8).unwrap());
+            assert_eq!((one.name.as_str(), one.addr, one.data.len()), (".one", BASE, 8));
+            assert_eq!((two.name.as_str(), two.addr, two.data.len()), (second, BASE + 8, 4));
+            // (They touch in the file as well: one after the other where they are loaded from.)
+            assert_eq!((one.load_addr, two.load_addr), (Some(0x800_0200), Some(0x800_0208)));
+            assert!(!one.writable && !one.exec && !two.writable && !two.exec);
+        }
+        images
+    };
+    // (What is declared unknown: nothing, then ranges that end or begin where the two
+    // sections meet, lie across that place, or do not reach it.)
+    let ranges: [&[(u32, u32)]; 8] = [
+        &[],
+        &[(4, 8)],
+        &[(8, 12)],
+        &[(0, 8)],
+        &[(4, 8), (8, 12)],
+        &[(6, 10)],
+        &[(0, 12)],
+        &[(2, 6)],
+    ];
+    let declared = |image: &Image, ranges: &[(u32, u32)]| {
+        let mut image = image.clone();
+        for &(lo, hi) in ranges {
+            assert!(image.set_unknown(BASE + lo, BASE + hi), "{lo}-{hi}");
+        }
+        image
+    };
+    let issues = |r: &Report| -> Vec<String> {
+        let mut all = r.data_issues.clone();
+        all.sort();
+        all
+    };
+
+    // `panel` in its section, and `rest` in the other.
+    let within = "const unsigned panel[2] = { 0x12345678, 0x34567890 };
+                  const unsigned rest[1] = { 0x56789012 };\n";
+    let units = [("panel.c", &*format!("{within}{code}"))];
+    for (image, name) in build("within", 8).iter().zip(["two names", "one name"]) {
+        for unknown in ranges {
+            let what = format!("{name}, {unknown:?}");
+            let image = declared(image, unknown);
+            let good = check(image.clone(), &d, &units);
+            assert_eq!(*status(&good, "get"), Status::Proved, "{what}:\n{}", describe(&good));
+            assert!(good.data_issues.is_empty(), "{what}: {:?}", good.data_issues);
+            assert_eq!(good.data_checked, 3, "{what}");
+            // One byte of the file is another one: that byte, of that object, differs.
+            for at in [0u32, 3, 4, 7, 8, 11] {
+                let mut changed = image.clone();
+                let held = (changed.segments.iter_mut())
+                    .find(|s| s.addr <= BASE + at && BASE + at - s.addr < s.data.len() as u32)
+                    .unwrap();
+                held.data[(BASE + at - held.addr) as usize] ^= 1;
+                let (object, offset) = if at < 8 { ("panel", at) } else { ("rest", at - 8) };
+                let report = check(changed, &d, &units);
+                assert_eq!(report.data_issues.len(), 1, "{what}, {at}: {:?}", report.data_issues);
+                assert!(
+                    report.data_issues[0].starts_with(&format!("{object}: initial value differs at offset {offset}:")),
+                    "{what}, {at}: {:?}",
+                    report.data_issues
+                );
+            }
+        }
+    }
+
+    // `panel` across the two sections: what the source says of it is not in the file.
+    let across = "const unsigned panel[3] = { 0x12345678, 0x34567890, 0x56789012 };\n";
+    let units = [("panel.c", &*format!("{across}{code}"))];
+    let outside = [format!("panel: object at {BASE:#x} is outside the image")];
+    for (image, name) in build("across", 12).iter().zip(["two names", "one name"]) {
+        for unknown in ranges {
+            let what = format!("{name}, {unknown:?}");
+            let report = check(declared(image, unknown), &d, &units);
+            assert_eq!(
+                *status(&report, "get"),
+                Status::Proved,
+                "{what}:\n{}",
+                describe(&report)
+            );
+            assert_eq!(issues(&report), outside, "{what}");
+            assert_eq!(report.data_checked, 1, "{what}: only width is compared");
+        }
+    }
+
+    // The pieces of one section, of which the second is loaded from somewhere else: the
+    // file does not have the eight bytes of `panel` one after the other.
+    let units = [("panel.c", &*format!("{within}{code}"))];
+    let [image, _] = build("apart", 8);
+    let mut apart = declared(&image, &[(0, 4)]);
+    let second = apart.segments.iter_mut().find(|s| s.addr == BASE + 4).unwrap();
+    assert_eq!(second.load_addr, Some(0x800_0204));
+    second.load_addr = Some(0x800_0304);
+    let report = check(apart, &d, &units);
+    assert_eq!(issues(&report), outside, "loaded from elsewhere");
 }
 
 /// Issue #66: a store through a pointer, then a read of a constant the source only declares.

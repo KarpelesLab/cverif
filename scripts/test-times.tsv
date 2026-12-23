@@ -675,6 +675,7 @@ lib	discover::matcher::tests::late_table_evidence_competes_with_bounded_names	0.
 lib	discover::matcher::tests::overlapping_bounded_names	0.0
 lib	discover::matcher::tests::retry_keeps_late_callee	0.0
 lib	discover::provenance_tests::provenance_column_is_read_without_the_header	0.0
+lib	discover::rebuild_tests::memory_cut_into_code_and_the_rest_holds_what_it_does_without_unknown_bytes	0.0
 lib	explain::report::tests::each_graph_labels_only_the_literals_it_uses	0.0
 lib	fp::tests::constructor_identities	1.0
 lib	fp::tests::double_precision_matches_the_host	0.2
@@ -691,6 +692,7 @@ lib	fp::tests::word_conversion_formulas_match_software_arithmetic	0.2
 lib	hardfp::tests::back_filling	0.0
 lib	image::tests::a_range_across_sections_is_moved_section_by_section	0.0
 lib	image::tests::code_span_agrees_with_the_checks_it_stands_for	0.0
+lib	image::tests::what_was_cut_is_read_whole_and_nothing_else_is	0.0
 lib	inputs::tests::hex_and_srec	0.0
 lib	inputs::tests::marks_in_every_nm_format	0.0
 lib	inputs::tests::marks_name_symbols_of_the_image	0.0
@@ -1185,6 +1187,7 @@ raw_data	constant_object_at_address_zero	6.8
 raw_data	constant_object_at_address_zero_mutants	0.4
 raw_data	contents_of_objects_that_may_change	0.6
 raw_data	initial_data_across_a_linker_label	0.1
+raw_data	initial_data_is_not_joined_across_sections_of_one_name	0.3
 raw_data	initial_data_must_differ_under_every_reading	0.0
 raw_data	literal_bytes_not_in_the_binary	0.6
 raw_data	memory_in_no_file_is_not_counted_whatever_its_section_is_called	0.2

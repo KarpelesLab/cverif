@@ -16921,29 +16921,10 @@ fn asm_suggestion(insns: &[String]) -> Option<String> {
 /// the first four bytes of a larger table writable. Only join adjacent
 /// pieces at such boundaries, and only for comparing the initializer.
 /// Reads during execution must still respect each piece's permissions.
+/// (Which boundaries those are is what the image records, not what its segments are
+/// called or where a range of unknown bytes ends: see `Image::read_across_cuts`.)
 fn initial_data(image: &Image, addr: u32, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
-    use std::borrow::Cow;
-    let n = u32::try_from(len).ok()?;
-    if let Some(bytes) = image.read(addr, n) {
-        return Some(Cow::Borrowed(bytes));
-    }
-    let first = image.segment_at(addr)?;
-    let mut bytes = Vec::new();
-    let mut piece = &first.data[(addr - first.addr) as usize..];
-    while piece.len() < len - bytes.len() {
-        let at = addr.checked_add((bytes.len() + piece.len()) as u32)?;
-        if !image.unknown.iter().any(|&(lo, hi)| at == lo || at == hi) {
-            return None;
-        }
-        let next = image.segment_at(at)?;
-        if next.addr != at || next.name != first.name {
-            return None;
-        }
-        bytes.extend_from_slice(piece);
-        piece = &next.data;
-    }
-    bytes.extend_from_slice(&piece[..len - bytes.len()]);
-    Some(Cow::Owned(bytes))
+    image.read_across_cuts(addr, u32::try_from(len).ok()?)
 }
 
 /// Compare the initial contents of every source-defined object with the binary.
