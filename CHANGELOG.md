@@ -7,6 +7,93 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7](https://github.com/KarpelesLab/cverif/compare/v0.2.6...v0.2.7) - 2026-12-23
+
+### Added
+
+- *(verify)* name the worker thread in the progress log ([#236](https://github.com/KarpelesLab/cverif/pull/236))
+
+### Documentation
+
+- *(output)* a function is given up for an allocation that has no memory ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- an ordinary call of the program's memcmp, strcmp, strcpy or strchr ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- a function reached under a built-in's name by an alias ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- the reference routines of memcmp, strcmp, strcpy and strchr ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- an unrolled loop that runs its remainder first after another loop ([#239](https://github.com/KarpelesLab/cverif/pull/239))
+- how far the bytes before strlen are followed ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- lengths known from the bytes stored before strlen ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- memory mappings, and the allocator of the musl build ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- explicit built-ins are the library's functions ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- the time limit counts a function's own work ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+
+### Fixed
+
+- *(verify)* check the library contracts where no thread can be started for them ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(verify)* go on with the worker threads that could be started ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(mem)* give up the function that holds the most, also when it waits for memory ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(bindiff)* compare object files in every link and in both placements ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(image)* verify an object file for each way the link may leave its weak symbols ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(c)* read a hosted program's call of its own memcmp, strcmp, strcpy and strchr as the library's ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(verify)* try a function reached under a built-in's name as that built-in ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(verify)* compare a program's memcmp, strcmp, strcpy and strchr with reference routines ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(ct)* a check the clock cut keeps its result where it is not made again ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(ct)* make the checks the first part left unfinished after the others ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(ct)* keep what the checks made after the other functions found when cut ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(verify)* prove three unrolled fills chosen by a switch ([#239](https://github.com/KarpelesLab/cverif/pull/239))
+- *(verify)* prove unrolled loops from the short path under a small work limit ([#239](https://github.com/KarpelesLab/cverif/pull/239))
+- *(verify)* prove two unrolled fills one after the other ([#239](https://github.com/KarpelesLab/cverif/pull/239))
+- *(verify)* prove two unrolled fills as gcc builds them ([#239](https://github.com/KarpelesLab/cverif/pull/239))
+- *(verify)* list the ranges of the binary coverage in the order of their addresses ([#240](https://github.com/KarpelesLab/cverif/pull/240))
+- *(verify)* put an object's initial value together across recorded cuts only ([#240](https://github.com/KarpelesLab/cverif/pull/240))
+- *(c)* give strlen its length over the bytes the path stored ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(mem)* set the reserve aside in the heap when the system has no room ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(mem)* give back to the system only ranges of whole pages ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(mem)* say when memory mappings, not memory, ran out ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(mem)* serve the musl build's blocks from a heap of its own ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(c)* the address one past the end of a string literal is not null ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(c)* a program not told its weak pragmas takes every symbol for weak ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(c)* a callee given the address of a weak symbol may get a null pointer ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(c)* the address of an object the image does not hold is not null ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(report)* count a word that a proved path reads in bytes declared unknown, in every kind of image ([#240](https://github.com/KarpelesLab/cverif/pull/240))
+- *(image)* move a declared range section by section in the second placement of an object ([#240](https://github.com/KarpelesLab/cverif/pull/240))
+- *(scripts)* book the unproved bytes of a range under the functions that hold them ([#240](https://github.com/KarpelesLab/cverif/pull/240))
+- *(ct)* make the checks of callees later when the first part had no time ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(ct)* a check given up for memory is not taken for a slow one ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(c)* read an explicit __builtin_NAME call as the compiler's built-in ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(report)* end a range of the report where its section or its kind changes ([#240](https://github.com/KarpelesLab/cverif/pull/240))
+- *(report)* list the code that --unknown names in an ELF file or object ([#240](https://github.com/KarpelesLab/cverif/pull/240))
+- *(verify)* keep the proof of two unrolled loops under a larger work limit ([#239](https://github.com/KarpelesLab/cverif/pull/239))
+- *(ct)* name the callees a check that did not run left unchecked ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(verify)* tell a share of the run from --time-limit, and try again ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(verify)* leave what a function waits for out of its time limit ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(report)* end a set-aside range where its reason changes ([#240](https://github.com/KarpelesLab/cverif/pull/240))
+- *(image)* make unknown ranges that touch one piece of memory ([#240](https://github.com/KarpelesLab/cverif/pull/240))
+
+### Testing
+
+- *(mem)* under a limit on the address space a run goes on to its report ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(fp)* check the fused multiply-add against the exact result, not the host's ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(verify)* read the unrolled fixtures whatever line ends the checkout gave them ([#239](https://github.com/KarpelesLab/cverif/pull/239))
+- *(verify)* account for the thread-local of the musl build's heap ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(c)* ordinary calls of a program's own strcmp and memcmp, hosted and freestanding ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(c)* built-ins that reach a function by an alias ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(c)* a program's memcmp, strcmp, strcpy and strchr against their references ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(verify)* compare report lines whatever the width of their times ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(verify)* pin that a range of unknown bytes over RAM leaves the initial values as they are ([#240](https://github.com/KarpelesLab/cverif/pull/240))
+- *(c)* a kept strlen call whose result's test the stored bytes decide ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(c)* lengths the compiler computes from the stores before strlen ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(mem)* the functions after one given up for memory are verified ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(mem)* what is given back to the system ends where its range ends ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(mem)* the heap against a model of its blocks ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(mem)* the mappings of a run, and what is said when they run out ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(verify)* a second turn has the time of the turn given up back ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(verify)* the second attempt of a function has its own time limit ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(c)* give each built-in test a scratch directory of its own ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(c)* explicit built-ins with a function of that name in the program ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(verify)* waits, shares and the time limit of a function ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(image)* split unknown ranges in a relocatable object ([#240](https://github.com/KarpelesLab/cverif/pull/240))
+- *(report)* pin the totals of ranges that overlap ([#240](https://github.com/KarpelesLab/cverif/pull/240))
+
 ## [0.2.6](https://github.com/KarpelesLab/cverif/compare/v0.2.5...v0.2.6) - 2026-12-20
 
 ### Fixed
