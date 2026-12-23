@@ -1426,6 +1426,25 @@ fn parse_units_collect(
     Ok(prog)
 }
 
+/// Runs `read` on `workers` threads at once and returns when all of them have: each takes
+/// the next unit until none is left, so any number of them reads every unit.
+///
+/// The system may refuse a thread (a limit on the threads or on the memory of the
+/// process).  That is no defect of the front end: the units are read by the threads that
+/// started, and by the calling thread where none did.  (For tests:
+/// `CVERIF_TEST_NO_READER_THREAD` refuses every one of them, as the system does.)
+fn on_readers(workers: usize, read: impl Fn() + Sync) {
+    let refused = std::env::var_os("CVERIF_TEST_NO_READER_THREAD").is_some();
+    std::thread::scope(|scope| {
+        let started = (0..workers)
+            .take_while(|_| !refused && std::thread::Builder::new().spawn_scoped(scope, &read).is_ok())
+            .count();
+        if started == 0 {
+            read();
+        }
+    });
+}
+
 /// Where the image's debug information records a file-scope type name (`int32_t`,
 /// `mp_int_t`...) as an integer type that the source, as read, gives another type (`long`
 /// where it reads `int`, another size or signedness), and every unit that records the name
@@ -1565,19 +1584,15 @@ fn with_readings(
     let next = std::sync::atomic::AtomicUsize::new(0);
     type Read = Result<(Pre, lex::Dep), (Option<usize>, String)>;
     let done: Vec<std::sync::Mutex<Option<Read>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    // (Under a limit on memory, fewer units at once: see `mem::admit_reading`.)
-                    let _reading = crate::mem::admit_reading();
-                    *done[i].lock().unwrap() = Some(first(i));
-                }
-            });
+    on_readers(workers, || {
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            // (Under a limit on memory, fewer units at once: see `mem::admit_reading`.)
+            let _reading = crate::mem::admit_reading();
+            *done[i].lock().unwrap() = Some(first(i));
         }
     });
     let done: Vec<Read> = (done.into_iter())
@@ -1649,52 +1664,48 @@ fn with_readings(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let explored: Vec<std::sync::Mutex<Option<readings::Explored>>> =
         (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    let _reading = crate::mem::admit_reading();
-                    let (pre, base) = &firsts[i];
-                    let e = if pre.atoms.keys.is_empty() {
-                        readings::Explored {
-                            base: *base,
-                            atoms: pre.atoms.clone(),
-                            others: Vec::new(),
-                            unsupported: Vec::new(),
-                            failures: Vec::new(),
-                            refuted: Vec::new(),
-                            deps: Default::default(),
-                            hints: Vec::new(),
-                        }
-                    } else {
-                        let (funcs, objects, statics) = names(i);
-                        // (One unit's tokens at a time as a vector.)
-                        let base_decls = parse::UnitDecls {
-                            toks: decls[i].1.to_vec(),
-                            ..decls[i].0.clone()
-                        };
-                        readings::explore(
-                            i,
-                            pre,
-                            *base,
-                            &base_decls,
-                            &funcs,
-                            &objects,
-                            &statics,
-                            preprocess,
-                            &parse,
-                            image_names,
-                            &refutations,
-                            groups.get(i).and_then(Option::as_ref),
-                        )
-                    };
-                    *explored[i].lock().unwrap() = Some(e);
+    on_readers(workers, || {
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            let _reading = crate::mem::admit_reading();
+            let (pre, base) = &firsts[i];
+            let e = if pre.atoms.keys.is_empty() {
+                readings::Explored {
+                    base: *base,
+                    atoms: pre.atoms.clone(),
+                    others: Vec::new(),
+                    unsupported: Vec::new(),
+                    failures: Vec::new(),
+                    refuted: Vec::new(),
+                    deps: Default::default(),
+                    hints: Vec::new(),
                 }
-            });
+            } else {
+                let (funcs, objects, statics) = names(i);
+                // (One unit's tokens at a time as a vector.)
+                let base_decls = parse::UnitDecls {
+                    toks: decls[i].1.to_vec(),
+                    ..decls[i].0.clone()
+                };
+                readings::explore(
+                    i,
+                    pre,
+                    *base,
+                    &base_decls,
+                    &funcs,
+                    &objects,
+                    &statics,
+                    preprocess,
+                    &parse,
+                    image_names,
+                    &refutations,
+                    groups.get(i).and_then(Option::as_ref),
+                )
+            };
+            *explored[i].lock().unwrap() = Some(e);
         }
     });
     drop(decls);

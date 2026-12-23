@@ -563,6 +563,41 @@ fn the_library_contracts_are_checked_without_a_thread_of_their_own() {
     assert_eq!(said(&without), said(&with));
 }
 
+/// The sources are read on threads of their own, several units at once.  Where the system
+/// refuses those threads, as it may a worker's, the run does not end there: the thread that
+/// asked reads the units itself, and the report is the one of a run that got the threads
+/// (`CVERIF_TEST_NO_READER_THREAD` refuses them as the system does).
+#[test]
+fn the_sources_are_read_without_a_thread_for_it() {
+    let dir = dir("reader-thread");
+    // (Two units: the second holds one of the three functions.)
+    let split = |c: &mut Command| {
+        std::fs::write(
+            dir.join("three.c"),
+            "unsigned inc(unsigned x) { return x + 1; }\nunsigned dec(unsigned x) { return x - 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("twice.c"), "unsigned twice(unsigned x) { return x << 1; }\n").unwrap();
+        c.args(["twice.c", "-j", "2"]);
+    };
+    let mut with = three_functions(&dir);
+    split(&mut with);
+    let with = with.output().expect("run cverif");
+    let err = String::from_utf8_lossy(&with.stderr);
+    assert_eq!(with.status.code(), Some(0), "{err}");
+    assert_eq!(verdicts(&with), ["PROVED inc", "PROVED dec", "PROVED twice"], "{err}");
+    let mut without = three_functions(&dir);
+    split(&mut without);
+    let without = without
+        .env("CVERIF_TEST_NO_READER_THREAD", "1")
+        .output()
+        .expect("run cverif");
+    let err = String::from_utf8_lossy(&without.stderr);
+    assert_eq!(without.status.code(), Some(0), "{err}");
+    assert!(!err.contains("panicked") && !err.contains("internal error"), "{err}");
+    assert_eq!(verdicts(&without), verdicts(&with), "{err}");
+}
+
 /// A run that can start no worker thread at all has nothing to verify with: it says so,
 /// writes no report, and ends with the status of a run that could not be made.  That is
 /// no defect of the verifier, and is not reported as one: no panic, no internal error.
