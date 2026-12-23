@@ -2195,8 +2195,9 @@ impl Solver {
         }
         // (The clock: the `Unknown` this gives is not a function of the question, so it is
         // recorded, for the verdict it may decide to say `time limit`.)
-        let late =
-            at_conflict && self.conflicts & 0xff == 0 && self.deadline.is_some_and(|d| std::time::Instant::now() > d);
+        // (The deadline of a function is read with what the function waited for left out: see
+        // `timing::past`.)
+        let late = at_conflict && self.conflicts & 0xff == 0 && self.deadline.is_some_and(crate::timing::past);
         #[cfg(test)]
         let late = late || at_conflict && self.clock_at == Some(self.conflicts);
         if late {

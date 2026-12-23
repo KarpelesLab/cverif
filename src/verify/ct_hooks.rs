@@ -2740,11 +2740,13 @@ fn ct_pass(
                 time_limit: check_limit(left, opts.time_limit, slow.contains(&(fid, at))),
                 ..with.clone()
             };
-            Some(if at.is_none() && env.clones.contains_key(&fid) {
+            let o = if at.is_none() && env.clones.contains_key(&fid) {
                 verify_clone(prog, image, env, fid, &o)
             } else {
                 verify_function(prog, image, env, fid, &o)
-            })
+            };
+            // (A check that waited for memory until the deadline was not made either.)
+            (!o.report.not_started()).then_some(o)
         };
         let results = match &opts.spare {
             Some(pool) => pool.checks(idx.len(), |i| check(i as u32)),

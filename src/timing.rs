@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -55,11 +55,184 @@ pub(crate) fn restore_clock(state: bool) {
 }
 
 pub(crate) fn deadline_reached(deadline: Option<Instant>) -> bool {
-    let reached = deadline.is_some_and(|d| Instant::now() >= d);
+    let reached = deadline.is_some_and(past);
     if reached {
         clock_struck();
     }
     reached
+}
+
+/// The clock of the function a thread verifies: see [`function_clock`].
+#[derive(Clone, Copy)]
+struct Clock {
+    /// How long the function has waited for what is not its own work (see [`waiting`]), and
+    /// what else of its time is not counted (see [`give_back`]).
+    waited: Duration,
+    /// The deadline that no wait moves: the run's (`--timeout`), or the end of the part of
+    /// the run the function belongs to.
+    wall: Option<Instant>,
+    /// Set when the function's first attempt starts: whether it had waited until the wall
+    /// by then (see [`work_starts`]).
+    late: Option<bool>,
+}
+
+thread_local! {
+    /// The clock of the function this thread verifies; none where it verifies none.
+    static CLOCK: std::cell::Cell<Option<Clock>> = const { std::cell::Cell::new(None) };
+}
+
+/// The time limit of a function (`--time-limit`) counts the function's own work.  A thread
+/// that verifies one also waits for what is not that work: for memory under a limit on the
+/// run's memory (`mem::admit`), for its second turn after it was given up (`mem::second_turn`),
+/// for a proof another thread is making (`qualify::DividerProof`).  Those waits depend on
+/// what else the run does, and once took the whole limit of functions that had explored
+/// nothing (issue #237).  They are not counted: a deadline made for the function is read as
+/// that much later (see [`past`]).
+///
+/// This starts the clock of a function on this thread, until the value returned is dropped;
+/// `wall` is the deadline the function has whatever it waits for.  Within a function's clock
+/// (the function verified once more another way, a routine it rests on) the clock is the
+/// same one: the waits of the parts are those of the whole.
+pub(crate) fn function_clock(wall: Option<Instant>) -> FunctionClock {
+    let outermost = CLOCK.with(|c| {
+        if c.get().is_some() {
+            return false;
+        }
+        c.set(Some(Clock {
+            waited: Duration::ZERO,
+            wall,
+            late: None,
+        }));
+        true
+    });
+    FunctionClock { outermost }
+}
+
+/// See [`function_clock`].
+pub(crate) struct FunctionClock {
+    outermost: bool,
+}
+
+impl FunctionClock {
+    /// Whether the function's first attempt was let start only once its wall was reached,
+    /// after a wait: nothing of it was verified, and not for want of its own time.
+    pub(crate) fn never_ran(&self) -> bool {
+        self.outermost && CLOCK.with(|c| c.get()).is_some_and(|c| c.late == Some(true))
+    }
+}
+
+impl Drop for FunctionClock {
+    fn drop(&mut self) {
+        if self.outermost {
+            CLOCK.with(|c| c.set(None));
+        }
+    }
+}
+
+/// Run `wait`, which may block this thread on something that is not the work of the
+/// function it verifies: the function's clock does not count the time it takes.  (Where it
+/// did not block, nothing was waited for: what blocks sleeps for milliseconds.)
+pub(crate) fn waiting<V>(wait: impl FnOnce() -> V) -> V {
+    let start = Instant::now();
+    let v = wait();
+    let time = start.elapsed();
+    if time >= BLOCKED {
+        add_waited(time);
+    }
+    v
+}
+
+/// The least time of a wait that blocked (see [`waiting`]).
+const BLOCKED: Duration = Duration::from_millis(1);
+
+fn add_waited(time: Duration) {
+    CLOCK.with(|c| {
+        if let Some(mut clock) = c.get() {
+            clock.waited = clock.waited.saturating_add(time);
+            c.set(Some(clock));
+        }
+    });
+}
+
+/// How long the function this thread verifies has waited so far (see [`waiting`]).
+pub(crate) fn waited() -> Duration {
+    CLOCK.with(|c| c.get()).map_or(Duration::ZERO, |c| c.waited)
+}
+
+/// An instant of a function's clock, for [`give_back`].
+#[derive(Clone, Copy)]
+pub(crate) struct Mark {
+    at: Instant,
+    waited: Duration,
+}
+
+pub(crate) fn mark_clock() -> Mark {
+    Mark {
+        at: Instant::now(),
+        waited: waited(),
+    }
+}
+
+/// Nothing since `mark` counts for the function's time limit: what is done again from the
+/// start has the time it had then (a function's second turn, see `verify::guarded`).
+pub(crate) fn give_back(mark: Mark) {
+    CLOCK.with(|c| {
+        if let Some(mut clock) = c.get() {
+            clock.waited = clock.waited.max(mark.waited.saturating_add(mark.at.elapsed()));
+            c.set(Some(clock));
+        }
+    });
+}
+
+/// An attempt of the function this thread verifies starts.  For the first one, whether the
+/// function had waited until its wall by then is kept (see [`FunctionClock::never_ran`]).
+pub(crate) fn work_starts() {
+    CLOCK.with(|c| {
+        if let Some(mut clock) = c.get().filter(|clock| clock.late.is_none()) {
+            clock.late = Some(!clock.waited.is_zero() && clock.wall.is_some_and(|w| Instant::now() >= w));
+            c.set(Some(clock));
+        }
+    });
+}
+
+/// Whether the deadline that no wait moves (see [`function_clock`]) is reached for the
+/// function this thread verifies.
+pub(crate) fn wall_reached() -> bool {
+    (CLOCK.with(|c| c.get()))
+        .and_then(|c| c.wall)
+        .is_some_and(|w| Instant::now() >= w)
+}
+
+/// Until when a wait that is not counted (see [`waiting`]) lasts at most, for a function
+/// whose deadline is `deadline`: for the time the function has left by its clock, and not
+/// past its wall.  So a wait that nothing ends (for a proof whose maker waits for this
+/// function) ends as it did when the waits were counted, and one that ends in time has
+/// cost the function nothing.  (Without a clock: until the deadline.)
+pub(crate) fn wait_end(deadline: Option<Instant>) -> Option<Instant> {
+    let deadline = deadline?;
+    Some(match CLOCK.with(|c| c.get()) {
+        Some(clock) => {
+            let moved = deadline.checked_add(clock.waited).unwrap_or(deadline);
+            clock.wall.map_or(moved, |wall| moved.min(wall))
+        }
+        None => deadline,
+    })
+}
+
+/// Whether `deadline`, a deadline of the function this thread verifies, has passed: read as
+/// later by the time the function waited (see [`function_clock`]), but never later than its
+/// wall.  (The usual case costs one look at the clock: nothing was waited for.)
+pub(crate) fn past(deadline: Instant) -> bool {
+    let now = Instant::now();
+    if now < deadline {
+        return false;
+    }
+    match CLOCK.with(|c| c.get()) {
+        Some(clock) if !clock.waited.is_zero() => {
+            clock.wall.is_some_and(|w| now >= w) || deadline.checked_add(clock.waited).is_some_and(|d| now >= d)
+        }
+        _ => true,
+    }
 }
 
 /// Run `f`, and say whether a wall-clock deadline was reached during it.  (Nested runs see
@@ -105,5 +278,154 @@ pub(crate) fn time_limited(detail: &str, bounded: bool) -> String {
         format!("time limit; {detail}")
     } else {
         format!("{detail} (the time limit was reached during the analysis)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// What a function waited for is not taken from its time limit: its deadline is read as
+    /// that much later, and no more.  (No margin of the test depends on the machine: a wait
+    /// of an hour is counted without being made, and a sleep only has to last at least as
+    /// long as asked.)
+    #[test]
+    fn a_deadline_is_read_later_by_what_the_function_waited() {
+        let _clock = function_clock(None);
+        let deadline = Instant::now();
+        assert!(past(deadline), "nothing waited for: the deadline is the deadline");
+        assert!(deadline_reached(Some(deadline)));
+        add_waited(HOUR);
+        assert_eq!(waited(), HOUR);
+        assert!(
+            !past(deadline),
+            "an hour of waiting is not an hour of the function's work"
+        );
+        assert!(!deadline_reached(Some(deadline)));
+        assert!(!deadline_reached(None));
+    }
+
+    #[test]
+    fn a_wait_gives_no_more_time_than_it_took() {
+        let _clock = function_clock(None);
+        let deadline = Instant::now();
+        waiting(|| std::thread::sleep(Duration::from_millis(20)));
+        let counted = waited();
+        assert!(counted >= Duration::from_millis(20), "{counted:?}");
+        // The function's own work since, longer than the wait was counted for.
+        let work = Instant::now();
+        while work.elapsed() <= counted {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(waited(), counted, "work is not waiting");
+        assert!(
+            past(deadline),
+            "the deadline moved by the wait, not by the work after it"
+        );
+    }
+
+    /// The deadline of the run is not a function's: no wait moves it.
+    #[test]
+    fn the_wall_stands_whatever_was_waited_for() {
+        let wall = Instant::now();
+        let _clock = function_clock(Some(wall));
+        add_waited(HOUR);
+        assert!(wall_reached());
+        assert!(past(wall), "the run's deadline itself");
+        assert!(past(wall - Duration::from_nanos(1)), "a function's deadline before it");
+        drop(_clock);
+        // A wall that is not reached leaves the function what it waited.
+        let _clock = function_clock(Some(Instant::now() + HOUR));
+        let deadline = Instant::now();
+        add_waited(HOUR / 2);
+        assert!(!wall_reached());
+        assert!(!past(deadline));
+    }
+
+    /// Outside the verification of a function nothing is counted, and a deadline is the
+    /// instant it names; a function verified within another has the clock of that one.
+    #[test]
+    fn the_clock_is_the_outermost_function_s() {
+        assert_eq!(waited(), Duration::ZERO);
+        waiting(|| std::thread::sleep(Duration::from_millis(2)));
+        add_waited(HOUR);
+        assert_eq!(waited(), Duration::ZERO, "no function: nothing to count");
+        assert!(past(Instant::now()));
+        assert!(!wall_reached());
+        let far = Instant::now() + HOUR;
+        assert_eq!(
+            wait_end(Some(far)),
+            Some(far),
+            "without a clock a wait ends at the deadline"
+        );
+        assert_eq!(wait_end(None), None);
+        {
+            let outer = function_clock(None);
+            assert_eq!(wait_end(Some(far)), Some(far), "nothing waited for yet");
+            assert_eq!(wait_end(None), None);
+            waiting(|| ());
+            assert_eq!(waited(), Duration::ZERO, "what did not block is no wait");
+            add_waited(HOUR);
+            assert_eq!(wait_end(Some(far)), Some(far + HOUR), "the time the function has left");
+            {
+                let inner = function_clock(Some(Instant::now()));
+                assert!(!inner.outermost);
+                assert!(!wall_reached(), "the wall is the outer function's");
+                add_waited(HOUR);
+                assert!(!inner.never_ran());
+            }
+            assert_eq!(waited(), 2 * HOUR, "the waits of the parts are those of the whole");
+            assert!(outer.outermost);
+        }
+        assert_eq!(waited(), Duration::ZERO, "the clock ends with its function");
+        let wall = Instant::now();
+        let _clock = function_clock(Some(wall));
+        assert_eq!(wait_end(Some(far)), Some(wall), "not past the wall");
+        assert_eq!(wait_end(Some(wall - HOUR)), Some(wall - HOUR));
+    }
+
+    /// What is done again from the start has its time again (a second turn).
+    #[test]
+    fn time_given_back_is_all_the_time_since_the_mark() {
+        let _clock = function_clock(None);
+        add_waited(HOUR);
+        let mark = mark_clock();
+        std::thread::sleep(Duration::from_millis(20));
+        waiting(|| std::thread::sleep(Duration::from_millis(5)));
+        give_back(mark);
+        let since = waited() - HOUR;
+        assert!(since >= Duration::from_millis(25), "{since:?}");
+        assert!(since <= mark.at.elapsed(), "{since:?}");
+    }
+
+    /// A function whose first attempt starts once its wall is reached, after a wait, never
+    /// ran; one that reached the wall by its own work, or without waiting, did.
+    #[test]
+    fn a_function_that_waited_until_the_wall_never_ran() {
+        let waited_until_the_wall = |wall: Option<Instant>, wait: Duration| {
+            let clock = function_clock(wall);
+            assert!(!clock.never_ran(), "nothing started yet");
+            add_waited(wait);
+            work_starts();
+            clock.never_ran()
+        };
+        let now = Instant::now();
+        assert!(waited_until_the_wall(Some(now), HOUR));
+        assert!(!waited_until_the_wall(Some(now), Duration::ZERO), "it did not wait");
+        assert!(
+            !waited_until_the_wall(Some(now + HOUR), HOUR),
+            "the wall is not reached"
+        );
+        assert!(!waited_until_the_wall(None, HOUR), "no wall");
+        // Only the first attempt counts: a later one that starts late follows work.
+        let clock = function_clock(Some(Instant::now() + Duration::from_millis(20)));
+        work_starts();
+        add_waited(HOUR);
+        std::thread::sleep(Duration::from_millis(25));
+        work_starts();
+        assert!(wall_reached());
+        assert!(!clock.never_ran());
     }
 }

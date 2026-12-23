@@ -566,16 +566,25 @@ impl DividerProof {
                     *state = DividerState::Proving;
                     break;
                 }
+                // Another thread is making the proof.  The wait for it is not this caller's
+                // own work: the time limit of the function it verifies does not count it
+                // (`timing::waiting`).  It lasts no longer than the time that function has
+                // left, and not past the deadline of the run (`timing::wait_end`): a proof
+                // that does not come by then is not waited for any longer.
                 _ => {
-                    state = match deadline {
+                    let (held, late) = crate::timing::waiting(|| match crate::timing::wait_end(deadline) {
                         Some(at) => {
-                            self.changed
-                                .wait_timeout(state, at.saturating_duration_since(std::time::Instant::now()))
-                                .unwrap()
-                                .0
+                            let left = at.saturating_duration_since(std::time::Instant::now());
+                            let (held, wait) = self.changed.wait_timeout(state, left).unwrap();
+                            (held, wait.timed_out())
                         }
-                        None => self.changed.wait(state).unwrap(),
-                    };
+                        None => (self.changed.wait(state).unwrap(), false),
+                    });
+                    state = held;
+                    if late && matches!(*state, DividerState::Proving) {
+                        crate::timing::clock_struck();
+                        return Err("time limit".into());
+                    }
                 }
             }
         }
@@ -625,6 +634,67 @@ fn divider_proof_allows_retry_and_bounds_waiting() {
         assert_eq!(worker.join().unwrap(), Ok(()));
         assert_eq!(proof.get_or_prove(None, || panic!("the proof was kept")), Ok(()));
     });
+}
+
+/// A caller that verifies a function waits for the proof another thread is making without
+/// that wait counting as its function's work (issue #237): once it has the proof, it has
+/// the time it had before the wait, past its deadline of then.  The wait itself lasts no
+/// longer than the time the function has left, and not past the deadline of the run: a
+/// proof that does not come is not waited for again and again.
+/// (The margins are those of a thread that is not held up for half a second.)
+#[cfg(test)]
+#[test]
+fn divider_proof_wait_is_not_taken_from_the_waiting_function_s_time() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+    let ms = Duration::from_millis;
+
+    // `comes`: the proof is made while the caller waits; else the caller's time (`wall`:
+    // which is also the run's) ends first.
+    for (comes, wall) in [(true, false), (false, false), (false, true)] {
+        let proof = DividerProof::default();
+        let (started, running) = channel();
+        let (calling, called) = channel();
+        let (finish, finishing) = channel::<()>();
+        std::thread::scope(|scope| {
+            let proof = &proof;
+            let prover = scope.spawn(move || {
+                proof.get_or_prove(None, || {
+                    started.send(()).unwrap();
+                    let _ = finishing.recv_timeout(Duration::from_secs(120));
+                    Ok(())
+                })
+            });
+            running.recv().unwrap();
+            let waiter = scope.spawn(move || {
+                let start = Instant::now();
+                let own = start + if comes { ms(2000) } else { ms(300) };
+                let _clock = crate::timing::function_clock(wall.then_some(own));
+                calling.send(()).unwrap();
+                let got = proof.get_or_prove(Some(own), || panic!("the proof is already running"));
+                if comes {
+                    // The function's own work, until its deadline of before the wait.
+                    std::thread::sleep((own + ms(500)).saturating_duration_since(Instant::now()));
+                }
+                (got, crate::timing::deadline_reached(Some(own)), start.elapsed())
+            });
+            called.recv().unwrap();
+            if comes {
+                std::thread::sleep(ms(1000));
+                finish.send(()).unwrap();
+            }
+            let (got, reached, took) = waiter.join().unwrap();
+            if comes {
+                assert_eq!(got, Ok(()));
+                assert!(!reached, "the wait was not the function's work");
+            } else {
+                assert_eq!(got, Err("time limit".into()), "wall: {wall}");
+                assert!(took >= ms(300) && took < Duration::from_secs(60), "{took:?}");
+                finish.send(()).unwrap();
+            }
+            assert_eq!(prover.join().unwrap(), Ok(()));
+        });
+    }
 }
 
 /// Is the code at `addr` proved to meet `contract`? `Err` says why not. The work budget

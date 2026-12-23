@@ -1923,6 +1923,13 @@ fn main() -> ExitCode {
         let (term, every) = (number(), number());
         cverif::mem::give_up_at_term(term, every, parts.next() == Some("turn"));
     }
+    // (`CVERIF_TEST_ADMIT_WAIT=name:ms`: the verification of that function waits before it
+    // starts, as under a limit on memory, see `cverif::mem::hold_admission_of`.)
+    if let Ok(v) = std::env::var("CVERIF_TEST_ADMIT_WAIT")
+        && let Some((name, ms)) = v.rsplit_once(':')
+    {
+        cverif::mem::hold_admission_of(name, ms.parse().unwrap_or(0));
+    }
     let args = match parse_args() {
         Ok(Some(a)) => a,
         Ok(None) => return ExitCode::SUCCESS,

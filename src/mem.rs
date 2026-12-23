@@ -474,6 +474,10 @@ pub(crate) fn second_turn() -> bool {
         return false;
     }
     while TURN.compare_exchange(false, true, Relaxed, Relaxed).is_err() {
+        // (Not past the deadline of the run: the function then stays given up.)
+        if crate::timing::wall_reached() {
+            return false;
+        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     JOB.with(|j| j.set(IN_JOB | JOB_TURN));
@@ -547,6 +551,34 @@ pub fn give_up_at_term(term: usize, every: usize, asked: bool) {
 #[doc(hidden)]
 pub fn test_terms_left() -> usize {
     TEST_TERMS.load(Relaxed)
+}
+
+/// For tests ([`hold_admission_of`]): the function whose verification waits before it
+/// starts, and for how long (milliseconds; 0: no such test).
+static TEST_HOLD: Mutex<Option<String>> = Mutex::new(None);
+static TEST_HOLD_MS: AtomicU64 = AtomicU64::new(0);
+
+/// For tests (`CVERIF_TEST_ADMIT_WAIT` of the executable): each time the verification of
+/// the function `name` is about to start, in every way it is tried (see [`enter`]), it
+/// first waits `ms` milliseconds, as it waits under a limit while memory is short
+/// ([`admit`]), whatever the memory is.  `ms` 0 ends it.
+#[doc(hidden)]
+pub fn hold_admission_of(name: &str, ms: u64) {
+    *TEST_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = (ms != 0).then(|| name.to_string());
+    TEST_HOLD_MS.store(ms, Relaxed);
+}
+
+/// [`enter`] under [`hold_admission_of`].
+#[cold]
+fn hold(name: &str) {
+    let held = TEST_HOLD.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(name);
+    if held {
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(TEST_HOLD_MS.load(Relaxed));
+        // (As `admit` waits: not past the deadline of the run.)
+        while std::time::Instant::now() < end && !crate::timing::wall_reached() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }
 
 // ----- a limit on the memory of the run -----
@@ -749,7 +781,9 @@ pub(crate) fn admit() -> Admitted {
     if LIMIT.load(Relaxed) != 0 {
         let mut waited = false;
         loop {
-            if IN_PROGRESS.load(Relaxed) == 0 {
+            // (Nor past the deadline of the run, for the function this thread verifies:
+            // what is let start then ends at its first look at the clock.)
+            if IN_PROGRESS.load(Relaxed) == 0 || crate::timing::wall_reached() {
                 break;
             }
             if !OVER.load(Relaxed) {
@@ -999,6 +1033,9 @@ pub(crate) fn enter(name: &str) -> Entered {
             outer,
             _admitted: None,
         };
+    }
+    if TEST_HOLD_MS.load(Relaxed) != 0 {
+        hold(name);
     }
     // (Under a limit on memory: not while there is too little, see `admit`.)
     let admitted = Some(admit());

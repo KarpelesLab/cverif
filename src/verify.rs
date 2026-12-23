@@ -11167,6 +11167,10 @@ impl FuncReport {
     }
 }
 
+/// The detail of a function that waited for memory until the deadline of the run, or of its
+/// part of the run, before its first attempt (see `clock_said`): not started either.
+const NOT_STARTED_WAITING: &str = "time limit; not started: run deadline reached while the function waited for memory";
+
 fn run_deadline_reached(opts: &Options) -> bool {
     opts.deadline.is_some_and(|d| Instant::now() >= d)
 }
@@ -11787,8 +11791,36 @@ const CONTRACTION_GUESS: &str = "floating-point contraction allowed";
 /// Verify a function: see `verify_aligned`.  An outcome that a wall-clock deadline may have
 /// decided says `time limit` (see `clock_labelled`).
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    // (The time limit counts the function's own work, not what it waits for: its clock.)
+    let clock = crate::timing::function_clock(opts.deadline);
     let budget = opts.for_function(Instant::now());
-    clock_labelled(|| verify_aligned(prog, image, env, fid, &budget))
+    let o = clock_labelled(|| verify_aligned(prog, image, env, fid, &budget));
+    clock_said(prog, image, env, fid, opts, &clock, o)
+}
+
+/// A function whose verification the clock decided, where the deadline of the run, or of
+/// the function's part of the run, came while the function waited for memory, before its
+/// first attempt (issue #237): it was not started (`NOT_STARTED_WAITING`), and nothing is
+/// claimed of it, as of a function that `--timeout` left no time to start.
+fn clock_said(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+    clock: &crate::timing::FunctionClock,
+    o: FuncOutcome,
+) -> FuncOutcome {
+    let r = &o.report;
+    let (Status::Bounded(why) | Status::Inconclusive(why) | Status::Unsupported(why)) = &r.status else {
+        return o;
+    };
+    if crate::timing::of_the_run(why) && clock.never_ran() && r.paths == 0 {
+        let mut none = not_started(prog, image, env, fid, opts.at, opts);
+        none.report.status = Status::Bounded(NOT_STARTED_WAITING.into());
+        return none;
+    }
+    o
 }
 
 /// `o` was verified under the reading of an unknown build fact that asks least of the binary
@@ -12501,6 +12533,8 @@ const THREAD_LOCALS: &[(&str, &str, &str)] = &[
     ("mem.rs", "SLOT", "scope"),
     ("mem.rs", "UNCOUNTED", "count"),
     ("sym.rs", "ON", "fixed"),
+    // (A function's clock: started and ended by `timing::function_clock`.)
+    ("timing.rs", "CLOCK", "scope"),
     // (Put back, with what struck meanwhile, by `timing::clocked`; nothing reads it
     // outside one.)
     ("timing.rs", "CLOCK_STRUCK", "scope"),
@@ -12665,12 +12699,18 @@ pub(crate) fn internal_error(what: &str) -> String {
 /// not checked, and its result says that (as `not_started` does), instead of nothing.
 fn guarded(prog: &Program, env: &CEnv, fid: u32, opts: &Options, run: impl Fn() -> FuncOutcome) -> FuncOutcome {
     let start = Instant::now();
-    // (For an attempt that is made again from the start: whether the clock had struck.
-    // What else an attempt given up leaves on this thread, `caught_limit` has put back.)
+    // (For an attempt that is made again from the start: whether the clock had struck, and
+    // where the function's clock was.  What else an attempt given up leaves on this thread,
+    // `caught_limit` has put back.)
     let clock = crate::timing::clock_state();
+    let mark = crate::timing::mark_clock();
     // (The function is in progress: named if the process cannot go on, and the one given
-    // up if memory runs out, see `mem`.)
-    let entered = crate::mem::enter(&prog.funcs[fid as usize].name);
+    // up if memory runs out, see `mem`.)  Under a limit on the run's memory this waits
+    // while memory is short (`mem::admit`), as long as the other functions take: that is
+    // not the function's own work, and its time limit does not count it (issue #237).
+    let enter = || crate::timing::waiting(|| crate::mem::enter(&prog.funcs[fid as usize].name));
+    let entered = enter();
+    crate::timing::work_starts();
     // (A function given up for memory is not tried another way by the worker that has it:
     // it would take again what was freed for the others.)
     let mut caught = if crate::mem::stopped() {
@@ -12682,10 +12722,17 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, opts: &Options, run: impl Fn() 
     drop(entered);
     // Given up under a limit on the run's memory because it held the most of the functions
     // in progress: it is verified once more, from the start, as the last one to be given
-    // up (see `mem::second_turn`, which waits for its turn).
-    if matches!(caught, Err(Failure::Exhausted)) && crate::mem::second_turn() {
+    // up (see `mem::second_turn`, which waits for its turn).  From the start for its time
+    // too: the turn given up was the run's doing, and neither that turn nor the wait for
+    // the second one is taken from the function's time limit.  Not past the deadline of the
+    // run, where there is one: the function then stays given up, which is what happened.
+    if matches!(caught, Err(Failure::Exhausted))
+        && crate::timing::waiting(crate::mem::second_turn)
+        && !crate::timing::wall_reached()
+    {
         crate::timing::restore_clock(clock);
-        let entered = crate::mem::enter(&prog.funcs[fid as usize].name);
+        crate::timing::give_back(mark);
+        let entered = enter();
         caught = caught_limit(&run);
         drop(entered);
     }
@@ -17346,6 +17393,7 @@ fn library_routine(
     let start = Instant::now();
     // All attempts for this symbol share the same budget, including the
     // fallback to an aligned contract after the text comparison (#149).
+    let _clock = crate::timing::function_clock(opts.deadline);
     let deadline = opts.deadline_for(start);
     let name = known.name.as_str();
     // (The run-time ABI's floating-point routines take their arguments by the base standard,
@@ -18064,6 +18112,7 @@ fn library_outcomes(
     run_jobs_with(fids, opts.jobs, permits, |fid| {
         // All reference comparisons and fallback checks of every copy
         // belong to the same routine and share its deadline (#149).
+        let _clock = crate::timing::function_clock(opts.deadline);
         let opts = opts.for_function(Instant::now());
         let opts = opts.as_ref();
         let outcome = match store.as_ref().and_then(|c| c.get(fid, aliasing)) {
@@ -18290,8 +18339,10 @@ fn clone_trial_deadline(now: Instant, end: Instant, clones: usize, functions: us
 fn verify_clone(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     // (Which interface is kept depends on how the trials ended: one a deadline decided
     // makes the choice depend on the clock.)
+    let clock = crate::timing::function_clock(opts.deadline);
     let budget = opts.for_function(Instant::now());
-    clock_labelled(|| verify_clone_trials(prog, image, env, fid, &budget))
+    let o = clock_labelled(|| verify_clone_trials(prog, image, env, fid, &budget));
+    clock_said(prog, image, env, fid, opts, &clock, o)
 }
 
 /// The interfaces a clone of `fid` is tried under, in the order of preference: every
@@ -19968,7 +20019,8 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let mut ats: Vec<Option<u32>> = (todo.iter().map(|_| None))
         .chain(more.iter().map(|c| Some(c.0)))
         .collect();
-    let waiting = |o: &FuncOutcome| matches!(&o.report.status, Status::Bounded(why) if why == NOT_STARTED);
+    // (Also one that waited for memory until the first part's time was over.)
+    let waiting = |o: &FuncOutcome| o.report.not_started();
     let callee_checks = opts.ct_spec.is_some() && !opts.ct.no_callees;
     if later.is_empty() {
         if callee_checks {
