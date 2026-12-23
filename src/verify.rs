@@ -3515,6 +3515,12 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
                     "{what}: depends on the unspecified magnitude of a string comparison result"
                 )));
             }
+            // (A comparison of two addresses that C leaves to the layout, `CExec::by_layout`:
+            // in the value, or deciding the path.)
+            let mut over = [c, b].into_iter().chain(ctx.pc.iter().copied());
+            if let Some(open) = over.find_map(|t| ctx.layout_dependent(t)) {
+                return Err(Stop::Unsupported(format!("{what}: depends on {open}")));
+            }
             // An object or function the source uses could not be located in the image: its
             // address is a free symbol on the source side, and no comparison involving it means anything.
             if let Some(name) = env
@@ -14875,11 +14881,16 @@ fn verify_attempt(
                         .filter(|n| n.starts_with('&') && (n.contains("#g") || n.contains("#f")))
                         .min()
                         .map(|n| n[1..].rsplit_once('#').map_or(&n[1..], |p| p.0).to_string());
-                    out.report.status = match unlocated {
-                        Some(name) => Status::Unsupported(format!(
+                    // Nor does one on a path the source takes for one answer of a comparison
+                    // of two addresses that C leaves to the layout, which the image does not
+                    // show (`CExec::by_layout`): the source takes either.
+                    let open = ctx.pc.iter().find_map(|&t| ctx.layout_dependent(t));
+                    out.report.status = match (open, unlocated) {
+                        (Some(open), _) => Status::Unsupported(format!("depends on {open}")),
+                        (None, Some(name)) => Status::Unsupported(format!(
                             "uses `{name}`, which could not be located in the binary (no symbol, or several candidates)"
                         )),
-                        None => Status::Mismatch(why),
+                        (None, None) => Status::Mismatch(why),
                     };
                     break 'rounds;
                 }

@@ -358,6 +358,7 @@ struct Section {
     link: u32,
     info: u32,
     align: u32,
+    entsize: u32,
 }
 
 const SHT_PROGBITS: u32 = 1;
@@ -407,6 +408,8 @@ impl Segment {
 const SHF_WRITE: u32 = 1;
 const SHF_ALLOC: u32 = 2;
 const SHF_EXEC: u32 = 4;
+const SHF_MERGE: u32 = 0x10;
+const SHF_STRINGS: u32 = 0x20;
 
 impl Segment {
     /// A read-only, non-executable segment loaded where it runs; set the other fields after.
@@ -458,6 +461,7 @@ impl Image {
                     link: u32le(bytes, o + 24),
                     info: u32le(bytes, o + 28),
                     align: u32le(bytes, o + 32),
+                    entsize: u32le(bytes, o + 36),
                 }
             })
             .collect();
@@ -714,6 +718,10 @@ impl Image {
             sections: (secs.iter())
                 .filter(|s| s.flags & SHF_ALLOC != 0)
                 .map(|s| (s.addr, s.size as u32, s.align))
+                .collect(),
+            merge: (secs.iter())
+                .filter(|s| s.flags & SHF_ALLOC != 0 && s.flags & SHF_MERGE != 0 && s.size > 0)
+                .map(|s| (s.addr, s.size as u32, s.entsize, s.flags & SHF_STRINGS != 0))
                 .collect(),
             ..Default::default()
         };
@@ -1550,6 +1558,10 @@ pub(crate) struct Reloc {
 pub(crate) struct Placement {
     /// The allocated sections, in the order of the file: (address, size, alignment).
     sections: Vec<(u32, u32, u32)>,
+    /// Those of them the link may merge with others (`SHF_MERGE`): (address, size, the size
+    /// of an entry, whether the entries are strings, `SHF_STRINGS`).  See
+    /// [`Image::link_pieces`].
+    merge: Vec<(u32, u32, u32, bool)>,
     relocs: Vec<Reloc>,
     /// This is the second placement ([`Image::relaid`]): where it moved what.
     second: Option<Moved>,
@@ -1580,6 +1592,79 @@ impl Moved {
         (self.units.iter())
             .find(|&&(s, e, b)| a >= b && a - b <= e - s + 1)
             .map_or(a, |&(s, _, b)| s + (a - b))
+    }
+}
+
+/// What a relocatable object leaves to the link about where its bytes are, as far as it
+/// bears on whether two addresses of the object are equal: see [`Image::link_pieces`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinkPieces {
+    /// What the link places, each on its own: the allocated sections, and the objects
+    /// defined elsewhere that have a place (`with_extern_objects`), as [start, end).
+    pieces: Vec<(u32, u32)>,
+    /// The entries of the sections whose entries the link may merge (`SHF_MERGE`), by
+    /// address: the bytes of each.
+    entries: Vec<(u32, Vec<u8>)>,
+}
+
+impl LinkPieces {
+    /// May the link give the two addresses `x` and `y`, which differ as cverif placed the
+    /// object, the same value?  What decides it, where it may.
+    ///
+    /// The object fixes the distance between two addresses of one section that the link
+    /// does not merge: the section is placed as a whole.  Everything else is the link's:
+    ///
+    /// * two sections it may put one right after the other, so the address one past the
+    ///   end of one may be that of the start of another (no two overlap: an address inside
+    ///   one is never an address inside another);
+    /// * the entries of a section it may merge (the strings of `.rodata.str1.1`, the
+    ///   constants of `.rodata.cst8`) it places one by one: equal entries become one, and a
+    ///   string that is the end of another becomes its tail (GNU ld and lld do both).  Two
+    ///   addresses in two entries may then be one where the bytes allow it: with the
+    ///   entries laid over each other so that the two addresses meet, no byte of the one
+    ///   differs from the byte of the other at the same place.  (Any overlap the bytes
+    ///   allow counts, also one no linker makes.)
+    ///
+    /// Not told apart: the end of an entry and the start of the entry after it, which are
+    /// one address as placed, and which the link may separate.
+    pub(crate) fn may_meet(&self, x: u32, y: u32) -> Option<String> {
+        let entry = |a: u32| {
+            let i = self.entries.partition_point(|e| e.0 <= a).checked_sub(1)?;
+            let (start, bytes) = &self.entries[i];
+            (((a - start) as usize) < bytes.len()).then_some((i, a - start, &bytes[..]))
+        };
+        if let (Some((e, i, one)), Some((f, j, other))) = (entry(x), entry(y))
+            && e != f
+        {
+            // `other` starts `i - j` bytes into `one`.
+            let d = i as i64 - j as i64;
+            let clash = (0..other.len() as i64)
+                .any(|k| usize::try_from(d + k).is_ok_and(|at| one.get(at).is_some_and(|&c| c != other[k as usize])));
+            let text = |b: &[u8]| {
+                let short = &b[..b.len().min(24)];
+                format!("\"{}\"", short.strip_suffix(&[0]).unwrap_or(short).escape_ascii())
+            };
+            return (!clash).then(|| {
+                format!(
+                    "whether the link merges the constants {} and {} of the object, which it may (their section \
+                     is one whose entries the linker merges)",
+                    text(one),
+                    text(other)
+                )
+            });
+        }
+        // An address that is the end of one piece and inside none: where the placement has
+        // the next piece start right there, the address is taken for one of that piece (the
+        // object's other placement leaves room after every piece, and tells).
+        let inside = |a: u32| self.pieces.iter().any(|&(s, e)| s <= a && a < e);
+        let end_of = |a: u32| (self.pieces.iter().position(|p| p.1 == a)).filter(|_| !inside(a));
+        let start_of = |a: u32| self.pieces.iter().position(|p| p.0 == a);
+        let follows = |a: u32, b: u32| matches!((end_of(a), start_of(b)), (Some(p), Some(q)) if p != q);
+        (follows(x, y) || follows(y, x)).then(|| {
+            "whether the link places one of two sections or objects right after the other, so that the address one \
+             past the end of the first is the address of the second (C11 6.5.9p6)"
+                .to_string()
+        })
     }
 }
 
@@ -1745,6 +1830,44 @@ impl Image {
         }
         img.finish();
         Some((img, moved))
+    }
+
+    /// Of a relocatable object: what the link places on its own, as this image has it (in
+    /// either placement of its sections).  None for a linked image, whose addresses are
+    /// fixed.  See [`LinkPieces::may_meet`].
+    pub(crate) fn link_pieces(&self) -> Option<LinkPieces> {
+        let pl = self.placement.as_ref()?;
+        let there = |a: u32| pl.second.as_ref().map_or(a, |m| m.there(a));
+        let mut pieces: Vec<(u32, u32)> = (pl.sections.iter())
+            .filter(|s| s.1 > 0)
+            .map(|&(a, size, _)| (there(a), there(a) + size))
+            .collect();
+        let placed = |a: u32, pieces: &[(u32, u32)]| pieces.iter().any(|p| p.0 <= a && a < p.1);
+        for s in &self.symbols {
+            if s.kind == SymKind::Object && s.size > 0 && !placed(s.addr, &pieces) {
+                pieces.push((s.addr, s.addr.saturating_add(s.size)));
+            }
+        }
+        pieces.sort_unstable();
+        pieces.dedup();
+        let mut entries: Vec<(u32, Vec<u8>)> = Vec::new();
+        for &(a, size, entsize, strings) in &pl.merge {
+            let (a, unit) = (there(a), entsize.max(1) as usize);
+            let Some(data) = self.read(a, size) else { continue };
+            let mut from = 0;
+            while from < data.len() {
+                // An entry: one record, or the records of a string up to the one that is
+                // all zero (what is left without one, as it is).
+                let mut to = (from + unit).min(data.len());
+                while strings && to < data.len() && data[to - unit..to].iter().any(|&b| b != 0) {
+                    to = (to + unit).min(data.len());
+                }
+                entries.push((a + from as u32, data[from..to].to_vec()));
+                from = to;
+            }
+        }
+        entries.sort_unstable();
+        Some(LinkPieces { pieces, entries })
     }
 
     /// The same relocatable object as the other links may have it: one image for each way

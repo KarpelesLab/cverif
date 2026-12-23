@@ -2335,9 +2335,11 @@ fn library_printf_called() {
 
 /// A string literal passed where another unit has a longer literal beginning with the same
 /// bytes up to its terminator (KeepKey's `zx_isZxApproveLiquid`, issue #31): the source's
-/// copy is not taken inside the longer one, and the binary's own copy is the literal.  Two
-/// equal literals compared are one object, as GCC folds them.  The shorter literal passed
-/// where the source passes the longer one is a difference.
+/// copy is not taken inside the longer one, and the binary's own copy is the literal.  The
+/// shorter literal passed where the source passes the longer one is a difference.  Two equal
+/// literals compared (`same`) may be one object or two (C11 6.4.5p7): GCC computes 1 and
+/// keeps neither, so the image does not show which, and the function is not proved for the
+/// answer the compiler chose (it used to be: such literals were taken for one object).
 #[test]
 fn literal_copies() {
     for cc in [&GCC_M3, &GCC_M0] {
@@ -2363,7 +2365,7 @@ fn literal_copies() {
             };
             let what = format!("{} {:?} {opt}", cc.name, cc.flags);
             let r = build("0");
-            for name in ["approve_all", "approve_some", "is_approve", "same"] {
+            for name in ["approve_all", "approve_some", "is_approve"] {
                 assert_eq!(
                     func(&r, name).status,
                     Status::Proved,
@@ -2371,6 +2373,11 @@ fn literal_copies() {
                     describe(&r)
                 );
             }
+            assert!(
+                matches!(&func(&r, "same").status, Status::Unsupported(why) if why.contains("share their storage")),
+                "same: {what}\n{}",
+                describe(&r)
+            );
             let r = build("1");
             assert!(
                 matches!(func(&r, "approve_all").status, Status::Mismatch(_)),

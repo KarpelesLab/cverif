@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 912;
+const FORMAT: u32 = 913;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -156,6 +156,9 @@ impl<'a> Cache<'a> {
         // (Which undefined weak symbols of an object the link leaves at address zero in
         // this image: the source's addresses of them follow, `CEnv::null_funcs`.)
         base.debug(&image.weak_null);
+        // (Of an object file: what the link places on its own, which says of two of its
+        // addresses whether they may become one, `CExec::by_layout`.)
+        base.debug(&env.link);
         for s in &image.segments {
             base.debug(&(s.addr, s.data.len(), s.exec, s.writable, s.load_addr));
         }

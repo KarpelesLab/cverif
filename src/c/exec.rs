@@ -197,6 +197,10 @@ pub struct CEnv<'a> {
     /// undefined too, is run as an access at that address, as the machine code makes it.
     pub(crate) null_funcs: std::collections::BTreeSet<u32>,
     pub(crate) null_globals: std::collections::BTreeSet<u32>,
+    /// Of a relocatable object: what the link places on its own (`Image::link_pieces`),
+    /// which says of two addresses of the object whether the link may make them one
+    /// (`CExec::by_layout`).
+    pub(crate) link: Option<crate::image::LinkPieces>,
     /// Which type-based aliasing rules the source is held to.
     pub aliasing: Aliasing,
     /// What `verify::code_keeps` found for the routines of the image, by (address, level of
@@ -369,6 +373,7 @@ impl CEnv<'_> {
             ghost_funcs,
             null_funcs,
             null_globals,
+            link,
             aliasing,
             keeps: _,
             dividers: _,
@@ -417,7 +422,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{:?};{ranges:?};{:?};{aliasing:?};{null_funcs:?};{null_globals:?}",
+            "{:?};{ranges:?};{:?};{aliasing:?};{null_funcs:?};{null_globals:?};{link:?}",
             sorted(holders),
             sorted(ghost_funcs)
         )
@@ -2601,8 +2606,10 @@ pub(crate) fn holds_literal(image: &Image, foreign: &[(u32, u32)], at: u32, lit:
         && !(foreign.iter()).any(|&(s, e)| (s as u64) < end && (at as u64) < e as u64)
 }
 
-/// The source functions whose bodies name a string literal, by the literal's bytes.
-fn literal_users(prog: &Program) -> HashMap<&[u8], Vec<usize>> {
+/// The source functions whose bodies name a string literal, by the literal's bytes; and
+/// those that name each literal of the source, by the literal.
+#[allow(clippy::type_complexity)]
+fn literal_users(prog: &Program) -> (HashMap<&[u8], Vec<usize>>, HashMap<u32, Vec<usize>>) {
     fn walk(e: &Expr, out: &mut Vec<u32>) {
         if let EK::Str(s) = e.kind {
             out.push(s);
@@ -2612,6 +2619,7 @@ fn literal_users(prog: &Program) -> HashMap<&[u8], Vec<usize>> {
         }
     }
     let mut users: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    let mut owners: HashMap<u32, Vec<usize>> = HashMap::new();
     for (k, f) in prog.funcs.iter().enumerate() {
         let Some(body) = f.body.as_ref() else { continue };
         let mut strs = Vec::new();
@@ -2625,9 +2633,38 @@ fn literal_users(prog: &Program) -> HashMap<&[u8], Vec<usize>> {
             if v.last() != Some(&k) {
                 v.push(k);
             }
+            owners.entry(s).or_default().push(k);
         }
     }
-    users
+    (users, owners)
+}
+
+/// One side of a comparison of two addresses, as `CExec::by_layout` reads it.
+enum Pointed<'c> {
+    /// An address of the image.
+    At(u32),
+    /// Byte `off` of an object of `size` bytes that the image gives no address, whose
+    /// address is the symbol `base` to the source (`off == size`: the address one past
+    /// it): a string literal's array with the bytes `lit`, or an object that stands alone
+    /// (`alone`, see `CExec::stands_alone`), or neither.
+    In {
+        base: T,
+        off: u32,
+        size: u32,
+        lit: Option<&'c [u8]>,
+        alone: bool,
+    },
+}
+
+/// What C says of two addresses compared for equality: see `CExec::by_layout`.
+enum Layout {
+    /// They differ in every layout.
+    Apart,
+    /// Equal or not is the implementation's choice, which the image does not show: what
+    /// the result is left to.
+    Open(String),
+    /// Two addresses of an object file that the link may make equal or not: what decides.
+    Link(String),
 }
 
 impl<'a> CEnv<'a> {
@@ -2758,7 +2795,13 @@ impl<'a> CEnv<'a> {
         let longest = prog.strings.iter().map(|s| s.len()).max().unwrap_or(0) as u32;
         let mut order: Vec<usize> = (0..prog.strings.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(prog.strings[i].len()));
-        let users = literal_users(prog);
+        let (users, owners) = literal_users(prog);
+        // The literals of the source with the same bytes as each, where there are several.
+        let mut alike: HashMap<&[u8], Vec<usize>> = HashMap::new();
+        for (i, lit) in prog.strings.iter().enumerate() {
+            alike.entry(&lit[..]).or_default().push(i);
+        }
+        alike.retain(|_, v| v.len() > 1);
         // The constant addresses each function's code forms (`constant_accesses`), for the
         // functions bound to code no other source function is bound to (identical code
         // folding: whose literals those are is not known); computed when first needed.
@@ -2780,48 +2823,96 @@ impl<'a> CEnv<'a> {
                     .all(|(&s, ends)| ends.iter().all(|&e| e <= a || s >= end || e == end))
             };
             let fits = |a: u32| holds_literal(image, &foreign, a, lit) && !in_object(a) && apart(a);
+            // Is the copy at `a` one of its own: not the tail of a longer literal's copy?
+            let own = |a: u32| !(spans.range(a.saturating_sub(longest)..a)).any(|(_, ends)| ends.contains(&(a + n)));
             // The copies the code of the functions that use the literal forms the address of.
             // Only a choice among copies the comparison accepts anyway (see above): what the
             // binary's code does is evidence of where its literal is, never a reason to accept
             // a copy.
-            let mut hits: Vec<u32> = Vec::new();
-            for &k in users.get(&lit[..]).map_or(&[][..], |v| &v[..]) {
-                let Some(fa) = func_addr.get(k).copied().flatten() else {
-                    continue;
-                };
-                if func_addr.iter().filter(|x| **x == Some(fa)).count() > 1 {
-                    continue;
-                }
-                let consts = formed.entry(k).or_insert_with(|| {
-                    let len = image.func_at(fa).map_or(0, |s| s.size);
-                    let (seen, passed, made) = constant_accesses(image, fa & !1, len);
-                    let mut v: Vec<u32> = seen.into_iter().chain(passed).chain(made).collect();
-                    v.sort_unstable();
-                    v.dedup();
-                    v
-                });
-                hits.extend(consts.iter().copied().filter(|&a| fits(a)));
-            }
-            hits.sort_unstable();
-            hits.dedup();
-            str_addr[i] = match hits[..] {
-                [a] => Some(a),
-                _ => image.segments.iter().filter(|seg| !seg.writable).find_map(|seg| {
-                    let mut from = 0;
-                    while let Some(o) = find_bytes(&seg.data[from..], lit) {
-                        let a = seg.addr + (from + o) as u32;
-                        if fits(a) {
-                            return Some(a);
-                        }
-                        from += o + 1;
+            let mut copies = |ks: &[usize]| {
+                let mut hits: Vec<u32> = Vec::new();
+                for &k in ks {
+                    let Some(fa) = func_addr.get(k).copied().flatten() else {
+                        continue;
+                    };
+                    if func_addr.iter().filter(|x| **x == Some(fa)).count() > 1 {
+                        continue;
                     }
-                    None
-                }),
+                    let consts = formed.entry(k).or_insert_with(|| {
+                        let len = image.func_at(fa).map_or(0, |s| s.size);
+                        let (seen, passed, made) = constant_accesses(image, fa & !1, len);
+                        let mut v: Vec<u32> = seen.into_iter().chain(passed).chain(made).collect();
+                        v.sort_unstable();
+                        v.dedup();
+                        v
+                    });
+                    hits.extend(consts.iter().copied().filter(|&a| fits(a)));
+                }
+                hits.sort_unstable();
+                hits.dedup();
+                // Of several, the one that is not the tail of a longer literal's copy: code
+                // that compares `"abc" + 1` with `"bc"` forms the address of both, and the
+                // first is the longer literal's.
+                if hits.len() > 1 {
+                    let mut alone = hits.iter().copied().filter(|&a| own(a));
+                    if let (Some(a), None) = (alone.next(), alone.next()) {
+                        hits = vec![a];
+                    }
+                }
+                hits
             };
-            if let Some(a) = str_addr[i] {
+            let hits = copies(users.get(&lit[..]).map_or(&[][..], |v| &v[..]));
+            // Literals with the same bytes may be one array or several (C11 6.4.5p7), and
+            // a program can tell which (`p == q`).  Where the functions that name two of
+            // them each form the address of one copy, and not of the same, the image has
+            // them apart: each is where its own functions have it.  (Otherwise one copy is
+            // as good as another for all of them, as before.)
+            let mut several: Vec<(usize, u32)> = Vec::new();
+            for &j in alike.get(&lit[..]).map_or(&[][..], |v| &v[..]) {
+                if str_addr[j].is_none()
+                    && let [a] = copies(owners.get(&(j as u32)).map_or(&[][..], |v| &v[..]))[..]
+                {
+                    several.push((j, a));
+                }
+            }
+            if !several.iter().any(|x| x.1 != several[0].1) {
+                several.clear();
+            }
+            // (The copy for those of them that no function of their own places.)
+            let any = match hits[..] {
+                [a] => Some(a),
+                // By its bytes: a copy of its own, before one that is the tail of a longer
+                // literal's (an image that holds "a tail" and "tail" apart has them apart).
+                _ => {
+                    let mut tail = None;
+                    let found = image.segments.iter().filter(|seg| !seg.writable).find_map(|seg| {
+                        let mut from = 0;
+                        while let Some(o) = find_bytes(&seg.data[from..], lit) {
+                            let a = seg.addr + (from + o) as u32;
+                            if fits(a) {
+                                if own(a) {
+                                    return Some(a);
+                                }
+                                tail.get_or_insert(a);
+                            }
+                            from += o + 1;
+                        }
+                        None
+                    });
+                    found.or(tail)
+                }
+            };
+            for &(j, a) in &several {
+                str_addr[j] = Some(a);
                 spans.entry(a).or_default().push(a + n);
             }
-            placed.insert(&lit[..], str_addr[i]);
+            if str_addr[i].is_none() {
+                str_addr[i] = any;
+            }
+            if let Some(a) = any {
+                spans.entry(a).or_default().push(a + n);
+            }
+            placed.insert(&lit[..], any);
         }
         crate::timing::mark("environment: string literals");
         let mut global_addr = global_addr;
@@ -3020,6 +3111,7 @@ impl<'a> CEnv<'a> {
                 .filter(|(_, g)| !g.is_static && image.weak_null.iter().any(|n| **n == *g.name))
                 .map(|(i, _)| i as u32)
                 .collect(),
+            link: image.link_pieces(),
             copies: HashMap::new(),
             one_name: HashMap::new(),
             several: Vec::new(),
@@ -8933,9 +9025,29 @@ impl<'a> CExec<'a> {
         let a = self.global_place(ctx, g);
         if self.env.global_addr[g as usize].is_none() {
             let gl = &self.prog().globals[g as usize];
-            self.note_placeless(ctx, a, &gl.name, self.prog().size_of(gl.ty));
+            let size = self.prog().size_of(gl.ty);
+            if self.note_placeless(ctx, a, &gl.name, size) && size.is_some_and(|n| n > 0) && self.stands_alone(g) {
+                ctx.distinct.insert(a);
+            }
         }
         a
+    }
+
+    /// Is global `g` an object of the C program that is no other object of it and shares
+    /// its storage with none?  Two objects the program declares are two (C11 6.2.4p2: each
+    /// has its own storage for its lifetime), with these exceptions: a compound literal of
+    /// a const-qualified type, which need not be distinct from a string literal or from
+    /// another such (6.5.2.5p7); an object declared with an attribute or an asm label that
+    /// may make it another name of one (`alias`), or one such an attribute names; and what
+    /// the Rust front end makes an object of, whose constants may be merged.
+    fn stands_alone(&self, g: u32) -> bool {
+        let p = self.prog();
+        let gl = &p.globals[g as usize];
+        !(gl.literal && gl.is_const)
+            && !p.pinned.contains(&g)
+            && !p.attr_names.contains(&gl.name)
+            && p.rust_layouts.is_empty()
+            && p.rust.is_empty()
     }
 
     fn global_place(&mut self, ctx: &mut Ctx, g: u32) -> T {
@@ -9001,7 +9113,7 @@ impl<'a> CExec<'a> {
             None => {
                 let name = &self.prog().funcs[f as usize].name;
                 let a = ctx.named_sym(&format!("&{name}#f{f}"), 32);
-                self.note_placeless(ctx, a, name, None);
+                let _ = self.note_placeless(ctx, a, name, None);
                 a
             }
         }
@@ -9014,10 +9126,12 @@ impl<'a> CExec<'a> {
     ///
     /// Not for a symbol that may be weak (`Program::may_be_weak`): one that the link leaves
     /// undefined has the address zero, and compilers keep the test of it.
-    fn note_placeless(&self, ctx: &mut Ctx, a: T, sym: &str, size: Option<u32>) {
-        if !self.prog().may_be_weak(sym) {
+    fn note_placeless(&self, ctx: &mut Ctx, a: T, sym: &str, size: Option<u32>) -> bool {
+        let known = !self.prog().may_be_weak(sym);
+        if known {
             ctx.placeless.entry(a).or_insert(Self::placeless_extent(size));
         }
+        known
     }
 
     /// What `Ctx::placeless` keeps of an object of `size` bytes (None: a function, or an
@@ -9107,18 +9221,263 @@ impl<'a> CExec<'a> {
         }
     }
 
+    /// `v` as one side of a comparison of addresses that `by_layout` reads: a byte of an
+    /// object the image gives no address, or the address one past it (`Ctx::placeless`),
+    /// or an address of the image.
+    fn pointed<'c>(&self, ctx: &'c Ctx, v: T) -> Option<Pointed<'c>> {
+        if ctx.tm.width(v) != 32 {
+            return None;
+        }
+        if let Some(a) = ctx.tm.as_const(v) {
+            return Some(Pointed::At(a as u32));
+        }
+        let (terms, off) = ctx.tm.linear(v);
+        let [(base, 1)] = terms[..] else { return None };
+        if let Some(size) = self.live_local(base) {
+            return (off <= size as u64).then_some(Pointed::In {
+                base,
+                off: off as u32,
+                size,
+                lit: None,
+                alone: true,
+            });
+        }
+        let &(size, end) = ctx.placeless.get(&base)?;
+        let lit = ctx.literals.get(&base).map(|b| &b[..]);
+        // (An object of known size only: of a function, or an object of unknown size or of
+        // no bytes, nothing is said here.)
+        (end && off <= size as u64).then_some(Pointed::In {
+            base,
+            off: off as u32,
+            size,
+            lit,
+            alone: lit.is_none() && ctx.distinct.contains(&base),
+        })
+    }
+
+    /// The size of the declared variable of a function being run whose address is `base`
+    /// (not of a compound literal, which if const-qualified need not be distinct from a
+    /// string literal, C11 6.5.2.5p7; not of one whose size is not a constant).
+    fn live_local(&self, base: T) -> Option<u32> {
+        let &(size, _) = self.objs.get(&base).filter(|o| o.0 > 0)?;
+        let p = self.prog();
+        (self.frames.iter())
+            .any(|fr| {
+                let vars = &p.funcs[fr.func as usize].locals;
+                (fr.locals.iter().zip(vars)).any(|(&b, l)| b == base && !l.name.is_empty())
+            })
+            .then_some(size)
+    }
+
+    /// What C says of the two addresses `x` and `y`, compared for equality, where one is
+    /// the address of an object the image gives no place (`Ctx::placeless`), so that the
+    /// values do not tell: a string literal the compiler folded away, an object the binary
+    /// never forms the address of.  The compiler computed such a comparison when it built
+    /// the code (GCC makes `"abc" == "xyz"` and `"abc" == (char *)&g` 0, clang `&a == &b`),
+    /// and the source's two symbols would leave it open.
+    ///
+    /// * `Apart`: they differ, whatever the layout.  Two pointers compare equal only if
+    ///   they point to the same object, or one points one past the end of an object and the
+    ///   other to the start of the object that follows it (C11 6.5.9p6); each object has
+    ///   its own storage while it lives (6.2.4p2).  So a byte of one object the program
+    ///   declares is at the address of no byte of another: said of two objects that stand
+    ///   alone (`stands_alone`; a variable of a function being run is one, `live_local`),
+    ///   of one and a string literal, and of one such and an address inside an object the
+    ///   image places.
+    ///
+    ///   Two string literals are not two objects in that sense: "it is unspecified whether
+    ///   these arrays are distinct provided their elements have the appropriate values"
+    ///   (6.4.5p7), so equal literals may be one array, and one may be the tail of another
+    ///   (`"abc" + 1` and `"bc"`).  What does follow is that a byte holds one value: with
+    ///   the first array at `x - i` and the second at `y - j`, `x == y` puts the two over
+    ///   each other, and where they would then hold different bytes at one address they are
+    ///   not there.  Nothing but the bytes is used: any overlap they allow counts as
+    ///   possible, also one no linker makes.  The same of a literal and an address of the
+    ///   image where the source's read-only data (`CEnv::rom`) holds other bytes.
+    ///
+    /// * `Open`: the result is the implementation's choice, and the image does not show
+    ///   which it made: two literals whose bytes allow them to share the address, and the
+    ///   end of one object against the start of another, which is equal exactly where the
+    ///   second "happens to immediately follow the first" (6.5.9p6).  The comparison stays
+    ///   the open question it is between two symbols, so what is proved holds for both
+    ///   answers, and what it is left to is recorded (`Ctx::layout_open`): a difference
+    ///   that needs one of the answers is not a difference of the code.
+    ///
+    /// * `Link`: two addresses of a relocatable object that differ as cverif placed it and
+    ///   that the link may make equal (`LinkPieces::may_meet`: strings it merges, a section
+    ///   it puts right after another).  Nothing is proved of a function that compares
+    ///   them: its machine code is run as placed only.
+    ///
+    /// None where nothing is said: two addresses of a linked image (their values tell), a
+    /// function, a weak symbol or an object of unknown size (not in `placeless`, or without
+    /// an end), an end against anything but a start, a pointer of another form, and
+    /// everything in a Rust body.  Relational comparisons of two objects are undefined
+    /// (6.5.8p5) and do not come here.
+    fn by_layout(&self, ctx: &Ctx, x: T, y: T) -> Option<Layout> {
+        if self.rust_body() {
+            return None;
+        }
+        let quoted = |lit: &[u8]| {
+            let text = lit.strip_suffix(&[0]).unwrap_or(lit);
+            let short = &text[..text.len().min(24)];
+            let more = if short.len() < text.len() { "..." } else { "" };
+            format!("\"{}{more}\"", short.escape_ascii())
+        };
+        let follows = |first: String, second: String| {
+            Layout::Open(format!(
+                "whether {second} immediately follows {first} in memory, which the image does not show (C11 6.5.9p6)"
+            ))
+        };
+        let named = |ctx: &Ctx, base: T, lit: Option<&[u8]>| match lit {
+            Some(l) => format!("the string literal {}", quoted(l)),
+            // (As the source's symbol for its address is named: `&name#g3`.)
+            None => {
+                let name = match *ctx.tm.node(base) {
+                    crate::term::Node::Sym(id) => ctx.tm.sym_name(id),
+                    _ => "",
+                };
+                let name = name.strip_prefix('&').unwrap_or(name);
+                format!("`{}`", name.rsplit_once('#').map_or(name, |n| n.0))
+            }
+        };
+        match (self.pointed(ctx, x)?, self.pointed(ctx, y)?) {
+            // Two addresses of the image: their values tell, unless the image is an object
+            // file and the link may make two that differ here the same.
+            (Pointed::At(a), Pointed::At(b)) if a != b => Some(Layout::Link(self.env.link.as_ref()?.may_meet(a, b)?)),
+            (Pointed::At(_), Pointed::At(_)) => None,
+            (Pointed::In { base: a, .. }, Pointed::In { base: b, .. }) if a == b => None,
+            (
+                Pointed::In {
+                    base: a,
+                    off: i,
+                    size: n,
+                    lit: la,
+                    alone: sa,
+                },
+                Pointed::In {
+                    base: b,
+                    off: j,
+                    size: m,
+                    lit: lb,
+                    alone: sb,
+                },
+            ) => {
+                if let (Some(la), Some(lb)) = (la, lb) {
+                    // The second array starts `i - j` bytes into the first.
+                    let d = i as i64 - j as i64;
+                    let clash = (0..lb.len() as i64).any(|k| {
+                        usize::try_from(d + k).is_ok_and(|at| la.get(at).is_some_and(|&c| c != lb[k as usize]))
+                    });
+                    if clash {
+                        return Some(Layout::Apart);
+                    }
+                    return Some(match (i == n && j == 0, j == m && i == 0) {
+                        (true, _) => follows(named(ctx, a, Some(la)), named(ctx, b, Some(lb))),
+                        (_, true) => follows(named(ctx, b, Some(lb)), named(ctx, a, Some(la))),
+                        _ => Layout::Open(format!(
+                            "whether the string literals {} and {} share their storage, which is unspecified (C11 \
+                             6.4.5p7) and the image holds neither",
+                            quoted(la),
+                            quoted(lb)
+                        )),
+                    });
+                }
+                // Two objects of which at most one is a string literal.
+                if !(la.is_some() || sa) || !(lb.is_some() || sb) {
+                    return None;
+                }
+                match (i < n, j < m) {
+                    (true, true) => Some(Layout::Apart),
+                    (false, true) if j == 0 => Some(follows(named(ctx, a, la), named(ctx, b, lb))),
+                    (true, false) if i == 0 => Some(follows(named(ctx, b, lb), named(ctx, a, la))),
+                    _ => None,
+                }
+            }
+            (
+                Pointed::In {
+                    base,
+                    off,
+                    size,
+                    lit,
+                    alone,
+                },
+                Pointed::At(at),
+            )
+            | (
+                Pointed::At(at),
+                Pointed::In {
+                    base,
+                    off,
+                    size,
+                    lit,
+                    alone,
+                },
+            ) => {
+                // (A null pointer is the caller's matter: `not_null`.)
+                let start = at
+                    .checked_sub(off)
+                    .filter(|&s| at != 0 && s.checked_add(size).is_some())?;
+                let mut shared = false;
+                if let Some(lit) = lit {
+                    // The array would lie at `start`: where the source's read-only data
+                    // holds another byte there, it does not.
+                    for (rom, bytes) in &self.env.rom {
+                        let (lo, hi) = ((*rom).max(start), (rom + bytes.len() as u32).min(start + size));
+                        if lo >= hi {
+                            continue;
+                        }
+                        if (lo..hi).any(|p| bytes[(p - rom) as usize] != lit[(p - start) as usize]) {
+                            return Some(Layout::Apart);
+                        }
+                        shared = true;
+                    }
+                } else if !alone {
+                    return None;
+                }
+                let placed = self.placed_object(at);
+                match placed {
+                    Some(_) if off < size => Some(Layout::Apart),
+                    Some((g, true)) if off == size => {
+                        let second = format!("`{}`", self.prog().globals[g as usize].name);
+                        Some(follows(named(ctx, base, lit), second))
+                    }
+                    None if shared => Some(Layout::Open(format!(
+                        "whether {} shares the storage of the read-only data at {at:#x}, which is unspecified (C11 \
+                         6.4.5p7) and the image does not show",
+                        named(ctx, base, lit)
+                    ))),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// The object of the program that stands alone (`stands_alone`) and that the image
+    /// places over the address `at`, with whether `at` is its first byte.
+    fn placed_object(&self, at: u32) -> Option<(u32, bool)> {
+        let p = self.prog();
+        (self.env.global_addr.iter().enumerate()).find_map(|(g, a)| {
+            let a = (*a)?;
+            let size = p.size_of(p.globals[g].ty).filter(|&n| n > 0)?;
+            (at >= a && at - a < size && self.stands_alone(g as u32)).then_some((g as u32, at == a))
+        })
+    }
+
     fn str_addr(&mut self, ctx: &mut Ctx, s: u32) -> T {
         if let Some(a) = self.env.str_addr[s as usize] {
             return ctx.tm.konst(32, a as u64);
         }
-        // Not found in the image: a private object holding the literal's bytes, the same for
-        // every literal with the same bytes (equal literals may be one object, C11 6.4.5p7,
-        // and are taken to be, as those found in the image are: GCC folds `"ab" == "ab"` to 1).
+        // Not found in the image: a private object holding the literal's bytes, one for
+        // each literal the source writes.  Whether two literals with the same bytes are one
+        // array is unspecified (C11 6.4.5p7), and nothing in the image says which the
+        // build made them, so their addresses are two symbols of which neither answer is
+        // known (`by_layout`).  (In a Rust body, as before: one for all literals with the
+        // same bytes.)
         let strings = &self.prog().strings;
-        let s = strings
-            .iter()
-            .position(|x| *x == strings[s as usize])
-            .map_or(s, |c| c as u32);
+        let s = match self.rust_body() {
+            true => (strings.iter().position(|x| *x == strings[s as usize])).map_or(s, |c| c as u32),
+            false => s,
+        };
         let base = ctx.private_base(&format!("&str#{s}"));
         self.str_bases.insert(base, s);
         // Its bytes are what the object holds where nothing was stored (`Ctx::literal_initial`),
@@ -9955,13 +10314,34 @@ impl<'a> CExec<'a> {
                     self.distinct_objects(ctx, va, vb)?;
                     self.distinct_objects(ctx, vb, va)?;
                 }
-                if matches!(op, BinOp::Eq | BinOp::Ne) && !ctx.placeless.is_empty() {
+                if matches!(op, BinOp::Eq | BinOp::Ne) && (!ctx.placeless.is_empty() || self.env.link.is_some()) {
                     // The address of an object or function the image gives no address is
                     // not null (`not_null`).
                     for (x, y) in [(va, vb), (vb, va)] {
                         if ctx.tm.as_const(y) == Some(0) && self.in_placeless(ctx, x) {
                             return Ok(ctx.tm.konst(32, matches!(op, BinOp::Ne) as u64));
                         }
+                    }
+                    // Nor is the address of a byte of one object that of a byte of another,
+                    // and where two objects are is otherwise the implementation's choice.
+                    match self.by_layout(ctx, va, vb) {
+                        Some(Layout::Apart) => return Ok(ctx.tm.konst(32, matches!(op, BinOp::Ne) as u64)),
+                        Some(Layout::Open(what)) => {
+                            let (eq, ne) = (ctx.tm.eq(va, vb), ctx.tm.ne(va, vb));
+                            if !ctx.layout_open.iter().any(|o| o.0 == eq) {
+                                ctx.layout_open.push((eq, ne, what));
+                            }
+                        }
+                        // The machine code is run with the object as cverif placed it, and
+                        // takes the paths of that placement only: what it does where the
+                        // link has the two addresses equal is not compared with anything,
+                        // so nothing is proved of a function that asks.
+                        Some(Layout::Link(what)) => {
+                            return Err(Stop::Unsupported(format!(
+                                "depends on {what}: an object file is verified as placed, not for both"
+                            )));
+                        }
+                        None => {}
                     }
                     self.not_null(ctx, va);
                     self.not_null(ctx, vb);

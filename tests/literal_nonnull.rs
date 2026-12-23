@@ -731,3 +731,384 @@ fn nothing_is_said_outside_the_object() {
         }
     }
 }
+
+/// The functions of `distinct.c`, in the order of their mutants.
+const DISTINCT: &[&str] = &[
+    "lit_lit",
+    "lit_lit_ne",
+    "lit_lit_value",
+    "lit_lit_integer",
+    "lit_lit_kept",
+    "lit_inner",
+    "lit_not_a_tail",
+    "lit_offsets",
+    "lit_object",
+    "lit_object_ne",
+    "lit_element",
+    "lit_member",
+    "object_object",
+    "object_object_ne",
+    "member_object",
+    "lit_kept_literal",
+    "lit_defined",
+    "object_defined",
+    "lit_local",
+];
+
+/// Two different objects are not at the same address (C11 6.5.9p6), also where the image
+/// has no copy of them: two string literals whose bytes differ where the two addresses
+/// would meet (whole, at an offset, one that is not the tail of the other), a literal and
+/// an object the program declares (its start, an element, a member), two such objects, a
+/// variable of the function; one of the two in the image, or neither.  The compilers
+/// compute these comparisons (GCC those of literals, clang those of objects), and the
+/// source's was left open: a `MISMATCH` where it chose a path (`source gives 0x4d, binary
+/// gives 0x0`), not judged where it was a value (`the address of a local object escapes`).
+/// Mutant `n` makes function `n` behave as if the two addresses had been equal.
+#[test]
+fn two_different_objects_are_not_at_the_same_address() {
+    let mutants: Vec<(u32, &str)> = (DISTINCT.iter().enumerate()).map(|(i, f)| (i as u32 + 1, *f)).collect();
+    let unlocated = [
+        "lit_object",
+        "lit_object_ne",
+        "lit_element",
+        "lit_member",
+        "object_object",
+        "object_object_ne",
+        "member_object",
+        "object_defined",
+    ];
+    all_proved_and_mutants_rejected("distinct.c", &mutants, &unlocated);
+}
+
+/// The same in a linked image, where the objects defined elsewhere have their addresses
+/// and the comparisons of the machine code are of those.
+#[test]
+fn two_different_objects_in_a_linked_image() {
+    let srcs = [corpus("distinct.c"), corpus("distinct_defs.c")];
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        for &flags in cc.levels {
+            let Some(image) = link(cc, &srcs, flags) else {
+                return;
+            };
+            let r = check_all(&image, &srcs, &[]);
+            assert_eq!(r.funcs.len(), DISTINCT.len() + 3);
+            for f in &r.funcs {
+                assert_eq!(
+                    f.status,
+                    Status::Proved,
+                    "{} {flags:?}: {}\n{}",
+                    cc.name,
+                    f.name,
+                    describe(&r)
+                );
+            }
+            // (Every mutant at the first level of each compiler; a few at the others.)
+            let step = if flags == cc.levels[0] { 1 } else { 5 };
+            for (n, victim) in DISTINCT.iter().enumerate().step_by(step) {
+                let d = format!("-DMUTANT={}", n + 1);
+                let image = link(cc, &srcs, &[flags, &[&d]].concat()).unwrap();
+                let r = check_all(&image, &srcs, &[]);
+                for f in &r.funcs {
+                    assert_eq!(
+                        matches!(f.status, Status::Mismatch(_)),
+                        f.name == *victim,
+                        "{} {flags:?} mutant {}: {}\n{}",
+                        cc.name,
+                        n + 1,
+                        f.name,
+                        describe(&r)
+                    );
+                    assert!(f.name == *victim || f.status == Status::Proved, "{}", describe(&r));
+                }
+            }
+        }
+    }
+}
+
+/// How many copies of the bytes `lit` the image holds in memory that is not writable.
+fn copies(image: &Image, lit: &[u8]) -> usize {
+    (image.segments.iter().filter(|s| !s.writable))
+        .map(|s| s.data.windows(lit.len()).filter(|w| *w == lit).count())
+        .sum()
+}
+
+/// Is the result of `name` one that is not given because it depends on `what`?
+fn depends_on(r: &Report, name: &str, what: &str) -> bool {
+    matches!(status(r, name), Status::Unsupported(why) if why.contains("depends on") && why.contains(what))
+}
+
+/// A comparison of two addresses that C leaves to where the objects are is given no answer:
+/// two literals with the same bytes, a literal that may be the tail of another (6.4.5p7),
+/// the address one past the end of an object and that of another (6.5.9p6).  `shared.c`
+/// returns its argument where the two are equal and 77 where they are not; a binary that
+/// holds neither object and is built for one of the answers (`-DASSUME=0`, `-DASSUME=1`)
+/// is proved for neither, in an object file or linked, since the source may take the other
+/// (identical literals used to be one object where the image has no copy, and such a
+/// binary was proved for the answer "equal").  A function that returns the same for both
+/// answers is proved.
+#[test]
+fn an_address_comparison_the_layout_decides_is_given_no_answer() {
+    let src = corpus("shared.c");
+    let defs = corpus("distinct_defs.c");
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        for &flags in cc.levels {
+            for assume in ["-DASSUME=0", "-DASSUME=1"] {
+                let built = [flags, &[assume]].concat();
+                let object = check(&build(cc, &src, &built), &src, &[]);
+                let srcs = [src.clone(), defs.clone()];
+                let Some(image) = link(cc, &[&srcs[..], &[corpus("places.S")]].concat(), &built) else {
+                    return;
+                };
+                let linked = check_all(&image, &srcs, &[]);
+                for (r, how) in [(&object, "object"), (&linked, "linked")] {
+                    let what = format!("{} {flags:?} {assume} {how}", cc.name);
+                    for (name, on) in [
+                        ("same", "share their storage"),
+                        ("tail", "share their storage"),
+                        ("lit_follows", "immediately follows"),
+                    ] {
+                        assert!(depends_on(r, name, on), "{what}: {name}\n{}", describe(r));
+                    }
+                    assert_eq!(*status(r, "either"), Status::Proved, "{what}\n{}", describe(r));
+                }
+                // (The two objects of `follows` are in the linked image: see
+                // `an_address_comparison_as_the_image_has_the_objects`.)
+                assert!(
+                    depends_on(&object, "follows", "immediately follows"),
+                    "{} {flags:?} {assume}\n{}",
+                    cc.name,
+                    describe(&object)
+                );
+            }
+        }
+    }
+}
+
+/// Where the image has the objects, the comparison is the one of their addresses, and a
+/// binary built for one answer is proved exactly where the image shows that answer:
+///
+/// - `follows`: `second` right after `first`, or a word further (`places.S`, `-DAPART`);
+/// - `tail`: `"tail"` as the tail of `"a tail"`, as the linker merges the two, or apart
+///   (`-fno-merge-constants`, where the compiler honours it): the image tells which, by the
+///   copies it holds of the bytes;
+/// - `same_elsewhere`: two units with the same literal, which the linker makes one, or
+///   which stay two, each unit's code forming the address of its own (compared at run time
+///   by both compilers: with the literals apart, the source's two were both taken for the
+///   first copy, and the function was a `MISMATCH`).
+///
+/// And where no code refers to the literals, by the copies of their bytes the image holds.
+///
+/// The binary the compiler makes of the comparison is proved in each layout, and the one
+/// that returns the other answer's value (`-DMUTANT`) is a mismatch.
+#[test]
+fn an_address_comparison_as_the_image_has_the_objects() {
+    let srcs = [corpus("shared.c"), corpus("distinct_defs.c")];
+    let units = [&srcs[..], &[corpus("places.S")]].concat();
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        for &flags in cc.levels {
+            for (merge, apart) in [(false, false), (true, true)] {
+                let layout: Vec<&str> = [
+                    flags,
+                    &["-DKEEP"],
+                    if merge { &[][..] } else { &["-fno-merge-constants"] },
+                    if apart { &["-DAPART"][..] } else { &[] },
+                ]
+                .concat();
+                let what = format!("{} {layout:?}", cc.name);
+                // Built for one answer.
+                let mut tails = 0;
+                for answer in [false, true] {
+                    let d = format!("-DASSUME={}", answer as u32);
+                    let Some(image) = link(cc, &units, &[&layout[..], &[&d]].concat()) else {
+                        return;
+                    };
+                    let r = check_all(&image, &srcs, &["KEEP"]);
+                    // `second` follows `first` unless they were built apart.
+                    for (name, shown) in [("follows", !apart), ("tail", copies(&image, b"tail\0") == 1)] {
+                        if shown == answer {
+                            assert_eq!(
+                                *status(&r, name),
+                                Status::Proved,
+                                "{what} {d}: {name}\n{}",
+                                describe(&r)
+                            );
+                        } else {
+                            assert!(
+                                matches!(status(&r, name), Status::Mismatch(_)),
+                                "{what} {d}: {name}\n{}",
+                                describe(&r)
+                            );
+                        }
+                    }
+                    tails = copies(&image, b"tail\0");
+                }
+                // (Both layouts are among the images: GCC's strings stay apart when it is
+                // told not to merge them, and the linker merges those of `-Os`.)
+                assert!((1..=2).contains(&tails), "{what}: {tails} copies");
+                if cc.name == GCC.name && (!merge || flags[0] == "-Os") {
+                    assert_eq!(tails, if merge { 1 } else { 2 }, "{what}");
+                }
+                // Compared when the code runs, or computed by a compiler that knows the
+                // linker cannot merge the two (GCC at `-O2`, whose strings are aligned).
+                let image = link(cc, &units, &layout).unwrap();
+                let r = check_all(&image, &srcs, &["KEEP"]);
+                for name in [
+                    "follows",
+                    "tail",
+                    "same_elsewhere",
+                    "either",
+                    "whole",
+                    "part",
+                    "elsewhere",
+                ] {
+                    assert_eq!(*status(&r, name), Status::Proved, "{what}: {name}\n{}", describe(&r));
+                }
+                let image = link(cc, &units, &[&layout[..], &["-DMUTANT"]].concat()).unwrap();
+                let r = check_all(&image, &srcs, &["KEEP"]);
+                for name in ["follows", "tail", "same_elsewhere"] {
+                    assert!(
+                        matches!(status(&r, name), Status::Mismatch(_)),
+                        "{what} mutant: {name}\n{}",
+                        describe(&r)
+                    );
+                }
+            }
+            // The two literals of `tail` where no code refers to them (`places.S`,
+            // `-DSTRINGS`: "a tail", then "tail"): each is the copy of its own bytes, and
+            // "tail" is not taken for the end of the longer one, which comes first.
+            for answer in [false, true] {
+                let d = format!("-DASSUME={}", answer as u32);
+                let image = link(cc, &units, &[flags, &["-DSTRINGS", &d]].concat()).unwrap();
+                assert_eq!(copies(&image, b"tail\0"), 2, "{} {flags:?}", cc.name);
+                let r = check_all(&image, &srcs, &[]);
+                assert_eq!(
+                    *status(&r, "tail") == Status::Proved,
+                    !answer,
+                    "{} {flags:?} {d}\n{}",
+                    cc.name,
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
+/// An object file does not say where the link puts its sections, nor which of the strings
+/// of a section it may merge (`SHF_MERGE`) end up as one: `second` may follow `first` or
+/// not, and `"tail"` may become the tail of `"a tail"`.  A function whose result depends
+/// on it is not verified for both, and is not proved for the way cverif placed the object:
+/// `tail` built for the answer "apart" (`-DASSUME=0`) used to be, since the object has the
+/// two strings one after the other, and the linked image, which has them merged, returns
+/// another value.  Where the strings are in a section the link places as a whole
+/// (`-fno-merge-constants` with GCC), the object fixes their distance, and the answer is
+/// the one the object shows.
+#[test]
+fn an_object_file_whose_addresses_the_link_decides() {
+    let src = corpus("shared.c");
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        for &flags in cc.levels.iter().filter(|l| l[0] != "-O0") {
+            let what = format!("{} {flags:?}", cc.name);
+            for built in [&["-DKEEP"][..], &["-DKEEP", "-DASSUME=0"], &["-DKEEP", "-DASSUME=1"]] {
+                let r = check(&build(cc, &src, &[flags, built].concat()), &src, &["KEEP"]);
+                assert!(
+                    depends_on(&r, "tail", "whether the link merges the constants"),
+                    "{what} {built:?}\n{}",
+                    describe(&r)
+                );
+                for name in ["whole", "part", "either"] {
+                    assert_eq!(
+                        *status(&r, name),
+                        Status::Proved,
+                        "{what} {built:?}: {name}\n{}",
+                        describe(&r)
+                    );
+                }
+            }
+            let r = check(&build(cc, &src, flags), &src, &[]);
+            assert!(
+                depends_on(&r, "follows", "whether the link places"),
+                "{what}\n{}",
+                describe(&r)
+            );
+        }
+    }
+    // Strings in a section that is not merged: the object has them apart, and so has
+    // every link.
+    let cc = &GCC;
+    if !have(cc) {
+        return;
+    }
+    for &flags in cc.levels {
+        let apart = [flags, &["-DKEEP", "-fno-merge-constants"]].concat();
+        let what = format!("{} {apart:?}", cc.name);
+        let r = check(
+            &build(cc, &src, &[&apart[..], &["-DASSUME=0"]].concat()),
+            &src,
+            &["KEEP"],
+        );
+        assert_eq!(*status(&r, "tail"), Status::Proved, "{what}\n{}", describe(&r));
+        let r = check(
+            &build(cc, &src, &[&apart[..], &["-DASSUME=1"]].concat()),
+            &src,
+            &["KEEP"],
+        );
+        assert!(
+            matches!(status(&r, "tail"), Status::Mismatch(_)),
+            "{what}\n{}",
+            describe(&r)
+        );
+    }
+}
+
+/// Where neither C nor the declarations say that two objects are two, the comparison of
+/// their addresses is given no value (`unsaid.c`): two arrays of unknown size (the bounds
+/// of a section that may be empty), an object in a section its declaration names or under
+/// an asm label (the linker is told where it goes, or what it is), two functions (identical
+/// code folding), a compound literal of a const-qualified type and a string literal (C11
+/// 6.5.2.5p7).  Nor is `<`
+/// between two objects, which is undefined (6.5.8p5).  A binary built for either answer is
+/// proved for neither.  Two declarations of one symbol (an asm label) are one object, whose
+/// address equals itself.
+#[test]
+fn nothing_is_said_of_objects_that_may_be_one() {
+    let src = corpus("unsaid.c");
+    for cc in [&GCC, &CLANG] {
+        if !have(cc) {
+            eprintln!("skipping {}: not available", cc.name);
+            continue;
+        }
+        for &flags in cc.levels {
+            for answer in [false, true] {
+                let assume = format!("-DASSUME={}", answer as u32);
+                let r = check(&build(cc, &src, &[flags, &[&assume]].concat()), &src, &["SOURCE"]);
+                assert_eq!(r.funcs.len(), 8, "{}", describe(&r));
+                for f in &r.funcs {
+                    assert_eq!(
+                        matches!(f.status, Status::Proved | Status::Bounded(_)),
+                        f.name == "renamed" && answer,
+                        "{} {flags:?} {assume}: {}\n{}",
+                        cc.name,
+                        f.name,
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}

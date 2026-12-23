@@ -442,6 +442,18 @@ pub struct Ctx {
     /// every byte of one is not null, nor is the address one past the end of such an
     /// object (`CExec::not_null`).
     pub(crate) placeless: FxHashMap<T, (u32, bool)>,
+    /// Those of `placeless` that stand for an object the program declares which is no
+    /// other object of it and shares its storage with none (see `CExec::note_placeless`):
+    /// no byte of it has the address of a byte of another object (C11 6.5.9p6).  A string
+    /// literal's array (`literals`) is not among them: it may share its storage with
+    /// another's (6.4.5p7).
+    pub(crate) distinct: FxHashSet<T>,
+    /// The comparisons of two addresses the source made whose result C leaves to where the
+    /// implementation puts the objects, of which the image shows nothing (see
+    /// `CExec::by_layout`): the terms of the comparison (equal, and not equal), with what
+    /// it depends on.  The source's value is then either, and a difference found through
+    /// one is none (`layout_dependent`).
+    pub(crate) layout_open: Vec<(T, T, String)>,
     /// Assumption `no-snan`: floating-point values that enter from outside are not signalling
     /// NaNs (a precondition recorded with the undefined-behaviour conditions).
     pub no_snan: bool,
@@ -811,6 +823,8 @@ impl Ctx {
             lazy_plain: TermBits::default(),
             literals: FxHashMap::default(),
             placeless: FxHashMap::default(),
+            distinct: FxHashSet::default(),
+            layout_open: Vec::new(),
             no_snan: false,
             snan_assumed: false,
             model: HashSet::new(),
@@ -4370,6 +4384,26 @@ impl Ctx {
             crate::bv::Prover::push_children(self.tm.node(x), &mut stack);
         }
         false
+    }
+
+    /// The comparison of `layout_open` that `t` depends on, if it does on one: what that
+    /// comparison's result is left to.
+    pub(crate) fn layout_dependent(&self, t: T) -> Option<&str> {
+        if self.layout_open.is_empty() {
+            return None;
+        }
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if let Some(o) = self.layout_open.iter().find(|o| o.0 == x || o.1 == x) {
+                return Some(&o.2);
+            }
+            crate::bv::Prover::push_children(self.tm.node(x), &mut stack);
+        }
+        None
     }
 
     /// Is `x` a subterm of `t`?
