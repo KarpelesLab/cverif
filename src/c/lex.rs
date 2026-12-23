@@ -666,7 +666,8 @@ pub struct Preprocessor {
     /// decide that it is (its macros' definitions).
     derived: HashMap<usize, (String, Dep)>,
     /// Names a `#pragma weak` makes weak (read here, or skipped here and read by another
-    /// reading).
+    /// reading), [`WEAK_ANY`] among them where one may make any symbol weak: see
+    /// `weak_pragma`.
     weak_names: std::collections::HashSet<String>,
     /// While evaluating an `#if`: the opaque values the expansion met (see `opaque`), and
     /// the file it is in.
@@ -980,6 +981,14 @@ const PACK: &str = "pack";
 /// What starts the token a `#pragma pack` is given to the parser as (see
 /// `Preprocessor::pragma_pack`): no identifier of the source has a `#` or a space.
 pub(crate) const PRAGMA_PACK: &str = "#pragma pack ";
+
+/// What starts the token a `#pragma weak` is given to the parser as (see
+/// `Preprocessor::weak_pragma`), followed by the names it makes weak, a space between them.
+pub(crate) const PRAGMA_WEAK: &str = "#pragma weak ";
+
+/// What a `#pragma weak` names where the symbol it makes weak is not known: any symbol of
+/// the program may be the one (see `Preprocessor::weak_pragma`).  No identifier.
+pub(crate) const WEAK_ANY: &str = "*";
 
 /// The operands of `__has_feature` / `__has_extension` that ask whether a sanitizer is on
 /// (clang's names; GCC 14 and later answer the same names).
@@ -1442,6 +1451,41 @@ impl Preprocessor {
         &self.weak_names
     }
 
+    /// `#pragma weak` followed by `operands` (or `_Pragma("weak ...")`) was met: note the
+    /// symbols it may make weak (`weak_names`), and return them.
+    ///
+    /// The pragma names an identifier of the program, which a declaration before or after
+    /// it declares (`#pragma weak f`), or defines one as another name of a second
+    /// (`#pragma weak f = g`).  Every identifier among its operands is taken: GCC makes the
+    /// first weak whatever follows it and clang drops a pragma with anything after the
+    /// name (measured, GCC 16.2 and clang 22 for ARM), so the names taken are at least
+    /// those either makes weak.  Where an operand is the name of a macro (as defined here
+    /// or in any reading), clang makes weak what the macro expands to and GCC the name
+    /// itself: which symbol is weak is then not known, and any may be ([`WEAK_ANY`]).
+    fn weak_pragma(&mut self, operands: &[Token]) -> Vec<String> {
+        let ids = || operands.iter().filter_map(|t| t.ident());
+        let mut names: Vec<String> = ids().map(|i| i.to_string()).collect();
+        if ids().any(|i| self.macros.contains_key(i) || self.mdefs.contains_key(i) || self.compiler_dependent(i)) {
+            names.push(WEAK_ANY.to_string());
+        }
+        self.weak_names.extend(names.iter().cloned());
+        names
+    }
+
+    /// The token that stands for a `#pragma weak` of `names` in what the parser reads, made
+    /// from `like`: an identifier no source can spell, [`PRAGMA_WEAK`] followed by the
+    /// names.  The parser is given the pragma itself, as it is given `#pragma pack`, so
+    /// that every way to it has the names: a program read without them would take a weak
+    /// symbol's address for one that cannot be null (`Program::may_be_weak`).
+    fn weak_token(loc: Loc, like: &Token, names: &[String]) -> Token {
+        Token {
+            tok: Tok::Ident(format!("{PRAGMA_WEAK}{}", names.join(" ")).into()),
+            loc,
+            bol: false,
+            ..like.clone()
+        }
+    }
+
     /// Where the unit could not be read: an `#error` in a group that depends on these
     /// not_sure answers (no compiler read the unit so).
     pub(crate) fn infeasible(&self) -> Option<Dep> {
@@ -1806,6 +1850,16 @@ impl Preprocessor {
                     self.counter_dep |= d;
                 }
             }
+            // (`_Pragma("weak f")` in the reading that reads this: the names are weak in
+            // every reading, as those of a `#pragma weak` skipped here are.  Any string
+            // that reads so is taken for one.)
+            Tok::Str(text) => {
+                if let Ok(toks) = tokenize(&String::from_utf8_lossy(text), t.loc.file)
+                    && toks.first().and_then(|w| w.ident()).is_some_and(|w| &**w == "weak")
+                {
+                    self.weak_pragma(&toks[1..]);
+                }
+            }
             _ => {}
         }
         let word = t.ident().map(|n| &**n);
@@ -1894,9 +1948,11 @@ impl Preprocessor {
                 }
                 if &**name == "_Pragma" && input.front().is_some_and(|n| n.is_punct("(")) {
                     // `_Pragma("...")`: like the directive, nothing here depends on it (but
-                    // whether it may give functions options of their own), but for `pack`,
-                    // which the parser is given (see `pragma_pack`).
+                    // whether it may give functions options of their own), but for `pack`
+                    // and `weak`, which the parser is given (see `pragma_pack`,
+                    // `weak_pragma`).
                     let mut pack = None;
+                    let mut weak = None;
                     while let Some(n) = input.pop_front() {
                         if n.is_punct(")") {
                             break;
@@ -1924,9 +1980,16 @@ impl Preprocessor {
                                 let ctx = self.ctx(&conds);
                                 pack = Some(self.options_pragma(t.loc, &t, what, ctx));
                             }
+                            if words.first() == Some(&"weak")
+                                && let Ok(toks) = tokenize(&text, t.loc.file)
+                            {
+                                // (The string's tokens are the pragma's, as in the directive.)
+                                let names = self.weak_pragma(toks.get(1..).unwrap_or(&[]));
+                                weak = (!names.is_empty()).then(|| Self::weak_token(t.loc, &t, &names));
+                            }
                         }
                     }
-                    if let Some(p) = pack {
+                    for p in [pack, weak].into_iter().flatten() {
                         self.emit(&mut out, p, &conds, directives);
                     }
                     continue;
@@ -2435,7 +2498,7 @@ impl Preprocessor {
                             self.ambient |= d;
                         }
                         if words.first() == Some(&"weak") {
-                            self.weak_names.extend(words.get(1).map(|w| w.to_string()));
+                            self.weak_pragma(&rest[1..]);
                         }
                         if words.starts_with(&["STDC", "FP_CONTRACT"]) {
                             self.fp_dep |= d;
@@ -2513,7 +2576,11 @@ impl Preprocessor {
                 }
                 let words: Vec<&str> = rest.iter().filter_map(|t| t.ident()).map(|i| &**i).collect();
                 if words.first() == Some(&"weak") {
-                    self.weak_names.extend(words.get(1).map(|w| w.to_string()));
+                    let names = self.weak_pragma(&rest[1..]);
+                    if !names.is_empty() {
+                        let t = Self::weak_token(loc, &rest[0], &names);
+                        self.emit(out, t, conds, true);
+                    }
                 }
                 if words == ["STDC", "FP_CONTRACT", "OFF"] {
                     self.fp_contract_off = true;

@@ -762,6 +762,7 @@ pub(crate) fn parse_unit_decls(
             msg: format!("stray '{}' in program", t.text()),
         });
     }
+    let toks = weak_pragmas(prog, toks);
     let pack_struct = prog.pack_struct;
     let (toks, pack_marks, optimize_marks) = pack_pragmas(toks, pack_struct)?;
     let mut p = Parser {
@@ -910,6 +911,29 @@ impl PackStruct {
 /// protector, where a `#pragma GCC optimize` decides it: None the one of the unit's options,
 /// `Some(Some(false))` none, `Some(Some(true))` one, `Some(None)` not known.
 type OptimizeMarks = Vec<(usize, Option<Option<bool>>)>;
+
+/// The unit's tokens without its `#pragma weak`s (the tokens the preprocessor made of them,
+/// `lex::PRAGMA_WEAK`), whose names are noted in the program (`Program::weak_pragma`): the
+/// address of a symbol one of them names may be null.
+///
+/// The pragmas come with the tokens so that every way to the parser has them, and the
+/// program says that its weak symbols were read (`Program::weak_read`): a program this was
+/// not done for says of no symbol that it is not weak (`Program::may_be_weak`).
+fn weak_pragmas(prog: &mut Program, mut toks: Vec<Token>) -> Vec<Token> {
+    let names = |t: &Token| match &t.tok {
+        Tok::Ident(s) => s.strip_prefix(super::lex::PRAGMA_WEAK).map(str::to_string),
+        _ => None,
+    };
+    if toks.iter().any(|t| names(t).is_some()) {
+        toks.retain(|t| {
+            let Some(names) = names(t) else { return true };
+            names.split(' ').for_each(|n| prog.weak_pragma(n));
+            false
+        });
+    }
+    prog.weak_read = true;
+    toks
+}
 
 /// The unit's tokens without its `#pragma pack`s (the tokens the preprocessor made of them,
 /// see `lex::Preprocessor::pragma_pack`), and what they say: from which token on (an index
@@ -7714,5 +7738,102 @@ fn remap_locals(e: &mut Expr, map: &HashMap<u32, u32>) {
             r(f);
             args.iter_mut().for_each(r);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The program of `src`, read through the token-level entry: the preprocessor's tokens
+    /// given to [`parse_unit`], with nothing else said of the unit.
+    fn through_tokens(src: &str) -> Program {
+        let mut pp = super::super::lex::Preprocessor::new(Vec::new(), "armv7m", &[]).unwrap();
+        let toks = pp.preprocess_text(std::path::Path::new("unit.c"), src).unwrap();
+        let mut prog = Program::new();
+        prog.files.push("unit.c".into());
+        parse_unit(&mut prog, &mut Externs::default(), toks).unwrap();
+        prog
+    }
+
+    /// A program that no front end filled says of no symbol that it is not weak: nothing
+    /// told it which are.
+    #[test]
+    fn a_program_not_read_knows_no_symbol_to_be_strong() {
+        assert!(Program::new().may_be_weak("anything"));
+        assert!(Program::default().may_be_weak("anything"));
+    }
+
+    /// The token-level entry is given the unit's `#pragma weak`s with its tokens: the
+    /// symbols they name may be weak, in each form the pragma takes, and the others not.
+    #[test]
+    fn weak_pragmas_reach_the_token_level_entry() {
+        let prog = through_tokens(
+            "#pragma weak by_pragma\n\
+             extern int by_pragma;\n\
+             extern int declared_first;\n\
+             #pragma weak declared_first\n\
+             _Pragma(\"weak by_operator\")\n\
+             extern int by_operator;\n\
+             #define DO_PRAGMA(x) _Pragma(#x)\n\
+             DO_PRAGMA(weak by_macro_made_operator)\n\
+             extern int by_macro_made_operator;\n\
+             int target;\n\
+             #pragma weak other_name = target\n\
+             #pragma weak first second\n\
+             int in_a_function(void) {\n\
+             #pragma weak named_inside\n\
+                 return 0;\n\
+             }\n\
+             extern int by_attribute __attribute__((weak));\n\
+             extern int ordinary;\n\
+             int defined;\n\
+             int function(void);\n",
+        );
+        for weak in [
+            "by_pragma",
+            "declared_first",
+            "by_operator",
+            "by_macro_made_operator",
+            "other_name",
+            "first",
+            "second",
+            "named_inside",
+            "by_attribute",
+        ] {
+            assert!(prog.may_be_weak(weak), "{weak}");
+        }
+        for strong in ["ordinary", "defined", "function", "in_a_function"] {
+            assert!(!prog.may_be_weak(strong), "{strong}");
+        }
+        // (No token of a pragma is left for the declarations.)
+        assert!(prog.globals.iter().all(|g| !g.name.contains('#')));
+    }
+
+    /// clang makes weak what a macro named by the pragma expands to, GCC the name itself:
+    /// which symbol is weak is not known then, and any may be.
+    #[test]
+    fn a_weak_pragma_that_names_a_macro_may_name_any_symbol() {
+        for src in [
+            "#define ALIAS real\n#pragma weak ALIAS\nextern int real, other;\n",
+            "#define NAME(x) x##_sym\n#pragma weak NAME(real)\nextern int real_sym, other;\n",
+            "#define ALIAS real\n_Pragma(\"weak ALIAS\")\nextern int real, other;\n",
+        ] {
+            let prog = through_tokens(src);
+            assert!(prog.may_be_weak("real") && prog.may_be_weak("other"), "{src}");
+        }
+        // (A macro defined after the pragma is none where the pragma is read.)
+        let prog = through_tokens("#pragma weak later\n#define later now\nextern int now, other;\n");
+        assert!(prog.may_be_weak("later") && !prog.may_be_weak("other"));
+    }
+
+    /// Text that kept a `#pragma weak` as written (not read by the preprocessor, which
+    /// makes the token of it) is no unit the parser reads: the pragma cannot be lost so.
+    #[test]
+    fn a_pragma_the_preprocessor_did_not_read_is_refused() {
+        let toks = super::super::lex::tokenize("#pragma weak sym\nextern int sym;\n", 0).unwrap();
+        let mut prog = Program::new();
+        prog.files.push("unit.c".into());
+        assert!(parse_unit(&mut prog, &mut Externs::default(), toks).is_err());
     }
 }

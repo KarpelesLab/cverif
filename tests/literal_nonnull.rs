@@ -118,6 +118,11 @@ fn check(image: &Image, src: &Path, defines: &[&str]) -> Report {
 }
 
 fn check_all(image: &Image, srcs: &[PathBuf], defines: &[&str]) -> Report {
+    check_cached(image, srcs, defines, None)
+}
+
+/// [`check_all`], with the results kept in and taken from the proof cache `cache`.
+fn check_cached(image: &Image, srcs: &[PathBuf], defines: &[&str], cache: Option<&Path>) -> Report {
     let mut copts = cverif::c::Options::for_image(image);
     for d in defines {
         copts.defines.push((d.to_string(), "1".into()));
@@ -127,6 +132,7 @@ fn check_all(image: &Image, srcs: &[PathBuf], defines: &[&str]) -> Report {
         let mut built = Options::default();
         built.work_limit = 30_000;
         built.jobs = 2;
+        built.cache = cache.map(Path::to_path_buf);
         built
     };
     // (The results of the library routines linked in, see `support/minilib.rs`, are what
@@ -276,44 +282,89 @@ fn the_address_of_an_object_or_function_is_not_null() {
 /// The address of a weak symbol is null where the link leaves the symbol undefined, so its
 /// test stays: against a binary built from ordinary declarations (`-DSTRONG`), where the
 /// compiler deleted the test, the source with the weak declarations (the attribute in each
-/// place and spelling, on a later declaration, `weakref`, `#pragma weak`, an asm label) is
-/// not proved, since it returns 77 where the symbol is undefined.  Read with the same
-/// ordinary declarations, it is.
+/// place and spelling, on a later declaration, `weakref`, `#pragma weak`, `_Pragma`, an asm
+/// label) is not proved, since it returns 77 where the symbol is undefined.  Read with the
+/// same ordinary declarations, it is.  `weak_macro.c`: where the pragma names a macro, the
+/// compilers differ on the symbol it makes weak, and no address of the unit is taken for
+/// one that cannot be null.
 #[test]
 fn the_address_of_a_weak_symbol_may_be_null() {
-    let src = corpus("weak.c");
-    for cc in [&GCC, &CLANG] {
-        if !have(cc) {
-            eprintln!("skipping {}: not available", cc.name);
-            continue;
-        }
-        for &flags in cc.levels.iter().filter(|l| l[0] != "-O0") {
-            let image = build(cc, &src, &[flags, &["-DSTRONG"]].concat());
-            let r = check(&image, &src, &["STRONG"]);
-            assert_eq!(r.funcs.len(), 15);
-            for f in &r.funcs {
-                assert_eq!(
-                    f.status,
-                    Status::Proved,
-                    "{} {flags:?}: {}\n{}",
-                    cc.name,
-                    f.name,
-                    describe(&r)
-                );
+    for (file, count) in [("weak.c", 17), ("weak_macro.c", 2)] {
+        let src = corpus(file);
+        for cc in [&GCC, &CLANG] {
+            if !have(cc) {
+                eprintln!("skipping {}: not available", cc.name);
+                continue;
             }
-            let r = check(&image, &src, &[]);
-            assert_eq!(r.funcs.len(), 15);
-            for f in &r.funcs {
-                assert!(
-                    !matches!(f.status, Status::Proved | Status::Bounded(_)),
-                    "{} {flags:?}: {}\n{}",
-                    cc.name,
-                    f.name,
-                    describe(&r)
-                );
+            for &flags in cc.levels.iter().filter(|l| l[0] != "-O0") {
+                let image = build(cc, &src, &[flags, &["-DSTRONG"]].concat());
+                let r = check(&image, &src, &["STRONG"]);
+                assert_eq!(r.funcs.len(), count);
+                for f in &r.funcs {
+                    assert_eq!(
+                        f.status,
+                        Status::Proved,
+                        "{} {flags:?}: {}\n{}",
+                        cc.name,
+                        f.name,
+                        describe(&r)
+                    );
+                }
+                let r = check(&image, &src, &[]);
+                assert_eq!(r.funcs.len(), count);
+                for f in &r.funcs {
+                    assert!(
+                        !matches!(f.status, Status::Proved | Status::Bounded(_)),
+                        "{} {flags:?}: {}\n{}",
+                        cc.name,
+                        f.name,
+                        describe(&r)
+                    );
+                }
             }
         }
     }
+}
+
+/// Whether a symbol may be weak is part of what a result rests on: a result proved for the
+/// ordinary declarations and kept in the proof cache is not the result of the same
+/// functions read with weak ones (the attribute and the pragma change no token of a
+/// function, nor the type of an object).
+#[test]
+fn a_cached_result_is_not_reused_for_weak_declarations() {
+    let src = corpus("weak.c");
+    let cc = &GCC;
+    if !have(cc) {
+        eprintln!("skipping {}: not available", cc.name);
+        return;
+    }
+    let cache = scratch("cache");
+    let image = build(cc, &src, &["-Os", "-DSTRONG"]);
+    let srcs = [src];
+    let r = check_cached(&image, &srcs, &["STRONG"], Some(&cache));
+    assert!(
+        r.funcs.iter().all(|f| f.status == Status::Proved && !f.cached),
+        "{}",
+        describe(&r)
+    );
+    // (The same again comes from the cache: results were kept.)
+    let r = check_cached(&image, &srcs, &["STRONG"], Some(&cache));
+    assert!(
+        r.funcs.iter().all(|f| f.status == Status::Proved && f.cached),
+        "{}",
+        describe(&r)
+    );
+    let r = check_cached(&image, &srcs, &[], Some(&cache));
+    for f in &r.funcs {
+        assert!(
+            !f.cached && !matches!(f.status, Status::Proved | Status::Bounded(_)),
+            "{}: cached {}\n{}",
+            f.name,
+            f.cached,
+            describe(&r)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&cache);
 }
 
 /// A function with internal linkage is verified for what its callers pass, and the address

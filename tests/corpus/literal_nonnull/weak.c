@@ -4,8 +4,10 @@
  *
  * The ways a declaration says so: the attribute after the declarator or before the
  * declaration, spelled `weak` or `__weak__`, at file scope or in a block; on a later
- * declaration of the same symbol; `weakref`; `#pragma weak`.  A symbol declared with an asm
- * label counts as one that may be weak (the pragma may name the label). */
+ * declaration of the same symbol; `weakref`; `#pragma weak`, and `_Pragma("weak ...")`, as
+ * written or as a macro makes it.  A symbol declared with an asm label counts as one that
+ * may be weak (the pragma names its identifier, of which the program keeps only the
+ * symbol). */
 #define NULL ((void *)0)
 #ifdef STRONG
 #define WEAK
@@ -19,6 +21,9 @@
 #define LABEL(name) __asm__(name)
 #pragma weak pragma_obj
 #pragma weak pragma_fn
+_Pragma("weak operator_obj")
+#define DO_PRAGMA(x) _Pragma(#x)
+DO_PRAGMA(weak made_obj)
 #endif
 struct S {
     int a;
@@ -40,6 +45,8 @@ extern int spelled_obj WEAK_;
 WEAK extern int prefix_obj;
 WEAKREF("weakref_target") int weakref_fn(void);
 extern int labelled_obj LABEL("labelled_sym");
+extern int operator_obj;
+extern int made_obj;
 
 int object(int v) {
     if (&weak_obj == NULL)
@@ -118,6 +125,16 @@ int block_scope_object(int v) {
 int block_scope_function(int v) {
     extern int block_fn(void) WEAK;
     if (!block_fn)
+        return 77;
+    return v;
+}
+int pragma_operator(int v) {
+    if (&operator_obj == NULL)
+        return 77;
+    return v;
+}
+int pragma_operator_from_a_macro(int v) {
+    if (!&made_obj)
         return 77;
     return v;
 }

@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 906;
+const FORMAT: u32 = 907;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -694,8 +694,11 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
     );
     names.extend(prog.optimize_ssp.iter().map(|x| format!("optimize_ssp {x:?}")));
     names.extend(prog.restrict_params.iter().map(|x| format!("restrict {x:?}")));
+    // Which symbols may be weak: the address of any other is not null (`Program::may_be_weak`).
+    names.extend(prog.weak_syms.iter().map(|x| format!("weak {x}")));
     names.sort();
     d.debug(&names);
+    d.debug(&(prog.weak_read, prog.weak_any));
 }
 
 /// The outcomes of the library contracts (`verify::library_contracts`: whether the

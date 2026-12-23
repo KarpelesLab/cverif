@@ -1115,12 +1115,14 @@ image does not hold. It holds for the address of each byte of the object
 points to no object, it says nothing (what pointer arithmetic is taken to give
 is in [limits.md](limits.md)). And it does not hold for a symbol that some
 declaration makes weak (`__attribute__((weak))`, `weakref`, a `#pragma weak`
-of the name; a symbol declared with an asm label counts as one, since the pragma
-may name either of its names): the link may leave it undefined, at address
-zero, so `if (&x)` and `if (f)` stay tests, in the source as in the compilers'
-code. This says what the source means and nothing about the image: an object
-the image has a place for has that address in the source too, and what the
-machine code compares is computed from its own bytes.
+or `_Pragma("weak ...")` of the name): the link may leave it undefined, at
+address zero, so `if (&x)` and `if (f)` stay tests, in the source as in the
+compilers' code. A symbol declared with an asm label counts as one (the pragma
+names the identifier, of which the program keeps the symbol), and where the
+pragma names a macro, which clang expands and GCC does not, every symbol of the
+program does. This says what the source means and nothing about the image: an
+object the image has a place for has that address in the source too, and what
+the machine code compares is computed from its own bytes.
 
 ### Stack protector
 
