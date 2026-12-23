@@ -55,11 +55,57 @@ pub(crate) fn restore_clock(state: bool) {
 }
 
 pub(crate) fn deadline_reached(deadline: Option<Instant>) -> bool {
-    let reached = deadline.is_some_and(past);
+    let reached = deadline.is_some_and(|d| fallen() || past(d));
     if reached {
         clock_struck();
     }
     reached
+}
+
+thread_local! {
+    /// For tests (see [`fall_after_paths`]): how many more paths the function this thread
+    /// verifies explores before its deadlines are taken as reached.  None: the clock says.
+    static PATHS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// For the tests of the executable (`CVERIF_CT_CUT_AFTER=name:k`, see `ct_pass` in
+/// `verify::ct_hooks`): the deadlines of the function this thread verifies fall once it has
+/// explored `paths` more paths to their end ([`path_explored`]), whatever the clock says.
+/// From then on every deadline the function has is reached ([`deadline_reached`]), and so is
+/// the one that no wait moves ([`wall_reached`]): what happens when the deadline of the run
+/// comes at that moment, at a point that does not depend on the machine.  Until the value
+/// returned is dropped, on whatever way out: the clock says again then.
+pub(crate) fn fall_after_paths(paths: usize) -> Falling {
+    PATHS_LEFT.with(|c| c.set(Some(paths)));
+    Falling(())
+}
+
+/// See [`fall_after_paths`].
+pub(crate) struct Falling(());
+
+impl Falling {
+    /// Whether the deadlines have fallen.
+    pub(crate) fn fell(&self) -> bool {
+        fallen()
+    }
+}
+
+impl Drop for Falling {
+    fn drop(&mut self) {
+        PATHS_LEFT.with(|c| c.set(None));
+    }
+}
+
+/// The function this thread verifies has explored one more path to its end (see
+/// [`fall_after_paths`]).
+pub(crate) fn path_explored() {
+    PATHS_LEFT.with(|c| c.set(c.get().map(|left| left.saturating_sub(1))));
+}
+
+/// Whether the deadlines of the function this thread verifies have fallen for a test (see
+/// [`fall_after_paths`]).
+fn fallen() -> bool {
+    PATHS_LEFT.with(|c| c.get()) == Some(0)
 }
 
 /// The clock of the function a thread verifies: see [`function_clock`].
@@ -200,7 +246,7 @@ pub(crate) fn work_starts() {
 pub(crate) fn wall_reached() -> bool {
     (CLOCK.with(|c| c.get()))
         .and_then(|c| c.wall)
-        .is_some_and(|w| Instant::now() >= w)
+        .is_some_and(|w| fallen() || Instant::now() >= w)
 }
 
 /// Until when a wait that is not counted (see [`waiting`]) lasts at most, for a function
@@ -320,6 +366,48 @@ mod tests {
     use super::*;
 
     const HOUR: Duration = Duration::from_secs(3600);
+
+    /// For a test, the deadlines of the function a thread verifies fall when it has explored
+    /// a number of paths, and not before: the deadline it is asked about and its wall are
+    /// reached from then on, and the clock is said to have struck, as when the time is over.
+    /// Nothing falls where there is no deadline, nor once the test has taken it back.
+    #[test]
+    fn the_deadlines_of_a_function_fall_after_the_paths_a_test_gives_it() {
+        let far = Some(Instant::now() + HOUR);
+        let _clock = function_clock(far);
+        let falling = fall_after_paths(2);
+        let ((), struck) = clocked(|| {
+            assert!(!deadline_reached(far) && !wall_reached());
+            path_explored();
+            assert!(!deadline_reached(far) && !wall_reached() && !falling.fell());
+        });
+        assert!(!struck);
+        let ((), struck) = clocked(|| {
+            path_explored();
+            assert!(deadline_reached(far) && wall_reached() && falling.fell());
+            assert!(!deadline_reached(None));
+            path_explored();
+            assert!(deadline_reached(far) && wall_reached());
+        });
+        assert!(struck);
+        drop(falling);
+        assert!(!deadline_reached(far) && !wall_reached());
+        // (Paths explored with nothing asked count for nothing; fewer than asked: no fall.)
+        path_explored();
+        let falling = fall_after_paths(3);
+        path_explored();
+        path_explored();
+        assert!(!deadline_reached(far) && !falling.fell());
+        drop(falling);
+        // (Taken back on whatever way out: also where what was verified unwinds.)
+        let unwound = std::panic::catch_unwind(|| {
+            let at_once = fall_after_paths(0);
+            assert!(deadline_reached(Some(Instant::now() + HOUR)) && at_once.fell());
+            std::panic::resume_unwind(Box::new(()));
+        });
+        assert!(unwound.is_err());
+        assert!(!deadline_reached(far));
+    }
 
     /// What a function waited for is not taken from its time limit: its deadline is read as
     /// that much later, and no more.  (No margin of the test depends on the machine: a wait

@@ -45,7 +45,9 @@
 //! `CVERIF_CT_SHARE_MS` (those of the constant-time checks) and `CVERIF_TEST_FIRST_PART_MS`
 //! (how long the marked functions go first).  `CVERIF_CT_CUT_AFTER` ends the time of the
 //! checks of callees after a number of their rounds (`n,m`: after `n` rounds in the first
-//! part, and after `m` where they are made again after the other functions).
+//! part, and after `m` where they are made again after the other functions), or on the
+//! check of a function that is named, when it has explored a number of paths (`name:k` in
+//! place of a number of rounds: the clock cuts that check there, as the deadline does).
 //! `CVERIF_TEST_GIVE_UP` gives a function up as
 //! memory that runs out does, after a time that is given, and `CVERIF_CT_GIVE_UP` a
 //! constant-time check that is named.  So no result depends on how fast the machine is: a
@@ -1558,14 +1560,25 @@ fn a_check_the_clock_cut_in_the_first_part_keeps_its_result_where_it_is_not_made
 /// that is not marked.  The check of the helper explores every path: it takes hundreds of
 /// milliseconds, where the other checks of these tests take one or two.
 fn long_helper(test: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    long_helper_of(test, 10, false)
+}
+
+/// The corpus of `long_helper` with a helper of 2^`conditions` paths.  With `lookup`, the
+/// helper first looks up a table with the secret, before its conditions: every path of it
+/// has the violation, and the check finds it on the first one it follows.
+fn long_helper_of(test: &str, conditions: u32, lookup: bool) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let d = dir(test);
     let source = d.join("long.c");
     let mut text = String::from(
         "#include <stdint.h>\n#include \"cverif.h\"\n\n#if defined(__clang__) || defined(__CVERIF__)\n#define NI \
-         __attribute__((noinline))\n#else\n#define NI __attribute__((noipa))\n#endif\n\nNI void h_long(uint32_t *s, \
-         const uint32_t *k, uint32_t p)\n{\n",
+         __attribute__((noinline))\n#else\n#define NI __attribute__((noipa))\n#endif\n\nstatic const uint8_t \
+         tbl[16] = {7, 3, 9, 12, 0, 5, 14, 1, 8, 2, 15, 6, 11, 4, 10, 13};\n\nNI void h_long(uint32_t *s, const \
+         uint32_t *k, uint32_t p)\n{\n",
     );
-    branches(&mut text, 10);
+    if lookup {
+        text.push_str("    s[7] ^= tbl[k[0] & 15];\n");
+    }
+    branches(&mut text, conditions);
     text.push_str(
         "}\n\nCT void ct_long(uint32_t *s, SECRET const uint32_t *k, uint32_t p)\n{\n    h_long(s, k, p);\n}\n\nuint32_t \
          quick(uint32_t a, uint32_t b) { return (a ^ b) + (a & 3); }\n",
@@ -1773,6 +1786,168 @@ fn the_checks_of_the_copies_of_a_function_are_made_after_the_other_functions_too
             "{after}: {}",
             cut.out
         );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// How many paths the report of `r` says that function `name` explored and proved.
+fn paths(r: &Run, name: &str) -> u32 {
+    let words: Vec<&str> = r.line(name).split_whitespace().collect();
+    let at = words.iter().position(|w| *w == "paths").expect("a count of paths");
+    words[at - 1].parse().expect("a count of paths")
+}
+
+/// A check that the clock cut in the first part of the run, and that the clock cuts again
+/// where it is made again after the other functions, before it has explored as much, keeps
+/// what the first part had found (issue #237): made again with less time than it had, a
+/// check does not lose what it found.  The rule (`earlier_stands` in `ct_hooks.rs`) had a
+/// unit test only; the cuts are made here, in the run.
+///
+/// `CVERIF_CT_CUT_AFTER=h_long:k,h_long:j` makes the deadline fall on the check of `h_long`
+/// when it has explored `k` paths in the first part, and `j` where the check is made again:
+/// the cuts are where the test puts them, on any machine.  (The check follows its paths in
+/// rounds, to a greater depth each time; the paths the report counts are those of the last
+/// round, so they are fewer than the hook's.)
+///
+/// * cut again after fewer paths, the report is the one of the run whose second pass had
+///   no time at all: the first part's result, to the letter;
+/// * cut again after more, it is what the second pass found, as that pass alone finds it;
+/// * not cut again, it is the report of the run that nothing cut;
+/// * and no run that was cut claims what the whole run does not: no line of the helper or
+///   of its caller says `[constant time` on what a shorter exploration found.
+#[test]
+fn a_check_cut_again_after_fewer_paths_keeps_what_the_first_part_found() {
+    let Some((d, image, source)) = long_helper_of("recut-paths", 7, false) else {
+        return;
+    };
+    let args = ["--time-limit", "600", "--timeout", "3600"];
+    let cut = |after: &str| run(&image, &source, &args, &[("CVERIF_CT_CUT_AFTER", after)]);
+    let plain = run(&image, &source, &args, &[]);
+    let helper = plain.line("h_long");
+    assert!(
+        helper.starts_with("PROVED")
+            && helper.contains(" 128 paths ")
+            && helper.contains("[constant time, checked for caller ct_long]"),
+        "{}",
+        plain.out
+    );
+    assert!(plain.line("ct_long").contains("[constant time]"), "{}", plain.out);
+
+    // The first part cut on the check, and no time to make it again: what the first part
+    // had found is the result.
+    let first = cut("h_long:150,0");
+    let explored = paths(&first, "h_long");
+    assert!(0 < explored && explored < 128, "{}", first.out);
+    // (The same check where only the rounds made again make it: cut sooner, and later.)
+    let (sooner, later) = (cut("0,h_long:100"), cut("0,h_long:200"));
+    let (fewer, more) = (paths(&sooner, "h_long"), paths(&later, "h_long"));
+    assert!(0 < fewer && fewer < explored, "{fewer} of {explored}: {}", sooner.out);
+    assert!(explored < more && more < 128, "{more} for {explored}: {}", later.out);
+
+    let again = cut("h_long:150,h_long:100");
+    assert_eq!(paths(&again, "h_long"), explored, "{}", again.out);
+    assert_eq!(again.said(), first.said(), "{}\n{}", again.out, again.err);
+    assert_eq!(again.timeless(), first.timeless());
+
+    let longer = cut("h_long:150,h_long:200");
+    assert_eq!(paths(&longer, "h_long"), more, "{}", longer.out);
+    assert_eq!(longer.said(), later.said(), "{}\n{}", longer.out, longer.err);
+    assert_eq!(longer.timeless(), later.timeless());
+
+    let whole = cut("h_long:150,");
+    assert_eq!(whole.said(), plain.said(), "{}\n{}", whole.out, whole.err);
+    assert_eq!(whole.timeless(), plain.timeless());
+
+    for (at, r) in [
+        ("150,0", &first),
+        ("0,100", &sooner),
+        ("0,200", &later),
+        ("150,100", &again),
+        ("150,200", &longer),
+    ] {
+        assert!(claims_what_the_whole_run_does(r, &plain, at).is_empty(), "{at}");
+        for name in ["h_long", "ct_long"] {
+            let line = r.line(name);
+            assert!(line.starts_with("INCONCLUSIVE"), "{at}: {line}");
+            assert!(!line.contains("[constant time"), "{at}: {line}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The same where the first part had a verdict: the check of the helper found the lookup
+/// that depends on the secret on the first path it followed, and the clock cut it after
+/// that, before any path was explored to the end of its round.  Made again after the other
+/// functions and cut at once, the check has found nothing, and has explored as many paths
+/// as the first (none): the verdict of the first part stands because it is one, which a
+/// result that the clock decided does not replace (issue #237).
+///
+/// The report then says of the helper what it says where the check is not made again: the
+/// violation, not confirmed, since the rounds were cut.  The run that nothing cut reports
+/// it as a violation, and the caller for it; no run that was cut reports more than that
+/// one, and none says `[constant time`.
+#[test]
+fn a_check_cut_again_keeps_the_verdict_the_first_part_had() {
+    let Some((d, image, source)) = long_helper_of("recut-verdict", 6, true) else {
+        return;
+    };
+    let args = ["--time-limit", "600", "--timeout", "3600"];
+    let cut = |after: &str| run(&image, &source, &args, &[("CVERIF_CT_CUT_AFTER", after)]);
+    let plain = run(&image, &source, &args, &[]);
+    let found = "the address of a 1-byte load depends on secrets at ";
+    let helper = plain.line("h_long");
+    assert!(
+        helper.starts_with("CT-VIOLATION") && helper.contains(" 64 paths ") && helper.contains(found),
+        "{}",
+        plain.out
+    );
+    let gives = "gives secrets to h_long, which is not constant time for the secrets its callers give it";
+    let caller = plain.line("ct_long");
+    assert!(
+        caller.starts_with("CT-VIOLATION") && caller.contains(gives),
+        "{}",
+        plain.out
+    );
+
+    let first = cut("h_long:5,0");
+    let line = first.line("h_long");
+    let unconfirmed = format!(
+        "constant time not established: no time left under --timeout to settle the checks of its callers and \
+         callees (not confirmed: {found}"
+    );
+    assert!(
+        line.starts_with("INCONCLUSIVE") && line.contains(&unconfirmed),
+        "{}",
+        first.out
+    );
+    assert_eq!(paths(&first, "h_long"), 0, "{}", first.out);
+    // (Where only the rounds made again make the check, cut at once: nothing was found.)
+    let alone = cut("0,h_long:0");
+    let line = alone.line("h_long");
+    assert!(
+        line.starts_with("BOUNDED")
+            && line.contains("[constant time not checked: time limit reached before any path was explored")
+            && !line.contains(found),
+        "{}",
+        alone.out
+    );
+    assert_eq!(paths(&alone, "h_long"), 0, "{}", alone.out);
+
+    let again = cut("h_long:5,h_long:0");
+    assert_eq!(again.said(), first.said(), "{}\n{}", again.out, again.err);
+    assert_eq!(again.timeless(), first.timeless());
+
+    let whole = cut("h_long:5,");
+    assert_eq!(whole.said(), plain.said(), "{}\n{}", whole.out, whole.err);
+    assert_eq!(whole.timeless(), plain.timeless());
+
+    for (at, r) in [("5,0", &first), ("0,0", &alone), ("5,0 again", &again)] {
+        assert!(claims_what_the_whole_run_does(r, &plain, at).is_empty(), "{at}");
+        assert!(!r.out.contains("CT-VIOLATION"), "{at}: {}", r.out);
+        for name in ["h_long", "ct_long"] {
+            assert!(!r.line(name).contains("[constant time]"), "{at}: {}", r.out);
+            assert!(!r.line(name).contains("[constant time,"), "{at}: {}", r.out);
+        }
     }
     let _ = std::fs::remove_dir_all(&d);
 }

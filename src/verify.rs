@@ -12804,6 +12804,8 @@ const THREAD_LOCALS: &[(&str, &str, &str)] = &[
     // (Put back, with what struck meanwhile, by `timing::clocked`; nothing reads it
     // outside one.)
     ("timing.rs", "CLOCK_STRUCK", "scope"),
+    // (For tests: set and taken back by the value `timing::fall_after_paths` returns.)
+    ("timing.rs", "PATHS_LEFT", "scope"),
     ("verify.rs", "CONTRACT_SEEN", "state"),
     ("verify.rs", "COPIES", "attempt"),
     ("verify.rs", "CULPRIT_WHY", "state"),

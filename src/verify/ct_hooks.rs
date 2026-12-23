@@ -2821,12 +2821,33 @@ fn check_limit(left: Option<Duration>, limit: Duration, slow: bool) -> Duration 
     }
 }
 
+/// Where the test hook `CVERIF_CT_CUT_AFTER` ends the time of the rounds of checks of
+/// `ct_pass`, whatever the clock says.
+#[derive(Debug, PartialEq)]
+enum CutAfter {
+    /// After this many rounds: no check of a later round is made.
+    Rounds(usize),
+    /// When a check of the function of this name has explored this many paths: the
+    /// deadline falls on that check there (`timing::fall_after_paths`), which the clock
+    /// cuts as it cuts a check in progress when the time of the rounds is over, and no
+    /// check of a later round is made.  The other checks of its round are made as they
+    /// are: what the hook gives does not depend on which thread was first.
+    Paths(String, usize),
+}
+
 /// What the test hook `CVERIF_CT_CUT_AFTER=n` says: the time of the rounds of checks of
 /// `ct_pass` ends after `n` of them.  `n,m`: after `n` rounds, and after `m` where the rounds
 /// are made again after the other functions (`again`, see `Made`); one left out: no such end.
-fn cut_after(value: &str, again: bool) -> Option<usize> {
+/// In place of a number of rounds, `name:k`: on the check of function `name`, after `k`
+/// paths (`CutAfter::Paths`).  So `h:40,h:8` cuts the check of `h` after forty paths in the
+/// first part of the run, and after eight where it is made again.
+fn cut_after(value: &str, again: bool) -> Option<CutAfter> {
     let (first, second) = value.split_once(',').unwrap_or((value, value));
-    (if again { second } else { first }).parse().ok()
+    let field = if again { second } else { first };
+    match field.rsplit_once(':') {
+        Some((name, paths)) => Some(CutAfter::Paths(name.to_string(), paths.parse().ok()?)),
+        None => field.parse().ok().map(CutAfter::Rounds),
+    }
 }
 
 /// The fixed point of `ct_auto`, for the functions marked (or, with `late`, for those that
@@ -2874,10 +2895,18 @@ fn ct_pass(
     // The fixed point did not get the time to end (`--timeout`), see `ct_unconfirmed`.
     let mut cut = false;
     // (For tests: `CVERIF_CT_CUT_AFTER` ends the time after a number of rounds of checks,
-    // whatever the clock says: see `cut_after`.)
+    // or on a check after a number of paths, whatever the clock says: see `cut_after`.
+    // `last`: how many rounds have the time; `fell`: the deadline fell on a check.)
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
     let second = kept.as_deref().is_some_and(|k| k.again);
     let cut_after = (std::env::var("CVERIF_CT_CUT_AFTER").ok()).and_then(|v| cut_after(&v, second));
-    let out_of_time = |made: usize| run_deadline_reached(opts) || cut_after.is_some_and(|n| made >= n);
+    let (rounds_with_time, falls_on) = match &cut_after {
+        Some(CutAfter::Rounds(n)) => (*n, None),
+        Some(CutAfter::Paths(name, paths)) => (usize::MAX, Some((name.as_str(), *paths))),
+        None => (usize::MAX, None),
+    };
+    let (last, fell) = (AtomicUsize::new(rounds_with_time), AtomicBool::new(false));
+    let out_of_time = |made: usize| run_deadline_reached(opts) || made >= last.load(Relaxed);
     // The deadline came while a check was made: its result is what the check had found
     // by then, and not what it finds.
     let mut struck = false;
@@ -3387,6 +3416,9 @@ fn ct_pass(
                 share_of: (limit < opts.time_limit && !whole.contains(&job)).then_some(opts.time_limit),
                 ..with.clone()
             };
+            // (For tests: the deadline falls on this check after a number of paths.)
+            let falls = falls_on.filter(|on| on.0 == &*prog.funcs[fid as usize].name);
+            let falling = falls.map(|on| crate::timing::fall_after_paths(on.1));
             let (o, clock) = crate::timing::clocked(|| {
                 if at.is_none() && env.clones.contains_key(&fid) {
                     verify_clone(prog, image, env, fid, &o)
@@ -3394,6 +3426,9 @@ fn ct_pass(
                     verify_function(prog, image, env, fid, &o)
                 }
             });
+            if falling.is_some_and(|falling| falling.fell()) {
+                fell.store(true, Relaxed);
+            }
             let detail = o.report.status.detail();
             if crate::mem::stopped() {
                 given_up.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
@@ -3415,6 +3450,11 @@ fn ct_pass(
             None => run_jobs(&idx, opts.jobs, check),
         };
         made += 1;
+        // (The deadline that fell on a check of this round leaves the later rounds no time.)
+        let fell = fell.load(Relaxed);
+        if fell {
+            last.fetch_min(made, Relaxed);
+        }
         cut |= results.iter().any(|o| o.is_none());
         let given_up = given_up.into_inner().unwrap_or_else(|e| e.into_inner());
         let not_now = not_now.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -3424,7 +3464,7 @@ fn ct_pass(
             let mut open = (o.as_ref()).is_none_or(|o| not_now.contains(job) && !whole(o));
             if (o.as_ref()).is_some_and(|o| cut_by_clock(&o.report, given_up.contains(job))) {
                 slow.insert(*job);
-                let run = run_deadline_reached(opts);
+                let run = fell || run_deadline_reached(opts);
                 struck |= run;
                 open |= run;
             }
@@ -3845,15 +3885,27 @@ mod tests {
     /// first part and those made again after the other functions, together or each.
     #[test]
     fn the_hook_that_cuts_the_rounds_names_each_time_they_are_made() {
+        use super::CutAfter::{Paths, Rounds};
         use super::cut_after;
         for again in [false, true] {
-            assert_eq!(cut_after("3", again), Some(3));
+            assert_eq!(cut_after("3", again), Some(Rounds(3)));
             assert_eq!(cut_after("", again), None);
             assert_eq!(cut_after("x", again), None);
+            // (On the check of a function, after a number of its paths.)
+            assert_eq!(cut_after("h:40", again), Some(Paths("h".into(), 40)));
+            assert_eq!(cut_after("h:", again), None);
+            assert_eq!(cut_after("h:x", again), None);
         }
-        assert_eq!((cut_after("1,2", false), cut_after("1,2", true)), (Some(1), Some(2)));
-        assert_eq!((cut_after("1,", false), cut_after("1,", true)), (Some(1), None));
-        assert_eq!((cut_after(",0", false), cut_after(",0", true)), (None, Some(0)));
+        let both = |value: &str| (cut_after(value, false), cut_after(value, true));
+        assert_eq!(both("1,2"), (Some(Rounds(1)), Some(Rounds(2))));
+        assert_eq!(both("1,"), (Some(Rounds(1)), None));
+        assert_eq!(both(",0"), (None, Some(Rounds(0))));
+        assert_eq!(
+            both("h:40,h:8"),
+            (Some(Paths("h".into(), 40)), Some(Paths("h".into(), 8)))
+        );
+        assert_eq!(both("h:40,0"), (Some(Paths("h".into(), 40)), Some(Rounds(0))));
+        assert_eq!(both("2,g:1"), (Some(Rounds(2)), Some(Paths("g".into(), 1))));
     }
 
     /// The rounds settled, a check that its share of the time left cut short is made once

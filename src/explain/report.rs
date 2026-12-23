@@ -753,6 +753,8 @@ fn side_dump(raw: &RawSide, source: bool, trace: String, dag: &mut Dag, imp: &mu
 
 /// A path has ended with `res`: turn the notes it left into a summary.
 pub(crate) fn end_path<V>(ctx: &Ctx, prog: Option<&Program>, fid: u32, res: &R<V>) {
+    // (For tests: a deadline that falls after a number of paths, see `timing::fall_after_paths`.)
+    crate::timing::path_explored();
     if !dumping() {
         return;
     }
