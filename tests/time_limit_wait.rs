@@ -155,7 +155,9 @@ impl Run {
         text
     }
 
-    /// The report lines but for the time each function took.
+    /// The report lines but for the time each function took.  (And for the blanks before
+    /// it: the figure is aligned to the right, so that there is one fewer before a time of
+    /// two digits than before one of a single digit.)
     fn said(&self) -> Vec<String> {
         (self.out.lines())
             .map(|l| {
@@ -164,6 +166,11 @@ impl Run {
                     && ms > 0
                 {
                     words[ms - 1] = "-";
+                    let mut at = ms - 1;
+                    while at > 0 && words[at - 1].is_empty() {
+                        at -= 1;
+                        words.remove(at);
+                    }
                 }
                 words.join(" ")
             })
