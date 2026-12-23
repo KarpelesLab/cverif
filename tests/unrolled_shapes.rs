@@ -29,6 +29,11 @@
 //! Three fills chosen by a `switch` (`shade.c`) are proved with all three cut.  The path
 //! explored goes round one of them; the other two are paired from the paths steered round
 //! them, and the plan that proves gcc's code has every loop's first arrival found by value.
+//! Where one of the three walks a pointer of its own (`shade-own.c`), that loop's first arrival
+//! is found by the value of that pointer and the others' by the parameter's: each cut point by
+//! its own variable.  A binary whose pointer is a pixel ahead of what it has stored where the
+//! remainder of that fill ends is one the value pairs with a round of the source that has
+//! stored one pixel more: not proved.
 //!
 //! The binaries are the compilers' assembly (`corpus/unrolled_shapes/*.s`), assembled by the
 //! GNU assembler, so that the code does not depend on the compilers installed.  Each shape is
@@ -60,6 +65,7 @@ const STRIPE_GCC: Shape = ("stripe.c", "stripe-gcc16.s", "paint");
 const BANDS_CLANG: Shape = ("bands.c", "bands-clang22.s", "bands");
 const SHADE_CLANG: Shape = ("shade.c", "shade-clang22.s", "shade");
 const SHADE_GCC: Shape = ("shade.c", "shade-gcc16.s", "shade");
+const SHADE_OWN_GCC: Shape = ("shade-own.c", "shade-own-gcc16.s", "shade");
 const BLIT_CLANG: Shape = ("blit.c", "blit-clang22.s", "blit");
 const BLIT_GCC: Shape = ("blit.c", "blit-gcc16.s", "blit");
 
@@ -252,6 +258,79 @@ const SHADE_GCC_MUTANTS: &[Mutant] = &[
                 concat!("\tstrb\tr3, [r0, #7]\n", late!("r4", "r3", "6")),
             ),
         ],
+    ),
+];
+
+/// Mutants of `SHADE_OWN_GCC` that store another value in one copy: one of the unrolled body
+/// and one of the remainder of each fill.  (`.L8` is the loop of the fill with 20, `.L6` that
+/// of the fill with 5, which `.L3` leads to, `.L7` that of the fill with 10, which `.L4` leads
+/// to and which walks the pointer of its own; `.L83` to `.L100` are the copies their remainders
+/// run through; the value is in `r3`, and `r1` is where the fill ends.)
+const SHADE_OWN_GCC_VALUES: &[Mutant] = &[
+    (
+        "the third copy of the fill with 20 stores another value",
+        &[(".L8:\n", 0, "\tstrb\tr3, [r0, #2]\n", "\tstrb\tr1, [r0, #2]\n")],
+    ),
+    (
+        "the sixth copy of the fill with 5 stores another value",
+        &[(".L6:\n", 0, "\tstrb\tr3, [r0, #5]\n", "\tstrb\tr1, [r0, #5]\n")],
+    ),
+    (
+        "the last copy of the fill with 10 stores another value",
+        &[(".L7:\n", 0, "\tstrb\tr3, [r0, #7]\n", "\tstrb\tr1, [r0, #7]\n")],
+    ),
+    (
+        "a copy of the remainder of the fill with 20 stores another value",
+        &[(".L85:\n", 0, "\tstrb\tr3, [r0]\n", "\tstrb\tr1, [r0]\n")],
+    ),
+    (
+        "a copy of the remainder of the fill with 5 stores another value",
+        &[(".L98:\n", 0, "\tstrb\tr3, [r0]\n", "\tstrb\tr1, [r0]\n")],
+    ),
+    (
+        "a copy of the remainder of the fill with 10 stores another value",
+        &[(".L91:\n", 0, "\tstrb\tr3, [r0]\n", "\tstrb\tr1, [r0]\n")],
+    ),
+];
+
+/// Mutants of `SHADE_OWN_GCC` that go round, or start, otherwise than the source does.  (`r4`
+/// is free in the loops.)  The fourth is written for the pairing by value of the fill that
+/// walks its own pointer: the binary's pointer is a pixel ahead of what it has stored when it
+/// first arrives at its loop, so that the round of the source whose pointer agrees has stored
+/// a pixel the binary has not.
+const SHADE_OWN_GCC_ROUNDS: &[Mutant] = &[
+    (
+        "the fill with 10 goes round once more",
+        &[(".L7:\n", 0, "\tbhi\t.L7\n", "\tbhs\t.L7\n")],
+    ),
+    (
+        "the fill with 5 leaves a round early",
+        &[(
+            ".L6:\n",
+            0,
+            "\tcmp\tr1, r0\n",
+            "\tmovs\tr4, r0\n\tadds\tr4, r4, #8\n\tcmp\tr1, r4\n",
+        )],
+    ),
+    (
+        "the fill with 10 stores another value from the thousandth pixel on",
+        &[
+            (".L4:\n", 0, "\tands\tr2, r4\n", "\tands\tr2, r4\n\tmovs\tr4, #125\n"),
+            (
+                ".L7:\n",
+                0,
+                "\tstrb\tr3, [r0, #7]\n",
+                concat!("\tstrb\tr3, [r0, #7]\n", late!("r4", "r3", "6")),
+            ),
+        ],
+    ),
+    (
+        "the fill with 10 skips a pixel where its remainder ends",
+        &[(".L89:\n", 0, "\tadds\tr0, r0, #1\n", "\tadds\tr0, r0, #2\n")],
+    ),
+    (
+        "a remainder of two of the fill with 10 run as one of three",
+        &[(".L4:\n", 0, "\tbeq\t.L90\n", "\tbeq\t.L91\n")],
     ),
 ];
 
@@ -544,6 +623,21 @@ fn three_fills_by_gcc_are_proved_at_every_budget() {
 #[test]
 fn mutants_of_three_fills_by_gcc_are_not_proved() {
     none_proved("shade-gcc-mutants", SHADE_GCC, SHADE_GCC_MUTANTS);
+}
+
+#[test]
+fn three_fills_one_by_its_own_pointer_by_gcc_are_proved_at_every_budget() {
+    proved("shade-own-gcc", SHADE_OWN_GCC);
+}
+
+#[test]
+fn mutant_values_of_three_fills_one_by_its_own_pointer_are_not_proved() {
+    none_proved("shade-own-gcc-values", SHADE_OWN_GCC, SHADE_OWN_GCC_VALUES);
+}
+
+#[test]
+fn mutant_rounds_of_three_fills_one_by_its_own_pointer_are_not_proved() {
+    none_proved("shade-own-gcc-rounds", SHADE_OWN_GCC, SHADE_OWN_GCC_ROUNDS);
 }
 
 #[test]

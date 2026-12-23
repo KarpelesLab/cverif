@@ -10002,7 +10002,7 @@ fn rt_arrivals_read(job: &Job, cuts: &[Cut], arrivals: &[(usize, Vec<RtReader>)]
 /// that the base case would stop the source at an arrival where the accumulator agrees and
 /// the counter does not, and the attempt fail.  (GCC 13 keeps `acc` in r0 and `n` in r3: the
 /// accumulator came first.)  The choice is still only of the state the facts are checked in.
-fn sync_key(cut: &Cut) -> Option<(Place, usize, Cand, Place)> {
+fn sync_key(cut: &Cut) -> Option<Key> {
     let keys: Vec<_> = (cut.m_locs.iter())
         .filter_map(|l| {
             let cand = l.cands.first()?;
@@ -10021,6 +10021,37 @@ fn sync_key(cut: &Cut) -> Option<(Place, usize, Cand, Place)> {
         .collect();
     let counter = keys.iter().position(|k| cut.c_steps.get(k.1) == Some(&true));
     keys.into_iter().nth(counter.unwrap_or(0))
+}
+
+/// What `sync_key` gives: the machine place, the source location, the fact, the source place.
+type Key = (Place, usize, Cand, Place);
+
+/// A cut point paired by value as `key_at` looks it up: its block, its address, the ways in
+/// that count (`Cut::m_from`), and its key.
+type KeyAt = (usize, u32, Vec<u32>, Key);
+
+/// The key the base case goes by at the pair it is asked about, the source at `block` and the
+/// binary at `pc`, arrived by `via`: that of the cut point there (found as `cut_at` finds it),
+/// if that one is paired by value.  None where the pair is no such cut point: the base case
+/// then goes by the first cut point's key, as it does with one loop.
+///
+/// Loops cut by value need not go by the same variable: of three fills chosen by a `switch`,
+/// one may walk a pointer of its own where the others walk the parameter, and the first cut
+/// point's key, asked at that loop, compares the binary's pointer with a variable that loop
+/// never moves: no arrival of the source agrees, and the base case fails.
+///
+/// Which key is asked cannot prove a wrong binary.  The key is a condition on the two states
+/// that the segment splits on (`Ctx::branch`): both ways are paths of the base case, the pair
+/// where it holds is checked in full like any other arrival (it must be a cut point, and every
+/// fact of that cut point's relation must hold there), and an input on which no arrival of the
+/// source agrees ends on the source leaving the function or on the depth limit, which fails
+/// the attempt.  Another key only chooses other pairs to check.
+fn key_at(keys: &[KeyAt], block: usize, pc: u32, via: Option<u32>) -> Option<&Key> {
+    let at = |k: &&KeyAt| k.0 == block && k.1 == pc;
+    (keys.iter().filter(at))
+        .find(|k| via.is_some_and(|v| k.2.contains(&v)))
+        .or_else(|| keys.iter().filter(at).find(|k| k.2.is_empty()))
+        .map(|k| &k.3)
 }
 
 /// Most branch decisions a path of an attempt may make (see `attempt_in`).
@@ -12116,8 +12147,23 @@ fn rounds(
             if start.is_none() && cuts[0].sync && key.is_none() {
                 return Err(fail("no induction variable to synchronise on"));
             }
-            let key_fn = key.as_ref().map(|(m_place, j, cand, c_place)| {
+            // (Each cut point paired by value by its own variable, see `key_at`.  One paired
+            // by count stays with the first cut point's key, as before: its own would be the
+            // first guess of a relation that the arrivals have yet to refine.)
+            let keys: Vec<KeyAt> = match key {
+                Some(_) => (cuts.iter().filter(|c| c.sync))
+                    .filter_map(|c| Some((c.c_block, c.m_pc, c.m_from.clone(), sync_key(c)?)))
+                    .collect(),
+                None => Vec::new(),
+            };
+            let key_fn = key.as_ref().map(|first| {
+                let keys = &keys;
                 move |ctx: &mut Ctx, cx: &CExec, m: &Machine| -> Option<T> {
+                    let own = match (cx.cut_snaps.last(), m.cut_snaps.last()) {
+                        (Some(c), Some(s)) => key_at(keys, c.block, s.pc, s.via),
+                        _ => None,
+                    };
+                    let (m_place, j, cand, c_place) = own.unwrap_or(first);
                     let c = c_read(ctx, job, &cx.mem, *c_place);
                     let got = m_read(ctx, job, (&m.regs, &m.fregs), &m.mem, *m_place);
                     let vals = vec![c; *j + 1];
@@ -16025,6 +16071,35 @@ fn prove_loops(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_cut_point_by_value_has_its_own_key() {
+        // (told apart by the source location they read)
+        let key = |j: usize| (Place::Reg(0), j, Cand::Rel(j, View::Same), Place::Reg(0));
+        let keys: Vec<KeyAt> = vec![
+            (8, 0x80d2, vec![], key(0)),
+            (13, 0x813c, vec![], key(5)),
+            (13, 0x8200, vec![0x81fe], key(6)),
+            (13, 0x8200, vec![], key(7)),
+            (18, 0x8300, vec![0x82fe], key(9)),
+        ];
+        let read = |block, pc, via| key_at(&keys, block, pc, via).map(|k| k.1);
+        assert_eq!(read(8, 0x80d2, None), Some(0));
+        assert_eq!(read(13, 0x813c, Some(0x8100)), Some(5));
+        // Not a cut point: the source at the block of another one, or at none.
+        assert_eq!(read(13, 0x80d2, None), None);
+        assert_eq!(read(8, 0x813c, None), None);
+        assert_eq!(read(9, 0x80d2, None), None);
+        assert_eq!(read(8, 0x80d4, None), None);
+        // The cut point entered by the way the binary came first, then the one every arrival
+        // enters, as `cut_at` finds them; one entered by other ways alone is not arrived at.
+        assert_eq!(read(13, 0x8200, Some(0x81fe)), Some(6));
+        assert_eq!(read(13, 0x8200, Some(0x8000)), Some(7));
+        assert_eq!(read(13, 0x8200, None), Some(7));
+        assert_eq!(read(18, 0x8300, Some(0x82fe)), Some(9));
+        assert_eq!(read(18, 0x8300, Some(0x8000)), None);
+        assert_eq!(read(18, 0x8300, None), None);
+    }
 
     #[test]
     fn a_loop_and_an_indirect_jump_keep_induction_available() {
