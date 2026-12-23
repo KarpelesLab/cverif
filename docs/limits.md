@@ -197,6 +197,17 @@ types, calling conventions, overflow assumptions and source constructs.
   bytes were never stored, where a call that is given the array follows. A
   binary that calls `strlen(p + k)` and adds `k` for the `k` bytes it stored
   (no compiler tried does) is a `MISMATCH` on the call's argument.
+- **An ordinary call of a `memcmp`, `strcmp`, `strcpy` or `strchr` the program defines**
+  (see [how-it-works.md](how-it-works.md#an-ordinary-call-of-the-programs-memcmp-strcmp-strcpy-or-strchr))
+  is read as the library's function only where the options of the unit it is in are known
+  and leave the built-in on (the unit's records, `--options`, `-fhosted`). Where nothing
+  says (clang records no options, GCC none without `-g`) it is the program's function,
+  and a hosted binary whose compiler computed `strcmp("a", "c")` is a `MISMATCH` with a
+  `strcmp` that returns another negative value than -1: tell cverif `-fhosted`. In a
+  program known to be hosted, every caller of a definition that is not proved to be the
+  library's function is `INCONCLUSIVE`, also where the binary only calls it. In a unit
+  built `-ffreestanding` of a program with a hosted unit, a call of the program's `strcmp`
+  on two string literals is `UNSUPPORTED` (the source computes it, the binary calls).
 - A function proved with its calls compared as calls (the default) is right
   provided its callees behave as their source says; see
   [micropython.md](micropython.md#what-the-numbers-say). Termination is not proved, for loops or for recursion.

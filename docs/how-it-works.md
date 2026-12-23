@@ -1465,6 +1465,43 @@ An ordinary call `memcpy(d, s, n)` keeps its meaning: in a freestanding
 program that defines `memcpy`, a call of that function, which is what its body
 does, on overlapping blocks too.
 
+#### An ordinary call of the program's `memcmp`, `strcmp`, `strcpy` or `strchr`
+
+A hosted compiler takes a call of `strcmp` for a call of its built-in where
+the program defines `strcmp` too: GCC and clang make `strcmp("a", "c")` the
+constant -1 whatever the program's function returns for it, `memcmp(a, b, 1)`
+the difference of two bytes, `strcpy(d, "text")` stores. So an ordinary call
+of one of these four that the program defines is read as a call of the
+library's function, like a call of [the program's own
+`memcpy`](#a-programs-own-memcpy-memmove-memset-and-strlen), where that is
+known of the code the call is in:
+
+- the options of the unit the call is written in (and of those it is inlined
+  into) are known, from the unit's own records (GCC with `-g`), from
+  `--options`, or because cverif was told `-fhosted`, and they leave the
+  built-in on. A result that reads a call of one of the four in such a program
+  rests on the program's definition being the library's function, settled
+  against the [reference routine](#the-reference-routines-of-memcmp-strcmp-strcpy-and-strchr):
+  proved to be, the caller is `PROVED` whether the compiler computed the call
+  itself or left it to the function; not proved to be (a `strcmp` on `signed
+  char`, a `memcmp` over `n - 1` bytes), the caller is `INCONCLUSIVE` (`rests
+  on the library's meaning for a function the program defines`);
+- in a unit built `-ffreestanding`, `-fno-builtin` or `-fno-builtin-strcmp`
+  (any of the four turns off all four), the call is a call of the program's
+  function, which is what its body returns: code that returns the -1 of the
+  built-in where the function returns -2 is a `MISMATCH`, in a program whose
+  other units are hosted too;
+- where nothing says how the unit was built (clang records no options, GCC
+  none without `-g`), the call stays a call of the program's function, as
+  before. Read as the library's it would be a proof of a hosted build only,
+  and the two readings do differ here even with a right definition: the
+  library's `strcmp` returns any value of the right sign, the program's one of
+  them. A hosted binary whose compiler computed the call is then reported as
+  differing (`MISMATCH ... source gives 0xfffffffe, binary gives 0xffffffff`
+  for `strcmp("a", "c")` with a `strcmp` that returns the difference of the
+  bytes): say which build it is with `-fhosted`, `-ffreestanding` or
+  `--options`.
+
 #### The reference routines of `memcmp`, `strcmp`, `strcpy` and `strchr`
 
 A definition of the program's is compared, like any function against its
