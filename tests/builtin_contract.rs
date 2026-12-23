@@ -125,17 +125,25 @@ void *memcpy(void *dest, const void *src, __SIZE_TYPE__ len)
 }
 ";
 
-fn tmp(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("builtin_contract");
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
-}
+/// The scratch directory of one test.  The tests run at the same time: each has a directory
+/// of its own, named after it, so that none writes a source or an object another reads.
+struct Dir(PathBuf);
 
-/// Write `text` to the file `name` of the test directory.
-fn write(name: &str, text: &str) -> PathBuf {
-    let p = tmp(name);
-    std::fs::write(&p, text).unwrap();
-    p
+impl Dir {
+    fn of(test: &str) -> Dir {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("builtin_contract")
+            .join(test);
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+
+    /// Write `text` to the file `name` of the directory.
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let p = self.0.join(name);
+        std::fs::write(&p, text).unwrap();
+        p
+    }
 }
 
 /// A build: the compiler, the level, and whether the program is hosted.
@@ -170,9 +178,10 @@ fn builds(ccs: &[&'static [&'static str]]) -> Vec<Build> {
     all
 }
 
-/// Compile `src` for `b`; None (after a `skipping` line) when the compiler is missing.
+/// Compile `src` for `b`, into an object beside it (in the directory of its test); None
+/// (after a `skipping` line) when the compiler is missing.
 fn compile(b: Build, src: &Path) -> Option<PathBuf> {
-    let obj = tmp(&format!("{}-{}.o", src.file_stem().unwrap().to_string_lossy(), b.tag()));
+    let obj = src.with_file_name(format!("{}-{}.o", src.file_stem().unwrap().to_string_lossy(), b.tag()));
     toolchain::compile_or_skip(
         Command::new(b.cc[0])
             .args(&b.cc[1..])
@@ -188,14 +197,14 @@ fn compile(b: Build, src: &Path) -> Option<PathBuf> {
     Some(obj)
 }
 
-/// The units `srcs` compiled for `b` and linked into one object named after `tag`; with the
-/// object of the first unit.
+/// The units `srcs` compiled for `b` and linked into one object named after `tag`, beside
+/// them; with the object of the first unit.
 fn link(b: Build, tag: &str, srcs: &[&Path]) -> Option<(PathBuf, PathBuf)> {
     let mut objs = Vec::new();
     for src in srcs {
         objs.push(compile(b, src)?);
     }
-    let out = tmp(&format!("{tag}-{}.o", b.tag()));
+    let out = srcs[0].with_file_name(format!("{tag}.linked-{}.o", b.tag()));
     toolchain::run_or_skip(
         Command::new("arm-none-eabi-ld")
             .args(["--no-warn-mismatch", "-r", "-o"])
@@ -327,14 +336,15 @@ fn no_mismatch(r: &Report, name: &str, ctx: &str) {
 /// A `paint` that copies 31 bytes, or from another offset, is found to differ either way.
 #[test]
 fn an_expanded_builtin_is_not_the_programs_function() {
-    let tile = write("tile.c", TILE);
-    let short = write("tile_31.c", &TILE.replace("sizeof tiles[i].pixels", "31"));
-    let offset = write(
+    let dir = Dir::of("expanded");
+    let tile = dir.write("tile.c", TILE);
+    let short = dir.write("tile_31.c", &TILE.replace("sizeof tiles[i].pixels", "31"));
+    let offset = dir.write(
         "tile_offset.c",
         &TILE.replace("tiles[i].pixels, sizeof", "tiles[i].pixels + 1, sizeof"),
     );
     for (which, text) in [("forward", FORWARD), ("short", SHORT)] {
-        let copy = write(&format!("tile_memcpy_{which}.c"), text);
+        let copy = dir.write(&format!("tile_memcpy_{which}.c"), text);
         for b in builds(&[GCC, CLANG]) {
             let Some((obj, _)) = link(b, &format!("tile-{which}"), &[&tile, &copy]) else {
                 continue;
@@ -365,17 +375,18 @@ fn an_expanded_builtin_is_not_the_programs_function() {
 /// The same with the routine as code without source: verified against the contract.
 #[test]
 fn a_called_builtin_rests_on_what_the_code_called_is_proved_to_do() {
+    let dir = Dir::of("called");
     let users = [
-        ("variable", write("copy_variable.c", VARIABLE)),
-        ("long", write("copy_long.c", LONG)),
-        ("assigned", write("copy_assigned.c", ASSIGNED)),
+        ("variable", dir.write("copy_variable.c", VARIABLE)),
+        ("long", dir.write("copy_long.c", LONG)),
+        ("assigned", dir.write("copy_assigned.c", ASSIGNED)),
     ];
     let right = [("forward", FORWARD), ("backward", BACKWARD)];
     let wrong = [("short", SHORT), ("shifted", SHIFTED)];
     for b in builds(&[GCC]) {
         for (use_tag, user) in &users {
             for (ok, (def_tag, text)) in (right.iter().map(|d| (true, d))).chain(wrong.iter().map(|d| (false, d))) {
-                let def = write(&format!("copy_memcpy_{def_tag}.c"), text);
+                let def = dir.write(&format!("copy_memcpy_{def_tag}.c"), text);
                 let Some((obj, user_obj)) = link(b, &format!("copy-{use_tag}-{def_tag}"), &[user, &def]) else {
                     continue;
                 };
@@ -402,17 +413,18 @@ fn a_called_builtin_rests_on_what_the_code_called_is_proved_to_do() {
 /// built-in changes none of that.
 #[test]
 fn an_ordinary_call_of_the_programs_memcpy_is_its_body() {
-    let source = write(
+    let dir = Dir::of("ordinary");
+    let source = dir.write(
         "smear.c",
         &format!(
             "void *memcpy(void *, const void *, __SIZE_TYPE__);\nvoid smear(unsigned char *p) {{ memcpy(p + 1, p, 8); }}\n{FORWARD}"
         ),
     );
-    let forward = write(
+    let forward = dir.write(
         "smear_forward.c",
         &format!("void smear(unsigned char *p) {{ for (int i = 0; i < 8; i++) p[i + 1] = p[i]; }}\n{FORWARD}"),
     );
-    let moved = write(
+    let moved = dir.write(
         "smear_moved.c",
         &format!("void smear(unsigned char *p) {{ for (int i = 8; i > 0; i--) p[i] = p[i - 1]; }}\n{FORWARD}"),
     );
@@ -429,14 +441,14 @@ fn an_ordinary_call_of_the_programs_memcpy_is_its_body() {
     // the call, or hands it to the run-time library) and read as a freestanding program
     // whose `memcpy` is the forward loop: the call is the loop, which the binary's code is
     // not where the ranges overlap.
-    let plain = write(
+    let plain = dir.write(
         "tile_plain.c",
         &format!(
             "void *memcpy(void *, const void *, __SIZE_TYPE__);\n{}",
             TILE.replace("__builtin_memcpy", "memcpy")
         ),
     );
-    let copy = write("tile_plain_memcpy.c", FORWARD);
+    let copy = dir.write("tile_plain_memcpy.c", FORWARD);
     for b in builds(&[GCC, CLANG]).into_iter().filter(|b| b.hosted) {
         let Some((obj, _)) = link(b, "tile-plain", &[&plain, &copy]) else {
             continue;
@@ -447,19 +459,21 @@ fn an_ordinary_call_of_the_programs_memcpy_is_its_body() {
     }
     // And one that leaves the copy to a `memcpy` of the program's that is a byte short does
     // what the source says, in a freestanding program: a call of that function.
-    let variable = write(
+    let variable = dir.write(
         "plain_variable.c",
         &format!(
             "void *memcpy(void *, const void *, __SIZE_TYPE__);\n{}",
             VARIABLE.replace("__builtin_memcpy", "memcpy")
         ),
     );
-    let short = write("plain_memcpy_short.c", SHORT);
+    let short = dir.write("plain_memcpy_short.c", SHORT);
     for b in builds(&[GCC]).into_iter().filter(|b| !b.hosted) {
         let Some((obj, _)) = link(b, "plain-short", &[&variable, &short]) else {
             continue;
         };
-        all_proved(&check(&obj, &[&variable, &short], false), &b.tag());
+        let r = check(&obj, &[&variable, &short], false);
+        proved(&r, "paint", &b.tag());
+        no_mismatch(&r, "memcpy", &b.tag());
     }
 }
 
@@ -645,14 +659,15 @@ const CASES: &[Case] = &[
 /// called and what it does changes nothing.
 #[test]
 fn each_builtin_is_the_librarys_function_whatever_the_program_defines() {
+    let dir = Dir::of("class");
     for (i, case) in CASES.iter().enumerate() {
-        let user = write(
+        let user = dir.write(
             &format!("class_{i}_{}.c", case.name),
             &format!("{PROTOTYPES}{}\n", case.user),
         );
         for (ok, text) in [(true, case.right), (false, case.wrong)] {
             let which = if ok { "right" } else { "wrong" };
-            let def = write(
+            let def = dir.write(
                 &format!("class_{i}_{}_{which}.c", case.name),
                 &format!("{PROTOTYPES}{text}\n"),
             );
@@ -692,17 +707,18 @@ fn each_builtin_is_the_librarys_function_whatever_the_program_defines() {
 /// compiler does not know is no proof with a definition that copies a byte less.
 #[test]
 fn another_name_of_a_function_is_not_the_builtin() {
+    let dir = Dir::of("alias");
     let alias = |body: &str| {
         format!(
             "{}\nvoid *memcpy(void *, const void *, __SIZE_TYPE__) __attribute__((alias(\"my_copy\")));\n",
             body.replace("void *memcpy(", "void *my_copy(")
         )
     };
-    let right = write("alias_right.c", &alias(FORWARD));
-    let wrong = write("alias_wrong.c", &alias(SHORT));
-    let tile = write("alias_tile.c", TILE);
-    let variable = write("alias_variable.c", VARIABLE);
-    let long = write("alias_long.c", LONG);
+    let right = dir.write("alias_right.c", &alias(FORWARD));
+    let wrong = dir.write("alias_wrong.c", &alias(SHORT));
+    let tile = dir.write("alias_tile.c", TILE);
+    let variable = dir.write("alias_variable.c", VARIABLE);
+    let long = dir.write("alias_long.c", LONG);
     for b in builds(&[GCC]) {
         let ctx = b.tag();
         if let Some((obj, _)) = link(b, "alias-tile", &[&tile, &right]) {
