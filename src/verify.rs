@@ -16970,11 +16970,11 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32
             //   contents, initialised data copied from flash included, are not part of the file.
             // Neither choice touches a function's proof: a read of memory outside the image is
             // a read of unknown contents.  Nonzero contents an image with RAM of its own (ELF
-            // sections, a linker map) does not hold stay a difference.
-            let only_file = |s: &crate::image::Segment| {
-                let end = s.addr as u64 + s.data.len() as u64;
-                !s.writable || (image.unknown.iter()).any(|&(lo, hi)| lo <= s.addr && end <= hi as u64)
-            };
+            // sections, a linker map) does not hold stay a difference, also where a range of
+            // unknown bytes covers that RAM: a range makes bytes of the file writable, which
+            // the image records (`Image::made_unknown`), and nothing of memory that was
+            // writable as the image came.
+            let only_file = |s: &crate::image::Segment| !s.writable || image.made_unknown(s);
             if (labels.is_empty() && pointers.is_empty() && expect.iter().all(|&b| b == 0))
                 || image.segments.iter().all(only_file)
             {

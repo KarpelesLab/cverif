@@ -21,7 +21,11 @@
 //! - an object is compared with the bytes one section holds of it, across what
 //!   `Image::set_unknown` cut out of that section and not into the next section: two
 //!   sections that touch were read as one where they had one name and a range of unknown
-//!   bytes ended between them (a follow-up of issue #240).
+//!   bytes ended between them (a follow-up of issue #240);
+//! - memory the image describes as RAM is RAM whatever is declared unknown: a range that
+//!   covers it with bytes of the file had it taken for such bytes, and an object the image
+//!   does not hold, whose initialiser is not zero, left uncompared as in an image without
+//!   RAM (a follow-up of issue #240).
 //!
 //! Each comes with wrong binaries that must be rejected.  Needs the `arm-none-eabi` toolchain;
 //! skipped without.
@@ -533,6 +537,19 @@ fn objects_outside_the_image() {
                 ram_segment(raw(&l, &l.nm)),
                 if tag == "zero" { &[] } else { &["counter"] },
             ),
+            // And it is RAM of its own whatever is declared unknown: a range names the bytes
+            // of the file it makes writable, here those of `cfg`, and nothing of the RAM or
+            // of the address of `counter`, which it covers too.  (Taken for bytes of the
+            // file with them, the RAM left the image with none, and `counter` not compared.)
+            (
+                "RAM in a range of unknown bytes",
+                {
+                    let mut image = ram_segment(raw(&l, &l.nm));
+                    assert!(image.set_unknown(0x100, 0x2000_2000));
+                    image
+                },
+                if tag == "zero" { &[] } else { &["counter"] },
+            ),
         ];
         for (what, image, issues) in cases {
             let r = check(image, &d, &[("main.c", src)]);
@@ -543,6 +560,97 @@ fn objects_outside_the_image() {
                 assert!(r.data_issues[0].contains("outside the image"), "{:?}", r.data_issues);
             }
             assert_eq!(r.data_checked, 1, "{tag} {what}: only cfg is compared");
+        }
+    }
+}
+
+/// A function that reads zero-initialised memory.
+const READS_ZEROED: &str = "unsigned zeroed[2];
+unsigned get(unsigned x) { return x + zeroed[0]; }
+";
+
+/// `.bss` is the only memory the file describes as RAM, and `outside` is an address in no
+/// section.
+const LD_ZEROED: &str = "SECTIONS {
+  .text 0x8000 : { *(.text*) }
+  .rodata 0x8100 : { *(.rodata*) }
+  .bss 0x20000000 (NOLOAD) : { *(.bss*) *(COMMON) }
+  outside = 0x20001000;
+}
+";
+
+/// Declaring bytes unknown does not change what the comparison of initial values says of
+/// an object in memory that the image describes as RAM, or of one the image does not hold
+/// (a follow-up of issue #240).  `--unknown` names bytes of the file: what it makes
+/// writable is on record, and memory that was writable as the image came is RAM as before,
+/// whether a range covers it or not (docs/limits.md).  An ELF file with a zero-initialised
+/// section, and for each source the report without a range, which every range leaves as
+/// it is:
+/// - an object in that section whose initialiser is zero is compared and equal, and one
+///   whose initialiser is not differs from the zeros the file gives the section: a range
+///   over the object, over part of it or over the whole section does not make its initial
+///   value unknown (the section is memory that may change without any range, and what is
+///   compared is what it starts with);
+/// - an object at an address that no section holds is not compared where its initialiser
+///   is zero, and is a difference where it is not: the file describes RAM and holds no
+///   such value.  A range over all the RAM of the file that also names read-only bytes had
+///   the RAM taken for bytes of the file, as if the image described none, and the object
+///   skipped: `no difference found` for a source whose object starts at 7.
+#[test]
+fn a_range_of_unknown_bytes_over_ram_changes_nothing_in_the_initial_values() {
+    if !toolchain() {
+        return;
+    }
+    let d = dir("ram-declared-unknown");
+    const RAM: u32 = 0x2000_0000;
+    const DATA: u32 = 0x8100;
+    // (With eight bytes of read-only data that no source here mentions, for a range to name.)
+    let built = format!("const unsigned char fill[8] = {{1, 2, 3, 4, 5, 6, 7, 8}};\n{READS_ZEROED}");
+    let linked = link(&d, "fw", LD_ZEROED, &[("main.c", &built)]);
+    let image = elf(&linked);
+    let (data, ram) = (image.segment_at(DATA).unwrap(), image.segment_at(RAM).unwrap());
+    assert_eq!((data.addr, data.data.len(), data.writable), (DATA, 8, false));
+    assert_eq!((ram.addr, ram.data.len(), ram.writable), (RAM, 8, true));
+    assert!(ram.load_addr.is_none() && ram.data.iter().all(|&b| b == 0));
+    assert!(image.segments.iter().all(|s| !s.writable || s.addr == RAM));
+    let outside = image.symbols.iter().find(|s| s.name == "outside").unwrap();
+    assert!(outside.addr == 0x2000_1000 && image.segment_at(outside.addr).is_none());
+    // (What is declared unknown: part of the section, the object's nonzero word, the
+    // section and more, read-only bytes alone, and read-only bytes with all the RAM, up to
+    // its end or beyond the address of `outside`.  The last three change the image.)
+    let ranges: [(u32, u32, bool); 6] = [
+        (RAM, RAM + 4, false),
+        (RAM + 4, RAM + 8, false),
+        (RAM - 0x100, RAM + 0x100, false),
+        (DATA + 4, DATA + 8, true),
+        (DATA + 4, RAM + 8, true),
+        (DATA + 4, RAM + 0x2000, true),
+    ];
+    // (The objects of a source and the differences expected.)
+    let differs = "zeroed: initial value differs at offset 4: source has 0x07, binary has 0x00";
+    let not_held = "outside: object at 0x20001000 is outside the image";
+    let cases: [(&str, &[&str]); 5] = [
+        ("unsigned zeroed[2];", &[]),
+        ("unsigned zeroed[2] = {0, 0};", &[]),
+        ("unsigned zeroed[2] = {0, 7};", &[differs]),
+        ("unsigned zeroed[2];\nunsigned outside;", &[]),
+        ("unsigned zeroed[2];\nunsigned outside = 7;", &[not_held]),
+    ];
+    for (objects, issues) in cases {
+        let source = READS_ZEROED.replace("unsigned zeroed[2];", objects);
+        let units = [("main.c", &*source)];
+        let none = check(image.clone(), &d, &units);
+        assert_eq!(*status(&none, "get"), Status::Proved, "{objects}:\n{}", describe(&none));
+        assert_eq!(none.data_issues, issues, "{objects}");
+        assert_eq!(none.data_checked, 1, "{objects}: only zeroed is compared");
+        for (lo, hi, changes) in ranges {
+            let what = format!("{objects}, {lo:#x}-{hi:#x}");
+            let mut declared = image.clone();
+            assert_eq!(declared.set_unknown(lo, hi), changes, "{what}");
+            let r = check(declared, &d, &units);
+            assert_eq!(*status(&r, "get"), Status::Proved, "{what}:\n{}", describe(&r));
+            assert_eq!(r.data_issues, none.data_issues, "{what}");
+            assert_eq!(r.data_checked, none.data_checked, "{what}");
         }
     }
 }

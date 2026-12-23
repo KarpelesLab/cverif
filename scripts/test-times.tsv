@@ -1183,6 +1183,7 @@ ranges	a_reflected_quote_state_is_proved	3.8
 ranges	quote_state_mutants_are_mismatches	52.8
 raw_data	a_missing_table_symbol_does_not_credit_an_undefined_path	0.0
 raw_data	a_range_of_the_report_is_code_or_data	0.3
+raw_data	a_range_of_unknown_bytes_over_ram_changes_nothing_in_the_initial_values	0.1
 raw_data	constant_object_at_address_zero	6.8
 raw_data	constant_object_at_address_zero_mutants	0.4
 raw_data	contents_of_objects_that_may_change	0.6

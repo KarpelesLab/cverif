@@ -656,7 +656,11 @@ Limits of discovery:
   are not compared unless the table names it (ranges of the file made writable
   by `--unknown` or by a modifiable object do not count as RAM). An object no
   part of any image holds is not compared when its initialiser is all zero
-  (`.bss`: startup code clears it), whatever the image. With `-frwpi` the
+  (`.bss`: startup code clears it), whatever the image. In an image that
+  describes RAM of its own (the sections of an ELF file, a link map), an object
+  no part of it holds whose initialiser is not zero is a difference, and
+  `--unknown` does not change that: a range makes bytes of the file writable,
+  and the RAM it covers stays the RAM the image describes. With `-frwpi` the
   static base must still be given (`--static-base`).
 - Function-local statics and file-local functions of the same name are written
   to the emitted table under their plain name; read back as an ordinary table
