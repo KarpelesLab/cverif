@@ -417,9 +417,18 @@ fn run_name(work: Option<u64>, issue: bool) -> String {
     )
 }
 
+/// The assembly `name` of the corpus.  (With the line ends of the repository: a checkout
+/// that makes them CR LF, as Git for Windows does, would have no line that ends as the
+/// labels and instructions `mutated` looks for do.)
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(corpus().join(name))
+        .unwrap()
+        .replace("\r\n", "\n")
+}
+
 /// `shape` is proved with every budget, both ways.
 fn proved(test: &str, (c, s, func): Shape) {
-    let asm = std::fs::read_to_string(corpus().join(s)).unwrap();
+    let asm = fixture(s);
     let Some(obj) = assemble(test, "orig", &asm) else {
         return;
     };
@@ -439,7 +448,7 @@ fn proved(test: &str, (c, s, func): Shape) {
 /// No mutant of `shape` is proved with any of `budgets`, as the issue ran it or (`issue`
 /// false) with the defaults.
 fn not_proved(test: &str, (c, s, func): Shape, mutants: &[Mutant], budgets: &[Option<u64>], issue: bool) {
-    let asm = std::fs::read_to_string(corpus().join(s)).unwrap();
+    let asm = fixture(s);
     let src = corpus().join(c);
     let mut bad = Vec::new();
     for (k, &(what, changes)) in mutants.iter().enumerate() {
