@@ -16,7 +16,9 @@
 //!
 //! `strnlen` is computed the same way, the least of the length and its bound: `nlen.c` and
 //! `nlen.S`.  A string built in a local array of which the rest is never stored, and handed
-//! to a callee after its length is taken: `local.c` and `local.S`.
+//! to a callee after its length is taken: `local.c` and `local.S`.  The length taken again
+//! after the function appended to the string, which GCC makes the first length plus what was
+//! appended (`CExec::strlen_grown`): `grown.c` and `grown.S`.
 //!
 //! Needs `arm-none-eabi-gcc` (and uses clang when it can target ARMv7-M); skipped without.
 
@@ -875,4 +877,165 @@ fn local_array_length_is_the_librarys() {
     let r = check_local(&linked(&dir, GCC, GCC_M4, &bad), &freestanding);
     not_proved(&r, L_FOLDED, "freestanding BAD=1");
     not_proved(&r, &["l_cmp", "l_kept"], "freestanding BAD=1");
+}
+
+// ----- the length taken again after the function appended to the string -------------------
+
+/// The functions of `grown.c` whose code in `grown.S` calls `strlen` once and returns its
+/// value plus what they appended.
+const G_FOLDED: &[&str] = &[
+    "a_one", "a_ptr", "a_cut", "a_cond", "a_twice", "a_cpy", "a_str", "a_beside", "a_within",
+];
+/// Those whose code calls `strlen` again: the first length does not give the second.
+const G_CALLING: &[&str] = &[
+    "a_two", "a_var", "a_open", "a_alias", "a_after", "a_call", "a_below", "a_reach", "a_vol", "a_other",
+];
+/// The one with its string in a local array, which calls again as well.
+const G_LOCAL: &str = "a_local";
+
+fn check_grown(image: &Image, given: &Given) -> Report {
+    check(image, &[corpus("grown.c")], given)
+}
+
+/// `n = strlen(p); p[n] = 'x'; p[n + 1] = 0; return strlen(p);` returned as `n + 1` after one
+/// call: the bytes the first call counted are not null and nothing stored to them since, so
+/// the second length is the first plus that of what was appended.  So it is next to a local
+/// a callee was given, and for a string that may be in such a local, where nothing else
+/// stores to the local.  The compilers' code and the fixture's are proved, and so is code
+/// that adds two after two characters, which GCC does not write; each proof rests on the
+/// image's `strlen`, which the code calls.
+#[test]
+fn appended_lengths_are_proved() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("grown");
+    let src = corpus("grown.c");
+    for (cc, target) in [(GCC, GCC_M4), ("clang", CLANG_M3)] {
+        for opt in ["-O1", "-O2", "-O3", "-Os"] {
+            let name = format!("{cc}{opt}.o");
+            let Some(obj) = compile(&dir, &name, cc, target, &["-std=gnu11", opt], &src) else {
+                continue;
+            };
+            let r = check_grown(&linked(&dir, cc, target, &obj), &Given::default());
+            assert!(!r.funcs.is_empty());
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{cc} {opt}: {}\n{}", f.name, describe(&r));
+            }
+        }
+    }
+    for defs in [&[][..], &["-DFOLD=1"]] {
+        let obj = assembled(&dir, &format!("grown{}.o", defs.concat()), "grown.S", defs);
+        let r = check_grown(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{defs:?}: {}\n{}", f.name, describe(&r));
+        }
+        for name in G_FOLDED.iter().chain(G_CALLING) {
+            assert!(
+                rests(&r, name, "strlen", "PROVED"),
+                "{defs:?}: {name}\n{}",
+                describe(&r)
+            );
+        }
+        // Not linked: the code that calls `strlen` as often as the source is proved, and the
+        // code that calls it once is not (the routine's code is not there to be the
+        // library's), without being a difference.
+        let r = check_grown(&load(&obj), &Given::default());
+        assert!(!r.has_mismatch(), "{defs:?} unlinked\n{}", describe(&r));
+        not_proved(&r, G_FOLDED, "unlinked");
+        // (`a_two` calls once with FOLD=1.)
+        let calling: Vec<&str> = (G_CALLING.iter().copied())
+            .filter(|n| *n != "a_two" || defs.is_empty())
+            .collect();
+        proved(&r, &calling, "unlinked");
+        proved(&r, &[G_LOCAL], "unlinked");
+    }
+}
+
+/// The second length is the first plus what was appended only where the first call's bytes
+/// are still there and the bytes appended say so.  One too many is a difference, on the path
+/// that appended nothing as well.  Code that leaves the second call out and adds one is not
+/// the source's where the character appended may be null, where no terminator is stored,
+/// where a store through another pointer (a volatile one too) or below the end may have cut
+/// the string, where a function is called in between, where the first length is that of
+/// another string, and where two characters were appended; nor is code that takes the
+/// second length to be no less than the first where a local the string may be in was stored
+/// to.  And the code is not the code of a source that appends another character, or adds
+/// one to the length.
+#[test]
+fn appended_lengths_are_compared() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("grown_bad");
+    for (bad, wrong, right) in [("1", G_FOLDED, G_CALLING), ("2", G_CALLING, G_FOLDED)] {
+        let obj = assembled(&dir, &format!("bad{bad}.o"), "grown.S", &[&format!("-DBAD={bad}")]);
+        for link in [true, false] {
+            let image = if link {
+                linked(&dir, GCC, GCC_M4, &obj)
+            } else {
+                load(&obj)
+            };
+            let what = format!("BAD={bad} linked={link}");
+            let r = check_grown(&image, &Given::default());
+            mismatch(&r, wrong, &what);
+            proved(&r, &[G_LOCAL], &what);
+            if link {
+                proved(&r, right, &what);
+            }
+        }
+    }
+    let obj = assembled(&dir, "grown.o", "grown.S", &[]);
+    let image = linked(&dir, GCC, GCC_M4, &obj);
+    for (variant, wrong) in [("1", "a_one"), ("2", "a_cond")] {
+        let defines = [("SRC", variant)];
+        let given = Given {
+            defines: &defines,
+            ..Given::default()
+        };
+        let r = check_grown(&image, &given);
+        let what = format!("SRC={variant}");
+        mismatch(&r, &[wrong], &what);
+        let rest: Vec<&str> = (G_FOLDED.iter().chain(G_CALLING).chain(&[G_LOCAL]))
+            .copied()
+            .filter(|n| *n != wrong)
+            .collect();
+        proved(&r, &rest, &what);
+    }
+}
+
+/// The first length is the library's `strlen`'s: where the image's routine of that name is
+/// not one, nothing that calls it is proved.  And in a freestanding program, where a call of
+/// `strlen` is a call of some function, the code that makes one call where the source makes
+/// two is not proved, right or wrong; the code that makes both is.
+#[test]
+fn appended_length_is_the_librarys() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("grown_library");
+    let obj = assembled(&dir, "grown.o", "grown.S", &[]);
+    let r = check_grown(&with_mini(&dir, &obj, &["-g0", "-DMUTANT=2"]), &Given::default());
+    assert!(
+        matches!(func(&r, "strlen").status, Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+    unproved_on(&r, G_FOLDED, "strlen", "wrong routine");
+    unproved_on(&r, G_CALLING, "strlen", "wrong routine");
+    let r = check_grown(&with_mini(&dir, &obj, &["-g0"]), &Given::default());
+    proved(&r, G_FOLDED, "right routine");
+    proved(&r, G_CALLING, "right routine");
+    proved(&r, &[G_LOCAL, "strlen"], "right routine");
+
+    let freestanding = Given {
+        hosted: Some(false),
+        ..Given::default()
+    };
+    let r = check_grown(&linked(&dir, GCC, GCC_M4, &obj), &freestanding);
+    not_proved(&r, G_FOLDED, "freestanding");
+    proved(&r, G_CALLING, "freestanding");
+    let bad = assembled(&dir, "bad1.o", "grown.S", &["-DBAD=1"]);
+    let r = check_grown(&linked(&dir, GCC, GCC_M4, &bad), &freestanding);
+    not_proved(&r, G_FOLDED, "freestanding BAD=1");
 }
