@@ -12,6 +12,10 @@
 //! the code there is what the call does: the result is a proof only where that code is proved
 //! to be the library's function (the program's definition against the reference routine or
 //! the contract, a routine without source against the contract), never because of its name.
+//! `memcmp`, `strcmp`, `strcpy` and `strchr` have reference routines too: a definition of the
+//! program's that is the library's function is proved to be whatever code the compiler made
+//! of it, and one that is not (a byte short, bytes compared as `signed char`, a terminator
+//! left out or passed over) is never taken for it.
 //!
 //! An ordinary call `memcpy(d, s, n)` of a function the program defines keeps its meaning: in
 //! a freestanding program, what the definition's body does.
@@ -22,6 +26,7 @@
 mod cc_cache;
 #[path = "support/minilib.rs"]
 mod minilib;
+mod support;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
@@ -30,10 +35,14 @@ use cverif::verify::{Options, Report, Status, verify};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+use support::mutate;
 
 const GCC: &[&str] = &["arm-none-eabi-gcc", "-mcpu=cortex-m3", "-mthumb"];
 const CLANG: &[&str] = &["clang", "--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb"];
 const LEVELS: &[&str] = &["-O1", "-Os", "-O2"];
+/// The levels the definitions compared with a reference routine are built at: what is proved
+/// of them is proved of their source, whatever code the compiler makes of it.
+const ALL_LEVELS: &[&str] = &["-O0", "-O1", "-Os", "-O2"];
 
 /// The function of issue #242: a copy of 32 bytes written with the built-in, which the
 /// compilers expand (GCC) or hand to the run-time library (clang).
@@ -167,9 +176,14 @@ impl Build {
 
 /// The builds of `ccs` at every level, hosted and freestanding.
 fn builds(ccs: &[&'static [&'static str]]) -> Vec<Build> {
+    builds_at(ccs, LEVELS)
+}
+
+/// The builds of `ccs` at each of `levels`, hosted and freestanding.
+fn builds_at(ccs: &[&'static [&'static str]], levels: &[&'static str]) -> Vec<Build> {
     let mut all = Vec::new();
     for &cc in ccs {
-        for &level in LEVELS {
+        for &level in levels {
             for hosted in [true, false] {
                 all.push(Build { cc, level, hosted });
             }
@@ -237,27 +251,34 @@ fn check(obj: &Path, srcs: &[&Path], hosted: bool) -> Report {
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            let copts = {
-                let mut built = cverif::c::Options::default().with_target(&image);
-                built.short_enums = image.short_enums;
-                built.hosted = Some(hosted);
-                built
-            };
-            let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
-            let opts = {
-                let mut built = Options::default();
-                built.jobs = 2;
-                built.work_limit = 30_000;
-                built.time_limit = Duration::from_secs(900);
-                built
-            };
-            let mut r = verify(&prog, &image, &opts);
+            let prog = parse(&srcs, &image, hosted);
+            let mut r = verify(&prog, &image, &options());
             r.funcs.retain(|f| f.library.is_none());
             r
         })
         .unwrap()
         .join()
         .unwrap()
+}
+
+/// The program of `srcs`, read for the target of `image` as a hosted program or a
+/// freestanding one.
+fn parse(srcs: &[PathBuf], image: &Image, hosted: bool) -> cverif::c::ast::Program {
+    let copts = {
+        let mut built = cverif::c::Options::default().with_target(image);
+        built.short_enums = image.short_enums;
+        built.hosted = Some(hosted);
+        built
+    };
+    cverif::c::parse_files(srcs, &copts).expect("parse C")
+}
+
+fn options() -> Options {
+    let mut built = Options::default();
+    built.jobs = 2;
+    built.work_limit = 30_000;
+    built.time_limit = Duration::from_secs(900);
+    built
 }
 
 fn describe(r: &Report) -> String {
@@ -274,11 +295,14 @@ fn describe(r: &Report) -> String {
         .collect()
 }
 
-fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
-    &(r.funcs.iter())
+fn func<'a>(r: &'a Report, name: &str) -> &'a cverif::verify::FuncReport {
+    (r.funcs.iter())
         .find(|f| f.name == name)
         .unwrap_or_else(|| panic!("{name} has no result\n{}", describe(r)))
-        .status
+}
+
+fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
+    &func(r, name).status
 }
 
 /// Every function of the sources is proved.
@@ -478,17 +502,14 @@ fn an_ordinary_call_of_the_programs_memcpy_is_its_body() {
 }
 
 /// One built-in and a function of its name that the program defines: the use, the name, a
-/// definition that is the library's function and one that is not, and the levels at which
-/// the code of the right definition is proved to be the library's function (all of them
-/// where its source is compared with a reference routine, those whose code the contract's
-/// proof follows where it is the code that is verified, none where cverif has no contract
-/// for the function).
+/// definition that is the library's function and one that is not.  The right one is proved
+/// to be the library's function at every level: its source against a reference routine,
+/// or, for `memchr`, its code against the contract.
 struct Case {
     name: &'static str,
     user: &'static str,
     right: &'static str,
     wrong: &'static str,
-    proved: &'static [&'static str],
 }
 
 const PROTOTYPES: &str = "
@@ -510,7 +531,6 @@ const CASES: &[Case] = &[
         user: "void paint(unsigned char *p, size_t n) { __builtin_memset(p, 0x5a, n); }",
         right: "void *memset(void *d, int c, size_t n) { unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }",
         wrong: "void *memset(void *d, int c, size_t n) { unsigned char *p = d; while (n-- > 1) *p++ = (unsigned char)c; return d; }",
-        proved: LEVELS,
     },
     // A fill of a known length.
     Case {
@@ -518,7 +538,6 @@ const CASES: &[Case] = &[
         user: "struct t { unsigned char b[24]; };\nvoid paint(struct t *p) { __builtin_memset(p->b, 0, sizeof p->b); }",
         right: "void *memset(void *d, int c, size_t n) { unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }",
         wrong: "void *memset(void *d, int c, size_t n) { unsigned char *p = d; while (n-- > 1) *p++ = (unsigned char)c; return d; }",
-        proved: LEVELS,
     },
     // A `memmove` that is really a forward loop is no `memmove`.
     Case {
@@ -532,7 +551,6 @@ const CASES: &[Case] = &[
             unsigned char *p = d; const unsigned char *q = s;
             while (n--) *p++ = *q++;
             return d; }",
-        proved: LEVELS,
     },
     // The same on ranges that do overlap, of a length the compiler knows.
     Case {
@@ -546,14 +564,12 @@ const CASES: &[Case] = &[
             unsigned char *p = d; const unsigned char *q = s;
             while (n--) *p++ = *q++;
             return d; }",
-        proved: LEVELS,
     },
     Case {
         name: "strlen",
         user: "size_t paint(const char *s) { return __builtin_strlen(s) + 1; }",
         right: "size_t strlen(const char *s) { const char *p = s; while (*p) p++; return (size_t)(p - s); }",
         wrong: "size_t strlen(const char *s) { const char *p = s; while (*p && *p != ' ') p++; return (size_t)(p - s); }",
-        proved: LEVELS,
     },
     // (The length of a string literal is a constant: the program's `strlen` is not called.)
     Case {
@@ -561,7 +577,6 @@ const CASES: &[Case] = &[
         user: "size_t paint(void) { return __builtin_strlen(\"hello\"); }",
         right: "size_t strlen(const char *s) { const char *p = s; while (*p) p++; return (size_t)(p - s); }",
         wrong: "size_t strlen(const char *s) { const char *p = s; while (*p && *p != 'l') p++; return (size_t)(p - s); }",
-        proved: LEVELS,
     },
     Case {
         name: "memchr",
@@ -574,19 +589,16 @@ const CASES: &[Case] = &[
             const unsigned char *p = a;
             for (; n > 1; n--, p++) if (*p == (unsigned char)c) return (void *)p;
             return 0; }",
-        proved: LEVELS,
     },
-    // (Verified as code against the contract, which the proof follows for the loop GCC makes
-    // at `-Os`; with its other loops the caller rests on a definition not proved either way.)
+    // (Its source against the reference routine: the proof of the code against the contract
+    // follows only the loop GCC makes at `-Os`.)
     Case {
         name: "strchr",
         user: "int paint(const char *a) { return __builtin_strchr(a, ':') != 0; }",
         right: "char *strchr(const char *s, int c) { for (;; s++) { if (*s == (char)c) return (char *)s; if (!*s) return 0; } }",
         wrong: "char *strchr(const char *s, int c) { for (; *s; s++) { if (*s == (char)c && s[1]) return (char *)s; } return 0; }",
-        proved: &["-Os"],
     },
-    // Functions cverif has no contract for: a definition of the program's is never proved to
-    // be the library's, so a call left to it is no proof, right or wrong.
+    // The comparisons and the string copy, each against its reference routine.
     Case {
         name: "memcmp",
         user: "int paint(const unsigned char *a, const unsigned char *b, size_t n) { return __builtin_memcmp(a, b, n) == 0; }",
@@ -598,14 +610,12 @@ const CASES: &[Case] = &[
             const unsigned char *p = a, *q = b;
             for (; n > 1; n--, p++, q++) if (*p != *q) return *p < *q ? -1 : 1;
             return 0; }",
-        proved: &[],
     },
     Case {
         name: "strcpy",
         user: "void paint(char *d, const char *s) { __builtin_strcpy(d, s); }",
         right: "char *strcpy(char *d, const char *s) { char *p = d; while ((*p++ = *s++)) ; return d; }",
         wrong: "char *strcpy(char *d, const char *s) { char *p = d; while (*s) *p++ = *s++; return d; }",
-        proved: &[],
     },
     // (Copies of a string literal, comparisons with one: the compiler may do them itself.)
     Case {
@@ -613,7 +623,6 @@ const CASES: &[Case] = &[
         user: "void paint(char *d) { __builtin_strcpy(d, \"hello\"); }",
         right: "char *strcpy(char *d, const char *s) { char *p = d; while ((*p++ = *s++)) ; return d; }",
         wrong: "char *strcpy(char *d, const char *s) { char *p = d; while (*s) *p++ = *s++; return d; }",
-        proved: &[],
     },
     Case {
         name: "memcmp",
@@ -626,7 +635,6 @@ const CASES: &[Case] = &[
             const unsigned char *p = a, *q = b;
             for (; n > 1; n--, p++, q++) if (*p != *q) return *p < *q ? -1 : 1;
             return 0; }",
-        proved: &[],
     },
     Case {
         name: "strcmp",
@@ -635,7 +643,6 @@ const CASES: &[Case] = &[
         wrong: "int strcmp(const char *a, const char *b) {
             while (*a && *b && *a == *b) a++, b++;
             return *a && *b ? (unsigned char)*a - (unsigned char)*b : 0; }",
-        proved: &[],
     },
     Case {
         name: "strcmp",
@@ -644,7 +651,6 @@ const CASES: &[Case] = &[
         wrong: "int strcmp(const char *a, const char *b) {
             while (*a && *b && *a == *b) a++, b++;
             return *a && *b ? (unsigned char)*a - (unsigned char)*b : 0; }",
-        proved: &[],
     },
 ];
 
@@ -691,10 +697,8 @@ fn each_builtin_is_the_librarys_function_whatever_the_program_defines() {
                     }
                 } else if !ok {
                     not_proved(&r, "paint", &ctx);
-                } else if case.proved.contains(&b.level) {
-                    proved(&r, "paint", &ctx);
                 } else {
-                    no_mismatch(&r, "paint", &ctx);
+                    proved(&r, "paint", &ctx);
                 }
             }
         }
@@ -735,6 +739,364 @@ fn another_name_of_a_function_is_not_the_builtin() {
         }
         if let Some((obj, _)) = link(b, "alias-variable-wrong", &[&variable, &wrong]) {
             not_proved(&check(&obj, &[&variable, &wrong], b.hosted), "paint", &ctx);
+        }
+    }
+}
+
+/// One of the functions whose definition is compared with a reference routine of the
+/// library's function (`memcmp`, `strcmp`, `strcpy`, `strchr`, #242): a `paint` that leaves
+/// the work to the built-in, definitions that are the library's function, written in several
+/// ways, and definitions that are not, each with what is wrong with it.
+struct Routine {
+    name: &'static str,
+    user: &'static str,
+    right: &'static [&'static str],
+    wrong: &'static [(&'static str, &'static str)],
+}
+
+/// `memcmp` (C11 7.24.4.1): the first `n` bytes, compared as `unsigned char`; the value has
+/// the sign of the first difference and is otherwise the definition's to choose.
+const MEMCMP: Routine = Routine {
+    name: "memcmp",
+    user: "int paint(const unsigned char *a, const unsigned char *b, size_t n) { return __builtin_memcmp(a, b, n) < 0; }",
+    right: &[
+        // -1 and 1.
+        "int memcmp(const void *a, const void *b, size_t n) {
+            const unsigned char *p = a, *q = b;
+            for (; n; n--, p++, q++) if (*p != *q) return *p < *q ? -1 : 1;
+            return 0; }",
+        // The difference of the two bytes.
+        "int memcmp(const void *a, const void *b, size_t n) {
+            const unsigned char *p = a, *q = b;
+            while (n--) { int d = *p++ - *q++; if (d) return d; }
+            return 0; }",
+        // Other values of the same sign, by index.
+        "int memcmp(const void *a, const void *b, size_t n) {
+            const unsigned char *p = a, *q = b;
+            for (size_t i = 0; i < n; i++) if (p[i] != q[i]) return p[i] < q[i] ? -5 : 7;
+            return 0; }",
+    ],
+    wrong: &[
+        (
+            "over n - 1 bytes",
+            "int memcmp(const void *a, const void *b, size_t n) {
+                const unsigned char *p = a, *q = b;
+                for (; n > 1; n--, p++, q++) if (*p != *q) return *p < *q ? -1 : 1;
+                return 0; }",
+        ),
+        (
+            "bytes compared as signed char",
+            "int memcmp(const void *a, const void *b, size_t n) {
+                const signed char *p = a, *q = b;
+                for (; n; n--, p++, q++) if (*p != *q) return *p < *q ? -1 : 1;
+                return 0; }",
+        ),
+        (
+            "the sign the other way round",
+            "int memcmp(const void *a, const void *b, size_t n) {
+                const unsigned char *p = a, *q = b;
+                for (; n; n--, p++, q++) if (*p != *q) return *p < *q ? 1 : -1;
+                return 0; }",
+        ),
+    ],
+};
+
+/// `strcmp` (C11 7.24.4.2): the two strings up to the first difference or the terminator
+/// both have at the same place, compared as `unsigned char`; the sign alone, as for `memcmp`.
+const STRCMP: Routine = Routine {
+    name: "strcmp",
+    user: "int paint(const char *a, const char *b) { return __builtin_strcmp(a, b) > 0; }",
+    right: &[
+        // The difference of the two bytes.
+        "int strcmp(const char *a, const char *b) {
+            while (*a && *a == *b) a++, b++;
+            return (unsigned char)*a - (unsigned char)*b; }",
+        // -1 and 1.
+        "int strcmp(const char *a, const char *b) {
+            for (;; a++, b++) {
+                unsigned char x = *a, y = *b;
+                if (x != y) return x < y ? -1 : 1;
+                if (!x) return 0;
+            } }",
+        // By index.
+        "int strcmp(const char *a, const char *b) {
+            size_t i = 0;
+            while (a[i] == b[i]) { if (a[i] == 0) return 0; i++; }
+            return (unsigned char)a[i] < (unsigned char)b[i] ? -3 : 3; }",
+    ],
+    wrong: &[
+        (
+            "bytes compared as signed char",
+            "int strcmp(const char *a, const char *b) {
+                while (*a && *a == *b) a++, b++;
+                return (signed char)*a - (signed char)*b; }",
+        ),
+        (
+            "past a terminator that another byte follows",
+            "int strcmp(const char *a, const char *b) {
+                for (;; a++, b++) {
+                    unsigned char x = *a, y = *b;
+                    if (x != y) return x < y ? -1 : 1;
+                    if (!x && !a[1]) return 0;
+                } }",
+        ),
+        (
+            "equal where one string is the start of the other",
+            "int strcmp(const char *a, const char *b) {
+                while (*a && *b && *a == *b) a++, b++;
+                return *a && *b ? (unsigned char)*a - (unsigned char)*b : 0; }",
+        ),
+    ],
+};
+
+/// `strcpy` (C11 7.24.2.3): the string with its terminator, and the destination returned.
+const STRCPY: Routine = Routine {
+    name: "strcpy",
+    user: "char *paint(char *d, const char *s) { return __builtin_strcpy(d, s); }",
+    right: &[
+        "char *strcpy(char *d, const char *s) { char *p = d; while ((*p++ = *s++)) ; return d; }",
+        // By index.
+        "char *strcpy(char *d, const char *s) { size_t i = 0; do { d[i] = s[i]; } while (s[i++]); return d; }",
+        "char *strcpy(char *d, const char *s) {
+            char *p = d;
+            for (;;) { char c = *s++; *p++ = c; if (c == 0) break; }
+            return d; }",
+    ],
+    wrong: &[
+        (
+            "the terminator left out",
+            "char *strcpy(char *d, const char *s) { char *p = d; while (*s) *p++ = *s++; return d; }",
+        ),
+        (
+            "the end returned",
+            "char *strcpy(char *d, const char *s) { char *p = d; while ((*p++ = *s++)) ; return p; }",
+        ),
+    ],
+};
+
+/// `strchr` (C11 7.24.5.2): the first byte that is `c` converted to `char`, the terminator
+/// being one of the bytes searched.
+const STRCHR: Routine = Routine {
+    name: "strchr",
+    user: "const char *paint(const char *s, int c) { return __builtin_strchr(s, c); }",
+    right: &[
+        "char *strchr(const char *s, int c) {
+            for (;; s++) { if (*s == (char)c) return (char *)s; if (!*s) return 0; } }",
+        "char *strchr(const char *s, int c) {
+            char ch = (char)c;
+            while (*s != ch) { if (*s == 0) return 0; s++; }
+            return (char *)s; }",
+        "char *strchr(const char *s, int c) {
+            do { if (*s == (char)c) return (char *)s; } while (*s++);
+            return 0; }",
+    ],
+    wrong: &[
+        (
+            "the terminator not found",
+            "char *strchr(const char *s, int c) {
+                for (; *s; s++) if (*s == (char)c) return (char *)s;
+                return 0; }",
+        ),
+        (
+            "the argument not converted to char",
+            "char *strchr(const char *s, int c) {
+                for (;; s++) { if (*s == c) return (char *)s; if (!*s) return 0; } }",
+        ),
+    ],
+};
+
+/// The definitions of `routine` with a caller that leaves the work to the built-in, built
+/// by GCC and clang at four levels, hosted and freestanding: the compiler calls the
+/// program's function, and the caller is proved with each definition that is the library's
+/// function, which its source is proved to be against the reference routine whatever code
+/// the compiler made of it, and never with one that is not.  No difference is claimed of
+/// any: each is verified against its own source, and what a caller rests on is said.
+fn compared_with_its_reference(routine: &Routine) {
+    let dir = Dir::of(&format!("reference_{}", routine.name));
+    let user = dir.write("user.c", &format!("{PROTOTYPES}{}\n", routine.user));
+    let right = routine.right.iter().map(|text| (None, *text));
+    let wrong = routine.wrong.iter().map(|(what, text)| (Some(*what), *text));
+    for (i, (wrong, text)) in right.chain(wrong).enumerate() {
+        let def = dir.write(&format!("def_{i}.c"), &format!("{PROTOTYPES}{text}\n"));
+        for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+            let Some((obj, user_obj)) = link(b, &format!("linked-{i}"), &[&user, &def]) else {
+                continue;
+            };
+            let ctx = format!(
+                "{} with {} definition {i} of {}",
+                b.tag(),
+                wrong.map_or("the right".to_string(), |what| format!("the wrong ({what})")),
+                routine.name
+            );
+            assert!(refers_to(&user_obj, routine.name), "{ctx}: the compiler made no call");
+            let r = check(&obj, &[&user, &def], b.hosted);
+            no_mismatch(&r, routine.name, &ctx);
+            assert!(r.library_differs.is_empty(), "{ctx}: {:?}", r.library_differs);
+            if wrong.is_some() {
+                not_proved(&r, "paint", &ctx);
+                assert!(
+                    (status(&r, "paint").detail())
+                        .contains("rests on the library's meaning for a function the program defines"),
+                    "{ctx}: the caller does not say what it rests on\n{}",
+                    describe(&r)
+                );
+            } else {
+                proved(&r, "paint", &ctx);
+                // (Where the definition's own code is proved against its source, nothing is
+                // left that the caller rests on.)
+                assert!(
+                    func(&r, "paint").unconditional || *status(&r, routine.name) != Status::Proved,
+                    "{ctx}: the caller rests on something unproved\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_memcmp_of_the_programs_is_compared_with_the_reference() {
+    compared_with_its_reference(&MEMCMP);
+}
+
+#[test]
+fn a_strcmp_of_the_programs_is_compared_with_the_reference() {
+    compared_with_its_reference(&STRCMP);
+}
+
+#[test]
+fn a_strcpy_of_the_programs_is_compared_with_the_reference() {
+    compared_with_its_reference(&STRCPY);
+}
+
+#[test]
+fn a_strchr_of_the_programs_is_compared_with_the_reference() {
+    compared_with_its_reference(&STRCHR);
+}
+
+/// What the reference routine does where C leaves the library's function free is not held
+/// against a definition: a `strcpy` that copies from the terminator down (another result
+/// than a forward copy where the two overlap, which is undefined), a `strcmp` that tests
+/// its arguments for a null pointer (for which the function is not defined).  Neither is
+/// proved to be the library's function, so the caller is no proof, and no difference from
+/// the library's function is claimed of either.
+///
+/// (Freestanding builds: a hosted GCC knows the arguments of its built-in `strcmp` to be
+/// non-null and drops the tests from the definition, whose code is then not its source.)
+#[test]
+fn no_difference_is_claimed_where_c_leaves_the_function_free() {
+    let dir = Dir::of("free");
+    let cases = [
+        (
+            &STRCPY,
+            "char *strcpy(char *d, const char *s) {
+                size_t n = 0;
+                while (s[n]) n++;
+                do { d[n] = s[n]; } while (n--);
+                return d; }",
+        ),
+        (
+            &STRCMP,
+            "int strcmp(const char *a, const char *b) {
+                if (!a || !b) return a ? 1 : b ? -1 : 0;
+                while (*a && *a == *b) a++, b++;
+                return (unsigned char)*a - (unsigned char)*b; }",
+        ),
+    ];
+    for (routine, text) in cases {
+        let user = dir.write(
+            &format!("{}_user.c", routine.name),
+            &format!("{PROTOTYPES}{}\n", routine.user),
+        );
+        let def = dir.write(&format!("{}.c", routine.name), &format!("{PROTOTYPES}{text}\n"));
+        for b in builds_at(&[GCC, CLANG], &["-O1", "-Os"])
+            .into_iter()
+            .filter(|b| !b.hosted)
+        {
+            let Some((obj, _)) = link(b, routine.name, &[&user, &def]) else {
+                continue;
+            };
+            let ctx = format!("{} with a {} of its own kind", b.tag(), routine.name);
+            let r = check(&obj, &[&user, &def], b.hosted);
+            assert!(r.library_differs.is_empty(), "{ctx}: {:?}", r.library_differs);
+            assert!(!r.has_mismatch(), "{ctx}: a difference is claimed\n{}", describe(&r));
+            not_proved(&r, "paint", &ctx);
+        }
+    }
+}
+
+/// One mutant of the code of each definition (`support/mutate.rs`): the first changed
+/// instruction with which the routine is seen, by an interpreter that shares nothing with
+/// cverif, to return or store something else than the original.  The source is still the
+/// library's function; the code is no longer the source, which the routine's own result
+/// says, and the caller that rests on it is not proved without that reservation.
+#[test]
+fn a_mutated_definition_is_not_what_its_source_says() {
+    let dir = Dir::of("mutants");
+    for routine in [&MEMCMP, &STRCMP, &STRCPY, &STRCHR] {
+        let user = dir.write(
+            &format!("{}_user.c", routine.name),
+            &format!("{PROTOTYPES}{}\n", routine.user),
+        );
+        let def = dir.write(
+            &format!("{}.c", routine.name),
+            &format!("{PROTOTYPES}{}\n", routine.right[0]),
+        );
+        for b in [
+            Build {
+                cc: GCC,
+                level: "-Os",
+                hosted: true,
+            },
+            Build {
+                cc: CLANG,
+                level: "-O1",
+                hosted: false,
+            },
+        ] {
+            let Some((obj, _)) = link(b, routine.name, &[&user, &def]) else {
+                continue;
+            };
+            let ctx = format!("{} {}", b.tag(), routine.name);
+            let elf = minilib::read(&obj);
+            let srcs = vec![user.clone(), def.clone()];
+            let name = routine.name.to_string();
+            let (what, r) = std::thread::Builder::new()
+                .stack_size(32 << 20)
+                .spawn(move || {
+                    let image = Image::from_elf(&elf).expect("load ELF");
+                    let prog = parse(&srcs, &image, b.hosted);
+                    let sigs = mutate::signatures(&prog);
+                    let sites = mutate::sites(&image, &elf, std::slice::from_ref(&name));
+                    let (what, mutant) = (mutate::mutants(&elf, &sites).iter())
+                        .find_map(|m| {
+                            let mutant = Image::from_elf(&mutate::apply(&elf, m)).ok()?;
+                            let seen = mutate::concrete_diff(&image, &mutant, &name, &sigs, 64, 0x242)?;
+                            // (What it was seen to do, without the memory it left behind.)
+                            let seen: String = seen.chars().take(160).collect();
+                            Some((format!("{}, {seen}", m.what), mutant))
+                        })
+                        .expect("no mutant of the routine is seen to differ");
+                    let mut opts = options();
+                    opts.time_limit = Duration::from_secs(120);
+                    let mut r = verify(&prog, &mutant, &opts);
+                    r.funcs.retain(|f| f.library.is_none());
+                    (what, r)
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            let ctx = format!("{ctx} ({what})");
+            assert!(
+                *status(&r, routine.name) != Status::Proved,
+                "{ctx}: the mutant is proved\n{}",
+                describe(&r)
+            );
+            assert!(
+                !func(&r, "paint").unconditional,
+                "{ctx}: the caller rests on nothing unproved\n{}",
+                describe(&r)
+            );
         }
     }
 }

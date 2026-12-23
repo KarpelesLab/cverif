@@ -2042,6 +2042,111 @@ fn routines_qualified_by_proof() {
     }
 }
 
+/// The program's own `memcmp`, `strcmp`, `strcpy` and `strchr`, each a plain loop, are proved
+/// to be the C library's functions against the reference routines cverif carries (#242):
+/// their callers, which call the compiler's built-ins and so are compiled for the library's
+/// meaning, are proved and rest on nothing else, with comparisons that return the
+/// difference of the two bytes as with ones that return -1 and 1 (C gives the value its
+/// sign and no more).  With a `memcmp` over `n - 1` bytes or on `signed char`, a `strcmp`
+/// on `signed char` or going on past a terminator, a `strcpy` that leaves the terminator
+/// out, and a `strchr` that does not find the terminator or does not convert its argument,
+/// the caller of that function is not proved, and says what it rests on; the callers of the
+/// others still are, and each definition is its own source all the same.
+#[test]
+fn own_comparisons_copy_and_search_against_their_references() {
+    let srcs = [corpus("own_str_use.c"), corpus("own_str_lib.c")];
+    let check2 = |elf: &Path, mutant: u32, sign: u32| -> Report {
+        let image = cverif::inputs::load(&std::fs::read(elf).unwrap(), 0, &[], &[], None).unwrap();
+        let mut copts = cverif::c::Options::for_image(&image);
+        copts.defines.push(("MUTANT".into(), mutant.to_string()));
+        copts.defines.push(("SIGN".into(), sign.to_string()));
+        let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.jobs = 2;
+        opts.work_limit = 30_000;
+        verify(&prog, &image, &opts)
+    };
+    let callers = [
+        ("same_bytes", "memcmp"),
+        ("sorts_before", "strcmp"),
+        ("copy_name", "strcpy"),
+        ("has_char", "strchr"),
+    ];
+    for cpu in ["cortex-m4", "cortex-m0plus"] {
+        let build = |mutant: u32, sign: u32| {
+            let (m, s) = (format!("-DMUTANT={mutant}"), format!("-DSIGN={sign}"));
+            let lib = [
+                "-ffreestanding",
+                "-fno-tree-loop-distribute-patterns",
+                m.as_str(),
+                s.as_str(),
+            ];
+            link_plain("own_str", cpu, &[("own_str_use.c", &[]), ("own_str_lib.c", &lib)])
+        };
+        for sign in [0, 1] {
+            let Some(good) = build(0, sign) else {
+                eprintln!("skipping: cannot build for {cpu}");
+                return;
+            };
+            let r = check2(&good, 0, sign);
+            let d = describe(&r);
+            assert!(
+                r.library_differs.is_empty(),
+                "{cpu} sign {sign}: {:?}\n{d}",
+                r.library_differs
+            );
+            for (caller, routine) in callers {
+                assert_eq!(
+                    func(&r, routine).status,
+                    Status::Proved,
+                    "{cpu} sign {sign}: {routine}\n{d}"
+                );
+                let f = func(&r, caller);
+                assert_eq!(f.status, Status::Proved, "{cpu} sign {sign}: {caller}\n{d}");
+                assert!(f.unconditional, "{cpu} sign {sign}: {caller}\n{d}");
+                assert!(
+                    !f.assumes.iter().any(|a| a.contains("a function the program defines")),
+                    "{cpu} sign {sign}: {caller} assumes {:?}\n{d}",
+                    f.assumes
+                );
+            }
+        }
+        for (mutant, victim) in [
+            (1, "same_bytes"),
+            (2, "same_bytes"),
+            (3, "sorts_before"),
+            (4, "sorts_before"),
+            (5, "copy_name"),
+            (6, "has_char"),
+            (7, "has_char"),
+        ] {
+            // (The comparisons that are wrong, with either kind of value.)
+            for sign in if mutant <= 4 { &[0, 1][..] } else { &[0][..] } {
+                let Some(elf) = build(mutant, *sign) else { return };
+                let r = check2(&elf, mutant, *sign);
+                let d = describe(&r);
+                let ctx = format!("{cpu} mutant {mutant} sign {sign}");
+                assert!(!r.has_mismatch(), "{ctx}: a difference is claimed\n{d}");
+                for (caller, routine) in callers {
+                    // (Each definition is verified against its own source, right or wrong.)
+                    assert_eq!(func(&r, routine).status, Status::Proved, "{ctx}: {routine}\n{d}");
+                    let f = func(&r, caller);
+                    if caller == victim {
+                        assert!(
+                            matches!(&f.status, Status::Inconclusive(why)
+                                if why.contains("the library's meaning for a function the program defines")),
+                            "{ctx}: {caller}\n{d}"
+                        );
+                    } else {
+                        assert_eq!(f.status, Status::Proved, "{ctx}: {caller}\n{d}");
+                        assert!(f.unconditional, "{ctx}: {caller}\n{d}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Link `newlib_use.c` for `cpu` with newlib's C library (the multilib the compiler picks for
 /// the core): None, after a `skipping` line, where the toolchain has no newlib for it.
 fn link_newlib(cpu: &str) -> Option<PathBuf> {
