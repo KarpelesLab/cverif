@@ -60,6 +60,7 @@ mod cc_cache;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1772,6 +1773,217 @@ fn the_checks_of_the_copies_of_a_function_are_made_after_the_other_functions_too
             "{after}: {}",
             cut.out
         );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What the progress log `log` of a run has for each result of its report, in the order of
+/// the report: the name, how many times the result has its two lines, and whether a worker
+/// wrote the last of them.  A result is a function or a further copy of one, by its name
+/// and address, which the log and the JSON report write alike.
+///
+/// The log is one round of lines and its `end`.  Every line is the `start` or the `done` of
+/// a result the report has, and a `done` follows the `start` of its result, by the same
+/// worker or by none, with no other line about that result between the two.
+fn pairs(log: &str, r: &Run) -> Vec<(String, usize, bool)> {
+    let subject = |fields: &str| -> String {
+        let key = ",\"address\":";
+        let at = fields.find(key).unwrap_or_else(|| panic!("no address in {fields}")) + key.len();
+        let digits = fields[at..].chars().take_while(char::is_ascii_digit).count();
+        fields[..at + digits].to_string()
+    };
+    let worker = |line: &str| line.rsplit_once(",\"worker\":").map(|w| w.1.to_string());
+    let results: Vec<String> = (r.json.lines())
+        .filter_map(|l| l.trim_start().strip_prefix("{\"name\":"))
+        .filter(|l| l.contains(",\"status\":"))
+        .map(|l| subject(&format!("\"name\":{l}")))
+        .collect();
+    let mut running: HashMap<String, Option<String>> = HashMap::new();
+    let mut ended: HashMap<String, (usize, bool)> = HashMap::new();
+    let mut lines = log.lines();
+    assert_eq!(lines.next_back(), Some("{\"event\":\"end\"}"), "{log}");
+    for line in lines {
+        if let Some(fields) = line.strip_prefix("{\"event\":\"start\",") {
+            let result = subject(fields);
+            assert!(results.contains(&result), "a line for no result: {line}\n{}", r.out);
+            let before = running.insert(result, worker(line));
+            assert!(before.is_none(), "started while it runs: {line}\n{log}");
+        } else if let Some(fields) = line.strip_prefix("{\"event\":\"done\",") {
+            let result = subject(fields);
+            let by = (running.remove(&result)).unwrap_or_else(|| panic!("ends unstarted: {line}\n{log}"));
+            assert_eq!(by, worker(line), "{line}\n{log}");
+            let pairs = ended.entry(result).or_default();
+            *pairs = (pairs.0 + 1, by.is_some());
+        } else {
+            panic!("{line}\n{log}");
+        }
+    }
+    assert!(running.is_empty(), "{running:?}\n{log}");
+    (results.into_iter())
+        .map(|result| {
+            let (pairs, worker) = ended.get(&result).copied().unwrap_or_default();
+            (result.split('"').nth(3).unwrap().to_string(), pairs, worker)
+        })
+        .collect()
+}
+
+/// The progress log has every result of the report (issue #237): a consumer that counts the
+/// `done` lines of a run reaches the number of its results.
+///
+/// A result that no worker verified as a function, because a check made for a caller that
+/// gives it secrets settled it, has its two lines like any other, once, and they name no
+/// worker.  Those are the further copies of the callees given secrets, in a run with a
+/// deadline, whose marked functions and their callees go first; and under `--only`, the
+/// callees the checks add to the functions of the run, and their copies.  They had none:
+/// the log of a run of sixteen results had fourteen `done` lines, and the log of
+/// `--only leak_deep`, with five results, had one.
+///
+/// Where the checks are made again after the other functions, a result that a worker
+/// verifies then has its lines from that worker, and the others when the run has their
+/// results: none has its lines for a result the run made once more than once.
+#[test]
+fn every_result_of_the_report_has_its_lines_in_the_progress_log() {
+    let Some((d, image, source, list, copied)) = copies("progress-copies") else {
+        return;
+    };
+    let log = d.join("progress");
+    let raw = [
+        "--cpu",
+        "cortex-m3",
+        "--base",
+        "0x10000",
+        "--symbols",
+        list.to_str().unwrap(),
+        "--time-limit",
+        "600",
+        "--progress",
+        log.to_str().unwrap(),
+    ];
+    let logged = |args: &[&str], hooks: &[(&str, &str)]| {
+        let _ = std::fs::remove_file(&log);
+        let all: Vec<&str> = raw.iter().chain(args).copied().collect();
+        let r = run(&image, &source, &all, hooks);
+        let text = std::fs::read_to_string(&log).unwrap();
+        let pairs = pairs(&text, &r);
+        assert!(pairs.iter().all(|p| p.1 > 0), "{pairs:?}\n{text}\n{}", r.out);
+        (pairs, text, r)
+    };
+    let marked = ["leak_deep", "ct_deep", "leak_own", "leak_gives"];
+    let apart = |name: &str| marked.contains(&name) || name.starts_with("app_");
+    let is_copy = |name: &str| copied.iter().any(|c| c == name);
+
+    // With one queue, every function and copy is verified by a worker.
+    let (pairs, text, _) = logged(&[], &[]);
+    assert_eq!(pairs.len(), ROUNDS.len() + copied.len());
+    assert!(pairs.iter().all(|p| p.1 == 1 && p.2), "{pairs:?}\n{text}");
+
+    // With a deadline, the helpers given secrets are settled by the checks made for the
+    // marked functions (or verified by a worker that those checks leave idle), and their
+    // copies by those checks alone.
+    let (pairs, text, whole) = logged(&["--timeout", "3600"], &[]);
+    assert_eq!(pairs.len(), ROUNDS.len() + copied.len());
+    assert_eq!(
+        text.lines().filter(|l| l.contains("\"event\":\"done\"")).count(),
+        pairs.len()
+    );
+    for (name, n, worker) in &pairs {
+        assert_eq!(*n, 1, "{name}: {text}");
+        assert!(!apart(name) || *worker, "{name}: {text}");
+        assert!(!is_copy(name) || !*worker, "{name}: {text}");
+    }
+    for name in &copied {
+        let line = done(&text, name)[0];
+        let verdict = match name.starts_with("c_leaf") {
+            true => "\"status\":\"proved\"",
+            false => "\"status\":\"ct-violation\"",
+        };
+        assert!(line.contains(verdict), "{line}");
+    }
+    // They have them once those checks are settled, as the helpers have, and not only when
+    // the log ends: before a function of the later queue that waits to start is done.
+    let wait = [("CVERIF_TEST_ADMIT_WAIT", "app_sum:600")];
+    let (pairs, text, waited) = logged(&["--timeout", "3600"], &wait);
+    assert_eq!(waited.said(), whole.said());
+    assert!(pairs.iter().all(|p| p.1 == 1), "{pairs:?}\n{text}");
+    let at = |name: &str| text.lines().position(|l| l == done(&text, name)[0]).unwrap();
+    for name in &copied {
+        assert!(at(name) < at("app_sum"), "{name}: {text}");
+    }
+
+    // Where the first part is cut and the checks are made again after the other functions,
+    // each copy is verified by a worker, as its function is, and has its lines from it:
+    // once.  The report is that of the run that nothing cut.
+    for ended in 0..5 {
+        let after = format!("{ended},");
+        let (pairs, text, cut) = logged(&["--timeout", "3600"], &[("CVERIF_CT_CUT_AFTER", &after)]);
+        assert_eq!(cut.said(), whole.said(), "after {ended}");
+        for (name, n, worker) in &pairs {
+            assert!(!is_copy(name) || (*n == 1 && *worker), "after {ended}, {name}: {text}");
+            assert!(!apart(name) || (*n == 1 && *worker), "after {ended}, {name}: {text}");
+            assert!(*n <= 2 && (*n == 1 || *worker), "after {ended}, {name}: {text}");
+        }
+    }
+    // Cut in both passes, with the checks of the second not made for want of time: the
+    // copies that no worker verified have their lines all the same, once.
+    for (first, again) in [(0, 0), (1, 1), (3, 1), (2, 4)] {
+        let after = format!("{first},{again}");
+        let (pairs, text, _) = logged(&["--timeout", "3600"], &[("CVERIF_CT_CUT_AFTER", &after)]);
+        assert_eq!(pairs.len(), ROUNDS.len() + copied.len(), "{after}: {text}");
+        for (name, n, _) in &pairs {
+            assert!(!is_copy(name) || *n == 1, "{after}, {name}: {text}");
+        }
+    }
+
+    // `--only`: the callees that the checks of the function add to the results, and the
+    // copy of one, in a run with one queue and in one with a deadline and a function for
+    // the later queue.
+    let added = ["r_top", "r_mid", "r_leaf", copied[1].as_str()];
+    for (args, results) in [
+        (&["--only", "leak_deep"][..], 5),
+        (&["--only", "leak_deep", "--timeout", "3600"], 5),
+        (&["--only", "leak_deep", "--only", "app_sum", "--timeout", "3600"], 6),
+    ] {
+        let (pairs, text, r) = logged(args, &[]);
+        assert_eq!(pairs.len(), results, "{args:?}: {}", r.out);
+        assert_eq!(pairs[0], ("leak_deep".to_string(), 1, true), "{args:?}: {text}");
+        for name in added {
+            let found = pairs.iter().find(|p| p.0 == name);
+            assert_eq!(found.map(|p| (p.1, p.2)), Some((1, false)), "{args:?}, {name}: {text}");
+        }
+        assert!(r.line("r_leaf").starts_with("CT-VIOLATION"), "{args:?}: {}", r.out);
+        assert!(
+            done(&text, "r_leaf")[0].contains("\"status\":\"ct-violation\""),
+            "{text}"
+        );
+    }
+    // The same where the first part is cut, whether the checks are made again to their end
+    // or cut again: what they add has its lines once, with the result the run keeps.
+    let two = ["--only", "leak_deep", "--only", "app_sum", "--timeout", "3600"];
+    for (after, results) in [("1,", 6), ("0,", 6), ("1,1", 4), ("0,0", 3), ("2,3", 6)] {
+        let (pairs, text, r) = logged(&two, &[("CVERIF_CT_CUT_AFTER", after)]);
+        assert_eq!(pairs.len(), results, "{after}: {}", r.out);
+        for (name, n, worker) in &pairs {
+            assert_eq!(*n, 1, "{after}, {name}: {text}");
+            assert_eq!(*worker, apart(name), "{after}, {name}: {text}");
+        }
+        // (The line of a result is what its own check found, as that of a function is what
+        // its verification gave: the lookup in `r_leaf`, where the checks reached it, and
+        // nothing of a callee that is not constant time.)
+        if results == 6 {
+            assert!(r.line("r_mid").starts_with("CT-VIOLATION"), "{after}: {}", r.out);
+            assert!(
+                done(&text, "r_mid")[0].contains("\"status\":\"proved\""),
+                "{after}: {text}"
+            );
+            assert!(
+                done(&text, "r_leaf")[0].contains("\"status\":\"ct-violation\""),
+                "{after}: {text}"
+            );
+            assert!(
+                done(&text, &copied[1])[0].contains("\"status\":\"ct-violation\""),
+                "{after}: {text}"
+            );
+        }
     }
     let _ = std::fs::remove_dir_all(&d);
 }

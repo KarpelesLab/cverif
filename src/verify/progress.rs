@@ -15,13 +15,25 @@
 //! which thread overflowed, and the function that thread was at is the one whose start line
 //! names it and has no end (#236).  Lines that no worker at work on the function writes (a
 //! result taken from the cache, a function settled as the callee of another) name none.
+//!
+//! Every result of the functions and of their copies has its two lines before the `end` of
+//! its round, also one that no worker verified as a function: see [`Progress::settled`]
+//! (#237).
 
 use super::FuncReport;
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Mutex;
 
 /// Where the progress log goes, if anywhere.
-pub(super) struct Progress(Option<Mutex<Box<dyn Write + Send>>>);
+pub(super) struct Progress(Option<Mutex<Log>>);
+
+/// A log that is written.
+struct Log {
+    out: Box<dyn Write + Send>,
+    /// The functions and copies that have a `done` line, by name and address.
+    done: HashSet<(String, u32)>,
+}
 
 impl Progress {
     /// The log at `path` (`-`: the standard error), appended to (a run that verifies more
@@ -40,7 +52,15 @@ impl Progress {
                 }
             }
         };
-        Progress(Some(Mutex::new(out)))
+        Progress::to(out)
+    }
+
+    /// The log written to `out`.
+    fn to(out: Box<dyn Write + Send>) -> Progress {
+        Progress(Some(Mutex::new(Log {
+            out,
+            done: HashSet::new(),
+        })))
     }
 
     /// Whether the log is written at all.
@@ -49,13 +69,17 @@ impl Progress {
     }
 
     /// Write one line, whole, at once (the file is not buffered: the line is in it when this
-    /// returns, whatever becomes of the process after that).
-    fn line(&self, text: String) {
-        if let Some(out) = &self.0 {
+    /// returns, whatever becomes of the process after that).  With `done`, it is the `done`
+    /// line of that function or copy.
+    fn line(&self, text: String, done: Option<(&str, u32)>) {
+        if let Some(log) = &self.0 {
             // (A thread that panicked while writing left a line at worst cut short.)
-            let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = out.write_all(text.as_bytes());
-            let _ = out.flush();
+            let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = log.out.write_all(text.as_bytes());
+            let _ = log.out.flush();
+            if let Some((name, addr)) = done {
+                log.done.insert((name.to_string(), addr));
+            }
         }
     }
 
@@ -73,11 +97,12 @@ impl Progress {
     /// on none where the line is not written by the thread that goes on to verify it.
     pub(super) fn start(&self, name: &str, addr: u32, worker: Option<&str>) {
         if self.on() {
-            self.line(format!(
+            let text = format!(
                 "{{\"event\":\"start\",\"name\":{},\"address\":{addr}{}}}\n",
                 crate::explain::json_str(name),
                 by(worker)
-            ));
+            );
+            self.line(text, None);
         }
     }
 
@@ -85,7 +110,7 @@ impl Progress {
     /// names.
     pub(super) fn done(&self, r: &FuncReport, worker: Option<&str>) {
         if self.on() {
-            self.line(format!(
+            let text = format!(
                 "{{\"event\":\"done\",\"name\":{},\"address\":{},\"status\":{},\"detail\":{},\"work\":{},\"ms\":{},\"cached\":{}{}}}\n",
                 crate::explain::json_str(&r.name),
                 r.addr,
@@ -95,14 +120,30 @@ impl Progress {
                 r.millis,
                 r.cached,
                 by(worker)
-            ));
+            );
+            self.line(text, Some((&r.name, r.addr)));
+        }
+    }
+
+    /// `r` is a result of the run that no worker verified as a function: a check made for a
+    /// caller that gives the function secrets settled it (the further copy of such a callee,
+    /// or a callee that `--only` leaves out of the functions of the run).  It has its
+    /// two lines here, which name no worker, unless the log has its `done` line already: a
+    /// result has its lines once, and every result has them before the round's `end`, so
+    /// that the `done` lines of a round are at least as many as its results (#237).
+    pub(super) fn settled(&self, r: &FuncReport) {
+        let Some(log) = &self.0 else { return };
+        let has = |log: &Log| log.done.contains(&(r.name.to_string(), r.addr));
+        if !has(&log.lock().unwrap_or_else(|e| e.into_inner())) {
+            self.start(&r.name, r.addr, None);
+            self.done(r, None);
         }
     }
 
     /// Every function was verified; what remains (other readings, contracts) is done on the
     /// results as a whole.
     pub(super) fn end(&self) {
-        self.line("{\"event\":\"end\"}\n".to_string());
+        self.line("{\"event\":\"end\"}\n".to_string(), None);
     }
 }
 
@@ -142,7 +183,7 @@ mod tests {
     #[test]
     fn the_worker_of_a_line_is_the_thread_of_a_pool_of_functions() {
         let kept = Kept::default();
-        let log = Progress(Some(Mutex::new(Box::new(kept.clone()))));
+        let log = Progress::to(Box::new(kept.clone()));
         let thread = || std::thread::current().name().map(str::to_string);
         assert_eq!(log.worker(), None, "on {:?}", thread());
         let seen = run_jobs(&[0, 1, 2, 3, 4, 5], 2, |_| (log.worker(), thread()));
@@ -173,6 +214,43 @@ mod tests {
             format!(r#"{done},"worker":"cverif-worker-2"}}"#),
             r#"{"event":"start","name":"f","address":16}"#.to_string(),
             format!("{done}}}"),
+            r#"{"event":"end"}"#.to_string(),
+        ];
+        assert_eq!(text.lines().collect::<Vec<_>>(), lines);
+    }
+
+    /// A result that no worker verified has its two lines once, without a worker: not again
+    /// where the log has its `done` line, whoever wrote it.  The same name at another address
+    /// is another result (a further copy of the function), and has its own (#237).
+    #[test]
+    fn a_result_that_no_worker_verified_has_its_lines_once() {
+        let kept = Kept::default();
+        let log = Progress::to(Box::new(kept.clone()));
+        let report =
+            |name: &str, addr: u32| assembly_report(&Default::default(), name, addr, Status::Proved, &[]).report;
+        log.settled(&report("f", 16));
+        log.settled(&report("f", 16));
+        log.start("g", 32, Some("cverif-worker-1"));
+        log.done(&report("g", 32), Some("cverif-worker-1"));
+        log.settled(&report("g", 32));
+        log.settled(&report("g", 48));
+        log.settled(&report("f", 16));
+        // (Without a log there is nothing to write, or to remember.)
+        Progress(None).settled(&report("f", 16));
+        log.end();
+        let text = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+        let done = |name: &str, addr: u32, by: &str| {
+            format!(
+                r#"{{"event":"done","name":"{name}","address":{addr},"status":"proved","detail":"","work":0,"ms":0,"cached":false{by}}}"#
+            )
+        };
+        let lines = [
+            r#"{"event":"start","name":"f","address":16}"#.to_string(),
+            done("f", 16, ""),
+            r#"{"event":"start","name":"g","address":32,"worker":"cverif-worker-1"}"#.to_string(),
+            done("g", 32, r#","worker":"cverif-worker-1""#),
+            r#"{"event":"start","name":"g","address":48}"#.to_string(),
+            done("g", 48, ""),
             r#"{"event":"end"}"#.to_string(),
         ];
         assert_eq!(text.lines().collect::<Vec<_>>(), lines);

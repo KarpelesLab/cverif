@@ -20837,6 +20837,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             });
             let not_verified = (outs.iter().zip(&fids)).any(|(o, &f)| waiting(o) && marked(f));
             let checks = Some(&mut made);
+            let verified = outs.len();
             let short =
                 callee_checks && ct_hooks::ct_auto(prog, image, &env, &stage, &mut outs, &mut fids, &mut ats, checks);
             let resume = own.filter(|_| short || not_verified);
@@ -20852,6 +20853,17 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                         progress.start(&o.report.name, o.report.addr, None);
                         progress.done(&o.report, None);
                     }
+                }
+            }
+            // (So are the results the checks added: the further copies of those callees,
+            // and under `--only` the callees that are not functions of the run.  Not where
+            // the checks are to be made again after the other functions: a worker verifies
+            // the copies first then, and the checks add the others again; each has its
+            // lines once, from that worker or when the log ends, below.  Nor a copy that
+            // the checks had no time for, which a worker tries again.)
+            if resume.is_none() {
+                for o in outs[verified..].iter().filter(|o| !waiting(o)) {
+                    progress.settled(&o.report);
                 }
             }
             drop(first_part);
@@ -20986,6 +20998,14 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             fids.push(fid);
             ats.push(at);
         }
+    }
+    // Every result has its two lines when the log ends: so has one that no worker verified
+    // as a function and that has none yet, with the result that the checks of callees gave
+    // it (issue #237: the further copies of the callees given secrets had no lines in a run
+    // with a deadline, nor had under `--only` what those checks add to the functions of the
+    // run, so the log had fewer `done` lines than the report has results).
+    for o in &outs {
+        progress.settled(&o.report);
     }
     progress.end();
     for (o, &fid) in outs.iter_mut().zip(&fids) {
