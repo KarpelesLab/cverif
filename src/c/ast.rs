@@ -850,6 +850,17 @@ pub(crate) fn output_builtin(name: &str) -> u8 {
     }
 }
 
+/// The bit of `memcmp`, `strcmp`, `strcpy` and `strchr` in the same record: one for the four,
+/// so a unit that turns the built-in of one of them off (`-fno-builtin-strcmp`) is read as
+/// turning off all four, which asks no less of the binary (see `c::exec::CEnv::is_library`).
+/// 0 for any other.
+pub(crate) fn string_builtin(name: &str) -> u8 {
+    match name {
+        "memcmp" | "strcmp" | "strcpy" | "strchr" => 32,
+        _ => 0,
+    }
+}
+
 impl Program {
     /// Is the output function `name` (see [`output_builtin`]) declared as the C library's
     /// wherever the program declares it: with external linkage and the library's type?

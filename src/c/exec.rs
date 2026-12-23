@@ -131,6 +131,10 @@ pub struct CEnv<'a> {
     pub library_differs: Vec<(u32, String)>,
     /// A hosted program: the compiler may rely on what the C library promises.
     pub hosted: bool,
+    /// Whether the program is hosted is known: the image records the options of its units,
+    /// or cverif was told (`-fhosted`, `-ffreestanding`, `--options`).  Where it is not,
+    /// `hosted` is how the program is read, which nothing says of its build.
+    pub(crate) hosted_known: bool,
     /// Retry a difference under C11 allocation contracts. No proof may
     /// rely on this trial (see verify_attempt).
     pub(crate) trial_allocations: bool,
@@ -259,15 +263,39 @@ impl CEnv<'_> {
                     || !self.lib_unresolved.contains(&*f.name)))
     }
 
+    /// One of the program's own functions that a hosted compiler takes for the C library's
+    /// function of its name: `memcpy`, `memmove`, `memset` and `strlen` (see above).
+    ///
+    /// `memcmp`, `strcmp`, `strcpy` and `strchr` likewise (#242), in a program that is known
+    /// to be hosted (`hosted_known`): GCC and clang compute `strcmp("a", "c")` themselves
+    /// (-1, whatever the program's `strcmp` returns for it), make `memcmp(a, b, 1)` the
+    /// difference of the two bytes and `strcpy(d, "text")` stores, as of their built-ins.
+    /// A call of one of these four is read so only in code whose own options are known and
+    /// leave the built-in on (`CExec::string_builtin_on`).  Anywhere else (nothing says how
+    /// the program or the unit was built, or the unit was built `-ffreestanding` or
+    /// `-fno-builtin`) it stays a call of the program's function, which it is in a
+    /// freestanding program: read as the library's, a result would hold of a hosted build
+    /// only.  (The value of the library's `strcmp` is any of the right sign, the program's
+    /// function returns one of them: unlike the three above, the two readings differ even
+    /// where the definition is the library's function.)
     pub fn is_library(&self, f: &crate::c::ast::Func) -> bool {
         self.hosted
             && f.body.is_some()
             && !f.is_static
             && match f.ty.params.len() {
-                3 => matches!(&*f.name, "memcpy" | "memmove" | "memset"),
+                3 => matches!(&*f.name, "memcpy" | "memmove" | "memset") || (self.hosted_known && &*f.name == "memcmp"),
+                2 => self.hosted_known && matches!(&*f.name, "strcmp" | "strcpy" | "strchr"),
                 1 => &*f.name == "strlen",
                 _ => false,
             }
+    }
+
+    /// One of the functions `is_library` takes for the library's only in a program known to
+    /// be hosted (`memcmp`, `strcmp`, `strcpy`, `strchr`), there.  A result that read a call
+    /// of one rests on its definition being the library's function also where the call was
+    /// followed into the body (see `CExec::call`).
+    fn is_library_where_hosted(&self, f: &crate::c::ast::Func) -> bool {
+        matches!(&*f.name, "memcmp" | "strcmp" | "strcpy" | "strchr") && self.is_library(f)
     }
 
     /// Everything the environment holds besides the program, written to `out` in an order
@@ -323,6 +351,7 @@ impl CEnv<'_> {
             library_proved,
             library_differs,
             hosted,
+            hosted_known,
             trial_allocations,
             trial_calloc,
             lib_code,
@@ -376,7 +405,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{trial_allocations:?};{trial_calloc:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};",
+            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{hosted_known:?};{trial_allocations:?};{trial_calloc:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};",
             sorted(veneers)
         )?;
         write!(
@@ -2800,11 +2829,11 @@ impl<'a> CEnv<'a> {
         // For a one-byte object the flag has the object's size; it shows by its initial value
         // (the flag starts clear) or by the stores (one constant, which the flag cannot hold).
         let present: Vec<bool> = func_addr.iter().map(Option::is_some).collect();
-        let hosted = prog
+        let hosted_said = prog
             .hosted
             .or(crate::c::target::Target::for_image(image).hosted)
-            .or(prog.fallback_hosted)
-            != Some(false);
+            .or(prog.fallback_hosted);
+        let hosted = hosted_said != Some(false);
         let (escaping, holders, borrowed_statics) = escapes(prog, &present, hosted);
         let flag_stores = single_constant_stores(prog);
         let mut smallest = HashMap::new();
@@ -3003,6 +3032,7 @@ impl<'a> CEnv<'a> {
             library_proved: Vec::new(),
             library_differs: Vec::new(),
             hosted,
+            hosted_known: hosted_said.is_some(),
             lib_code: (image.symbols.iter())
                 .filter(|s| {
                     s.kind == crate::image::SymKind::Func
@@ -6899,6 +6929,23 @@ impl<'a> CExec<'a> {
     /// if any: not where GCC may read it in either way (`access_unsure`).
     fn access_in_gcc_units(&self, base: TypeId, union: Option<TypeId>) -> bool {
         self.in_gcc_units() && !self.access_unsure(base, union)
+    }
+
+    /// Is a call of `f`, one of the program's own functions that `CEnv::is_library` takes
+    /// for the library's, a call of the compiler's built-in in the code that is running?
+    /// Of `memcpy`, `memmove`, `memset` and `strlen`, always.  Of `memcmp`, `strcmp`,
+    /// `strcpy` and `strchr`, where the options of the unit of every frame's function are
+    /// known (its own records, `--options`, `-fhosted`) and leave the built-in on: not in a
+    /// unit built `-ffreestanding`, `-fno-builtin` or `-fno-builtin-strcmp` (or the like
+    /// for another of the four), nor in one that records nothing, where the call is the
+    /// call of the program's function it is in a freestanding program.
+    fn string_builtin_on(&self, f: &crate::c::ast::Func) -> bool {
+        let bit = crate::c::ast::string_builtin(&f.name);
+        if bit == 0 {
+            return true;
+        }
+        let (off, unknown) = self.builtins_off();
+        !unknown && off & bit == 0
     }
 
     /// The output functions of the C library that are not the compiler's built-ins in the
@@ -11406,8 +11453,15 @@ impl<'a> CExec<'a> {
         let opaque = opaque;
         // Compared as a call, one of the program's own `memcpy`, `memmove` or `memset` is
         // the library function of that name; followed, it is what its body says.
-        let library = opaque && self.env.is_library(f);
-        if library {
+        let library = opaque && self.env.is_library(f) && self.string_builtin_on(f);
+        // (Followed, or in a unit that does not take it for the built-in, a `strcmp` of the
+        // program's own is what its body says.  A hosted program's call means that only
+        // where the definition is the library's function, and the binary's calls of it
+        // are given the library's meaning by the unit of the function being verified, not
+        // call by call (`verify::taken_for_library`): the result rests on the definition
+        // being the library's function whichever way the call is read, so that one that is
+        // not proved to be leaves its callers not proved.)
+        if library || self.env.is_library_where_hosted(f) {
             ctx.library_used.insert(fid);
         }
         // (A name of the C library has its meaning only where its code is here.)
@@ -11551,7 +11605,7 @@ impl<'a> CExec<'a> {
             && vals.len() == 2
             && let Some(r) = self.literal_strcmp(ctx, &[vals[0].0, vals[1].0])
         {
-            if f.body.is_some() {
+            if f.body.is_some() && !library {
                 let args = [vals[0].0, vals[1].0];
                 let r = self.run_function(ctx, fid, &args, None)?;
                 return match r {

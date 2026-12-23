@@ -972,7 +972,9 @@ fn semantics(t: &target::Target, recorded: &target::Target, facts: &GccFacts) ->
     let output_off = match (t.stdc_hosted, &t.flags) {
         (Some(false), _) => Some(u8::MAX),
         (_, Some(f)) if f.no_builtin => Some(u8::MAX),
-        (_, Some(f)) => Some(f.no_builtins.iter().fold(0, |m, n| m | ast::output_builtin(n))),
+        (_, Some(f)) => {
+            Some((f.no_builtins.iter()).fold(0, |m, n| m | ast::output_builtin(n) | ast::string_builtin(n)))
+        }
         (Some(true), None) => Some(0),
         (None, None) => None,
     };

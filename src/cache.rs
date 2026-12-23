@@ -160,7 +160,7 @@ impl<'a> Cache<'a> {
         base.debug(&(
             &env.no_store,
             &env.rom_ranges,
-            env.hosted,
+            (env.hosted, env.hosted_known),
             env.aliasing,
             &env.library,
             &env.library_proved,

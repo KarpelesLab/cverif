@@ -6984,7 +6984,30 @@ fn pure_library(job: &Job, name: &str) -> bool {
     job.env.hosted
         && crate::c::exec::PURE_LIBRARY.iter().any(|x| x.0 == name)
         && !(job.prog.funcs.iter().enumerate())
-            .any(|(i, f)| &*f.name == name && f.body.is_some() && !job.env.library.get(i).copied().unwrap_or(false))
+            .any(|(i, f)| &*f.name == name && f.body.is_some() && !taken_for_library(job, i))
+}
+
+/// Does the code being verified take a call of the program's own function `i` for a call of
+/// the library's function of its name (`CEnv::library`)?  Of `memcmp`, `strcmp`, `strcpy`
+/// and `strchr`, only where the options of the unit of the function being verified are
+/// known and leave the built-in on, which is where the source's calls of them are read so
+/// (`CExec::string_builtin_on`): in a unit built `-ffreestanding`, or one that records
+/// nothing, the binary's call of the program's `strcmp` is a call of that function, with
+/// the value its code returns, as the source's is.
+fn taken_for_library(job: &Job, i: usize) -> bool {
+    if !job.env.library.get(i).copied().unwrap_or(false) {
+        return false;
+    }
+    let bit = crate::c::ast::string_builtin(&job.prog.funcs[i].name);
+    if bit == 0 {
+        return true;
+    }
+    let (p, fid) = (job.prog, job.fid as usize);
+    let unit = (p.func_def_unit.get(fid).copied().flatten()).or_else(|| p.func_unit.get(fid).copied());
+    !p.rust.contains_key(&job.fid)
+        && unit
+            .and_then(|u| p.unit_output_off.get(u as usize).copied().flatten())
+            .is_some_and(|off| off & bit == 0)
 }
 
 /// Is `name` a function of the program whose source computes a value from its arguments and
@@ -7003,7 +7026,7 @@ fn own_pure_callee(job: &Job, name: &str) -> bool {
     };
     let f = &p.funcs[fid];
     job.opaque.get(fid).copied().unwrap_or(false)
-        && !job.env.library.get(fid).copied().unwrap_or(false)
+        && !taken_for_library(job, fid)
         && !job.env.replaceable.get(fid).copied().unwrap_or(false)
         && job.env.writes_nothing.get(fid).copied().unwrap_or(false)
         && !p.noreturn.contains(&f.name)
@@ -17207,7 +17230,7 @@ fn note_meaning(job: &Job, name: &str) {
 /// proved to be that function.
 fn note_own_library(job: &Job, name: &str) -> bool {
     let mut any = false;
-    for (fid, _) in job.env.library.iter().enumerate().filter(|l| *l.1) {
+    for fid in (0..job.env.library.len()).filter(|&f| taken_for_library(job, f)) {
         if *job.prog.funcs[fid].name == *name {
             job.own_library.borrow_mut().insert(fid as u32);
             any = true;
@@ -17369,8 +17392,7 @@ fn merge_call_align(into: &mut Vec<(String, u32)>, from: &[(String, u32)]) {
 /// routine of that name (see `library_meaning`)?
 fn library_verified(job: &Job, name: &str) -> bool {
     library_code(job.image, job.env, name)
-        || (job.prog.funcs.iter().enumerate())
-            .any(|(i, f)| *f.name == *name && job.env.library.get(i).copied().unwrap_or(false))
+        || (job.prog.funcs.iter().enumerate()).any(|(i, f)| *f.name == *name && taken_for_library(job, i))
 }
 
 /// May the binary's call of `name` be given the meaning of the library routine of that name?
