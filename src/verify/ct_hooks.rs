@@ -2273,9 +2273,19 @@ impl Inputs {
 ///
 /// A check is found by what it is: the function, the copy of it, and the `Inputs` of its
 /// round, under the same marks and options (one run of `verify_placed`).  Only a result that
-/// neither the clock nor memory decided is kept (`ct_pass`): such a result is the same
-/// whenever the check is made, so taking it from here changes nothing but the time.  A check
-/// that the clock cut, that was given up, or that was not started is made again.
+/// neither the clock nor memory decided stands for the check (`ct_pass`): such a result is
+/// the same whenever the check is made, so taking it from here changes nothing but the time.
+/// A check that the clock cut, that was given up, or that was not started is made again.
+///
+/// What a check of the first part had found when the clock cut it is kept too, and marked
+/// so.  It is the result of the check where the rounds made again cannot make it, or cut it
+/// again before it has explored as much (`earlier_stands`): made again with less time than
+/// it had, a check does not lose what it found.  So is a verdict that the clock struck
+/// during and that does not say so (a proof, a difference, a violation: `clock_labelled`
+/// leaves those as they are): it is not known to be what the check gives every time, so the
+/// check is made again, and a result that the clock cut does not replace it.  (Not the
+/// result of a check given up for memory: it is not one that the clock cut, see
+/// `cut_by_clock`.)
 #[derive(Default)]
 pub(super) struct Made {
     rounds: Vec<(Inputs, Ended)>,
@@ -2284,21 +2294,32 @@ pub(super) struct Made {
 }
 
 /// The results of the checks of one round (see `Made`), each by its function and the
-/// address of the copy of it that was checked.
-type Ended = HashMap<(u32, Option<u32>), FuncOutcome>;
+/// address of the copy of it that was checked, with whether the check got to its end:
+/// neither the clock nor memory decided the result.
+type Ended = HashMap<(u32, Option<u32>), (FuncOutcome, bool)>;
+
+/// Whether the result a check of the first part had (`old`, one that is kept because the
+/// clock cut the check, or struck during it) stands, the same check made again having given
+/// `new`: where the run decided that one (the clock, or memory: `timing::of_the_run`), and
+/// either `old` is a verdict, which such a result never replaces, or `new` explored less.
+/// As for a function that is verified once more: see `share_again` in `verify_placed`.
+fn earlier_stands(old: &FuncReport, new: &FuncReport) -> bool {
+    let of_the_run = |r: &FuncReport| crate::timing::of_the_run(r.status.detail());
+    of_the_run(new) && (!of_the_run(old) || new.not_started() || new.paths < old.paths)
+}
 
 impl Made {
     fn of(&self, inputs: &Inputs) -> Option<&Ended> {
         self.rounds.iter().find(|r| r.0 == *inputs).map(|r| &r.1)
     }
 
-    fn keep(&mut self, inputs: Inputs, results: Vec<((u32, Option<u32>), FuncOutcome)>) {
+    fn keep(&mut self, inputs: Inputs, results: Ended) {
         if results.is_empty() {
             return;
         }
         match self.rounds.iter_mut().find(|r| r.0 == inputs) {
             Some(r) => r.1.extend(results),
-            None => self.rounds.push((inputs, results.into_iter().collect())),
+            None => self.rounds.push((inputs, results)),
         }
     }
 }
@@ -2991,7 +3012,8 @@ fn ct_pass(
         }
         jobs.sort_unstable();
         jobs.dedup();
-        let before = jobs.iter().filter(|j| known.is_some_and(|k| k.contains_key(j))).count();
+        let to_its_end = |job: &(u32, Option<u32>)| known.and_then(|k| k.get(job)).is_some_and(|c| c.1);
+        let before = jobs.iter().filter(|j| to_its_end(j)).count();
         let before = match before {
             0 => String::new(),
             n => format!(", {n} of them made before"),
@@ -3003,8 +3025,9 @@ fn ct_pass(
         let idx: Vec<u32> = (0..jobs.len() as u32).collect();
         // (The checks of this round that were given up for memory: see `cut_by_clock`.)
         let given_up: std::sync::Mutex<HashSet<(u32, Option<u32>)>> = Default::default();
-        // (Those made now whose result neither the clock nor memory decided: see `Made`.)
-        let whole_checks: std::sync::Mutex<HashSet<(u32, Option<u32>)>> = Default::default();
+        // (Those made now that memory did not give up, each with whether it got to its end:
+        // neither the clock nor memory decided its result.  See `Made`.)
+        let ended: std::sync::Mutex<HashMap<(u32, Option<u32>), bool>> = Default::default();
         // A check that `--timeout` leaves no time to start says nothing: it
         // must not replace a result (#181).
         // (With other functions in progress, the workers that verify those make the
@@ -3012,12 +3035,17 @@ fn ct_pass(
         let check = |i: u32| {
             let (fid, at) = jobs[i as usize];
             let job = (fid, at);
-            // (Made before: it needs no time.)
-            if let Some(o) = known.and_then(|k| k.get(&job)) {
+            // (Made before, to its end: it needs no time.)
+            let before = known.and_then(|k| k.get(&job));
+            if let Some((o, true)) = before {
                 return Some(o.copy());
             }
+            // (Cut by the clock in the first part: what it had found then is its result
+            // where it is not made again.)
+            let before = before.filter(|_| second);
+            let earlier = || before.map(|c| c.0.copy());
             if out_of_time(made) {
-                return None;
+                return earlier();
             }
             if let Some((name, checks)) = &test_give_up
                 && *name == *prog.funcs[fid as usize].name
@@ -3046,13 +3074,18 @@ fn ct_pass(
                     verify_function(prog, image, env, fid, &o)
                 }
             });
+            let detail = o.report.status.detail();
             if crate::mem::stopped() {
                 given_up.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
-            } else if !clock && !crate::timing::of_the_run(o.report.status.detail()) {
-                whole_checks.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
+            } else if !detail.contains(crate::mem::STOPPED) {
+                let whole = !clock && !crate::timing::of_the_run(detail);
+                ended.lock().unwrap_or_else(|e| e.into_inner()).insert(job, whole);
             }
-            // (A check that waited for memory until the deadline was not made either.)
-            (!o.report.not_started()).then_some(o)
+            match before {
+                Some((old, _)) if earlier_stands(&old.report, &o.report) => Some(old.copy()),
+                // (A check that waited for memory until the deadline was not made either.)
+                _ => (!o.report.not_started()).then_some(o),
+            }
         };
         let results = match &opts.spare {
             Some(pool) => pool.checks(idx.len(), |i| check(i as u32)),
@@ -3068,12 +3101,13 @@ fn ct_pass(
             }
         }
         if let Some(k) = kept.as_deref_mut() {
-            let whole_checks = whole_checks.into_inner().unwrap_or_else(|e| e.into_inner());
-            let ended = (jobs.iter().zip(&results))
-                .filter(|(job, _)| whole_checks.contains(job))
-                .filter_map(|(job, o)| Some((*job, o.as_ref()?.copy())))
+            // (What the clock cut is kept of the first part only: see `Made`.)
+            let ended = ended.into_inner().unwrap_or_else(|e| e.into_inner());
+            let made_now = (jobs.iter().zip(&results))
+                .filter_map(|(job, o)| Some((*job, (o.as_ref()?.copy(), *ended.get(job)?))))
+                .filter(|(_, (_, whole))| *whole || !second)
                 .collect();
-            k.keep(inputs, ended);
+            k.keep(inputs, made_now);
         }
         // The second run of the fixed point did not get the time to end: the first stands.
         if cut && let Some((o, f, a)) = settled.take() {
@@ -3392,31 +3426,76 @@ mod tests {
             slots: slot.map(|s| ("helper".to_string(), s)).into_iter().collect(),
             ..Inputs::default()
         };
+        let result = |status: Status| (result(status), true);
         let mut made = Made::default();
         assert!(!made.again && made.of(&given(&[], None)).is_none());
-        made.keep(given(&["g"], None), vec![((10, None), result(Status::Proved))]);
+        made.keep(given(&["g"], None), [((10, None), result(Status::Proved))].into());
         // (A round that ended no check keeps nothing.)
-        made.keep(given(&["g", "h"], None), Vec::new());
+        made.keep(given(&["g", "h"], None), Default::default());
         assert_eq!(made.rounds.len(), 1);
         let found = made.of(&given(&["g"], None)).expect("the round that was made");
         assert_eq!(found.len(), 1);
-        assert_eq!(found[&(10, None)].report.status, Status::Proved);
+        assert_eq!(found[&(10, None)].0.report.status, Status::Proved);
         assert!(!found.contains_key(&(10, Some(0x2000))) && !found.contains_key(&(11, None)));
         for other in [given(&[], None), given(&["g", "h"], None), given(&["g"], Some(4))] {
             assert!(made.of(&other).is_none());
         }
         // The same round made again (the checks that had not ended before): one round still.
         let leak = Status::CtViolation("leak".into());
-        made.keep(given(&["g"], None), vec![((10, Some(0x2000)), result(leak.clone()))]);
-        made.keep(given(&["g"], Some(4)), vec![((10, None), result(leak.clone()))]);
+        made.keep(given(&["g"], None), [((10, Some(0x2000)), result(leak.clone()))].into());
+        made.keep(given(&["g"], Some(4)), [((10, None), result(leak.clone()))].into());
         assert_eq!(made.rounds.len(), 2);
         let found = made.of(&given(&["g"], None)).unwrap();
-        assert_eq!(found[&(10, None)].report.status, Status::Proved);
-        assert_eq!(found[&(10, Some(0x2000))].report.status, leak);
-        assert_eq!(
-            made.of(&given(&["g"], Some(4))).unwrap()[&(10, None)].report.status,
-            leak
-        );
+        assert_eq!(found[&(10, None)].0.report.status, Status::Proved);
+        assert_eq!(found[&(10, Some(0x2000))].0.report.status, leak);
+        let other = made.of(&given(&["g"], Some(4))).unwrap();
+        assert_eq!(other[&(10, None)].0.report.status, leak);
+    }
+
+    /// A check that the clock cut and that is made again in the same run keeps what it had
+    /// found where the clock cuts it again sooner, or where it could not start: the result
+    /// that explored more stands, as for a function verified once more (issue #237).  A
+    /// verdict that the run did not decide always replaces it, and is never replaced by a
+    /// result that the run decided: neither by one that the clock cut, whatever it explored,
+    /// nor by one given up for memory.
+    #[test]
+    fn a_check_cut_again_having_explored_less_keeps_its_earlier_result() {
+        use super::super::{NOT_STARTED, Status, assembly_report};
+        use super::earlier_stands;
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n").unwrap();
+        let result = |status: Status, paths: usize| {
+            let mut r = assembly_report(&image, "helper", 0x1000, status, &[]).report;
+            r.paths = paths;
+            r
+        };
+        let cut = |paths: usize| result(Status::Bounded("time limit; some paths proved".into()), paths);
+        let given_up = |paths: usize| result(Status::Bounded(crate::mem::STOPPED.into()), paths);
+        let waited = result(Status::Bounded(NOT_STARTED.into()), 0);
+        assert!(waited.not_started());
+        let old = cut(300);
+        for less in [cut(299), cut(0), given_up(299), given_up(0)] {
+            assert!(earlier_stands(&old, &less));
+        }
+        for more in [cut(300), cut(1000), given_up(300)] {
+            assert!(!earlier_stands(&old, &more));
+        }
+        assert!(earlier_stands(&old, &waited) && earlier_stands(&cut(0), &waited));
+        assert!(!earlier_stands(&cut(0), &cut(0)));
+        let verdicts = |paths: usize| {
+            let leak = Status::CtViolation("leak".into());
+            let differs = Status::Mismatch("differs".into());
+            [Status::Proved, leak, differs].map(|s| result(s, paths))
+        };
+        for paths in [0, 1, 300, 1000] {
+            for verdict in verdicts(paths) {
+                assert!(!earlier_stands(&old, &verdict), "a verdict stands, with {paths} paths");
+                // (One that the clock struck during, kept from the first part.)
+                for by_the_run in [cut(0), cut(5000), given_up(5000), waited.clone()] {
+                    assert!(earlier_stands(&verdict, &by_the_run));
+                }
+                assert!(!earlier_stands(&verdict, &verdicts(0)[0]));
+            }
+        }
     }
 
     /// The test hook that ends the time of the rounds of checks names the rounds of the

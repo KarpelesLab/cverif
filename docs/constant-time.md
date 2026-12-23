@@ -282,11 +282,13 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   the time they are to have (before they started: a marked function that waited through it
   for memory is verified with the other functions; or between two of their rounds, or on
   one of them), the checks are made after the other functions, with the time the run has
-  left, and those that were made to their end before are not made again. If the deadline
-  cuts them there, the results are those of checks that any deadline cuts: a check that
-  was made counts (a violation it found is reported as the point below on checks that do
-  not settle says, a function is constant time for the callers whose checks were made),
-  and a check that was not made says so, as above.
+  left, and those that were made to their end before are not made again. A check that the
+  clock had cut is made again, and keeps the result it had where it cannot be, or where the
+  clock cuts it again before it has explored as much. If the deadline cuts them there, the
+  results are those of checks that any deadline cuts: a check that was made counts (a
+  violation it found is reported as the point below on checks that do not settle says, a
+  function is constant time for the callers whose checks were made), and a check that was
+  not made says so, as above.
 * Under `--timeout`, the marked functions and the functions they give secrets to are
   checked before the other functions (see [Speed and limits](usage.md#speed-and-limits)).
 * The checks of callers and callees are repeated until they settle, and a violation found

@@ -755,9 +755,11 @@ secrets a marked function gives them, in a run that may have most of its time
 left. Once the second queue is over, the checks are made with the time the run
 has left, as a run without `--timeout` makes them, after every function. The
 checks that the first part made to their end are not made again: their results
-are used, and the time goes to the others. A function that had only been
-checked as a callee is verified as a function first, like those of the second
-queue, unless a worker of that queue had already done so.
+are used, and the time goes to the others. A check that the clock cut in the
+first part is made again; where it cannot be, or the clock cuts it again before
+it has explored as much, the result it had stands. A function that had only
+been checked as a callee is verified as a function first, like those of the
+second queue, unless a worker of that queue had already done so.
 
 If these checks end before the deadline, the report is the one a run with more
 time gives. If the deadline cuts them, the report says what was checked and

@@ -838,6 +838,7 @@ lib	thumb::exec::tests::switch_table	0.2
 lib	thumb::exec::tests::trap	0.0
 lib	thumb::vfp::tests::immediates	0.0
 lib	thumb::vfp::tests::samples	0.0
+lib	verify::ct_hooks::tests::a_check_cut_again_having_explored_less_keeps_its_earlier_result	0.0
 lib	verify::ct_hooks::tests::a_check_made_is_found_only_for_the_same_function_and_the_same_round	0.0
 lib	verify::ct_hooks::tests::a_check_not_started_keeps_violations_and_claims_nothing	0.0
 lib	verify::ct_hooks::tests::a_check_the_clock_cut_short_gets_less_time_in_later_rounds	0.0
@@ -2092,6 +2093,7 @@ time_limit_wait	a_check_its_share_cut_short_in_the_first_part_is_made_again_afte
 time_limit_wait	a_check_its_share_cut_short_says_so_where_no_time_is_left_for_another	0.1
 time_limit_wait	a_check_its_share_of_the_run_cut_short_is_made_again_with_the_function_s_limit	0.1
 time_limit_wait	a_check_that_waits_through_the_end_of_the_first_part_is_made_after_the_other_functions	2.1
+time_limit_wait	a_check_the_clock_cut_in_the_first_part_keeps_its_result_where_it_is_not_made_again	0.1
 time_limit_wait	a_function_its_share_of_the_run_cut_short_is_verified_once_more	0.1
 time_limit_wait	a_function_that_uses_up_its_own_limit_is_still_time_limit_and_not_kept	5.5
 time_limit_wait	a_function_that_waits_until_the_run_deadline_was_not_started	2.1

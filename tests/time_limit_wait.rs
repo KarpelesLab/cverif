@@ -1481,6 +1481,70 @@ fn a_check_its_share_cut_short_in_the_first_part_is_made_again_after_the_other_f
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A check that the clock cut in the first part is made again after the other functions
+/// like the others, and keeps what it had found where the run cannot make it again: here
+/// every check has no time at all as its share, the first part ends after its first round,
+/// and the checks made again have no time for any round.  Each helper has the result of the
+/// check that its share cut short, which names the share, and not that of a check that was
+/// never made; nothing reads as if the check had been made.  It is the report of the run
+/// where the checks made again stop after the same round as those of the first part.
+#[test]
+fn a_check_the_clock_cut_in_the_first_part_keeps_its_result_where_it_is_not_made_again() {
+    let Some((d, image, source)) = marked("resume-kept") else {
+        return;
+    };
+    let args = ["--time-limit", "600", "--timeout", "3600"];
+    let hooks = |after: &'static str| [("CVERIF_CT_SHARE_MS", "0"), ("CVERIF_CT_CUT_AFTER", after)];
+    let cut = run(&image, &source, &args, &hooks("1,0"));
+    for (helper, caller) in [("h_fold", "ct_fold"), ("h_index", "leak_index")] {
+        let (line, entry) = (cut.line(helper), cut.entry(helper));
+        assert!(line.starts_with("BOUNDED") && line.contains(" 0 paths "), "{}", cut.out);
+        assert!(
+            entry.contains("\"detail\":\"time limit (a share of the time left under --timeout: 0.0 s of the 600 s of"),
+            "{entry}"
+        );
+        let note = format!(
+            "[constant time not checked: time limit reached before any path was explored, for the secrets of caller \
+             {caller}]"
+        );
+        assert!(line.contains(&note) && !line.contains("checked for caller"), "{line}");
+        let rests = format!("constant time not established: it rests on {helper}: inconclusive");
+        let line = cut.line(caller);
+        assert!(line.starts_with("INCONCLUSIVE") && line.contains(&rests), "{line}");
+    }
+    assert!(!cut.out.contains("CT-VIOLATION"), "{}", cut.out);
+    let same = run(&image, &source, &args, &hooks("1,1"));
+    assert_eq!(cut.said(), same.said(), "{}\n{}", cut.out, cut.err);
+    assert_eq!(cut.timeless(), same.timeless());
+    let _ = std::fs::remove_dir_all(&d);
+
+    // With a helper whose source says something else, the difference is found all the same,
+    // and the helper its caller's check did not reach is not constant time for it: the
+    // check that was cut, which keeps its result, is the one of the function above them.
+    let Some((d, image, source)) = rounds("resume-kept-differs") else {
+        return;
+    };
+    let other = differing(&d, &source);
+    let cut = run(&image, &other, &args, &hooks("1,0"));
+    assert!(cut.line("c_leaf").starts_with("MISMATCH"), "{}", cut.out);
+    let line = cut.line("c_top");
+    let note = "[constant time not checked: time limit reached before any path was explored, for the secrets of \
+                caller ct_deep; not checked either, for the secrets it may give them: c_mid]";
+    assert!(line.starts_with("BOUNDED") && line.contains(note), "{}", cut.out);
+    for name in ["c_leaf", "c_mid", "c_top", "ct_deep"] {
+        let line = cut.line(name);
+        assert!(
+            !line.contains("[constant time]") && !line.contains("[constant time, checked"),
+            "{}",
+            cut.out
+        );
+    }
+    let same = run(&image, &other, &args, &hooks("1,1"));
+    assert_eq!(cut.said(), same.said(), "{}\n{}", cut.out, cut.err);
+    assert_eq!(cut.timeless(), same.timeless());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A marked function that gives its secret to a helper with 2^10 paths, and a function
 /// that is not marked.  The check of the helper explores every path: it takes hundreds of
 /// milliseconds, where the other checks of these tests take one or two.
@@ -1543,16 +1607,26 @@ fn a_check_in_progress_at_the_end_of_the_first_part_is_made_again_after_the_othe
         "{}",
         plain.out
     );
-    let cut = run(&image, &source, &args, &[("CVERIF_TEST_FIRST_PART_MS", "100")]);
-    assert_eq!(cut.said(), plain.said(), "{}\n{}", cut.out, cut.err);
-    assert_eq!(cut.timeless(), plain.timeless());
-    let text = std::fs::read_to_string(&log).unwrap();
-    let by_a_worker = |line: &&str| line.contains("\"worker\":");
-    assert_eq!(
-        done(&text, "h_long").into_iter().filter(by_a_worker).count(),
-        1,
-        "{text}"
-    );
+    // (The first part ends on the check in progress where the last of its rounds had that
+    // check to make.  On a machine at work on other things it may end sooner, between two
+    // rounds, which is the case of other tests: a few runs, so that this one is seen.)
+    let hooks = [("CVERIF_TEST_FIRST_PART_MS", "100"), ("CVERIF_TIMING", "1")];
+    for _ in 0..4 {
+        let cut = run(&image, &source, &args, &hooks);
+        assert_eq!(cut.said(), plain.said(), "{}\n{}", cut.out, cut.err);
+        assert_eq!(cut.timeless(), plain.timeless());
+        let text = std::fs::read_to_string(&log).unwrap();
+        let by_a_worker = |line: &&str| line.contains("\"worker\":");
+        assert_eq!(
+            done(&text, "h_long").into_iter().filter(by_a_worker).count(),
+            1,
+            "{text}"
+        );
+        let made = passes(&cut.err);
+        if made.len() == 2 && made[0].last().is_some_and(|round| round.0 > 0) {
+            break;
+        }
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
