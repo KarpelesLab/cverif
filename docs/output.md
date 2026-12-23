@@ -96,7 +96,7 @@ Three optional files describe exactly what the proofs cover:
 |---|---|---|
 | `--lcov <file>` | LCOV tracefile | Source side, for `genhtml`, CI coverage services and editor plugins. A line is hit only when every statement and branch condition on it lies on a proved path; lines with several coverage points also get one branch record per point. |
 | `--drcov <file>` | drcov (version 2) | Binary side, for disassembler coverage plugins: one block per proved address range. |
-| `--json <file>` | cverif's own | Everything: per-function status and counterexample, source line ranges (`proved` / `partial` / `unproved`), binary address ranges (`proved` / `unproved` / `padding`) with section, enclosing function and offsets, and the data comparison. |
+| `--json <file>` | cverif's own | Everything: per-function status and counterexample, source line ranges (`proved` / `partial` / `unproved`), binary address ranges (`proved` / `unproved` / `padding` / `set-aside`) with section, enclosing function and offsets, and the data comparison. |
 
 ### Progress log
 
@@ -174,6 +174,16 @@ also excluded. Everything else is unproved and
 appears in the JSON with its section, function and offset. 100% on both sides
 therefore means: every statement that has code is on a proved path, and every
 byte of the code sections is proved code, a proved constant, or padding.
+
+A range that is set aside has the state `set-aside` in the JSON and says on
+whose word, as `"why"`: `declared by the user (--data)`, `declared by the
+user (--unknown)`, or what discovery classified the bytes as, with its
+evidence. That is the reason of every byte of the range. Bytes set aside for
+different reasons are different ranges, also where they touch (two objects
+side by side, each with the instruction that loads its address; a `--data`
+range that ends where an `--unknown` range begins), and bytes that touch and
+are set aside for one reason are one range, however many options or findings
+name them. A byte that several reasons apply to is listed under one of them.
 
 An indexed load into the program counter can read several entries of an
 absolute jump table that all select the same target. For a read-only table

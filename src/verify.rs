@@ -668,13 +668,15 @@ pub struct Report {
     pub uncovered_lines: Vec<(String, u32)>,
     /// Every source coverage point (a statement or a branch condition), in source order.
     pub src_points: Vec<SrcPoint>,
-    /// The executable segments as maximal address ranges of one state, in address order.
+    /// The executable segments as maximal address ranges of one state, in address order
+    /// (of bytes that are set aside: of one reason as well, see `set_aside`).
     /// Where the image does not say what is code (`Image::soft_bounds`), every loaded byte.
     pub bin_ranges: Vec<BinRange>,
     /// Source files the front end could not parse, with the error: their functions were
     /// not verified (filled in by the caller that parsed the sources).
     pub skipped_sources: Vec<(String, String)>,
     /// Ranges left out of the binary total because someone says they are data: (start, end, why).
+    /// Those of `bin_ranges` that are set aside, each with the reason of every byte of it.
     pub set_aside: Vec<(u32, u32, String)>,
     /// Bytes outside the known code that nothing accounts for (counted as unproved).
     pub unexplained: usize,
@@ -19312,8 +19314,10 @@ fn both_placements(mut first: Report, second: Report, moved: &crate::image::Move
             } else {
                 r.state
             };
+            // (Two ranges set aside that touch are so for different reasons: they stay two.)
+            let cut = a == r.start && state == ByteState::SetAside;
             match ranges.last_mut() {
-                Some(l) if l.end == a && l.state == state => l.end += 1,
+                Some(l) if l.end == a && l.state == state && !cut => l.end += 1,
                 _ => ranges.push(BinRange {
                     start: a,
                     end: a + 1,
@@ -20391,6 +20395,8 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         .collect();
     let table_padding = branch_table_padding(image, &bytes, &proved_funcs);
     bytes.extend(constants);
+    // Why the last byte of the last range is set aside, if it is.
+    let mut reason: Option<&str> = None;
     for seg in image.segments.iter().filter(|s| s.exec || image.soft_bounds) {
         // Zero-initialised memory is not in the files.  (Bytes of a raw image that are data
         // whose contents may change are: they count as other bytes of the image do.)
@@ -20454,14 +20460,21 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                     }
                     _ => {}
                 }
+                // (A range that is set aside is so for one reason, which the reports give
+                // with it: it ends where the reason changes.)
+                let why = match state {
+                    ByteState::SetAside => aside(a + i).map(|x| x.2.as_str()),
+                    _ => None,
+                };
                 match report.bin_ranges.last_mut() {
-                    Some(r) if r.end == a + i && r.state == state => r.end += 1,
+                    Some(r) if r.end == a + i && r.state == state && why == reason => r.end += 1,
                     _ => report.bin_ranges.push(BinRange {
                         start: a + i,
                         end: a + i + 1,
                         state,
                     }),
                 }
+                reason = why;
             }
             o += n;
         }

@@ -297,6 +297,7 @@ determinism	same_report_from_two_processes	19.8
 determinism	same_results_in_one_process_on_one_thread_and_on_several	50.5
 discover	computed_jumps_are_followed_inside_a_routine_only	1.5
 discover	data_blobs_are_not_code	1249.6
+discover	data_set_aside_on_different_evidence_is_as_many_ranges	0.1
 discover	deleted_symbols_are_found_again	607.8
 discover	direct_tail_call_to_next_frame	0.0
 discover	discovery_json	0.2
@@ -2076,7 +2077,9 @@ unit_memory	many_units_with_one_device_header_fit_in_memory	3.0
 unknown_split	a_binary_that_reads_another_word_is_rejected	0.2
 unknown_split	bytes_nobody_read_are_not_proved	0.2
 unknown_split	initial_values_are_compared_across_the_ranges	0.3
+unknown_split	ranges_set_aside_for_different_reasons_are_listed_apart	0.2
 unknown_split	ranges_that_name_the_same_bytes_give_the_same_coverage	0.2
+unknown_split	reasons_are_kept_apart_in_both_placements	0.1
 unknown_split	the_segments_depend_only_on_the_unknown_bytes	0.0
 unknown_split	unknown_bytes_are_unknown_and_the_others_are_not	0.2
 upy	backward_digit_buffer	4.8

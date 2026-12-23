@@ -12,6 +12,12 @@
 //!   image's value of a word is not proved once the word, or half of it, is unknown;
 //! - the image's bytes are still compared with the source's initial values across ranges.
 //!
+//! What follows from the bytes, not from the ranges, is also what the reports say of them
+//! (the follow-ups of the issue):
+//! - a range of the JSON report that is set aside has one reason, that of every byte of it:
+//!   bytes set aside for different reasons are listed apart where they touch, and no byte
+//!   changes state for that.
+//!
 //! The reproducer is the issue's: clang for a Cortex-M0, GNU ld, objcopy and nm.  Skipped
 //! without them.
 
@@ -119,6 +125,19 @@ impl Run {
         all.dedup();
         all
     }
+
+    /// The ranges that are set aside, each with its reason.
+    fn aside(&self) -> Vec<(u32, u32, &str)> {
+        (self.ranges.iter())
+            .filter(|r| r.2 == "set-aside")
+            .map(|r| (r.0, r.1, r.3.as_str()))
+            .collect()
+    }
+
+    /// The lines of the text report that begin with `start`.
+    fn lines(&self, start: &str) -> Vec<&str> {
+        self.out.lines().filter(|l| l.starts_with(start)).collect()
+    }
 }
 
 /// The value of the field `key` in the JSON object or line `text`: a number, or a string
@@ -135,19 +154,30 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 /// Verify `bin` against `source` with `symbols` (and `more`, the line of `words`) and the
 /// options `ranges`, as the issue does.
 fn check(dir: &Path, bin: &[u8], symbols: &str, words: &str, source: &str, ranges: &[&str]) -> Run {
-    static SERIAL: AtomicU32 = AtomicU32::new(0);
-    let dir = dir.join(format!("run-{}", SERIAL.fetch_add(1, Ordering::Relaxed)));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = run_dir(dir);
     std::fs::write(dir.join("sample.bin"), bin).unwrap();
     std::fs::write(dir.join("sample.nm"), format!("{symbols}{words}\n")).unwrap();
     std::fs::write(dir.join("sample.c"), source).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cverif"));
-    cmd.current_dir(&dir)
-        .env_remove("CVERIF_DEBUG")
-        .args(["-j", "1", "--only", "sample", "--cpu", "cortex-m0"])
+    cmd.args(["-j", "1", "--only", "sample", "--cpu", "cortex-m0"])
         .args(["--symbols", "sample.nm", "--base", "0x8000", "--json", "report.json"])
         .args(ranges)
         .args(["sample.bin", "sample.c"]);
+    report(&dir, &mut cmd)
+}
+
+/// A directory of its own for one run, under `dir`.
+fn run_dir(dir: &Path) -> PathBuf {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let dir = dir.join(format!("run-{}", SERIAL.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Run `cmd` (cverif, with its JSON report in `report.json`) in `dir`: what it says of
+/// `sample`.
+fn report(dir: &Path, cmd: &mut Command) -> Run {
+    cmd.current_dir(dir).env_remove("CVERIF_DEBUG");
     let o = cmd.output().expect("run cverif");
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     let said = format!("{cmd:?}:\n{out}{}", String::from_utf8_lossy(&o.stderr));
@@ -217,6 +247,80 @@ const SAME_BYTES: &[&[&str]] = &[
 
 const WHOLE: &[&str] = &["--unknown", "0x8100-0x8110"];
 const WRITABLE: &str = "00008100 00000010 B words";
+
+/// Why a byte is set aside that an option names, as the reports say it.
+const UNKNOWN: &str = "declared by the user (--unknown)";
+const DATA: &str = "declared by the user (--data)";
+
+/// The ranges the options `ranges` declare, each with the reason it gives.
+fn declared(ranges: &[&str]) -> Vec<(u32, u32, &'static str)> {
+    let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("an address");
+    (ranges.chunks(2))
+        .map(|option| {
+            let (lo, hi) = option[1].split_once('-').expect("a range");
+            let why = match option[0] {
+                "--unknown" => UNKNOWN,
+                "--data" => DATA,
+                other => panic!("{other}"),
+            };
+            (hex(lo), hex(hi), why)
+        })
+        .collect()
+}
+
+/// The lines of the summary for the ranges that `ranges` declare when `counted` of the
+/// bytes of each rest on a declaration, sorted.
+fn not_counted(ranges: &[&str], counted: &[u32]) -> Vec<String> {
+    let declared = declared(ranges);
+    assert_eq!(declared.len(), counted.len(), "{ranges:?}");
+    let mut lines: Vec<String> = (declared.iter().zip(counted))
+        .map(|(&(lo, hi, why), n)| {
+            let size = hi - lo;
+            format!("  not counted: {n} of the {size} bytes at {lo:#x}-{hi:#x}, taken to be data: {why}")
+        })
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// What the report of the run `r` with the options `ranges` says of the bytes it sets aside
+/// is so of each of them: the ranges are apart and in order, each for a reason that the
+/// options give for every byte of it, and the binary total of the text report is the JSON
+/// report's.
+fn reasons_hold(r: &Run, ranges: &[&str]) {
+    let declared = declared(ranges);
+    for (lo, hi, why) in r.aside() {
+        for a in lo..hi {
+            assert!(
+                (declared.iter()).any(|d| d.0 <= a && a < d.1 && d.2 == why),
+                "{ranges:?}: {a:#x} of {lo:#x}-{hi:#x} is not `{why}`:\n{}",
+                r.coverage
+            );
+        }
+    }
+    for pair in r.ranges.windows(2) {
+        assert!(
+            pair[0].0 < pair[0].1 && pair[0].1 <= pair[1].0,
+            "{ranges:?}: {}",
+            r.coverage
+        );
+        // (Two ranges that touch differ in state, or in the reason they are set aside for.)
+        if pair[0].1 == pair[1].0 {
+            assert_ne!(
+                (&pair[0].2, &pair[0].3),
+                (&pair[1].2, &pair[1].3),
+                "{ranges:?}: {}",
+                r.coverage
+            );
+        }
+    }
+    let totals = format!("({} of {} code bytes proved)", r.proved, r.total);
+    let line = r.lines("binary coverage:");
+    assert!(
+        line.len() == 1 && line[0].ends_with(&totals),
+        "{ranges:?}: {line:?} is not {totals}"
+    );
+}
 
 /// The issue: the load of `words[1]` lies across the two ranges.  Its four bytes are read
 /// by the proved path whichever way the sixteen bytes are named, and the report is the same.
@@ -336,10 +440,12 @@ fn a_binary_that_reads_another_word_is_rejected() {
     };
     let run = |ranges: &[&str]| check(&dir, &bin, &symbols, WRITABLE, READS_WORD_1, ranges);
     // (Also two ranges that meet inside the word the binary reads.)
+    // (And ranges of the two kinds that touch, over bytes of which it reads some.)
     let more: &[&[&str]] = &[
         &[],
         WHOLE,
         &["--unknown", "0x8100-0x810a", "--unknown", "0x810a-0x8110"],
+        &["--data", "0x8104-0x810a", "--unknown", "0x810a-0x8110"],
     ];
     for ranges in more.iter().chain(SAME_BYTES) {
         let r = run(ranges);
@@ -463,6 +569,217 @@ fn initial_values_are_compared_across_the_ranges() {
             }
         }
     }
+}
+
+/// Bytes that are set aside for different reasons are as many ranges of the JSON report,
+/// each with the reason of all its bytes, also where they touch: one range for them had the
+/// reason of its first byte for all (`--data 0x8108-0x810c --unknown 0x810c-0x8110` over
+/// bytes nobody reads was one range of eight bytes "declared by the user (--data)").  Bytes
+/// set aside for one reason that touch are one range, as one declaration for them makes
+/// them.  Only the ranges are cut: every byte is in the state it has under one declaration
+/// for the same bytes, and the totals are the same.
+#[test]
+fn ranges_set_aside_for_different_reasons_are_listed_apart() {
+    let dir = dir("reasons");
+    let Some((bin, symbols)) = build(&dir, READS_WORD_1, 0xa5) else {
+        return;
+    };
+    let run = |ranges: &[&str]| check(&dir, &bin, &symbols, WRITABLE, READS_WORD_1, ranges);
+    // The eight bytes after the word that is read, which nothing reads: under one
+    // declaration, of either kind.
+    let one = run(&["--unknown", "0x8108-0x8110"]);
+    assert_eq!((one.code, one.status.as_str()), (0, "proved"), "{}", one.out);
+    assert_eq!(one.aside(), [(0x8108, 0x8110, UNKNOWN)], "{}", one.coverage);
+    assert_eq!(
+        one.states(WORDS, END),
+        ["unproved", "proved", "set-aside"],
+        "{}",
+        one.coverage
+    );
+    let data = run(&["--data", "0x8108-0x8110"]);
+    assert_eq!(data.aside(), [(0x8108, 0x8110, DATA)], "{}", data.coverage);
+    // (What is listed for each case: the ranges set aside.)
+    type Case = (&'static [&'static str], &'static [(u32, u32, &'static str)]);
+    let cases: &[Case] = &[
+        (
+            &["--data", "0x8108-0x810c", "--unknown", "0x810c-0x8110"],
+            &[(0x8108, 0x810c, DATA), (0x810c, 0x8110, UNKNOWN)],
+        ),
+        (
+            &["--unknown", "0x8108-0x810c", "--data", "0x810c-0x8110"],
+            &[(0x8108, 0x810c, UNKNOWN), (0x810c, 0x8110, DATA)],
+        ),
+        (
+            &["--unknown", "0x810c-0x8110", "--data", "0x8108-0x810c"],
+            &[(0x8108, 0x810c, DATA), (0x810c, 0x8110, UNKNOWN)],
+        ),
+        // Where the reason changes at an odd address, and twice.
+        (
+            &["--data", "0x8108-0x810b", "--unknown", "0x810b-0x8110"],
+            &[(0x8108, 0x810b, DATA), (0x810b, 0x8110, UNKNOWN)],
+        ),
+        (
+            &[
+                "--data",
+                "0x8108-0x810a",
+                "--unknown",
+                "0x810a-0x810f",
+                "--data",
+                "0x810f-0x8110",
+            ],
+            &[
+                (0x8108, 0x810a, DATA),
+                (0x810a, 0x810f, UNKNOWN),
+                (0x810f, 0x8110, DATA),
+            ],
+        ),
+        // One reason: one range, however many options give it.
+        (
+            &["--data", "0x8108-0x810c", "--data", "0x810c-0x8110"],
+            &[(0x8108, 0x8110, DATA)],
+        ),
+        (
+            &["--unknown", "0x8108-0x810b", "--unknown", "0x810b-0x8110"],
+            &[(0x8108, 0x8110, UNKNOWN)],
+        ),
+    ];
+    for &(ranges, listed) in cases {
+        let r = run(ranges);
+        assert_eq!((r.code, r.status.as_str()), (0, "proved"), "{ranges:?}: {}", r.out);
+        assert_eq!(r.aside(), listed, "{ranges:?}: {}", r.coverage);
+        reasons_hold(&r, ranges);
+        // No byte is in another state for it, and nothing else is counted.
+        assert_eq!((r.proved, r.total), (one.proved, one.total), "{ranges:?}");
+        for a in BASE..END {
+            assert_eq!(r.at(a).0, one.at(a).0, "{ranges:?}: {a:#x}\n{}", r.coverage);
+        }
+        // The summary has every range as it was declared, with the bytes of it that rest
+        // on the declaration: all of them here, each in the line of one range.
+        let sizes: Vec<u32> = declared(ranges).iter().map(|d| d.1 - d.0).collect();
+        let mut lines = r.lines("  not counted:");
+        lines.sort();
+        assert_eq!(lines, not_counted(ranges, &sizes), "{ranges:?}");
+        assert_eq!(sizes.iter().sum::<u32>(), 8, "{ranges:?}");
+    }
+    // The word that is read stays proved between two ranges set aside for one reason, and
+    // between two set aside for different ones.
+    let around: [(&[&str], &str, &str); 3] = [
+        (&["--unknown", "0x8100-0x8110"], UNKNOWN, UNKNOWN),
+        (&["--data", "0x8100-0x8110"], DATA, DATA),
+        (
+            &["--data", "0x8100-0x8107", "--unknown", "0x8107-0x8110"],
+            DATA,
+            UNKNOWN,
+        ),
+    ];
+    for (ranges, low, high) in around {
+        let r = run(ranges);
+        let listed = [(0x8100, 0x8104, low), (0x8108, 0x8110, high)];
+        assert_eq!(r.aside(), listed, "{ranges:?}: {}", r.coverage);
+        assert_eq!(r.states(WORDS, END), ["set-aside", "proved", "set-aside"], "{ranges:?}");
+        reasons_hold(&r, ranges);
+    }
+}
+
+/// `source` as a relocatable object with `words` in its `.text`, in front of the code:
+/// four different words in the section that holds the code, read-only as the code is.  The
+/// bytes of the object file, and where cverif places `words` (the addresses `--unknown`
+/// takes are those of its layout).  None (the test skips) without the compiler.
+fn build_object(dir: &Path, source: &str) -> Option<(Vec<u8>, u32)> {
+    let words = "__asm__(\".text\\n.balign 4\\n.global words\\n.type words, %object\\nwords:\\n\
+                 .word 0x11111111, 0x22222222, 0x33333333, 0x44444444\\n.size words, 16\\n\");\n";
+    let file = |name: &str| dir.join(name);
+    std::fs::write(file("built.c"), format!("{words}{source}")).unwrap();
+    toolchain::compile_or_skip(
+        Command::new("clang")
+            .args(["--target=arm-none-eabi", "-mcpu=cortex-m0", "-mthumb"])
+            .args(["-ffreestanding", "-Os", "-c"])
+            .arg(file("built.c"))
+            .arg("-o")
+            .arg(file("built.o")),
+        "clang",
+    )?;
+    let object = std::fs::read(file("built.o")).unwrap();
+    let image = cverif::inputs::load(&object, 0, &[], &[], None).expect("an object file");
+    assert!(image.relocatable, "a relocatable object");
+    let at = (image.symbols.iter())
+        .find(|s| s.name == "words")
+        .map(|s| s.addr)
+        .expect("`words` is in the object");
+    let section = (image.segments.iter())
+        .find(|s| s.addr <= at && at + 16 <= s.addr + s.data.len() as u32)
+        .expect("`words` is in a section");
+    assert!(
+        section.name == ".text" && section.exec && !section.writable,
+        "{} at {:#x}",
+        section.name,
+        section.addr
+    );
+    let held: Vec<u8> = [0x11111111u32, 0x22222222, 0x33333333, 0x44444444]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert_eq!(image.read_const(at, 16), Some(&held[..]));
+    Some((object, at))
+}
+
+/// The report of a relocatable object is made of those of its two placements, byte by
+/// byte: there too a range that is set aside ends where the reason changes, and the ranges
+/// of the report are those it lists with their reasons.  (No two options give reasons that
+/// touch in an object file, whose bytes that may change are not among those counted: the
+/// reasons are given here as a caller of the library gives them, for bytes of `.text`
+/// that nothing reads.)
+#[test]
+fn reasons_are_kept_apart_in_both_placements() {
+    let dir = dir("object-reasons");
+    let Some((object, at)) = build_object(&dir, READS_WORD_1) else {
+        return;
+    };
+    let mut image = cverif::inputs::load(&object, 0, &[], &[], None).expect("an object file");
+    let (first, second, third) = (
+        (at + 8, at + 11, "first".to_string()),
+        (at + 11, at + 14, "second".to_string()),
+        (at + 14, at + 16, "first".to_string()),
+    );
+    image.set_aside = vec![first.clone(), second.clone(), third.clone()];
+    let options = cverif::c::Options::for_image(&image);
+    let prog = cverif::c::parse_text("sample.c", READS_WORD_1, &options).expect("the source");
+    let mut options = cverif::verify::Options::default();
+    options.jobs = 1;
+    let r = cverif::verify::verify(&prog, &image, &options);
+    assert_eq!(r.funcs.len(), 1);
+    assert_eq!(r.funcs[0].status, cverif::verify::Status::Proved);
+    let state = |a: u32| {
+        let range = r.bin_ranges.iter().find(|x| x.start <= a && a < x.end);
+        range.map(|x| x.state.label())
+    };
+    let states: Vec<Option<&str>> = (at..at + 16).map(state).collect();
+    let mut expected = vec![Some("unproved"); 4];
+    expected.extend([Some("proved"); 4]);
+    expected.extend([Some("set-aside"); 8]);
+    assert_eq!(states, expected, "{:x?}", r.bin_ranges);
+    let aside: Vec<(u32, u32)> = (r.bin_ranges.iter())
+        .filter(|x| x.state == cverif::verify::ByteState::SetAside)
+        .map(|x| (x.start, x.end))
+        .collect();
+    assert_eq!(aside, [(at + 8, at + 11), (at + 11, at + 14), (at + 14, at + 16)]);
+    assert_eq!(r.set_aside, [first, second, third]);
+    let json = cverif::report::json(&r, &image, "sample.o");
+    for (lo, hi, why) in &r.set_aside {
+        let line = (json.lines())
+            .find(|l| l.contains(&format!("\"start\":{lo},")))
+            .unwrap_or_else(|| panic!("no range at {lo:#x}: {json}"));
+        assert_eq!(
+            (field(line, "end"), field(line, "state"), field(line, "why")),
+            (Some(hi.to_string().as_str()), Some("set-aside"), Some(why.as_str())),
+            "{line}"
+        );
+    }
+    // One reason for bytes that touch: one range.
+    image.set_aside = vec![(at + 8, at + 12, "one".into()), (at + 12, at + 16, "one".into())];
+    let r = cverif::verify::verify(&prog, &image, &options);
+    assert_eq!(r.set_aside, [(at + 8, at + 16, "one".to_string())]);
+    assert_eq!(r.funcs[0].status, cverif::verify::Status::Proved);
 }
 
 /// What a segment is to the comparisons below: its name, where it is, whether it is

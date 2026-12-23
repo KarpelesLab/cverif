@@ -1125,6 +1125,96 @@ fn direct_tail_call_to_next_frame() {
     }
 }
 
+/// Data set aside on different evidence is as many ranges of the report, each with its own
+/// reason (issue #240): two objects side by side, one whose address `get_a` returns and one
+/// that `read_b` reads a halfword of.  One range for the bytes that touch would give the
+/// evidence of the first object for the bytes of the second.  What is cut is only that: the
+/// halfword that was read is proved, between the two parts of its object, and every byte
+/// set aside is one that discovery set aside, for the reason given.
+#[test]
+fn data_set_aside_on_different_evidence_is_as_many_ranges() {
+    let (a, b) = (FLASH + 20, FLASH + 28);
+    let mut bin: Vec<u8> = [0x4770_4800, a] // ldr r0, [pc, #0] ; bx lr ; the address of table_a
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    // ldr r0, [pc, #4] ; ldrh r0, [r0, #4] ; bx lr ; nop ; the address of table_b
+    bin.extend(
+        [0x4801u16, 0x8880, 0x4770, 0x46c0]
+            .into_iter()
+            .flat_map(u16::to_le_bytes),
+    );
+    bin.extend(b.to_le_bytes());
+    bin.extend([0xa5u8; 16]);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("discover")
+        .join(format!("aside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("tables.c");
+    std::fs::write(
+        &source,
+        "extern const unsigned char table_a[8];\nextern const unsigned short table_b[4];\n\n\
+         const unsigned char *get_a(void)\n{\n    return table_a;\n}\n\n\
+         unsigned short read_b(void)\n{\n    return table_b[2];\n}\n",
+    )
+    .unwrap();
+    let table = format!("{FLASH:08x} 00000008 T get_a\n{:08x} 0000000c T read_b\n", FLASH + 8);
+    let o = analyse(&bin, &[table], &[source], true);
+    let r = o.report.as_ref().unwrap();
+    for name in ["get_a", "read_b"] {
+        let f = r.funcs.iter().find(|f| f.name == name);
+        assert_eq!(f.map(|f| &f.status), Some(&Status::Proved), "{name}");
+    }
+    // Why discovery set a byte aside, if it did.
+    let reason = |x: u32| {
+        (o.image.set_aside.iter())
+            .find(|s| s.0 <= x && x < s.1)
+            .map(|s| s.2.as_str())
+    };
+    let state = |x: u32| r.bin_ranges.iter().find(|s| s.start <= x && x < s.end).map(|s| s.state);
+    let aside: Vec<(u32, u32)> = (r.bin_ranges.iter())
+        .filter(|s| s.state == ByteState::SetAside)
+        .map(|s| (s.start, s.end))
+        .collect();
+    assert_eq!(aside, [(a, b), (b, b + 4), (b + 6, b + 8)], "{:x?}", r.bin_ranges);
+    let json = cverif::report::json(r, &o.image, "image.bin");
+    for (i, &(lo, hi)) in aside.iter().enumerate() {
+        let why = reason(lo).expect("set aside by discovery");
+        assert!(why.starts_with("classified by discovery as data-referenced: "), "{why}");
+        for x in lo..hi {
+            assert_eq!(reason(x), Some(why), "{x:#x} of {lo:#x}-{hi:#x}");
+        }
+        assert_eq!(r.set_aside[i], (lo, hi, why.to_string()));
+        let line = (json.lines())
+            .find(|l| l.contains(&format!("\"start\":{lo},")))
+            .unwrap_or_else(|| panic!("no range at {lo:#x}: {json}"));
+        assert!(
+            line.contains(&format!("\"end\":{hi},")) && line.contains(&format!("\"why\":\"{why}\"")),
+            "{line}"
+        );
+    }
+    assert_eq!(r.set_aside.len(), aside.len());
+    // (Each object by the instruction that loads its address.)
+    assert_ne!(reason(a), reason(b));
+    assert_ne!(reason(b), reason(b + 6));
+    // The states are what they were: the code, its pools and the halfword read are proved,
+    // and nothing else counts.
+    for x in (FLASH..FLASH + 14).chain(FLASH + 16..a).chain(b + 4..b + 6) {
+        assert_eq!(state(x), Some(ByteState::Proved), "{x:#x}");
+    }
+    assert_eq!(state(FLASH + 14), Some(ByteState::Padding));
+    let counted = |s: ByteState| -> usize {
+        (r.bin_ranges.iter())
+            .filter(|x| x.state == s)
+            .map(|x| (x.end - x.start) as usize)
+            .sum()
+    };
+    assert_eq!(counted(ByteState::Unproved), 0, "{:x?}", r.bin_ranges);
+    assert_eq!(r.bin, (counted(ByteState::Proved), counted(ByteState::Proved)));
+    assert_eq!(r.bin.0, 20);
+}
+
 /// (iv) Pure data is not reported as certain code: alone, and behind real firmware.
 #[test]
 fn data_blobs_are_not_code() {
