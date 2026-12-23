@@ -13983,10 +13983,15 @@ fn loop_pairs_scored(
             // (At the target of a backward jump only, as for the other unrolled pairings: a
             // block boundary inside the unrolled body passes the same counts and would crowd
             // out the loop head.)
-            if stage == 1
-                && is_back
+            // (On the short path too, where it shows the binary arriving twice without going
+            // round another loop in between: clang's loop of four copies with a test after
+            // each is gone round within its few decisions.  The pairing of one round with one
+            // that such a path gives otherwise, the only one, fails slowly, and with a small
+            // budget the long path is never explored.)
+            if is_back
                 && nm >= 2
                 && nc > nm
+                && (stage == 1 || own(pc))
                 && let Some((a1, a2)) = align(ctx, job, ex, block, pc)
                 && a2 > a1 + 1
             {

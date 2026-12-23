@@ -21,6 +21,11 @@
 //! round with one, which rank first where the counts differ little, come after those found by
 //! value: the plan made of them took the budget and proved nothing.
 //!
+//! A copy in one of two modes (`blit.c`: as is, or inverted, a loop for each) is proved from
+//! the short path where that shows the period, as it does for clang's loops of four copies:
+//! with a small budget the long path was never explored.  As gcc builds it, it is proved as
+//! the two fills of the reproducer are.
+//!
 //! The binaries are the compilers' assembly (`corpus/unrolled_shapes/*.s`), assembled by the
 //! GNU assembler, so that the code does not depend on the compilers installed.  Each shape is
 //! verified as the issue ran it (merged regions only, five branches per path) and with the
@@ -49,6 +54,8 @@ type Shape = (&'static str, &'static str, &'static str);
 
 const STRIPE_GCC: Shape = ("stripe.c", "stripe-gcc16.s", "paint");
 const BANDS_CLANG: Shape = ("bands.c", "bands-clang22.s", "bands");
+const BLIT_CLANG: Shape = ("blit.c", "blit-clang22.s", "blit");
+const BLIT_GCC: Shape = ("blit.c", "blit-gcc16.s", "blit");
 
 /// One change of an assembly text: the label it comes after, which occurrence after the
 /// label, the text, what it becomes.
@@ -167,6 +174,89 @@ const BANDS_CLANG_MUTANTS: &[Mutant] = &[
                 0,
                 "\tstrb\tr2, [r0]\n",
                 concat!(late!("r3", "r2", "11"), "\tstrb\tr2, [r0]\n"),
+            ),
+        ],
+    ),
+];
+
+/// Mutants of `BLIT_CLANG`.  (`.LBB0_2` is the loop that inverts, `.LBB0_6` the one that
+/// copies.)
+const BLIT_CLANG_MUTANTS: &[Mutant] = &[
+    (
+        "the third copy of the loop that inverts does not",
+        &[(
+            ".LBB0_2:",
+            0,
+            "\tldrb\tr3, [r1, #2]\n\tmvns\tr3, r3\n",
+            "\tldrb\tr3, [r1, #2]\n\tnop\n",
+        )],
+    ),
+    (
+        "the last copy of the loop that copies reads the byte before",
+        &[(".LBB0_6:", 0, "\tldrb\tr3, [r1, #3]\n", "\tldrb\tr3, [r1, #2]\n")],
+    ),
+    (
+        "the loop that copies reads on from three bytes further",
+        &[(".LBB0_6:", 0, "\tadds\tr1, r1, #4\n", "\tadds\tr1, r1, #3\n")],
+    ),
+    (
+        "the loop that inverts goes round once more",
+        &[(".LBB0_2:", 0, "\tblo\t.LBB0_2\n", "\tbls\t.LBB0_2\n")],
+    ),
+    // (250 rounds counted in `ip`, which the function does not use)
+    (
+        "the loop that copies skips a byte after the thousandth",
+        &[
+            (
+                "blit:",
+                0,
+                "\tcmp\tr2, #0\n",
+                "\tpush\t{r4}\n\tmovs\tr4, #250\n\tmov\tip, r4\n\tpop\t{r4}\n\tcmp\tr2, #0\n",
+            ),
+            (
+                ".LBB0_6:",
+                0,
+                "\tldrb\tr3, [r1]\n",
+                "\tmov\tr3, ip\n\tsubs\tr3, #1\n\tmov\tip, r3\n\tbne\t1f\n\tadds\tr1, #1\n1:\n\tldrb\tr3, [r1]\n",
+            ),
+        ],
+    ),
+];
+
+/// Mutants of `BLIT_GCC`.  (`.L4` is the loop that copies, `.L5` the one that inverts, `.L62`
+/// to `.L67` the copies its remainder runs through.)
+const BLIT_GCC_MUTANTS: &[Mutant] = &[
+    (
+        "the fourth copy of the loop that copies reads the byte before",
+        &[(".L4:\n", 0, "\tldrb\tr3, [r1, #3]\n", "\tldrb\tr3, [r1, #2]\n")],
+    ),
+    (
+        "a copy of the remainder of the loop that inverts does not",
+        &[(".L64:\n", 0, "\tmvns\tr4, r3\n", "\tmovs\tr4, r3\n")],
+    ),
+    (
+        "the loop that copies goes round once more",
+        &[(".L4:\n", 0, "\tbhi\t.L4\n", "\tbhs\t.L4\n")],
+    ),
+    (
+        "the loop that inverts reads on from seven bytes further",
+        &[(".L5:\n", 0, "\tadds\tr1, r1, #8\n", "\tadds\tr1, r1, #7\n")],
+    ),
+    // (125 rounds counted in `ip`, which is free once it is copied to `r4`)
+    (
+        "the loop that copies skips a byte after the thousandth",
+        &[
+            (
+                "blit:\n",
+                0,
+                "\tands\tr3, r4\n",
+                "\tands\tr3, r4\n\tmovs\tr4, #125\n\tmov\tip, r4\n",
+            ),
+            (
+                ".L4:\n",
+                0,
+                "\tadds\tr0, r0, #8\n",
+                "\tadds\tr0, r0, #8\n\tmov\tr4, ip\n\tsubs\tr4, #1\n\tmov\tip, r4\n\tbne\t1f\n\tadds\tr1, #1\n1:\n",
             ),
         ],
     ),
@@ -349,4 +439,24 @@ fn two_fills_in_a_row_by_clang_are_proved_at_every_budget() {
 #[test]
 fn mutants_of_two_fills_in_a_row_by_clang_are_not_proved() {
     none_proved("bands-clang-mutants", BANDS_CLANG, BANDS_CLANG_MUTANTS);
+}
+
+#[test]
+fn two_copies_by_clang_are_proved_at_every_budget() {
+    proved("blit-clang", BLIT_CLANG);
+}
+
+#[test]
+fn mutants_of_two_copies_by_clang_are_not_proved() {
+    none_proved("blit-clang-mutants", BLIT_CLANG, BLIT_CLANG_MUTANTS);
+}
+
+#[test]
+fn two_copies_by_gcc_are_proved_at_every_budget() {
+    proved("blit-gcc", BLIT_GCC);
+}
+
+#[test]
+fn mutants_of_two_copies_by_gcc_are_not_proved() {
+    none_proved("blit-gcc-mutants", BLIT_GCC, BLIT_GCC_MUTANTS);
 }

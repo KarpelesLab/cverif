@@ -1927,6 +1927,13 @@ binary's, so they ranked first, and the plan that cuts both loops was made of
 them: its step fails one relation at a time, for many times what the proof
 costs.
 
+The pairing by value is read off the short path as well where the binary
+arrives twice on it at the address a loop of its own jumps back to, as it does
+in clang's loops of four copies with a test after each. The only other pairing
+such a path gives is one round with one, and with a small work limit the
+budget was gone in its attempt before the long path was explored: a single
+unrolled fill was `BOUNDED` with `--work-limit 45000` and proved with 95000.
+
 A function that calls functions with loops relies on their own proofs: the
 calls are compared as calls (see [micropython.md](micropython.md#what-the-numbers-say)) when the binary makes them rather
 than inlining the callee. A callee the source calls (or calls from what it
