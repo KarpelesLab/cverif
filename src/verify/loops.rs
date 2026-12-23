@@ -14910,8 +14910,20 @@ fn paired_scans(job: &Job, loops: &[CLoop]) -> bool {
 /// The plans of cut points to attempt from the pairings `by_loop` of each loop with the
 /// binary, found on the path `ex` (with `side`, some of them on other paths, see
 /// `prove_loops`): one loop at a time, then several together, the likeliest first.  With
-/// `plain`, from the first (short) path explored.  (Only which cut points are tried and in
-/// what order: each plan is checked as every other.)
+/// `plain`, from the first path explored, which alone gives the plans of a loop with several
+/// copies of its head and the cut where the arms of a dispatch meet.  (Only which cut points
+/// are tried and in what order: each plan is checked as every other.)
+///
+/// The plans of several loops together are made from every path, the long one too where
+/// the short one came first.  The pairings of an unrolled loop are only read off the long
+/// path (`loop_pairs_scored`), and a function with two such loops is proved with both cut:
+/// a plan that cuts one of them unrolls the other until its allowance is gone.  Whether the
+/// long path is the first one depends on how far the search for a short one gets within its
+/// allowance, a share of the work budget (`explore`): were these plans only made from the
+/// first path, a function proved with a small budget, where the short search finds no path
+/// on which the binary jumps backwards, would not be with a larger one, where it finds one
+/// that shows no period (clang's `-funroll-loops` on two fills of the same pixels, one per
+/// value).
 #[allow(clippy::too_many_arguments)]
 fn plans_of(
     job: &Job,
@@ -14931,7 +14943,7 @@ fn plans_of(
             plans.extend(group_plans(ex, l));
         }
     }
-    if per_loop.len() >= 2 && plain {
+    if per_loop.len() >= 2 {
         // With several loops, the likeliest cut of each together comes first: a loop
         // without a cut point can only be unrolled.
         // (the likeliest of each whose address and block no earlier loop took)

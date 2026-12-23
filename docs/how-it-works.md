@@ -1785,7 +1785,16 @@ iterations are paired with one round of the machine loop, the source runs on
 to the return when the binary leaves for its remainder, the source iteration
 a machine loop head corresponds to is found by value when the remainder runs
 first, and facts about the counters (a multiple of N, at least N from the
-bound) make the unrolled exit test provable.
+bound) make the unrolled exit test provable. The period of an unrolled loop
+only shows on a path that goes round it several times, so the cut points are
+looked for on a short path through the loops first and on a long one when no
+plan from the short path gives a proof. Either path gives plans that cut one
+loop and plans that cut several loops together: a function with two unrolled
+loops is proved with both cut, since a plan for one of them unrolls the other
+until its allowance is gone. The long path's plans do not depend on whether
+the short search found a path. How far that search gets depends on its share
+of the work budget, and a larger `--work-limit` is not to lose a proof that a
+smaller one finds.
 
 A function that calls functions with loops relies on their own proofs: the
 calls are compared as calls (see [micropython.md](micropython.md#what-the-numbers-say)) when the binary makes them rather
