@@ -18591,13 +18591,12 @@ fn reference_by_sign(name: &str) -> bool {
 /// difference from the library's function?
 ///
 /// It is where the routine does, for every argument, the one thing the library's function
-/// may do: `memset`, `memmove`, `strlen`.  Not for `memcpy` and `strcpy`, which may do what
-/// they like with blocks that overlap, where the routine does one thing of many.  Nor,
-/// for now, for the comparisons and the search: the routine is compared for every argument,
-/// a null pointer among them, for which C defines none of these functions (C11 7.24.1p2),
-/// and a definition that tests for one differs there from a routine that does not; nothing
-/// tells such a difference from one that matters, so none is claimed, and the definition is
-/// only not proved to be the library's.
+/// may do: `memset`, `memmove`, `strlen`, for the arguments the library's function is defined
+/// for (a difference for a null pointer, for which C defines none of these functions, C11
+/// 7.24.1p2, is not one: see `library_contract_as`).  Not for `memcpy` and `strcpy`, which
+/// may do what they like with blocks that overlap, where the routine does one thing of
+/// many.  Nor, for now, for the comparisons and the search, of which no difference is
+/// claimed: the definition is only not proved to be the library's.
 fn reference_differs(name: &str) -> bool {
     matches!(name, "memset" | "memmove" | "strlen")
 }
@@ -18798,9 +18797,12 @@ fn library_outcomes(
     // outcomes recorded in the order of the functions, as one after the other would.
     // (Kept in the cache, under the same conditions as the results of functions, when there
     // is one: see `cache::Contracts`.)
+    // (The one thing of the image an outcome depends on: whether the program is known to be
+    // hosted, see `library_contract_as`.)
+    let hosted = crate::c::exec::hosted_said(prog, image) == Some(true);
     let store = match &opts.cache {
         Some(dir) if opts.dump == 0 && !opts.certify && !opts.no_snan && opts.ct_spec.is_none() => {
-            crate::cache::Contracts::open(dir, prog, opts).ok()
+            crate::cache::Contracts::open_for(dir, prog, hosted, opts).ok()
         }
         _ => None,
     };
@@ -18816,12 +18818,13 @@ fn library_outcomes(
         let opts = opts.for_function(Instant::now());
         let opts = opts.as_ref();
         if let Some(defs) = code.under.get(&fid) {
+            let aliasing = (aliasing, hosted);
             return library_under(prog, image, fid, defs, aliasing, opts, (store.as_ref(), kept.as_ref()));
         }
         let outcome = match store.as_ref().and_then(|c| c.get(fid, aliasing)) {
             Some(kept) => kept,
             None => {
-                let (outcome, clocked) = library_contract(prog, fid, aliasing, opts);
+                let (outcome, clocked) = library_contract(prog, fid, (aliasing, hosted), opts);
                 if let Some(c) = &store
                     && !clocked
                 {
@@ -18867,7 +18870,7 @@ fn library_under(
     image: &Image,
     builtin: u32,
     defs: &[(u32, Vec<u32>)],
-    aliasing: crate::c::exec::Aliasing,
+    (aliasing, hosted): (crate::c::exec::Aliasing, bool),
     opts: &Options,
     (contracts, store): (Option<&crate::cache::Contracts>, Option<&crate::cache::Qualified>),
 ) -> (bool, Vec<String>) {
@@ -18878,7 +18881,7 @@ fn library_under(
         let (ok, how) = match contracts.and_then(|c| c.get_under(*def, Some(name), aliasing)) {
             Some(kept) => kept,
             None => {
-                let (outcome, clocked) = library_contract_as(prog, *def, name, aliasing, opts);
+                let (outcome, clocked) = library_contract_as(prog, *def, name, (aliasing, hosted), opts);
                 if let Some(c) = contracts
                     && !clocked
                 {
@@ -18961,21 +18964,24 @@ fn unsettled_library(r: &mut FuncReport, what: String) {
 fn library_contract(
     prog: &Program,
     fid: u32,
-    aliasing: crate::c::exec::Aliasing,
+    how: (crate::c::exec::Aliasing, bool),
     opts: &Options,
 ) -> ((bool, Vec<String>), bool) {
-    library_contract_as(prog, fid, &prog.funcs[fid as usize].name, aliasing, opts)
+    library_contract_as(prog, fid, &prog.funcs[fid as usize].name, how, opts)
 }
 
 /// The same against the reference routines of the library's function `name`, whatever the
 /// program's function `fid` is called (`name` is another name the image gives its code:
 /// see `defined_under`).  The routine is placed under the function's own name, by which
 /// the source is bound to it; nothing else of the comparison depends on either name.
+///
+/// `hosted`: the program is known to be hosted (`exec::hosted_said`, of the image the
+/// function is in: the routine's own image says nothing).
 fn library_contract_as(
     prog: &Program,
     fid: u32,
     name: &str,
-    aliasing: crate::c::exec::Aliasing,
+    (aliasing, hosted): (crate::c::exec::Aliasing, bool),
     opts: &Options,
 ) -> ((bool, Vec<String>), bool) {
     let mut differs = Vec::new();
@@ -19008,6 +19014,13 @@ fn library_contract_as(
         };
         let mut renv = CEnv::new(prog, &reference);
         renv.aliasing = aliasing;
+        // For which arguments.  In a program known to be hosted, those the library's function
+        // is defined for (no null pointer: `CExec::library_arguments`), which are all a call
+        // of the name has there.  Anywhere else every argument: a freestanding program's
+        // function is its own, a call of it with a null pointer is a call like another, and
+        // its callers are given the library's meaning (which has none for such a call) only
+        // where it does what the routine does for all of them.
+        renv.library_inputs = hosted;
         if renv.func_addr[fid as usize] != Some(AT) {
             continue;
         }
@@ -19022,11 +19035,25 @@ fn library_contract_as(
             result_sign: reference_by_sign(name),
             ..opts.clone()
         };
-        let r = verify_function(prog, &reference, &renv, fid, &o).report;
+        let mut r = verify_function(prog, &reference, &renv, fid, &o).report;
         clocked |= r.status.detail().contains("time limit");
+        let claimed = reference_differs(name) && !LIBRARY_REFERENCE[i].1.is_empty();
+        if claimed && !renv.library_inputs && matches!(r.status, Status::Mismatch(_)) {
+            // A difference is claimed only if it is one for arguments the library's function
+            // is defined for (#242: a `strlen` that tests its argument for a null pointer
+            // was said to differ from the library's, by what it returns for one).
+            renv.library_inputs = true;
+            r = verify_function(prog, &reference, &renv, fid, &o).report;
+            clocked |= r.status.detail().contains("time limit");
+            if matches!(r.status, Status::Proved) {
+                // (Not the library's function for every argument, and no difference from it
+                // where it is defined.)
+                continue;
+            }
+        }
         match r.status {
             Status::Proved if r.assumes.is_empty() => return ((true, Vec::new()), clocked),
-            Status::Mismatch(why) if reference_differs(name) && !LIBRARY_REFERENCE[i].1.is_empty() => {
+            Status::Mismatch(why) if claimed => {
                 differs.push(if own == name {
                     format!("the program's {name} differs from the library's ({why})")
                 } else {

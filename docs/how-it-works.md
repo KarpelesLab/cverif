@@ -1545,7 +1545,8 @@ against a plain implementation of the library function that cverif carries
   says `(assuming the library's meaning for a function the program
   defines)`.
 - Refuted (`memset`, `memmove` or `strlen` return or store something else
-  for some arguments): the summary says `library: the program's memset
+  for some arguments the library's function is defined for, of which a null
+  pointer is none): the summary says `library: the program's memset
   differs from the library's (...)`, and every result that relied on it
   carries the same sentence. No difference is ever claimed for `memcpy`,
   which may do what it likes with overlapping blocks.
@@ -1716,16 +1717,38 @@ BOUNDED`). What each routine does is C's wording of the function:
   finds it), or a null pointer. A definition that stops before the terminator
   or compares the bytes with the `int` is not.
 
-The comparison is made for every argument, a null pointer among them, for
-which C defines none of these functions (7.24.1p2): a definition that tests
-its arguments for null differs there from a routine that does not. So no
-difference from the library's function is ever claimed for these four
-(nothing tells such a difference from one that matters), as none is for
-`memcpy`: a definition that is not proved only leaves its callers
-`INCONCLUSIVE`, with what they rest on. (A hosted GCC drops such a test from
-the definition itself, the arguments of its built-in being declared non-null:
-the definition's code is then a `MISMATCH` against its source, which is what
-the binary is.)
+No difference from the library's function is ever claimed for these four, as
+none is for `memcpy`: a definition that is not proved only leaves its callers
+`INCONCLUSIVE`, with what they rest on.
+
+### A null pointer passed to the program's definition
+
+A null pointer is no argument of any of the eight functions (C11 7.1.4p1, and
+7.24.1p2 where the length is zero), and in a hosted program a call of one of
+these names is a call of the library's function, whoever defines it (7.1.3).
+A hosted GCC compiles the program's definition so: its built-in's arguments
+are declared non-null, and a test `if (!s) return 0;` is dropped from a
+`strlen` of the program's, and from the callers the body is inlined in.
+
+- In a program the image or the command line says is hosted, the definition
+  is compared with the routine for the arguments the library's function is
+  defined for (no pointer is null): a `strlen` that tests for null is the
+  library's `strlen`. Its own code is verified against its source for the same
+  arguments (in a unit whose options leave the built-in on), so the dropped
+  test is no difference; neither is it in a caller that has the body inline.
+- In a freestanding program the function is the program's own, and a null
+  pointer is an argument like another. The code is verified for every
+  argument: code without the test the source has is a `MISMATCH`. The
+  definition is the library's function only if it does what the routine does
+  for every argument, so one that tests for null is not, and its callers are
+  not given the library's meaning (which has none for such a call).
+- Where nothing says which the program is, both are as in a freestanding
+  program: `-fhosted` on cverif's command line (or `--options` with the
+  build's own) says that it is hosted.
+
+Whatever the program is, `the program's strlen differs from the library's` is
+said only of a difference for arguments the library's function is defined
+for: what a definition returns for a null pointer is not one.
 
 ## Volatile bit-fields
 

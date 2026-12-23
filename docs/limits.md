@@ -234,9 +234,10 @@ types, calling conventions, overflow assumptions and source constructs.
   binary calls the program's own definition for one, the result is a proof only with a
   definition proved to be the library's function: its source against a reference routine
   (`memcpy`, `memmove`, `memset`, `strlen`, `memcmp`, `strcmp`, `strcpy`, `strchr`: plain
-  byte loops, so a definition that tests its arguments for a null pointer or copies a
-  string from its end is not proved by one, and one that works a word at a time may not
-  be), or its code against a contract (`memcpy`, `memmove`, `memset`, `strlen`, `memchr`,
+  byte loops, so a definition that copies a string from its end is not proved by one,
+  one that works a word at a time may not be, and one that tests its arguments for a
+  null pointer is only in a program known to be hosted, where a null pointer is no
+  argument of the function), or its code against a contract (`memcpy`, `memmove`, `memset`, `strlen`, `memchr`,
   `strchr`, `strrchr`, `strncpy`). There is neither for the others (`strncmp`, `strcat`,
   ...), whose callers are then `INCONCLUSIVE` with a right definition as with a wrong
   one. A function reached under the built-in's name as an alias of another is tried

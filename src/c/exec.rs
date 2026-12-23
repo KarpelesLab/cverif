@@ -164,6 +164,10 @@ pub struct CEnv<'a> {
     /// `verify::verify_attempt`): the compiler computed the built-in in this function and
     /// left it to the routine in another.  Ordinary calls stay what they are.
     pub(crate) unlinked_builtins: bool,
+    /// The function is being compared with the C library's function of a name
+    /// (`verify::library_contract_as`) for the arguments the library's function is defined
+    /// for alone: none of its pointers is null (see `CExec::library_arguments`).
+    pub(crate) library_inputs: bool,
     /// How the compiler had the text of `asm` statements assembled.
     pub asm_target: crate::thumb::assembler::Target,
     /// The core the binary runs on (the text of `asm` statements runs on it too).
@@ -238,6 +242,15 @@ pub(crate) type DividersMemo = std::sync::Arc<
 /// The outcomes of `qualify::refuted_division` for one image (see `CEnv::refutes`).
 pub(crate) type RefutesMemo =
     std::sync::Arc<std::sync::Mutex<HashMap<(u32, bool), std::sync::Arc<std::sync::OnceLock<Option<String>>>>>>;
+
+/// What says whether the program is hosted, if anything does: cverif's command line
+/// (`-fhosted`, `-ffreestanding`), else the image's records, else the build's own command
+/// line given with `--options`.
+pub(crate) fn hosted_said(prog: &Program, image: &Image) -> Option<bool> {
+    prog.hosted
+        .or(crate::c::target::Target::for_image(image).hosted)
+        .or(prog.fallback_hosted)
+}
 
 impl CEnv<'_> {
     /// A function of the program that its callers were compiled to treat as the C library
@@ -373,6 +386,7 @@ impl CEnv<'_> {
             rust_zip_copies,
             unlinked_as_library,
             unlinked_builtins,
+            library_inputs,
             asm_target,
             profile,
             ghosts,
@@ -423,7 +437,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{hosted_known:?};{trial_allocations:?};{trial_calloc:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};{unlinked_builtins:?};",
+            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{hosted_known:?};{trial_allocations:?};{trial_calloc:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};{unlinked_builtins:?};{library_inputs:?};",
             sorted(veneers)
         )?;
         write!(
@@ -2933,10 +2947,7 @@ impl<'a> CEnv<'a> {
         // For a one-byte object the flag has the object's size; it shows by its initial value
         // (the flag starts clear) or by the stores (one constant, which the flag cannot hold).
         let present: Vec<bool> = func_addr.iter().map(Option::is_some).collect();
-        let hosted_said = prog
-            .hosted
-            .or(crate::c::target::Target::for_image(image).hosted)
-            .or(prog.fallback_hosted);
+        let hosted_said = hosted_said(prog, image);
         let hosted = hosted_said != Some(false);
         let (escaping, holders, borrowed_statics) = escapes(prog, &present, hosted);
         let flag_stores = single_constant_stores(prog);
@@ -3165,6 +3176,7 @@ impl<'a> CEnv<'a> {
                 .collect(),
             unlinked_as_library: false,
             unlinked_builtins: false,
+            library_inputs: false,
             trial_allocations: false,
             trial_calloc: None,
             rust_zip_copies: false,
@@ -7062,6 +7074,62 @@ impl<'a> CExec<'a> {
     /// if any: not where GCC may read it in either way (`access_unsure`).
     fn access_in_gcc_units(&self, base: TypeId, union: Option<TypeId>) -> bool {
         self.in_gcc_units() && !self.access_unsure(base, union)
+    }
+
+    /// Is the function `fid`, which is being entered (the one being verified, or one a call
+    /// is followed into), entered only with the arguments the C library's function of its
+    /// name is defined for?  Then none of its pointers is null: a null pointer is an invalid
+    /// argument of a library function (C11 7.1.4p1), also where a length that goes with it
+    /// is zero (7.24.1p2), and none of `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`,
+    /// `strcmp`, `strcpy` and `strchr` says otherwise of an argument of its own.
+    ///
+    /// It is where the function is one of those of a hosted program, by the same rule that
+    /// makes its callers' calls the library's (`CEnv::is_library`: the name is the
+    /// library's, C11 7.1.3, and every call of it a call of the library's function), in
+    /// code whose options are known to leave the built-in on (as `string_builtin_on`: the
+    /// function's own unit for the one being verified, the units of the code that calls it
+    /// for one a call is followed into).  GCC compiles such a definition so, and its body
+    /// inline in a caller: it declares the built-in with `nonnull`, and drops a test
+    /// `if (!s) return 0;` from a `strlen` of the program's, which was then a difference
+    /// between the function and its own source for the one argument C defines nothing for
+    /// (#242).  In a freestanding program the function is the program's own, a null
+    /// pointer is an argument like another, and code without the test differs: so only
+    /// where the image or the command line says that the program is hosted
+    /// (`CEnv::hosted_known`), not where nothing says and it is read as one, and not in a
+    /// unit built `-ffreestanding` or `-fno-builtin`, whose compiler knows no built-in.
+    ///
+    /// And where the function is being compared with the library's function of a name for
+    /// those arguments (`CEnv::library_inputs`, set by `verify::library_contract_as`): what
+    /// is asked there is whether it does what the library's function does where that is
+    /// defined, and a difference for a null pointer is none (in a hosted program, a `strlen`
+    /// that tests for one is the library's `strlen`).
+    fn library_arguments(&self, fid: u32) -> bool {
+        let top = self.frames.is_empty();
+        if top && self.env.library_inputs {
+            return true;
+        }
+        let p = self.prog();
+        let f = &p.funcs[fid as usize];
+        if !self.env.is_library(f) {
+            return false;
+        }
+        if !self.env.hosted_known {
+            return false;
+        }
+        // (`memcpy`, `memmove`, `memset` and `strlen` have no bit of their own: every
+        // built-in is off where all the bits are.)
+        let bit = crate::c::ast::string_builtin(&f.name);
+        let on = |off: u8| if bit == 0 { off != u8::MAX } else { off & bit == 0 };
+        if !top {
+            let (off, unknown) = self.builtins_off();
+            return on(off) && !unknown;
+        }
+        let unit =
+            (p.func_def_unit.get(fid as usize).copied().flatten()).or_else(|| p.func_unit.get(fid as usize).copied());
+        !p.rust.contains_key(&fid)
+            && unit
+                .and_then(|u| p.unit_output_off.get(u as usize).copied().flatten())
+                .is_some_and(on)
     }
 
     /// Does a call of `f` mean what the C library's function of that name does, to the
@@ -15830,6 +15898,10 @@ impl<'a> CExec<'a> {
                 )));
             }
             let v = ctx.tm.resize(v, p.bits(ty), p.is_signed(ty));
+            if matches!(p.ty(ty), Type::Ptr(_)) && self.library_arguments(fid) {
+                let nonnull = ctx.tm.nonzero(v);
+                ctx.assume(nonnull)?;
+            }
             if self.env.trial_allocations && self.frames.is_empty() && matches!(p.ty(ty), Type::Ptr(_)) {
                 self.pointer_inputs.push(v);
             }

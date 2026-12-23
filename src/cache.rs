@@ -743,7 +743,8 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
 ///
 /// A contract compares the source function with a fixed reference routine (part of the
 /// tool), in an environment made from the source alone: its outcome depends on nothing of
-/// the image.  The key covers the tool and the options (as every key does, see `tool`), the
+/// the image but whether it says that the program is hosted (`verify::library_contract_as`:
+/// the arguments the function is compared for).  The key covers that, the tool and the options (as every key does, see `tool`), the
 /// whole source (every function, object and string literal with its unit, and what every
 /// key says about the source as a whole), and the function and the aliasing rules it is
 /// checked under.  Outcomes that depend on the clock are not stored.
@@ -753,10 +754,16 @@ pub(crate) struct Contracts {
 }
 
 impl Contracts {
-    pub(crate) fn open(dir: &std::path::Path, prog: &Program, opts: &Options) -> std::io::Result<Contracts> {
+    pub(crate) fn open_for(
+        dir: &std::path::Path,
+        prog: &Program,
+        hosted: bool,
+        opts: &Options,
+    ) -> std::io::Result<Contracts> {
         std::fs::create_dir_all(dir)?;
         let mut base = tool(opts)?;
         base.bytes(b"library contract");
+        base.debug(&("known to be hosted", hosted));
         source_as_a_whole(&mut base, prog);
         base.debug(&(&prog.funcs, &prog.globals, &prog.strings));
         base.debug(&(&prog.func_unit, &prog.func_def_unit, &prog.global_unit));

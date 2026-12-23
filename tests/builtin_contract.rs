@@ -1987,6 +1987,11 @@ fn alone(obj: &Path) -> Image {
     Image::from_elf(&std::fs::read(obj).expect("read the object")).expect("load ELF")
 }
 
+/// Does the code of the object `obj` call `name` (a function it defines or not)?
+fn refers_to_or_calls(obj: &Path, name: &str) -> bool {
+    calls_of(obj, name) > 0
+}
+
 /// The number of calls of `name` the code of the object `obj` makes (its relocations
 /// against the symbol).
 fn calls_of(obj: &Path, name: &str) -> usize {
@@ -2417,5 +2422,123 @@ fn the_cache_keeps_what_a_definition_is_under_another_name() {
                 assert_eq!(contracts(), 1, "{ctx}, round {round}: the outcome is not kept once");
             }
         }
+    }
+}
+
+/// A `strlen` and a `strcmp` of the program's own that test their arguments for null, and
+/// callers of them.
+const NULL_TESTED: &str = "
+size_t strlen(const char *s) { if (!s) return 0; size_t n = 0; while (s[n]) n++; return n; }
+int strcmp(const char *a, const char *b)
+{
+    if (!a || !b)
+        return 0;
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+size_t use_len(const char *s) { return strlen(s) + 1; }
+int use_cmp(const char *s) { return strcmp(s, \"x\") == 0; }
+";
+
+/// A null pointer is no argument of a library function (C11 7.1.4p1, 7.24.1p2), and in a
+/// hosted program `strlen` and `strcmp` are the library's functions whoever defines them
+/// (7.1.3).  GCC compiles a hosted program's own definition so: the test `if (!s) return 0;`
+/// is not in the code, nor in the callers it has the body inline in.  That is no difference
+/// (#242: the definition was a `MISMATCH` against its own source for a null pointer), and
+/// such a `strlen` is the library's `strlen` (the reference comparison claimed that it
+/// differs, for a null pointer, of which C says nothing).
+///
+/// In a freestanding program the functions are the program's own and a null pointer is an
+/// argument like another: the code GCC made for a hosted program is found to differ there,
+/// and a freestanding build, which keeps the tests, is proved.
+#[test]
+fn a_null_argument_of_a_library_function_is_no_difference() {
+    let dir = Dir::of("null_tested");
+    let src = dir.write("null_tested.c", &format!("{PROTOTYPES}{NULL_TESTED}"));
+    let mut dropped = 0;
+    for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+        let Some(obj) = compile(b, &src) else {
+            continue;
+        };
+        let ctx = b.tag();
+        let r = check(&obj, &[&src], b.hosted);
+        for f in ["strlen", "strcmp", "use_len", "use_cmp"] {
+            no_mismatch(&r, f, &ctx);
+        }
+        assert!(r.library_differs.is_empty(), "{ctx}: {:?}", r.library_differs);
+        // (In a freestanding program, where a null pointer is an argument like another, such
+        // a function is not the library's, and its callers are not given the library's
+        // meaning: `no_difference_is_claimed_where_c_leaves_the_function_free`.)
+        // (Proved where no loop of the compiler's stands in the way: GCC's code.)
+        if !b.cc[0].contains("clang") {
+            all_proved(&r, &ctx);
+        }
+        if b.hosted {
+            // Read as a freestanding program: the program's own functions, for every
+            // argument.  Where the compiler dropped the tests, the code differs.
+            let other = check(&obj, &[&src], false);
+            if matches!(status(&other, "strlen"), Status::Mismatch(_)) {
+                dropped += 1;
+                // Nor is it proved where nothing says that the program is hosted (the
+                // object without the options it records, and cverif told nothing): the
+                // reading that makes the dropped test no difference is a hosted program's
+                // alone.
+                if let Some(bare) = without_records(&obj) {
+                    let image = Image::from_elf(&minilib::read(&bare)).expect("load ELF");
+                    let unsaid = check_image(image, &[&src], None);
+                    not_proved(&unsaid, "strlen", &format!("{ctx}, which nothing says is hosted"));
+                }
+            }
+            // And as the image says, where it says: GCC's units record their options, and a
+            // build recorded so is known to be a hosted program's.
+            if !b.cc[0].contains("clang") {
+                let image = Image::from_elf(&minilib::read(&obj)).expect("load ELF");
+                all_proved(&check_image(image, &[&src], None), &format!("{ctx}, as the image says"));
+            }
+        }
+    }
+    assert!(dropped > 0, "no compiler dropped the test of a hosted program's strlen");
+}
+
+/// What is not a difference is only the null pointer.  A `strlen` that also stops at a space
+/// is not the library's, with or without the test: the report says that it differs, for a
+/// string, not for a null pointer, and no caller is proved on the library's meaning (where
+/// the call is in the code, the result rests on the function that differs).  And code that
+/// stops at a space where the source does not is found to differ from it.
+#[test]
+fn a_null_test_excuses_nothing_else() {
+    let dir = Dir::of("null_tested_wrong");
+    let spaced = NULL_TESTED.replace("while (s[n]) n++;", "while (s[n] && s[n] != ' ') n++;");
+    assert_ne!(spaced, NULL_TESTED);
+    let src = dir.write("null_tested.c", &format!("{PROTOTYPES}{NULL_TESTED}"));
+    let wrong = dir.write("spaced.c", &format!("{PROTOTYPES}{spaced}"));
+    for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+        if !b.hosted {
+            continue;
+        }
+        let Some(obj) = compile(b, &wrong) else {
+            continue;
+        };
+        let ctx = b.tag();
+        // Against its own source: the function is what its source says, and is not `strlen`.
+        let r = check(&obj, &[&wrong], true);
+        no_mismatch(&r, "strlen", &ctx);
+        if refers_to_or_calls(&obj, "strlen") {
+            not_proved(&r, "use_len", &ctx);
+        }
+        let differs: Vec<&String> = (r.library_differs.iter())
+            .filter(|d| d.starts_with("the program's strlen differs from the library's"))
+            .collect();
+        assert!(!differs.is_empty(), "{ctx}: {:?}", r.library_differs);
+        assert!(
+            differs.iter().all(|d| !d.contains("r0=0x0 ")),
+            "{ctx}: a difference is claimed for a null pointer: {differs:?}"
+        );
+        // Against the source that does not stop at a space.
+        let r = check(&obj, &[&src], true);
+        mismatch(&r, "strlen", &format!("{ctx}, against the other source"));
     }
 }
