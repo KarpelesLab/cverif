@@ -208,9 +208,8 @@ types, calling conventions, overflow assumptions and source constructs.
   not looked for).
   What GCC's string-length pass does beyond that is still a `MISMATCH` on
   correct code: the length after `p[n] = 'x'; p[n + 1] = 0;` returned as
-  `n + 1` for `n = strlen(p)`; `strcat(p, s)` after `strcpy(p, "ab")` made
-  `strcpy(p + 2, s)`; and a length computed for a local array of which some
-  bytes were never stored, where a call that is given the array follows. A
+  `n + 1` for `n = strlen(p)`; and `strcat(p, s)` after `strcpy(p, "ab")` made
+  `strcpy(p + 2, s)`. A
   binary that calls `strlen(p + k)` and adds `k` for the `k` bytes it stored
   (no compiler tried does) is a `MISMATCH` on the call's argument.
 - **An ordinary call of a `memcmp`, `strcmp`, `strcpy` or `strchr` the program defines**

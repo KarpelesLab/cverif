@@ -609,6 +609,16 @@ the inputs of the difference found: where the value does not come from such a
 byte for them (a variable index within an array that was written whole), the
 difference is a mismatch.
 
+Such a byte stays indeterminate until something stores to it, and a call that
+does not write it is not something: a function of the library that writes
+nothing (`strlen`, `memcmp`), or one that writes a range the byte is outside
+of (`memcpy` into the first bytes of the local). So the bytes of a local array
+after the string the function built in it are not compared at the call that
+is given the array, whether the binary called `strlen` before it or computed
+the length and made no call (GCC, of `b[0] = 'f'; b[1] = '0' + v % 10; b[2] =
+0; n = strlen(b); use(b);`). After a call that may write the local, every byte
+of it is what the callee left, on both sides.
+
 ### Locals whose block has ended
 
 A local declared inside a block lives until control leaves the block (C11
