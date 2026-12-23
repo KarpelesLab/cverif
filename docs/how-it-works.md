@@ -2099,10 +2099,23 @@ from the path steered round it. The plan tried right after the likeliest
 pairing of each loop takes the same kind of pairing for every loop; where the
 first arrival is found by value, whichever arrival it was on each path, which
 depends on the count that path happens to have. The base case finds that
-arrival by one variable of the source and the place the binary keeps it in,
-those of the first cut point: the three fills are proved where they walk the
-same variable and the binary keeps it in the same register in each, as gcc
-does, and stay `BOUNDED` where one of them walks a pointer of its own.
+arrival by a variable of the source and the place the binary keeps it in:
+those of the cut point the two sides are at, where that one is paired by
+value, and otherwise those of the first cut point. So three fills are proved
+whether they walk the same variable or one of them walks a pointer of its own,
+which the first cut point's variable says nothing of (the binary's pointer
+was compared with a variable that loop never moves, and no arrival of the
+source agreed). Which variable is asked only chooses the arrival the two
+sides are compared at: the condition is a case split, both ways of which are
+paths of the base case, and the pair where it holds is checked in full like
+any other arrival.
+
+That is as far as the pairing by value goes: it is asked in the base case
+only. Two unrolled loops one after the other, each with its remainder run
+first (gcc's code for two fills in a row), need it in the step from the first
+loop's cut point as well, where the binary arrives at the second loop after a
+remainder, and a path on which the binary goes round both loops twice, which
+takes seventeen rounds of the source for each: they stay `BOUNDED`.
 
 A function that calls functions with loops relies on their own proofs: the
 calls are compared as calls (see [micropython.md](micropython.md#what-the-numbers-say)) when the binary makes them rather
