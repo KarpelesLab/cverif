@@ -3823,7 +3823,161 @@ pub fn compare_replayed(a: &Image, b: &Image, src: Option<(&Program, &Program)>,
 
 /// Compare two images.  With `src` (the source parsed for the old and for the new image) every
 /// function is first verified against the source on both sides.
+///
+/// A relocatable object does not say where its sections will be, nor whether the link
+/// defines the symbols it refers to weakly, and what is said of two objects must hold for
+/// every link, as what is said of one against its source must (`verify::verify_with`).  So
+/// two images of which one is such an object are compared more than once, and each verdict
+/// is the worst of them all:
+///
+/// * with the sections of each object placed elsewhere (`Image::relaid`).  In one placement
+///   a constant that no relocation computes may equal the address of a symbol by chance,
+///   and an object that holds it where the other has a relocation against the symbol would
+///   pass for the same: the two hold other values once linked;
+/// * for each way a link may leave the undefined weak symbols of the two undefined, at
+///   address zero (`Image::weak_cases`), both objects in the same link: a symbol the link
+///   does not define is left undefined in each object that refers to it weakly.  An object
+///   that refers to it otherwise (it defines the symbol, or needs it defined) has no such
+///   link, or defines it there: it is compared as loaded, with the symbol somewhere, so a
+///   function of the other object that behaves otherwise for a null address differs from
+///   it.  The two are then not interchangeable in that link, which is what a verdict of
+///   equivalence would say.
+///
+/// Where the objects cannot be compared in all of these (more undefined weak symbols than
+/// are verified for, a relocation against one that is not modelled, sections that cannot be
+/// placed again), no function is equivalent.
 pub fn compare(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &Options) -> Comparison {
+    let first = compare_placed(a, b, src, opts);
+    match other_links(a, b) {
+        Ok(links) => links.into_iter().fold(first, |all, (a, b, how)| {
+            let other = compare_placed(&a, &b, src, opts);
+            worse_of(all, other, &how)
+        }),
+        Err(why) => not_compared(first, &why),
+    }
+}
+
+/// The two images as the other links have them, each with what says which: see `compare`.
+/// None for two linked images.
+fn other_links(a: &Image, b: &Image) -> Result<Vec<(Image, Image, String)>, String> {
+    const ELSEWHERE: &str = "with the sections of the objects placed elsewhere";
+    let mut names: Vec<String> = a.weak_undefined.clone();
+    names.extend(
+        b.weak_undefined
+            .iter()
+            .filter(|n| !a.weak_undefined.contains(n))
+            .cloned(),
+    );
+    let max = crate::image::MAX_WEAK_UNDEFINED;
+    if names.len() > max {
+        return Err(format!(
+            "the objects refer to {} undefined weak symbols (`{}`...), each of which the link may leave at \
+             address zero: compared for at most {max}",
+            names.len(),
+            names[..max].join("`, `")
+        ));
+    }
+    // Where the link defines every symbol, then each way it may leave some undefined.
+    let mut links: Vec<(Image, Image, Option<String>)> = Vec::new();
+    for mask in 1..1usize << names.len() {
+        let left: Vec<String> = (names.iter().enumerate())
+            .filter(|(i, _)| mask >> i & 1 == 1)
+            .map(|(_, n)| n.clone())
+            .collect();
+        let how = format!("where the link leaves `{}` undefined", left.join("`, `"));
+        links.push((a.weak_left(&left)?, b.weak_left(&left)?, Some(how)));
+    }
+    let mut out = Vec::new();
+    for (a, b, how) in std::iter::once((a.clone(), b.clone(), None)).chain(links) {
+        let second = |x: &Image| x.relaid().map(|r| r.map(|(image, _)| image)).transpose();
+        let moved = match (second(&a)?, second(&b)?) {
+            (None, None) => None,
+            (x, y) => Some((x.unwrap_or_else(|| a.clone()), y.unwrap_or_else(|| b.clone()))),
+        };
+        let there = match &how {
+            Some(h) => format!("{h}, {ELSEWHERE}"),
+            None => ELSEWHERE.to_string(),
+        };
+        if let Some(h) = how {
+            out.push((a, b, h));
+        }
+        if let Some((a2, b2)) = moved {
+            out.push((a2, b2, there));
+        }
+    }
+    Ok(out)
+}
+
+/// How bad a verdict is, for the worse of two.
+fn badness(v: &Verdict) -> u8 {
+    match v {
+        Verdict::Equivalent | Verdict::Added | Verdict::Removed => 0,
+        Verdict::Bounded(_) => 1,
+        Verdict::Inconclusive(_) | Verdict::Unsupported(_) => 2,
+        Verdict::MayDiffer(_) => 3,
+        Verdict::Different(_) => 4,
+    }
+}
+
+/// The results of comparing two images as two links have them (`other`: the link `how`
+/// says), as one: each function's verdict is the worse of its two, and the data that
+/// differs is what differs in either.
+fn worse_of(mut all: Comparison, other: Comparison, how: &str) -> Comparison {
+    // (Functions of one name, where there are several: in the order of the images, which
+    // is the same however their sections are placed.)
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for theirs in other.funcs {
+        let nth = seen.entry(theirs.name.clone()).or_default();
+        let k = *nth;
+        *nth += 1;
+        let Some(mine) = all.funcs.iter_mut().filter(|f| f.name == theirs.name).nth(k) else {
+            all.funcs.push(theirs);
+            continue;
+        };
+        let (millis, paths) = (mine.millis + theirs.millis, mine.paths.max(theirs.paths));
+        let same_code = mine.same_code && theirs.same_code;
+        if badness(&theirs.verdict) > badness(&mine.verdict) {
+            let (old, new) = (mine.old, mine.new);
+            *mine = theirs;
+            (mine.old, mine.new) = (old, new);
+            match &mut mine.verdict {
+                Verdict::MayDiffer(s)
+                | Verdict::Different(s)
+                | Verdict::Bounded(s)
+                | Verdict::Inconclusive(s)
+                | Verdict::Unsupported(s) => *s = format!("{s} ({how})"),
+                Verdict::Equivalent | Verdict::Added | Verdict::Removed => {}
+            }
+        }
+        (mine.millis, mine.paths, mine.same_code) = (millis, paths, same_code);
+    }
+    for (name, what) in other.data {
+        if !all.data.iter().any(|d| d.0 == name) {
+            all.data.push((name, format!("{what} ({how})")));
+        }
+    }
+    match (&mut all.cert, &other.cert) {
+        (Some(mine), Some(theirs)) => mine.add(theirs),
+        (None, Some(theirs)) => all.cert = Some(theirs.clone()),
+        _ => {}
+    }
+    all
+}
+
+/// The results of comparing two images that could not be compared as every link has them
+/// (`why`): no function is equivalent.
+fn not_compared(mut all: Comparison, why: &str) -> Comparison {
+    for f in &mut all.funcs {
+        if badness(&f.verdict) < 2 && !matches!(f.verdict, Verdict::Added | Verdict::Removed) {
+            f.verdict = Verdict::Inconclusive(format!("relocatable object: {why}"));
+        }
+    }
+    all
+}
+
+/// [`compare`] of the two images as they are: one placement of their sections, and one
+/// link.
+fn compare_placed(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts: &Options) -> Comparison {
     let mut sp = Space::new(a, b, &opts.verify.mmio);
     sp.explain = opts.explain;
     let mut out = Comparison {

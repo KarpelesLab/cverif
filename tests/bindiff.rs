@@ -1561,3 +1561,104 @@ fn signalling_nan_assumption_with_source() {
     assert!(!c.differs() && !c.may_differ(), "{}", describe(&c));
     assert!(c.func("clamp0").is_some_and(|f| f.is_equivalent()));
 }
+
+/// Two object files are equivalent only if they are in every link, and an object does not
+/// say whether the link defines the symbols it refers to weakly: where nothing does, their
+/// address is zero.  Two builds of the same source are equivalent; a build whose functions
+/// return another value where the symbol is left undefined (78 for 77) is not, though the
+/// two do the same wherever the symbol is defined, which is all that was compared (#238).
+/// Nor is one built from ordinary declarations, whose code has no test of the address:
+/// where the link leaves the symbol undefined, the two are not interchangeable.
+#[test]
+fn weak_symbols_the_link_leaves_undefined() {
+    let src = corpus("bindiff/weak.c");
+    for (old, new) in [(GCC_M3, GCC_M3), (CLANG_M3, CLANG_M3), (GCC_M3, CLANG_M3)] {
+        if !old.available() || !new.available() {
+            continue;
+        }
+        let pair = format!("{} and {}", old.name, new.name);
+        // (`weak_f` takes no argument: what the scratch registers hold at its call is no
+        // difference.)
+        let run = |a: &Path, b: &Path| {
+            let mut assume = Assumptions::default();
+            assume.ext_arity = true;
+            run_images(load(a), load(b), None, assume)
+        };
+        let base = old.build(&src, "-Os", &[]);
+        let same = run(&base, &new.build(&src, "-O2", &[]));
+        assert_eq!(paired(&same), 3, "{pair}\n{}", describe(&same));
+        assert_eq!(equivalent(&same), 3, "{pair}\n{}", describe(&same));
+        for other in [&["-DNULLV=78"][..], &["-DSTRONG"][..]] {
+            let c = run(&base, &new.build(&src, "-Os", other));
+            for name in ["weak_obj", "weak_fn"] {
+                let f = c.func(name).expect("paired");
+                assert!(
+                    matches!(&f.verdict, Verdict::Different(why) | Verdict::MayDiffer(why) if why.contains("undefined")),
+                    "{pair} {other:?}: {name}\n{}",
+                    describe(&c)
+                );
+            }
+            assert!(
+                c.func("plain").is_some_and(|f| f.is_equivalent()),
+                "{pair} {other:?}\n{}",
+                describe(&c)
+            );
+        }
+    }
+}
+
+/// An object file does not say where its sections will be, and a value of it is an address
+/// only if a relocation computes it.  An object that holds, where the other has a
+/// relocation against `table`, the number that is `table`'s address as cverif first places
+/// the sections holds another value than the other once linked: the two are compared with
+/// the sections placed elsewhere too, where the number is no address.
+#[test]
+fn a_constant_equal_to_an_address_in_one_placement() {
+    if !have(GCC) {
+        return;
+    }
+    let assemble = |name: &str, value: &str| {
+        let (src, obj) = (tmp(&format!("placement-{name}.s")), tmp(&format!("placement-{name}.o")));
+        let text = format!(
+            "    .syntax unified\n    .thumb\n    .text\n    .global f\n    .type f, %function\n    .thumb_func\n\
+             f:\n    ldr r0, ={value}\n    bx lr\n    .ltorg\n    .size f, .-f\n    .data\n    .global table\n\
+             \x20   .type table, %object\ntable:\n    .word 1, 2, 3, 4\n    .size table, .-table\n"
+        );
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(GCC)
+            .args(["-mthumb", "-mcpu=cortex-m3", "-c"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        obj
+    };
+    let by_relocation = assemble("relocated", "table");
+    let at = (load(&by_relocation).symbols.iter())
+        .find(|s| s.name == "table")
+        .expect("table")
+        .addr;
+    let constant = assemble("constant", &format!("{at:#x}"));
+    // (The number is the address in the first placement of the object that holds it.)
+    assert!(
+        load(&constant)
+            .symbols
+            .iter()
+            .any(|s| s.name == "table" && s.addr == at)
+    );
+    for (old, new) in [(&by_relocation, &constant), (&constant, &by_relocation)] {
+        let c = run(old, new, None);
+        let f = c.func("f").expect("paired");
+        assert!(
+            matches!(&f.verdict, Verdict::Different(why) | Verdict::MayDiffer(why) if why.contains("placed elsewhere")),
+            "{}",
+            describe(&c)
+        );
+    }
+    for same in [&by_relocation, &constant] {
+        let c = run(same, same, None);
+        assert!(c.func("f").is_some_and(|f| f.is_equivalent()), "{}", describe(&c));
+    }
+}

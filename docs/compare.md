@@ -49,6 +49,24 @@ tables are followed one value at a time.  Pointer *values* (results, arguments, 
 are equal when they designate the same symbol and offset, the same function, or constant
 strings with the same contents.
 
+**Object files.**  A relocatable object (`.o`) says neither where its sections will be nor
+whether the link defines the symbols it refers to weakly, and two objects are equivalent
+only if they are in every link.  So a comparison with an object in it is made more than
+once, and each verdict is the worst of them (it says which one it comes from).  Once more
+with the sections of each object placed elsewhere, as for
+[verification](how-it-works.md#relocatable-objects-two-placements): a constant that no
+relocation computes may equal a symbol's address in one placement, and an object that holds
+it where the other has a relocation would pass for the same.  And once more for each way a
+link may leave the undefined weak symbols of the two undefined, at address zero (see
+[undefined weak symbols](how-it-works.md#relocatable-objects-undefined-weak-symbols)), both
+objects in the same link: a function that returns another value where `if (hook)` finds no
+hook is not equivalent.  A symbol that only one of the objects refers to weakly (the other
+defines it, or needs it defined) is left undefined in that one alone, the other compared as
+it is: a function that behaves otherwise for the null address differs, since the two objects
+are not interchangeable in that link.  With more than four undefined weak symbols between
+them, or a relocation against one that is neither absolute nor a branch, no function is
+reported equivalent (`INCONCLUSIVE`).
+
 **Calls.**  A call to a function both images define is one shared event: the callee is
 assumed to behave alike (`EQUIVALENT  modulo g (DIFFERENT)` says when that assumption is not
 proved), and a function is compared again with its callees followed on both sides when the

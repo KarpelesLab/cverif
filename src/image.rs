@@ -1779,6 +1779,20 @@ impl Image {
             .collect()
     }
 
+    /// The object as a link that defines none of `names` has it: those of its undefined weak
+    /// symbols at address zero (see `weak_cases`), and the object itself where it refers to
+    /// none of them.  For two objects compared with each other, which the same link must
+    /// leave the same symbols (`bindiff::compare`).
+    pub(crate) fn weak_left(&self, names: &[String]) -> Result<Image, String> {
+        let mask = (self.weak_undefined.iter().enumerate())
+            .filter(|(_, n)| names.contains(n))
+            .fold(0usize, |m, (w, _)| m | 1 << w);
+        match self.placement.as_ref().filter(|p| p.second.is_none()) {
+            Some(pl) if mask != 0 && self.weak_null.is_empty() => self.weak_left_undefined(pl, mask),
+            _ => Ok(self.clone()),
+        }
+    }
+
     /// The object with the undefined weak symbols of `mask` (bit `i`: `weak_undefined[i]`)
     /// at address zero: see `weak_cases`.
     fn weak_left_undefined(&self, pl: &Placement, mask: usize) -> Result<Image, String> {
@@ -1841,7 +1855,7 @@ impl Image {
 
 /// The most undefined weak symbols a relocatable object may refer to and still be verified
 /// for every way a link may leave them undefined (`Image::weak_cases`: two for each).
-const MAX_WEAK_UNDEFINED: usize = 4;
+pub(crate) const MAX_WEAK_UNDEFINED: usize = 4;
 
 fn apply_reloc(d: &mut [u8], o: usize, rty: u32, s: u32, t: u32, p: u32) -> Result<(), String> {
     let rd16 = |d: &[u8], o: usize| u16::from_le_bytes([d[o], d[o + 1]]) as u32;
