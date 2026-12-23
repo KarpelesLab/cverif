@@ -887,6 +887,11 @@ source is not given is not proved. Code that keeps the call and leaves out a
 test of its result rests on the routine it calls: it is proved where that
 routine's code is in the input and is proved to be `strlen`
 ([Library routines without source](#library-routines-without-source)).
+`strnlen(p, n)` is the least of that length and `n`, and its call keeps the
+same with the bound: greater than `i` exactly when `i` is below `n` and the
+first `i + 1` bytes are not null. GCC returns 2 for `strnlen(p, 2)` after
+three stores of bytes that are not null, and the least of `n` and 2 for
+`strnlen(p, n)` after `p[0] = 'f'; p[1] = 'g'; p[2] = 0;`.
 
 The searches `strchr`, `strrchr` and `memchr` return a null pointer or a
 pointer to the character they found, in what they searched. The source's call
