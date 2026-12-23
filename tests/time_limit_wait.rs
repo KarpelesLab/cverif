@@ -1537,7 +1537,7 @@ fn a_check_the_clock_cut_in_the_first_part_keeps_its_result_where_it_is_not_made
     assert!(cut.line("c_leaf").starts_with("MISMATCH"), "{}", cut.out);
     let line = cut.line("c_top");
     let note = "[constant time not checked: time limit reached before any path was explored, for the secrets of \
-                caller ct_deep; not checked either, for the secrets it may give them: c_mid]";
+                caller ct_deep; not checked either, for the secrets it may give them: c_mid, c_leaf]";
     assert!(line.starts_with("BOUNDED") && line.contains(note), "{}", cut.out);
     for name in ["c_leaf", "c_mid", "c_top", "ct_deep"] {
         let line = cut.line(name);
@@ -1838,6 +1838,39 @@ fn shared(test: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
     Some((d, image, source))
 }
 
+/// A marked function, `wide`, whose secret goes to `w_near`, from there to `w_far`, and
+/// from there to ten helpers, `w0` to `w9`, the last of which looks up a table with it:
+/// all of them are violations, found in the third round.
+fn wide(test: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let d = dir(test);
+    let source = d.join("wide.c");
+    let mut text = String::from(
+        "#include <stdint.h>\n#include \"cverif.h\"\n\n#if defined(__clang__) || defined(__CVERIF__)\n#define NI \
+         __attribute__((noinline))\n#else\n#define NI __attribute__((noipa))\n#endif\n\nstatic const uint8_t tbl[16] = \
+         {7, 3, 9, 12, 0, 5, 14, 1, 8, 2, 15, 6, 11, 4, 10, 13};\n\n",
+    );
+    for i in 0..9 {
+        text.push_str(&format!(
+            "NI uint32_t w{i}(uint32_t s)\n{{\n    return (s ^ {i}) * 0x9e3779b9u + (s >> {});\n}}\n\n",
+            i + 1
+        ));
+    }
+    text.push_str("NI uint32_t w9(uint32_t s)\n{\n    return tbl[s & 15];\n}\n\n");
+    let calls: Vec<String> = (0..10).map(|i| format!("w{i}(s)")).collect();
+    text.push_str(&format!(
+        "NI uint32_t w_far(uint32_t a, uint32_t s)\n{{\n    return a + {};\n}}\n\n",
+        calls.join(" + ")
+    ));
+    text.push_str(
+        "NI uint32_t w_near(uint32_t a, uint32_t s)\n{\n    return w_far(a ^ 1, s) + 1;\n}\n\nCT uint32_t \
+         wide(SECRET uint32_t k, uint32_t x)\n{\n    return w_near(x, k) * 3;\n}\n\nuint32_t app_next(uint32_t \
+         x)\n{\n    return x + 1;\n}\n",
+    );
+    std::fs::write(&source, text).unwrap();
+    let image = link(&source, "-Os", "wide")?;
+    Some((d, image, source))
+}
+
 /// A marked function, `leak_top`, that gives its secret to a marked function that is not
 /// constant time in its own code, `leak_mid`, which leaves the secret in memory through a
 /// helper.  That it does is known once the helper was checked (the first round) and
@@ -1908,6 +1941,27 @@ fn checked_for(entry: &str) -> Vec<&str> {
     list.split(',').map(|n| n.trim_matches('"')).collect()
 }
 
+/// The functions that the results of a report name as not checked for the secrets another
+/// may give them: the lists of the JSON entries, and those of the notes and of the lines of
+/// further violations (which have the first eight, and how many more).
+fn named(r: &Run) -> Vec<String> {
+    let mut all = Vec::new();
+    for (_, rest) in r
+        .json
+        .match_indices("\"callees_not_checked\":[")
+        .map(|m| r.json.split_at(m.0 + m.1.len()))
+    {
+        let list = rest.split(']').next().unwrap();
+        all.extend(list.split(',').map(|n| n.trim_matches('"').to_string()));
+    }
+    let said = "for the secrets it may give them: ";
+    for (_, rest) in r.json.match_indices(said).map(|m| r.json.split_at(m.0 + m.1.len())) {
+        let list = rest.split('"').next().unwrap();
+        all.extend(list.split(", ").filter(|n| !n.ends_with(" more")).map(str::to_string));
+    }
+    all
+}
+
 /// What a run whose checks of callees were cut (`cut`, at `at`) may say, `plain` being the
 /// run that nothing cut.  No result is better for the cut: the line of each function is
 /// the one it has in `plain`, or it claims less.  So
@@ -1919,7 +1973,9 @@ fn checked_for(entry: &str) -> Vec<&str> {
 /// * any other line says that constant time was not checked, or not established, with a
 ///   claim that is `inconclusive`, or is the line of a function with no claim at all (one
 ///   that no check gave secrets to: verified as a function, which says nothing of its
-///   timing).
+///   timing);
+/// * and a function of that last kind that `plain` did check for secrets is named: by the
+///   result of a function that may give it some, as not checked for them.
 ///
 /// Returns the functions that `cut` says are not constant time.
 fn claims_what_the_whole_run_does(cut: &Run, plain: &Run, at: &str) -> Vec<String> {
@@ -1956,6 +2012,8 @@ fn claims_what_the_whole_run_does(cut: &Run, plain: &Run, at: &str) -> Vec<Strin
                 "{at}: {name}:\n{}",
                 cut.out
             );
+        } else if plain.entry(&name).contains("\"constant_time\":") {
+            assert!(named(cut).contains(&name), "{at}: {name}:\n{}", cut.out);
         }
     }
     violations
@@ -2158,7 +2216,9 @@ fn a_violation_that_was_established_stands_wherever_the_rounds_are_cut() {
 /// was not checked for what its callers give it, and `top`, whose own check was made, that
 /// its constant time is not established, naming `mid`.
 ///
-/// The property of `cut_after_each_round`, at every cut: no result is better for it.
+/// The property of `cut_after_each_round`, at every cut: no result is better for it, and
+/// every function that the whole run checks for secrets is checked, or says that it was
+/// not, or is named as not checked by a function that may give it some.
 #[test]
 fn a_check_that_was_not_made_leaves_no_claim_on_what_it_may_call() {
     let one = ["--time-limit", "600"];
@@ -2224,5 +2284,104 @@ fn a_check_that_was_not_made_leaves_no_claim_on_what_it_may_call() {
         "{}",
         cut.out
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A function whose check was not made names the functions that were not checked for the
+/// secrets it may give them, since their own lines do not: they read `PROVED`, which says
+/// nothing of constant time.  Those it calls, and those that these call, through every
+/// function whose own result says nothing of it: a helper two calls below read `PROVED`
+/// with nothing naming it (in the corpus of `rounds`, `r_leaf` and `c_leaf` where no round
+/// was made).  Not through a function that names its callees itself.  The nearest first,
+/// then by name; the line has the first eight and how many more there are, and the JSON
+/// entry has them all.
+///
+/// In the corpus of `wide` all of them are violations in the run that nothing cuts, the
+/// one in the last of ten helpers: at every cut each is checked, or says that it was not,
+/// or is named (`cut_after_each_round`).
+#[test]
+fn a_function_that_was_not_checked_names_all_that_it_may_give_secrets() {
+    let one = ["--time-limit", "600"];
+    let two = ["--time-limit", "600", "--timeout", "3600"];
+    let not_checked = "constant time not checked: no time left under --timeout for the check with the secrets its \
+                       callers give it; not checked either, for the secrets it may give them: ";
+    let list = |r: &Run, name: &str| -> String {
+        let (_, rest) = (r.entry(name).split_once("\"callees_not_checked\":[")).unwrap_or_else(|| panic!("{}", r.out));
+        rest.split(']').next().unwrap().replace('"', "")
+    };
+
+    let Some((d, image, source)) = rounds("named-rounds") else {
+        return;
+    };
+    let cut = run(&image, &source, &one, &[("CVERIF_CT_CUT_AFTER", "0")]);
+    for (top, helper, below) in [
+        ("leak_deep", "r_top", "r_mid, r_leaf"),
+        ("ct_deep", "c_top", "c_mid, c_leaf"),
+    ] {
+        // (The helper says that it was not checked, and names the two below it.)
+        assert!(
+            cut.line(helper).ends_with(&format!("{not_checked}{below}")),
+            "{}",
+            cut.out
+        );
+        assert_eq!(list(&cut, helper), below.replace(", ", ","));
+        // (The marked function names the helper, which names the rest.)
+        assert!(
+            cut.line(top).ends_with(&format!("{not_checked}{helper}")),
+            "{}",
+            cut.out
+        );
+        assert_eq!(list(&cut, top), helper);
+        for name in below.split(", ") {
+            let line = cut.line(name);
+            assert!(
+                line.starts_with("PROVED") && !line.contains("constant time"),
+                "{}",
+                cut.out
+            );
+            assert!(!cut.entry(name).contains("\"constant_time\""), "{}", cut.entry(name));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+
+    let Some((d, image, source)) = wide("named-wide") else {
+        return;
+    };
+    let plain = run(&image, &source, &one, &[]);
+    for name in ["w9", "w_far", "w_near", "wide"] {
+        assert!(plain.line(name).starts_with("CT-VIOLATION"), "{}", plain.out);
+    }
+    let violations = cut_after_each_round(&image, &source, &one, &two, "wide");
+    // (Found in the third round, and the three functions above it are settled by the sixth.)
+    assert_eq!(violations.len(), 7, "{violations:?}");
+    assert!(violations[..6].iter().all(|found| found.is_empty()), "{violations:?}");
+    assert_eq!(violations[6], ["w9", "w_far", "w_near", "wide"], "{violations:?}");
+    // No round: the helper the marked function gives its secret to was not checked, and
+    // names the one it calls and the ten below that one.
+    let cut = run(&image, &source, &one, &[("CVERIF_CT_CUT_AFTER", "0")]);
+    assert!(
+        cut.line("w_near")
+            .ends_with(&format!("{not_checked}w_far, w0, w1, w2, w3, w4, w5, w6, 3 more")),
+        "{}",
+        cut.out
+    );
+    assert_eq!(list(&cut, "w_near"), "w_far,w0,w1,w2,w3,w4,w5,w6,w7,w8,w9");
+    // One round: that helper was checked, and the next one names its ten.
+    let cut = run(&image, &source, &one, &[("CVERIF_CT_CUT_AFTER", "1")]);
+    assert!(
+        cut.line("w_far")
+            .ends_with(&format!("{not_checked}w0, w1, w2, w3, w4, w5, w6, w7, 2 more")),
+        "{}",
+        cut.out
+    );
+    assert_eq!(list(&cut, "w_far"), "w0,w1,w2,w3,w4,w5,w6,w7,w8,w9");
+    for i in 0..10 {
+        let line = cut.line(&format!("w{i}"));
+        assert!(
+            line.starts_with("PROVED") && !line.contains("constant time"),
+            "{}",
+            cut.out
+        );
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

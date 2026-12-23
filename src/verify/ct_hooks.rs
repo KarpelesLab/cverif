@@ -2077,44 +2077,74 @@ const CT_AGAIN: &str = "further violations not checked: no time left under --tim
 
 /// A function whose constant-time check did not run gave no callee anything: the functions
 /// it calls were not checked for the secrets it gives them.  Nothing on their lines says
-/// so: they are `PROVED`, or constant time for the callers whose checks did run, and the
-/// findings a complete run has in them are missing without a word (issue #237: a marked
-/// function cut short before any path, and with it the four callees whose violations were
-/// known).  So the function's own result names them (`ct::Outcome::not_reached`, and its
-/// note): the functions with code in the image that it calls, through those that have none
-/// of their own, but for those an earlier check of it did give secrets to, whose results
-/// say so (`checked_for`).  (From the calls of the source: what the function gives them,
-/// if anything, only its check could tell.)
+/// so: they are `PROVED`, and the findings a complete run has in them are missing without
+/// a word (issue #237: a marked function cut short before any path, and with it the four
+/// callees whose violations were known).  So the function's own result names them
+/// (`ct::Outcome::not_reached`, and its note).  So does the result of every function whose
+/// check a run with the time makes again, or further (`Outcome::open`): what the check that
+/// was made gave them is not all that one gives them.
+///
+/// Named are the functions with code in the image that the function may call (the calls of
+/// the source: what it gives them, if anything, only its check could tell), directly or
+/// through functions that have no code of their own, and through those whose own results
+/// say nothing of constant time: a helper two calls down read `PROVED` like one that no
+/// marked function reaches, and nothing named it.  Not through a function whose result
+/// names its callees itself; and not those an earlier check of the function did give
+/// secrets to, whose results say so (`checked_for`).  The nearest first, then by name: the
+/// note has the first `LISTED` of them and how many more there are.
+///
+/// Where the result is a violation, the names are on its line of further violations
+/// (`cut_short`); and `not_reached` is of a function that was not checked only, as the
+/// summary of the report counts it.
 pub(super) fn ct_callees_not_reached(prog: &Program, env: &CEnv, outs: &mut [FuncOutcome], fids: &[u32]) {
     fn base(n: &str) -> &str {
         n.split_once(" @ 0x").map_or(n, |s| s.0)
     }
-    let has_code = |g: u32| env.func_addr[g as usize].is_some() || env.copies.values().any(|&c| c == g);
+    let unchecked = |c: &Outcome| c.claim == "inconclusive" && c.note.starts_with(CT_NOT_CHECKED);
+    let names = |o: &FuncOutcome| (o.report.constant_time.as_ref()).is_some_and(|c| unchecked(c) || c.open);
+    let naming: HashSet<String> = (outs.iter().filter(|o| names(o)))
+        .map(|o| base(&o.report.name).to_string())
+        .collect();
+    if naming.is_empty() {
+        return;
+    }
+    let copies: HashSet<u32> = env.copies.values().copied().collect();
+    let has_code = |g: u32| env.func_addr[g as usize].is_some() || copies.contains(&g);
+    let mut callees: HashMap<u32, BTreeSet<u32>> = HashMap::new();
     for i in 0..outs.len() {
-        let r = &outs[i].report;
-        let unchecked = |c: &Outcome| c.claim == "inconclusive" && c.note.starts_with(CT_NOT_CHECKED);
-        if !r.constant_time.as_ref().is_some_and(unchecked) {
+        if !names(&outs[i]) {
             continue;
         }
-        let me = base(&r.name);
-        let (mut seen, mut stack) = (HashSet::from([fids[i]]), vec![fids[i]]);
-        let mut called = BTreeSet::new();
-        while let Some(f) = stack.pop() {
-            for g in super::direct_callees(prog, f) {
-                if !seen.insert(g) {
-                    continue;
-                }
-                if has_code(g) {
-                    called.insert(prog.funcs[g as usize].name.to_string());
-                } else if prog.funcs[g as usize].body.is_some() {
-                    stack.push(g);
+        let me = base(&outs[i].report.name);
+        // (Whose results say that they were, or were to be, checked for this function.)
+        let asked: HashSet<&str> = (outs.iter())
+            .filter(|o| (o.report.constant_time.as_ref()).is_some_and(|c| c.checked_for.iter().any(|n| n == me)))
+            .map(|o| base(&o.report.name))
+            .collect();
+        let (mut seen, mut level) = (HashSet::from([fids[i]]), vec![fids[i]]);
+        let mut called: Vec<String> = Vec::new();
+        while !level.is_empty() {
+            let (mut found, mut next) = (BTreeSet::new(), Vec::new());
+            for f in level {
+                let direct = callees.entry(f).or_insert_with(|| super::direct_callees(prog, f));
+                for &g in direct.iter().filter(|&&g| seen.insert(g)) {
+                    let name = &*prog.funcs[g as usize].name;
+                    if !has_code(g) {
+                        if prog.funcs[g as usize].body.is_some() {
+                            next.push(g);
+                        }
+                        continue;
+                    }
+                    if !asked.contains(name) && !called.iter().any(|n| n == name) {
+                        found.insert(name.to_string());
+                    }
+                    if !naming.contains(name) {
+                        next.push(g);
+                    }
                 }
             }
-        }
-        for o in outs.iter() {
-            if (o.report.constant_time.as_ref()).is_some_and(|c| c.checked_for.iter().any(|n| n == me)) {
-                called.remove(base(&o.report.name));
-            }
+            called.extend(found);
+            level = next;
         }
         if called.is_empty() {
             continue;
@@ -2124,19 +2154,33 @@ pub(super) fn ct_callees_not_reached(prog: &Program, env: &CEnv, outs: &mut [Fun
         let more = called.len().saturating_sub(LISTED);
         let more = (more > 0).then(|| format!("{more} more"));
         list.extend(more.as_deref());
+        let r = &mut outs[i].report;
+        let c = r.constant_time.as_mut().expect("checked above");
+        let either = if unchecked(c) || matches!(r.status, Status::CtViolation(_)) {
+            " either"
+        } else {
+            ""
+        };
         let said = format!(
-            "; not checked either, for the secrets it may give them: {}",
+            "; not checked{either}, for the secrets it may give them: {}",
             list.join(", ")
         );
-        let r = &mut outs[i].report;
-        if let Status::Inconclusive(why) = &mut r.status
-            && why.starts_with(CT_NOT_CHECKED)
-        {
-            why.push_str(&said);
+        match &mut r.status {
+            Status::CtViolation(_) => {
+                if let Some(why) = &mut c.cut_short {
+                    why.push_str(&said);
+                }
+                continue;
+            }
+            Status::Inconclusive(why) if why.starts_with(CT_NOT_CHECKED) || why.starts_with(&c.note) => {
+                why.push_str(&said)
+            }
+            _ => {}
         }
-        let c = r.constant_time.as_mut().expect("checked above");
+        if unchecked(c) {
+            c.not_reached = called;
+        }
         c.note.push_str(&said);
-        c.not_reached = called.into_iter().collect();
     }
 }
 
