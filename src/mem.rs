@@ -509,6 +509,9 @@ pub fn fail_one_allocation_of(bytes: usize) {
 static TEST_TERMS: AtomicUsize = AtomicUsize::new(0);
 static TEST_EVERY: AtomicUsize = AtomicUsize::new(0);
 static TEST_ASKED: AtomicBool = AtomicBool::new(false);
+/// How long the turn in which a function is given up there lasts first (milliseconds), see
+/// [`give_up_after`].
+static TEST_TURN_MS: AtomicU64 = AtomicU64::new(0);
 
 /// [`answer`] under [`give_up_at_term`].
 #[cold]
@@ -529,6 +532,8 @@ fn answer_test() {
     if TEST_ASKED.load(Relaxed) {
         JOB.with(|j| j.set(j.get() | JOB_ASKED));
     }
+    // (The function had worked for that long: `give_up_after`.)
+    std::thread::sleep(std::time::Duration::from_millis(TEST_TURN_MS.load(Relaxed)));
     std::panic::panic_any(Exhausted);
 }
 
@@ -544,6 +549,15 @@ pub fn give_up_at_term(term: usize, every: usize, asked: bool) {
     TEST_ASKED.store(asked, Relaxed);
     TEST_TERMS.store(term, Relaxed);
     PRESSED.store(term != 0, Relaxed);
+}
+
+/// For tests (the fourth field of `CVERIF_TEST_GIVE_UP`): a function that
+/// [`give_up_at_term`] gives up first goes on for `ms` milliseconds, as one that memory
+/// gives up after it has worked for that long.  The time is the function's own work, not a
+/// wait: a second turn has it back (`verify::guarded`).
+#[doc(hidden)]
+pub fn give_up_after(ms: u64) {
+    TEST_TURN_MS.store(ms, Relaxed);
 }
 
 /// For tests: the terms left before [`give_up_at_term`] gives a function up (0: none is

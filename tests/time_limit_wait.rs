@@ -27,15 +27,18 @@
 //!   the share, and no line reads as if the check had been made;
 //! * a marked function that never ran names the functions it calls: they were not checked
 //!   for the secrets it gives them;
+//! * a function given up for memory and verified once more (its second turn) has the time
+//!   of the turn it was given up in back, and no more;
 //! * a constant-time check given up for memory is not taken for a slow one: checked again,
 //!   it has the limit it had, and a result that says `time limit` is one the clock decided.
 //!
 //! The waits are made by the executable's `CVERIF_TEST_ADMIT_WAIT` (the function waits as
 //! it does for memory, for a time that is given) and the shares by `CVERIF_TEST_SHARE_MS`
 //! (a function's first one) and `CVERIF_CT_SHARE_MS` (those of the constant-time checks).
-//! `CVERIF_CT_GIVE_UP` gives a constant-time check that is named up as memory that runs out
-//! does.  So no result depends on how fast the machine is: a wait is longer than the limit
-//! by construction, and the work it is compared with takes milliseconds, or the limit many
+//! `CVERIF_TEST_GIVE_UP` gives a function up as memory that runs out does, after a time
+//! that is given, and `CVERIF_CT_GIVE_UP` a constant-time check that is named.  So no
+//! result depends on how fast the machine is: a wait is longer than the limit by
+//! construction, and the work it is compared with takes milliseconds, or the limit many
 //! times over.  The clock itself is tested in `src/timing.rs`.
 //!
 //! The tests skip themselves when the cross compiler is not installed.
@@ -165,9 +168,10 @@ impl Run {
 }
 
 /// The names of the test hooks of the executable that these tests use.
-const HOOKS: [&str; 5] = [
+const HOOKS: [&str; 6] = [
     "CVERIF_TEST_ADMIT_WAIT",
     "CVERIF_TEST_SHARE_MS",
+    "CVERIF_TEST_GIVE_UP",
     "CVERIF_CT_SHARE_MS",
     "CVERIF_CT_CUT_AFTER",
     "CVERIF_CT_GIVE_UP",
@@ -694,6 +698,143 @@ fn a_check_given_up_for_memory_every_time_says_out_of_memory() {
         r.out.contains("0 violations, 4 not established (1 not checked)"),
         "{}",
         r.out
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The names of the functions a progress log says were started, in that order.
+fn started(log: &str) -> Vec<&str> {
+    let key = "{\"event\":\"start\",\"name\":\"";
+    (log.lines())
+        .filter_map(|l| l.strip_prefix(key))
+        .map(|l| l.split('"').next().unwrap())
+        .collect()
+}
+
+/// A function given up for memory under a limit on the run's memory is verified once more,
+/// from the start, when the functions given up before it are done (its second turn), and
+/// has its time limit from the start as well: the turn it was given up in was the run's
+/// doing.  Here that turn lasts longer than the whole limit (2.5 s, as the hook has it, for
+/// a limit of 2 s) and the second takes milliseconds: the report is that of a run where
+/// nothing is given up.  The same for a function that a limit of its own ends: its result
+/// names that limit, not the clock.  Without a second turn the function is `out of memory`,
+/// and with one a source that differs is still a mismatch.
+/// (One thread, so that the function given up, which is the one that builds the first
+/// term, is the first one verified; and a limit on the memory, without which no function
+/// has a second turn.)
+#[test]
+fn a_second_turn_has_the_time_of_the_turn_given_up_back() {
+    let d = dir("turn");
+    let source = d.join("quick.c");
+    std::fs::write(&source, QUICK).unwrap();
+    let Some(image) = link(&source, "-O1", "quick") else {
+        return;
+    };
+    let args = ["-j", "1", "--memory-limit", "64G", "--time-limit", "2"];
+    let long_turn = [("CVERIF_TEST_GIVE_UP", "1,0,turn,2500")];
+    let plain = run(&image, &source, &args, &[]);
+    for name in ["quick", "other"] {
+        assert!(plain.line(name).starts_with("PROVED"), "{}", plain.out);
+    }
+    assert_eq!(plain.given_up(), 0, "{}", plain.err);
+    let turned = run(&image, &source, &args, &long_turn);
+    assert_eq!(turned.given_up(), 1, "{}", turned.err);
+    assert!(
+        turned.took >= Duration::from_millis(2500),
+        "the turn given up did last: {:?}",
+        turned.took
+    );
+    assert_eq!(turned.said(), plain.said(), "{}\n{}", turned.out, turned.err);
+    // Given up as a failed allocation gives a function up, there is no second turn.
+    let once = run(&image, &source, &args, &[("CVERIF_TEST_GIVE_UP", "1")]);
+    assert_eq!(once.given_up(), 1, "{}", once.err);
+    assert_eq!(once.out.matches("out of memory: ").count(), 1, "{}", once.out);
+    assert_eq!(once.out.lines().filter(|l| l.starts_with("PROVED")).count(), 1);
+    let other = d.join("differs.c");
+    std::fs::write(&other, QUICK.replace("(a & 3)", "(a & 5)")).unwrap();
+    let differs = run(&image, &other, &args, &[("CVERIF_TEST_GIVE_UP", "1,0,turn,1")]);
+    assert_eq!(differs.given_up(), 1, "{}", differs.err);
+    assert!(differs.line("quick").starts_with("MISMATCH"), "{}", differs.out);
+    assert!(differs.line("other").starts_with("PROVED"), "{}", differs.out);
+
+    // A function that its work limit ends, in milliseconds.
+    let source = d.join("slow.c");
+    std::fs::write(&source, slow()).unwrap();
+    let Some(image) = link(&source, "-O1", "slow") else {
+        return;
+    };
+    let log = d.join("progress");
+    let mut limited = args.to_vec();
+    limited.extend(["--work-limit", "2000", "--progress", log.to_str().unwrap()]);
+    let plain = run(&image, &source, &limited, &[]);
+    assert!(plain.line("slow").starts_with("BOUNDED"), "{}", plain.out);
+    assert!(
+        plain.entry("slow").contains("\"detail\":\"work limit; "),
+        "{}",
+        plain.json
+    );
+    let turned = run(&image, &source, &limited, &long_turn);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(started(&text).first(), Some(&"slow"), "{text}");
+    assert_eq!(turned.given_up(), 1, "{}", turned.err);
+    assert_eq!(turned.said(), plain.said(), "{}\n{}", turned.out, turned.err);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What a second turn has back is the turn given up, not more: a function whose own work
+/// uses up its time limit in its second turn is `time limit` as any other.  It is not
+/// proved, it does not read as given up or as cut by a share, and the cache does not keep
+/// its result.  That it worked for its limit in that turn, after a first one that lasted
+/// longer than the limit, is in the time it says it took.
+#[test]
+fn a_second_turn_that_uses_up_its_own_limit_is_time_limit_and_not_kept() {
+    let d = dir("turn-own");
+    let source = d.join("slow.c");
+    std::fs::write(&source, slow()).unwrap();
+    let Some(image) = link(&source, "-O1", "slow") else {
+        return;
+    };
+    let (cache, log) = (d.join("cache"), d.join("progress"));
+    let args = [
+        "-j",
+        "1",
+        "--memory-limit",
+        "64G",
+        "--max-paths",
+        "200000",
+        "--time-limit",
+        "1",
+        "--cache",
+        cache.to_str().unwrap(),
+        "--progress",
+        log.to_str().unwrap(),
+    ];
+    let check = |r: &Run, what: &str| {
+        let (line, entry) = (r.line("slow"), r.entry("slow"));
+        assert!(line.starts_with("BOUNDED"), "{what}: {}", r.out);
+        assert!(entry.contains("\"detail\":\"time limit; "), "{what}: {entry}");
+        for no in ["not started", "a share of", "out of memory", "\"cached\":true"] {
+            assert!(!entry.contains(no), "{what}: {no}: {entry}");
+        }
+        assert!(r.line("quick").starts_with("PROVED"), "{what}: {}", r.out);
+    };
+    let turned = run(&image, &source, &args, &[("CVERIF_TEST_GIVE_UP", "1,0,turn,1500")]);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(started(&text).first(), Some(&"slow"), "{text}");
+    assert_eq!(turned.given_up(), 1, "{}", turned.err);
+    check(&turned, "second turn");
+    // (At least half of its second: a turn that had only what the first left would have
+    // had none.)
+    let took = millis(turned.entry("slow"));
+    assert!(took >= 500, "{took} ms: {}", turned.entry("slow"));
+    assert!(!turned.json.contains("\"cached\":true"), "{}", turned.json);
+    // The next run has the function to verify, and `quick` from the cache.
+    let again = run(&image, &source, &args, &[]);
+    check(&again, "again");
+    assert!(
+        again.entry("quick").contains("\"cached\":true"),
+        "{}",
+        again.entry("quick")
     );
     let _ = std::fs::remove_dir_all(&d);
 }

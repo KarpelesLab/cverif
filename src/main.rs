@@ -1926,12 +1926,15 @@ fn main() -> ExitCode {
     {
         cverif::mem::fail_one_allocation_of(bytes);
     }
-    // (For the tests of what a function given up leaves behind: `term[,every[,turn]]`.)
+    // (For the tests of what a function given up leaves behind: `term[,every[,turn[,ms]]]`;
+    // `ms`: the turn in which a function is given up lasts that long first, see
+    // `cverif::mem::give_up_after`.)
     if let Ok(v) = std::env::var("CVERIF_TEST_GIVE_UP") {
         let mut parts = v.split(',');
         let mut number = || parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
         let (term, every) = (number(), number());
         cverif::mem::give_up_at_term(term, every, parts.next() == Some("turn"));
+        cverif::mem::give_up_after(parts.next().and_then(|p| p.parse().ok()).unwrap_or(0));
     }
     // (`CVERIF_TEST_ADMIT_WAIT=name:ms`: the verification of that function waits before it
     // starts, as under a limit on memory, see `cverif::mem::hold_admission_of`.)
