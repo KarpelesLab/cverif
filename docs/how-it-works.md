@@ -1444,11 +1444,22 @@ The binary stays verified from its bytes, and nothing is taken from a name:
   leaves to the program's definition is compared with what that definition's
   code does, run on the path: `PROVED` where it does the copy, a `MISMATCH`
   where it does not;
-- a function that has the built-in's name only as another name (an alias of
-  `my_copy` called `memcpy`) is not verified against the library's function of
-  that name: a call of a length the compiler does not know that reaches it is
-  `UNSUPPORTED` (`binary calls the program's my_copy under the name memcpy,
-  where the source calls the compiler's built-in memcpy`).
+- a function that has the built-in's name only as another name (`memcpy` an
+  alias of `my_copy`, by the `alias` attribute or a symbol of the linker
+  script) is found by the address the call reaches, and is tried against the
+  library's function of the name it is reached by, exactly as a function
+  named so is: its source against that reference routine, or its code against
+  that contract. Neither name says what it does. A `my_copy` that is `memcpy`
+  makes the caller `PROVED`; one that copies a byte less leaves it
+  `INCONCLUSIVE` (`rests on the library's meaning for a function the program
+  defines`). What a function is under its own name is no answer for another:
+  a forward loop named `memcpy` is the library's `memcpy`, and with `memmove`
+  an alias of it a call of `__builtin_memmove` rests on a function that is
+  not the library's `memmove` (`the program's memcpy differs from the
+  library's memmove`). Under a weak symbol of an object file, behind which the
+  linker may still put other code, the call is not compared: `UNSUPPORTED`
+  (`binary calls the program's my_copy under the name memcpy, where the source
+  calls the compiler's built-in memcpy`).
 
 An ordinary call `memcpy(d, s, n)` keeps its meaning: in a freestanding
 program that defines `memcpy`, a call of that function, which is what its body

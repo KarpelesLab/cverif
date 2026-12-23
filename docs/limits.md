@@ -174,8 +174,9 @@ types, calling conventions, overflow assumptions and source constructs.
   be), or its code against a contract (`memcpy`, `memmove`, `memset`, `strlen`, `memchr`,
   `strchr`, `strrchr`, `strncpy`). There is neither for the others (`strncmp`, `strcat`,
   ...), whose callers are then `INCONCLUSIVE` with a right definition as with a wrong
-  one. A function reached under the built-in's name as an
-  alias of another is `UNSUPPORTED` where the call's length is not known. In a
+  one. A function reached under the built-in's name as an alias of another is tried
+  against the library's function of that name in the same way; as a weak alias in an
+  object file it is `UNSUPPORTED` where the call's length is not known. In a
   freestanding program, a built-in other than `memcpy`, `memmove` and `memset` that the
   compiler computed itself (`__builtin_strcpy(d, "text")` made stores,
   `__builtin_strcmp(a, "")` a test of one byte) is `INCONCLUSIVE` (`the binary may rely on
