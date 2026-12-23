@@ -1345,6 +1345,61 @@ against a plain implementation of the library function that cverif carries
   carries the same sentence. No difference is ever claimed for `memcpy`,
   which may do what it likes with overlapping blocks.
 
+The same holds of a call the binary makes where the source makes none: the
+compiler's own `memcpy` for the assignment of a structure reaches the
+program's definition, and the result rests on that definition being the
+library's function like a call the source wrote (`INCONCLUSIVE` with `rests
+on the library's meaning for a function the program defines` where it is not
+proved to be).
+
+### Explicit built-ins (`__builtin_memcpy` and the like)
+
+A call the source writes `__builtin_NAME` (`__builtin_memcpy`,
+`__builtin_memset`, `__builtin_memmove`, `__builtin_memcmp`,
+`__builtin_strlen`, `__builtin_strcpy`, `__builtin_memchr`, ..., and the
+fortified `__builtin___memcpy_chk` and the like) is a call of the compiler's
+built-in: the C library's function of that name, with its contract
+(`__builtin_memcpy` is C11 7.24.2.1's `memcpy`, undefined where the objects
+overlap), in a hosted program and in a freestanding one. It is never a call of
+the function the program defines under the plain name. A `memcpy` of the
+program's own that is a forward byte loop does not make `__builtin_memcpy` a
+forward byte loop (which stores something else than the compiler's expansion
+where the destination lies one byte after the source), and one that copies a
+byte less does not make it a short copy.
+
+The binary stays verified from its bytes, and nothing is taken from a name:
+
+- where the compiler expands the built-in (a short copy of a known length),
+  the expansion is compared with the contract, with or without a function of
+  that name in the program;
+- where it calls the symbol of the plain name and the code there has no
+  source, that code is verified against the contract of its name like any
+  [library routine](#library-routines-without-source), and the result rests on
+  it;
+- where the code there is the program's own definition, the result rests on
+  that definition being the library's function, settled as for [the program's
+  own `memcpy`](#a-programs-own-memcpy-memmove-memset-and-strlen) (its source
+  against the reference routine, or its code against the [contract](#memory-routines-proved-against-their-contracts)),
+  in a hosted program and in a freestanding one. A definition that is proved
+  to be (a forward loop, a backward one) is; one that is not (a byte short, a
+  `memmove` that is a forward loop) leaves the caller `INCONCLUSIVE` (`rests on
+  the library's meaning for a function the program defines`, with how it
+  differs where that is known), and so does a definition of a function cverif
+  has no contract for (`memcmp`, `strcmp`, `strcpy`), right or wrong;
+- a copy, move or fill of a known length that a freestanding program's binary
+  leaves to the program's definition is compared with what that definition's
+  code does, run on the path: `PROVED` where it does the copy, a `MISMATCH`
+  where it does not;
+- a function that has the built-in's name only as another name (an alias of
+  `my_copy` called `memcpy`) is not verified against the library's function of
+  that name: a call of a length the compiler does not know that reaches it is
+  `UNSUPPORTED` (`binary calls the program's my_copy under the name memcpy,
+  where the source calls the compiler's built-in memcpy`).
+
+An ordinary call `memcpy(d, s, n)` keeps its meaning: in a freestanding
+program that defines `memcpy`, a call of that function, which is what its body
+does, on overlapping blocks too.
+
 ## Volatile bit-fields
 
 Volatile bit-fields are accessed as the AAPCS requires ("Volatile bit-fields –

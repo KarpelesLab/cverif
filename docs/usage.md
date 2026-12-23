@@ -174,7 +174,10 @@ the image's recorded options, followed by `--options`, then the hosted default.
 For example, `--options "-Os -ffreestanding"` lets a program supply its own
 `memset` when the image records no options. The last hosted-mode switch wins.
 `-fno-builtin` in the build options disables library assumptions without changing
-`__STDC_HOSTED__`.
+`__STDC_HOSTED__`. None of these changes what a call written `__builtin_memcpy` (or
+another `__builtin_NAME`) is: the library's function, not the program's own function
+of that name (see [Explicit
+built-ins](how-it-works.md#explicit-built-ins-__builtin_memcpy-and-the-like)).
 
 One decision is made per unit and never by default: whether `printf`, `fprintf`,
 `fputs` and `puts` are the compiler's built-ins, which lets it call `puts` or

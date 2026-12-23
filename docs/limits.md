@@ -121,6 +121,20 @@ types, calling conventions, overflow assumptions and source constructs.
   stepping its pointer down, or one whose test reads memory the loop stores to, still
   differs from the call. Where the binary keeps one such loop and makes a call of another
   in the same function, the function is not proved.
+- **Explicit built-ins** (`__builtin_memcpy` and the like, see
+  [how-it-works.md](how-it-works.md#explicit-built-ins-__builtin_memcpy-and-the-like))
+  are the library's functions, never the program's functions of those names. Where the
+  binary calls the program's own definition for one, the result is a proof only with a
+  definition proved to be the library's function: there is a contract for `memcpy`,
+  `memmove`, `memset`, `strlen`, `memchr`, `strchr`, `strrchr` and `strncpy`, and none for
+  `memcmp`, `strcmp`, `strcpy` and the others, whose callers are then `INCONCLUSIVE` with a
+  right definition as with a wrong one. A function reached under the built-in's name as an
+  alias of another is `UNSUPPORTED` where the call's length is not known. In a
+  freestanding program, a built-in other than `memcpy`, `memmove` and `memset` that the
+  compiler computed itself (`__builtin_strcpy(d, "text")` made stores,
+  `__builtin_strcmp(a, "")` a test of one byte) is `INCONCLUSIVE` (`the binary may rely on
+  what the C library promises of strcpy, which a freestanding program's call is not
+  given`), with or without a function of that name in the program.
 - A function proved with its calls compared as calls (the default) is right
   provided its callees behave as their source says; see
   [micropython.md](micropython.md#what-the-numbers-say). Termination is not proved, for loops or for recursion.
