@@ -870,7 +870,8 @@ member is not bounded, as compilers allow it to be used as a flexible one.
 Of a string the function builds itself the compiler knows more, from the
 stores before the call: GCC returns 2 for `p[0] = 'f'; p[1] = '0' + v % 10;
 p[2] = 0; return strlen(p);` and makes no call, and answers `strlen(p) < 2`
-after two stores of bytes that are not null. The definition says as much (the
+after two stores of bytes that are not null (where it needs the length as
+well, it keeps the call and drops the test). The definition says as much (the
 length is the number of characters before the first null one), and the
 source's call keeps it with its result: greater than `i` exactly when the
 first `i + 1` bytes are not null, for each byte that follows bytes the path
@@ -882,7 +883,10 @@ returned where a byte may be null or is stored on one path only, or where no
 terminator is stored, is a `MISMATCH`. Like the others they are those of the
 library's function: in a freestanding program `strlen` is a function like
 another, and code that returns a length where the source calls one whose
-source is not given is not proved.
+source is not given is not proved. Code that keeps the call and leaves out a
+test of its result rests on the routine it calls: it is proved where that
+routine's code is in the input and is proved to be `strlen`
+([Library routines without source](#library-routines-without-source)).
 
 The searches `strchr`, `strrchr` and `memchr` return a null pointer or a
 pointer to the character they found, in what they searched. The source's call

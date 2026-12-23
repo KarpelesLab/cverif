@@ -125,3 +125,17 @@ size_t offm(char *out, uint32_t v) {
   out[1] = (char)v;
   return strlen(out);
 }
+
+/* The length used with the bound the stores give: the test cannot fail, and GCC drops it
+   and keeps the call. */
+int bound(char *out, uint32_t v) {
+  out[0] = 'f';
+  out[1] = (char)('0' + (v & 7));
+  size_t n = strlen(out);
+#if SRC == 3
+  if (n < 3) return -1;
+#else
+  if (n < 2) return -1;
+#endif
+  return (int)n;
+}

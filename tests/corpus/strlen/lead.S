@@ -2,7 +2,8 @@
 @ -mcpu=cortex-m4 -O2, kept here so that the tests do not depend on the installed compiler
 @ folding these calls (issue #238).  Where the stores before `strlen(out)` give bytes that
 @ are not null and the terminator after them, the code returns the length and makes no call;
-@ `maybe`, `cond`, `open`, `off1`, `off2` and `offm` keep the call.
+@ `maybe`, `cond`, `open`, `off1`, `off2` and `offm` keep the call, and so does `bound`,
+@ without the test of its result that the bytes stored decide.
 @
 @ BAD makes it the code of another program:
 @   1  every length returned is one too many; `maybe`, `cond` and `open` return 2 without a
@@ -335,3 +336,16 @@ offm:
 	b	strlen
 #endif
 	.size	offm, .-offm
+
+	.p2align 2
+	.global	bound
+	.thumb_func
+	.type	bound, %function
+bound:
+	and	r1, r1, #7
+	movs	r3, #102
+	adds	r1, r1, #48
+	strb	r3, [r0]
+	strb	r1, [r0, #1]
+	b	strlen
+	.size	bound, .-bound

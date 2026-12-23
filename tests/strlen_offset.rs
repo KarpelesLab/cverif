@@ -36,6 +36,9 @@ const CLANG_M3: &[&str] = &["--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mt
 const FOLDED: &[&str] = &["tag", "one", "three", "cut", "copied", "bytes", "constant"];
 /// Those whose code calls `strlen`: the stores before the call do not give the length.
 const CALLING: &[&str] = &["maybe", "cond", "open", "off1", "off2", "offm"];
+/// The one whose code calls `strlen` and leaves out a test of the result that the bytes
+/// stored decide: it is the source's only where the routine called is `strlen`.
+const BOUND: &str = "bound";
 
 fn corpus(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -275,7 +278,7 @@ fn folded_length_is_the_sources() {
         let on: Vec<&str> = func(&r, name).modulo.iter().map(|m| m.0.as_str()).collect();
         assert!(!on.contains(&"strlen"), "{name}\n{}", describe(&r));
     }
-    for name in CALLING {
+    for name in CALLING.iter().chain(&[BOUND]) {
         let f = func(&r, name);
         assert!(
             f.modulo.iter().any(|m| m.0 == "strlen" && m.1 == "PROVED"),
@@ -318,9 +321,9 @@ fn length_one_off_is_rejected() {
     }
 }
 
-/// The folded code is not the code of a source that gives another length: one that
-/// compares the length with 3 where two bytes are known, and one that moves the terminator
-/// back to the third byte and not the second.
+/// The code is not the code of a source that gives another length: one that compares the
+/// length with 3 where two bytes are known (the comparison computed, or left out after the
+/// call), and one that moves the terminator back to the third byte and not the second.
 #[test]
 fn source_of_another_length_is_rejected() {
     if !have_gnu() {
@@ -329,7 +332,7 @@ fn source_of_another_length_is_rejected() {
     let dir = Scratch::new("source");
     let obj = fixture(&dir, "lead.o", &[]);
     let image = linked(&dir, GCC, GCC_M4, &obj);
-    for (src, wrong) in [("1", "below"), ("2", "cut")] {
+    for (src, wrong) in [("1", "below"), ("2", "cut"), ("3", BOUND)] {
         let defines = [("SRC", src)];
         let given = Given {
             defines: &defines,
@@ -338,7 +341,7 @@ fn source_of_another_length_is_rejected() {
         let r = check(&image, &[corpus("lead.c")], &given);
         let what = format!("SRC={src}");
         mismatch(&r, &[wrong], &what);
-        let rest: Vec<&str> = (FOLDED.iter().chain(CALLING).chain(&["below"]))
+        let rest: Vec<&str> = (FOLDED.iter().chain(CALLING).chain(&["below", BOUND]))
             .copied()
             .filter(|n| *n != wrong)
             .collect();
@@ -391,7 +394,7 @@ fn wrong_routine_lends_no_meaning() {
     assert!(routine.library.is_some(), "{}", describe(&r));
     assert!(matches!(routine.status, Status::Mismatch(_)), "{}", describe(&r));
     not_proved(&r, CALLING, "wrong routine");
-    for name in CALLING {
+    for name in CALLING.iter().chain(&[BOUND]) {
         let f = func(&r, name);
         assert!(
             matches!(&f.status, Status::Inconclusive(m) if m.contains("strlen")),
@@ -406,6 +409,7 @@ fn wrong_routine_lends_no_meaning() {
     assert_eq!(func(&r, "strlen").status, Status::Proved, "{}", describe(&r));
     proved(&r, CALLING, "right routine");
     proved(&r, FOLDED, "right routine");
+    proved(&r, &[BOUND], "right routine");
 }
 
 /// In a freestanding program `strlen` is a function like another: the code that returns a
@@ -425,13 +429,13 @@ fn freestanding_gives_no_length() {
     };
     let r = check(&image, &[corpus("lead.c")], &given);
     not_proved(&r, FOLDED, "freestanding");
-    not_proved(&r, &["below"], "freestanding");
+    not_proved(&r, &["below", BOUND], "freestanding");
     proved(&r, CALLING, "freestanding");
     // The same where the image says so itself: the one unit that records its options (the
     // library linked in) was built with `-ffreestanding`.
     let r = check_lead(&with_mini(&dir, &obj, &[]));
     not_proved(&r, FOLDED, "recorded freestanding");
-    not_proved(&r, &["below"], "recorded freestanding");
+    not_proved(&r, &["below", BOUND], "recorded freestanding");
     proved(&r, CALLING, "recorded freestanding");
     // And a wrong length is no more proved there than the right one.
     let obj = fixture(&dir, "bad1.o", &["-DBAD=1"]);
@@ -459,7 +463,7 @@ fn program_strlen_decides() {
     let right = with_mini(&dir, &obj, &["-g0"]);
     let r = check(&right, &srcs, &Given::default());
     proved(&r, &users, "hosted, right");
-    proved(&r, &["below", "strlen"], "hosted, right");
+    proved(&r, &["below", BOUND, "strlen"], "hosted, right");
 
     // Hosted, a `strlen` that counts the terminator, in the source and in the binary: the
     // function is compiled as written, and no caller is proved on the library's meaning.
@@ -472,7 +476,7 @@ fn program_strlen_decides() {
     let r = check(&wrong, &srcs, &given);
     proved(&r, &["strlen"], "hosted, wrong");
     not_proved(&r, &users, "hosted, wrong");
-    not_proved(&r, &["below"], "hosted, wrong");
+    not_proved(&r, &["below", BOUND], "hosted, wrong");
 
     // Freestanding, the same wrong `strlen`: the source's calls are of that function, and
     // the code that returns the library's length differs from it.
@@ -502,7 +506,9 @@ fn program_strlen_decides() {
 }
 
 /// An object file that is not linked: the code that computes the length itself is proved
-/// (it calls nothing whose code is missing), and nothing in it is a difference.
+/// (it calls nothing whose code is missing), and nothing in it is a difference.  The code
+/// that leaves out a test of what the routine it calls returns is not proved: the routine
+/// is not in the input.
 #[test]
 fn unlinked_object() {
     if !have_gnu() {
@@ -518,4 +524,9 @@ fn unlinked_object() {
         "unlinked",
     );
     proved(&r, CALLING, "unlinked");
+    assert!(
+        matches!(&func(&r, BOUND).status, Status::Inconclusive(m) if m.contains("strlen")),
+        "{}",
+        describe(&r)
+    );
 }
