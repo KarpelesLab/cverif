@@ -5404,6 +5404,11 @@ pub struct Outcome {
     /// A violation of any other callee is not confirmed as one of this function (see
     /// `verify::ct_hooks::ct_callees`).
     pub(crate) confirmed: Option<BTreeSet<String>>,
+    /// Set under `--timeout` where a run with the time would check this function again, or
+    /// further: its check was not made, or not to its end, or it took something of such a
+    /// check, or the function is one that such a check may call.  What it gives the
+    /// functions it calls is then not all known (see `verify::ct_hooks::ct_left_open`).
+    pub(crate) open: bool,
     /// Where the check of this function did not run (`inconclusive`, "constant time not
     /// checked"): the functions with code in the image that it calls and that no check of
     /// it gave secrets to.  They are not checked for the secrets it may give them, whatever

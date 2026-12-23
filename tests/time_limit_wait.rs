@@ -534,9 +534,13 @@ fn a_check_its_share_cut_short_says_so_where_no_time_is_left_for_another() {
         assert!(line.contains(&note), "{line}");
         assert!(!line.contains("checked for caller"), "{line}");
         assert!(entry.contains("\"claim\":\"inconclusive\""), "{entry}");
-        let rests = format!("constant time not established: it rests on {helper}: inconclusive");
+        // (Its own check was made, and took the helper's for one that would end.)
+        let rests = format!(
+            "constant time not established: no time left under --timeout to settle the checks of its callers and \
+             callees (not settled: {helper})"
+        );
         let line = cut.line(caller);
-        assert!(line.starts_with("INCONCLUSIVE") && line.contains(&rests), "{line}");
+        assert!(line.starts_with("INCONCLUSIVE") && line.ends_with(&rests), "{line}");
     }
     assert!(!cut.out.contains("CT-VIOLATION"), "{}", cut.out);
     assert!(
@@ -1508,9 +1512,13 @@ fn a_check_the_clock_cut_in_the_first_part_keeps_its_result_where_it_is_not_made
              {caller}]"
         );
         assert!(line.contains(&note) && !line.contains("checked for caller"), "{line}");
-        let rests = format!("constant time not established: it rests on {helper}: inconclusive");
+        // (Its own check was made, and took the helper's for one that would end.)
+        let rests = format!(
+            "constant time not established: no time left under --timeout to settle the checks of its callers and \
+             callees (not settled: {helper})"
+        );
         let line = cut.line(caller);
-        assert!(line.starts_with("INCONCLUSIVE") && line.contains(&rests), "{line}");
+        assert!(line.starts_with("INCONCLUSIVE") && line.ends_with(&rests), "{line}");
     }
     assert!(!cut.out.contains("CT-VIOLATION"), "{}", cut.out);
     let same = run(&image, &source, &args, &hooks("1,1"));
@@ -1768,6 +1776,68 @@ fn the_checks_of_the_copies_of_a_function_are_made_after_the_other_functions_too
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A helper that two marked functions give a secret to, one of them through three other
+/// helpers: `top` gives `mid` its secret as the first argument, in the first round, and the
+/// secret of `top2` only reaches the second argument of `mid` in the fourth, through `v3`,
+/// `v2` and `via`.  `mid` looks up a table with it: every function here is a violation but
+/// `app_next`, and until the fourth round `mid` is constant time for all it was checked
+/// for.
+const SHARED: &str = "#include <stdint.h>
+#include \"cverif.h\"
+
+#if defined(__clang__) || defined(__CVERIF__)
+#define NI __attribute__((noinline))
+#else
+#define NI __attribute__((noipa))
+#endif
+
+static const uint8_t tbl[16] = {7, 3, 9, 12, 0, 5, 14, 1, 8, 2, 15, 6, 11, 4, 10, 13};
+
+NI uint32_t mid(uint32_t a, uint32_t b)
+{
+    return (a ^ tbl[b & 15]) * 0x9e3779b9u + (a >> 3);
+}
+
+NI uint32_t via(uint32_t a, uint32_t b)
+{
+    return mid(a, b) + 1;
+}
+
+NI uint32_t v2(uint32_t a, uint32_t b)
+{
+    return via(a, b) + 2;
+}
+
+NI uint32_t v3(uint32_t a, uint32_t b)
+{
+    return v2(a, b) + 3;
+}
+
+CT uint32_t top(SECRET uint32_t k, uint32_t x)
+{
+    return mid(k, x);
+}
+
+CT uint32_t top2(uint32_t x, SECRET uint32_t k)
+{
+    return v3(x, k) ^ 5;
+}
+
+uint32_t app_next(uint32_t x)
+{
+    return x + 1;
+}
+";
+
+/// `SHARED` linked.
+fn shared(test: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let d = dir(test);
+    let source = d.join("shared.c");
+    std::fs::write(&source, SHARED).unwrap();
+    let image = link(&source, "-Os", "top")?;
+    Some((d, image, source))
+}
+
 /// A marked function, `leak_top`, that gives its secret to a marked function that is not
 /// constant time in its own code, `leak_mid`, which leaves the secret in memory through a
 /// helper.  That it does is known once the helper was checked (the first round) and
@@ -1942,7 +2012,8 @@ fn cut_after_each_round(image: &Path, source: &Path, one: &[&str], two: &[&str],
 /// there: in the corpus of `rounds`, `leak_gives` after no round and after one, beside the
 /// violation of `leak_own`; and in the corpus of `late`, `leak_top` after two rounds, where
 /// the runs cut after none and after one had reported it.  Its line of further violations
-/// says that it was not checked again, and names what was not checked for it.
+/// says that it was not checked again, and names what was not checked for it; so does that
+/// of the function it gives the secret to, which a run with the time checks for more.
 ///
 /// For every number of rounds the checks are cut after, in one pass and in the two parts of
 /// a run under `--timeout`, no result is better for the cut and the violations reported are
@@ -1977,7 +2048,8 @@ fn a_violation_that_was_established_stands_wherever_the_rounds_are_cut() {
             "after {n}: {}",
             cut.out
         );
-        let also = format!("{AGAIN}; not checked either, for the secrets it may give them: g_leaf");
+        // (Its check was not made again: what it then gives its callees was not checked.)
+        let also = format!("{AGAIN}; not checked either, for the secrets it may give them: g_leaf, leak_own");
         assert!(
             cut.out.lines().any(|l| l.trim_start() == also),
             "after {n}: {}",
@@ -1990,8 +2062,10 @@ fn a_violation_that_was_established_stands_wherever_the_rounds_are_cut() {
                 && !entry.contains("\"callees_not_checked\""),
             "after {n}: {entry}"
         );
+        // (Nor was the function it gives its secret to checked again, for what that gives.)
+        assert!(cut.entry("leak_own").contains(&AGAIN["also: ".len()..]), "after {n}");
         assert!(
-            cut.out.contains(" 2 violations (1 not all listed), "),
+            cut.out.contains(" 2 violations (2 not all listed), "),
             "after {n}: {}",
             cut.out
         );
@@ -2066,6 +2140,87 @@ fn a_violation_that_was_established_stands_wherever_the_rounds_are_cut() {
     let line = cut.line("leak_top");
     assert!(
         line.starts_with("INCONCLUSIVE") && line.contains("constant time not checked: no time left under --timeout"),
+        "{}",
+        cut.out
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A check that was not made leaves more than its own function open: what it would give the
+/// functions it calls is not known, so none of them is constant time for all it is given,
+/// whatever the checks that were made found, and no caller of one of them is constant time
+/// through it.  In the corpus of `shared`, `mid` is constant time for the secret of `top`,
+/// which is all it was checked for until the fourth round, and a violation for the secret
+/// that reaches it from `top2` through three helpers.  Cut after two rounds, the run read
+/// `PROVED mid [constant time, checked for caller top]` and `PROVED top [constant time]`,
+/// while the helper whose check was not made named `mid` as not checked for what it may
+/// give it; the run that nothing cuts reports both as violations.  Now `mid` says that it
+/// was not checked for what its callers give it, and `top`, whose own check was made, that
+/// its constant time is not established, naming `mid`.
+///
+/// The property of `cut_after_each_round`, at every cut: no result is better for it.
+#[test]
+fn a_check_that_was_not_made_leaves_no_claim_on_what_it_may_call() {
+    let one = ["--time-limit", "600"];
+    let two = ["--time-limit", "600", "--timeout", "3600"];
+    let Some((d, image, source)) = shared("open-shared") else {
+        return;
+    };
+    let plain = run(&image, &source, &one, &[]);
+    for name in ["mid", "via", "v2", "v3", "top", "top2"] {
+        assert!(plain.line(name).starts_with("CT-VIOLATION"), "{}", plain.out);
+    }
+    let violations = cut_after_each_round(&image, &source, &one, &two, "shared");
+    // (The secret of `top2` is found in the table lookup by the fourth round, and the
+    // callers of `mid` are settled by the sixth.)
+    assert_eq!(violations.len(), 7, "{violations:?}");
+    assert!(violations[..6].iter().all(|found| found.is_empty()), "{violations:?}");
+    assert_eq!(violations[6].len(), 6, "{violations:?}");
+    let not_checked = "constant time not checked: no time left under --timeout for the check with the secrets its \
+                       callers give it";
+    let cut = run(&image, &source, &one, &[("CVERIF_CT_CUT_AFTER", "2")]);
+    let (line, entry) = (cut.line("mid"), cut.entry("mid"));
+    assert!(
+        line.starts_with("INCONCLUSIVE") && line.ends_with(not_checked),
+        "{}",
+        cut.out
+    );
+    // (Its entry still says whom it was to be checked for, and not that it was.)
+    assert!(
+        entry.contains("\"claim\":\"inconclusive\"")
+            && entry.contains(
+                "\"note\":\"constant time not checked: no time left under --timeout, for the secrets of caller top\""
+            ),
+        "{entry}"
+    );
+    let line = cut.line("top");
+    assert!(
+        line.starts_with("INCONCLUSIVE")
+            && line.ends_with(
+                "constant time not established: no time left under --timeout to settle the checks of its callers \
+                 and callees (not settled: mid)"
+            ),
+        "{}",
+        cut.out
+    );
+    assert!(
+        cut.entry("top")
+            .contains("\"rests_on\":[{\"name\":\"mid\",\"claim\":\"inconclusive\"}]"),
+        "{}",
+        cut.entry("top")
+    );
+    // (The helper whose check was not made names the one below it, as before.)
+    let line = cut.line("via");
+    assert!(
+        line.ends_with(&format!(
+            "{not_checked}; not checked either, for the secrets it may give them: mid"
+        )),
+        "{}",
+        cut.out
+    );
+    assert!(
+        cut.out
+            .contains("0 proved, 0 bounded, 0 violations, 6 not established (5 not checked)"),
         "{}",
         cut.out
     );

@@ -1375,6 +1375,7 @@ pub(super) fn ct_unchecked(note: &str) -> Outcome {
         perturbed: false,
         cut_short: None,
         confirmed: None,
+        open: false,
         not_reached: Vec::new(),
     }
 }
@@ -1450,6 +1451,181 @@ fn ct_not_rechecked(old: &mut FuncOutcome) {
         ));
         old.cov.clear();
         old.bytes.clear();
+    }
+}
+
+/// What the deadline of the run left unchecked leaves more than itself open.  A check that
+/// was not made for want of time (`unmade`: a job of `ct_pass` with no time left, one that
+/// kept what the first part of the run had found, one that the deadline struck; and a
+/// marked function that was never started), or that its share of the time left cut short,
+/// is one that a run with the time makes, or makes to its end.  What it then gives the
+/// functions it calls is not known, nor what it leaves in memory, returns or writes.  So
+/// in a run with the time
+///
+/// * every function such a check may call, directly or through others, may be checked for
+///   more (the calls of the source: the check alone could tell which of them it gives
+///   secrets).  One that is constant time for the callers whose checks were made may be a
+///   violation there, and each of those callers with it.  Where `top` gives `mid` a secret
+///   and `top2` gives one to `mid` through three helpers, the checks cut after their second
+///   round read `PROVED mid [constant time, checked for caller top]` and `PROVED top
+///   [constant time]`, the last of the three helpers naming `mid` as not checked for what
+///   it may give it; with the time both are violations (issue #237);
+/// * every function whose check took something of such a function is checked again: that
+///   it leaves no secret behind, what it returns or writes (the lists of `Outcome`).  The
+///   rounds of `ct_pass` say so of the checks they could not make, and not of these.
+///
+/// And so for what those call, and for what took something of those.  All these are open
+/// (`Outcome::open`), and none keeps a claim that the run with the time may not have: a
+/// claim of constant time becomes that of a function that was not checked for what its
+/// callers give it (as `ct_not_rechecked` says), or, where it is only that its check took
+/// something of an open function, one that is not established, naming those functions
+/// (`CT_UNCONFIRMED`).  Not the claim of the check that was cut itself, where nothing else
+/// leaves it open: it says what it explored, and what cut it.
+///
+/// What a check gave its callees is kept, and its callees still say whom they were checked
+/// for.  So a function that gives its secret to one with a violation that stands is a
+/// violation (`ct_callees`), as in the run with the time: where the rounds were cut, by a
+/// callee that the check of its own marks gives secrets (`Outcome::confirmed`, set before).
+///
+/// A violation stands, more secrets take none back, and its line of further violations says
+/// that the function was not checked again.  With one exception, that of `own_violation`:
+/// a check that took bytes for secret for want of the words a callee writes, where that
+/// callee is open, and every function such a check gives secrets to.  A violation found
+/// there is not confirmed, unless it is the function's own (`own`), and nothing is a
+/// violation through what such a check gave.
+///
+/// Nothing here happens in a run that no deadline cut: no check is open then.
+fn ct_left_open(
+    prog: &Program,
+    outs: &mut [FuncOutcome],
+    fids: &[u32],
+    ats: &[Option<u32>],
+    unmade: &HashSet<(u32, Option<u32>)>,
+    own: impl Fn(u32, Option<u32>) -> Option<FuncOutcome>,
+) {
+    fn base(n: &str) -> &str {
+        n.split_once(" @ 0x").map_or(n, |s| s.0)
+    }
+    let of_the_run = |o: &FuncOutcome| {
+        (o.report.constant_time.as_ref()).is_some_and(|c| {
+            (c.claim == "inconclusive" && c.note.starts_with(CT_NOT_STARTED)) || super::cut_by_share(&o.report)
+        })
+    };
+    let mut open: Vec<bool> = (0..outs.len())
+        .map(|i| of_the_run(&outs[i]) || unmade.contains(&(fids[i], ats[i])))
+        .collect();
+    let mut fresh: Vec<usize> = (0..outs.len()).filter(|&i| open[i]).collect();
+    if fresh.is_empty() {
+        return;
+    }
+    // (The functions that are open, and those an open check may call.)
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut below: HashSet<u32> = HashSet::new();
+    // (The open functions that the check of `outs[i]` took something of.)
+    let took = |i: usize, names: &BTreeSet<String>| -> BTreeSet<String> {
+        let Some(c) = &outs[i].report.constant_time else {
+            return BTreeSet::new();
+        };
+        (c.assumed_clean.iter())
+            .chain(&c.assumed_public_return)
+            .chain(c.used_words.keys())
+            .chain(&c.assumed_written)
+            .chain(&c.wants_written)
+            .filter(|n| names.contains(n.as_str()))
+            .cloned()
+            .collect()
+    };
+    while !fresh.is_empty() {
+        let mut stack: Vec<u32> = Vec::new();
+        for &i in &fresh {
+            names.insert(base(&outs[i].report.name).to_string());
+            stack.push(fids[i]);
+        }
+        while let Some(f) = stack.pop() {
+            for g in super::direct_callees(prog, f) {
+                if below.insert(g) {
+                    names.insert(prog.funcs[g as usize].name.to_string());
+                    stack.push(g);
+                }
+            }
+        }
+        fresh = (0..outs.len())
+            .filter(|&i| !open[i] && outs[i].report.constant_time.is_some())
+            .filter(|&i| below.contains(&fids[i]) || !took(i, &names).is_empty())
+            .collect();
+        for &i in &fresh {
+            open[i] = true;
+        }
+    }
+    // The checks that took bytes for secret for want of the words an open function writes,
+    // and the functions they give secrets to, in turn.
+    let mut unsure: HashSet<String> = HashSet::new();
+    loop {
+        let mut grew = false;
+        for o in outs.iter() {
+            let Some(c) = &o.report.constant_time else { continue };
+            let name = base(&o.report.name);
+            if c.wants_written.iter().any(|n| names.contains(n.as_str())) || unsure.contains(name) {
+                grew |= unsure.insert(name.to_string());
+                for (n, _) in &c.needs {
+                    grew |= unsure.insert(n.clone());
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let taken: Vec<BTreeSet<String>> = (0..outs.len()).map(|i| took(i, &names)).collect();
+    for i in (0..outs.len()).filter(|&i| open[i]) {
+        let unsure = unsure.contains(base(&outs[i].report.name));
+        let o = &mut outs[i];
+        let Some(c) = &mut o.report.constant_time else { continue };
+        // (Where the rounds were cut, what is confirmed is settled already.)
+        let unsure = unsure && c.confirmed.is_none();
+        if unsure {
+            c.confirmed = Some(BTreeSet::new());
+        }
+        if matches!(o.report.status, Status::CtViolation(_)) {
+            if unsure {
+                match own(fids[i], ats[i]) {
+                    Some(own) => *o = own,
+                    None => ct_unconfirmed(o),
+                }
+            }
+        } else if matches!(c.claim, "proved" | "bounded") && (below.contains(&fids[i]) || !taken[i].is_empty()) {
+            c.claim = "inconclusive";
+            let why = if below.contains(&fids[i]) {
+                c.note = CT_NOT_STARTED.into();
+                format!("{CT_NOT_STARTED} for the check with the secrets its callers give it")
+            } else {
+                const LISTED: usize = 8;
+                let mut list: Vec<String> = taken[i].iter().take(LISTED).cloned().collect();
+                if taken[i].len() > LISTED {
+                    list.push(format!("{} more", taken[i].len() - LISTED));
+                }
+                c.note = CT_UNCONFIRMED.into();
+                format!("{CT_UNCONFIRMED} (not settled: {})", list.join(", "))
+            };
+            let r = &mut o.report;
+            if matches!(r.status, Status::Proved) || (matches!(r.status, Status::Bounded(_)) && !r.not_started()) {
+                r.status = Status::Inconclusive(why);
+                o.cov.clear();
+                o.bytes.clear();
+            }
+        }
+        let Some(c) = &mut outs[i].report.constant_time else {
+            continue;
+        };
+        c.open = true;
+        if matches!(outs[i].report.status, Status::CtViolation(_)) {
+            let again = CT_AGAIN.split_once(": ").map_or(CT_AGAIN, |s| s.1);
+            match &mut c.cut_short {
+                Some(why) if why.contains(again) => {}
+                Some(why) => *why = format!("{why}; {again}"),
+                None => c.cut_short = Some(CT_AGAIN.into()),
+            }
+        }
     }
 }
 
@@ -1568,6 +1744,7 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         perturbed: c.predicated && !matches!(out.report.status, Status::Proved | Status::Bounded(_)),
         cut_short: None,
         confirmed: None,
+        open: false,
         not_reached: Vec::new(),
     };
     let status = &mut out.report.status;
@@ -2108,12 +2285,15 @@ pub(super) fn ct_callees(prog: &Program, image: &Image, env: &CEnv, opts: &Optio
                 weakest = weakest.max(r);
             }
             if let Some(why) = bad {
-                // (Its own check was not made again for want of time, and the violation is
-                // the one its first check established, see `ct_established`: what else it
-                // has was not checked, and its line of further violations says so, with the
-                // callees that were not checked for it.)
+                // (Its own check was not made again for want of time, or a run with the
+                // time makes it again, and the violation is one that stands all the same,
+                // see `ct_established` and `ct_left_open`: what else it has was not checked,
+                // and its line of further violations says so, with the callees that were
+                // not checked for it.)
+                let not_started = o.note.strip_prefix(CT_NOT_STARTED);
+                let again = not_started.or_else(|| o.note.strip_prefix(CT_UNCONFIRMED).filter(|_| o.open));
                 if o.claim == "inconclusive"
-                    && let Some(why) = o.note.strip_prefix(CT_NOT_STARTED)
+                    && let Some(why) = again
                 {
                     o.cut_short = Some(format!("{CT_AGAIN}{why}"));
                     o.not_reached.clear();
@@ -2673,6 +2853,8 @@ fn ct_pass(
     });
     let test_checks = std::sync::atomic::AtomicUsize::new(0);
     let mut made = 0;
+    // (The checks that were not made for want of time, as they stand: see `ct_left_open`.)
+    let mut unmade: HashSet<(u32, Option<u32>)> = HashSet::new();
     // (The checks the clock cut short, under a deadline: see the share of a check below.)
     let mut slow: HashSet<(u32, Option<u32>)> = HashSet::new();
     // (Those made once more with a function's own time limit, see `whole_again`.)
@@ -2943,8 +3125,14 @@ fn ct_pass(
                 break;
             }
             restarted = true;
+            unmade.clear();
             if opts.deadline.is_some() || cut_after.is_some() {
-                settled = Some((outs.iter().map(copy).collect(), fids.clone(), ats.clone()));
+                settled = Some((
+                    outs.iter().map(copy).collect(),
+                    fids.clone(),
+                    ats.clone(),
+                    unmade.clone(),
+                ));
             }
             rounds = 0;
             seed = wr.clone();
@@ -3112,6 +3300,9 @@ fn ct_pass(
         // (Those made now that memory did not give up, each with whether it got to its end:
         // neither the clock nor memory decided its result.  See `Made`.)
         let ended: std::sync::Mutex<HashMap<(u32, Option<u32>), bool>> = Default::default();
+        // (Those that had no time now, and have what the first part of the run had found
+        // as their result, if anything: see `ct_left_open`.)
+        let not_now: std::sync::Mutex<HashSet<(u32, Option<u32>)>> = Default::default();
         // A check that `--timeout` leaves no time to start says nothing: it
         // must not replace a result (#181).
         // (With other functions in progress, the workers that verify those make the
@@ -3129,6 +3320,7 @@ fn ct_pass(
             let before = before.filter(|_| second);
             let earlier = || before.map(|c| c.0.copy());
             if out_of_time(made) {
+                not_now.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
                 return earlier();
             }
             if let Some((name, checks)) = &test_give_up
@@ -3166,7 +3358,10 @@ fn ct_pass(
                 ended.lock().unwrap_or_else(|e| e.into_inner()).insert(job, whole);
             }
             match before {
-                Some((old, _)) if earlier_stands(&old.report, &o.report) => Some(old.copy()),
+                Some((old, _)) if earlier_stands(&old.report, &o.report) => {
+                    not_now.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
+                    Some(old.copy())
+                }
                 // (A check that waited for memory until the deadline was not made either.)
                 _ => (!o.report.not_started()).then_some(o),
             }
@@ -3178,11 +3373,21 @@ fn ct_pass(
         made += 1;
         cut |= results.iter().any(|o| o.is_none());
         let given_up = given_up.into_inner().unwrap_or_else(|e| e.into_inner());
+        let not_now = not_now.into_inner().unwrap_or_else(|e| e.into_inner());
         for (job, o) in jobs.iter().zip(&results) {
+            // (A proof or a difference that the first part found is a whole result.)
+            let whole = |o: &FuncOutcome| matches!(o.report.status, Status::Proved | Status::Mismatch(_));
+            let mut open = (o.as_ref()).is_none_or(|o| not_now.contains(job) && !whole(o));
             if (o.as_ref()).is_some_and(|o| cut_by_clock(&o.report, given_up.contains(job))) {
                 slow.insert(*job);
-                struck |= run_deadline_reached(opts);
+                let run = run_deadline_reached(opts);
+                struck |= run;
+                open |= run;
             }
+            match open {
+                true => unmade.insert(*job),
+                false => unmade.remove(job),
+            };
         }
         if let Some(k) = kept.as_deref_mut() {
             // (What the clock cut is kept of the first part only: see `Made`.)
@@ -3194,8 +3399,8 @@ fn ct_pass(
             k.keep(inputs, made_now);
         }
         // The second run of the fixed point did not get the time to end: the first stands.
-        if cut && let Some((o, f, a)) = settled.take() {
-            (*outs, *fids, *ats) = (o, f, a);
+        if cut && let Some((o, f, a, u)) = settled.take() {
+            (*outs, *fids, *ats, unmade) = (o, f, a, u);
             break;
         }
         for ((fid, at), o) in jobs.into_iter().zip(results) {
@@ -3289,10 +3494,13 @@ fn ct_pass(
                 c.confirmed = Some(given);
             }
         }
-        ct_established(outs, |i| {
-            let k = (0..first.len()).find(|&k| first_fids[k] == fids[i] && first_ats[k] == ats[i])?;
-            Some(&first[k])
-        });
+    }
+    // (Settled with no time left for the checks that their share cut short to be made
+    // once more, `whole_again`: their results still name the share.)
+    let short =
+        out_of_time(made) && (outs.iter()).any(|o| o.report.constant_time.is_some() && super::cut_by_share(&o.report));
+    if late.is_none() {
+        ct_left_open(prog, outs, fids, ats, &unmade, own);
     }
     // Who each function was checked for.
     let mut callers: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -3352,10 +3560,13 @@ fn ct_pass(
             format!("{}, checked for caller {list}", ct.note)
         };
     }
-    // (Settled with no time left for the checks that their share cut short to be made
-    // once more, `whole_again`: their results still name the share.)
-    let short =
-        out_of_time(made) && (outs.iter()).any(|o| o.report.constant_time.is_some() && super::cut_by_share(&o.report));
+    // (After the callers above: a callee given back here was not checked for the function.)
+    if cut {
+        ct_established(outs, |i| {
+            let k = (0..first.len()).find(|&k| first_fids[k] == fids[i] && first_ats[k] == ats[i])?;
+            Some(&first[k])
+        });
+    }
     cut || struck || short
 }
 
@@ -3799,6 +4010,194 @@ mod tests {
         let mut outs = vec![found, cut(&first[1], &["clean", "leak"])];
         ct_established(&mut outs, |i| first.get(i));
         assert!(gives(&outs[1]).is_empty() && outs[1].bytes.is_empty());
+    }
+
+    /// What a check that was not made leaves open (issue #237): the functions it may call,
+    /// whatever the checks that were made say of them; the functions whose checks took
+    /// something of those; and what these call, in turn.  None of them keeps a claim of
+    /// constant time, and each says which of the two it is.  A function that is neither
+    /// keeps its claim, a violation stands and says that the function was not checked
+    /// again, and a check that its share cut short keeps what it says of what it explored.
+    /// A violation that may rest on bytes taken for secret for want of the words an open
+    /// function writes is not confirmed, unless it is the function's own.  With no check
+    /// left open, nothing changes.
+    #[test]
+    fn a_check_left_open_leaves_no_claim_below_it_or_resting_on_it() {
+        use super::super::{FuncOutcome, Status, assembly_report};
+        use super::{CT_AGAIN, CT_NOT_STARTED, CT_UNCONFIRMED, Outcome, ct_left_open, ct_unchecked};
+        use crate::timing::shared_limit;
+        use std::collections::HashSet;
+        use std::time::Duration;
+        // `cut` calls `below`, which calls `deep`; `took` and `rests` call `below`;
+        // `apart` calls `far`; `wants` calls `gets`; `partial` calls nothing.
+        let src = "unsigned deep(unsigned a) { return a + 1; }
+            unsigned below(unsigned a) { return deep(a) ^ 3; }
+            unsigned cut(unsigned a) { return below(a) + 2; }
+            unsigned took(unsigned a) { return below(a) * 5; }
+            unsigned far(unsigned a) { return a * 7; }
+            unsigned apart(unsigned a) { return far(a) + 1; }
+            unsigned gets(unsigned a) { return a ^ 9; }
+            unsigned wants(unsigned a) { return gets(a) + below(1); }
+            unsigned own(unsigned a) { return a + below(2); }
+            unsigned partial(unsigned a) { return a >> 1; }";
+        let prog = crate::c::parse_text("open.c", src, &Default::default()).unwrap();
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n").unwrap();
+        let fid = |name: &str| prog.funcs.iter().position(|f| &*f.name == name).unwrap() as u32;
+        let result = |name: &str, status: Status| assembly_report(&image, name, 0x1000, status, &[(0x1000, 0x1002)]);
+        let checked = |name: &str, change: &dyn Fn(&mut Outcome)| {
+            let mut o = result(name, Status::Proved);
+            let mut c = ct_unchecked("constant time");
+            c.claim = "proved";
+            change(&mut c);
+            o.report.constant_time = Some(c);
+            o
+        };
+        let leak = |name: &str, change: &dyn Fn(&mut Outcome)| {
+            let mut o = result(name, Status::CtViolation("a branch on the secret".into()));
+            let mut c = ct_unchecked("not constant time");
+            c.claim = "violation";
+            change(&mut c);
+            o.report.constant_time = Some(c);
+            o
+        };
+        let gives = |c: &mut Outcome, name: &str| {
+            c.rests_on.push((name.into(), String::new()));
+            c.needs.push((name.into(), crate::ct::Need::default()));
+        };
+        let names = [
+            "cut", "below", "deep", "took", "apart", "far", "wants", "gets", "own", "partial",
+        ];
+        let fids: Vec<u32> = names.iter().map(|n| fid(n)).collect();
+        let ats = vec![None; names.len()];
+        let own_time = "time limit; 3 paths proved; induction not-attempted: time limit reached first";
+        let share = shared_limit(own_time, Duration::from_secs(18), Duration::from_secs(1800));
+        let outs = || -> Vec<FuncOutcome> {
+            let mut partial = result("partial", Status::Bounded(share.clone()));
+            let mut c = ct_unchecked("constant time on the explored paths only");
+            c.claim = "bounded";
+            partial.report.constant_time = Some(c);
+            vec![
+                // (Its check was to be made again, and was not: it kept its violation.)
+                leak("cut", &|c| gives(c, "below")),
+                // (Constant time for all it was checked for.)
+                checked("below", &|c| gives(c, "deep")),
+                // (Verified, and given no secret by any check that was made.)
+                result("deep", Status::Proved),
+                // (Its check took `below` not to leave secrets in memory.)
+                checked("took", &|c| c.assumed_clean.push("below".into())),
+                checked("apart", &|c| gives(c, "far")),
+                checked("far", &|_| ()),
+                // (Bytes taken for secret for want of the words `below` writes, and a
+                // violation in the function they were given to.)
+                checked("wants", &|c| {
+                    c.wants_written.push("below".into());
+                    gives(c, "gets");
+                }),
+                leak("gets", &|_| ()),
+                leak("own", &|c| c.wants_written.push("below".into())),
+                partial,
+            ]
+        };
+        let own = |f: u32, _: Option<u32>| (f == fid("own")).then(|| leak("own", &|_| ()));
+        let said = |o: &FuncOutcome| {
+            let c = o.report.constant_time.as_ref().unwrap();
+            (o.report.status.label(), c.claim, c.note.clone(), c.open)
+        };
+
+        // No check left open: nothing changes.
+        let mut all = outs();
+        ct_left_open(&prog, &mut all, &fids, &ats, &HashSet::new(), own);
+        // (But for the check its share cut short, which is one by its own result.)
+        for (i, was) in outs().iter().enumerate().filter(|(i, _)| names[*i] != "partial") {
+            assert_eq!(all[i].report.status, was.report.status, "{}", names[i]);
+            assert_eq!(all[i].bytes, was.bytes, "{}", names[i]);
+            if let Some(c) = &all[i].report.constant_time {
+                assert_eq!(said(&all[i]), said(was), "{}", names[i]);
+                assert!(c.cut_short.is_none() && c.confirmed.is_none(), "{}", names[i]);
+            }
+        }
+        let partial = said(&all[9]);
+        assert_eq!((partial.0, partial.1, partial.3), ("BOUNDED", "bounded", true));
+        assert!(all[9].report.status.detail().contains(crate::timing::SHARE));
+
+        let mut all = outs();
+        let unmade = HashSet::from([(fid("cut"), None)]);
+        ct_left_open(&prog, &mut all, &fids, &ats, &unmade, own);
+        // The check that was not made: its violation stands, and says what was not checked.
+        assert_eq!(
+            all[0].report.status,
+            Status::CtViolation("a branch on the secret".into())
+        );
+        let c = all[0].report.constant_time.as_ref().unwrap();
+        assert_eq!(
+            (c.claim, c.open, c.cut_short.as_deref()),
+            ("violation", true, Some(CT_AGAIN))
+        );
+        // The function it calls: not checked for what its callers give it, whatever the
+        // check that was made says, and with what that check gave still on it.
+        let not_checked = format!("{CT_NOT_STARTED} for the check with the secrets its callers give it");
+        assert_eq!(all[1].report.status, Status::Inconclusive(not_checked));
+        assert_eq!(
+            said(&all[1]),
+            ("INCONCLUSIVE", "inconclusive", CT_NOT_STARTED.into(), true)
+        );
+        let c = all[1].report.constant_time.as_ref().unwrap();
+        assert!(all[1].bytes.is_empty() && c.rests_on.len() == 1 && c.needs.len() == 1);
+        // The function below that one has no claim to lose: its caller's result names it.
+        assert!(all[2].report.constant_time.is_none() && all[2].report.status == Status::Proved);
+        // The function whose check took something of an open one: not established.
+        let unsettled = format!("{CT_UNCONFIRMED} (not settled: below)");
+        assert_eq!(all[3].report.status, Status::Inconclusive(unsettled));
+        assert_eq!(
+            said(&all[3]),
+            ("INCONCLUSIVE", "inconclusive", CT_UNCONFIRMED.into(), true)
+        );
+        assert!(all[3].bytes.is_empty());
+        // Functions that no open check reaches keep their claims.
+        for i in [4, 5] {
+            assert_eq!(
+                said(&all[i]),
+                ("PROVED", "proved", "constant time".into(), false),
+                "{}",
+                names[i]
+            );
+            assert!(!all[i].bytes.is_empty());
+        }
+        // What may rest on bytes taken for secret for want of the words an open function
+        // writes: the check itself is not established and gives nothing that is confirmed,
+        // the violation of the function it gave them to is not confirmed, and that of a
+        // function with one of its own is the one of its own check.
+        assert_eq!(said(&all[6]).1, "inconclusive");
+        let c = all[6].report.constant_time.as_ref().unwrap();
+        assert_eq!(c.confirmed.as_ref().map(|known| known.len()), Some(0));
+        assert!(matches!(&all[7].report.status, Status::Inconclusive(why) if why.starts_with(CT_UNCONFIRMED)));
+        assert_eq!(
+            all[8].report.status,
+            Status::CtViolation("a branch on the secret".into())
+        );
+        let c = all[8].report.constant_time.as_ref().unwrap();
+        assert!(c.wants_written.is_empty() && c.open && c.cut_short.as_deref() == Some(CT_AGAIN));
+        // The check its share cut short keeps what it says of the paths it explored.
+        assert_eq!(said(&all[9]), partial);
+        assert!(!all[9].bytes.is_empty());
+
+        // Where the rounds were cut, what a function is known to give is settled before:
+        // it is kept, and a violation that was confirmed stays.
+        let mut all = outs();
+        for o in &mut all {
+            if let Some(c) = &mut o.report.constant_time {
+                c.confirmed = Some(["deep".to_string()].into());
+            }
+        }
+        ct_left_open(&prog, &mut all, &fids, &ats, &unmade, own);
+        for i in [1, 6] {
+            let c = all[i].report.constant_time.as_ref().unwrap();
+            assert_eq!(c.confirmed.as_ref().map(|known| known.len()), Some(1), "{}", names[i]);
+        }
+        assert_eq!(
+            all[7].report.status,
+            Status::CtViolation("a branch on the secret".into())
+        );
     }
 
     #[test]
