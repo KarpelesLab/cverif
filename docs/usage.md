@@ -535,11 +535,15 @@ addresses are those of cverif's layout, which the JSON report gives). Their
 binary coverage is that of the code sections, and a byte of a code section
 that a range names is code no more: nothing executes it (a function with an
 instruction there is `UNSUPPORTED`), and it is listed as *declared* like the
-others, never dropped from the total unmentioned. It counts only where it is
-the initial value of an object the source defines there; a word of the range
-that a proved path reads is listed with the rest (on a raw image it counts
-as read). Bytes of the other sections (`.rodata`, `.data`, `.bss`) are not
-part of the binary coverage, whether a range names them or not.
+others, never dropped from the total unmentioned. It counts where it is the
+initial value of an object the source defines there, and where a proved path
+reads it, as on a raw image: a word that a proved function loads is data the
+code uses, whatever it holds, and counts as read (in a relocatable object,
+where the function reads it in both placements). A byte of the range that
+nothing reads, or that only a function that is not proved reads, rests on the
+declaration and is listed. Bytes of the other sections (`.rodata`, `.data`,
+`.bss`) are not part of the binary coverage, whether a range names them or
+not.
 
 What counts is the bytes the ranges name, not how they are divided into
 ranges: ranges may touch or overlap, come in any order, and cover part of an

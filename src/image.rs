@@ -100,9 +100,11 @@ pub struct Image {
     /// `b`, ... against `r`).  Their contents may change, unless the source defines them
     /// `const` (see `verify::unknown_objects`).
     pub(crate) changing: Vec<u32>,
-    /// The ranges [`Image::set_unknown`] made writable: bytes of the file that may change, not
-    /// memory the image describes as RAM (see `verify::check_data`).  As a set of bytes: no
-    /// two of them overlap or touch.
+    /// The bytes [`Image::set_unknown`] made writable: bytes of the file that may change, not
+    /// memory the image describes as RAM (see `verify::check_data`, [`Image::made_unknown`]).
+    /// Those bytes and no other (of a range given to it, what lies in no segment or in one
+    /// that is writable as the image came is not among them), as ranges in order that
+    /// neither overlap nor touch.
     pub(crate) unknown: Vec<(u32, u32)>,
     /// Where [`Image::set_unknown`] cut a segment in two, in order: on one side the bytes it
     /// made writable, on the other what the segment still holds unchanged (once both sides
@@ -1225,6 +1227,7 @@ impl Image {
                     .filter(|&c| (s.addr as u64) < c && c < end)
                     .map(|c| c as u32),
             );
+            self.unknown.push((a as u32, b as u32));
             if s.exec {
                 self.unknown_code.push((a as u32, b as u32));
             }
@@ -1255,7 +1258,6 @@ impl Image {
                 _ => self.segments.push(s),
             }
         }
-        self.unknown.push((lo, hi));
         for ranges in [&mut self.unknown, &mut self.unknown_code] {
             ranges.sort_unstable();
             let mut union: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
@@ -1287,6 +1289,30 @@ impl Image {
     pub(crate) fn was_code(&self, seg: &Segment) -> bool {
         let end = seg.addr as u64 + seg.data.len() as u64;
         !seg.exec && (self.unknown_code.iter()).any(|&(lo, hi)| lo <= seg.addr && end <= hi as u64)
+    }
+
+    /// Whether `seg` is bytes that [`Image::set_unknown`] made writable: bytes of the file,
+    /// which someone declared to be memory that may change.  A writable segment that the
+    /// image came with is not: it is memory the image describes as RAM, and where nothing
+    /// is loaded into it (`.bss`) its bytes are in no file.
+    ///
+    /// This is what tells the two apart, and not a segment's name.  A name is whatever the
+    /// author of the image chose: a section of an ELF file, or an output section of a link
+    /// map, may be called `raw` as the loaders here call what nothing describes.
+    pub(crate) fn made_unknown(&self, seg: &Segment) -> bool {
+        let end = seg.addr as u64 + seg.data.len() as u64;
+        let i = self.unknown.partition_point(|r| r.0 <= seg.addr);
+        seg.writable && !seg.exec && i.checked_sub(1).is_some_and(|i| end <= self.unknown[i].1 as u64)
+    }
+
+    /// Whether a report counts a read of `seg` by a proved path: `seg` is bytes that
+    /// [`Image::set_unknown`] made writable, of those a report looks at.  Such bytes are not
+    /// compared with anything (their contents may change), but a proved path that reads them
+    /// shows them to be data that the code uses, which is what a report says of them.  A
+    /// report looks at every loaded byte where the image does not say what is code, and at
+    /// what was code where it does ([`Image::was_code`]).
+    pub(crate) fn counts_when_read(&self, seg: &Segment) -> bool {
+        self.made_unknown(seg) && (self.soft_bounds || self.was_code(seg))
     }
 
     /// Where the segment that holds `addr` begins in the image as it came: its own address,
@@ -2000,15 +2026,15 @@ mod tests {
 
     /// What an image says of the byte at `a`, for the comparison of two placements: whether
     /// it is in a segment and what that segment is (writable, executable, code that was
-    /// made unknown), whether the lists of `set_unknown` have it, whether it is where a
-    /// segment was cut, and why it is set aside.
-    type Said = (Option<(bool, bool, bool)>, bool, bool, bool, Option<String>);
+    /// made unknown, bytes that were made unknown), whether the lists of `set_unknown` have
+    /// it, whether it is where a segment was cut, and why it is set aside.
+    type Said = (Option<(bool, bool, bool, bool)>, bool, bool, bool, Option<String>);
 
     fn said(image: &Image, a: u32) -> Said {
         let within = |ranges: &[(u32, u32)]| ranges.iter().any(|r| r.0 <= a && a < r.1);
         let aside = image.set_aside.iter().find(|r| r.0 <= a && a < r.1);
         (
-            image.segment_at(a).map(|s| (s.writable, s.exec, image.was_code(s))),
+            (image.segment_at(a)).map(|s| (s.writable, s.exec, image.was_code(s), image.made_unknown(s))),
             within(&image.unknown),
             within(&image.unknown_code),
             image.cuts.contains(&a),
@@ -2102,6 +2128,7 @@ mod tests {
                 // is one that `set_unknown` made, in each placement.)
                 let made = base.segment_at(a).is_some_and(|s| !s.writable) && here.0.is_some_and(|s| s.0);
                 assert_eq!(here.1, made, "{across:x?}: {a:#x}");
+                assert_eq!(here.0.map(|s| s.3), Some(made), "{across:x?}: {a:#x}");
                 unknown += made as u32;
             }
             assert!(unknown > 0, "{across:x?}");

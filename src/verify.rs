@@ -19539,26 +19539,45 @@ fn both_placements(mut first: Report, second: Report, moved: &crate::image::Move
             p.proved = false;
         }
     }
-    // Code bytes: proved where the second placement proves the byte it moved there.
-    let proved_there = |a: u32| {
+    // Code bytes: proved where the second placement proves the byte it moved there.  A byte
+    // that only the first proves is not proved.  Where it was declared (the second, which
+    // does not account for it, has it set aside), it rests on the declaration as a byte
+    // that neither placement accounts for does, and is listed so: left as unproved, a word
+    // of a declared range that one placement read was neither counted as read nor among
+    // the bytes that the report lists as declared.
+    let state_there = |a: u32| {
         let i = second.bin_ranges.partition_point(|r| r.end <= a);
-        second
-            .bin_ranges
-            .get(i)
-            .is_some_and(|r| r.start <= a && r.state == ByteState::Proved)
+        (second.bin_ranges.get(i)).filter(|r| r.start <= a).map(|r| r.state)
     };
+    // (Why a byte is set aside: as `verify_placed` has it for its ranges.)
+    let why = |a: u32| {
+        (image.set_aside.iter())
+            .find(|r| r.0 <= a && a < r.1)
+            .map(|r| r.2.as_str())
+    };
+    let mut listed = false;
     let mut ranges: Vec<BinRange> = Vec::with_capacity(first.bin_ranges.len());
     for r in &first.bin_ranges {
         for a in r.start..r.end {
-            let state = if r.state == ByteState::Proved && !proved_there(moved.there(a)) {
-                changed = true;
-                ByteState::Unproved
-            } else {
-                r.state
+            let state = match (r.state, state_there(moved.there(a))) {
+                (ByteState::Proved, Some(ByteState::Proved)) => ByteState::Proved,
+                (ByteState::Proved, there) => {
+                    changed = true;
+                    if there == Some(ByteState::SetAside) && why(a).is_some() {
+                        listed = true;
+                        ByteState::SetAside
+                    } else {
+                        ByteState::Unproved
+                    }
+                }
+                (state, _) => state,
             };
             // (Two ranges set aside that touch are so for different reasons: they stay two.
             // So do two that the image does not describe alike, see `Image::runs_on`.)
-            let cut = || a == r.start && (state == ByteState::SetAside || !image.runs_on(a));
+            let cut = || {
+                (a == r.start && !image.runs_on(a))
+                    || (state == ByteState::SetAside && a.checked_sub(1).map(why) != Some(why(a)))
+            };
             match ranges.last_mut() {
                 Some(l) if l.end == a && l.state == state && !cut() => l.end += 1,
                 _ => ranges.push(BinRange {
@@ -19568,6 +19587,12 @@ fn both_placements(mut first: Report, second: Report, moved: &crate::image::Move
                 }),
             }
         }
+    }
+    if listed {
+        first.set_aside = (ranges.iter())
+            .filter(|r| r.state == ByteState::SetAside)
+            .map(|r| (r.start, r.end, why(r.start).unwrap_or_default().to_string()))
+            .collect();
     }
     first.bin_ranges = ranges;
     // (A difference in an object's initial value both find is reported once, as the first
@@ -20732,10 +20757,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // Why the last byte of the last range is set aside, if it is.
     let mut reason: Option<&str> = None;
     for seg in image.segments.iter().filter(counted) {
-        // Zero-initialised memory is not in the files.  (Bytes of a raw image that are data
-        // whose contents may change are, and so is what was code: they count as other bytes
-        // of the image do.)
-        if !seg.exec && seg.writable && seg.load_addr.is_none() && seg.name != "raw" && !image.was_code(seg) {
+        // Zero-initialised memory is not in the files.  (Bytes of the file that were declared
+        // to be data whose contents may change are, what was code among them: they count as
+        // other bytes of the image do.  The image records which those are: a name would not
+        // tell, a `.bss` being called what its linker script calls it.)
+        if !seg.exec && seg.writable && seg.load_addr.is_none() && !image.made_unknown(seg) {
             continue;
         }
         let in_func = |a: u32| {

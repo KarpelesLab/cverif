@@ -13,7 +13,11 @@
 //!   raw image with writable parts reported `.bss` as outside the image (issue #61);
 //! - a store through a pointer does not land on an object the source only declares `const`
 //!   (defined in a unit not given) where the symbol table places it in read-only memory, also
-//!   when modifiable objects cut that memory into many pieces (issue #66: a false MISMATCH).
+//!   when modifiable objects cut that memory into many pieces (issue #66: a false MISMATCH);
+//! - memory that is in no file (a `.bss` that a link map describes) is not among the bytes
+//!   a report counts, whatever the linker script calls its section: under the name `raw`,
+//!   which the loaders give the bytes nothing describes, it was taken for bytes of the file
+//!   that `Image::set_unknown` had made unknown (a follow-up of issue #240).
 //!
 //! Each comes with wrong binaries that must be rejected.  Needs the `arm-none-eabi` toolchain;
 //! skipped without.
@@ -615,6 +619,127 @@ fn a_range_of_the_report_is_code_or_data() {
         let place = "\"section_offset\":0,\"known_code\":false";
         assert!(line(table).contains(place), "{tag}: {}", line(table));
     }
+}
+
+/// A function that reads one of two objects in zero-initialised memory.
+const READS_COUNTER: &str = "unsigned counter, other;
+unsigned sample(void) { return counter; }
+";
+
+/// What a run of cverif on a raw image under discovery says: the exit code, the status of
+/// `sample`, the totals of the binary coverage and its ranges as (start, end, state).
+type Discovered = (i32, String, (u32, u32), Vec<(u32, u32, String)>);
+
+/// Memory that is in no file is not counted, whatever its section is called.  A link map
+/// describes the zero-initialised memory of the image as an output section, under the name
+/// the linker script gives it, and discovery keeps that name for the piece of the image.
+/// What a report counts of a writable piece without a load address was decided by that
+/// name: called `raw`, as the loaders call the bytes of a raw image that nothing describes,
+/// it was taken for bytes of the file that `Image::set_unknown` made unknown, and the word
+/// of it that the function reads was four more "code bytes proved" of a file that does not
+/// hold them (14 of 14 where the same image with the section called `.bss` has 10 of 10).
+/// The image records which bytes were made unknown, and none were here: the report is the
+/// same under both names, with no range outside the file.  And a binary that reads the
+/// other object is rejected under both.
+#[test]
+fn memory_in_no_file_is_not_counted_whatever_its_section_is_called() {
+    if !toolchain() {
+        return;
+    }
+    let d = dir("map-named-raw");
+    const RAM: u32 = 0x2000_0000;
+    let field = |text: &str, key: &str| -> String {
+        let at = text
+            .find(&format!("\"{key}\":"))
+            .unwrap_or_else(|| panic!("no {key} in {text}"))
+            + key.len()
+            + 3;
+        let rest = text[at..].trim_start().trim_start_matches('"');
+        rest.split(['"', ',', '}', '\n']).next().unwrap().to_string()
+    };
+    let number = |text: &str, key: &str| -> u32 { field(text, key).parse().unwrap() };
+    // (The image built from `built` with the zero-initialised memory in a section called
+    // `name`, verified against `source`.)
+    let check = |tag: &str, name: &str, built: &str, source: &str| -> Discovered {
+        let script = format!(
+            "MEMORY {{ ROM (rx) : ORIGIN = 0, LENGTH = 16K  RAM (rw) : ORIGIN = {RAM:#x}, LENGTH = 8K }}\n\
+             SECTIONS {{\n  .text : {{ *(.text*) *(.rodata*) }} > ROM\n  \
+             {name} (NOLOAD) : {{ *(.bss*) *(COMMON) }} > RAM\n}}\n"
+        );
+        let sub = d.join(tag);
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = |n: &str| sub.join(n);
+        std::fs::write(file("fw.ld"), script).unwrap();
+        std::fs::write(file("built.c"), built).unwrap();
+        std::fs::write(file("main.c"), source).unwrap();
+        run(Command::new(GCC)
+            .args(FLAGS)
+            .arg("-T")
+            .arg(file("fw.ld"))
+            .arg(format!("-Wl,-Map={}", file("fw.map").display()))
+            .arg(file("built.c"))
+            .arg("-o")
+            .arg(file("fw.elf")));
+        run(Command::new("arm-none-eabi-objcopy")
+            .args(["-O", "binary", "-j", ".text"])
+            .arg(file("fw.elf"))
+            .arg(file("fw.bin")));
+        let nm = run(Command::new("arm-none-eabi-nm").arg("-S").arg(file("fw.elf")));
+        std::fs::write(file("fw.nm"), &nm).unwrap();
+        // The image as discovery loads it: no word on what is code, and the memory of the
+        // two objects as a writable piece under the name the linker script chose.
+        let tables = [std::fs::read_to_string(file("fw.map")).unwrap(), nm];
+        let bin = std::fs::read(file("fw.bin")).unwrap();
+        let mut options = cverif::discover::Options::default();
+        let image = cverif::discover::open(&bin, 0, &[], &tables, &mut options).expect("a raw image");
+        let ram = image.segment_at(RAM).expect("the memory of the objects");
+        assert!(image.soft_bounds && ram.writable && !ram.exec, "{tag}");
+        assert_eq!(
+            (ram.name.as_str(), ram.load_addr, ram.data.len()),
+            (name, None, 8),
+            "{tag}"
+        );
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cverif"));
+        cmd.current_dir(&sub).env_remove("CVERIF_DEBUG");
+        cmd.args(["--discover", "-j", "1", "--cpu", "cortex-m0", "--base", "0"])
+            .args(["--symbols", "fw.map", "--symbols", "fw.nm", "--json", "report.json"])
+            .args(["fw.bin", "main.c"]);
+        let o = cmd.output().expect("run cverif");
+        let said = format!(
+            "{tag}: {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let code = o.status.code().unwrap_or_else(|| panic!("killed: {said}"));
+        let json = std::fs::read_to_string(file("report.json")).unwrap_or_else(|e| panic!("{e}: {said}"));
+        let function = (json.lines())
+            .find(|l| l.contains("\"name\":\"sample\""))
+            .unwrap_or_else(|| panic!("`sample` was not verified: {said}"));
+        let from = json.find("  \"binary_coverage\": {").expect("binary coverage");
+        let coverage = &json[from..from + json[from..].find("\n  }").expect("its end")];
+        let ranges = (coverage.lines())
+            .filter(|l| l.trim_start().starts_with("{\"start\":"))
+            .map(|l| (number(l, "start"), number(l, "end"), field(l, "state")))
+            .collect();
+        let totals = (number(coverage, "proved"), number(coverage, "total"));
+        (code, field(function, "status"), totals, ranges)
+    };
+    let reads_other = READS_COUNTER.replace("return counter", "return other");
+    let named = check("raw", "raw", READS_COUNTER, READS_COUNTER);
+    let plain = check("bss", ".bss", READS_COUNTER, READS_COUNTER);
+    assert_eq!((named.0, named.1.as_str()), (0, "proved"), "{named:?}");
+    assert_eq!(named, plain);
+    // Nothing outside the file, and every byte of the file that counts is proved.
+    assert!(named.3.iter().all(|r| r.1 <= RAM), "{:x?}", named.3);
+    let proved: u32 = (named.3.iter()).filter(|r| r.2 == "proved").map(|r| r.1 - r.0).sum();
+    assert_eq!(named.2, (proved, proved), "{named:?}");
+    assert!(proved >= 8, "{named:?}");
+    // The binary that reads the other object: a difference under both names.
+    let wrong = check("raw-other", "raw", &reads_other, READS_COUNTER);
+    let plain = check("bss-other", ".bss", &reads_other, READS_COUNTER);
+    assert_eq!((wrong.0, wrong.1.as_str(), wrong.2.0), (1, "mismatch", 0), "{wrong:?}");
+    assert_eq!(wrong, plain);
+    assert!(wrong.3.iter().all(|r| r.1 <= RAM && r.2 != "proved"), "{:x?}", wrong.3);
 }
 
 /// A linker label at the start of a table can be declared as an extern

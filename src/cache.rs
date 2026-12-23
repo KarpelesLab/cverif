@@ -149,6 +149,9 @@ impl<'a> Cache<'a> {
             image.hard_float,
             image.soft_bounds,
             &image.set_aside,
+            // (Which reads of memory that may change a result counts: `Image::counts_when_read`.)
+            &image.unknown,
+            &image.unknown_code,
         ));
         for s in &image.segments {
             base.debug(&(s.addr, s.data.len(), s.exec, s.writable, s.load_addr));

@@ -1098,14 +1098,14 @@ pub fn image_init<'a>(
             }
             return ctx.tm.konst(size * 8, v);
         }
-        // Bytes of a raw image whose contents may change (`Image::set_unknown`): a proved
-        // path that reads them shows them to be data, though not what they hold.
+        // Bytes of the image whose contents may change (`Image::set_unknown`), where a report
+        // looks at them: a proved path that reads them shows them to be data, though not
+        // what they hold.  In every kind of image alike (a word of code declared unknown in
+        // an ELF file was listed as set aside where a raw image had it as read), and by what
+        // the image records of the bytes made unknown, not by the name of their segment.
         if let Some(a) = cv
-            && image.soft_bounds
             && image.read(a as u32, size as u32).is_some()
-            && image
-                .segment_at(a as u32)
-                .is_some_and(|s| s.writable && s.name == "raw")
+            && image.segment_at(a as u32).is_some_and(|s| image.counts_when_read(s))
             && let Some(dc) = data_covered.as_deref_mut()
         {
             dc.push((a as u32, size));
