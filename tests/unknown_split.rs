@@ -16,7 +16,9 @@
 //! (the follow-ups of the issue):
 //! - a range of the JSON report that is set aside has one reason, that of every byte of it:
 //!   bytes set aside for different reasons are listed apart where they touch, and no byte
-//!   changes state for that.
+//!   changes state for that;
+//! - a byte that several ranges name is left out of the totals once, while the summary
+//!   lists each range as it was declared, with the bytes of it that rest on a declaration.
 //!
 //! The reproducer is the issue's: clang for a Cortex-M0, GNU ld, objcopy and nm.  Skipped
 //! without them.
@@ -678,6 +680,94 @@ fn ranges_set_aside_for_different_reasons_are_listed_apart() {
         assert_eq!(r.aside(), listed, "{ranges:?}: {}", r.coverage);
         assert_eq!(r.states(WORDS, END), ["set-aside", "proved", "set-aside"], "{ranges:?}");
         reasons_hold(&r, ranges);
+    }
+}
+
+/// Ranges that overlap, and a range given twice: a byte that several of them name is left
+/// out of the totals once.  The totals (the binary coverage of the summary and of the JSON
+/// report, the bytes not accounted for, the score) are those of one range for the same
+/// bytes, and the JSON report has each byte in one range.  The summary lists each range as
+/// it was declared, with the bytes of it that rest on a declaration: the lines of two
+/// ranges both count the bytes they share, so the lines do not add up to what is left out.
+#[test]
+fn a_byte_that_several_ranges_name_counts_once() {
+    let dir = dir("shared");
+    let Some((bin, symbols)) = build(&dir, READS_WORD_1, 0xa5) else {
+        return;
+    };
+    let run = |ranges: &[&str]| check(&dir, &bin, &symbols, WRITABLE, READS_WORD_1, ranges);
+    let none = run(&[]);
+    assert_eq!((none.code, none.status.as_str()), (0, "proved"), "{}", none.out);
+    assert!(none.lines("  not counted:").is_empty(), "{}", none.out);
+    // One range for the sixteen bytes: the twelve that nothing reads are left out.
+    let whole = run(WHOLE);
+    assert_eq!((whole.code, whole.status.as_str()), (0, "proved"), "{}", whole.out);
+    assert_eq!((whole.proved, whole.total), (none.proved, none.total - 12));
+    assert_eq!(whole.lines("  not counted:"), not_counted(WHOLE, &[12]));
+    reasons_hold(&whole, WHOLE);
+    let totals = ["source coverage:", "binary coverage:", "score:", "verdict:"];
+    // (The ranges, and of how many bytes of each the summary says that they are not
+    // counted, in the order of the options.)
+    let cases: &[(&[&str], &[u32])] = &[
+        // Two that share four bytes, of one kind and of the two.
+        (&["--unknown", "0x8100-0x810c", "--unknown", "0x8108-0x8110"], &[8, 8]),
+        (&["--data", "0x8100-0x810c", "--data", "0x8108-0x8110"], &[8, 8]),
+        (&["--data", "0x8100-0x810c", "--unknown", "0x8108-0x8110"], &[8, 8]),
+        (&["--unknown", "0x8100-0x810c", "--data", "0x8108-0x8110"], &[8, 8]),
+        // One inside the other.
+        (&["--unknown", "0x8100-0x8110", "--unknown", "0x810a-0x810e"], &[12, 4]),
+        (&["--data", "0x8100-0x8110", "--unknown", "0x810a-0x810e"], &[12, 4]),
+        (&["--unknown", "0x8100-0x8110", "--data", "0x8102-0x8106"], &[12, 2]),
+        // The same range twice, and once as each kind.
+        (&["--unknown", "0x8100-0x8110", "--unknown", "0x8100-0x8110"], &[12, 12]),
+        (&["--data", "0x8100-0x8110", "--data", "0x8100-0x8110"], &[12, 12]),
+        (&["--data", "0x8100-0x8110", "--unknown", "0x8100-0x8110"], &[12, 12]),
+        // Three, each sharing bytes with the next.
+        (
+            &[
+                "--unknown",
+                "0x8100-0x8109",
+                "--data",
+                "0x8107-0x810d",
+                "--unknown",
+                "0x810b-0x8110",
+            ],
+            &[5, 5, 5],
+        ),
+    ];
+    for &(ranges, counted) in cases {
+        let r = run(ranges);
+        assert_eq!((r.code, r.status.as_str()), (0, "proved"), "{ranges:?}: {}", r.out);
+        // The totals are those of the bytes.
+        assert_eq!((r.proved, r.total), (whole.proved, whole.total), "{ranges:?}");
+        for start in totals {
+            assert_eq!(r.lines(start), whole.lines(start), "{ranges:?}");
+            assert_eq!(r.lines(start).len(), 1, "{ranges:?}: {start}");
+        }
+        let unaccounted = |r: &Run| -> Vec<String> {
+            (r.out.lines())
+                .filter(|l| l.contains("bytes outside the known code are unaccounted for"))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(unaccounted(&r), unaccounted(&whole), "{ranges:?}");
+        assert_eq!(unaccounted(&r).len(), 1, "{ranges:?}");
+        // Each byte is in one range of the JSON report, in the state it has under the one
+        // declaration, and what is set aside is the twelve bytes.
+        reasons_hold(&r, ranges);
+        for a in BASE..END {
+            assert_eq!(r.at(a).0, whole.at(a).0, "{ranges:?}: {a:#x}\n{}", r.coverage);
+        }
+        let aside: u32 = r.aside().iter().map(|x| x.1 - x.0).sum();
+        assert_eq!((aside, none.total - r.total), (12, 12), "{ranges:?}: {}", r.coverage);
+        if declared(ranges).iter().all(|d| d.2 == UNKNOWN) {
+            assert_eq!(r.coverage, whole.coverage, "{ranges:?}");
+        }
+        // The summary: each range as declared, with its own bytes.
+        let mut lines = r.lines("  not counted:");
+        lines.sort();
+        assert_eq!(lines, not_counted(ranges, counted), "{ranges:?}");
+        assert!(counted.iter().sum::<u32>() > 12, "{ranges:?}: the ranges share bytes");
     }
 }
 

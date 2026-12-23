@@ -502,7 +502,8 @@ proved path executes or reads it, it is the initial value of a source object
 that was compared, or it is alignment fill. The summary gives the number of
 such bytes and `-v` lists them. `--data <start>-<end>` (hex, repeatable)
 declares a range to be data; it is then left out of the total and listed as
-*declared*, with the number of bytes that rest on that declaration alone.
+*declared*, with the number of its bytes that rest on a declaration alone
+(those that nothing else accounts for).
 When the table itself is missing or not to be trusted, see
 [discovery.md](discovery.md).
 
@@ -530,8 +531,16 @@ What counts is the bytes the ranges name, not how they are divided into
 ranges: ranges may touch or overlap, come in any order, and cover part of an
 object that is unknown anyway. `--unknown 0x8100-0x8106 --unknown 0x8106-0x8110`
 verifies and counts as `--unknown 0x8100-0x8110` does, also a word or an
-object that lies across 0x8106 (the summary lists each range as it was
-declared). A byte that no range names is what it was without them.
+object that lies across 0x8106. A byte that no range names is what it was
+without them.
+
+The summary lists each range as it was declared, `--data` and `--unknown`
+alike, with the bytes of that range that rest on a declaration. A byte that
+two ranges name is in the line of both and is left out of the total once: the
+totals (the binary coverage, the bytes not accounted for, the score, and
+those of the JSON report) are those of the bytes, whatever the ranges, so the
+lines of ranges that overlap add up to more than is left out, and a range
+given twice has two lines.
 
 ## The core
 
