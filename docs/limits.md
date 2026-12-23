@@ -167,10 +167,14 @@ types, calling conventions, overflow assumptions and source constructs.
   [how-it-works.md](how-it-works.md#explicit-built-ins-__builtin_memcpy-and-the-like))
   are the library's functions, never the program's functions of those names. Where the
   binary calls the program's own definition for one, the result is a proof only with a
-  definition proved to be the library's function: there is a contract for `memcpy`,
-  `memmove`, `memset`, `strlen`, `memchr`, `strchr`, `strrchr` and `strncpy`, and none for
-  `memcmp`, `strcmp`, `strcpy` and the others, whose callers are then `INCONCLUSIVE` with a
-  right definition as with a wrong one. A function reached under the built-in's name as an
+  definition proved to be the library's function: its source against a reference routine
+  (`memcpy`, `memmove`, `memset`, `strlen`, `memcmp`, `strcmp`, `strcpy`, `strchr`: plain
+  byte loops, so a definition that tests its arguments for a null pointer or copies a
+  string from its end is not proved by one, and one that works a word at a time may not
+  be), or its code against a contract (`memcpy`, `memmove`, `memset`, `strlen`, `memchr`,
+  `strchr`, `strrchr`, `strncpy`). There is neither for the others (`strncmp`, `strcat`,
+  ...), whose callers are then `INCONCLUSIVE` with a right definition as with a wrong
+  one. A function reached under the built-in's name as an
   alias of another is `UNSUPPORTED` where the call's length is not known. In a
   freestanding program, a built-in other than `memcpy`, `memmove` and `memset` that the
   compiler computed itself (`__builtin_strcpy(d, "text")` made stores,

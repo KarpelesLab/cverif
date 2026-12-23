@@ -1433,8 +1433,13 @@ The binary stays verified from its bytes, and nothing is taken from a name:
   to be (a forward loop, a backward one) is; one that is not (a byte short, a
   `memmove` that is a forward loop) leaves the caller `INCONCLUSIVE` (`rests on
   the library's meaning for a function the program defines`, with how it
-  differs where that is known), and so does a definition of a function cverif
-  has no contract for (`memcmp`, `strcmp`, `strcpy`), right or wrong;
+  differs where that is known). There is a reference routine for `memcpy`,
+  `memmove`, `memset`, `strlen`, `memcmp`, `strcmp`, `strcpy` and `strchr`
+  (see [below](#the-reference-routines-of-memcmp-strcmp-strcpy-and-strchr)),
+  and a contract the code is proved against for `memcpy`, `memmove`, `memset`,
+  `strlen`, `memchr`, `strchr`, `strrchr` and `strncpy`; a definition of any
+  other function (`strncmp`, `strcat`, ...) is never proved to be the
+  library's, right or wrong;
 - a copy, move or fill of a known length that a freestanding program's binary
   leaves to the program's definition is compared with what that definition's
   code does, run on the path: `PROVED` where it does the copy, a `MISMATCH`
@@ -1448,6 +1453,48 @@ The binary stays verified from its bytes, and nothing is taken from a name:
 An ordinary call `memcpy(d, s, n)` keeps its meaning: in a freestanding
 program that defines `memcpy`, a call of that function, which is what its body
 does, on overlapping blocks too.
+
+#### The reference routines of `memcmp`, `strcmp`, `strcpy` and `strchr`
+
+A definition of the program's is compared, like any function against its
+code, with a byte loop cverif carries for the function of its name. Proved,
+the definition is the library's function for every argument, whatever code
+the compiler made of it (the code is verified against the definition's own
+source, as always, and a caller says what became of that: `modulo strcmp:
+BOUNDED`). What each routine does is C's wording of the function:
+
+- `memcmp(a, b, n)` (C11 7.24.4.1) compares the first `n` bytes and
+  `strcmp(a, b)` (7.24.4.2) the two strings, up to the first pair of bytes
+  that differ or, for `strcmp`, the terminator both have at the same place.
+  The bytes are compared as `unsigned char` (7.24.4p1). The standard gives the
+  value its sign and nothing else ("greater than, equal to, or less than
+  zero"), so a definition is compared with the routine by the **sign** of the
+  value alone: one that returns `-1` and `1`, or `-5` and `7`, is the
+  library's function as much as one that returns the difference of the two
+  bytes. One that compares `n - 1` bytes, compares the bytes as `signed char`,
+  goes on past a terminator, or takes a string that is the start of the other
+  for its equal, is not;
+- `strcpy(d, s)` (7.24.2.3) copies the string with its terminator and returns
+  `d`. The routine copies forwards, which is one of the things the library's
+  function may do where the two overlap (undefined, 7.24.2.3p2): a definition
+  that leaves the terminator out or returns the end is not proved, and neither
+  is one that copies from the terminator down, which is the library's function
+  as well;
+- `strchr(s, c)` (7.24.5.2) returns the first byte of the string that is `c`
+  converted to `char`, the terminator being part of the string (`strchr(s, 0)`
+  finds it), or a null pointer. A definition that stops before the terminator
+  or compares the bytes with the `int` is not.
+
+The comparison is made for every argument, a null pointer among them, for
+which C defines none of these functions (7.24.1p2): a definition that tests
+its arguments for null differs there from a routine that does not. So no
+difference from the library's function is ever claimed for these four
+(nothing tells such a difference from one that matters), as none is for
+`memcpy`: a definition that is not proved only leaves its callers
+`INCONCLUSIVE`, with what they rest on. (A hosted GCC drops such a test from
+the definition itself, the arguments of its built-in being declared non-null:
+the definition's code is then a `MISMATCH` against its source, which is what
+the binary is.)
 
 ## Volatile bit-fields
 
