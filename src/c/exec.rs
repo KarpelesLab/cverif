@@ -14058,7 +14058,11 @@ impl<'a> CExec<'a> {
                     // Bytes outside [lo, hi) of the destination's object, and every byte of
                     // the other objects, keep the value they had (the same value on both
                     // sides: the binary's was found equal to it at the call, see
-                    // `Escaped::kept`).  Bytes the program left indeterminate stay unknown.
+                    // `Escaped::kept`).  A byte the program left indeterminate is indeterminate
+                    // after the call as before it: it gets no symbol, which only a call the
+                    // binary makes would give the binary's byte too (GCC computes the `strlen`
+                    // of a local it has stored the first bytes of, makes no call, and leaves
+                    // the rest of the local as it is), and no later callee is shown it.
                     // A word of the record that the range covers in part is recorded as its
                     // bytes first: those outside the range keep their values too (OneKey's
                     // `se_verifyPin`: `pin_buf[0]`, below `memcpy(pin_buf + 1, ...)`).  The
@@ -14087,10 +14091,10 @@ impl<'a> CExec<'a> {
                         let outside =
                             written.is_none_or(|(dbase, lo, hi)| e.base != dbase || off + n as u32 <= lo || off >= hi);
                         match v {
-                            // (Contents indeterminate on some way are not kept: as where
-                            // they are indeterminate on every way, both sides go on with
-                            // the same unknown, see `Ctx::indet_join`.)
+                            // (Contents indeterminate on some way are not kept: both sides
+                            // go on with the same unknown, see `Ctx::indet_join`.)
                             Some(v) if outside && ctx.indet_in(v).is_empty() => e.post.push((off, n, v)),
+                            None if outside => {}
                             _ => {
                                 let v = ctx.event_sym(&esc_name(k, &e.name, off, n), n * 8);
                                 let a = ctx.tm.add_const(e.base, off as u64);
