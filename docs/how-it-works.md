@@ -1900,6 +1900,18 @@ the short search found a path. How far that search gets depends on its share
 of the work budget, and a larger `--work-limit` is not to lose a proof that a
 smaller one finds.
 
+The period shows where the binary arrives a second time at the address its
+loop jumps back to: after N rounds of the source, and up to N more where the
+remainder runs first (gcc enters its loop of eight after one to eight single
+rounds). A path steered round one loop three times does not get there, so it
+is steered again to 5, 9, 17 and at most 33 arrivals until the binary has gone
+round, or no path arrives that often. A loop on the other side of a branch
+from the path explored gets its cut point from the path steered round it, and
+of the paths found round such a loop the one kept is one on which the binary
+went round too: gcc places the code of one of two fills after the function's
+return, from where it jumps backwards on its way out, and a path that only
+makes that jump pairs the loop with an address that is no loop head.
+
 A function that calls functions with loops relies on their own proofs: the
 calls are compared as calls (see [micropython.md](micropython.md#what-the-numbers-say)) when the binary makes them rather
 than inlining the callee. A callee the source calls (or calls from what it

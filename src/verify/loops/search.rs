@@ -44,6 +44,10 @@ const SPIN: usize = 3;
 /// The input a steered path starts from (see `sampled`).
 const SEED: u64 = 0x5eed_1000;
 
+/// Most arrivals at one loop a long path is steered to (see `steered`): what shows the
+/// period of a loop unrolled sixteen times that runs its remainder first.
+const ARRIVALS: usize = 33;
+
 /// Run `f` as a sample: each branch is decided by an input that takes the path so far
 /// (`Ctx::sample_model`, found again only where steering wants the other way, or where a
 /// condition added since does not hold for it; a branch nothing steers goes its way,
@@ -433,6 +437,18 @@ fn open_from(ctx: &Ctx, from: usize, taken: &[bool]) -> Vec<(usize, usize)> {
 /// times round each, each passed to `consider` until it says one is all that is wanted.  At
 /// most half of what is left of the budget.  Returns whether one was wanted; an error when
 /// the budget ran out.
+///
+/// A long path is wanted for the period of an unrolled loop, which shows where the binary
+/// arrives a second time at the address it jumps back to (`loop_pairs_scored`): after as many
+/// rounds of the source as the loop is unrolled, and as many again at most where it runs its
+/// remainder first (gcc's `-funroll-loops` enters a chain of seven copies before its loop of
+/// eight).  So a long path round one loop on which the binary did not go round a loop of its
+/// own (`machine_rounds`, within `range`) is steered again to more arrivals, 5, 9, 17, at most
+/// `ARRIVALS`, until it does, or no path arrives that often.  The blind search finds such a
+/// path only for the loop its first decisions lead to, and the path round the other loops is
+/// what their pairings are read off where the first one does not reach them
+/// (`Explored::others`): a function that fills one of two ways, each with a loop of its own,
+/// is proved with both cut.  (Only which paths are explored: what they show is checked.)
 #[allow(clippy::too_many_arguments)]
 pub(super) fn steered<'a>(
     ctx: &mut Ctx,
@@ -440,7 +456,7 @@ pub(super) fn steered<'a>(
     chains: &Chains,
     pre: &[T],
     watch: &[usize],
-    loops: &[CLoop],
+    (loops, range): (&[CLoop], Code),
     long: bool,
     consider: &mut dyn FnMut(&mut Ctx, &SegEnd<'a>, u64) -> bool,
 ) -> Result<bool, String> {
@@ -519,31 +535,49 @@ pub(super) fn steered<'a>(
     // return, with its goals and the decisions of its rounds)
     let mut capped: Option<((Vec<bool>, u64), Steer, usize)> = None;
     for (blocks, even) in sets {
-        let left = share.saturating_sub(ctx.work() - w0);
-        let Some(steer) = guide.steer(&blocks, rounds, true, even) else {
-            continue;
-        };
-        // (one path at most a third of the share)
-        // (A path round one loop may make the decisions of its rounds too.  One round every
-        // loop in turn is for a function with few loops: where they are many, it would be
-        // several times as long as the paths round one loop each, which are what is used
-        // then, and one to more arrivals than it may make decisions is not run.)
         let one = match blocks[..] {
             [b] => loops.iter().find(|l| l.cands[0] == b),
             _ => None,
         };
-        let round = one.map_or(0, |l| guide.rounds(l, steer.goals.len()));
-        let allow = guide.allow(left, share / 3, round, one.is_some());
-        if steer.goals.len() > allow.depth {
-            continue;
-        }
-        match steer_runs(ctx, job, pre, &steer, &ctl, allow, None, consider)? {
-            Ended::Done => return Ok(true),
-            Ended::Tried(c) => {
-                if capped.is_none() {
-                    capped = c.map(|c| (c, steer, round));
+        // (the arrivals wanted at each loop: more of them round one loop alone while the
+        // binary has not gone round, see above)
+        let mut arrivals = rounds;
+        loop {
+            let left = share.saturating_sub(ctx.work() - w0);
+            let Some(steer) = guide.steer(&blocks, arrivals, true, even) else {
+                break;
+            };
+            // (one path at most a third of the share)
+            // (A path round one loop may make the decisions of its rounds too.  One round
+            // every loop in turn is for a function with few loops: where they are many, it
+            // would be several times as long as the paths round one loop each, which are what
+            // is used then, and one to more arrivals than it may make decisions is not run.)
+            let round = one.map_or(0, |l| guide.rounds(l, steer.goals.len()));
+            let allow = guide.allow(left, share / 3, round, one.is_some());
+            if steer.goals.len() > allow.depth {
+                break;
+            }
+            // (whether a path arrived as often as wanted, and the most the binary went round
+            // on such a path)
+            let mut shown: Option<usize> = None;
+            let ended = steer_runs(ctx, job, pre, &steer, &ctl, allow, None, &mut |ctx, end, seed| {
+                if end.cx.steer.as_ref().is_some_and(|st| st.next == st.goals.len()) {
+                    shown = shown.max(Some(machine_rounds(end, range)));
+                }
+                consider(ctx, end, seed)
+            })?;
+            match ended {
+                Ended::Done => return Ok(true),
+                Ended::Tried(c) => {
+                    if capped.is_none() {
+                        capped = c.map(|c| (c, steer, round));
+                    }
                 }
             }
+            if !long || one.is_none() || !shown.is_some_and(|n| n < 2) || arrivals >= ARRIVALS {
+                break;
+            }
+            arrivals = (2 * arrivals - 1).min(ARRIVALS);
         }
     }
     // None wanted, and a path went round the loops as wanted but cost more than its allowance

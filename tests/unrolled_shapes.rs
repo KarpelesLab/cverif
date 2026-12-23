@@ -1,0 +1,272 @@
+//! Unrolled loops in the shapes next to the reproducer of issue #239: proved by induction
+//! with every work budget, and their mutants with none.
+//!
+//! The reproducer (`corpus/unrolled_shapes/stripe.c`) clears a border, fills the pixels after
+//! it with one of two values (two loops of its own, one per value) and clears what is left.
+//! `tests/work_limit_monotone.rs` has it as clang builds it; here it is as GCC 16 builds it
+//! with `-O2 -funroll-loops`: every loop unrolled eight times, the remainder of up to seven
+//! rounds run first through a chain of copies, and the code of one of the two fills placed
+//! after the function's return, from where it jumps backwards on its way out.
+//!
+//! The cut points that prove it pair eight rounds of each fill with one round of the
+//! binary's loop, both fills together, the round of the source the binary's first arrival
+//! goes with found by value.  They are read off a path on which the binary arrives twice at
+//! the address its loop jumps back to, which takes from nine to seventeen rounds of the
+//! source; the path for the fill that the first path does not go through is one steered
+//! round that fill alone, to as many arrivals as it takes for the binary to go round.
+//!
+//! The binaries are the compilers' assembly (`corpus/unrolled_shapes/*.s`), assembled by the
+//! GNU assembler, so that the code does not depend on the compilers installed.  Each shape is
+//! verified as the issue ran it (merged regions only, five branches per path) and with the
+//! defaults, with the budgets of the issue, one above them and the default one.  Not proved
+//! with any of them: binaries that store another value in one copy of an unrolled body or of
+//! a remainder, that run a remainder or a loop once too often, that start a pixel late, and
+//! one that is wrong only from the thousandth pixel on, further than any path explored goes.
+//!
+//! The tests skip themselves when a cross compiler is not installed.
+
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
+#[path = "support/toolchain.rs"]
+mod toolchain;
+
+use cverif::verify::{Options, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A function of the corpus as one compiler built it: (the source file, the assembly file,
+/// the function).
+type Shape = (&'static str, &'static str, &'static str);
+
+const STRIPE_GCC: Shape = ("stripe.c", "stripe-gcc16.s", "paint");
+
+/// One change of an assembly text: the label it comes after, which occurrence after the
+/// label, the text, what it becomes.
+type Change = (&'static str, usize, &'static str, &'static str);
+
+/// (what differs, the changes): a binary that does not do what the source does.
+type Mutant = (&'static str, &'static [Change]);
+
+/// Mutants of `STRIPE_GCC`, the first `STRIPE_GCC_FIRST` of them those that are run with the
+/// default budget too (the others take minutes with it).  (`r5` is 7 in the fills and `r6` the
+/// value stored; `.L7` is the loop of the fill with 5, `.L8` that of the fill with 10, `.L117`
+/// to `.L122` the copies its remainder runs through, `.L10` the loop that clears what is
+/// left.)
+const STRIPE_GCC_MUTANTS: &[Mutant] = &[
+    (
+        "the third copy of the fill with 5 stores another value",
+        &[(".L7:\n", 0, "\tstrb\tr6, [r3, #2]\n", "\tstrb\tr5, [r3, #2]\n")],
+    ),
+    (
+        "a remainder of three of the fill with 10 run as one of four",
+        &[(".L6:\n", 0, "\tbeq\t.L125\n", "\tbeq\t.L126\n")],
+    ),
+    (
+        "the fill with 5 goes round once more",
+        &[(".L7:\n", 0, "\tbhi\t.L7\n", "\tbhs\t.L7\n")],
+    ),
+    (
+        "what is left is cleared with another value",
+        &[(".L2:\n", 0, "\tmovs\tr6, #0\n", "\tmovs\tr6, #1\n")],
+    ),
+    // (125 rounds of the unrolled loop counted in `r2`, which is free once it is copied to
+    // `ip`: no path short enough to be explored gets there, and only the induction can tell)
+    (
+        "the fill with 5 stores another value from the thousandth pixel on",
+        &[
+            (".LCB93:\n", 0, "\tmov\tip, r2\n", "\tmov\tip, r2\n\tmovs\tr2, #125\n"),
+            (
+                ".L7:\n",
+                0,
+                "\tstrb\tr6, [r3, #7]\n",
+                "\tstrb\tr6, [r3, #7]\n\tsubs\tr2, #1\n\tbne\t1f\n\tmovs\tr6, #6\n1:\n",
+            ),
+        ],
+    ),
+    (
+        "the last copy of the fill with 10 stores another value",
+        &[(".L8:\n", 0, "\tstrb\tr6, [r3, #7]\n", "\tstrb\tr5, [r3, #7]\n")],
+    ),
+    (
+        "a copy of the remainder of the fill with 5 stores another value",
+        &[(".L120:\n", 0, "\tstrb\tr6, [r3]\n", "\tstrb\tr5, [r3]\n")],
+    ),
+    (
+        "the fill with 5 starts one pixel after the border",
+        &[(".LCB93:\n", 0, "\tstrb\tr6, [r3]\n", "\tstrb\tr6, [r3, #1]\n")],
+    ),
+];
+
+const STRIPE_GCC_FIRST: usize = 5;
+
+/// One more mutant of `STRIPE_GCC`, whose difference no attempt at the induction shows: the
+/// paths explored after the induction has had its share find it, which takes minutes with the
+/// larger budgets.  It is run with the smallest one.
+const STRIPE_GCC_BORDER: &[Mutant] = &[(
+    "a border from seven pixels on",
+    &[("paint:\n", 0, "\tcmp\tr1, #5\n", "\tcmp\tr1, #6\n")],
+)];
+
+/// The work budgets: those of the issue, one above them, and the default one.
+const BUDGETS: [Option<u64>; 4] = [Some(45_000), Some(95_000), Some(200_000), None];
+
+/// The directory of the corpus.
+fn corpus() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/unrolled_shapes")
+}
+
+/// `asm` with each of `changes` made: the `nth` occurrence of `from` after `label` replaced
+/// by `to`.
+fn mutated(asm: &str, changes: &[Change]) -> String {
+    let mut s = asm.to_string();
+    for &(label, nth, from, to) in changes {
+        let mut at = s.find(label).expect("label") + label.len();
+        for _ in 0..nth {
+            at += s[at..].find(from).expect("occurrence") + from.len();
+        }
+        at += s[at..].find(from).expect("occurrence");
+        s.replace_range(at..at + from.len(), to);
+    }
+    s
+}
+
+/// The scratch directory of the test `test`: each test has its own, so that no two tests
+/// running at the same time write a file of the same name.
+fn dir(test: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("unrolled_shapes")
+        .join(test);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Assemble `asm` as `tag` in the directory of `test`; `None` when the toolchain is missing.
+fn assemble(test: &str, tag: &str, asm: &str) -> Option<PathBuf> {
+    let s = dir(test).join(format!("{tag}-{}.s", std::process::id()));
+    let obj = s.with_extension("o");
+    std::fs::write(&s, asm).unwrap();
+    toolchain::run_or_skip(
+        Command::new("arm-none-eabi-gcc")
+            .args(["-mcpu=cortex-m0", "-mthumb", "-c", "-o"])
+            .arg(&obj)
+            .arg(&s),
+        "arm-none-eabi-gcc",
+    )?;
+    Some(obj)
+}
+
+/// The verdict on `func` of `obj` against `src` with the work budget `work` (the default one
+/// for `None`); with `issue`, as the issue ran it: merged regions only, five branches per
+/// path.
+fn check(obj: &Path, src: &Path, func: &str, work: Option<u64>, issue: bool) -> Status {
+    let image = cverif::inputs::load(&minilib::read(obj), 0, &[], &[], None).unwrap();
+    let copts = cverif::c::Options::for_image(&image);
+    let prog = cverif::c::parse_files(&[src.to_path_buf()], &copts).expect("parse C");
+    let mut opts = Options::default();
+    // A work budget, not a time limit: the outcome must not depend on the machine.
+    if let Some(work) = work {
+        opts.work_limit = work;
+    }
+    opts.jobs = 1;
+    if issue {
+        opts.merge_only = true;
+        opts.limits.max_depth = 5;
+    }
+    let r = verify(&prog, &image, &opts);
+    let f = r.funcs.iter().find(|f| f.name == func).expect("function verified");
+    f.status.clone()
+}
+
+/// How a run of `check` is named in a failure.
+fn run_name(work: Option<u64>, issue: bool) -> String {
+    format!(
+        "{}, {}",
+        work.map_or("default work limit".to_string(), |w| format!("work limit {w}")),
+        if issue { "merged regions only" } else { "defaults" }
+    )
+}
+
+/// `shape` is proved with every budget, both ways.
+fn proved(test: &str, (c, s, func): Shape) {
+    let asm = std::fs::read_to_string(corpus().join(s)).unwrap();
+    let Some(obj) = assemble(test, "orig", &asm) else {
+        return;
+    };
+    let src = corpus().join(c);
+    let mut bad = Vec::new();
+    for issue in [true, false] {
+        for work in BUDGETS {
+            let st = check(&obj, &src, func, work, issue);
+            if st != Status::Proved {
+                bad.push(format!("{}: {} {}", run_name(work, issue), st.label(), st.detail()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{s}:\n{}", bad.join("\n"));
+}
+
+/// No mutant of `shape` is proved with any of `budgets`, as the issue ran it or (`issue`
+/// false) with the defaults.
+fn not_proved(test: &str, (c, s, func): Shape, mutants: &[Mutant], budgets: &[Option<u64>], issue: bool) {
+    let asm = std::fs::read_to_string(corpus().join(s)).unwrap();
+    let src = corpus().join(c);
+    let mut bad = Vec::new();
+    for (k, &(what, changes)) in mutants.iter().enumerate() {
+        let Some(obj) = assemble(test, &format!("m{k}"), &mutated(&asm, changes)) else {
+            return;
+        };
+        for &work in budgets {
+            if check(&obj, &src, func, work, issue) == Status::Proved {
+                bad.push(format!("{what}, {}: proved", run_name(work, issue)));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{s}:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn two_fills_by_gcc_are_proved_at_every_budget() {
+    proved("stripe-gcc", STRIPE_GCC);
+}
+
+#[test]
+fn mutants_of_two_fills_by_gcc_are_not_proved_at_the_budgets_of_the_issue() {
+    not_proved(
+        "stripe-gcc-mutants",
+        STRIPE_GCC,
+        STRIPE_GCC_MUTANTS,
+        &BUDGETS[..3],
+        true,
+    );
+}
+
+#[test]
+fn a_mutant_border_of_two_fills_by_gcc_is_not_proved() {
+    let test = "stripe-gcc-border";
+    not_proved(test, STRIPE_GCC, STRIPE_GCC_BORDER, &BUDGETS[..1], true);
+    not_proved(test, STRIPE_GCC, STRIPE_GCC_BORDER, &BUDGETS[..1], false);
+}
+
+#[test]
+fn mutants_of_two_fills_by_gcc_are_not_proved_at_the_default_budget() {
+    not_proved(
+        "stripe-gcc-mutants-default",
+        STRIPE_GCC,
+        &STRIPE_GCC_MUTANTS[..STRIPE_GCC_FIRST],
+        &BUDGETS[3..],
+        true,
+    );
+}
+
+#[test]
+fn mutants_of_two_fills_by_gcc_are_not_proved_with_the_defaults() {
+    not_proved(
+        "stripe-gcc-mutants-plain",
+        STRIPE_GCC,
+        STRIPE_GCC_MUTANTS,
+        &BUDGETS[1..2],
+        false,
+    );
+}

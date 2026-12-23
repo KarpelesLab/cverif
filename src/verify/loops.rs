@@ -2989,6 +2989,20 @@ const BLIND_SHARE: u64 = 8;
 /// What `explore` says where it found no path.
 const NO_PATH: &str = "no explored path goes round a loop of the source twice";
 
+/// How often the binary arrived, at most, at the target of one of its backward jumps inside
+/// `range` on the path that ended in `end`: twice or more where it went round a loop of its
+/// own.  0 where its arrivals were not counted (`SegCtl::visits`: on a long path only).
+fn machine_rounds(end: &SegEnd, range: Code) -> usize {
+    let Some(visits) = end.m.visits.as_ref() else {
+        return 0;
+    };
+    (end.m.back_targets.iter())
+        .filter(|t| range.contains(**t))
+        .map(|t| visits.get(t).map_or(0, |&n| n as usize))
+        .max()
+        .unwrap_or(0)
+}
+
 /// One complete path of the function on which the loops iterate, with the state of both sides
 /// at every arrival at a candidate cut point.
 #[allow(clippy::too_many_arguments)]
@@ -3036,8 +3050,9 @@ fn explore_paths(
     // `Explored::alt`)
     #[allow(clippy::type_complexity)]
     let mut best_by: [Option<(usize, LoopPath)>; 2] = [None, None];
+    // (each with how often the binary went round on it, see `machine_rounds`)
     #[allow(clippy::type_complexity)]
-    let mut per_loop: Vec<Option<(Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)>> = vec![None; loops.len()];
+    let mut per_loop: Vec<Option<(usize, Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)>> = vec![None; loops.len()];
     // A path that went to its end: kept if it is the best so far; true once it is all that
     // is wanted.
     let any = std::cell::Cell::new(false);
@@ -3084,12 +3099,19 @@ fn explore_paths(
         let within = |a: &u32| range.contains(*a);
         let targets: Vec<u32> = end.m.back_targets.iter().copied().filter(within).collect();
         let leaders: Vec<u32> = end.m.leaders.iter().copied().filter(within).collect();
+        let rounds = machine_rounds(end, range);
         // (the first path that goes round each loop, kept for a loop the best path does not
         // go round: see `Explored::others`)
+        // (On a long path, the first on which the binary went round a loop of its own as
+        // well, where one is found: the pairings of an unrolled loop are read off the
+        // binary's arrivals at the address it jumps back to (`loop_pairs_scored`), and a path
+        // on which it only jumped backwards on its way out, as gcc's code does from a block it
+        // placed after the function's return, pairs the loop with that address.)
         if !targets.is_empty() {
             for &i in &round_l {
-                if per_loop[i].is_none() {
+                if per_loop[i].as_ref().is_none_or(|p| long && p.0 < 2 && rounds >= 2) {
                     per_loop[i] = Some((
+                        rounds,
                         ctx.decisions[..ctx.pos].to_vec(),
                         targets.clone(),
                         leaders.clone(),
@@ -3105,11 +3127,6 @@ fn explore_paths(
         // one on which it went round a loop more than once (an unrolled loop
         // entered in the middle jumps backwards once before it loops).
         let new = avoid.is_empty() || targets.iter().any(|t| !avoid.contains(t));
-        let rounds = targets
-            .iter()
-            .map(|t| end.m.visits.as_ref().and_then(|v| v.get(t)).map_or(0, |&n| n as usize))
-            .max()
-            .unwrap_or(0);
         let score = if long {
             twice * 3 + rounds.min(3)
         } else {
@@ -3254,9 +3271,16 @@ fn explore_paths(
     let from_blind = any.get();
     if !done {
         ctx.prof_enter(|| "steered".into());
-        let steered = search::steered(ctx, job, chains, pre, &watch, loops, long, &mut |ctx, end, seed| {
-            consider(ctx, end, Some(seed))
-        });
+        let steered = search::steered(
+            ctx,
+            job,
+            chains,
+            pre,
+            &watch,
+            (loops, range),
+            long,
+            &mut |ctx, end, seed| consider(ctx, end, Some(seed)),
+        );
         ctx.prof_exit();
         if let Err(why) = steered {
             if std::env::var_os("CVERIF_DEBUG_LOOPS").is_some() {
@@ -3301,7 +3325,7 @@ fn explore_paths(
     #[allow(clippy::type_complexity)]
     let others: Vec<(usize, Vec<bool>, Vec<u32>, Vec<u32>, Option<u64>)> = (per_loop.into_iter().enumerate())
         .filter_map(|(i, p)| {
-            let (d, back, leaders, seed) = p?;
+            let (_, d, back, leaders, seed) = p?;
             (d != decisions).then_some((i, d, back, leaders, seed))
         })
         .collect();
