@@ -27,6 +27,32 @@ types, calling conventions, overflow assumptions and source constructs.
   function it verifies needs, up to the cap on terms (see
   [Speed and limits](usage.md#speed-and-limits), which also says what a run out of
   memory does).
+- **Memory mappings.** Linux gives a process a number of memory mappings
+  (`vm.max_map_count`, 65530 by default on many systems) and refuses memory past
+  it. A run holds far fewer than that with either C library (see
+  [Speed and limits](usage.md#speed-and-limits)); a limit set much lower, or
+  other code in the process, can still exhaust them. That is found out only
+  when an allocation fails (the count is read then, not watched), and what
+  follows is what follows any failed allocation: a function is given up, or the
+  run ends; the message names the mappings and the limit to raise. Only an
+  allocation of the program is looked at: at that limit a thread may also fail
+  to start, or the Rust library to get memory of its own, which ends the run
+  with the system's error (`Resource temporarily unavailable`, `memory
+  allocation of ... bytes failed`) and no word of mappings. Other systems than
+  Linux are not looked at.
+- **The allocator of the build for the `musl` targets** is the program's own
+  (`src/mem/heap.rs`), not the C library's. It takes memory in pieces of 32 MiB,
+  so a limit on the address space or the data of the process (`ulimit -v`,
+  `ulimit -d`) is reached up to one piece earlier than the memory in use says;
+  it rounds a block of up to 128 KiB up to one of 48 sizes (15 bytes or a
+  quarter more than asked at most) and a larger one up to a multiple of 64 KiB,
+  which the bytes counted as allocated do not show and the resident memory
+  does; it keeps up to 64 MiB, and an eighth of what is in use, of freed memory
+  before giving it back to the system (all of it when the watch of a memory
+  limit asks, or an allocation fails); and it serves at most 2 TiB (an
+  allocation past that fails as if memory had run out). A block larger than
+  8 MiB is the C library's, and a mapping of its own. On a system whose pages
+  are larger than 64 KiB freed memory goes back only with the piece it is in.
 - **The limit on memory** (`--memory-limit`, or the one the system sets: see
   [Speed and limits](usage.md#speed-and-limits)) is something the run steers by, not
   a guarantee:

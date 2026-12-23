@@ -110,6 +110,14 @@ The tests keep the objects they compile in `target/tmp/cc-cache`
 (`tests/support/cc_cache.rs`), keyed on the compiler, its arguments, its sources
 and every header it read, and shared by all test binaries across runs;
 `cargo clean` empties it and `CVERIF_TEST_CC_CACHE=0` turns it off.
+The build for the `musl` targets has an allocator of its own (`src/mem/heap.rs`,
+see [limits.md](limits.md#general)), which CI does not build into an executable:
+its unit tests run on every target (`cargo test --release --lib mem::`), and
+`tests/map_count.rs` measures the memory mappings of a run of a second
+executable too where `CVERIF_TEST_MUSL` names one (`cargo build --release --bin
+cverif --target x86_64-unknown-linux-musl`, then
+`CVERIF_TEST_MUSL=$PWD/target/x86_64-unknown-linux-musl/release/cverif cargo
+test --release --test map_count`).
 `tests/core_fuzz.rs` checks the term normaliser and the prover against an
 independent reference evaluator. `tests/certify.rs` verifies part of the corpus
 with `--certify`; `CVERIF_CERTIFY=1 cargo test --release` certifies every proof

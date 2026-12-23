@@ -808,6 +808,31 @@ error. A process that the system kills outright for its memory (a cgroup limit,
 the kernel's out-of-memory killer) can say nothing: there the progress log is
 what is left.
 
+On Linux an allocation also fails when the process has as many memory mappings as
+the kernel gives one (`vm.max_map_count`, 65530 by default on many systems),
+whatever memory is free. Each time an allocation fails the `cverif` command looks
+at that (the lines of `/proc/self/maps` against the limit), and where it is so,
+everything that says `out of memory` says it too: the detail of the function
+given up ends with `memory mappings exhausted (65532 of vm.max_map_count
+65530), not memory` and the command that raises the limit, a warning at the
+end of the run says the same, and so does a line written before the process
+ends if it must. More memory or a lower `-j` do not help there; the limit is
+raised as root (`sysctl -w vm.max_map_count=1048576`, and a file in
+`/etc/sysctl.d/` to keep it across boots).
+
+A run itself holds few mappings: some dozens, a few for each thread, and what
+the allocator takes. With the GNU C library that is one for each arena of a thread
+and each very large block (119 at 2.4 GB in a measured run). The build for the
+`musl` targets (`x86_64-unknown-linux-musl` and the like) does not use its C
+library's allocator, which gives every few blocks a mapping of their own (65530
+at 15 GB, where such runs of versions up to 0.2.6 ended `out of memory` with
+most of the memory free) and has one lock for all threads: there `cverif` takes
+memory from the system in pieces of 32 MiB and serves every block of up to
+8 MiB from them itself. It then holds one mapping for each 32 MiB in such
+blocks at most and one for each larger block (78 at 2.4 GB in the same run), and
+runs about as fast as the other build. A version up to 0.2.6 built for
+`musl` needs the higher limit for a large image.
+
 `--memory-limit <size>` (bytes, or a number with `K`, `M`, `G` or `T`: `96G`)
 makes the run back off before that happens. The `cverif` command then looks at
 its memory every few milliseconds: at the bytes it has allocated and, on Linux,
@@ -841,7 +866,8 @@ third of L):
   verification did not fit in what the limit left with nothing else in progress
   that could be given up. Such a result is one of the run, as above: the cache
   does not keep it and the summary counts it;
-- with the GNU C library, memory the allocator holds free is given back to the
+- with the GNU C library, and with the allocator of the build for the `musl`
+  targets, memory the allocator holds free is given back to the
   system when the resident memory is above ¾ L and well above what is
   allocated. The parallel scheduler also asks for unused pages back when
   the process exceeds 4 GiB with over 1 GiB beyond its live allocations.
