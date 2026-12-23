@@ -475,13 +475,21 @@ pub(super) fn corrupt() -> ! {
 unsafe fn discard(p: *mut u8, len: usize) {
     unsafe extern "C" {
         fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: std::ffi::c_int) -> std::ffi::c_int;
+        fn getpagesize() -> std::ffi::c_int;
     }
     /// (`MADV_DONTNEED`, 4 on every architecture Rust has a Linux target for.)
     const DONTNEED: std::ffi::c_int = 4;
-    // SAFETY: `madvise` of the C library that `std` links.  With this advice it changes
-    // nothing but the contents of the pages that are whole in the range, which the caller
-    // gives up; where the range is not made of whole pages (a system with pages larger
-    // than `UNIT`) it fails, and nothing is done.
+    // Only a range made of whole pages: the system refuses one that does not start at a
+    // page, but rounds the length of one that does up to whole pages, and would take what
+    // follows the range in its last page (on a system with pages larger than `UNIT`, the
+    // units after it, which may be in use).
+    // SAFETY: `getpagesize` of the C library that `std` links, which has no conditions.
+    let page = unsafe { getpagesize() } as usize;
+    if page == 0 || !(p as usize).is_multiple_of(page) || !len.is_multiple_of(page) {
+        return;
+    }
+    // SAFETY: `madvise` of the same library.  With this advice it changes nothing but the
+    // contents of the pages of the range, which the caller gives up.
     unsafe { madvise(p.cast(), len, DONTNEED) };
 }
 
@@ -636,6 +644,15 @@ mod tests {
             // A unit: whatever became of what it held, the next one holds what it did.
             discard(memory, UNIT);
             assert!(whole(UNIT, 2 * UNIT), "the unit after the one discarded");
+            // (And it is given back, where a unit is whole pages: it reads as zeros.)
+            #[cfg(target_os = "linux")]
+            {
+                unsafe extern "C" {
+                    fn getpagesize() -> std::ffi::c_int;
+                }
+                let given_back = (0..UNIT).all(|at| memory.add(at).read() == 0);
+                assert_eq!(given_back, UNIT.is_multiple_of(getpagesize() as usize));
+            }
             System.dealloc(memory, l);
         }
     }
