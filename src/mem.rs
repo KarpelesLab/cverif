@@ -744,7 +744,8 @@ impl Last {
 }
 
 /// The first part of the reserve: memory of the system where it has the room (the heap can
-/// take a chunk from it, and a block too large for the heap is served from it).
+/// take a chunk from it, a block too large for the heap is served from it, and so is the
+/// stack of a thread).
 static FIRST_PART: Part<{ (RESERVE - LAST) / heap::PIECE }> = Part::new();
 static LAST_PART: Last = Last::new();
 
@@ -757,6 +758,19 @@ fn reserve() {
     if !(TEST_NO_FIRST.load(Relaxed) && MODE.load(Relaxed) != 0) {
         FIRST_PART.set_aside();
     }
+}
+
+/// A thread of the run could not be started, for want of address space for its stack
+/// (`verify::start_workers`): the first part of the reserve is released for it, as it is
+/// for an allocation that failed.  Whether there was one to release.  No function is asked
+/// to give up for it; the reserve is set aside again when a function is over and there is
+/// room.
+pub(crate) fn make_room() -> bool {
+    let first = FIRST_PART.release();
+    if OWN_HEAP {
+        HEAP.trim();
+    }
+    first
 }
 
 /// Set the reserve aside again, if there is memory for it, unless an allocation waits for

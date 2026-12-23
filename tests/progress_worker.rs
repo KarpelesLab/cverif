@@ -441,3 +441,125 @@ fn a_copy_of_a_function_names_its_worker() {
     assert_eq!(names, ["inc", "inc @ 0x10004"]);
     assert!(by.values().all(|w| w.is_some()), "{by:?}");
 }
+
+/// The lines of the report, without the times.
+fn verdicts(out: &Output) -> Vec<String> {
+    (String::from_utf8_lossy(&out.stdout).lines())
+        .map(|l| l.split_whitespace().take(2).collect::<Vec<_>>())
+        .filter(|w| {
+            matches!(
+                w[..],
+                ["PROVED" | "BOUNDED" | "MISMATCH" | "INCONCLUSIVE" | "UNSUPPORTED", _]
+            )
+        })
+        .map(|w| w.join(" "))
+        .collect()
+}
+
+/// A run that cannot start all the worker threads `-j` asks for (the system has no room
+/// for their stacks under a limit on the memory of the process; here
+/// `CVERIF_TEST_SPAWN_FAIL=n` refuses the `n`-th worker of every pool and those after it,
+/// as the system does) goes on with those it could start (issue #241: it ended there,
+/// `spawn verification thread: ... Resource temporarily unavailable`).  The results are
+/// those of a run with all of them, the workers the log names are the ones started, the
+/// first ones, each with one function at a time, and the run says once that it has fewer.
+#[test]
+fn a_run_goes_on_with_the_workers_it_could_start() {
+    let dir = dir("fewer");
+    let all = three_functions(&dir).args(["-j", "3"]).output().expect("run cverif");
+    assert_eq!(all.status.code(), Some(0), "{}", String::from_utf8_lossy(&all.stderr));
+    assert_eq!(verdicts(&all).len(), 3);
+    assert!(!String::from_utf8_lossy(&all.stderr).contains("could be started"));
+    for started in [1usize, 2] {
+        let log = dir.join(format!("fewer-{started}.progress"));
+        let mut c = three_functions(&dir);
+        c.args(["-j", "3"])
+            .env("CVERIF_TEST_SPAWN_FAIL", (started + 1).to_string());
+        let (out, rounds) = run(&mut c, &log);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{started} started: {err}");
+        assert_eq!(verdicts(&out), verdicts(&all), "{started} started: {err}");
+        assert!(
+            !err.contains("panicked") && !err.contains("internal error"),
+            "{started} started: {err}"
+        );
+        let said = format!("cverif: warning: only {started} of 3 verification threads could be started");
+        assert!(err.contains(&said), "{started} started: {err}");
+        assert_eq!(
+            err.matches("verification threads could be started").count(),
+            1,
+            "said once: {err}"
+        );
+        assert_eq!(rounds.len(), 1, "{started} started");
+        // (`workers` checks that each is one of the first `started`, with one function
+        // at a time.)
+        let by = workers(&rounds[0], started);
+        assert_eq!(by.len(), 3, "{started} started: {by:?}");
+        assert!(by.values().all(|w| w.is_some()), "{started} started: {by:?}");
+        if started == 1 {
+            assert!(by.values().all(|w| w.as_deref() == Some("cverif-worker-1")), "{by:?}");
+        }
+    }
+}
+
+/// A run that can start no worker thread at all has nothing to verify with: it says so,
+/// writes no report, and ends with the status of a run that could not be made.  That is
+/// no defect of the verifier, and is not reported as one: no panic, no internal error.
+#[test]
+fn a_run_that_can_start_no_worker_says_so_and_ends() {
+    let dir = dir("none");
+    let log = dir.join("none.progress");
+    let out = three_functions(&dir)
+        .args(["-j", "3", "--progress"])
+        .arg(&log)
+        .env("CVERIF_TEST_SPAWN_FAIL", "1")
+        .output()
+        .expect("run cverif");
+    let (text, err) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(out.status.code(), Some(2), "{text}\n{err}");
+    assert!(err.contains("cverif: no verification thread could be started"), "{err}");
+    assert!(
+        !err.contains("panicked") && !err.contains("internal error") && !err.contains("RUST_BACKTRACE"),
+        "{err}"
+    );
+    assert!(
+        verdicts(&out).is_empty() && !text.contains("functions:"),
+        "no report: {text}"
+    );
+    // (No function was verified: the log has no result, and no `end`.)
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!logged.contains("\"done\"") && !logged.contains("\"end\""), "{logged}");
+}
+
+/// The same where it is the thread of the run itself that cannot be started (its stack
+/// is the largest: `CVERIF_TEST_SPAWN_FAIL=0` refuses it): the run says so and ends,
+/// with no panic.
+#[test]
+fn a_run_that_cannot_start_its_own_thread_says_so_and_ends() {
+    let dir = dir("main");
+    let out = three_functions(&dir)
+        .args(["-j", "3"])
+        .env("CVERIF_TEST_SPAWN_FAIL", "0")
+        .output()
+        .expect("run cverif");
+    let (text, err) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(out.status.code(), Some(2), "{text}\n{err}");
+    assert!(
+        err.contains("cverif: the thread of the run could not be started"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("panicked") && !err.contains("internal error") && !err.contains("RUST_BACKTRACE"),
+        "{err}"
+    );
+    assert!(
+        verdicts(&out).is_empty() && !text.contains("functions:"),
+        "no report: {text}"
+    );
+}

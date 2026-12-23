@@ -1996,15 +1996,34 @@ fn main() -> ExitCode {
     if args.memory_limit != Some(0) {
         cverif::mem::set_parallel_budget(usize::try_from(8u64 << 30).unwrap_or(usize::MAX));
     }
-    let worker = cverif::verify::main_thread()
-        .spawn(move || run(args))
-        .expect("spawn main verification thread");
+    // (For the tests of a run that cannot start its threads: `0` refuses this one, as the
+    // system does; a number from 1 the workers from that one on, see `verify.rs`.)
+    let refused = std::env::var("CVERIF_TEST_SPAWN_FAIL").is_ok_and(|v| v == "0");
+    let started = match refused {
+        true => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+        false => cverif::verify::main_thread().spawn(move || run(args)),
+    };
+    let worker = match started {
+        Ok(worker) => worker,
+        // (Its stack has no address space under the limit the process runs with: that is
+        // no defect of the verifier.)
+        Err(e) => {
+            eprintln!(
+                "cverif: the thread of the run could not be started ({e}): it needs 64 MiB of address space for \
+                 its stack (or RUST_MIN_STACK, if that is more), and the limits of this process, such as ulimit \
+                 -v or those of a control group, do not leave them"
+            );
+            return ExitCode::from(2);
+        }
+    };
     match worker.join() {
         Ok(Ok(code)) => code,
         Ok(Err(e)) => {
             eprintln!("cverif: {e}");
             ExitCode::from(2)
         }
+        // (A run that could start no thread to verify with has said so.)
+        Err(e) if e.is::<cverif::verify::NoWorkers>() => ExitCode::from(2),
         Err(_) => {
             eprintln!("cverif: internal error");
             ExitCode::from(2)

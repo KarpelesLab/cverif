@@ -125,7 +125,8 @@ The field is left out where no worker verifies the function: for a result taken 
 cache (`"cached":true`), and for the two lines of a function settled as a callee given
 secrets, which are written once that check is over. A worker whose last `start` line has
 its `done` line was not verifying a function of the log (it was between two of them, or
-making such a check). Threads of other names verify nothing the log has lines for (see
+making such a check). `N` is at most the `-j` of the run, and less where the system let
+fewer threads start (the run says so on the standard error). Threads of other names verify nothing the log has lines for (see
 [usage.md](usage.md#speed-and-limits)).
 
 (A run whose own allocation fails does not stop there: it gives one function up,

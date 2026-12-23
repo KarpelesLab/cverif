@@ -36,10 +36,12 @@ types, calling conventions, overflow assumptions and source constructs.
   follows is what follows any failed allocation: a function is given up, or the
   run ends; the message names the mappings and the limit to raise. Only an
   allocation of the program is looked at: at that limit a thread may also fail
-  to start, or the Rust library to get memory of its own, which ends the run
-  with the system's error (`Resource temporarily unavailable`, `memory
-  allocation of ... bytes failed`) and no word of mappings. Other systems than
-  Linux are not looked at.
+  to start (the run goes on with the workers it could start and says so, or
+  ends if it could start none: see
+  [Speed and limits](usage.md#speed-and-limits)), or the Rust library to get
+  memory of its own, which ends the run with the system's error (`memory
+  allocation of ... bytes failed`), in both cases with no word of mappings.
+  Other systems than Linux are not looked at.
 - **The allocator of the build for the `musl` targets** is the program's own
   (`src/mem/heap.rs`), not the C library's. It takes memory in pieces of 32 MiB,
   so a limit on the address space or the data of the process (`ulimit -v`,

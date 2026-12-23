@@ -19224,6 +19224,79 @@ pub fn main_thread() -> std::thread::Builder {
     verification_thread("cverif-main".into(), MAIN_STACK)
 }
 
+/// What a run that could start no thread to verify with unwinds with, having said so on
+/// the standard error (see `start_workers`): it is no defect of the verifier, and whoever
+/// joins the thread of the run has nothing to add.
+#[doc(hidden)]
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct NoWorkers;
+
+/// The workers of a pool that could be started, of the `wanted` that `start` starts (worker
+/// `i`, from 0, which is given the name that ends in `i + 1`).
+///
+/// A thread is not started where its stack has no address space (a limit on the memory of
+/// the process, such as `ulimit -v`: 32 MiB for each worker) or the system gives the
+/// process no more threads.  That is no defect of the verifier, and a run with fewer
+/// workers is a run: the pool goes on with those that started, the first ones (so their
+/// names are those of a pool of that many, and each still verifies one function at a time),
+/// and the run says so once.  For the first worker of a pool the first part of the reserve
+/// of memory is released, as for an allocation that failed (`mem::make_room`).  With no
+/// worker nothing would be verified: the run says so and ends, unwinding with `NoWorkers`
+/// (no panic is reported: nothing is wrong with the verifier).
+///
+/// (For tests: `CVERIF_TEST_SPAWN_FAIL=n` refuses the workers of every pool from the `n`-th
+/// on, as the system does.)
+fn start_workers<H>(wanted: usize, start: impl Fn(usize) -> std::io::Result<H>) -> Vec<H> {
+    static REFUSED_FROM: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let refused_from = *REFUSED_FROM.get_or_init(|| {
+        std::env::var("CVERIF_TEST_SPAWN_FAIL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    });
+    let start = |i: usize| match refused_from {
+        Some(n) if i + 1 >= n => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+        _ => start(i),
+    };
+    let mut workers = Vec::with_capacity(wanted);
+    for i in 0..wanted {
+        let mut started = start(i);
+        if started.is_err() && i == 0 && crate::mem::make_room() {
+            started = start(i);
+        }
+        match started {
+            Ok(worker) => workers.push(worker),
+            Err(e) => {
+                fewer_workers(i, wanted, &e);
+                break;
+            }
+        }
+    }
+    workers
+}
+
+/// Only `started` of the `wanted` workers of a pool could be started, for `error`: see
+/// `start_workers`.
+#[cold]
+fn fewer_workers(started: usize, wanted: usize, error: &std::io::Error) {
+    let stack = verification_stack(WORKER_STACK, std::env::var("RUST_MIN_STACK").ok().as_deref()) >> 20;
+    let why = format!(
+        "{error}: each needs {stack} MiB of address space for its stack, and the limits of this process, such as \
+         ulimit -v, ulimit -u or those of a control group, leave no more"
+    );
+    if started == 0 {
+        eprintln!("cverif: no verification thread could be started ({why}): nothing can be verified");
+        std::panic::resume_unwind(Box::new(NoWorkers));
+    }
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "cverif: warning: only {started} of {wanted} verification threads could be started ({why}): the run \
+             goes on with those, fewer than -j asks for, here and wherever it starts its threads again"
+        );
+    }
+}
+
 /// Process-wide limit on functions being verified at once, so that several `verify` calls
 /// running concurrently (as in the test suite) share the CPUs instead of each starting one
 /// thread per CPU.
@@ -19285,30 +19358,26 @@ fn run_jobs_with_state<I: Sync, S, R: Send>(
     // (A pool that holds no permits is one that runs beside the queue of functions.)
     let name = if permits { WORKER } else { LIBRARY_WORKER };
     std::thread::scope(|s| {
-        let handles: Vec<_> = (0..jobs)
-            .map(|i| {
-                verification_thread(format!("{name}{}", i + 1), WORKER_STACK)
-                    .spawn_scoped(s, || {
-                        let mut state = None;
-                        loop {
-                            // A worker waiting for memory must not take a high-priority
-                            // item out of the queue and leave it waiting behind later jobs.
-                            if next.load(Ordering::Relaxed) >= items.len() {
-                                break;
-                            }
-                            let permit = permits.then(|| Permit::acquire(cap));
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(item) = items.get(i) else { break };
-                            let job = start_job();
-                            let r = work(state.get_or_insert_with(&init), item);
-                            drop(job);
-                            drop(permit);
-                            results.lock().unwrap()[i] = Some(r);
-                        }
-                    })
-                    .expect("spawn verification thread")
+        let handles = start_workers(jobs, |i| {
+            verification_thread(format!("{name}{}", i + 1), WORKER_STACK).spawn_scoped(s, || {
+                let mut state = None;
+                loop {
+                    // A worker waiting for memory must not take a high-priority
+                    // item out of the queue and leave it waiting behind later jobs.
+                    if next.load(Ordering::Relaxed) >= items.len() {
+                        break;
+                    }
+                    let permit = permits.then(|| Permit::acquire(cap));
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let job = start_job();
+                    let r = work(state.get_or_insert_with(&init), item);
+                    drop(job);
+                    drop(permit);
+                    results.lock().unwrap()[i] = Some(r);
+                }
             })
-            .collect();
+        });
         for h in handles {
             if let Err(e) = h.join() {
                 std::panic::resume_unwind(e);
@@ -20647,13 +20716,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         // below: see `resume`.)
         let mut made = ct_hooks::Made::default();
         let (rest_set, resume) = std::thread::scope(|s| {
-            let workers: Vec<_> = (0..jobs)
-                .map(|k| {
-                    verification_thread(format!("{WORKER}{}", k + 1), WORKER_STACK)
-                        .spawn_scoped(s, || spare.serve(other))
-                        .expect("spawn verification thread")
-                })
-                .collect();
+            let workers = start_workers(jobs, |k| {
+                verification_thread(format!("{WORKER}{}", k + 1), WORKER_STACK).spawn_scoped(s, || spare.serve(other))
+            });
             // (The other functions get every worker when the first part ends, however it
             // ends.)
             struct Release<'a>(&'a Spare);

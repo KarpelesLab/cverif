@@ -690,6 +690,18 @@ and 32 MiB for each `cverif-worker-N`. To increase either minimum, set
 128 MiB per thread and limits the number of verification workers to two.
 Smaller values leave each larger default in place.
 
+A stack is address space, which a limit on the memory of the process
+(`ulimit -v`, a control group) may not leave for every thread, and the
+system gives a process only so many threads (`ulimit -u`). A worker that
+cannot be started for that is not started, and the run goes on with those
+that were: `cverif-worker-1` to `cverif-worker-M`, each with one function
+at a time as always, so the results are those of a run with a lower `-j`.
+It says so once on the standard error (`warning: only 2 of 8 verification
+threads could be started`). A run that can start no worker has nothing to
+verify with: it says that (`no verification thread could be started`),
+writes no report and ends with status 2, as does one whose main thread has
+no room for its stack.
+
 The message names the thread. The workers that verify the functions are
 `cverif-worker-1` to `cverif-worker-N` for `-j N`, and one thread has a
 given name at a time: with `--progress`, the function a worker was
