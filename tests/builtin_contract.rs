@@ -229,6 +229,20 @@ fn link(b: Build, tag: &str, srcs: &[&Path]) -> Option<(PathBuf, PathBuf)> {
     Some((out, objs.swap_remove(0)))
 }
 
+/// A copy of the object `obj` without its debug information, and so without the options
+/// GCC records there of each unit: nothing in it says whether the program is hosted.
+fn without_records(obj: &Path) -> Option<PathBuf> {
+    let out = obj.with_extension("bare.o");
+    toolchain::run_or_skip(
+        Command::new("arm-none-eabi-objcopy")
+            .arg("--strip-debug")
+            .arg(obj)
+            .arg(&out),
+        "the built-in tests",
+    )?;
+    Some(out)
+}
+
 /// Does the object `obj` refer to `name` without defining it (its code calls it)?
 fn refers_to(obj: &Path, name: &str) -> bool {
     let out = Command::new("arm-none-eabi-nm")
@@ -247,6 +261,12 @@ fn refers_to(obj: &Path, name: &str) -> bool {
 /// freestanding one.
 fn check(obj: &Path, srcs: &[&Path], hosted: bool) -> Report {
     let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
+    check_image(image, srcs, Some(hosted))
+}
+
+/// The results of the functions of `srcs` in `image`, read as a hosted program, a
+/// freestanding one, or (None) as the image says, if it says.
+fn check_image(image: Image, srcs: &[&Path], hosted: Option<bool>) -> Report {
     let srcs: Vec<PathBuf> = srcs.iter().map(|s| s.to_path_buf()).collect();
     std::thread::Builder::new()
         .stack_size(32 << 20)
@@ -262,12 +282,12 @@ fn check(obj: &Path, srcs: &[&Path], hosted: bool) -> Report {
 }
 
 /// The program of `srcs`, read for the target of `image` as a hosted program or a
-/// freestanding one.
-fn parse(srcs: &[PathBuf], image: &Image, hosted: bool) -> cverif::c::ast::Program {
+/// freestanding one (None: as nothing says).
+fn parse(srcs: &[PathBuf], image: &Image, hosted: Option<bool>) -> cverif::c::ast::Program {
     let copts = {
         let mut built = cverif::c::Options::default().with_target(image);
         built.short_enums = image.short_enums;
-        built.hosted = Some(hosted);
+        built.hosted = hosted;
         built
     };
     cverif::c::parse_files(srcs, &copts).expect("parse C")
@@ -923,6 +943,150 @@ fn a_weak_alias_of_an_object_file_is_not_the_builtin() {
     }
 }
 
+/// An ordinary call of a `strcmp` or a `memcmp` the program defines, in a program known to be
+/// hosted: the compilers take it for a call of their built-in (`strcmp("a", "c")` is -1
+/// whatever the program's `strcmp` returns for it, `memcmp(a, b, 1)` the difference of the
+/// two bytes), so it is read as the library's function, as a call of the program's `memcpy`
+/// is.  With definitions that are the library's functions (one returns the difference of the
+/// bytes, the other -1 and 1) the callers are proved, where the program's functions read as
+/// what their bodies return gave a difference; with a `strcmp` on signed bytes and a `memcmp`
+/// over `n - 1` bytes they are not, and say what they rest on, whether the compiler computed
+/// the call itself or left it to the function.
+///
+/// In a freestanding program the call is a call of the program's function, whatever that
+/// does: built so, the callers are proved with the wrong definitions as with the right ones,
+/// and the hosted program's binary, read as a freestanding one, is found to differ.  Where
+/// nothing says which the program is, the call stays the program's function, and the hosted
+/// program's binary is not proved.
+#[test]
+fn a_hosted_programs_call_of_its_own_comparison_is_the_librarys() {
+    const USER: &str = "
+int lit(void) { return strcmp(\"a\", \"c\"); }
+int one(const unsigned char *a, const unsigned char *b) { return memcmp(a, b, 1); }
+int same(const char *a, const char *b) { return strcmp(a, b) == 0; }
+";
+    let dir = Dir::of("ordinary_comparison");
+    let user = dir.write("ordinary_user.c", &format!("{PROTOTYPES}{USER}"));
+    let right = dir.write(
+        "ordinary_right.c",
+        &format!("{PROTOTYPES}{}\n{}\n", STRCMP.right[0], MEMCMP.right[0]),
+    );
+    let wrong = dir.write(
+        "ordinary_wrong.c",
+        &format!("{PROTOTYPES}{}\n{}\n", STRCMP.wrong[0].1, MEMCMP.wrong[0].1),
+    );
+    for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+        for (ok, def) in [(true, &right), (false, &wrong)] {
+            let which = if ok { "right" } else { "wrong" };
+            let Some((obj, _)) = link(b, &format!("ordinary-{which}"), &[&user, def]) else {
+                continue;
+            };
+            let ctx = format!("{} with the {which} definitions", b.tag());
+            let r = check(&obj, &[&user, def], b.hosted);
+            assert!(r.library_differs.is_empty(), "{ctx}: {:?}", r.library_differs);
+            for name in ["lit", "one", "same"] {
+                if ok || !b.hosted {
+                    proved(&r, name, &ctx);
+                } else {
+                    rests_on_the_definition(&r, name, &ctx);
+                }
+            }
+            if ok && b.hosted {
+                // The same binary, as that of a freestanding program: `strcmp("a", "c")`
+                // is then what the program's function returns, which is not -1.
+                mismatch(&check(&obj, &[&user, def], false), "lit", &ctx);
+                // Read as the image says, which GCC's units do (they record their
+                // options), it is the hosted program's again.
+                if !b.cc[0].contains("clang") {
+                    let image = Image::from_elf(&minilib::read(&obj)).expect("load ELF");
+                    proved(&check_image(image, &[&user, def], None), "lit", &ctx);
+                }
+                // And as that of a program nothing is said of: the object without the
+                // options it records, and cverif told nothing.
+                let Some(bare) = without_records(&obj) else {
+                    continue;
+                };
+                let image = Image::from_elf(&minilib::read(&bare)).expect("load ELF");
+                not_proved(&check_image(image, &[&user, def], None), "lit", &ctx);
+            }
+        }
+    }
+}
+
+/// What decides is what the options of the unit the call is written in say, not what those
+/// of another unit do.  A program with a unit built hosted, which defines `strcmp` (the
+/// difference of the bytes) and calls it, and a unit built `-ffreestanding`, both recording
+/// their options: `strcmp("a", "c")` in the second is a call of the program's function, -2.
+/// Code that returns the -1 a hosted compiler would have computed is found to differ there,
+/// as it was before the hosted program's calls were read as the library's, and no
+/// difference is claimed of the code GCC makes of it, which calls the function.  (That code
+/// is not proved either: in a program with a hosted unit the source computes `strcmp` of two
+/// literals itself, and the binary's call is then one the source does not make.)
+#[test]
+fn a_freestanding_units_call_of_its_own_comparison_is_the_programs() {
+    let dir = Dir::of("ordinary_unit");
+    let hosted = dir.write(
+        "unit_hosted.c",
+        &format!(
+            "{PROTOTYPES}{}\nint same(const char *a, const char *b) {{ return strcmp(a, b) == 0; }}\n",
+            STRCMP.right[0]
+        ),
+    );
+    for &level in ALL_LEVELS {
+        let (in_hosted, in_free) = (
+            Build {
+                cc: GCC,
+                level,
+                hosted: true,
+            },
+            Build {
+                cc: GCC,
+                level,
+                hosted: false,
+            },
+        );
+        let ctx = in_free.tag();
+        let Some(hosted_obj) = compile(in_hosted, &hosted) else {
+            continue;
+        };
+        // The freestanding unit as a hosted compiler would have made it, then as it is: the
+        // same file, so that the records of both name the source that is read.
+        let mut objs = Vec::new();
+        for (tag, body) in [("folded", "return -1;"), ("called", "return strcmp(\"a\", \"c\");")] {
+            let free = dir.write("unit_free.c", &format!("{PROTOTYPES}int lit(void) {{ {body} }}\n"));
+            let Some(obj) = compile(in_free, &free) else {
+                return;
+            };
+            let kept = obj.with_extension(format!("{tag}.o"));
+            std::fs::rename(&obj, &kept).unwrap();
+            let out = dir.0.join(format!("unit-{tag}.linked-{}.o", in_free.tag()));
+            let linked = toolchain::run_or_skip(
+                Command::new("arm-none-eabi-ld")
+                    .args(["--no-warn-mismatch", "-r", "-o"])
+                    .arg(&out)
+                    .args([&hosted_obj, &kept]),
+                "the built-in tests",
+            );
+            if linked.is_none() {
+                return;
+            }
+            objs.push((out, free));
+        }
+        // (Read as the image says: cverif is told nothing of the build.)
+        let read = |obj: &Path, free: &Path| {
+            let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
+            check_image(image, &[&hosted, free], None)
+        };
+        let (folded, called) = (&objs[0], &objs[1]);
+        let r = read(&called.0, &called.1);
+        no_mismatch(&r, "lit", &ctx);
+        proved(&r, "same", &ctx);
+        let r = read(&folded.0, &called.1);
+        mismatch(&r, "lit", &ctx);
+        proved(&r, "same", &ctx);
+    }
+}
+
 /// One of the functions whose definition is compared with a reference routine of the
 /// library's function (`memcmp`, `strcmp`, `strcpy`, `strchr`, #242): a `paint` that leaves
 /// the work to the built-in, definitions that are the library's function, written in several
@@ -1245,7 +1409,7 @@ fn a_mutated_definition_is_not_what_its_source_says() {
                 .stack_size(32 << 20)
                 .spawn(move || {
                     let image = Image::from_elf(&elf).expect("load ELF");
-                    let prog = parse(&srcs, &image, b.hosted);
+                    let prog = parse(&srcs, &image, Some(b.hosted));
                     let sigs = mutate::signatures(&prog);
                     let sites = mutate::sites(&image, &elf, std::slice::from_ref(&name));
                     let (what, mutant) = (mutate::mutants(&elf, &sites).iter())
