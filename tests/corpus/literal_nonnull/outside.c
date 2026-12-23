@@ -1,8 +1,8 @@
-/* Pointer arithmetic that leaves a string literal: nothing is said of where it lands, one
- * past the end included (a pointer there points to no object). */
+/* Pointer arithmetic that leaves a string literal: nothing is said of where it lands, but
+ * for the address one past the end (`end.c`).  "abc" has four bytes. */
 #define NULL ((void *)0)
-int one_past(int v) {
-    const char *p = "abc" + 4;
+int two_past(int v) {
+    const char *p = "abc" + 5;
     if (p == NULL)
         return 77;
     return v;

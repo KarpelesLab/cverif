@@ -423,10 +423,32 @@ fn a_callee_given_the_address_of_a_weak_symbol() {
     }
 }
 
-/// Only the bytes of an object have addresses C says are not null: a pointer one past the
-/// end of a literal points to no object, and arithmetic that leaves the literal is
-/// undefined.  Nothing is said of such a pointer, and its test stays open, so the function
-/// is not proved against a binary whose compiler deleted the test.
+/// The address one past the end of an object is not null either, as that of an array's end
+/// reached by pointer arithmetic is taken to be: of a string literal (compared, tested with
+/// `!`, as the address of its element, converted to `_Bool` or to an integer; a wide one),
+/// of a constant the compiler folded away, of an array and an object defined elsewhere.
+/// Mutant `n` makes function `n` behave as if that address had been null.
+#[test]
+fn the_address_one_past_the_end_is_not_null() {
+    const FUNCS: &[&str] = &[
+        "lit_end",
+        "lit_end_not",
+        "lit_end_element",
+        "lit_end_bool",
+        "lit_end_integer",
+        "wide_end",
+        "constant_end",
+        "array_end",
+        "object_end",
+    ];
+    let mutants: Vec<(u32, &str)> = (FUNCS.iter().enumerate()).map(|(i, f)| (i as u32 + 1, *f)).collect();
+    all_proved_and_mutants_rejected("end.c", &mutants, &["array_end", "object_end"]);
+}
+
+/// Nothing is said of an address further out, or before the object: arithmetic that leaves
+/// the literal by more than its end is undefined, and no rule says where it lands.  The
+/// test of such a pointer stays open, so the function is not proved against a binary whose
+/// compiler deleted the test.
 #[test]
 fn nothing_is_said_outside_the_object() {
     let src = corpus("outside.c");

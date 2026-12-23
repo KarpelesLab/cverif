@@ -1111,10 +1111,14 @@ else uses it, #238). The same holds for every object and function whose address
 the source forms and the image does not give: a constant folded into the code, a
 `static` nothing reads, an object or a function defined elsewhere that the
 image does not hold. It holds for the address of each byte of the object
-(`"abc" + 1`, `&s.member`); of a pointer one past its end or outside it, which
-points to no object, it says nothing (what pointer arithmetic is taken to give
-is in [limits.md](limits.md)). And it does not hold for a symbol that some
-declaration makes weak (`__attribute__((weak))`, `weakref`, a `#pragma weak`
+(`"abc" + 1`, `&s.member`), and for the address one past its end (`"abc" + 4`),
+which is a valid pointer that compares greater than its elements: no object
+ends with the last byte of the address space, the rule every object reached
+through a pointer follows. Of a pointer further out or before the object,
+which no pointer arithmetic gives, it says nothing (what pointer arithmetic
+is taken to give is in [limits.md](limits.md)). And it does not hold for a
+symbol that some declaration makes weak (`__attribute__((weak))`, `weakref`,
+a `#pragma weak`
 or `_Pragma("weak ...")` of the name): the link may leave it undefined, at
 address zero, so `if (&x)` and `if (f)` stay tests, in the source as in the
 compilers' code. A symbol declared with an asm label counts as one (the pragma

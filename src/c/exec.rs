@@ -8946,19 +8946,32 @@ impl<'a> CExec<'a> {
     /// undefined has the address zero, and compilers keep the test of it.
     fn note_placeless(&self, ctx: &mut Ctx, a: T, sym: &str, size: Option<u32>) {
         if !self.prog().may_be_weak(sym) {
-            ctx.placeless.entry(a).or_insert(size.unwrap_or(1).max(1));
+            ctx.placeless.entry(a).or_insert(Self::placeless_extent(size));
+        }
+    }
+
+    /// What `Ctx::placeless` keeps of an object of `size` bytes (None: a function, or an
+    /// object whose size is not known): the bytes known to be its own, and whether they are
+    /// all of an object, which then ends there.  (An object of no bytes, which GNU C has,
+    /// counts as one of unknown size: its address is that of an object, and nothing is said
+    /// of the address after it.)
+    fn placeless_extent(size: Option<u32>) -> (u32, bool) {
+        match size {
+            Some(n) if n > 0 => (n, true),
+            _ => (1, false),
         }
     }
 
     /// Is `v` the address of a byte of an object, or of a function, that the image gives no
     /// address (`Ctx::placeless`): the symbol that stands for it, plus a constant offset
-    /// inside the object?  (One past its end is not: see `not_null`.)
+    /// inside the object, or the offset of its end (the address one past it, see
+    /// `not_null`)?
     fn in_placeless(&self, ctx: &Ctx, v: T) -> bool {
         if ctx.placeless.is_empty() {
             return false;
         }
         let (terms, off) = ctx.tm.linear(v);
-        matches!(terms[..], [(base, 1)] if ctx.placeless.get(&base).is_some_and(|&size| off < size as u64))
+        matches!(terms[..], [(base, 1)] if ctx.placeless.get(&base).is_some_and(|&(size, end)| off < size as u64 + end as u64))
     }
 
     /// `v` is tested for null or compared: of every object and function without an address
@@ -8972,9 +8985,18 @@ impl<'a> CExec<'a> {
     /// is an object a pointer may point to (6.3.2.3p7), so for an object of `size` bytes at
     /// `base`, `base + d` is not zero for any `d` below `size`: `1 <= base <= 2^32 - size`.
     /// GCC and clang rely on it and delete `if ("text" == NULL)`, with the literal itself
-    /// when nothing else uses it (issue #238).  Nothing is said of one past the end (which
-    /// points to no object), of an offset outside the object, or of a symbol that may be
-    /// weak (`note_placeless`).
+    /// when nothing else uses it (issue #238).
+    ///
+    /// The address one past the end of an object whose size is known is not null either,
+    /// by the rule every object accessed through a pointer follows already (`no_wrap`, and
+    /// the pointer arithmetic of `forward_compared`): it is a valid pointer that compares
+    /// greater than a pointer to any element of the object (C11 6.5.6p8, 6.5.8p5), so the
+    /// object does not end with the last byte of the address space, and
+    /// `base <= 2^32 - 1 - size`.  GCC and clang delete `if ("abc" + 4 == NULL)` as they
+    /// do the test of an array's end.  Nothing is said of an address further out or
+    /// before the object (`"abc" + 100`, `"abc" - 1`: no pointer arithmetic gives them),
+    /// of the address after a function or an object of unknown size, or of a symbol that
+    /// may be weak (`note_placeless`).
     ///
     /// The fact is one about the source's own symbol: an object the image has a place for
     /// has that address in the source too, and what the machine code compares is computed
@@ -8992,12 +9014,14 @@ impl<'a> CExec<'a> {
             if !seen.insert(x) || seen.len() > 4096 {
                 continue;
             }
-            if let Some(&size) = ctx.placeless.get(&x) {
-                let ok = if size == 1 {
+            if let Some(&(size, end)) = ctx.placeless.get(&x) {
+                let ok = if size == 1 && !end {
                     ctx.tm.nonzero(x)
                 } else {
+                    // `1 <= x`, and the last of the addresses said not to be null (that of
+                    // the last byte, or the one past it) is at most `2^32 - 1`.
                     let first = ctx.tm.add_const(x, u32::MAX as u64);
-                    let last = ctx.tm.konst(32, (u32::MAX - size) as u64);
+                    let last = ctx.tm.konst(32, (u32::MAX - size).saturating_sub(end as u32) as u64);
                     ctx.tm.ule(first, last)
                 };
                 if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
@@ -9031,7 +9055,9 @@ impl<'a> CExec<'a> {
         // read only where something reads them.
         let bytes = &self.prog().strings[s as usize];
         ctx.literals.entry(base).or_insert_with(|| bytes.to_vec());
-        ctx.placeless.entry(base).or_insert((bytes.len() as u32).max(1));
+        ctx.placeless
+            .entry(base)
+            .or_insert(Self::placeless_extent(Some(bytes.len() as u32)));
         base
     }
 
