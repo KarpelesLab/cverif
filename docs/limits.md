@@ -210,10 +210,15 @@ types, calling conventions, overflow assumptions and source constructs.
   one plus what was appended for a string a pointer designates, where every
   store since is at its end or above; for a string in a local array it is not
   (GCC calls `strlen` again there).
+  `strcat(p, s)` to a string the function stored is compared with a call of
+  `strcpy(p + k, s)` where the path shows the string's length `k`
+  ([how-it-works.md](how-it-works.md#pure-library-functions-called-again)).
   What GCC's string-length pass does beyond that is still a `MISMATCH` on
-  correct code: `strcat(p, s)` after `strcpy(p, "ab")` made
-  `strcpy(p + 2, s)`; and `strcat(p, "xy")` whose length is taken afterwards,
-  made a call of `strlen(p)` and stores of the characters at the end. A
+  correct code: `strcat(p, s)` whose length is taken afterwards, made
+  `stpcpy(p + k, s)` and a subtraction where the program declares `stpcpy`;
+  and `strcat(p, "xy")` to a string nothing is known of whose length is taken
+  afterwards, made a call of `strlen(p)` and stores of the characters at the
+  end. A
   binary that calls `strlen(p + k)` and adds `k` for the `k` bytes it stored
   (no compiler tried does) is a `MISMATCH` on the call's argument.
 - **An ordinary call of a `memcmp`, `strcmp`, `strcpy` or `strchr` the program defines**

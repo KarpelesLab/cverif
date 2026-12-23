@@ -1049,6 +1049,27 @@ conversions, write what strcpy writes when the string fits`. A format that is
 not `"%s"` alone, a bound the string may not fit, or another length copied is a
 `MISMATCH`.
 
+`strcat(d, s)` to a string the function stored itself is `strcpy` to the end
+of that string, and GCC calls it so: `strcpy(p, "ab"); strcat(p, s);` is the
+stores of `'a'` and `'b'` and `strcpy(p + 2, s)`. Where the path shows how long
+the string at `d` is when the source makes the call (`k` bytes that are not
+null, constants or a value that cannot be null such as `'0' + v % 10`, then a
+null constant), `strcat` writes what `strcpy(d + k, s)` writes (C11 7.24.3.1,
+7.24.2.3), and a binary call of `strcpy` is compared as the source's call: its
+destination with `d + k`, its string with `s`, and the memory the callee is
+given, the `k` characters included. One byte is left out, the terminator at
+`d + k`: `strcpy` overwrites it without reading it (the string copied cannot
+contain it, copying between overlapping objects being undefined for both
+functions), so the binary need not have stored it, and GCC's does not. The
+routine called must be the library's `strcpy` (its code proved against the
+contract, see [Library routines without source](#library-routines-without-source)),
+and the binary gets back its own destination, not the source's `d`: a binary
+that returns what `strcpy` returned where the source returns what `strcat`
+returned is a `MISMATCH`. Where the source does not know the string (nothing
+stored, a byte that may be null, a store through another pointer or a call
+since, a string stored on one path only), a call of `strcpy` for `strcat` is a
+`MISMATCH`, as is a destination one byte off.
+
 ### Output calls the compiler replaces
 
 GCC and clang replace a call of `printf`, `fprintf`, `fputs` or `puts` whose
