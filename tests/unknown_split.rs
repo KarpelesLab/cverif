@@ -23,7 +23,12 @@
 //!   reports and the result of each placement are those of the one range;
 //! - in an ELF file or an object, whose coverage is that of the code sections, the bytes of
 //!   a code section that a range names are listed as declared, not left out of the total
-//!   without a word, and no other section starts to count for being named.
+//!   without a word, and no other section starts to count for being named;
+//! - what the JSON report says of a range (its section and the offset in it, whether the
+//!   image knows it to be code) it says of every byte of it: a range ends with its section
+//!   and where code meets bytes that are declared unknown, and its offset is one in the
+//!   section, whatever is declared before it.  Every report of this file is checked for
+//!   that ([`ranges_describe_their_bytes`]).
 //!
 //! The reproducer is the issue's: clang for a Cortex-M0, GNU ld, objcopy and nm.  Skipped
 //! without them.
@@ -112,6 +117,9 @@ struct Run {
     proved: u32,
     total: u32,
     ranges: Vec<Range>,
+    /// Where the JSON report says each of `ranges` is: its section, the offset of its first
+    /// byte there, and whether the image knows it to be code, where the report says.
+    places: Vec<(String, u32, Option<bool>)>,
     /// The differences found in the initial values.
     data: String,
     out: String,
@@ -191,7 +199,72 @@ fn check(dir: &Path, bin: &[u8], symbols: &str, words: &str, source: &str, range
         .args(["--symbols", "sample.nm", "--base", "0x8000", "--json", "report.json"])
         .args(ranges)
         .args(["sample.bin", "sample.c"]);
-    report(&dir, &mut cmd)
+    let r = report(&dir, &mut cmd);
+    let table = format!("{symbols}{words}\n");
+    let image = cverif::inputs::load(bin, BASE, &[], &[table], None).expect("a raw image");
+    assert!(image.soft_bounds, "an image that does not say what is code");
+    ranges_describe_their_bytes(&r, &image, ranges);
+    r
+}
+
+/// What the JSON report of `r` says of a range, it says of every byte of it.  `image` is
+/// the file as it is loaded, without the options `options` of the run: a range lies in one
+/// of its segments, `section` is that segment's name and `section_offset` the offset of the
+/// first byte there (so the bytes that follow are at the offsets that follow, whatever is
+/// declared unknown before them), and the bytes are of one kind: code as the image has it
+/// and not declared unknown, or not.  `known_code`, which the report gives where the image
+/// does not say what is code, is that kind.  And a range ends for nothing else: two ranges
+/// that touch differ in state, in the reason they are set aside for, or in what the image
+/// says of them.
+fn ranges_describe_their_bytes(r: &Run, image: &Image, options: &[&str]) {
+    let unknown: Vec<(u32, u32, &str)> = (declared(options).into_iter()).filter(|d| d.2 == UNKNOWN).collect();
+    // (What the image says of a byte: the segment it is in, and whether it is code.)
+    let kind = |a: u32| -> (usize, bool) {
+        let holds = |s: &cverif::image::Segment| s.addr <= a && a - s.addr < s.data.len() as u32;
+        let segment = (image.segments.iter())
+            .position(holds)
+            .unwrap_or_else(|| panic!("{a:#x} is in no segment:\n{}", r.coverage));
+        let declared = unknown.iter().any(|u| u.0 <= a && a < u.1);
+        (segment, image.segments[segment].exec && !declared)
+    };
+    assert_eq!(r.ranges.len(), r.places.len());
+    for (range, (section, offset, known_code)) in r.ranges.iter().zip(&r.places) {
+        let (segment, code) = kind(range.0);
+        for a in range.0..range.1 {
+            assert_eq!(
+                kind(a),
+                (segment, code),
+                "{options:?}: {a:#x} of {:#x}-{:#x}\n{}",
+                range.0,
+                range.1,
+                r.coverage
+            );
+        }
+        let held = &image.segments[segment];
+        assert_eq!(
+            (section.as_str(), *offset, *known_code),
+            (
+                held.name.as_str(),
+                range.0 - held.addr,
+                image.soft_bounds.then_some(code)
+            ),
+            "{options:?}: {:#x}-{:#x}\n{}",
+            range.0,
+            range.1,
+            r.coverage
+        );
+    }
+    for pair in r.ranges.windows(2) {
+        if pair[0].1 == pair[1].0 && (&pair[0].2, &pair[0].3) == (&pair[1].2, &pair[1].3) {
+            assert_ne!(
+                kind(pair[0].1 - 1),
+                kind(pair[1].0),
+                "{options:?}: two ranges for nothing at {:#x}\n{}",
+                pair[1].0,
+                r.coverage
+            );
+        }
+    }
 }
 
 /// A directory of its own for one run, under `dir`.
@@ -220,11 +293,18 @@ fn report(dir: &Path, cmd: &mut Command) -> Run {
     let number = |text: &str, key: &str| -> u32 {
         (field(text, key).and_then(|v| v.parse().ok())).unwrap_or_else(|| panic!("no {key} in {text}"))
     };
-    let ranges = (coverage.lines())
-        .filter(|l| l.trim_start().starts_with("{\"start\":"))
+    let listed = || coverage.lines().filter(|l| l.trim_start().starts_with("{\"start\":"));
+    let ranges = listed()
         .map(|l| {
             let text = |key: &str| field(l, key).unwrap_or("").to_string();
             (number(l, "start"), number(l, "end"), text("state"), text("why"))
+        })
+        .collect();
+    let places = listed()
+        .map(|l| {
+            let section = field(l, "section").unwrap_or_else(|| panic!("no section in {l}"));
+            let code = field(l, "known_code").map(|v| v == "true");
+            (section.to_string(), number(l, "section_offset"), code)
         })
         .collect();
     let data = (json.lines())
@@ -257,6 +337,7 @@ fn report(dir: &Path, cmd: &mut Command) -> Run {
         proved: number(coverage, "proved"),
         total: number(coverage, "total"),
         ranges,
+        places,
         data,
         out,
         json: timeless,
@@ -347,21 +428,15 @@ fn reasons_hold(r: &Run, ranges: &[&str]) {
             );
         }
     }
+    // (Two ranges that touch differ in state, in the reason they are set aside for, or in
+    // what the image says of their bytes: see `ranges_describe_their_bytes`, which every
+    // run is checked with.)
     for pair in r.ranges.windows(2) {
         assert!(
             pair[0].0 < pair[0].1 && pair[0].1 <= pair[1].0,
             "{ranges:?}: {}",
             r.coverage
         );
-        // (Two ranges that touch differ in state, or in the reason they are set aside for.)
-        if pair[0].1 == pair[1].0 {
-            assert_ne!(
-                (&pair[0].2, &pair[0].3),
-                (&pair[1].2, &pair[1].3),
-                "{ranges:?}: {}",
-                r.coverage
-            );
-        }
     }
     let totals = format!("({} of {} code bytes proved)", r.proved, r.total);
     let line = r.lines("binary coverage:");
@@ -889,7 +964,15 @@ fn check_file(dir: &Path, name: &str, bytes: &[u8], source: &str, options: &[Str
         .args(["--progress", "progress.log"])
         .args(options)
         .args([name, "sample.c"]);
-    report(&dir, &mut cmd)
+    let r = report(&dir, &mut cmd);
+    let image = cverif::inputs::load(bytes, 0, &[], &[], None).expect("an ELF file");
+    // (The options that declare ranges: the others say what is verified.)
+    let declaring = |option: &&[String]| matches!(option[0].as_str(), "--unknown" | "--data");
+    let ranges: Vec<&str> = (options.chunks(2).filter(declaring).flatten())
+        .map(String::as_str)
+        .collect();
+    ranges_describe_their_bytes(&r, &image, &ranges);
+    r
 }
 
 /// The statuses of the two placements of a relocatable object, which are apart.
@@ -1556,4 +1639,221 @@ fn initial_values_in_code_declared_unknown_count_in_both_placements() {
     assert_eq!(whole.aside(), [(at, at + 16, UNKNOWN)], "{}", whole.coverage);
     assert_eq!((whole.proved, whole.total), (none.proved - 4, none.total - 16));
     assert_eq!(constants(&whole).as_deref(), Some("0"), "{}", whole.coverage);
+}
+
+/// The range of the report of `r` that holds the byte at `a`: its place among the ranges.
+fn range_at(r: &Run, a: u32) -> usize {
+    (r.ranges.iter())
+        .position(|x| x.0 <= a && a < x.1)
+        .unwrap_or_else(|| panic!("{a:#x} is in no range:\n{}", r.coverage))
+}
+
+/// A range of the JSON report ends with its section.  Two code sections of an ELF file
+/// that touch, with bytes in one state on both sides (functions that are proved): they
+/// were one range, with the section and the offset of its first byte for the bytes of the
+/// second section too.  They are two, the second at offset 0 of its own section.  A range
+/// does not end with each function for that: the functions that follow one another in a
+/// section, all proved, are one range as before.
+#[test]
+fn a_range_ends_with_its_section() {
+    let dir = dir("elf-two-sections");
+    let more = "unsigned third(unsigned x)\n{\n    return x + 1;\n}\n\n\
+                unsigned fourth(unsigned x)\n{\n    return x ^ 5;\n}\n\n\
+                __attribute__((section(\".second\"))) unsigned second(unsigned x)\n{\n    return x + 2;\n}\n";
+    let source = format!("{READS_WORD_1}\n{more}");
+    let Some(_) = build_object(&dir, &source) else {
+        return;
+    };
+    let script = "ENTRY(sample)\nSECTIONS\n{\n  . = 0x8000;\n  .text : { *(.text*) }\n  \
+                  .second : SUBALIGN(2) { *(.second) }\n  .rodata : { *(.rodata*) }\n}\n";
+    std::fs::write(dir.join("two.ld"), script).unwrap();
+    let linked = toolchain::run_or_skip(
+        Command::new("arm-none-eabi-ld")
+            .arg("-T")
+            .arg(dir.join("two.ld"))
+            .arg(dir.join("built.o"))
+            .arg("-o")
+            .arg(dir.join("built.elf")),
+        "arm-none-eabi-ld",
+    );
+    if linked.is_none() {
+        return;
+    }
+    let elf = std::fs::read(dir.join("built.elf")).unwrap();
+    let image = cverif::inputs::load(&elf, 0, &[], &[], None).expect("an ELF file");
+    let section = |name: &str| {
+        let s = image.segment_at(address(&image, name)).expect("a section");
+        assert!(s.exec && !s.writable, "{name} is in {}", s.name);
+        (s.addr, s.addr + s.data.len() as u32, s.name.clone())
+    };
+    let (text, second) = (section("sample"), section("second"));
+    assert_eq!((text.1, text.2.as_str()), (second.0, ".text"), "the two sections touch");
+    assert_eq!(second.2, ".second");
+    let (third, fourth) = (address(&image, "third"), address(&image, "fourth"));
+    assert!(
+        text.0 < third && third < fourth && fourth < text.1,
+        "{third:#x} {fourth:#x}"
+    );
+    // (Every report is checked for what it says of its ranges: see `check_file`.)
+    let all: Vec<String> = (["third", "fourth", "second"].iter())
+        .flat_map(|name| ["--only".to_string(), name.to_string()])
+        .collect();
+    let r = check_file(&dir, "sample.elf", &elf, &source, &all);
+    assert_eq!((r.code, r.status.as_str()), (0, "proved"), "{}", r.out);
+    assert_eq!(r.lines("PROVED").len(), 4, "{}", r.out);
+    // The bytes on both sides of the boundary are proved.
+    let (last, first) = (range_at(&r, second.0 - 1), range_at(&r, second.0));
+    assert_eq!(
+        (r.ranges[last].2.as_str(), r.ranges[first].2.as_str()),
+        ("proved", "proved")
+    );
+    assert_eq!(
+        (first, r.ranges[last].1, r.ranges[first].0),
+        (last + 1, second.0, second.0)
+    );
+    assert_eq!(r.places[first], (".second".to_string(), 0, None), "{}", r.coverage);
+    assert_eq!(r.places[last], (".text".to_string(), r.ranges[last].0 - text.0, None));
+    // `third` and `fourth`: one range, to the end of their section.  (And `second`, which
+    // is its section, is the other.)
+    assert_eq!(
+        (range_at(&r, third), range_at(&r, fourth)),
+        (last, last),
+        "{}",
+        r.coverage
+    );
+    assert!(
+        r.ranges[last].0 <= third && r.ranges[last].1 == text.1,
+        "{}",
+        r.coverage
+    );
+    assert_eq!((r.ranges[first].0, r.ranges[first].1), (second.0, second.1));
+}
+
+/// A range ends where code meets bytes that are declared unknown, in a relocatable object
+/// too, whose report is made of those of its two placements byte by byte.  Fill between an
+/// object and the function is padding, and is still padding (it is not listed) where
+/// `--unknown` names half of it: two ranges then, of which one is code as the file has it
+/// and the other is not, where `--data`, which changes nothing in the image, leaves one.
+/// The range after them is at its offset in the section, not at one counted from where the
+/// declared bytes end.
+#[test]
+fn a_range_ends_where_code_meets_bytes_declared_unknown() {
+    let dir = dir("object-fill");
+    let fill = "__asm__(\".text\\n.balign 4\\n.global gap\\n.type gap, %object\\ngap:\\n\
+                .word 0, 0\\n.size gap, 8\\n\");\n";
+    let Some((object, _)) = build_object(&dir, &format!("{fill}{READS_WORD_1}")) else {
+        return;
+    };
+    let image = cverif::inputs::load(&object, 0, &[], &[], None).expect("an object file");
+    let (gap, code) = (address(&image, "gap"), address(&image, "sample"));
+    let text = image.segment_at(gap).expect("a section").addr;
+    assert_eq!(code, gap + 8, "the fill is in front of the function");
+    let run = |options: &[String]| check_file(&dir, "sample.o", &object, READS_WORD_1, options);
+    let option = |kind: &str, lo: u32, hi: u32| vec![kind.to_string(), format!("{lo:#x}-{hi:#x}")];
+    // (The ranges of the fill, and where the report says they are.)
+    let fill = |r: &Run| -> Vec<(u32, u32, String, u32)> {
+        let all = r.ranges.iter().zip(&r.places);
+        all.filter(|(x, _)| gap <= x.0 && x.1 <= gap + 8)
+            .map(|(x, place)| (x.0, x.1, x.2.clone(), place.1))
+            .collect()
+    };
+    let padding = || "padding".to_string();
+    let none = run(&[]);
+    assert_eq!(
+        (none.code, placements(&none)),
+        (0, ["proved", "proved"]),
+        "{}",
+        none.out
+    );
+    assert_eq!(
+        fill(&none),
+        [(gap, gap + 8, padding(), gap - text)],
+        "{}",
+        none.coverage
+    );
+    let after = |r: &Run| (r.ranges[range_at(r, code)].0, r.places[range_at(r, code)].1);
+    assert_eq!(after(&none), (code, code - text), "{}", none.coverage);
+    // (An option and the bytes of the fill it names; the ranges the fill is then.)
+    type Pieces = &'static [(u32, u32)];
+    let cases: [(&str, u32, u32, Pieces); 5] = [
+        ("--unknown", 4, 8, &[(0, 4), (4, 8)]),
+        ("--unknown", 0, 4, &[(0, 4), (4, 8)]),
+        ("--unknown", 2, 6, &[(0, 2), (2, 6), (6, 8)]),
+        ("--unknown", 0, 8, &[(0, 8)]),
+        ("--data", 4, 8, &[(0, 8)]),
+    ];
+    for (kind, lo, hi, ranges) in cases {
+        let r = run(&option(kind, gap + lo, gap + hi));
+        let what = format!("{kind} {lo}-{hi}");
+        assert_eq!((r.code, placements(&r)), (0, ["proved", "proved"]), "{what}: {}", r.out);
+        let expected: Vec<(u32, u32, String, u32)> = (ranges.iter())
+            .map(|&(a, b)| (gap + a, gap + b, padding(), gap + a - text))
+            .collect();
+        assert_eq!(fill(&r), expected, "{what}: {}", r.coverage);
+        // Nothing else is another range, nothing is counted otherwise, and no line of the
+        // summary is for bytes that are padding.
+        assert_eq!(r.ranges.len(), none.ranges.len() + ranges.len() - 1, "{what}");
+        assert_eq!((r.proved, r.total), (none.proved, none.total), "{what}");
+        assert!(r.lines("  not counted:").is_empty(), "{what}: {}", r.out);
+        assert_eq!(after(&r), (code, code - text), "{what}: {}", r.coverage);
+    }
+}
+
+/// On a raw image, which does not say what is code, the report says of each range whether
+/// the symbol table has it as code (`known_code`).  The binary reads another word than the
+/// source, so nothing is proved: the function and the bytes after it are unproved alike, and
+/// were one range, "known code" to the end of the image.  They are two.  With the last word
+/// of the function declared unknown there are three: that word is code no more, and it is
+/// at its offset in the piece of the image that the function is, as the bytes around it
+/// are.  A range does not end for less: where verification makes `words` unknown as an
+/// object the source may change, the bytes on both sides are no code in one piece of the
+/// image, and stay one range.
+#[test]
+fn a_range_of_a_raw_image_is_code_or_is_not() {
+    let dir = dir("kinds");
+    let reads_word_2 = READS_WORD_1.replace("words[1]", "words[2]");
+    let Some((bin, symbols)) = build(&dir, &reads_word_2, 0xa5) else {
+        return;
+    };
+    // (Where the function ends: the size the table gives it.)
+    let size = (symbols.lines())
+        .find(|l| l.ends_with(" sample"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| u32::from_str_radix(s, 16).ok())
+        .expect("the size of `sample`");
+    let end = BASE + size;
+    assert!(size >= 8 && end + 16 < WORDS, "{symbols}");
+    let run = |ranges: &[&str]| check(&dir, &bin, &symbols, WRITABLE, READS_WORD_1, ranges);
+    let whole = |r: &Run| -> Vec<(u32, u32, String, u32, Option<bool>)> {
+        let all = r.ranges.iter().zip(&r.places);
+        all.map(|(x, place)| (x.0, x.1, x.2.clone(), place.1, place.2))
+            .collect()
+    };
+    let unproved = || "unproved".to_string();
+    let none = run(&[]);
+    assert_eq!((none.code, none.status.as_str()), (1, "mismatch"), "{}", none.out);
+    assert!(none.places.iter().all(|p| p.0 == "raw"), "{}", none.coverage);
+    assert_eq!(
+        whole(&none),
+        [
+            (BASE, end, unproved(), 0, Some(true)),
+            (end, END, unproved(), 0, Some(false))
+        ],
+        "{}",
+        none.coverage
+    );
+    let last = format!("{:#x}-{end:#x}", end - 4);
+    let r = run(&["--unknown", &last]);
+    assert_eq!((r.code, r.status.as_str()), (1, "mismatch"), "{}", r.out);
+    assert_eq!(
+        whole(&r),
+        [
+            (BASE, end - 4, unproved(), 0, Some(true)),
+            (end - 4, end, "set-aside".to_string(), size - 4, Some(false)),
+            (end, END, unproved(), 0, Some(false))
+        ],
+        "{}",
+        r.coverage
+    );
+    assert_eq!((r.proved, r.total), (0, none.total - 4), "{}", r.coverage);
 }

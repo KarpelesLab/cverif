@@ -675,8 +675,10 @@ pub struct Report {
     /// Every source coverage point (a statement or a branch condition), in source order.
     pub src_points: Vec<SrcPoint>,
     /// The executable segments as maximal address ranges of one state, in address order
-    /// (of bytes that are set aside: of one reason as well, see `set_aside`).
-    /// Where the image does not say what is code (`Image::soft_bounds`), every loaded byte.
+    /// (of bytes that are set aside: of one reason as well, see `set_aside`), each within
+    /// one segment and of bytes the image describes alike (see `Image::runs_on`).  With
+    /// them what `Image::set_unknown` took out of an executable segment and, where the
+    /// image does not say what is code (`Image::soft_bounds`), every loaded byte.
     pub bin_ranges: Vec<BinRange>,
     /// Source files the front end could not parse, with the error: their functions were
     /// not verified (filled in by the caller that parsed the sources).
@@ -19218,7 +19220,7 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         globals: preset.globals.iter().map(|&(g, a)| (g, moved.there(a))).collect(),
     };
     let second = verify_placed(prog, &other, opts, &preset);
-    both_placements(first, second, &moved)
+    both_placements(first, second, &moved, image)
 }
 
 /// How bad a status is, for the worse of two.
@@ -19254,10 +19256,10 @@ fn unplaced(mut r: Report, why: &str) -> Report {
 }
 
 /// The results of the two placements of a relocatable object (`second` with the addresses
-/// of the second placement, which `moved` relates to the first), as one: each function's
-/// status is the worse of its two, and a source point or a code byte is proved where both
-/// prove it.
-fn both_placements(mut first: Report, second: Report, moved: &crate::image::Moved) -> Report {
+/// of the second placement, which `moved` relates to the first, the placement of `image`),
+/// as one: each function's status is the worse of its two, and a source point or a code
+/// byte is proved where both prove it.
+fn both_placements(mut first: Report, second: Report, moved: &crate::image::Moved, image: &Image) -> Report {
     let key = |name: &str, addr: u32, back: bool| {
         let a = if back { moved.back(addr) } else { addr };
         let base = name.strip_suffix(&format!(" @ {addr:#x}")).map(|b| copy_name(b, a));
@@ -19395,10 +19397,11 @@ fn both_placements(mut first: Report, second: Report, moved: &crate::image::Move
             } else {
                 r.state
             };
-            // (Two ranges set aside that touch are so for different reasons: they stay two.)
-            let cut = a == r.start && state == ByteState::SetAside;
+            // (Two ranges set aside that touch are so for different reasons: they stay two.
+            // So do two that the image does not describe alike, see `Image::runs_on`.)
+            let cut = || a == r.start && (state == ByteState::SetAside || !image.runs_on(a));
             match ranges.last_mut() {
-                Some(l) if l.end == a && l.state == state && !cut => l.end += 1,
+                Some(l) if l.end == a && l.state == state && !cut() => l.end += 1,
                 _ => ranges.push(BinRange {
                     start: a,
                     end: a + 1,
@@ -20600,8 +20603,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                     ByteState::SetAside => aside(a + i).map(|x| x.2.as_str()),
                     _ => None,
                 };
+                // (Nor does it extend into a segment that the image describes otherwise, see
+                // `Image::runs_on`: its section and whether it is code are those of all of it.)
+                let on = |r: &BinRange| r.end == a + i && r.state == state && why == reason;
                 match report.bin_ranges.last_mut() {
-                    Some(r) if r.end == a + i && r.state == state && why == reason => r.end += 1,
+                    Some(r) if on(r) && (o > 0 || i > 0 || image.runs_on(a)) => r.end += 1,
                     _ => report.bin_ranges.push(BinRange {
                         start: a + i,
                         end: a + i + 1,

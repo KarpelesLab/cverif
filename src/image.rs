@@ -1288,6 +1288,39 @@ impl Image {
         let end = seg.addr as u64 + seg.data.len() as u64;
         !seg.exec && (self.unknown_code.iter()).any(|&(lo, hi)| lo <= seg.addr && end <= hi as u64)
     }
+
+    /// Where the segment that holds `addr` begins in the image as it came: its own address,
+    /// or that of the segment [`Image::set_unknown`] cut it from (the pieces of one segment
+    /// follow one another under its name, each from a cut).  A report gives the offset of a
+    /// byte in its section from there: what was declared unknown before the byte does not
+    /// move it.
+    pub(crate) fn section_start(&self, addr: u32) -> Option<u32> {
+        let mut seg = self.segment_at(addr)?;
+        while self.cuts.binary_search(&seg.addr).is_ok()
+            && let Some(before) = seg.addr.checked_sub(1).and_then(|a| self.segment_at(a))
+            && before.name == seg.name
+        {
+            seg = before;
+        }
+        Some(seg.addr)
+    }
+
+    /// Whether the byte at `addr` and the one before it are bytes that a report describes
+    /// alike: both of one segment of the image as it came (one section, at offsets that
+    /// follow one another) and of one kind, code or not.  What a report says of a range of
+    /// addresses (its section and the offset in it, whether the image knows it to be code)
+    /// it says of every byte, so a range does not extend over a place where this is not so:
+    /// from one segment into the next, or from code into bytes that are code no more.
+    pub(crate) fn runs_on(&self, addr: u32) -> bool {
+        let Some(seg) = self.segment_at(addr) else {
+            return false;
+        };
+        if seg.addr != addr {
+            return true;
+        }
+        let before = addr.checked_sub(1).and_then(|a| self.segment_at(a));
+        before.is_some_and(|b| b.exec == seg.exec && b.name == seg.name) && self.cuts.binary_search(&addr).is_ok()
+    }
 }
 
 /// Value of an integer-valued tag in the file scope of the "aeabi" build attributes.

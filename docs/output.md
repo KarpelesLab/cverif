@@ -187,6 +187,18 @@ range that ends where an `--unknown` range begins), and bytes that touch and
 are set aside for one reason are one range, however many options or findings
 name them. A byte that several reasons apply to is listed under one of them.
 
+The JSON also says where a range is, and that is so of every byte of the
+range. `"section"` is the section it lies in (in an image without sections:
+the piece of the image that the symbol table, the link map or discovery
+describes in one way), and `"section_offset"` the offset of its first byte in
+that section as the image has it, whatever `--unknown` names before it: the
+bytes that follow are at the offsets that follow. `"known_code"`, given where
+the image does not say what is code, tells whether the bytes are code as the
+symbol table has them; bytes that `--unknown` names are not. A range
+therefore ends where its section ends and where code meets bytes that are
+declared unknown, also between bytes that are in one state and set aside for
+one reason.
+
 An indexed load into the program counter can read several entries of an
 absolute jump table that all select the same target. For a read-only table
 marked as data in the code, cverif checks which of the first 512 words a

@@ -539,6 +539,84 @@ fn objects_outside_the_image() {
     }
 }
 
+/// A function and the table it reads, one after the other in a raw image.
+const PICK: &str = "const unsigned char table[8] = {1, 2, 3, 5, 8, 13, 21, 34};
+unsigned pick(unsigned i) { return table[i & 7]; }
+";
+
+const LD_PICK: &str = "SECTIONS { .text 0x0 : { *(.text*) } .rodata : { *(.rodata*) } }\n";
+
+/// What the report says of a range of addresses, it says of every byte of it (a follow-up
+/// of issue #240).  The symbol table has the function as code and the table as data, and
+/// the JSON report says which of the two a range is (`known_code`), with the piece of the
+/// image it lies in and the offset there.  Both are proved here, and were one range,
+/// "known code" to the last byte of the table: a range now ends where the piece of the
+/// image does.  No byte is in another state for it: with one byte of the table changed
+/// the difference is reported, and the table is unproved, not accounted for with the code
+/// in front of it.
+#[test]
+fn a_range_of_the_report_is_code_or_data() {
+    use cverif::verify::ByteState;
+    if !toolchain() {
+        return;
+    }
+    let d = dir("range-kinds");
+    let l = link(&d, "fw", LD_PICK, &[("main.c", PICK)]);
+    assert!(l.nm.contains(" R table") && l.nm.contains(" T pick"), "{}", l.nm);
+    let table = (raw(&l, &l.nm).symbols.iter())
+        .find(|s| s.name == "table")
+        .expect("the table")
+        .addr;
+    let mut changed = l.bin.clone();
+    changed[table as usize + 3] ^= 0x10;
+    let wrong = Linked {
+        elf: l.elf.clone(),
+        bin: changed,
+        nm: l.nm.clone(),
+    };
+    for (tag, l, state) in [("good", &l, ByteState::Proved), ("wrong", &wrong, ByteState::Unproved)] {
+        let image = raw(l, &l.nm);
+        let piece = |a: u32| image.segment_at(a).unwrap_or_else(|| panic!("{a:#x} is in no piece"));
+        let (code, data) = (piece(table - 1), piece(table));
+        assert!(code.exec && !data.exec && data.addr == table, "{}", l.nm);
+        let r = check(image.clone(), &d, &[("main.c", PICK)]);
+        assert_eq!(r.has_mismatch(), tag == "wrong", "{tag}:\n{}", describe(&r));
+        let differs = r
+            .data_issues
+            .iter()
+            .any(|i| i.starts_with("table: initial value differs"));
+        assert_eq!(differs, tag == "wrong", "{tag}: {:?}", r.data_issues);
+        // A range lies in one piece of the image.
+        for b in &r.bin_ranges {
+            let s = piece(b.start);
+            assert!(b.end <= s.addr + s.data.len() as u32, "{tag}: {b:x?} in {:#x}", s.addr);
+        }
+        // The end of the function, which is proved, and the table: two ranges.
+        let at = |a: u32| {
+            let holds = r.bin_ranges.iter().find(|b| b.start <= a && a < b.end);
+            *holds.unwrap_or_else(|| panic!("{tag}: {a:#x} is in no range: {:x?}", r.bin_ranges))
+        };
+        let (before, after) = (at(table - 1), at(table));
+        assert_eq!(
+            (before.state, after.state),
+            (ByteState::Proved, state),
+            "{tag}: {:x?}",
+            r.bin_ranges
+        );
+        assert_eq!((before.end, after.start, after.end), (table, table, table + 8), "{tag}");
+        let json = cverif::report::json(&r, &image, "fw.bin");
+        let line = |start: u32| {
+            let found = json.lines().find(|l| l.contains(&format!("{{\"start\":{start},")));
+            found.unwrap_or_else(|| panic!("{tag}: no range at {start:#x}:\n{json}"))
+        };
+        let offset = before.start - code.addr;
+        let place = format!("\"section_offset\":{offset},\"known_code\":true");
+        assert!(line(before.start).contains(&place), "{tag}: {}", line(before.start));
+        let place = "\"section_offset\":0,\"known_code\":false";
+        assert!(line(table).contains(place), "{tag}: {}", line(table));
+    }
+}
+
 /// A linker label at the start of a table can be declared as an extern
 /// word. Its writable span splits the table for execution, but every
 /// initial byte is still present and must be compared.

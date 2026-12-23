@@ -275,11 +275,13 @@ fn range_json(image: &Image, b: &BinRange) -> String {
         b.state.label()
     );
     if let Some(seg) = image.segment_at(b.start) {
+        // (The offset in the section, not in the piece of it that `Image::set_unknown` left.)
+        let section = image.section_start(b.start).unwrap_or(seg.addr);
         let _ = write!(
             o,
             ",\"section\":{},\"section_offset\":{}",
             json_str(&seg.name),
-            b.start - seg.addr
+            b.start - section
         );
         if image.soft_bounds {
             let _ = write!(o, ",\"known_code\":{}", seg.exec);

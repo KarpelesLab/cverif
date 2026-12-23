@@ -1177,6 +1177,7 @@ randprog	generator_is_deterministic_and_clean	2.5
 ranges	a_reflected_quote_state_is_proved	3.8
 ranges	quote_state_mutants_are_mismatches	52.8
 raw_data	a_missing_table_symbol_does_not_credit_an_undefined_path	0.0
+raw_data	a_range_of_the_report_is_code_or_data	0.3
 raw_data	constant_object_at_address_zero	6.8
 raw_data	constant_object_at_address_zero_mutants	0.4
 raw_data	contents_of_objects_that_may_change	0.6
@@ -2076,6 +2077,9 @@ unit_memory	many_units_are_read_under_a_memory_limit	9.8
 unit_memory	many_units_with_one_device_header_fit_in_memory	3.0
 unknown_split	a_binary_that_reads_another_word_is_rejected	0.2
 unknown_split	a_byte_that_several_ranges_name_counts_once	0.2
+unknown_split	a_range_ends_where_code_meets_bytes_declared_unknown	0.1
+unknown_split	a_range_ends_with_its_section	0.1
+unknown_split	a_range_of_a_raw_image_is_code_or_is_not	0.1
 unknown_split	a_relocatable_object_depends_only_on_the_unknown_bytes	0.3
 unknown_split	bytes_nobody_read_are_not_proved	0.2
 unknown_split	code_declared_unknown_is_listed_in_a_relocatable_object	0.2
