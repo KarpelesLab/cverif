@@ -1492,6 +1492,147 @@ mod tests {
         got == want || (f.is_nan(got) && f.is_nan(want))
     }
 
+    /// A natural number of up to 4352 bits: what the exact value of `a * b + c` takes for
+    /// binary64 operands, as a multiple of the smallest power of two among them (the
+    /// product of two subnormals is a multiple of 2^-2148, and one of the largest numbers
+    /// is below 2^2048).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Wide([u64; Wide::LIMBS]);
+
+    impl Wide {
+        const LIMBS: usize = 68;
+
+        /// `v << shift`.
+        fn shifted(v: u128, shift: u32) -> Wide {
+            let mut w = Wide([0; Wide::LIMBS]);
+            let (limb, bit) = ((shift / 64) as usize, shift % 64);
+            assert!(limb + 3 <= Wide::LIMBS, "the number fits");
+            w.0[limb] = (v << bit) as u64;
+            w.0[limb + 1] = ((v << bit) >> 64) as u64;
+            // (What the shift within a limb pushed out of the 128 bits.)
+            w.0[limb + 2] = if bit == 0 { 0 } else { (v >> (128 - bit)) as u64 };
+            w
+        }
+
+        fn plus(&self, o: &Wide) -> Wide {
+            let (mut w, mut carry) = (Wide([0; Wide::LIMBS]), false);
+            for i in 0..Wide::LIMBS {
+                let (x, c1) = self.0[i].overflowing_add(o.0[i]);
+                let (x, c2) = x.overflowing_add(carry as u64);
+                (w.0[i], carry) = (x, c1 || c2);
+            }
+            assert!(!carry, "the sum fits");
+            w
+        }
+
+        /// `self - o`, for `o` not above `self`.
+        fn minus(&self, o: &Wide) -> Wide {
+            let (mut w, mut borrow) = (Wide([0; Wide::LIMBS]), false);
+            for i in 0..Wide::LIMBS {
+                let (x, b1) = self.0[i].overflowing_sub(o.0[i]);
+                let (x, b2) = x.overflowing_sub(borrow as u64);
+                (w.0[i], borrow) = (x, b1 || b2);
+            }
+            assert!(!borrow, "the smaller number is taken from the larger");
+            w
+        }
+
+        fn above(&self, o: &Wide) -> bool {
+            self.0.iter().rev().gt(o.0.iter().rev())
+        }
+
+        /// The number of bits: `2^(bits - 1) <= self < 2^bits` (0 for zero).
+        fn bits(&self) -> u32 {
+            (0..Wide::LIMBS)
+                .rev()
+                .find(|&i| self.0[i] != 0)
+                .map_or(0, |i| i as u32 * 64 + 64 - self.0[i].leading_zeros())
+        }
+
+        fn bit(&self, i: u32) -> bool {
+            self.0[(i / 64) as usize] >> (i % 64) & 1 == 1
+        }
+
+        /// The number without its `drop` lowest bits, which must leave at most 64.
+        fn above_bit(&self, drop: u32) -> u64 {
+            assert!(self.bits() <= drop + 64);
+            let (limb, bit) = ((drop / 64) as usize, drop % 64);
+            let next = self.0.get(limb + 1).copied().unwrap_or(0);
+            self.0[limb] >> bit | if bit == 0 { 0 } else { next << (64 - bit) }
+        }
+
+        /// Whether one of the `count` lowest bits is set.
+        fn any_below(&self, count: u32) -> bool {
+            let (limb, bit) = ((count / 64) as usize, count % 64);
+            self.0[..limb].iter().any(|&l| l != 0) || (bit != 0 && self.0[limb] << (64 - bit) != 0)
+        }
+    }
+
+    /// `a * b + c` as IEEE 754 defines the fused operation, for finite operands (None for
+    /// the others): the exact product and the exact sum, as an integer of as many bits as
+    /// they take, rounded once to nearest, ties to even.  Written from the definition and
+    /// with nothing of the arithmetic under test (`Fmt::fma`, `unpack`, `round_pack`): it
+    /// is what decides between that arithmetic and a host whose library differs from it.
+    fn exact_fma(f: Fmt, a: u64, b: u64, c: u64) -> Option<u64> {
+        let (ebits, mbits) = (f.ebits, f.mbits as i32);
+        let bias = (1i32 << (ebits - 1)) - 1;
+        let top = (1u64 << ebits) - 1;
+        let sign_bit = 1u64 << (ebits + f.mbits);
+        // (sign, m, e): the value is `m * 2^e`.
+        let parts = |x: u64| {
+            let (e, m) = (x >> f.mbits & top, x & ((1 << f.mbits) - 1));
+            let negative = x & sign_bit != 0;
+            match e {
+                0 => Some((negative, m, 1 - bias - mbits)),
+                e if e == top => None,
+                e => Some((negative, m | 1 << f.mbits, e as i32 - bias - mbits)),
+            }
+        };
+        let ((sa, ma, ea), (sb, mb, eb), (sc, mc, ec)) = (parts(a)?, parts(b)?, parts(c)?);
+        // Product and addend as multiples of 2^low.
+        let (sp, low) = (sa != sb, (ea + eb).min(ec));
+        let p = Wide::shifted(ma as u128 * mb as u128, (ea + eb - low) as u32);
+        let q = Wide::shifted(mc as u128, (ec - low) as u32);
+        let (negative, sum) = if sp == sc {
+            (sp, p.plus(&q))
+        } else if p.above(&q) {
+            (sp, p.minus(&q))
+        } else {
+            // (An exact zero from operands of opposite signs is +0, rounding to nearest.)
+            (sc && q.above(&p), q.minus(&p))
+        };
+        let signed = |bits: u64| if negative { bits | sign_bit } else { bits };
+        let n = sum.bits() as i32;
+        if n == 0 {
+            return Some(signed(0));
+        }
+        // The leading bit weighs 2^e, and the last place of the result 2^last: that of the
+        // subnormal numbers if the value is below the normal ones.
+        let (e, emin) = (n - 1 + low, 1 - bias);
+        let last = e.max(emin) - mbits;
+        let drop = last - low;
+        let sig = if drop <= 0 {
+            sum.0[0] << -drop
+        } else {
+            let drop = drop as u32;
+            let kept = sum.above_bit(drop);
+            let half = sum.bit(drop - 1);
+            let below = sum.any_below(drop - 1);
+            kept + (half && (below || kept & 1 == 1)) as u64
+        };
+        if e < emin {
+            // (Up to 2^mbits, which is the bit pattern of the smallest normal number.)
+            return Some(signed(sig));
+        }
+        // (Rounded up to the next power of two: one more in the exponent.)
+        let (sig, e) = if sig == 2 << mbits { (sig >> 1, e + 1) } else { (sig, e) };
+        Some(signed(if e > bias {
+            top << mbits
+        } else {
+            ((e + bias) as u64) << mbits | (sig - (1 << mbits))
+        }))
+    }
+
     #[test]
     fn single_precision_matches_the_host() {
         let mut r = Rng(0x9e3779b97f4a7c15);
@@ -1677,20 +1818,224 @@ mod tests {
         }
     }
 
+    /// `Fmt::fma` on these operands, checked, and whether the host's `fma` (`host`) is wrong
+    /// there.
+    ///
+    /// For finite operands the result must be the exact one (`exact_fma`), whatever the host
+    /// says.  The host's C library is a second witness, not the judge: a result of this
+    /// arithmetic can decide a verdict, so where the two differ it is the exact value that
+    /// says which is right.  One such difference is known, and only that one is let pass: the
+    /// `fma` of musl (as of 1.2.5) returns `x * y + z`, two operations, when `z` is a zero, so
+    /// a negative product too small for the format (rounded to -0) and +0 give +0 there,
+    /// where the one fused operation gives -0: the exact value is a negative number, and
+    /// rounding to nearest keeps its sign (1706 of the 1000000 binary64 samples below; none
+    /// with the GNU C library, and none in binary32).
+    fn fma_checked(f: Fmt, a: u64, b: u64, c: u64, host: u64) -> bool {
+        let got = f.fma(a, b, c);
+        let exact = exact_fma(f, a, b, c);
+        if let Some(exact) = exact {
+            assert_eq!(
+                got, exact,
+                "fma({a:#x}, {b:#x}, {c:#x}) is not the exact result rounded once (host: {host:#x})"
+            );
+        }
+        if same(f, got, host) {
+            return false;
+        }
+        assert!(
+            exact == Some(f.sign_bit()) && host == 0 && c == 0,
+            "fma({a:#x}, {b:#x}, {c:#x}) = {got:#x}, host {host:#x}, exact {exact:x?}: a host that is wrong in a \
+             way not known here, or (with no exact result: an infinity or a NaN among the operands) one of the two"
+        );
+        true
+    }
+
+    /// The fused multiply-add on operands whose results were computed with exact rational
+    /// numbers outside this program (Python's `fractions.Fraction`: the product and the
+    /// sum exact, rounded once to nearest, ties to even, at the precision the format has
+    /// there), which neither this module nor a C library had a part in: the arithmetic
+    /// under test and the exact computation of these tests (`exact_fma`) both give them.
+    /// The first are the operands on which musl's `fma` and this arithmetic differ (issue
+    /// #241): the arithmetic is right.
+    #[test]
+    fn fma_rounds_the_exact_result_once() {
+        let known = [
+            // A negative product below every subnormal number, and +0: -0.
+            (
+                F64,
+                0x000995006382ced2,
+                0x8fd36aa72b6f4870,
+                0x0000000000000000,
+                0x8000000000000000,
+            ),
+            // The same and -0; and a positive one and -0.
+            (
+                F64,
+                0x000995006382ced2,
+                0x8fd36aa72b6f4870,
+                0x8000000000000000,
+                0x8000000000000000,
+            ),
+            (
+                F64,
+                0x000995006382ced2,
+                0x0fd36aa72b6f4870,
+                0x8000000000000000,
+                0x0000000000000000,
+            ),
+            // Half of the smallest subnormal number (a tie: to even), and just above it.
+            (
+                F64,
+                0x1e60000000000000,
+                0x1e50000000000000,
+                0x0000000000000000,
+                0x0000000000000000,
+            ),
+            (
+                F64,
+                0x1e60000000000000,
+                0x1e50000000000001,
+                0x0000000000000000,
+                0x0000000000000001,
+            ),
+            // One and a half of it, and two and a half: ties, to even.
+            (
+                F64,
+                0x1e60000000000000,
+                0x1e50000000000000,
+                0x0000000000000001,
+                0x0000000000000002,
+            ),
+            (
+                F64,
+                0x1e60000000000000,
+                0x1e50000000000000,
+                0x0000000000000002,
+                0x0000000000000002,
+            ),
+            // Half of the number below twice the smallest normal one: a tie, up to the
+            // smallest normal number.
+            (
+                F64,
+                0x001fffffffffffff,
+                0x3fe0000000000000,
+                0x0000000000000000,
+                0x0010000000000000,
+            ),
+            // (1 + 2^-52)^2 - (1 + 2^-51) = 2^-104, which two operations lose.
+            (
+                F64,
+                0x3ff0000000000001,
+                0x3ff0000000000001,
+                0xbff0000000000002,
+                0x3970000000000000,
+            ),
+            // Twice the largest number, less the largest (no overflow), and plus 0.
+            (
+                F64,
+                0x7fefffffffffffff,
+                0x4000000000000000,
+                0xffefffffffffffff,
+                0x7fefffffffffffff,
+            ),
+            (
+                F64,
+                0x7fefffffffffffff,
+                0x4000000000000000,
+                0x0000000000000000,
+                0x7ff0000000000000,
+            ),
+            // 3 * 5 - 15 and -3 * 5 + 15: +0.  -0 * 5 + -0: -0; -0 * 5 + +0: +0.
+            (
+                F64,
+                0x4008000000000000,
+                0x4014000000000000,
+                0xc02e000000000000,
+                0x0000000000000000,
+            ),
+            (
+                F64,
+                0xc008000000000000,
+                0x4014000000000000,
+                0x402e000000000000,
+                0x0000000000000000,
+            ),
+            (
+                F64,
+                0x8000000000000000,
+                0x4014000000000000,
+                0x8000000000000000,
+                0x8000000000000000,
+            ),
+            (
+                F64,
+                0x8000000000000000,
+                0x4014000000000000,
+                0x0000000000000000,
+                0x0000000000000000,
+            ),
+            // 1 - 2^-1200, and 1 - 2^-54 (a tie below a power of two, to even).
+            (
+                F64,
+                0x1a70000000000000,
+                0x9a70000000000000,
+                0x3ff0000000000000,
+                0x3ff0000000000000,
+            ),
+            (
+                F64,
+                0x3e10000000000000,
+                0xbe70000000000000,
+                0x3ff0000000000000,
+                0x3ff0000000000000,
+            ),
+            // 1 + 2^-53 + 2^-105: above a tie by the last bit of the product.
+            (
+                F64,
+                0x3ff0000000000001,
+                0x3ca0000000000000,
+                0x3ff0000000000000,
+                0x3ff0000000000001,
+            ),
+            // binary32: 2^-240 + 2^-149; a negative product below every subnormal, and +0.
+            (F32, 0x03800000, 0x03800000, 0x00000001, 0x00000001),
+            (F32, 0x8d800000, 0x0d800000, 0x00000000, 0x80000000),
+            // Half of the smallest subnormal number, and one and a half of it.
+            (F32, 0x1a000000, 0x1a000000, 0x00000000, 0x00000000),
+            (F32, 0x1a000000, 0x1a000000, 0x00000001, 0x00000002),
+            // (1 + 2^-23)^2 - (1 + 2^-22) = 2^-46; twice the largest number, less the largest.
+            (F32, 0x3f800001, 0x3f800001, 0xbf800002, 0x28800000),
+            (F32, 0x7f7fffff, 0x40000000, 0xff7fffff, 0x7f7fffff),
+        ];
+        for (f, a, b, c, want) in known {
+            assert_eq!(f.fma(a, b, c), want, "fma({a:#x}, {b:#x}, {c:#x})");
+            assert_eq!(exact_fma(f, a, b, c), Some(want), "exact fma({a:#x}, {b:#x}, {c:#x})");
+        }
+        // No exact result is given for an infinity or a NaN.
+        for special in [F64.inf(), F64.nan(), F64.inf() | F64.sign_bit()] {
+            assert_eq!(exact_fma(F64, special, F64.one(), 0), None);
+            assert_eq!(exact_fma(F64, F64.one(), special, 0), None);
+            assert_eq!(exact_fma(F64, F64.one(), F64.one(), special), None);
+        }
+    }
+
     /// Fused multiply-add, square root, rounding to integral values and maxNum / minNum against
-    /// the host's implementations (Rust's `mul_add` is a fused multiply-add).
+    /// the host's implementations (Rust's `mul_add` is a fused multiply-add: the host's
+    /// instruction, or the `fma` of its C library).  The fused multiply-add of finite
+    /// operands is checked against the exact result first, and that decides where the host
+    /// differs: see `fma_checked`.
     #[test]
     fn new_operations_match_the_host() {
         let mut r = Rng(0x2545f4914f6cdd1d);
-        for i in 0..1_000_000 {
+        let mut host_wrong = 0;
+        for _ in 0..1_000_000 {
             let (a, b, c) = (r.float(F32), r.float(F32), r.float(F32));
             let (x, y, z) = (
                 f32::from_bits(a as u32),
                 f32::from_bits(b as u32),
                 f32::from_bits(c as u32),
             );
-            let want = x.mul_add(y, z).to_bits() as u64;
-            assert!(same(F32, F32.fma(a, b, c), want), "{i}: fma({a:#x}, {b:#x}, {c:#x})");
+            host_wrong += fma_checked(F32, a, b, c, x.mul_add(y, z).to_bits() as u64) as u32;
             assert!(same(F32, F32.sqrt(a), x.sqrt().to_bits() as u64), "sqrt {a:#x}");
             let rounds: [(FpOp, f32); 5] = [
                 (FpOp::RintEven, x.round_ties_even()),
@@ -1708,10 +2053,7 @@ mod tests {
             }
             let (a, b, c) = (r.float(F64), r.float(F64), r.float(F64));
             let (x, y, z) = (f64::from_bits(a), f64::from_bits(b), f64::from_bits(c));
-            assert!(
-                same(F64, F64.fma(a, b, c), x.mul_add(y, z).to_bits()),
-                "fma({a:#x}, {b:#x}, {c:#x})"
-            );
+            host_wrong += fma_checked(F64, a, b, c, x.mul_add(y, z).to_bits()) as u32;
             assert!(same(F64, F64.sqrt(a), x.sqrt().to_bits()), "sqrt {a:#x}");
             assert!(same(
                 F64,
@@ -1721,6 +2063,8 @@ mod tests {
             assert!(same(F64, F64.round_int(FpOp::RintAway, a), x.round().to_bits()));
             assert!(same(F64, F64.round_int(FpOp::RintMinus, a), x.floor().to_bits()));
         }
+        // (A host that is wrong as often as right is no witness at all.)
+        assert!(host_wrong < 10_000, "the host's fma was wrong {host_wrong} times");
         // maxNum: a quiet NaN loses, a signalling one wins; +0 > -0.
         let (one, qnan, snan) = (F32.one(), F32.nan(), 0x7f80_0001);
         assert_eq!(F32.max_min(true, qnan, one), one);
