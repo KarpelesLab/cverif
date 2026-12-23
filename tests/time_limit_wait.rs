@@ -29,6 +29,11 @@
 //!   for the secrets it gives them;
 //! * one that waited through the first part of the run and is verified with the other
 //!   functions has the checks of its callees made after those, and its real result;
+//! * the checks of callees that the first part of the run did not finish (its time was over
+//!   in the middle of their rounds, on one of them, or before one that its share cut short
+//!   could be made once more) are made after the other functions, and those it did finish
+//!   are not made again; where the deadline of the run cuts them there, the report says
+//!   what was checked and what was not, and what they found by then is in it;
 //! * a function given up for memory and verified once more (its second turn) has the time
 //!   of the turn it was given up in back, and no more;
 //! * a constant-time check given up for memory is not taken for a slow one: checked again,
@@ -38,7 +43,10 @@
 //! it does for memory, for a time that is given; `CVERIF_TEST_ADMIT_WAITS`: only so many
 //! times) and the shares by `CVERIF_TEST_SHARE_MS` (a function's first one),
 //! `CVERIF_CT_SHARE_MS` (those of the constant-time checks) and `CVERIF_TEST_FIRST_PART_MS`
-//! (how long the marked functions go first).  `CVERIF_TEST_GIVE_UP` gives a function up as
+//! (how long the marked functions go first).  `CVERIF_CT_CUT_AFTER` ends the time of the
+//! checks of callees after a number of their rounds (`n,m`: after `n` rounds in the first
+//! part, and after `m` where they are made again after the other functions).
+//! `CVERIF_TEST_GIVE_UP` gives a function up as
 //! memory that runs out does, after a time that is given, and `CVERIF_CT_GIVE_UP` a
 //! constant-time check that is named.  So no result depends on how fast the machine is: a
 //! wait is longer than the limit by construction, and the work it is compared with takes
@@ -91,11 +99,9 @@ uint32_t quick(uint32_t a, uint32_t b) { return (a ^ b) + (a & 3); }
 uint32_t other(uint32_t a) { return a * 7u + 1; }
 ";
 
-/// `quick`, and a function with 2^16 paths: its verification takes the limit of the tests
-/// (a second) many times over on any machine.
-fn slow() -> String {
-    let mut text = String::from("#include <stdint.h>\nvoid slow(uint32_t *s, const uint32_t *k, uint32_t p)\n{\n");
-    for i in 0..16u32 {
+/// The body of a function with 2^n paths: `n` conditions on the bits of `p`.
+fn branches(text: &mut String, n: u32) {
+    for i in 0..n {
         let _ = writeln!(
             text,
             "    if (p & {}u) {{ s[{}] += (s[{}] ^ k[{}]) * {}u; }} else {{ s[{}] ^= k[{}] >> {}; }}",
@@ -109,6 +115,13 @@ fn slow() -> String {
             i % 7 + 1
         );
     }
+}
+
+/// `quick`, and a function with 2^16 paths: its verification takes the limit of the tests
+/// (a second) many times over on any machine.
+fn slow() -> String {
+    let mut text = String::from("#include <stdint.h>\nvoid slow(uint32_t *s, const uint32_t *k, uint32_t p)\n{\n");
+    branches(&mut text, 16);
     text.push_str("}\nuint32_t quick(uint32_t a, uint32_t b) { return (a ^ b) + (a & 3); }\n");
     text
 }
@@ -155,9 +168,7 @@ impl Run {
         text
     }
 
-    /// The report lines but for the time each function took.  (And for the blanks before
-    /// it: the figure is aligned to the right, so that there is one fewer before a time of
-    /// two digits than before one of a single digit.)
+    /// The report lines but for the time each function took (and the spaces that align it).
     fn said(&self) -> Vec<String> {
         (self.out.lines())
             .map(|l| {
@@ -166,11 +177,8 @@ impl Run {
                     && ms > 0
                 {
                     words[ms - 1] = "-";
-                    let mut at = ms - 1;
-                    while at > 0 && words[at - 1].is_empty() {
-                        at -= 1;
-                        words.remove(at);
-                    }
+                    let aligned = words[..ms - 1].iter().rev().take_while(|w| w.is_empty()).count();
+                    words.drain(ms - 1 - aligned..ms - 1);
                 }
                 words.join(" ")
             })
@@ -178,8 +186,10 @@ impl Run {
     }
 }
 
-/// The names of the test hooks of the executable that these tests use.
-const HOOKS: [&str; 8] = [
+/// The names of the test hooks of the executable that these tests use, and `CVERIF_TIMING`,
+/// under which a run says what each round of checks of callees had to make.
+const HOOKS: [&str; 9] = [
+    "CVERIF_TIMING",
     "CVERIF_TEST_ADMIT_WAIT",
     "CVERIF_TEST_ADMIT_WAITS",
     "CVERIF_TEST_SHARE_MS",
@@ -1026,6 +1036,24 @@ fn rounds(test: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
     Some((d, image, source))
 }
 
+/// The verdicts of the corpus of `rounds` in a run that nothing disturbs.
+const ROUNDS: [(&str, &str); 14] = [
+    ("r_leaf", "CT-VIOLATION"),
+    ("r_mid", "CT-VIOLATION"),
+    ("r_top", "CT-VIOLATION"),
+    ("leak_deep", "CT-VIOLATION"),
+    ("c_leaf", "PROVED"),
+    ("c_mid", "PROVED"),
+    ("c_top", "PROVED"),
+    ("ct_deep", "PROVED"),
+    ("leak_own", "CT-VIOLATION"),
+    ("g_leaf", "PROVED"),
+    ("leak_gives", "CT-VIOLATION"),
+    ("app_next", "PROVED"),
+    ("app_mix", "PROVED"),
+    ("app_sum", "PROVED"),
+];
+
 /// The source of `rounds` with another constant in `c_leaf`: the binary differs from it.
 fn differing(d: &Path, source: &Path) -> PathBuf {
     let other = d.join("differs.c");
@@ -1033,6 +1061,152 @@ fn differing(d: &Path, source: &Path) -> PathBuf {
     assert!(text.contains("0x9e3779b9u + (s >> 3)"));
     std::fs::write(&other, text.replace("0x9e3779b9u + (s >> 3)", "0x9e3779b9u + (s >> 5)")).unwrap();
     other
+}
+
+/// What a run says of its rounds of checks of callees (on the standard error, under
+/// `CVERIF_TIMING`): for the rounds of the first part of the run, and then for those made
+/// after the other functions if there are any, per round, how many checks it had to make and
+/// how many of them an earlier round of the run had made.
+fn passes(err: &str) -> Vec<Vec<(usize, usize)>> {
+    let (mut all, mut pass) = (Vec::new(), Vec::new());
+    for line in err.lines().filter(|l| l.starts_with("timing:")) {
+        if let Some((_, round)) = line.split_once("constant-time checks: round ") {
+            let number = |text: &str| -> usize {
+                let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse().unwrap_or_else(|_| panic!("{line}"))
+            };
+            let (_, made) = round.split_once(", ").expect("how many to make");
+            let before = made.split_once("to make, ").map_or(0, |(_, n)| number(n));
+            pass.push((number(made), before));
+        } else if line.contains("constant-time functions and callees")
+            || line.contains("constant-time callees, after the other functions")
+        {
+            all.push(std::mem::take(&mut pass));
+        }
+    }
+    all
+}
+
+/// Under `--timeout` the marked functions and the checks of their callees go first, with
+/// half of the time the run has left.  Where that half is over in the middle of the rounds
+/// of checks, the checks that were not made by then are made once the other functions are
+/// verified, with the time the run then has: the report is that of a run that nothing
+/// disturbs, text and JSON, whichever round the first part ends after.  So is the
+/// violation three calls down a chain of helpers, which is reached one helper a round.
+/// The checks that the first part made are not made again: the rounds are the same up to
+/// where the time ran out, and go on from there.  Where the first part ends with its
+/// checks settled, nothing is made again.  A source that differs is still a mismatch.
+/// (Here the first part ends after a number of rounds that is given, of a run that has an
+/// hour: what a deadline does, without a clock.)
+#[test]
+fn checks_the_first_part_did_not_finish_are_made_after_the_other_functions() {
+    // (With the least number of rounds that have checks to make: a helper and the check
+    // again of what took it for clean, or the three helpers of a chain.)
+    for (deep, least) in [(false, 2), (true, 3)] {
+        let (corpus, verdicts) = match deep {
+            false => (marked("resume"), &MARKED[..]),
+            true => (rounds("resume-deep"), &ROUNDS[..]),
+        };
+        let Some((d, image, source)) = corpus else {
+            return;
+        };
+        let args = ["--time-limit", "600", "--timeout", "3600"];
+        let timing = ("CVERIF_TIMING", "1");
+        let plain = run(&image, &source, &args, &[timing]);
+        for (name, verdict) in verdicts {
+            assert!(plain.line(name).starts_with(verdict), "{name}: {}", plain.out);
+        }
+        // (The rounds that have checks to make: the one after them finds all settled.)
+        let made = passes(&plain.err);
+        assert_eq!(made.len(), 1, "{}", plain.err);
+        let settled = made[0].len() - 1;
+        assert!(settled >= least && made[0][settled].0 == 0, "{}", plain.err);
+        assert!(made[0][..settled].iter().all(|round| round.0 > 0), "{}", plain.err);
+        for ended in 0..settled {
+            let after = format!("{ended},");
+            let cut = run(&image, &source, &args, &[("CVERIF_CT_CUT_AFTER", &after), timing]);
+            assert_eq!(cut.said(), plain.said(), "after {ended}: {}\n{}", cut.out, cut.err);
+            assert_eq!(cut.timeless(), plain.timeless(), "after {ended}");
+            let made = passes(&cut.err);
+            assert_eq!(made.len(), 2, "after {ended}: {}", cut.err);
+            assert!(made[0].iter().all(|round| round.1 == 0), "after {ended}: {}", cut.err);
+            // (The rounds made again are those of the run that nothing disturbs.)
+            assert_eq!(made[1].len(), settled + 1, "after {ended}: {}", cut.err);
+            for (round, &(checks, before)) in made[1].iter().enumerate() {
+                assert_eq!(checks, plain_checks(&plain.err, round), "after {ended}: {}", cut.err);
+                let kept = if round < ended { checks } else { 0 };
+                assert_eq!(before, kept, "after {ended}, round {}: {}", round + 1, cut.err);
+            }
+        }
+        // The first part ends once its checks have settled: they are not made again.
+        let after = format!("{settled},");
+        let whole = run(&image, &source, &args, &[("CVERIF_CT_CUT_AFTER", &after), timing]);
+        assert_eq!(whole.said(), plain.said(), "{}\n{}", whole.out, whole.err);
+        assert_eq!(passes(&whole.err).len(), 1, "{}", whole.err);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    // The same for a run of some functions only (`--only`), where the helpers are not
+    // functions of the run and the checks add their results: they add them again.
+    let Some((d, image, source)) = rounds("resume-only") else {
+        return;
+    };
+    let only = ["--only", "leak_deep", "--only", "leak_gives", "--only", "app_next"];
+    let one: Vec<&str> = only.iter().copied().chain(["--time-limit", "600"]).collect();
+    let args: Vec<&str> = one.iter().copied().chain(["--timeout", "3600"]).collect();
+    let plain = run(&image, &source, &args, &[]);
+    for name in ["leak_deep", "r_top", "r_mid", "r_leaf", "leak_own", "leak_gives"] {
+        assert!(plain.line(name).starts_with("CT-VIOLATION"), "{name}: {}", plain.out);
+    }
+    assert_eq!(
+        plain.out.lines().filter(|l| l.contains(" paths ")).count(),
+        8,
+        "{}",
+        plain.out
+    );
+    for ended in 0..3 {
+        let after = format!("{ended},");
+        let cut = run(&image, &source, &args, &[("CVERIF_CT_CUT_AFTER", &after)]);
+        assert_eq!(cut.said(), plain.said(), "after {ended}: {}\n{}", cut.out, cut.err);
+        assert_eq!(cut.timeless(), plain.timeless(), "after {ended}");
+    }
+    let cut = run(&image, &source, &args, &[("CVERIF_CT_CUT_AFTER", "1,2")]);
+    let same = run(&image, &source, &one, &[("CVERIF_CT_CUT_AFTER", "2")]);
+    assert!(!cut.out.contains("CT-VIOLATION"), "{}", cut.out);
+    assert_eq!(cut.said(), same.said(), "{}\n{}", cut.out, cut.err);
+    assert_eq!(cut.timeless(), same.timeless());
+    let _ = std::fs::remove_dir_all(&d);
+    // A helper of the chain with a source that says something else: the difference is found
+    // whichever round the first part ends after, and nothing is constant time through it.
+    // (The report is that of a run with one queue, without `--timeout`, which is how the
+    // checks made after the other functions are made.)
+    let Some((d, image, source)) = rounds("resume-differs") else {
+        return;
+    };
+    let other = differing(&d, &source);
+    let one = run(&image, &other, &["--time-limit", "600"], &[]);
+    assert!(one.line("c_leaf").starts_with("MISMATCH"), "{}", one.out);
+    for name in ["c_mid", "c_top", "ct_deep"] {
+        let line = one.line(name);
+        assert!(
+            line.starts_with("INCONCLUSIVE") && line.contains("constant time not established: it rests on c_"),
+            "{}",
+            one.out
+        );
+    }
+    assert!(one.line("leak_deep").starts_with("CT-VIOLATION"), "{}", one.out);
+    for ended in [0, 2, 3] {
+        let after = format!("{ended},");
+        let args = ["--time-limit", "600", "--timeout", "3600"];
+        let cut = run(&image, &other, &args, &[("CVERIF_CT_CUT_AFTER", &after)]);
+        assert_eq!(cut.said(), one.said(), "after {ended}: {}\n{}", cut.out, cut.err);
+        assert_eq!(cut.timeless(), one.timeless(), "after {ended}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// How many checks round `round` (from 0) of the only pass of a run had to make.
+fn plain_checks(err: &str, round: usize) -> usize {
+    passes(err)[0][round].0
 }
 
 /// What a report of the corpus of `rounds` must say whatever the checks of callees got the
@@ -1055,6 +1229,103 @@ fn claims_no_more(r: &Run, plain: &Run) {
             );
         }
     }
+}
+
+/// Where the deadline of the run cuts the checks made after the other functions, the
+/// report says what was checked and what was not, as where the checks of any run are cut:
+/// it is the report of a run with one queue whose checks stop after as many rounds.  Here
+/// the first part ends after its first round and the checks made again stop after their
+/// second: the last helper of each chain was not checked, and says so; each function above
+/// it names the one it was not checked with, and none of them is constant time, the marked
+/// functions included; the violation in the last helper is not reported, and none is that
+/// the whole run does not report.  What the two rounds did establish is there: the helper
+/// that is constant time for its caller, and the violation of the marked function that
+/// gives its secret to a marked function that is not constant time.  One round more finds
+/// the violation of the last helper, which is then not confirmed, and not lost.
+///
+/// The rounds that the first part had made take no time when they are made again, so they
+/// are there whenever the deadline comes: where the first part ended after more rounds
+/// than the checks made again get, the report is that of the rounds of the first part.
+/// A source that differs is still a mismatch.
+#[test]
+fn checks_made_after_the_other_functions_that_the_deadline_cuts_say_what_was_not_checked() {
+    let Some((d, image, source)) = rounds("resume-cut") else {
+        return;
+    };
+    let args = ["--time-limit", "600", "--timeout", "3600"];
+    let one = ["--time-limit", "600"];
+    let plain = run(&image, &source, &args, &[]);
+    for (name, verdict) in ROUNDS {
+        assert!(plain.line(name).starts_with(verdict), "{name}: {}", plain.out);
+    }
+    const NO_TIME: &str = "constant time not checked: no time left under --timeout";
+    let names = |callee: &str| format!("not checked either, for the secrets it may give them: {callee}");
+    for (first, again) in [(0, 0), (0, 1), (1, 1), (1, 2), (1, 3), (2, 4), (4, 2), (3, 0)] {
+        let after = format!("{first},{again}");
+        let cut = run(&image, &source, &args, &[("CVERIF_CT_CUT_AFTER", &after)]);
+        let rounds = first.max(again).to_string();
+        let same = run(&image, &source, &one, &[("CVERIF_CT_CUT_AFTER", &rounds)]);
+        assert_eq!(cut.said(), same.said(), "{after}: {}\n{}", cut.out, cut.err);
+        assert_eq!(cut.timeless(), same.timeless(), "{after}");
+        claims_no_more(&cut, &plain);
+        assert!(cut.said() != plain.said(), "{after}: {}", cut.out);
+        if (first, again) == (1, 2) {
+            for chain in [
+                ["leak_deep", "r_top", "r_mid", "r_leaf"],
+                ["ct_deep", "c_top", "c_mid", "c_leaf"],
+            ] {
+                for (i, name) in chain.iter().enumerate() {
+                    let line = cut.line(name);
+                    assert!(
+                        line.starts_with("INCONCLUSIVE") && line.contains(NO_TIME) && !line.contains("[constant time"),
+                        "{name}: {}",
+                        cut.out
+                    );
+                    if let Some(callee) = chain.get(i + 1) {
+                        assert!(line.contains(&names(callee)), "{name}: {}", cut.out);
+                    }
+                }
+            }
+            let helper = cut.line("g_leaf");
+            assert!(
+                helper.starts_with("PROVED") && helper.contains("[constant time, checked for caller leak_gives]"),
+                "{}",
+                cut.out
+            );
+            assert!(cut.line("leak_own").starts_with("CT-VIOLATION"), "{}", cut.out);
+            let line = cut.line("leak_gives");
+            assert!(
+                line.starts_with("CT-VIOLATION")
+                    && line.contains("gives secrets to leak_own, which is not constant time"),
+                "{}",
+                cut.out
+            );
+            let violations = cut.out.lines().filter(|l| l.starts_with("CT-VIOLATION")).count();
+            assert_eq!(violations, 2, "{}", cut.out);
+        }
+        if (first, again) == (1, 3) {
+            let line = cut.line("r_leaf");
+            assert!(
+                line.starts_with("INCONCLUSIVE")
+                    && line.contains("(not confirmed: the address of a 1-byte load depends on secrets"),
+                "{}",
+                cut.out
+            );
+            let line = cut.line("r_mid");
+            assert!(
+                line.starts_with("INCONCLUSIVE") && line.contains("it rests on r_leaf: inconclusive"),
+                "{}",
+                cut.out
+            );
+        }
+    }
+    let other = differing(&d, &source);
+    let cut = run(&image, &other, &args, &[("CVERIF_CT_CUT_AFTER", "1,3")]);
+    let same = run(&image, &other, &one, &[("CVERIF_CT_CUT_AFTER", "3")]);
+    assert!(cut.line("c_leaf").starts_with("MISMATCH"), "{}", cut.out);
+    assert!(!cut.line("c_mid").starts_with("PROVED"), "{}", cut.out);
+    assert_eq!(cut.said(), same.said(), "{}\n{}", cut.out, cut.err);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Where the deadline of the run cuts the checks made after the other functions, what they
@@ -1124,5 +1395,301 @@ fn checks_made_only_after_the_other_functions_keep_what_they_found_when_cut() {
     assert!(cut.line("c_leaf").starts_with("MISMATCH"), "{}", cut.out);
     assert!(!cut.line("c_mid").starts_with("PROVED"), "{}", cut.out);
     assert_eq!(cut.said(), same.said(), "{}\n{}", cut.out, cut.err);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The same with the clock: the first part lasts two seconds, and the check of the second
+/// helper of the chain waits through them as a function waits for memory, so that the end
+/// of the first part comes in the second round of checks, on a check that was not started.  The checks are made after the
+/// other functions, the first round is not made again, and the report is that of a run
+/// that nothing disturbs.  The progress log has the helper that the first round had checked
+/// twice: as settled when the first part ended, and as verified before its checks were
+/// made again.
+/// (One thread: no other function starts before the checks are over, so the function that
+/// waits does so for its check.  The wait lasts twenty seconds if nothing ends it.)
+#[test]
+fn a_check_that_waits_through_the_end_of_the_first_part_is_made_after_the_other_functions() {
+    let Some((d, image, source)) = rounds("resume-clock") else {
+        return;
+    };
+    let log = d.join("progress");
+    let args = [
+        "-j",
+        "1",
+        "--time-limit",
+        "600",
+        "--timeout",
+        "3600",
+        "--progress",
+        log.to_str().unwrap(),
+    ];
+    let plain = run(&image, &source, &args, &[]);
+    for (name, verdict) in ROUNDS {
+        assert!(plain.line(name).starts_with(verdict), "{name}: {}", plain.out);
+    }
+    let hooks = [
+        ("CVERIF_TEST_FIRST_PART_MS", "2000"),
+        ("CVERIF_TEST_ADMIT_WAIT", "r_mid:20000"),
+        ("CVERIF_TEST_ADMIT_WAITS", "1"),
+        ("CVERIF_TIMING", "1"),
+    ];
+    let held = run(&image, &source, &args, &hooks);
+    assert!(
+        held.took >= Duration::from_millis(2000) && held.took < Duration::from_secs(300),
+        "{:?}",
+        held.took
+    );
+    assert_eq!(held.said(), plain.said(), "{}\n{}", held.out, held.err);
+    assert_eq!(held.timeless(), plain.timeless());
+    let made = passes(&held.err);
+    assert_eq!(made.len(), 2, "{}", held.err);
+    let text = std::fs::read_to_string(&log).unwrap();
+    // (Where the first part did get to its first round: on any machine but one that takes
+    // two seconds for four functions of a few instructions.)
+    if made[0].first().is_some_and(|round| round.0 > 0) && made[1][0].1 > 0 {
+        assert_eq!(made[1][0].0, made[1][0].1, "{}", held.err);
+        let results = done(&text, "r_top");
+        assert_eq!(results.len(), 2, "{text}");
+        assert!(!results[0].contains("\"worker\":"), "{text}");
+        assert!(
+            results[1].contains("\"status\":\"proved\"") && results[1].contains("\"worker\":"),
+            "{text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A check that its share of the time left cut short is made once more with the function's
+/// own limit when the rounds have settled.  Where the first part's time is over by then,
+/// that is done after the other functions too: here every check has no time at all as its
+/// share and the first part ends after its first round, with every result naming a share,
+/// and the report is that of a run where no check was cut.
+#[test]
+fn a_check_its_share_cut_short_in_the_first_part_is_made_again_after_the_other_functions() {
+    let Some((d, image, source)) = rounds("resume-share") else {
+        return;
+    };
+    let args = ["--time-limit", "600", "--timeout", "3600"];
+    let plain = run(&image, &source, &args, &[]);
+    for (name, verdict) in ROUNDS {
+        assert!(plain.line(name).starts_with(verdict), "{name}: {}", plain.out);
+    }
+    let hooks = [("CVERIF_CT_SHARE_MS", "0"), ("CVERIF_CT_CUT_AFTER", "1,")];
+    let shared = run(&image, &source, &args, &hooks);
+    assert_eq!(shared.said(), plain.said(), "{}\n{}", shared.out, shared.err);
+    assert_eq!(shared.timeless(), plain.timeless());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A marked function that gives its secret to a helper with 2^10 paths, and a function
+/// that is not marked.  The check of the helper explores every path: it takes hundreds of
+/// milliseconds, where the other checks of these tests take one or two.
+fn long_helper(test: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let d = dir(test);
+    let source = d.join("long.c");
+    let mut text = String::from(
+        "#include <stdint.h>\n#include \"cverif.h\"\n\n#if defined(__clang__) || defined(__CVERIF__)\n#define NI \
+         __attribute__((noinline))\n#else\n#define NI __attribute__((noipa))\n#endif\n\nNI void h_long(uint32_t *s, \
+         const uint32_t *k, uint32_t p)\n{\n",
+    );
+    branches(&mut text, 10);
+    text.push_str(
+        "}\n\nCT void ct_long(uint32_t *s, SECRET const uint32_t *k, uint32_t p)\n{\n    h_long(s, k, p);\n}\n\nuint32_t \
+         quick(uint32_t a, uint32_t b) { return (a ^ b) + (a & 3); }\n",
+    );
+    std::fs::write(&source, text).unwrap();
+    let image = link(&source, "-O1", "ct_long")?;
+    Some((d, image, source))
+}
+
+/// The end of the first part can also come while a check is made.  That check then has
+/// what it had found by then as its result, and where the rounds settle with it nothing
+/// else says that the time ran out.  It is made again after the other functions too.  Here
+/// the first part lasts a hundred milliseconds and the check of the helper takes several
+/// times that: its share cuts it short, and the end of the first part then cuts the attempt
+/// it has with the function's own limit.  The report is that of a run that nothing
+/// disturbs, where the helper is constant time for its caller.
+/// (A machine that makes the check within the first part cuts nothing: the same report.)
+///
+/// The helper is verified as a function once, by a worker: by the one that the checks left
+/// idle in the first part, whose result is the one the checks made again start from, or,
+/// had none started it by the end of the first part, before those checks.
+#[test]
+fn a_check_in_progress_at_the_end_of_the_first_part_is_made_again_after_the_other_functions() {
+    let Some((d, image, source)) = long_helper("resume-struck") else {
+        return;
+    };
+    let log = d.join("progress");
+    let args = [
+        "--time-limit",
+        "600",
+        "--timeout",
+        "3600",
+        "--progress",
+        log.to_str().unwrap(),
+    ];
+    let plain = run(&image, &source, &args, &[]);
+    let helper = plain.line("h_long");
+    assert!(
+        helper.starts_with("PROVED")
+            && helper.contains(" 1024 paths ")
+            && helper.contains("[constant time, checked for caller ct_long]"),
+        "{}",
+        plain.out
+    );
+    let line = plain.line("ct_long");
+    assert!(
+        line.starts_with("PROVED") && line.contains("[constant time]"),
+        "{}",
+        plain.out
+    );
+    let cut = run(&image, &source, &args, &[("CVERIF_TEST_FIRST_PART_MS", "100")]);
+    assert_eq!(cut.said(), plain.said(), "{}\n{}", cut.out, cut.err);
+    assert_eq!(cut.timeless(), plain.timeless());
+    let text = std::fs::read_to_string(&log).unwrap();
+    let by_a_worker = |line: &&str| line.contains("\"worker\":");
+    assert_eq!(
+        done(&text, "h_long").into_iter().filter(by_a_worker).count(),
+        1,
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The image of `rounds` as raw bytes with the list of its symbols, in which the last
+/// helper of each chain has one more copy: the same code at a second address, under the
+/// same name.  Each copy is verified, and checked as the function is.  With the image and
+/// the source: the list, and the names of the copies in a report.
+fn copies(test: &str) -> Option<(PathBuf, PathBuf, PathBuf, PathBuf, Vec<String>)> {
+    let (d, linked, source) = rounds(test)?;
+    if !["arm-none-eabi-objcopy", "arm-none-eabi-nm"]
+        .iter()
+        .all(|tool| toolchain::installed(tool))
+    {
+        return None;
+    }
+    let tool = |command: &mut Command| {
+        let out = command.output().expect("run a binary utility");
+        assert!(
+            out.status.success(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let image = d.join("copies.bin");
+    tool(
+        Command::new("arm-none-eabi-objcopy")
+            .args(["-O", "binary", "-j", ".text", "-j", ".rodata"])
+            .arg(&linked)
+            .arg(&image),
+    );
+    let mut bytes = std::fs::read(&image).unwrap();
+    // (The symbols that have a size: the functions and the table.)
+    let listed = tool(Command::new("arm-none-eabi-nm").args(["-S", "-n"]).arg(&linked));
+    let mut symbols: Vec<String> = (listed.lines())
+        .filter(|l| l.split_whitespace().count() == 4)
+        .map(str::to_string)
+        .collect();
+    const BASE: usize = 0x10000;
+    let mut names = Vec::new();
+    for name in ["c_leaf", "r_leaf"] {
+        let line = (symbols.iter())
+            .find(|l| l.ends_with(&format!(" T {name}")))
+            .unwrap_or_else(|| panic!("{name} in\n{listed}"));
+        let number = |k: usize| usize::from_str_radix(line.split_whitespace().nth(k).unwrap(), 16).unwrap();
+        let (at, size) = (number(0), number(1));
+        // (Aligned as the function is: a load of a constant kept after the code reads the
+        // same word in the copy.)
+        while (BASE + bytes.len()) % 4 != at % 4 {
+            bytes.push(0);
+        }
+        let copy = BASE + bytes.len();
+        bytes.extend_from_within(at - BASE..at - BASE + size);
+        symbols.push(format!("{copy:08x} {size:08x} T {name}"));
+        names.push(format!("{name} @ {copy:#x}"));
+    }
+    std::fs::write(&image, bytes).unwrap();
+    let list = d.join("copies.nm");
+    std::fs::write(&list, symbols.join("\n") + "\n").unwrap();
+    Some((d, image, source, list, names))
+}
+
+/// A function that the image has more than once is checked at each address, and the
+/// checks of its copies are made again like the others: whichever round the first part
+/// ends after, the report is that of a run that nothing disturbs, with the copy of the
+/// helper that is constant time and the copy of the one that is not.  A copy that the first
+/// part had checked is verified as a function before its checks are made again, like the
+/// helper it is a copy of: the progress log has it once, by a worker.  Where the deadline
+/// cuts the checks made again, the report is that of a run with one queue cut there.
+#[test]
+fn the_checks_of_the_copies_of_a_function_are_made_after_the_other_functions_too() {
+    let Some((d, image, source, list, names)) = copies("resume-copies") else {
+        return;
+    };
+    let log = d.join("progress");
+    let raw = [
+        "--cpu",
+        "cortex-m3",
+        "--base",
+        "0x10000",
+        "--symbols",
+        list.to_str().unwrap(),
+    ];
+    let one: Vec<&str> = raw.iter().copied().chain(["--time-limit", "600"]).collect();
+    let args: Vec<&str> = (one.iter().copied())
+        .chain(["--timeout", "3600", "--progress", log.to_str().unwrap()])
+        .collect();
+    let line = |r: &Run, name: &str| -> String {
+        let found = r.out.lines().find(|l| l.contains(name));
+        found
+            .unwrap_or_else(|| panic!("no line for {name} in\n{}", r.out))
+            .to_string()
+    };
+    let plain = run(&image, &source, &args, &[]);
+    for (name, verdict) in ROUNDS {
+        assert!(plain.line(name).starts_with(verdict), "{name}: {}", plain.out);
+    }
+    let clean = line(&plain, &names[0]);
+    assert!(
+        clean.starts_with("PROVED") && clean.contains("[constant time, checked for caller c_mid]"),
+        "{}",
+        plain.out
+    );
+    assert!(line(&plain, &names[1]).starts_with("CT-VIOLATION"), "{}", plain.out);
+    // (The last helpers are given the secret in the third round.)
+    for ended in [0, 2, 3, 4] {
+        let after = format!("{ended},");
+        let cut = run(&image, &source, &args, &[("CVERIF_CT_CUT_AFTER", &after)]);
+        assert_eq!(cut.said(), plain.said(), "after {ended}: {}\n{}", cut.out, cut.err);
+        assert_eq!(cut.timeless(), plain.timeless(), "after {ended}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        for name in &names {
+            let results = done(&text, name);
+            assert_eq!(results.len(), 1, "after {ended}, {name}: {text}");
+            assert!(
+                results[0].contains("\"status\":\"proved\"") && results[0].contains("\"worker\":"),
+                "after {ended}: {text}"
+            );
+        }
+    }
+    for (first, again) in [(1, 3), (3, 1), (4, 2)] {
+        let after = format!("{first},{again}");
+        let cut = run(&image, &source, &args, &[("CVERIF_CT_CUT_AFTER", &after)]);
+        let rounds = first.max(again).to_string();
+        let same = run(&image, &source, &one, &[("CVERIF_CT_CUT_AFTER", &rounds)]);
+        assert_eq!(cut.said(), same.said(), "{after}: {}\n{}", cut.out, cut.err);
+        assert_eq!(cut.timeless(), same.timeless(), "{after}");
+        assert!(
+            !line(&cut, &names[0]).contains("[constant time"),
+            "{after}: {}",
+            cut.out
+        );
+        assert!(
+            !line(&cut, &names[1]).starts_with("CT-VIOLATION"),
+            "{after}: {}",
+            cut.out
+        );
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

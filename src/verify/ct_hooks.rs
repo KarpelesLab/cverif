@@ -2227,6 +2227,82 @@ fn facts_apply(prog: &Program, env: &CEnv, spec: &crate::ct::Spec, n: &str) -> b
         .all(|(i, _)| c.direct_in_read.get(i).copied().unwrap_or(false))
 }
 
+/// What the checks of one round of `ct_pass` are given of the rounds before it: all that
+/// their obligations (`spec`) add to the marks of the program.  A check is one function
+/// verified under those obligations, so the same function with the same `Inputs` is the
+/// same check (see `Made`).
+#[derive(Default, PartialEq)]
+struct Inputs {
+    /// What each function given secrets is checked for, with the facts it is checked assuming.
+    callees: HashMap<String, crate::ct::Need>,
+    dirty: HashSet<String>,
+    params: HashMap<String, BTreeSet<usize>>,
+    masks: HashMap<String, BTreeMap<usize, Option<crate::ct::StoreMask>>>,
+    secret_ret: HashSet<String>,
+    slots: HashMap<String, u32>,
+    written: HashMap<String, crate::ct::Writes>,
+    nonnull: HashMap<String, BTreeSet<usize>>,
+    fixed: HashMap<String, BTreeSet<u32>>,
+}
+
+impl Inputs {
+    /// The obligations of the round: those of the program, `marks`, with these.
+    fn spec(&self, marks: &crate::ct::Spec) -> crate::ct::Spec {
+        let mut next = marks
+            .with_callees(&self.callees)
+            .with_dirty(&self.dirty)
+            .with_dirty_params(&self.params)
+            .with_store_masks(&self.masks)
+            .with_secret_ret(&self.secret_ret);
+        next.slot_returns.clone_from(&self.slots);
+        next.written.clone_from(&self.written);
+        next.nonnull_stores.clone_from(&self.nonnull);
+        next.fixed_stores.clone_from(&self.fixed);
+        next
+    }
+}
+
+/// The checks that the rounds of `ct_auto` made and that got the time to end, for the rounds
+/// that are made again in the same run (see `verify_placed`: the checks that the first part
+/// of a run under `--timeout` did not finish are made after the other functions, from the
+/// start).  The rounds are a function of the results they start from and of what their
+/// checks find, so made again they ask for the same checks, in the same rounds, up to the
+/// first one that did not end; each of those is found here and is not made again, and the
+/// new rounds go on where the time ran out.  Without this the second time would first cost
+/// what the first did, which is the time that was missing.
+///
+/// A check is found by what it is: the function, the copy of it, and the `Inputs` of its
+/// round, under the same marks and options (one run of `verify_placed`).  Only a result that
+/// neither the clock nor memory decided is kept (`ct_pass`): such a result is the same
+/// whenever the check is made, so taking it from here changes nothing but the time.  A check
+/// that the clock cut, that was given up, or that was not started is made again.
+#[derive(Default)]
+pub(super) struct Made {
+    rounds: Vec<(Inputs, Ended)>,
+    /// The rounds in progress are those made again, after the other functions.
+    pub(super) again: bool,
+}
+
+/// The results of the checks of one round (see `Made`), each by its function and the
+/// address of the copy of it that was checked.
+type Ended = HashMap<(u32, Option<u32>), FuncOutcome>;
+
+impl Made {
+    fn of(&self, inputs: &Inputs) -> Option<&Ended> {
+        self.rounds.iter().find(|r| r.0 == *inputs).map(|r| &r.1)
+    }
+
+    fn keep(&mut self, inputs: Inputs, results: Vec<((u32, Option<u32>), FuncOutcome)>) {
+        if results.is_empty() {
+            return;
+        }
+        match self.rounds.iter_mut().find(|r| r.0 == inputs) {
+            Some(r) => r.1.extend(results),
+            None => self.rounds.push((inputs, results.into_iter().collect())),
+        }
+    }
+}
+
 /// Functions with code in the image that constant-time functions give secrets to are checked
 /// as constant time for the secrets they are given (`Outcome::needs`): each with the union of
 /// what all its callers give it, and its own marks if it has any.  That check gives needs of
@@ -2257,8 +2333,11 @@ fn facts_apply(prog: &Program, env: &CEnv, spec: &crate::ct::Spec, n: &str) -> b
 /// `outs[i]` is the result for function `fids[i]`, at address `ats[i]` for a further copy; new
 /// results replace the old ones or are added (a callee that was not verified, under `--only`).
 ///
-/// Whether the checks did not get the time to end (`--timeout`): some were not made, and
-/// what rests on those says so.
+/// Whether the checks did not get the time they are to have (`--timeout`): some were not
+/// made, and what rests on those says so, or the deadline came while one was made, or one
+/// that its share of the time left cut short could not be made once more (`whole_again`).
+/// With more time the results would be others.  `made`: see `Made`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn ct_auto(
     prog: &Program,
     image: &Image,
@@ -2267,8 +2346,9 @@ pub(super) fn ct_auto(
     outs: &mut Vec<FuncOutcome>,
     fids: &mut Vec<u32>,
     ats: &mut Vec<Option<u32>>,
+    mut made: Option<&mut Made>,
 ) -> bool {
-    let cut = ct_pass(prog, image, env, opts, outs, fids, ats, None);
+    let cut = ct_pass(prog, image, env, opts, outs, fids, ats, None, made.as_deref_mut());
     let mut late = BTreeMap::new();
     let mut callers = Vec::new();
     for (i, o) in outs.iter().enumerate() {
@@ -2300,6 +2380,7 @@ pub(super) fn ct_auto(
             &mut Vec::new(),
             &mut Vec::new(),
             Some(&late),
+            made,
         );
     let mut diagnostics: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -2411,8 +2492,17 @@ fn check_limit(left: Option<Duration>, limit: Duration, slow: bool) -> Duration 
     }
 }
 
+/// What the test hook `CVERIF_CT_CUT_AFTER=n` says: the time of the rounds of checks of
+/// `ct_pass` ends after `n` of them.  `n,m`: after `n` rounds, and after `m` where the rounds
+/// are made again after the other functions (`again`, see `Made`); one left out: no such end.
+fn cut_after(value: &str, again: bool) -> Option<usize> {
+    let (first, second) = value.split_once(',').unwrap_or((value, value));
+    (if again { second } else { first }).parse().ok()
+}
+
 /// The fixed point of `ct_auto`, for the functions marked (or, with `late`, for those that
-/// later calls give secrets to).  Whether its time ran out before the checks had settled.
+/// later calls give secrets to).  Whether its checks did not get the time they are to have
+/// (see `ct_auto`): its time ran out before they had settled, or on one of them.
 #[allow(clippy::too_many_arguments)]
 fn ct_pass(
     prog: &Program,
@@ -2423,6 +2513,7 @@ fn ct_pass(
     fids: &mut Vec<u32>,
     ats: &mut Vec<Option<u32>>,
     late: Option<&BTreeMap<String, crate::ct::Need>>,
+    mut kept: Option<&mut Made>,
 ) -> bool {
     let Some(spec) = opts.ct_spec.clone() else { return false };
     fn base(n: &str) -> &str {
@@ -2453,10 +2544,14 @@ fn ct_pass(
     let mut settled = None;
     // The fixed point did not get the time to end (`--timeout`), see `ct_unconfirmed`.
     let mut cut = false;
-    // (For tests: `CVERIF_CT_CUT_AFTER=n` ends the time after `n` rounds of checks,
-    // whatever the clock says.)
-    let cut_after = (std::env::var("CVERIF_CT_CUT_AFTER").ok()).and_then(|v| v.parse::<usize>().ok());
+    // (For tests: `CVERIF_CT_CUT_AFTER` ends the time after a number of rounds of checks,
+    // whatever the clock says: see `cut_after`.)
+    let second = kept.as_deref().is_some_and(|k| k.again);
+    let cut_after = (std::env::var("CVERIF_CT_CUT_AFTER").ok()).and_then(|v| cut_after(&v, second));
     let out_of_time = |made: usize| run_deadline_reached(opts) || cut_after.is_some_and(|n| made >= n);
+    // The deadline came while a check was made: its result is what the check had found
+    // by then, and not what it finds.
+    let mut struck = false;
     // (For tests: `CVERIF_CT_SHARE_MS=n` makes the share of a check under a deadline `n`
     // milliseconds, whatever time is left: see `check_limit` and `whole_again`.)
     let test_share = (std::env::var("CVERIF_CT_SHARE_MS").ok())
@@ -2858,17 +2953,20 @@ fn ct_pass(
         for (n, d) in checked_for.iter_mut() {
             d.facts = given.get(n).cloned();
         }
-        let mut next = spec
-            .with_callees(&checked_for)
-            .with_dirty(&dirty)
-            .with_dirty_params(&dparams)
-            .with_store_masks(&dext)
-            .with_secret_ret(&secret_ret);
-        next.slot_returns = slot_returns;
-        next.written.clone_from(&wr);
-        next.nonnull_stores.clone_from(&nonnull);
-        next.fixed_stores.clone_from(&fixed);
-        cur = std::sync::Arc::new(next);
+        let inputs = Inputs {
+            callees: checked_for,
+            dirty: dirty.clone(),
+            params: dparams.clone(),
+            masks: dext.clone(),
+            secret_ret: secret_ret.clone(),
+            slots: slot_returns,
+            written: wr.clone(),
+            nonnull: nonnull.clone(),
+            fixed: fixed.clone(),
+        };
+        cur = std::sync::Arc::new(inputs.spec(&spec));
+        // (The checks of this round that were made before, in this run: see `Made`.)
+        let known = kept.as_deref().and_then(|k| k.of(&inputs));
         // (With a deadline, each check has a share of the time left: see `check_limit`.)
         let left = (opts.deadline).map(|d| d.saturating_duration_since(Instant::now()));
         let share = |slow: bool| match (left, test_share) {
@@ -2893,20 +2991,34 @@ fn ct_pass(
         }
         jobs.sort_unstable();
         jobs.dedup();
-        crate::timing::mark(&format!("constant-time checks: round {rounds}, {} to make", jobs.len()));
+        let before = jobs.iter().filter(|j| known.is_some_and(|k| k.contains_key(j))).count();
+        let before = match before {
+            0 => String::new(),
+            n => format!(", {n} of them made before"),
+        };
+        crate::timing::mark(&format!(
+            "constant-time checks: round {rounds}, {} to make{before}",
+            jobs.len()
+        ));
         let idx: Vec<u32> = (0..jobs.len() as u32).collect();
         // (The checks of this round that were given up for memory: see `cut_by_clock`.)
         let given_up: std::sync::Mutex<HashSet<(u32, Option<u32>)>> = Default::default();
+        // (Those made now whose result neither the clock nor memory decided: see `Made`.)
+        let whole_checks: std::sync::Mutex<HashSet<(u32, Option<u32>)>> = Default::default();
         // A check that `--timeout` leaves no time to start says nothing: it
         // must not replace a result (#181).
         // (With other functions in progress, the workers that verify those make the
         // checks: see `Spare`.)
         let check = |i: u32| {
             let (fid, at) = jobs[i as usize];
+            let job = (fid, at);
+            // (Made before: it needs no time.)
+            if let Some(o) = known.and_then(|k| k.get(&job)) {
+                return Some(o.copy());
+            }
             if out_of_time(made) {
                 return None;
             }
-            let job = (fid, at);
             if let Some((name, checks)) = &test_give_up
                 && *name == *prog.funcs[fid as usize].name
                 && checks.contains(&(test_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1))
@@ -2927,13 +3039,17 @@ fn ct_pass(
                 share_of: (limit < opts.time_limit && !whole.contains(&job)).then_some(opts.time_limit),
                 ..with.clone()
             };
-            let o = if at.is_none() && env.clones.contains_key(&fid) {
-                verify_clone(prog, image, env, fid, &o)
-            } else {
-                verify_function(prog, image, env, fid, &o)
-            };
+            let (o, clock) = crate::timing::clocked(|| {
+                if at.is_none() && env.clones.contains_key(&fid) {
+                    verify_clone(prog, image, env, fid, &o)
+                } else {
+                    verify_function(prog, image, env, fid, &o)
+                }
+            });
             if crate::mem::stopped() {
                 given_up.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
+            } else if !clock && !crate::timing::of_the_run(o.report.status.detail()) {
+                whole_checks.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
             }
             // (A check that waited for memory until the deadline was not made either.)
             (!o.report.not_started()).then_some(o)
@@ -2948,7 +3064,16 @@ fn ct_pass(
         for (job, o) in jobs.iter().zip(&results) {
             if (o.as_ref()).is_some_and(|o| cut_by_clock(&o.report, given_up.contains(job))) {
                 slow.insert(*job);
+                struck |= run_deadline_reached(opts);
             }
+        }
+        if let Some(k) = kept.as_deref_mut() {
+            let whole_checks = whole_checks.into_inner().unwrap_or_else(|e| e.into_inner());
+            let ended = (jobs.iter().zip(&results))
+                .filter(|(job, _)| whole_checks.contains(job))
+                .filter_map(|(job, o)| Some((*job, o.as_ref()?.copy())))
+                .collect();
+            k.keep(inputs, ended);
         }
         // The second run of the fixed point did not get the time to end: the first stands.
         if cut && let Some((o, f, a)) = settled.take() {
@@ -3105,7 +3230,11 @@ fn ct_pass(
             format!("{}, checked for caller {list}", ct.note)
         };
     }
-    cut
+    // (Settled with no time left for the checks that their share cut short to be made
+    // once more, `whole_again`: their results still name the share.)
+    let short =
+        out_of_time(made) && (outs.iter()).any(|o| o.report.constant_time.is_some() && super::cut_by_share(&o.report));
+    cut || struck || short
 }
 
 #[cfg(test)]
@@ -3247,6 +3376,62 @@ mod tests {
         ct_not_rechecked(&mut waiting);
         assert!(waiting.report.not_started());
         assert_eq!(waiting.report.constant_time.as_ref().unwrap().claim, "inconclusive");
+    }
+
+    /// A check that was made is found again by what it is: the function, the copy of it,
+    /// and what its round was given.  Another function, another copy, or the same function
+    /// in a round given something else, is another check (issue #237).
+    #[test]
+    fn a_check_made_is_found_only_for_the_same_function_and_the_same_round() {
+        use super::super::{Status, assembly_report};
+        use super::{Inputs, Made};
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n").unwrap();
+        let result = |status: Status| assembly_report(&image, "helper", 0x1000, status, &[]);
+        let given = |dirty: &[&str], slot: Option<u32>| Inputs {
+            dirty: dirty.iter().map(|n| n.to_string()).collect(),
+            slots: slot.map(|s| ("helper".to_string(), s)).into_iter().collect(),
+            ..Inputs::default()
+        };
+        let mut made = Made::default();
+        assert!(!made.again && made.of(&given(&[], None)).is_none());
+        made.keep(given(&["g"], None), vec![((10, None), result(Status::Proved))]);
+        // (A round that ended no check keeps nothing.)
+        made.keep(given(&["g", "h"], None), Vec::new());
+        assert_eq!(made.rounds.len(), 1);
+        let found = made.of(&given(&["g"], None)).expect("the round that was made");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[&(10, None)].report.status, Status::Proved);
+        assert!(!found.contains_key(&(10, Some(0x2000))) && !found.contains_key(&(11, None)));
+        for other in [given(&[], None), given(&["g", "h"], None), given(&["g"], Some(4))] {
+            assert!(made.of(&other).is_none());
+        }
+        // The same round made again (the checks that had not ended before): one round still.
+        let leak = Status::CtViolation("leak".into());
+        made.keep(given(&["g"], None), vec![((10, Some(0x2000)), result(leak.clone()))]);
+        made.keep(given(&["g"], Some(4)), vec![((10, None), result(leak.clone()))]);
+        assert_eq!(made.rounds.len(), 2);
+        let found = made.of(&given(&["g"], None)).unwrap();
+        assert_eq!(found[&(10, None)].report.status, Status::Proved);
+        assert_eq!(found[&(10, Some(0x2000))].report.status, leak);
+        assert_eq!(
+            made.of(&given(&["g"], Some(4))).unwrap()[&(10, None)].report.status,
+            leak
+        );
+    }
+
+    /// The test hook that ends the time of the rounds of checks names the rounds of the
+    /// first part and those made again after the other functions, together or each.
+    #[test]
+    fn the_hook_that_cuts_the_rounds_names_each_time_they_are_made() {
+        use super::cut_after;
+        for again in [false, true] {
+            assert_eq!(cut_after("3", again), Some(3));
+            assert_eq!(cut_after("", again), None);
+            assert_eq!(cut_after("x", again), None);
+        }
+        assert_eq!((cut_after("1,2", false), cut_after("1,2", true)), (Some(1), Some(2)));
+        assert_eq!((cut_after("1,", false), cut_after("1,", true)), (Some(1), None));
+        assert_eq!((cut_after(",0", false), cut_after(",0", true)), (None, Some(0)));
     }
 
     /// The rounds settled, a check that its share of the time left cut short is made once

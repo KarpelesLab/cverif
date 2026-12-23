@@ -107,7 +107,11 @@ verification of a function starts, `{"event":"done","name":...,"address":...,"st
 every function is done. With `--timeout` and constant-time marks, a function checked
 only as a callee given secrets gets its two lines once that check is settled. A function
 that is verified once more when its queue is over, because its share of the run cut it
-short, has its two lines again. A run that is stopped (killed for its memory, interrupted) leaves
+short, has its two lines again. So has a function that had only the two lines of its
+check as a callee, when the checks of callees are made again after the other functions
+(see [usage.md](usage.md#speed-and-limits)): it is verified as a function first, by a
+worker, and so is each further copy of it, which has its two lines then. A run that is
+stopped (killed for its memory, interrupted) leaves
 the results it reached, and the functions with a `start` and no `done` are those that were
 running.
 

@@ -746,18 +746,26 @@ every worker once the first part is over, and all the time that is left. A
 function it verified that the checks of callees also settled keeps the result
 of those checks. The order of the report does not depend on the queues.
 
-The first part's half can be over before the checks of callees start: the
-marked functions took it, or one of them waited through it for memory and is
-verified in the second queue. No callee was then checked for the secrets a
-marked function gives it. Once the second queue is over, these checks are made
-with the time the run has left, as a run without `--timeout` makes them, after
-every function. If they end before the deadline, the report is the one a run
-with more time gives. If the deadline cuts them, the report says what was
-checked and what was not, as that of any run whose checks are cut (`constant
-time not checked: no time left under --timeout`, see
+The first part's half can be over before the checks of callees have had the
+time they are to have: before they start (the marked functions took it, or one
+of them waited through it for memory and is verified in the second queue),
+between two of their rounds, while one of them is made, or before a check that
+its share cut short is made once more. Callees are then not checked for the
+secrets a marked function gives them, in a run that may have most of its time
+left. Once the second queue is over, the checks are made with the time the run
+has left, as a run without `--timeout` makes them, after every function. The
+checks that the first part made to their end are not made again: their results
+are used, and the time goes to the others. A function that had only been
+checked as a callee is verified as a function first, like those of the second
+queue, unless a worker of that queue had already done so.
+
+If these checks end before the deadline, the report is the one a run with more
+time gives. If the deadline cuts them, the report says what was checked and
+what was not, as that of any run whose checks are cut (`constant time not
+checked: no time left under --timeout`, see
 [constant-time.md](constant-time.md#results)): what they established by then
-is in it, a violation included. Checks that the end of the first part cut once
-they had started are not made again.
+is in it, a violation included, and the checks that the first part had made
+count whenever the deadline comes.
 
 A function that `--timeout` left no time to start is `BOUNDED` with
 `time limit; not started: run deadline reached`, 0 paths and 0 ms, and the
