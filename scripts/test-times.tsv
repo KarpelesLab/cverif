@@ -2061,6 +2061,15 @@ stdio_calls	rewrites_follow_what_is_known_of_the_build	0.1
 stdio_calls	rewritten_output_calls_are_proved	0.2
 steer	steered_loop_mutants_are_not_proved	32.3
 steer	steered_loops_are_proved	71.2
+strlen_offset	compiled_lengths_are_proved	4.0
+strlen_offset	folded_length_is_the_sources	0.3
+strlen_offset	freestanding_gives_no_length	0.4
+strlen_offset	length_after_the_stored_bytes	0.5
+strlen_offset	length_one_off_is_rejected	0.3
+strlen_offset	program_strlen_decides	0.5
+strlen_offset	source_of_another_length_is_rejected	0.3
+strlen_offset	unlinked_object	0.2
+strlen_offset	wrong_routine_lends_no_meaning	0.3
 sweep	correct_builds_are_never_a_difference	173.9
 thumb_decode	thumb_all_16bit_encodings_match_objdump	1.2
 thumb_decode	thumb_compiled_c_matches_objdump	8.8

@@ -1,0 +1,521 @@
+//! The length of a string whose first bytes the function stored itself (issue #238).
+//!
+//! The compiler of a hosted program computes `strlen(p)` from the stores before the call: GCC
+//! at `-O2` returns 2 for `p[0] = 'f'; p[1] = '0' + v % 10; p[2] = 0; return strlen(p);` and
+//! makes no call, and answers `strlen(p) < 2` after two stores of bytes that are not null.
+//! The source's call says the same of its result (`CExec::strlen_lead`): greater than `i`
+//! exactly when the first `i + 1` bytes are not null, for the bytes that follow ones the
+//! path shows not to be.
+//!
+//! `corpus/strlen/lead.S` is the code GCC 16.2.1 makes of `corpus/strlen/lead.c` (the tests
+//! of the wrong binaries must not depend on what the installed compiler folds), with wrong
+//! variants of it, and with calls of `strlen(p + k)` written by hand: no compiler tried takes
+//! the length after the bytes stored (GCC 16.2.1 calls `strlen(p)` where it does not know
+//! the terminator, clang 18, 20 and 22 everywhere), and such a call is not matched with the
+//! source's (`docs/limits.md`), so only the wrong ones are asserted here.
+//!
+//! Needs `arm-none-eabi-gcc` (and uses clang when it can target ARMv7-M); skipped without.
+
+#[path = "support/cc_cache.rs"]
+mod cc_cache;
+#[path = "support/minilib.rs"]
+mod minilib;
+#[path = "support/toolchain.rs"]
+mod toolchain;
+
+use cverif::image::Image;
+use cverif::verify::{FuncReport, Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const GCC: &str = "arm-none-eabi-gcc";
+const GCC_M4: &[&str] = &["-mthumb", "-mcpu=cortex-m4"];
+const CLANG_M3: &[&str] = &["--target=armv7m-none-eabi", "-mcpu=cortex-m3", "-mthumb"];
+
+/// The functions of `lead.c` whose code in `lead.S` returns the length without a call.
+const FOLDED: &[&str] = &["tag", "one", "three", "cut", "copied", "bytes", "constant"];
+/// Those whose code calls `strlen`: the stores before the call do not give the length.
+const CALLING: &[&str] = &["maybe", "cond", "open", "off1", "off2", "offm"];
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/strlen")
+        .join(name)
+}
+
+/// The small C library of the library tests, whose `strlen` counts the terminator with
+/// `-DMUTANT=2`.
+fn mini() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/lib/mini.c")
+}
+
+/// A directory of its own for one test, removed when the test ends: the tests of this file
+/// run in parallel, and two that shared one would remove each other's files.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(test: &str) -> Scratch {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("strlen_offset")
+            .join(format!("{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether the GNU ARM tools every object here is built or linked with are installed; says
+/// why when not.
+fn have_gnu() -> bool {
+    match toolchain::arm_link_missing() {
+        Some(why) => {
+            eprintln!("skipping: {why}");
+            false
+        }
+        None => toolchain::available(GCC, GCC_M4, "the strlen tests"),
+    }
+}
+
+/// The object `cc` makes of `src` with `flags`, as `name` in the test's directory; None,
+/// after a `skipping` line, where the compiler cannot build for the target.  (A C file is
+/// compiled with its options recorded in the object unless `flags` say `-g0`: see
+/// `support/cc_cache.rs`.)
+fn compile(dir: &Scratch, name: &str, cc: &str, target: &[&str], flags: &[&str], src: &Path) -> Option<PathBuf> {
+    let obj = dir.file(name);
+    toolchain::compile_or_skip(
+        Command::new(cc)
+            .args(target)
+            .args(["-w", "-c"])
+            .args(flags)
+            .arg(src)
+            .arg("-o")
+            .arg(&obj),
+        "the strlen tests",
+    )?;
+    Some(obj)
+}
+
+/// `lead.S` assembled with `defs`.
+fn fixture(dir: &Scratch, name: &str, defs: &[&str]) -> PathBuf {
+    compile(dir, name, GCC, GCC_M4, defs, &corpus("lead.S")).expect("assemble the fixture")
+}
+
+fn load(obj: &Path) -> Image {
+    Image::from_elf(&std::fs::read(obj).unwrap()).expect("load ELF")
+}
+
+/// The object `obj`, built for `target` by `cc`, linked with the library routines it calls
+/// (see `support/minilib.rs`).
+fn linked(dir: &Scratch, cc: &str, target: &[&str], obj: &Path) -> Image {
+    let with = dir.file(&format!("{}.linked.o", obj.file_name().unwrap().to_string_lossy()));
+    minilib::link(cc, target, obj, &with).unwrap();
+    load(&with)
+}
+
+/// The object `obj` linked with the small library of `mini()` built with `flags`: a `strlen`
+/// the image has the code of, right or wrong.  The library is built freestanding (its
+/// loops would else be made calls of the routines themselves); with `-g0` among `flags` the
+/// image does not record it, and is a hosted program's unless cverif is told otherwise.
+fn with_mini(dir: &Scratch, obj: &Path, flags: &[&str]) -> Image {
+    let tag = flags.concat();
+    let lib = compile(
+        dir,
+        &format!("mini{tag}.o"),
+        GCC,
+        GCC_M4,
+        &[&["-Os", "-ffreestanding", "-fno-tree-loop-distribute-patterns"], flags].concat(),
+        &mini(),
+    )
+    .expect("compile the small library");
+    let with = dir.file(&format!("{}.mini{tag}.o", obj.file_name().unwrap().to_string_lossy()));
+    let out = Command::new("arm-none-eabi-ld")
+        .arg("-r")
+        .arg("-o")
+        .arg(&with)
+        .arg(obj)
+        .arg(&lib)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    load(&with)
+}
+
+/// What cverif is told of the build besides the image.
+#[derive(Default)]
+struct Given<'a> {
+    /// Macros of the sources (`-D`).
+    defines: &'a [(&'a str, &'a str)],
+    /// `-ffreestanding` (`Some(false)`) or `-fhosted`.
+    hosted: Option<bool>,
+}
+
+fn check(image: &Image, srcs: &[PathBuf], given: &Given) -> Report {
+    let mut copts = cverif::c::Options::for_image(image);
+    copts
+        .defines
+        .extend(given.defines.iter().map(|(n, v)| (n.to_string(), v.to_string())));
+    copts.hosted = given.hosted;
+    let prog = cverif::c::parse_files(srcs, &copts).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    // (The work budget decides, not the clock.)
+    opts.time_limit = std::time::Duration::from_secs(3600);
+    opts.jobs = 2;
+    verify(&prog, image, &opts)
+}
+
+/// `check` of `lead.c` alone, as built.
+fn check_lead(image: &Image) -> Report {
+    check(image, &[corpus("lead.c")], &Given::default())
+}
+
+fn describe(r: &Report) -> String {
+    (r.funcs.iter())
+        .map(|f| {
+            format!(
+                "  {} {}: {} modulo {:?}\n",
+                f.status.label(),
+                f.name,
+                f.status.detail(),
+                f.modulo
+            )
+        })
+        .collect()
+}
+
+fn func<'a>(r: &'a Report, name: &str) -> &'a FuncReport {
+    (r.funcs.iter())
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{name} has no result:\n{}", describe(r)))
+}
+
+fn proved(r: &Report, names: &[&str], what: &str) {
+    for name in names {
+        assert_eq!(func(r, name).status, Status::Proved, "{what}: {name}\n{}", describe(r));
+    }
+}
+
+fn mismatch(r: &Report, names: &[&str], what: &str) {
+    for name in names {
+        assert!(
+            matches!(func(r, name).status, Status::Mismatch(_)),
+            "{what}: {name}\n{}",
+            describe(r)
+        );
+    }
+}
+
+fn not_proved(r: &Report, names: &[&str], what: &str) {
+    for name in names {
+        assert!(
+            !matches!(func(r, name).status, Status::Proved | Status::Bounded(_)),
+            "{what}: {name}\n{}",
+            describe(r)
+        );
+    }
+}
+
+/// The compilers' code for the functions that take the length of what they stored, with
+/// the routines they call: proved at each level, whatever the compiler computed itself.
+#[test]
+fn compiled_lengths_are_proved() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("compiled");
+    for (cc, target) in [(GCC, GCC_M4), ("clang", CLANG_M3)] {
+        for opt in ["-O2", "-O3", "-Os"] {
+            for file in ["lead.c", "fmt.c"] {
+                let src = corpus(file);
+                let name = format!("{cc}{opt}-{file}.o");
+                let Some(obj) = compile(&dir, &name, cc, target, &["-std=gnu11", opt], &src) else {
+                    continue;
+                };
+                let r = check(&linked(&dir, cc, target, &obj), &[src], &Given::default());
+                assert!(!r.funcs.is_empty());
+                for f in &r.funcs {
+                    assert_eq!(
+                        f.status,
+                        Status::Proved,
+                        "{cc} {opt} {file}: {}\n{}",
+                        f.name,
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The code that returns the length without a call is the source's: every function of the
+/// fixture is proved, those that compute the length themselves resting on no routine, the
+/// others on the `strlen` of the image, proved to be one.
+#[test]
+fn folded_length_is_the_sources() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("folded");
+    let obj = fixture(&dir, "lead.o", &[]);
+    let r = check_lead(&linked(&dir, GCC, GCC_M4, &obj));
+    for f in &r.funcs {
+        assert_eq!(f.status, Status::Proved, "{}\n{}", f.name, describe(&r));
+    }
+    for name in FOLDED.iter().chain(&["below"]) {
+        let on: Vec<&str> = func(&r, name).modulo.iter().map(|m| m.0.as_str()).collect();
+        assert!(!on.contains(&"strlen"), "{name}\n{}", describe(&r));
+    }
+    for name in CALLING {
+        let f = func(&r, name);
+        assert!(
+            f.modulo.iter().any(|m| m.0 == "strlen" && m.1 == "PROVED"),
+            "{name}\n{}",
+            describe(&r)
+        );
+        assert!(f.unconditional, "{name}\n{}", describe(&r));
+    }
+    assert!(func(&r, "strlen").library.is_some(), "{}", describe(&r));
+}
+
+/// A length one too many or one too few is a difference, for constant bytes, bytes known
+/// by their ranges, a copied string and a constant array alike.  So is a length returned
+/// without a call where the bytes do not give it: the second byte may be null (`maybe`), is
+/// stored on one path only (`cond`), or no terminator is stored (`open`).
+#[test]
+fn length_one_off_is_rejected() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("one_off");
+    for bad in ["1", "2"] {
+        let obj = fixture(&dir, &format!("bad{bad}.o"), &[&format!("-DBAD={bad}")]);
+        for link in [true, false] {
+            let image = if link {
+                linked(&dir, GCC, GCC_M4, &obj)
+            } else {
+                load(&obj)
+            };
+            let what = format!("BAD={bad} linked={link}");
+            let r = check_lead(&image);
+            mismatch(&r, FOLDED, &what);
+            mismatch(&r, &["maybe", "cond", "open"], &what);
+            if bad == "1" {
+                mismatch(&r, &["below"], &what);
+            }
+            // (The functions the variant leaves alone.)
+            proved(&r, &["off1", "off2", "offm"], &what);
+        }
+    }
+}
+
+/// The folded code is not the code of a source that gives another length: one that
+/// compares the length with 3 where two bytes are known, and one that moves the terminator
+/// back to the third byte and not the second.
+#[test]
+fn source_of_another_length_is_rejected() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("source");
+    let obj = fixture(&dir, "lead.o", &[]);
+    let image = linked(&dir, GCC, GCC_M4, &obj);
+    for (src, wrong) in [("1", "below"), ("2", "cut")] {
+        let defines = [("SRC", src)];
+        let given = Given {
+            defines: &defines,
+            ..Given::default()
+        };
+        let r = check(&image, &[corpus("lead.c")], &given);
+        let what = format!("SRC={src}");
+        mismatch(&r, &[wrong], &what);
+        let rest: Vec<&str> = (FOLDED.iter().chain(CALLING).chain(&["below"]))
+            .copied()
+            .filter(|n| *n != wrong)
+            .collect();
+        proved(&r, &rest, &what);
+    }
+}
+
+/// Code that takes the length after the bytes stored (written by hand, see the head of this
+/// file) and adds one too many or one too few, or starts one byte further than the bytes
+/// stored, is never proved; nor is `strlen(out + 2) + 2` where the second byte may be null.
+#[test]
+fn length_after_the_stored_bytes() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("after");
+    for off in ["1", "2", "3", "4"] {
+        let obj = fixture(&dir, &format!("off{off}.o"), &[&format!("-DOFF={off}")]);
+        for link in [true, false] {
+            let image = if link {
+                linked(&dir, GCC, GCC_M4, &obj)
+            } else {
+                load(&obj)
+            };
+            let what = format!("OFF={off} linked={link}");
+            let r = check_lead(&image);
+            if off == "1" {
+                // (`off1` and `off2` compute the source's value here; they are not proved
+                // either today, which is not what is wanted of them: `docs/limits.md`.)
+                not_proved(&r, &["offm"], &what);
+            } else {
+                not_proved(&r, &["off1", "off2", "offm"], &what);
+            }
+        }
+    }
+}
+
+/// A `strlen` in the image whose code is not one (it counts the terminator) lends its
+/// callers nothing: it is a difference from what its name promises, and no function that
+/// calls it is proved.  The functions that compute the length themselves do not call it.
+#[test]
+fn wrong_routine_lends_no_meaning() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("routine");
+    let obj = fixture(&dir, "lead.o", &[]);
+    let r = check_lead(&with_mini(&dir, &obj, &["-g0", "-DMUTANT=2"]));
+    let routine = func(&r, "strlen");
+    assert!(routine.library.is_some(), "{}", describe(&r));
+    assert!(matches!(routine.status, Status::Mismatch(_)), "{}", describe(&r));
+    not_proved(&r, CALLING, "wrong routine");
+    for name in CALLING {
+        let f = func(&r, name);
+        assert!(
+            matches!(&f.status, Status::Inconclusive(m) if m.contains("strlen")),
+            "{name}\n{}",
+            describe(&r)
+        );
+        assert!(!f.unconditional, "{name}\n{}", describe(&r));
+    }
+    assert!(r.has_mismatch(), "{}", describe(&r));
+    // The same with the routine that is one.
+    let r = check_lead(&with_mini(&dir, &obj, &["-g0"]));
+    assert_eq!(func(&r, "strlen").status, Status::Proved, "{}", describe(&r));
+    proved(&r, CALLING, "right routine");
+    proved(&r, FOLDED, "right routine");
+}
+
+/// In a freestanding program `strlen` is a function like another: the code that returns a
+/// length without calling it is not proved (the call's result is whatever that function
+/// returns), and the code that calls it is, the call being the source's.
+#[test]
+fn freestanding_gives_no_length() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("freestanding");
+    let obj = fixture(&dir, "lead.o", &[]);
+    let image = linked(&dir, GCC, GCC_M4, &obj);
+    let given = Given {
+        hosted: Some(false),
+        ..Given::default()
+    };
+    let r = check(&image, &[corpus("lead.c")], &given);
+    not_proved(&r, FOLDED, "freestanding");
+    not_proved(&r, &["below"], "freestanding");
+    proved(&r, CALLING, "freestanding");
+    // The same where the image says so itself: the one unit that records its options (the
+    // library linked in) was built with `-ffreestanding`.
+    let r = check_lead(&with_mini(&dir, &obj, &[]));
+    not_proved(&r, FOLDED, "recorded freestanding");
+    not_proved(&r, &["below"], "recorded freestanding");
+    proved(&r, CALLING, "recorded freestanding");
+    // And a wrong length is no more proved there than the right one.
+    let obj = fixture(&dir, "bad1.o", &["-DBAD=1"]);
+    let r = check(&linked(&dir, GCC, GCC_M4, &obj), &[corpus("lead.c")], &given);
+    not_proved(&r, FOLDED, "freestanding BAD=1");
+    not_proved(&r, &["maybe", "cond", "open", "below"], "freestanding BAD=1");
+}
+
+/// Where the program defines `strlen` itself, its definition decides.  A hosted program's is
+/// the library's function (C11 7.1.3: the name is reserved): the lengths are proved where it
+/// is one, and nothing that rests on the library's meaning is where it is not.  A
+/// freestanding program's is its own: the code that returns 2 where the program's function
+/// returns 3 is a difference.
+#[test]
+fn program_strlen_decides() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("program");
+    let obj = fixture(&dir, "lead.o", &[]);
+    let srcs = [corpus("lead.c"), mini()];
+    let users: Vec<&str> = FOLDED.iter().chain(CALLING).copied().collect();
+
+    // Hosted, a `strlen` that is one: everything is proved.
+    let right = with_mini(&dir, &obj, &["-g0"]);
+    let r = check(&right, &srcs, &Given::default());
+    proved(&r, &users, "hosted, right");
+    proved(&r, &["below", "strlen"], "hosted, right");
+
+    // Hosted, a `strlen` that counts the terminator, in the source and in the binary: the
+    // function is compiled as written, and no caller is proved on the library's meaning.
+    let wrong = with_mini(&dir, &obj, &["-g0", "-DMUTANT=2"]);
+    let mutant = [("MUTANT", "2")];
+    let given = Given {
+        defines: &mutant,
+        ..Given::default()
+    };
+    let r = check(&wrong, &srcs, &given);
+    proved(&r, &["strlen"], "hosted, wrong");
+    not_proved(&r, &users, "hosted, wrong");
+    not_proved(&r, &["below"], "hosted, wrong");
+
+    // Freestanding, the same wrong `strlen`: the source's calls are of that function, and
+    // the code that returns the library's length differs from it.
+    let given = Given {
+        defines: &mutant,
+        hosted: Some(false),
+    };
+    let r = check(&wrong, &srcs, &given);
+    mismatch(
+        &r,
+        &["tag", "one", "three", "cut", "bytes", "constant"],
+        "freestanding, wrong",
+    );
+    not_proved(&r, &["copied"], "freestanding, wrong");
+    proved(&r, CALLING, "freestanding, wrong");
+
+    // Freestanding, a `strlen` that is one: no difference (the source's function is
+    // followed where the binary makes no call).
+    let given = Given {
+        hosted: Some(false),
+        ..Given::default()
+    };
+    let r = check(&right, &srcs, &given);
+    assert!(!r.has_mismatch(), "freestanding, right\n{}", describe(&r));
+    proved(&r, &["one", "three", "cut", "constant"], "freestanding, right");
+    proved(&r, CALLING, "freestanding, right");
+}
+
+/// An object file that is not linked: the code that computes the length itself is proved
+/// (it calls nothing whose code is missing), and nothing in it is a difference.
+#[test]
+fn unlinked_object() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("unlinked");
+    let obj = fixture(&dir, "lead.o", &[]);
+    let r = check_lead(&load(&obj));
+    assert!(!r.has_mismatch(), "{}", describe(&r));
+    proved(
+        &r,
+        &["one", "three", "below", "cut", "copied", "bytes", "constant"],
+        "unlinked",
+    );
+    proved(&r, CALLING, "unlinked");
+}
