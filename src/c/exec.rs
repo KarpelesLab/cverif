@@ -12929,7 +12929,9 @@ impl<'a> CExec<'a> {
     ///   zero exactly when `s[0]` is null, and less than the size of the array `s` designates
     ///   (accessing beyond the end of an array is undefined, 7.24.1p1; only for a whole
     ///   variable or a member followed by another, not a trailing member that may be used as
-    ///   a flexible one).
+    ///   a flexible one).  And greater than `i` exactly when the first `i + 1` characters are
+    ///   not null, for the characters that follow ones the path shows not to be
+    ///   (`strlen_lead`).
     /// * `strnlen(s, n)` is `strlen(s)` but at most `n` (POSIX), so at most `n`, and zero
     ///   exactly when `n` is zero or `s[0]` is null.
     /// * `memcmp(a, b, n)` is zero exactly when the first `n` bytes are equal (7.24.4.1), and
@@ -12962,12 +12964,14 @@ impl<'a> CExec<'a> {
                 let z = ctx.tm.konst(8, 0);
                 let first = ctx.tm.eq(b, z);
                 let mut f = ctx.tm.eq(is_zero, first);
-                if let Some(n) = args.first().and_then(|a| self.array_extent(a)).filter(|&n| n > 0) {
+                let extent = args.first().and_then(|a| self.array_extent(a)).filter(|&n| n > 0);
+                if let Some(n) = extent {
                     let most = ctx.tm.konst(32, n as u64 - 1);
                     let le = ctx.tm.ule(r, most);
                     f = ctx.tm.and(f, le);
                 }
-                Some(f)
+                let lead = self.strlen_lead(ctx, vals[0], b, r, extent);
+                Some(ctx.tm.and(f, lead))
             }
             ("strnlen", 2) => {
                 let le = ctx.tm.ule(r, vals[1]);
@@ -13009,6 +13013,71 @@ impl<'a> CExec<'a> {
             Some(f) => ctx.assume(f),
             None => Ok(()),
         }
+    }
+
+    /// What the definition of `strlen` says of the result `r` of `strlen(s)` for the bytes
+    /// after the first (`first`, the byte at `s`): the result is the number of characters
+    /// that precede the terminating null character (C11 7.24.6.3), so for every `i` it is
+    /// greater than `i` exactly when the bytes `s[0]` to `s[i]` are all non-zero.  `pure_facts`
+    /// says so for `i == 0`; this says it for the bytes that follow, as far as the path
+    /// shows each byte before them to be non-zero (#238).
+    ///
+    /// The compiler of a hosted program computes the call from the stores before it: GCC
+    /// returns 2 for `p[0] = 'f'; p[1] = '0' + v % 10; p[2] = 0; return strlen(p);` and makes
+    /// no call, and `strlen(p) < 2` after two non-zero stores is 0 without one.  The binary
+    /// that makes no call must then compute what the source does for every value these
+    /// facts allow, as for the first byte (see `verify::skip_pure`).
+    ///
+    /// Sound: each fact is the definition for one `i`, true of what the call returns whatever
+    /// the bytes are.  Whether the path shows a byte to be non-zero only decides how far the
+    /// facts go, never what they say: a byte the path never stored (a load of memory as it
+    /// was) is not asked about, and the fact for it ends them, as the one for the first byte
+    /// does for a string nothing is known of.  A byte is read only where the bytes before it
+    /// are shown not to be null, so the function reads it as well; only bytes of the array
+    /// `s` designates where that is known (`extent`, see `array_extent`: the string ends in
+    /// it), at most `MAX_MEM_INLINE` of them, and at most `STRLEN_ASKED` are asked about.
+    fn strlen_lead(&mut self, ctx: &mut Ctx, s: T, first: T, r: T, extent: Option<u32>) -> T {
+        /// Most bytes whose being non-zero is asked of the solver for one call.
+        const STRLEN_ASKED: u32 = 32;
+        let most = extent.map_or(MAX_MEM_INLINE, |n| u64::from(n).min(MAX_MEM_INLINE));
+        let mut fact = ctx.tm.tru();
+        let mut byte = first;
+        // The bytes `s[0]` to `s[i]` are all non-zero.
+        let mut all = ctx.tm.nonzero(first);
+        // The last `i` for which that is plainly so: one fact says it for those before.
+        let mut plain = None;
+        let mut asked = 0;
+        for i in 0..most {
+            if i > 0 {
+                let nz = ctx.tm.nonzero(byte);
+                all = ctx.tm.and(all, nz);
+                if ctx.tm.is_true(all) {
+                    plain = Some(i);
+                } else {
+                    let ki = ctx.tm.konst(32, i);
+                    let longer = ctx.tm.ult(ki, r);
+                    let e = ctx.tm.eq(longer, all);
+                    fact = ctx.tm.and(fact, e);
+                }
+            }
+            let known = ctx.tm.is_true(all) || {
+                let stored = !matches!(ctx.tm.node(byte), crate::term::Node::Load(..));
+                let ask = stored && !ctx.tm.is_false(all) && asked < STRLEN_ASKED;
+                asked += u32::from(ask);
+                ask && ctx.implied_briefly(all)
+            };
+            if !known || i + 1 == most {
+                break;
+            }
+            let a = ctx.tm.add_const(s, i + 1);
+            byte = self.read(ctx, a, 1);
+        }
+        if let Some(i) = plain {
+            let ki = ctx.tm.konst(32, i);
+            let longer = ctx.tm.ult(ki, r);
+            fact = ctx.tm.and(fact, longer);
+        }
+        fact
     }
 
     /// The value of the call of the C library's `strchr(s, c)`, `strrchr(s, c)` or `memchr(s,
