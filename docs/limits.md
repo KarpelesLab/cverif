@@ -409,6 +409,20 @@ types, calling conventions, overflow assumptions and source constructs.
   integer square root unrolled sixteen times has 2^16 paths), and loops
   unrolled several times per machine iteration with the branches turned into
   conditional moves, are explored to a bound.
+- A loop unrolled with its remainder run first (gcc `-funroll-loops`; clang
+  where the count is known before the loop) that comes after another loop
+  which needs a cut point of its own, as the second of two fills one after the
+  other does, stays `BOUNDED`. Which round of the source the binary's first
+  arrival at the unrolled loop goes with depends on the count; it is found by
+  value in the base case only, and by the variable of the first cut point:
+  not on the way from the first loop's cut point to the second loop, nor
+  where the first loop ends within its remainder. Such loops on branches of
+  their own (an `if` or a `switch`) are proved where they all walk the same
+  variable of the source and the binary keeps it in the same register for
+  each: three fills chosen by a `switch`, one of which walks a pointer of its
+  own, stay `BOUNDED` as gcc builds them. Loops whose remainder comes after
+  them (clang's unrolling with a test after each copy) are proved in each of
+  these shapes.
 - Products whose operands the path pins to a value only through a pair of
   comparisons (a clamp at its exact boundary, where source and binary choose
   different but equal values) can exceed the work budget: proving two
