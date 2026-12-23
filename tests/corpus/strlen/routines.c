@@ -5,12 +5,42 @@ typedef unsigned int size_t;
 #define WRONG 0
 #endif
 
-/* WRONG: the terminator is counted where there is one below the bound. */
+/* WRONG=1: the terminator is counted where there is one below the bound. */
 size_t strnlen(const char *s, size_t n) {
   size_t i = 0;
   while (i < n && s[i]) i++;
-#if WRONG
+#if WRONG == 1
   if (i < n) i++;
 #endif
   return i;
+}
+
+size_t strlen(const char *s) {
+  size_t i = 0;
+  while (s[i]) i++;
+  return i;
+}
+
+/* WRONG=2: the terminator is not copied. */
+char *strcpy(char *d, const char *s) {
+  size_t i = 0;
+  for (; s[i]; i++) d[i] = s[i];
+#if WRONG != 2
+  d[i] = 0;
+#endif
+  return d;
+}
+
+char *strcat(char *d, const char *s) {
+  size_t n = 0;
+  while (d[n]) n++;
+  size_t i = 0;
+  for (; s[i]; i++) d[n + i] = s[i];
+  d[n + i] = 0;
+  return d;
+}
+
+void *memcpy(void *d, const void *s, size_t n) {
+  for (size_t i = 0; i < n; i++) ((char *)d)[i] = ((const char *)s)[i];
+  return d;
 }

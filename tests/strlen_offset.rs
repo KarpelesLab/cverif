@@ -18,7 +18,9 @@
 //! `nlen.S`.  A string built in a local array of which the rest is never stored, and handed
 //! to a callee after its length is taken: `local.c` and `local.S`.  The length taken again
 //! after the function appended to the string, which GCC makes the first length plus what was
-//! appended (`CExec::strlen_grown`): `grown.c` and `grown.S`.
+//! appended (`CExec::strlen_grown`): `grown.c` and `grown.S`.  And `strcat` to a string the
+//! function stored, which GCC makes `strcpy` to the end of that string
+//! (`verify::appended_at`): `cat.c` and `cat.S`.
 //!
 //! Needs `arm-none-eabi-gcc` (and uses clang when it can target ARMv7-M); skipped without.
 
@@ -1038,4 +1040,175 @@ fn appended_length_is_the_librarys() {
     let bad = assembled(&dir, "bad1.o", "grown.S", &["-DBAD=1"]);
     let r = check_grown(&linked(&dir, GCC, GCC_M4, &bad), &freestanding);
     not_proved(&r, G_FOLDED, "freestanding BAD=1");
+}
+
+// ----- `strcat` to a string the function stored, made `strcpy` to its end ------------------
+
+/// The functions of `cat.c` whose code in `cat.S` calls `strcpy` with the end of the string
+/// they stored for a destination, where the source calls `strcat`.
+const C_COPIED: &[&str] = &[
+    "c_plain", "c_stores", "c_digit", "c_empty", "c_beyond", "c_local", "c_glob", "c_twice", "c_len", "c_long",
+];
+/// Those whose code calls `strcat` as the source does.
+const C_CALLING: &[&str] = &[
+    "c_ret",
+    "c_unknown",
+    "c_maybe",
+    "c_kept",
+    "c_alias",
+    "c_call",
+    "c_way",
+    "c_other",
+];
+
+fn check_cat(image: &Image, given: &Given) -> Report {
+    check(image, &[corpus("cat.c")], given)
+}
+
+/// `strcpy(p, "ab"); strcat(p, s);` compiled as the stores of the two characters and
+/// `strcpy(p + 2, s)`: the source knows where the string `strcat` appends to ends (after
+/// constants, or a digit that cannot be null), so the call writes what `strcpy` to that end
+/// writes, and the terminator that call overwrites need not have been stored.  The
+/// compilers' code and the fixture's are proved, each on the image's
+/// `strcpy` where the code calls it; so is code that copies the literal with a call of
+/// `strcpy` and then calls `strcat`, and code that calls `strcpy` and returns the
+/// destination where the source returns what `strcat` returns.
+#[test]
+fn strcat_to_a_known_end_is_proved() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("cat");
+    let src = corpus("cat.c");
+    for (cc, target) in [(GCC, GCC_M4), ("clang", CLANG_M3)] {
+        for opt in ["-O1", "-O2", "-O3", "-Os"] {
+            let name = format!("{cc}{opt}.o");
+            let Some(obj) = compile(&dir, &name, cc, target, &["-std=gnu11", opt], &src) else {
+                continue;
+            };
+            let r = check_cat(&linked(&dir, cc, target, &obj), &Given::default());
+            assert!(!r.funcs.is_empty());
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{cc} {opt}: {}\n{}", f.name, describe(&r));
+            }
+        }
+    }
+    for defs in [&[][..], &["-DFOLD=1"]] {
+        let obj = assembled(&dir, &format!("cat{}.o", defs.concat()), "cat.S", defs);
+        let r = check_cat(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{defs:?}: {}\n{}", f.name, describe(&r));
+        }
+        for name in C_COPIED {
+            assert!(
+                rests(&r, name, "strcpy", "PROVED"),
+                "{defs:?}: {name}\n{}",
+                describe(&r)
+            );
+        }
+        // Not linked: the code that calls `strcpy` for the source's `strcat` is not proved
+        // (there is no code of `strcpy` to be the library's), without being a difference.
+        let r = check_cat(&load(&obj), &Given::default());
+        assert!(!r.has_mismatch(), "{defs:?} unlinked\n{}", describe(&r));
+        not_proved(&r, C_COPIED, "unlinked");
+        proved(&r, &["c_unknown", "c_maybe"], "unlinked");
+    }
+}
+
+/// What the callee is given is compared as for any call: a destination one byte beyond the
+/// end of the string, a character of the string that is another or is not stored, a byte
+/// stored beyond the terminator that is left out, and another string to copy are
+/// differences.  `strcpy` beyond the destination is not `strcat` where the source does not
+/// know the string there (nothing stored, a byte that may be null, the string stored
+/// through another pointer, a store through another pointer or a call since, the string
+/// stored on one way only), nor is its result the result of `strcat`.  And the code is not
+/// the code of a source that stores a longer string, appends to the string it stored, or
+/// stores a character that may be null where the code's cannot.
+#[test]
+fn strcat_to_a_known_end_is_compared() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("cat_bad");
+    let all: Vec<&str> = C_COPIED.iter().chain(C_CALLING).copied().collect();
+    for (bad, wrong) in [
+        ("1", C_COPIED),
+        (
+            "2",
+            &[
+                "c_plain", "c_stores", "c_digit", "c_beyond", "c_local", "c_glob", "c_twice", "c_len", "c_long",
+                "c_ret", "c_alias", "c_call", "c_other",
+            ][..],
+        ),
+        ("3", &["c_local", "c_twice"]),
+        ("4", &["c_unknown", "c_maybe", "c_alias", "c_call", "c_way", "c_other"]),
+        ("5", &["c_ret"]),
+    ] {
+        let obj = assembled(&dir, &format!("bad{bad}.o"), "cat.S", &[&format!("-DBAD={bad}")]);
+        let r = check_cat(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        let what = format!("BAD={bad}");
+        mismatch(&r, wrong, &what);
+        let right: Vec<&str> = all.iter().copied().filter(|n| !wrong.contains(n)).collect();
+        proved(&r, &right, &what);
+        // Not linked: a difference all the same, or at least no proof.
+        let r = check_cat(&load(&obj), &Given::default());
+        not_proved(&r, wrong, &format!("{what} unlinked"));
+    }
+    let obj = assembled(&dir, "cat.o", "cat.S", &[]);
+    let image = linked(&dir, GCC, GCC_M4, &obj);
+    for (variant, wrong) in [("1", "c_plain"), ("2", "c_other"), ("3", "c_digit")] {
+        let defines = [("SRC", variant)];
+        let given = Given {
+            defines: &defines,
+            ..Given::default()
+        };
+        let r = check_cat(&image, &given);
+        let what = format!("SRC={variant}");
+        mismatch(&r, &[wrong], &what);
+        let rest: Vec<&str> = all.iter().copied().filter(|n| *n != wrong).collect();
+        proved(&r, &rest, &what);
+    }
+}
+
+/// The routine the code calls for `strcat` is the library's `strcpy` only where its code is
+/// proved to be: with a routine of that name that leaves the terminator out, nothing that
+/// calls it is proved.  And in a freestanding program, where `strcat` is a function like
+/// another, code that calls `strcpy` for it is not proved.
+#[test]
+fn strcat_to_a_known_end_is_the_librarys() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("cat_library");
+    let obj = assembled(&dir, "cat.o", "cat.S", &[]);
+    let r = check_cat(
+        &with_routines(&dir, &obj, &corpus("routines.c"), &["-g0", "-DWRONG=2"]),
+        &Given::default(),
+    );
+    let routine = func(&r, "strcpy");
+    assert!(routine.library.is_some(), "{}", describe(&r));
+    assert!(matches!(routine.status, Status::Mismatch(_)), "{}", describe(&r));
+    unproved_on(&r, C_COPIED, "strcpy", "wrong routine");
+    unproved_on(&r, &["c_kept"], "strcpy", "wrong routine");
+    proved(&r, &["c_ret", "c_unknown", "c_maybe", "c_other"], "wrong routine");
+    let r = check_cat(
+        &with_routines(&dir, &obj, &corpus("routines.c"), &["-g0"]),
+        &Given::default(),
+    );
+    proved(&r, C_COPIED, "right routine");
+    proved(&r, C_CALLING, "right routine");
+    proved(&r, &["strcpy", "strcat"], "right routine");
+
+    let freestanding = Given {
+        hosted: Some(false),
+        ..Given::default()
+    };
+    let r = check_cat(&linked(&dir, GCC, GCC_M4, &obj), &freestanding);
+    not_proved(&r, C_COPIED, "freestanding");
+    // (Nor is `c_kept`, which passes `strcat` what `strcpy` returned.)
+    not_proved(&r, &["c_kept"], "freestanding");
+    proved(&r, &["c_unknown", "c_maybe"], "freestanding");
+    let bad = assembled(&dir, "bad1.o", "cat.S", &["-DBAD=1"]);
+    let r = check_cat(&linked(&dir, GCC, GCC_M4, &bad), &freestanding);
+    not_proved(&r, C_COPIED, "freestanding BAD=1");
 }

@@ -2109,6 +2109,9 @@ strlen_offset	local_array_length_is_the_librarys	0.4
 strlen_offset	local_array_lengths_are_proved	3.0
 strlen_offset	program_strlen_decides	0.5
 strlen_offset	source_of_another_length_is_rejected	0.3
+strlen_offset	strcat_to_a_known_end_is_compared	1.2
+strlen_offset	strcat_to_a_known_end_is_proved	3.0
+strlen_offset	strcat_to_a_known_end_is_the_librarys	0.8
 strlen_offset	unlinked_object	0.2
 strlen_offset	wrong_routine_lends_no_meaning	0.3
 sweep	correct_builds_are_never_a_difference	173.9
