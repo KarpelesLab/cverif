@@ -435,6 +435,10 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
                 let list: Vec<String> = ct.checked_for.iter().map(|c| json_str(c)).collect();
                 let _ = write!(o, ",\"checked_for\":[{}]", list.join(","));
             }
+            if !ct.not_reached.is_empty() {
+                let list: Vec<String> = ct.not_reached.iter().map(|c| json_str(c)).collect();
+                let _ = write!(o, ",\"callees_not_checked\":[{}]", list.join(","));
+            }
             if !ct.fatal.is_empty() {
                 let list: Vec<String> = ct.fatal.iter().map(|c| json_str(c)).collect();
                 let _ = write!(o, ",\"unless_ends_in\":[{}]", list.join(","));

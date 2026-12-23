@@ -1538,6 +1538,16 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
             claim("violation"),
             claim("inconclusive") + claim("unsupported")
         );
+        // (A check that did not run gave no callee anything: those are not checked for
+        // what it gives them, and their own lines cannot say so.)
+        let callers = (r.funcs.iter())
+            .filter(|f| f.constant_time.as_ref().is_some_and(|o| !o.not_reached.is_empty()))
+            .count();
+        if callers > 0 {
+            println!(
+                "                 {callers} of the not checked call functions that are not checked for the secrets they may give them (named in their results)"
+            );
+        }
     }
     let hazards = r.funcs.iter().filter(|f| !f.hazards.is_empty()).count();
     if hazards > 0 {

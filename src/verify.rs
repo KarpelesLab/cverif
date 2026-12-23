@@ -20252,6 +20252,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         .collect();
     check_data(prog, image, &env, &uncertain, &mut report);
     let uncertain_data = readings(&env, image, opts, preset, &known, &mut outs, &fids, &mut report);
+    ct_hooks::ct_callees_not_reached(prog, &env, &mut outs, &fids);
     for o in outs {
         cov.extend(o.cov);
         bytes.extend(o.bytes);

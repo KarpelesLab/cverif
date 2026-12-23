@@ -1370,6 +1370,7 @@ pub(super) fn ct_unchecked(note: &str) -> Outcome {
         perturbed: false,
         cut_short: None,
         confirmed: None,
+        not_reached: Vec::new(),
     }
 }
 
@@ -1494,6 +1495,7 @@ pub(super) fn ct_verdict(job: &Job, out: &mut FuncOutcome, by_induction: bool) {
         perturbed: c.predicated && !matches!(out.report.status, Status::Proved | Status::Bounded(_)),
         cut_short: None,
         confirmed: None,
+        not_reached: Vec::new(),
     };
     let status = &mut out.report.status;
     if std::env::var_os("CVERIF_DEBUG").is_some() {
@@ -1816,6 +1818,71 @@ fn leaf_claim(leaf: &FuncReport, original: &FuncReport, c: &Outcome, report: &Re
 
 /// How the note of a check that did not run starts, whatever kept it from running.
 const CT_NOT_CHECKED: &str = "constant time not checked";
+
+/// A function whose constant-time check did not run gave no callee anything: the functions
+/// it calls were not checked for the secrets it gives them.  Nothing on their lines says
+/// so: they are `PROVED`, or constant time for the callers whose checks did run, and the
+/// findings a complete run has in them are missing without a word (issue #237: a marked
+/// function cut short before any path, and with it the four callees whose violations were
+/// known).  So the function's own result names them (`ct::Outcome::not_reached`, and its
+/// note): the functions with code in the image that it calls, through those that have none
+/// of their own, but for those an earlier check of it did give secrets to, whose results
+/// say so (`checked_for`).  (From the calls of the source: what the function gives them,
+/// if anything, only its check could tell.)
+pub(super) fn ct_callees_not_reached(prog: &Program, env: &CEnv, outs: &mut [FuncOutcome], fids: &[u32]) {
+    fn base(n: &str) -> &str {
+        n.split_once(" @ 0x").map_or(n, |s| s.0)
+    }
+    let has_code = |g: u32| env.func_addr[g as usize].is_some() || env.copies.values().any(|&c| c == g);
+    for i in 0..outs.len() {
+        let r = &outs[i].report;
+        let unchecked = |c: &Outcome| c.claim == "inconclusive" && c.note.starts_with(CT_NOT_CHECKED);
+        if !r.constant_time.as_ref().is_some_and(unchecked) {
+            continue;
+        }
+        let me = base(&r.name);
+        let (mut seen, mut stack) = (HashSet::from([fids[i]]), vec![fids[i]]);
+        let mut called = BTreeSet::new();
+        while let Some(f) = stack.pop() {
+            for g in super::direct_callees(prog, f) {
+                if !seen.insert(g) {
+                    continue;
+                }
+                if has_code(g) {
+                    called.insert(prog.funcs[g as usize].name.to_string());
+                } else if prog.funcs[g as usize].body.is_some() {
+                    stack.push(g);
+                }
+            }
+        }
+        for o in outs.iter() {
+            if (o.report.constant_time.as_ref()).is_some_and(|c| c.checked_for.iter().any(|n| n == me)) {
+                called.remove(base(&o.report.name));
+            }
+        }
+        if called.is_empty() {
+            continue;
+        }
+        const LISTED: usize = 8;
+        let mut list: Vec<&str> = called.iter().take(LISTED).map(String::as_str).collect();
+        let more = called.len().saturating_sub(LISTED);
+        let more = (more > 0).then(|| format!("{more} more"));
+        list.extend(more.as_deref());
+        let said = format!(
+            "; not checked either, for the secrets it may give them: {}",
+            list.join(", ")
+        );
+        let r = &mut outs[i].report;
+        if let Status::Inconclusive(why) = &mut r.status
+            && why.starts_with(CT_NOT_CHECKED)
+        {
+            why.push_str(&said);
+        }
+        let c = r.constant_time.as_mut().expect("checked above");
+        c.note.push_str(&said);
+        c.not_reached = called.into_iter().collect();
+    }
+}
 
 /// A constant-time claim that rests on callees given secrets: a callee that is not constant
 /// time makes the caller a violation; one that is only bounded or not established makes the
