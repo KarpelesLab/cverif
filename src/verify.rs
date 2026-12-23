@@ -18816,7 +18816,7 @@ fn library_outcomes(
         let opts = opts.for_function(Instant::now());
         let opts = opts.as_ref();
         if let Some(defs) = code.under.get(&fid) {
-            return library_under(prog, image, fid, defs, aliasing, opts, kept.as_ref());
+            return library_under(prog, image, fid, defs, aliasing, opts, (store.as_ref(), kept.as_ref()));
         }
         let outcome = match store.as_ref().and_then(|c| c.get(fid, aliasing)) {
             Some(kept) => kept,
@@ -18855,9 +18855,13 @@ fn library_outcomes(
 /// the name (`library_contract_as`), then its code at every address against the name's
 /// contract (`library_qualified`).  What is tried is the definition's bytes and source, and
 /// the built-in's name only says against what: a `my_copy` that leaves the last byte out is
-/// not proved to be `memcpy` because a symbol calls it that.  (Not kept in the cache's
-/// store of contracts, whose key has nothing of the image: which definitions these are is
-/// read from its symbol table.)
+/// not proved to be `memcpy` because a symbol calls it that.
+///
+/// Which definitions these are is read from the image's symbol table, every time.  What
+/// each of them is against the reference routines of the name is a fact of the source
+/// alone, as it is under its own name, and is kept in the cache's store of contracts
+/// likewise (`contracts`, under the definition and the name: `cache::Contracts::get_under`),
+/// unless the clock cut it short.
 fn library_under(
     prog: &Program,
     image: &Image,
@@ -18865,13 +18869,24 @@ fn library_under(
     defs: &[(u32, Vec<u32>)],
     aliasing: crate::c::exec::Aliasing,
     opts: &Options,
-    store: Option<&crate::cache::Qualified>,
+    (contracts, store): (Option<&crate::cache::Contracts>, Option<&crate::cache::Qualified>),
 ) -> (bool, Vec<String>) {
     let name = &*prog.funcs[builtin as usize].name;
     let mut differs = Vec::new();
     let mut proved = !defs.is_empty();
     for (def, at) in defs {
-        let ((ok, how), _) = library_contract_as(prog, *def, name, aliasing, opts);
+        let (ok, how) = match contracts.and_then(|c| c.get_under(*def, Some(name), aliasing)) {
+            Some(kept) => kept,
+            None => {
+                let (outcome, clocked) = library_contract_as(prog, *def, name, aliasing, opts);
+                if let Some(c) = contracts
+                    && !clocked
+                {
+                    c.put_under(*def, Some(name), aliasing, &outcome);
+                }
+                outcome
+            }
+        };
         if !ok && !library_qualified(prog, image, builtin, at, opts, store) {
             proved = false;
             differs.extend(how);

@@ -766,16 +766,34 @@ impl Contracts {
         })
     }
 
-    fn path(&self, fid: u32, aliasing: crate::c::exec::Aliasing) -> PathBuf {
+    /// Where the outcome of function `fid` checked under `aliasing` is kept: against the
+    /// reference routines of its own name, or (`under`) of another name the image gives
+    /// its code (`verify::library_under`: which definitions have that name is the image's
+    /// to say, and is asked again every time; what a definition is against the routines of
+    /// a name is a fact of the source alone, as under its own).
+    fn path(&self, fid: u32, under: Option<&str>, aliasing: crate::c::exec::Aliasing) -> PathBuf {
         let mut d = self.base.clone();
         d.debug(&(fid, aliasing));
+        if let Some(name) = under {
+            d.debug(&("under the name", name));
+        }
         self.dir.join(format!("{}.contract", d.hex()))
     }
 
     /// The outcome stored for function `fid` checked under `aliasing`: whether it is
     /// proved, and how it differs.
     pub(crate) fn get(&self, fid: u32, aliasing: crate::c::exec::Aliasing) -> Option<(bool, Vec<String>)> {
-        let text = std::fs::read_to_string(self.path(fid, aliasing)).ok()?;
+        self.get_under(fid, None, aliasing)
+    }
+
+    /// `get`, for the function checked against the routines of the name `under`.
+    pub(crate) fn get_under(
+        &self,
+        fid: u32,
+        under: Option<&str>,
+        aliasing: crate::c::exec::Aliasing,
+    ) -> Option<(bool, Vec<String>)> {
+        let text = std::fs::read_to_string(self.path(fid, under, aliasing)).ok()?;
         let mut lines = text.lines();
         if lines.next()? != format!("cverif-contract {FORMAT}") {
             return None;
@@ -798,12 +816,23 @@ impl Contracts {
     }
 
     pub(crate) fn put(&self, fid: u32, aliasing: crate::c::exec::Aliasing, outcome: &(bool, Vec<String>)) {
+        self.put_under(fid, None, aliasing, outcome)
+    }
+
+    /// `put`, for the function checked against the routines of the name `under`.
+    pub(crate) fn put_under(
+        &self,
+        fid: u32,
+        under: Option<&str>,
+        aliasing: crate::c::exec::Aliasing,
+        outcome: &(bool, Vec<String>),
+    ) {
         let mut o = format!("cverif-contract {FORMAT}\nproved\t{}\n", outcome.0 as u8);
         for why in &outcome.1 {
             let _ = writeln!(o, "differs\t{}", esc(why));
         }
         o.push_str("end\n");
-        let path = self.path(fid, aliasing);
+        let path = self.path(fid, under, aliasing);
         // (Written under another name first: another run may be reading.)
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         if std::fs::write(&tmp, o).is_ok() {

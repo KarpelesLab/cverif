@@ -2355,3 +2355,67 @@ fn another_search_is_found_to_differ() {
         );
     }
 }
+
+/// What a definition reached under a built-in's name is against the reference routines of
+/// that name is kept in the cache like what a definition is under its own name (#242): a
+/// second run with the cache gives the same results, of a `my_len` that is `strlen` and of
+/// one that is not, and finds the comparison done (it was made again on every run: the
+/// store had no place for a definition under another name).
+#[test]
+fn the_cache_keeps_what_a_definition_is_under_another_name() {
+    const USER: &str = "size_t paint(const char *s) { return __builtin_strlen(s) + 1; }";
+    const RIGHT: &str = "size_t strlen(const char *s) { const char *p = s; while (*p) p++; return p - s; }";
+    const WRONG: &str =
+        "size_t strlen(const char *s) { const char *p = s; while (*p && *p != ' ') p++; return p - s; }";
+    let dir = Dir::of("alias_cache");
+    let user = dir.write("user.c", &format!("{PROTOTYPES}{USER}\n"));
+    let said = |r: &Report| {
+        let mut v: Vec<String> = (r.funcs.iter())
+            .map(|f| format!("{} {:?} {:?} {:?}", f.name, f.status, f.assumes, f.modulo))
+            .collect();
+        v.sort();
+        v.push(format!("{:?}", r.library_differs));
+        v
+    };
+    for (which, text) in [("right", RIGHT), ("wrong", WRONG)] {
+        let def = dir.write(
+            &format!("{which}.c"),
+            &format!("{PROTOTYPES}{}", aliased(text, "strlen", "my_len", false)),
+        );
+        for b in builds_at(&[GCC, CLANG], &["-O0", "-O2"]) {
+            let Some((obj, user_obj)) = link(b, which, &[&user, &def]) else {
+                continue;
+            };
+            let ctx = format!("{} an alias of a {which} my_len", b.tag());
+            assert!(refers_to(&user_obj, "strlen"), "{ctx}: no call of strlen");
+            let fresh = check(&obj, &[&user, &def], b.hosted);
+            assert_eq!(
+                *status(&fresh, "paint") == Status::Proved,
+                which == "right",
+                "{ctx}\n{}",
+                describe(&fresh)
+            );
+            let cache = dir.0.join(format!("cache-{which}-{}", b.tag()));
+            let _ = std::fs::remove_dir_all(&cache);
+            let contracts = || {
+                std::fs::read_dir(&cache)
+                    .map(|d| {
+                        d.filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "contract"))
+                            .count()
+                    })
+                    .unwrap_or(0)
+            };
+            for round in 0..3 {
+                let image = Image::from_elf(&minilib::read(&obj)).expect("load ELF");
+                let prog = parse(&[user.clone(), def.clone()], &image, Some(b.hosted));
+                let mut opts = options();
+                opts.cache = Some(cache.clone());
+                let mut r = verify(&prog, &image, &opts);
+                r.funcs.retain(|f| f.library.is_none());
+                assert_eq!(said(&fresh), said(&r), "{ctx}, round {round}");
+                // (The one comparison this program has: `my_len` against `strlen`.)
+                assert_eq!(contracts(), 1, "{ctx}, round {round}: the outcome is not kept once");
+            }
+        }
+    }
+}
