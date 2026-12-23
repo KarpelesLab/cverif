@@ -35,7 +35,9 @@
 //! targets: each group of a few blocks is a memory mapping of its own there, and a run over
 //! a large image reached the most mappings Linux gives a process with most of its memory
 //! free), [`Reserve`] serves the blocks itself, out of large pieces it takes from the
-//! system (see `heap`).
+//! system (see `heap`).  What a function given up frees is then free in the heap, and
+//! seldom a whole piece that could go back to the system: where the system has no room
+//! for the reserve again, it is set aside in the heap (see `Aside`).
 //!
 //! Nothing here decides a result but the one of the function given up, which says so.
 
@@ -48,7 +50,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// The reserve: enough for the functions in progress to reach their next look at
-/// [`pressed`], and for one of them to unwind.
+/// [`pressed`], and for one of them to unwind.  (A whole number of the heap's pieces: see
+/// [`Aside`].)
 const RESERVE: usize = 64 << 20;
 
 /// How long a failed allocation waits for a function to give its memory up.
@@ -304,15 +307,88 @@ fn now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
+/// The reserve where the heap serves the blocks ([`OWN_HEAP`]) and the system has no
+/// address space for one: memory of the heap, in pieces that no block is served from while
+/// they are set aside.
+///
+/// The heap takes address space in chunks, and gives a chunk back only when no block is
+/// left in it.  After an allocation failed for want of address space, the reserve was
+/// given up and a function with it, what the function freed is free in the heap, but the
+/// system seldom has the room of a reserve again: it would be asked for after every
+/// function given up, in vain, and each time another function would be given up for it
+/// (see [`given_up`]), to the end of the run.  Set aside in the heap, the reserve is there
+/// as soon as the function's blocks are freed; given back to the heap, it serves the
+/// blocks that had no memory (those of up to 8 MiB: a larger one is the system's).
+///
+/// Each piece is in its slot or with the one call that took it out or has not put it in
+/// yet, so calls on several threads give no piece back twice; they can leave a part of the
+/// reserve set aside, which the next call completes or gives back.
+struct Aside([AtomicPtr<u8>; RESERVE / heap::PIECE]);
+
+impl Aside {
+    const fn new() -> Aside {
+        Aside([const { AtomicPtr::new(std::ptr::null_mut()) }; RESERVE / heap::PIECE])
+    }
+
+    /// Set aside the pieces that are not.  Whether all are then: if one cannot be, none
+    /// stays (as the system gives its reserve whole or not at all: a part of one would
+    /// keep from the blocks the memory an allocation may be waiting for).
+    fn fill(&self, heap: &heap::Heap) -> bool {
+        for slot in &self.0 {
+            if !slot.load(Relaxed).is_null() {
+                continue;
+            }
+            let p = heap.set_aside();
+            if p.is_null() {
+                self.empty(heap);
+                return false;
+            }
+            if slot
+                .compare_exchange(std::ptr::null_mut(), p, Relaxed, Relaxed)
+                .is_err()
+            {
+                // SAFETY: `p` was set aside just above, and nothing else has it.
+                unsafe { heap.take_back(p) };
+            }
+        }
+        true
+    }
+
+    /// Whether every piece is set aside.
+    fn whole(&self) -> bool {
+        self.0.iter().all(|slot| !slot.load(Relaxed).is_null())
+    }
+
+    /// Give the pieces set aside back to the heap.  Whether there was one.
+    fn empty(&self, heap: &heap::Heap) -> bool {
+        let mut any = false;
+        for slot in &self.0 {
+            let p = slot.swap(std::ptr::null_mut(), Relaxed);
+            if !p.is_null() {
+                // SAFETY: `p` came from `set_aside` of this heap in `fill`, and the swap
+                // gave it to this call alone.
+                unsafe { heap.take_back(p) };
+                any = true;
+            }
+        }
+        any
+    }
+}
+
+const _: () = assert!(RESERVE.is_multiple_of(heap::PIECE));
+
+static ASIDE: Aside = Aside::new();
+
 /// Set the reserve aside, if it is not.  Whether it is there.
 fn reserve() -> bool {
-    if !RESERVED.load(Relaxed).is_null() {
+    if !RESERVED.load(Relaxed).is_null() || (OWN_HEAP && ASIDE.whole()) {
         return true;
     }
     // SAFETY: the layout has a nonzero size.
     let p = unsafe { System.alloc(layout()) };
     if p.is_null() {
-        return false;
+        // (No address space for it: from the memory of the heap, where there is one.)
+        return OWN_HEAP && ASIDE.fill(&HEAP);
     }
     if RESERVED
         .compare_exchange(std::ptr::null_mut(), p, Relaxed, Relaxed)
@@ -320,15 +396,20 @@ fn reserve() -> bool {
     {
         // SAFETY: `p` was allocated just above with this layout, and nothing else has it.
         unsafe { System.dealloc(p, layout()) };
+    } else if OWN_HEAP {
+        // (What part of it was set aside in the heap before is not needed any more.)
+        ASIDE.empty(&HEAP);
     }
     true
 }
 
-/// Give the reserve back to the system.  Whether there was one.
+/// Give the reserve back to the system, and to the heap what was set aside in it.
+/// Whether there was one.
 fn release() -> bool {
+    let aside = OWN_HEAP && ASIDE.empty(&HEAP);
     let p = RESERVED.swap(std::ptr::null_mut(), Relaxed);
     if p.is_null() {
-        return false;
+        return aside;
     }
     // SAFETY: `p` came from `System.alloc(layout())` in `reserve`, and the swap gave it to
     // this call alone.
@@ -1479,6 +1560,35 @@ mod tests {
             super::decimal(usize::MAX, &mut digits),
             usize::MAX.to_string().as_bytes()
         );
+    }
+
+    /// The reserve of a heap: set aside once, whole; given back, it is the heap's free
+    /// memory; and a part of one (what calls on two threads can leave) is completed by the
+    /// next call.
+    #[test]
+    fn the_reserve_of_a_heap_is_set_aside_in_it_and_given_back() {
+        use super::{Aside, RESERVE, heap};
+        static HEAP: heap::Heap = heap::Heap::new();
+        static ASIDE: Aside = Aside::new();
+        let units = RESERVE / (64 << 10);
+        assert!(!ASIDE.empty(&HEAP), "none yet");
+        assert!(!ASIDE.whole() && ASIDE.fill(&HEAP) && ASIDE.whole());
+        let held = HEAP.held();
+        assert_eq!(held.1, units);
+        assert!(ASIDE.fill(&HEAP), "it is there");
+        assert_eq!(HEAP.held(), held);
+        // (A part of it: a piece given back while the others are set aside.)
+        let p = ASIDE.0[5].swap(std::ptr::null_mut(), super::Relaxed);
+        // SAFETY: a piece that `fill` set aside, taken out of its slot.
+        unsafe { HEAP.take_back(p) };
+        assert_eq!(HEAP.held().1, units - heap::PIECE / (64 << 10));
+        assert!(!ASIDE.whole() && ASIDE.fill(&HEAP) && ASIDE.whole());
+        assert_eq!(HEAP.held().1, units);
+        assert!(ASIDE.empty(&HEAP));
+        assert_eq!(HEAP.held().1, 0);
+        assert!(!ASIDE.empty(&HEAP), "given back once");
+        HEAP.trim();
+        assert_eq!(HEAP.held(), (0, 0, 0));
     }
 
     /// What is read of the process is what the system says of it.

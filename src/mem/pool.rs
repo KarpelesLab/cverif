@@ -472,7 +472,7 @@ pub(super) fn corrupt() -> ! {
 ///
 /// The bytes are in one allocation, and nothing reads them before writing them again.
 #[cfg(target_os = "linux")]
-unsafe fn discard(p: *mut u8, len: usize) {
+pub(super) unsafe fn discard(p: *mut u8, len: usize) {
     unsafe extern "C" {
         fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: std::ffi::c_int) -> std::ffi::c_int;
         fn getpagesize() -> std::ffi::c_int;
@@ -494,7 +494,22 @@ unsafe fn discard(p: *mut u8, len: usize) {
 }
 
 #[cfg(not(target_os = "linux"))]
-unsafe fn discard(_p: *mut u8, _len: usize) {}
+pub(super) unsafe fn discard(_p: *mut u8, _len: usize) {}
+
+/// Whether [`discard`] gives the memory of a unit back on this system (for tests).
+#[cfg(test)]
+pub(super) fn gives_units_back() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn getpagesize() -> std::ffi::c_int;
+        }
+        // SAFETY: as in `discard`.
+        UNIT.is_multiple_of(unsafe { getpagesize() } as usize)
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
 
 #[cfg(test)]
 mod tests {
@@ -645,14 +660,8 @@ mod tests {
             discard(memory, UNIT);
             assert!(whole(UNIT, 2 * UNIT), "the unit after the one discarded");
             // (And it is given back, where a unit is whole pages: it reads as zeros.)
-            #[cfg(target_os = "linux")]
-            {
-                unsafe extern "C" {
-                    fn getpagesize() -> std::ffi::c_int;
-                }
-                let given_back = (0..UNIT).all(|at| memory.add(at).read() == 0);
-                assert_eq!(given_back, UNIT.is_multiple_of(getpagesize() as usize));
-            }
+            let given_back = (0..UNIT).all(|at| memory.add(at).read() == 0);
+            assert_eq!(given_back, gives_units_back());
             System.dealloc(memory, l);
         }
     }

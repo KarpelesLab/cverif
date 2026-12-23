@@ -122,7 +122,9 @@ and `tests/map_count.rs` measures the memory mappings of a run of a second
 executable too where `CVERIF_TEST_MUSL` names one (`cargo build --release --bin
 cverif --target x86_64-unknown-linux-musl`, then
 `CVERIF_TEST_MUSL=$PWD/target/x86_64-unknown-linux-musl/release/cverif cargo
-test --release --test map_count`).
+test --release --test map_count --test out_of_memory`; `tests/out_of_memory.rs`
+runs that executable under a limit on its address space, where a function is
+given up and the ones after it must still be verified).
 `tests/core_fuzz.rs` checks the term normaliser and the prover against an
 independent reference evaluator. `tests/certify.rs` verifies part of the corpus
 with `--certify`; `CVERIF_CERTIFY=1 cargo test --release` certifies every proof

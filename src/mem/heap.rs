@@ -71,6 +71,9 @@ const HEAD: usize = 64;
 /// The largest alignment the blocks of a slab can have.
 const PAGE: usize = 4096;
 pub(super) const SHARDS: usize = 64;
+/// The bytes of a piece of the heap set aside (see [`Heap::set_aside`]): those of a large
+/// slab, and placed as one, so that a piece given back has room for a slab of either size.
+pub(super) const PIECE: usize = SLAB_UNITS[1] * UNIT;
 
 /// The bytes of a block of each class.
 const SIZES: [usize; CLASSES] = {
@@ -466,6 +469,28 @@ impl Heap {
             }
         }
         self.pool.trim();
+    }
+
+    /// Set [`PIECE`] bytes of the heap aside: no block is served from them until they are
+    /// given back with [`take_back`](Self::take_back), and they hold no resident memory.
+    /// Null if the pool has no such run of units to give.
+    pub(super) fn set_aside(&self) -> *mut u8 {
+        let p = self.pool.take(SLAB_UNITS[1], SLAB_UNITS[1]);
+        if !p.is_null() {
+            // SAFETY: the run just taken, which nothing reads.
+            unsafe { super::pool::discard(p, PIECE) };
+        }
+        p
+    }
+
+    /// Give the piece `p` back to the heap, for its blocks.
+    ///
+    /// # Safety
+    ///
+    /// `p` came from [`set_aside`](Self::set_aside) of this heap, and is given back once.
+    pub(super) unsafe fn take_back(&self, p: *mut u8) {
+        // SAFETY: the caller's contract: a run of that many units of the pool.
+        unsafe { self.pool.give(p, SLAB_UNITS[1]) };
     }
 
     /// The chunks held (one memory mapping each), the units of 64 KiB in use (slabs and
@@ -930,6 +955,53 @@ mod tests {
         assert!(HEAP.pool.consistent());
         HEAP.trim();
         assert_eq!(HEAP.held(), (0, 0, 0), "every block was freed");
+    }
+
+    /// Pieces set aside are apart from each other and from every block, serve none until
+    /// they are given back, and are free memory of the heap from then on.
+    #[test]
+    fn pieces_set_aside_serve_no_block_until_given_back() {
+        static HEAP: Heap = Heap::new();
+        let l = layout(3 * UNIT, 8);
+        // SAFETY: layouts of nonzero size; each block and piece is given back once.
+        unsafe {
+            // (Memory that was used: a piece taken from it holds none of it.)
+            let used: Vec<*mut u8> = (0..40).map(|_| HEAP.alloc(l)).collect();
+            for &p in &used {
+                p.write_bytes(0xa5, l.size());
+                HEAP.dealloc(p, l);
+            }
+            let pieces: Vec<*mut u8> = (0..64).map(|_| HEAP.set_aside()).collect();
+            assert!(
+                pieces
+                    .iter()
+                    .all(|p| !p.is_null() && (*p as usize).is_multiple_of(PIECE))
+            );
+            assert_eq!(HEAP.held().1, 64 * PIECE / UNIT);
+            let blocks: Vec<*mut u8> = (0..40).map(|_| HEAP.alloc(l)).collect();
+            let mut all: Vec<(usize, usize)> = (pieces.iter().map(|&p| (p as usize, PIECE)))
+                .chain(blocks.iter().map(|&p| (p as usize, l.size())))
+                .collect();
+            all.sort();
+            assert!(all.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "apart");
+            if super::super::pool::gives_units_back() {
+                for &p in &pieces {
+                    let zero = (0..PIECE).step_by(4096).all(|at| p.add(at).read() == 0);
+                    assert!(zero, "a piece holds nothing of what its memory held");
+                }
+            }
+            for &p in &blocks {
+                HEAP.dealloc(p, l);
+            }
+            // Given back, the pieces are free units of the heap like any other.
+            for &p in &pieces {
+                HEAP.take_back(p);
+            }
+            assert_eq!(HEAP.held().1, 0);
+        }
+        assert!(HEAP.pool.consistent());
+        HEAP.trim();
+        assert_eq!(HEAP.held(), (0, 0, 0));
     }
 
     impl super::model::Allocator for Heap {
