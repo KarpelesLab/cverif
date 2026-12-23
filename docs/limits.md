@@ -162,7 +162,27 @@ types, calling conventions, overflow assumptions and source constructs.
   function is then a `MISMATCH`; and a difference in a function that names
   an object or function the image does
   not hold is reported `UNSUPPORTED` (`uses g, which could not be located in
-  the binary`). The address of a weak symbol may be null and keeps its test.
+  the binary`). Two such addresses compared with each other (`==`, `!=`) are
+  unequal where C makes them so: bytes of two different objects, of which no
+  two can share their storage. Where C leaves the answer to the layout (equal
+  string literals, a literal that may be the tail of another, the address one
+  past an object and that of another) and the image does not show it, a result
+  that depends on the answer is `UNSUPPORTED` (`depends on whether the string
+  literals "ab" and "ab" share their storage ...`), also where a compiler
+  computed `"ab" == "ab"` as 1; and in an object file, where the link decides
+  it (sections one after the other, strings it may merge). What is not
+  covered: a literal whose address the code of its function does not form is
+  taken to be at a copy of its bytes the image holds, so a comparison a
+  compiler computed for two literals it kept apart, in an image where the
+  linker merged the copies other functions use, is a `MISMATCH`; the end of
+  one string of a section the link may merge and the start of the next are
+  one address as the object is placed, and are compared as equal though the
+  link may part them; the machine code of an object file that itself compares
+  two addresses the link may make equal, where its source makes no such
+  comparison, is run as the object is placed and nothing notices (verify the
+  linked image); and nothing is said of two functions, of a compound
+  literal, of a relational comparison (`<`) of two objects, or in a Rust
+  body. The address of a weak symbol may be null and keeps its test.
   An object file does not say whether the link defines the weak symbols it
   refers to, so it is verified once for each way the link may leave them: two
   for each symbol (see

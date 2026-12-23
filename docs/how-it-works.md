@@ -1172,10 +1172,13 @@ blob is, and its bytes are read-only bytes like any other. A copy is not taken i
 another literal's unless the two end together (one is the other's tail, as
 the linker merges strings): `"\x09\x5e\xa7\xb3"` found at the start of a longer
 literal with an embedded null (KeepKey's `zx_isZxApproveLiquid`) would be
-compared as that longer one. Equal literals located by their bytes, or not
-found in the image at all, are one object (as GCC folds `"ab" == "ab"` to 1):
-a binary that keeps two of them apart and compares their addresses is a
-`MISMATCH`, never proved both ways.
+compared as that longer one. Equal literals located by their bytes are one
+object, at the one copy taken. Where the functions that use two of them each
+form the address of a copy of their own, and not of the same, the image has
+them apart, and each is where its functions have it (two units built with
+`-fno-merge-constants`, whose `p == q` is false when the code runs). A literal
+that the image holds on its own and as the tail of a longer one is the copy of
+its own.
 
 A literal the image holds no copy of is an object of the source's own, at an
 address the source gives no value. That address is still not a null pointer:
@@ -1203,6 +1206,60 @@ pragma names a macro, which clang expands and GCC does not, every symbol of the
 program does. This says what the source means and nothing about the image: an
 object the image has a place for has that address in the source too, and what
 the machine code compares is computed from its own bytes.
+
+Two such addresses compared with each other (`==`, `!=`) have the value C gives
+the comparison, where it gives one. Two pointers compare equal only if they
+point to the same object, or one points one past the end of an object and the
+other to the start of an object that happens to follow it (C11 6.5.9p6); and
+two objects that both exist share no byte. So the address of a byte of a
+string literal is not that of a byte of an object the program declares
+(`"abc" == (char *)&g`, `"abc" == arr + 2`), nor are the addresses of bytes
+of two declared objects equal (`&a == &b`), nor that of a variable of a running
+function and any of these. Two string literals may share their storage: equal
+ones may be one array, and one may be the tail of another (6.4.5p7). But a
+byte has one value: `"abc" == "xyz"` is false, and so is every comparison of
+two addresses in two literals that would have a byte of the one differ from
+the byte of the other at the same address if the two were equal
+(`"xtal" == "tal"`, `"inner" + 1 == "other"`, `"abcd" + 2 == "xbcd" + 2`). The
+same is said of a literal the image holds no copy of and the read-only bytes of
+the image at a constant address. These are the comparisons compilers compute
+when they build the code (GCC those of literals, clang those of declared
+objects), deleting the objects with them.
+
+Everything else is left to where the implementation puts the objects, and is
+taken from the image: objects the image holds are compared by their addresses,
+so a function is verified for the answer the image shows (literals the linker
+merged are equal, `&first + 1 == &second` holds where `second` follows `first`).
+Where the image does not show it (`"ab" == "ab"` or `"a tail" + 2 == "tail"`
+with neither literal in the image, the address one past an object and that of
+another, of which one has no place), the source takes both answers, and a
+result that differs between them is `UNSUPPORTED`, `depends on whether the
+string literals "ab" and "ab" share their storage, which is unspecified (C11
+6.4.5p7) and the image holds neither`: a binary built for one of the answers
+is not proved, since the layout that makes it right is not in the image. A
+function that does the same for both is proved.
+
+A relocatable object leaves part of this to the link, and what it leaves is
+not taken from where cverif placed the object. The link puts each section
+where it likes, so the address one past the end of one may be the start of
+another, or not; and it places the entries of a section marked for merging
+(`SHF_MERGE`: the strings of `.rodata.str1.1`, the constants of `.rodata.cst4`)
+one by one, making equal entries one and a string the tail of a longer one. A
+function whose source compares two addresses of the object that such a link
+may make equal (by the bytes of the two entries, as for literals above) is
+not proved, `UNSUPPORTED`: `depends on whether the link merges the constants
+"a tail" and "tail" of the object, which it may`. Its machine code is run with
+the object as cverif placed it, so what it does in the other link is compared
+with nothing: verify the linked image. Two addresses of one section that is
+placed as a whole keep their distance, and are compared as the object has
+them.
+
+Nothing here is said of a comparison with `<` or `>` of two objects (undefined,
+6.5.8p5), of two functions (which identical code folding may make one), of a
+compound literal of a const-qualified type (which may share its storage,
+6.5.2.5p7), of an object whose declaration hands it to the linker (a section
+it names, which a linker script may lay over another; `used`; an asm label), of
+an object of unknown size or of no bytes, of a weak symbol, or in a Rust body.
 
 ### Stack protector
 
