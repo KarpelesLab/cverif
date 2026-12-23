@@ -9763,16 +9763,13 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 }
                 // The symbol the source's built-in is called by, at code of the program's
                 // that the classifier names otherwise (another name of a definition, an
-                // alias): what that definition has to be for the two to agree is the
-                // library's function of the built-in's name, which nothing verifies of a
-                // function of another name (see `own_definition`).
-                if map.is_none()
-                    && let Some(ev) = differs.filter(|ev| ev.builtin)
-                    && let Some(at) = call_target(job, called)
-                    && job.own_code_named(&ev.name).contains(&at)
-                {
-                    return Err(not_the_builtin(&name, &ev.name));
-                }
+                // alias): the call the source makes, by the name the source calls it.  What
+                // that definition has to be for the two to agree is the library's function
+                // of the built-in's name, which the result is made to rest on below (see
+                // `own_definition`, `defined_under`).
+                let by_alias = (differs.filter(|ev| ev.builtin && map.is_none()))
+                    .filter(|ev| call_target(job, called).is_some_and(|at| job.own_code_named(&ev.name).contains(&at)));
+                let name = by_alias.map_or(name, |ev| ev.name.clone());
                 let plain = (name.strip_prefix("__").and_then(|n| n.strip_suffix("_chk"))).map(str::to_string);
                 let plain = plain.as_deref();
                 // A fortified library call (`__memcpy_chk(d, s, n, size)`) where the source makes
@@ -10384,10 +10381,19 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     && !library_code(job.image, job.env, &entry)
                     && let Some(fid) = own_definition(job, called)
                 {
-                    if *job.prog.funcs[fid as usize].name != *entry {
+                    // (A definition of another name, which has the built-in's as an alias:
+                    // what is proved of it under that name is the built-in's to say, see
+                    // `defined_under`.)
+                    let claim = if *job.prog.funcs[fid as usize].name == *entry {
+                        Some(fid)
+                    } else {
+                        builtin_fid(job.prog, &entry)
+                            .filter(|_| defined_under(job.prog, job.image, job.env, &entry).contains(&fid))
+                    };
+                    let Some(claim) = claim else {
                         return Err(not_the_builtin(&job.prog.funcs[fid as usize].name, &entry));
-                    }
-                    job.own_library.borrow_mut().insert(fid);
+                    };
+                    job.own_library.borrow_mut().insert(claim);
                     job.used.borrow_mut().insert(fid);
                 }
                 // Which code the proof rests on, where the name stands for several addresses.
@@ -17223,7 +17229,9 @@ fn note_own_library(job: &Job, name: &str) -> bool {
 /// (`Job::own_library`, `library_contracts`: its source against a reference routine, or
 /// its code against the contract, `qualify`), like a hosted program's call of a `memcpy` of
 /// its own; a definition that does something else (copies one byte less) is not proved to
-/// be, and the result says what it rests on instead of being a proof.
+/// be, and the result says what it rests on instead of being a proof.  The definition may
+/// have another name than the built-in's (the symbol is an alias of it): it is then tried
+/// against the library's function of the built-in's name all the same (`defined_under`).
 fn own_definition(job: &Job, called: Option<u32>) -> Option<u32> {
     let at = call_target(job, called)?;
     (job.env.addr_to_func.get(&at))
@@ -17231,10 +17239,53 @@ fn own_definition(job: &Job, called: Option<u32>) -> Option<u32> {
         .copied()
 }
 
+/// The compiler's built-in function named `name` among the program's functions
+/// (`c::ast::Func::builtin`): the first one, where several units call it.
+fn builtin_fid(prog: &Program, name: &str) -> Option<u32> {
+    (prog.funcs.iter())
+        .position(|f| f.builtin && *f.name == *name)
+        .map(|i| i as u32)
+}
+
+/// The definitions of the program's that have another name than `name` and whose code the
+/// image has under a function symbol named `name`: `my_copy`, where `memcpy` is an alias of
+/// it (the `alias` attribute, a symbol of the linker script).
+///
+/// What it is for.  A call of the compiler's built-in `name` that the compiler leaves to
+/// the symbol reaches such a definition (`own_definition` finds it by the address called),
+/// which then stands for the library's function of the built-in's name.  That is a claim
+/// about the definition's bytes, which its own name says nothing of, and neither does the
+/// alias: the symbol table says where a call by that name goes, never what the code there
+/// does.  So each of these definitions is tried against what the library's `name` is
+/// (`library_under`: its source against the reference routine, or its code against the
+/// contract, as a definition named `name` is), and the outcome for all of them is kept
+/// under the built-in's own function (`builtin_fid`, one of `library_fids`): a result
+/// whose call reached one of them rests on that function (`Job::own_library`), and is a
+/// proof only where every one of them is proved to be the library's `name`.
+///
+/// Not under a weak symbol: the linker may still put other code behind that name (see
+/// `aliases`), and the call is then not compared (`not_the_builtin`).
+fn defined_under(prog: &Program, image: &Image, env: &CEnv, name: &str) -> Vec<u32> {
+    if image.meta.weak_funcs.iter().any(|w| w == name) {
+        return Vec::new();
+    }
+    let mut defs: Vec<u32> = (image.symbols.iter())
+        .filter(|s| s.kind == SymKind::Func && s.name == name)
+        .filter_map(|s| {
+            let at = s.addr & !1;
+            env.addr_to_func.get(&at).or_else(|| env.copies.get(&at)).copied()
+        })
+        .filter(|&d| *prog.funcs[d as usize].name != *name)
+        .collect();
+    defs.sort_unstable();
+    defs.dedup();
+    defs
+}
+
 /// The binary's call for the compiler's built-in `builtin` reaches the program's function
-/// `own`, which has that name as another one (an alias, a symbol of the linker script):
-/// nothing verifies a function against the library's function of another name than its own
-/// (`library_contracts` tries the one its name proposes), so the call is not compared.
+/// `own`, which has that name as another one, where nothing settles whether `own` is the
+/// library's function of that name (`defined_under` leaves it out: the name is a weak
+/// symbol's): the call is not compared.
 fn not_the_builtin(own: &str, builtin: &str) -> Stop {
     Stop::Unsupported(format!(
         "binary calls the program's {own} under the name {builtin}, where the source calls the compiler's built-in {builtin}: {own} is not verified to be the library's {builtin}"
@@ -18208,25 +18259,43 @@ fn reference_differs(name: &str) -> bool {
 /// `memcpy`, which may do as it likes with overlapping blocks, nor for the others
 /// `reference_differs` leaves out.)
 fn library_contracts(prog: &Program, image: &Image, env: &mut CEnv, opts: &Options) -> Vec<(u32, (bool, Vec<String>))> {
-    let fids = library_fids(prog, env);
-    let code = library_code_of(env, &fids);
+    let fids = library_fids(prog, image, env);
+    let code = library_code_of(prog, image, env, &fids);
     let outcomes = library_outcomes(prog, image, &code, &fids, env.aliasing, opts, true);
     let kept = fids.iter().copied().zip(outcomes.iter().cloned()).collect();
     record_library(prog, env, &fids, outcomes);
     kept
 }
 
+/// Where the image has the code the library contracts of `library_outcomes` are about.
+#[derive(Default)]
+struct LibraryCode {
+    /// For each function checked: the address of its code and those of its further copies.
+    at: HashMap<u32, Vec<u32>>,
+    /// For each built-in checked (`library_fids`): the definitions the image has under its
+    /// name (`defined_under`), each with where its code is.
+    under: HashMap<u32, Vec<(u32, Vec<u32>)>>,
+}
+
 /// Where the image has code of each of `fids`: its address and those of its further copies.
-fn library_code_of(env: &CEnv, fids: &[u32]) -> HashMap<u32, Vec<u32>> {
-    (fids.iter())
-        .map(|&f| {
-            let mut at: Vec<u32> = env.func_addr.get(f as usize).copied().flatten().into_iter().collect();
-            let mut more: Vec<u32> = (env.copies.iter()).filter(|c| *c.1 == f).map(|c| *c.0).collect();
-            more.sort_unstable();
-            at.extend(more);
-            (f, at)
-        })
-        .collect()
+fn library_code_of(prog: &Program, image: &Image, env: &CEnv, fids: &[u32]) -> LibraryCode {
+    let code_of = |f: u32| {
+        let mut at: Vec<u32> = env.func_addr.get(f as usize).copied().flatten().into_iter().collect();
+        let mut more: Vec<u32> = (env.copies.iter()).filter(|c| *c.1 == f).map(|c| *c.0).collect();
+        more.sort_unstable();
+        at.extend(more);
+        at
+    };
+    let builtin = |f: &&u32| prog.funcs[**f as usize].builtin;
+    LibraryCode {
+        at: fids.iter().map(|&f| (f, code_of(f))).collect(),
+        under: (fids.iter().filter(builtin))
+            .map(|&f| {
+                let defs = defined_under(prog, image, env, &prog.funcs[f as usize].name);
+                (f, defs.into_iter().map(|d| (d, code_of(d))).collect())
+            })
+            .collect(),
+    }
 }
 
 /// Work units for proving that a routine of the image meets a library contract (see
@@ -18314,14 +18383,18 @@ fn library_qualified(
 /// The functions `library_contracts` checks: those whose callers take them for the library's
 /// (`CEnv::is_library`), and the definitions a call of the compiler's built-in of their name
 /// may reach (the program calls `__builtin_NAME` somewhere: see `own_definition`), in a
-/// hosted program and in a freestanding one.
-fn library_fids(prog: &Program, env: &CEnv) -> Vec<u32> {
+/// hosted program and in a freestanding one.  And each built-in whose name the image gives
+/// to a definition of another name, for those definitions (see `defined_under`).
+fn library_fids(prog: &Program, image: &Image, env: &CEnv) -> Vec<u32> {
     let builtins: HashSet<&str> = (prog.funcs.iter()).filter(|f| f.builtin).map(|f| &*f.name).collect();
     (0..prog.funcs.len() as u32)
         .filter(|&f| {
             let own = &prog.funcs[f as usize];
             env.library.get(f as usize).copied().unwrap_or(false)
                 || (own.body.is_some() && builtins.contains(&*own.name))
+                || (own.builtin
+                    && builtin_fid(prog, &own.name) == Some(f)
+                    && !defined_under(prog, image, env, &own.name).is_empty())
         })
         .collect()
 }
@@ -18331,7 +18404,7 @@ fn library_fids(prog: &Program, env: &CEnv) -> Vec<u32> {
 fn library_outcomes(
     prog: &Program,
     image: &Image,
-    code: &HashMap<u32, Vec<u32>>,
+    code: &LibraryCode,
     fids: &[u32],
     aliasing: crate::c::exec::Aliasing,
     opts: &Options,
@@ -18346,9 +18419,11 @@ fn library_outcomes(
                 .unwrap_or(0);
             (prog.funcs[f as usize].name.to_string(), unit)
         };
+        // (Not of a built-in: its outcome is that of the definitions the image has under
+        // its name, which are not what the reading leaves it by.)
         let reuse = |f: u32| {
             let k = key(f);
-            (!known.changed.contains(&k))
+            (!known.changed.contains(&k) && !prog.funcs[f as usize].builtin)
                 .then(|| known.outcomes.get(&k).cloned())
                 .flatten()
         };
@@ -18384,6 +18459,9 @@ fn library_outcomes(
         let _clock = crate::timing::function_clock(opts.deadline);
         let opts = opts.for_function(Instant::now());
         let opts = opts.as_ref();
+        if let Some(defs) = code.under.get(&fid) {
+            return library_under(prog, image, fid, defs, aliasing, opts, kept.as_ref());
+        }
         let outcome = match store.as_ref().and_then(|c| c.get(fid, aliasing)) {
             Some(kept) => kept,
             None => {
@@ -18402,7 +18480,7 @@ fn library_outcomes(
                 prog,
                 image,
                 fid,
-                code.get(&fid).map_or(&[], |v| v.as_slice()),
+                code.at.get(&fid).map_or(&[], |v| v.as_slice()),
                 opts,
                 kept.as_ref(),
             )
@@ -18411,6 +18489,39 @@ fn library_outcomes(
         }
         outcome
     })
+}
+
+/// Is every definition the image has under the name of the built-in `builtin` (`defs`, of
+/// `defined_under`, each with where its code is) the library's function of that name, and
+/// if not, how do they differ from it?
+///
+/// Each is tried as a definition named so is: its source against the reference routines of
+/// the name (`library_contract_as`), then its code at every address against the name's
+/// contract (`library_qualified`).  What is tried is the definition's bytes and source, and
+/// the built-in's name only says against what: a `my_copy` that leaves the last byte out is
+/// not proved to be `memcpy` because a symbol calls it that.  (Not kept in the cache's
+/// store of contracts, whose key has nothing of the image: which definitions these are is
+/// read from its symbol table.)
+fn library_under(
+    prog: &Program,
+    image: &Image,
+    builtin: u32,
+    defs: &[(u32, Vec<u32>)],
+    aliasing: crate::c::exec::Aliasing,
+    opts: &Options,
+    store: Option<&crate::cache::Qualified>,
+) -> (bool, Vec<String>) {
+    let name = &*prog.funcs[builtin as usize].name;
+    let mut differs = Vec::new();
+    let mut proved = !defs.is_empty();
+    for (def, at) in defs {
+        let ((ok, how), _) = library_contract_as(prog, *def, name, aliasing, opts);
+        if !ok && !library_qualified(prog, image, builtin, at, opts, store) {
+            proved = false;
+            differs.extend(how);
+        }
+    }
+    (proved, if proved { Vec::new() } else { differs })
 }
 
 /// Record the outcomes of `library_contracts` in the environment.
@@ -18482,9 +18593,23 @@ fn library_contract(
     aliasing: crate::c::exec::Aliasing,
     opts: &Options,
 ) -> ((bool, Vec<String>), bool) {
+    library_contract_as(prog, fid, &prog.funcs[fid as usize].name, aliasing, opts)
+}
+
+/// The same against the reference routines of the library's function `name`, whatever the
+/// program's function `fid` is called (`name` is another name the image gives its code:
+/// see `defined_under`).  The routine is placed under the function's own name, by which
+/// the source is bound to it; nothing else of the comparison depends on either name.
+fn library_contract_as(
+    prog: &Program,
+    fid: u32,
+    name: &str,
+    aliasing: crate::c::exec::Aliasing,
+    opts: &Options,
+) -> ((bool, Vec<String>), bool) {
     let mut differs = Vec::new();
     let mut clocked = false;
-    let name = &*prog.funcs[fid as usize].name;
+    let own = &*prog.funcs[fid as usize].name;
     for (i, (which, code)) in LIBRARY_REFERENCE.iter().enumerate() {
         if *which != name {
             continue;
@@ -18501,7 +18626,7 @@ fn library_contract(
                 load_addr: None,
             }],
             symbols: vec![crate::image::Symbol {
-                name: name.to_string(),
+                name: own.to_string(),
                 addr: AT,
                 size: 2 * code.len() as u32,
                 kind: SymKind::Func,
@@ -18531,7 +18656,11 @@ fn library_contract(
         match r.status {
             Status::Proved if r.assumes.is_empty() => return ((true, Vec::new()), clocked),
             Status::Mismatch(why) if reference_differs(name) && !LIBRARY_REFERENCE[i].1.is_empty() => {
-                differs.push(format!("the program's {name} differs from the library's ({why})"));
+                differs.push(if own == name {
+                    format!("the program's {name} differs from the library's ({why})")
+                } else {
+                    format!("the program's {own} differs from the library's {name} ({why})")
+                });
             }
             _ => {}
         }
@@ -19814,7 +19943,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // thread, which is asked for one thing at a time: there they are checked first.)  With a
     // cache, results are kept as they are before they are completed, and completed the same
     // way when they are reused: whether a key fits does not depend on the contracts.
-    let library = library_fids(prog, &env);
+    let library = library_fids(prog, image, &env);
     let library_aliasing = env.aliasing;
     let defer_library = (opts.cache.is_some() || opts.jobs != 1) && !library.is_empty();
     // (What the library contracts gave, for the other readings of the program.)
@@ -19823,7 +19952,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     if !defer_library {
         settled = library_contracts(prog, image, &mut env, opts);
     }
-    let library_code_at = library_code_of(&env, &library);
+    let library_code_at = library_code_of(prog, image, &env, &library);
     let first = (defer_library && !concurrent)
         .then(|| library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, true));
     crate::timing::mark("library contracts");
@@ -20613,6 +20742,8 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         }
     }
     let known: HashMap<(String, u16), (bool, Vec<String>)> = (settled.into_iter())
+        // (A built-in's outcome is not one of its name and unit: see `library_outcomes`.)
+        .filter(|(f, _)| !prog.funcs[*f as usize].builtin)
         .map(|(f, o)| {
             let unit = (prog.func_def_unit.get(f as usize).copied().flatten())
                 .or_else(|| prog.func_unit.get(f as usize).copied())
@@ -21834,7 +21965,7 @@ mod tests {
     /// comparison against the reference implementation (#149).
     #[test]
     fn library_code_fallback_respects_both_deadlines() {
-        use super::{CEnv, Duration, Image, Instant, LIBRARY_REFERENCE, Options, library_outcomes};
+        use super::{CEnv, Duration, Image, Instant, LIBRARY_REFERENCE, LibraryCode, Options, library_outcomes};
         let (_, code) = LIBRARY_REFERENCE.iter().find(|(name, _)| *name == "memcpy").unwrap();
         let bytes: Vec<_> = code.iter().flat_map(|h| h.to_le_bytes()).collect();
         let image = Image::from_raw(&bytes, 0x1000, "1000 T memcpy\n").unwrap();
@@ -21844,7 +21975,10 @@ mod tests {
         let prog = crate::c::parse_text("app.c", src, &Default::default()).unwrap();
         let env = CEnv::new(&prog, &image);
         let fid = prog.funcs.iter().position(|f| &*f.name == "memcpy").unwrap() as u32;
-        let code = [(fid, vec![0x1000])].into();
+        let code = LibraryCode {
+            at: [(fid, vec![0x1000])].into(),
+            ..Default::default()
+        };
         let run = |opts: &Options| library_outcomes(&prog, &image, &code, &[fid], env.aliasing, opts, false)[0].0;
         assert!(run(&Options::default()));
         let mut opts = Options {
