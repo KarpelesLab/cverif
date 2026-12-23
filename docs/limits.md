@@ -177,6 +177,18 @@ types, calling conventions, overflow assumptions and source constructs.
   `__builtin_strcmp(a, "")` a test of one byte) is `INCONCLUSIVE` (`the binary may rely on
   what the C library promises of strcpy, which a freestanding program's call is not
   given`), with or without a function of that name in the program.
+- **String lengths the compiler computes.** The length of a string is known from
+  the bytes stored before the call of `strlen`
+  ([how-it-works.md](how-it-works.md#pure-library-functions-called-again)): up to
+  32 bytes that are not constants, within the array where its size is known.
+  What GCC's string-length pass does beyond that is still a `MISMATCH` on
+  correct code: `strnlen(p, 2)` returned as 2 after three stores of bytes that
+  are not null; the length after `p[n] = 'x'; p[n + 1] = 0;` returned as
+  `n + 1` for `n = strlen(p)`; `strcat(p, s)` after `strcpy(p, "ab")` made
+  `strcpy(p + 2, s)`; and a length computed for a local array of which some
+  bytes were never stored, where a call that is given the array follows. A
+  binary that calls `strlen(p + k)` and adds `k` for the `k` bytes it stored
+  (no compiler tried does) is a `MISMATCH` on the call's argument.
 - A function proved with its calls compared as calls (the default) is right
   provided its callees behave as their source says; see
   [micropython.md](micropython.md#what-the-numbers-say). Termination is not proved, for loops or for recursion.
