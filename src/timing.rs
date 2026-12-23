@@ -235,6 +235,40 @@ pub(crate) fn past(deadline: Instant) -> bool {
     }
 }
 
+/// How a result says which limit cut it short where that was not the function's own (see
+/// [`shared_limit`]): the words that tell such a result from one the function's limit cut.
+pub(crate) const SHARE: &str = "a share of the time left under --timeout";
+
+/// A duration as a result gives it: tenths of a second below ten seconds.
+fn seconds(d: Duration) -> String {
+    if d < Duration::from_secs(10) {
+        format!("{:.1} s", d.as_secs_f64())
+    } else {
+        format!("{} s", d.as_secs())
+    }
+}
+
+/// The detail of an outcome the clock decided ([`time_limited`]), saying that the limit
+/// reached was `share`, the function's share of the time the run had left, and not `own`,
+/// its own time limit: the function was not given the time `--time-limit` names, and a run
+/// with more time (or the same function alone) may end otherwise.  A detail that names
+/// another limit of the run (memory, the run's deadline) is left as it is.
+pub(crate) fn shared_limit(detail: &str, share: Duration, own: Duration) -> String {
+    let what = format!("{SHARE}: {} of the {} of --time-limit", seconds(share), seconds(own));
+    const DURING: &str = " (the time limit was reached during the analysis)";
+    if detail.contains(SHARE) || detail.contains("not started") {
+        detail.to_string()
+    } else if let Some(rest) = detail.strip_prefix("time limit")
+        && (rest.is_empty() || rest.starts_with(';'))
+    {
+        format!("time limit ({what}){rest}")
+    } else if let Some(reason) = detail.strip_suffix(DURING) {
+        format!("{reason} (the time limit was reached during the analysis, {what})")
+    } else {
+        detail.to_string()
+    }
+}
+
 /// Run `f`, and say whether a wall-clock deadline was reached during it.  (Nested runs see
 /// their own; the enclosing run also sees what struck in them.)
 pub(crate) fn clocked<V>(f: impl FnOnce() -> V) -> (V, bool) {
@@ -427,5 +461,39 @@ mod tests {
         work_starts();
         assert!(wall_reached());
         assert!(!clock.never_ran());
+    }
+
+    /// A result cut short by a share of the run's time says so, in the place of the limit,
+    /// and stays one the run decided; results of other limits of the run are left alone.
+    #[test]
+    fn a_share_of_the_time_left_is_named_with_the_function_s_own_limit() {
+        let (share, own) = (Duration::from_millis(18_314), Duration::from_secs(1800));
+        let said = "a share of the time left under --timeout: 18 s of the 1800 s of --time-limit";
+        let bounded = "time limit; 0 paths proved; induction not-attempted: time limit reached first";
+        let shared = shared_limit(bounded, share, own);
+        assert_eq!(
+            shared,
+            format!("time limit ({said}); 0 paths proved; induction not-attempted: time limit reached first")
+        );
+        assert!(of_the_run(&shared));
+        assert_eq!(shared.split(';').next().unwrap().split(" (").next(), Some("time limit"));
+        assert_eq!(shared_limit(&shared, share, own), shared, "said once");
+        assert_eq!(shared_limit("time limit", share, own), format!("time limit ({said})"));
+        let during = time_limited("the prover gave up", false);
+        assert_eq!(
+            shared_limit(&during, share, own),
+            format!("the prover gave up (the time limit was reached during the analysis, {said})")
+        );
+        assert_eq!(
+            shared_limit("time limit", Duration::from_millis(1_870), own),
+            "time limit (a share of the time left under --timeout: 1.9 s of the 1800 s of --time-limit)"
+        );
+        for other in [
+            crate::mem::STOPPED,
+            crate::verify::NOT_STARTED,
+            "time limits are not this one",
+        ] {
+            assert_eq!(shared_limit(other, share, own), other);
+        }
     }
 }

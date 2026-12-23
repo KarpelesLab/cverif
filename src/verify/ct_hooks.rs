@@ -1814,6 +1814,9 @@ fn leaf_claim(leaf: &FuncReport, original: &FuncReport, c: &Outcome, report: &Re
     Some(claim)
 }
 
+/// How the note of a check that did not run starts, whatever kept it from running.
+const CT_NOT_CHECKED: &str = "constant time not checked";
+
 /// A constant-time claim that rests on callees given secrets: a callee that is not constant
 /// time makes the caller a violation; one that is only bounded or not established makes the
 /// caller's claim (and its verdict, where it was PROVED) as weak; a callee that is marked but
@@ -2269,6 +2272,38 @@ pub(super) fn ct_auto(
     }
 }
 
+/// The checks of `ct_pass` that are made once more with a function's own time limit, the
+/// rounds being settled otherwise: those whose result says that the limit reached was a
+/// share of the time left (`cut_by_share`), each once (`whole`).  (The checks of constant
+/// time: a function that is neither marked nor given secrets is not this fixed point's.)
+///
+/// The shares are there for the rounds to go on: a round ends with its slowest check, so
+/// a check gets an eighth of the time left, and a sixty-fourth once the clock cut it short
+/// (`check_limit`).  Late in a long run that is seconds, for a function with half an hour
+/// of its own (`--time-limit`), and a function that is checked in less than a minute alone
+/// ended `time limit` with no path explored: its violation was not found, and the callees
+/// it gives secrets to were never checked for them (issue #237).  With nothing else left
+/// to settle, no round waits for such a check any more, and it is given the time the
+/// function has; the deadline stands.  Checked so, it has that limit in the later rounds
+/// too, for as long as the limit lets it end (`slow` otherwise, as before).
+fn whole_again(
+    outs: &[FuncOutcome],
+    fids: &[u32],
+    ats: &[Option<u32>],
+    slow: &mut HashSet<(u32, Option<u32>)>,
+    whole: &mut HashSet<(u32, Option<u32>)>,
+) -> Vec<(u32, Option<u32>)> {
+    let mut jobs = Vec::new();
+    for (i, o) in outs.iter().enumerate() {
+        let job = (fids[i], ats[i]);
+        if o.report.constant_time.is_some() && super::cut_by_share(&o.report) && whole.insert(job) {
+            slow.remove(&job);
+            jobs.push(job);
+        }
+    }
+    jobs
+}
+
 /// The time limit of one check of a round of `ct_pass`, a function's own being `limit`.
 /// Without a run deadline it is that.  With one (`left`: the time left of the checks'
 /// part of the run), a check gets at most an eighth of the time left, so that the rounds
@@ -2326,9 +2361,16 @@ fn ct_pass(
     // whatever the clock says.)
     let cut_after = (std::env::var("CVERIF_CT_CUT_AFTER").ok()).and_then(|v| v.parse::<usize>().ok());
     let out_of_time = |made: usize| run_deadline_reached(opts) || cut_after.is_some_and(|n| made >= n);
+    // (For tests: `CVERIF_CT_SHARE_MS=n` makes the share of a check under a deadline `n`
+    // milliseconds, whatever time is left: see `check_limit` and `whole_again`.)
+    let test_share = (std::env::var("CVERIF_CT_SHARE_MS").ok())
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis);
     let mut made = 0;
     // (The checks the clock cut short, under a deadline: see the share of a check below.)
     let mut slow: HashSet<(u32, Option<u32>)> = HashSet::new();
+    // (Those made once more with a function's own time limit, see `whole_again`.)
+    let mut whole: HashSet<(u32, Option<u32>)> = HashSet::new();
     let (first_fids, first_ats) = (fids.clone(), ats.clone());
     // The violation the first check of a marked function found for its own marks, if it
     // is one that no later check can take back (see `own_violation`).
@@ -2547,8 +2589,25 @@ fn ct_pass(
                     .is_some_and(|c| c.assumed_clean.iter().any(|n| more.contains(n)) || stale(c))
             })
             .collect();
-        let mut restart_jobs: Vec<(u32, Option<u32>)> = Vec::new();
-        let (grow, again) = if grow.is_empty()
+        // Settled, but for the checks that their share of the time left cut short
+        // (`check_limit`, and the shares of the marked functions themselves): those are made
+        // once more, each with the time limit of a function, and what they then find (the
+        // callees they give secrets to) is settled in further rounds, see `whole_again`.
+        let short = if grow.is_empty()
+            && again.is_empty()
+            && more == dirty
+            && changed.is_empty()
+            && more_ret == secret_ret
+            && changed_wr.is_empty()
+            && !out_of_time(made)
+        {
+            whole_again(outs, fids, ats, &mut slow, &mut whole)
+        } else {
+            Vec::new()
+        };
+        let mut restart_jobs: Vec<(u32, Option<u32>)> = short;
+        let (grow, again) = if restart_jobs.is_empty()
+            && grow.is_empty()
             && again.is_empty()
             && more == dirty
             && changed.is_empty()
@@ -2706,9 +2765,13 @@ fn ct_pass(
         cur = std::sync::Arc::new(next);
         // (With a deadline, each check has a share of the time left: see `check_limit`.)
         let left = (opts.deadline).map(|d| d.saturating_duration_since(Instant::now()));
+        let share = |slow: bool| match (left, test_share) {
+            (Some(_), Some(share)) => share.min(opts.time_limit),
+            _ => check_limit(left, opts.time_limit, slow),
+        };
         let with = Options {
             ct_spec: Some(cur.clone()),
-            time_limit: check_limit(left, opts.time_limit, false),
+            time_limit: share(false),
             ..opts.clone()
         };
         let mut jobs: Vec<(u32, Option<u32>)> = again.iter().map(|&i| (fids[i], ats[i])).collect();
@@ -2735,9 +2798,19 @@ fn ct_pass(
             if out_of_time(made) {
                 return None;
             }
+            let job = (fid, at);
+            // (Once more with a function's own time limit, and from then on while that
+            // lets the check end: see `whole_again`.)
+            let limit = if whole.contains(&job) && !slow.contains(&job) {
+                opts.time_limit
+            } else {
+                share(slow.contains(&job))
+            };
             let o = Options {
                 at,
-                time_limit: check_limit(left, opts.time_limit, slow.contains(&(fid, at))),
+                time_limit: limit,
+                // (Not said of one that had the whole limit once: that one was its own.)
+                share_of: (limit < opts.time_limit && !whole.contains(&job)).then_some(opts.time_limit),
                 ..with.clone()
             };
             let o = if at.is_none() && env.clones.contains_key(&fid) {
@@ -2904,7 +2977,11 @@ fn ct_pass(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        ct.note = if marked {
+        // (A check that did not run was asked for by them, and checked nothing for them.)
+        let unchecked = ct.claim == "inconclusive" && ct.note.starts_with(CT_NOT_CHECKED);
+        ct.note = if unchecked {
+            format!("{}, for the secrets of caller {list}", ct.note)
+        } else if marked {
             format!("{}, checked for the secrets of caller {list} too", ct.note)
         } else {
             format!("{}, checked for caller {list}", ct.note)
@@ -3011,6 +3088,43 @@ mod tests {
         ct_not_rechecked(&mut waiting);
         assert!(waiting.report.not_started());
         assert_eq!(waiting.report.constant_time.as_ref().unwrap().claim, "inconclusive");
+    }
+
+    /// The rounds settled, a check that its share of the time left cut short is made once
+    /// more with a function's own time limit (issue #237): once, and only a check of
+    /// constant time.  One the function's own limit cut, or another limit, is not.
+    #[test]
+    fn a_check_its_share_cut_short_is_made_again_once_with_the_whole_limit() {
+        use super::super::{Status, assembly_report};
+        use super::{HashSet, ct_unchecked, whole_again};
+        use std::time::Duration;
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n").unwrap();
+        let (share, own) = (Duration::from_secs(18), Duration::from_secs(1800));
+        let cut = crate::timing::shared_limit("time limit; 0 paths proved", share, own);
+        let outcome = |detail: &str, checked: bool| {
+            let mut o = assembly_report(&image, "helper", 0x1000, Status::Bounded(detail.into()), &[]);
+            o.report.constant_time = checked.then(|| ct_unchecked("constant time not checked"));
+            o
+        };
+        let outs = [
+            outcome(&cut, true),
+            outcome("time limit; 0 paths proved", true),
+            outcome(&cut, false),
+            outcome("work limit; 3 paths proved", true),
+            outcome(&cut, true),
+        ];
+        let fids = [10, 11, 12, 13, 14];
+        let ats = [None, None, None, None, Some(0x2000)];
+        let mut slow: HashSet<(u32, Option<u32>)> = [(10, None), (11, None)].into();
+        let mut whole = HashSet::new();
+        let jobs = whole_again(&outs, &fids, &ats, &mut slow, &mut whole);
+        assert_eq!(jobs, [(10, None), (14, Some(0x2000))]);
+        // (Made with the whole limit: no longer held to the share of a slow check.)
+        assert_eq!(slow, [(11, None)].into());
+        assert_eq!(whole, jobs.iter().copied().collect());
+        // Cut short again (by the function's limit, or by a share once the clock made it
+        // slow): not a third time.
+        assert!(whole_again(&outs, &fids, &ats, &mut slow, &mut whole).is_empty());
     }
 
     /// When the checks of callers and callees did not settle, only the violation a

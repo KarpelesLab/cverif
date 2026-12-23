@@ -139,6 +139,11 @@ pub struct Options {
     /// (Set by the verifier.)  Under a run deadline, the count of the checks of the first
     /// part that are in progress, which the other functions make room for (see `Spare`).
     pub(crate) spare: Option<std::sync::Arc<Spare>>,
+    /// (Set by the verifier.)  Under a run deadline, `time_limit` is the function's share of
+    /// the time the run has left, less than its own time limit, which is this: a result that
+    /// the share cut short says so (see `clock_said`), and is not one the function's own
+    /// limit cut.
+    share_of: Option<Duration>,
 }
 
 /// With a run deadline and functions marked constant time, the marked functions and the
@@ -466,6 +471,7 @@ impl Default for Options {
             sp_phase: None,
             known_library: None,
             spare: None,
+            share_of: None,
         }
     }
 }
@@ -11798,10 +11804,19 @@ fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
     clock_said(prog, image, env, fid, opts, &clock, o)
 }
 
-/// A function whose verification the clock decided, where the deadline of the run, or of
-/// the function's part of the run, came while the function waited for memory, before its
-/// first attempt (issue #237): it was not started (`NOT_STARTED_WAITING`), and nothing is
-/// claimed of it, as of a function that `--timeout` left no time to start.
+/// What the clock decided of a function's verification, said as it is where that was not
+/// the function's own time limit used up by its own work (issue #237: functions that are
+/// verified in seconds on their own, reported as `time limit` under a limit of half an
+/// hour, like those that were tried for that long):
+///
+/// * the deadline of the run, or of the function's part of the run, came while the function
+///   waited for memory, before its first attempt.  It was not started
+///   (`NOT_STARTED_WAITING`), and nothing is claimed of it, as of a function that
+///   `--timeout` left no time to start;
+/// * the limit reached was the function's share of the time the run had left
+///   (`Options::share_of`), not its own.  The detail names both
+///   (`timing::shared_limit`), which is also what gives the function another attempt where
+///   time is left for one (`cut_by_share`).
 fn clock_said(
     prog: &Program,
     image: &Image,
@@ -11809,18 +11824,33 @@ fn clock_said(
     fid: u32,
     opts: &Options,
     clock: &crate::timing::FunctionClock,
-    o: FuncOutcome,
+    mut o: FuncOutcome,
 ) -> FuncOutcome {
-    let r = &o.report;
-    let (Status::Bounded(why) | Status::Inconclusive(why) | Status::Unsupported(why)) = &r.status else {
+    let r = &mut o.report;
+    let (Status::Bounded(why) | Status::Inconclusive(why) | Status::Unsupported(why)) = &mut r.status else {
         return o;
     };
-    if crate::timing::of_the_run(why) && clock.never_ran() && r.paths == 0 {
+    if !crate::timing::of_the_run(why) {
+        return o;
+    }
+    if clock.never_ran() && r.paths == 0 {
         let mut none = not_started(prog, image, env, fid, opts.at, opts);
         none.report.status = Status::Bounded(NOT_STARTED_WAITING.into());
         return none;
     }
+    if let Some(own) = opts.share_of
+        && !crate::timing::wall_reached()
+    {
+        *why = crate::timing::shared_limit(why, opts.time_limit, own);
+    }
     o
+}
+
+/// Whether the limit that cut this result short was the function's share of the time the
+/// run had left, less than its own time limit (see `clock_said`): with more time left than
+/// was planned, the function is verified once more.
+pub(crate) fn cut_by_share(r: &FuncReport) -> bool {
+    r.status.detail().contains(crate::timing::SHARE)
 }
 
 /// `o` was verified under the reading of an unknown build fact that asks least of the binary
@@ -19745,6 +19775,12 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let threads = jobs.min(todo.len().max(1));
     // (`queue_end`: when the current queue has to stop, see `ct_end` below.)
     let queue_end = std::sync::Mutex::new(opts.deadline);
+    // (For tests: `CVERIF_TEST_SHARE_MS=n` makes the share of a function `n` milliseconds,
+    // whatever time is left, until functions are verified once more: see `share_again`.)
+    let test_share = (std::env::var("CVERIF_TEST_SHARE_MS").ok())
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis);
+    let again = std::sync::atomic::AtomicBool::new(false);
     let share_until = |deadline: Option<Instant>| -> Option<Options> {
         use std::sync::atomic::Ordering::Relaxed;
         let deadline = deadline?;
@@ -19754,8 +19790,10 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             || remaining / left as u32 * threads.min(left) as u32,
             |scaled| scaled / left as u32,
         );
+        let share = test_share.filter(|_| !again.load(Relaxed)).unwrap_or(share);
         (share < fopts.time_limit || Some(deadline) != fopts.deadline).then(|| Options {
             time_limit: share.min(fopts.time_limit),
+            share_of: (share < fopts.time_limit).then_some(fopts.time_limit),
             deadline: Some(deadline),
             ..fopts.clone()
         })
@@ -19865,6 +19903,36 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         None if millis > 0 && size > 0 => code_size(image, &env, fid) as u64 * millis * 1000 / size,
         None => code_size(image, &env, fid) as u64,
     };
+    // Under `--timeout`, what a function leaves of its share goes to the functions started
+    // after it, not to one that its share cut short before: a function that needs a minute
+    // and had seconds ended `time limit`, as one that used up `--time-limit` does, in a run
+    // that then ended long before its deadline (issue #237).  So when a queue is over, the
+    // functions of it that their share cut short (`cut_by_share`) are verified once more
+    // (`verify`), each with its share of what the run has left by then: its whole time
+    // limit, unless they are many.  The second result stands, unless the clock cut that
+    // one short too and it explored less.  (Not the functions checked as constant time
+    // where `ct_auto` settles those: it makes their checks again itself, see
+    // `ct_hooks::whole_again`.)
+    let share_again = |fids: &[u32], outs: &mut [FuncOutcome], verify: &(dyn Fn(u32) -> FuncOutcome + Sync)| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let settled_later = |r: &FuncReport| r.constant_time.is_some() && !opts.ct.no_callees;
+        let short: Vec<u32> = (0..outs.len() as u32)
+            .filter(|&i| cut_by_share(&outs[i as usize].report) && !settled_later(&outs[i as usize].report))
+            .collect();
+        if short.is_empty() {
+            return;
+        }
+        again.store(true, Relaxed);
+        queued.store(short.len() as isize, Relaxed);
+        let results = run_jobs(&short, opts.jobs, |i| verify(fids[i as usize]));
+        for (i, o) in short.into_iter().zip(results) {
+            let old = &outs[i as usize].report;
+            let cut = crate::timing::of_the_run(o.report.status.detail());
+            if !cut || (!o.report.not_started() && o.report.paths >= old.paths) {
+                outs[i as usize] = o;
+            }
+        }
+    };
     let plain = Options {
         ct_spec: None,
         ..opts.clone()
@@ -19912,6 +19980,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         let contracts = contracts.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
         (outs, contracts.or(first))
     });
+    share_again(&now, &mut outs, &one);
     if !later.is_empty() {
         let mut ran = std::mem::take(&mut outs).into_iter();
         outs = (todo.iter())
@@ -20046,14 +20115,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         let flags = || -> Vec<AtomicBool> { todo.iter().map(|_| AtomicBool::new(false)).collect() };
         let (settled, logged) = (flags(), flags());
         let found: std::sync::Mutex<Vec<(u32, FuncOutcome)>> = std::sync::Mutex::new(Vec::new());
-        let other = |k: usize| {
-            let i = order[k];
-            if settled[i as usize].load(Relaxed) {
-                queued.fetch_sub(1, Relaxed);
-                return;
-            }
-            let fid = todo[i as usize];
-            logged[i as usize].store(true, Relaxed);
+        let late = |fid: u32| {
             let worker = progress.worker();
             if progress.on() {
                 let addr = env.func_addr[fid as usize].unwrap_or(0);
@@ -20063,7 +20125,17 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             let fopts = shared.as_ref().unwrap_or(&fopts);
             let o = assembly(&env, fid).unwrap_or_else(|| attempt(&env, fid, fopts));
             progress.done(&o.report, worker.as_deref());
-            found.lock().unwrap().push((i, o));
+            o
+        };
+        let other = |k: usize| {
+            let i = order[k];
+            if settled[i as usize].load(Relaxed) {
+                queued.fetch_sub(1, Relaxed);
+                return;
+            }
+            let fid = todo[i as usize];
+            logged[i as usize].store(true, Relaxed);
+            found.lock().unwrap().push((i, late(fid)));
         };
         let rest_set = std::thread::scope(|s| {
             let workers: Vec<_> = (0..jobs)
@@ -20111,7 +20183,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         let mut done = found.into_inner().unwrap();
         done.retain(|(i, _)| waiting(&outs[*i as usize]));
         done.sort_by_key(|d| d.0);
-        let (rest, done): (Vec<u32>, Vec<FuncOutcome>) = done.into_iter().unzip();
+        let (rest, mut done): (Vec<u32>, Vec<FuncOutcome>) = done.into_iter().unzip();
+        let rest_fids: Vec<u32> = rest.iter().map(|&i| todo[i as usize]).collect();
+        share_again(&rest_fids, &mut done, &late);
         for (&i, mut o) in rest.iter().zip(done) {
             settle_library(&mut o.report, &env);
             outs[i as usize] = o;
