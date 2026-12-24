@@ -15,9 +15,13 @@ size_t strnlen(const char *s, size_t n) {
   return i;
 }
 
+/* WRONG=3: the terminator is counted. */
 size_t strlen(const char *s) {
   size_t i = 0;
   while (s[i]) i++;
+#if WRONG == 3
+  i++;
+#endif
   return i;
 }
 
@@ -31,12 +35,15 @@ char *strcpy(char *d, const char *s) {
   return d;
 }
 
+/* WRONG=4: the terminator is not stored. */
 char *strcat(char *d, const char *s) {
   size_t n = 0;
   while (d[n]) n++;
   size_t i = 0;
   for (; s[i]; i++) d[n + i] = s[i];
+#if WRONG != 4
   d[n + i] = 0;
+#endif
   return d;
 }
 

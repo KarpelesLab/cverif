@@ -20,7 +20,10 @@
 //! after the function appended to the string, which GCC makes the first length plus what was
 //! appended (`CExec::strlen_grown`): `grown.c` and `grown.S`.  And `strcat` to a string the
 //! function stored, which GCC makes `strcpy` to the end of that string
-//! (`verify::appended_at`): `cat.c` and `cat.S`.
+//! (`verify::appended_at`): `cat.c` and `cat.S`.  And `strcat` of a string literal to a string
+//! of a length the function does not know, which GCC and clang make a call of `strlen` and
+//! stores of the characters at the end it found (`CExec::literal_append`): `lit.c`, `lit.S`
+//! and `lits.S`.
 //!
 //! Needs `arm-none-eabi-gcc` (and uses clang when it can target ARMv7-M); skipped without.
 
@@ -1211,4 +1214,241 @@ fn strcat_to_a_known_end_is_the_librarys() {
     let bad = assembled(&dir, "bad1.o", "cat.S", &["-DBAD=1"]);
     let r = check_cat(&linked(&dir, GCC, GCC_M4, &bad), &freestanding);
     not_proved(&r, C_COPIED, "freestanding BAD=1");
+}
+
+// ----- `strcat` of a literal to a string of unknown length, made `strlen` and stores -------
+
+/// The functions of `lit.c` whose code in `lit.S` calls `strlen` for the end of the string
+/// the source's `strcat` appends a literal to, and stores the characters there.
+const T_READING: &[&str] = &[
+    "t_one", "t_two", "t_ret", "t_long", "t_len", "t_twice", "t_after", "t_both", "t_local", "t_loclen", "t_store",
+    "t_call", "t_glob", "t_cond", "t_arr", "t_other", "t_cut", "t_cuts",
+];
+/// Those whose code makes no call for it: the end of the string is where the function
+/// stored it, or the literal is empty.
+const T_FOLDED: &[&str] = &["t_digit", "t_empty"];
+/// The one that appends a string that is no literal, and calls `strcat`.
+const T_CALLING: &str = "t_var";
+
+fn check_lit(image: &Image, given: &Given) -> Report {
+    check(image, &[corpus("lit.c")], given)
+}
+
+/// The functions of `lit.c` but `but`.
+fn lit_but(but: &[&str]) -> Vec<&'static str> {
+    (T_READING.iter().chain(T_FOLDED).chain(&[T_CALLING]))
+        .copied()
+        .filter(|n| !but.contains(n))
+        .collect()
+}
+
+/// `strcat(d, "xy")` compiled as `n = strlen(d)` and the stores of `'x'`, `'y'` and the
+/// terminator at `d + n`: the source's call reads the string at `d` to its terminator as
+/// that call of `strlen` does, and stores those three bytes at its end, which the call
+/// names for the binary's value to be compared with.  A later `strlen(d)` is that length
+/// plus two, a second literal goes two bytes further, and the length taken before is the
+/// one the call found.  An empty literal is nothing appended, which is what the compilers
+/// make of it.  The compilers' code is proved at each level (GCC's `-Os` calls `strcat`),
+/// and the fixtures of GCC's `-O2` and `-Os`, each on the image's `strlen` or `strcat`
+/// where the code calls it.
+#[test]
+fn literal_appended_is_proved() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("lit");
+    let src = corpus("lit.c");
+    for (cc, target) in [(GCC, GCC_M4), ("clang", CLANG_M3)] {
+        for opt in ["-O1", "-O2", "-O3", "-Os"] {
+            let name = format!("{cc}{opt}.o");
+            let Some(obj) = compile(&dir, &name, cc, target, &["-std=gnu11", opt], &src) else {
+                continue;
+            };
+            let r = check_lit(&linked(&dir, cc, target, &obj), &Given::default());
+            assert!(!r.funcs.is_empty());
+            for f in &r.funcs {
+                assert_eq!(f.status, Status::Proved, "{cc} {opt}: {}\n{}", f.name, describe(&r));
+            }
+        }
+    }
+    for defs in [&[][..], &["-DAGAIN=1"]] {
+        let obj = assembled(&dir, &format!("lit{}.o", defs.concat()), "lit.S", defs);
+        let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{defs:?}: {}\n{}", f.name, describe(&r));
+        }
+        for name in T_READING {
+            assert!(
+                rests(&r, name, "strlen", "PROVED"),
+                "{defs:?}: {name}\n{}",
+                describe(&r)
+            );
+        }
+        assert!(rests(&r, "t_long", "memcpy", "PROVED"), "{}", describe(&r));
+        // Not linked: the code that calls `strlen` for the source's `strcat` is not proved
+        // (there is no code of `strlen` to be the library's), without being a difference.
+        let r = check_lit(&load(&obj), &Given::default());
+        assert!(!r.has_mismatch(), "{defs:?} unlinked\n{}", describe(&r));
+        not_proved(&r, T_READING, "unlinked");
+        proved(&r, T_FOLDED, "unlinked");
+        proved(&r, &[T_CALLING], "unlinked");
+    }
+    // The code that calls `strcat`, and code that calls `strcpy` to the end of the string
+    // it stored where the source appends a literal to it.
+    for defs in [&[][..], &["-DCPY=1"]] {
+        let obj = assembled(&dir, &format!("lits{}.o", defs.concat()), "lits.S", defs);
+        let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{defs:?}: {}\n{}", f.name, describe(&r));
+        }
+        for name in lit_but(if defs.is_empty() {
+            &["t_empty"]
+        } else {
+            &["t_empty", "t_digit"]
+        }) {
+            assert!(
+                rests(&r, name, "strcat", "PROVED"),
+                "{defs:?}: {name}\n{}",
+                describe(&r)
+            );
+        }
+        if !defs.is_empty() {
+            assert!(rests(&r, "t_digit", "strcpy", "PROVED"), "{}", describe(&r));
+        }
+    }
+}
+
+/// What the code stores is compared with what `strcat` writes, byte by byte, at the end the
+/// binary's `strlen` found: the characters one byte beyond it, no terminator, another
+/// character, the second literal over the first and the literal of the other way are
+/// differences.  So are a length returned that is one more, a length taken before the
+/// store or the call that may change the string, a call of `strlen` and nothing stored
+/// where the source appends a string that is no literal, the length of the string
+/// appended to where the source's is another string's or the string was cut since, and a
+/// null character stored where the source appends an empty literal.  Code
+/// that calls `strcat` is compared as a call: another destination, another literal, a
+/// literal in memory that can be written, and a constant array of other characters.  And
+/// neither code is the code of a source that appends another literal or returns another
+/// length.
+#[test]
+fn literal_appended_is_compared() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("lit_bad");
+    let stored = lit_but(&["t_empty", T_CALLING]);
+    let kept = lit_but(&["t_loclen", "t_empty", T_CALLING]);
+    let lengths = &["t_len", "t_after", "t_both", "t_loclen"][..];
+    for (defs, wrong) in [
+        (&["-DBAD=1"][..], &stored[..]),
+        (&["-DBAD=2"], &kept[..]),
+        (&["-DBAD=3"], &kept[..]),
+        (&["-DBAD=4"], lengths),
+        (&["-DBAD=4", "-DAGAIN=1"], lengths),
+        (&["-DBAD=5"], &["t_store", "t_call"]),
+        (&["-DBAD=6"], &["t_twice", "t_cond"]),
+        (&["-DBAD=7"], &[T_CALLING]),
+        (&["-DBAD=8"], &["t_other", "t_cut", "t_cuts"]),
+        (&["-DBAD=9"], &["t_empty"]),
+    ] {
+        let obj = assembled(&dir, &format!("lit{}.o", defs.concat()), "lit.S", defs);
+        let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        let what = format!("lit.S {defs:?}");
+        mismatch(&r, wrong, &what);
+        proved(&r, &lit_but(wrong), &what);
+        // Not linked: a difference all the same, or at least no proof.
+        let r = check_lit(&load(&obj), &Given::default());
+        not_proved(&r, wrong, &format!("{what} unlinked"));
+    }
+    let literal = lit_but(&["t_one", "t_long", "t_twice", "t_cond", "t_arr", "t_empty", T_CALLING]);
+    let writable = lit_but(&["t_arr", "t_empty", T_CALLING]);
+    for (defs, wrong) in [
+        (&["-DBAD=1"][..], &["t_two", "t_len"][..]),
+        (&["-DBAD=2"], &literal[..]),
+        (&["-DBAD=3"], &writable[..]),
+        (&["-DBAD=4"], &["t_after"]),
+        (&["-DBAD=1", "-DCPY=1"], &["t_two", "t_len", "t_digit"]),
+    ] {
+        let obj = assembled(&dir, &format!("lits{}.o", defs.concat()), "lits.S", defs);
+        let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        let what = format!("lits.S {defs:?}");
+        mismatch(&r, wrong, &what);
+        proved(&r, &lit_but(wrong), &what);
+    }
+    // The constant array of the image holds other characters than the source's: what the
+    // routine appends is not what the source's call does (and the array is a difference of
+    // the data).
+    let obj = assembled(&dir, "lits-DBAD=5.o", "lits.S", &["-DBAD=5"]);
+    let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+    not_proved(&r, &["t_arr"], "lits.S BAD=5");
+    proved(&r, &lit_but(&["t_arr"]), "lits.S BAD=5");
+
+    for file in ["lit.S", "lits.S"] {
+        let obj = assembled(&dir, &format!("{file}.o"), file, &[]);
+        let image = linked(&dir, GCC, GCC_M4, &obj);
+        for (variant, wrong) in [("1", "t_two"), ("2", "t_len"), ("3", "t_twice")] {
+            let defines = [("SRC", variant)];
+            let given = Given {
+                defines: &defines,
+                ..Given::default()
+            };
+            let r = check_lit(&image, &given);
+            let what = format!("{file} SRC={variant}");
+            mismatch(&r, &[wrong], &what);
+            proved(&r, &lit_but(&[wrong]), &what);
+        }
+    }
+}
+
+/// The routine the code calls for the end of the string is the library's `strlen` only
+/// where its code is proved to be: with a routine of that name that counts the terminator,
+/// nothing that calls it is proved; nor is anything that calls a `strcat` that leaves the
+/// terminator out.  And in a freestanding program, where `strcat` is a function like
+/// another, code that calls `strlen` and stores the characters for it is not proved.
+#[test]
+fn literal_appended_is_the_librarys() {
+    if !have_gnu() {
+        return;
+    }
+    let dir = Scratch::new("lit_library");
+    let obj = assembled(&dir, "lit.o", "lit.S", &[]);
+    let calls = assembled(&dir, "lits.o", "lits.S", &[]);
+    let routines = corpus("routines.c");
+    let r = check_lit(
+        &with_routines(&dir, &obj, &routines, &["-g0", "-DWRONG=3"]),
+        &Given::default(),
+    );
+    let routine = func(&r, "strlen");
+    assert!(routine.library.is_some(), "{}", describe(&r));
+    assert!(matches!(routine.status, Status::Mismatch(_)), "{}", describe(&r));
+    unproved_on(&r, T_READING, "strlen", "wrong strlen");
+    proved(&r, T_FOLDED, "wrong strlen");
+    proved(&r, &[T_CALLING], "wrong strlen");
+    let r = check_lit(
+        &with_routines(&dir, &calls, &routines, &["-g0", "-DWRONG=4"]),
+        &Given::default(),
+    );
+    let routine = func(&r, "strcat");
+    assert!(routine.library.is_some(), "{}", describe(&r));
+    assert!(matches!(routine.status, Status::Mismatch(_)), "{}", describe(&r));
+    unproved_on(&r, &lit_but(&["t_empty"]), "strcat", "wrong strcat");
+    proved(&r, &["t_empty"], "wrong strcat");
+    for (what, obj) in [("lit.S", &obj), ("lits.S", &calls)] {
+        let r = check_lit(&with_routines(&dir, obj, &routines, &["-g0"]), &Given::default());
+        proved(&r, &lit_but(&[]), what);
+        proved(&r, &["strlen", "strcat"], what);
+    }
+
+    let freestanding = Given {
+        hosted: Some(false),
+        ..Given::default()
+    };
+    let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &freestanding);
+    not_proved(&r, T_READING, "freestanding");
+    not_proved(&r, T_FOLDED, "freestanding");
+    proved(&r, &[T_CALLING], "freestanding");
+    let bad = assembled(&dir, "bad1.o", "lit.S", &["-DBAD=1"]);
+    let r = check_lit(&linked(&dir, GCC, GCC_M4, &bad), &freestanding);
+    not_proved(&r, T_READING, "freestanding BAD=1");
+    not_proved(&r, T_FOLDED, "freestanding BAD=1");
 }
