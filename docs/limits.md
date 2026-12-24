@@ -197,6 +197,25 @@ types, calling conventions, overflow assumptions and source constructs.
   base): verify the linked image instead. There, in a linked image that
   leaves such a symbol undefined, a function that tests its address is
   `UNSUPPORTED` (the symbol could not be located).
+  A function an object file defines under a weak symbol may be replaced by the
+  link, and a call by that symbol is compared as a call, never followed (see
+  [Relocatable objects: weak definitions](how-it-works.md#relocatable-objects-weak-definitions)):
+  code that needs what the definition does (the compiler inlined nothing of
+  it, but the binary may return the call's value where the source returns the
+  argument the function returns) is not proved before the link. Which call
+  is one by a weak symbol is read from the relocation of the branch: a call
+  through a pointer formed from a weak symbol (`-mlong-calls`, a table of
+  functions) goes to the definition's address as the object is laid out, so a
+  call of a weak alias made so is a `MISMATCH` (`binary returns without
+  calling copy`), and a binary that calls the weak symbol so where the source
+  calls the function by its own name is compared as if it called that; a call
+  by an alias that is not weak of a weak definition is compared as a call of
+  the weak one, a false `MISMATCH` where the compiler inlined it; and a hosted
+  program's ordinary call of a library function the compiler expanded itself
+  is `PROVED` with a weak alias of that name in the object, whatever the
+  function behind it does (it is the library's function the source calls).
+  The comparison of two binaries (`--compare`) does not look at this: it
+  follows or compares a call by a weak symbol like any other.
 - **Loops made library calls.** Only the `strlen` and `memset` loop shapes of
   [Loops the compiler makes library calls of](how-it-works.md#loops-the-compiler-makes-library-calls-of)
   are matched with a call the binary makes; a copy loop made `memcpy` or `memmove`, a loop
@@ -215,8 +234,12 @@ types, calling conventions, overflow assumptions and source constructs.
   `strchr`, `strrchr`, `strncpy`). There is neither for the others (`strncmp`, `strcat`,
   ...), whose callers are then `INCONCLUSIVE` with a right definition as with a wrong
   one. A function reached under the built-in's name as an alias of another is tried
-  against the library's function of that name in the same way; as a weak alias in an
-  object file it is `UNSUPPORTED` where the call's length is not known. In a
+  against the library's function of that name in the same way. Under a weak symbol of
+  an object file (a weak definition, or a weak alias of a function of another name) the
+  call is compared as a call and the result rests on the definition for the links that
+  keep it; code that relies on what the library's function returns is `INCONCLUSIVE`
+  there, right or wrong the definition (see
+  [Relocatable objects: weak definitions](how-it-works.md#relocatable-objects-weak-definitions)). In a
   freestanding program, a built-in other than `memcpy`, `memmove` and `memset` that the
   compiler computed itself (`__builtin_strcpy(d, "text")` made stores,
   `__builtin_strcmp(a, "")` a test of one byte) is `INCONCLUSIVE` (`the binary may rely on

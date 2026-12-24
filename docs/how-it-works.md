@@ -1569,9 +1569,9 @@ The binary stays verified from its bytes, and nothing is taken from a name:
   an alias of it a call of `__builtin_memmove` rests on a function that is
   not the library's `memmove` (`the program's memcpy differs from the
   library's memmove`). Under a weak symbol of an object file, behind which the
-  linker may still put other code, the call is not compared: `UNSUPPORTED`
-  (`binary calls the program's my_copy under the name memcpy, where the source
-  calls the compiler's built-in memcpy`).
+  linker may still put other code, the same definition is what the call
+  reaches only where the link keeps it: see
+  [Relocatable objects: weak definitions](#relocatable-objects-weak-definitions).
 
 An ordinary call `memcpy(d, s, n)` keeps its meaning: in a freestanding
 program that defines `memcpy`, a call of that function, which is what its body
@@ -3064,6 +3064,67 @@ An object that refers to more than four such symbols, or has a
 relocation against one that is neither absolute nor a branch, is not verified
 for every link: none of its functions is proved, and the reason says so. The
 linked image has every address fixed.
+
+## Relocatable objects: weak definitions
+
+An object may also define a function under a weak symbol
+(`__attribute__((weak)) void hook(void) { ... }`, or `copy` a weak alias of
+`my_copy`). The link keeps that definition only where no other object defines
+the symbol: a call by it may reach other code in the program that is finally
+linked, and the object does not say which. So nothing is taken from the
+definition for such a call, and the definition is verified against its source
+on its own, as the code a link that keeps it has.
+
+Which call is one by a weak symbol is what its relocation says, and nothing
+else: the branch whose relocation names a function symbol the file defines and
+binds `STB_WEAK`. The address does not tell: `copy`, a weak alias, is where
+`my_copy` is as the object is laid out, and a call of `my_copy` itself (a
+relocation against that symbol, or none) reaches that code in every link.
+
+- A call by a weak symbol is compared as a call of that symbol's function,
+  with the source's call by that name. It is never followed into the
+  definition the object has, and nothing that definition does is used for it
+  (the value it returns, the registers it keeps, that it changes nothing). The
+  result rests on that definition for the links that keep it (`modulo
+  my_copy: PROVED`), as on any callee compared as a call.
+- The call the object binds to `copy` is not the source's call of `my_copy`,
+  nor the other way round: a link that brings another `copy` makes them two
+  functions, so each is a difference (`binary calls copy, which the source
+  does not call at this point`).
+- Code that needs what the definition does is not proved: a function that
+  returns the value of its call of `copy` where the source returns its own
+  argument differs wherever another `copy` returns something else, and is
+  reported as it is with a function the object does not define. A result that
+  is not a proof, of code that calls by a weak symbol, says so: `(a call of
+  `copy` is not followed: a weak symbol of the object file, behind which the
+  link may put other code)`.
+- A call of a compiler's built-in, or a hosted program's call of a library
+  function, that reaches a weak symbol (a weak `memcpy` of the program's, or a
+  `my_copy` by a weak alias `memcpy`) is read as a call on both sides, like the
+  call of a `memcpy` the object does not define, and the result also rests on
+  the definition being the library's function, which is what the source's call
+  means where the link keeps it: `PROVED` with a definition proved to be
+  `memcpy`, `INCONCLUSIVE` (`rests on the library's meaning for a function the
+  program defines`) with one that copies a byte less, for the definition and
+  for the alias alike. Where the binary relies on what the library promises of
+  the call (it returns the call's value for the destination, or calls
+  `memcpy` for a structure assignment the source makes itself), the result is
+  `INCONCLUSIVE` (`the binary may rely on what the C library promises of
+  memcpy, whose code the link may replace (a weak symbol of the object
+  file)` in a hosted program), right or wrong the definition: the same code
+  calling a `memcpy` the object binds for good is `PROVED`.
+- A piece of code that only jumps by a weak symbol is no
+  [linker stub](#linker-stubs): it has no fixed target before the link.
+
+In the linked image every binding is final: the weak definition that stayed is
+the function, followed and relied on like any other.
+
+What this does not cover: a call through a pointer that a relocation against
+a weak symbol formed (a literal of `-mlong-calls` code, an entry of a table)
+is taken to the definition's address as the object is laid out, like a call of
+the function by its own name; and a call by a symbol that is not weak of a
+definition that is (`also_add` an alias of a weak `add`) is compared as a call
+of the weak one. See [limits.md](limits.md).
 
 ## Linker stubs
 
