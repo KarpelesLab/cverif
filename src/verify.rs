@@ -15517,8 +15517,8 @@ fn verify_attempt(
                 .partition(|&n| env.hosted || ctx.unlinked_builtin.contains(n));
             // (A weak symbol of an object file has code here, which the link may replace:
             // see `verify_placed`, where `CEnv::lib_unresolved` is given its name.)
-            let (replaced, lacking): (Vec<&str>, Vec<&str>) = (lacking.into_iter())
-                .partition(|n| image.meta.weak_funcs.iter().any(|w| w == n));
+            let (replaced, lacking): (Vec<&str>, Vec<&str>) =
+                (lacking.into_iter()).partition(|n| image.meta.weak_funcs.iter().any(|w| w == n));
             let mut of = Vec::new();
             if !replaced.is_empty() {
                 of.push(format!(
@@ -17734,6 +17734,15 @@ const TRIAL_WORK: u64 = 100_000;
 /// (see `library_meaning`): the result rests on the routine's code, where it is a routine of
 /// the image.  (The program's own definition is settled by `library_contracts`.)
 fn note_meaning(job: &Job, name: &str) {
+    // (Under a name whose code the link is still to say, an undefined symbol of an object
+    // file or a weak one (`CEnv::lib_unresolved`), nothing here is the code the call reaches
+    // in every link, whatever the object has under the name: its own definition, where
+    // the symbol is weak, is one the link may replace.  A meaning given to such a call is
+    // given by the reading alone, `CEnv::unlinked_as_library` or `unlinked_builtins`, and
+    // the result is no proof.)
+    if (job.env.unlinked_as_library || job.env.unlinked_builtins) && job.env.lib_unresolved.contains(name) {
+        job.hypothetical.set(true);
+    }
     if library_code(job.image, job.env, name) {
         job.lib_used.borrow_mut().insert(name.to_string());
     } else if note_own_library(job, name) {
