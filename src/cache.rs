@@ -284,6 +284,7 @@ impl<'a> Cache<'a> {
             &env.lib_unresolved,
             env.follow_code,
             env.unlinked_as_library,
+            env.unlinked_builtins,
         ));
 
         let mut whole = Digest::new();

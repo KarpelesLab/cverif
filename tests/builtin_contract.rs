@@ -709,12 +709,9 @@ fn each_builtin_is_the_librarys_function_whatever_the_program_defines() {
                 if !called {
                     // The compiler did the work itself: the program's function, right or
                     // wrong, is not what the binary runs.
-                    no_mismatch(&r, "paint", &ctx);
-                    // (A freestanding program's calls are given the library's meaning for
-                    // the three functions a compiler requires of it only.)
-                    if b.hosted || matches!(case.name, "memcpy" | "memmove" | "memset") {
-                        proved(&r, "paint", &ctx);
-                    }
+                    // (In a freestanding program too: the built-in is the library's
+                    // function there.)
+                    proved(&r, "paint", &ctx);
                 } else if !ok {
                     not_proved(&r, "paint", &ctx);
                 } else {
@@ -1949,6 +1946,344 @@ fn a_mutated_definition_is_not_what_its_source_says() {
                 "{ctx}: the caller rests on nothing unproved\n{}",
                 describe(&r)
             );
+        }
+    }
+}
+
+/// Built-ins a compiler computes itself rather than leave them to the routine: a copy of a
+/// string literal, comparisons with literals and of one byte, the length of a literal and a
+/// test of a length against zero, a search of a literal.
+const COMPUTED: &str = "
+void hello(char *d) { __builtin_strcpy(d, \"hello\"); }
+int cmp_empty(const char *a) { return __builtin_strcmp(a, \"\") != 0; }
+size_t len3(void) { return __builtin_strlen(\"abc\"); }
+int is_empty(const char *s) { return __builtin_strlen(s) == 0; }
+int cmp1(const unsigned char *a, const unsigned char *b) { return __builtin_memcmp(a, b, 1) == 0; }
+int diff1(const unsigned char *a, const unsigned char *b) { return __builtin_memcmp(a, b, 1); }
+int cmp_ab(const char *a) { return __builtin_memcmp(a, \"ab\", 2) == 0; }
+const char *colon(void) { return __builtin_strchr(\"a:b\", ':'); }
+int lit_cmp(void) { return __builtin_strcmp(\"a\", \"c\") < 0; }
+int lit_mem(void) { return __builtin_memcmp(\"ab\", \"ac\", 2) < 0; }
+";
+
+/// The same functions, each doing something else: another string stored, a test inverted,
+/// another length, a byte too many compared, the operands exchanged, another character
+/// searched.
+const MISCOMPUTED: &str = "
+void hello(char *d) { __builtin_strcpy(d, \"hellp\"); }
+int cmp_empty(const char *a) { return __builtin_strcmp(a, \"\") == 0; }
+size_t len3(void) { return __builtin_strlen(\"abcd\"); }
+int is_empty(const char *s) { return __builtin_strlen(s) == 1; }
+int cmp1(const unsigned char *a, const unsigned char *b) { return __builtin_memcmp(a, b, 2) == 0; }
+int diff1(const unsigned char *a, const unsigned char *b) { return __builtin_memcmp(b, a, 1); }
+int cmp_ab(const char *a) { return __builtin_memcmp(a, \"ac\", 2) == 0; }
+const char *colon(void) { return __builtin_strchr(\"a:b\", 'b'); }
+int lit_cmp(void) { return __builtin_strcmp(\"c\", \"a\") < 0; }
+int lit_mem(void) { return __builtin_memcmp(\"ac\", \"ab\", 2) < 0; }
+";
+
+/// The object `obj` as it is: the routines it refers to have no code in it.
+fn alone(obj: &Path) -> Image {
+    Image::from_elf(&std::fs::read(obj).expect("read the object")).expect("load ELF")
+}
+
+/// The number of calls of `name` the code of the object `obj` makes (its relocations
+/// against the symbol).
+fn calls_of(obj: &Path, name: &str) -> usize {
+    let out = Command::new("arm-none-eabi-objdump")
+        .arg("-r")
+        .arg(obj)
+        .output()
+        .expect("arm-none-eabi-objdump");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.contains("R_ARM_THM_") && l.split_whitespace().last() == Some(name))
+        .count()
+}
+
+/// A built-in the compiler computes is the library's function in a freestanding program as
+/// in a hosted one (#242): `__builtin_strcpy(d, "hello")` is the six bytes stored,
+/// `__builtin_strlen("abc")` is 3, whatever the program was built as and whatever it is read
+/// as.  GCC computes them under `-ffreestanding` too, and clang at least the constant ones.
+///
+/// Read as the object alone (the routines the code calls have no code in the input: a call
+/// of one is a call, and a built-in computed in one function is still computed where another
+/// function leaves it to the routine) and linked with the library's routines (a call the
+/// binary makes for what the source computes rests on the routine's code).
+#[test]
+fn a_computed_builtin_is_the_librarys_function_in_a_freestanding_program() {
+    let dir = Dir::of("computed");
+    let src = dir.write("computed.c", &format!("{PROTOTYPES}{COMPUTED}"));
+    for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+        let Some(obj) = compile(b, &src) else {
+            continue;
+        };
+        // (As the program it was built as, and as the other: the built-in is the same.)
+        for read in [b.hosted, !b.hosted] {
+            let ctx = format!("{} read as {}", b.tag(), if read { "hosted" } else { "freestanding" });
+            all_proved(&check_image(alone(&obj), &[&src], Some(read)), &format!("{ctx}, alone"));
+            all_proved(&check(&obj, &[&src], read), &format!("{ctx}, linked"));
+        }
+    }
+}
+
+/// Code that computes something else than the built-in is found to differ, in a freestanding
+/// program as in a hosted one: another string stored, another length, a byte too many
+/// compared, the result of the other order.  Never a proof.
+#[test]
+fn code_that_computes_another_builtin_is_found_to_differ() {
+    let dir = Dir::of("miscomputed");
+    let src = dir.write("computed.c", &format!("{PROTOTYPES}{COMPUTED}"));
+    let wrong = dir.write("miscomputed.c", &format!("{PROTOTYPES}{MISCOMPUTED}"));
+    for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+        let Some(obj) = compile(b, &wrong) else {
+            continue;
+        };
+        for read in [b.hosted, !b.hosted] {
+            let ctx = format!("{} read as {}", b.tag(), if read { "hosted" } else { "freestanding" });
+            for (how, r) in [
+                ("alone", check_image(alone(&obj), &[&src], Some(read))),
+                ("linked", check(&obj, &[&src], read)),
+            ] {
+                let ctx = format!("{ctx}, {how}");
+                for f in [
+                    "hello",
+                    "cmp_empty",
+                    "len3",
+                    "is_empty",
+                    "cmp1",
+                    "diff1",
+                    "cmp_ab",
+                    "colon",
+                ] {
+                    mismatch(&r, f, &ctx);
+                }
+                // (A result of the wrong sign for two literals: not compared yet where the
+                // value is one the library chooses, and never proved.)
+                for f in ["lit_cmp", "lit_mem"] {
+                    not_proved(&r, f, &ctx);
+                }
+            }
+        }
+    }
+}
+
+/// The value of a pure built-in called twice is the value of one call, in a freestanding
+/// program too.  Where the binary makes one call of `strlen` for the two, the result rests
+/// on the code that call reaches: proved with the library's routine linked, and no proof
+/// (and no difference) with the object alone, where nothing says what the call does.  A
+/// binary that adds one is found to differ either way.
+#[test]
+fn a_pure_builtin_called_once_rests_on_the_code_it_reaches() {
+    let dir = Dir::of("pure-once");
+    let twice = "size_t twice(const char *s) { return __builtin_strlen(s) + __builtin_strlen(s); }\n";
+    let src = dir.write("twice.c", &format!("{PROTOTYPES}{twice}"));
+    let wrong = dir.write(
+        "twice_wrong.c",
+        &format!("{PROTOTYPES}{}", twice.replace("; }", " + 1; }")),
+    );
+    for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+        let Some(obj) = compile(b, &src) else {
+            continue;
+        };
+        let ctx = b.tag();
+        let once = calls_of(&obj, "strlen") == 1;
+        all_proved(&check(&obj, &[&src], b.hosted), &format!("{ctx}, linked"));
+        let r = check_image(alone(&obj), &[&src], Some(b.hosted));
+        if once {
+            not_proved(&r, "twice", &format!("{ctx}, alone"));
+            no_mismatch(&r, "twice", &format!("{ctx}, alone"));
+        } else {
+            all_proved(&r, &format!("{ctx}, alone"));
+        }
+        let Some(obj) = compile(b, &wrong) else {
+            continue;
+        };
+        mismatch(&check(&obj, &[&src], b.hosted), "twice", &format!("{ctx}, linked"));
+        not_proved(
+            &check_image(alone(&obj), &[&src], Some(b.hosted)),
+            "twice",
+            &format!("{ctx}, alone"),
+        );
+    }
+}
+
+/// An ordinary call is not the built-in: in a freestanding program `strlen("abc")` is a
+/// call of whatever function the program has under that name, and code that returns 3
+/// without calling it has not done what the source says.  So the functions above written
+/// with ordinary calls, built as a hosted program (the compiler computes them) and read as
+/// a freestanding one, are not proved: nothing is claimed of them, the binary may rely on
+/// what the library promises.  Built as a freestanding program, the code makes the calls and
+/// is proved, read either way; built and read as a hosted one, the calls are the library's.
+#[test]
+fn an_ordinary_call_of_a_freestanding_program_is_not_the_builtin() {
+    let dir = Dir::of("ordinary-computed");
+    // (And functions with one of each, in either order: only the ordinary call is not the
+    // built-in.)
+    const MIXED: &str = "size_t mixed(char *d) { __builtin_strcpy(d, \"hi\"); return strlen(\"abc\"); }
+size_t mixed2(char *d) { size_t n = strlen(\"abc\"); __builtin_strcpy(d, \"hi\"); return n; }
+";
+    let src = dir.write(
+        "ordinary.c",
+        &format!("{PROTOTYPES}{}{MIXED}", COMPUTED.replace("__builtin_", "")),
+    );
+    for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+        let Some(obj) = compile(b, &src) else {
+            continue;
+        };
+        for read in [true, false] {
+            let ctx = format!("{} read as {}", b.tag(), if read { "hosted" } else { "freestanding" });
+            for (how, r) in [
+                ("alone", check_image(alone(&obj), &[&src], Some(read))),
+                ("linked", check(&obj, &[&src], read)),
+            ] {
+                let ctx = format!("{ctx}, {how}");
+                if !b.hosted || read {
+                    // (Alone, a hosted build's function that leaves its built-in to the
+                    // routine and computes its ordinary call is proved by no reading of the
+                    // routines that are not here: all calls, the built-ins alone the
+                    // library's, or all the library's.  No difference is claimed of it.  A
+                    // freestanding build's, which calls for the ordinary call, is proved by
+                    // the second.)
+                    let unlinked = how == "alone" && read && b.hosted;
+                    for f in &r.funcs {
+                        if unlinked && f.name.starts_with("mixed") {
+                            no_mismatch(&r, &f.name, &ctx);
+                        } else {
+                            proved(&r, &f.name, &ctx);
+                        }
+                    }
+                    continue;
+                }
+                // Built hosted, read freestanding: a function whose code makes the call the
+                // source makes is proved; one whose code computes the call is not, and no
+                // difference is claimed of it.
+                let mut computed = 0;
+                for f in &r.funcs {
+                    match &f.status {
+                        Status::Proved => {}
+                        Status::Inconclusive(why) => {
+                            assert!(
+                                why.contains("which a freestanding program's call is not given"),
+                                "{ctx}: {} {why}",
+                                f.name
+                            );
+                            computed += 1;
+                        }
+                        _ => panic!("{ctx}: {}\n{}", f.name, describe(&r)),
+                    }
+                }
+                // (Every compiler computes the length of a literal and the comparisons of
+                // two.)
+                for f in ["len3", "lit_cmp", "lit_mem", "mixed", "mixed2"] {
+                    not_proved(&r, f, &ctx);
+                }
+                assert!(computed >= 3, "{ctx}\n{}", describe(&r));
+                // (What the result names is the ordinary call, not the built-in beside it:
+                // with the routines linked, the built-in lacks nothing.)
+                for f in ["mixed", "mixed2"] {
+                    let why = status(&r, f).detail();
+                    let of = why
+                        .split("promises of ")
+                        .nth(1)
+                        .unwrap_or_else(|| panic!("{ctx}: {f}: {why}"));
+                    assert!(of.contains("strlen"), "{ctx}: {f}: {why}");
+                    assert!(how != "linked" || !of.contains("strcpy"), "{ctx}: {f}: {why}");
+                }
+            }
+        }
+    }
+}
+
+/// What the compilers rely on of a built-in they leave to the routine: it returns its
+/// destination, writes the bytes of its range and no others (so a value loaded before it is
+/// the same after it, and a store it overwrites may go), reads no more of a fill's `int`
+/// argument than its byte, and (`strlen`) writes nothing at all.
+const KEPT: &str = "
+char *strncpy(char *, const char *, size_t);
+int sprintf(char *, const char *, ...);
+extern int g;
+void use(char *);
+void *ret_dest(void *d, const void *s, size_t n) { return __builtin_memcpy(d, s, n); }
+int keeps(size_t n) { char b[16]; int v = g; if (n - 1 > 15) return 0; __builtin_memset(b, 0, n); return v + g + b[0]; }
+void fill(char *p, int c, size_t n) { __builtin_memset(p, c, n); }
+void fill100(char *p, size_t n) { __builtin_memset(p, 0x100, n); }
+void over(const char *s) { char b[16]; b[0] = 'a'; b[3] = ':'; b[4] = 0; b[11] = 1; b[12] = 2; __builtin_strncpy(b + 4, s, 8); use(b); }
+void fmt(char *d) { __builtin_sprintf(d, \"ab\"); }
+int cpy_local(const char *s) { char b[16]; int v = g; __builtin_strcpy(b, s); int w = g; use(b); return v + w; }
+size_t len_kept(const char *s) { int v = g; size_t n = __builtin_strlen(s); return n + v + g; }
+char gb[8];
+int beside;
+int inside(const char *s, size_t n) { beside = 5; __builtin_memcpy(gb, s, n); return beside; }
+int cpy_world(const char *s) { int v = beside; __builtin_strcpy(gb, s); return v + beside; }
+";
+
+/// The same functions, each doing something else: the source returned, a value one off,
+/// another fill byte, a store next to the copied range left out, another text, another
+/// value for the object beside the one copied into.
+const MISKEPT: &str = "
+char *strncpy(char *, const char *, size_t);
+int sprintf(char *, const char *, ...);
+extern int g;
+void use(char *);
+void *ret_dest(void *d, const void *s, size_t n) { __builtin_memcpy(d, s, n); return (void *)s; }
+int keeps(size_t n) { char b[16]; int v = g; if (n - 1 > 15) return 0; __builtin_memset(b, 0, n); return v + g + b[0] + 1; }
+void fill(char *p, int c, size_t n) { __builtin_memset(p, c + 1, n); }
+void fill100(char *p, size_t n) { __builtin_memset(p, 0x101, n); }
+void over(const char *s) { char b[16]; b[0] = 'a'; b[4] = 0; b[11] = 1; b[12] = 2; __builtin_strncpy(b + 4, s, 8); use(b); }
+void fmt(char *d) { __builtin_sprintf(d, \"ac\"); }
+int cpy_local(const char *s) { char b[16]; int v = g; __builtin_strcpy(b, s); int w = g; use(b); return v + w + 1; }
+size_t len_kept(const char *s) { int v = g; size_t n = __builtin_strlen(s); return n + v + g + 1; }
+char gb[8];
+int beside;
+int inside(const char *s, size_t n) { beside = 5; __builtin_memcpy(gb, s, n); return beside + 1; }
+int cpy_world(const char *s) { int v = beside; __builtin_strcpy(gb, s); return v + beside + 1; }
+";
+
+/// What a built-in the binary leaves to the routine promises holds in a freestanding
+/// program as in a hosted one (#242): code that relies on it (a value kept in a register
+/// across a fill of a local, a dropped store, a fill byte passed as a byte, GCC's stores for
+/// `__builtin_sprintf(d, "ab")`, a variable kept across a copy of unknown length or of a
+/// string into the object beside it: the copy lies in its object, C11 7.24.1p1) is proved, with the routine
+/// the call reaches verified to be the library's.  Nothing is taken from the name: the built-in's destination is returned by
+/// what the built-in is, not under the assumption a freestanding program's ordinary
+/// `memcpy` is given.  Code that does something else is found to differ.
+#[test]
+fn what_a_called_builtin_promises_holds_in_a_freestanding_program() {
+    let dir = Dir::of("kept");
+    let src = dir.write("kept.c", &format!("{PROTOTYPES}{KEPT}"));
+    let wrong = dir.write("miskept.c", &format!("{PROTOTYPES}{MISKEPT}"));
+    for b in builds(&[GCC, CLANG]) {
+        let ctx = b.tag();
+        if let Some(obj) = compile(b, &src) {
+            let r = check(&obj, &[&src], b.hosted);
+            all_proved(&r, &ctx);
+            assert!(
+                !func(&r, "ret_dest")
+                    .assumes
+                    .iter()
+                    .any(|a| a.contains("(freestanding)")),
+                "{ctx}: {:?}",
+                func(&r, "ret_dest").assumes
+            );
+        }
+        if let Some(obj) = compile(b, &wrong) {
+            let r = check(&obj, &[&src], b.hosted);
+            for f in [
+                "ret_dest",
+                "keeps",
+                "fill",
+                "fill100",
+                "over",
+                "fmt",
+                "cpy_local",
+                "len_kept",
+                "inside",
+                "cpy_world",
+            ] {
+                mismatch(&r, f, &ctx);
+            }
         }
     }
 }

@@ -790,7 +790,14 @@ gets the same value for the same strings, wherever the call comes: before the
 source's next call, of another function (`strncmp`) or of the same one on other
 strings. The call writes nothing and its result depends on the strings alone,
 so it is taken for that computation; a binary that passes another literal gets
-another value and is a `MISMATCH` where the value matters.
+another value and is a `MISMATCH` where the value matters. This is the
+library's function too: in a freestanding program an ordinary `strlen("abc")`
+is a call of whatever function has that name, and code that returns 3 without
+calling it is not proved (`INCONCLUSIVE`: `the binary may rely on what the C
+library promises of strlen, which a freestanding program's call is not
+given`). A call written `__builtin_strlen("abc")` is the library's function in
+any program (see [Explicit
+built-ins](#explicit-built-ins-__builtin_memcpy-and-the-like)).
 
 `memcpy`, `memmove` and `memset` return their destination (C11 7.24.2.1,
 7.24.2.2, 7.24.6.1), and a compiler reads through the value the call returned
@@ -1566,6 +1573,22 @@ The binary stays verified from its bytes, and nothing is taken from a name:
 - where the compiler expands the built-in (a short copy of a known length),
   the expansion is compared with the contract, with or without a function of
   that name in the program;
+- where the compiler computes the built-in itself (`__builtin_strcpy(d,
+  "text")` made stores, `__builtin_strlen("abc")` the constant 3,
+  `__builtin_strlen(s) == 0` and `__builtin_strcmp(a, "")` a test of one
+  byte, `__builtin_memcmp(a, b, 1)` the difference of two bytes,
+  `__builtin_strchr("a:b", ':')` a constant pointer), the source is read with
+  the same value, in a freestanding program as in a hosted one: GCC computes
+  these under `-ffreestanding` too, and clang the constant ones. Code that
+  stores another string, returns another length or compares a byte more is a
+  `MISMATCH`. Where the binary makes the call instead (clang under
+  `-ffreestanding` calls `strcmp` for `__builtin_strcmp(a, "")`), what the
+  call does is the code it reaches, as in the next two cases; in an object
+  file that only refers to the routine the call is compared as a call, and a
+  call the binary makes for two built-ins (one `strlen` for `__builtin_strlen(s)
+  + __builtin_strlen(s)`) is not verified there (`INCONCLUSIVE`: `the binary
+  may rely on what the C library promises of strlen, whose code is not in the
+  input`);
 - where it calls the symbol of the plain name and the code there has no
   source, that code is verified against the contract of its name like any
   [library routine](#library-routines-without-source), and the result rests on
@@ -1608,7 +1631,12 @@ The binary stays verified from its bytes, and nothing is taken from a name:
 
 An ordinary call `memcpy(d, s, n)` keeps its meaning: in a freestanding
 program that defines `memcpy`, a call of that function, which is what its body
-does, on overlapping blocks too.
+does, on overlapping blocks too. So does an ordinary call of a function the
+program only declares: in a freestanding program `strcpy(d, "hello")`,
+`strlen("abc")` and `strcmp(a, "")` are calls of whatever functions have these
+names, and code that stores the six bytes, returns 3 or tests one byte without
+calling them is not proved (nor is a difference claimed: `INCONCLUSIVE`, the
+binary may rely on what the library promises).
 
 #### An ordinary call of the program's `memcmp`, `strcmp`, `strcpy` or `strchr`
 
@@ -2992,9 +3020,10 @@ is all an object file says.  A binary that leaves to such a call something the s
 itself (a copy, a division) is `UNSUPPORTED`; a difference found where the binary may rely
 on what the library promises of a function whose code is not there is shown only if it
 stands with those promises (`INCONCLUSIVE` otherwise).  So is one found next to a
-freestanding program's call of such a function (`-ffreestanding` recorded or given), which
-is given none of the library's meaning, code or not: what the call reaches may have it, and
-the compiler may rely on it.  Link the image with its libraries to have their routines
+freestanding program's ordinary call of such a function (`-ffreestanding` recorded or
+given), which is given none of the library's meaning, code or not: what the call reaches may
+have it, and the compiler may rely on it.  (A call written `__builtin_NAME` is the library's
+function in a freestanding program too.)  Link the image with its libraries to have their routines
 checked.
 
 In a freestanding program, GCC can turn `int data[8] = {0};` into a call to

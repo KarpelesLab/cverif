@@ -156,6 +156,14 @@ pub struct CEnv<'a> {
     /// they are read as calls stands with what the library promises (see
     /// `verify::verify_attempt`), never for a proof.
     pub(crate) unlinked_as_library: bool,
+    /// The calls of the compiler's built-ins (`Func::builtin`) of `lib_unresolved` routines
+    /// are read as the library's functions, which is what a built-in is in any program
+    /// (`CExec::library_call`), where the first reading took them for calls because the
+    /// input refers to the routine without having its code (`library_here`).  A result
+    /// read so stands if no call the binary makes was given a meaning by it (see
+    /// `verify::verify_attempt`): the compiler computed the built-in in this function and
+    /// left it to the routine in another.  Ordinary calls stay what they are.
+    pub(crate) unlinked_builtins: bool,
     /// How the compiler had the text of `asm` statements assembled.
     pub asm_target: crate::thumb::assembler::Target,
     /// The core the binary runs on (the text of `asm` statements runs on it too).
@@ -271,7 +279,10 @@ impl CEnv<'_> {
         // (The program's own definition too, where it is under a weak symbol of an object
         // file: the link may put other code there, and `lib_unresolved` has its name.)
         (library || f.body.is_none())
-            && (self.lib_code.contains(&*f.name) || self.unlinked_as_library || !self.lib_unresolved.contains(&*f.name))
+            && (self.lib_code.contains(&*f.name)
+                || self.unlinked_as_library
+                || (self.unlinked_builtins && f.builtin)
+                || !self.lib_unresolved.contains(&*f.name))
     }
 
     /// One of the program's own functions that a hosted compiler takes for the C library's
@@ -361,6 +372,7 @@ impl CEnv<'_> {
             lib_unresolved,
             rust_zip_copies,
             unlinked_as_library,
+            unlinked_builtins,
             asm_target,
             profile,
             ghosts,
@@ -411,7 +423,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{hosted_known:?};{trial_allocations:?};{trial_calloc:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};",
+            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{hosted_known:?};{trial_allocations:?};{trial_calloc:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};{unlinked_builtins:?};",
             sorted(veneers)
         )?;
         write!(
@@ -3152,6 +3164,7 @@ impl<'a> CEnv<'a> {
                 .cloned()
                 .collect(),
             unlinked_as_library: false,
+            unlinked_builtins: false,
             trial_allocations: false,
             trial_calloc: None,
             rust_zip_copies: false,
@@ -7049,6 +7062,25 @@ impl<'a> CExec<'a> {
     /// if any: not where GCC may read it in either way (`access_unsure`).
     fn access_in_gcc_units(&self, base: TypeId, union: Option<TypeId>) -> bool {
         self.in_gcc_units() && !self.access_unsure(base, union)
+    }
+
+    /// Does a call of `f` mean what the C library's function of that name does, to the
+    /// compiler of the code that makes it?  In a hosted program, where the name is the
+    /// library's (C11 7.1.3).  And a call written `__builtin_NAME` (`Func::builtin`) whatever
+    /// the program is: the built-in is the function the compiler documents, with the
+    /// library's contract, under `-ffreestanding` and `-fno-builtin` as without them (GCC
+    /// and clang compute `__builtin_strlen("abc")` and make `__builtin_strcpy(d, "text")`
+    /// stores there too), and never the function the program defines under the plain name
+    /// (`parse::Parser::builtin_function`, #242).  It is so by how the call is spelled, which
+    /// the source says, not by what a symbol is called: an ordinary call `strlen(s)` of a
+    /// freestanding program is a call of whatever function has that name, and is given none
+    /// of this.
+    ///
+    /// This decides only what the source's call means.  Where the binary makes a call for
+    /// it, what that call does is still the code it reaches, verified against the library's
+    /// function (`verify::library_meaning`, `verify::own_definition`).
+    fn library_call(&self, f: &crate::c::ast::Func) -> bool {
+        f.builtin || self.env.hosted
     }
 
     /// Is a call of `f`, one of the program's own functions that `CEnv::is_library` takes
@@ -11906,8 +11938,16 @@ impl<'a> CExec<'a> {
         // or a freestanding program's, which is given none.  See `verify::verify_attempt`,
         // where a difference found next to such a call is shown only if it stands with what
         // the library promises.)
-        if (!here || !self.env.hosted) && (f.body.is_none() || (library && !here)) && library_meaning_known(&f.name) {
+        // (Nor a call of the compiler's built-in, which has the library's meaning in a
+        // freestanding program too: see `library_call`.)
+        if (f.body.is_none() || (library && !here))
+            && library_meaning_known(&f.name)
+            && (!here || !self.library_call(f))
+        {
             ctx.unlinked_library.insert(f.name.to_string());
+            if f.builtin {
+                ctx.unlinked_builtin.insert(f.name.to_string());
+            }
         }
         // (What this call is given of the library's meaning: see `Event::library`.)
         self.pending_library = false;
@@ -12374,7 +12414,7 @@ impl<'a> CExec<'a> {
             }
             // A string constant searched for a known character: a hosted program's
             // compiler does the search.
-            "strchr" if vals.len() == 2 && self.env.hosted => {
+            "strchr" if vals.len() == 2 && self.library_call(f) => {
                 let known = (self.literal(ctx, vals[0].0).and_then(c_str))
                     .map(|s| s.to_vec())
                     .or_else(|| self.constant_string(ctx, vals[0].0));
@@ -12438,7 +12478,7 @@ impl<'a> CExec<'a> {
                         if self.not_const_object(ctx, dst, n as u32) {
                             return Err(Stop::Undefined);
                         }
-                        if self.env.hosted && ctx.tm.width(dst) == 32 && ctx.region(dst).is_none() {
+                        if ctx.tm.width(dst) == 32 && ctx.region(dst).is_none() && self.library_call(f) {
                             let len = ctx.tm.konst(32, n);
                             self.sealed_apart(ctx, dst, len);
                         }
@@ -12462,7 +12502,7 @@ impl<'a> CExec<'a> {
                 }
             }
             // A string literal copied, or formatted alone (see `literal_copy`).
-            "strcpy" | "strcat" | "sprintf" | "snprintf" if self.env.hosted => {
+            "strcpy" | "strcat" | "sprintf" | "snprintf" if self.library_call(f) => {
                 if let Some(r) = self.literal_copy(ctx, &f.name, &vals) {
                     return Ok(r);
                 }
@@ -12472,7 +12512,9 @@ impl<'a> CExec<'a> {
                 }
             }
             // Library string functions on string literals have a value known at compile time.
-            "strlen" if vals.len() == 1 => {
+            // (The library's functions: a freestanding program's `strlen` is a function like
+            // another, and code that returns 3 for its call on "abc" has not called it.)
+            "strlen" if vals.len() == 1 && self.library_call(f) => {
                 if let Some(s) = self.literal(ctx, vals[0].0)
                     && let Some(s) = c_str(s)
                 {
@@ -12481,7 +12523,7 @@ impl<'a> CExec<'a> {
                     return Ok(v);
                 }
             }
-            "strcmp" if vals.len() == 2 => {
+            "strcmp" if vals.len() == 2 && self.library_call(f) => {
                 if let (Some(a), Some(b)) = (self.literal(ctx, vals[0].0), self.literal(ctx, vals[1].0))
                     && let (Some(a), Some(b)) = (c_str(a), c_str(b))
                 {
@@ -12496,8 +12538,7 @@ impl<'a> CExec<'a> {
                 // only its sign), so the binary that makes the call is given the same value
                 // under the named assumption that the library computes it so, as GCC and
                 // LLVM do (see `verify::model_value_call`).
-                if self.env.hosted
-                    && f.body.is_none()
+                if f.body.is_none()
                     && let Some(empty_first) = self.empty_operand(ctx, vals[0].0, vals[1].0)
                 {
                     let other = if empty_first { vals[1].0 } else { vals[0].0 };
@@ -12511,7 +12552,7 @@ impl<'a> CExec<'a> {
                     });
                 }
             }
-            "memcmp" if vals.len() == 3 => {
+            "memcmp" if vals.len() == 3 && self.library_call(f) => {
                 if let Some(n) = ctx.tm.as_const(vals[2].0)
                     && let (Some(a), Some(b)) = (self.literal(ctx, vals[0].0), self.literal(ctx, vals[1].0))
                     && let (Some(a), Some(b)) = (a.get(..n as usize), b.get(..n as usize))
@@ -12521,7 +12562,7 @@ impl<'a> CExec<'a> {
                     return Ok(v);
                 }
                 // One byte: what a hosted program's compiler expands the call to.
-                if self.env.hosted && ctx.tm.as_const(vals[2].0) == Some(1) {
+                if ctx.tm.as_const(vals[2].0) == Some(1) {
                     let a = self.read(ctx, vals[0].0, 1);
                     let b = self.read(ctx, vals[1].0, 1);
                     return Ok(byte_difference(ctx, a, b));
@@ -12557,7 +12598,7 @@ impl<'a> CExec<'a> {
                 return Ok(popcount(ctx, vals[0].0));
             }
             // What a hosted program's compiler computes in place of the call.
-            "isdigit" | "isascii" | "toascii" | "ffs" | "ffsl" if vals.len() == 1 && self.env.hosted => {
+            "isdigit" | "isascii" | "toascii" | "ffs" | "ffsl" if vals.len() == 1 && self.library_call(f) => {
                 if let Some(v) = library_value(ctx, &f.name, vals[0].0) {
                     return Ok(v);
                 }
@@ -12737,18 +12778,20 @@ impl<'a> CExec<'a> {
         // program relies on whoever provides the function: the formatted length.
         // (Whoever provides the function, a hosted compiler relies on it: only where the call
         // reaches code verified against that, see `verify::library_meaning`.)
-        let at_least = match (&*f.name, self.env.hosted && here) {
-            ("sprintf", true) => vals.get(1),
-            ("snprintf", true) => vals.get(2),
+        let at_least = match (&*f.name, here) {
+            ("sprintf", true) if self.library_call(f) => vals.get(1),
+            ("snprintf", true) if self.library_call(f) => vals.get(2),
             _ => None,
         }
         .and_then(|fmt| self.literal(ctx, fmt.0))
         .map(printf_min_len);
         self.pending_library |= at_least.is_some();
         // These return their first argument.
-        let returns_dest = (self.env.hosted && (!opaque || library) && here)
+        let returns_dest = ((!opaque || library) && here)
             .then(|| match (&*f.name, vals.len()) {
-                ("memcpy" | "memmove" | "memset" | "strncpy" | "strncat", 3) | ("strcpy" | "strcat", 2) => {
+                ("memcpy" | "memmove" | "memset" | "strncpy" | "strncat", 3) | ("strcpy" | "strcat", 2)
+                    if self.library_call(f) =>
+                {
                     Some(vals[0].0)
                 }
                 _ => None,
@@ -12770,11 +12813,11 @@ impl<'a> CExec<'a> {
                     "memset" => FREESTANDING_MEMSET,
                     _ => return None,
                 };
-                let library = !self.env.hosted
-                    && f.body.is_none()
+                let library = f.body.is_none()
                     && here
                     && vals.len() == 3
-                    && vals.iter().all(|v| ctx.tm.width(v.0) == 32);
+                    && vals.iter().all(|v| ctx.tm.width(v.0) == 32)
+                    && !self.library_call(f);
                 library.then(|| {
                     ctx.library_values.insert(name);
                     vals[0].0
@@ -12804,9 +12847,10 @@ impl<'a> CExec<'a> {
         // stored and nothing else called since: the value of the first call (see
         // `PURE_LIBRARY`).  (Also the program's own `strlen`, which callers compiled for a
         // hosted program take for the library's: see `CEnv::is_library`.)
-        let pure = (self.env.hosted && (f.body.is_none() || library) && here && as_library && !noreturn)
+        let pure = ((f.body.is_none() || library) && here && as_library && !noreturn)
             .then(|| PURE_LIBRARY.iter().find(|x| x.0 == &*f.name))
-            .flatten();
+            .flatten()
+            .filter(|_| self.library_call(f));
         let own_pure = self.own_pure(fid, opaque, library, twice || noreturn);
         let again = (pure.is_some() || own_pure)
             .then(|| self.pure_again(ctx, &f.name, &vals))
@@ -12833,18 +12877,18 @@ impl<'a> CExec<'a> {
                 // memory is then not changed at all.  A range of world memory made unknown
                 // would be sound too, but every later read would have to be placed against
                 // it, which costs more than it gains.)
-                if self.env.hosted
-                    && (!opaque || library)
+                if (!opaque || library)
                     && here
                     && vals.len() == 3
                     && matches!(&*f.name, "memcpy" | "memmove" | "memset" | "strncpy")
                     && vals.iter().all(|v| ctx.tm.width(v.0) == 32)
                     && ctx.region(vals[0].0).is_some()
+                    && self.library_call(f)
                 {
                     self.pending_range = Some((vals[0].0, Some(vals[2].0)));
                 } else if !opaque
                     && here
-                    && let Some(fmt) = self.string_into_local(ctx, &f.name, &vals)
+                    && let Some(fmt) = self.string_into_local(ctx, f, &vals)
                 {
                     // The C library's string copies, concatenations and formatting into a
                     // local write in that local only, from its destination on (see
@@ -12854,12 +12898,12 @@ impl<'a> CExec<'a> {
                         ctx.library_values.insert(PRINTF_INTO_LOCAL);
                     }
                     self.pending_range = Some((vals[0].0, None));
-                } else if self.env.hosted
-                    && (!opaque || library)
+                } else if (!opaque || library)
                     && here
                     && vals.len() == 3
                     && matches!(&*f.name, "memcpy" | "memmove" | "memset" | "strncpy")
                     && vals.iter().all(|v| ctx.tm.width(v.0) == 32)
+                    && self.library_call(f)
                 {
                     // Into memory of the world: what it cannot reach keeps its value (see
                     // `world_copy`; `strncpy` writes exactly its `n` bytes, as above).
@@ -12876,7 +12920,7 @@ impl<'a> CExec<'a> {
                     }
                 } else if !opaque
                     && here
-                    && let Some((range, fmt)) = self.string_into_world(ctx, &f.name, args, &vals)
+                    && let Some((range, fmt)) = self.string_into_world(ctx, f, args, &vals)
                 {
                     // A string copy, concatenation or formatting call into memory of the world
                     // writes only in a range of it (see `string_into_world`): what the path
@@ -12889,12 +12933,12 @@ impl<'a> CExec<'a> {
                 }
                 // Of a character argument the C library converts, only the byte it is
                 // converted to is compared (see `byte_arg`).
-                if self.env.hosted
-                    && (f.body.is_none() || library)
+                if (f.body.is_none() || library)
                     && here
                     && as_library
                     && let Some(i) = byte_arg(&f.name, vals.len())
                     && !self.pending_masks.iter().any(|m| m.0 == i)
+                    && self.library_call(f)
                 {
                     self.pending_library = true;
                     self.pending_masks.push((i, 0xff));
@@ -15068,11 +15112,8 @@ impl<'a> CExec<'a> {
     /// functions have no failure and their compilers take them to write only their
     /// destination (GCC keeps a global it loaded before `strncat` into a local: KeepKey's
     /// `dsConfirm`), as `memcpy`'s.
-    fn string_into_local(&self, ctx: &mut Ctx, name: &str, vals: &[(T, bool)]) -> Option<bool> {
-        if !self.env.hosted {
-            return None;
-        }
-        let fmt = match (name, vals.len()) {
+    fn string_into_local(&self, ctx: &mut Ctx, f: &crate::c::ast::Func, vals: &[(T, bool)]) -> Option<bool> {
+        let fmt = match (&*f.name, vals.len()) {
             ("strcpy" | "strcat", 2) | ("strncat", 3) => None,
             ("sprintf", 2..) => Some(1),
             ("snprintf", 3..) => Some(2),
@@ -15089,7 +15130,7 @@ impl<'a> CExec<'a> {
                 return None;
             }
         }
-        Some(fmt.is_some())
+        self.library_call(f).then_some(fmt.is_some())
     }
 
     /// Is a call of `name` with arguments `args` (evaluated to `vals`) one of the C library's
@@ -15123,13 +15164,11 @@ impl<'a> CExec<'a> {
     fn string_into_world(
         &mut self,
         ctx: &mut Ctx,
-        name: &str,
+        f: &crate::c::ast::Func,
         args: &[Expr],
         vals: &[(T, bool)],
     ) -> Option<((T, T), bool)> {
-        if !self.env.hosted {
-            return None;
-        }
+        let name = &*f.name;
         let fmt = match (name, vals.len()) {
             ("strcpy" | "strcat", 2) | ("strncat", 3) => None,
             ("sprintf", 2..) => Some(1),
@@ -15137,7 +15176,7 @@ impl<'a> CExec<'a> {
             _ => return None,
         };
         let fixed = fmt.map_or(vals.len(), |i| i + 1);
-        if !vals[..fixed].iter().all(|v| ctx.tm.width(v.0) == 32) || args.is_empty() {
+        if !vals[..fixed].iter().all(|v| ctx.tm.width(v.0) == 32) || args.is_empty() || !self.library_call(f) {
             return None;
         }
         let dst = vals[0].0;

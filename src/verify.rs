@@ -6059,7 +6059,9 @@ fn overwritten(ctx: &mut Ctx, job: &Job, ev: &Event) -> Option<(T, u32, u32)> {
         let lo = u32::try_from(ctx.tm.as_const(off)?.checked_add(end)?).ok()?;
         return Some((base, lo, lo.checked_add(1)?));
     }
-    let copy = job.env.hosted
+    // (The library's function: a hosted program's call of it, or a call of the compiler's
+    // built-in, `Event::builtin`, whose contract is the same in a freestanding program.)
+    let copy = (job.env.hosted || ev.builtin)
         && ev.keeps_world
         && ev.asm.is_none()
         && !ev.noreturn
@@ -6322,7 +6324,10 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
         "memcpy" | "memmove" | "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8" | "__aeabi_memmove"
         | "__aeabi_memmove4" | "__aeabi_memmove8" => (r0, r1, r2, false),
         // A string constant copied: its bytes and the terminator (see `c::exec::literal_copy`).
-        "strcpy" | "strcat" if job.env.hosted && !defined(job, name) => {
+        // (In a freestanding program too where the call reaches code verified to be the
+        // library's routine, `library_verified`: what the call does is what that code does.
+        // The source made the copy itself for a call of the compiler's built-in there.)
+        "strcpy" | "strcat" if (job.env.hosted || library_verified(job, name)) && !defined(job, name) => {
             let Some(n) = rom_string(ctx, job, r1) else {
                 return Ok(false);
             };
@@ -7148,6 +7153,21 @@ struct PureSeen {
     /// The machine's counts of stores to memory when it returned.
     stores: u64,
     private: HashMap<T, u64>,
+    /// The source's call it was matched with is one of the compiler's built-in
+    /// (`Event::builtin`): see `pure_builtin`.
+    builtin: bool,
+}
+
+/// Is the source's event `ev` a call of the compiler's built-in of one of the C library's
+/// pure functions (`__builtin_strlen`, `__builtin_memcmp`, ...; `Event::builtin`)?  Such a
+/// call is the library's function in a freestanding program as in a hosted one, whatever
+/// the program defines under the plain name (`c::exec::CExec::library_call`): the source
+/// read it so (its second call the value of the first, its result the standard's facts), and
+/// the binary may make no call for it, or make the call again, as a hosted program's may
+/// (`skippable`, `pure_repeat`).  What the binary's call of the symbol does is still the code
+/// it reaches, which the result rests on (`note_meaning`, `own_definition`).
+fn pure_builtin(ev: &Event) -> bool {
+    ev.builtin && crate::c::exec::PURE_LIBRARY.iter().any(|x| x.0 == ev.name)
 }
 
 /// One of the C library's pure functions (`c::exec::PURE_LIBRARY`), in a hosted program that
@@ -7242,7 +7262,7 @@ fn pure_repeat(
     };
     // (What the library's function is relied on for; the program's own rests on its code,
     // compared as a call where it was first called.)
-    if pure_library(job, name) {
+    if pure_library(job, name) || s.builtin {
         let what = (crate::c::exec::PURE_LIBRARY.iter())
             .find(|x| x.0 == name)
             .map(|x| x.1)
@@ -7331,12 +7351,18 @@ fn pure_repeat_of<'s>(
     seen: &'s [PureSeen],
     helpers: usize,
 ) -> Option<&'s PureSeen> {
-    if !pure_callee(job, name) {
+    // (Or a call the binary made for the compiler's built-in, in a freestanding program
+    // too: see `pure_builtin`.)
+    let pure = pure_callee(job, name);
+    if !pure && !seen.iter().any(|s| s.builtin && s.name == name) {
         return None;
     }
     // (The source's events since are calls of pure functions too, which change nothing.)
     let only_pure = |from: usize| {
-        (events.get(from..k)).is_some_and(|e| e.iter().all(|e| e.asm.is_none() && pure_callee(job, &e.name)))
+        (events.get(from..k)).is_some_and(|e| {
+            e.iter()
+                .all(|e| e.asm.is_none() && (pure_callee(job, &e.name) || pure_builtin(e)))
+        })
     };
     // (The private objects the call can read.)
     let reach = |n: usize| {
@@ -7354,6 +7380,7 @@ fn pure_repeat_of<'s>(
     };
     seen.iter().rev().find(|s| {
         s.name == name
+            && (pure || s.builtin)
             && s.next <= k
             && only_pure(s.next)
             && s.helpers == helpers
@@ -7382,7 +7409,8 @@ fn skippable(job: &Job, ev: &Event) -> bool {
         && !ev.noreturn
         && !ev.returns_twice
         && (ev.can_elide
-            || pure_library(job, &ev.name) && crate::c::exec::PURE_WRITES_NOTHING.iter().any(|x| x.0 == ev.name))
+            || (pure_library(job, &ev.name) || pure_builtin(ev))
+                && crate::c::exec::PURE_WRITES_NOTHING.iter().any(|x| x.0 == ev.name))
 }
 
 /// At a return or loop cut, move past any pure calls the binary left
@@ -7957,7 +7985,12 @@ fn model_value_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count
         }
         return true;
     }
-    if !job.env.hosted {
+    // (In a freestanding program, only a call that reaches code verified to be the library's
+    // routine, `library_verified`: the source computes these for a call of the compiler's
+    // built-in there, `__builtin_memcmp(a, b, 1)`, and the binary's call, which no call of
+    // the source stands for, is what the code it reaches does.  Without such code the call
+    // is one of an unknown function, compared as a call.)
+    if !job.env.hosted && !library_verified(job, name) {
         return false;
     }
     let v = match name {
@@ -9524,6 +9557,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 helpers: 0,
                 stores: m.mem.stores,
                 private: m.mem.private_stores.clone(),
+                builtin: false,
             });
         }
     }
@@ -10722,6 +10756,9 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // (Read again with the calls of routines the input has no code of taken for
                 // the library's, see `verify_attempt`: a call of one the binary makes is one
                 // whatever the source made of it may rest on, so the result is no proof.)
+                // (Read with the built-ins of such routines taken for the library's,
+                // `CEnv::unlinked_builtins`, a call of one that the source gave a meaning
+                // is one the result rests on in the same way: `note_meaning`.)
                 if job.env.unlinked_as_library && job.env.lib_unresolved.contains(&entry) {
                     job.hypothetical.set(true);
                 }
@@ -10858,7 +10895,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if let Some(r) = lo
                     && ev.args.len() <= 4
                     && hi.is_none()
-                    && pure_callee(job, &name)
+                    && (pure_callee(job, &name) || pure_builtin(ev))
                 {
                     pure_seen.push(PureSeen {
                         name: name.clone(),
@@ -10868,6 +10905,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         helpers: helper_calls - pure_repeats,
                         stores: m.mem.stores,
                         private: m.mem.private_stores.clone(),
+                        builtin: pure_builtin(ev),
                     });
                 }
                 for i in [0usize, 1, 2, 3, 12] {
@@ -15347,9 +15385,37 @@ fn verify_attempt(
     // meaning is given), and only a difference that still stands is kept: a result proved
     // or bounded so is not one of this program (a freestanding program's calls may reach
     // another routine), and nothing is proved.
+    //
+    // First, the calls of the compiler's built-ins among them alone
+    // (`__builtin_strlen("abc")`, read as a call of `strlen` because another function of
+    // the object calls `strlen`): a built-in is the library's function in every program, a
+    // freestanding one too, so a result read so is one of this program, where no call the
+    // binary makes was given a meaning by it.  The ordinary calls stay calls in that
+    // reading, which is what tells it from the next one: a function that has the compiler
+    // compute a built-in and makes an ordinary call of a routine that is not here is
+    // proved by this reading and by neither of the others.  (Also where the first reading
+    // stopped without a difference: the binary's next call was another than the built-in's
+    // the source was read to make.)
+    if matches!(out.report.status, Status::Mismatch(_) | Status::Unsupported(_))
+        && !ctx.unlinked_builtin.is_empty()
+        && !env.unlinked_as_library
+        && !env.unlinked_builtins
+    {
+        let mut as_builtins = env.clone();
+        as_builtins.unlinked_builtins = true;
+        let again = verify_function(prog, image, &as_builtins, fid, opts);
+        let relied = again.report.assumes.iter().any(|a| a == HYPOTHETICAL);
+        if matches!(again.report.status, Status::Proved | Status::Bounded(_)) && !relied {
+            out.report = again.report;
+            out.cov = again.cov;
+            out.bytes = again.bytes;
+            why_mismatch = None;
+        }
+    }
     if let Status::Mismatch(why) = &out.report.status
         && (!ctx.unlinked_library.is_empty() || !ctx.allocators.is_empty())
         && !env.unlinked_as_library
+        && !env.unlinked_builtins
     {
         let mut as_library = env.clone();
         as_library.unlinked_as_library = true;
@@ -15382,20 +15448,35 @@ fn verify_attempt(
             out.cov = again.cov;
             out.bytes = again.bytes;
         } else {
-            let names: Vec<&str> = ctx.unlinked_library.iter().map(|n| n.as_str()).collect();
+            // (A freestanding program's call of the compiler's built-in is given the
+            // library's meaning, like a hosted program's call: what is missing for it is
+            // the code.)
+            let (lacking, not_given): (Vec<&str>, Vec<&str>) = (ctx.unlinked_library.iter())
+                .map(|n| n.as_str())
+                .partition(|&n| env.hosted || ctx.unlinked_builtin.contains(n));
             // (A weak symbol of an object file has code here, which the link may replace:
             // see `verify_placed`, where `CEnv::lib_unresolved` is given its name.)
-            let weak = |n: &&str| image.meta.weak_funcs.iter().any(|w| w == n);
-            let whose = if !env.hosted {
-                "which a freestanding program's call is not given"
-            } else if !names.is_empty() && names.iter().all(weak) {
-                "whose code the link may replace (a weak symbol of the object file)"
-            } else {
-                "whose code is not in the input"
-            };
+            let (replaced, lacking): (Vec<&str>, Vec<&str>) = (lacking.into_iter())
+                .partition(|n| image.meta.weak_funcs.iter().any(|w| w == n));
+            let mut of = Vec::new();
+            if !replaced.is_empty() {
+                of.push(format!(
+                    "{}, whose code the link may replace (a weak symbol of the object file)",
+                    replaced.join(", ")
+                ));
+            }
+            if !lacking.is_empty() {
+                of.push(format!("{}, whose code is not in the input", lacking.join(", ")));
+            }
+            if !not_given.is_empty() {
+                of.push(format!(
+                    "{}, which a freestanding program's call is not given",
+                    not_given.join(", ")
+                ));
+            }
             out.report.status = Status::Inconclusive(format!(
-                "{why}; the binary may rely on what the C library promises of {}, {whose}",
-                names.join(", ")
+                "{why}; the binary may rely on what the C library promises of {}",
+                of.join(", and of ")
             ));
         }
         why_mismatch = None;
@@ -17439,7 +17520,7 @@ fn note_meaning(job: &Job, name: &str) {
         job.lib_used.borrow_mut().insert(name.to_string());
     } else if note_own_library(job, name) {
         // (Settled by `library_contracts`: the result says so where it is not.)
-    } else if job.env.unlinked_as_library && !library_verified(job, name) {
+    } else if (job.env.unlinked_as_library || job.env.unlinked_builtins) && !library_verified(job, name) {
         // (Only under `CEnv::unlinked_as_library`, whose results are never proofs: see
         // `HYPOTHETICAL`.  Anywhere else the meaning is not given: `library_meaning`, and the
         // source's reading of the call, `CEnv::library_here`.)

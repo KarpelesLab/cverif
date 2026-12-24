@@ -245,12 +245,11 @@ types, calling conventions, overflow assumptions and source constructs.
   call is compared as a call and the result rests on the definition for the links that
   keep it; code that relies on what the library's function returns is `INCONCLUSIVE`
   there, right or wrong the definition (see
-  [Relocatable objects: weak definitions](how-it-works.md#relocatable-objects-weak-definitions)). In a
-  freestanding program, a built-in other than `memcpy`, `memmove` and `memset` that the
-  compiler computed itself (`__builtin_strcpy(d, "text")` made stores,
-  `__builtin_strcmp(a, "")` a test of one byte) is `INCONCLUSIVE` (`the binary may rely on
-  what the C library promises of strcpy, which a freestanding program's call is not
-  given`), with or without a function of that name in the program.
+  [Relocatable objects: weak definitions](how-it-works.md#relocatable-objects-weak-definitions)). In an
+  object file that only refers to the routine, one call the binary makes for two calls of
+  a pure built-in (`__builtin_strlen(s) + __builtin_strlen(s)`) is `INCONCLUSIVE` (`the
+  binary may rely on what the C library promises of strlen, whose code is not in the
+  input`): link the routine in.
 - **String lengths the compiler computes.** The length of a string is known from
   the bytes stored before the call of `strlen` or `strnlen`
   ([how-it-works.md](how-it-works.md#pure-library-functions-called-again)), within

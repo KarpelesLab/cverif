@@ -534,6 +534,10 @@ pub struct Ctx {
     /// not given the library's meaning).  The compiler may have relied on what the library
     /// promises of them, which nothing here says.
     pub unlinked_library: std::collections::BTreeSet<String>,
+    /// Those of them called as the compiler's built-in (`c::ast::Func::builtin`), read as a
+    /// call because the input refers to the routine without having its code (see
+    /// `c::exec::CEnv::unlinked_builtins`).
+    pub(crate) unlinked_builtin: std::collections::BTreeSet<String>,
     /// Hosted allocation calls, whose freshness the compiler may use.
     pub(crate) allocators: std::collections::BTreeSet<&'static str>,
     /// A binary calloc call replacing a source malloc, for a retry.
@@ -859,6 +863,7 @@ impl Ctx {
             abi_calls: Default::default(),
             object_views: Default::default(),
             unlinked_library: Default::default(),
+            unlinked_builtin: Default::default(),
             allocators: Default::default(),
             calloc_fold: None,
             hang_dropped: false,
