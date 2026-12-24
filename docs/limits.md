@@ -187,6 +187,12 @@ types, calling conventions, overflow assumptions and source constructs.
   refers to, so it is verified once for each way the link may leave them: two
   for each symbol (see
   [Relocatable objects](how-it-works.md#relocatable-objects-undefined-weak-symbols)).
+  That is the whole object again for each way: sixteen times with four
+  symbols. Only with a proof cache (`--cache`) is a function that has nothing
+  to do with the symbols verified once for all of them, and only where the
+  symbols are functions: an object the link leaves undefined has no place,
+  which moves what follows it and makes every function another one to the
+  cache.
   One that refers to more than four such symbols is not proved, any function
   of it (`INCONCLUSIVE`, `relocatable object: it refers to 5 undefined weak
   symbols ...`; a symbol counts where a relocation applies its address or

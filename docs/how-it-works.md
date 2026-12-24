@@ -3065,6 +3065,38 @@ relocation against one that is neither absolute nor a branch, is not verified
 for every link: none of its functions is proved, and the reason says so. The
 linked image has every address fixed.
 
+What the cases cost. Each case is the object verified again, every function of
+it: sixteen times in two placements with four symbols. Most functions have
+nothing to do with the symbols, and are the same function in every case. With
+a proof cache (`--cache DIR`) such a function is verified once in each
+placement and its result is taken from the cache for the other cases: the
+cache's key says which symbols the link leaves undefined of each function and
+object the key reaches, not of the image as a whole. A case changes three
+things, and a key holds each where the function's proof can depend on it:
+
+- the source's address of a symbol left undefined, which a proof uses only of
+  a function or object that the function's source reaches (the functions it
+  may run, the objects they name, what the initial contents of those name;
+  the whole program for a function that calls through a pointer): each of
+  them says in the key whether the link leaves it undefined;
+- the bytes at the places of the absolute relocations against it, applied for
+  the address zero: bytes of the image like any other, in the key wherever the
+  proof may read them (the code of the functions this one's code reaches, and
+  every byte that is not the code of a function, so a table of addresses in
+  the data makes every key differ);
+- for an object, where it is: a link that leaves it undefined has no place for
+  it, so the symbol table and the addresses after it differ, and with them
+  every key. Only cases that differ in weak functions share results.
+
+A branch to such a symbol is the same bytes in every case, and what it is
+compared with is the source's call, whose function the key names. So code
+that calls `hook` without testing its address, which differs from the source
+only where the link leaves `hook` undefined, has two keys though its bytes are
+one. On an object of twenty functions of which two test the addresses of four
+weak functions, a run with a cold cache verifies 100 function placements
+instead of 640 (18 once and 2 sixteen times, in two placements) and takes a
+third of the time. Without a cache every case is verified whole, as before.
+
 ## Relocatable objects: weak definitions
 
 An object may also define a function under a weak symbol

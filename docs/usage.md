@@ -982,6 +982,12 @@ obligations (functions marked constant time, on the command line or in a symbol 
 whose results the cache does not record: the run then says on standard error that the
 cache is not used (`--progress` still keeps a stopped run's results).
 
+An object file that refers to undefined weak symbols is verified once for each way the link
+may leave them undefined (see [how it works](how-it-works.md#relocatable-objects-undefined-weak-symbols)).
+Which of them a case leaves undefined is part of a key only for the functions and objects
+the key reaches, so a function that has nothing to do with them is verified for the first
+case and reused for the others, within one run as between runs.
+
 The outcomes of the library contracts (whether the program's own `memcpy`, `memmove`,
 `memset` or `strlen` is the library's) are kept as well, under a key that covers the tool,
 the options and the whole source; so are those of the proofs that a routine of the image
