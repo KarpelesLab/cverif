@@ -228,6 +228,19 @@ types, calling conventions, overflow assumptions and source constructs.
   stepping its pointer down, or one whose test reads memory the loop stores to, still
   differs from the call. Where the binary keeps one such loop and makes a call of another
   in the same function, the function is not proved.
+- **A build that does not say whether it is hosted** (no options recorded in the image,
+  none given: see
+  [how-it-works.md](how-it-works.md#a-build-that-does-not-say-whether-it-is-hosted)) has
+  the functions whose result depends on it verified as a hosted program's and as a
+  freestanding one's. Code a hosted compiler made from what the library's functions do is
+  proved only as a hosted program's, so it is INCONCLUSIVE (`not_sure`) until `-fhosted`
+  or `--options` is given: on the reduced programs of `tests/corpus/hww` built without
+  `-g`, about one function in eight. Two things are still read by the program as a whole
+  where some units say how they were built and others do not: a unit that says nothing
+  is read with the rest (except for `memcmp`, `strcmp`, `strcpy`, `strchr` and the output
+  functions, which go by the unit); and what a function of the library with no code in
+  the input does with a pointer it is given (`borrowed_params`) is read from its name
+  whatever the program is.
 - **Explicit built-ins** (`__builtin_memcpy` and the like, see
   [how-it-works.md](how-it-works.md#explicit-built-ins-__builtin_memcpy-and-the-like))
   are the library's functions, never the program's functions of those names. Where the
@@ -279,9 +292,10 @@ types, calling conventions, overflow assumptions and source constructs.
   (see [how-it-works.md](how-it-works.md#an-ordinary-call-of-the-programs-memcmp-strcmp-strcpy-or-strchr))
   is read as the library's function only where the options of the unit it is in are known
   and leave the built-in on (the unit's records, `--options`, `-fhosted`). Where nothing
-  says (clang records no options, GCC none without `-g`) it is the program's function,
-  and a hosted binary whose compiler computed `strcmp("a", "c")` is a `MISMATCH` with a
-  `strcmp` that returns another negative value than -1: tell cverif `-fhosted`. In a
+  says (clang records no options, GCC none without `-g`) the function is verified both
+  ways, and a hosted binary whose compiler computed `strcmp("a", "c")` is INCONCLUSIVE
+  (`not_sure`) with a `strcmp` that returns another negative value than -1: tell cverif
+  `-fhosted`. In a
   program known to be hosted, a caller of a definition that is not proved to be the
   library's function is `INCONCLUSIVE` wherever the call was read as the library's (the
   compiler computed it, or the binary's call was given the library's meaning); it is

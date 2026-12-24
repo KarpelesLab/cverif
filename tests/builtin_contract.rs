@@ -2542,3 +2542,230 @@ fn a_null_test_excuses_nothing_else() {
         mismatch(&r, "strlen", &format!("{ctx}, against the other source"));
     }
 }
+
+/// A program with a `memcpy` and a `strlen` of its own (a forward copy, which has one result
+/// where the blocks overlap), and functions a hosted compiler compiles by what the library's
+/// functions do: a copy onto itself one byte up, the length of a literal, a test for the
+/// empty string, a length taken twice.
+const UNSAID_OWN: &str = "
+void *memcpy(void *dest, const void *src, size_t len)
+{
+    unsigned char *d = dest;
+    const unsigned char *s = src;
+    for (size_t i = 0; i != len; ++i)
+        d[i] = s[i];
+    return dest;
+}
+size_t strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+";
+const UNSAID_USE: &str = "
+void shift(unsigned char *p) { memcpy(p + 1, p, 8); }
+int three(void) { return strlen(\"abc\"); }
+int empty(const char *s) { return strlen(s) == 0; }
+unsigned twice(const char *s, int *o) { unsigned a = strlen(s); *o = 1; return a + strlen(s); }
+";
+
+/// `UNSAID_USE` with each function doing something else: a byte less copied, another
+/// length, the test of another character, one length too many.
+const UNSAID_MISUSE: &str = "
+void shift(unsigned char *p) { memcpy(p + 1, p, 7); }
+int three(void) { return strlen(\"abcd\"); }
+int empty(const char *s) { return strlen(s + 1) == 0; }
+unsigned twice(const char *s, int *o) { unsigned a = strlen(s); *o = 1; return a + strlen(s) + 1; }
+";
+
+/// What says that nothing says which program this is, in a result: the two readings and the
+/// options that decide between them.
+const NOT_SURE: [&str; 4] = ["not_sure", "-fhosted", "-ffreestanding", "--options"];
+
+/// The image of `obj` without the options it records, read three ways: as nothing says, as a
+/// hosted program and as a freestanding one.
+fn three_readings(obj: &Path, srcs: &[&Path]) -> Option<[Report; 3]> {
+    let bare = without_records(obj)?;
+    let read = |hosted| check_image(Image::from_elf(&minilib::read(&bare)).expect("load ELF"), srcs, hosted);
+    Some([read(None), read(Some(true)), read(Some(false))])
+}
+
+/// What must hold of a result got where nothing says whether the program is hosted
+/// (`unsaid`), given the results of the two readings: it is a proof only where both are, a
+/// difference only where both find one, and anything else says that cverif is not sure,
+/// with the options that decide.
+fn held_under_both(unsaid: &Report, hosted: &Report, freestanding: &Report, ctx: &str) {
+    assert!(!unsaid.funcs.is_empty(), "{ctx}: nothing verified");
+    for f in &unsaid.funcs {
+        let (h, fr) = (status(hosted, &f.name), status(freestanding, &f.name));
+        let ok = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
+        let ctx = format!(
+            "{ctx}: {}: {} {}\n  hosted: {} {}\n  freestanding: {} {}",
+            f.name,
+            f.status.label(),
+            f.status.detail(),
+            h.label(),
+            h.detail(),
+            fr.label(),
+            fr.detail()
+        );
+        match &f.status {
+            s if ok(s) => assert!(ok(h) && ok(fr), "proved, and not under both readings\n{ctx}"),
+            Status::Mismatch(_) => assert!(
+                matches!(h, Status::Mismatch(_)) && matches!(fr, Status::Mismatch(_)),
+                "a difference of one reading alone\n{ctx}"
+            ),
+            s => {
+                // (Not sure, where the readings disagree; where neither proves it, what
+                // either says.)
+                if ok(h) != ok(fr) {
+                    let why = s.detail();
+                    assert!(
+                        NOT_SURE.iter().all(|w| why.contains(w)),
+                        "does not say what to tell cverif\n{ctx}"
+                    );
+                }
+            }
+        }
+        // (And a proof under both readings is a proof.)
+        if *h == Status::Proved && *fr == Status::Proved {
+            assert!(
+                f.status == Status::Proved,
+                "proved under both readings, and not proved\n{ctx}"
+            );
+        }
+    }
+}
+
+/// A build that does not say whether it is hosted (no options recorded, none given) is not
+/// taken for a hosted one: a function whose result depends on it is verified as a hosted
+/// program's and as a freestanding one's, and is proved only if it is proved both ways
+/// (#242).  A hosted compiler's code for these functions is right only in a hosted program
+/// (the copy onto itself is not the forward copy the program's `memcpy` makes; no call is
+/// made for the length of a literal): `INCONCLUSIVE`, with the options that decide.  A
+/// freestanding build calls the program's functions and is proved without being told.
+#[test]
+fn a_build_that_does_not_say_is_verified_under_both_readings() {
+    let dir = Dir::of("unsaid");
+    let own = dir.write("own.c", &format!("{PROTOTYPES}{UNSAID_OWN}"));
+    let user = dir.write("use.c", &format!("{PROTOTYPES}{UNSAID_USE}"));
+    let mut unsure = 0;
+    for b in builds(&[GCC, CLANG]) {
+        let Some((obj, _)) = link(b, "unsaid", &[&user, &own]) else {
+            continue;
+        };
+        let Some([unsaid, hosted, freestanding]) = three_readings(&obj, &[&user, &own]) else {
+            continue;
+        };
+        let ctx = b.tag();
+        held_under_both(&unsaid, &hosted, &freestanding, &ctx);
+        // (Of `shift` nothing more is asked: a copy onto itself has no defined behaviour in
+        // a hosted program, C11 7.24.2.1p2, and what the code does there is the compiler's
+        // choice.)
+        if b.hosted {
+            // Told that it is hosted, which it is, the code is the source's.
+            for f in ["three", "empty"] {
+                proved(&hosted, f, &format!("{ctx}, told that it is hosted"));
+            }
+            unsure += (unsaid.funcs.iter())
+                .filter(|f| NOT_SURE.iter().all(|w| f.status.detail().contains(w)))
+                .count();
+        } else {
+            // (The calls are in the code, and the definitions are the library's functions:
+            // the same under both readings.)
+            for f in ["three", "empty"] {
+                proved(&unsaid, f, &format!("{ctx}, told nothing"));
+            }
+        }
+    }
+    assert!(
+        unsure > 0,
+        "no hosted build's function depends on the program being hosted"
+    );
+    // The same of calls of the library's functions where the program defines none of them:
+    // a hosted compiler computes the length of a literal and the comparison of two, and no
+    // call is left in the code to say that it did.
+    let calls = dir.write(
+        "ordinary.c",
+        &format!("{PROTOTYPES}{}", COMPUTED.replace("__builtin_", "")),
+    );
+    for b in builds(&[GCC, CLANG]) {
+        if !b.hosted {
+            continue;
+        }
+        let Some(obj) = compile(b, &calls) else {
+            continue;
+        };
+        let Some([unsaid, hosted, freestanding]) = three_readings(&obj, &[&calls]) else {
+            continue;
+        };
+        let ctx = format!("{}, ordinary calls", b.tag());
+        held_under_both(&unsaid, &hosted, &freestanding, &ctx);
+        for f in ["len3", "lit_cmp", "lit_mem"] {
+            proved(&hosted, f, &format!("{ctx}, told that it is hosted"));
+            not_proved(&unsaid, f, &ctx);
+            let why = status(&unsaid, f).detail();
+            assert!(NOT_SURE.iter().all(|w| why.contains(w)), "{ctx}: {f}: {why}");
+        }
+    }
+    // And the other way round: a freestanding build that calls its own `memcmp`, one that
+    // returns -5 and 7.  The call is the source's, whatever the function returns; read as a
+    // hosted program's, the source's `memcmp` of one byte is the difference of the two
+    // bytes.  What the hosted reading alone finds is not reported as a difference.
+    let own = dir.write(
+        "own_cmp.c",
+        &format!(
+            "{PROTOTYPES}
+int memcmp(const void *a, const void *b, size_t n)
+{{
+    const unsigned char *x = a, *y = b;
+    for (size_t i = 0; i != n; i++)
+        if (x[i] != y[i])
+            return x[i] < y[i] ? -5 : 7;
+    return 0;
+}}
+int cmp1(const char *a, const char *b) {{ return memcmp(a, b, 1); }}
+"
+        ),
+    );
+    for b in builds(&[GCC, CLANG]) {
+        if b.hosted {
+            continue;
+        }
+        let Some(obj) = compile(b, &own) else {
+            continue;
+        };
+        let Some([unsaid, hosted, freestanding]) = three_readings(&obj, &[&own]) else {
+            continue;
+        };
+        let ctx = format!("{}, its own memcmp", b.tag());
+        held_under_both(&unsaid, &hosted, &freestanding, &ctx);
+        proved(&freestanding, "cmp1", &format!("{ctx}, told that it is freestanding"));
+        no_mismatch(&unsaid, "cmp1", &ctx);
+    }
+}
+
+/// Code that does something else is not proved by being read both ways: never where one
+/// reading finds the difference, and a difference both find is reported as one.
+#[test]
+fn another_function_is_proved_under_neither_reading() {
+    let dir = Dir::of("unsaid_wrong");
+    let own = dir.write("own.c", &format!("{PROTOTYPES}{UNSAID_OWN}"));
+    let user = dir.write("use.c", &format!("{PROTOTYPES}{UNSAID_USE}"));
+    let wrong = dir.write("misuse.c", &format!("{PROTOTYPES}{UNSAID_MISUSE}"));
+    for b in builds(&[GCC, CLANG]) {
+        let Some((obj, _)) = link(b, "unsaid_wrong", &[&wrong, &own]) else {
+            continue;
+        };
+        let Some([unsaid, hosted, freestanding]) = three_readings(&obj, &[&user, &own]) else {
+            continue;
+        };
+        let ctx = b.tag();
+        held_under_both(&unsaid, &hosted, &freestanding, &ctx);
+        for f in ["shift", "three", "empty", "twice"] {
+            not_proved(&unsaid, f, &ctx);
+            not_proved(&freestanding, f, &format!("{ctx}, told that it is freestanding"));
+            // (A copy onto itself has no defined behaviour in a hosted program, C11
+            // 7.24.2.1p2: nothing is claimed of `shift` there, whatever the code does.)
+            if f != "shift" {
+                not_proved(&hosted, f, &format!("{ctx}, told that it is hosted"));
+            }
+        }
+    }
+}

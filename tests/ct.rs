@@ -145,6 +145,19 @@ fn check_with(obj: &Path, cpu: &str, undefine: &[&str], opts: Options) -> Report
 
 /// The same for the source `src`, with macros defined (`defines`) and undefined.
 fn check_source(obj: &Path, src: &Path, cpu: &str, undefine: &[&str], defines: &[&str], opts: Options) -> Report {
+    check_source_as(obj, src, cpu, (undefine, defines), None, opts)
+}
+
+/// The same, with cverif told that the program is hosted or freestanding (`hosted`), as its
+/// `-fhosted` and `-ffreestanding` do, where the build was given that option.
+fn check_source_as(
+    obj: &Path,
+    src: &Path,
+    cpu: &str,
+    (undefine, defines): (&[&str], &[&str]),
+    hosted: Option<bool>,
+    opts: Options,
+) -> Report {
     let src = src.to_path_buf();
     let defines: Vec<(String, String)> = defines.iter().map(|d| (d.to_string(), "1".to_string())).collect();
     let mut image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
@@ -158,6 +171,7 @@ fn check_source(obj: &Path, src: &Path, cpu: &str, undefine: &[&str], defines: &
             copts.include_dirs.push(include());
             copts.undefines = undefines;
             copts.defines.extend(defines);
+            copts.hosted = hosted.or(copts.hosted);
             let prog = cverif::c::parse_files(&[src], &copts).expect("parse C");
             // (The results of the library routines linked in, see `support/minilib.rs`, are what
             // the results that rest on them name, in `modulo`.)
@@ -3058,7 +3072,10 @@ fn public_fields_after_member_copy() {
                 .unwrap();
             let mut opts = options();
             opts.ct.funcs.push(("entry".into(), vec!["*0".into()]));
-            let r = check_source(&obj, &src, "cortex-m4", &[], defs, opts);
+            // (Built `-fhosted`, which clang's object does not record: cverif is told, as
+            // the build was.  Told nothing, `append`, whose copy the compiler made from
+            // what `memcpy` does, is verified as a freestanding program's too.)
+            let r = check_source_as(&obj, &src, "cortex-m4", (&[], defs), Some(true), opts);
             let other = if defs.contains(&"SECRET_LENGTH") {
                 "append"
             } else {

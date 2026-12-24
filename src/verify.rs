@@ -951,6 +951,9 @@ struct Job<'a> {
     /// A binary call was given the meaning of a routine whose code is not in the input, as
     /// `CEnv::unlinked_as_library` has it (see `HYPOTHETICAL`).
     hypothetical: std::cell::Cell<bool>,
+    /// Something of the binary's calls was read by whether the program is hosted, where
+    /// nothing says whether it is (see `hosted`).
+    hosted_guessed: std::cell::Cell<bool>,
     /// The call being matched is to another entry point of the library function the source
     /// calls: how the two relate.
     call_map: std::cell::RefCell<Option<CallMap>>,
@@ -6061,13 +6064,13 @@ fn overwritten(ctx: &mut Ctx, job: &Job, ev: &Event) -> Option<(T, u32, u32)> {
     }
     // (The library's function: a hosted program's call of it, or a call of the compiler's
     // built-in, `Event::builtin`, whose contract is the same in a freestanding program.)
-    let copy = (job.env.hosted || ev.builtin)
-        && ev.keeps_world
+    let copy = ev.keeps_world
         && ev.asm.is_none()
         && !ev.noreturn
         && !ev.returns_twice
         && ev.args.len() == 3
-        && matches!(ev.name.as_str(), "memcpy" | "memset" | "strncpy");
+        && matches!(ev.name.as_str(), "memcpy" | "memset" | "strncpy")
+        && (ev.builtin || hosted(job));
     if !copy {
         return None;
     }
@@ -6327,7 +6330,7 @@ fn model_mem_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: 
         // (In a freestanding program too where the call reaches code verified to be the
         // library's routine, `library_verified`: what the call does is what that code does.
         // The source made the copy itself for a call of the compiler's built-in there.)
-        "strcpy" | "strcat" if (job.env.hosted || library_verified(job, name)) && !defined(job, name) => {
+        "strcpy" | "strcat" if !defined(job, name) && (library_verified(job, name) || hosted(job)) => {
             let Some(n) = rom_string(ctx, job, r1) else {
                 return Ok(false);
             };
@@ -6556,7 +6559,7 @@ fn machine_strlen(ctx: &mut Ctx, job: &Job, m: &Machine, ptr: T) -> Option<u64> 
 /// returns is set out): the same effect here.  The format and the string are read from
 /// read-only memory of the image, the bound must be a constant.
 fn model_printf_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> bool {
-    if !job.env.hosted || defined(job, name) {
+    if defined(job, name) {
         return false;
     }
     let (dst, bound, fmt) = match name {
@@ -6567,6 +6570,9 @@ fn model_printf_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, coun
         },
         _ => return false,
     };
+    if !hosted(job) {
+        return false;
+    }
     let Some(f) = rom_string(ctx, job, m.regs[fmt]) else {
         return false;
     };
@@ -6830,7 +6836,7 @@ fn string_call_value(ctx: &mut Ctx, job: &Job, m: &Machine, name: &str) -> Optio
     let v = match name {
         "strlen" => {
             let n = rom(ctx, r0).and_then(c_str).map(|s| s.len() as u64).or_else(|| {
-                if job.env.hosted && !defined(job, name) {
+                if !defined(job, name) && hosted(job) {
                     machine_strlen(ctx, job, m, r0)
                 } else {
                     None
@@ -7170,37 +7176,67 @@ fn pure_builtin(ev: &Event) -> bool {
     ev.builtin && crate::c::exec::PURE_LIBRARY.iter().any(|x| x.0 == ev.name)
 }
 
+/// Is the program a hosted one, for what the binary's calls are taken to do?  Where nothing
+/// says whether it is (`CEnv::hosted_known`), it is read as one, and the function being
+/// verified is marked as resting on that reading (`Job::hosted_guessed`, then `HOSTED_GUESS`):
+/// it is verified as a freestanding program's too, and proved only if proved both ways
+/// (`hosted_reading`).  Asked last, where the answer decides something: a function that
+/// asks is verified twice.
+fn hosted(job: &Job) -> bool {
+    if !job.env.hosted_known {
+        job.hosted_guessed.set(true);
+    }
+    job.env.hosted
+}
+
+/// What a result names (among `FuncReport::assumes`, until `hosted_reading` has dealt with
+/// it: it is never reported) where it was read by whether the program is hosted and nothing
+/// says whether it is: `Ctx::hosted_guessed`, `Job::hosted_guessed`.
+const HOSTED_GUESS: &str = "(read as a hosted program's, which nothing says it is)";
+
 /// One of the C library's pure functions (`c::exec::PURE_LIBRARY`), in a hosted program that
 /// does not define it, or defines it as one its callers take for the library's
 /// (`CEnv::is_library`).
 fn pure_library(job: &Job, name: &str) -> bool {
-    job.env.hosted
-        && crate::c::exec::PURE_LIBRARY.iter().any(|x| x.0 == name)
+    crate::c::exec::PURE_LIBRARY.iter().any(|x| x.0 == name)
         && !(job.prog.funcs.iter().enumerate())
             .any(|(i, f)| &*f.name == name && f.body.is_some() && !taken_for_library(job, i))
+        && hosted(job)
 }
 
 /// Does the code being verified take a call of the program's own function `i` for a call of
 /// the library's function of its name (`CEnv::library`)?  Of `memcmp`, `strcmp`, `strcpy`
-/// and `strchr`, only where the options of the unit of the function being verified are
-/// known and leave the built-in on, which is where the source's calls of them are read so
-/// (`CExec::string_builtin_on`): in a unit built `-ffreestanding`, or one that records
-/// nothing, the binary's call of the program's `strcmp` is a call of that function, with
-/// the value its code returns, as the source's is.
+/// and `strchr`, only where the options of the unit of the function being verified leave
+/// the built-in on, which is where the source's calls of them are read so
+/// (`CExec::string_builtin_on`): in a unit built `-ffreestanding` the binary's call of the
+/// program's `strcmp` is a call of that function, with the value its code returns, as the
+/// source's is.
 fn taken_for_library(job: &Job, i: usize) -> bool {
     if !job.env.library.get(i).copied().unwrap_or(false) {
         return false;
+    }
+    // (`CEnv::library` is what a hosted program's callers take: see `hosted`.)
+    if !job.env.hosted_known {
+        job.hosted_guessed.set(true);
     }
     let bit = crate::c::ast::string_builtin(&job.prog.funcs[i].name);
     if bit == 0 {
         return true;
     }
     let (p, fid) = (job.prog, job.fid as usize);
+    if p.rust.contains_key(&job.fid) {
+        return false;
+    }
     let unit = (p.func_def_unit.get(fid).copied().flatten()).or_else(|| p.func_unit.get(fid).copied());
-    !p.rust.contains_key(&job.fid)
-        && unit
-            .and_then(|u| p.unit_output_off.get(u as usize).copied().flatten())
-            .is_some_and(|off| off & bit == 0)
+    match unit.and_then(|u| p.unit_output_off.get(u as usize).copied().flatten()) {
+        Some(off) => off & bit == 0,
+        // (A unit that records nothing: read with the built-in on, as the source's calls
+        // are, `CExec::string_builtin_on`, and verified with it off too.)
+        None => {
+            job.hosted_guessed.set(true);
+            true
+        }
+    }
 }
 
 /// Is `fid` a function of the program whose source computes a value from its arguments and
@@ -7987,7 +8023,7 @@ fn model_value_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count
         let neg = ctx.tm.slt(v, z);
         let n = ctx.tm.neg(v);
         let a = ctx.tm.ite(neg, n, v);
-        if !job.env.hosted && !library_code(job.image, job.env, name) {
+        if !library_code(job.image, job.env, name) && !hosted(job) {
             ctx.library_values.insert(match name {
                 "abs" => "abs returns the absolute value (freestanding)",
                 "labs" => "labs returns the absolute value (freestanding)",
@@ -8009,7 +8045,12 @@ fn model_value_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count
     // built-in there, `__builtin_memcmp(a, b, 1)`, and the binary's call, which no call of
     // the source stands for, is what the code it reaches does.  Without such code the call
     // is one of an unknown function, compared as a call.)
-    if !job.env.hosted && !library_verified(job, name) {
+    // (Asked only of the routines given a value below.)
+    let valued = matches!(
+        name,
+        "memcmp" | "bcmp" | "strcmp" | "isdigit" | "isascii" | "toascii" | "ffs" | "ffsl"
+    );
+    if !valued || (!library_verified(job, name) && !hosted(job)) {
         return false;
     }
     let v = match name {
@@ -14817,6 +14858,7 @@ fn verify_attempt(
         lib_align: Default::default(),
         widen_non_snan: Default::default(),
         hypothetical: Default::default(),
+        hosted_guessed: Default::default(),
         call_map: Default::default(),
         result_unused,
         result_sign: opts.result_sign,
@@ -15891,6 +15933,11 @@ fn verify_attempt(
     if job.hypothetical.get() {
         out.report.assumes.push(HYPOTHETICAL.into());
     }
+    // (Whatever the result is: a difference found under one reading of the build is not one
+    // of the program either.  See `hosted_reading`.)
+    if (ctx.hosted_guessed || job.hosted_guessed.get()) && !out.report.assumes.iter().any(|a| a == HOSTED_GUESS) {
+        out.report.assumes.push(HOSTED_GUESS.into());
+    }
     if job.caller_frame > 0 {
         out.report.assumes.push(caller_frame_assumption(
             &prog.funcs[fid as usize].name,
@@ -16304,6 +16351,158 @@ fn readings(
     }
     report.data_unverified.extend(unsettled.into_values());
     uncertain
+}
+
+/// The two readings of a program of which nothing says whether it is hosted, as the results
+/// name them (see `hosted_reading`).
+const HOSTED_READ: &str = "the C library's functions are the compiler's built-ins (a hosted build)";
+const FREESTANDING_READ: &str =
+    "they are not (-ffreestanding or -fno-builtin; say which build it is with -fhosted, -ffreestanding or --options)";
+
+/// The other reading of a program of which nothing says whether it is hosted: neither the
+/// image's records (GCC's of each unit's options, which `-g` writes and clang never does)
+/// nor cverif's command line (`-fhosted`, `-ffreestanding`, `--options`).
+///
+/// Whether it is decides what a call of `strlen` or `memcpy` means: in a hosted program the
+/// C library's function, whatever is linked under the name (C11 7.1.3), which the compiler
+/// computes, expands and rearranges by its contract; in a freestanding one (or with the
+/// built-ins off) a call of whatever function has the name.  The two are different sources:
+/// `memcpy(p + 1, p, 8)` with a forward loop for `memcpy` is undefined in the first and
+/// smears the first byte in the second, `strcmp("a", "c")` is any negative value in the first
+/// and what the program's `strcmp` returns in the second.  A binary that is right for one
+/// may be wrong for the other, and cverif does not know which the compiler was given.
+///
+/// So nothing is assumed: the functions were verified as a hosted program's (the first
+/// reading, `CEnv::hosted`), and each one whose result was read by that (`HOSTED_GUESS`: a
+/// call given or refused the library's meaning on the source's side or the binary's, a
+/// static of which a hosted program knows more) is verified again as a freestanding
+/// program's, here, and its result is the weaker of the two, as for the readings of the
+/// source (`readings`): proved only if proved under both; a difference only if one under
+/// both; otherwise INCONCLUSIVE, `not_sure`, naming both readings and the options that say
+/// which it is.  A function no part of whose result was read by it is not verified again:
+/// what it was compared on is the same under both.
+///
+/// The second reading is the same program with the answer given (`-ffreestanding`), so
+/// everything that follows from it is that reading's own: what is known of the statics, which
+/// definitions stand for the library's.  In a program whose recorded units say that it is
+/// hosted, the units that record nothing are read with the built-ins of `memcmp`, `strcmp`,
+/// `strcpy` and `strchr` on, then off (`CExec::string_builtin_on`).
+fn hosted_reading(env: &CEnv, image: &Image, opts: &Options, preset: &Preset, outs: &mut [FuncOutcome]) {
+    let prog = env.prog;
+    let ok = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
+    let mut due: Vec<usize> = Vec::new();
+    for (i, o) in outs.iter_mut().enumerate() {
+        let n = o.report.assumes.len();
+        o.report.assumes.retain(|a| a != HOSTED_GUESS);
+        // (A result that is neither a proof nor a difference stays what it is: the other
+        // reading could not make it either.)
+        if o.report.assumes.len() != n && (ok(&o.report.status) || matches!(o.report.status, Status::Mismatch(_))) {
+            due.push(i);
+        }
+    }
+    if due.is_empty() {
+        return;
+    }
+    let mut other = prog.clone();
+    if !env.hosted_known {
+        other.hosted = Some(false);
+    }
+    for off in &mut other.unit_output_off {
+        off.get_or_insert(u8::MAX);
+    }
+    let names: BTreeSet<String> = due.iter().map(|&i| outs[i].report.name.clone()).collect();
+    let other_opts = Options {
+        only: names.into_iter().collect(),
+        // (What stands for the library's function is the other reading's to settle.)
+        known_library: None,
+        // (The log has each function's result once.)
+        progress: None,
+        ..opts.clone()
+    };
+    let alt = verify_with(&other, image, &other_opts, preset);
+    let (first, what) = (HOSTED_READ, FREESTANDING_READ);
+    for i in due {
+        let o = &mut outs[i];
+        let a = (alt.funcs.iter()).find(|f| f.name == o.report.name && f.addr == o.report.addr);
+        let status = match a.map(|a| &a.status) {
+            None if ok(&o.report.status) => Some(Status::Inconclusive(format!(
+                "not_sure: proved where {first}, but not verified where {what}"
+            ))),
+            None => Some(Status::Inconclusive(format!(
+                "not_sure: where {first}: MISMATCH: {}; not verified where {what}",
+                o.report.status.detail()
+            ))),
+            Some(t) => match (&o.report.status, t) {
+                (Status::Proved, Status::Proved) => None,
+                (Status::Bounded(_), s) if ok(s) => None,
+                (Status::Mismatch(_), Status::Mismatch(_)) => None,
+                (s, Status::Unsupported(why)) if ok(s) => Some(Status::Unsupported(format!(
+                    "not_sure: where {what}: {why} (proved where {first})"
+                ))),
+                (s, t) if ok(s) => Some(Status::Inconclusive(format!(
+                    "not_sure: proved where {first}, but where {what}: {}: {}",
+                    t.label(),
+                    t.detail()
+                ))),
+                (Status::Mismatch(why), t) if ok(t) => Some(Status::Inconclusive(format!(
+                    "not_sure: where {first}: MISMATCH: {why}; but proved where {what}"
+                ))),
+                (Status::Mismatch(why), t) => Some(Status::Inconclusive(format!(
+                    "not_sure: where {first}: MISMATCH: {why}; but where {what}: {}: {}",
+                    t.label(),
+                    t.detail()
+                ))),
+                _ => None,
+            },
+        };
+        if let Some(a) = a {
+            o.report.widen_non_snan = safe_widening_calls(&o.report) && safe_widening_calls(a);
+            for m in &a.modulo {
+                if !o.report.modulo.iter().any(|x| x.0 == m.0) {
+                    o.report.modulo.push(m.clone());
+                }
+            }
+            merge_call_align(&mut o.report.call_align, &a.call_align);
+            for x in &a.assumes {
+                if !o.report.assumes.contains(x) {
+                    o.report.assumes.push(x.clone());
+                }
+            }
+            o.report.millis += a.millis;
+            o.report.sat_calls += a.sat_calls;
+            o.report.conflicts += a.conflicts;
+            o.report.work += a.work;
+        }
+        // (Constant time: what the first reading's check found must hold under this one, as
+        // in `readings`.)
+        let ct_kept = match (&o.report.constant_time, a) {
+            (Some(c), _) if !matches!(c.claim, "proved" | "bounded") => true,
+            (None, _) => true,
+            (Some(c), Some(a)) => {
+                c.checked_for.is_empty() && a.constant_time.as_ref().is_some_and(|x| ct_same_summary(c, x))
+            }
+            (Some(_), None) => false,
+        };
+        let status = match status {
+            None if !ct_kept && ok(&o.report.status) => Some(Status::Inconclusive(format!(
+                "not_sure: proved where {first}, but constant time is not established where {what}"
+            ))),
+            s => s,
+        };
+        if !ct_kept && let Some(c) = &mut o.report.constant_time {
+            c.claim = "inconclusive";
+            c.note = "constant time not established under every reading of the build or source".into();
+        }
+        if let Some(s) = status {
+            if !ok(&s) {
+                // (Nothing of it is proved.)
+                o.cov.clear();
+                o.bytes.clear();
+            }
+            o.report.status = s;
+            ct_hooks::ct_unsettled(&mut o.report);
+        }
+    }
 }
 
 /// Where the code reads the stack protector's guard, in an image built with one (that calls
@@ -18799,7 +18998,10 @@ fn library_outcomes(
     // is one: see `cache::Contracts`.)
     // (The one thing of the image an outcome depends on: whether the program is known to be
     // hosted, see `library_contract_as`.)
-    let hosted = crate::c::exec::hosted_said(prog, image) == Some(true);
+    // (Read as hosted where nothing says: a result that rests on an outcome got so says
+    // that it was, and is verified as a freestanding program's too, `hosted_reading`, with
+    // the outcomes of that reading.)
+    let hosted = crate::c::exec::hosted_said(prog, image) != Some(false);
     let store = match &opts.cache {
         Some(dir) if opts.dump == 0 && !opts.certify && !opts.no_snan && opts.ct_spec.is_none() => {
             crate::cache::Contracts::open_for(dir, prog, hosted, opts).ok()
@@ -21352,6 +21554,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         .collect();
     check_data(prog, image, &env, &uncertain, &mut report);
     let uncertain_data = readings(&env, image, opts, preset, &known, &mut outs, &fids, &mut report);
+    hosted_reading(&env, image, opts, preset, &mut outs);
     ct_hooks::ct_callees_not_reached(prog, &env, &mut outs, &fids);
     for o in outs {
         cov.extend(o.cov);

@@ -233,6 +233,24 @@ fn check(image: &Image, src: &Path) -> Report {
     r
 }
 
+/// `check`, with cverif told that the program is hosted (its `-fhosted`): what a user says of
+/// a build that records no options, where a result depends on it.  Told nothing, a function
+/// whose code the compiler made from what the library's functions do is verified as a
+/// freestanding program's too, and a difference only the hosted reading finds is not sure.
+fn check_hosted(image: &Image, src: &Path) -> Report {
+    let srcs = [src.to_path_buf()];
+    let mut copts = cverif::c::Options::for_image(image);
+    copts.hosted = Some(true);
+    let prog = cverif::c::parse_files(&srcs, &copts).expect("parse C");
+    let mut opts = Options::default();
+    opts.work_limit = 30_000;
+    opts.time_limit = std::time::Duration::from_secs(3600);
+    opts.jobs = 2;
+    let mut r = verify(&prog, image, &opts);
+    r.funcs.retain(|f| f.library.is_none());
+    r
+}
+
 /// `check`, with the results of the library routines.
 fn check_all(image: &Image, src: &Path) -> Report {
     let srcs = [src.to_path_buf()];
@@ -4353,7 +4371,7 @@ fn strchr_on_a_local_buffer_the_source_knows() {
         |t| replace_nth(t, "strb\tr6, [r0]", "strb\tr6, [r0, #1]", 0),
     ];
     for (n, edit) in mutants.iter().enumerate() {
-        let r = check(
+        let r = check_hosted(
             &build_edited(&GCC_M3, &src, &["-Os"], |t| in_function(t, "sign", edit)),
             &src,
         );
@@ -4444,7 +4462,7 @@ fn stores_through_a_search_result_stay_in_what_was_searched() {
         }),
     ];
     for (n, (f, edit)) in mutants.iter().enumerate() {
-        let r = check(
+        let r = check_hosted(
             &build_edited(&GCC_M3, &src, &["-Os"], |t| in_function(t, f, edit)),
             &src,
         );

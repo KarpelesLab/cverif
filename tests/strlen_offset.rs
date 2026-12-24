@@ -144,7 +144,8 @@ fn linked(dir: &Scratch, cc: &str, target: &[&str], obj: &Path) -> Image {
 /// The object `obj` linked with the small library of `mini()` built with `flags`: a `strlen`
 /// the image has the code of, right or wrong.  The library is built freestanding (its
 /// loops would else be made calls of the routines themselves); with `-g0` among `flags` the
-/// image does not record it, and is a hosted program's unless cverif is told otherwise.
+/// image does not record it, and says nothing of the build: the tests tell cverif which it
+/// is (`HOSTED`).
 fn with_mini(dir: &Scratch, obj: &Path, flags: &[&str]) -> Image {
     with_routines(dir, obj, &mini(), flags)
 }
@@ -198,9 +199,18 @@ fn check(image: &Image, srcs: &[PathBuf], given: &Given) -> Report {
     verify(&prog, image, &opts)
 }
 
-/// `check` of `lead.c` alone, as built.
+/// What the tests tell cverif of the fixture (its `-fhosted`): `lead.S` is what the compiler
+/// of a hosted program made, and assembly records no options.  Told nothing, a function
+/// whose length the compiler computed is verified as a freestanding program's too, and is
+/// not sure (see `folded_length_is_the_sources`).
+const HOSTED: Given = Given {
+    defines: &[],
+    hosted: Some(true),
+};
+
+/// `check` of `lead.c` alone, as the hosted build it is.
 fn check_lead(image: &Image) -> Report {
-    check(image, &[corpus("lead.c")], &Given::default())
+    check(image, &[corpus("lead.c")], &HOSTED)
 }
 
 fn describe(r: &Report) -> String {
@@ -308,10 +318,27 @@ fn folded_length_is_the_sources() {
     }
     let dir = Scratch::new("folded");
     let obj = fixture(&dir, "lead.o", &[]);
-    let r = check_lead(&linked(&dir, GCC, GCC_M4, &obj));
+    let image = linked(&dir, GCC, GCC_M4, &obj);
+    let r = check_lead(&image);
     for f in &r.funcs {
         assert_eq!(f.status, Status::Proved, "{}\n{}", f.name, describe(&r));
     }
+    // Told nothing of a build that records nothing, the code that returns the length
+    // without a call is the source's only if the program is hosted: not proved, no
+    // difference, and the result says what to tell cverif.
+    let unsaid = check(&image, &[corpus("lead.c")], &Given::default());
+    assert!(!unsaid.has_mismatch(), "{}", describe(&unsaid));
+    not_proved(&unsaid, FOLDED, "told nothing");
+    assert!(
+        FOLDED.iter().any(|name| {
+            let why = func(&unsaid, name).status.detail();
+            ["not_sure", "-fhosted", "-ffreestanding", "--options"]
+                .iter()
+                .all(|w| why.contains(w))
+        }),
+        "{}",
+        describe(&unsaid)
+    );
     for name in FOLDED.iter().chain(&["below"]) {
         let on: Vec<&str> = func(&r, name).modulo.iter().map(|m| m.0.as_str()).collect();
         assert!(!on.contains(&"strlen"), "{name}\n{}", describe(&r));
@@ -374,7 +401,7 @@ fn source_of_another_length_is_rejected() {
         let defines = [("SRC", src)];
         let given = Given {
             defines: &defines,
-            ..Given::default()
+            ..HOSTED
         };
         let r = check(&image, &[corpus("lead.c")], &given);
         let what = format!("SRC={src}");
@@ -471,7 +498,7 @@ fn freestanding_gives_no_length() {
     proved(&r, CALLING, "freestanding");
     // The same where the image says so itself: the one unit that records its options (the
     // library linked in) was built with `-ffreestanding`.
-    let r = check_lead(&with_mini(&dir, &obj, &[]));
+    let r = check(&with_mini(&dir, &obj, &[]), &[corpus("lead.c")], &Given::default());
     not_proved(&r, FOLDED, "recorded freestanding");
     not_proved(&r, &["below", BOUND], "recorded freestanding");
     proved(&r, CALLING, "recorded freestanding");
@@ -499,7 +526,7 @@ fn program_strlen_decides() {
 
     // Hosted, a `strlen` that is one: everything is proved.
     let right = with_mini(&dir, &obj, &["-g0"]);
-    let r = check(&right, &srcs, &Given::default());
+    let r = check(&right, &srcs, &HOSTED);
     proved(&r, &users, "hosted, right");
     proved(&r, &["below", BOUND, "strlen"], "hosted, right");
 
@@ -509,7 +536,7 @@ fn program_strlen_decides() {
     let mutant = [("MUTANT", "2")];
     let given = Given {
         defines: &mutant,
-        ..Given::default()
+        ..HOSTED
     };
     let r = check(&wrong, &srcs, &given);
     proved(&r, &["strlen"], "hosted, wrong");
@@ -593,11 +620,7 @@ fn bounded_lengths_are_proved() {
             let Some(obj) = compile(&dir, &name, cc, target, &["-std=gnu11", opt], &src) else {
                 continue;
             };
-            let r = check(
-                &linked(&dir, cc, target, &obj),
-                std::slice::from_ref(&src),
-                &Given::default(),
-            );
+            let r = check(&linked(&dir, cc, target, &obj), std::slice::from_ref(&src), &HOSTED);
             assert!(!r.funcs.is_empty());
             for f in &r.funcs {
                 assert_eq!(f.status, Status::Proved, "{cc} {opt}: {}\n{}", f.name, describe(&r));
@@ -605,11 +628,7 @@ fn bounded_lengths_are_proved() {
         }
     }
     let obj = assembled(&dir, "nlen.o", "nlen.S", &[]);
-    let r = check(
-        &linked(&dir, GCC, GCC_M4, &obj),
-        std::slice::from_ref(&src),
-        &Given::default(),
-    );
+    let r = check(&linked(&dir, GCC, GCC_M4, &obj), std::slice::from_ref(&src), &HOSTED);
     for f in &r.funcs {
         assert_eq!(f.status, Status::Proved, "{}\n{}", f.name, describe(&r));
     }
@@ -626,7 +645,7 @@ fn bounded_lengths_are_proved() {
     }
     // Not linked: the code that makes no call is proved all the same, and the code that
     // leaves out a test of what the routine it calls returns is not, without the routine.
-    let r = check(&load(&obj), std::slice::from_ref(&src), &Given::default());
+    let r = check(&load(&obj), std::slice::from_ref(&src), &HOSTED);
     assert!(!r.has_mismatch(), "{}", describe(&r));
     proved(&r, N_FOLDED, "unlinked");
     proved(&r, &["n_cmp", "n_open", "n_maybe"], "unlinked");
@@ -655,7 +674,7 @@ fn bounded_length_one_off_is_rejected() {
                 load(&obj)
             };
             let what = format!("BAD={bad} linked={link}");
-            let r = check(&image, std::slice::from_ref(&src), &Given::default());
+            let r = check(&image, std::slice::from_ref(&src), &HOSTED);
             mismatch(&r, N_FOLDED, &what);
             mismatch(&r, &["n_open", "n_maybe"], &what);
             if bad == "1" {
@@ -669,7 +688,7 @@ fn bounded_length_one_off_is_rejected() {
         let defines = [("SRC", variant)];
         let given = Given {
             defines: &defines,
-            ..Given::default()
+            ..HOSTED
         };
         let r = check(&image, std::slice::from_ref(&src), &given);
         let what = format!("SRC={variant}");
@@ -697,7 +716,7 @@ fn bounded_length_is_the_librarys() {
     let r = check(
         &with_routines(&dir, &obj, &corpus("routines.c"), &["-g0", "-DWRONG=1"]),
         std::slice::from_ref(&src),
-        &Given::default(),
+        &HOSTED,
     );
     let routine = func(&r, "strnlen");
     assert!(routine.library.is_some(), "{}", describe(&r));
@@ -707,7 +726,7 @@ fn bounded_length_is_the_librarys() {
     let r = check(
         &with_routines(&dir, &obj, &corpus("routines.c"), &["-g0"]),
         std::slice::from_ref(&src),
-        &Given::default(),
+        &HOSTED,
     );
     assert_eq!(func(&r, "strnlen").status, Status::Proved, "{}", describe(&r));
     proved(&r, N_FOLDED, "right routine");
@@ -762,7 +781,7 @@ fn local_array_lengths_are_proved() {
             let Some(obj) = compile(&dir, &name, cc, target, &["-std=gnu11", opt], &src) else {
                 continue;
             };
-            let r = check_local(&linked(&dir, cc, target, &obj), &Given::default());
+            let r = check_local(&linked(&dir, cc, target, &obj), &HOSTED);
             assert!(!r.funcs.is_empty());
             for f in &r.funcs {
                 assert_eq!(f.status, Status::Proved, "{cc} {opt}: {}\n{}", f.name, describe(&r));
@@ -771,7 +790,7 @@ fn local_array_lengths_are_proved() {
     }
     for defs in [&[][..], &["-DSTRAY=1"]] {
         let obj = assembled(&dir, &format!("local{}.o", defs.concat()), "local.S", defs);
-        let r = check_local(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        let r = check_local(&linked(&dir, GCC, GCC_M4, &obj), &HOSTED);
         for f in &r.funcs {
             assert_eq!(f.status, Status::Proved, "{defs:?}: {}\n{}", f.name, describe(&r));
         }
@@ -785,7 +804,7 @@ fn local_array_lengths_are_proved() {
         assert!(rests(&r, "l_kept", "strlen", "PROVED"), "{defs:?}\n{}", describe(&r));
         // Not linked: nothing is a difference (what calls a function the object only names
         // is not proved where the source's `strlen` had to be read as the library's).
-        let r = check_local(&load(&obj), &Given::default());
+        let r = check_local(&load(&obj), &HOSTED);
         assert!(!r.has_mismatch(), "{defs:?} unlinked\n{}", describe(&r));
         proved(&r, &["l_cmp", "l_kept"], "unlinked");
     }
@@ -819,13 +838,13 @@ fn local_array_bytes_are_compared() {
                 load(&obj)
             };
             let what = format!("BAD={bad} linked={link}");
-            let r = check_local(&image, &Given::default());
+            let r = check_local(&image, &HOSTED);
             mismatch(&r, wrong, &what);
             proved(&r, right, &what);
         }
     }
     let obj = assembled(&dir, "stray2.o", "local.S", &["-DSTRAY=2"]);
-    let r = check_local(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+    let r = check_local(&linked(&dir, GCC, GCC_M4, &obj), &HOSTED);
     mismatch(&r, &["l_two"], "STRAY=2");
     proved(&r, &["l_len", "l_pass", "l_later", "l_cmp", "l_kept"], "STRAY=2");
 
@@ -835,7 +854,7 @@ fn local_array_bytes_are_compared() {
         let defines = [("SRC", variant)];
         let given = Given {
             defines: &defines,
-            ..Given::default()
+            ..HOSTED
         };
         let r = check_local(&image, &given);
         let what = format!("SRC={variant}");
@@ -859,7 +878,7 @@ fn local_array_length_is_the_librarys() {
     }
     let dir = Scratch::new("local_library");
     let obj = assembled(&dir, "local.o", "local.S", &[]);
-    let r = check_local(&with_mini(&dir, &obj, &["-g0", "-DMUTANT=2"]), &Given::default());
+    let r = check_local(&with_mini(&dir, &obj, &["-g0", "-DMUTANT=2"]), &HOSTED);
     assert!(
         matches!(func(&r, "strlen").status, Status::Mismatch(_)),
         "{}",
@@ -867,7 +886,7 @@ fn local_array_length_is_the_librarys() {
     );
     unproved_on(&r, &["l_kept"], "strlen", "wrong routine");
     proved(&r, L_FOLDED, "wrong routine");
-    let r = check_local(&with_mini(&dir, &obj, &["-g0"]), &Given::default());
+    let r = check_local(&with_mini(&dir, &obj, &["-g0"]), &HOSTED);
     proved(&r, L_FOLDED, "right routine");
     proved(&r, &["l_cmp", "l_kept", "strlen"], "right routine");
 
@@ -922,7 +941,7 @@ fn appended_lengths_are_proved() {
             let Some(obj) = compile(&dir, &name, cc, target, &["-std=gnu11", opt], &src) else {
                 continue;
             };
-            let r = check_grown(&linked(&dir, cc, target, &obj), &Given::default());
+            let r = check_grown(&linked(&dir, cc, target, &obj), &HOSTED);
             assert!(!r.funcs.is_empty());
             for f in &r.funcs {
                 assert_eq!(f.status, Status::Proved, "{cc} {opt}: {}\n{}", f.name, describe(&r));
@@ -931,7 +950,7 @@ fn appended_lengths_are_proved() {
     }
     for defs in [&[][..], &["-DFOLD=1"]] {
         let obj = assembled(&dir, &format!("grown{}.o", defs.concat()), "grown.S", defs);
-        let r = check_grown(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        let r = check_grown(&linked(&dir, GCC, GCC_M4, &obj), &HOSTED);
         for f in &r.funcs {
             assert_eq!(f.status, Status::Proved, "{defs:?}: {}\n{}", f.name, describe(&r));
         }
@@ -945,7 +964,7 @@ fn appended_lengths_are_proved() {
         // Not linked: the code that calls `strlen` as often as the source is proved, and the
         // code that calls it once is not (the routine's code is not there to be the
         // library's), without being a difference.
-        let r = check_grown(&load(&obj), &Given::default());
+        let r = check_grown(&load(&obj), &HOSTED);
         assert!(!r.has_mismatch(), "{defs:?} unlinked\n{}", describe(&r));
         not_proved(&r, G_FOLDED, "unlinked");
         // (`a_two` calls once with FOLD=1.)
@@ -982,7 +1001,7 @@ fn appended_lengths_are_compared() {
                 load(&obj)
             };
             let what = format!("BAD={bad} linked={link}");
-            let r = check_grown(&image, &Given::default());
+            let r = check_grown(&image, &HOSTED);
             mismatch(&r, wrong, &what);
             proved(&r, &[G_LOCAL], &what);
             if link {
@@ -996,7 +1015,7 @@ fn appended_lengths_are_compared() {
         let defines = [("SRC", variant)];
         let given = Given {
             defines: &defines,
-            ..Given::default()
+            ..HOSTED
         };
         let r = check_grown(&image, &given);
         let what = format!("SRC={variant}");
@@ -1020,7 +1039,7 @@ fn appended_length_is_the_librarys() {
     }
     let dir = Scratch::new("grown_library");
     let obj = assembled(&dir, "grown.o", "grown.S", &[]);
-    let r = check_grown(&with_mini(&dir, &obj, &["-g0", "-DMUTANT=2"]), &Given::default());
+    let r = check_grown(&with_mini(&dir, &obj, &["-g0", "-DMUTANT=2"]), &HOSTED);
     assert!(
         matches!(func(&r, "strlen").status, Status::Mismatch(_)),
         "{}",
@@ -1028,7 +1047,7 @@ fn appended_length_is_the_librarys() {
     );
     unproved_on(&r, G_FOLDED, "strlen", "wrong routine");
     unproved_on(&r, G_CALLING, "strlen", "wrong routine");
-    let r = check_grown(&with_mini(&dir, &obj, &["-g0"]), &Given::default());
+    let r = check_grown(&with_mini(&dir, &obj, &["-g0"]), &HOSTED);
     proved(&r, G_FOLDED, "right routine");
     proved(&r, G_CALLING, "right routine");
     proved(&r, &[G_LOCAL, "strlen"], "right routine");
@@ -1089,7 +1108,7 @@ fn strcat_to_a_known_end_is_proved() {
             let Some(obj) = compile(&dir, &name, cc, target, &["-std=gnu11", opt], &src) else {
                 continue;
             };
-            let r = check_cat(&linked(&dir, cc, target, &obj), &Given::default());
+            let r = check_cat(&linked(&dir, cc, target, &obj), &HOSTED);
             assert!(!r.funcs.is_empty());
             for f in &r.funcs {
                 assert_eq!(f.status, Status::Proved, "{cc} {opt}: {}\n{}", f.name, describe(&r));
@@ -1098,7 +1117,7 @@ fn strcat_to_a_known_end_is_proved() {
     }
     for defs in [&[][..], &["-DFOLD=1"]] {
         let obj = assembled(&dir, &format!("cat{}.o", defs.concat()), "cat.S", defs);
-        let r = check_cat(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        let r = check_cat(&linked(&dir, GCC, GCC_M4, &obj), &HOSTED);
         for f in &r.funcs {
             assert_eq!(f.status, Status::Proved, "{defs:?}: {}\n{}", f.name, describe(&r));
         }
@@ -1111,7 +1130,7 @@ fn strcat_to_a_known_end_is_proved() {
         }
         // Not linked: the code that calls `strcpy` for the source's `strcat` is not proved
         // (there is no code of `strcpy` to be the library's), without being a difference.
-        let r = check_cat(&load(&obj), &Given::default());
+        let r = check_cat(&load(&obj), &HOSTED);
         assert!(!r.has_mismatch(), "{defs:?} unlinked\n{}", describe(&r));
         not_proved(&r, C_COPIED, "unlinked");
         proved(&r, &["c_unknown", "c_maybe"], "unlinked");
@@ -1148,13 +1167,13 @@ fn strcat_to_a_known_end_is_compared() {
         ("5", &["c_ret"]),
     ] {
         let obj = assembled(&dir, &format!("bad{bad}.o"), "cat.S", &[&format!("-DBAD={bad}")]);
-        let r = check_cat(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        let r = check_cat(&linked(&dir, GCC, GCC_M4, &obj), &HOSTED);
         let what = format!("BAD={bad}");
         mismatch(&r, wrong, &what);
         let right: Vec<&str> = all.iter().copied().filter(|n| !wrong.contains(n)).collect();
         proved(&r, &right, &what);
         // Not linked: a difference all the same, or at least no proof.
-        let r = check_cat(&load(&obj), &Given::default());
+        let r = check_cat(&load(&obj), &HOSTED);
         not_proved(&r, wrong, &format!("{what} unlinked"));
     }
     let obj = assembled(&dir, "cat.o", "cat.S", &[]);
@@ -1163,7 +1182,7 @@ fn strcat_to_a_known_end_is_compared() {
         let defines = [("SRC", variant)];
         let given = Given {
             defines: &defines,
-            ..Given::default()
+            ..HOSTED
         };
         let r = check_cat(&image, &given);
         let what = format!("SRC={variant}");
@@ -1186,7 +1205,7 @@ fn strcat_to_a_known_end_is_the_librarys() {
     let obj = assembled(&dir, "cat.o", "cat.S", &[]);
     let r = check_cat(
         &with_routines(&dir, &obj, &corpus("routines.c"), &["-g0", "-DWRONG=2"]),
-        &Given::default(),
+        &HOSTED,
     );
     let routine = func(&r, "strcpy");
     assert!(routine.library.is_some(), "{}", describe(&r));
@@ -1194,10 +1213,7 @@ fn strcat_to_a_known_end_is_the_librarys() {
     unproved_on(&r, C_COPIED, "strcpy", "wrong routine");
     unproved_on(&r, &["c_kept"], "strcpy", "wrong routine");
     proved(&r, &["c_ret", "c_unknown", "c_maybe", "c_other"], "wrong routine");
-    let r = check_cat(
-        &with_routines(&dir, &obj, &corpus("routines.c"), &["-g0"]),
-        &Given::default(),
-    );
+    let r = check_cat(&with_routines(&dir, &obj, &corpus("routines.c"), &["-g0"]), &HOSTED);
     proved(&r, C_COPIED, "right routine");
     proved(&r, C_CALLING, "right routine");
     proved(&r, &["strcpy", "strcat"], "right routine");

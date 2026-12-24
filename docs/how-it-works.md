@@ -1676,15 +1676,17 @@ known of the code the call is in:
   built-in where the function returns -2 is a `MISMATCH`, in a program whose
   other units are hosted too;
 - where nothing says how the unit was built (clang records no options, GCC
-  none without `-g`), the call stays a call of the program's function, as
-  before. Read as the library's it would be a proof of a hosted build only,
-  and the two readings do differ here even with a right definition: the
-  library's `strcmp` returns any value of the right sign, the program's one of
-  them. A hosted binary whose compiler computed the call is then reported as
-  differing (`MISMATCH ... source gives 0xfffffffe, binary gives 0xffffffff`
-  for `strcmp("a", "c")` with a `strcmp` that returns the difference of the
-  bytes): say which build it is with `-fhosted`, `-ffreestanding` or
-  `--options`.
+  none without `-g`), the function is verified both ways (see [A build that
+  does not say whether it is
+  hosted](#a-build-that-does-not-say-whether-it-is-hosted)): with the call
+  read as the library's, and as a call of the program's function. The two
+  readings do differ here even with a right definition: the library's `strcmp`
+  returns any value of the right sign, the program's one of them. A hosted
+  binary whose compiler computed `strcmp("a", "c")`, with a `strcmp` that
+  returns the difference of the bytes, is proved by the first reading and
+  differs under the second (`source gives 0xfffffffe, binary gives
+  0xffffffff`): INCONCLUSIVE (`not_sure`), until `-fhosted`, `-ffreestanding`
+  or `--options` says which build it is.
 
 #### The reference routines of `memcmp`, `strcmp`, `strcpy` and `strchr`
 
@@ -1721,6 +1723,38 @@ No difference from the library's function is ever claimed for these four, as
 none is for `memcpy`: a definition that is not proved only leaves its callers
 `INCONCLUSIVE`, with what they rest on.
 
+### A build that does not say whether it is hosted
+
+Whether the program is hosted is a fact of the build: the image records it
+(the options GCC writes with `-g`), or cverif's command line says it
+(`-fhosted`, `-ffreestanding`, `--options`). Where neither does, nothing is
+assumed. Everything above that is read by it is read as a hosted program's
+first, and the function being verified is marked wherever the reading decides
+something: a call given the library's meaning on the source side (a fold, a
+copy made stores, what the function promises of the memory it does not
+write, a value the library chooses, the program's own `memcpy` taken for the
+library's), a call of the binary given it, a static that only library
+functions were given the address of. A function that is not marked has one
+result, whatever the build is, and is verified once.
+
+A marked function is verified again as a freestanding program's (every unit
+whose options are not known read as built `-ffreestanding`), and the two
+results are combined as the readings of a preprocessor condition are:
+
+- proved both ways: `PROVED`;
+- a difference both ways: `MISMATCH`;
+- proved one way only: INCONCLUSIVE, `not_sure: proved where the C library's
+  functions are the compiler's built-ins (a hosted build), but where they are
+  not (-ffreestanding or -fno-builtin; say which build it is with -fhosted,
+  -ffreestanding or --options): ...` with what the other reading found, or
+  the same the other way round. A difference one reading finds and the other
+  does not is never a `MISMATCH`.
+
+The cost is one more verification of the marked functions (on the reduced
+programs of `tests/corpus/hww`, built without recorded options, 12% to 47%
+more work, by compiler and level; nothing where the options are recorded or
+given).
+
 ### A null pointer passed to the program's definition
 
 A null pointer is no argument of any of the eight functions (C11 7.1.4p1, and
@@ -1742,9 +1776,11 @@ are declared non-null, and a test `if (!s) return 0;` is dropped from a
   definition is the library's function only if it does what the routine does
   for every argument, so one that tests for null is not, and its callers are
   not given the library's meaning (which has none for such a call).
-- Where nothing says which the program is, both are as in a freestanding
-  program: `-fhosted` on cverif's command line (or `--options` with the
-  build's own) says that it is hosted.
+- Where nothing says which the program is, the function is verified both
+  ways (see [A build that does not say whether it is
+  hosted](#a-build-that-does-not-say-whether-it-is-hosted)): code without the
+  test is `INCONCLUSIVE` (`not_sure`) until `-fhosted` on cverif's command
+  line (or `--options` with the build's own) says that the program is hosted.
 
 Whatever the program is, `the program's strlen differs from the library's` is
 said only of a difference for arguments the library's function is defined

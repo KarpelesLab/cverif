@@ -170,9 +170,30 @@ compiler's own `-std=c..` or `-std=gnu..` does. A compilation database's own
 **Library calls.** Direct `-ffreestanding` and `-fhosted` switches decide both
 `__STDC_HOSTED__` and whether calls can rely on hosted C library contracts.
 For the program-wide library decision, direct switches take priority over
-the image's recorded options, followed by `--options`, then the hosted default.
+the image's recorded options, followed by `--options`.
 For example, `--options "-Os -ffreestanding"` lets a program supply its own
 `memset` when the image records no options. The last hosted-mode switch wins.
+
+Where none of them says (an image built without `-g`, or by a compiler that
+records no options, and nothing on cverif's command line), cverif does not
+take the build for a hosted one. A function whose result depends on it (it
+calls `strlen`, `memcpy` or another library function and the compiler's code
+relies on what that function does, or it is the program's own definition of
+one) is verified both ways, as a hosted program's and as a freestanding
+one's. It is `PROVED` only if it is proved both ways, and a `MISMATCH` only if
+both readings find the difference. Otherwise it is INCONCLUSIVE:
+
+```
+INCONCLUSIVE shift  not_sure: proved where the C library's functions are the
+  compiler's built-ins (a hosted build), but where they are not (-ffreestanding
+  or -fno-builtin; say which build it is with -fhosted, -ffreestanding or
+  --options): MISMATCH: memory at return ...
+```
+
+Give cverif the option the build had: `-fhosted` for an ordinary build,
+`-ffreestanding` for one built so, or `--options` with the build's command
+line. Functions that call no library function, and those whose calls the
+code makes as the source writes them, are verified once and are not affected.
 `-fno-builtin` in the build options disables library assumptions without changing
 `__STDC_HOSTED__`. None of these changes what a call written `__builtin_memcpy` (or
 another `__builtin_NAME`) is: the library's function, not the program's own function
