@@ -268,11 +268,10 @@ impl CEnv<'_> {
     /// file not linked with the library, `lib_unresolved`) is read as a call, which is all an
     /// object file says; any other, as the library's function.
     pub fn library_here(&self, f: &crate::c::ast::Func, library: bool) -> bool {
-        library
-            || (f.body.is_none()
-                && (self.lib_code.contains(&*f.name)
-                    || self.unlinked_as_library
-                    || !self.lib_unresolved.contains(&*f.name)))
+        // (The program's own definition too, where it is under a weak symbol of an object
+        // file: the link may put other code there, and `lib_unresolved` has its name.)
+        (library || f.body.is_none())
+            && (self.lib_code.contains(&*f.name) || self.unlinked_as_library || !self.lib_unresolved.contains(&*f.name))
     }
 
     /// One of the program's own functions that a hosted compiler takes for the C library's
@@ -11891,7 +11890,7 @@ impl<'a> CExec<'a> {
         // or a freestanding program's, which is given none.  See `verify::verify_attempt`,
         // where a difference found next to such a call is shown only if it stands with what
         // the library promises.)
-        if (!here || !self.env.hosted) && f.body.is_none() && library_meaning_known(&f.name) {
+        if (!here || !self.env.hosted) && (f.body.is_none() || (library && !here)) && library_meaning_known(&f.name) {
             ctx.unlinked_library.insert(f.name.to_string());
         }
         // (What this call is given of the library's meaning: see `Event::library`.)

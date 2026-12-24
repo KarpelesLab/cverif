@@ -1634,6 +1634,9 @@ pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
             && stores.iter().all(|w| below(&mut ctx, w))
             && let Some(t) = target.get()
             && (image.segment_at(t & !1).is_some_and(|s| s.exec) || abs_func(image, t & !1))
+            // (Where the jump goes is the link's to say where the object binds it to a weak
+            // symbol: such a piece of code has no fixed target.)
+            && image.weak_call(m.at).is_none()
         {
             out.insert(lo, t & !1);
         }
@@ -2344,7 +2347,8 @@ fn code_keeps_run(
                         }
                         let weak = image
                             .func_at(callee)
-                            .is_none_or(|s| image.meta.weak_funcs.contains(&s.name));
+                            .is_none_or(|s| image.meta.weak_funcs.contains(&s.name))
+                            || image.weak_call(m.at).is_some();
                         if weak || !m.mem.exposed.is_empty() || !m.plain_call() {
                             return Kept::NOTHING;
                         }
@@ -9246,8 +9250,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         // (Or one this attempt follows, where the binary may be calling it for a built-in
         // of the compiler's that the source's path calls: the call is looked at where it is
         // made, and followed there unless it is the built-in's, see `Exit::Call` below.)
+        // (Or where a branch the object binds to a weak symbol goes: such a call is never
+        // followed, and which call is one is the relocation's to say, `Image::weak_call`.)
         if let Some(&fid) = (job.env.addr_to_func.get(&addr)).or_else(|| job.env.copies.get(&addr))
-            && (job.opaque[fid as usize] || builtin_at.contains(&addr))
+            && (job.opaque[fid as usize] || builtin_at.contains(&addr) || job.image.weak_target(addr))
         {
             return Callee::External(p.funcs[fid as usize].name.to_string());
         }
@@ -9725,6 +9731,12 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 }
             }
             Exit::Call { name } => {
+                // A branch the object binds to a weak symbol is a call of that symbol,
+                // whatever else the code it reaches as the object is placed is called: the
+                // link may put other code there, so the call is compared as a call, by the
+                // symbol's name, and never followed.
+                let weak_bound = job.image.weak_call(m.at).map(str::to_string);
+                let name = weak_bound.clone().unwrap_or(name);
                 // For a naked body made of calls, only handle the case
                 // that passes the entry stack on unchanged (see
                 // `naked_noreturn_calls`). In particular, the called
@@ -9804,7 +9816,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // `own_definition`).  Anywhere else its code is followed, as the attempt
                 // follows it (`classify` left the choice to this point).
                 if let Some(at) = call_target(job, called)
-                    && builtin_at.contains(&at)
+                    && (builtin_at.contains(&at) || job.image.weak_target(at))
+                    && weak_bound.is_none()
                     && own_definition(job, called).is_some_and(|fid| !job.opaque[fid as usize])
                     && !(cx.events.get(k)).is_some_and(|ev| ev.builtin && job.own_code_named(&ev.name).contains(&at))
                 {
@@ -10531,6 +10544,13 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             job.used_at.borrow_mut().extend(all);
                         }
                     }
+                }
+                // (A call by a weak symbol of an object file: where the link keeps the
+                // definition the symbol stands at, the result rests on it.)
+                if weak_bound.is_some()
+                    && let Some(fid) = own_definition(job, called)
+                {
+                    job.used.borrow_mut().insert(fid);
                 }
                 if job.env.one_name.contains_key(name.as_str()) {
                     job.one_name_used.borrow_mut().insert(name.clone());
@@ -15255,10 +15275,15 @@ fn verify_attempt(
             out.bytes = again.bytes;
         } else {
             let names: Vec<&str> = ctx.unlinked_library.iter().map(|n| n.as_str()).collect();
-            let whose = if env.hosted {
-                "whose code is not in the input"
-            } else {
+            // (A weak symbol of an object file has code here, which the link may replace:
+            // see `verify_placed`, where `CEnv::lib_unresolved` is given its name.)
+            let weak = |n: &&str| image.meta.weak_funcs.iter().any(|w| w == n);
+            let whose = if !env.hosted {
                 "which a freestanding program's call is not given"
+            } else if !names.is_empty() && names.iter().all(weak) {
+                "whose code the link may replace (a weak symbol of the object file)"
+            } else {
+                "whose code is not in the input"
             };
             out.report.status = Status::Inconclusive(format!(
                 "{why}; the binary may rely on what the C library promises of {}, {whose}",
@@ -17385,12 +17410,11 @@ fn builtin_fid(prog: &Program, name: &str) -> Option<u32> {
 /// whose call reached one of them rests on that function (`Job::own_library`), and is a
 /// proof only where every one of them is proved to be the library's `name`.
 ///
-/// Not under a weak symbol: the linker may still put other code behind that name (see
-/// `aliases`), and the call is then not compared (`not_the_builtin`).
+/// Under a weak symbol of an object file too, behind which the linker may still put other
+/// code: the definition is what the call reaches where the link keeps it, and for the link
+/// that does not, the call is read as a call of a symbol the object does not define (see
+/// `verify_placed`, where `CEnv::lib_unresolved` is given the symbol's name).
 fn defined_under(prog: &Program, image: &Image, env: &CEnv, name: &str) -> Vec<u32> {
-    if image.meta.weak_funcs.iter().any(|w| w == name) {
-        return Vec::new();
-    }
     let mut defs: Vec<u32> = (image.symbols.iter())
         .filter(|s| s.kind == SymKind::Func && s.name == name)
         .filter_map(|s| {
@@ -17406,8 +17430,8 @@ fn defined_under(prog: &Program, image: &Image, env: &CEnv, name: &str) -> Vec<u
 
 /// The binary's call for the compiler's built-in `builtin` reaches the program's function
 /// `own`, which has that name as another one, where nothing settles whether `own` is the
-/// library's function of that name (`defined_under` leaves it out: the name is a weak
-/// symbol's): the call is not compared.
+/// library's function of that name (`defined_under` does not have it: no function symbol of
+/// that name is at its code): the call is not compared.
 fn not_the_builtin(own: &str, builtin: &str) -> Stop {
     Stop::Unsupported(format!(
         "binary calls the program's {own} under the name {builtin}, where the source calls the compiler's built-in {builtin}: {own} is not verified to be the library's {builtin}"
@@ -17490,8 +17514,11 @@ fn merge_call_align(into: &mut Vec<(String, u32)>, from: &[(String, u32)]) {
 /// Does the binary's call of `name` reach code verified against the meaning of the library
 /// routine of that name (see `library_meaning`)?
 fn library_verified(job: &Job, name: &str) -> bool {
-    library_code(job.image, job.env, name)
-        || (job.prog.funcs.iter().enumerate()).any(|(i, f)| *f.name == *name && taken_for_library(job, i))
+    // (Not the program's definition under a weak symbol of an object file: the code the
+    // call reaches is the link's to say, `CEnv::lib_unresolved`.)
+    !job.env.lib_unresolved.contains(name)
+        && (library_code(job.image, job.env, name)
+            || (job.prog.funcs.iter().enumerate()).any(|(i, f)| *f.name == *name && taken_for_library(job, i)))
 }
 
 /// May the binary's call of `name` be given the meaning of the library routine of that name?
@@ -20234,9 +20261,24 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         .then(|| library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, true));
     crate::timing::mark("library contracts");
     if !image.meta.weak_funcs.is_empty() {
+        let weak = |n: &str| image.meta.weak_funcs.iter().any(|w| w == n);
         env.replaceable = (prog.funcs.iter().zip(&events))
-            .map(|(f, &c)| c && image.meta.weak_funcs.iter().any(|w| **w == *f.name))
+            .map(|(f, &c)| c && weak(&f.name))
             .collect();
+        // What a call by a weak symbol reaches is the link's to say, like the code of a
+        // symbol the object does not define (`CEnv::lib_unresolved`): the call is read as
+        // a call, and nothing is taken of what the definition here does.  Of the program's
+        // definitions, under whatever name the source defines the code the symbol stands
+        // at (`memcpy` a weak alias of `my_copy`).  (A routine without source under a weak
+        // symbol, as libgcc's `__aeabi_dmul` is, keeps the meaning its code is verified to
+        // have.)
+        let own = |a: u32| env.addr_to_func.contains_key(&a) || env.copies.contains_key(&a);
+        let names: Vec<String> = (image.symbols.iter())
+            .filter(|s| s.kind == SymKind::Func && weak(&s.name) && own(s.addr & !1))
+            .map(|s| s.name.clone())
+            .collect();
+        env.lib_code.retain(|n| !names.contains(n));
+        env.lib_unresolved.extend(names);
     }
     // Functions marked constant time: what is secret, and where it is.
     let with_ct;
@@ -21117,6 +21159,22 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         ct_hooks::ct_library_requests(&mut report, spec);
     }
     ct_hooks::ct_callees(prog, image, &env, opts, &mut report);
+    // A result that is not a proof, of code that calls by a weak symbol of the object
+    // file: it says that the call was not followed (see `Image::weak_call`).
+    for f in &mut report.funcs {
+        let said = |s: &Status| s.detail().contains("a weak symbol of the object file");
+        if badness(&f.status) < 2 || f.note.is_some() || said(&f.status) {
+            continue;
+        }
+        let at = f.addr & !1;
+        let names = image.weak_calls_in(at, at.saturating_add(f.size.max(2)));
+        if !names.is_empty() {
+            f.note = Some(format!(
+                "a call of `{}` is not followed: a weak symbol of the object file, behind which the link may put other code",
+                names.join("`, `")
+            ));
+        }
+    }
     // What each result rests on: the verdicts of the callees compared as calls.
     let verdict: HashMap<String, String> = (report.funcs.iter())
         .map(|f| (f.name.clone(), f.status.label().to_string()))

@@ -763,6 +763,16 @@ impl Image {
                     });
                     let p = target.addr + off;
                     let o = off as usize;
+                    // (A branch to a function the file defines weakly, `STB_WEAK` and
+                    // `STT_FUNC`: see `Image::weak_call`.)
+                    if matches!(rty, 10 | 30 | 51 | 102 | 103)
+                        && rs.shndx != 0
+                        && rs.info >> 4 == 2
+                        && rs.info & 0xf == 2
+                    {
+                        placement.weak_calls.push((p, rs.name.clone()));
+                        placement.weak_targets.push(sv & !1);
+                    }
                     let data = &img.segments[seg].data;
                     // R_ARM_THM_JUMP11 and R_ARM_THM_JUMP8 patch a 16-bit instruction.
                     let width = if matches!(rty, 102 | 103) { 2 } else { 4 };
@@ -801,6 +811,9 @@ impl Image {
                 }
             }
         }
+        placement.weak_calls.sort();
+        placement.weak_targets.sort_unstable();
+        placement.weak_targets.dedup();
         let applied = std::mem::take(&mut img.weak_undefined);
         img.weak_unapplied.retain(|n| !applied.contains(n));
         img.weak_undefined = applied;
@@ -1563,6 +1576,13 @@ pub(crate) struct Placement {
     /// [`Image::link_pieces`].
     merge: Vec<(u32, u32, u32, bool)>,
     relocs: Vec<Reloc>,
+    /// The branches the file binds to a function symbol it defines weakly, in the order of
+    /// their places: (place, as the first placement has it; the symbol).  See
+    /// [`Image::weak_call`].
+    weak_calls: Vec<(u32, String)>,
+    /// Where those branches go as the first placement has the file, in order: the
+    /// addresses of the symbols.  See [`Image::weak_target`].
+    weak_targets: Vec<u32>,
     /// This is the second placement ([`Image::relaid`]): where it moved what.
     second: Option<Moved>,
 }
@@ -1830,6 +1850,56 @@ impl Image {
         }
         img.finish();
         Some((img, moved))
+    }
+
+    /// The function symbol the branch instruction at `at` of a relocatable object is bound
+    /// to, where the file defines that symbol weakly: what the relocation of the place
+    /// says, in either placement of the sections.
+    ///
+    /// What it is for: the link may put another definition behind a weak symbol, so such a
+    /// branch reaches the code the object has there only in a link that keeps it.  Which
+    /// branches those are is the relocation's to say and nothing else's: the address the
+    /// branch has as the object is placed is the same for a call of `memcpy`, a weak alias
+    /// of `my_copy`, and for a call of `my_copy` itself, which no link redirects.
+    pub(crate) fn weak_call(&self, at: u32) -> Option<&str> {
+        let pl = self.placement.as_ref()?;
+        let at = pl.second.as_ref().map_or(at, |m| m.back(at));
+        let i = pl.weak_calls.binary_search_by_key(&at, |c| c.0).ok()?;
+        Some(&pl.weak_calls[i].1)
+    }
+
+    /// Is `addr` where some branch of a relocatable object goes that the file binds to a
+    /// function symbol it defines weakly ([`Image::weak_call`])?  A call that arrives
+    /// there is one of those, or one the link leaves where it is (bound to another symbol
+    /// of that code, or to none): the instruction that makes it says which.
+    pub(crate) fn weak_target(&self, addr: u32) -> bool {
+        let Some(pl) = self.placement.as_ref().filter(|pl| !pl.weak_targets.is_empty()) else {
+            return false;
+        };
+        let addr = pl.second.as_ref().map_or(addr, |m| m.back(addr));
+        pl.weak_targets.binary_search(&(addr & !1)).is_ok()
+    }
+
+    /// The weak function symbols the branches in [lo, hi) are bound to
+    /// ([`Image::weak_call`]), each once, in order.
+    pub(crate) fn weak_calls_in(&self, lo: u32, hi: u32) -> Vec<&str> {
+        let Some(pl) = self.placement.as_ref() else {
+            return Vec::new();
+        };
+        let here = |p: u32| pl.second.as_ref().map_or(p, |m| m.there(p));
+        let mut names: Vec<&str> = (pl.weak_calls.iter())
+            .filter(|c| (lo..hi).contains(&here(c.0)))
+            .map(|c| c.1.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// Every branch [`Image::weak_call`] knows, as the file has them (the places of the
+    /// first placement): what a key of the proof cache says of them.
+    pub(crate) fn weak_calls(&self) -> &[(u32, String)] {
+        self.placement.as_ref().map_or(&[], |pl| &pl.weak_calls)
     }
 
     /// Of a relocatable object: what the link places on its own, as this image has it (in

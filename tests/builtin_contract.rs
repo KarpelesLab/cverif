@@ -918,26 +918,514 @@ int stamp(unsigned char *out, const unsigned char *in, unsigned len)
     }
 }
 
-/// Under a weak symbol of an object file the linker may still put other code: a call of the
-/// built-in that reaches a function by a weak alias is not compared, right or wrong the
-/// function.
+/// The units `srcs` compiled for `b` and linked into an image at fixed addresses, beside
+/// them: every binding is final there.
+fn link_image(b: Build, tag: &str, srcs: &[&Path]) -> Option<PathBuf> {
+    let mut objs = Vec::new();
+    for src in srcs {
+        objs.push(compile(b, src)?);
+    }
+    let out = srcs[0].with_file_name(format!("{tag}.image-{}.elf", b.tag()));
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/lib/link.ld");
+    toolchain::run_or_skip(
+        Command::new(GCC[0])
+            .args(&GCC[1..])
+            .arg("-nostdlib")
+            .arg(format!("-Wl,-T,{}", script.display()))
+            .args(&objs)
+            .arg("-o")
+            .arg(&out)
+            .arg("-lgcc"),
+        "the built-in tests",
+    )?;
+    Some(out)
+}
+
+/// The results of the functions of `srcs` in the linked image `elf`.
+fn check_linked(elf: &Path, srcs: &[&Path], hosted: bool) -> Report {
+    let image = Image::from_elf(&std::fs::read(elf).expect("read the image")).expect("load ELF");
+    check_image(image, srcs, Some(hosted))
+}
+
+/// `text`, which defines `memcpy`, with that definition a weak one.
+fn weakly(text: &str) -> String {
+    assert_eq!(text.matches("void *memcpy(").count(), 1, "{text}");
+    text.replacen("void *memcpy(", "__attribute__((weak)) void *memcpy(", 1)
+}
+
+/// Does the result of `name` rest on the code of `callee` (a callee compared as a call)?
+fn rests_on_the_code_of(r: &Report, name: &str, callee: &str) -> bool {
+    func(r, name).modulo.iter().any(|m| m.0 == callee)
+}
+
+/// In an object file the linker may still put other code behind a weak symbol, so a call
+/// by one is a call of code the link chooses: compared as a call, never followed into the
+/// definition the object has there, which is what the call reaches only where the link
+/// keeps it.  A call of the built-in that reaches a weak `memcpy` of the program's, or a
+/// `my_copy` by a weak alias `memcpy`, is a proof that rests on that definition (its code,
+/// and its being the library's function) where it is the library's `memcpy`, and none,
+/// saying what it rests on, where it copies a byte less: the same for the definition and
+/// for the alias, a length the compiler knows or not, hosted or freestanding.  In the image
+/// linked from the same objects the binding is final, and the result is the one of any
+/// definition: a proof on no condition with the right one, none with the other.
+///
+/// An ordinary call `memcpy(out, in, len)` of such a symbol is the source's call of it, in
+/// the object as in the image: with the right definition a proof, and one with the wrong
+/// definition too in a freestanding program, and where `memcpy` is declared an alias of
+/// `my_copy` (the call is of that function, whatever it does, and of whatever the link puts
+/// there).  A hosted program's call of a `memcpy` it defines rests on that being the
+/// library's.
 #[test]
-fn a_weak_alias_of_an_object_file_is_not_the_builtin() {
-    let dir = Dir::of("alias_weak");
-    let variable = dir.write("weak_variable.c", VARIABLE);
-    let right = dir.write("weak_right.c", &aliased(FORWARD, "memcpy", "my_copy", true));
-    let wrong = dir.write("weak_wrong.c", &aliased(SHORT, "memcpy", "my_copy", true));
+fn a_builtin_that_reaches_a_weak_symbol_of_an_object_file() {
+    let dir = Dir::of("weak");
+    let users = [
+        ("variable", dir.write("weak_variable.c", VARIABLE)),
+        ("long", dir.write("weak_long.c", LONG)),
+        (
+            "ordinary",
+            dir.write(
+                "weak_ordinary.c",
+                &format!("{PROTOTYPES}{}", VARIABLE.replace("__builtin_memcpy", "memcpy")),
+            ),
+        ),
+    ];
+    let defs = [
+        ("definition-right", "memcpy", true, weakly(FORWARD)),
+        ("definition-wrong", "memcpy", false, weakly(SHORT)),
+        (
+            "alias-right",
+            "my_copy",
+            true,
+            aliased(FORWARD, "memcpy", "my_copy", true),
+        ),
+        (
+            "alias-wrong",
+            "my_copy",
+            false,
+            aliased(SHORT, "memcpy", "my_copy", true),
+        ),
+    ];
     for b in builds(&[GCC]) {
-        for (which, def) in [("weak-right", &right), ("weak-wrong", &wrong)] {
-            let Some((obj, _)) = link(b, which, &[&variable, def]) else {
+        for (kind, own, right, text) in &defs {
+            let def = dir.write(&format!("weak_{kind}.c"), text);
+            for (form, user) in &users {
+                let which = format!("weak-{kind}-{form}");
+                let srcs: [&Path; 2] = [user, &def];
+                // (An ordinary call is the call of the function of that name the program
+                // has: of whatever that function does, in a freestanding program, and
+                // where the name is declared an alias of another function.)
+                let ordinary = *form == "ordinary";
+                let right = *right || (ordinary && (!b.hosted || *own != "memcpy"));
+                let Some((obj, user_obj)) = link(b, &which, &srcs) else {
+                    continue;
+                };
+                let Some(elf) = link_image(b, &which, &srcs) else {
+                    continue;
+                };
+                let ctx = format!("{} {which}", b.tag());
+                assert!(
+                    *form == "long" || refers_to(&user_obj, "memcpy"),
+                    "{ctx}: no call of memcpy"
+                );
+                let object = check(&obj, &srcs, b.hosted);
+                let linked = check_linked(&elf, &srcs, b.hosted);
+                for (r, place) in [(&object, "object"), (&linked, "image")] {
+                    let ctx = format!("{ctx}, the {place}");
+                    // (The definition is its own source all the same.)
+                    no_mismatch(r, own, &ctx);
+                    if right {
+                        proved(r, "paint", &ctx);
+                        assert!(
+                            func(r, "paint").unconditional,
+                            "{ctx}: paint is proved on a condition\n{}",
+                            describe(r)
+                        );
+                    } else {
+                        not_proved(r, "paint", &ctx);
+                    }
+                }
+                if right {
+                    assert!(
+                        rests_on_the_code_of(&object, "paint", own),
+                        "{ctx}: paint does not rest on {own}\n{}",
+                        describe(&object)
+                    );
+                } else {
+                    rests_on_the_definition(&object, "paint", &ctx);
+                }
+            }
+        }
+    }
+}
+
+/// A function with a weak alias, and the alias: `copy` is `my_copy` where the link keeps it.
+const WEAK_COPY: &str = "
+void *my_copy(void *dest, const void *src, __SIZE_TYPE__ len)
+{
+    unsigned char *d = dest;
+    const unsigned char *s = src;
+    for (__SIZE_TYPE__ i = 0; i != len; ++i)
+        d[i] = s[i];
+    return dest;
+}
+void *copy(void *, const void *, __SIZE_TYPE__) __attribute__((weak, alias(\"my_copy\")));
+";
+
+/// Two callers of `callee` (`copy` or `my_copy`): `paint` makes the call, and `kept` returns
+/// its first argument, which is what the function returns: as the call's value (`relies`)
+/// or as its own argument.
+fn copy_user(callee: &str, relies: bool) -> String {
+    let kept = if relies {
+        format!("return {callee}(out, in, len);")
+    } else {
+        format!("{callee}(out, in, len); return out;")
+    };
+    format!(
+        "
+void *my_copy(void *, const void *, __SIZE_TYPE__);
+void *copy(void *, const void *, __SIZE_TYPE__);
+int paint(unsigned char *out, const unsigned char *in, unsigned len)
+{{
+    if (!out || !in)
+        return 1;
+    {callee}(out, in, len);
+    return 0;
+}}
+void *kept(unsigned char *out, const unsigned char *in, unsigned len) {{ {kept} }}
+"
+    )
+}
+
+/// Which call of an object file is a call by a weak symbol is what its relocation says, and
+/// nothing else: `copy`, a weak alias of `my_copy`, is at the address of `my_copy`, and a
+/// call of either goes there as the object is laid out.  The call the object binds to
+/// `copy` is the source's call of `copy` (it was the call of `my_copy`, and so a
+/// difference from a source that calls `copy`), and it is not the source's call of
+/// `my_copy`, nor the other way round: a link that puts another `copy` in makes them two
+/// functions.  What the object's `my_copy` returns is not what a call of `copy` returns
+/// there either: code that returns the call's value where the source returns its own
+/// argument is not proved, and says that the call is not followed.  A call bound to
+/// `my_copy` itself reaches that code in every link, and may rely on it.
+///
+/// In the image linked from the same objects all of these are one function, and every
+/// combination is proved.
+#[test]
+fn a_call_by_a_weak_alias_is_a_call_of_that_symbol() {
+    let dir = Dir::of("weak_call");
+    let def = dir.write("call_def.c", WEAK_COPY);
+    // (The binary's source, and the source it is verified against.)
+    let text = |callee: &str, relies: bool| {
+        let name = format!("call_{callee}{}", if relies { "_relies" } else { "" });
+        std::fs::create_dir_all(dir.0.join(&name)).unwrap();
+        dir.write(&format!("{name}/user.c"), &copy_user(callee, relies))
+    };
+    let (weak, own) = (text("copy", false), text("my_copy", false));
+    let (weak_relies, own_relies) = (text("copy", true), text("my_copy", true));
+    // (binary, source, whether the object's `paint` and `kept` are proved)
+    let cases = [
+        ("copy", &weak, &weak, true, true),
+        ("copy for my_copy", &weak, &own, false, false),
+        ("my_copy for copy", &own, &weak, false, false),
+        ("my_copy", &own, &own, true, true),
+        ("the value of copy", &weak_relies, &weak, true, false),
+        ("the value of my_copy", &own_relies, &own, true, true),
+    ];
+    for b in builds_at(&[GCC, CLANG], &["-O0", "-O2"]) {
+        if b.hosted {
+            continue;
+        }
+        for (what, binary, source, paint, kept) in &cases {
+            let tag = format!("call-{}", what.replace(' ', "-"));
+            let Some((obj, _)) = link(b, &tag, &[binary, &def]) else {
                 continue;
             };
-            let r = check(&obj, &[&variable, def], b.hosted);
-            assert!(
-                matches!(status(&r, "paint"), Status::Unsupported(why) if why.contains("under the name memcpy")),
-                "{} {which}: paint\n{}",
-                b.tag(),
-                describe(&r)
+            let Some(elf) = link_image(b, &tag, &[binary, &def]) else {
+                continue;
+            };
+            let ctx = format!("{} {what}", b.tag());
+            let srcs: [&Path; 2] = [source, &def];
+            let object = check(&obj, &srcs, b.hosted);
+            for (name, ok) in [("paint", *paint), ("kept", *kept)] {
+                let ctx = format!("{ctx}, the object");
+                if ok {
+                    proved(&object, name, &ctx);
+                    assert!(
+                        func(&object, name).unconditional && rests_on_the_code_of(&object, name, "my_copy")
+                            || what.starts_with("the value of my_copy"),
+                        "{ctx}: {name} does not rest on my_copy alone\n{}",
+                        describe(&object)
+                    );
+                } else {
+                    not_proved(&object, name, &ctx);
+                }
+            }
+            if *what == "the value of copy" {
+                let note = func(&object, "kept").note.as_deref().unwrap_or("");
+                assert!(
+                    note.contains("a call of `copy` is not followed"),
+                    "{ctx}: kept does not say why: {note:?}\n{}",
+                    describe(&object)
+                );
+            }
+            all_proved(&check_linked(&elf, &srcs, b.hosted), &format!("{ctx}, the image"));
+        }
+    }
+}
+
+/// A piece of code without source that only jumps to `copy`: a stub, as a linker makes them.
+const STUB: &str = "
+\t.syntax unified
+\t.cpu cortex-m3
+\t.thumb
+\t.text
+\t.global tramp
+\t.type tramp, %function
+tramp:
+\tb copy
+\t.size tramp, .-tramp
+";
+
+/// A call to a stub is a call to where the stub jumps, which its code says.  A stub of an
+/// object file that jumps by a weak symbol has no such place before the link: a call of
+/// `tramp`, which jumps to the weak `copy`, is not a call of the `my_copy` that `copy` is
+/// an alias of here, and code that calls it is not proved against a source that calls
+/// `my_copy`.  It is in the linked image, where the stub goes to `my_copy` for good.
+#[test]
+fn a_stub_that_jumps_by_a_weak_symbol_goes_nowhere_fixed() {
+    const BINARY: &str = "
+void *tramp(void *, const void *, __SIZE_TYPE__);
+int paint(unsigned char *out, const unsigned char *in, unsigned len)
+{
+    if (!out || !in)
+        return 1;
+    tramp(out, in, len);
+    return 0;
+}
+";
+    let dir = Dir::of("weak_stub");
+    let stub = dir.write("stub_tramp.S", STUB);
+    let def = dir.write("stub_def.c", WEAK_COPY);
+    let binary = dir.write("stub_paint.c", BINARY);
+    std::fs::create_dir_all(dir.0.join("source")).unwrap();
+    let source = dir.write("source/stub_paint.c", &BINARY.replace("tramp", "my_copy"));
+    for b in builds_at(&[GCC], &["-O0", "-O2"]) {
+        if b.hosted {
+            continue;
+        }
+        let units: [&Path; 3] = [&binary, &def, &stub];
+        let Some((obj, _)) = link(b, "stub", &units) else {
+            continue;
+        };
+        let Some(elf) = link_image(b, "stub", &units) else {
+            continue;
+        };
+        let ctx = b.tag();
+        not_proved(&check(&obj, &[&source, &def], b.hosted), "paint", &ctx);
+        proved(
+            &check_linked(&elf, &[&source, &def], b.hosted),
+            "paint",
+            &format!("{ctx}, the image"),
+        );
+    }
+}
+
+/// What GCC makes of `__builtin_memcpy(out, in, len); return out;` in a hosted program: a
+/// jump to `memcpy`, whose value is the function's.
+const TAIL: &str = "
+\t.syntax unified
+\t.cpu cortex-m3
+\t.thumb
+\t.text
+\t.global paint
+\t.type paint, %function
+paint:
+\tb memcpy
+\t.size paint, .-paint
+";
+
+/// The source of `TAIL`.
+const TAIL_SOURCE: &str = "
+void *paint(void *out, const void *in, unsigned len)
+{
+    __builtin_memcpy(out, in, len);
+    return out;
+}
+";
+
+/// Code that relies on what the library's `memcpy` returns (it returns the call's value where
+/// the source returns its own argument) is proved where the call reaches a definition
+/// proved to be the library's function in every link: one the object binds for good.  Under
+/// a weak symbol of an object file the same definition is only what the call reaches where
+/// the link keeps it, like a `memcpy` the object does not define at all: the result is no
+/// proof, and says that the link may replace the code (a weak definition, or a weak alias
+/// of a function of another name).  Linked into an image, where the weak definition is the
+/// one that stays, it is a proof again.
+///
+/// The same for a call the source does not make at all: the compiler's own call of `memcpy`
+/// for a structure assignment has the library's meaning where the code it reaches is
+/// proved to have it, which a weak symbol's is not before the link.
+#[test]
+fn a_weak_definition_is_not_relied_on_before_the_link() {
+    let dir = Dir::of("weak_relied");
+    let binary = dir.write("relied_paint.S", TAIL);
+    let source = dir.write("relied_paint.c", TAIL_SOURCE);
+    let ordinary = dir.write(
+        "relied_ordinary.c",
+        &format!("{PROTOTYPES}{}", TAIL_SOURCE.replace("__builtin_memcpy", "memcpy")),
+    );
+    let assigned = dir.write("relied_assigned.c", ASSIGNED);
+    let defs = [
+        ("strong", false, FORWARD.to_string()),
+        ("weak", true, weakly(FORWARD)),
+        ("weak-alias", true, aliased(FORWARD, "memcpy", "my_copy", true)),
+    ];
+    for b in builds_at(&[GCC], &["-Os"]) {
+        for (kind, weak, text) in &defs {
+            let def = dir.write(&format!("relied_{kind}.c"), text);
+            let tag = format!("relied-{kind}");
+            let Some((obj, _)) = link(b, &tag, &[&binary, &def]) else {
+                continue;
+            };
+            let Some(elf) = link_image(b, &tag, &[&binary, &def]) else {
+                continue;
+            };
+            let ctx = format!("{} {kind}", b.tag());
+            let srcs: [&Path; 2] = [&source, &def];
+            let object = check(&obj, &srcs, b.hosted);
+            if *weak {
+                not_proved(&object, "paint", &ctx);
+                let why = status(&object, "paint").detail();
+                assert!(
+                    why.contains("the binary may rely on what the C library promises of memcpy")
+                        && (!b.hosted
+                            || why.contains("whose code the link may replace (a weak symbol of the object file)")),
+                    "{ctx}: paint does not say what it may rely on\n{}",
+                    describe(&object)
+                );
+            } else {
+                proved(&object, "paint", &ctx);
+            }
+            proved(
+                &check_linked(&elf, &srcs, b.hosted),
+                "paint",
+                &format!("{ctx}, the image"),
+            );
+            // (The same code against a source that calls `memcpy` by its name: the call
+            // of a function the hosted program defines is not given the library's
+            // meaning either where the link may put another function there.)
+            if *kind != "weak-alias" {
+                let srcs: [&Path; 2] = [&ordinary, &def];
+                let object = check(&obj, &srcs, b.hosted);
+                let ctx = format!("{ctx}, an ordinary call");
+                if *weak {
+                    not_proved(&object, "paint", &ctx);
+                } else {
+                    proved(&object, "paint", &ctx);
+                }
+                proved(
+                    &check_linked(&elf, &srcs, b.hosted),
+                    "paint",
+                    &format!("{ctx}, the image"),
+                );
+            }
+            // (The structure assignment, of a hosted program: a freestanding one's copy
+            // left to the program's function is compared with what that function does.)
+            if !b.hosted || *kind == "weak-alias" {
+                continue;
+            }
+            let tag = format!("assigned-{kind}");
+            let srcs: [&Path; 2] = [&assigned, &def];
+            let Some((obj, user)) = link(b, &tag, &srcs) else {
+                continue;
+            };
+            let Some(elf) = link_image(b, &tag, &srcs) else {
+                continue;
+            };
+            assert!(refers_to(&user, "memcpy"), "{ctx}: no call of memcpy");
+            let object = check(&obj, &srcs, b.hosted);
+            if *weak {
+                not_proved(&object, "paint", &format!("{ctx}, assigned"));
+            } else {
+                proved(&object, "paint", &format!("{ctx}, assigned"));
+            }
+            proved(
+                &check_linked(&elf, &srcs, b.hosted),
+                "paint",
+                &format!("{ctx}, assigned, the image"),
+            );
+        }
+    }
+}
+
+/// What a compiler makes of `twice` where it puts one of the two additions in line: the
+/// other is left to `my_add`, by that name or (`BY_WEAK`) by its weak alias `add`.
+const TWICE: &str = "
+\t.syntax unified
+\t.cpu cortex-m3
+\t.thumb
+\t.text
+\t.global twice
+\t.type twice, %function
+twice:
+\tadds r0, r0, #1
+\tmovs r1, #2
+#ifdef BY_WEAK
+\tb add
+#else
+\tb my_add
+#endif
+\t.size twice, .-twice
+";
+
+/// The source of `TWICE`.
+const TWICE_SOURCE: &str = "
+int my_add(int, int);
+int twice(int x) { return my_add(my_add(x, 1), 2); }
+";
+
+/// The function `TWICE` calls, with its weak alias.
+const WEAK_ADD: &str = "
+int my_add(int a, int b) { return a + b; }
+int add(int, int) __attribute__((weak, alias(\"my_add\")));
+";
+
+/// A weak symbol at a function's address takes nothing from the calls of that function by
+/// its own name, which no link sends elsewhere: where the compiler put one call of `my_add`
+/// in line and left the other, the call that is left is followed into `my_add`, with `add`
+/// a weak alias of it or not, and `twice` is proved.  The same code jumping to `add` calls
+/// what the link puts there, which the source does not: not proved in the object, and
+/// proved in the image linked from it.
+#[test]
+fn a_call_by_the_functions_own_name_is_followed_beside_a_weak_alias() {
+    let dir = Dir::of("weak_followed");
+    let source = dir.write("followed.c", TWICE_SOURCE);
+    let def = dir.write("followed_def.c", WEAK_ADD);
+    let own = dir.write("followed_own.S", TWICE);
+    let weak = dir.write("followed_weak.S", &format!("#define BY_WEAK 1\n{TWICE}"));
+    for b in builds_at(&[GCC], &["-O0", "-Os"]) {
+        if b.hosted {
+            continue;
+        }
+        for (what, binary, followed) in [("my_add", &own, true), ("add", &weak, false)] {
+            let tag = format!("followed-{what}");
+            let Some((obj, _)) = link(b, &tag, &[binary, &def]) else {
+                continue;
+            };
+            let Some(elf) = link_image(b, &tag, &[binary, &def]) else {
+                continue;
+            };
+            let ctx = format!("{} a jump to {what}", b.tag());
+            let srcs: [&Path; 2] = [&source, &def];
+            let object = check(&obj, &srcs, b.hosted);
+            if followed {
+                proved(&object, "twice", &ctx);
+            } else {
+                not_proved(&object, "twice", &ctx);
+            }
+            proved(
+                &check_linked(&elf, &srcs, b.hosted),
+                "twice",
+                &format!("{ctx}, the image"),
             );
         }
     }
