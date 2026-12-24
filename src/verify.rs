@@ -1058,6 +1058,10 @@ struct CallMap {
     /// `strcpy(d + k, s)` for `strcat(d, s)` where the path shows the string at `d` to be
     /// `k` characters long when the source makes the call (see `appended_at`).
     append: bool,
+    /// `strlen(d)` for the reading of the destination of `strcat(d, s)` where `s` is a string
+    /// literal and the source's call names the length of the string at `d`: the binary
+    /// stores the characters at the end itself (see `read_length`).
+    length: bool,
 }
 
 /// See `CallMap::pos`.
@@ -1096,6 +1100,7 @@ impl CallMap {
                     terminator: false,
                     output: false,
                     append: false,
+                    length: false,
                 });
             }
             // `strchr(s, 0)` is `s + strlen(s)`: the null character searched for is the
@@ -1111,6 +1116,7 @@ impl CallMap {
                     terminator: true,
                     output: false,
                     append: false,
+                    length: false,
                 });
             }
             // (Which call it is, and that it writes the same, is `output_call`'s to say.)
@@ -1125,6 +1131,7 @@ impl CallMap {
                     terminator: false,
                     output: true,
                     append: false,
+                    length: false,
                 });
             }
             "strncmp" if n == 3 && name == "strcmp" => {
@@ -1138,6 +1145,7 @@ impl CallMap {
                     terminator: false,
                     output: false,
                     append: false,
+                    length: false,
                 });
             }
             // The string copied comes after the destination; the bound and a format of
@@ -1160,6 +1168,7 @@ impl CallMap {
                     terminator: false,
                     output: false,
                     append: false,
+                    length: false,
                 });
             }
             // To the end of the string at the destination, where the source knows it
@@ -1175,6 +1184,24 @@ impl CallMap {
                     terminator: false,
                     output: false,
                     append: true,
+                    length: false,
+                });
+            }
+            // For the reading of the destination, where the source's call names its length
+            // and stores a string literal at the end (checked at the call: see
+            // `read_length`); the literal is not passed.
+            "strcat" if n == 2 && name == "strlen" => {
+                return Some(CallMap {
+                    pos: vec![0, DROPPED],
+                    void: false,
+                    flag: None,
+                    whole_string: false,
+                    beyond_literal: false,
+                    printf_copy: false,
+                    terminator: false,
+                    output: false,
+                    append: false,
+                    length: true,
                 });
             }
             _ => {
@@ -1197,6 +1224,7 @@ impl CallMap {
             terminator: false,
             output: false,
             append: false,
+            length: false,
         })
     }
 }
@@ -1224,6 +1252,72 @@ fn appended_at(job: &Job, ev: &Event) -> Option<u64> {
     job.call_map.borrow().as_ref().filter(|map| map.append)?;
     let strcat = ev.library && ev.asm.is_none() && ev.name == "strcat" && ev.args.len() == 2;
     ev.appends_at.filter(|_| strcat)
+}
+
+/// The binary calls `strlen` where the source calls the library's `strcat(d, s)` with a
+/// string literal `s` (`CallMap::length`), and the source's call names the length of the
+/// string at `d` when it is made (`Event::appends`): that length, the value of the binary's
+/// call.
+///
+/// The source's event stands for what `strcat` reads of its destination, the string at `d`
+/// up to its terminator, and writes nothing: the characters of the literal are stored by
+/// the source after it, at `d` plus the length (`CExec::literal_append`).  `strlen(d)` reads
+/// the same string and nothing else, writes nothing, and returns that length (C11 7.24.6.3).
+/// So the binary's call is compared as any call matched with the source's, its argument
+/// with `d` (`match_call`; the literal is not passed) and the memory the callee sees, and
+/// its value is the length the event names: the string is the same on both sides.  The
+/// routine the binary calls is verified to be `strlen` like any routine given the
+/// library's meaning.  What the binary stores after the call is compared with the source's
+/// stores as memory, at the next event or the return.  GCC at -O1, -O2 and -O3 and clang
+/// make `strcat(d, "xy")` this call and the stores of `'x'`, `'y'` and a null character.
+fn read_length(job: &Job, ev: &Event) -> Option<T> {
+    job.call_map.borrow().as_ref().filter(|map| map.length)?;
+    let strcat = ev.library && ev.asm.is_none() && ev.name == "strcat" && ev.args.len() == 2;
+    ev.appends.as_ref().filter(|_| strcat).map(|a| a.0)
+}
+
+/// The binary made the call the source's event `ev` is, the library's `strcat(d, s)` with
+/// a string literal `s`, where the event stands for the reading of the destination alone
+/// and names the length `n` of the string there (`Event::appends`, see
+/// `CExec::literal_append`): what the call wrote, the characters of `s` and a null
+/// character from `d + n` on (C11 7.24.3.1p2), is stored in the binary's memory as the
+/// source stored it in its own.  `d` and `s` are the registers the binary passed, compared
+/// with the source's arguments by `match_call`; the string at `s` is read from the image,
+/// where it must be the literal, in memory that is not writable.  That the code called
+/// does this is what the result rests on (`Event::library`, `note_meaning`).
+///
+/// Where the binary called `strlen` instead (`read_length`) the call wrote nothing, and
+/// the binary stores the characters itself.  Where it called `strcpy` to the end of a
+/// string the path shows the length of (`appended_at`), that call wrote them from its own
+/// destination on.
+fn appended(ctx: &mut Ctx, job: &Job, m: &mut Machine, ev: &Event) -> R<()> {
+    let Some((n, text)) = &ev.appends else {
+        return Ok(());
+    };
+    let end = match job.call_map.borrow().as_ref() {
+        None => ctx.tm.add(m.regs[0], *n),
+        Some(map) if map.length => return Ok(()),
+        // (`strcpy` to the end of the string, which it was passed: see `appended_at`.)
+        Some(map) if map.append => m.regs[0],
+        Some(_) => {
+            return Err(Stop::Unsupported(format!(
+                "binary calls another routine where the source calls {} to append a string literal",
+                ev.name
+            )));
+        }
+    };
+    if rom_string(ctx, job, m.regs[1]) != Some(&text[..]) {
+        return Err(Stop::Unsupported(format!(
+            "the string the binary passes to {} is not read as the source's string literal in read-only memory",
+            ev.name
+        )));
+    }
+    for (i, &b) in text.iter().chain(&[0]).enumerate() {
+        let a = ctx.tm.add_const(end, i as u64);
+        let v = ctx.tm.konst(8, u64::from(b));
+        ctx.mem_write(&mut m.mem, a, 1, v);
+    }
+    Ok(())
 }
 
 impl Job<'_> {
@@ -7330,7 +7424,10 @@ fn skip_stale_pure(
     expanded: bool,
 ) -> usize {
     let Some(ev) = events.get(k) else { return k };
-    if expanded || ev.name != name || !skippable(job, ev) {
+    // (Or the reading of `strcat`'s destination, which a call of `strlen` may be: see
+    // `read_length`.  The binary that knows the length makes no call for it.)
+    let reading = ev.appends.is_some() && CallMap::of(name, &ev.name, ev.args.len()).is_some_and(|map| map.length);
+    if expanded || !(ev.name == name || reading) || !skippable(job, ev) {
         return k;
     }
     let mut j = k + 1;
@@ -9873,6 +9970,13 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         map = None;
                     }
                 }
+                // `strlen` for `strcat`: only where the source's call names the length of
+                // its destination and stores a string literal at the end (`read_length`).
+                if differs.is_some_and(|ev| !(ev.library && ev.appends.is_some()))
+                    && map.as_ref().is_some_and(|map| map.length)
+                {
+                    map = None;
+                }
                 // Another output function of the library than the source's: the same call
                 // only if it writes the same (`output_call`); otherwise the call of another
                 // function, with why it is not taken for the source's.
@@ -10699,7 +10803,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 let fp_ret = ev
                     .ret
                     .filter(|_| ev.fp.ret.is_some() && hard_call_words(ctx, job, ev).is_ok_and(|h| h.is_some()));
+                let length = read_length(job, ev);
                 let (lo, hi) = match ev.ret {
+                    // (`strlen` for the reading of `strcat`'s destination: its length.)
+                    _ if length.is_some() => (length, None),
                     None => (dest, None),
                     // The entry point the binary called returns nothing in r0 (or its
                     // destination, which is not the source's result).
@@ -10744,6 +10851,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     }
                 };
                 after_call(ctx, job, &esc, &mut m, ev, k - 1)?;
+                appended(ctx, job, &mut m, ev)?;
                 let before = m.regs;
                 let args: Vec<T> = m.regs[..ev.args.len().min(4)].to_vec();
                 m.finish_call(ctx, k - 1, lo, hi);

@@ -3638,6 +3638,20 @@ pub(crate) fn known_strlen(ctx: &mut Ctx, ptr: T, mut read: impl FnMut(&mut Ctx,
     None
 }
 
+/// The length the event `ev` names of the string at `s` as it was when the event was made:
+/// the value of a call of `strlen(s)`, or the length a call of `strcat(s, literal)` found at
+/// its destination (`Event::appends`, see `CExec::literal_append`).
+fn length_named(ev: &Event, s: T) -> Option<T> {
+    if ev.asm.is_some() || ev.args.first().map(|a| a.0) != Some(s) {
+        return None;
+    }
+    match (ev.name.as_str(), ev.args.len()) {
+        ("strlen", 1) => ev.ret.map(|r| r.0),
+        ("strcat", 2) => ev.appends.as_ref().map(|a| a.0),
+        _ => None,
+    }
+}
+
 /// Leading zeros of a 64-bit value as a 32-bit count.
 fn clz64(ctx: &mut Ctx, v: T) -> T {
     let hi = ctx.tm.extract(v, 32, 32);
@@ -10895,6 +10909,7 @@ impl<'a> CExec<'a> {
                         builtins_off: (u8::MAX, false),
                         strings: Vec::new(),
                         appends_at: None,
+                        appends: None,
                     });
                     ret.map(|r| r.0)
                 };
@@ -10961,6 +10976,7 @@ impl<'a> CExec<'a> {
                 builtins_off: (u8::MAX, false),
                 strings: Vec::new(),
                 appends_at: None,
+                appends: None,
             });
             ret.map(|r| r.0)
         };
@@ -12450,6 +12466,10 @@ impl<'a> CExec<'a> {
                 if let Some(r) = self.literal_copy(ctx, &f.name, &vals) {
                     return Ok(r);
                 }
+                // (Or appended to a string whose length the path does not show.)
+                if let Some(r) = self.literal_append(ctx, f, e, args, &vals)? {
+                    return Ok(r);
+                }
             }
             // Library string functions on string literals have a value known at compile time.
             "strlen" if vals.len() == 1 => {
@@ -13390,6 +13410,117 @@ impl<'a> CExec<'a> {
         Some(if fmt_at.is_none() { dest } else { ctx.tm.konst(32, len) })
     }
 
+    /// `strcat(d, s)` of the C library where `s` is a string literal (or a constant array)
+    /// and the bytes at `d` are not constants that show how long the string there is.
+    /// (Where they are, `literal_copy` makes the call the stores it is.)
+    ///
+    /// The call appends a copy of the string `s`, its terminating null character included,
+    /// to the end of the string at `d`, the first character of `s` overwriting the null
+    /// character there, and returns `d` (C11 7.24.3.1).  With `n` the length of the string at
+    /// `d` when the call is made, what `strlen(d)` would return there (7.24.6.3), it reads
+    /// the string at `d` up to its terminator and stores the characters of `s` and a null
+    /// character from `d + n` on, and nothing else.  The call is made exactly that: an event
+    /// that stands for the reading, writes nothing (`Event::keeps_world`) and names `n`
+    /// with a symbol of its own (`Event::appends`), and then the stores, which are the
+    /// path's own.  `n` is given what the standard says of the value of `strlen(d)`
+    /// (`pure_facts`, `strlen_grown`), and is the value of an earlier call of `strlen(d)`
+    /// where nothing it reads was stored to since (`pure_again`).
+    ///
+    /// A compiler for a hosted implementation does the same: GCC at -O1, -O2 and -O3 and
+    /// clang at every level call `strlen(d)` and store the characters at the end, or copy
+    /// them there with `memcpy`; GCC at -Os calls `strcat`.  The binary's call of `strlen`
+    /// is matched with the event, the string it reads being the one the source's call
+    /// reads and its value `n` (`verify::CallMap::length`); its call of `strcat` is matched
+    /// as the call it is and given the stores (`verify::appended`).  Either rests on the
+    /// code it reaches being the library's routine, as every call given the library's
+    /// meaning does (`Event::library`).  A binary that makes neither (`Event::can_elide`)
+    /// has no value for `n` but what the facts above leave it, and must store the
+    /// characters where the source does for every such value: GCC makes one call of
+    /// `strlen` for `strcat(d, "x"); strcat(d, "y");`.
+    ///
+    /// The bytes stored lie in the object `d` points into, and in no string literal or
+    /// `const` object (7.24.1p1, 6.4.5p7, 6.7.3p6: undefined otherwise, as for a store of the
+    /// characters, `range_in_object`, `not_const_object`).  An empty literal is the null
+    /// character stored over the one at `d + n`, which `n` being the length says is there
+    /// (the compilers make nothing of such a call).  None where the call is not one of
+    /// these: it is then an event like any other.
+    fn literal_append(&mut self, ctx: &mut Ctx, f: &Func, e: &Expr, args: &[Expr], vals: &[(T, bool)]) -> R<Option<T>> {
+        let p = self.prog();
+        if &*f.name != "strcat"
+            || vals.len() != 2
+            || args.len() != 2
+            || f.body.is_some()
+            || p.noreturn.contains(&f.name)
+            || p.returns_twice.contains(&f.name)
+        {
+            return Ok(None);
+        }
+        let (d, s) = (vals[0].0, vals[1].0);
+        let text = self.literal(ctx, s).and_then(c_str).or_else(|| {
+            let a = ctx.tm.as_const(s)? as u32;
+            self.env
+                .rom
+                .iter()
+                .find_map(|(base, bytes)| c_str(bytes.get(a.checked_sub(*base)? as usize..)?))
+        });
+        let Some(text) = text.filter(|t| (t.len() as u64) < MAX_MEM_INLINE) else {
+            return Ok(None);
+        };
+        let written = text.len() as u32 + 1;
+        let earlier = self.pure_now(ctx, "strlen", &[d]);
+        let ret = self.event_ret(e, f.ty.ret)?;
+        self.fp_sig(&f.ty);
+        self.pending_pure = true;
+        self.pending_library = true;
+        let r = self.event(ctx, &f.name, vals.to_vec(), ret, false);
+        let k = self.events.len() - 1;
+        let n = ctx.event_sym(&format!("len{k}:strcat"), 32);
+        let event = &mut self.events[k];
+        event.builtin = f.builtin;
+        event.can_elide = true;
+        event.appends = Some((n, text.to_vec()));
+        self.pure_calls
+            .push((k, self.mem.stores, self.mem.private_stores.clone()));
+        if let Some(r) = r.filter(|&r| ctx.tm.width(r) == 32) {
+            let same = ctx.tm.eq(r, d);
+            ctx.assume(same)?;
+        }
+        // What `strlen(d)` returns here (no object is larger than PTRDIFF_MAX bytes).
+        let most = ctx.tm.konst(32, i32::MAX as u64 - 1);
+        let ok = ctx.tm.ule(n, most);
+        ctx.assume(ok)?;
+        if let Some(m) = earlier.filter(|&m| ctx.tm.width(m) == 32) {
+            let same = ctx.tm.eq(n, m);
+            ctx.assume(same)?;
+        }
+        self.pure_facts(ctx, "strlen", &args[..1], &[d], n)?;
+        // The string ends at `d + n`: the byte there is its terminating null character,
+        // which is what makes `n` its length.  (Read as the facts above read: it is the
+        // call that reads the string.)
+        let end = ctx.tm.add(d, n);
+        let loads = self.loads;
+        let last = self.read(ctx, end, 1);
+        self.loads = loads;
+        let null = ctx.tm.konst(8, 0);
+        let ends = ctx.tm.eq(last, null);
+        ctx.assume(ends)?;
+        // The characters and the null character, from there on.
+        let len = ctx.tm.konst(32, written as u64);
+        self.range_in_object(ctx, end, len)?;
+        if self.not_const_object(ctx, end, written) {
+            return Err(Stop::Undefined);
+        }
+        let _ = self.note_access(ctx, (end, written), (UCHAR, None, None), UCHAR, true);
+        // (The binary may copy them with `memcpy`.)
+        self.inline_mem.push((self.events.len(), "memcpy", written as u64));
+        for (i, &b) in text.iter().chain(&[0]).enumerate() {
+            let a = ctx.tm.add_const(end, i as u64);
+            let v = ctx.tm.konst(8, b as u64);
+            ctx.mem_write(&mut self.mem, a, 1, v);
+        }
+        Ok(Some(d))
+    }
+
     /// What the C standard says of the result `r` of a call of the pure library function
     /// `name` (see `PURE_LIBRARY`) with arguments `args` (values `vals`), which the compiler of
     /// a hosted program folds the call with: `strlen(s) == 0` is `s[0] == 0`, `memcmp(p, "abcd",
@@ -13510,11 +13641,11 @@ impl<'a> CExec<'a> {
     /// Nothing has stored to them, where all of this holds:
     ///
     /// * the earlier call is one of the library's function (`Event::library`: in a program
-    ///   where `strlen` is another function, its value says nothing of the bytes), `s`
-    ///   points into world memory (no address of a local is in it), and every event since
-    ///   that call is a call of a pure function (as `pure_again` asks), so world memory is
-    ///   that of the same snapshot;
-    /// * world memory is what it was when the earlier call returned with the path's stores
+    ///   where `strlen` is another function, its value says nothing of the bytes), and every
+    ///   event since that call is a call of a pure function (as `pure_again` asks), so world
+    ///   memory is that of the same snapshot and no callee wrote a local;
+    /// * for a string in world memory (no address of a local is in `s`), world memory is
+    ///   what it was when the earlier call returned with the path's stores
     ///   since on top: the log of then (`Event::writes`) is the first part of the log of
     ///   now, entry for entry.  (Memory is read from the log alone, so this holds however
     ///   the log came to be what it is; where a store since replaced an older entry, the
@@ -13530,20 +13661,34 @@ impl<'a> CExec<'a> {
     ///   since: its address has the earlier call's value in it, a symbol that did not exist
     ///   before.  So a store to the local by its name, or one that replaced its contents,
     ///   leaves the count greater;
+    /// * for a string in a local (`s` is an offset in one object, `Ctx::private_split`), the
+    ///   same of that local, its own stores included: every store to it since the earlier
+    ///   call is one at `s + n + c`.  A local's bytes change by a store to it or through a
+    ///   pointer that may point into it, each counted and noted in its log (`Ctx::mem_write`,
+    ///   `Ctx::mem_havoc`), or where its lifetime ends, after which `s` points to nothing.
+    ///   (World memory is not looked at: the string lies in the local, C11 7.24.1p1.)
     /// * nothing was accessed through a volatile lvalue: such a store is kept out of the log.
     ///
     /// A store through another pointer, a store below the end, a call that may write, and a
     /// local changed in between each fail one of them, and the call is then given nothing
-    /// here; so is a string in a local array (GCC calls `strlen` again for an array).  The
-    /// `n` bytes are not read: the fact is about the earlier call's value, which is what
-    /// says they are not null.
+    /// here.  The `n` bytes are not read: the fact is about the earlier call's value, which
+    /// is what says they are not null.
+    ///
+    /// The earlier call may also be one of `strcat(s, literal)`, whose event names the
+    /// length it found at `s` (`literal_append`, `length_named`): the same holds of that
+    /// length, the stores of the literal being the first of those at `s + n + c`.  And the
+    /// call whose value this is may be one too: GCC stores `"x"` at `d + n` and `"y"` at
+    /// `d + n + 1` for `strcat(d, "x"); strcat(d, "y");` with one call of `strlen`.
     fn strlen_grown(&mut self, ctx: &mut Ctx, s: T, r: T) -> T {
         let tru = ctx.tm.tru();
         // (Only at the call's own event: a value taken from an earlier call has that call's.)
         let Some(k) = self.events.len().checked_sub(1) else {
             return tru;
         };
-        if self.events[k].ret.map(|x| x.0) != Some(r) || ctx.mentions_private(s) {
+        // (A string in a local is at an offset in one object, whose own log tells of every
+        // store to it.)
+        let own = ctx.private_split(s).map(|x| x.0);
+        if length_named(&self.events[k], s) != Some(r) || (own.is_none() && ctx.mentions_private(s)) {
             return tru;
         }
         let mut next = self.events.len();
@@ -13555,12 +13700,8 @@ impl<'a> CExec<'a> {
             next = *j;
             let ev = &self.events[*j];
             if *j != k
-                && ev.name == "strlen"
                 && ev.library
-                && ev.asm.is_none()
-                && ev.args.len() == 1
-                && ev.args[0].0 == s
-                && let Some((n, _)) = ev.ret
+                && let Some(n) = length_named(ev, s)
                 && ctx.tm.width(n) == 32
             {
                 earlier = Some((*j, n, private));
@@ -13588,17 +13729,21 @@ impl<'a> CExec<'a> {
         let same = |a: &crate::sym::Write, b: &crate::sym::Write| {
             (a.addr, a.size, a.val, a.guard, a.havoc, a.float) == (b.addr, b.size, b.val, b.guard, b.havoc, b.float)
         };
-        let appended = now.len() > then.len()
-            && then.iter().zip(now).all(|(a, b)| same(a, b))
-            && now[then.len()..].iter().all(|w| above(ctx, w));
-        // The locals the string may be in: as many stores to each since the earlier call
-        // as its log has stores at `s + n + c` through a pointer that may point into it.
+        let appended = own.is_some()
+            || (now.len() > then.len()
+                && then.iter().zip(now).all(|(a, b)| same(a, b))
+                && now[then.len()..].iter().all(|w| above(ctx, w)));
+        // The locals the string may be in, and the one it is in: as many stores to each
+        // since the earlier call as its log has stores at `s + n + c`, through a pointer
+        // that may point into it or, for the string's own, to the local itself.
         let count = |m: &HashMap<T, u64>, r: &T| m.get(r).copied().unwrap_or(0);
-        let mut reached = (self.escaped.iter().copied()).chain(self.mem.exposed.iter().map(|e| e.base));
-        let untouched = reached.all(|b| {
+        let reached = (self.escaped.iter().copied()).chain(self.mem.exposed.iter().map(|e| e.base));
+        let untouched = own.into_iter().chain(reached).all(|b| {
             ctx.region(b).is_some_and(|r| {
                 let log = self.mem.private.get(&r).map_or(&[][..], Vec::as_slice);
-                let through = log.iter().filter(|w| w.guard.is_some() && above(ctx, w)).count();
+                let through = (log.iter())
+                    .filter(|w| (w.guard.is_some() || Some(b) == own) && above(ctx, w))
+                    .count();
                 count(private, &r) + through as u64 == count(&self.mem.private_stores, &r)
             })
         });
@@ -14274,6 +14419,7 @@ impl<'a> CExec<'a> {
             builtins_off: self.builtins_off(),
             strings,
             appends_at,
+            appends: None,
         });
         if !keeps_world {
             // The callee may have changed any world memory.

@@ -4766,6 +4766,12 @@ pub struct Event {
     /// when the call is made, where the path shows it (`CExec::string_end`).  The binary may
     /// call `strcpy` to that end (see `verify::appended_at`).
     pub(crate) appends_at: Option<u64>,
+    /// For a call of the library's `strcat` that appends a string literal to a string the
+    /// path's own bytes do not give the length of (`CExec::literal_append`): a symbol for
+    /// that length, the value `strlen` of the destination has when the call is made, and the
+    /// characters of the literal, without its terminator.  The event stands for the reading
+    /// of the destination alone; the characters are stored by the source after it.
+    pub(crate) appends: Option<(T, Vec<u8>)>,
 }
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.
