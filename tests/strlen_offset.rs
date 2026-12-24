@@ -1280,7 +1280,7 @@ fn literal_appended_is_proved() {
             let Some(obj) = compile(&dir, &name, cc, target, &["-std=gnu11", opt], &src) else {
                 continue;
             };
-            let r = check_lit(&linked(&dir, cc, target, &obj), &Given::default());
+            let r = check_lit(&linked(&dir, cc, target, &obj), &HOSTED);
             assert!(!r.funcs.is_empty());
             for f in &r.funcs {
                 assert_eq!(f.status, Status::Proved, "{cc} {opt}: {}\n{}", f.name, describe(&r));
@@ -1289,7 +1289,7 @@ fn literal_appended_is_proved() {
     }
     for defs in [&[][..], &["-DAGAIN=1"]] {
         let obj = assembled(&dir, &format!("lit{}.o", defs.concat()), "lit.S", defs);
-        let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &HOSTED);
         for f in &r.funcs {
             assert_eq!(f.status, Status::Proved, "{defs:?}: {}\n{}", f.name, describe(&r));
         }
@@ -1303,7 +1303,7 @@ fn literal_appended_is_proved() {
         assert!(rests(&r, "t_long", "memcpy", "PROVED"), "{}", describe(&r));
         // Not linked: the code that calls `strlen` for the source's `strcat` is not proved
         // (there is no code of `strlen` to be the library's), without being a difference.
-        let r = check_lit(&load(&obj), &Given::default());
+        let r = check_lit(&load(&obj), &HOSTED);
         assert!(!r.has_mismatch(), "{defs:?} unlinked\n{}", describe(&r));
         not_proved(&r, T_READING, "unlinked");
         proved(&r, T_FOLDED, "unlinked");
@@ -1313,7 +1313,7 @@ fn literal_appended_is_proved() {
     // it stored where the source appends a literal to it.
     for defs in [&[][..], &["-DCPY=1"]] {
         let obj = assembled(&dir, &format!("lits{}.o", defs.concat()), "lits.S", defs);
-        let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &HOSTED);
         for f in &r.funcs {
             assert_eq!(f.status, Status::Proved, "{defs:?}: {}\n{}", f.name, describe(&r));
         }
@@ -1368,12 +1368,12 @@ fn literal_appended_is_compared() {
         (&["-DBAD=9"], &["t_empty"]),
     ] {
         let obj = assembled(&dir, &format!("lit{}.o", defs.concat()), "lit.S", defs);
-        let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &HOSTED);
         let what = format!("lit.S {defs:?}");
         mismatch(&r, wrong, &what);
         proved(&r, &lit_but(wrong), &what);
         // Not linked: a difference all the same, or at least no proof.
-        let r = check_lit(&load(&obj), &Given::default());
+        let r = check_lit(&load(&obj), &HOSTED);
         not_proved(&r, wrong, &format!("{what} unlinked"));
     }
     let literal = lit_but(&["t_one", "t_long", "t_twice", "t_cond", "t_arr", "t_empty", T_CALLING]);
@@ -1386,7 +1386,7 @@ fn literal_appended_is_compared() {
         (&["-DBAD=1", "-DCPY=1"], &["t_two", "t_len", "t_digit"]),
     ] {
         let obj = assembled(&dir, &format!("lits{}.o", defs.concat()), "lits.S", defs);
-        let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+        let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &HOSTED);
         let what = format!("lits.S {defs:?}");
         mismatch(&r, wrong, &what);
         proved(&r, &lit_but(wrong), &what);
@@ -1395,7 +1395,7 @@ fn literal_appended_is_compared() {
     // routine appends is not what the source's call does (and the array is a difference of
     // the data).
     let obj = assembled(&dir, "lits-DBAD=5.o", "lits.S", &["-DBAD=5"]);
-    let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &Given::default());
+    let r = check_lit(&linked(&dir, GCC, GCC_M4, &obj), &HOSTED);
     not_proved(&r, &["t_arr"], "lits.S BAD=5");
     proved(&r, &lit_but(&["t_arr"]), "lits.S BAD=5");
 
@@ -1406,7 +1406,7 @@ fn literal_appended_is_compared() {
             let defines = [("SRC", variant)];
             let given = Given {
                 defines: &defines,
-                ..Given::default()
+                ..HOSTED
             };
             let r = check_lit(&image, &given);
             let what = format!("{file} SRC={variant}");
@@ -1430,27 +1430,21 @@ fn literal_appended_is_the_librarys() {
     let obj = assembled(&dir, "lit.o", "lit.S", &[]);
     let calls = assembled(&dir, "lits.o", "lits.S", &[]);
     let routines = corpus("routines.c");
-    let r = check_lit(
-        &with_routines(&dir, &obj, &routines, &["-g0", "-DWRONG=3"]),
-        &Given::default(),
-    );
+    let r = check_lit(&with_routines(&dir, &obj, &routines, &["-g0", "-DWRONG=3"]), &HOSTED);
     let routine = func(&r, "strlen");
     assert!(routine.library.is_some(), "{}", describe(&r));
     assert!(matches!(routine.status, Status::Mismatch(_)), "{}", describe(&r));
     unproved_on(&r, T_READING, "strlen", "wrong strlen");
     proved(&r, T_FOLDED, "wrong strlen");
     proved(&r, &[T_CALLING], "wrong strlen");
-    let r = check_lit(
-        &with_routines(&dir, &calls, &routines, &["-g0", "-DWRONG=4"]),
-        &Given::default(),
-    );
+    let r = check_lit(&with_routines(&dir, &calls, &routines, &["-g0", "-DWRONG=4"]), &HOSTED);
     let routine = func(&r, "strcat");
     assert!(routine.library.is_some(), "{}", describe(&r));
     assert!(matches!(routine.status, Status::Mismatch(_)), "{}", describe(&r));
     unproved_on(&r, &lit_but(&["t_empty"]), "strcat", "wrong strcat");
     proved(&r, &["t_empty"], "wrong strcat");
     for (what, obj) in [("lit.S", &obj), ("lits.S", &calls)] {
-        let r = check_lit(&with_routines(&dir, obj, &routines, &["-g0"]), &Given::default());
+        let r = check_lit(&with_routines(&dir, obj, &routines, &["-g0"]), &HOSTED);
         proved(&r, &lit_but(&[]), what);
         proved(&r, &["strlen", "strcat"], what);
     }
