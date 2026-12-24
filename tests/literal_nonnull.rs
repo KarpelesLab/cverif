@@ -613,16 +613,23 @@ fn a_weak_symbol_the_source_takes_from_the_symbol_table() {
     }
     let (asm, src) = (corpus("weak_named.S"), corpus("weak_named.c"));
     for flags in [&[][..], &["-DUNLOADED"]] {
-        let r = check(&build(cc, &asm, flags), &src, &[]);
-        assert_eq!(r.funcs.len(), 3);
-        for (name, sym) in [("called", "hook"), ("tested", "flag")] {
-            assert!(
-                matches!(status(&r, name), Status::Mismatch(_)) && left_undefined(&r, name, sym),
-                "{flags:?}: {name}\n{}",
-                describe(&r)
-            );
+        // (And with a proof cache, cold and warm: the code is the same bytes at the same
+        // places in every link here, so only what the key says of the source's `hook`
+        // and `flag` keeps the result of one link from being given for another.)
+        let (image, cache) = (build(cc, &asm, flags), scratch("cache"));
+        for kept in [None, Some(&cache), Some(&cache)] {
+            let r = check_cached(&image, std::slice::from_ref(&src), &[], kept.map(|c| c.as_path()));
+            assert_eq!(r.funcs.len(), 3);
+            for (name, sym) in [("called", "hook"), ("tested", "flag")] {
+                assert!(
+                    matches!(status(&r, name), Status::Mismatch(_)) && left_undefined(&r, name, sym),
+                    "{flags:?}: {name}\n{}",
+                    describe(&r)
+                );
+            }
+            assert_eq!(*status(&r, "plain"), Status::Proved, "{flags:?}\n{}", describe(&r));
         }
-        assert_eq!(*status(&r, "plain"), Status::Proved, "{flags:?}\n{}", describe(&r));
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }
 
@@ -1111,4 +1118,96 @@ fn nothing_is_said_of_objects_that_may_be_one() {
             }
         }
     }
+}
+
+/// How many results the proof cache `dir` keeps.
+fn kept(dir: &Path) -> usize {
+    let results = |d: std::fs::ReadDir| {
+        d.filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "result"))
+            .count()
+    };
+    std::fs::read_dir(dir).map_or(0, results)
+}
+
+/// An object that refers to undefined weak symbols is verified for each way the link may
+/// leave them undefined, and a function that has nothing to do with the symbols a link
+/// leaves undefined is the same function in that link: with a proof cache its result is
+/// established once and taken from there for the others.  `weak_cases.S` refers to two
+/// symbols (four links, each in two placements): the three functions that name neither are
+/// kept once a placement, those that test one of them, call a function that does, or call
+/// one of them, twice, and the function that tests both four times, like the one that calls
+/// through a pointer (which may reach anything).  The results are those of a run without a
+/// cache.
+///
+/// What a result is taken for is still exact.  A function that differs from the source only
+/// where a link leaves a symbol undefined is a mismatch with the cache cold, warm, or filled
+/// by the right binary: `uses_one` returning another value there (the bytes of that link
+/// differ), and `runs_one` calling `second` without testing its address, whose bytes are
+/// the same in every link, so that only what the key says of the source's `second` keeps
+/// the result of the link that defines it from being given for the one that does not.
+#[test]
+fn a_function_is_verified_once_for_the_links_that_differ_in_nothing_of_it() {
+    let cc = &GCC;
+    if !have(cc) {
+        eprintln!("skipping {}: not available", cc.name);
+        return;
+    }
+    let (asm, srcs) = (corpus("weak_cases.S"), [corpus("weak_cases.c")]);
+    let image = build(cc, &asm, &["-DMUTANT=0"]);
+    let statuses = |r: &Report| -> Vec<(String, Status)> {
+        let mut all: Vec<_> = r.funcs.iter().map(|f| (f.name.clone(), f.status.clone())).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    };
+    let plain = check_all(&image, &srcs, &[]);
+    assert_eq!(plain.funcs.len(), 8, "{}", describe(&plain));
+    assert!(
+        plain.funcs.iter().all(|f| f.status == Status::Proved),
+        "{}",
+        describe(&plain)
+    );
+    let cache = scratch("cache");
+    let cold = check_cached(&image, &srcs, &[], Some(&cache));
+    assert_eq!(statuses(&cold), statuses(&plain), "{}", describe(&cold));
+    assert_eq!(cold.bin, plain.bin);
+    // (In each of the two placements: `plain_sum`, `plain_max` and `plain_mix` once;
+    // `uses_one`, `calls_one` and `runs_one` for a symbol defined or not; `uses_both` and
+    // `via` for each of the four links.  Without the sharing: 8 functions, 4 links.)
+    assert_eq!(kept(&cache), 2 * (3 + 3 * 2 + 2 * 4), "{}", describe(&cold));
+    let warm = check_cached(&image, &srcs, &[], Some(&cache));
+    assert_eq!(statuses(&warm), statuses(&plain), "{}", describe(&warm));
+    assert!(warm.funcs.iter().all(|f| f.cached), "{}", describe(&warm));
+    assert_eq!(kept(&cache), 2 * (3 + 3 * 2 + 2 * 4));
+    for (n, victim, left) in [
+        (1, "uses_one", Some("first")),
+        (2, "runs_one", Some("second")),
+        (3, "plain_max", None),
+    ] {
+        let image = build(cc, &asm, &[&format!("-DMUTANT={n}")]);
+        let reference = check_all(&image, &srcs, &[]);
+        let own = scratch("cache");
+        for (which, dir) in [("its own cache", &own), ("the cache of the right binary", &cache)] {
+            for state in ["cold", "warm"] {
+                let r = check_cached(&image, &srcs, &[], Some(dir));
+                let ctx = format!("mutant {n}, {which}, {state}");
+                assert!(
+                    matches!(status(&r, victim), Status::Mismatch(_)),
+                    "{ctx}: {victim}\n{}",
+                    describe(&r)
+                );
+                assert!(
+                    left.is_none_or(|sym| left_undefined(&r, victim, sym)),
+                    "{ctx}: {victim} does not say in which link\n{}",
+                    describe(&r)
+                );
+                assert_eq!(statuses(&r), statuses(&reference), "{ctx}\n{}", describe(&r));
+                for f in r.funcs.iter().filter(|f| f.name != victim) {
+                    assert_eq!(f.status, Status::Proved, "{ctx}: {}\n{}", f.name, describe(&r));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&own);
+    }
+    let _ = std::fs::remove_dir_all(&cache);
 }

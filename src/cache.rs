@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 914;
+const FORMAT: u32 = 915;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -115,6 +115,28 @@ pub struct Cache<'a> {
     globals_named: std::collections::HashMap<&'a str, Vec<u32>>,
 }
 
+/// What a key says of a function or an object of the source that is an undefined weak
+/// symbol the link leaves undefined in this image (`Image::weak_null`, one of the cases of
+/// `Image::weak_cases`): its address is null there, which the source reads off
+/// `CEnv::null_funcs` and `CEnv::null_globals`.
+///
+/// Said of the function or object, not of the image as a whole, so that the key of a
+/// function that has nothing to do with the symbols a case leaves undefined is the key it
+/// has in the other cases, and its result is verified once for all of them.  Why that is
+/// exact: what a case changes is (1) the source's address of those symbols, which a proof
+/// uses only of a function or object its source closure holds (the functions it may run,
+/// the objects they name, and what the initial contents of those name), each of which
+/// says so here, and all of them for a function that calls through a pointer (`whole`);
+/// (2) the bytes at the places of the absolute relocations against them, which are bytes
+/// of the image like any other, in the key wherever the proof may read them (the code of
+/// the functions its code reaches, and everything that is not the code of a function);
+/// (3) for an object, its place: the link has none for it, the symbol table and the
+/// addresses after it differ, and every key with them (`base`).  A branch to such a
+/// symbol is left as the file has it in every case.
+fn null_line(null: bool) -> &'static str {
+    if null { " left undefined;" } else { "" }
+}
+
 fn digest_of(v: &dyn std::fmt::Debug) -> String {
     let mut d = Digest::new();
     let _ = write!(d, "{v:?}");
@@ -154,8 +176,9 @@ impl<'a> Cache<'a> {
             &image.unknown_code,
         ));
         // (Which undefined weak symbols of an object the link leaves at address zero in
-        // this image: the source's addresses of them follow, `CEnv::null_funcs`.)
-        base.debug(&image.weak_null);
+        // this image is not said here, but of each function and object a key reaches:
+        // `null_line`.  The image's bytes say the rest, where a relocation against such a
+        // symbol was applied for the address zero.)
         // (Of an object file: what the link places on its own, which says of two of its
         // addresses whether they may become one, `CExec::by_layout`.)
         base.debug(&env.link);
@@ -266,6 +289,7 @@ impl<'a> Cache<'a> {
         let mut whole = Digest::new();
         whole.debug(&(&prog.funcs, &prog.globals, &prog.strings));
         whole.debug(&(&env.func_addr, &env.global_addr, &env.targets, &env.callable));
+        whole.debug(&(&env.null_funcs, &env.null_globals));
         let mut frozen: Vec<u32> = env.frozen.iter().map(|f| f.0).collect();
         frozen.sort();
         whole.debug(&frozen);
@@ -301,12 +325,13 @@ impl<'a> Cache<'a> {
         c.func_line = (prog.funcs.iter().enumerate())
             .map(|(f, func)| {
                 line(format!(
-                    "F{f} {} unit {:?} defined in {:?} at {:?} callable {:?};",
+                    "F{f} {} unit {:?} defined in {:?} at {:?} callable {:?};{}",
                     digest_of(func),
                     prog.func_unit.get(f),
                     prog.func_def_unit.get(f),
                     env.func_addr[f],
-                    env.callable.get(f)
+                    env.callable.get(f),
+                    null_line(env.null_funcs.contains(&(f as u32)))
                 ))
             })
             .collect();
@@ -316,11 +341,12 @@ impl<'a> Cache<'a> {
                 let at = env.global_addr[g];
                 let split = env.split.get(&(g as u32)).map(|parts| format!("split {parts:?};"));
                 line(format!(
-                    "{}G{g} {} unit {:?} at {at:?} frozen {:?};",
+                    "{}G{g} {} unit {:?} at {at:?} frozen {:?};{}",
                     split.unwrap_or_default(),
                     digest_of(global),
                     prog.global_unit.get(g),
-                    at.map(frozen)
+                    at.map(frozen),
+                    null_line(env.null_globals.contains(&(g as u32)))
                 ))
             })
             .collect();
