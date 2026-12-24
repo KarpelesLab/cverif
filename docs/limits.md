@@ -259,18 +259,20 @@ types, calling conventions, overflow assumptions and source constructs.
   the first byte that may be null (the terminator stored after such a byte is
   not looked for).
   A length taken again after the function appended to the string is the first
-  one plus what was appended for a string a pointer designates, where every
-  store since is at its end or above; for a string in a local array it is not
-  (GCC calls `strlen` again there).
+  one plus what was appended, where every store since is at its end or above.
   `strcat(p, s)` to a string the function stored is compared with a call of
-  `strcpy(p + k, s)` where the path shows the string's length `k`
+  `strcpy(p + k, s)` where the path shows the string's length `k`, and
+  `strcat(p, "xy")` to a string of any length with a call of `strlen(p)` and the
+  stores of the characters at the end it found
   ([how-it-works.md](how-it-works.md#pure-library-functions-called-again)).
   What GCC's string-length pass does beyond that is still a `MISMATCH` on
-  correct code: `strcat(p, s)` whose length is taken afterwards, made
-  `stpcpy(p + k, s)` and a subtraction where the program declares `stpcpy`;
-  and `strcat(p, "xy")` to a string nothing is known of whose length is taken
-  afterwards, made a call of `strlen(p)` and stores of the characters at the
-  end. A
+  correct code, each from GCC at `-O2` and `-O3`: `strcpy(p, s)` or
+  `strcat(p, s)` whose length is taken afterwards (or that a literal is
+  appended to), made a call of `stpcpy` and a subtraction (stores at the
+  pointer it returned) where the program declares `stpcpy`; and `strcat(p, s)`
+  with a string that is no literal at an end the binary computed,
+  `strcat(p, "x"); strcat(p, s);` made `n = strlen(p)`, the store of `'x'` and
+  `strcpy(p + n + 1, s)`. A
   binary that calls `strlen(p + k)` and adds `k` for the `k` bytes it stored
   (no compiler tried does) is a `MISMATCH` on the call's argument.
 - **An ordinary call of a `memcmp`, `strcmp`, `strcpy` or `strchr` the program defines**

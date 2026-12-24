@@ -920,7 +920,9 @@ store through another pointer or below the end, a call in between, a store to
 such a local by its name, a first length taken of another string. Code that
 returns `n + 1` there without calling is a `MISMATCH`, as is a length one off
 or one more on the path that appended nothing. A string in a local array is
-not followed this way (GCC calls `strlen` again for an array).
+followed the same way where every store to the array since the first call is
+one of those at its end (the first call may be the reading of `strcat` of a
+literal, described further down).
 
 The searches `strchr`, `strrchr` and `memchr` return a null pointer or a
 pointer to the character they found, in what they searched. The source's call
@@ -1069,6 +1071,37 @@ returned is a `MISMATCH`. Where the source does not know the string (nothing
 stored, a byte that may be null, a store through another pointer or a call
 since, a string stored on one path only), a call of `strcpy` for `strcat` is a
 `MISMATCH`, as is a destination one byte off.
+
+`strcat(d, "xy")` to a string whose length the path does not show is a reading
+and three stores, and the compilers make it so: GCC at `-O1`, `-O2` and `-O3`
+and clang at every level call `strlen(d)` and store `'x'`, `'y'` and a null
+character at `d` plus what it returned (a `memcpy` to there for a long literal;
+GCC at `-Os` calls `strcat`). The source's call is read the same way in a hosted
+program: an event that stands for what `strcat` reads of its destination, the
+string at `d` up to its terminator, which writes nothing and names the length
+`n` of that string with a value of its own, and then the stores of the
+literal's characters and a null character from `d + n` on (C11 7.24.3.1), which
+are compared as any stores are. `n` is what `strlen(d)` would return there: it
+has the facts of such a call (the section above), the byte at `d + n` is null,
+it is the value of an earlier `strlen(d)` where nothing was stored since, and a
+later `strlen(d)` is `n` plus the literal's length by the rule for a string the
+function appended to (GCC makes one call for `strcat(p, "xy"); return
+strlen(p);` and returns its value plus two, and one for two literals appended
+in a row). A binary call of `strlen` is matched with that event, its argument
+compared with `d` and its value taken for `n`; a binary call of `strcat` is the
+event followed by the stores, the string it is passed read from read-only
+memory of the image, where it must be the literal; a binary that makes neither
+(it knows the length from an earlier call, or the literal is empty and nothing
+is appended) must store the characters where the source does for every length
+those facts allow. Either call rests on the routine's code in the image being
+the library's, like any call given the library's meaning. Characters stored one
+byte off, a terminator left out, another character, a length returned one off,
+a length taken before a store or a call that may change the string, and a call
+of `strlen` where the string appended is no literal are each a `MISMATCH`. A
+string in a local array is followed the same way, the stores to the array
+since the length was taken counted in the array's own record: GCC returns the
+value of its one call plus two for `strcpy(b, s); strcat(b, "xy"); return
+strlen(b);`.
 
 ### Output calls the compiler replaces
 
