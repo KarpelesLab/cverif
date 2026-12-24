@@ -1527,11 +1527,10 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
         };
         // (Not established for want of any check at all: the deadline came first, or
         // the binary differs.)
+        let not_checked =
+            |o: &cverif::ct::Outcome| o.claim == "inconclusive" && o.note.starts_with("constant time not checked");
         let unchecked = (r.funcs.iter())
-            .filter(|f| {
-                (f.constant_time.as_ref())
-                    .is_some_and(|o| o.claim == "inconclusive" && o.note.starts_with("constant time not checked"))
-            })
+            .filter(|f| f.constant_time.as_ref().is_some_and(not_checked))
             .count();
         let unchecked = if unchecked > 0 {
             format!(" ({unchecked} not checked)")
@@ -1547,8 +1546,10 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
         );
         // (A check that did not run gave no callee anything: those are not checked for
         // what it gives them, and their own lines cannot say so.)
+        // (Of those: a violation, or a result a check that was not made leaves open, names
+        // the functions too, on its own line.)
         let callers = (r.funcs.iter())
-            .filter(|f| f.constant_time.as_ref().is_some_and(|o| !o.not_reached.is_empty()))
+            .filter(|f| (f.constant_time.as_ref()).is_some_and(|o| not_checked(o) && !o.not_reached.is_empty()))
             .count();
         if callers > 0 {
             println!(

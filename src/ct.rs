@@ -5410,9 +5410,12 @@ pub struct Outcome {
     /// functions it calls is then not all known (see `verify::ct_hooks::ct_left_open`).
     pub(crate) open: bool,
     /// Where the check of this function did not run (`inconclusive`, "constant time not
-    /// checked"): the functions with code in the image that it calls and that no check of
-    /// it gave secrets to.  They are not checked for the secrets it may give them, whatever
-    /// their own results say (see `verify::ct_hooks::ct_callees_not_reached`).
+    /// checked"), or a run with the time would make it again or further (its result, or its
+    /// line of further violations, then says so): the functions with code in the image that
+    /// it calls and that no check of it gave secrets to.  They are not checked for the
+    /// secrets it may give them, whatever their own results say (see
+    /// `verify::ct_hooks::ct_callees_not_reached`).  All of them, where the text of the
+    /// result has the first few.
     pub not_reached: Vec<String>,
 }
 

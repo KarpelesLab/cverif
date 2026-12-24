@@ -2504,7 +2504,8 @@ fn a_violation_that_was_established_stands_wherever_the_rounds_are_cut() {
         assert!(
             entry.contains("\"rests_on\":[{\"name\":\"leak_own\",\"claim\":\"violation\"}]")
                 && entry.contains(&format!("\"violations_cut_short\":\"{}", &also["also: ".len()..]))
-                && !entry.contains("\"callees_not_checked\""),
+                // (The list has every name, where the line has the first eight.)
+                && entry.contains("\"callees_not_checked\":[\"g_leaf\",\"leak_own\"]"),
             "after {n}: {entry}"
         );
         // (Nor was the function it gives its secret to checked again, for what that gives.)

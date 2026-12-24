@@ -264,8 +264,9 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   their own lines: they are `PROVED`, which says nothing of constant time. The function's
   result names them: `[constant time not checked: ...; not checked either, for the secrets
   it may give them: f, g]` (the first eight, and how many more), `"callees_not_checked":
-  [names]` in its `"constant_time"` entry in the JSON, and a line of the summary (`2 of the
-  not checked call functions that are not checked for the secrets they may give them`).
+  [names]` in its `"constant_time"` entry in the JSON (all of them), and a line of the
+  summary (`2 of the not checked call functions that are not checked for the secrets they
+  may give them`).
   They are the functions with code in the image that the source of the function calls,
   and those that these call: through functions that have no code of their own, and through
   those whose own results say nothing of constant time, so that a helper several calls
@@ -340,7 +341,9 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   "symbol", "symbol_offset", "file", "line", "witness"}, "violations": [{...}],
   "callee_violations": [{"name", "reason"}]}` (`"checked_for"` only for a function checked for
   the secrets its callers give it, `"callees_not_checked"` only for a function whose check
-  did not run and that may give secrets to functions with code in the image, see above,
+  did not run, or was not made again or to its end under `--timeout`, and that may give
+  secrets to functions with code in the image, see above: every one of them, where the
+  note or the line of further violations has the first eight,
   `"public_return_of"` only for one that took the value a
   callee returns as public, see below; `"violations"`, every violation of the function's own
   code in the form of `"violation"`, the first being it, and `"callee_violations"`, every

@@ -2094,8 +2094,9 @@ const CT_AGAIN: &str = "further violations not checked: no time left under --tim
 /// note has the first `LISTED` of them and how many more there are.
 ///
 /// Where the result is a violation, the names are on its line of further violations
-/// (`cut_short`); and `not_reached` is of a function that was not checked only, as the
-/// summary of the report counts it.
+/// (`cut_short`).  `not_reached` has all of them whichever line says so, the ones past
+/// `LISTED` too: a reader of the JSON is not left with "3 more".  (The summary of the
+/// report counts the functions that were not checked among those.)
 pub(super) fn ct_callees_not_reached(prog: &Program, env: &CEnv, outs: &mut [FuncOutcome], fids: &[u32]) {
     fn base(n: &str) -> &str {
         n.split_once(" @ 0x").map_or(n, |s| s.0)
@@ -2169,6 +2170,7 @@ pub(super) fn ct_callees_not_reached(prog: &Program, env: &CEnv, outs: &mut [Fun
             Status::CtViolation(_) => {
                 if let Some(why) = &mut c.cut_short {
                     why.push_str(&said);
+                    c.not_reached = called;
                 }
                 continue;
             }
@@ -2177,9 +2179,7 @@ pub(super) fn ct_callees_not_reached(prog: &Program, env: &CEnv, outs: &mut [Fun
             }
             _ => {}
         }
-        if unchecked(c) {
-            c.not_reached = called;
-        }
+        c.not_reached = called;
         c.note.push_str(&said);
     }
 }
@@ -2340,7 +2340,6 @@ pub(super) fn ct_callees(prog: &Program, image: &Image, env: &CEnv, opts: &Optio
                     && let Some(why) = again
                 {
                     o.cut_short = Some(format!("{CT_AGAIN}{why}"));
-                    o.not_reached.clear();
                 }
                 f.status = Status::CtViolation(why);
                 o.claim = "violation";
