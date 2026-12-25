@@ -2320,11 +2320,12 @@ int has4(const char *s) { return memchr(s, 'a', 5) != 0; }
 fn a_search_of_one_byte_is_a_test_of_that_byte() {
     let dir = Dir::of("searched");
     let src = dir.write("searched.c", &format!("{PROTOTYPES}{SEARCHED}"));
-    let mut inlined = 0;
+    let (mut ran, mut inlined) = (0, 0);
     for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
         let Some(obj) = compile(b, &src) else {
             continue;
         };
+        ran += 1;
         inlined += usize::from(calls_of(&obj, "memchr") < 4);
         // (An ordinary call of a freestanding program is the program's function: read as
         // what it was built as.  The built-in is the library's either way.)
@@ -2335,7 +2336,11 @@ fn a_search_of_one_byte_is_a_test_of_that_byte() {
             &format!("{} read the other way", b.tag()),
         );
     }
-    assert!(inlined > 0, "no compiler made the search a test of the byte");
+    // (With no compiler installed nothing was built, and there is nothing to say.)
+    assert!(
+        ran == 0 || inlined > 0,
+        "no compiler made the search a test of the byte"
+    );
 }
 
 /// A search for another character, an answer turned round, a search one byte further and
@@ -2458,11 +2463,12 @@ int use_cmp(const char *s) { return strcmp(s, \"x\") == 0; }
 fn a_null_argument_of_a_library_function_is_no_difference() {
     let dir = Dir::of("null_tested");
     let src = dir.write("null_tested.c", &format!("{PROTOTYPES}{NULL_TESTED}"));
-    let mut dropped = 0;
+    let (mut ran, mut dropped) = (0, 0);
     for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
         let Some(obj) = compile(b, &src) else {
             continue;
         };
+        ran += 1;
         let ctx = b.tag();
         let r = check(&obj, &[&src], b.hosted);
         for f in ["strlen", "strcmp", "use_len", "use_cmp"] {
@@ -2500,7 +2506,11 @@ fn a_null_argument_of_a_library_function_is_no_difference() {
             }
         }
     }
-    assert!(dropped > 0, "no compiler dropped the test of a hosted program's strlen");
+    // (With no compiler installed nothing was built, and there is nothing to say.)
+    assert!(
+        ran == 0 || dropped > 0,
+        "no compiler dropped the test of a hosted program's strlen"
+    );
 }
 
 /// What is not a difference is only the null pointer.  A `strlen` that also stops at a space
@@ -2645,7 +2655,7 @@ fn a_build_that_does_not_say_is_verified_under_both_readings() {
     let dir = Dir::of("unsaid");
     let own = dir.write("own.c", &format!("{PROTOTYPES}{UNSAID_OWN}"));
     let user = dir.write("use.c", &format!("{PROTOTYPES}{UNSAID_USE}"));
-    let mut unsure = 0;
+    let (mut ran, mut unsure) = (0, 0);
     for b in builds(&[GCC, CLANG]) {
         let Some((obj, _)) = link(b, "unsaid", &[&user, &own]) else {
             continue;
@@ -2653,6 +2663,7 @@ fn a_build_that_does_not_say_is_verified_under_both_readings() {
         let Some([unsaid, hosted, freestanding]) = three_readings(&obj, &[&user, &own]) else {
             continue;
         };
+        ran += usize::from(b.hosted);
         let ctx = b.tag();
         held_under_both(&unsaid, &hosted, &freestanding, &ctx);
         // (Of `shift` nothing more is asked: a copy onto itself has no defined behaviour in
@@ -2674,8 +2685,9 @@ fn a_build_that_does_not_say_is_verified_under_both_readings() {
             }
         }
     }
+    // (With no compiler installed nothing was built, and there is nothing to say.)
     assert!(
-        unsure > 0,
+        ran == 0 || unsure > 0,
         "no hosted build's function depends on the program being hosted"
     );
     // The same of calls of the library's functions where the program defines none of them:
