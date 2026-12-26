@@ -621,6 +621,8 @@ fn data_pointers_do_not_depend_on_the_order_of_identical_local_functions() {
     use cverif::image::Image;
     let code = [1, 0x30, 0x70, 0x47, 1, 0x30, 0x70, 0x47];
     let symbols = "00001000 00000004 t add_one\n00001004 00000004 t add_one\n00001008 00000004 R current\n";
+    // (What each pointer's image is credited with, by the order of the sources: #247.)
+    let mut credited: std::collections::BTreeMap<u32, Vec<String>> = Default::default();
     for files in [["ptr_a.c", "ptr_b.c"], ["ptr_b.c", "ptr_a.c"]] {
         let p = cverif::c::parse_files(&files.map(corpus), &Default::default()).unwrap();
         for jobs in [1, 4] {
@@ -642,6 +644,22 @@ fn data_pointers_do_not_depend_on_the_order_of_identical_local_functions() {
                     assert_eq!(r.data_issues.len(), 1);
                     assert!(r.data_unverified.is_empty());
                 }
+                // The word that holds the pointer is a word of an object nothing verified:
+                // all four of its bytes are counted and none is proved, equal to the
+                // source's or fill, whichever function the sources' order bound first.
+                let ranges: Vec<(u32, u32, cverif::verify::ByteState)> =
+                    r.bin_ranges.iter().map(|x| (x.start, x.end, x.state)).collect();
+                let ctx = format!("{files:?}, {jobs} jobs, pointer {ptr:#x}: {ranges:?}");
+                assert_eq!(r.bin, (8, 12), "{ctx}");
+                assert_eq!(r.bin_constants, 0, "{ctx}");
+                assert!(
+                    ranges.contains(&(0x1008, 0x100c, cverif::verify::ByteState::Unproved)),
+                    "{ctx}"
+                );
+                credited.entry(ptr).or_default().push(format!("{:?} {ranges:?}", r.bin));
+            }
+            for (ptr, all) in &credited {
+                assert!(all.iter().all(|c| c == &all[0]), "pointer {ptr:#x}: {all:#?}");
             }
             let raw = [&code[..], &0x1001u32.to_le_bytes()].concat();
             // A single remaining address can still have two possible owners.
@@ -681,6 +699,19 @@ fn ambiguous_data_words_preserve_addends_identity_and_neighboring_fields() {
             assert_eq!(r.data_checked, 1);
             assert_eq!(r.data_unverified.len(), 1);
             assert_eq!(!r.data_issues.is_empty(), differs, "{:?}", r.data_issues);
+            // The field beside the two words is compared without them, and is the
+            // source's constant where it is equal; the words are counted and not proved,
+            // whatever they hold (#247).
+            let ranges: Vec<(u32, u32, cverif::verify::ByteState)> =
+                r.bin_ranges.iter().map(|x| (x.start, x.end, x.state)).collect();
+            assert_eq!(
+                r.bin_constants,
+                if tag == 7 { 4 } else { 0 },
+                "{word:#x} {tag}: {ranges:?}"
+            );
+            let unproved =
+                |a: u32| (ranges.iter()).any(|r| r.2 == cverif::verify::ByteState::Unproved && r.0 <= a && a < r.1);
+            assert!((0x1008..0x1010).all(unproved), "{word:#x} {tag}: {ranges:?}");
             if !differs {
                 for address in [0x1000, 0x1004] {
                     let mut preset = Preset::default();

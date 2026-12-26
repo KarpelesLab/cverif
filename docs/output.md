@@ -198,7 +198,12 @@ many, `"constants"` in the JSON). Fill between functions, a halfword that aligns
 a literal pool inside a proved function, and a separately marked zero byte that
 aligns a proved Thumb byte jump table are excluded. A lone zero byte between
 functions that aligns a constant and ranges explicitly set aside as data are
-also excluded. Everything else is unproved and
+also excluded. A word that holds the address of a function whose binding the
+symbols do not settle (two definitions of one name with the same code, listed
+under `DATA-UNVERIF`) is neither: nothing says which address the source means,
+so the word is counted and not proved, all four bytes of it, in whatever order
+the sources were given, and the rest of its object is compared without it.
+Everything else is unproved and
 appears in the JSON with its section and its offset there, and with the
 function its first byte is in (see below). 100% on both sides
 therefore means: every statement that has code is on a proved path, and every

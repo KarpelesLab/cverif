@@ -21871,12 +21871,39 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // text section: a byte that equals the source's initial value of the object or string
     // literal placed there is accounted for, as data.
     let mut constants: HashSet<u32> = HashSet::new();
+    // The words of an object that hold the address of a function whose binding the symbols
+    // do not settle (two definitions of one name with the same code: `check_data` lists the
+    // object as not verified).  Which of the candidate addresses the source means is not
+    // known, so no value of the source's accounts for such a word, whichever the functions
+    // happen to be bound to (issue #247: the word was a constant equal to the source's
+    // where the sources came in one order, and half unaccounted for, half fill, in the
+    // other).  The rest of the object is compared without it; the word itself is a word of
+    // an object of the source that nothing verified: counted, and not proved.
+    let mut unsettled_words: HashSet<u32> = HashSet::new();
     for (i, g) in prog.globals.iter().enumerate() {
-        if let (true, Some(addr), Some(expect)) = (g.defined, env.global_addr[i], env.init_bytes(i as u32))
-            && image.read(addr, expect.len() as u32) == Some(&expect[..])
-        {
-            constants.extend(addr..addr + expect.len() as u32);
+        let (true, Some(addr)) = (g.defined, env.global_addr[i]) else {
+            continue;
+        };
+        let mut words: Vec<u32> = Vec::new();
+        let expect = env.init_bytes_except(i as u32, |off, fid, _| {
+            let unsettled = uncertain.contains_key(&fid);
+            if unsettled {
+                words.push(off);
+            }
+            unsettled
+        });
+        // (Nor an object that holds the address of a label: see `CEnv::init_bytes`.)
+        let Some(expect) = expect.filter(|x| x.1.is_empty()).map(|x| x.0) else {
+            continue;
+        };
+        let Some(got) = image.read(addr, expect.len() as u32) else {
+            continue;
+        };
+        let word = |o: usize| words.iter().any(|&w| (w as usize..w as usize + 4).contains(&o));
+        if (0..expect.len()).all(|o| word(o) || got[o] == expect[o]) {
+            constants.extend((0..expect.len()).filter(|&o| !word(o)).map(|o| addr + o as u32));
         }
+        unsettled_words.extend(words.iter().flat_map(|&w| addr + w..addr + w + 4));
     }
     for (addr, expect) in &env.rom {
         if image.read(*addr, expect.len() as u32) == Some(&expect[..]) {
@@ -21965,11 +21992,13 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                     && image.data_ranges.iter().any(|d| d.0 == a + 2)
                     && proved_funcs.iter().any(|&(lo, hi)| a >= lo && a < hi)
             };
-            let padding = covered == 0 && fill && (!in_func(a) || dead_fill(a));
+            // (Nor is a word of an object that nothing verified fill, whatever it holds.)
+            let owed = (0..n as u32).any(|i| unsettled_words.contains(&(a + i)));
+            let padding = covered == 0 && fill && !owed && (!in_func(a) || dead_fill(a));
             let set_aside = !padding && (0..n as u32).all(|i| !bytes.contains(&(a + i)) && aside(a + i).is_some());
             for i in 0..n as u32 {
                 // A lone zero byte next to a constant aligns what follows.
-                let lone = covered == 1 && n == 2 && !in_func(a) && seg.data[o + i as usize] == 0;
+                let lone = covered == 1 && n == 2 && !owed && !in_func(a) && seg.data[o + i as usize] == 0;
                 let state = if padding || (!bytes.contains(&(a + i)) && (lone || table_padding.contains(&(a + i)))) {
                     ByteState::Padding
                 } else if set_aside {
