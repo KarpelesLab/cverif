@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.8](https://github.com/KarpelesLab/cverif/compare/v0.2.7...v0.2.8) - 2026-12-26
+
+### Documentation
+
+- strcat of a literal is compared with strlen and the stores at its end ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- what the cases of an object's weak symbols cost, and what the cache shares ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- weak definitions of a relocatable object ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- what a comparison of two addresses the image does not give is worth ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- unrolled loops on branches of their own, each by its own variable ([#239](https://github.com/KarpelesLab/cverif/pull/239))
+- *(progress)* which results the progress log has lines for, and when ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(ct)* what a run that --timeout cut says of the functions below a check not made ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- strcat to a known string is compared with strcpy to its end ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- the length taken again after an append is the first one plus what was appended ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- indeterminate bytes of a local stay so across a call that does not write them ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- strnlen is computed from the bytes stored before it ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+
+### Fixed
+
+- *(verify)* a built-in's call by a weak symbol of an object file is no proof before the link ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(verify)* verify a build that does not say whether it is hosted under both readings ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(c)* a null pointer is no argument of a hosted program's library function ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(verify)* find the pure callee by the code a call reaches, not by its name ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(c)* give memchr's null result its meaning for a short constant length ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(c)* a compiler built-in is the library's function in a freestanding program too ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(c)* read strcat of a literal as the reading of its destination and its stores ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(verify)* a call by a weak symbol of an object file is a call the link decides ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(c)* compare the addresses of two objects the image does not place as C does ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(image)* count the undefined weak symbols something depends on ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(verify)* find each unrolled loop's first round by its own variable ([#239](https://github.com/KarpelesLab/cverif/pull/239))
+- *(ct)* the JSON names every callee not checked below a violation too ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(progress)* a routine of an assembly file has its lines in the log ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(progress)* every result the checks of callees settle has its lines in the log ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(ct)* a function that was not checked names every function it may give secrets ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(ct)* a check that --timeout left unmade leaves no claim on what it may call ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(ct)* a caller of an established violation is one wherever the rounds are cut ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(c)* read the sources where no thread can be started for it ([#241](https://github.com/KarpelesLab/cverif/pull/241))
+- *(c)* compare strcpy to the end of a known string with the source's strcat ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(c)* give strlen the earlier length plus what the path appended since ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(c)* leave a local's indeterminate bytes as they are across a call that does not write them ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(c)* give strnlen its result over the bytes the path stored ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(c)* a call followed into the program's own memcmp rests on that function alone ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+
+### Performance
+
+- *(cache)* keep what a definition is under a built-in's other name ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(cache)* verify a function once for the links that differ in nothing of it ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+
+### Testing
+
+- *(c)* ask what the compilers did only where one was there to build ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(c)* tell the tests of an appended literal which build their fixture is ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+- *(c)* strcat of a literal made strlen and the stores at the end it found ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(ct)* cut a named check after a number of paths, and a check cut again ([#237](https://github.com/KarpelesLab/cverif/pull/237))
+- *(c)* strcat to a string the function stored, made strcpy to its end ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(c)* the length taken again after the function appended to the string ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(c)* a computed length of a local array whose rest is never stored ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+- *(c)* bounded lengths the compiler computes from the stores before strnlen ([#238](https://github.com/KarpelesLab/cverif/pull/238))
+
 ## [0.2.7](https://github.com/KarpelesLab/cverif/compare/v0.2.6...v0.2.7) - 2026-12-23
 
 ### Added
