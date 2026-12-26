@@ -1339,16 +1339,19 @@ fn file_scope_register_inputs_are_not_linker_symbols() {
         source.replace("return n", "offset++; return n"),
         source.replace("return n", "extern void other(void); other(); return n"),
         source.replace("return n", "__asm__ volatile(\"nop\"); return n"),
-        source
-            .replace(
-                "unsigned index_of",
-                "unsigned helper(void) { return offset; } unsigned index_of",
-            )
-            .replace("n + offset", "n + helper()"),
     ] {
         let status = check(&unsupported, &raw);
         assert!(matches!(status, Status::Unsupported(_)), "{unsupported}: {status:?}");
     }
+    // (Read in a function the binary has inline: the variable holds there what it held
+    // when `index_of` was entered, see `a_call_passes_a_file_scope_register_on`.)
+    let inlined = source
+        .replace(
+            "unsigned index_of",
+            "unsigned helper(void) { return offset; } unsigned index_of",
+        )
+        .replace("n + offset", "n + helper()");
+    assert_eq!(check(&inlined, &raw), Status::Proved);
     if have(GCC) {
         let src = tmp("file_scope_register.c");
         std::fs::write(&src, source).unwrap();
@@ -1356,6 +1359,212 @@ fn file_scope_register_inputs_are_not_linker_symbols() {
             for level in ["-Os", "-O0"] {
                 let obj = compile(GCC, &src, cpu, level, &[]);
                 check_reg(&Image::from_elf(&minilib::read(&obj)).unwrap());
+            }
+        }
+    }
+}
+
+/// A function that calls one that reads a GNU file-scope register variable passes the
+/// variable on: the callee reads the register as the caller leaves it, so the binary makes
+/// the same call only with the register holding what the variable holds in the source, which
+/// is what it held when the caller was entered (#249).  A binary that makes the call with
+/// something else in the register is rejected, also where the read is two calls down; and
+/// where the source does not say what the variable holds at the call (the caller reaches code
+/// that is not read here and may assign it, or is compiled without the declaration), the
+/// call of a function that reads it is not compared.  A call of code that is not read here,
+/// which may read the variable as well, is compared with the register too.
+#[test]
+fn a_call_passes_a_file_scope_register_on() {
+    const SOURCE: &str = r#"
+        register unsigned offset __asm__("r8");
+        unsigned index_of(unsigned n) { return n + offset; }
+        unsigned next_index(unsigned n) { return index_of(n) + 1; }
+        unsigned through(unsigned n) { return next_index(n) * 2; }
+    "#;
+    let statuses = |src: &str, image: &Image| {
+        let p = cverif::c::parse_text("index.c", src, &cverif::c::Options::for_image(image)).unwrap();
+        let r = verify(&p, image, &Options::default());
+        move |name: &str| r.funcs.iter().find(|f| f.name == name).unwrap().status.clone()
+    };
+    // index_of:   add r0, r8; bx lr
+    // next_index: push {r3, lr}; bl index_of; adds r0, #1; pop {r3, pc}
+    // through:    push {r3, lr}; bl next_index; lsls r0, r0, #1; pop {r3, pc}
+    let good = Image::from_raw(
+        &[
+            0x40, 0x44, 0x70, 0x47, 0x08, 0xb5, 0xff, 0xf7, 0xfb, 0xff, 0x01, 0x30, 0x08, 0xbd, 0x08, 0xb5, 0xff, 0xf7,
+            0xf8, 0xff, 0x40, 0x00, 0x08, 0xbd,
+        ],
+        0x1000,
+        "1000 4 T index_of\n1004 a T next_index\n100e a T through\n",
+    )
+    .unwrap();
+    let st = statuses(SOURCE, &good);
+    for name in ["index_of", "next_index", "through"] {
+        assert_eq!(st(name), Status::Proved, "{name}");
+    }
+    // next_index: push {r4, lr}; mov r4, r8; mov r8, r0; bl index_of; adds r0, #1;
+    //             mov r8, r4; pop {r4, pc}
+    // It gives the register back as it found it, but `index_of` reads the argument there.
+    let moved = Image::from_raw(
+        &[
+            0x40, 0x44, 0x70, 0x47, 0x10, 0xb5, 0x44, 0x46, 0x80, 0x46, 0xff, 0xf7, 0xf9, 0xff, 0x01, 0x30, 0xa0, 0x46,
+            0x10, 0xbd,
+        ],
+        0x1000,
+        "1000 4 T index_of\n1004 10 T next_index\n",
+    )
+    .unwrap();
+    let st = statuses(SOURCE, &moved);
+    assert_eq!(st("index_of"), Status::Proved);
+    assert!(
+        matches!(st("next_index"), Status::Mismatch(_)),
+        "{:?}",
+        st("next_index")
+    );
+    // through: push {r4, lr}; mov r4, r8; mov r8, r0; bl next_index; lsls r0, r0, #1;
+    //          mov r8, r4; pop {r4, pc}
+    // The same two calls above the read: `next_index` is the source's, `through` is not.
+    let moved_above = Image::from_raw(
+        &[
+            0x40, 0x44, 0x70, 0x47, 0x08, 0xb5, 0xff, 0xf7, 0xfb, 0xff, 0x01, 0x30, 0x08, 0xbd, 0x10, 0xb5, 0x44, 0x46,
+            0x80, 0x46, 0xff, 0xf7, 0xf6, 0xff, 0x40, 0x00, 0xa0, 0x46, 0x10, 0xbd,
+        ],
+        0x1000,
+        "1000 4 T index_of\n1004 a T next_index\n100e 10 T through\n",
+    )
+    .unwrap();
+    let st = statuses(SOURCE, &moved_above);
+    assert_eq!(st("next_index"), Status::Proved);
+    assert!(matches!(st("through"), Status::Mismatch(_)), "{:?}", st("through"));
+
+    // Where the source does not say what the variable holds at the call.
+    let body = "return index_of(n) + 1;";
+    for (what, src, why) in [
+        (
+            "a function defined elsewhere, which may assign the variable",
+            SOURCE.replace(body, "extern unsigned ext(unsigned); return index_of(ext(n)) + 1;"),
+            "ext, whose source is not read",
+        ),
+        (
+            "the same, one call down",
+            SOURCE
+                .replace(
+                    "unsigned next_index",
+                    "extern unsigned ext(unsigned); unsigned below(unsigned n) { return ext(n); } unsigned next_index",
+                )
+                .replace(body, "return index_of(below(n)) + 1;"),
+            "ext, whose source is not read",
+        ),
+        (
+            "a call through a pointer",
+            SOURCE.replace(
+                body,
+                "extern unsigned (*hook)(unsigned); return index_of(hook(n)) + 1;",
+            ),
+            "calls through a pointer",
+        ),
+        (
+            "inline assembly",
+            SOURCE.replace(body, "__asm__ volatile(\"nop\"); return index_of(n) + 1;"),
+            "with assembly",
+        ),
+        (
+            "a caller defined before the declaration, where the register is not kept",
+            SOURCE
+                .replace(
+                    "register unsigned",
+                    "unsigned index_of(unsigned n); unsigned next_index(unsigned n) { return index_of(n) + 1; } register unsigned",
+                )
+                .replace("unsigned next_index(unsigned n) { return index_of(n) + 1; }\n", "\n"),
+            "defined without the declaration of the variable in r8",
+        ),
+    ] {
+        let st = statuses(&src, &good);
+        assert_eq!(st("index_of"), Status::Proved, "{what}");
+        let status = st("next_index");
+        assert!(
+            matches!(&status, Status::Unsupported(w) if w.contains("implicit file-scope register inputs") && w.contains(why)),
+            "{what}: {status:?}"
+        );
+    }
+    // (Not one of the compiler's own operations, which is no code that could assign it.)
+    let swapped = SOURCE.replace(body, "return index_of(n) + 1 + __builtin_bswap32(0);");
+    assert_eq!(statuses(&swapped, &good)("next_index"), Status::Proved);
+
+    // Code that is not read here may read the variable too: every call made from a unit
+    // that keeps a register for one is compared with the register as the function found
+    // it, whoever is called.
+    const UNREAD: &str = r#"
+        register unsigned offset __asm__("r8");
+        extern unsigned ext(unsigned);
+        unsigned wraps(unsigned n) { return ext(n) + 1; }
+        unsigned by_pointer(unsigned (*f)(unsigned), unsigned n) { return f(n) + 1; }
+    "#;
+    // ext:        bx lr; nop
+    // wraps:      push {r3, lr}; bl ext; adds r0, #1; pop {r3, pc}
+    // by_pointer: push {r4, lr}; movs r3, r0; movs r0, r1; blx r3; adds r0, #1; pop {r4, pc}
+    let honest = Image::from_raw(
+        &[
+            0x70, 0x47, 0xc0, 0x46, 0x08, 0xb5, 0xff, 0xf7, 0xfb, 0xff, 0x01, 0x30, 0x08, 0xbd, 0x10, 0xb5, 0x03, 0x00,
+            0x08, 0x00, 0x98, 0x47, 0x01, 0x30, 0x10, 0xbd,
+        ],
+        0x1000,
+        "1000 4 T ext\n1004 a T wraps\n100e c T by_pointer\n",
+    )
+    .unwrap();
+    let st = statuses(UNREAD, &honest);
+    for name in ["wraps", "by_pointer"] {
+        assert_eq!(st(name), Status::Proved, "{name}");
+    }
+    // wraps:      push {r4, lr}; mov r4, r8; mov r8, r0; bl ext; adds r0, #1; mov r8, r4;
+    //             pop {r4, pc}
+    // by_pointer: push {r4, lr}; mov r4, r8; mov r8, r1; movs r3, r0; movs r0, r1; blx r3;
+    //             adds r0, #1; mov r8, r4; pop {r4, pc}
+    let changed = Image::from_raw(
+        &[
+            0x70, 0x47, 0xc0, 0x46, 0x10, 0xb5, 0x44, 0x46, 0x80, 0x46, 0xff, 0xf7, 0xf9, 0xff, 0x01, 0x30, 0xa0, 0x46,
+            0x10, 0xbd, 0x10, 0xb5, 0x44, 0x46, 0x88, 0x46, 0x03, 0x00, 0x08, 0x00, 0x98, 0x47, 0x01, 0x30, 0xa0, 0x46,
+            0x10, 0xbd,
+        ],
+        0x1000,
+        "1000 4 T ext\n1004 10 T wraps\n1014 14 T by_pointer\n",
+    )
+    .unwrap();
+    let st = statuses(UNREAD, &changed);
+    for name in ["wraps", "by_pointer"] {
+        let status = st(name);
+        assert!(
+            matches!(&status, Status::Mismatch(why) if why.starts_with("register r8 at call #1")),
+            "{name}: {status:?}"
+        );
+    }
+    // (In a program without the variable, r8 is a register like r4: the same code is the
+    // source's, which says nothing of it but that it is given back.)
+    let plain = UNREAD.replace("register unsigned offset __asm__(\"r8\");", "");
+    let st = statuses(&plain, &changed);
+    for name in ["wraps", "by_pointer"] {
+        assert_eq!(st(name), Status::Proved, "{name}");
+    }
+
+    if have(GCC) {
+        let src = tmp("file_scope_register_calls.c");
+        let more = r#"
+            __attribute__((noinline)) unsigned twice(unsigned a, unsigned b) { return index_of(a) * index_of(b); }
+            unsigned tail(unsigned n) { return index_of(n + 1); }
+            unsigned looped(unsigned n) { unsigned s = 0; for (unsigned i = 0; i < n; i++) s += index_of(i); return s; }
+            static inline unsigned small(unsigned n) { return n ^ offset; }
+            unsigned inlined(unsigned n) { return small(n) + 2; }
+        "#;
+        let noinline = SOURCE.replace("unsigned index_of", "__attribute__((noinline)) unsigned index_of");
+        std::fs::write(&src, format!("{noinline}{more}")).unwrap();
+        for cpu in ["cortex-m0", "cortex-m3"] {
+            for level in ["-Os", "-O2", "-O0"] {
+                let obj = compile(GCC, &src, cpu, level, &[]);
+                let r = check(&obj, &src);
+                for f in &r.funcs {
+                    assert_eq!(f.status, Status::Proved, "{cpu} {level}: {}", f.name);
+                }
+                assert!(r.funcs.iter().any(|f| f.name == "looped"), "{cpu} {level}");
             }
         }
     }

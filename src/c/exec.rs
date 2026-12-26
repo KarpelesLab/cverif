@@ -160,6 +160,10 @@ pub struct CEnv<'a> {
     /// them weakly, and the linker may put another definition in their place.  A call to one
     /// is always compared as a call.
     pub replaceable: Vec<bool>,
+    /// For each function: what its source says of the program's GNU file-scope register
+    /// variables (see `results::register_use`; filled in by the verifier, empty where no
+    /// function reads one).
+    pub(crate) register_use: Vec<crate::c::results::RegUse>,
     /// For each function, the first function of the program whose definition is the same
     /// as its own (see `verify::same_definitions`): itself if no earlier one is.  Empty: none
     /// computed.
@@ -439,6 +443,7 @@ impl CEnv<'_> {
             result_range,
             writes_nothing,
             replaceable,
+            register_use,
             same_code,
             follow_code,
             veneers,
@@ -524,6 +529,9 @@ impl CEnv<'_> {
         // environment is what it was.)
         if plain_own.any() {
             write!(out, ";{:?}", plain_own.funcs)?;
+        }
+        if !register_use.is_empty() {
+            write!(out, ";{register_use:?}")?;
         }
         Ok(())
     }
@@ -3252,6 +3260,7 @@ impl<'a> CEnv<'a> {
             result_range: Vec::new(),
             writes_nothing: Vec::new(),
             replaceable: Vec::new(),
+            register_use: Vec::new(),
             same_code: Vec::new(),
             follow_code: false,
             veneers: HashMap::new(),
@@ -5944,6 +5953,13 @@ pub struct CExec<'a> {
     pub env: &'a CEnv<'a>,
     /// Values of r4-r11 at the entry of the function under verification.
     pub(crate) register_inputs: Option<[T; 8]>,
+    /// The file-scope register variables read while that function runs hold those values at
+    /// every point of its run, in the functions it calls too (`results::RegUse::held`).
+    pub(crate) registers_held: bool,
+    /// The registers the unit of that function keeps for file-scope register variables
+    /// (`Func::file_regs`), with their values at its entry: what every call it makes is
+    /// made with (`Event::regs`).
+    pub(crate) reserved: Vec<(u8, T)>,
     /// Value of LR at the entry of the function under verification.
     pub(crate) return_address: Option<T>,
     pub mem: Mem,
@@ -6935,6 +6951,8 @@ impl<'a> CExec<'a> {
         CExec {
             env,
             register_inputs: None,
+            registers_held: false,
+            reserved: Vec::new(),
             return_address: None,
             mem: Mem::default(),
             events: Vec::new(),
@@ -7486,6 +7504,39 @@ impl<'a> CExec<'a> {
     fn unsupported<V>(&self, what: &str, e: &Expr) -> R<V> {
         let file = self.prog().files.get(e.loc.file as usize).cloned().unwrap_or_default();
         Err(Stop::Unsupported(format!("{what} ({file}:{})", e.loc.line)))
+    }
+
+    /// The file-scope register variables a call of `fid` at `e` passes on to the functions
+    /// that read them (r4 to r11 as bits 0 to 7), where the source says what each holds at
+    /// the call.
+    ///
+    /// The callee reads the register as the caller leaves it, and the binary's call is
+    /// compared with the registers the function's unit keeps for such variables as they
+    /// were on entry (`Event::regs`).  That is what a variable holds in the source only
+    /// where nothing the function under verification runs can have changed it since that
+    /// function was entered (`results::register_use`).  A call that passes one on anywhere
+    /// else is not compared.
+    fn call_registers(&self, fid: u32, e: &Expr) -> R<u8> {
+        let p = self.prog();
+        let needs = match self.env.register_use.get(fid as usize) {
+            Some(u) => u.needs,
+            // (Not worked out for this environment: nothing is known below a call.)
+            None if p.register_inputs.contains(&fid) => u8::MAX,
+            None => 0,
+        };
+        let kept = self.reserved.iter().fold(0, |m, r| m | 1 << (r.0 - 4));
+        if needs == 0 || (self.registers_held && needs & !kept == 0) {
+            return Ok(needs);
+        }
+        let entry = self.frames.first().map(|f| f.func);
+        let open = entry.and_then(|f| Some((f, self.env.register_use.get(f as usize)?.open?)));
+        match open {
+            Some((f, open)) => self.unsupported(
+                &format!("call with implicit file-scope register inputs {}", open.describe(p, f)),
+                e,
+            ),
+            None => self.unsupported("call with implicit file-scope register inputs", e),
+        }
     }
 
     // ----- memory ---------------------------------------------------------
@@ -10397,8 +10448,10 @@ impl<'a> CExec<'a> {
         match &e.kind {
             EK::Const(v) => Ok(ctx.tm.konst(w, *v)),
             EK::EntryReg(r) => {
+                // (In a function that was called, where the variable still holds what it
+                // held when the function under verification was entered.)
                 if let Some(inputs) = &self.register_inputs
-                    && self.frames.len() == 1
+                    && (self.frames.len() == 1 || self.registers_held)
                 {
                     Ok(inputs[usize::from(*r - 4)])
                 } else {
@@ -11153,6 +11206,7 @@ impl<'a> CExec<'a> {
                         strings: Vec::new(),
                         appends_at: None,
                         appends: None,
+                        regs: Vec::new(),
                     });
                     ret.map(|r| r.0)
                 };
@@ -11220,6 +11274,7 @@ impl<'a> CExec<'a> {
                 strings: Vec::new(),
                 appends_at: None,
                 appends: None,
+                regs: Vec::new(),
             });
             ret.map(|r| r.0)
         };
@@ -12041,9 +12096,8 @@ impl<'a> CExec<'a> {
                 e,
             );
         }
-        if p.register_inputs.contains(&fid) {
-            return self.unsupported("call with implicit file-scope register inputs", e);
-        }
+        // (The file-scope register variables the callee reads, with what they hold here.)
+        let passed = self.call_registers(fid, e)?;
         if p.rust.get(&fid).is_some_and(|a| {
             a.narrow_abi
                 || a.boolean_enum_abi
@@ -12084,7 +12138,9 @@ impl<'a> CExec<'a> {
                 let v = ctx.tm.resize(v, p.bits(pt), p.is_signed(a.ty));
                 regs.push(ctx.tm.resize(v, 32, p.is_signed(pt)));
             }
+            // (The binary's value is worked out from the argument registers alone.)
             if args.len() != f.ty.params.len()
+                || passed != 0
                 || p.rust.get(&fid).is_some_and(|a| a.track_caller)
                 || regs.len() > 4
                 || !p.is_scalar(ret_ty)
@@ -14690,6 +14746,7 @@ impl<'a> CExec<'a> {
             strings,
             appends_at,
             appends: None,
+            regs: self.reserved.clone(),
         });
         if !keeps_world {
             // The callee may have changed any world memory.

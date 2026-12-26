@@ -6026,6 +6026,14 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
         }
         checked?;
     }
+    // The file-scope register variables (`Event::regs`): the register is the variable, the
+    // code the call reaches may read it, and the binary's call passes on what it holds now.
+    // (A call leaves r4 to r11 as they were on this side, so the register differs from its
+    // value on entry exactly where the function's own code changed it.)
+    for &(r, val) in &ev.regs {
+        let what = format!("register r{r} at call #{} to {}", k + 1, ev.name);
+        prove_eq(ctx, val, m.regs[usize::from(r)], &what)?;
+    }
     // The list of arguments of a `vprintf` whose format has no conversions, where the
     // binary calls `puts` or `putchar` with the characters (see `output_call`): the local
     // the list points into is not handed to the binary's callee.
@@ -9228,9 +9236,17 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     // --- source side ---
     let mut cx = CExec::new(job.env);
     cx.return_address = Some(job.lr0);
-    if p.register_inputs.contains(&job.fid) {
+    // (What the function's run reads of the file-scope register variables: its own reads, and
+    // those of the functions it calls where the variables hold their entry values throughout.)
+    cx.registers_held = (job.env.register_use.get(job.fid as usize)).is_some_and(|u| u.held());
+    if cx.registers_held || p.register_inputs.contains(&job.fid) {
         cx.register_inputs = Some(std::array::from_fn(|i| job.regs[i + 4]));
     }
+    // (The registers the function's unit keeps for such variables: what its calls are made with.)
+    cx.reserved = (4..12u8)
+        .filter(|r| f.file_regs & (1 << (r - 4)) != 0)
+        .map(|r| (r, job.regs[usize::from(r)]))
+        .collect();
     cx.search_split = job.ct.is_none();
     cx.opaque = job.opaque.clone();
     cx.entered_past = job.entered_past.clone();
@@ -13504,6 +13520,7 @@ fn grow_env(env: &mut CEnv, old: usize, new: usize) {
     grow(&mut env.nonzero_result, old, new, false);
     grow(&mut env.result_range, old, new, Default::default());
     grow(&mut env.writes_nothing, old, new, false);
+    grow(&mut env.register_use, old, new, Default::default());
     grow(&mut env.replaceable, old, new, false);
     grow(&mut env.library_proved, old, new, false);
     env.plain_own.grow(old, new);
@@ -20889,6 +20906,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         );
         env.writes_nothing = crate::c::results::writes_nothing(prog, &env.replaceable);
     }
+    env.register_use = crate::c::results::register_use(prog, &env.replaceable);
     crate::timing::mark("callable");
     if opts.modular {
         env.callable = events.iter().zip(&elsewhere).map(|(&c, &e)| c || e).collect();

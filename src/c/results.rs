@@ -935,3 +935,204 @@ fn own_writes_nothing(prog: &Program, fid: u32) -> Option<Vec<u32>> {
     calls.dedup();
     Some(calls)
 }
+
+// ----- GNU file-scope register variables ----------------------------------------------------
+//
+// `register unsigned offset __asm__("r8");` at file scope makes `offset` the register: a
+// function that reads it reads what r8 holds (`EK::EntryReg`).  The front end rejects every
+// write of such a variable, and a function that reads one makes no call, so what it reads is
+// the value the register has when the function is entered, and the binary's function is
+// compared for every such value.
+//
+// A function that calls it passes the variable on, and what the callee reads is then part of
+// the call: the binary must make the call with the register holding what the variable holds
+// in the source.  The source says what that is where nothing the caller runs can have changed
+// the variable since the caller was entered: then it is the value the register had on entry,
+// as in the binary, whose register must still hold it at the call.  That is so where every
+// function the caller can reach is a function of the program whose source is read here in
+// full, since no source that is read writes the variable.  It is not known where the caller
+// reaches code that is not read (a function defined elsewhere, one the linker may replace,
+// one the front end could not read, a call through a pointer, assembly): GNU C lets such
+// code assign the variable, and the caller would then pass on the new value.  (That a
+// callee leaves r4 to r11 as it found them is what the procedure call standard says of
+// code that does not have the variable, not of code that has it.)
+//
+// The other condition is that the compiler keeps the register for the variable in every
+// function on the way down to the read.  It does where the declaration comes before the
+// function's definition (`Func::file_regs`); in a function compiled without it, the register
+// is an ordinary one that the code may use for something else around a call, and the source
+// of that function says nothing of what a callee finds there.
+
+/// What a function's source says of the program's file-scope register variables (see above).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RegUse {
+    /// The registers (r4 to r11 as bits 0 to 7) whose variable is read while the function
+    /// runs: by the function itself, or by one it calls, directly, however far down.
+    pub(crate) needs: u8,
+    /// Why the source does not say what those variables hold while the function runs.
+    pub(crate) open: Option<RegOpen>,
+}
+
+/// Why the value of a file-scope register variable is not known throughout a function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegOpen {
+    /// It reaches this function, whose source is not read here.
+    Unread(u32),
+    /// It reaches this function, whose definition the linker may replace by another.
+    Replaceable(u32),
+    /// It reaches this function, which calls through a pointer.
+    Pointer(u32),
+    /// It reaches this function, which is or contains assembly.
+    Asm(u32),
+    /// It reaches this function, through which this register's variable is read but which
+    /// is defined where no declaration keeps the register for it.
+    Undeclared(u32, u8),
+}
+
+impl RegUse {
+    /// The variables the function's run reads have, at every point of it, the value their
+    /// registers had when it was entered.
+    pub(crate) fn held(&self) -> bool {
+        self.needs != 0 && self.open.is_none()
+    }
+}
+
+impl RegOpen {
+    /// The reason in words, for the function `entry`: what follows "a call with implicit
+    /// file-scope register inputs".
+    pub(crate) fn describe(&self, prog: &Program, entry: u32) -> String {
+        let name = |f: u32| &*prog.funcs[f as usize].name;
+        match *self {
+            RegOpen::Unread(f) => format!("where the function also reaches {}, whose source is not read", name(f)),
+            RegOpen::Replaceable(f) => {
+                format!(
+                    "where the function also reaches {}, which the linker may replace",
+                    name(f)
+                )
+            }
+            RegOpen::Pointer(f) if f == entry => "in a function that also calls through a pointer".into(),
+            RegOpen::Pointer(f) => format!(
+                "where the function also reaches a call through a pointer in {}",
+                name(f)
+            ),
+            RegOpen::Asm(f) if f == entry => "in a function with assembly".into(),
+            RegOpen::Asm(f) => format!("where the function also reaches assembly in {}", name(f)),
+            RegOpen::Undeclared(f, r) if f == entry => {
+                format!("in a function defined without the declaration of the variable in r{r}")
+            }
+            RegOpen::Undeclared(f, r) => format!(
+                "where the function also reaches {}, defined without the declaration of the variable in r{r}",
+                name(f)
+            ),
+        }
+    }
+}
+
+/// For every function: what its source says of the file-scope register variables (see
+/// above), as the function under verification.  Nothing is known of what a call of a function
+/// marked in `unknown` runs (those whose definition in the source may not be the one that
+/// does).  Empty where no function reads such a variable.
+pub(crate) fn register_use(prog: &Program, unknown: &[bool]) -> Vec<RegUse> {
+    if prog.register_inputs.is_empty() {
+        return Vec::new();
+    }
+    let n = prog.funcs.len();
+    let mut callees: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut uses: Vec<RegUse> = (0..n)
+        .map(|fid| {
+            let (u, calls) = own_register_use(prog, fid as u32);
+            callees[fid] = calls;
+            u
+        })
+        .collect();
+    let unknown = |f: u32| unknown.get(f as usize).copied().unwrap_or(false);
+    // What is read below each call.
+    loop {
+        let mut changed = false;
+        for fid in 0..n {
+            let below = callees[fid].iter().fold(0, |m, &c| m | uses[c as usize].needs);
+            if uses[fid].needs | below != uses[fid].needs {
+                uses[fid].needs |= below;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // A function on the way to a read that does not keep the register.
+    for (fid, u) in uses.iter_mut().enumerate() {
+        let lost = u.needs & !prog.funcs[fid].file_regs;
+        if u.open.is_none() && lost != 0 {
+            u.open = Some(RegOpen::Undeclared(fid as u32, 4 + lost.trailing_zeros() as u8));
+        }
+    }
+    // What is out of sight below each call.
+    loop {
+        let mut changed = false;
+        for fid in 0..n {
+            let below = |&c: &u32| match unknown(c) {
+                true => Some(RegOpen::Replaceable(c)),
+                false => uses[c as usize].open,
+            };
+            if uses[fid].open.is_none()
+                && let Some(open) = callees[fid].iter().find_map(below)
+            {
+                uses[fid].open = Some(open);
+                changed = true;
+            }
+        }
+        if !changed {
+            return uses;
+        }
+    }
+}
+
+/// What the body of `fid` says by itself (`RegUse`), and the functions it calls.
+fn own_register_use(prog: &Program, fid: u32) -> (RegUse, Vec<u32>) {
+    let f = &prog.funcs[fid as usize];
+    let unread = |open| {
+        let u = RegUse {
+            needs: 0,
+            open: Some(open),
+        };
+        (u, Vec::new())
+    };
+    let Some(body) = f.body.as_ref().filter(|_| f.unsupported.is_none()) else {
+        return unread(RegOpen::Unread(fid));
+    };
+    if f.opaque || f.asm.is_some() || !f.asm_blocks.is_empty() || f.naked {
+        return unread(RegOpen::Asm(fid));
+    }
+    fn walk(prog: &Program, e: &Expr, fid: u32, u: &mut RegUse, calls: &mut Vec<u32>) {
+        let open = match &e.kind {
+            EK::EntryReg(r) => {
+                u.needs |= 1 << (r - 4);
+                None
+            }
+            EK::Asm(_) | EK::AsmBlock(_) => Some(RegOpen::Asm(fid)),
+            EK::Call(callee, _) => match &callee.kind {
+                EK::Addr(g) if matches!(g.kind, EK::Func(_)) => {
+                    let EK::Func(g) = g.kind else { unreachable!() };
+                    // (An operation of the compiler's is no code that could assign a
+                    // variable: a byte swap, a bit count, a barrier.)
+                    let callee = &prog.funcs[g as usize];
+                    if callee.body.is_some() || !super::parse::compiler_operation(&callee.name) {
+                        calls.push(g);
+                    }
+                    None
+                }
+                _ => Some(RegOpen::Pointer(fid)),
+            },
+            _ => None,
+        };
+        u.open = u.open.or(open);
+        e.children().into_iter().for_each(|c| walk(prog, c, fid, u, calls));
+    }
+    let mut u = RegUse::default();
+    let mut calls = Vec::new();
+    body.exprs().for_each(|e| walk(prog, e, fid, &mut u, &mut calls));
+    calls.sort_unstable();
+    calls.dedup();
+    (u, calls)
+}

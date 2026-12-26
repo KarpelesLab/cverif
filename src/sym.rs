@@ -4784,6 +4784,13 @@ pub struct Event {
     /// characters of the literal, without its terminator.  The event stands for the reading
     /// of the destination alone; the characters are stored by the source after it.
     pub(crate) appends: Option<(T, Vec<u8>)>,
+    /// The registers the unit of the function under verification keeps for GNU file-scope
+    /// register variables, each with the value it had when that function was entered:
+    /// (register, value).  The code a call reaches may read such a variable, which is the
+    /// register as the caller leaves it, and the function's own source assigns none (the
+    /// front end reads no assignment of one): the binary makes the same call only with each
+    /// of these registers as its own code found it (see `CExec::call_registers`).
+    pub(crate) regs: Vec<(u8, T)>,
 }
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.

@@ -46,6 +46,7 @@ arith2	gcc_m3_mutants	3.5
 arith2	gcc_m3_proved	72.2
 arith2	gcc_m4_mutants	4.4
 arith2	gcc_m4_proved	75.4
+asm	a_call_passes_a_file_scope_register_on	0.3
 asm	assertion_records_pc_and_return_address	1.1
 asm	cmsis_core_header_is_proved	1.1
 asm	cmsis_core_mutants_are_rejected	6.4

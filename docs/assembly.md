@@ -219,9 +219,36 @@ use the same entry value of the named register, which must be one of
 An ordinary declaration with an assembler label and no `register`
 continues to name a linker symbol.
 
-This check covers leaf functions without inline assembly. Register
-writes, volatile or atomic declarations, taking the variable's address
-and calls to functions with these implicit inputs remain unsupported.
+A function that reads the variable makes no call and has no inline
+assembly. Register writes, volatile or atomic declarations and taking
+the variable's address remain unsupported.
+
+A function defined after the declaration does not change the register:
+the register is the variable, and no source that is read assigns it. The
+code a call reaches may read the variable (a function defined elsewhere
+as well as one of the program), so each call such a function makes is
+compared with the register as well as with its arguments: the binary
+must leave in it what it found there. A binary that keeps something else
+in the register around a call is a `MISMATCH`, even if it puts the old
+value back before it returns.
+
+A function that calls one that reads the variable passes it on, also
+where the read is several calls down. The source says what the variable
+holds at such a call only where nothing the calling function runs can
+have changed it since that function was entered: it is then the value
+the register had on entry. That is so where every function the caller
+can reach is defined in the sources given, in C that is read in full
+(no source that is read writes the variable), and where each function
+on the way down to the read is defined after the declaration, so that
+the compiler keeps the register for the variable there. The callee's
+read is then compared with that value, also where the binary has the
+callee inline. Otherwise the call is `UNSUPPORTED` ("call with implicit
+file-scope register inputs ..."), with the reason: the caller also
+reaches a function defined elsewhere or one the linker may replace (GNU
+C lets such code assign the variable), a call through a pointer, or
+assembly, or a function on the way is defined without the declaration.
+The compiler's own operations (`__builtin_bswap32`, a bit count, a
+barrier) are no such code.
 
 ## Meaning of an `asm` statement
 

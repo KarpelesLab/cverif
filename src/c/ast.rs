@@ -282,6 +282,11 @@ pub struct Func {
     /// plain name.  Never the program's function of that name: it has no body, takes none
     /// from a definition, and is no other name of one (`verify::aliases`).
     pub(crate) builtin: bool,
+    /// The registers that the GNU file-scope register variables declared before this
+    /// definition name, r4 to r11 as bits 0 to 7 (`register unsigned x __asm__("r8");`,
+    /// whatever the type): the compiler keeps them for those variables in this function.
+    /// (See `results::register_use`.)
+    pub(crate) file_regs: u8,
 }
 
 impl Func {
@@ -305,6 +310,7 @@ impl Func {
             auto_filled: Vec::new(),
             nested: Vec::new(),
             builtin: false,
+            file_regs: 0,
         }
     }
 }

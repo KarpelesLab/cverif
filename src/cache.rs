@@ -271,6 +271,7 @@ impl<'a> Cache<'a> {
         ));
         base.debug(&(
             &env.writes_nothing,
+            &env.register_use,
             &env.same_code,
             &env.split_unsure,
             &env.foreign,

@@ -192,6 +192,9 @@ pub struct Parser<'a> {
     local_regs: HashMap<u32, u8>,
     /// A file-scope register name occurred in this function.
     uses_entry_reg: bool,
+    /// The registers the unit's file-scope register variables declared so far name
+    /// (`Func::file_regs`).
+    file_regs: u8,
     /// The body being parsed is that of a `naked` function: its assembly is not executed but
     /// compared with the binary as text, so it need not have a meaning of its own.
     in_naked: bool,
@@ -453,6 +456,14 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     ("__cverif_fence", VOID, &[INT, INT]),
     ("__builtin_trap", VOID, &[]),
 ];
+
+/// Is `name` one of the compiler's operations of `BUILTINS`: no function of the program or
+/// of a library, but something the compiler computes or emits itself, with the meaning its
+/// documentation gives (a byte swap, a bit count, a floating-point operation, a barrier, a
+/// trap)?
+pub(crate) fn compiler_operation(name: &str) -> bool {
+    BUILTINS.iter().any(|b| b.0 == name)
+}
 
 /// What an atomic built-in does, as C text: the number of arguments and the text, in which
 /// `__cv_argN` stands for argument N (put in parentheses).
@@ -826,6 +837,7 @@ pub(crate) fn parse_unit_decls(
         asm_label: None,
         local_regs: HashMap::new(),
         uses_entry_reg: false,
+        file_regs: 0,
         in_naked: false,
         aligned: 0,
         unmodelled_typedefs: HashMap::new(),
@@ -3184,6 +3196,14 @@ impl<'a> Parser<'a> {
                                 && !spec.is_atomic
                                 && self.secret_seen == 0
                         });
+                    // (Whatever its type, the declaration keeps the register for the variable.)
+                    if let Some(r) = label
+                        .as_deref()
+                        .and_then(|s| crate::thumb::assembler::reg_of(&s.to_ascii_lowercase()))
+                        .filter(|r| (4..=11).contains(r))
+                    {
+                        self.file_regs |= 1 << (r - 4);
+                    }
                     self.declare(name, Sym::Register(reg, d.ty));
                     if self.eat(",") {
                         continue;
@@ -4210,6 +4230,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.prog.funcs[id as usize].body = Some(cfg);
+        self.prog.funcs[id as usize].file_regs = self.file_regs;
         // (The unit being parsed is the next one `units` will list.)
         let unit = self.prog.units.len() as u16;
         let defs = &mut self.prog.func_def_unit;
