@@ -428,7 +428,8 @@ impl<'s> V0<'s> {
             }
         } else {
             match (self.namespace()?.as_str(), generic, self.ident()?) {
-                ("core::slice", true, "copy_from_slice_impl") | ("core::slice::rotate", true, "ptr_rotate") => {
+                ("core::slice", true, "copy_from_slice_impl")
+                | ("core::slice::rotate", true, "ptr_rotate" | "ptr_rotate_dispatch" | "ptr_rotate_memmove") => {
                     self.scalar(false)?;
                     if !self.eat("E") {
                         return None;
@@ -818,8 +819,10 @@ fn legacy_slice_helper(symbol: &str) -> bool {
     if let Some(suffix) = symbol.strip_prefix("_ZN4core5slice20copy_from_slice_impl") {
         return legacy_hash(suffix);
     }
-    if let Some(suffix) = symbol.strip_prefix("_ZN4core5slice6rotate10ptr_rotate") {
-        return legacy_hash(suffix);
+    if let Some(rest) = symbol.strip_prefix("_ZN4core5slice6rotate") {
+        return ident(rest, false).is_some_and(|(name, suffix)| {
+            matches!(name, "ptr_rotate" | "ptr_rotate_dispatch" | "ptr_rotate_memmove") && legacy_hash(suffix)
+        });
     }
     if let Some(rest) = symbol.strip_prefix("_ZN4core5slice5index") {
         return ident(rest, false).is_some_and(|(name, suffix)| {
@@ -1394,8 +1397,26 @@ mod tests {
         let old_impl = "_ZN4core5slice20copy_from_slice_impl17h07a92d18df226cc2E";
         let rotate = "_RINvNtNtCs77lLW6x7EPN_4core5slice6rotate10ptr_rotatetEC3app";
         let old_rotate = "_ZN4core5slice6rotate10ptr_rotate17h07a92d18df226cc2E";
+        // Rust 1.101 chooses the algorithm in a routine of its own, and
+        // the one that moves through a buffer has two callers.
+        let dispatch = "_RINvNtNtCsa1AXmk2theO_4core5slice6rotate19ptr_rotate_dispatchtECskl7wbiWny7h_14rust_rotations";
+        let buffered = "_RINvNtNtCsa1AXmk2theO_4core5slice6rotate18ptr_rotate_memmovehECskl7wbiWny7h_14rust_rotations";
+        let old_dispatch = "_ZN4core5slice6rotate19ptr_rotate_dispatch17hc6dd573b3aef1fa4E";
+        let old_buffered = "_ZN4core5slice6rotate18ptr_rotate_memmove17h22bb6a79adad8278E";
         for name in [
-            legacy, index, copy, range, swap, copy_impl, old_impl, rotate, old_rotate,
+            legacy,
+            index,
+            copy,
+            range,
+            swap,
+            copy_impl,
+            old_impl,
+            rotate,
+            old_rotate,
+            dispatch,
+            buffered,
+            old_dispatch,
+            old_buffered,
         ] {
             assert!(runtime_helper(name), "{name}");
             assert!(follow_code(name));
@@ -1428,6 +1449,22 @@ mod tests {
             rotate.replace("6rotate", "6helper"),
             rotate.replace("rotatetE", "rotateRtE"),
             old_rotate.replace("10ptr_rotate", "11rotate_left"),
+            dispatch.replace("6rotate", "6helper"),
+            dispatch.replace("dispatchtE", "dispatchRtE"),
+            dispatch.replace("dispatchtE", "dispatchE"),
+            dispatch.replace("rotate_dispatch", "rotate_displace"),
+            dispatch.replace("19ptr_rotate_dispatch", "10ptr_rotate_dispatch"),
+            buffered.replace("memmovehE", "memmovehhE"),
+            buffered.replace("rotate_memmove", "rotate_memcopy"),
+            buffered.replace(
+                "Cskl7wbiWny7h_14rust_rotations",
+                "NtCskl7wbiWny7h_14rust_rotations5inner",
+            ),
+            old_dispatch.replace("rotate_dispatch", "rotate_displace"),
+            old_dispatch.replace("19ptr_rotate_dispatch", "10ptr_rotate_dispatch"),
+            old_buffered.replace("rotate_memmove", "rotate_memcopy"),
+            old_buffered.replace("6rotate", "6helper"),
+            old_buffered.replace("17h2", "17hx"),
             old_impl.replace("20copy", "19copy"),
             legacy.replace("$T$", "$U$"),
             legacy.replace("17h8", "17hx"),
