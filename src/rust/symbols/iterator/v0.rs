@@ -269,10 +269,24 @@ impl<'s> Graph<'s> {
         if module.is_some_and(|m| self.path(m, "core::iter::traits::accum")) {
             return self.accumulator(owner, interface, name, args);
         }
-        if name == "spec_advance_by" && args.is_empty() {
-            return matches!(self.nodes[interface], Node::Module(parent, "SpecAdvanceBy")
-                if Some(parent) == module && matches!(self.nodes[parent], Node::Function(tr, "advance_by")
-                    if self.path(tr, "core::iter::traits::iterator::Iterator")))
+        // The trait a default method specializes through is local to that
+        // method: advance_by from the start, and since Rust 1.101
+        // advance_back_by from the end. Each belongs to its own trait.
+        let specialized = match name {
+            "spec_advance_by" => Some(("SpecAdvanceBy", "advance_by", "core::iter::traits::iterator::Iterator")),
+            "spec_advance_back_by" => Some((
+                "SpecAdvanceBackBy",
+                "advance_back_by",
+                "core::iter::traits::double_ended::DoubleEndedIterator",
+            )),
+            _ => None,
+        };
+        if let Some((helper, method, path)) = specialized
+            && args.is_empty()
+        {
+            return matches!(self.nodes[interface], Node::Module(parent, local)
+                if local == helper && Some(parent) == module && matches!(self.nodes[parent], Node::Function(tr, of)
+                    if of == method && self.path(tr, path)))
                 && self.iterator(owner, None);
         }
         if !self.iterator(owner, module) {
@@ -429,6 +443,78 @@ mod tests {
             zip.replace("BV_", "BW_"),
             zip.replace("BV_", ""),
             zip.replace("4next", "9next_back"),
+        ] {
+            assert!(!runtime_helper(&bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn advance_helpers_belong_to_the_method_and_trait_of_their_direction() {
+        let forward = concat!(
+            "_RNvXs_NvNtNtNtNtCs77lLW6x7EPN_4core4iter6traits8iterator8Iterator10advance_by",
+            "INtNtNtBc_8adapters3map3MapINtNtNtBe_5slice4iter4ItermENCNvCsdFra4Yrmebh_13rust_iterator",
+            "11stepped_map0ENtB4_13SpecAdvanceBy15spec_advance_byB2a_"
+        );
+        // Rust 1.101 specializes advance_back_by as well.
+        let map = concat!(
+            "_RNvXs_NvNtNtNtNtCsa1AXmk2theO_4core4iter6traits12double_ended19DoubleEndedIterator15advance_back_by",
+            "INtNtNtBc_8adapters3map3MapINtNtNtBe_5slice4iter4ItermENCNvCs73jrtIbMro3_13rust_iterator",
+            "11mapped_back0ENtB4_17SpecAdvanceBackBy20spec_advance_back_byB2w_"
+        );
+        let zip = concat!(
+            "_RNvXs_NvNtNtNtNtCsa1AXmk2theO_4core4iter6traits12double_ended19DoubleEndedIterator15advance_back_by",
+            "INtNtNtBc_8adapters3zip3ZipINtNtNtBe_5slice4iter4ItermEB20_ENtB4_17SpecAdvanceBackBy",
+            "20spec_advance_back_byCs4q7sHofzWXU_26rust_iterator_pair_lookups"
+        );
+        let inspect = concat!(
+            "_RNvXs_NvNtNtNtNtCsa1AXmk2theO_4core4iter6traits12double_ended19DoubleEndedIterator15advance_back_by",
+            "INtNtNtBc_8adapters7inspect7InspectINtNtB1E_9enumerate9EnumerateINtNtNtBe_5slice4iter4ItermEE",
+            "NCNvCs4q7sHofzWXU_26rust_iterator_pair_lookups17reverse_callbacks0ENtB4_17SpecAdvanceBackBy",
+            "20spec_advance_back_byB38_"
+        );
+        for name in [forward, map, zip, inspect] {
+            assert!(runtime_helper(name), "{name}");
+            for bad in [
+                name.replace("4core", "4user"),
+                name.replace("6traits", "6others"),
+                // The trait is local to the method, not a module of core.
+                name.replace("NtB4_1", "NtBc_1"),
+                name.replace("NtB4_1", "NtBe_1"),
+                name.replace("5slice4iter4Iterm", "5slice4iter4Walkm"),
+                name.replace("5slice4iter4Iterm", "5slice4iter4IterRm"),
+                format!("{name}.llvm"),
+            ] {
+                assert!(!runtime_helper(&bad), "{bad}");
+            }
+        }
+        for name in [map, zip, inspect] {
+            for bad in [
+                name.replace("19DoubleEndedIterator", "19DoubleEndedIteratox"),
+                name.replace("15advance_back_by", "15advance_back_bx"),
+                name.replace("17SpecAdvanceBackBy", "17SpecAdvanceBackBx"),
+                name.replace("20spec_advance_back_by", "20spec_advance_back_bx"),
+                // The names of one direction under the trait of the other.
+                name.replace(
+                    "17SpecAdvanceBackBy20spec_advance_back_by",
+                    "13SpecAdvanceBy15spec_advance_by",
+                ),
+                name.replace("20spec_advance_back_by", "15spec_advance_by"),
+                name.replace("17SpecAdvanceBackBy", "13SpecAdvanceBy"),
+            ] {
+                assert!(!runtime_helper(&bad), "{bad}");
+            }
+        }
+        for bad in [
+            forward.replace("8Iterator10advance_by", "8Iterator10advance_bx"),
+            forward.replace("13SpecAdvanceBy", "13SpecAdvanceBx"),
+            forward.replace("15spec_advance_by", "15spec_advance_bx"),
+            forward.replace(
+                "13SpecAdvanceBy15spec_advance_by",
+                "17SpecAdvanceBackBy20spec_advance_back_by",
+            ),
+            map.replace("3map3Map", "3map3Mop"),
+            zip.replace("B20_", "B4_"),
+            inspect.replace("9Enumerate", "9Enumerato"),
         ] {
             assert!(!runtime_helper(&bad), "{bad}");
         }

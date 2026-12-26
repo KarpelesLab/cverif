@@ -35,7 +35,10 @@ pub(super) fn legacy(symbol: &str) -> bool {
             ),
             "core..iter..traits..double_ended..DoubleEndedIterator" => matches!(
                 (owner, method),
-                (COPIED, "5rfold") | (COPIED | MAP | SKIP, "9next_back") | (COPIED | MAP | SKIP | REV, "9try_rfold")
+                (COPIED, "5rfold")
+                    // (Of a zip where Rust 1.101 skips pairs from the back one by one.)
+                    | (COPIED | MAP | SKIP | ZIP, "9next_back")
+                    | (COPIED | MAP | SKIP | REV, "9try_rfold")
             ),
             "core..iter..traits..exact_size..ExactSizeIterator" => {
                 matches!(owner, COPIED | MAP | REV) && method == "3len"
@@ -43,6 +46,10 @@ pub(super) fn legacy(symbol: &str) -> bool {
             "core..iter..adapters..zip..ZipImpl$LT$A$C$B$GT$" => owner == ZIP && method == "3new",
             "core..iter..traits..iterator..Iterator..advance_by..SpecAdvanceBy" => {
                 owner == "I" && method == "15spec_advance_by"
+            }
+            // (Rust 1.101 specializes the reverse direction the same way.)
+            "core..iter..traits..double_ended..DoubleEndedIterator..advance_back_by..SpecAdvanceBackBy" => {
+                owner == "I" && method == "20spec_advance_back_by"
             }
             "core..iter..traits..accum..Sum" | "core..iter..traits..accum..Sum$LT$$RF$u32$GT$" => {
                 owner == "u32" && method == "3sum"
@@ -125,6 +132,7 @@ mod tests {
         let size = "core..iter..traits..exact_size..ExactSizeIterator";
         let zip_impl = "core..iter..adapters..zip..ZipImpl$LT$A$C$B$GT$";
         let advance = "core..iter..traits..iterator..Iterator..advance_by..SpecAdvanceBy";
+        let advance_back = "core..iter..traits..double_ended..DoubleEndedIterator..advance_back_by..SpecAdvanceBackBy";
         for (ty, interface, op) in [
             (copied, forward, "nth"),
             (copied, forward, "size_hint"),
@@ -143,11 +151,13 @@ mod tests {
             (zip, forward, "next"),
             (copied, reverse, "rfold"),
             (map, reverse, "next_back"),
+            (zip, reverse, "next_back"),
             (rev, reverse, "try_rfold"),
             (skip, reverse, "try_rfold"),
             (map, size, "len"),
             (zip, zip_impl, "new"),
             ("I", advance, "spec_advance_by"),
+            ("I", advance_back, "spec_advance_back_by"),
         ] {
             let name = method(ty, interface, op);
             assert!(runtime_helper(&name), "{name}");
@@ -156,6 +166,19 @@ mod tests {
             assert!(!runtime_helper(&method(ty, interface, "other")));
             assert!(!runtime_helper(&name.replacen("$GT$", "$LT$", 1)));
         }
+        // Each direction specializes through the trait of its own method.
+        assert!(!runtime_helper(&method("I", advance, "spec_advance_back_by")));
+        assert!(!runtime_helper(&method("I", advance_back, "spec_advance_by")));
+        assert!(!runtime_helper(&method(
+            "I",
+            &advance_back.replace("advance_back_by..", "advance_by.."),
+            "spec_advance_back_by"
+        )));
+        assert!(!runtime_helper(&method(
+            "I",
+            &advance_back.replace("double_ended..DoubleEndedIterator", "iterator..Iterator"),
+            "spec_advance_back_by"
+        )));
         assert!(!runtime_helper(&method(copied, forward, "rfold")));
         assert!(!runtime_helper(&method(copied, reverse, "fold")));
         assert!(!runtime_helper(&method(zip, size, "len")));
