@@ -575,7 +575,12 @@ impl DividerProof {
                     let (held, late) = crate::timing::waiting(|| match crate::timing::wait_end(deadline) {
                         Some(at) => {
                             let left = at.saturating_duration_since(std::time::Instant::now());
-                            let (held, wait) = self.changed.wait_timeout(state, left).unwrap();
+                            // (Until then by the clock the deadlines are read by: a timed
+                            // wait may return a little before its time, on Windows by a
+                            // fraction of a millisecond, and a time limit is not reached
+                            // before it is.)
+                            let proving = |s: &mut DividerState| matches!(*s, DividerState::Proving);
+                            let (held, wait) = self.changed.wait_timeout_while(state, left, proving).unwrap();
                             (held, wait.timed_out())
                         }
                         None => (self.changed.wait(state).unwrap(), false),
