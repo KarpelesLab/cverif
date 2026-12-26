@@ -1,5 +1,5 @@
 //! Rust references and array access with source bounds obligations.
-use cverif::image::Image;
+use cverif::image::{Image, SymKind};
 use cverif::verify::{Options, Report, Status, verify};
 use std::{path::Path, process::Command};
 
@@ -1028,6 +1028,9 @@ fn thumb_slice_rotations() {
             let image = Image::from_elf(&minilib::read(obj)).unwrap();
             let report = memory_report(src, &image);
             check_thumb_mutants(file, cases, level, src, &image, &report);
+            // One routine of core before Rust 1.101 (`ptr_rotate`), two since
+            // (`ptr_rotate_dispatch`, `ptr_rotate_memmove`), where any is out of line.
+            returning_helpers_are_noticed(file, cases, level, src, &image, "4core5slice6rotate");
         });
     }
 }
@@ -1718,6 +1721,29 @@ fn thumb_mutants(file: &str, cases: &[(&str, &str, &str)]) {
 }
 
 fn check_thumb_mutants(file: &str, cases: &[(&str, &str, &str)], level: &str, src: &str, image: &Image, r: &Report) {
+    check_thumb_mutants_or(file, cases, level, src, image, r, &[])
+}
+
+/// The binary goes round a loop that the source's lookup does not have (it computes where the
+/// item is), as often as its inputs say: followed for as long as the bound allows, found equal
+/// that far and not proved.  How a compiler skips items is its choice (see
+/// `zip_lookups_from_the_back`), so a function whose skip no length bounds is proved or this.
+fn counts_where_the_source_computes(status: &Status) -> bool {
+    matches!(status, Status::Bounded(why) if why.contains("induction no-source-loop: "))
+}
+
+/// As `check_thumb_mutants`, where the functions of `counted` may also be left unproved by a
+/// loop of the binary's (`counts_where_the_source_computes`).  Their mutants are differences
+/// all the same.
+fn check_thumb_mutants_or(
+    file: &str,
+    cases: &[(&str, &str, &str)],
+    level: &str,
+    src: &str,
+    image: &Image,
+    r: &Report,
+    counted: &[&str],
+) {
     let mut altered = src.to_owned();
     for f in &r.funcs {
         if f.status != Status::Proved {
@@ -1726,7 +1752,9 @@ fn check_thumb_mutants(file: &str, cases: &[(&str, &str, &str)], level: &str, sr
     }
     for &(name, from, to) in cases {
         let f = r.funcs.iter().find(|f| f.name == name).unwrap();
-        assert_eq!(f.status, Status::Proved, "{name} at {level}");
+        if !(counted.contains(&name) && counts_where_the_source_computes(&f.status)) {
+            assert_eq!(f.status, Status::Proved, "{name} at {level}");
+        }
         assert!(altered.contains(from));
         altered = altered.replace(from, to);
     }
@@ -1743,13 +1771,128 @@ fn check_thumb_mutants(file: &str, cases: &[(&str, &str, &str)], level: &str, sr
 }
 
 fn thumb_mutants_at(file: &str, levels: &[&str], cases: &[(&str, &str, &str)]) {
+    thumb_mutants_following(file, levels, cases, "", &[])
+}
+
+/// A part of the name of the routine of core through which Rust 1.101 skips items from the
+/// back (`nth_back`, `advance_back_by`), where the compiler leaves it out of line.
+const SKIP_FROM_THE_BACK: &str = "20spec_advance_back_by";
+
+/// As `thumb_mutants_at`, for a fixture whose binary may call routines of core that are
+/// followed (`helper` is a part of their names: see `returning_helpers_are_noticed`), and
+/// whose functions `counted` may be left unproved by a loop of the binary's (see
+/// `check_thumb_mutants_or`).
+fn thumb_mutants_following(file: &str, levels: &[&str], cases: &[(&str, &str, &str)], helper: &str, counted: &[&str]) {
     let check = |level: &str, src: &str, image: &Image, r: &Report| {
-        check_thumb_mutants(file, cases, level, src, image, r);
+        check_thumb_mutants_or(file, cases, level, src, image, r, counted);
+        if !helper.is_empty() {
+            returning_helpers_are_noticed(file, cases, level, src, image, helper);
+        }
     };
     thumb_levels(file, "thumbv7em-none-eabi", levels, check);
     if levels.contains(&"z") {
         // Thumb-1 can use different helpers and address countdowns.
         thumb_levels(file, "thumbv6m-none-eabi", &["z"], check);
+    }
+}
+
+/// Where the unconditional branch or the call at `at` goes (`b`, `b.w`, `bl`), and how many
+/// bytes the instruction has.
+fn branch_target(code: &[u8], i: usize, at: u32) -> (Option<u32>, usize) {
+    let half = |i: usize| code.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let Some(hw1) = half(i) else {
+        return (None, 2);
+    };
+    if hw1 >> 11 < 0b11101 {
+        let off = (i32::from(hw1 & 0x7ff) << 21 >> 20) as u32;
+        return ((hw1 >> 11 == 0b11100).then(|| at.wrapping_add(4).wrapping_add(off)), 2);
+    }
+    let Some(hw2) = half(i + 2) else {
+        return (None, 4);
+    };
+    if hw1 & 0xf800 != 0xf000 || hw2 & 0x9000 != 0x9000 {
+        return (None, 4);
+    }
+    let s = u32::from(hw1 >> 10 & 1);
+    let (i1, i2) = (1 ^ s ^ u32::from(hw2 >> 13 & 1), 1 ^ s ^ u32::from(hw2 >> 11 & 1));
+    let off = s << 24 | i1 << 23 | i2 << 22 | u32::from(hw1 & 0x3ff) << 12 | u32::from(hw2 & 0x7ff) << 1;
+    let off = ((off << 7) as i32 >> 7) as u32;
+    (Some(at.wrapping_add(4).wrapping_add(off)), 4)
+}
+
+/// Whether the code of the function `name` goes to one of `targets`, by its own calls and
+/// jumps or through the functions those reach.
+fn reaches(image: &Image, name: &str, targets: &[u32]) -> bool {
+    let entry = |a: u32| {
+        image
+            .symbols
+            .iter()
+            .find(|s| s.kind == SymKind::Func && s.addr == a && s.size > 0)
+    };
+    let mut seen = vec![image.func(name).unwrap().addr];
+    let mut next = 0;
+    while let Some(&addr) = seen.get(next) {
+        next += 1;
+        let f = entry(addr).unwrap();
+        let seg = image.segment_at(addr).unwrap();
+        let code = &seg.data[(addr - seg.addr) as usize..][..f.size as usize];
+        let mut i = 0;
+        while i < code.len() {
+            let (to, len) = branch_target(code, i, addr + i as u32);
+            i += len;
+            let Some(to) = to.filter(|&a| entry(a).is_some()) else {
+                continue;
+            };
+            if targets.contains(&to) {
+                return true;
+            }
+            if !seen.contains(&to) {
+                seen.push(to);
+            }
+        }
+    }
+    false
+}
+
+/// What a routine of core that the binary calls does is read from its bytes: its name gives it
+/// no meaning.  With every function of the image whose name has `part` made to return at
+/// once, no function of `cases` whose code goes to one is proved.  (Which routines stay out of
+/// line is the compiler's choice: where none does, nothing is asked.)
+fn returning_helpers_are_noticed(
+    file: &str,
+    cases: &[(&str, &str, &str)],
+    level: &str,
+    src: &str,
+    image: &Image,
+    part: &str,
+) {
+    let helpers: Vec<u32> = (image.symbols.iter())
+        .filter(|s| s.kind == SymKind::Func && s.size > 0 && s.name.contains(part))
+        .map(|s| s.addr)
+        .collect();
+    let callers: Vec<&str> = (cases.iter().map(|c| c.0))
+        .filter(|name| reaches(image, name, &helpers))
+        .collect();
+    if callers.is_empty() {
+        return;
+    }
+    let mut broken = image.clone();
+    for &addr in &helpers {
+        let seg = (broken.segments.iter_mut())
+            .find(|s| s.addr <= addr && addr - s.addr < s.data.len() as u32)
+            .unwrap();
+        let i = (addr - seg.addr) as usize;
+        seg.data[i..i + 2].copy_from_slice(&[0x70, 0x47]); // bx lr
+    }
+    let p = cverif::rust::parse_text(file, src).unwrap();
+    let r = verify(&p, &broken, &Options::default());
+    for name in callers {
+        let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(
+            matches!(f.status, Status::Mismatch(_)),
+            "{name} at {level}, with every {part} returning at once: {:?}",
+            f.status
+        );
     }
 }
 
@@ -1786,7 +1929,7 @@ fn range_adapter_bounds_are_evaluated_once_and_must_fit() {
 
 #[test]
 fn thumb_iterator_consumers() {
-    thumb_mutants_at(
+    thumb_mutants_following(
         "rust_iterator.rs",
         &["2", "s", "z"],
         &[
@@ -1865,6 +2008,8 @@ fn thumb_iterator_consumers() {
             ("find_last", "copied().rposition(", "copied().position("),
             ("find_transformed", "skip(1).rposition(", "skip(1).position("),
         ],
+        SKIP_FROM_THE_BACK,
+        &[],
     );
 }
 
@@ -2227,7 +2372,7 @@ fn pair_callbacks_keep_both_fields_and_short_circuit() {
 
 #[test]
 fn thumb_iterator_pair_lookups() {
-    thumb_mutants_at(
+    thumb_mutants_following(
         "rust_iterator_pair_lookups.rs",
         &["2", "s", "z"],
         &[
@@ -2249,7 +2394,139 @@ fn thumb_iterator_pair_lookups() {
             ("dynamic_back", "right.rotate_left(13)", "right.rotate_left(12)"),
             ("reverse_callbacks", "state.rotate_left(15)", "state.rotate_left(14)"),
         ],
+        SKIP_FROM_THE_BACK,
+        // (Skipping `n` pairs of slices of any length: see `zip_lookups_from_the_back`.)
+        &["dynamic_back"],
     );
+}
+
+/// `dynamic_back` of rust_iterator_pair_lookups.rs, a lookup from the back of a zip of slices
+/// of any length, as two compilers left it at `-C opt-level=z` for ARMv7E-M and ARMv6-M.
+///
+/// Rust 1.100 counts the skipped pairs down in registers, which is computed in closed form
+/// (`thumb::exec::countdown`): proved.  Rust 1.101 skips through core's
+/// `spec_advance_back_by`, which calls `next_back` of the zip once per pair.  Both routines
+/// are followed, never taken for a call the source does not make, and their loop is one the
+/// source's lookup does not have: equal as far as the bound goes, and not proved.  With
+/// either compiler, another source and other bytes in the code that counts are differences.
+#[test]
+fn zip_lookups_from_the_back() {
+    let src = r#"
+        #[unsafe(no_mangle)]
+        pub fn dynamic_back(a: &[u32], b: &[u32], n: usize) -> u32 {
+            match a.iter().zip(b).nth_back(n) {
+                Some((&left, &right)) => left + right.rotate_left(13),
+                None => 61,
+            }
+        }
+    "#;
+    let check = |src: &str, code: &[u16], cpu: &str, symbols: &str| {
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut image = Image::from_raw(&bytes, 0x1000, symbols).unwrap();
+        image.profile = cverif::thumb::arch::Profile::from_cpu(cpu).unwrap();
+        let p = cverif::rust::parse_text("pairs.rs", src).unwrap();
+        let r = verify(&p, &image, &Options::default());
+        r.funcs.into_iter().find(|f| f.name == "dynamic_back").unwrap().status
+    };
+    let altered = [
+        src.replace("rotate_left(13)", "rotate_left(12)"),
+        src.replace("nth_back(n)", "nth(n)"),
+        src.replace("None => 61", "None => 62"),
+    ];
+    let differs = |code: &[u16], cpu: &str, symbols: &str, what: &str| {
+        for src in &altered {
+            let status = check(src, code, cpu, symbols);
+            assert!(matches!(status, Status::Mismatch(_)), "{what}: {status:?}\n{src}");
+        }
+    };
+
+    // rustc 1.100.0: the pairs are counted in r1 (ARMv7E-M), or in r4 with both addresses
+    // stepped (ARMv6-M).  `other` at `at` counts by two.
+    let whole = "00001000 T dynamic_back\n";
+    let counted = |cpu: &str, code: &[u16], at: usize, other: u16| {
+        assert_eq!(check(src, code, cpu, whole), Status::Proved, "Rust 1.100, {cpu}");
+        differs(code, cpu, whole, &format!("Rust 1.100, {cpu}"));
+        let mut code = code.to_vec();
+        code[at] = other;
+        let status = check(src, &code, cpu, whole);
+        assert!(
+            matches!(status, Status::Mismatch(_)),
+            "Rust 1.100, {cpu}, counting by two: {status:?}"
+        );
+    };
+    let code = [
+        0xb5f0, 0xaf03, 0xf84d, 0xbd04, 0x4299, 0xbf38, 0x460b, 0x68b9, 0x425c, 0x43dd, 0x424e, 0x2100, 0x428e, 0xd003,
+        0x3901, 0x428d, 0xd1fa, 0xe001, 0x428c, 0xd101, 0x203d, 0xe00b, 0xf06f, 0x0403, 0xeb04, 0x0383, 0x441a, 0x4418,
+        0xf852, 0x2021, 0xf850, 0x0021, 0xeb00, 0x40f2, 0xf85d, 0xbb04, 0xbdf0,
+    ];
+    counted("cortex-m4", &code, 14, 0x3902); // subs r1, #1
+    let code = [
+        0xb5b0, 0xaf02, 0x4299, 0xd300, 0x4619, 0x0089, 0x1f00, 0x1f12, 0x2304, 0x68bc, 0x2c00, 0xd007, 0x1f1b, 0x18cd,
+        0x1e64, 0x1f00, 0x1f12, 0x2d00, 0xd1f6, 0xe002, 0x18cb, 0x2b04, 0xd101, 0x203d, 0xbdb0, 0x5840, 0x5851, 0x2213,
+        0x41d1, 0x1808, 0xbdb0,
+    ];
+    counted("cortex-m0", &code, 14, 0x1ea4); // subs r4, r4, #1
+
+    // rustc 1.101.0: `next_back` of the zip, `spec_advance_back_by`, the function, and for
+    // ARMv7E-M the end of `next_back` that the outliner shares.  Each of `others` takes two
+    // where the code takes one: the length in `next_back`, the count in the loop.
+    let next_back = concat!(
+        "4core4iter8adapters3zipINtB5_3ZipINtNtNtBb_5slice4iter4ItermEBW_ENtNtNtB9_6traits",
+        "12double_ended19DoubleEndedIterator9next_backCs4q7sHofzWXU_26rust_iterator_pair_lookups"
+    );
+    let skip = concat!(
+        "4core4iter6traits12double_ended19DoubleEndedIterator15advance_back_by",
+        "INtNtNtBc_8adapters3zip3ZipINtNtNtBe_5slice4iter4ItermEB20_ENtB4_17SpecAdvanceBackBy",
+        "20spec_advance_back_byCs4q7sHofzWXU_26rust_iterator_pair_lookups"
+    );
+    let called = |cpu: &str, code: &[u16], symbols: &str, others: [(usize, u16); 2]| {
+        let status = check(src, code, cpu, symbols);
+        assert!(
+            status == Status::Proved || counts_where_the_source_computes(&status),
+            "Rust 1.101, {cpu}: {status:?}"
+        );
+        differs(code, cpu, symbols, &format!("Rust 1.101, {cpu}"));
+        for (at, other) in others {
+            let mut code = code.to_vec();
+            code[at] = other;
+            let status = check(src, &code, cpu, symbols);
+            assert!(
+                matches!(status, Status::Mismatch(_)),
+                "Rust 1.101, {cpu}, {other:#06x} at {at}: {status:?}"
+            );
+        }
+    };
+    let code = [
+        0xb580, 0x466f, 0xe9d0, 0x2104, 0x428a, 0xd203, 0x1e4a, 0x6142, 0xf000, 0xb839, 0x2000, 0xbd80, 0xb5b0, 0xaf02,
+        0xb139, 0x460c, 0x4605, 0x4628, 0xf7ff, 0xffec, 0xb110, 0x3c01, 0xd1f9, 0x2400, 0x4620, 0xbdb0, 0xb5d0, 0xaf02,
+        0xb086, 0x2400, 0x9404, 0x461c, 0x4299, 0xbf38, 0x460c, 0x9000, 0xeb00, 0x0081, 0x68b9, 0x9001, 0x4668, 0x9202,
+        0xeb02, 0x0283, 0x9405, 0x9203, 0xf7ff, 0xffdc, 0xb970, 0xe9dd, 0x1004, 0x4281, 0xd20a, 0xf06f, 0x0103, 0x9a02,
+        0xeb01, 0x0080, 0x9900, 0x5812, 0x5808, 0xeb00, 0x40f2, 0xe000, 0x203d, 0xb006, 0xbdd0, 0x6803, 0x6880, 0xeb00,
+        0x0182, 0xeb03, 0x0082, 0xbd80,
+    ];
+    let symbols = format!(
+        "00001000 00000018 t _RNvXs0_NtNtNtCsa1AXmk2theO_{next_back}\n\
+         00001018 0000001c T _RNvXs_NvNtNtNtNtCsa1AXmk2theO_{skip}\n\
+         00001034 00000052 T dynamic_back\n\
+         00001086 0000000e t OUTLINED_FUNCTION_0\n"
+    );
+    // subs r2, r1, #1 in `next_back`; subs r4, #1 in the loop.
+    called("cortex-m4", &code, &symbols, [(6, 0x1e8a), (21, 0x3c02)]);
+    let code = [
+        0xb580, 0xaf00, 0x6902, 0x6941, 0x428a, 0xd207, 0x1e49, 0x6141, 0x6882, 0x008b, 0x18d1, 0x6800, 0x18c0, 0xbd80,
+        0x2000, 0xbd80, 0xb5f8, 0xaf04, 0x2400, 0x2900, 0xd00a, 0x460d, 0x4606, 0x4630, 0xf7ff, 0xffe6, 0x2800, 0xd002,
+        0x1e6d, 0xd1f8, 0xe000, 0x462c, 0x4620, 0xbdf8, 0xb5d0, 0xaf02, 0xb086, 0x2400, 0x9404, 0x4299, 0x460c, 0xd300,
+        0x461c, 0x9405, 0x9202, 0x009b, 0x18d2, 0x9203, 0x9000, 0x0089, 0x1840, 0x9001, 0x4668, 0x68b9, 0xf7ff, 0xffd8,
+        0x4601, 0x203d, 0x2900, 0xd10c, 0x9905, 0x9a04, 0x428a, 0xd208, 0x0088, 0x1f00, 0x9900, 0x5809, 0x9a02, 0x5810,
+        0x2213, 0x41d0, 0x1840, 0xb006, 0xbdd0,
+    ];
+    let symbols = format!(
+        "00001000 00000020 t _RNvXs0_NtNtNtCs9ihrP2E2QP1_{next_back}\n\
+         00001020 00000024 T _RNvXs_NvNtNtNtNtCs9ihrP2E2QP1_{skip}\n\
+         00001044 00000052 T dynamic_back\n"
+    );
+    // subs r1, r1, #1 in `next_back`; subs r5, r5, #1 in the loop.
+    called("cortex-m0", &code, &symbols, [(6, 0x1e89), (28, 0x1ead)]);
 }
 
 #[test]
