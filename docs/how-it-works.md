@@ -1772,6 +1772,16 @@ results are combined as the readings of a preprocessor condition are:
   the same the other way round. A difference one reading finds and the other
   does not is never a `MISMATCH`.
 
+A routine the image has and the sources do not (`strlen`, `memcpy`, verified
+against the library's text because a result rests on it) is read the same way.
+It is read as the program is: in a program the image or the command line says
+is hosted, as the library's function, for the arguments that one is defined
+for; in one they say is freestanding, as a function like another, for every
+argument. Where nothing says, it is marked and verified both ways like a
+function of the program, and it is proved only if proved under both. The mark
+itself is never part of a result: no row of the report, a routine's or a
+function's, lists the hosted reading among what it assumes.
+
 The cost is one more verification of the marked functions (on the reduced
 programs of `tests/corpus/hww`, built without recorded options, 12% to 47%
 more work, by compiler and level; nothing where the options are recorded or

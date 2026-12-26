@@ -16450,14 +16450,9 @@ const FREESTANDING_READ: &str =
 /// `strcpy` and `strchr` on, then off (`CExec::string_builtin_on`).
 fn hosted_reading(env: &CEnv, image: &Image, opts: &Options, preset: &Preset, outs: &mut [FuncOutcome]) {
     let prog = env.prog;
-    let ok = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
     let mut due: Vec<usize> = Vec::new();
     for (i, o) in outs.iter_mut().enumerate() {
-        let n = o.report.assumes.len();
-        o.report.assumes.retain(|a| a != HOSTED_GUESS);
-        // (A result that is neither a proof nor a difference stays what it is: the other
-        // reading could not make it either.)
-        if o.report.assumes.len() != n && (ok(&o.report.status) || matches!(o.report.status, Status::Mismatch(_))) {
+        if hosted_guess_taken(o) {
             due.push(i);
         }
     }
@@ -16481,88 +16476,110 @@ fn hosted_reading(env: &CEnv, image: &Image, opts: &Options, preset: &Preset, ou
         ..opts.clone()
     };
     let alt = verify_with(&other, image, &other_opts, preset);
-    let (first, what) = (HOSTED_READ, FREESTANDING_READ);
     for i in due {
         let o = &mut outs[i];
         let a = (alt.funcs.iter()).find(|f| f.name == o.report.name && f.addr == o.report.addr);
-        let status = match a.map(|a| &a.status) {
-            None if ok(&o.report.status) => Some(Status::Inconclusive(format!(
-                "not_sure: proved where {first}, but not verified where {what}"
+        weaker_hosted_reading(o, a);
+    }
+}
+
+/// Takes `HOSTED_GUESS` out of what the result `o` names, and says whether the result is due
+/// its other reading (`hosted_reading`): it was read by whether the program is hosted, and
+/// is a proof or a difference.  (A result that is neither stays what it is: the other
+/// reading could not make it either.)
+fn hosted_guess_taken(o: &mut FuncOutcome) -> bool {
+    let n = o.report.assumes.len();
+    o.report.assumes.retain(|a| a != HOSTED_GUESS);
+    o.report.assumes.len() != n
+        && matches!(
+            o.report.status,
+            Status::Proved | Status::Bounded(_) | Status::Mismatch(_)
+        )
+}
+
+/// The result `o` of a function read as a hosted program's, made the weaker of that and
+/// `a`, its result read as a freestanding program's (`None`: not verified so): see
+/// `hosted_reading`.
+fn weaker_hosted_reading(o: &mut FuncOutcome, a: Option<&FuncReport>) {
+    let ok = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
+    let (first, what) = (HOSTED_READ, FREESTANDING_READ);
+    let status = match a.map(|a| &a.status) {
+        None if ok(&o.report.status) => Some(Status::Inconclusive(format!(
+            "not_sure: proved where {first}, but not verified where {what}"
+        ))),
+        None => Some(Status::Inconclusive(format!(
+            "not_sure: where {first}: MISMATCH: {}; not verified where {what}",
+            o.report.status.detail()
+        ))),
+        Some(t) => match (&o.report.status, t) {
+            (Status::Proved, Status::Proved) => None,
+            (Status::Bounded(_), s) if ok(s) => None,
+            (Status::Mismatch(_), Status::Mismatch(_)) => None,
+            (s, Status::Unsupported(why)) if ok(s) => Some(Status::Unsupported(format!(
+                "not_sure: where {what}: {why} (proved where {first})"
             ))),
-            None => Some(Status::Inconclusive(format!(
-                "not_sure: where {first}: MISMATCH: {}; not verified where {what}",
-                o.report.status.detail()
+            (s, t) if ok(s) => Some(Status::Inconclusive(format!(
+                "not_sure: proved where {first}, but where {what}: {}: {}",
+                t.label(),
+                t.detail()
             ))),
-            Some(t) => match (&o.report.status, t) {
-                (Status::Proved, Status::Proved) => None,
-                (Status::Bounded(_), s) if ok(s) => None,
-                (Status::Mismatch(_), Status::Mismatch(_)) => None,
-                (s, Status::Unsupported(why)) if ok(s) => Some(Status::Unsupported(format!(
-                    "not_sure: where {what}: {why} (proved where {first})"
-                ))),
-                (s, t) if ok(s) => Some(Status::Inconclusive(format!(
-                    "not_sure: proved where {first}, but where {what}: {}: {}",
-                    t.label(),
-                    t.detail()
-                ))),
-                (Status::Mismatch(why), t) if ok(t) => Some(Status::Inconclusive(format!(
-                    "not_sure: where {first}: MISMATCH: {why}; but proved where {what}"
-                ))),
-                (Status::Mismatch(why), t) => Some(Status::Inconclusive(format!(
-                    "not_sure: where {first}: MISMATCH: {why}; but where {what}: {}: {}",
-                    t.label(),
-                    t.detail()
-                ))),
-                _ => None,
-            },
-        };
-        if let Some(a) = a {
-            o.report.widen_non_snan = safe_widening_calls(&o.report) && safe_widening_calls(a);
-            for m in &a.modulo {
-                if !o.report.modulo.iter().any(|x| x.0 == m.0) {
-                    o.report.modulo.push(m.clone());
-                }
-            }
-            merge_call_align(&mut o.report.call_align, &a.call_align);
-            for x in &a.assumes {
-                if !o.report.assumes.contains(x) {
-                    o.report.assumes.push(x.clone());
-                }
-            }
-            o.report.millis += a.millis;
-            o.report.sat_calls += a.sat_calls;
-            o.report.conflicts += a.conflicts;
-            o.report.work += a.work;
-        }
-        // (Constant time: what the first reading's check found must hold under this one, as
-        // in `readings`.)
-        let ct_kept = match (&o.report.constant_time, a) {
-            (Some(c), _) if !matches!(c.claim, "proved" | "bounded") => true,
-            (None, _) => true,
-            (Some(c), Some(a)) => {
-                c.checked_for.is_empty() && a.constant_time.as_ref().is_some_and(|x| ct_same_summary(c, x))
-            }
-            (Some(_), None) => false,
-        };
-        let status = match status {
-            None if !ct_kept && ok(&o.report.status) => Some(Status::Inconclusive(format!(
-                "not_sure: proved where {first}, but constant time is not established where {what}"
+            (Status::Mismatch(why), t) if ok(t) => Some(Status::Inconclusive(format!(
+                "not_sure: where {first}: MISMATCH: {why}; but proved where {what}"
             ))),
-            s => s,
-        };
-        if !ct_kept && let Some(c) = &mut o.report.constant_time {
-            c.claim = "inconclusive";
-            c.note = "constant time not established under every reading of the build or source".into();
-        }
-        if let Some(s) = status {
-            if !ok(&s) {
-                // (Nothing of it is proved.)
-                o.cov.clear();
-                o.bytes.clear();
+            (Status::Mismatch(why), t) => Some(Status::Inconclusive(format!(
+                "not_sure: where {first}: MISMATCH: {why}; but where {what}: {}: {}",
+                t.label(),
+                t.detail()
+            ))),
+            _ => None,
+        },
+    };
+    if let Some(a) = a {
+        o.report.widen_non_snan = safe_widening_calls(&o.report) && safe_widening_calls(a);
+        for m in &a.modulo {
+            if !o.report.modulo.iter().any(|x| x.0 == m.0) {
+                o.report.modulo.push(m.clone());
             }
-            o.report.status = s;
-            ct_hooks::ct_unsettled(&mut o.report);
         }
+        merge_call_align(&mut o.report.call_align, &a.call_align);
+        for x in &a.assumes {
+            if !o.report.assumes.contains(x) {
+                o.report.assumes.push(x.clone());
+            }
+        }
+        o.report.millis += a.millis;
+        o.report.sat_calls += a.sat_calls;
+        o.report.conflicts += a.conflicts;
+        o.report.work += a.work;
+    }
+    // (Constant time: what the first reading's check found must hold under this one, as
+    // in `readings`.)
+    let ct_kept = match (&o.report.constant_time, a) {
+        (Some(c), _) if !matches!(c.claim, "proved" | "bounded") => true,
+        (None, _) => true,
+        (Some(c), Some(a)) => {
+            c.checked_for.is_empty() && a.constant_time.as_ref().is_some_and(|x| ct_same_summary(c, x))
+        }
+        (Some(_), None) => false,
+    };
+    let status = match status {
+        None if !ct_kept && ok(&o.report.status) => Some(Status::Inconclusive(format!(
+            "not_sure: proved where {first}, but constant time is not established where {what}"
+        ))),
+        s => s,
+    };
+    if !ct_kept && let Some(c) = &mut o.report.constant_time {
+        c.claim = "inconclusive";
+        c.note = "constant time not established under every reading of the build or source".into();
+    }
+    if let Some(s) = status {
+        if !ok(&s) {
+            // (Nothing of it is proved.)
+            o.cov.clear();
+            o.bytes.clear();
+        }
+        o.report.status = s;
+        ct_hooks::ct_unsettled(&mut o.report);
     }
 }
 
@@ -18254,7 +18271,7 @@ fn priority_library_jobs(
 /// The verdict for the library symbol `known` (see `library_jobs`).
 fn library_routine(
     image: &Image,
-    aliasing: crate::c::exec::Aliasing,
+    (aliasing, hosted): (crate::c::exec::Aliasing, Option<bool>),
     opts: &Options,
     copts: &crate::c::Options,
     known: &crate::image::Symbol,
@@ -18360,6 +18377,15 @@ fn library_routine(
         // is part of it (see `Protector`), whatever the program's units were built with.  A
         // routine whose code checks the guard where its fill reached it differs from it there.
         lib.unit_ssp.iter_mut().for_each(|s| *s = Some(0));
+        // Nor is the text a unit of a build of its own: it is read as the program is,
+        // hosted or freestanding (`hosted`: what says which, `exec::hosted_said`, of the
+        // program whose image the routine is in).  In a hosted program the routine is the
+        // library's function for the arguments that one is defined for
+        // (`CExec::library_arguments`), which are all its callers have; in a freestanding
+        // one, a function like another, compared for every argument.  Where nothing says,
+        // it is verified both ways (`check`, below).
+        lib.hosted = hosted;
+        lib.unit_output_off.iter_mut().for_each(|o| *o = Some(0));
         let fid = lib.funcs.iter().position(|f| *f.name == *name && f.body.is_some())?;
         Some((lib, fid))
     };
@@ -18426,12 +18452,28 @@ fn library_routine(
         ..opts.clone()
     };
     let check = |lib: &Program, fid: usize| {
-        let mut lenv = CEnv::new(lib, image);
-        lenv.aliasing = aliasing;
-        lenv.follow_code = true;
-        lenv.set_func(fid as u32, Some(known.addr & !1));
-        lenv.callers = crate::c::callers::callers_except(lib, &vec![true; lib.funcs.len()]);
-        verify_function(lib, image, &lenv, fid as u32, &o)
+        let read = |lib: &Program| {
+            let mut lenv = CEnv::new(lib, image);
+            lenv.aliasing = aliasing;
+            lenv.follow_code = true;
+            lenv.set_func(fid as u32, Some(known.addr & !1));
+            lenv.callers = crate::c::callers::callers_except(lib, &vec![true; lib.funcs.len()]);
+            verify_function(lib, image, &lenv, fid as u32, &o)
+        };
+        let mut r = read(lib);
+        // Read by whether the program is hosted, where nothing says whether it is (issue
+        // #248: the mark of it was reported as an assumption of the routine's result, and
+        // the routine was verified as a hosted program's only, under `-ffreestanding`
+        // too): the routine is verified as a freestanding program's as well, and its
+        // result is the weaker of the two, as for a function of the program
+        // (`hosted_reading`).
+        if hosted_guess_taken(&mut r) {
+            let mut other = lib.clone();
+            other.hosted = Some(false);
+            let alt = read(&other);
+            weaker_hosted_reading(&mut r, Some(&alt.report));
+        }
+        r
     };
     let mut r = check(&lib, fid);
     // (What a mark on the routine itself asks for, beyond what its callers give it.)
@@ -21174,13 +21216,15 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         ..opts.clone()
     };
     let copts = crate::c::Options::for_image(image);
+    // (Whether the program is hosted, if anything says: its routines are read as it is.)
+    let said = (library_aliasing, crate::c::exec::hosted_said(prog, image));
     let kept = std::sync::OnceLock::new();
     let runtime = |job: LibraryJob| {
         let sym = &image.symbols[job.symbol as usize];
         let store = kept.get_or_init(|| qualified_store(image, opts));
         let opts = if job.timing { opts } else { &plain };
         let (mut outcome, clocked) =
-            crate::timing::clocked(|| library_routine(image, library_aliasing, opts, &copts, sym, store.as_ref()));
+            crate::timing::clocked(|| library_routine(image, said, opts, &copts, sym, store.as_ref()));
         if clocked && let Some(o) = &mut outcome {
             time_limited(&mut o.report, false);
         }
@@ -21667,6 +21711,12 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         .into_iter()
         .filter_map(|j| early.remove(&j).expect("every routine was checked"))
     {
+        // (No routine's result is left with the mark of a reading that was guessed:
+        // `library_routine` verifies it both ways.  Were one, it would be no proof.)
+        let mut o = o;
+        if hosted_guess_taken(&mut o) {
+            weaker_hosted_reading(&mut o, None);
+        }
         selection.matched(&o.report.name);
         bytes.extend(o.bytes);
         report.funcs.push(o.report);

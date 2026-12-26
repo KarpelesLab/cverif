@@ -371,6 +371,91 @@ fn no_mismatch(r: &Report, name: &str, ctx: &str) {
     );
 }
 
+/// Issue #248: a routine the image has and the sources do not (`strlen`, verified against
+/// the library's text as part of the caller's result) is read as the program is, hosted or
+/// freestanding, and where nothing says which, both ways.  No row of the report names a
+/// reading of the build that was guessed: the mark of one is the verifier's own, and was
+/// reported as what the routine's result assumed, whatever the command line said.  A
+/// routine that is not `strlen` (it stops at a space) is not proved to be under any of the
+/// three, nor is its caller.
+#[test]
+fn a_routine_of_the_image_is_read_as_the_program_is() {
+    const CALLER: &str = "size_t width(const char *s) { return strlen(s) + 1; }\n";
+    const RIGHT: &str = "size_t strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }\n";
+    const WRONG: &str = "size_t strlen(const char *s) { size_t n = 0; while (s[n] && s[n] != ' ') n++; return n; }\n";
+    let dir = Dir::of("routine_of_the_image");
+    let caller = dir.write("caller.c", &format!("{PROTOTYPES}{CALLER}"));
+    let right = dir.write("length.c", &format!("{PROTOTYPES}{RIGHT}"));
+    let wrong = dir.write("length_wrong.c", &format!("{PROTOTYPES}{WRONG}"));
+    // (Every row, the routine's too.)
+    let rows = |obj: &Path, said: Option<bool>| -> Report {
+        let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
+        let srcs = vec![caller.clone()];
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(move || verify(&parse(&srcs, &image, said), &image, &options()))
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let (mut ran, mut routines) = (0, 0);
+    for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+        for (ok, def) in [(true, &right), (false, &wrong)] {
+            let which = if ok { "right" } else { "wrong" };
+            let Some((obj, _)) = link(b, &format!("routine-{which}"), &[&caller, def]) else {
+                continue;
+            };
+            // (And the object without what it records of its build.)
+            let objs: Vec<PathBuf> = [Some(obj.clone()), without_records(&obj)]
+                .into_iter()
+                .flatten()
+                .collect();
+            for (obj, said) in objs
+                .iter()
+                .flat_map(|o| [Some(true), Some(false), None].map(|s| (o, s)))
+            {
+                let ctx = format!("{} with the {which} strlen, {}, told {said:?}", b.tag(), obj.display());
+                let r = rows(obj, said);
+                ran += 1;
+                for f in &r.funcs {
+                    assert!(
+                        !f.assumes.iter().any(|a| a.contains("which nothing says")),
+                        "{ctx}: {} names a guess: {:?}\n{}",
+                        f.name,
+                        f.assumes,
+                        describe(&r)
+                    );
+                }
+                let routine = r.funcs.iter().find(|f| f.name == "strlen" && f.library.is_some());
+                routines += usize::from(routine.is_some());
+                if ok {
+                    if let Some(f) = routine {
+                        assert!(f.status == Status::Proved, "{ctx}: the routine\n{}", describe(&r));
+                    }
+                    no_mismatch(&r, "width", &ctx);
+                } else {
+                    if let Some(f) = routine {
+                        assert!(
+                            !matches!(f.status, Status::Proved | Status::Bounded(_)),
+                            "{ctx}: the routine is taken for strlen\n{}",
+                            describe(&r)
+                        );
+                    }
+                    assert!(
+                        !func(&r, "width").unconditional,
+                        "{ctx}: width is proved outright\n{}",
+                        describe(&r)
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        ran == 0 || routines > 0,
+        "no routine was verified against the library's text"
+    );
+}
+
 /// Issue #242: the built-in the compiler expands is proved with the program's own `memcpy`
 /// among the sources as without it, hosted and freestanding.  That `memcpy` is a forward byte
 /// loop, which on ranges that overlap (the destination one byte after the source) stores
