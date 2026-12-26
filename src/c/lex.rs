@@ -2206,7 +2206,7 @@ impl Preprocessor {
                 if m.variadic
                     && bt.is_punct(",")
                     && mbody.get(i + 1).is_some_and(|n| n.is_punct("##"))
-                    && mbody.get(i + 2).and_then(&param_index) == Some(m.params.len())
+                    && mbody.get(i + 2).and_then(param_index) == Some(m.params.len())
                 {
                     if !args[m.params.len()].is_empty() {
                         body.push(bt.clone());
@@ -2216,7 +2216,7 @@ impl Preprocessor {
                     continue;
                 }
                 if bt.is_punct("#")
-                    && let Some(pi) = mbody.get(i + 1).and_then(&param_index)
+                    && let Some(pi) = mbody.get(i + 1).and_then(param_index)
                 {
                     let mut s = String::new();
                     for (k, a) in args[pi].iter().enumerate() {

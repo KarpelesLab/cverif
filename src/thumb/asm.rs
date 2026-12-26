@@ -2098,7 +2098,7 @@ fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
             };
             // `name = value`, `.equ name, value`, `.set name, value`
             if let Some((name, v)) = assignment(s) {
-                let v = p.imm(v).map_err(&fail)?;
+                let v = p.imm(v).map_err(fail)?;
                 if p.forward.get(name).is_some_and(|&f| f != v) {
                     return Err(fail(format!("`{name}` is used before this value is known")));
                 }
@@ -2118,7 +2118,7 @@ fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
                     push(Item::Section);
                     continue;
                 };
-                let n = p.imm(n).map_err(&fail)?;
+                let n = p.imm(n).map_err(fail)?;
                 if n > 4096 {
                     return Err(fail("too large".into()));
                 }
@@ -2140,7 +2140,7 @@ fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
                         for x in operands(rest) {
                             // (`.` is the place of each datum: `.word ., .` are two addresses.)
                             let here = p.fresh_here();
-                            let v = p.data_value(x).map_err(&fail)?;
+                            let v = p.data_value(x).map_err(fail)?;
                             if p.here_used.get() {
                                 push(Item::Label(here));
                             }
@@ -2152,9 +2152,9 @@ fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
                         let n = a
                             .first()
                             .ok_or_else(|| fail("size expected".into()))
-                            .and_then(|x| p.imm(x).map_err(&fail))?;
+                            .and_then(|x| p.imm(x).map_err(fail))?;
                         let fill = match a.get(1) {
-                            Some(x) => p.imm(x).map_err(&fail)?,
+                            Some(x) => p.imm(x).map_err(fail)?,
                             None => 0,
                         };
                         if n > 4096 {
@@ -2191,10 +2191,10 @@ fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
                     "align" | "p2align" | "balign" => {
                         let a = operands(rest);
                         let n = match a.first() {
-                            Some(x) => p.imm(x).map_err(&fail)?,
+                            Some(x) => p.imm(x).map_err(fail)?,
                             None => 2,
                         };
-                        if a.len() > 1 && p.imm(a[1]).map_err(&fail)? != 0 {
+                        if a.len() > 1 && p.imm(a[1]).map_err(fail)? != 0 {
                             return Err(fail("fill value".into()));
                         }
                         let bytes = if d == "balign" {
@@ -2255,7 +2255,7 @@ fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
             let item = p
                 .insn(&lower, rest)
                 .or_else(|e| p.insn(&lower, &rest.to_ascii_lowercase()).map_err(|_| e))
-                .map_err(&fail)?;
+                .map_err(fail)?;
             if p.here_used.get() {
                 push(Item::Label(here));
             }
