@@ -1719,6 +1719,17 @@ requirements.
   of scalars or references. A lookup skips both fields when the pair is
   absent. With callbacks, `nth` visits skipped items and `last` visits
   the entire sequence in iterator order.
+  Rust 1.101 skips items from the back through a helper of its own,
+  `spec_advance_back_by`, as earlier releases do from the front with
+  `spec_advance_by`. cverif follows the instructions of both. At
+  `opt-level=z` the new helper calls `next_back` once per skipped item.
+  For `a.iter().zip(b).nth_back(n)` over two slices, nothing bounds that
+  loop and the source's lookup has none to compare it with: the function
+  is explored to the loop bound and reported `BOUNDED`. Rust 1.100
+  counts in registers there, which is proved (see
+  [Loops and recursion](how-it-works.md#loops-and-recursion)). With
+  arrays, or slices whose length the function bounds, the loop has few
+  paths and the lookup is proved with either compiler.
 - A `let` declaration can destructure nested tuples, fixed arrays and
   named or tuple structs, including `_`, `..`, field renames and `mut`.
   For example, `let [first, .., last] = a;` borrows both elements if
@@ -2070,6 +2081,11 @@ requirements.
   variable length or count the verifier can explore up to 16 elements.
   Size-optimized builds can use a separate rotation helper with calls to
   `memcpy` and `memmove`. Supply the linked code for these calls.
+  The helper is `core::slice::rotate::ptr_rotate` up to Rust 1.100. Rust
+  1.101 splits it: `ptr_rotate_dispatch` chooses the algorithm and
+  `ptr_rotate_memmove` moves the shorter side through a buffer, and
+  either can stay out of line. cverif follows the instructions of all
+  three for elements of a scalar type.
 - On arrays and slices of numbers, booleans and characters, `fill_with`
   takes a local closure with no arguments. For example,
   `dst.fill_with(|| { n = n.wrapping_add(1); n })` writes successive

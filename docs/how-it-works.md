@@ -1897,8 +1897,9 @@ arguments are modelled; reading further is `BOUNDED`.
 ## Loops and recursion
 
 For two register-only Thumb countdowns, cverif can compute the last
-iteration directly. Rust can emit these loops for `zip().nth_back(n)`
-when optimizing for size. The loop compares a counter `r` to `a`,
+iteration directly. Rust up to 1.100 can emit these loops for
+`zip().nth_back(n)` when optimizing for size. The loop compares a
+counter `r` to `a`,
 exits on equality, decrements `r`, then loops if `r != b`. After
 observing a complete iteration, cverif compares the unsigned 32-bit
 distances `r - a` and `r - (b + 1)`, allowing wraparound. The smaller
@@ -1909,6 +1910,12 @@ the base plus the new offset is zero. This exit is unreachable when
 the sum is unaligned. In both forms cverif executes the last iteration
 normally, preserving the order of the tests and the condition flags.
 Constant-time checks still observe each branch.
+Rust 1.101 emits neither form for that lookup. Its loop is in
+`spec_advance_back_by`, a routine of core that calls `next_back` once
+per skipped pair and keeps the remaining length of the zip in memory.
+cverif follows both routines as it follows any code, up to the loop
+bound: a lookup that skips an unbounded number of pairs is `BOUNDED`
+with such a build, and never a difference.
 
 A loop whose trip count depends on the input is proved by
 induction when the binary loops the way the source does: cverif pairs a
