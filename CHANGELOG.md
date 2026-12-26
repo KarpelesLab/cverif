@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.9](https://github.com/KarpelesLab/cverif/compare/v0.2.8...v0.2.9) - 2026-12-26
+
+### Added
+
+- *(verify)* a call passes a file-scope register variable on to the function that reads it ([#249](https://github.com/KarpelesLab/cverif/pull/249))
+
+### Fixed
+
+- *(c)* a call that passes fewer arguments than the function is defined with is not verified ([#251](https://github.com/KarpelesLab/cverif/pull/251))
+- *(report)* a function nothing reached is listed whatever else has its name ([#252](https://github.com/KarpelesLab/cverif/pull/252))
+- *(report)* the reading of the source names where it is from, not the image's records for every one ([#250](https://github.com/KarpelesLab/cverif/pull/250))
+- *(verify)* a routine of the image is read as the program is, and names no guess of the build ([#248](https://github.com/KarpelesLab/cverif/pull/248))
+- *(verify)* a pointer word whose function is not settled is not credited by the order of the sources ([#247](https://github.com/KarpelesLab/cverif/pull/247))
+- *(asm)* say what an inline instruction does that is not modelled, not that one target lacks its encoding ([#246](https://github.com/KarpelesLab/cverif/pull/246))
+- *(verify)* a wait for another thread's divider proof ends when its time has come, not before
+- *(verify)* read a hosted program's call of its own strcmp or strchr as a call of that function first ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+
 ## [0.2.8](https://github.com/KarpelesLab/cverif/compare/v0.2.7...v0.2.8) - 2026-12-26
 
 ### Documentation
