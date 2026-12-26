@@ -1657,19 +1657,41 @@ known of the code the call is in:
 - the options of the unit the call is written in (and of those it is inlined
   into) are known, from the unit's own records (GCC with `-g`), from
   `--options`, or because cverif was told `-fhosted`, and they leave the
-  built-in on. A result that reads a call of one of the four as the library's
-  rests on the program's definition being the library's function, settled
-  against the [reference routine](#the-reference-routines-of-memcmp-strcmp-strcpy-and-strchr):
-  proved to be, the caller is `PROVED` whether the compiler computed the call
-  itself or left it to the function; not proved to be (a `strcmp` on `signed
-  char`, a `memcmp` over `n - 1` bytes, a definition whose code is not in the
-  file), the caller is `INCONCLUSIVE` (`rests on the library's meaning for a
-  function the program defines`). A call that is followed into the
-  definition instead is what the definition's body says, as with a function
-  of any other name, and rests on nothing more: where the binary does what
-  that body does (it calls the function, or the compiler expanded a
-  comparison of one byte that the body computes alike), the caller is
-  `PROVED` whatever the definition is;
+  built-in on. The call is then two things at once, and which of them the
+  compiler made of it is not known from the source, so the function is
+  verified under each reading:
+
+  - *a call of the function the program defines*, which is the code the
+    binary reaches wherever the compiler left the call, and the code it may
+    have inline. The source's call is compared with the binary's call of
+    that function (the same call, with the same arguments), or followed
+    into the definition's body where the binary makes no such call, as with
+    a function of any other name, and nothing is taken of what the library's
+    function of the name does, on either side. This reading comes first, and
+    what it proves is `PROVED`, resting on the definition's own verdict (its
+    code against its own source) like on any other callee, whatever the
+    definition is. MicroPython's `strchr` is such a definition: it compares
+    the byte it stopped at with the `int` it was given, so it is not the
+    library's `strchr` for an argument outside the range of `char`, and its
+    callers, whose code calls it, are proved all the same. So is a function
+    that picks a message with a chain of `strcmp(msg, "text") == 0` the
+    compiler folded: followed, each comparison is the constant the body
+    computes on those bytes;
+  - *a call of the library's function*, where the first reading proves
+    nothing: the compiler computed `strcmp("a", "c")` to -1 where the
+    program's function returns -2, expanded the call, or made a call the
+    source does not make. A result got so rests on the program's definition
+    being the library's function, settled against the [reference
+    routine](#the-reference-routines-of-memcmp-strcmp-strcpy-and-strchr):
+    proved to be, the caller is `PROVED`; not proved to be (a `strcmp` on
+    `signed char`, a `memcmp` over `n - 1` bytes, a definition whose code is
+    not in the file), the caller is `INCONCLUSIVE` (`rests on the library's
+    meaning for a function the program defines`).
+
+  A call written `__builtin_NAME` is never a call of the program's function,
+  and a call of the program's `memcpy`, `memmove`, `memset` or `strlen`
+  compared as a call is the library's function in both readings: a result
+  that rests on one of those definitions rests on it as before;
 - in a unit built `-ffreestanding`, `-fno-builtin` or `-fno-builtin-strcmp`
   (any of the four turns off all four), the call is a call of the program's
   function, which is what its body returns: code that returns the -1 of the

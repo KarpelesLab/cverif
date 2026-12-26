@@ -12,6 +12,52 @@ mod alloc;
 pub mod asm;
 mod rust_slice;
 
+/// The functions of `CEnv::library` that a reading of the program compares as functions of
+/// the program's own (`CEnv::plain_own`), and whether anything was read by them: where
+/// nothing was, the reading is the one without them, and what it found is what the other
+/// finds.
+#[derive(Clone, Default)]
+pub(crate) struct PlainOwn {
+    funcs: Vec<bool>,
+    /// (Shared by the copies of the environment made while a function is verified.)
+    read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PlainOwn {
+    pub(crate) fn of(funcs: Vec<bool>) -> Self {
+        PlainOwn {
+            funcs,
+            read: Default::default(),
+        }
+    }
+
+    /// Is `f` one of them?  Asked by whatever reads a call of `f` one way or the other, so
+    /// that an answer of yes is a place where the two readings part.
+    pub(crate) fn has(&self, f: usize) -> bool {
+        let has = self.funcs.get(f).copied().unwrap_or(false);
+        if has {
+            self.read.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        has
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        self.funcs.contains(&true)
+    }
+
+    /// Did the two readings part anywhere (`has`)?
+    pub(crate) fn was_read(&self) -> bool {
+        self.read.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// (For a program with functions added: see `verify::grow_env`.)
+    pub(crate) fn grow(&mut self, old: usize, new: usize) {
+        if self.funcs.len() == old {
+            self.funcs.resize(new, false);
+        }
+    }
+}
+
 /// Placement of the program's objects in the binary's address space.
 #[derive(Clone)]
 pub struct CEnv<'a> {
@@ -129,6 +175,12 @@ pub struct CEnv<'a> {
     pub veneers: HashMap<u32, u32>,
     pub library_proved: Vec<bool>,
     pub library_differs: Vec<(u32, String)>,
+    /// Those of `library` that this reading of the program compares as functions of the
+    /// program's own all the same (see `verify::as_the_programs_own`): a call of one is a
+    /// call of that function, with the same arguments, or is followed into its body, and
+    /// nothing is taken of what the library's function of the name does.  None, but in
+    /// that reading.
+    pub(crate) plain_own: PlainOwn,
     /// A hosted program: the compiler may rely on what the C library promises.
     pub hosted: bool,
     /// Whether the program is hosted is known: the image records the options of its units,
@@ -334,6 +386,12 @@ impl CEnv<'_> {
             }
     }
 
+    /// Is the program's function `f` compared as the library's function of its name
+    /// (`library`) in this reading of the program (`plain_own`)?
+    pub(crate) fn as_library(&self, f: usize) -> bool {
+        self.library.get(f).copied().unwrap_or(false) && !self.plain_own.has(f)
+    }
+
     /// Everything the environment holds besides the program, written to `out` in an order
     /// that does not depend on how its hash maps lay out their entries: two environments over
     /// the same program that write the same text place everything alike (discovery keys the
@@ -386,6 +444,7 @@ impl CEnv<'_> {
             veneers,
             library_proved,
             library_differs,
+            plain_own,
             hosted,
             hosted_known,
             hosted_funcs,
@@ -460,7 +519,13 @@ impl CEnv<'_> {
             "{:?};{ranges:?};{:?};{aliasing:?};{null_funcs:?};{null_globals:?};{link:?}",
             sorted(holders),
             sorted(ghost_funcs)
-        )
+        )?;
+        // (Written only where the reading has some, so that the text of every other
+        // environment is what it was.)
+        if plain_own.any() {
+            write!(out, ";{:?}", plain_own.funcs)?;
+        }
+        Ok(())
     }
 }
 
@@ -3192,6 +3257,7 @@ impl<'a> CEnv<'a> {
             veneers: HashMap::new(),
             library_proved: Vec::new(),
             library_differs: Vec::new(),
+            plain_own: PlainOwn::default(),
             hosted,
             hosted_known: hosted_said.is_some(),
             hosted_funcs,
@@ -7211,8 +7277,12 @@ impl<'a> CExec<'a> {
     /// callers take for the library's (`CEnv::is_library`, in code whose options leave the
     /// built-in on, `string_builtin_on`)?  Read by whether the program is hosted, which the
     /// path says where nothing does (`Ctx::hosted_guessed`).
-    fn own_library(&self, ctx: &mut Ctx, f: &crate::c::ast::Func) -> bool {
-        if !self.env.is_library(f) {
+    ///
+    /// Not one that this reading of the program compares as a function of the program's own
+    /// (`CEnv::plain_own`): its call is a call of that function, as in a unit that does not
+    /// take it for the built-in.
+    fn own_library(&self, ctx: &mut Ctx, fid: u32, f: &crate::c::ast::Func) -> bool {
+        if !self.env.is_library(f) || self.env.plain_own.has(fid as usize) {
             return false;
         }
         ctx.hosted_guessed |= !self.env.hosted_known;
@@ -12059,7 +12129,7 @@ impl<'a> CExec<'a> {
         let opaque = opaque;
         // Compared as a call, one of the program's own `memcpy`, `memmove` or `memset` is
         // the library function of that name; followed, it is what its body says.
-        let library = opaque && self.own_library(ctx, f);
+        let library = opaque && self.own_library(ctx, fid, f);
         // (Followed, or in a unit that does not take it for the built-in, a `strcmp` of the
         // program's own is what its body says, and a result got so rests on that body and
         // on nothing the name promises: the binary computes the same or calls the function,

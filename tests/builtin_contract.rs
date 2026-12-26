@@ -795,6 +795,52 @@ fn rests_on_the_definition(r: &Report, name: &str, ctx: &str) {
     );
 }
 
+/// `name` rests on nothing of what the library's function of a name is, for a function the
+/// program defines under that name.
+fn rests_on_nothing_of_the_library(r: &Report, name: &str, ctx: &str) {
+    let f = func(r, name);
+    assert!(
+        !f.assumes.iter().any(|a| a.contains("a function the program defines")),
+        "{ctx}: {name} rests on {:?}\n{}",
+        f.assumes,
+        describe(r)
+    );
+}
+
+/// `name` is proved by a call of the program's function `callee` compared as a call: what
+/// it rests on is that function's own code against its own source, which it names.
+fn rests_on_the_call(r: &Report, name: &str, callee: &str, ctx: &str) {
+    let f = func(r, name);
+    assert!(
+        f.modulo.iter().any(|m| m.0 == callee),
+        "{ctx}: {name} does not name {callee} among {:?}\n{}",
+        f.modulo,
+        describe(r)
+    );
+}
+
+/// Does the code of the function `func` of the object `obj` call `name` (a relocation
+/// against the symbol among the function's instructions)?
+fn calls_in(obj: &Path, func: &str, name: &str) -> bool {
+    let out = Command::new("arm-none-eabi-objdump")
+        .args(["-d", "-r"])
+        .arg(obj)
+        .output()
+        .expect("arm-none-eabi-objdump");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let label = format!("<{func}>:");
+    let mut inside = false;
+    for l in text.lines() {
+        if l.ends_with(">:") {
+            inside = l.ends_with(&label);
+        } else if inside && l.contains("R_ARM_THM_") && l.split_whitespace().last() == Some(name) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The same for the functions compared with a reference routine alone, with GCC and clang:
 /// a `my_cmp` reached as `memcmp`, a `my_len` reached as `strlen`.  Their own names propose
 /// nothing; each is the library's function of the name the built-in's call reaches it by
@@ -1435,12 +1481,17 @@ fn a_call_by_the_functions_own_name_is_followed_beside_a_weak_alias() {
 /// is.  With definitions that are the library's functions (one returns the difference of the
 /// bytes, the other -1 and 1) the callers are proved, where the program's functions read as
 /// what their bodies return gave a difference; with a `strcmp` on signed bytes and a `memcmp`
-/// over `n - 1` bytes they are not, and say what they rest on, wherever the call was read as
-/// the library's: the compiler computed it, or the binary's call was given the library's
-/// meaning.  (Where the compiler left `memcmp(a, b, 1)` to the function and the source's call
-/// is followed into the same function, the two agree whatever the function does: that caller
-/// is proved, with nothing of the library in it.  It is compared with the function the
-/// binary has: the binary of the other definitions is not proved.)
+/// over `n - 1` bytes they are not, and say what they rest on, wherever the compiler used
+/// the library's meaning: it computed the call (`strcmp(\"a\", \"c\")` made -1,
+/// `memcmp(a, b, 1)` the difference of two bytes).
+///
+/// Where the compiler left the call to the function (`strcmp(a, b) == 0`), the binary makes
+/// the call the source writes, and the two agree whatever the function does: that caller is
+/// proved, with nothing of the library in it, resting on the function's own verdict like on
+/// any callee's.  It is compared with the function the binary has (the binary of the other
+/// definitions is not proved outright), and with the call the source makes: code that
+/// passes the two strings the other way round is another call, which nothing proves where
+/// the definition is not the library's function.
 ///
 /// In a freestanding program the call is a call of the program's function, whatever that
 /// does: built so, the callers are proved with the wrong definitions as with the right ones,
@@ -1464,6 +1515,14 @@ int same(const char *a, const char *b) { return strcmp(a, b) == 0; }
         "ordinary_wrong.c",
         &format!("{PROTOTYPES}{}\n{}\n", STRCMP.wrong[0].1, MEMCMP.wrong[0].1),
     );
+    // (The same unit with one argument of one call a byte further, under the same name in
+    // a directory of its own.)
+    let moved = USER.replace("strcmp(a, b) == 0", "strcmp(a, b + 1) == 0");
+    assert_ne!(moved, USER);
+    let moved = Dir::of("ordinary_comparison_moved").write("ordinary_user.c", &format!("{PROTOTYPES}{moved}"));
+    // (The builds, those whose compiler left a call to the function, and those where it
+    // used the library's meaning.)
+    let (mut ran, mut left, mut used) = (0, 0, 0);
     for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
         for (ok, def, other) in [(true, &right, &wrong), (false, &wrong, &right)] {
             let which = if ok { "right" } else { "wrong" };
@@ -1473,17 +1532,42 @@ int same(const char *a, const char *b) { return strcmp(a, b) == 0; }
             let ctx = format!("{} with the {which} definitions", b.tag());
             let r = check(&obj, &[&user, def], b.hosted);
             assert!(r.library_differs.is_empty(), "{ctx}: {:?}", r.library_differs);
+            ran += 1;
             // (The compiler left the comparison of one byte to the function.)
             let called = refers_to(&user_obj, "memcmp");
-            for name in ["lit", "one", "same"] {
+            for (name, routine) in [("lit", "strcmp"), ("one", "memcmp"), ("same", "strcmp")] {
                 if ok || !b.hosted {
                     proved(&r, name, &ctx);
-                } else if name == "one" && called && *status(&r, name) == Status::Proved {
-                    // Followed on both sides: the function's own source against its code.
-                    proved(&r, "memcmp", &ctx);
+                } else if calls_in(&user_obj, name, routine) {
+                    // The call the source writes, of the function the program has: its
+                    // own source against its code, and nothing of the library's.
+                    left += 1;
+                    proved(&r, name, &ctx);
+                    rests_on_the_call(&r, name, routine, &ctx);
+                    rests_on_nothing_of_the_library(&r, name, &ctx);
                 } else {
+                    used += 1;
                     rests_on_the_definition(&r, name, &ctx);
                 }
+            }
+            // The call with another argument is another call of the program's function:
+            // proved against the source that makes it, and a difference from the one that
+            // does not, where the definition is not the library's function.
+            if !ok
+                && b.hosted
+                && let Some((other_obj, other_user)) = link(b, "ordinary-moved", &[&moved, def])
+                && calls_in(&other_user, "same", "strcmp")
+            {
+                proved(
+                    &check(&other_obj, &[&moved, def], true),
+                    "same",
+                    &format!("{ctx}, another argument"),
+                );
+                mismatch(
+                    &check(&other_obj, &[&user, def], true),
+                    "same",
+                    &format!("{ctx}, another argument, against the source without it"),
+                );
             }
             // The same binary against the sources with the other definitions: where `one`
             // calls the function, what it returns is what the `memcmp` of the binary returns,
@@ -1516,6 +1600,78 @@ int same(const char *a, const char *b) { return strcmp(a, b) == 0; }
             }
         }
     }
+    // (With no compiler installed nothing was built, and there is nothing to say.)
+    assert!(
+        ran == 0 || (left > 0 && used > 0),
+        "{left} calls left to a function that is not the library's, {used} computed by the compiler"
+    );
+}
+
+/// MicroPython's `strchr` (`shared/libc/string0.c`) is not the library's: it compares the
+/// byte it stopped at with the `int` it was given, where the library's function converts
+/// its argument to `char` first, so it finds nothing for an argument outside the range of
+/// `char`.  Its callers (`py/objstr.c`: is a character one of those of a format
+/// specification?) are compiled as calls of it, and are proved whatever the function is: a
+/// call the binary makes with the source's arguments is a call of the program's function,
+/// which is verified against its own source, and nothing of the library's `strchr` is in the
+/// proof.  (Read as the library's function alone, a hosted program's callers rested on a
+/// definition that is not the library's: `mp_obj_str_format_helper` was INCONCLUSIVE.)
+///
+/// Code that searches another string than the source does is not proved.
+#[test]
+fn a_call_left_to_the_programs_strchr_is_a_call_of_it() {
+    const OWN: &str = "
+char *strchr(const char *s, int c)
+{
+    while (*s != '\\0' && *s != (char)c)
+        s++;
+    return (*s == c) ? (char *)s : 0;
+}
+";
+    const USER: &str = "
+int isalignment(char ch) { return ch && strchr(\"<>=^\", ch) != 0; }
+int istype(char ch) { return ch && strchr(\"bcdeEfFgGnosxX%\", ch) != 0; }
+";
+    let dir = Dir::of("own_strchr");
+    let own = dir.write("string0.c", &format!("{PROTOTYPES}{OWN}"));
+    let user = dir.write("objstr.c", &format!("{PROTOTYPES}{USER}"));
+    let other = USER.replace("<>=^", "<>=");
+    assert_ne!(other, USER);
+    let other = Dir::of("own_strchr_other").write("objstr.c", &format!("{PROTOTYPES}{other}"));
+    let (mut ran, mut left) = (0, 0);
+    for b in builds_at(&[GCC, CLANG], ALL_LEVELS) {
+        let Some((obj, user_obj)) = link(b, "own-strchr", &[&user, &own]) else {
+            continue;
+        };
+        ran += 1;
+        let ctx = b.tag();
+        let r = check(&obj, &[&user, &own], b.hosted);
+        // (The definition is its own source.)
+        proved(&r, "strchr", &ctx);
+        for name in ["isalignment", "istype"] {
+            no_mismatch(&r, name, &ctx);
+            if calls_in(&user_obj, name, "strchr") {
+                left += usize::from(b.hosted);
+                proved(&r, name, &ctx);
+                rests_on_nothing_of_the_library(&r, name, &ctx);
+            }
+        }
+        // The code that searches a shorter string, against the sources that do not.
+        if let Some((obj, other_obj)) = link(b, "own-strchr-other", &[&other, &own])
+            && calls_in(&other_obj, "isalignment", "strchr")
+        {
+            let r = check(&obj, &[&user, &own], b.hosted);
+            not_proved(&r, "isalignment", &format!("{ctx}, another string"));
+            if calls_in(&other_obj, "istype", "strchr") {
+                proved(&r, "istype", &format!("{ctx}, another string"));
+            }
+        }
+    }
+    // (With no compiler installed nothing was built, and there is nothing to say.)
+    assert!(
+        ran == 0 || left > 0,
+        "no hosted compiler left the search to the program's function"
+    );
 }
 
 /// What decides is what the options of the unit the call is written in say, not what those

@@ -7212,7 +7212,7 @@ fn pure_library(job: &Job, name: &str) -> bool {
 /// program's `strcmp` is a call of that function, with the value its code returns, as the
 /// source's is.
 fn taken_for_library(job: &Job, i: usize) -> bool {
-    if !job.env.library.get(i).copied().unwrap_or(false) {
+    if !job.env.as_library(i) {
         return false;
     }
     // (`CEnv::library` is what a hosted program's callers take: see `hosted`.)
@@ -13506,6 +13506,7 @@ fn grow_env(env: &mut CEnv, old: usize, new: usize) {
     grow(&mut env.writes_nothing, old, new, false);
     grow(&mut env.replaceable, old, new, false);
     grow(&mut env.library_proved, old, new, false);
+    env.plain_own.grow(old, new);
     if env.same_code.len() == old {
         env.same_code.extend(old as u32..new as u32);
     }
@@ -13521,8 +13522,65 @@ fn grow_env(env: &mut CEnv, old: usize, new: usize) {
     grow(&mut c.unused_params, old, new, Vec::new());
 }
 
-/// Verify one function: modularly, and for a recursive one by induction over the recursion.
+/// Verify one function (`verify_reading`), a hosted program's ordinary calls of its own
+/// `memcmp`, `strcmp`, `strcpy` and `strchr` read both ways.
+///
+/// To a hosted compiler such a call is one of the library's function of that name
+/// (`CEnv::is_library`): it may compute `strcmp("a", "c")` itself, to the value the
+/// library's function would return, which the program's definition need not return.  And it
+/// is a call of the function the program defines under that name, which is the code the
+/// binary reaches wherever the compiler left the call, or the code it has inline: a `strchr`
+/// that compares the byte it stopped at with the `int` it was given, unconverted, is not
+/// the library's function, and a caller whose binary calls it does what its source says
+/// all the same.  Neither reading follows from the other where the definition is not the
+/// library's function, and which one the compiler took is not known from the source: the
+/// function is verified under each, the program's own function first: it is what every
+/// other name is read as, and the reading under which a chain of comparisons with constant
+/// strings that the compiler folded is followed into the definition from the first attempt
+/// (MicroPython's table of messages, in `mp_setup_code_state`, which the other reading did
+/// not get through within the function's budget).  What that one proves is proved with
+/// nothing taken of what the name promises.  Where it does not prove, the result is the
+/// other's, which rests on the definition being the library's function
+/// (`library_assumption`), and says so where that is not proved.
 fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    let Some(own) = as_the_programs_own(prog, env) else {
+        return verify_reading(prog, image, env, fid, opts);
+    };
+    let first = verify_reading(prog, image, &own, fid, opts);
+    // (Nothing read by it: the function reaches none of them, and the other reading is
+    // this one.)
+    if first.report.status == Status::Proved || !own.plain_own.was_read() {
+        return first;
+    }
+    let r = &first.report;
+    let spent = (r.millis, r.sat_calls, r.conflicts, r.work);
+    with_spent(verify_reading(prog, image, env, fid, opts), spent, (0, 0, 0, 0))
+}
+
+/// `env` with those of the program's own functions its callers take for the library's
+/// that have a built-in of their own (`c::ast::string_builtin`: `memcmp`, `strcmp`,
+/// `strcpy`, `strchr`) compared as functions of the program (`CEnv::plain_own`), if there
+/// are any.  (Not `memcpy`, `memmove`, `memset` and `strlen`: a call of one compared as a
+/// call is the library's function in every reading of a hosted program, and a caller's
+/// result rests on the definition being that function, as it has since they were first
+/// taken for the library's.)
+fn as_the_programs_own<'a>(prog: &Program, env: &CEnv<'a>) -> Option<CEnv<'a>> {
+    if env.plain_own.any() {
+        return None;
+    }
+    let funcs: Vec<bool> = (prog.funcs.iter().enumerate())
+        .map(|(i, f)| env.library.get(i).copied().unwrap_or(false) && crate::c::ast::string_builtin(&f.name) != 0)
+        .collect();
+    if !funcs.contains(&true) {
+        return None;
+    }
+    let mut own = env.clone();
+    own.plain_own = crate::c::exec::PlainOwn::of(funcs);
+    Some(own)
+}
+
+/// Verify one function: modularly, and for a recursive one by induction over the recursion.
+fn verify_reading(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     // (With the loops the binary has as library calls made calls, then as they are: see
     // `idiom_attempt`.  The second outcome is taken where the first does not prove, unless it
     // finds a difference where the first does not.)
@@ -13706,8 +13764,8 @@ fn verify_following_once(
         // Every callee is followed, but a call to one of the program's own `memcpy`,
         // `memmove` or `memset` is first taken for the library call the compiler may have
         // made of it (see `CEnv::is_library`).
-        let lib: Vec<bool> = (env.library.iter().enumerate())
-            .map(|(i, &l)| l && !follow.contains(&(i as u32)))
+        let lib: Vec<bool> = (0..env.library.len())
+            .map(|i| !follow.contains(&(i as u32)) && env.as_library(i))
             .collect();
         if lib.iter().any(|&l| l) {
             let (o, culprit) = verify_attempt(
@@ -13754,7 +13812,6 @@ fn verify_following_once(
             if f != fid
                 && opaque[fu]
                 && !pinned(fu)
-                && !env.library.get(fu).copied().unwrap_or(false)
                 && !env.clones.contains_key(&f)
                 && !code.iter().any(|&a| {
                     image
@@ -13772,6 +13829,10 @@ fn verify_following_once(
                         && !env.replaceable.get(fu).copied().unwrap_or(false)
                         && env.func_addr[g].is_some_and(|a| code.contains(&(a & !1)))
                 })
+                // (Nor one whose call is the library's function of its name, which the
+                // binary need not call to do what that function does.  Asked last: see
+                // `PlainOwn::has`.)
+                && !env.as_library(fu)
             {
                 if std::env::var_os("CVERIF_DEBUG").is_some() {
                     eprintln!("  following {}: the binary's code never calls it", prog.funcs[fu].name);
@@ -17770,8 +17831,8 @@ fn note_meaning(job: &Job, name: &str) {
 /// proved to be that function.
 fn note_own_library(job: &Job, name: &str) -> bool {
     let mut any = false;
-    for fid in (0..job.env.library.len()).filter(|&f| taken_for_library(job, f)) {
-        if *job.prog.funcs[fid].name == *name {
+    for fid in 0..job.env.library.len() {
+        if *job.prog.funcs[fid].name == *name && taken_for_library(job, fid) {
             job.own_library.borrow_mut().insert(fid as u32);
             any = true;
         }
