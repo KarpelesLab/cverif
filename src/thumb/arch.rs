@@ -337,6 +337,17 @@ impl Profile {
         Ok(self)
     }
 
+    /// The options of cverif's command line the description comes from (`source`): none
+    /// where it is the image's build attributes alone, or nothing.
+    pub(crate) fn told(&self) -> &'static [&'static str] {
+        match self.source {
+            "--cpu" => &["--cpu"],
+            "--cpu and --fpu" => &["--cpu", "--fpu"],
+            "build attributes and --fpu" => &["--fpu"],
+            _ => &[],
+        }
+    }
+
     /// This profile (an image's) as `--cpu` and `--fpu` override it.  With `--cpu` alone, the
     /// floating-point unit the image's build attributes record stands.
     pub fn declared(self, cpu: Option<&str>, fpu: Option<&str>) -> Result<Profile, String> {

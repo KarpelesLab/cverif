@@ -382,6 +382,50 @@ impl Options {
         self.told(&t)
     }
 
+    /// What the reading `target_read_as` describes was taken from, for the report: the
+    /// records of `image` where they say anything of it (the compiler it names, its build
+    /// attributes, the options its units record), and the options of cverif's command line
+    /// that say more, or otherwise (`told`, `unit_compiler`, `Target::for_image`).  Empty
+    /// where neither says anything: a raw image nothing was said of.
+    ///
+    /// The report said "taken from the image's records" of every reading, also of a raw
+    /// image's, which has none (issue #250).
+    pub fn read_as_origin(&self, image: &crate::image::Image) -> String {
+        let t = target::Target::for_image(image);
+        let mut told: Vec<&str> = image.profile.told().to_vec();
+        if self.compiler.is_some() {
+            told.push("--compiler");
+        }
+        if self.command_line.is_some() && t.flags.is_none() {
+            told.push("--options");
+        }
+        if self.std.is_some() || self.strict_ansi.is_some() {
+            told.push("-std=");
+        }
+        match self.hosted {
+            Some(true) => told.push("-fhosted"),
+            Some(false) => told.push("-ffreestanding"),
+            None => {}
+        }
+        let recorded = (self.compiler.is_none() && t.compiler != target::Compiler::Unknown)
+            || image.profile.source.starts_with("build attributes")
+            || image.hard_float
+            || t.c_units.0 > 0
+            || t.flags.is_some()
+            || t.optimize.is_some()
+            || t.std_known
+            || t.hosted.is_some();
+        match (recorded, told.is_empty()) {
+            (true, true) => "from the image's records".to_string(),
+            (true, false) => format!(
+                "from the image's records, and from cverif's command line: {}",
+                told.join(", ")
+            ),
+            (false, false) => format!("from cverif's command line: {}", told.join(", ")),
+            (false, true) => String::new(),
+        }
+    }
+
     /// Keep the fallback separate from a direct override. The image
     /// can be supplied to verify after the program has been parsed.
     fn set_library_mode(&self, prog: &mut ast::Program) {

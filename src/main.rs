@@ -1165,8 +1165,17 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     }
     // (What is taken as known of GCC, unit by unit, is named with how the source was read,
     // and where cverif's command line said otherwise than a unit's records.)
+    // (And where that reading is from: the image's records, cverif's command line.)
+    let c_read_as = || {
+        let mut s = copts.target_read_as().describe();
+        let from = copts.read_as_origin(&image);
+        if !from.is_empty() {
+            s.push_str(&format!(" ({from})"));
+        }
+        s
+    };
     let mut read_as = if rust_units == 0 {
-        copts.target_read_as().describe()
+        c_read_as()
     } else {
         let mut description = if copts.rust_targets.is_empty() {
             let checks = if copts.rust.overflow_checks { "on" } else { "off" };
@@ -1176,7 +1185,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         };
         if !rust_only {
             description.push_str(", C as ");
-            description.push_str(&copts.target_read_as().describe());
+            description.push_str(&c_read_as());
         }
         description
     };
@@ -1737,7 +1746,9 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
     if rust_only {
         println!("source read as:  {source}");
     } else {
-        println!("source read as:  {source} (taken from the image's records; -D and -U override)");
+        // (Where each part is from, the description says itself: it was "taken from the
+        // image's records" here whatever it said, also of a raw image, issue #250.)
+        println!("source read as:  {source} (-D and -U override the macros this predefines)");
     }
     for (name, meaning) in &r.source_assumptions {
         println!("assumptions:     {name} ({meaning})");

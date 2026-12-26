@@ -388,6 +388,11 @@ Explanations keep at most 4000 nodes; what is cut off is a `sym` named `…`.
 The CLI's `source read as` line and the JSON field `source_read_as`
 identify the language and build settings used to interpret the source.
 For mixed inputs, preprocessing options apply to the C units.
+Each part of the description names where it is from: `(from the image's
+records)`, `(from cverif's command line: --cpu, --compiler, --options)` for
+a raw image, which records nothing, or both where the command line says
+more than the records do. The text report adds a reminder that `-D` and
+`-U` override the macros the reading predefines.
 
 A verdict says what it rests on. Besides the conditions for defined behaviour of the
 source (`assuming:` in `--explain`), a result may carry one of these notes; each is

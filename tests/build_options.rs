@@ -1509,3 +1509,90 @@ unsigned replace(Whole *s, Part *out) {
     let r = check_as(off, &src, |_| {}).unwrap().0;
     expect(&r, &["copy"], false, "strict aliasing disabled");
 }
+
+/// The report says where the reading of the source is from, and says it of the part it is
+/// true of (issue #250).  The line ended "(taken from the image's records; -D and -U
+/// override)" whatever the reading was: also of a raw image, which records nothing, right
+/// after saying that the compiler was `--compiler`'s.  The description names it itself now,
+/// in the JSON report as in the text: the image's records, cverif's command line (with the
+/// options that said it), or both.
+#[test]
+fn the_report_says_where_the_reading_is_from() {
+    const REMINDER: &str = " (-D and -U override the macros this predefines)";
+    let src = write("read_from.c", "unsigned increment(unsigned x) { return x + 1; }\n");
+    let json = tmp("read_from.json");
+    // (The line of the text report, checked to be the JSON report's description with the
+    // reminder of -D and -U after it.)
+    let read_as = |image: &Path, args: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .args(["-j", "1", "--json"])
+            .arg(&json)
+            .args(args)
+            .arg(image)
+            .arg(&src)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            stdout
+                .lines()
+                .any(|l| l.split_whitespace().take(2).eq(["PROVED", "increment"])),
+            "{stdout}"
+        );
+        let line = stdout.lines().find(|l| l.starts_with("source read as:  ")).unwrap();
+        let said = line["source read as:  ".len()..].strip_suffix(REMINDER).expect(line);
+        let report = std::fs::read_to_string(&json).unwrap();
+        assert!(
+            report.contains(&format!("\"source_read_as\": \"{said}\"")),
+            "{line}\n{report}"
+        );
+        said.to_string()
+    };
+    // A raw image: adds r0, #1; bx lr.  Nothing of the reading is the image's.
+    let bin = tmp("read_from.bin");
+    std::fs::write(&bin, [1u8, 0x30, 0x70, 0x47]).unwrap();
+    let symbols = write("read_from.nm", "00000000 00000004 T increment\n");
+    let raw = [
+        "--cpu",
+        "cortex-m3",
+        "--base",
+        "0",
+        "--symbols",
+        symbols.to_str().unwrap(),
+    ];
+    let told = [
+        &raw[..],
+        &["--compiler", "gcc-16.2.1", "--options", "-Os -ffreestanding"],
+    ]
+    .concat();
+    let said = read_as(&bin, &told);
+    assert!(!said.contains("image's records"), "{said}");
+    assert!(
+        said.starts_with("GCC 16.2.1, v7, optimising for size, ")
+            && said.contains(", freestanding (from cverif's command line: --cpu, --compiler, --options), ")
+            && said.ends_with(", the compiler of 1 C units: 1 by --compiler"),
+        "{said}"
+    );
+    let said = read_as(&bin, &raw);
+    assert!(
+        said.starts_with("an unidentified compiler ")
+            && said.contains(" (from cverif's command line: --cpu), the compiler of 1 C units: 1 not known ")
+            && !said.contains("image's records"),
+        "{said}"
+    );
+    // An object file: its records, and what the command line says besides them.
+    let Some(obj) = compile(&src, "read-from", &["-g", "-Os", "-ffreestanding"]) else {
+        return;
+    };
+    let said = read_as(&obj, &[]);
+    assert!(
+        said.contains(", freestanding (from the image's records), ") && !said.contains("command line"),
+        "{said}"
+    );
+    let said = read_as(&obj, &["--compiler", "gcc-9.2.1", "-std=gnu99"]);
+    assert!(
+        said.contains(" (from the image's records, and from cverif's command line: --compiler, -std=), "),
+        "{said}"
+    );
+}
