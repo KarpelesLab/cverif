@@ -908,18 +908,24 @@ pub fn check_meaning(a: &Asm) -> Result<(), String> {
         substitute(a, &ops, 0)?
     };
     let stmts = tasm::parse(&text)?;
-    let mut why = String::new();
+    // Why not, said of the text as it is: what an instruction of it does that has no
+    // meaning here, found in the first reading of the text that assembles (issue #246:
+    // `mov.w r0, sp` reads the stack pointer, which is why it is not modelled; that it has
+    // no encoding without Thumb-2, the last reading tried, is not).  Only a text no
+    // reading assembles is refused for that, with the last reading's reason.
+    let mut meaning: Option<String> = None;
+    let mut unassembled = String::new();
     for syntax in [Syntax::Unified, Syntax::Divided] {
         for thumb2 in [true, false] {
             let t = Target { syntax, thumb2 };
             let code = match tasm::assemble(&stmts, ASM_BASE, t, &|_| None) {
                 Ok(c) => c,
                 Err(e) => {
-                    why = e;
+                    unassembled = e;
                     continue;
                 }
             };
-            let mut ok = true;
+            let mut why = None;
             for &(addr, _, _) in &code.insns {
                 let o = (addr - ASM_BASE) as usize;
                 let checked = match decode(&code.bytes[o..], addr, false) {
@@ -929,23 +935,22 @@ pub fn check_meaning(a: &Asm) -> Result<(), String> {
                 match checked {
                     Ok(Kind::Ordinary | Kind::System) => {}
                     Ok(Kind::Control) => {
-                        why = format!("`{}` uses sp, lr or pc", stmt_text(&stmts, &code, addr));
-                        ok = false;
+                        why = Some(format!("`{}` uses sp, lr or pc", stmt_text(&stmts, &code, addr)));
                         break;
                     }
                     Err(e) => {
-                        why = format!("`{}`: {e}", stmt_text(&stmts, &code, addr));
-                        ok = false;
+                        why = Some(format!("`{}`: {e}", stmt_text(&stmts, &code, addr)));
                         break;
                     }
                 }
             }
-            if ok {
-                return Ok(());
+            match why {
+                None => return Ok(()),
+                Some(w) => meaning = meaning.or(Some(w)),
             }
         }
     }
-    Err(why)
+    Err(meaning.unwrap_or(unassembled))
 }
 
 /// The value of a constant operand expression.

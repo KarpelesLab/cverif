@@ -563,6 +563,9 @@ fn unmodellable_asm_is_unsupported() {
     let r = check(&compile(GCC, &src, "cortex-m3", "-O2", &[]), &src);
     let expect: &[(&str, Option<&str>)] = &[
         ("read_sp", Some("uses sp, lr or pc")),
+        // (Issue #246: not "no encoding for this target", which is what the assembler
+        // says of the wide form without Thumb-2, the last reading of the text tried.)
+        ("read_sp_wide", Some("`mov.w r0, sp` uses sp, lr or pc")),
         ("set_lr", Some("uses sp, lr or pc")),
         ("set_psp", Some("switching stacks is not modelled")),
         ("external_branch", Some("unknown symbol `some_function`")),

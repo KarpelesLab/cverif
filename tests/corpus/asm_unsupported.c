@@ -9,6 +9,14 @@ uint32_t read_sp(void)
     return r;
 }
 
+/* The same in an encoding that only Thumb-2 has: the reason is what it reads. */
+uint32_t read_sp_wide(void)
+{
+    uint32_t r;
+    __asm volatile("mov.w %0, sp" : "=r"(r));
+    return r;
+}
+
 void set_lr(uint32_t v)
 {
     __asm volatile("mov lr, %0" : : "r"(v) : "lr");
