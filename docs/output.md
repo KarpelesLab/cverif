@@ -254,7 +254,10 @@ function in a state, take the function's own `"address"` and `"size"` from
 unproved bytes. The report gives no address for what it did not verify
 (`"unreached_binary_functions"`, `"library_trusted"`): bytes that no entry
 of `"functions"` holds can be told apart by the symbol table of the image
-only.
+only. The exception is an unreached function whose name the image has at
+several addresses (a `static` function of the same name in several files):
+it is listed as `name @ 0x...`, like a further copy of a function, and it
+is listed whatever result another function of its name has.
 
 An indexed load into the program counter can read several entries of an
 absolute jump table that all select the same target. For a read-only table

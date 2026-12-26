@@ -2794,7 +2794,10 @@ single address for `foo` fits both calls. Nothing has to be chosen:
   both sides, like a call to an inlined function, and the caller is proved or
   not with the code that is really there. A version that only fits the
   constant 5 is fine for the caller that passes 5 and a `MISMATCH` for one
-  that reaches it with 3.
+  that reaches it with 3. Where no verified path reaches it at all (another
+  file's `static foo`, whose source was not given), none of its bytes is
+  proved and it is listed among the binary functions nothing reached, as
+  `foo @ 0xBBBB`.
 - **The source only declares `foo`.** Calls are compared by name, so several
   addresses under the name are taken for one function. Where they hold the
   same instructions (equal bytes, branches to the same places, literals within

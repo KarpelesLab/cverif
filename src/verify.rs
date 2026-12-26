@@ -13256,10 +13256,16 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, opts: &Options, run: impl Fn() 
         Ok(o) => o,
         Err(failure) => {
             let f = &prog.funcs[fid as usize];
-            let addr = env.func_addr[fid as usize].unwrap_or(0);
+            // (Of a further copy, `opts.at`, the result is the copy's: by its name and its
+            // address, as `not_started` and the copy's own results say, not the function's.)
+            let own = env.func_addr[fid as usize];
+            let addr = opts.at.or(own).unwrap_or(0);
             FuncOutcome {
                 report: FuncReport {
-                    name: f.name.to_string(),
+                    name: match opts.at {
+                        Some(a) if own != Some(a) => copy_name(&f.name, a),
+                        _ => f.name.to_string(),
+                    },
                     addr,
                     size: 0,
                     // A stop at the cap on terms is a limit reached, like the work limit:
@@ -22118,12 +22124,29 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             report.set_aside.push((r.start, r.end, why));
         }
     }
+    // (A function that has a result is not one that nothing reached, whatever the result.  It
+    // is the code at an address that has it: several functions can have one name, each file's
+    // own `static` one, and the result of one of them was taken for every other's, which
+    // then was in neither list, issue #252.  A copy's result names its own address, and a
+    // function nothing was located for, 0, where no function is.)
+    let with_result: HashSet<u32> = report.funcs.iter().map(|f| f.addr & !1).collect();
+    // (One of several of its name is listed with its address, as a further copy of a function
+    // is: the name alone does not say which of them it is.)
+    let mut named: HashMap<&str, (u32, bool)> = HashMap::new();
+    for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
+        let at = named.entry(s.name.as_str()).or_insert((s.addr, false));
+        at.1 |= at.0 != s.addr;
+    }
     for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func && s.size > 0) {
-        if image.segment_at(s.addr).is_some() && !(s.addr..s.addr + s.size).any(|a| bytes.contains(&a)) {
-            let verified = report.funcs.iter().any(|f| f.name == s.name);
-            if !verified {
-                report.unmatched.push((s.name.clone(), s.size));
-            }
+        if image.segment_at(s.addr).is_some()
+            && !(s.addr..s.addr + s.size).any(|a| bytes.contains(&a))
+            && !with_result.contains(&(s.addr & !1))
+        {
+            let name = match named.get(s.name.as_str()) {
+                Some((_, true)) => copy_name(&s.name, s.addr),
+                _ => s.name.clone(),
+            };
+            report.unmatched.push((name, s.size));
         }
     }
     report

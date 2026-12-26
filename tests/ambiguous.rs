@@ -744,3 +744,53 @@ fn a_refuted_function_candidate_cannot_explain_an_initial_pointer() {
         assert_eq!(r.data_issues.is_empty(), ptr == 0x1001);
     }
 }
+
+/// A function that nothing reached is listed as that whatever else has its name (issue #252).
+///
+/// Three files each have a `static` function `step`; the source of one is given, and the
+/// first and the last `step` of the image are its code.  The one in between is another
+/// function: it is no copy, gets no result and no byte of it is proved.  It was in no list:
+/// a function with a result had its name.  It is listed with its address, as a copy is, since
+/// the name does not say which `step` it is; under a name of its own, by the name.
+#[test]
+fn a_function_nothing_reached_is_listed_beside_its_namesakes() {
+    let p = cverif::c::parse_text(
+        "a.c",
+        "__attribute__((used)) static unsigned step(unsigned x) { return x + 1; }",
+        &Default::default(),
+    )
+    .unwrap();
+    // adds r0, #1; bx lr / movs r1, #3; muls r0, r1; adds r0, #7; bx lr / adds r0, #1; bx lr
+    let raw = [
+        1, 0x30, 0x70, 0x47, 3, 0x21, 0x48, 0x43, 7, 0x30, 0x70, 0x47, 1, 0x30, 0x70, 0x47,
+    ];
+    for (middle, listed) in [("step", "step @ 0x1004"), ("other", "other")] {
+        let symbols = format!("00001000 00000004 t step\n00001004 00000008 t {middle}\n0000100c 00000004 t step\n");
+        let image = cverif::image::Image::from_raw(&raw, 0x1000, &symbols).unwrap();
+        let r = verify(&p, &image, &Options::default());
+        let results: Vec<(&str, u32, &Status)> = r.funcs.iter().map(|f| (&*f.name, f.addr, &f.status)).collect();
+        assert_eq!(
+            results,
+            [
+                ("step", 0x1000, &Status::Proved),
+                ("step @ 0x100c", 0x100c, &Status::Proved)
+            ],
+            "{middle}"
+        );
+        assert_eq!(r.bin, (8, 16), "{middle}");
+        assert_eq!(r.unmatched, [(listed.to_string(), 8)], "{middle}");
+    }
+    // Of two functions of the name, the second is listed where it is other code (adds r0,
+    // #2: no copy) and not where it is the function's, which has a result.
+    let symbols = "00001000 00000004 t step\n00001004 00000004 t step\n";
+    for (second, unmatched) in [([2u8, 0x30, 0x70, 0x47], 1), ([1, 0x30, 0x70, 0x47], 0)] {
+        let raw = [[1, 0x30, 0x70, 0x47], second].concat();
+        let image = cverif::image::Image::from_raw(&raw, 0x1000, symbols).unwrap();
+        let r = verify(&p, &image, &Options::default());
+        assert_eq!(r.unmatched.len(), unmatched, "{:?} {:?}", r.unmatched, r.funcs.len());
+        assert_eq!(r.funcs.len(), 2 - unmatched);
+        for f in &r.funcs {
+            assert!(!r.unmatched.iter().any(|u| u.0 == f.name), "{}", f.name);
+        }
+    }
+}
