@@ -205,6 +205,100 @@ fn declarations_that_differ_between_units() {
     }
 }
 
+/// A call that does not pass the arguments the function is defined with, made through
+/// another unit's declaration (issue #251).  With fewer, the definition reads an argument
+/// nothing passed: no execution of the call is defined, and the calling convention makes
+/// nothing of it that the source says.  It was proved, the call for the arguments it has and
+/// the definition for every value of its parameter; the caller is not verified now, and the
+/// reason names both.  With more, the call means what it does without them by the calling
+/// convention, which the result names.  A raw image: no compiler is needed.
+#[test]
+fn a_call_without_the_arguments_of_the_definition() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("widths-count-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let unit = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let none = unit(
+        "none.c",
+        "unsigned value(void);\nunsigned read_value(void) { return value(); }\n",
+    );
+    let one = unit(
+        "one.c",
+        "unsigned value(unsigned);\nunsigned read_six(void) { return value(6u); }\n",
+    );
+    let two = unit(
+        "two.c",
+        "unsigned value(unsigned, unsigned);\nunsigned read_more(void) { return value(6u, 7u); }\n",
+    );
+    let def = unit("value.c", "unsigned value(unsigned x) { return x + 1u; }\n");
+    // read_value: b value / read_six: movs r0, #6; b value / read_more: movs r1, #7;
+    // movs r0, #6; b value / value: adds r0, #1; bx lr
+    let code = |six: u8| {
+        [
+            [0x04, 0xe0],
+            [six, 0x20],
+            [0x02, 0xe0],
+            [0x07, 0x21],
+            [0x06, 0x20],
+            [0xff, 0xe7],
+            [0x01, 0x30],
+            [0x70, 0x47],
+        ]
+        .concat()
+    };
+    let symbols = "00001000 00000002 T read_value\n00001002 00000004 T read_six\n\
+                   00001006 00000006 T read_more\n0000100c 00000004 T value\n";
+    let image = Image::from_raw(&code(6), 0x1000, symbols).unwrap();
+    for srcs in [
+        [none.clone(), one.clone(), two.clone(), def.clone()],
+        [def.clone(), two.clone(), one.clone(), none.clone()],
+    ] {
+        for modular in [true, false] {
+            let what = format!("modular={modular} {:?}", srcs[0].file_name().unwrap());
+            let r = check(&image, &srcs, modular);
+            no_internal_error(&r, &what);
+            let func = |name: &str| r.funcs.iter().find(|f| f.name == name).unwrap();
+            for name in ["value", "read_six", "read_more"] {
+                assert_eq!(func(name).status, Status::Proved, "{what}: {name}\n{}", describe(&r));
+            }
+            assert!(
+                func("read_six").assumes.is_empty(),
+                "{what}: {:?}",
+                func("read_six").assumes
+            );
+            assert!(
+                (func("read_more").assumes.iter()).any(|a| a.contains("calling convention") && a.contains("value")),
+                "{what}: {:?}",
+                func("read_more").assumes
+            );
+            let why = match &func("read_value").status {
+                Status::Unsupported(why) => why,
+                other => panic!("{what}: read_value is {other:?}\n{}", describe(&r)),
+            };
+            for part in [
+                "value is defined with 1 parameter at ",
+                "value.c:1 but this call passes no argument",
+                "none.c:2",
+            ] {
+                assert!(why.contains(part), "{what}: {why}");
+            }
+        }
+    }
+    // (The calls are compared: another constant in the binary's is a difference.)
+    let wrong = Image::from_raw(&code(5), 0x1000, symbols).unwrap();
+    let srcs = [none, one, two, def];
+    let r = check(&wrong, &srcs, true);
+    assert!(
+        matches!(status(&r, "read_six"), Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The array declaration decays to the address of a pointer. The
 /// definition supplies writable storage for that pointer (#231).
 #[test]

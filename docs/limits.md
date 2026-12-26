@@ -310,6 +310,22 @@ types, calling conventions, overflow assumptions and source constructs.
   and no definition is supplied, calls to it are `UNSUPPORTED`. The
   diagnostic identifies both declarations. With a definition, cverif
   checks the result against the calling convention at each call site.
+- A call made through a declaration that differs from the function's
+  definition (two units' declarations drifted apart) has no defined
+  execution in C. Each side was compiled for its own declaration, so the
+  call is given the meaning the calling convention gives it, where it has
+  one, and the result names that: `assuming the calling convention's
+  meaning for a call to f, declared here with another type than it is
+  defined with`. That is the case of a call that passes more arguments
+  than the definition takes, and of a narrow result or argument that holds
+  the same values in a register. Where the convention gives no meaning the
+  caller is `UNSUPPORTED`, and the reason names the definition and the
+  call: a call that passes fewer arguments than the definition takes (`f
+  is defined with 1 parameter at f.c:1 but this call passes no argument`),
+  a result the caller's type cannot hold. An argument of another type than
+  the definition's parameter is checked so where the call is followed into
+  the definition; where it is compared as a call, the argument is the one
+  the caller's declaration describes.
 - A `static` function fitted to its callers is only recognised when the
   arguments are constants in the source (also passed on unchanged by another
   such function, up to 16 values); a compiler that derives a range from

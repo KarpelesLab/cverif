@@ -12096,6 +12096,43 @@ impl<'a> CExec<'a> {
                 e,
             );
         }
+        // A call that does not pass the arguments the function is defined with, made through
+        // a declaration of another unit that drifted from the definition.  The language
+        // leaves it undefined (C11 6.5.2.2p6 where that declaration has no prototype, p9
+        // where it has one the definition is not compatible with), and each side was
+        // compiled for its own declaration, so what happens is what the calling convention
+        // says, as where only a type differs (`through_abi`).  With fewer arguments that is
+        // nothing the source says: the definition takes a parameter from a register or a
+        // stack slot the call did not set.  Compared as a call it was proved all the same,
+        // the call for the arguments it has and the definition for every value of its
+        // parameters, which says nothing of the two together (issue #251); followed, the
+        // parameter was a local nothing had set.  More arguments than the definition has
+        // are passed and not looked at: the call means what it does without them, by the
+        // calling convention, which the result names.
+        if f.body.is_some() && !p.rust.contains_key(&fid) {
+            let count = |n: usize, what: &str| match n {
+                0 => format!("no {what}"),
+                1 => format!("1 {what}"),
+                n => format!("{n} {what}s"),
+            };
+            if args.len() < f.nparams {
+                let file = p.files.get(f.loc.file as usize).map_or("?", String::as_str);
+                return self.unsupported(
+                    &format!(
+                        "{} is defined with {} at {file}:{} but this call passes {}: the definition reads an \
+                         argument the call does not pass",
+                        f.name,
+                        count(f.nparams, "parameter"),
+                        f.loc.line,
+                        count(args.len(), "argument"),
+                    ),
+                    e,
+                );
+            }
+            if args.len() > f.nparams && !f.variadic_def {
+                ctx.abi_calls.insert(f.name.to_string());
+            }
+        }
         // (The file-scope register variables the callee reads, with what they hold here.)
         let passed = self.call_registers(fid, e)?;
         if p.rust.get(&fid).is_some_and(|a| {
