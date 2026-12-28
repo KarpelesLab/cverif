@@ -17806,6 +17806,9 @@ fn initial_data(image: &Image, addr: u32, len: usize) -> Option<std::borrow::Cow
 /// Compare the initial contents of every source-defined object with the binary.
 fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32, Vec<u32>>, report: &mut Report) {
     let mut observed = HashMap::new();
+    // The objects that could not be located and that initialised data points to, with the
+    // address the binary has for each, and the other way round (see below).
+    let (mut unlocated, mut held): (HashMap<u32, u32>, HashMap<u32, u32>) = Default::default();
     report.data_issues.extend(env.data_notes.iter().cloned());
     report.data_issue_objects.extend_from_slice(&env.data_note_objects);
     report
@@ -17893,6 +17896,55 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32
             unverified.sort();
             report.data_unverified.push(format!(
                 "{}: cannot determine the function address for {}",
+                g.name,
+                summarize_words(&unverified)
+            ));
+        }
+        // The words that hold the address of an object cverif gave an address of its own,
+        // as one the binary does not contain (`CEnv::is_synthetic`): that address is no
+        // place in the binary, so the word is compared with nothing.  The binary has an
+        // address there, and what it points to is an object that could not be located (one
+        // of several symbols of its name, or one without a symbol): listed as not
+        // verified, never taken as equal.  What needs no place to be checked still is: an
+        // object has one address, and two objects (of a size) do not have the same one,
+        // so that words which say otherwise of the objects they point to are a difference.
+        // (Two `const` compound literals may be one object, C11 6.5.2.5p7, as
+        // `exec::bind_literals` has it.)
+        let mut unverified: Vec<(u32, String)> = Vec::new();
+        for (off, target, add) in g.init.iter().flat_map(|i| &i.relocs) {
+            let crate::c::ast::SymRef::Global(c) = target else {
+                continue;
+            };
+            let o = *off as usize;
+            if !env.global_addr[*c as usize].is_some_and(|a| env.is_synthetic(a)) || env.null_globals.contains(c) {
+                continue;
+            }
+            let Some(word) = got.get(o..o + 4) else { continue };
+            skip[o..o + 4].fill(true);
+            let ptr = u32::from_le_bytes(word.try_into().unwrap()).wrapping_sub(*add as u32);
+            let name = &prog.globals[*c as usize].name;
+            let sized = |c: u32| prog.size_of(prog.globals[c as usize].ty).is_some_and(|n| n > 0);
+            let shared = |c: u32| prog.globals[c as usize].literal && prog.globals[c as usize].is_const;
+            let other = *unlocated.entry(*c).or_insert(ptr);
+            let holder = *held.entry(ptr).or_insert(*c);
+            if other != ptr {
+                differs(format!(
+                    "{}: pointer at offset {off} gives {ptr:#x} for `{name}`, another pointer gives {other:#x}",
+                    g.name
+                ));
+            } else if holder != *c && sized(holder) && sized(*c) && !(shared(holder) && shared(*c)) {
+                differs(format!(
+                    "{}: pointer at offset {off} gives {ptr:#x} for `{name}`, where another pointer has another object (`{}`)",
+                    g.name, prog.globals[holder as usize].name
+                ));
+            } else {
+                unverified.push((*off, format!("`{name}`")));
+            }
+        }
+        if !unverified.is_empty() {
+            unverified.sort();
+            report.data_unverified.push(format!(
+                "{}: cannot compare the address of {}, not located in the binary",
                 g.name,
                 summarize_words(&unverified)
             ));

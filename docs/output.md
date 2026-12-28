@@ -65,7 +65,11 @@ Overall:
   code of the label's function, two words for one label must be equal, and the object
   is listed on a `DATA-UNVERIF` line (JSON: `"data": {"unverified": [...]}`) instead
   of being taken as equal. The same list includes function pointers whose
-  [symbol ownership is ambiguous](usage.md) and Rust static initializers
+  [symbol ownership is ambiguous](usage.md), words that hold the address of an
+  object that could not be located in the binary (no symbol, or several
+  candidates: there is no address to compare the word with, so it is neither
+  equal nor a difference, unless two such words give one object two addresses
+  or two objects one, which is a difference) and Rust static initializers
   the verifier could not evaluate. The summary counts these objects separately.
 - **Score** — the mean of the two coverages, or 0 as soon as anything provably
   differs, a function marked constant time is not, or a requested `--only` name

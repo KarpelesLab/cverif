@@ -397,6 +397,31 @@ fn statics_are_placed_by_what_points_to_them() {
     }
 }
 
+/// An image without its local symbols (`-Wl,-x`): the link made the fonts local, so that
+/// nothing names them, and nothing places them.  The table that holds their addresses is
+/// then compared except for those words, and says so: an address the source's object has
+/// nowhere in the binary is not what the binary's word is compared with.
+#[test]
+fn a_pointer_to_what_was_not_located_is_not_a_difference() {
+    let Some(b) = build(FONTS, "-g0", &[], &["-Wl,-x"], &["pick", "table"]) else {
+        return;
+    };
+    let syms = symtab(&b.elf);
+    if syms.iter().any(|s| s.name.starts_with("font_")) || !syms.iter().any(|s| s.name == "table") {
+        eprintln!("skipping: {CC} kept the symbols of the fonts in a link with -x");
+        return;
+    }
+    let r = check(&b, FONT_SOURCES, &[], true);
+    assert!(r.data_issues.is_empty(), "{:?}", r.data_issues);
+    let [note] = &r.data_unverified[..] else {
+        panic!("{:?}", r.data_unverified)
+    };
+    assert!(
+        note.starts_with("table: cannot compare the address of `font_1`") && note.contains("not located"),
+        "{note}"
+    );
+}
+
 /// A raw image of the objects of `f1.c` and `f2.c` at `BASE`, and its symbols as `nm -S`
 /// lists them: the statics under the names the link gives them, numbered against the order
 /// of the units.  `first` and `second` are the descriptors `font_1` and `font_2` point to
@@ -457,5 +482,61 @@ fn a_pointer_to_the_other_units_static_is_a_difference() {
         r.data_issues.iter().any(|d| d.starts_with("font_dsc:")),
         "{:?}",
         r.data_issues
+    );
+}
+
+/// The same image with both pointers to one descriptor: the binary has one object where
+/// the source has two, so neither static is placed there (no object of the binary is two
+/// of the source's).  The words that point to them are then compared with no address, but
+/// they still say of two objects of the source that they are one: a difference.
+#[test]
+fn two_statics_are_not_one_object_of_the_binary() {
+    for at in [0, 1] {
+        let r = check_raw_fonts(at, at);
+        assert!(
+            r.data_issues
+                .iter()
+                .any(|d| d.starts_with("font_2:") && d.contains("another object (`font_dsc`)")),
+            "{at}: {:?} {:?}",
+            r.data_issues,
+            r.data_unverified
+        );
+    }
+}
+
+/// An object that holds the address of a static twice, in a raw image whose symbols do not
+/// name the static: the two words are compared with no address (the object is listed as
+/// not fully verified, and is no difference), unless they differ, which one object's
+/// address does not.
+#[test]
+fn one_static_has_one_address() {
+    let check = |second: u32| {
+        let dsc = [&0u32.to_le_bytes()[..], &4u16.to_le_bytes(), &2u16.to_le_bytes()].concat();
+        let both = [0x8000u32.to_le_bytes(), second.to_le_bytes()].concat();
+        let bytes = [dsc.clone(), dsc, both].concat();
+        let symbols = "00008010 00000008 R both\n".to_string();
+        let mut image = cverif::inputs::load(&bytes, 0x8000, &[], &[symbols], None).expect("load the image");
+        image.profile = image.profile.declared(Some("cortex-m4"), None).expect("a known core");
+        let copts = cverif::c::Options::for_image(&image);
+        let prog = cverif::c::parse_files(&[corpus("twice.c")], &copts).expect("parse C");
+        verify(&prog, &image, &Options::default())
+    };
+    let r = check(0x8000);
+    assert!(r.data_issues.is_empty(), "{:?}", r.data_issues);
+    let [note] = &r.data_unverified[..] else {
+        panic!("{:?}", r.data_unverified)
+    };
+    assert!(
+        note.starts_with("both: cannot compare the address of `font_dsc`"),
+        "{note}"
+    );
+
+    let r = check(0x8008);
+    let [issue] = &r.data_issues[..] else {
+        panic!("{:?}", r.data_issues)
+    };
+    assert!(
+        issue.starts_with("both: pointer at offset 4 gives 0x8008 for `font_dsc`, another pointer gives 0x8000"),
+        "{issue}"
     );
 }

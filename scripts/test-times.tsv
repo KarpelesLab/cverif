@@ -2445,3 +2445,17 @@ build_options	hosted_library_precedence	0.0
 lib	c::callers::tests::an_unread_body_reaches_what_it_names	0.0
 lib	c::lex::tests::a_run_with_any_difference_is_not_shared	0.0
 lib	c::lex::tests::stored_tokens_read_back_and_equal_runs_are_shared	0.0
+lto_units	a_change_in_one_unit_is_that_units_difference	0.1
+lto_units	a_changed_initial_value_is_not_the_other_units_object	0.1
+lto_units	a_pointer_to_the_other_units_static_is_a_difference	0.0
+lto_units	a_pointer_to_what_was_not_located_is_not_a_difference	0.1
+lto_units	a_static_is_where_the_placed_object_points	0.0
+lto_units	one_static_has_one_address	0.0
+lto_units	statics_are_placed_by_what_points_to_them	0.3
+lto_units	statics_nothing_tells_apart_stay_unplaced	0.1
+lto_units	statics_of_one_name_are_each_units_own	0.1
+lto_units	two_statics_are_not_one_object_of_the_binary	0.0
+lto_units	unique_statics_next_to_a_unit_without_lto	0.1
+lib	c::exec::tests::symbols_of_lto_partitions_are_candidates_by_their_recorded_unit	0.0
+lib	image::tests::debug_records_say_the_unit_of_a_function_or_an_object	0.0
+lib	lines::tests::a_placed_entry_is_its_declaring_units	0.0
