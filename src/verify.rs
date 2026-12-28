@@ -7457,10 +7457,11 @@ fn own_pure_fid(job: &Job, fid: u32) -> bool {
     job.opaque.get(fid).copied().unwrap_or(false)
         && !taken_for_library(job, fid)
         && !job.env.replaceable.get(fid).copied().unwrap_or(false)
-        && job.env.writes_nothing.get(fid).copied().unwrap_or(false)
         && !p.noreturn.contains(&f.name)
         && !p.returns_twice.contains(&f.name)
         && !crate::c::exec::RETURNS_TWICE.contains(&&*f.name)
+        // (Where that is so however the calls the function makes are taken.)
+        && job.env.writes_no_memory(fid)
 }
 
 /// Does the binary's call to `called` reach such a function (`own_pure_fid`)?  Which
@@ -13765,6 +13766,7 @@ fn grow_env(env: &mut CEnv, old: usize, new: usize) {
     grow(&mut env.nonzero_result, old, new, false);
     grow(&mut env.result_range, old, new, Default::default());
     grow(&mut env.writes_nothing, old, new, false);
+    grow(&mut env.writes_through, old, new, Vec::new());
     grow(&mut env.written_params, old, new, None);
     grow(&mut env.register_use, old, new, Default::default());
     grow(&mut env.replaceable, old, new, false);
@@ -13783,6 +13785,76 @@ fn grow_env(env: &mut CEnv, old: usize, new: usize) {
     grow(&mut c.callers, old, new, Vec::new());
     grow(&mut c.result_unused, old, new, false);
     grow(&mut c.unused_params, old, new, Vec::new());
+}
+
+/// Verify one function (`verify_named`), what a callee stores read both ways where it calls
+/// one of the program's functions that a hosted compiler may take for the C library's.
+///
+/// What a callee compared as a call leaves as it was is read from the bodies
+/// (`results::writes_nothing`): a callee that calls the program's own `memset` writes what
+/// that `memset`'s body does.  That is one of two things the call may be: where it is the
+/// library's `memset` (`CEnv::is_library`) the callee stores, and is verified as a function
+/// that stores.  Which of the two its compiler took is not known from the source (GCC
+/// inlines the body of a `memset` it sees and expands its built-in for one it does not), so
+/// the function is first verified with nothing taken of such a callee
+/// (`CEnv::writes_no_memory`): what that proves holds either way.  A difference found so,
+/// where the fact was asked for, is one of the call being the library's function; the
+/// function is verified again by the bodies alone, and where that finds none the result is
+/// INCONCLUSIVE, `not_sure`, as for the other readings of a program (`hosted_reading`): a
+/// difference only if one under both.  (Only a hosted program that defines one of
+/// `memcpy`, `memmove`, `memset` and `strcpy` with a body that stores nowhere has such a
+/// callee.)
+fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    if env.writes_through.iter().all(|t| t.is_empty()) {
+        return verify_named(prog, image, env, fid, opts);
+    }
+    // (A note of this function's own: the environment is shared with the others.)
+    let mut noted = env.clone();
+    noted.writes_by_reading = Default::default();
+    let mut o = verify_named(prog, image, &noted, fid, opts);
+    let asked = std::mem::take(&mut *noted.writes_by_reading.lock().unwrap_or_else(|e| e.into_inner()));
+    let Status::Mismatch(why) = &o.report.status else {
+        return o;
+    };
+    if asked.is_empty() {
+        return o;
+    }
+    let mut bodies = env.clone();
+    bodies.writes_through = Vec::new();
+    let again = verify_named(prog, image, &bodies, fid, opts).report;
+    let spent = (again.millis, again.sat_calls, again.conflicts, again.work);
+    // (What the second result was read by is what the result is read by: whether the
+    // program is hosted, see `hosted_guess_taken`.)
+    for x in &again.assumes {
+        if !o.report.assumes.contains(x) {
+            o.report.assumes.push(x.clone());
+        }
+    }
+    if !matches!(again.status, Status::Mismatch(_)) {
+        let mut names: Vec<&str> = asked.iter().map(|&l| &*prog.funcs[l as usize].name).collect();
+        names.sort_unstable();
+        names.dedup();
+        o.report.status = Status::Inconclusive(format!(
+            "not_sure: where a call of the program's own {} in a function it calls is the C library's function (the compiler's built-in), which stores: MISMATCH: {why}; but where it is the program's function, which stores nothing{}: {}{}",
+            names.join(" or "),
+            // (What settles it, where nothing said which program this is.)
+            if env.hosted_known {
+                ""
+            } else {
+                " (as in a freestanding program: -ffreestanding)"
+            },
+            again.status.label(),
+            match again.status.detail() {
+                "" => String::new(),
+                d => format!(": {d}"),
+            }
+        ));
+        // (Nothing of it is proved.)
+        o.cov.clear();
+        o.bytes.clear();
+        ct_hooks::ct_unsettled(&mut o.report);
+    }
+    with_spent(o, spent, (0, 0, 0, 0))
 }
 
 /// Verify one function (`verify_reading`), a hosted program's ordinary calls of its own
@@ -13805,7 +13877,7 @@ fn grow_env(env: &mut CEnv, old: usize, new: usize) {
 /// nothing taken of what the name promises.  Where it does not prove, the result is the
 /// other's, which rests on the definition being the library's function
 /// (`library_assumption`), and says so where that is not proved.
-fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+fn verify_named(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let Some(own) = as_the_programs_own(prog, env) else {
         return verify_reading(prog, image, env, fid, opts);
     };
@@ -21352,11 +21424,32 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             crate::c::exec::NORETURN,
             crate::c::exec::RETURNS_TWICE,
         );
-        env.writes_nothing = crate::c::results::writes_nothing(prog, &env.replaceable);
-        // (Nothing is said either of a function of the program that callers may take for
-        // the library's of its name, `CEnv::is_library`, in a hosted reading of the program
-        // or another: what a call of it stores is then what the library's function does,
-        // which is not read from its body.)
+        // What a function's source writes is read from the bodies, its own and those of
+        // the functions it calls.  One of the program's functions that callers may take for
+        // the C library's of its name (`CEnv::is_library`) has two meanings, its body's and
+        // the library function's, and each fact has to be the one of the meaning its call
+        // is read with.  Of a call of such a function itself, the body's fact is used only
+        // where the call is read as the program's function (`CExec::call`: never with
+        // `library`), and the library's only where it is read as the library's.  Of a
+        // function that calls one, the body's fact (it writes nothing, its `memset` being
+        // one that writes nothing) holds where that call is the program's function, and not
+        // where it is the library's, which stores: there the caller is verified as a
+        // function that stores, and its binary may store.  `writes_through` names the
+        // functions each answer was read through whose library function stores, and an
+        // answer read through one is not taken (`CEnv::writes_no_memory`), but for the
+        // second of the two ways a function is then verified (`verify_calls`).  (The
+        // library's `strlen`, `memcmp`, `strcmp` and `strchr` write nothing: where the body
+        // does not either, both meanings agree.  And no function is the library's in a
+        // freestanding program, `is_library`: nothing is read through one there.)
+        let stores: Vec<bool> = (prog.funcs.iter())
+            .map(|f| env.is_library(f) && !(crate::c::exec::PURE_WRITES_NOTHING.iter()).any(|x| x.0 == &*f.name))
+            .collect();
+        (env.writes_nothing, env.writes_through) =
+            crate::c::results::writes_nothing_through(prog, &env.replaceable, &stores);
+        // (`written_params` says nothing at all of a function of the program that callers
+        // may take for the library's of its name, in a hosted reading of the program or
+        // another, nor of one that calls it: what a call of it stores is then what the
+        // library's function does, which is not read from its body.)
         let hosted = std::mem::replace(&mut env.hosted, true);
         let unknown: Vec<bool> = (prog.funcs.iter().enumerate())
             .map(|(i, f)| env.replaceable.get(i).copied().unwrap_or(false) || env.is_library(f))

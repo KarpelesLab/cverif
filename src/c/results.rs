@@ -820,6 +820,53 @@ fn only_reads(e: &Expr) -> bool {
 /// For every function: does its source write no memory (see above)?  Nothing is said of the
 /// functions marked in `unknown`, nor of those the front end could not read in full.
 pub fn writes_nothing(prog: &Program, unknown: &[bool]) -> Vec<bool> {
+    writes_nothing_through(prog, unknown, &[]).0
+}
+
+/// `writes_nothing`, and for every function it says yes of, the functions marked in
+/// `library` whose bodies that answer was read through: those it calls, itself or through
+/// the functions it calls (in increasing order; itself too where it calls itself so).
+///
+/// The answer is one about the bodies: a call of `memset` is taken to do what the program's
+/// `memset` does.  A hosted compiler may take the same call for one of the C library's
+/// function of that name, which stores (`c::exec::CEnv::is_library`), and where it does the
+/// function that makes the call stores too, whatever the body of the program's `memset`
+/// says.  So `library` marks the program's functions of which that is so, and whoever
+/// relies on an answer of yes looks at the functions it was read through: an answer read
+/// through one holds for one of the two ways of taking its call only
+/// (`c::exec::CEnv::writes_no_memory`).
+pub(crate) fn writes_nothing_through(prog: &Program, unknown: &[bool], library: &[bool]) -> (Vec<bool>, Vec<Vec<u32>>) {
+    let n = prog.funcs.len();
+    let (pure, callees) = bodies_write_nothing(prog, unknown);
+    let mut through: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let marked = |f: usize| pure[f] && library.get(f).copied().unwrap_or(false);
+    if (0..n).any(marked) {
+        // (Every function a function that writes nothing calls writes nothing.)
+        let mut callers: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for fid in (0..n).filter(|&f| pure[f]) {
+            for &c in &callees[fid] {
+                callers[c as usize].push(fid as u32);
+            }
+        }
+        for m in (0..n).filter(|&m| marked(m)) {
+            let mut seen = vec![false; n];
+            let mut work = vec![m as u32];
+            while let Some(c) = work.pop() {
+                for &caller in &callers[c as usize] {
+                    if !std::mem::replace(&mut seen[caller as usize], true) {
+                        through[caller as usize].push(m as u32);
+                        work.push(caller);
+                    }
+                }
+            }
+        }
+    }
+    (pure, through)
+}
+
+/// For every function: whether its body and those of the functions it calls write no memory,
+/// and the functions it calls (of one whose own body writes nothing).
+fn bodies_write_nothing(prog: &Program, unknown: &[bool]) -> (Vec<bool>, Vec<Vec<u32>>) {
     let n = prog.funcs.len();
     // (whether the body alone writes nothing, and the functions it calls)
     let mut callees: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -844,7 +891,7 @@ pub fn writes_nothing(prog: &Program, unknown: &[bool]) -> Vec<bool> {
             }
         }
         if !changed {
-            return pure;
+            return (pure, callees);
         }
     }
 }

@@ -156,6 +156,16 @@ pub struct CEnv<'a> {
     /// For each function: its source writes no memory (see `results::writes_nothing`; filled
     /// in by the verifier, empty means none).
     pub writes_nothing: Vec<bool>,
+    /// For each function `writes_nothing` says yes of: the program's functions that answer
+    /// was read through whose calls a hosted compiler may take for those of the C library's
+    /// function of their name, which stores (see `results::writes_nothing_through` and
+    /// `writes_no_memory`; filled in by the verifier, empty means none).
+    pub(crate) writes_through: Vec<Vec<u32>>,
+    /// The functions of `writes_through` for which an answer of `writes_no_memory` was no
+    /// where the bodies alone say yes: it was one of this reading of the program's calls.
+    /// (Shared by the copies of the environment made while a function is verified: see
+    /// `verify::verify_calls`.)
+    pub(crate) writes_by_reading: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<u32>>>,
     /// For each function: the pointer parameters its source may store through, bit `i` for
     /// parameter `i`, where it stores nowhere else but in its own objects; `None` for one
     /// that may write anything (see `writes::written_params`; filled in by the verifier,
@@ -406,6 +416,41 @@ impl CEnv<'_> {
         self.library.get(f).copied().unwrap_or(false) && !self.plain_own.has(f)
     }
 
+    /// Does the source of the program's function `f` write no memory, in this reading of
+    /// the program?
+    ///
+    /// `writes_nothing` is read from the bodies: a call of the program's own `memset` in
+    /// `f`, or in a function `f` calls, counts as what that `memset`'s body does.  That is
+    /// what the call is where the program's function is what it calls.  In a hosted
+    /// program the call may as well be one of the C library's function of the name
+    /// (`is_library`): `f` is then verified as a function that stores what that function
+    /// stores, and its binary may store it (a compiler that takes the call for its
+    /// built-in expands it).  The bodies say nothing of what such a call of `f` leaves as
+    /// it was, and a caller that kept a value across it by them would be proved beside a
+    /// callee that is verified to change it.  Which of the two a call was compiled as is
+    /// not known here (it is another function's code, verified on its own, under either
+    /// reading: `verify::verify_named`), so the answer is yes only where it was read
+    /// through no such function (`writes_through`: the program's `memcpy`, `memmove`,
+    /// `memset` and `strcpy`, whose library functions store; none in a freestanding
+    /// program, whose calls are the program's functions).  An answer of no that the bodies
+    /// alone do not give is noted (`writes_by_reading`): a difference found with it is one
+    /// of that way of taking the call, see `verify::verify_calls`.  (A direct call of such
+    /// a function is not asked about here: it is given what the body says only where it is
+    /// read as the program's function, see `CExec::call`.)
+    pub(crate) fn writes_no_memory(&self, f: usize) -> bool {
+        if !self.writes_nothing.get(f).copied().unwrap_or(false) {
+            return false;
+        }
+        match self.writes_through.get(f) {
+            Some(through) if !through.is_empty() => {
+                let mut noted = self.writes_by_reading.lock().unwrap_or_else(|e| e.into_inner());
+                noted.extend(through);
+                false
+            }
+            _ => true,
+        }
+    }
+
     /// Everything the environment holds besides the program, written to `out` in an order
     /// that does not depend on how its hash maps lay out their entries: two environments over
     /// the same program that write the same text place everything alike (discovery keys the
@@ -452,6 +497,8 @@ impl CEnv<'_> {
             nonzero_result,
             result_range,
             writes_nothing,
+            writes_through,
+            writes_by_reading: _,
             written_params,
             replaceable,
             register_use,
@@ -547,6 +594,9 @@ impl CEnv<'_> {
         }
         if written_params.iter().any(|w| w.is_some()) {
             write!(out, ";{written_params:?}")?;
+        }
+        if writes_through.iter().any(|t| !t.is_empty()) {
+            write!(out, ";{writes_through:?}")?;
         }
         Ok(())
     }
@@ -3378,6 +3428,8 @@ impl<'a> CEnv<'a> {
             nonzero_result: Vec::new(),
             result_range: Vec::new(),
             writes_nothing: Vec::new(),
+            writes_through: Vec::new(),
+            writes_by_reading: Default::default(),
             written_params: Vec::new(),
             replaceable: Vec::new(),
             register_use: Vec::new(),
@@ -7678,9 +7730,10 @@ impl<'a> CExec<'a> {
     }
 
     /// Does the function being verified store to no memory but its own locals, whatever it
-    /// calls (`results::writes_nothing`)?
+    /// calls (`results::writes_nothing`, where that is so however its calls are taken:
+    /// `CEnv::writes_no_memory`)?
     fn reads_only(&self) -> bool {
-        (self.frames.first()).is_some_and(|f| self.env.writes_nothing.get(f.func as usize).copied().unwrap_or(false))
+        (self.frames.first()).is_some_and(|f| self.env.writes_no_memory(f.func as usize))
     }
 
     /// May the local pointer `holder` point into global `g`?
@@ -10305,7 +10358,7 @@ impl<'a> CExec<'a> {
                     // this the rounds of a loop that reads two such structures keep what
                     // was read from each; the pairs of accesses say nothing, there being
                     // no store.)
-                    if !rust && self.reads_only() && !self.read_structs.contains(&(a, e.ty)) {
+                    if !rust && !self.read_structs.contains(&(a, e.ty)) && self.reads_only() {
                         for &(other, ty) in &self.read_structs {
                             if ty == e.ty {
                                 no_partial_overlap(ctx, a, other, size);
@@ -13458,8 +13511,8 @@ impl<'a> CExec<'a> {
             && !noreturn
             && !twice
             && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
-            && self.env.writes_nothing.get(fid as usize).copied().unwrap_or(false)
             && (self.same_unit(fid) || PURE_WRITES_NOTHING.iter().any(|entry| entry.0 == &*f.name))
+            && self.env.writes_no_memory(fid as usize)
             && let Some(value) = self.early_value(ctx, fid, args)?
         {
             self.pending_pure = true;
@@ -13699,8 +13752,8 @@ impl<'a> CExec<'a> {
                 } else if opaque
                     && !library
                     && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
-                    && self.env.writes_nothing.get(fid as usize).copied().unwrap_or(false)
                     && (self.same_unit(fid) || PURE_WRITES_NOTHING.iter().any(|x| x.0 == &*f.name))
+                    && self.env.writes_no_memory(fid as usize)
                 {
                     // A function of the program whose source writes no memory (see
                     // `results::writes_nothing`): the caller's compiler may have seen that and
@@ -13715,6 +13768,10 @@ impl<'a> CExec<'a> {
                     // budget, than it gained.  Which of the two applies only decides when the
                     // fact is used; what makes it true is the callee's source, whose code
                     // stands for it as for every call compared as a call.)
+                    // (And only where the answer is one of every way of taking the calls
+                    // the callee makes: one that calls the program's own `memset` writes
+                    // what the library's `memset` does where that call is the library's,
+                    // whatever the body of the program's says, `CEnv::writes_no_memory`.)
                     self.pending_pure = true;
                 } else if let Some(locals) = self.written_locals(ctx, fid, opaque && !library && !twice, args, &vals) {
                     // A function of the program whose source stores only through pointer
@@ -13743,6 +13800,14 @@ impl<'a> CExec<'a> {
                 // out, and that changes no memory (see `silent_output`).
                 let silent = !noreturn && !twice && self.silent_output(ctx, &f.name, &vals);
                 self.pending_pure |= silent;
+                // (A function of the program whose source writes no memory, compared as a
+                // call: see the quotient below.)
+                let quiet = opaque
+                    && !library
+                    && !twice
+                    && !noreturn
+                    && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
+                    && self.env.writes_no_memory(fid as usize);
                 let mut r = self.event(ctx, &f.name, vals, ret, noreturn);
                 let event = self.events.last_mut().expect("the call event");
                 event.copy_member = member;
@@ -13754,13 +13819,7 @@ impl<'a> CExec<'a> {
                     event.origin = Some((fid, e.loc));
                     // Keep the call, its argument checks and the dependency on the
                     // callee's proof. Both executions get the same quotient (#227).
-                    if !library
-                        && !twice
-                        && !noreturn
-                        && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
-                        && self.env.writes_nothing.get(fid as usize).copied().unwrap_or(false)
-                        && let Some(q) = quotient_result(ctx, p, f, args, &pure_args)
-                    {
+                    if quiet && let Some(q) = quotient_result(ctx, p, f, args, &pure_args) {
                         event.ret = Some((q, false));
                         r = Some(q);
                     }
@@ -16169,8 +16228,8 @@ impl<'a> CExec<'a> {
             && !special
             && f.body.is_some()
             && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
-            && self.env.writes_nothing.get(fid as usize).copied().unwrap_or(false)
             && self.same_unit(fid)
+            && self.env.writes_no_memory(fid as usize)
     }
 
     /// The locals of the caller that a call of the program's function `fid` with the

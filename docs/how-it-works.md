@@ -1807,6 +1807,22 @@ library's function like a call the source wrote (`INCONCLUSIVE` with `rests
 on the library's meaning for a function the program defines` where it is not
 proved to be).
 
+A definition of `memcpy`, `memmove`, `memset` or `strcpy` whose body stores
+nowhere (a `memset` that only returns its argument) makes what a function that
+calls it stores depend on how its call was compiled: nothing where the call is
+the program's function, what the library's function stores where it is the
+compiler's built-in. Which of the two the compiler took is not in the source
+(GCC inlines the body of a `memset` it sees and expands its built-in for one
+that is only declared), so in a hosted program a caller of such a function
+that is compared as a call is verified with nothing taken of what that callee
+leaves as it was, which holds either way. A caller that keeps a value across
+the call is then `INCONCLUSIVE` (`not_sure: where a call of the program's own
+memset in a function it calls is the C library's function (the compiler's
+built-in), which stores: MISMATCH: ...; but where it is the program's
+function, which stores nothing: PROVED`): a difference only if it is one both
+ways. In a freestanding program (`-ffreestanding`) the call is the program's
+function and the caller is proved.
+
 ### Explicit built-ins (`__builtin_memcpy` and the like)
 
 A call the source writes `__builtin_NAME` (`__builtin_memcpy`,
