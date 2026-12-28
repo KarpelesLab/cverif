@@ -136,6 +136,10 @@ pub struct Image {
     /// leaves them, at address zero (see [`Image::weak_cases`]); the others have the slot
     /// of an undefined symbol, as a link that defines them has them somewhere.
     pub(crate) weak_null: Vec<String>,
+    /// The unit the image's debug information records as declaring the function (`true`,
+    /// its address without the Thumb bit) or the object at an address: see
+    /// [`Image::declared_unit`].
+    pub(crate) declared: std::collections::BTreeMap<(u32, bool), String>,
 }
 
 /// Relocations against undefined symbols (opaque).
@@ -205,12 +209,18 @@ fn debug_lines(bytes: &[u8], secs: &[Section], sym_addr: &[u32], relocatable: bo
     crate::lines::Lines::parse(&d, &strings)
 }
 
-/// The compile units of `.debug_info`, relocations applied.
-fn debug_units(bytes: &[u8], secs: &[Section], sym_addr: &[u32], relocatable: bool) -> Vec<crate::lines::CompUnit> {
+/// The compile units of `.debug_info`, relocations applied, and where they place the
+/// variables and functions of their units (`lines::Placed`).
+fn debug_units(
+    bytes: &[u8],
+    secs: &[Section],
+    sym_addr: &[u32],
+    relocatable: bool,
+) -> (Vec<crate::lines::CompUnit>, Vec<crate::lines::Placed>) {
     let sec = |n: &str| debug_section(bytes, secs, sym_addr, relocatable, n);
     let info = sec(".debug_info");
     if info.is_empty() {
-        return Vec::new();
+        return Default::default();
     }
     let (abbrev, str, line_str, str_offsets) = (
         sec(".debug_abbrev"),
@@ -218,13 +228,41 @@ fn debug_units(bytes: &[u8], secs: &[Section], sym_addr: &[u32], relocatable: bo
         sec(".debug_line_str"),
         sec(".debug_str_offsets"),
     );
-    crate::lines::compile_units(&crate::lines::UnitSections::new(
+    crate::lines::units_and_places(&crate::lines::UnitSections::new(
         &info,
         &abbrev,
         &str,
         &line_str,
         &str_offsets,
     ))
+}
+
+/// What the debug information records of the unit that declares what is at an address
+/// (`lines::Placed`), by address and by whether it is a function's (then without the Thumb
+/// bit).
+///
+/// Only where the record is one: several units recorded at one address say nothing, and
+/// neither does address zero, which is where the linker leaves the records of what it
+/// discarded.
+fn declared_units(placed: &[crate::lines::Placed]) -> std::collections::BTreeMap<(u32, bool), String> {
+    let mut units: HashMap<(u32, bool), Option<&str>> = HashMap::new();
+    for p in placed {
+        let addr = p.addr & !(p.func as u32);
+        if addr == 0 {
+            continue;
+        }
+        units
+            .entry((addr, p.func))
+            .and_modify(|u| {
+                if *u != Some(p.unit.as_str()) {
+                    *u = None;
+                }
+            })
+            .or_insert(Some(p.unit.as_str()));
+    }
+    (units.into_iter())
+        .filter_map(|(at, unit)| Some((at, unit?.to_string())))
+        .collect()
 }
 
 /// Static base used when laying out a relocatable object that has SB-relative relocations.
@@ -857,9 +895,11 @@ impl Image {
             }
         }
         img.lines = debug_lines(bytes, &secs, &sym_addr, relocatable);
-        img.units = debug_units(bytes, &secs, &sym_addr, relocatable);
+        let (units, placed) = debug_units(bytes, &secs, &sym_addr, relocatable);
+        img.units = units;
         img.meta = ElfMeta::parse(bytes);
         img.finish();
+        img.declared = declared_units(&placed);
         Ok(img)
     }
 
@@ -904,6 +944,23 @@ impl Image {
                 self.symbols[i].file = self.owner(self.symbols[i].addr).map(str::to_string);
             }
         }
+    }
+
+    /// The unit the image's debug information records as declaring `s`, a function or an
+    /// object, if it records one (`lines::Placed`).
+    ///
+    /// The symbol table of a link-time optimised image has the local symbols of the `-flto`
+    /// units after `FILE` symbols without a name (those of the link's partitions, which are
+    /// no source file), and the statics the partitions share as global symbols: it names no
+    /// file for either.  The debug information of such an image still says which unit
+    /// declares what is at an address, as a named `FILE` symbol says for the symbols that
+    /// follow it, and is used as that is: to tell which symbol may be which unit's.
+    pub(crate) fn declared_unit(&self, s: &Symbol) -> Option<&str> {
+        let key = (s.addr, s.kind == SymKind::Func);
+        (s.kind != SymKind::Other)
+            .then(|| self.declared.get(&key))
+            .flatten()
+            .map(String::as_str)
     }
 
     /// The object file that contributed the byte at `addr`, if the image records it.
@@ -1832,6 +1889,9 @@ impl Image {
         img.owners = (self.owners.iter())
             .map(|(a, n)| (moved.there(*a), n.clone()))
             .collect();
+        img.declared = (self.declared.iter())
+            .map(|(&(a, func), n)| ((moved.there(a), func), n.clone()))
+            .collect();
         img.changing = self.changing.iter().map(|&a| moved.there(a)).collect();
         for t in &mut img.tags {
             t.addr = mv(t.addr);
@@ -2676,5 +2736,45 @@ mod tests {
             assert_eq!(second.cuts, other.cuts, "{across:x?}");
             assert_eq!(second.unknown_code, other.unknown_code, "{across:x?}");
         }
+    }
+
+    /// What the debug information records of an address is the unit of the function or of
+    /// the object there, not of both, and not of a symbol that is neither; two units
+    /// recorded at one address, or one at address zero, say nothing.
+    #[test]
+    fn debug_records_say_the_unit_of_a_function_or_an_object() {
+        let sym = |name: &str, addr, kind| Symbol {
+            name: name.to_string(),
+            addr,
+            size: 4,
+            kind,
+            global: false,
+            file: Some(String::new()),
+        };
+        let placed = |addr, func, unit: &str| crate::lines::Placed {
+            addr,
+            func,
+            unit: unit.to_string(),
+        };
+        let image = Image {
+            declared: declared_units(&[
+                placed(0x100, false, "src/b.c"),
+                placed(0x104, false, "src/a.c"),
+                placed(0x10c, false, "src/a.c"),
+                placed(0x10c, false, "src/b.c"),
+                placed(0x201, true, "src/a.c"),
+                placed(0, false, "src/a.c"),
+            ]),
+            ..Default::default()
+        };
+        let unit = |name: &str, addr, kind| image.declared_unit(&sym(name, addr, kind));
+        assert_eq!(unit("count.lto_priv.0", 0x100, SymKind::Object), Some("src/b.c"));
+        assert_eq!(unit("count.lto_priv.1", 0x104, SymKind::Object), Some("src/a.c"));
+        assert_eq!(unit("_end", 0x104, SymKind::Other), None);
+        assert_eq!(unit("twice", 0x10c, SymKind::Object), None);
+        assert_eq!(unit("helper", 0x200, SymKind::Func), Some("src/a.c"));
+        assert_eq!(unit("table", 0x200, SymKind::Object), None);
+        assert_eq!(unit("unrecorded", 0x110, SymKind::Object), None);
+        assert_eq!(unit("discarded", 0, SymKind::Object), None);
     }
 }

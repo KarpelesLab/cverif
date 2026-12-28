@@ -701,8 +701,14 @@ types, calling conventions, overflow assumptions and source constructs.
   it, are `UNSUPPORTED`. A caller that meets it only in a callee it followed
   (after the call compared as a call differed) is `INCONCLUSIVE`, naming it.
 - Whole firmware: link-time optimisation removes most of what identifies a
-  function (file symbols, names, boundaries), so little beyond exported entry
-  points is proved for LTO builds. Function-local statics of the same name in
+  function (file symbols, names, boundaries), so less is proved for LTO builds
+  than for the same sources linked without it. The statics of the `-flto` units
+  are found where the image's debug information says which unit declares them
+  (compile and link with `-g`); without it, statics of one name in several
+  units (`name.lto_priv.N`) are placed only where their contents, the code of
+  their unit's functions or an object that points to them single one out, and
+  are otherwise not located: the functions that use them are `UNSUPPORTED`.
+  Function-local statics of the same name in
   several files (GCC's `name.N`) cannot be told apart from an `nm` listing
   alone. Initialised data is compared object by object; code that reads
   constant data is proved against the image's bytes, so a changed table shows

@@ -526,6 +526,7 @@ fn image_key(image: &Image) -> String {
         weak_undefined,
         weak_unapplied,
         weak_null,
+        declared,
     } = image;
     let mut d = crate::cache::Digest::new();
     for s in segments {
@@ -540,7 +541,7 @@ fn image_key(image: &Image) -> String {
             "{objects:?};{ext:?};{comment:?};{producer:?};{short_enums:?};{static_base:?};{rwpi:?};\
              {needs_static_base:?};{relocatable:?};{owners:?};{meta:?};{hard_float:?};{soft_bounds:?};\
              {set_aside:?};{profile:?};{lines:?};{units:?};{undef_relocs:?};{tags:?};{changing:?};{unknown:?};\
-             {cuts:?};{unknown_code:?};{weak_undefined:?};{weak_unapplied:?};{weak_null:?}"
+             {cuts:?};{unknown_code:?};{weak_undefined:?};{weak_unapplied:?};{weak_null:?};{declared:?}"
         )
         .as_bytes(),
     );

@@ -67,7 +67,16 @@ two sources with one base name (`board/usb.c`, `lib/usb.c`) are not told apart
 by them: a static object is then placed by its size and by the addresses the
 code of its own file's functions loads and stores, and stays unplaced
 (`UNSUPPORTED`) when those do not single one out. No object of the binary is
-taken for two static objects of the sources. The numbers compilers add to names
+taken for two static objects of the sources. A link-time optimised image
+(`-flto`) names no file for the statics of its units: its local symbols follow a
+`FILE` symbol without a name, and statics of one name in several units are
+renamed `name.lto_priv.N`, numbered in no order of the units. There the file is
+the unit that the image's debug information records as declaring what is at the
+symbol's address (build and link with `-g`); a symbol with no record may be any
+unit's, and is placed like a static of two sources with one base name, or, for
+an object nothing else places, where an object that is placed points to it (a
+`static const` descriptor that only the exported object of its unit refers
+to). The numbers compilers add to names
 (`name.0`, `name.1` for the members of a structure clang broke up, `name.N` for
 statics in functions) decide nothing either: sizes, initial contents and the
 addresses each function's code uses do. Where clang's parts of a structure stay

@@ -347,7 +347,50 @@ impl<'a> UnitSections<'a> {
 /// that is proved depends on these (they decide how a source file is preprocessed, as the
 /// compiler of that unit was told to).
 pub fn compile_units(s: &UnitSections) -> Vec<CompUnit> {
+    units_and_places(s).0
+}
+
+/// Where the debug information puts a variable or a function that another unit declares: a
+/// `DW_TAG_variable` whose `DW_AT_location` is one fixed address (`DW_OP_addr`), or a
+/// `DW_TAG_subprogram` with a `DW_AT_low_pc`, that is an instance of an entry of another
+/// unit (`DW_AT_abstract_origin`, `DW_AT_specification`, followed to their end).  The unit
+/// is that other one.
+///
+/// A link-time optimised image is described that way: its code and data are placed by the
+/// units of the link's partitions, which name no source file, and each of their entries
+/// refers to the entry of the unit that declares the variable or function.  (An entry that
+/// refers to no other unit says nothing here.  In the unit of a source file it is that
+/// file's, which the symbol table says as well; in the unit of a partition it is what was
+/// compiled without debug information, of a file nothing names.)
+///
+/// This is what the compiler recorded, like the file a symbol table names for a local
+/// symbol, and is used as that is: to tell which symbol may be which unit's.  Nothing that
+/// is proved depends on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Placed {
+    pub(crate) addr: u32,
+    /// A function's entry (with the Thumb bit as recorded), not a variable's address.
+    pub(crate) func: bool,
+    /// `DW_AT_name` of the declaring compile unit: its source file as the compiler was
+    /// given it.
+    pub(crate) unit: String,
+}
+
+/// The entries of `.debug_info` that place something, before their units are known: (address,
+/// whether a function, offset of the entry in the section), and for every variable or
+/// function entry that is an instance of another, the offset of that other.
+#[derive(Default)]
+struct Places {
+    placed: Vec<(u32, bool, u32)>,
+    origin: std::collections::HashMap<u32, u32>,
+}
+
+/// The compile units of `.debug_info` (see `compile_units`) and what they place (`Placed`).
+pub(crate) fn units_and_places(s: &UnitSections) -> (Vec<CompUnit>, Vec<Placed>) {
     let mut out = Vec::new();
+    let mut places = Places::default();
+    // Each unit's bytes in the section, with its index in `out` where it could be read.
+    let mut spans: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut p = 0usize;
     while p + 4 <= s.info.len() {
         let mut r = Reader { d: s.info, p };
@@ -356,21 +399,55 @@ pub fn compile_units(s: &UnitSections) -> Vec<CompUnit> {
             break;
         }
         let end = (r.p + len as usize).min(s.info.len());
-        if let Some(u) = compile_unit(
+        let unit = compile_unit(
             &mut Reader {
                 d: &s.info[..end],
                 p: r.p,
             },
             s,
-        ) {
-            out.push(u);
-        }
+            &mut places,
+        );
+        spans.push((p, end, unit.is_some().then_some(out.len())));
+        out.extend(unit);
         p = end;
     }
-    out
+    // The unit an entry is in: its index in `spans`.
+    let unit_at = |at: u32| -> Option<usize> {
+        let i = spans.partition_point(|u| u.0 <= at as usize).checked_sub(1)?;
+        ((at as usize) < spans[i].1).then_some(i)
+    };
+    let mut placed = Vec::new();
+    for &(addr, func, die) in &places.placed {
+        // (An entry refers to an abstract instance, which may be a declaration's
+        // definition in turn: a few steps at most.  A chain that does not end is no record.)
+        let mut at = die;
+        let mut steps = 0;
+        while steps < 8
+            && let Some(&next) = places.origin.get(&at)
+        {
+            at = next;
+            steps += 1;
+        }
+        if places.origin.contains_key(&at) {
+            continue;
+        }
+        let (Some(from), Some(to)) = (unit_at(die), unit_at(at)) else {
+            continue;
+        };
+        if from != to
+            && let Some(unit) = spans[to].2
+        {
+            placed.push(Placed {
+                addr,
+                func,
+                unit: out[unit].name.clone(),
+            });
+        }
+    }
+    (out, placed)
 }
 
-fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
+fn compile_unit(r: &mut Reader, s: &UnitSections, places: &mut Places) -> Option<CompUnit> {
     // (Offsets of `DW_FORM_ref*` are from the start of the unit, its length included.)
     let unit_start = r.p.checked_sub(4)?;
     let version = r.u16()?;
@@ -418,9 +495,22 @@ fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
         Str(String),
         Strx(u64),
         Num(u64),
-        /// A reference from the start of the section (`DW_FORM_ref_addr`): not resolved.
-        Addr,
+        /// A reference from the start of the section (`DW_FORM_ref_addr`).
+        Ref(u64),
+        /// An address of the target (`DW_FORM_addr`).
+        Address(u32),
+        /// A location that is one fixed address (an expression that is `DW_OP_addr` alone).
+        Place(u32),
     }
+    // A block or expression of `n` bytes: the address it is, if it is `DW_OP_addr` and no more.
+    let block = |r: &mut Reader, n: usize| -> Option<V> {
+        let b = r.d.get(r.p..r.p.checked_add(n)?)?;
+        r.p += n;
+        Some(match *b {
+            [0x03, a, b, c, d] if addr_size == 4 => V::Place(u32::from_le_bytes([a, b, c, d])),
+            _ => V::Num(0),
+        })
+    };
     // One entry's attributes, or None where a form is not understood.
     let entry = |r: &mut Reader, specs: &Specs| -> Option<Vec<(u64, V)>> {
         let mut vals: Vec<(u64, V)> = Vec::new();
@@ -440,6 +530,7 @@ fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
                     V::Strx(lo | u64::from(r.u8()?) << 16)
                 }
                 0x28 => V::Strx(u64::from(r.u32()?)),
+                0x01 if addr_size == 4 => V::Address(r.u32()?),
                 0x01 => {
                     r.skip(addr_size as usize)?;
                     V::Num(0)
@@ -451,9 +542,10 @@ fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
                     V::Num(0)
                 }
                 0x06 | 0x13 | 0x17 | 0x1c | 0x1d | 0x2c => V::Num(u64::from(r.u32()?)),
+                0x10 if version != 2 || addr_size == 4 => V::Ref(u64::from(r.u32()?)),
                 0x10 => {
-                    r.skip(if version == 2 { addr_size as usize } else { 4 })?;
-                    V::Addr
+                    r.skip(addr_size as usize)?;
+                    V::Ref(u64::MAX)
                 }
                 0x14 => V::Num(u64::from(r.u32()?) | u64::from(r.u32()?) << 32),
                 0x07 | 0x20 | 0x24 => {
@@ -470,23 +562,19 @@ fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
                 0x21 => V::Num(imp as u64),
                 0x0a => {
                     let n = r.u8()? as usize;
-                    r.skip(n)?;
-                    V::Num(0)
+                    block(r, n)?
                 }
                 0x03 => {
                     let n = r.u16()? as usize;
-                    r.skip(n)?;
-                    V::Num(0)
+                    block(r, n)?
                 }
                 0x04 => {
                     let n = r.u32()? as usize;
-                    r.skip(n)?;
-                    V::Num(0)
+                    block(r, n)?
                 }
                 0x09 | 0x18 => {
                     let n = r.uleb()? as usize;
-                    r.skip(n)?;
-                    V::Num(0)
+                    block(r, n)?
                 }
                 _ => return None,
             };
@@ -514,7 +602,7 @@ fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
                 let off = Reader { d: s.str_offsets, p: o }.u32()?;
                 cstr_at(s.str, off as usize)
             }
-            V::Num(_) | V::Addr => None,
+            V::Num(_) | V::Ref(_) | V::Address(_) | V::Place(_) => None,
         })
     };
     let num_of = |vals: &[(u64, V)], at: u64| {
@@ -551,6 +639,34 @@ fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
             break;
         };
         let Some(vals) = entry(r, specs) else { break };
+        // A variable or a function (`DW_TAG_variable`, `DW_TAG_subprogram`), at any depth:
+        // the entry it is an instance of (`DW_AT_abstract_origin`, `DW_AT_specification`: an
+        // offset in this unit, or in the section), and where it is, if at one fixed address
+        // (`DW_AT_location`, `DW_AT_low_pc`).  See `Placed`.
+        if matches!(tag, 0x34 | 0x2e)
+            && let Ok(die) = u32::try_from(unit_start as u64 + at)
+        {
+            // (`DW_FORM_ref1` to `DW_FORM_ref_udata` are offsets in the unit; a number in
+            // any other form is no reference to an entry of this file.)
+            let origin = specs.iter().zip(&vals).find_map(|(&(a, form, _), (_, v))| match v {
+                _ if !matches!(a, 0x31 | 0x47) => None,
+                V::Num(n) if matches!(form, 0x11..=0x15) => u32::try_from(unit_start as u64 + n).ok(),
+                V::Ref(n) => u32::try_from(*n).ok(),
+                _ => None,
+            });
+            if let Some(o) = origin {
+                places.origin.insert(die, o);
+            }
+            let func = *tag == 0x2e;
+            let addr = vals.iter().find_map(|(a, v)| match v {
+                V::Place(p) if !func && *a == 0x02 => Some(*p),
+                V::Address(p) if func && *a == 0x11 => Some(*p),
+                _ => None,
+            });
+            if let Some(addr) = addr {
+                places.placed.push((addr, func, die));
+            }
+        }
         // Base types, type names and qualifiers, wherever they are (a type a typedef names
         // may be declared at any depth, though compilers put them at file scope).
         if matches!(tag, 0x24 | 0x16 | 0x26 | 0x35) {
@@ -595,4 +711,141 @@ fn compile_unit(r: &mut Reader, s: &UnitSections) -> Option<CompUnit> {
         }
     }
     Some(unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An abbreviation: (code, tag, has children, (attribute, form)...).
+    type Abbrev = (u8, u8, bool, &'static [(u8, u8)]);
+
+    /// The abbreviations of the units below.
+    const ABBREVS: &[Abbrev] = &[
+        // DW_TAG_compile_unit: DW_AT_name (DW_FORM_string).
+        (1, 0x11, true, &[(0x03, 0x08)]),
+        // DW_TAG_variable: DW_AT_abstract_origin (DW_FORM_ref_addr), DW_AT_location (exprloc).
+        (2, 0x34, false, &[(0x31, 0x10), (0x02, 0x18)]),
+        // DW_TAG_subprogram: DW_AT_abstract_origin (DW_FORM_ref_addr), DW_AT_low_pc (addr).
+        (3, 0x2e, false, &[(0x31, 0x10), (0x11, 0x01)]),
+        // DW_TAG_variable: DW_AT_name, DW_AT_location.
+        (4, 0x34, false, &[(0x03, 0x08), (0x02, 0x18)]),
+        // DW_TAG_variable: DW_AT_abstract_origin (DW_FORM_ref4), DW_AT_location.
+        (5, 0x34, false, &[(0x31, 0x13), (0x02, 0x18)]),
+        // DW_TAG_variable, DW_TAG_subprogram: DW_AT_name.
+        (6, 0x34, false, &[(0x03, 0x08)]),
+        (7, 0x2e, false, &[(0x03, 0x08)]),
+        // DW_TAG_subprogram: DW_AT_specification (DW_FORM_ref4).
+        (8, 0x2e, false, &[(0x47, 0x13)]),
+        // DW_TAG_variable: DW_AT_abstract_origin as a number (DW_FORM_data4), DW_AT_location.
+        (9, 0x34, false, &[(0x31, 0x06), (0x02, 0x18)]),
+    ];
+
+    fn abbrevs() -> Vec<u8> {
+        let mut out = Vec::new();
+        for &(code, tag, children, attrs) in ABBREVS {
+            out.extend([code, tag, children as u8]);
+            for &(at, form) in attrs {
+                out.extend([at, form]);
+            }
+            out.extend([0, 0]);
+        }
+        out.push(0);
+        out
+    }
+
+    /// A DWARF 4 unit of 32-bit addresses named `name`, with these entries as the children of
+    /// its first one.
+    fn unit(name: &str, entries: &[u8]) -> Vec<u8> {
+        let mut body = vec![1];
+        body.extend(name.bytes().chain([0]));
+        body.extend(entries);
+        body.push(0);
+        let mut u = ((body.len() + 7) as u32).to_le_bytes().to_vec();
+        u.extend(4u16.to_le_bytes());
+        u.extend(0u32.to_le_bytes());
+        u.push(4);
+        u.extend(body);
+        u
+    }
+
+    /// `DW_OP_addr addr` as a `DW_FORM_exprloc`.
+    fn at(addr: u32) -> Vec<u8> {
+        let mut v = vec![5, 0x03];
+        v.extend(addr.to_le_bytes());
+        v
+    }
+
+    fn places(info: &[u8]) -> Vec<(u32, bool, String)> {
+        let abbrev = abbrevs();
+        let (units, placed) = units_and_places(&UnitSections::new(info, &abbrev, &[], &[], &[]));
+        assert_eq!(units.len(), 2, "both units are read");
+        placed.into_iter().map(|p| (p.addr, p.func, p.unit)).collect()
+    }
+
+    /// What a link-time optimised image records: the unit of the link's partition places the
+    /// variables and functions, and each of its entries refers to the entry of the unit that
+    /// declares it.  Only those are records, under the declaring unit's name: an entry the
+    /// partition's unit has of its own (what was compiled without debug information) and one
+    /// a source's unit places itself are none.
+    #[test]
+    fn a_placed_entry_is_its_declaring_units() {
+        // The unit of `src/a.c`, first in the section: its entries start after the header
+        // (11 bytes), the first one's code and the name.
+        let first = 11 + 1 + "src/a.c".len() as u32 + 1;
+        let mut a = Vec::new();
+        let count = first + a.len() as u32;
+        a.extend([6]);
+        a.extend(b"count\0");
+        let helper = first + a.len() as u32;
+        a.extend([7]);
+        a.extend(b"helper\0");
+        // (A definition that refers to its declaration: `DW_AT_specification`, an offset in
+        // the unit.)
+        let defined = first + a.len() as u32;
+        a.extend([8]);
+        a.extend(helper.to_le_bytes());
+        // A variable the unit places itself.
+        a.extend([4]);
+        a.extend(b"own\0");
+        a.extend(at(0x2000_0010));
+        let a = unit("src/a.c", &a);
+
+        let mut p = Vec::new();
+        // An instance of `count` of `src/a.c`, and one of `helper` through its definition.
+        p.extend([2]);
+        p.extend(count.to_le_bytes());
+        p.extend(at(0x2000_0000));
+        p.extend([3]);
+        p.extend(defined.to_le_bytes());
+        p.extend(0x8001u32.to_le_bytes());
+        // A variable of the partition's own, and an instance of it in the same unit.
+        let local = a.len() as u32 + 11 + 1 + "<artificial>".len() as u32 + 1 + p.len() as u32;
+        p.extend([4]);
+        p.extend(b"late\0");
+        p.extend(at(0x2000_0004));
+        p.extend([5]);
+        p.extend((local - a.len() as u32).to_le_bytes());
+        p.extend(at(0x2000_0008));
+        // A number that is no reference where one is expected.
+        p.extend([9]);
+        p.extend(count.to_le_bytes());
+        p.extend(at(0x2000_000c));
+        let p = unit("<artificial>", &p);
+
+        let expect = vec![
+            (0x2000_0000, false, "src/a.c".to_string()),
+            (0x8001, true, "src/a.c".to_string()),
+        ];
+        // (In either order of the units: the offsets above are those of `src/a.c` first.)
+        assert_eq!(places(&[a.clone(), p].concat()), expect);
+
+        // An entry whose chain of references does not end is no record.
+        let mut q = Vec::new();
+        let looped = a.len() as u32 + 11 + 1 + "<artificial>".len() as u32 + 1;
+        q.extend([5]);
+        q.extend((looped - a.len() as u32).to_le_bytes());
+        q.extend(at(0x2000_0020));
+        assert_eq!(places(&[a, unit("<artificial>", &q)].concat()), vec![]);
+    }
 }

@@ -724,13 +724,21 @@ fn files_named_alike(image: &Image, unit_stems: &[&str]) -> bool {
         .any(|f| unit_stems.contains(&file_stem(f)))
 }
 
-/// The units a symbol may come from as far as the file the image records for it says:
+/// The file the image's symbols record a symbol as coming from.  A record without a name is
+/// none: the `FILE` symbol of a partition of a link-time optimised link has an empty name,
+/// and the symbols after it are those of whichever `-flto` units the partition holds (the
+/// image's debug information may still say which, see `Image::declared_unit`).
+fn recorded_file(s: &crate::image::Symbol) -> Option<&str> {
+    s.file.as_deref().filter(|f| !f.is_empty())
+}
+
+/// The units a symbol may come from as far as the `file` the image records for it says:
 /// `None` where the image does not say (or its files are not named as the units are,
 /// `named_alike`); otherwise every unit whose file has that base name (none, for a file that
 /// is none of the units).  Base names only narrow: `board/usb.c` and `lib/usb.c` are both
 /// `usb`.
-fn symbol_units(unit_stems: &[&str], named_alike: bool, s: &crate::image::Symbol) -> Option<Vec<usize>> {
-    let stem = file_stem(s.file.as_deref()?);
+fn symbol_units(unit_stems: &[&str], named_alike: bool, file: Option<&str>) -> Option<Vec<usize>> {
+    let stem = file_stem(file?);
     let v: Vec<usize> = (0..unit_stems.len()).filter(|&u| unit_stems[u] == stem).collect();
     (!v.is_empty() || named_alike).then_some(v)
 }
@@ -755,6 +763,15 @@ fn strip_unique(name: &str, bare_number: bool) -> &str {
     }
 }
 
+/// Whether `s`, a symbol that may be the function or object `name` of internal linkage, is
+/// a symbol of something with internal linkage: a local symbol, or a global one under a
+/// name made unique (`name.lto_priv.N`), as a link-time optimised link has the statics its
+/// partitions share.  (A global symbol of the plain name is another unit's definition with
+/// external linkage, and stands for the static only where no such symbol does.)
+fn is_private(s: &crate::image::Symbol, name: &str) -> bool {
+    !s.global || s.name != name
+}
+
 /// Decide which symbol each source function and object corresponds to.
 ///
 /// A name with external linkage is the global symbol of that name.  A name with internal
@@ -777,7 +794,13 @@ fn strip_unique(name: &str, bare_number: bool) -> &str {
 ///   contributions) excludes the units whose file has another name.  These are base names,
 ///   so they only narrow: two units with one base name (`board/usb.c`, `lib/usb.c`) are
 ///   both still possible for a symbol of that file, and the symbol is a unit's for sure only
-///   if no other of those units defines a static of that name;
+///   if no other of those units defines a static of that name.  Where the symbol table
+///   names no file (the symbols of a link-time optimised link follow a `FILE` symbol
+///   without a name, and the statics its partitions share are global symbols
+///   `name.lto_priv.N`, numbered in no order of the units), the file of a candidate for a
+///   name with internal linkage is the unit the image's debug information records as
+///   declaring what is at the symbol's address (`Image::declared_unit`), if it has one; a
+///   symbol with no record is a candidate for every unit;
 /// - the candidate must be large enough to hold the object (it may be larger: an initialised
 ///   flexible array member, as MicroPython's types have, is in the symbol's size, not the
 ///   type's);
@@ -786,7 +809,9 @@ fn strip_unique(name: &str, bare_number: bool) -> &str {
 ///   the object: if those hit candidates, they decide, and only when they hit one (or one
 ///   of exactly the object's size);
 /// - the initial contents, when they are plain bytes and no other unit's object of that name
-///   has the same.
+///   has the same;
+/// - the objects that point to it: the address the binary's copy of an object already
+///   placed holds where the source's holds the address of the static (`bind_referred`).
 pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
     let unit_stems: Vec<&str> = prog.units.iter().map(|u| file_stem(u)).collect();
     let named_alike = files_named_alike(image, &unit_stems);
@@ -795,7 +820,7 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
     // static of a unit whose source was not given) in an image whose files are named as the
     // units are; `None` where the image does not say or several units have the file's name.
     let unit_of = |s: &crate::image::Symbol| -> Option<Option<usize>> {
-        let stem = file_stem(s.file.as_deref()?);
+        let stem = file_stem(recorded_file(s)?);
         let mut it = unit_stems.iter().enumerate().filter(|(_, u)| **u == stem);
         match (it.next(), it.next()) {
             (Some((i, _)), None) => Some(Some(i)),
@@ -803,7 +828,18 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             _ => None,
         }
     };
-    let units_of = |s: &crate::image::Symbol| symbol_units(&unit_stems, named_alike, s);
+    let units_of = |s: &crate::image::Symbol| symbol_units(&unit_stems, named_alike, recorded_file(s));
+    // The same for a symbol that may be a function or an object of internal linkage: where
+    // the symbols name no file for it, the unit the image's debug information records as
+    // declaring what is at its address (`Image::declared_unit`), in an image whose records
+    // name units as the program's are.  (Not for a definition with external linkage: its
+    // unit is here the one that first declares it, which need not be the one that defines
+    // it and that the record names.)
+    let declared_alike = (image.declared.values()).any(|f| unit_stems.contains(&file_stem(f)));
+    let owners_of = |s: &crate::image::Symbol| match recorded_file(s) {
+        Some(file) => symbol_units(&unit_stems, named_alike, Some(file)),
+        None => symbol_units(&unit_stems, declared_alike, image.declared_unit(s)),
+    };
     // Sort the candidates for an internal-linkage definition of unit `unit` (`defs`: the
     // units that define something of that name, `unit` among them) into those that are
     // this unit's for sure (its file allows this unit and no other of `defs`) and those
@@ -814,11 +850,12 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
     // among the sources, has one (Trezor One's `erase_sector` of `flash_area.c` and of
     // `norcow.c`).  The function is then absent from the image, which is what it is
     // reported as.
-    let classify = |cands: &[&'_ crate::image::Symbol], unit: usize, defs: &[usize]| {
+    // (`internal`: the definition has internal linkage, see `owners_of`.)
+    let classify = |cands: &[&'_ crate::image::Symbol], unit: usize, defs: &[usize], internal: bool| {
         let mut sure: Vec<u32> = Vec::new();
         let mut unknown: Vec<u32> = Vec::new();
         for s in cands {
-            match units_of(s) {
+            match if internal { owners_of(s) } else { units_of(s) } {
                 Some(v) if !v.contains(&unit) => {}
                 Some(v) if defs.iter().all(|d| *d == unit || !v.contains(d)) => sure.push(s.addr),
                 _ => unknown.push(s.addr),
@@ -832,8 +869,12 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
     };
     // Choose among them: the one that is this unit's for sure; or the one candidate there
     // is, if no other unit defines that name; otherwise the candidates that remain.
-    let pick_static = |cands: &[&crate::image::Symbol], unit: usize, defs: &[usize]| -> Result<Option<u32>, Vec<u32>> {
-        let (sure, unknown) = classify(cands, unit, defs);
+    let pick_static = |cands: &[&crate::image::Symbol],
+                       unit: usize,
+                       defs: &[usize],
+                       internal: bool|
+     -> Result<Option<u32>, Vec<u32>> {
+        let (sure, unknown) = classify(cands, unit, defs, internal);
         let rivals = defs.iter().any(|d| *d != unit);
         match (sure.len(), unknown.len()) {
             (1, _) => Ok(Some(sure[0])),
@@ -915,12 +956,13 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             None
         } else {
             let defs = &func_defs[&*f.name];
-            let locals: Vec<&crate::image::Symbol> = if f.is_static && cands.iter().any(|s| !s.global) {
-                cands.iter().copied().filter(|s| !s.global).collect()
+            let private = |s: &&crate::image::Symbol| is_private(s, &f.name);
+            let locals: Vec<&crate::image::Symbol> = if f.is_static && cands.iter().any(private) {
+                cands.iter().copied().filter(private).collect()
             } else {
                 cands.clone()
             };
-            match pick_static(&locals, unit, defs) {
+            match pick_static(&locals, unit, defs, f.is_static) {
                 Ok(a) => a,
                 Err(c) => {
                     out.ambiguous.push((i as u32, c));
@@ -948,6 +990,9 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
     };
     let digits = |r: &str| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit());
     let rust_objects = crate::rust::symbols::objects(prog, image);
+    // The statics at file scope left unbound among several symbols, with those symbols'
+    // addresses (see `bind_referred`).
+    let mut undecided: HashMap<usize, Vec<u32>> = HashMap::new();
     for (i, g) in prog.globals.iter().enumerate() {
         if prog.rust_statics.contains(&(i as u32)) {
             out.globals.push(rust_objects.get(&*g.name).copied().flatten());
@@ -962,7 +1007,7 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                 .filter(|&j| prog.globals[j].is_local_static && prog.globals[j].name == g.name)
                 .map(|j| prog.global_unit.get(j).copied().unwrap_or(0) as usize)
                 .collect();
-            let allowed = |s: &crate::image::Symbol| units_of(s).is_none_or(|v| v.contains(&unit));
+            let allowed = |s: &crate::image::Symbol| owners_of(s).is_none_or(|v| v.contains(&unit));
             // clang: `function.name`, `function.name.N` for a second one of that name.
             let clang: Vec<&crate::image::Symbol> = enclosing(g)
                 .map(|f| {
@@ -1023,7 +1068,7 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                 let alike = (peers.iter())
                     .filter(|&&j| prog.size_of(prog.globals[j].ty) == size)
                     .count();
-                let sure = classify(&named, unit, &local_defs).1.is_empty() || prog.units.len() == 1;
+                let sure = classify(&named, unit, &local_defs, true).1.is_empty() || prog.units.len() == 1;
                 if sure && named.len() == peers.len() && alike == 1 && sized.len() == 1 {
                     Some(sized[0])
                 } else {
@@ -1080,8 +1125,9 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             } else {
                 let defs = &static_defs[&*g.name];
                 let size = prog.size_of(g.ty);
-                let locals: Vec<&crate::image::Symbol> = (if cands.iter().any(|s| !s.global) {
-                    cands.iter().copied().filter(|s| !s.global).collect()
+                let private = |s: &&crate::image::Symbol| is_private(s, &g.name);
+                let locals: Vec<&crate::image::Symbol> = (if cands.iter().any(private) {
+                    cands.iter().copied().filter(private).collect()
                 } else {
                     cands.clone()
                 })
@@ -1090,14 +1136,14 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                 .collect();
                 // What the unit's code accesses decides, among the candidates its file and
                 // size leave, if it accesses any (see the comment of this function).
-                let (sure, unknown) = classify(&locals, unit, defs);
+                let (sure, unknown) = classify(&locals, unit, defs, true);
                 let open: Vec<&crate::image::Symbol> = (locals.iter().copied())
                     .filter(|s| sure.contains(&s.addr) || unknown.contains(&s.addr))
                     .collect();
                 // A code hit can only select an address in `open`. If
                 // every hit would confirm the unique choice, avoid walking
                 // every function body just to confirm it.
-                let choice = pick_static(&locals, unit, defs);
+                let choice = pick_static(&locals, unit, defs, true);
                 let decided = matches!(choice, Ok(Some(a)) if open.iter().all(|s| s.addr == a));
                 let users: Vec<usize> = if open.is_empty() || decided {
                     Vec::new()
@@ -1110,7 +1156,7 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                         .collect()
                 };
                 let hits = code_hits(image, &out.funcs, &users, &open);
-                match choice {
+                let bound = match choice {
                     _ if !hits.is_empty() => {
                         // Several: the one of exactly the object's size, if only one is.
                         let exact: Vec<u32> = (hits.iter().copied())
@@ -1148,13 +1194,18 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                         });
                         (same.len() == 1 && !twin).then(|| same[0])
                     }
+                };
+                if bound.is_none() && !open.is_empty() {
+                    undecided.insert(i, open.iter().map(|s| s.addr).collect());
                 }
+                bound
             }
         };
         out.globals.push(a);
     }
     drop(objects_by_name);
     drop(static_defs);
+    bind_referred(prog, image, &mut out.globals, undecided);
     bind_literals(prog, image, &mut out.globals, &unit_of);
     // No object of the binary is two of the source's: a static (at file scope or in a
     // function) whose place overlaps the place of another object the source defines stays
@@ -1273,6 +1324,55 @@ fn code_hits(image: &Image, funcs: &[Option<u32>], users: &[usize], cands: &[&cr
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// Place the statics at file scope that their name, file, size, contents and their unit's
+/// code left `undecided` among several symbols (the statics of one name of several `-flto`
+/// units, which link-time optimisation renames `name.lto_priv.N` in no order of the units)
+/// by the objects that point to them: where the initializer of a placed object holds the
+/// address of such a static, the binary's copy of that object holds the address of one of
+/// the candidates, and every placed object that points to the static agrees on which, that
+/// candidate is the static.  Repeated, as a static so placed may point to another.
+///
+/// Like every choice among candidates this is only what proposes the place (see
+/// `bind_symbols`): the static's contents there are compared with the source's, as are
+/// those of the objects that point to it, the functions that use it are compared with the
+/// binary's code at that address, and a place that is another object's too is undone.
+fn bind_referred(prog: &Program, image: &Image, globals: &mut [Option<u32>], mut undecided: HashMap<usize, Vec<u32>>) {
+    while !undecided.is_empty() {
+        // Per undecided static: the candidates the placed objects point to.
+        let mut pointed: HashMap<usize, Vec<u32>> = HashMap::new();
+        for (h, g) in prog.globals.iter().enumerate() {
+            let (Some(base), true) = (globals[h], g.defined) else {
+                continue;
+            };
+            for (off, t, add) in g.init.iter().flat_map(|i| &i.relocs) {
+                let SymRef::Global(c) = t else { continue };
+                let c = *c as usize;
+                let Some(cands) = undecided.get(&c) else { continue };
+                let Some(w) = image.read(base.wrapping_add(*off), 4) else {
+                    continue;
+                };
+                let at = u32::from_le_bytes([w[0], w[1], w[2], w[3]]).wrapping_sub(*add as u32);
+                if cands.contains(&at) {
+                    pointed.entry(c).or_default().push(at);
+                }
+            }
+        }
+        let mut changed = false;
+        for (c, at) in pointed {
+            // (Pointed to at two candidates: the binary has two objects where the source
+            // has one, and neither is chosen.)
+            undecided.remove(&c);
+            if at.iter().all(|a| *a == at[0]) {
+                globals[c] = Some(at[0]);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 /// Place the compound literals outside functions (`Global::literal`), which the source does
@@ -17716,7 +17816,7 @@ fn split_globals(
         let Some(syms) = parts.get(&*g.name) else { continue };
         let unit = prog.global_unit.get(i).copied().unwrap_or(0) as usize;
         let mut syms: Vec<(u32, &crate::image::Symbol)> = (syms.iter().copied())
-            .filter(|s| symbol_units(&unit_stems, named_alike, s.1).is_none_or(|v| v.contains(&unit)))
+            .filter(|s| symbol_units(&unit_stems, named_alike, recorded_file(s.1)).is_none_or(|v| v.contains(&unit)))
             .collect();
         syms.sort_by_key(|s| s.0);
         if syms.windows(2).any(|w| w[0].0 == w[1].0) {
@@ -17897,6 +17997,61 @@ mod tests {
         assert_eq!(object("width"), Some(32));
         assert_eq!(object("height"), Some(36));
         assert_eq!(object("pixel"), None);
+    }
+
+    /// The symbols of a link-time optimised link (issue #260): a `FILE` symbol without a
+    /// name records no file, so the symbols after it may be any unit's (not those of a file
+    /// that is none of the units, in an image that names other files as the units are); a
+    /// static the partitions share is a global symbol under a name made unique, and is the
+    /// static before another unit's global of the plain name; and the unit the debug
+    /// information records for a symbol without a file is the unit of a static, though not
+    /// of a definition with external linkage (whose unit is the one that first declares
+    /// it).
+    #[test]
+    fn symbols_of_lto_partitions_are_candidates_by_their_recorded_unit() {
+        use crate::image::{Image, SymKind, Symbol};
+        let prog = crate::c::parse_text(
+            "src/screen.c",
+            "static int height = 2; static int width = 3; static int depth = 4; int shown = 5;
+             static int clear(void) { return height + width + depth + shown; }
+             int draw(void) { return clear(); }",
+            &Default::default(),
+        )
+        .unwrap();
+        let sym = |name: &str, addr, kind, global, file: Option<&str>| Symbol {
+            name: name.to_string(),
+            addr,
+            size: 4,
+            kind,
+            global,
+            file: file.map(str::to_string),
+        };
+        let image = Image {
+            symbols: vec![
+                // (A file named as the unit is: the image's files are named as the units are.)
+                sym("draw", 16, SymKind::Func, false, Some("screen.c")),
+                sym("clear", 20, SymKind::Func, false, Some("")),
+                sym("height", 32, SymKind::Object, false, Some("")),
+                sym("width", 36, SymKind::Object, true, None),
+                sym("width.lto_priv.0", 40, SymKind::Object, true, None),
+                sym("depth.lto_priv.0", 44, SymKind::Object, false, Some("")),
+                sym("depth.lto_priv.1", 48, SymKind::Object, true, None),
+                sym("shown", 52, SymKind::Object, false, Some("")),
+            ],
+            declared: [(44, "lib/other.c"), (48, "src/screen.c"), (52, "lib/other.c")]
+                .into_iter()
+                .map(|(addr, unit)| ((addr, false), unit.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let bound = super::bind_symbols(&prog, &image);
+        let func = |name: &str| bound.funcs[prog.funcs.iter().position(|f| &*f.name == name).unwrap()];
+        let object = |name: &str| bound.globals[prog.globals.iter().position(|g| &*g.name == name).unwrap()];
+        assert_eq!(func("clear"), Some(20));
+        assert_eq!(object("height"), Some(32));
+        assert_eq!(object("width"), Some(40));
+        assert_eq!(object("depth"), Some(48));
+        assert_eq!(object("shown"), Some(52));
     }
 
     #[test]
