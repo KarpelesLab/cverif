@@ -11226,6 +11226,26 @@ impl<'a> CExec<'a> {
                     self.note_order(ctx, (crate::sym::ORDER_OPERANDS, at), t0, t1);
                 }
                 let d = ctx.tm.sub(va, vb);
+                // Both point into one array object or one past its end (C11 6.5.6p9), which
+                // does not wrap around the end of the address space (see `no_wrap`), and no
+                // object is larger than PTRDIFF_MAX bytes (as for `p + n`, see `pointer`; of
+                // two pointers to bytes the standard says it itself: a difference that
+                // `ptrdiff_t` does not hold is undefined).  So the distance between the two
+                // in bytes is `d` read with its sign: `va` is the higher address exactly
+                // where `d` is not negative.  Without it `(a + i) - (a + j)` is not `i - j`
+                // for an `a + i` and an `a + j` more than 2 GiB apart, which clang returns:
+                // what is computed below is the difference of the subscripts only where the
+                // 32 bits of `d` are the distance.  A condition for defined behaviour, like
+                // those of `p + n`, used where the path condition does not settle a question.
+                if ctx.region(va).is_none() && ctx.region(vb).is_none() {
+                    let zero = ctx.tm.konst(32, 0);
+                    let above = ctx.tm.ule(vb, va);
+                    let positive = ctx.tm.sle(zero, d);
+                    let ok = ctx.tm.eq(above, positive);
+                    if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
+                        ctx.ub.push(ok);
+                    }
+                }
                 // Pointers into the same array differ by a multiple of the element size, so the
                 // division is exact: shift out the power of two, multiply by the inverse of the odd part.
                 let tz = es.trailing_zeros();

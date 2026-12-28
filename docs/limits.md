@@ -169,6 +169,15 @@ types, calling conventions, overflow assumptions and source constructs.
   `for (e = table, top = &table[used]; e < top; e++)` for `used != 0`.
   `p + (int)u` with `u` above `INT_MAX` is a step back, as GCC and clang
   convert it.
+  Two pointers subtracted (`p - q`) point into one object (C11 6.5.6p9), so
+  they are taken to be less than `PTRDIFF_MAX` bytes apart, the higher
+  address being the one the sign of the 32-bit difference says: the standard's
+  own condition for two pointers to bytes (a difference `ptrdiff_t` does not
+  hold is undefined), and for larger elements what follows from no object
+  being larger. clang returns `i - j` for `(a + i) - (a + j)`, which is the
+  difference of the two addresses divided by the element size only then.
+  Nothing of it is taken of two pointers converted to integers and
+  subtracted.
   A pointer formed by pointer arithmetic and compared with null is null
   exactly when the pointer it was formed from is (arithmetic on a null pointer
   is defined only for a step of 0, and a pointer into an object or one past it
