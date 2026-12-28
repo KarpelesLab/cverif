@@ -1644,6 +1644,28 @@ pub(crate) fn parse_unit(
         .names
         .finish_imports(&macro_calls.exported, &macro_calls.private)?;
     macro_calls.validate(&krate.names)?;
+    // A module, a crate or an import with the name of a tool comes before
+    // the tool: an attribute under it would be a macro of the crate.
+    for tool in ["rustfmt"] {
+        let heads = |file: &Vec<Token>| {
+            file.windows(3)
+                .filter(|w| w[0].text == "[" && w[1].text == tool && w[2].text == "::")
+                .count()
+        };
+        let attributes = tokens.iter().map(heads).sum::<usize>();
+        if attributes == 0 && !(tool == "rustfmt" && macro_calls.formatting) {
+            continue;
+        }
+        if tokens.iter().flatten().filter(|t| t.text == tool).count() != attributes
+            || krate.names.binds(tool)
+            || opts.dependencies.contains_key(tool)
+            || opts.opaque_dependencies.contains(tool)
+        {
+            return Err(format!(
+                "a name of the crate may shadow the tool attributes '{tool}::...'"
+            ));
+        }
+    }
     krate.names.reexport_macros(&exports, &mut macros)?;
     if opts.instance.is_none() && opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
         return Err("configured crate name differs from #![crate_name]".into());

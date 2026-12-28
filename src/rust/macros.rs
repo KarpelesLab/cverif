@@ -40,6 +40,10 @@ pub(super) struct Definition<'s> {
     // A macro of the standard alloc library. Its name is bound, and no
     // expansion of it is modelled: an invocation stays as it is written.
     opaque: bool,
+    // `#[macro_export(local_inner_macros)]`: the root of the macro's crate,
+    // as `$crate` is written in its expansions. A name the macro writes
+    // itself is looked up there when it names a macro.
+    home: Option<&'s str>,
 }
 
 pub(super) type Scope<'s> = Vec<Definition<'s>>;
@@ -92,7 +96,18 @@ struct Expander<'o, 's> {
     generated: usize,
     // Nesting of the items an `include!` brought.
     included: usize,
+    // The expansions of macros with `local_inner_macros`, by context, and
+    // the root of the crate each of those macros belongs to.
+    homes: HashMap<u32, &'s str>,
 }
+
+/// Words that no edition takes for a name: `if !(a)` invokes no macro.
+const KEYWORDS: [&str; 47] = [
+    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
+    "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+    "trait", "true", "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "typeof", "unsized", "virtual", "yield",
+];
 
 fn opening(s: &str) -> bool {
     matches!(s, "(" | "[" | "{")
@@ -204,6 +219,7 @@ pub(super) fn expand<'s>(
             .to_owned(),
         generated: 0,
         included: 0,
+        homes: HashMap::new(),
     };
     let mut out = Vec::with_capacity(tokens.len());
     expander.items(cursor(&tokens), &mut out, module, 0)?;
@@ -249,6 +265,8 @@ impl<'s> Expander<'_, 's> {
             let mut macro_use = None;
             let mut selected = None;
             let mut exported = false;
+            let mut local_inner = false;
+            let mut formatting = false;
             while src.eat("#") {
                 let offset = start.len() - src.t.len() - 1;
                 let mut attr = src.group("[")?;
@@ -271,9 +289,15 @@ impl<'s> Expander<'_, 's> {
                     attr.done()?;
                     macro_use = Some(offset..start.len() - src.t.len());
                 }
-                if !matches!(
+                let words = attr.t.iter().map(|t| t.text);
+                if words.clone().eq(["macro_export", "(", "local_inner_macros", ")"]) {
+                    local_inner = true;
+                } else if words.eq(["rustfmt", "::", "skip"]) {
+                    // Formatting only. The name is checked at the end.
+                    formatting = true;
+                } else if !matches!(
                     attr.peek(),
-                    "macro_export" | "allow" | "deny" | "warn" | "forbid" | "doc"
+                    "macro_export" | "allow" | "deny" | "warn" | "forbid" | "expect" | "doc" | "deprecated"
                 ) || attr.t.get(1).is_some_and(|t| t.text == "::")
                     || (attr.peek() == "macro_export" && attr.t.len() > 1)
                 {
@@ -315,6 +339,7 @@ impl<'s> Expander<'_, 's> {
                 if open != "{" {
                     src.expect(";")?;
                 }
+                self.calls.formatting |= formatting;
                 if unknown {
                     // An unresolved cfg or custom attribute may change what
                     // name it defines, or expand into other items.
@@ -325,6 +350,14 @@ impl<'s> Expander<'_, 's> {
                 if group.t.iter().any(rules::is_visibility) {
                     return Err(format!("opaque Rust macro fragment in macro '{name}'"));
                 }
+                // A name written by a macro with `local_inner_macros` keeps
+                // its crate root. The body of a definition is read as plain
+                // text, which would lose it.
+                if group.t.iter().any(|t| self.home(t).is_some()) {
+                    return Err(format!(
+                        "unsupported Rust macro '{name}' defined with local_inner_macros"
+                    ));
+                }
                 if exported && self.sources.paths.local.contains_key(name) {
                     self.calls.exported.insert(name.to_owned());
                 }
@@ -332,18 +365,20 @@ impl<'s> Expander<'_, 's> {
                     && self.opts.cargo
                     && let Some(libraries) = self.sources.libraries
                 {
-                    self.export(name, group, libraries.len())?;
+                    self.export(name, group, libraries.len(), local_inner)?;
                 }
                 self.defs.push(Definition {
                     name,
                     prelude: None,
                     opaque: false,
+                    home: local_inner.then_some("crate"),
                     body: group.t.into(),
                 });
                 continue;
             }
             let attrs = &start[..start.len() - src.t.len()];
             let line = src.loc().line;
+            let first = src.t.first();
             if let Some(name) = invocation(&mut src) {
                 src.expect("!")?;
                 let open = src.peek();
@@ -354,8 +389,9 @@ impl<'s> Expander<'_, 's> {
                 if !attrs.is_empty() {
                     return Err(format!("unsupported attributes on item macro '{name}!'"));
                 }
-                let Some(generated) = self.invoke(&name, args, line)? else {
-                    if name == "include" {
+                let home = first.and_then(|t| self.home_of(t, &name));
+                let Some(generated) = self.invoke(home, &name, args, line)? else {
+                    if name == "include" && home.is_none() {
                         // No macro of the crate has this name here: it is
                         // the standard one, which reads a file as items.
                         let (items, dir) = self.include(args, line)?;
@@ -498,7 +534,48 @@ impl<'s> Expander<'_, 's> {
         Ok(())
     }
 
-    fn invoke(&mut self, name: &str, args: Tokens<'_, 's>, line: u32) -> Result<Option<Vec<Token<'s>>>> {
+    /// The crate root of the macro that wrote this name, where that macro
+    /// has `local_inner_macros`. Only a name in the transcriber of the macro
+    /// carries the context of its expansion: a captured one keeps its own.
+    fn home(&self, name: &Token<'s>) -> Option<&'s str> {
+        let (text, context) = name.local.as_deref()?.rsplit_once('$')?;
+        if text != name.text {
+            return None;
+        }
+        self.homes.get(&context.parse().ok()?).copied()
+    }
+
+    /// The same for the first token of an invocation. A path is looked up
+    /// as written, and a keyword is no invocation.
+    fn home_of(&self, first: &Token<'s>, name: &str) -> Option<&'s str> {
+        if name.contains("::") || KEYWORDS.contains(&name) {
+            return None;
+        }
+        self.home(first)
+    }
+
+    /// With `home`, the name is one a macro with `local_inner_macros` wrote:
+    /// it is `$crate::name!` of that macro's crate, a path. Neither the
+    /// textual scope nor a #[macro_use] import nor the standard library
+    /// supplies such a macro.
+    fn invoke(
+        &mut self,
+        home: Option<&'s str>,
+        name: &str,
+        args: Tokens<'_, 's>,
+        line: u32,
+    ) -> Result<Option<Vec<Token<'s>>>> {
+        if let Some(home) = home {
+            let path = format!("{home}::{name}");
+            let found = self
+                .sources
+                .paths
+                .definition(&mut self.calls, &self.module, &path, &mut self.remaining)?;
+            let Some(def) = found.filter(|def| !def.opaque) else {
+                return Ok(None);
+            };
+            return self.transcribe(&def, args, line).map(Some);
+        }
         if name == "cfg" {
             return Ok(cfg::expression(args, self.opts)?.map(|b| {
                 vec![Token {
@@ -531,8 +608,15 @@ impl<'s> Expander<'_, 's> {
         if def.opaque {
             return Ok(None);
         }
+        self.transcribe(&def, args, line).map(Some)
+    }
+
+    fn transcribe(&mut self, def: &Definition<'s>, args: Tokens<'_, 's>, line: u32) -> Result<Vec<Token<'s>>> {
         self.context = self.context.checked_add(1).ok_or("Rust macro invocation limit")?;
-        rules::expand(cursor(&def.body), args, line, self.context, &mut self.remaining).map(Some)
+        if let Some(home) = def.home {
+            self.homes.insert(self.context, home);
+        }
+        rules::expand(cursor(&def.body), args, line, self.context, &mut self.remaining)
     }
 
     fn expressions(&mut self, mut src: Tokens<'_, 's>, out: &mut Vec<Token<'s>>, depth: usize) -> Result<()> {
@@ -548,10 +632,15 @@ impl<'s> Expander<'_, 's> {
                 let leaf = name.rsplit("::").next().unwrap();
                 src.expect("!")?;
                 let args = src.group(src.peek())?;
+                let home = if qualified {
+                    None
+                } else {
+                    self.home_of(&start[0], &name)
+                };
                 let expansion = if qualified {
                     Ok(None)
                 } else {
-                    self.invoke(&name, args, line)
+                    self.invoke(home, &name, args, line)
                 };
                 if let Ok(Some(generated)) = expansion {
                     // A macro used as an expression contributes one operand.
@@ -569,7 +658,7 @@ impl<'s> Expander<'_, 's> {
                         text: ")",
                         line,
                     });
-                } else if expansion.is_err() && name != "cfg" {
+                } else if home.is_some() || expansion.is_err() && name != "cfg" {
                     // A textual definition has precedence over every
                     // imported and prelude macro. Never let a failed
                     // expansion be recognized later as a builtin.

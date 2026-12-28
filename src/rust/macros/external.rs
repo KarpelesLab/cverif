@@ -4,7 +4,13 @@
 use super::*;
 
 impl<'s> Expander<'_, 's> {
-    pub(super) fn export(&mut self, name: &str, mut group: Tokens<'_, 's>, index: usize) -> Result<()> {
+    pub(super) fn export(
+        &mut self,
+        name: &str,
+        mut group: Tokens<'_, 's>,
+        index: usize,
+        local_inner: bool,
+    ) -> Result<()> {
         // A module left out of the index by an unresolved cfg must
         // never contribute a macro to a dependent crate.
         if !self.sources.paths.local.contains_key(name) {
@@ -14,6 +20,11 @@ impl<'s> Expander<'_, 's> {
             return Err("generated exported Rust macro requires foreign hygiene".into());
         }
         let mut body = Vec::new();
+        if local_inner {
+            // The root of this crate comes first, before the arms. No arm
+            // begins with it, and the lexer never joins `@` and `$`.
+            body.push(format!("@${index}"));
+        }
         while !group.t.is_empty() {
             let text = group.next()?;
             if text == "$" && group.eat("crate") {
@@ -49,6 +60,7 @@ impl<'s> Expander<'_, 's> {
                 body: Arc::from([]),
                 prelude: Some(Arc::from([])),
                 opaque: false,
+                home: None,
             });
             return Ok(());
         };
@@ -69,11 +81,13 @@ impl<'s> Expander<'_, 's> {
                 .remaining
                 .checked_sub(body.len())
                 .ok_or("Rust macro import limit")?;
+            let (home, arms) = imported(body);
             self.defs.push(Definition {
                 name,
-                body: tokens(body),
+                body: arms,
                 prelude: Some(body.clone()),
                 opaque: false,
+                home,
             });
         }
         Ok(())
@@ -105,6 +119,7 @@ impl<'s> Expander<'_, 's> {
                 // One origin for each import: no other binding is this one.
                 prelude: Some(Arc::from([format!("<{name}>::{exported}")])),
                 opaque: true,
+                home: None,
             });
         }
         self.calls.standard_alloc = true;
@@ -150,7 +165,16 @@ impl<'s> Expander<'_, 's> {
     }
 }
 
-pub(super) fn tokens(body: &[String]) -> Arc<[Token<'_>]> {
+/// The arms of a macro as a library exports it. Before them, one with
+/// `local_inner_macros` names the root of its crate.
+pub(super) fn imported(body: &[String]) -> (Option<&str>, Arc<[Token<'_>]>) {
+    match body.split_first() {
+        Some((home, arms)) if home.starts_with("@$") => (Some(home), tokens(arms)),
+        _ => (None, tokens(body)),
+    }
+}
+
+fn tokens(body: &[String]) -> Arc<[Token<'_>]> {
     body.iter()
         .map(|text| Token {
             text,

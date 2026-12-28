@@ -737,3 +737,137 @@ fn an_include_under_out_dir_reads_the_file_the_build_script_wrote() {
     assert!(alone.err().unwrap().contains("--cargo-messages"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn local_inner_macros_names_the_macros_of_the_crate_root() {
+    let attribute = |name: &str| {
+        (
+            format!("#[macro_export(local_inner_macros)]\nmacro_rules! {name} "),
+            format!("#[macro_export]\nmacro_rules! {name} "),
+        )
+    };
+    let (op, forward, halves, unless) = (
+        attribute("op"),
+        attribute("forward"),
+        attribute("halves"),
+        attribute("unless_zero"),
+    );
+    proved_and_each_changed(
+        "local-inner",
+        "local_inner.rs",
+        &["rooted", "captured", "forwarded", "split", "unless", "stepped"],
+        &[
+            ("stepped", "table!(STEP 7);", "table!(STEP 8);"),
+            // Without the attribute each name is the one in scope at the use.
+            ("rooted", &op.0, &op.1),
+            ("forwarded", &forward.0, &forward.1),
+            ("split", &halves.0, &halves.1),
+            ("unless", &unless.0, &unless.1),
+            ("rooted", "$a.wrapping_add(1)", "$a.wrapping_add(2)"),
+            ("split", "$a.wrapping_add(1)", "$a.wrapping_add(2)"),
+            // A captured name is not one the macro wrote.
+            ("captured", "$a.wrapping_add(100)", "$a.wrapping_add(101)"),
+        ],
+    );
+    let text = std::fs::read_to_string(corpus("local_inner.rs")).unwrap();
+    let read = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        cverif::rust::parse_text("local_inner.rs", &text.replace(old, new))
+    };
+    let unsupported = |program: &cverif::c::ast::Program, name: &str| {
+        let function = program.funcs.iter().find(|f| &*f.name == name).unwrap();
+        function.unsupported.is_some()
+    };
+    // The name has to be a macro at the root of the crate. rustc looks
+    // nowhere else: not in the textual scope, not in the standard library.
+    let body = "add_one!($a).wrapping_add($b)";
+    for (old, new) in [
+        ("#[macro_export]\nmacro_rules! add_one", "macro_rules! add_one"),
+        (body, "stringify!($a).len() as u32 + $b"),
+        (body, "if cfg!(test) { $a } else { $b }"),
+        (
+            body,
+            "{ macro_rules! here { () => { add_one!(1u32) }; } $a.wrapping_add($b) }",
+        ),
+    ] {
+        let program = read(old, new).unwrap();
+        assert!(unsupported(&program, "rooted"), "{new}");
+        assert!(!unsupported(&program, "captured"), "{new}");
+    }
+    let tail = "// An attribute for the formatter";
+    for (old, new) in [
+        // A macro that such a macro defines would keep the names it wrote
+        // at the root, and the standard include! is no macro of the crate.
+        (
+            tail,
+            "#[macro_export(local_inner_macros)] macro_rules! maker { () => { macro_rules! made { () => { add_one!(1u32) }; } }; }\nmaker!();",
+        ),
+        (
+            tail,
+            "#[macro_export(local_inner_macros)] macro_rules! maker { () => { include!(\"part.rs\"); }; }\nmaker!();",
+        ),
+        // Any other attribute could change what the definition means.
+        (&*op.0, "#[macro_export(other)]\nmacro_rules! op "),
+        (&*op.0, "#[inline]\nmacro_rules! op "),
+        ("#[rustfmt::skip]", "#[rustfmt::other]"),
+        ("#[rustfmt::skip]", "#[clippy::skip]"),
+        // A module named like the tool comes before the tool.
+        ("pub mod inner {", "mod rustfmt {}\npub mod inner {"),
+    ] {
+        assert!(read(old, new).is_err(), "{new}");
+    }
+}
+
+#[test]
+fn local_inner_macros_of_a_dependency_names_that_dependency() {
+    let dir = scratch("local-inner-dep");
+    let (main, lib) = (dir.join("main.rs"), dir.join("helpers.rs"));
+    let stream = [
+        artifact(&lib, "helpers@1", "helpers", "lib"),
+        artifact(&main, "firmware", "firmware", "lib"),
+    ];
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"helpers","pkg":"helpers@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"helpers@1","deps":[]}
+    ]}}"#;
+    let check =
+        |source: &str, library: &str| cargo_status("inner", &stream, graph, &[(&main, source), (&lib, library)]);
+    let add = "#[macro_export(local_inner_macros)] macro_rules! add { ($v:expr) => { step!($v) }; }";
+    let step = |n: u32| format!("macro_rules! step {{ ($v:expr) => {{ $v.wrapping_add({n}) }}; }}");
+    let library = format!("{add} #[macro_export] {}", step(3));
+    let import = "#[macro_use] extern crate helpers;";
+    let function = "#[no_mangle] pub fn f(x: u32) -> u32 { add!(x) }";
+    let path = "#[no_mangle] pub fn f(x: u32) -> u32 { helpers::add!(x) }";
+    for source in [
+        format!("{import} {function}"),
+        path.to_owned(),
+        // A `step` of the firmware is not the one the library names.
+        format!("{} {path}", step(4)),
+        format!("{import} {} {function}", step(4)),
+    ] {
+        assert_eq!(check(&source, &library).unwrap(), Status::Proved, "{source}");
+        let other = format!("{add} #[macro_export] {}", step(4));
+        assert!(matches!(check(&source, &other), Ok(Status::Mismatch(_))), "{source}");
+    }
+    // Without the attribute it is, and so the firmware's own decides.
+    let plain = library.replace("(local_inner_macros)", "");
+    assert_eq!(check(&format!("{} {path}", step(3)), &plain).unwrap(), Status::Proved);
+    assert!(matches!(
+        check(&format!("{} {path}", step(4)), &plain),
+        Ok(Status::Mismatch(_))
+    ));
+    // A library that exports no `step` has none for its macro, whatever
+    // the firmware has in scope: rustc rejects the use.
+    let private = format!("{} {add}", step(3));
+    for source in [
+        format!("{} {path}", step(3)),
+        format!("{import} {} {function}", step(3)),
+    ] {
+        assert!(
+            !matches!(check(&source, &private), Ok(Status::Proved)),
+            "{source}: {:?}",
+            check(&source, &private)
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

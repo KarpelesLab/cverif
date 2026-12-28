@@ -232,6 +232,15 @@ match a compiled library's path. Supply metadata for optional,
 target-specific, registry and other dependencies. Calls through unresolved
 paths stay unsupported.
 
+## Attributes for tools
+
+`#[rustfmt::skip]` informs a formatter. The item or the macro definition
+under it is read as it is written. A module, a crate or an import named
+`rustfmt` comes before the tool, and an attribute under it would be a
+macro: a crate that uses the attribute and names `rustfmt` anywhere else
+is not read. Attributes of other tools, such as `clippy::`, still prevent
+reading the crate.
+
 ## Conditional compilation
 
 For item attributes `cfg` and `cfg_attr`, give the predicates enabled when
@@ -442,6 +451,29 @@ expose a private macro with `pub(crate) use add;` or
 `pub(super) use add as inc;`. These imports bind the definition visible
 at the `use` in the same module. A later definition with the same name
 does not change the imported macro.
+
+A macro definition can carry documentation, lint attributes,
+`#[deprecated]` and `#[rustfmt::skip]`. Any other attribute on it
+prevents reading the crate, since it could change what the definition
+means.
+
+With `#[macro_export(local_inner_macros)]`, a name that the macro writes
+itself names a macro at the root of the macro's own crate, as
+`$crate::inner!(x)` does for `inner!(x)`. The name keeps that root
+wherever the invocation is finally made: also when the macro hands
+`inner` to another macro, which then writes `$n!(x)`. Nothing is added
+to the tokens, so another macro still sees a name, `!` and a group.
+Three things follow:
+
+- a name that the macro captured from its caller is looked up where the
+  macro is used, and so is a path such as `helpers::inner!(x)`;
+- a macro in scope where the outer macro is used is not the one meant,
+  and neither is a `#[macro_use]` import or a standard macro such as
+  `stringify!`: where the root of the crate has no macro of that name,
+  the function that uses the expansion is unsupported, and an item made
+  this way prevents reading the crate, as rustc rejects both;
+- a macro that such an expansion defines, with one of those names in its
+  body, prevents reading the crate.
 
 With Cargo dependency information, `helpers::add!(x)` and
 `use helpers::add as inc;` can use exported macros and public re-exports.

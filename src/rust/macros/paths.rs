@@ -21,6 +21,8 @@ pub(in crate::rust) struct Calls {
     pub(in crate::rust) exported: HashSet<String>,
     /// The crate imports the macros of the standard alloc library.
     pub(in crate::rust) standard_alloc: bool,
+    /// A macro definition has the attribute `rustfmt::skip`.
+    pub(in crate::rust) formatting: bool,
     /// A file was read for the standard `include!`.
     pub(super) included: bool,
     /// The crate exports a macro under a name `include!` is written with.
@@ -34,6 +36,7 @@ impl Calls {
         self.private.extend(calls.private);
         self.exported.extend(calls.exported);
         self.standard_alloc |= calls.standard_alloc;
+        self.formatting |= calls.formatting;
         self.included |= calls.included;
         self.include_shadow |= calls.include_shadow;
     }
@@ -128,11 +131,13 @@ impl<'s> Paths<'s> {
         let mut textual = HashMap::<&str, Definition<'s>>::new();
         while !src.t.is_empty() {
             let mut exported = false;
+            let mut local_inner = false;
             let mut uncertain = false;
             while src.eat("#") {
                 src.eat("!");
                 let attr = src.group("[")?;
                 exported |= attr.peek() == "macro_export";
+                local_inner |= attr.peek() == "macro_export" && attr.t.iter().any(|t| t.text == "local_inner_macros");
                 uncertain |= matches!(
                     attr.peek(),
                     "cfg" | "cfg_attr" | "test" | "target_feature" | "panic_handler"
@@ -165,6 +170,7 @@ impl<'s> Paths<'s> {
                     name,
                     prelude: None,
                     opaque: false,
+                    home: local_inner.then_some("crate"),
                     body: group.t.into(),
                 };
                 textual.insert(name, def.clone());
@@ -234,11 +240,13 @@ impl<'s> Paths<'s> {
                 return Ok(None);
             };
             *remaining = remaining.checked_sub(body.len()).ok_or("Rust macro import limit")?;
+            let (home, body) = external::imported(body);
             Definition {
                 name,
                 prelude: None,
                 opaque: false,
-                body: external::tokens(body),
+                home,
+                body,
             }
         } else if let Some((def, visible)) = self.private.get(&target) {
             if !visible.contains(module) {
