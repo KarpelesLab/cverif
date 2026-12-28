@@ -97,7 +97,8 @@ numbers and names defined before it: GNU as resolves such a use once the file is
 read; a name used before two definitions, or before one that is not a
 constant, is an error), absolute expressions as GNU as evaluates them (`#~7`,
 `#(1 << 4) | 3`: numbers and `.equ` names with unary `- + ~`, parentheses and
-`* / % << >> | & ^ ! + -` by GNU as's precedence; an immediate the written
+`* / % << >> | & ^ ! + -` by GNU as's precedence, on 64 bits; numbers as GNU
+as reads them, see [Numbers](#numbers); an immediate the written
 instruction cannot encode is the opposite instruction's, as GNU as makes it:
 `and r0, r0, #~7` is `bic r0, r0, #7`, `add r0, r0, #-4` is `sub r0, r0, #4`,
 likewise `orr`/`orn`, `mov`/`mvn`, `adc`/`sbc` and `cmp`/`cmn`), `movw rX,
@@ -131,6 +132,34 @@ when it follows the first, as in `ldrd r0, [r1]`. For `tbb` and `tbh`,
 the reader checks the base and index registers and compares each table
 entry in the source with the corresponding byte or halfword. Expressions
 like `.byte (target - table)/2` require both labels in the same routine.
+
+### Numbers
+
+A number is read as GNU as reads it, in an assembly file and in the text of
+an `asm` statement alike (one reader, compared with GNU as 2.47 spelling by
+spelling):
+
+- `0x` or `0X` and hexadecimal digits, `0b` or `0B` and binary digits, a
+  leading `0` and octal digits (`010` is 8; `08` is not a number), decimal
+  digits otherwise, and a character `'a'`.
+- A C suffix may follow: `u`, `l`, `ll`, `ul`, `ull`, `lu` or `llu`, each
+  letter in either case (`0x12345678u`, `0x12345678UL`: what a macro shared
+  with a C header expands to). The suffix changes nothing: the value, the
+  size of the datum and the arithmetic of the expression (64 bits, `/` and
+  `%` signed, `>>` logical) are those of the number without it.
+- Anything else is not a number and the statement is `UNSUPPORTED`, as it is
+  an error for GNU as: `5uu`, `5lul`, `5z`, `5h`, `08`, `1B`. `1b` and `1f`
+  are references to the local label `1`, in lower case only.
+- A statement written in capitals (`MOVS R0, #0X1FU`) is read in lower case
+  but for what the case of a letter says: a character (`'A'` is 65), the
+  name of a symbol or of a value (`.equ MASK, 3` does not define `mask`),
+  and `1B`.
+
+Not read, though GNU as takes them (each with a warning or silently): a
+number of more than 64 bits (GNU as truncates it), one of more than 32 bits
+written out in an assembly file, `0x` without a digit (0 for GNU as), a
+character written with a backslash (`'\''`) or without its closing quote, a
+division by zero (GNU as warns and goes on), comparisons and `&& ||`.
 
 In the older divided syntax
 (`.syntax divided`, GCC's default for ARMv6-M) a 16-bit instruction written

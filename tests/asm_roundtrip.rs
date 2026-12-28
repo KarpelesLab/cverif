@@ -445,3 +445,369 @@ fn texts_with_labels_match_gnu_as() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Is the GNU as installed the one these comparisons were made with?  What GNU as accepts,
+/// what it refuses and the bytes it makes are said of that version (2.47, built for a
+/// 64-bit host): another may take a spelling this one refuses, refuse one it takes, or
+/// compute an expression in fewer bits, which is no fault of cverif's.
+fn reference_gas() -> bool {
+    let out = Command::new(AS).arg("--version").output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().last())
+        .is_some_and(|v| v == "2.47" || v.starts_with("2.47."))
+}
+
+/// The end of a comparison with GNU as: `failures` are what cverif does that it must not
+/// whatever GNU as does, `drift` the differences with GNU as, which are failures with the
+/// reference version and printed with another (see `reference_gas`).
+fn conclude(mut failures: Vec<String>, drift: Vec<String>) {
+    if reference_gas() {
+        failures.extend(drift);
+    } else if !drift.is_empty() {
+        eprintln!(
+            "{} differences with a GNU as that is not the reference one:\n{}",
+            drift.len(),
+            drift.iter().take(40).cloned().collect::<Vec<_>>().join("\n")
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.iter().take(120).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// Assemble each of `texts` on its own with GNU as, in one run of it: the bytes GNU as makes
+/// of each, or None for one it refuses.  Each text is given a place of its own (`SLOT` bytes,
+/// the text at a multiple of four) and its length is read from the object; the texts GNU as
+/// reports an error in are left out and the rest assembled again.
+fn gas_each(texts: &[String], cpu: &str, syntax: &str, tag: &str) -> Vec<Option<Vec<u8>>> {
+    const SLOT: usize = 64;
+    let d = tmpdir();
+    let s = d.join(format!("{tag}.s"));
+    let o = d.join(format!("{tag}.o"));
+    let b = d.join(format!("{tag}.bin"));
+    let mut refused = vec![false; texts.len()];
+    for _ in 0..8 {
+        let mut src = format!("\t.syntax {syntax}\n\t.thumb\n");
+        // The first line of each text in the file, counted from 1.
+        let mut first = Vec::new();
+        let mut line = 3;
+        for (k, t) in texts.iter().enumerate() {
+            src += &format!("\t.org {}\n\t.short .Le{k} - .Ls{k}, 0\n.Ls{k}:\n", k * SLOT);
+            line += 3;
+            first.push(line);
+            if !refused[k] {
+                src += t;
+                src.push('\n');
+                line += t.split('\n').count();
+            }
+            src += &format!(".Le{k}:\n");
+            line += 1;
+        }
+        std::fs::write(&s, src).unwrap();
+        let out = cc_cache::output(Command::new(AS).args([&format!("-mcpu={cpu}"), "-o"]).arg(&o).arg(&s)).unwrap();
+        if out.status.success() {
+            let st = Command::new("arm-none-eabi-objcopy")
+                .args(["-O", "binary", "-j", ".text"])
+                .arg(&o)
+                .arg(&b)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            let bin = std::fs::read(&b).unwrap();
+            return (0..texts.len())
+                .map(|k| {
+                    let at = k * SLOT;
+                    let len = usize::from(u16::from_le_bytes([bin[at], bin[at + 1]]));
+                    assert!(len <= SLOT - 4, "`{}` is too long for its place", texts[k]);
+                    (!refused[k]).then(|| bin[at + 4..at + 4 + len].to_vec())
+                })
+                .collect();
+        }
+        // `<file>:<line>: Error: <why>`
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let mut found = false;
+        for l in stderr.lines() {
+            let Some((head, _)) = l.split_once(": Error:") else {
+                continue;
+            };
+            // (An error without a line is of a text that has one with its line as well: a
+            // local label that is not defined, in a statement refused for what follows it.
+            // A run that has only such errors fails below.)
+            let Some(n) = head.rsplit(':').next().and_then(|n| n.trim().parse::<usize>().ok()) else {
+                continue;
+            };
+            let k = first.partition_point(|&f| f <= n) - 1;
+            assert!(
+                n < first[k] + texts[k].split('\n').count(),
+                "an error outside the texts: {l}"
+            );
+            found |= !refused[k];
+            refused[k] = true;
+        }
+        assert!(found, "GNU as failed without an error in a text:\n{stderr}");
+    }
+    panic!("GNU as still reports errors after eight runs");
+}
+
+/// What cverif's assembler makes of `text` alone: the bytes of each encoding of an
+/// instruction, preferred first, or the bytes of the whole text when it is more than one
+/// statement.  Of a literal load and its pool (`ldr r0, =5` / `.ltorg`): the text with its
+/// pool, and each encoding of the instruction (GNU as moves the value where it can, and
+/// then has no pool).
+fn ours_each(text: &str, t: Target) -> Result<Vec<Vec<u8>>, String> {
+    let stmts = parse(text)?;
+    let bytes = |all: Vec<Vec<u16>>| -> Vec<Vec<u8>> {
+        all.iter()
+            .map(|e| e.iter().flat_map(|h| h.to_le_bytes()).collect())
+            .collect()
+    };
+    match stmts.as_slice() {
+        [Stmt::Insn(insn)] => Ok(bytes(encode(insn, 0, false, t, &|_| None, None)?)),
+        [Stmt::Insn(insn), Stmt::Ltorg] => {
+            let a = cverif::thumb::assembler::assemble(&stmts, 0, t, &|_| None)?;
+            let mut all = vec![a.bytes];
+            all.extend(bytes(encode(insn, 0, false, t, &|_| None, Some(4))?));
+            Ok(all)
+        }
+        _ => {
+            let a = cverif::thumb::assembler::assemble(&stmts, 0, t, &|_| None)?;
+            Ok(vec![a.bytes])
+        }
+    }
+}
+
+/// Integers in every place an assembly text has one, in every spelling: cverif reads the
+/// value GNU as reads, and reads none where GNU as refuses the spelling.
+#[test]
+fn integers_match_gnu_as() {
+    if !have_as() {
+        eprintln!("skipping: {AS} not installed");
+        return;
+    }
+    // Spellings of a number, and things that look like one.
+    const NUMBERS: &[&str] = &[
+        "0",
+        "5",
+        "255",
+        "0x12",
+        "0X1F",
+        "0x1b",
+        "0x1f",
+        "0xbu",
+        "0b101",
+        "0B11",
+        "010",
+        "0777",
+        "00",
+        "08",
+        "09",
+        "019",
+        "0b2",
+        "0xg",
+        // C suffixes, and what is none
+        "5u",
+        "5U",
+        "5l",
+        "5L",
+        "5ul",
+        "5UL",
+        "5uL",
+        "5Ul",
+        "5lu",
+        "5LU",
+        "5ll",
+        "5LL",
+        "5lL",
+        "5ull",
+        "5ULL",
+        "5llu",
+        "5LLU",
+        "0x12u",
+        "0x12UL",
+        "0x12ull",
+        "0x12lu",
+        "010u",
+        "010UL",
+        "0b101u",
+        "0b101ul",
+        "0u",
+        "5uu",
+        "5lll",
+        "5lul",
+        "5ulu",
+        "5ulll",
+        "5z",
+        "5uz",
+        "5i64",
+        "5h",
+        "5d",
+        "5e",
+        "5 u",
+        "5_0",
+        "0x12h",
+        // local labels where there is none, and what is neither a label nor a number
+        "1B",
+        "1F",
+        "1bu",
+        "1ub",
+        "1lb",
+        "1fu",
+        "01b",
+        "010f",
+        "0b1f",
+        "0f1",
+        "0d10",
+        "0e10",
+        "1.5",
+        "1e3",
+        // characters
+        "'a'",
+        "'0'",
+        // expressions: GNU as's ranks are not C's
+        "1 + 2 << 3",
+        "4 + 2 & 3",
+        "16 >> 2 * 2",
+        "1 << 2 + 1",
+        "1 | 2 ^ 3",
+        "6 & 3 | 8",
+        "1 ! ~4",
+        "2 * 3 + 4 * 5",
+        "(1 + 2) * 3",
+        "~0xf0 & 0xff",
+        "- 3 + 5",
+        "0x12u + 1UL",
+        "(2ul << 4u) | 010",
+        "100 / 7u",
+        "100 % 7",
+        "5 5",
+    ];
+    // What GNU as takes and cverif does not read: `0x` without a digit (0 for GNU as), a
+    // character without its closing quote or before a suffix, a character written with a
+    // backslash (`'\''` is 0x27), a division by zero (GNU as warns, and the result is the
+    // dividend), a number of more than 64 bits (GNU as warns and truncates it).
+    const NOT_READ: &[&str] = &[
+        "0x",
+        "'a",
+        "'a'u",
+        "'\\''",
+        "'\\n'",
+        "1 / 0",
+        "1 % 0",
+        "0x10000000000000000",
+        "18446744073709551616",
+    ];
+    // The places: `{}` is the number.
+    const PLACES: &[&str] = &[
+        "\t.byte {}",
+        "\t.short {}",
+        "\t.hword {}",
+        "\t.2byte {}",
+        "\t.word {}",
+        "\t.long {}",
+        "\t.int {}",
+        "\t.4byte {}",
+        "\t.word 1, {}, 2",
+        "\tmovs r0, #{}",
+        "\tmov r0, #{}",
+        "\tcmp r1, #{}",
+        "\tadd r0, r1, #{}",
+        "\tldr r0, [r1, #{}]",
+        "\tlsl r0, r1, #{}",
+        "\tsvc {}",
+        "\tsvc #{}",
+        "\tbkpt {}",
+        "\tldr r0, ={}\n\t.ltorg",
+    ];
+    // Spellings of the unified syntax only (the divided one has `add` and `lsl` for the
+    // instructions that set the flags, and wants its `#`).
+    const UNIFIED_PLACES: &[&str] = &["\tadds r0, r1, #{}", "\tlsls r0, r1, #{}", "\tldr r0, [r1, {}]"];
+    let mut texts: Vec<String> = Vec::new();
+    for place in PLACES {
+        for n in NUMBERS {
+            texts.push(place.replace("{}", n));
+        }
+    }
+    let not_read: Vec<String> = NOT_READ.iter().map(|n| format!("\t.word {n}")).collect();
+    // Whole texts: values of 64 bits, of which each place takes what it holds, and what is
+    // more than a number.
+    for text in [
+        "\t.word 0xffffffff",
+        "\t.word 4294967295u",
+        "\t.word 0xffffffffffffffff >> 40",
+        "\t.word -1 >> 40",
+        "\t.word -8 / 3",
+        "\t.word -7 % 3",
+        "\t.word 1 << 31",
+        "\t.word 1 << 32 >> 32",
+        "\t.word (1 << 40) >> 36",
+        "\t.word 0xffffffffffffffffu / 0x100000000u",
+        "\t.word 1 << 64",
+        "\t.word 0x80000000 >> 64",
+        "\t.byte 0x80, -1, 255",
+        "\tmov r0, #0xff000000",
+        "\tmov r0, #0xff000000UL",
+        "\tmvn r0, #0x0ff0u",
+        "\tldr r0, =0x12345678u\n\t.ltorg",
+        "\tldr r0, =0x12345678UL\n\t.ltorg",
+        "\tldr r0, =0x12345678ull\n\t.ltorg",
+        "\tldr r0, =0x12345678\n\t.ltorg",
+        "\tldr r0, =0x12345678uu\n\t.ltorg",
+        "\tldr r0, =0x12345678lul\n\t.ltorg",
+        "\tldr r0, [pc, #0]\n\tbx lr\n\t.word 0x12345678UL",
+        "1:\tcmp r0, #1u\n\tbne 1b",
+        "1:\tcmp r0, #1\n\tbne 1B",
+        "1:\tcmp r0, #1\n\tbne 1bu",
+        "\tb 1f\n\tnop\n1:\tnop",
+        "\tb 1F\n\tnop\n1:\tnop",
+        "0:\tnop\n\tb 0b",
+        "0:\tnop\n\tb 0B",
+    ] {
+        texts.push(text.to_string());
+    }
+    let (mut failures, mut drift) = (Vec::new(), Vec::new());
+    let mut checked = 0;
+    for (cpu, syn, t) in [
+        ("cortex-m3", "unified", Target::V7M),
+        ("cortex-m0", "divided", Target::V6M.with_syntax(Syntax::Divided)),
+    ] {
+        let mut texts = texts.clone();
+        if syn == "unified" {
+            for place in UNIFIED_PLACES {
+                texts.extend(NUMBERS.iter().map(|n| place.replace("{}", n)));
+            }
+        }
+        let gas = gas_each(&texts, cpu, syn, &format!("integers-{cpu}-{syn}"));
+        for (text, g) in texts.iter().zip(&gas) {
+            let ours = ours_each(text, t);
+            match (g, ours) {
+                (None, Err(_)) => {}
+                (None, Ok(o)) => drift.push(format!("{cpu}/{syn}: `{text}`: GNU as refuses it, ours: {o:02x?}")),
+                (Some(g), Err(e)) => drift.push(format!("{cpu}/{syn}: `{text}`: GNU as {g:02x?}, ours: {e}")),
+                (Some(g), Ok(o)) => {
+                    checked += 1;
+                    if !o.contains(g) {
+                        drift.push(format!("{cpu}/{syn}: `{text}`: GNU as {g:02x?}, ours {o:02x?}"));
+                    }
+                }
+            }
+        }
+        // What cverif does not read, GNU as assembles: each of them is a statement the
+        // source has and cverif answers UNSUPPORTED for, not a value read otherwise.
+        let gas = gas_each(&not_read, cpu, syn, &format!("not-read-{cpu}-{syn}"));
+        for (text, g) in not_read.iter().zip(&gas) {
+            if g.is_none() {
+                drift.push(format!("{cpu}/{syn}: `{text}`: GNU as refuses it too"));
+            }
+            if let Ok(o) = ours_each(text, t) {
+                failures.push(format!("{cpu}/{syn}: `{text}`: ours {o:02x?}, GNU as {g:02x?}"));
+            }
+        }
+    }
+    conclude(failures, drift);
+    assert!(checked > 1500, "only {checked} checked");
+}

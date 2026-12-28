@@ -332,13 +332,77 @@ pub fn reg_of(s: &str) -> Option<Reg> {
     })
 }
 
-/// Evaluate a constant expression: integers, character constants, `+ - * / % << >> & | ^ ~ ( )`.
+/// An integer constant as GNU `as` reads one: the 64-bit value of the whole of `token`, or
+/// None if it is not one.  The one reader of numbers for both assembly front ends (this one
+/// and `thumb::asm`); every spelling below is checked against GNU as 2.47 in
+/// `tests/asm_roundtrip.rs`.
+///
+/// - `0x` / `0X` and hexadecimal digits; `0b` / `0B` and binary digits; `0` and octal digits
+///   (`010` is 8, `08` is no number); anything else is decimal digits.
+/// - Then, optionally, a C suffix: `u`, `l`, `ll`, `ul`, `ull`, `lu` or `llu`, each letter in
+///   either case, and in no other order or number (`uu`, `lul`, `lll` are not numbers).  A
+///   suffix changes nothing: not the value, not the size of the datum a directive makes of
+///   it, not the arithmetic of an expression it is part of (64 bits and signed for `/` and
+///   `%`, whatever the suffix says).
+/// - Nothing may follow.  `1b` and `1f` are references to a local label and `0b` / `0f` to the
+///   label `0` (not numbers with a suffix, and not numbers: the caller reads them); `0f1.5`,
+///   `1e3` and `0x1p3` are not integers; `0x12_34` is GNU as's spelling of a number of four
+///   words, which is not read.
+///
+/// A value of more than 64 bits is not read: GNU as makes a "bignum" of it, which a datum
+/// truncates and an operator takes as 0 (and 22 octal digits wrap around without a word).
+pub(super) fn integer(token: &str) -> Option<u64> {
+    let (radix, digits) = match token.as_bytes() {
+        [b'0', b'x' | b'X', rest @ ..] => (16, rest),
+        [b'0', b'b' | b'B', rest @ ..] => (2, rest),
+        [b'0', rest @ ..] => (8, rest),
+        all => (10, all),
+    };
+    let digit = |c: u8| (c as char).to_digit(radix);
+    let n = digits.iter().take_while(|&&c| digit(c).is_some()).count();
+    // (`0` is the octal number of no further digit; every other radix needs one)
+    if n == 0 && radix != 8 {
+        return None;
+    }
+    let mut v = 0u64;
+    for &c in &digits[..n] {
+        v = v.checked_mul(radix as u64)?.checked_add(digit(c)? as u64)?;
+    }
+    // The suffix, as GNU as's `integer_constant` reads it: `u`, then `l` or `ll`, then `u`
+    // if there was none.
+    let mut rest = &digits[n..];
+    let mut eat = |c: u8| {
+        let found = rest.first().is_some_and(|x| x.eq_ignore_ascii_case(&c));
+        if found {
+            rest = &rest[1..];
+        }
+        found
+    };
+    let unsigned = eat(b'u');
+    if eat(b'l') {
+        eat(b'l');
+        if !unsigned {
+            eat(b'u');
+        }
+    }
+    rest.is_empty().then_some(v)
+}
+
+/// Evaluate a constant expression: integers (see [`integer`]), character constants, unary
+/// `- + ~`, parentheses and the binary operators `* / % << >>`, `| & ^ !` and `+ -`, with GNU
+/// as's precedence (see `eval_with`).
 pub fn eval_const(s: &str) -> Option<i64> {
     eval_with(s, &|_| None)
 }
 
 /// An expression as GNU `as` evaluates it, the names in it given values by `name` (a name it
 /// has no value for makes the expression unknown).
+///
+/// GNU as's precedence is not C's (as manual, "Infix Operators"; checked against the
+/// assembler in `tests/asm_roundtrip.rs`): `* / % << >>` bind tightest, then `| & ^ !` (`a ! b`
+/// is `a | ~b`), then `+ -`, each level from left to right, so `1 + 2 << 3` is 17 and `4 + 2 & 3`
+/// is 6.  The arithmetic is on 64 bits: `/` and `%` signed, `>>` logical, a shift by 64 or more
+/// 0.  Comparisons, `&&`, `||` and a division by zero are not evaluated (None).
 fn eval_with(s: &str, name: &dyn Fn(&str) -> Option<i64>) -> Option<i64> {
     struct P<'a> {
         b: &'a [u8],
@@ -363,7 +427,7 @@ fn eval_with(s: &str, name: &dyn Fn(&str) -> Option<i64>) -> Option<i64> {
         fn prim(&mut self) -> Option<i64> {
             self.ws();
             if self.eat("(") {
-                let v = self.or()?;
+                let v = self.level(0)?;
                 return self.eat(")").then_some(v);
             }
             if self.eat("-") {
@@ -376,9 +440,14 @@ fn eval_with(s: &str, name: &dyn Fn(&str) -> Option<i64>) -> Option<i64> {
                 return self.prim().map(|v| !v);
             }
             if self.eat("'") {
-                let c = *self.b.get(self.i)? as i64;
-                self.i += 1;
-                return self.eat("'").then_some(c);
+                // A character constant, `'c'`.  (A backslash starts an escape, `'\''` being
+                // 0x27: not read.)
+                let c = *self.b.get(self.i)?;
+                if c == b'\\' || self.b.get(self.i + 1) != Some(&b'\'') {
+                    return None;
+                }
+                self.i += 2;
+                return Some(c as i64);
             }
             let start = self.i;
             if self
@@ -396,76 +465,33 @@ fn eval_with(s: &str, name: &dyn Fn(&str) -> Option<i64>) -> Option<i64> {
             while self.i < self.b.len() && (self.b[self.i].is_ascii_alphanumeric() || self.b[self.i] == b'_') {
                 self.i += 1;
             }
-            let t = std::str::from_utf8(&self.b[start..self.i]).ok()?.to_ascii_lowercase();
-            let t = t.trim_end_matches(['u', 'l']);
-            if let Some(h) = t.strip_prefix("0x") {
-                i64::from_str_radix(h, 16).ok()
-            } else if let Some(b) = t.strip_prefix("0b") {
-                i64::from_str_radix(b, 2).ok()
-            } else if t.len() > 1 && t.starts_with('0') {
-                i64::from_str_radix(&t[1..], 8).ok()
-            } else {
-                t.parse().ok()
-            }
+            // (the 64 bits GNU as computes with, of which the uses take what they hold)
+            integer(std::str::from_utf8(&self.b[start..self.i]).ok()?).map(|v| v as i64)
         }
-        fn mul(&mut self) -> Option<i64> {
-            let mut v = self.prim()?;
-            loop {
-                if self.eat("*") {
-                    v = v.wrapping_mul(self.prim()?);
-                } else if self.eat("/") {
-                    let d = self.prim()?;
-                    v = v.checked_div(d)?;
-                } else if self.eat("%") {
-                    let d = self.prim()?;
-                    v = v.checked_rem(d)?;
-                } else {
-                    return Some(v);
-                }
+        /// The operators of one rank and what binds tighter, from left to right.
+        fn level(&mut self, rank: usize) -> Option<i64> {
+            const RANKS: [&[&str]; 3] = [&["+", "-"], &["|", "&", "^", "!"], &["*", "/", "%", "<<", ">>"]];
+            if rank == RANKS.len() {
+                return self.prim();
             }
-        }
-        fn add(&mut self) -> Option<i64> {
-            let mut v = self.mul()?;
-            loop {
-                if self.eat("+") {
-                    v = v.wrapping_add(self.mul()?);
-                } else if self.eat("-") {
-                    v = v.wrapping_sub(self.mul()?);
-                } else {
-                    return Some(v);
-                }
-            }
-        }
-        fn shift(&mut self) -> Option<i64> {
-            let mut v = self.add()?;
-            loop {
-                if self.eat("<<") {
-                    v = v.wrapping_shl(self.add()? as u32);
-                } else if self.eat(">>") {
-                    v = v.wrapping_shr(self.add()? as u32);
-                } else {
-                    return Some(v);
-                }
-            }
-        }
-        fn and(&mut self) -> Option<i64> {
-            let mut v = self.shift()?;
-            while self.eat("&") {
-                v &= self.shift()?;
-            }
-            Some(v)
-        }
-        fn xor(&mut self) -> Option<i64> {
-            let mut v = self.and()?;
-            while self.eat("^") {
-                v ^= self.and()?;
-            }
-            Some(v)
-        }
-        fn or(&mut self) -> Option<i64> {
-            let mut v = self.xor()?;
-            while self.eat("|") {
-                v |= self.xor()?;
+            let mut v = self.level(rank + 1)?;
+            while let Some(op) = RANKS[rank].iter().find(|op| self.eat(op)) {
+                let r = self.level(rank + 1)?;
+                // (a shift by the width or more is 0 for GNU as, which warns)
+                let count = u32::try_from(r).ok().filter(|&n| n < 64);
+                v = match *op {
+                    "+" => v.wrapping_add(r),
+                    "-" => v.wrapping_sub(r),
+                    "|" => v | r,
+                    "&" => v & r,
+                    "^" => v ^ r,
+                    "!" => v | !r,
+                    "*" => v.wrapping_mul(r),
+                    "/" => v.checked_div(r)?,
+                    "%" => v.checked_rem(r)?,
+                    "<<" => count.map_or(0, |n| ((v as u64) << n) as i64),
+                    _ => count.map_or(0, |n| ((v as u64) >> n) as i64),
+                };
             }
             Some(v)
         }
@@ -475,7 +501,7 @@ fn eval_with(s: &str, name: &dyn Fn(&str) -> Option<i64>) -> Option<i64> {
         i: 0,
         name,
     };
-    let v = p.or()?;
+    let v = p.level(0)?;
     p.ws();
     (p.i == p.b.len()).then_some(v)
 }
@@ -515,6 +541,61 @@ fn parse_val(s: &str) -> Option<Val> {
     })
 }
 
+/// A reference to a numeric local label, `1b` or `2f`: for GNU as, decimal digits without a
+/// leading zero (`0b` and `0f` are the label `0`; `01b` is an octal number and something after
+/// it) and a lower-case `b` or `f` (`1B` is an error there).  The label's number and whether
+/// the reference is backward.
+pub(super) fn local_label_ref(s: &str) -> Option<(&str, bool)> {
+    let (num, dir) = s.split_at_checked(s.len().checked_sub(1)?)?;
+    let plain = !num.is_empty() && num.bytes().all(|c| c.is_ascii_digit()) && (num == "0" || !num.starts_with('0'));
+    match dir {
+        "b" if plain => Some((num, true)),
+        "f" if plain => Some((num, false)),
+        _ => None,
+    }
+}
+
+/// Operands in lower case, as the names of registers, shifts and system registers are read,
+/// but for the letters whose case says something to GNU as: the character of a character
+/// constant (`'A'` is 65), and the `B` or `F` after a decimal number (`1B` is no reference to
+/// the local label `1`, and no number).  Numbers read the same in either case.
+pub(super) fn lower(s: &str) -> String {
+    let b = s.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || b"_.$".contains(&c);
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\'' {
+            // the quote, the character and the closing quote if there is one
+            let mut end = i + 1;
+            end += s[end..].chars().next().map_or(0, char::len_utf8);
+            if b.get(end) == Some(&b'\'') {
+                end += 1;
+            }
+            out.push_str(&s[i..end]);
+            i = end;
+        } else if word(b[i]) {
+            let start = i;
+            while i < b.len() && word(b[i]) {
+                i += 1;
+            }
+            let w = &s[start..i];
+            let digits = &w[..w.len() - 1];
+            if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) && w.ends_with(['B', 'F']) {
+                out.push_str(w);
+            } else {
+                out.push_str(&w.to_ascii_lowercase());
+            }
+        } else {
+            // (no letter of a name: as it is)
+            let c = s[i..].chars().next().unwrap_or(' ');
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
 /// The expression with each reference to a numeric local label (`1b`, `2f`) replaced by the
 /// label's name (`resolve`), or None for one that names no label.
 fn local_refs_in(s: &str, resolve: &dyn Fn(&str) -> Option<String>) -> Option<String> {
@@ -529,10 +610,7 @@ fn local_refs_in(s: &str, resolve: &dyn Fn(&str) -> Option<String>) -> Option<St
                 i += 1;
             }
             let w = &s[start..i];
-            let numeric = w.len() > 1
-                && w[..w.len() - 1].bytes().all(|c| c.is_ascii_digit())
-                && matches!(w.as_bytes()[w.len() - 1], b'b' | b'f' | b'B' | b'F');
-            if numeric {
+            if local_label_ref(w).is_some() {
                 out.push_str(&resolve(w)?);
             } else {
                 out.push_str(w);
@@ -619,7 +697,7 @@ fn parse_list(s: &str) -> Result<u16, String> {
 
 fn parse_operand(s: &str) -> Result<Opnd, String> {
     let s = s.trim();
-    let low = s.to_ascii_lowercase();
+    let low = lower(s);
     if let Some(inner) = low.strip_prefix('{') {
         let inner = inner.strip_suffix('}').ok_or("unterminated register list")?;
         return parse_list(inner).map(Opnd::List);
@@ -652,9 +730,11 @@ fn parse_operand(s: &str) -> Result<Opnd, String> {
                             if parts.len() == 3 {
                                 return Err(format!("bad memory operand `{s}`"));
                             }
+                            // (an offset written without `#`: a constant, never a name, whose
+                            // value only the assembler of the whole file knows)
                             return Ok(Opnd::Mem {
                                 rn,
-                                off: MemOff::Imm(eval_const(p).unwrap_or(0)),
+                                off: MemOff::Imm(eval_const(p).ok_or(format!("bad offset in `{s}`"))?),
                                 pre: true,
                                 wback,
                             });
@@ -696,11 +776,8 @@ fn parse_operand(s: &str) -> Result<Opnd, String> {
     if let Some(r) = reg_of(&low) {
         return Ok(Opnd::Reg(r));
     }
-    if low.len() >= 2
-        && low[..low.len() - 1].chars().all(|c| c.is_ascii_digit())
-        && (low.ends_with('b') || low.ends_with('f'))
-    {
-        return Ok(Opnd::Name(low.clone(), 0));
+    if local_label_ref(&low).is_some() {
+        return Ok(Opnd::Name(low, 0));
     }
     if let Some(sh) = parse_shift(&low) {
         return Ok(sh);
@@ -768,15 +845,12 @@ pub fn parse(text: &str) -> Result<Vec<Stmt>, String> {
     // Numeric label -> number of definitions so far.
     let mut defs: HashMap<String, u32> = HashMap::new();
     let local_ref = |name: &str, defs: &HashMap<String, u32>| -> Option<String> {
-        let (num, dir) = name.split_at(name.len().checked_sub(1)?);
-        if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
+        let (num, backward) = local_label_ref(name)?;
         let n = defs.get(num).copied().unwrap_or(0);
-        match dir {
-            "b" | "B" => (n > 0).then(|| format!(".L{num}${n}")),
-            "f" | "F" => Some(format!(".L{num}${}", n + 1)),
-            _ => None,
+        if backward {
+            (n > 0).then(|| format!(".L{num}${n}"))
+        } else {
+            Some(format!(".L{num}${}", n + 1))
         }
     };
     for st in statements(&text) {
@@ -821,9 +895,9 @@ pub fn parse(text: &str) -> Result<Vec<Stmt>, String> {
                     }
                     out.push(Stmt::Align(n as u32));
                 }
-                "word" | "long" | "4byte" | "short" | "hword" | "2byte" | "byte" => {
+                "word" | "long" | "int" | "4byte" | "short" | "hword" | "2byte" | "byte" => {
                     let size = match dir {
-                        "word" | "long" | "4byte" => 4,
+                        "word" | "long" | "int" | "4byte" => 4,
                         "short" | "hword" | "2byte" => 2,
                         _ => 1,
                     };
@@ -2997,6 +3071,227 @@ pub fn regs_of(op: &Op) -> Option<(u16, u16)> {
 mod tests {
     use super::*;
 
+    /// What GNU as 2.47 reads as an integer, with its value, and what it does not (compared
+    /// with the assembler itself in `tests/asm_roundtrip.rs`).
+    #[test]
+    fn integers_are_read_as_gnu_as_reads_them() {
+        for (text, value) in [
+            ("0", 0u64),
+            ("7", 7),
+            ("4294967295", 0xffff_ffff),
+            ("18446744073709551615", u64::MAX),
+            ("0x12345678", 0x1234_5678),
+            ("0X1F", 0x1f),
+            ("0xffffffffffffffff", u64::MAX),
+            ("0b101", 5),
+            ("0B11", 3),
+            ("010", 8),
+            ("0777", 0o777),
+            ("00", 0),
+            // A C suffix changes nothing.
+            ("0x12345678u", 0x1234_5678),
+            ("0x12345678U", 0x1234_5678),
+            ("0x12345678UL", 0x1234_5678),
+            ("0x12345678ul", 0x1234_5678),
+            ("0x12345678uL", 0x1234_5678),
+            ("0x12345678ull", 0x1234_5678),
+            ("0x12345678ULL", 0x1234_5678),
+            ("0x12345678l", 0x1234_5678),
+            ("0x12345678L", 0x1234_5678),
+            ("0x12345678ll", 0x1234_5678),
+            ("0x12345678lL", 0x1234_5678),
+            ("0x12345678lu", 0x1234_5678),
+            ("0x12345678LLU", 0x1234_5678),
+            ("5u", 5),
+            ("5UL", 5),
+            ("010u", 8),
+            ("0b101ul", 5),
+            ("0u", 0),
+            ("0ll", 0),
+            // Hexadecimal digits are digits before they are anything else.
+            ("0x1b", 0x1b),
+            ("0x1f", 0x1f),
+            ("0xbu", 0xb),
+        ] {
+            assert_eq!(integer(text), Some(value), "{text}");
+        }
+        for text in [
+            "",
+            "u",
+            "x",
+            "0x",
+            "0xu",
+            "0xg",
+            // not a suffix GNU as has
+            "5uu",
+            "5lll",
+            "5lul",
+            "5ulu",
+            "5ulll",
+            "5z",
+            "5uz",
+            "5i64",
+            "5h",
+            "5d",
+            "5e",
+            "0x10h",
+            "5_000",
+            "5 u",
+            // no digit of the radix
+            "08",
+            "09",
+            "019",
+            "0b2",
+            "0b",
+            "0B",
+            // references to a local label, and what is neither one nor a number
+            "1b",
+            "1f",
+            "10b",
+            "0f",
+            "1B",
+            "1F",
+            "1bu",
+            "1ub",
+            "1lb",
+            "1fu",
+            "01b",
+            "010f",
+            "0b1f",
+            // floating point
+            "1.5",
+            "1e3",
+            "0f1",
+            "0d10",
+            "0e10",
+            // more than 64 bits
+            "18446744073709551616",
+            "0x10000000000000000",
+            "02000000000000000000000",
+            "-1",
+            "+1",
+        ] {
+            assert_eq!(integer(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn local_label_references() {
+        for (text, want) in [
+            ("1b", Some(("1", true))),
+            ("1f", Some(("1", false))),
+            ("10b", Some(("10", true))),
+            ("0b", Some(("0", true))),
+            ("0f", Some(("0", false))),
+            ("1B", None),
+            ("1F", None),
+            ("01b", None),
+            ("00f", None),
+            ("b", None),
+            ("f", None),
+            ("1", None),
+            ("x1b", None),
+            ("1bb", None),
+            ("", None),
+        ] {
+            assert_eq!(local_label_ref(text), want, "{text}");
+        }
+    }
+
+    /// Lower case for the names of registers, not for what the case of a letter says.
+    #[test]
+    fn operands_in_capitals() {
+        for (text, want) in [
+            ("R0, #0X1FU", "r0, #0x1fu"),
+            ("R0, LSL #2", "r0, lsl #2"),
+            ("#'A'", "#'A'"),
+            ("#'A' + 'b", "#'A' + 'b"),
+            ("#'A'+R1", "#'A'+r1"),
+            ("1B", "1B"),
+            ("10F + 4", "10F + 4"),
+            ("1b", "1b"),
+            ("0X1B", "0x1b"),
+            ("0B1F", "0b1f"),
+            ("X1B", "x1b"),
+            ("'", "'"),
+            ("'\u{e9}'X", "'\u{e9}'x"),
+            ("\u{c9}X", "\u{c9}x"),
+            ("", ""),
+        ] {
+            assert_eq!(lower(text), want, "{text}");
+        }
+        assert_eq!(encodings("MOVS R0, #'A'", Target::V7M).unwrap()[0], "2041");
+        assert_eq!(encodings("movs r0, #'a'", Target::V7M).unwrap()[0], "2061");
+        assert_eq!(encodings("MOVS R0, #0X1FUL", Target::V7M).unwrap()[0], "201f");
+        assert_eq!(encodings("LDMIA R0, {R4, LR}", Target::V7M).unwrap()[0], "e890 4010");
+        // `1B` is neither a number nor the label before.
+        assert!(parse("1:\n subs r0, #1\n bne 1b").is_ok());
+        assert!(parse("1:\n subs r0, #1\n bne 1B").is_err());
+        assert!(parse("b 1F\n1:").is_err());
+        // (a datum that is no constant is read when the text is laid out)
+        let laid_out = |text: &str| assemble(&parse(text).unwrap(), 0x8000, Target::V7M, &|_| None).map(|a| a.bytes);
+        assert_eq!(laid_out("1:\n .word 1b - 1b + 0X1B"), Ok(vec![0x1b, 0, 0, 0]));
+        assert!(laid_out(".word 1B").is_err());
+        assert!(laid_out("1:\n .word 1B - 1b").is_err());
+        assert!(laid_out(".word 5uu").is_err());
+    }
+
+    /// GNU as's operators and their three ranks, which are not C's.
+    #[test]
+    fn expressions_are_evaluated_as_gnu_as_evaluates_them() {
+        for (text, value) in [
+            ("1 + 2 << 3", 17i64),
+            ("4 + 2 & 3", 6),
+            ("16 >> 2 * 2", 8),
+            ("1 << 2 + 1", 5),
+            ("1 | 2 ^ 3", 0),
+            ("6 & 3 | 8", 10),
+            ("1 ! ~4", 5),
+            ("2 * 3 + 4 * 5", 26),
+            ("-8 / 3", -2),
+            ("-7 % 3", -1),
+            ("-1 >> 40", 0x00ff_ffff),
+            ("1 << 63 >> 63", 1),
+            ("1 << 64", 0),
+            ("1 >> 64", 0),
+            ("1 << 100", 0),
+            ("0xffffffffffffffffu / 0x100000000u", 0),
+            ("(1 + 2) * 3", 9),
+            ("~0xff & 0xffff", 0xff00),
+            ("- 3 + 5", 2),
+            ("0x12345678u + 1UL", 0x1234_5679),
+            ("(2ul << 4u) | 010", 40),
+            ("'a'", 97),
+            ("'a' + 1", 98),
+        ] {
+            assert_eq!(eval_const(text), Some(value), "{text}");
+        }
+        for text in [
+            "1 / 0", "1 % 0", "1 +", "(1", "1 == 1", "1 < 2", "1 && 1", "1 || 1", "5uu", "08", "0x", "sym", "1b",
+            "1 2", // an escape (`'\''` is 0x27, `'\n'` is 10) and a quote left open
+            "'\\'", "'\\n'", "'a", "''",
+        ] {
+            assert_eq!(eval_const(text), None, "{text}");
+        }
+    }
+
+    fn insn(text: &str) -> Insn {
+        match parse(text).unwrap_or_else(|e| panic!("{text}: {e}")).as_slice() {
+            [Stmt::Insn(i)] => i.clone(),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+
+    /// The encodings of one statement, preferred first, as hexadecimal words.
+    fn encodings(text: &str, t: Target) -> Result<Vec<String>, String> {
+        let i = insn(text);
+        let all = encode(&i, 0x8000, false, t, &|_| None, None)?;
+        Ok(all
+            .iter()
+            .map(|e| e.iter().map(|h| format!("{h:04x}")).collect::<Vec<_>>().join(" "))
+            .collect())
+    }
+
     /// `ldr rt, =value`: on Thumb-2 GNU as moves a value a `mov`, a `mvn` or a `movw` holds,
     /// and loads the others, and every value into SP or PC, from the pool.
     #[test]
@@ -3028,5 +3323,17 @@ mod tests {
         // ARMv6-M has none of the moves.
         assert_eq!(first("ldr r0, =0x1ff", Target::V6M), "4800");
         assert_eq!(first("ldr r0, =5", Target::V6M), "4800");
+    }
+
+    /// A memory offset written without `#` is a constant, and one that cannot be read is not 0.
+    #[test]
+    fn a_memory_offset_that_is_no_constant_is_not_zero() {
+        assert_eq!(encodings("ldr r0, [r1, 4]", Target::V7M).unwrap()[0], "6848");
+        assert_eq!(encodings("ldr r0, [r1, 4u]", Target::V7M).unwrap()[0], "6848");
+        assert_eq!(encodings("ldr r0, [r1, #4UL]", Target::V7M).unwrap()[0], "6848");
+        assert_eq!(encodings("ldr r0, [r1, 2*2]", Target::V7M).unwrap()[0], "6848");
+        for text in ["ldr r0, [r1, OFFSET]", "ldr r0, [r1, 4uu]", "ldr r0, [r1, 08]"] {
+            assert!(parse(text).is_err(), "{text}");
+        }
     }
 }

@@ -1606,3 +1606,48 @@ fn a_literal_load_is_the_movw_gnu_as_makes_of_it() {
         );
     }
 }
+
+/// Issue #255, in a statement with operands: a number with a C suffix is the number, a
+/// leading 0 makes it octal, and the operators have GNU as's ranks (`1 + 2 << 3` is 17).
+#[test]
+fn integers_of_a_statement_are_read_as_gnu_as_reads_them() {
+    // add.w r0, r0, #imm; bx lr
+    let status = |imm: &str, value: u16| {
+        let source = format!(r#"unsigned f(unsigned x) {{ __asm__("add %0, %0, #{imm}" : "+r"(x)); return x; }}"#);
+        status_of(&source, &[0xf100, value, 0x4770])
+    };
+    for (imm, value) in [
+        ("16", 16),
+        ("0x10u", 16),
+        ("0x10UL", 16),
+        ("16ull", 16),
+        ("16lu", 16),
+        ("020", 16),
+        ("020u", 16),
+        ("0b10000L", 16),
+        ("1 + 2 << 3", 17),
+        ("4 + 2 & 3", 6),
+        ("(1ul << 4u) | 3", 19),
+        ("0x1b", 27),
+    ] {
+        assert_eq!(status(imm, value), Status::Proved, "{imm}");
+        let other = status(imm, value ^ 4);
+        assert!(
+            matches!(other, Status::Mismatch(_)),
+            "{imm}: {}: {}",
+            other.label(),
+            other.detail()
+        );
+    }
+    assert!(matches!(status("020", 20), Status::Mismatch(_)));
+    assert!(matches!(status("1 + 2 << 3", 24), Status::Mismatch(_)));
+    for imm in ["16uu", "16lul", "16z", "08", "0x", "16 u", "1B"] {
+        let s = status(imm, 16);
+        assert!(
+            matches!(s, Status::Unsupported(_)),
+            "{imm}: {}: {}",
+            s.label(),
+            s.detail()
+        );
+    }
+}

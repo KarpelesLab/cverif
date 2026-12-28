@@ -1720,3 +1720,125 @@ fn naked_c_copies_include_changed_instructions() {
         assert_eq!(r.bin, (4 * (usize::from(a == 7) + usize::from(b == 7)), 8));
     }
 }
+
+/// The comparison of a naked function `answer` made of the assembly `body` (written as
+/// in a C string) with `code`, of which the function is the first `size` bytes.
+fn naked_status(body: &str, code: &[u8], size: usize, cpu: &str) -> Status {
+    let source = format!("__attribute__((naked)) unsigned answer(void) {{ __asm__ volatile(\"{body}\"); }}");
+    let mut image = Image::from_raw(code, 0x8000, &format!("8000 {size:08x} T answer\n")).unwrap();
+    image.profile = image.profile.declared(Some(cpu), None).unwrap();
+    let prog = cverif::c::parse_text("answer.c", &source, &cverif::c::Options::for_image(&image)).unwrap();
+    let r = verify(&prog, &image, &Options::default());
+    assert_eq!(r.funcs.len(), 1, "{body}\n{}", describe(&r));
+    assert!(r.funcs[0].assembly, "{body}\n{}", describe(&r));
+    r.funcs.into_iter().next().unwrap().status
+}
+
+/// Issue #255. An integer of an assembly text may carry a C suffix (`0x12345678u`, as a
+/// macro of a C header gives it): GNU as reads the number and ignores the suffix.  A
+/// spelling GNU as refuses is not read, and a binary with another value is a difference.
+#[test]
+fn integers_with_a_c_suffix_are_the_integer() {
+    // ldr r0, [pc, #0]; bx lr; .word 0x12345678
+    let code = [0x00, 0x48, 0x70, 0x47, 0x78, 0x56, 0x34, 0x12];
+    let mut other = code;
+    other[4] = 0x79;
+    for cpu in ["cortex-m3", "cortex-m0"] {
+        // The value in the literal pool the assembler puts after the function, and the value
+        // as a word of the function.
+        let bodies = |suffix: &str| {
+            [
+                (format!(r"ldr r0, =0x12345678{suffix}\n\tbx lr"), 4),
+                (format!(r"ldr r0, [pc, #0]\n\tbx lr\n\t.word 0x12345678{suffix}"), 8),
+            ]
+        };
+        for suffix in [
+            "", "u", "U", "ul", "UL", "uL", "ull", "ULL", "l", "L", "ll", "lL", "lu", "LU", "llu",
+        ] {
+            for (body, size) in bodies(suffix) {
+                assert_eq!(naked_status(&body, &code, size, cpu), Status::Proved, "{cpu}: {body}");
+                assert!(
+                    matches!(naked_status(&body, &other, size, cpu), Status::Mismatch(_)),
+                    "{cpu}: {body}"
+                );
+            }
+        }
+        for suffix in ["uu", "lul", "lll", "ulu", "z", "i64", "h", "_u", " u"] {
+            for (body, size) in bodies(suffix) {
+                assert!(
+                    matches!(naked_status(&body, &code, size, cpu), Status::Unsupported(_)),
+                    "{cpu}: {body}"
+                );
+            }
+        }
+    }
+    // Other spellings of a number, each with its value for GNU as: a leading 0 is octal,
+    // and the operators have GNU as's ranks, which are not C's.
+    let word = |text: &str, value: u32| {
+        let mut code = vec![0x00, 0x48, 0x70, 0x47];
+        code.extend_from_slice(&value.to_le_bytes());
+        naked_status(
+            &format!(r"ldr r0, [pc, #0]\n\tbx lr\n\t.word {text}"),
+            &code,
+            8,
+            "cortex-m0",
+        )
+    };
+    for (text, value) in [
+        ("010", 8),
+        ("010u", 8),
+        ("0777UL", 0o777),
+        ("0b101ull", 5),
+        ("0B11", 3),
+        ("0x1b", 0x1b),
+        ("0x1f", 0x1f),
+        ("0xbu", 0xb),
+        ("'a'", 97),
+        ("1 + 2 << 3", 17),
+        ("4 + 2 & 3", 6),
+        ("(2ul << 4u) | 010", 40),
+        ("-8 / 3", 0xffff_fffe),
+        ("-1 >> 40", 0x00ff_ffff),
+    ] {
+        assert_eq!(word(text, value), Status::Proved, "{text}");
+        assert!(matches!(word(text, value ^ 2), Status::Mismatch(_)), "{text}");
+    }
+    assert!(matches!(word("010", 10), Status::Mismatch(_)));
+    assert!(matches!(word("1 + 2 << 3", 24), Status::Mismatch(_)));
+    for text in ["08", "019", "0x", "1B", "1bu", "0f1", "'\\\\''", "0x100000000"] {
+        assert!(matches!(word(text, 0), Status::Unsupported(_)), "{text}");
+    }
+}
+
+/// The numbers of an assembly file in the spellings GNU as has for one: the file is proved
+/// against its own object, against the object of the same file with the same value written
+/// otherwise, and against no object of a file with another value.
+#[test]
+fn numbers_of_an_assembly_file_are_read_as_gnu_as_reads_them() {
+    if !have_gcc() {
+        return;
+    }
+    let text = |word: &str| {
+        format!(
+            ".syntax unified\n.cpu cortex-m3\n.thumb\n.text\n.global f\n.type f,%function\n.thumb_func\n\
+             f: movs r0, #0x10u\n movs r1, #020\n adds r0, #(1UL << 2) | 1\n ldr r2, =0x12345678u\n \
+             ldr r3, [r2, #4UL]\n bx lr\n .ltorg\n .word {word}\n .word 0x12345678UL, 0b101ull, 010, 'a'\n \
+             .equ N, -4\n .word N / 2\n .size f, .-f\n"
+        )
+    };
+    let source = text("0x1bu");
+    for same in ["0x1bu", "033", "27", "0b11011L", "0X1B", "3 + 3 << 3", "033ull"] {
+        let image = build(&text(same), "s", &[]);
+        let r = check(&image, &no_c(), &[("f.s", &source)]);
+        assert_eq!(*status(&r, "f"), Status::Proved, "{same}\n{}", describe(&r));
+    }
+    for other in ["0x1cu", "33", "0b11010", "(3 + 3) << 3"] {
+        let image = build(&text(other), "s", &[]);
+        let r = check(&image, &no_c(), &[("f.s", &source)]);
+        assert!(
+            matches!(status(&r, "f"), Status::Mismatch(_)),
+            "{other}\n{}",
+            describe(&r)
+        );
+    }
+}

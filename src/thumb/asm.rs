@@ -20,7 +20,9 @@
 //! `.word` / `.long` / `.4byte` / `.short` / `.hword` / `.2byte` / `.byte` / `.space` / `.skip` /
 //! `.ascii` / `.asciz` / `.string`; `.align` / `.balign` / `.p2align`; `.pool` / `.ltorg`;
 //! `.syntax`, `.thumb`, `.thumb_func`, `.thumb_set`, `.global`, `.type`, `.size`, `.section`,
-//! `.text` and the other directives that emit nothing.  Macros, expanded as GNU `as` does before
+//! `.text` and the other directives that emit nothing.  Numbers as GNU `as` reads them
+//! (`assembler::integer`: `0x`, `0b`, octal with a leading 0, a C suffix that changes nothing),
+//! in expressions with its operators and their ranks, on 64 bits.  Macros, expanded as GNU `as` does before
 //! the statements are read: `.macro name params` / `.endm` (parameters `p`, `p:req`,
 //! `p:vararg`, `p=default`; arguments by position or `p=value`; `\p`, `\()` and `\@` in the
 //! body), arguments in parentheses, invocations nested up to 100 deep, `.exitm`, `.purgem`;
@@ -304,9 +306,11 @@ fn sysm(name: &str) -> Option<u8> {
 }
 
 struct Parser {
-    equs: HashMap<String, u32>,
+    /// The names given a value so far, each with the 64 bits GNU as computes with (`.equ n, -4`
+    /// then `n / 2` is -2, and `n >> 40` has the sign's bits: 32 bits would not say so).
+    equs: HashMap<String, u64>,
     /// The names used before the statement that gives them their value: see `forward_values`.
-    forward: HashMap<String, u32>,
+    forward: HashMap<String, u64>,
     /// The names the text gives a value (`.set`, `.equ`, `=`) that a use before that value is
     /// known cannot be resolved for (see `forward_values`): such a use is an error, never the
     /// value a symbol of that name has in the binary.
@@ -324,20 +328,26 @@ struct Parser {
 const HERE: &str = ".\u{1}";
 
 impl Parser {
-    fn number(&self, s: &str) -> Option<u32> {
+    /// A number, or a name given a value: the 64 bits GNU as has for it, of which a use takes
+    /// the low ones (an immediate, a datum of its size).
+    fn number(&self, s: &str) -> Option<u64> {
         let s = s.trim();
         let (neg, s) = match s.strip_prefix('-') {
             Some(r) => (true, r.trim()),
             None => (false, s.strip_prefix('+').unwrap_or(s).trim()),
         };
-        let v = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            u32::from_str_radix(h, 16).ok()?
-        } else if let Some(b) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
-            u32::from_str_radix(b, 2).ok()?
-        } else if s.len() == 3 && s.starts_with('\'') && s.ends_with('\'') {
-            s.as_bytes()[1] as u32
-        } else if s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty() {
-            s.parse::<u64>().ok().filter(|&v| v <= u32::MAX as u64)? as u32
+        let v = if s.len() == 3 && s.starts_with('\'') && s.ends_with('\'') {
+            // A character constant.  (`'\'` is the escape of a quote for GNU as, 0x27: an
+            // escape is not read.)
+            match s.as_bytes()[1] {
+                b'\\' => return None,
+                c => c as u64,
+            }
+        } else if s.starts_with(|c: char| c.is_ascii_digit()) {
+            // An integer as GNU as reads it (`0x12`, `0b101`, octal `010`, a C suffix: see
+            // `assembler::integer`).  One of more than 32 bits is not read: GNU as keeps 64
+            // and each use takes what it holds, a datum with a warning.
+            u32::try_from(super::assembler::integer(s)?).ok()? as u64
         } else {
             // (a name not given a value yet: the value its one definition further on gives it)
             *self.equs.get(s).or_else(|| self.forward.get(s))?
@@ -362,13 +372,12 @@ impl Parser {
             self.here_used.set(true);
             return self.here.clone();
         }
-        if s.len() >= 2 && s[..s.len() - 1].chars().all(|c| c.is_ascii_digit()) {
-            let n = &s[..s.len() - 1];
+        if let Some((n, backward)) = super::assembler::local_label_ref(s) {
             let k = self.locals.get(n).copied().unwrap_or(0);
-            return match s.as_bytes()[s.len() - 1] {
-                b'b' if k > 0 => Some(format!("{n}\u{1}{k}")),
-                b'f' => Some(format!("{n}\u{1}{}", k + 1)),
-                _ => None,
+            return match backward {
+                true if k > 0 => Some(format!("{n}\u{1}{k}")),
+                true => None,
+                false => Some(format!("{n}\u{1}{}", k + 1)),
             };
         }
         let ok = !s.is_empty()
@@ -387,6 +396,19 @@ impl Parser {
         })
     }
 
+    /// The value a statement gives a name (`.equ`, `.set`, `=`): a constant, with the 64 bits
+    /// GNU as keeps for it (see `equs`).
+    fn constant(&self, s: &str) -> Result<u64, String> {
+        match self.terms(s) {
+            Ok((None, None, k)) => Ok(k),
+            Ok(_) => Err(format!("`{s}` is not a constant")),
+            Err(e) => {
+                let t = s.trim();
+                self.abs_expr64(t.strip_prefix('#').unwrap_or(t)).ok_or(e)
+            }
+        }
+    }
+
     fn data_value(&self, s: &str) -> Result<Val, String> {
         if let Some((a, b)) = table_entry_labels(s)
             && self.symbol(a).is_some()
@@ -399,6 +421,15 @@ impl Parser {
     }
 
     fn value_terms(&self, s: &str) -> Result<Val, String> {
+        Ok(match self.terms(s)? {
+            (Some(name), None, k) => Val::Sym(name, k as i32),
+            (Some(name), Some(other), k) => Val::Diff(name, other, k as i32),
+            (None, _, k) => Val::Imm(k as u32),
+        })
+    }
+
+    /// A sum of terms: the symbol added, the symbol taken off, and the constant (64 bits).
+    fn terms(&self, s: &str) -> Result<(Option<String>, Option<String>, u64), String> {
         let s = s.trim();
         let s = s.strip_prefix('#').unwrap_or(s).trim();
         let s = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(s);
@@ -415,7 +446,7 @@ impl Parser {
             }
         }
         terms.push((neg, s[start..].trim()));
-        let (mut sym, mut less, mut k) = (None, None, 0u32);
+        let (mut sym, mut less, mut k) = (None, None, 0u64);
         for (neg, t) in terms {
             if self.number(t).is_none()
                 && let Some(name) = self.symbol(t)
@@ -433,12 +464,10 @@ impl Parser {
                 return Err(format!("expression `{s}`"));
             }
         }
-        Ok(match (sym, less) {
-            (Some(name), None) => Val::Sym(name, k as i32),
-            (Some(name), Some(other)) => Val::Diff(name, other, k as i32),
-            (None, None) => Val::Imm(k),
-            (None, Some(_)) => return Err(format!("expression `{s}`")),
-        })
+        match (sym, less) {
+            (None, Some(_)) => Err(format!("expression `{s}`")),
+            (sym, less) => Ok((sym, less, k)),
+        }
     }
 
     /// An absolute expression as GNU as evaluates it (`#~7`, `#(1 << 4) | 3`): numbers,
@@ -448,6 +477,11 @@ impl Parser {
     /// the result taken modulo 2^32 as an instruction's immediate is.  None for anything
     /// else (a symbol, a comparison, a division by zero).
     fn abs_expr(&self, s: &str) -> Option<u32> {
+        self.abs_expr64(s).map(|v| v as u32)
+    }
+
+    /// [`Parser::abs_expr`] before it is taken modulo 2^32.
+    fn abs_expr64(&self, s: &str) -> Option<u64> {
         let mut toks: Vec<&str> = Vec::new();
         let b = s.as_bytes();
         let mut i = 0;
@@ -478,7 +512,7 @@ impl Parser {
         }
         let mut pos = 0;
         let v = self.expr_level(&toks, &mut pos, 0)?;
-        (pos == toks.len()).then_some(v as u32)
+        (pos == toks.len()).then_some(v)
     }
 
     fn expr_level(&self, toks: &[&str], pos: &mut usize, level: u8) -> Option<u64> {
@@ -522,9 +556,8 @@ impl Parser {
                 *pos += 1;
                 v
             }
-            // (a number, or a name `.equ` gave a value; 32-bit, extended as a signed value
-            // only by an operator above)
-            _ => self.number(t)? as u64,
+            // (a number, or a name `.equ` gave a value, with its 64 bits)
+            _ => self.number(t)?,
         })
     }
 
@@ -757,6 +790,53 @@ impl Parser {
             .filter(|r| !matches!(r, 13 | 15))
             .ok_or("table index register expected")?;
         Ok(Item::Insn(Op::TableBranch { rn, rm, half }, None))
+    }
+
+    /// [`Parser::insn`] for operands written in capitals (`MOVS R0, #1`, `LDR R0, =Start`):
+    /// read in lower case, as the names of registers are, but for what the case of a letter
+    /// says.  A symbol keeps the name the statement writes (`Start` is not `start`); a name
+    /// that only lower case makes one with a value is not read (`.equ mask, 1` does not
+    /// define `MASK`); a character and a reference to a local label are left as they are
+    /// written (`assembler::lower`).
+    fn insn_in_capitals(&self, m: &str, rest: &str) -> Option<Item> {
+        let mut low = super::assembler::lower(rest);
+        let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$');
+        let words = || rest.split(|c| !word(c)).filter(|w| !w.is_empty());
+        let valued = |w: &str| self.equs.contains_key(w) || self.forward.contains_key(w);
+        for w in words() {
+            if valued(w) {
+                // A name with a value, as it is written.  (Lower case changes no length.)
+                let at = w.as_ptr() as usize - rest.as_ptr() as usize;
+                low.replace_range(at..at + w.len(), w);
+            } else if valued(&w.to_ascii_lowercase()) {
+                return None;
+            }
+        }
+        let mut item = self.insn(m, &low).ok()?;
+        let val = match &mut item {
+            Item::Insn(_, v) => v.as_mut(),
+            Item::LoadLit(_, v) | Item::Data(_, v) | Item::Half { val: v, .. } => Some(v),
+            _ => None,
+        };
+        let names: Vec<&mut String> = match val {
+            Some(Val::Sym(a, _)) => vec![a],
+            Some(Val::Diff(a, b, _)) | Some(Val::HalfDiff(a, b)) => vec![a, b],
+            _ => Vec::new(),
+        };
+        for name in names {
+            // (a name with `\u{1}` is the front end's own, of a local label or of `.`)
+            if name.contains('\u{1}') {
+                continue;
+            }
+            // The name as the statement writes it: one spelling, or the reading is none.
+            let mut written = words().filter(|w| w.to_ascii_lowercase() == *name);
+            let first = written.next()?;
+            if written.any(|w| w != first) {
+                return None;
+            }
+            *name = first.to_string();
+        }
+        Some(item)
     }
 
     fn insn(&self, m: &str, rest: &str) -> Result<Item, String> {
@@ -1683,14 +1763,10 @@ fn substitute(body: &str, formals: &[Formal], actual: &[String], number: Option<
     Ok(text(&out))
 }
 
-/// A `.rept` count: a number written out (an expression is not evaluated here).
+/// A `.rept` count: a number written out, as GNU as reads one (`.rept 010` is eight times;
+/// an expression is not evaluated here).
 fn rept_count(s: &str) -> Option<u32> {
-    let s = s.trim();
-    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        Some(h) => u32::from_str_radix(h, 16).ok(),
-        None if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => s.parse().ok(),
-        None => None,
-    }
+    u32::try_from(super::assembler::integer(s.trim())?).ok()
 }
 
 /// The directives that open or close a block of lines.
@@ -1954,7 +2030,7 @@ fn assignment(s: &str) -> Option<(&str, &str)> {
 /// found here.)
 ///
 /// Returns the values, and the names the text gives a value to that are not among them.
-fn forward_values(stmts: &[(u32, String)]) -> (HashMap<String, u32>, std::collections::HashSet<String>) {
+fn forward_values(stmts: &[(u32, String)]) -> (HashMap<String, u64>, std::collections::HashSet<String>) {
     let mut p = Parser {
         equs: HashMap::new(),
         forward: HashMap::new(),
@@ -1966,8 +2042,8 @@ fn forward_values(stmts: &[(u32, String)]) -> (HashMap<String, u32>, std::collec
     };
     // (name, how many definitions, the value of the first one if it is a constant, whether
     // an assignment gives it a value)
-    let mut defs: HashMap<String, (u32, Option<u32>, bool)> = HashMap::new();
-    let mut define = |name: &str, n: u32, v: Option<u32>| {
+    let mut defs: HashMap<String, (u32, Option<u64>, bool)> = HashMap::new();
+    let mut define = |name: &str, n: u32, v: Option<u64>| {
         let e = defs.entry(name.to_string()).or_insert((0, v, false));
         e.0 += n;
         e.2 |= n == 1;
@@ -1983,7 +2059,7 @@ fn forward_values(stmts: &[(u32, String)]) -> (HashMap<String, u32>, std::collec
                 define(name, 2, None);
             }
             if let Some((name, v)) = assignment(s) {
-                let v = p.imm(v).ok();
+                let v = p.constant(v).ok();
                 if let Some(x) = v {
                     p.equs.insert(name.to_string(), x);
                 } else {
@@ -2098,7 +2174,7 @@ fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
             };
             // `name = value`, `.equ name, value`, `.set name, value`
             if let Some((name, v)) = assignment(s) {
-                let v = p.imm(v).map_err(fail)?;
+                let v = p.constant(v).map_err(fail)?;
                 if p.forward.get(name).is_some_and(|&f| f != v) {
                     return Err(fail(format!("`{name}` is used before this value is known")));
                 }
@@ -2254,7 +2330,7 @@ fn parse_text(text: &str, plain: bool) -> Result<Source, String> {
             let here = p.fresh_here();
             let item = p
                 .insn(&lower, rest)
-                .or_else(|e| p.insn(&lower, &rest.to_ascii_lowercase()).map_err(|_| e))
+                .or_else(|e| p.insn_in_capitals(&lower, rest).ok_or(e))
                 .map_err(fail)?;
             if p.here_used.get() {
                 push(Item::Label(here));
@@ -3344,6 +3420,107 @@ mod tests {
                 _ => all.iter().nth((x % 4096) as usize).unwrap_or(&0) ^ (1 << (x >> 27)),
             };
             assert_eq!(modified_imm(v), all.contains(&v), "{v:#x}");
+        }
+    }
+
+    /// Numbers as GNU as reads them (`assembler::integer`): a C suffix changes nothing, a
+    /// leading 0 is octal, and what is no number there is none here.
+    #[test]
+    fn integers() {
+        for (text, plain) in [
+            (".word 0x12345678UL", ".word 0x12345678"),
+            (".word 0x12345678u", ".word 0x12345678"),
+            (".word 5ull, 5LU, 5l, 5Ll", ".word 5, 5, 5, 5"),
+            (".word 010", ".word 8"),
+            (".word 010u", ".word 8"),
+            (".word 0b101ul", ".word 5"),
+            (".word 0x1b, 0x1f, 0xbu", ".word 27, 31, 11"),
+            (".byte 'a'", ".byte 97"),
+            (".short 0x1234U", ".short 0x1234"),
+            ("ldr r0, =0x12345678u", "ldr r0, =0x12345678"),
+            ("ldr r0, =0x12345678ULL", "ldr r0, =0x12345678"),
+            ("movs r0, #0x10u", "movs r0, #16"),
+            ("movs r0, #020", "movs r0, #16"),
+            ("movs r0, #(1ul << 4u) | 3", "movs r0, #19"),
+            ("ldr r0, [r1, #4u]", "ldr r0, [r1, #4]"),
+            ("svc 5u", "svc 5"),
+            (".equ N, 0x10UL\n movs r0, #N", "movs r0, #16"),
+            // The value of a name has the 64 bits GNU as computes with.
+            (".equ N, -4\n .word N / 2", ".word 0xfffffffe"),
+            (".equ N, -1\n .word N >> 40", ".word 0x00ffffff"),
+            (".equ N, 1 << 40\n .word N >> 36", ".word 16"),
+            (".equ N, 0xfffffffc\n .word N / 2", ".word 0x7ffffffe"),
+            (".equ N, -4\n movs r0, #N + 8", "movs r0, #4"),
+            (
+                ".rept 010\n .byte 1\n .endr",
+                ".byte 1\n .byte 1\n .byte 1\n .byte 1\n .byte 1\n .byte 1\n .byte 1\n .byte 1",
+            ),
+            (".rept 2u\n .byte 1\n .endr", ".byte 1\n .byte 1"),
+        ] {
+            assert_eq!(items(text), items(plain), "{text}");
+        }
+        for bad in [
+            ".word 5uu",
+            ".word 5lul",
+            ".word 5lll",
+            ".word 5ulu",
+            ".word 5z",
+            ".word 5i64",
+            ".word 5h",
+            ".word 5 u",
+            ".word 08",
+            ".word 019",
+            ".word 0x",
+            ".word 0b2",
+            ".word 1B",
+            ".word 1bu",
+            ".word 01b",
+            ".word 0f1",
+            ".word 1e3",
+            // an escape: `'\''` is 0x27 for GNU as
+            ".byte '\\''",
+            // more than 32 bits written out: GNU as truncates it where it is used
+            ".word 0x100000000",
+            "movs r0, #5uu",
+            "ldr r0, =0x12345678uu",
+            "ldr r0, =0x12345678lul",
+            ".rept 08\n .byte 1\n .endr",
+            ".rept 2uu\n .byte 1\n .endr",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A statement in capitals is read in lower case but for what the case of a letter
+    /// says: a symbol's name, a name given a value, a character, `1B`.
+    #[test]
+    fn statements_in_capitals() {
+        for (text, plain) in [
+            ("MOVS R0, #1", "movs r0, #1"),
+            ("MOVS R0, #0X1FU", "movs r0, #31"),
+            ("MOVS R0, #'A'", "movs r0, #65"),
+            ("movs r0, #'A'", "movs r0, #65"),
+            ("MOVS R0, #'a'", "movs r0, #97"),
+            ("LDMIA R0, {R4, LR}", "ldmia r0, {r4, lr}"),
+            ("LDR R0, =Start", "ldr r0, =Start"),
+            ("LDR R0, =Start + 4", "ldr r0, =Start + 4"),
+            ("BL Start", "bl Start"),
+            ("1:\n SUBS R0, #1\n BNE 1b", "1:\n subs r0, #1\n bne 1b"),
+            (".equ MASK, 3\n MOVS R0, #MASK", ".equ MASK, 3\n movs r0, #3"),
+        ] {
+            assert_eq!(items(text), items(plain), "{text}");
+        }
+        assert_ne!(items("LDR R0, =Start"), items("ldr r0, =start"));
+        for bad in [
+            // not the local label, and no number
+            "1:\n SUBS R0, #1\n BNE 1B",
+            "1:\n subs r0, #1\n bne 1B",
+            "B 1F\n1:",
+            // a name that has no value in the case it is written in
+            ".equ mask, 3\n MOVS R0, #MASK",
+            ".equ mask, 3\n .equ MASK, 5\n MOVS R0, #Mask",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 }
