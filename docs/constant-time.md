@@ -258,7 +258,8 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   (`constant time not checked: no time left under --timeout for the check with the secrets
   its callers give it`). A violation found before the deadline stays. The summary line
   counts these functions: `5 not established (3 not checked)`; the count also includes
-  the functions whose binary differs from the source.
+  the functions whose binary differs from the source, and those marked functions that are
+  only proved as their callers call them (see [below](#internal-functions-the-compiler-fitted-to-their-callers)).
 * A function whose check did not run gave the functions it calls nothing, so they are not
   checked for the secrets it gives them. Those that no check gave secrets cannot say so on
   their own lines: they are `PROVED`, which says nothing of constant time. The function's
@@ -366,6 +367,61 @@ caller's claim is `INCONCLUSIVE` (`it rests on f: not verified`).  The C library
 routines (`memcpy`, `memset`, ...) given secret bytes are such callees: their code in the image
 is checked as constant time with the bytes behind their pointers secret, and a call that
 reaches no code (an object file) is one of an unknown function.
+
+### Internal functions the compiler fitted to their callers
+
+A function of internal linkage that is not inlined gets the interface its callers need, not
+the one its source has: a parameter nothing reads is left out and the ones after it are
+passed a register down, a value no caller passes is taken as never passed (the test of a
+loop's entry goes where every caller gives a length that is not zero), a constant one caller
+passes is built into a copy for that caller. Such code is the source's function only as its
+callers call it, and that is how it is proved (`PROVED ... (as called from f, g: the compiler
+changed how this internal function is called)`, or `(as f.isra.0, which is not passed x)`
+where the name of the code tells the interface and the proof confirms it; see
+[how-it-works.md](how-it-works.md)).
+
+A check of constant time is held to the same interface. Where the interface is known (the
+source's own, or the one a clone's name tells), the function is checked on its own, like
+any other. Where it is not, the function is not checked on its own at all: a check made
+under the source's signature would be a check of an interface the binary does not have, and
+could take the secret for the register the code no longer reads. Instead the check of each
+function that calls it follows its code, and its instructions are checked there, with the
+secrets that caller gives it, in the registers and the memory the caller's own code leaves
+them in:
+
+```
+PROVED       cmp_var      22 bytes    48 paths       0 ms  (as called from selftest, nonce: the compiler changed how this internal function is called)
+PROVED       nonce        36 bytes    15 paths      17 ms  [constant time, checked for caller sign]
+PROVED       sign         14 bytes     1 paths       0 ms  [constant time]
+```
+
+* Such a function has no claim of its own: its line says nothing of constant time, and the
+  claim of each function that gives it secrets is a claim about its instructions too, for
+  the calls that function makes. So "constant time" is said for every call the image makes
+  with secrets, each in the check of the function that makes it.
+* A leak in it is a violation of the function that gives it the secret, at the instruction
+  of the internal function (`CT-VIOLATION scan_key ... at 0x1002e <scan+0x18>`), and of
+  the marked functions above that one (`gives secrets to scan_key, which is not constant
+  time ...`). A caller that gives it nothing secret is not held to what another caller
+  gives it. Its own line names the callers that are violations (`(modulo scan_key:
+  CT-VIOLATION)`).
+* A function that is *marked* constant time itself and is only proved as its callers call
+  it keeps its claim open: its marks name parameters of the source, and where the binary's
+  function takes them is not known. It is `INCONCLUSIVE`, with `constant time not checked
+  under a changed calling interface: equal to the source as called from f, g, but where
+  the binary's function takes what is marked secret is not known`, and counts as not
+  checked in the summary. Marking the functions that call it, with the same secrets,
+  checks its code for them.
+* Where a check with the function's code followed still gave it secrets by a call (a call
+  the binary makes that is not one of the source's calls of it), the claim of that check
+  is not established: `constant time not established: it rests on f: not checked under a
+  changed calling interface`. Where the check with the code followed does not find the
+  binary equal to the source, it is `constant time not checked under a changed calling
+  interface: the code of f, followed from this function, is not shown to be the source's`,
+  and the line of `f` says what was found.
+
+Following a function's code is never less than comparing its call as a call: it is what is
+done for a function the compiler put inline, and for a clone no interface fits.
 
 Marking an unrelated function leaves library proofs unchanged. A library contract can
 establish what a routine returns or writes, including any alignment requirements that

@@ -529,4 +529,5 @@ explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptio
 | `not_sure: proved where __has_builtin(x) is 0, but where __has_builtin(x) is nonzero: ...` (a function whose source depends on what only the compiler knows, read under each answer) | [usage.md](usage.md#not-sure-what-only-the-compiler-knows) |
 | `sp-aligned`, `ret32`, `caller-stack`, `void-r0`, `ext-arity` (`--compare`) | [compare.md](compare.md) |
 | `[constant time ...]` notes | [Constant-time results](constant-time.md#results) |
+| `constant time not checked under a changed calling interface: ...`, `it rests on f: not checked under a changed calling interface` | [Internal functions the compiler fitted to their callers](constant-time.md#internal-functions-the-compiler-fitted-to-their-callers) |
 | `library unproved: ...` | [Library routines without source](how-it-works.md#library-routines-without-source) |
