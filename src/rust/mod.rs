@@ -491,6 +491,17 @@ impl<'a> Cursor<'a> {
             }
             export.attribute(attr, inner, name)?;
         }
+        // The attribute registers a static as the allocator and leaves the
+        // static itself as written. On any other item it is not this one.
+        if export.allocator {
+            let mut item = *self;
+            if item.eat("pub") && item.peek() == "(" {
+                item.group("(")?;
+            }
+            if item.peek() != "static" {
+                return Err("unexpanded Rust attribute 'global_allocator'".into());
+            }
+        }
         Ok(export)
     }
 }
@@ -745,6 +756,8 @@ struct Export<'a> {
     derived_body: Option<derive::GeneratedBody>,
     naked: bool,
     track_caller: bool,
+    // The item is the program's allocator. Only a static can be one.
+    allocator: bool,
     repr: Option<&'a str>,
     repr_c_tag: bool,
     repr_align: Option<types::ReprAlign>,
@@ -902,6 +915,12 @@ impl<'a> Export<'a> {
             "track_caller" => {
                 attr.done()?;
                 self.track_caller = true;
+            }
+            "global_allocator" => {
+                attr.done()?;
+                if std::mem::replace(&mut self.allocator, true) {
+                    return Err("duplicate Rust global_allocator attribute".into());
+                }
             }
             "cfg" | "target_feature" | "test" | "panic_handler" | "rustfmt" => {
                 self.skip_native |= matches!(key, "cfg" | "test" | "panic_handler");
@@ -1593,6 +1612,11 @@ pub(crate) fn parse_unit(
         krate.name.clone_from(instance);
     }
     items(&mut krate, "", Cursor::new(&tokens[0], ids[0]), 0)?;
+    // The standard prelude supplies this attribute, so an import of the
+    // name comes first. Only an attribute of another crate can be imported.
+    if krate.decls.iter().any(|d| d.export.allocator) && krate.names.may_import_macro("global_allocator") {
+        return Err("an import may shadow the Rust attribute 'global_allocator'".into());
+    }
     if let Some(instance) = &opts.instance {
         // Only #![crate_name] changes the name, to the one the build gave.
         if krate.name != *instance && krate.name != declared {

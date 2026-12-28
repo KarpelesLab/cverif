@@ -386,6 +386,14 @@ A matching C declaration and Rust definition of a scalar share storage.
 An unsupported initializer appears under `DATA-UNVERIF`, and a function
 that uses that static stays unsupported.
 
+A static marked `#[global_allocator]` is read as the static it declares.
+The attribute registers that static as the allocator of the program and
+changes nothing else in the crate, so its other functions are checked as
+usual. The entry points rustc generates for the registration
+(`__rust_alloc` and its siblings) have no source and stay unmatched. The
+attribute on any other item, with arguments, or beside an import of the
+name `global_allocator` still prevents reading the crate.
+
 ## Modules and macros
 
 Use the crate root when a Rust file declares external modules. For example,

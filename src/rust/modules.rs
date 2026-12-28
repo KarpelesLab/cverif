@@ -634,6 +634,18 @@ impl Names {
         )
     }
 
+    /// Whether a named import or a #[macro_use] crate may bind this name
+    /// before the standard prelude does. Only libraries that were read can
+    /// be imported with #[macro_use], and a glob admits known items only.
+    pub(super) fn may_import_macro(&self, name: &str) -> bool {
+        self.aliases.keys().any(|key| key.rsplit("::").next() == Some(name))
+            || self
+                .dependencies
+                .values()
+                .flatten()
+                .any(|lib| lib.macros.contains_key(name) || lib.exports.root_may_have(name))
+    }
+
     pub(super) fn has_imports(&self) -> bool {
         !self.anonymous_imports.is_empty() || !self.aliases.is_empty() || !self.block.imports.is_empty()
     }

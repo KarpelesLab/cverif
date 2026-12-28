@@ -164,6 +164,13 @@ pub(in crate::rust) struct Exports {
     traits: HashSet<String>,
 }
 
+impl Exports {
+    /// A root with an unresolved public import has no known set of names.
+    pub(in crate::rust) fn root_may_have(&self, name: &str) -> bool {
+        self.modules.get("").is_none_or(|names| names.contains(name))
+    }
+}
+
 mod macros;
 use macros::MacroBinding;
 pub(super) use macros::MacroMembers;
