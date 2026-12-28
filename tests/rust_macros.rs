@@ -131,22 +131,26 @@ fn lint_attributes_preserve_evaluation_and_reject_custom_paths() {
     }"#;
     assert_eq!(status(src, code), Status::Proved);
     assert!(matches!(status(src, &[0x70, 0x47]), Status::Mismatch(_)));
-    for attr in [
-        "cfg(hidden)",
-        "derive(Clone)",
-        "outer::allow(foo)",
-        "allow::outer(foo)",
-        "allow=foo",
-        "inline",
-    ] {
-        for original in [
-            "allow(unused_mut)",
-            "forbid(unsafe_code)",
-            "deny(unreachable_code)",
-            "allow(unused_variables)",
-        ] {
+    let originals = [
+        "allow(unused_mut)",
+        "forbid(unsafe_code)",
+        "deny(unreachable_code)",
+        "allow(unused_variables)",
+    ];
+    for attr in ["cfg(hidden)", "derive(Clone)", "allow=foo", "inline"] {
+        for original in originals {
             let wrong = src.replace(original, attr);
             assert!(matches!(status(&wrong, code), Status::Unsupported(_)), "{wrong}");
+        }
+    }
+    // An attribute under a path is a macro, which could write any item
+    // in place of what it stands on.
+    for (attr, key) in [("outer::allow(foo)", "outer"), ("allow::outer(foo)", "allow")] {
+        for original in originals {
+            let wrong = src.replace(original, attr);
+            let refused = cverif::rust::parse_text("app.rs", &wrong).err().unwrap();
+            let expected = format!("unexpanded Rust attribute '{key}' inside an item");
+            assert!(refused.contains(&expected), "{wrong}: {refused}");
         }
     }
 }
@@ -267,6 +271,8 @@ fn exported_macro_paths_and_imports_have_module_scope() {
         status(&src.replace("3u32", "4u32"), code),
         Status::Mismatch(_)
     ));
+    // A path or a name that leads to no macro of the crate is a macro
+    // that is not read: what it adds to the crate is unknown.
     for bad in [
         src.replace("crate::pick!", "wrong::pick!"),
         src.replace("#[macro_export]", ""),
@@ -276,7 +282,8 @@ fn exported_macro_paths_and_imports_have_module_scope() {
         ),
         src.replace("mod definitions", "#[cfg(unknown)] mod definitions"),
     ] {
-        assert!(matches!(status(&bad, code), Status::Unsupported(_)), "{bad}");
+        let refused = cverif::rust::parse_text("app.rs", &bad).err().unwrap();
+        assert!(refused.contains("may add items to the crate"), "{bad}: {refused}");
     }
 }
 
@@ -301,12 +308,14 @@ fn private_imports_bind_the_definition_at_the_use() {
     for change in [src.replace("3u32", "4u32"), src.replace("5u32", "6u32")] {
         assert!(matches!(status(&change, code), Status::Mismatch(_)));
     }
+    // A name that no import of the crate makes a macro is not read.
     for change in [
         src.replace("pub(crate) use plus;", ""),
         src.replace("pub(super)", "pub(self)"),
         src.replace("pub(crate) use plus;", "pub(crate) use self::plus;"),
     ] {
-        assert!(matches!(status(&change, code), Status::Unsupported(_)), "{change}");
+        let refused = cverif::rust::parse_text("app.rs", &change).err().unwrap();
+        assert!(refused.contains("may add items to the crate"), "{change}: {refused}");
     }
     for replacement in [
         "macro_rules! change { () => {macro_rules! plus { () => {7u32} }} } change!();",
@@ -352,12 +361,17 @@ fn macro_globs_resolve_separately_from_ordinary_items() {
     );
     assert!(cverif::rust::parse_text("app.rs", &private).is_err());
     let direct = src.replace("IMPORTS", "use defs::*; use values::*;");
+    // Without a macro of that name in scope the invocation is not read.
     for hidden in [
         direct.replace("pub(crate) use pick", "pub(self) use pick"),
         direct.replace("use defs::*;", "mod child { use crate::defs::*; }"),
         direct.replace("pub(crate) use pick;", ""),
     ] {
-        assert!(matches!(status(&hidden, code), Status::Unsupported(_)), "{hidden}");
+        let refused = cverif::rust::parse_text("app.rs", &hidden).err().unwrap();
+        assert!(
+            refused.contains("'pick!' on line 8 may add items"),
+            "{hidden}: {refused}"
+        );
     }
 }
 
@@ -411,7 +425,7 @@ fn macro_globs_obey_visibility_precedence_and_definition_identity() {
         "use flags::*;",
         "macro_rules! import {() => {use flags::*;}} import!();",
     );
-    assert!(matches!(status(&generated, one), Status::Unsupported(_)));
+    assert!(cverif::rust::parse_text("app.rs", &generated).is_err());
     let restricted = r#"
         mod outer {
             pub mod inner { macro_rules! test { () => { 7u32 } } pub(super) use test; }
@@ -420,7 +434,8 @@ fn macro_globs_obey_visibility_precedence_and_definition_identity() {
         use outer::facade::*;
         #[no_mangle] pub fn f()->u32 { test!() }
     "#;
-    assert!(matches!(status(restricted, code), Status::Unsupported(_)));
+    let refused = cverif::rust::parse_text("app.rs", restricted).err().unwrap();
+    assert!(refused.contains("'test!' on line 7 may add items"), "{refused}");
     assert_eq!(
         status(&restricted.replace("pub(super)", "pub(crate)"), code),
         Status::Proved
@@ -980,27 +995,26 @@ fn matches_evaluates_once_and_guards_are_conditional() {
 #[test]
 fn standard_macro_names_can_be_shadowed() {
     let f = "#[no_mangle] pub fn f(x:u32)->u32 { assert!(true); x }";
-    for prefix in [
-        "use external::assert;",
-        "use external::other as assert;",
-        "macro_rules! assert { ($a:pat) => { 1 } }",
-    ] {
-        assert!(
-            matches!(status(&format!("{prefix} {f}"), &[0x70, 0x47]), Status::Unsupported(_)),
-            "{prefix}"
-        );
+    let refused = |source: &str, name: &str| {
+        let error = cverif::rust::parse_text("app.rs", source).err().unwrap();
+        let expected = format!("'{name}!' on line 1 may add items to the crate");
+        assert!(error.contains(&expected), "{source}: {error}");
+    };
+    // The macro of another crate under the name is not read, and it
+    // could add an item to this crate.
+    for prefix in ["use external::assert;", "use external::other as assert;"] {
+        refused(&format!("{prefix} {f}"), "assert");
     }
+    let local = "macro_rules! assert { ($a:pat) => { 1 } }";
+    assert!(matches!(
+        status(&format!("{local} {f}"), &[0x70, 0x47]),
+        Status::Unsupported(_)
+    ));
     let f = "#[no_mangle] pub fn f(x:u32)->u32 { matches!(x, _) as u32 }";
     let shadow = "macro_rules! matches { ($x:expr, _) => { false } }";
     assert_eq!(status(&format!("{shadow} {f}"), &[0, 0x20, 0x70, 0x47]), Status::Proved);
-    assert!(matches!(
-        status(&format!("use other::matches; {f}"), &[1, 0x20, 0x70, 0x47]),
-        Status::Unsupported(_)
-    ));
-    assert!(matches!(
-        status(&f.replace("matches!", "other::matches!"), &[1, 0x20, 0x70, 0x47]),
-        Status::Unsupported(_)
-    ));
+    refused(&format!("use other::matches; {f}"), "matches");
+    refused(&f.replace("matches!", "other::matches!"), "other::matches");
 }
 
 #[test]

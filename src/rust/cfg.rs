@@ -143,6 +143,11 @@ fn predicate(c: &mut Tokens<'_, '_>, opts: &Options, depth: u32) -> Result<Optio
     Ok(ans)
 }
 
+/// The condition that begins the arguments of a `cfg_attr`.
+pub(super) fn condition(args: &mut Tokens<'_, '_>, opts: &Options) -> Result<Option<bool>> {
+    predicate(args, opts, 0)
+}
+
 /// The cfg! expression uses exactly the same predicates as attributes.
 pub(super) fn expression(mut args: Tokens<'_, '_>, opts: &Options) -> Result<Option<bool>> {
     let result = predicate(&mut args, opts, 0)?;

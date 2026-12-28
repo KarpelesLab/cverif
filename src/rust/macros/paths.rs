@@ -171,6 +171,7 @@ impl<'s> Paths<'s> {
                     prelude: None,
                     opaque: false,
                     home: local_inner.then_some("crate"),
+                    block: false,
                     body: group.t.into(),
                 };
                 textual.insert(name, def.clone());
@@ -246,6 +247,7 @@ impl<'s> Paths<'s> {
                 prelude: None,
                 opaque: false,
                 home,
+                block: false,
                 body,
             }
         } else if let Some((def, visible)) = self.private.get(&target) {

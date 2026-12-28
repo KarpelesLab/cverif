@@ -297,10 +297,13 @@ fn pointer_address_operations_require_valid_arguments() {
     }
     let src = "#[no_mangle] fn f(p:*const u32)->*const u32 { core::ptr::addr_of!(*p) }";
     assert_eq!(raw(src, ret), Status::Proved);
-    assert!(matches!(
-        raw(&format!("mod core {{}} {src}"), ret),
-        Status::Unsupported(_)
-    ));
+    let refused = cverif::rust::parse_text("input.rs", &format!("mod core {{}} {src}"))
+        .err()
+        .unwrap();
+    assert!(
+        refused.contains("'core::ptr::addr_of!' on line 1 may add items"),
+        "{refused}"
+    );
     let shadow = "use core::ptr::addr_of; macro_rules! addr_of { ($p:expr) => { core::ptr::null::<u32>() } }
         #[no_mangle] fn f(p:*const u32)->*const u32 { addr_of!(*p) }";
     assert!(matches!(raw(shadow, ret), Status::Mismatch(_)));
@@ -843,7 +846,6 @@ fn user_traits_can_shadow_array_methods() {
         "mod m { pub trait A: Unknown {} } trait T: m::A {}",
         "mod m { pub trait A: B {} pub trait B: A {} } trait T: m::A {}",
         "trait T { #[cfg(maybe)] fn other(&self); }",
-        "trait T { unknown!(); }",
         "trait T: Copy { #[inline] fn len(self) -> usize { 99 } }",
         "trait T { fn r#len(self) -> usize; }",
         "trait T { fn len(self) -> usize { 99 } }",
@@ -852,6 +854,11 @@ fn user_traits_can_shadow_array_methods() {
         let source = format!("{prefix} {f}");
         assert!(matches!(raw(&source, code), Status::Unsupported(_)), "{prefix}");
     }
+    // A macro in a trait is not read, and neither is the crate.
+    let refused = cverif::rust::parse_text("input.rs", &format!("trait T {{ unknown!(); }} {f}"))
+        .err()
+        .unwrap();
+    assert!(refused.contains("'unknown!' on line 1 may add items"), "{refused}");
     for prefix in [
         "mod sibling { use crate::traits::T; }",
         "mod sibling { use crate::traits::T as _; }",
@@ -1233,6 +1240,15 @@ fn std_memory_reexports_require_unshadowed_paths() {
             format!("use other as std; {src}"),
             src.replace("std::", "external::std::"),
         ] {
+            // A macro under another root is not read, and the crate with it.
+            if value.contains('!') {
+                let refused = cverif::rust::parse_text("input.rs", &wrong).err().unwrap();
+                assert!(
+                    refused.contains("offset_of!' on line 1 may add items"),
+                    "{wrong}: {refused}"
+                );
+                continue;
+            }
             assert!(matches!(raw(&wrong, code), Status::Unsupported(_)), "{wrong}");
         }
     }
@@ -1267,10 +1283,17 @@ fn offsets_require_known_fields_and_unshadowed_paths() {
             src.replace("Pair,b", "Pair,c"),
             src.replace("Pair,b", "Pair,a.b"),
             src.replace("Pair,b", "&Pair,b"),
+        ] {
+            assert!(matches!(raw(&wrong, code), Status::Unsupported(_)), "{wrong}");
+        }
+        // Under another root the macro is not the standard one, and one
+        // that is not read could add an item to the crate.
+        for wrong in [
             src.replace("core::", "external::core::"),
             format!("mod core {{}} {src}"),
         ] {
-            assert!(matches!(raw(&wrong, code), Status::Unsupported(_)), "{wrong}");
+            let refused = cverif::rust::parse_text("input.rs", &wrong).err().unwrap();
+            assert!(refused.contains("may add items to the crate"), "{wrong}: {refused}");
         }
     }
     // A local macro takes precedence over an imported name in both

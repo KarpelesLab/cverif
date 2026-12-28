@@ -793,20 +793,22 @@ fn local_inner_macros_names_the_macros_of_the_crate_root() {
     };
     // The name has to be a macro at the root of the crate. rustc looks
     // nowhere else: not in the textual scope, not in the standard library.
+    // Such a name is a macro that is not read, which could add an item
+    // to the crate: the crate is not read without it.
     let body = "add_one!($a).wrapping_add($b)";
     for (old, new) in [
         ("#[macro_export]\nmacro_rules! add_one", "macro_rules! add_one"),
         (body, "stringify!($a).len() as u32 + $b"),
         (body, "if cfg!(test) { $a } else { $b }"),
-        (
-            body,
-            "{ macro_rules! here { () => { add_one!(1u32) }; } $a.wrapping_add($b) }",
-        ),
     ] {
-        let program = read(old, new).unwrap();
-        assert!(unsupported(&program, "rooted"), "{new}");
-        assert!(!unsupported(&program, "captured"), "{new}");
+        let refused = read(old, new).err().unwrap();
+        assert!(refused.contains("may add items to the crate"), "{new}: {refused}");
     }
+    // A macro defined in a block keeps the names it wrote at the root.
+    let block = "{ macro_rules! here { () => { add_one!(1u32) }; } $a.wrapping_add($b) }";
+    let program = read(body, block).unwrap();
+    assert!(unsupported(&program, "rooted"));
+    assert!(!unsupported(&program, "captured"));
     let tail = "// An attribute for the formatter";
     for (old, new) in [
         // A macro that such a macro defines would keep the names it wrote
@@ -1139,11 +1141,13 @@ fn a_type_or_a_path_is_taken_in_an_arm_that_a_later_arm_could_replace() {
         assert!(unsupported(&program, "types"), "{new}");
         assert!(!unsupported(&program, "paths"), "{new}");
     }
-    // A forwarded path goes on as a type before `+` and `!`.
-    for new in ["kind!($p + Send) << 6", "kind!($p!()) << 6"] {
-        let program = read("kind!($p<u8>) << 6", new).unwrap();
-        assert!(unsupported(&program, "forwarded_paths"), "{new}");
-    }
+    // A forwarded path goes on as a type before `+`.
+    let program = read("kind!($p<u8>) << 6", "kind!($p + Send) << 6").unwrap();
+    assert!(unsupported(&program, "forwarded_paths"));
+    // Before `!` it names a macro, and one that is not read could add an
+    // item to the crate.
+    let refused = read("kind!($p<u8>) << 6", "kind!($p!()) << 6").err().unwrap();
+    assert!(refused.contains("may add items to the crate"), "{refused}");
     // An expression is still taken only where no later arm could match.
     let more = "macro_rules! first { ($e:expr) => { 1u32 }; ($e:expr, $f:expr) => { 2u32 }; }\n\
                 #[unsafe(no_mangle)]\npub extern \"C\" fn exprs(x: u32) -> u32 { x ^ first!(x) }";
@@ -1457,4 +1461,243 @@ fn an_import_of_the_standard_drop_is_the_trait() {
         let result = read("impl<T: ?Sized + Drop> core::ops::Index<usize> for Detect<T> {", new);
         assert!(result.is_ok(), "{new}: {:?}", result.err());
     }
+}
+
+#[test]
+fn a_macro_left_in_a_block_stops_the_crate_unless_it_adds_no_item() {
+    proved_and_each_changed(
+        "unread",
+        "unread.rs",
+        &["held", "standard"],
+        &[
+            ("held", "x.wrapping_add(1)", "x.wrapping_add(2)"),
+            ("standard", "core::matches!(x, 3 | 5)", "core::matches!(x, 3 | 6)"),
+            ("standard", "at!(Pair, high)", "at!(Pair, low)"),
+            (
+                "standard",
+                "core::mem::offset_of!(Pair, high)",
+                "core::mem::offset_of!(Pair, low)",
+            ),
+        ],
+    );
+    let text = std::fs::read_to_string(corpus("unread.rs")).unwrap();
+    let read = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        cverif::rust::parse_text("unread.rs", &text.replace(old, new))
+    };
+    let unsupported = |program: &cverif::c::ast::Program, name: &str| {
+        let function = program.funcs.iter().find(|f| &*f.name == name).unwrap();
+        function.unsupported.is_some()
+    };
+    // The crate is read. A macro that stays leaves out the function it is
+    // in and no other.
+    let program = cverif::rust::parse_text("unread.rs", &text).unwrap();
+    for name in ["decorated", "undecided", "defined_in_block", "described"] {
+        assert!(unsupported(&program, name), "{name}");
+    }
+    let empty = "pub fn other() {}";
+    let destructor = "Drop for Guard { fn drop(&mut self) { unsafe { *self.0 = 7 } } }";
+    let pasted = format!("pub fn other() {{ macro_rules! k {{ ($i:tt) => {{ $i {destructor} }}; }} k!(impl); }}");
+    let held = format!("{{ impl {destructor} 1u32 }}");
+    let invoke = "may add items to the crate";
+    let attribute = "inside an item";
+    for (old, new, why) in [
+        // The macro of another crate, by its path, by an import of the
+        // module or of the block: it could implement Drop for `Guard`.
+        (empty, "pub fn other() { dep::attach_drop!(Guard); }", invoke),
+        (
+            empty,
+            "use dep::attach_drop;\npub fn other() { attach_drop!(Guard); }",
+            invoke,
+        ),
+        (
+            empty,
+            "pub fn other() { use dep::attach_drop as add; add!(Guard); }",
+            invoke,
+        ),
+        (empty, "pub fn other() { use dep::*; attach_drop!(Guard); }", invoke),
+        // Wherever a block or an expression stands.
+        (empty, "pub const N: u32 = { dep::attach_drop!(Guard); 0 };", invoke),
+        (empty, "pub static N: u32 = 1 + dep::count!(Guard);", invoke),
+        (
+            empty,
+            "pub fn other() { let _a = [0u8; { dep::attach_drop!(Guard); 1 }]; }",
+            invoke,
+        ),
+        (
+            empty,
+            "pub fn other(_a: [u8; { dep::attach_drop!(Guard); 1 }]) {}",
+            "on line 23",
+        ),
+        (
+            empty,
+            "impl Guard { pub fn other() { dep::attach_drop!(Guard); } }",
+            invoke,
+        ),
+        (
+            empty,
+            "pub trait Other { fn other() { dep::attach_drop!(Guard); } }",
+            invoke,
+        ),
+        (empty, "pub enum Other { A = { dep::attach_drop!(Guard); 1 } }", invoke),
+        // In the arguments of a macro that is read.
+        (empty, "pub fn other() { assert!(dep::attached!(Guard)); }", invoke),
+        (
+            empty,
+            "pub fn other() -> bool { matches!(1u32, dep::pattern!(Guard)) }",
+            invoke,
+        ),
+        // A name the standard library has, where it is another macro.
+        (empty, "use dep::assert;\npub fn other() { assert!(true); }", invoke),
+        (
+            empty,
+            "pub fn other() { use dep::check as assert; assert!(true); }",
+            invoke,
+        ),
+        (empty, "mod core {}\npub fn other() { core::assert!(true); }", invoke),
+        (empty, "pub fn other() { mod core {} core::assert!(true); }", invoke),
+        (empty, "mod alloc {}\npub fn other() { alloc::vec![1u8]; }", invoke),
+        (
+            empty,
+            "extern crate dep as alloc;\npub fn other() { alloc::vec![1u8]; }",
+            invoke,
+        ),
+        (empty, "use dep as alloc;\npub fn other() { alloc::vec![1u8]; }", invoke),
+        (
+            empty,
+            "pub fn other() { extern crate dep as alloc; alloc::vec![1u8]; }",
+            invoke,
+        ),
+        // A file that is not read, whose text is a block with its items.
+        (empty, "pub fn other() -> u32 { include!(\"part.rs\") }", invoke),
+        // An attribute or a derive of another crate rewrites what it
+        // stands on, into anything.
+        (
+            empty,
+            "pub fn other() { #[dep::attach(Guard)] struct Local; }",
+            attribute,
+        ),
+        (
+            empty,
+            "pub fn other() { #[derive(dep::Attach)] struct Local; }",
+            attribute,
+        ),
+        (empty, "pub fn other() { #[derive(Attach)] struct Local; }", attribute),
+        (
+            empty,
+            "use dep::Attach as Clone;\npub fn other() { #[derive(Clone)] struct Local; }",
+            attribute,
+        ),
+        (
+            empty,
+            "pub fn other() { use dep::Attach as Clone; #[derive(Clone)] struct Local; }",
+            attribute,
+        ),
+        (
+            empty,
+            "pub fn other() { use dep::attach as derive; #[derive(Clone)] struct Local; }",
+            attribute,
+        ),
+        (empty, "pub fn other() { #[dep::attach(Guard)] let _x = 1; }", attribute),
+        (
+            empty,
+            "pub fn other() { #[cfg_attr(target_arch = \"arm\", dep::attach(Guard))] struct Local; }",
+            attribute,
+        ),
+        (
+            empty,
+            "pub fn other() { mod rustfmt {} #[rustfmt::skip] struct Local; }",
+            attribute,
+        ),
+        // A file module of a block, and a macro that a block exports to
+        // the root of the crate.
+        (
+            empty,
+            "pub fn other() { #[path = \"hidden.rs\"] mod hidden; }",
+            attribute,
+        ),
+        (
+            empty,
+            "pub fn other() { #[macro_export] macro_rules! plus { () => { 1 } } }",
+            attribute,
+        ),
+        // A macro of a block that is handed the keyword it has not got,
+        // and a macro in hand that holds an impl and is not expanded.
+        (empty, &*pasted, invoke),
+        ("        1u32\n", &*held, invoke),
+        (
+            "kind!(u32 + Send)",
+            "kind!(u32 + Send, dep::attach_drop!(Guard))",
+            invoke,
+        ),
+        ("$v.wrapping_add(9)", "dep::attach_drop!($v)", invoke),
+        // An import under the name of `derive` or of `test` is the
+        // attribute from there on.
+        (
+            "pub struct Pair {",
+            "pub struct Pair<> {\n}\nuse dep::attach as derive;\n#[derive(Clone)]\npub struct Second {",
+            "shadow the Rust attribute 'derive'",
+        ),
+        (
+            empty,
+            "use dep::test;\n#[test]\npub fn other() {}",
+            "shadow the Rust attribute 'test'",
+        ),
+    ] {
+        let result = read(old, new);
+        assert!(
+            result.as_ref().is_err_and(|e| e.contains(why)),
+            "{new}: {:?}",
+            result.err()
+        );
+    }
+    // The same places with what is read, or with what adds nothing.
+    for new in [
+        "pub fn other() { use core::assert as check; check!(true); }",
+        "pub fn other() { ::core::assert!(true); }",
+        "extern crate alloc;\npub fn other() { alloc::vec![1u8]; }",
+        "pub fn other() { #[rustfmt::skip] struct Local; }",
+        "pub fn other() { #[cfg_attr(target_arch = \"arm\", inline)] fn local() {} }",
+        "pub fn other() { #[derive(Clone, core::marker::Copy, ::core::fmt::Debug)] struct Local; }",
+        "pub fn other() { macro_rules! plus { () => { 1 } } }",
+        "pub fn other() -> usize { include_str!(\"part.rs\").len() }",
+    ] {
+        let result = read(empty, new);
+        assert!(result.is_ok(), "{new}: {:?}", result.err());
+    }
+    if !target_ready() {
+        return;
+    }
+    // rustc's own answer. With a dependency whose macro implements Drop for
+    // the type it is given, the object stores through the guard that `held`
+    // lets go: the crate without what the macro makes, which is the one
+    // that was read here, is not the crate rustc compiled.
+    let dir = scratch("unread-dependency");
+    let library = dir.join("libdep.rlib");
+    let built = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=rlib",
+            "--crate-name=dep",
+            "--target",
+            TARGET,
+        ])
+        .arg(corpus("unread_dep.rs"))
+        .arg("-o")
+        .arg(&library)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let main = dir.join("unread.rs");
+    std::fs::write(
+        &main,
+        text.replace(empty, "pub fn other() { dep::attach_drop!(Guard); }"),
+    )
+    .unwrap();
+    let external = format!("dep={}", library.display());
+    let image = compile(&main, &dir, "2", &["--extern", &external]);
+    let report = verify(&program, &image, &Default::default());
+    assert!(matches!(status(&report, "held"), Status::Mismatch(_)));
+    assert_eq!(status(&report, "standard"), &Status::Proved);
+    std::fs::remove_dir_all(dir).unwrap();
 }

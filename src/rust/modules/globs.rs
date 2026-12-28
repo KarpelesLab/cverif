@@ -403,6 +403,7 @@ impl Names {
                 for (name, (target, scope)) in selected {
                     self.core_shadowed |= name == "core";
                     self.std_shadowed |= name == "std";
+                    self.alloc_shadowed |= name == "alloc";
                     let path = if target.starts_with('@') {
                         target
                     } else {

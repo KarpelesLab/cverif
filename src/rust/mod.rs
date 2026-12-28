@@ -1052,6 +1052,9 @@ struct Crate<'a> {
     names: Names,
     items: Vec<Item<'a>>,
     external: HashMap<&'a str, Cursor<'a>>,
+    // Every item of a module as it stands after expansion, with its
+    // module: checked for macros left in it once the imports are known.
+    expanded: Vec<(String, &'a [Token<'a>])>,
 }
 
 /// Whether an impl follows the `impl` that stands first in a group of
@@ -1215,10 +1218,12 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         let whole = src.t;
         let (mut head, body) = src.item()?;
         // The items of a module are read one by one, each with this check.
-        if head.peek() != "mod"
-            && let Some(line) = impl_in_block(&whole[..whole.len() - src.t.len()])
-        {
-            return Err(format!("unsupported Rust impl inside a block on line {line}"));
+        if head.peek() != "mod" {
+            let item = &whole[..whole.len() - src.t.len()];
+            if let Some(line) = impl_in_block(item) {
+                return Err(format!("unsupported Rust impl inside a block on line {line}"));
+            }
+            krate.expanded.push((module.to_owned(), item));
         }
         if head.peek() == "extern"
             && head.t.get(1).is_some_and(|t| t.text == "crate")
@@ -1228,6 +1233,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         }
         krate.names.note_item(module, &visible, head, body)?;
         krate.names.core_shadowed |= modules::shadows_root(head, "core");
+        krate.names.alloc_shadowed |= modules::shadows_root(head, "alloc");
         // A raw identifier designates the same item. Item macros can
         // introduce a shadowing type even when it does not occur in the
         // invocation. An attribute macro can likewise introduce more items.
@@ -1770,6 +1776,7 @@ pub(crate) fn parse_unit(
         decls: Vec::new(),
         items: Vec::new(),
         external: HashMap::new(),
+        expanded: Vec::new(),
     };
     krate.names.attach(opts, libraries, &tokens)?;
     for ((source, tokens), &id) in sources.iter().zip(&tokens).zip(ids).skip(1) {
@@ -1810,6 +1817,11 @@ pub(crate) fn parse_unit(
         .names
         .finish_imports(&macro_calls.exported, &macro_calls.private)?;
     macro_calls.validate(&krate.names)?;
+    // A macro that is left in an item was not read. With the imports
+    // known, each one has to be a macro that adds no item to the crate.
+    for (module, item) in std::mem::take(&mut krate.expanded) {
+        macros::check_unread(&krate.names, opts, &module, item)?;
+    }
     // A module, a crate or an import with the name of a tool comes before
     // the tool: an attribute under it would be a macro of the crate.
     for tool in ["rustfmt", "diagnostic"] {
@@ -1830,6 +1842,17 @@ pub(crate) fn parse_unit(
             return Err(format!(
                 "a name of the crate may shadow the tool attributes '{tool}::...'"
             ));
+        }
+    }
+    // `derive` and `test` are names of the standard prelude, which an
+    // import of the crate comes before: the attribute is then the macro
+    // that was imported, and it writes what it likes.
+    for name in ["derive", "test"] {
+        let attribute = |w: &[Token]| {
+            w[1].text == name && matches!(w[0].text, "[" | "," | "(") && matches!(w[2].text, "(" | "]" | "," | ")")
+        };
+        if krate.names.binds(name) && tokens.iter().any(|file| file.windows(3).any(attribute)) {
+            return Err(format!("an import may shadow the Rust attribute '{name}'"));
         }
     }
     krate.names.reexport_macros(&exports, &mut macros)?;

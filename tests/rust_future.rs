@@ -306,8 +306,14 @@ fn pending_is_a_value_for_try_and_an_exit_for_ready() {
         let result = check(&src.replace(a, b));
         assert!(matches!(result, Status::Mismatch(_)), "{a} {result:?}");
     }
+    // The macro of another crate is not read, and it could add an item.
+    let other = src.replace("ready!(q)", "other::task::ready!(q)");
+    let refused = cverif::rust::parse_text("futures.rs", &other).err().unwrap();
+    assert!(
+        refused.contains("'other::task::ready!' on line 8 may add items"),
+        "{refused}"
+    );
     for (a, b) in [
-        ("ready!(q)", "other::task::ready!(q)"),
         ("ready!(q)", "ready!(x)"),
         ("let q = p?;", "let q = Poll::Ready(x)?;"),
         ("-> Poll<Result<u32, u32>>", "-> Poll<Result<u32, i32>>"),

@@ -14,6 +14,8 @@ pub(super) use include::{Included, freeze};
 mod paths;
 pub(super) use paths::Calls;
 mod rules;
+mod unread;
+pub(super) use unread::check as check_unread;
 
 /// Macro expansion distinguishes local variables and labels from
 /// different invocations. Item, field and type names use their ordinary
@@ -45,6 +47,9 @@ pub(super) struct Definition<'s> {
     // as `$crate` is written in its expansions. A name the macro writes
     // itself is looked up there when it names a macro.
     home: Option<&'s str>,
+    // A definition inside a block. Its uses are not expanded: within its
+    // scope the name is this macro and no other of that name.
+    block: bool,
 }
 
 pub(super) type Scope<'s> = Vec<Definition<'s>>;
@@ -177,6 +182,33 @@ fn invocation(src: &mut Tokens<'_, '_>) -> Option<String> {
     }
     *src = c;
     Some(path)
+}
+
+/// A `macro_rules!` definition written where a statement stands. Its
+/// scope is the rest of the block, which the expander does not follow.
+fn block_definition<'s>(src: &mut Tokens<'_, 's>) -> Option<Definition<'s>> {
+    let mut c = *src;
+    if !c.eat("macro_rules") || !c.eat("!") {
+        return None;
+    }
+    let name = c.ident().ok()?;
+    if !opening(c.peek()) {
+        return None;
+    }
+    let open = c.peek();
+    let group = c.group(open).ok()?;
+    if open != "{" {
+        c.eat(";");
+    }
+    *src = c;
+    Some(Definition {
+        name,
+        body: group.t.into(),
+        prelude: None,
+        opaque: false,
+        home: None,
+        block: true,
+    })
 }
 
 pub(super) fn expand<'s>(
@@ -378,6 +410,7 @@ impl<'s> Expander<'_, 's> {
                     prelude: None,
                     opaque: false,
                     home: local_inner.then_some("crate"),
+                    block: false,
                     body: group.t.into(),
                 });
                 continue;
@@ -533,7 +566,9 @@ impl<'s> Expander<'_, 's> {
                     self.items(body, out, module, depth + 1)?;
                     self.defs.truncate(mark);
                 } else if head.peek() == "enum" || head.t.iter().any(|t| t.text == "fn") {
+                    let mark = self.defs.len();
                     self.expressions(body, out, depth + 1)?;
+                    self.defs.truncate(mark);
                 } else {
                     out.extend_from_slice(body.t);
                 }
@@ -544,7 +579,9 @@ impl<'s> Expander<'_, 's> {
                 // A textual macro can hide an imported offset_of! even
                 // when the invocation occurs in a constant initializer.
                 out.extend_from_slice(&whole[..=pos]);
+                let mark = self.defs.len();
                 self.expressions(cursor(&whole[pos + 1..]), out, depth + 1)?;
+                self.defs.truncate(mark);
             } else {
                 out.extend_from_slice(whole);
             }
@@ -583,18 +620,7 @@ impl<'s> Expander<'_, 's> {
         args: Tokens<'_, 's>,
         line: u32,
     ) -> Result<Option<Vec<Token<'s>>>> {
-        if let Some(home) = home {
-            let path = format!("{home}::{name}");
-            let found = self
-                .sources
-                .paths
-                .definition(&mut self.calls, &self.module, &path, &mut self.remaining)?;
-            let Some(def) = found.filter(|def| !def.opaque) else {
-                return Ok(None);
-            };
-            return self.transcribe(&def, args, line).map(Some);
-        }
-        if name == "cfg" {
+        if home.is_none() && name == "cfg" {
             return Ok(cfg::expression(args, self.opts)?.map(|b| {
                 vec![Token {
                     fragment: None,
@@ -604,29 +630,56 @@ impl<'s> Expander<'_, 's> {
                 }]
             }));
         }
+        let Some(def) = self.definition(home, name)?.filter(|def| !def.opaque) else {
+            return Ok(None);
+        };
+        if def.block {
+            return Err(format!("the Rust macro '{name}!' is defined in a block"));
+        }
+        self.transcribe(&def, args, line).map(Some)
+    }
+
+    /// The definition a name has where it is invoked: the one in the
+    /// textual scope, then the one its path or an import gives, then one
+    /// that #[macro_use] brought.
+    fn definition(&mut self, home: Option<&'s str>, name: &str) -> Result<Option<Definition<'s>>> {
+        if let Some(home) = home {
+            let path = format!("{home}::{name}");
+            return self
+                .sources
+                .paths
+                .definition(&mut self.calls, &self.module, &path, &mut self.remaining);
+        }
         let lexical = self.defs.iter().rev().find(|d| d.name == name);
         if let Some(origin) = lexical.and_then(|d| d.prelude.as_ref()) {
             self.calls
                 .prelude
                 .insert((self.module.clone(), name.into()), origin.clone());
         }
-        let def = if let Some(def) = lexical.filter(|d| d.prelude.is_none()) {
-            def.clone()
-        } else if let Some(def) =
-            self.sources
-                .paths
-                .definition(&mut self.calls, &self.module, name, &mut self.remaining)?
-        {
-            def
-        } else if let Some(def) = lexical {
-            def.clone()
-        } else {
-            return Ok(None);
-        };
-        if def.opaque {
-            return Ok(None);
+        if let Some(def) = lexical.filter(|d| d.prelude.is_none()) {
+            return Ok(Some(def.clone()));
         }
-        self.transcribe(&def, args, line).map(Some)
+        let lexical = lexical.cloned();
+        let found = self
+            .sources
+            .paths
+            .definition(&mut self.calls, &self.module, name, &mut self.remaining)?;
+        Ok(found.or(lexical))
+    }
+
+    /// An invocation in a block that is not expanded leaves its function
+    /// unread, and the crate is read without what the macro makes. That
+    /// is the crate rustc compiled only where the macro can make no item
+    /// that reaches outside the block: its definition is in hand, and
+    /// neither it nor the arguments hold what such an item is written with.
+    fn unread(&mut self, home: Option<&'s str>, name: &str, args: Tokens<'_, 's>, line: u32) -> Result<()> {
+        if self.sources.discovering {
+            return Ok(());
+        }
+        match self.definition(home, name) {
+            Ok(Some(def)) if !def.opaque && unread::itemless(&def.body, args.t) => Ok(()),
+            _ => Err(unread::refusal(name, line)),
+        }
     }
 
     fn transcribe(&mut self, def: &Definition<'s>, args: Tokens<'_, 's>, line: u32) -> Result<Vec<Token<'s>>> {
@@ -645,7 +698,14 @@ impl<'s> Expander<'_, 's> {
         while !src.t.is_empty() {
             let start = src.t;
             let line = src.loc().line;
-            if let Some(name) = invocation(&mut src) {
+            if let Some(def) = block_definition(&mut src) {
+                // The definition stays where it is written, which leaves
+                // its function unread. Until the end of the block the name
+                // is this macro: no other of that name is expanded for it.
+                out.extend_from_slice(&start[..start.len() - src.t.len()]);
+                self.defs.push(def);
+                qualified = false;
+            } else if let Some(name) = invocation(&mut src) {
                 let len = start.len() - src.t.len();
                 let leaf = name.rsplit("::").next().unwrap();
                 src.expect("!")?;
@@ -680,6 +740,7 @@ impl<'s> Expander<'_, 's> {
                     // A textual definition has precedence over every
                     // imported and prelude macro. Never let a failed
                     // expansion be recognized later as a builtin.
+                    self.unread(home, &name, args, line)?;
                     out.push(Token {
                         text: "<unexpanded>",
                         ..start[0].clone()
@@ -695,7 +756,9 @@ impl<'s> Expander<'_, 's> {
             } else if opening(src.peek()) {
                 let body = src.group(src.peek())?;
                 out.push(start[0].clone());
+                let mark = self.defs.len();
                 self.expressions(body, out, depth + 1)?;
+                self.defs.truncate(mark);
                 out.push(start[body.t.len() + 1].clone());
                 qualified = false;
             } else {

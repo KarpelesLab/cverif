@@ -367,6 +367,8 @@ fn macro_use_crate_uses_the_exporting_package_through_reexports() {
         check(import, "extra!(add!(x.wrapping_sub(1)))").unwrap(),
         Status::Proved
     );
+    // A name that is no macro in scope is a macro that is not read, and
+    // the crate is not read without what it could add.
     for (prefix, expression) in [
         (selective, "extra!(x)"),
         (import, "hidden!(x)"),
@@ -376,9 +378,10 @@ fn macro_use_crate_uses_the_exporting_package_through_reexports() {
         ("", "math::inc!(x)"),
         ("macro_rules! add { ($x:expr)=>{$x} }", "unknown::add!(x)"),
     ] {
+        let refused = check(prefix, expression).unwrap_err();
         assert!(
-            matches!(check(prefix, expression), Ok(Status::Unsupported(_))),
-            "{prefix} {expression}"
+            refused.contains("may add items to the crate"),
+            "{prefix} {expression}: {refused}"
         );
     }
     assert!(check("#[macro_use(hidden)] extern crate helpers;", "add!(x)").is_err());

@@ -152,15 +152,16 @@ fn reject_unavailable_or_clobbered_registers_and_unknown_constraints() {
 
 #[test]
 fn unresolved_macros_never_become_core_assembly() {
-    for header in [
-        "mod core {} use core::arch::asm;",
-        "use external::core::arch::asm;",
-        "use core::arch::asm; macro_rules! asm { (foo) => { 0 } }",
-        "",
-    ] {
-        let src = format!(r#"{header} #[no_mangle] fn f() {{ asm!("nop") }}"#);
-        let status = raw(&src, &[0x70, 0x47]);
-        assert!(matches!(status, Status::Unsupported(_)), "{src}: {status:?}");
+    let function = |header: &str| format!(r#"{header} #[no_mangle] fn f() {{ asm!("nop") }}"#);
+    let src = function("use core::arch::asm; macro_rules! asm { (foo) => { 0 } }");
+    let status = raw(&src, &[0x70, 0x47]);
+    assert!(matches!(status, Status::Unsupported(_)), "{src}: {status:?}");
+    // A name that is no macro of core is a macro that is not read, and
+    // what it adds to the crate is unknown.
+    for header in ["mod core {} use core::arch::asm;", "use external::core::arch::asm;", ""] {
+        let src = function(header);
+        let refused = cverif::rust::parse_text("asm.rs", &src).err().unwrap();
+        assert!(refused.contains("'asm!' on line 1 may add items"), "{src}: {refused}");
     }
 }
 
@@ -203,6 +204,10 @@ fn naked_identity_and_timing_are_separate() {
 #[test]
 fn naked_requires_one_standard_macro() {
     let code = &[0, 0xba, 0x70, 0x47];
+    let function = |header: &str, body: &str| {
+        format!(r#"{header} #[unsafe(naked)] #[no_mangle] extern "C" fn f(x:u32)->u32 {{ {body} }}"#)
+    };
+    // A macro that is not the standard one is not read at all.
     for (header, body) in [
         ("", r#"naked_asm!("rev r0,r0", "bx lr")"#),
         ("mod core {}", r#"core::arch::naked_asm!("rev r0,r0", "bx lr")"#),
@@ -211,6 +216,15 @@ fn naked_requires_one_standard_macro() {
             "use other::core::arch::naked_asm;",
             r#"naked_asm!("rev r0,r0", "bx lr")"#,
         ),
+    ] {
+        let source = function(header, body);
+        let refused = cverif::rust::parse_text("asm.rs", &source).err().unwrap();
+        assert!(
+            refused.contains("naked_asm!' on line 1 may add items"),
+            "{source}: {refused}"
+        );
+    }
+    for (header, body) in [
         (
             "use core::arch::naked_asm; macro_rules! naked_asm { (yes) => { 0 } }",
             r#"naked_asm!("rev r0,r0", "bx lr")"#,
@@ -231,7 +245,7 @@ fn naked_requires_one_standard_macro() {
         ),
         ("", "x.swap_bytes()"),
     ] {
-        let source = format!(r#"{header} #[unsafe(naked)] #[no_mangle] extern "C" fn f(x:u32)->u32 {{ {body} }}"#);
+        let source = function(header, body);
         let result = raw(&source, code);
         assert!(matches!(result, Status::Unsupported(_)), "{source} -> {result:?}");
     }

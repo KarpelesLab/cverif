@@ -269,13 +269,16 @@ fn length_queries_require_complete_traits_without_a_competing_method() {
         "trait A { fn is_empty(self)->bool; }",
         "trait A: Unknown { fn other(self); }",
         "trait A { #[cfg(unknown)] fn other(self); }",
-        "trait A { missing!(); }",
         "fn unrelated(){ trait A { fn len(self)->usize; } }",
         "use unknown::T as _;",
     ] {
         let src = format!("{items} {body}");
         assert!(matches!(result(&src, 4), Status::Unsupported(_)), "{items}");
     }
+    // A macro in a trait is not read, and neither is the crate.
+    let src = format!("trait A {{ missing!(); }} {body}");
+    let refused = cverif::rust::parse_text("app.rs", &src).err().unwrap();
+    assert!(refused.contains("'missing!' on line 1 may add items"), "{refused}");
 }
 
 #[test]

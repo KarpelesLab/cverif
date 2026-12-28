@@ -95,6 +95,9 @@ pub(super) struct Names {
     pub prelude_shadows: HashSet<String>,
     pub core_shadowed: bool,
     std_shadowed: bool,
+    // The name `alloc` may be something else than the standard library:
+    // a dependency, or any item or import of that name in the crate.
+    pub alloc_shadowed: bool,
     anonymous_imports: HashSet<String>,
     pub objects: super::dynamic::Objects,
     // A struct can need field cleanup without having a Drop impl
@@ -301,8 +304,10 @@ impl Names {
             }
             self.core_shadowed |= name == "core";
             self.std_shadowed |= name == "std";
+            self.alloc_shadowed |= name == "alloc";
             self.dependencies.insert(name.to_owned(), libraries.get(path).cloned());
         }
+        self.alloc_shadowed |= opts.opaque_dependencies.contains("alloc");
         Ok(())
     }
 
@@ -477,6 +482,16 @@ impl Names {
             return None;
         }
         self.standard_path(path, "core::")
+    }
+
+    /// A path of the standard alloc library, which a crate names with
+    /// `extern crate alloc;`. That declaration gives the name to the crate
+    /// it names already. Anything else that binds it could be another.
+    pub(super) fn alloc_path<'a>(&self, path: &'a str) -> Option<&'a str> {
+        if self.alloc_shadowed {
+            return None;
+        }
+        self.standard_path(path, "alloc::")
     }
 
     pub(super) fn standard_item<'a>(&self, path: &'a str) -> Option<&'a str> {
@@ -879,6 +894,7 @@ impl Names {
         }
         self.core_shadowed |= local == "core";
         self.std_shadowed |= local == "std";
+        self.alloc_shadowed |= local == "alloc";
         let key = join(module, local);
         self.globs.named.insert(key.clone(), visible.clone());
         // Check invalid super paths even if the import is never used.

@@ -570,8 +570,10 @@ invocation. These cases prevent reading the crate:
 
 A macro of the crate named `include` in the textual scope is used as
 that macro. An `include!` in an expression or a function body is not
-expanded and leaves that function unsupported. Reading a source string
-with `rust::parse_text` has no files to include.
+expanded. The file could hold a block with items of its own, so it
+prevents reading the crate, as any macro that is not read does (see
+below). Reading a source string with `rust::parse_text` has no files to
+include.
 
 An item macro from a dependency can emit `mod packet;`, a module with
 a literal `#[path]`, or a `#[macro_use]` module. cverif follows those
@@ -638,6 +640,69 @@ macro. Fragment matching and hygiene remain partial. Unsupported
 expansions can leave an expression unreadable or prevent reading the
 module. The `cfg!` macro uses the same
 build predicates as `#[cfg]`. Procedural macros are outside this model.
+
+A macro that is still in the text of an item once expansion is over is
+not read, and neither is what it makes. An item written in a block
+reaches as far as rustc lets it: an `impl` there holds for the whole
+crate, and a `#[macro_export]` definition is a macro of the crate root.
+So `dep::attach!(Guard)` in one function could give `Guard` a destructor
+that every other function runs. Such a macro prevents reading the crate
+("unexpanded Rust macro 'dep::attach!' on line 5 may add items to the
+crate") unless it is known to add no item:
+
+- a macro of the standard library that makes an expression of its
+  arguments, a literal or assembly: `assert!` and its relatives,
+  `panic!`, `unreachable!`, `todo!`, `unimplemented!`, `matches!`,
+  `write!`, `writeln!`, `format_args!`, `concat!`, `stringify!`, `line!`,
+  `column!`, `file!`, `module_path!`, `env!`, `option_env!`,
+  `include_str!`, `include_bytes!`, `compile_error!`, `cfg!`, `try!`,
+  `core::pin::pin!`, `core::task::ready!`, `core::ptr::addr_of!`,
+  `core::ptr::addr_of_mut!`, `core::mem::offset_of!`, the three
+  assembly macros of `core::arch`, `vec!` and `format!` of alloc, and
+  `print!`, `println!`, `eprint!`, `eprintln!` and `dbg!` of std. The
+  name has to be the library's: a bare name that no import and no macro
+  of the crate takes, a path through `core`, `std` or `alloc` where that
+  name is known to be the library, or an import of one of those, also
+  inside the block. `include!` is not in the list, and neither is a
+  standard macro that is not named here;
+- a `macro_rules!` macro whose definition is read, where one invocation
+  could not be expanded. A `macro_rules!` macro only arranges the tokens
+  of its definition and of its arguments. Where neither holds `impl`,
+  `macro_rules`, a `#`, or a `!` that could follow a name or a captured
+  fragment, no expansion holds an impl, a macro definition, an
+  attribute or another macro.
+
+The function that holds such a macro is unsupported where the macro is
+not one the front end evaluates, and the rest of the crate is read. The
+arguments of a macro that stays are checked like any other text of the
+item: an `impl` in a block there, or another macro, is seen.
+
+An attribute inside an item follows the same rule, since an attribute
+macro or a derive writes what it likes in place of the item it stands
+on ("unexpanded Rust attribute 'dep' inside an item on line 4"). Read
+as before are the built-in attributes (lints, `#[inline]`, `#[cold]`,
+`#[repr]`, `#[doc]`, `#[must_use]`, `#[deprecated]`, `#[no_mangle]`,
+`#[link_section]` and the like, `#[cfg]`), `#[rustfmt::skip]` and the
+`diagnostic` attributes where no name of the block is `rustfmt` or
+`diagnostic`, the derives of `Clone`, `Copy`, `Debug`, `Default`, `Eq`,
+`Ord`, `PartialEq`, `PartialOrd` and `Hash` where those names are the
+standard ones, and a `#[cfg_attr]` whose condition is known to be false
+or whose attributes are all of these. Anything else prevents reading
+the crate: an attribute under a path, a derive of another crate,
+`#[macro_export]` on a definition in a block, `#[path]` on a module of
+a block. The attributes on the fields of a struct and the variants of
+an enum are no macros and are not concerned.
+
+A `macro_rules!` definition inside a block is not expanded. From there
+to the end of the block its name is that macro: no macro of the same
+name from the module, an import or a dependency is expanded in its
+place. Its uses stay in the function, which is unsupported, and are
+held against the definition as above.
+
+An import that takes the name `derive` or `test` is the attribute from
+there on, as both are names of the standard prelude. A crate that has
+such an import and uses the attribute is not read ("an import may
+shadow the Rust attribute 'derive'").
 
 `matches!` uses the same patterns and guards as `match` and evaluates its
 input once. By default, for `assert!`, `assert_eq!` and `assert_ne!`, cverif must prove
@@ -886,8 +951,8 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   method that comes before a trait's. It is not read, and it prevents
   reading the crate ("unsupported Rust impl inside a block"), also when a
   macro used as a statement produces it. A macro inside a function that
-  cannot be expanded leaves only that function unsupported: an impl it
-  would produce is not seen.
+  is not expanded could produce one as well: unless it is known to add
+  no item, it prevents reading the crate too (see "Modules and macros").
 - Block-local `use` declarations can name known `core` and `std` items
   or functions and constants reached through `crate`, `self` and `super`.
   Groups and aliases such as `use core::task::{Poll, ready as require};`

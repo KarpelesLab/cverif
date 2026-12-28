@@ -68,7 +68,6 @@ fn unsupported_constructs_are_local_and_never_proved() {
         "x / y",
         "x % y",
         "x / 0",
-        "some_macro!(x)",
         "match x { i if i < y => i }",
         "match x { _1 => 1, _ => x }",
         "match x { 1 => x }",
@@ -92,10 +91,16 @@ fn unsupported_constructs_are_local_and_never_proved() {
             "{src}"
         );
     }
+    // A macro that is not read could add an item to the crate, an impl
+    // for one of its types: the crate is not read without it.
+    let unread = "#[no_mangle] pub extern \"C\" fn f(x:u32,y:u32)->u32 { some_macro!(x) }";
+    let refused = cverif::rust::parse_text("input.rs", unread).err().unwrap();
+    assert!(refused.contains("'some_macro!' on line 1 may add items"), "{refused}");
     let src = r##"
         #![no_std]
         const EXAMPLE: &str = r#" } #[no_mangle] fn fake() { "#;
         /* } /* { */ } */
+        macro_rules! unknown { (never) => { 0 } }
         #[no_mangle] pub extern "C" fn bad(x:u32) -> u32 { unknown!("}") }
         #[unsafe(no_mangle)] pub extern "C" fn f(x:u32) -> u32 { x }
     "##;
@@ -495,7 +500,6 @@ fn anonymous_block_constants_check_each_assertion() {
         src.replace("N == 4", "UNKNOWN"),
         src.replace("const _: usize = N;", "const _: () = panic!();"),
         src.replace("const _: usize = N;", "const _: usize = 1 / 0;"),
-        format!("use external::assert; {src}"),
         format!("mod core {{}} {src}"),
     ] {
         assert!(
@@ -503,4 +507,8 @@ fn anonymous_block_constants_check_each_assertion() {
             "{invalid}"
         );
     }
+    // The macro of another crate is not read, and it could add an item.
+    let imported = format!("use external::assert; {src}");
+    let refused = cverif::rust::parse_text("input.rs", &imported).err().unwrap();
+    assert!(refused.contains("'assert!' on line 5 may add items"), "{refused}");
 }
