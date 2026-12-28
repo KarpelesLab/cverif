@@ -285,7 +285,9 @@ pub(crate) const BIN_FORWARD: usize = 7;
 /// The left side of a simple assignment is evaluated before the right side (the default
 /// is the right side first).  C leaves the order of the two open (C11 6.5.16p3).
 pub const ORDER_ASSIGN: u8 = 1;
-/// The right operand of a binary operator is evaluated before the left one.
+/// The right operand of a binary operator is evaluated before the left one; of a pointer
+/// and a count added (`p + n`, `t[i]`) or of two pointers subtracted, where one of the two
+/// has a side effect, the second before the first.
 pub const ORDER_OPERANDS: u8 = 2;
 
 /// Contraction plans (see `Ctx::contract`): nothing is fused (the source as written, two
@@ -297,7 +299,9 @@ pub const CONTRACT_RIGHT: u8 = 2;
 /// What `Ctx::contract_seen` records.
 pub const CONTRACT_SEEN_ONE: u8 = 1;
 pub const CONTRACT_SEEN_TWO: u8 = 2;
-/// In `a op= b`, `b` is evaluated before `a` is read (the default reads `a` first).
+/// In `a op= b`, `b` is evaluated before `a` is read (the default reads `a` first), and
+/// before the object `a` is found where finding it has a side effect (`t[n++] += b`: the
+/// default finds it first).
 pub const ORDER_COMPOUND: u8 = 4;
 /// The arguments of a call are evaluated from the last to the first.
 pub const ORDER_ARGS: u8 = 8;

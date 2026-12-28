@@ -3958,6 +3958,28 @@ fn split_read<'e>(p: &Program, lv: &Expr, rv: &'e Expr) -> Option<&'e Expr> {
     .then_some(&**rlv)
 }
 
+/// Evaluating `e` does something besides computing a value: it stores (an assignment, an
+/// increment), calls a function or reads a volatile object.  Where one of two operands that
+/// the language does not sequence does, the order of the two may matter.
+fn effectful(p: &Program, e: &Expr) -> bool {
+    match &e.kind {
+        EK::Assign(..)
+        | EK::AssignOp(..)
+        | EK::Call(..)
+        | EK::VaStart(_)
+        | EK::VaArg(_)
+        | EK::Alloca(..)
+        | EK::Asm(_)
+        | EK::AsmBlock(_)
+        | EK::Compound { .. } => true,
+        EK::Load(lv) => p.is_volatile(lv.ty) || effectful(p, lv),
+        // (The usual operands of a subscript or an increment, without collecting them.)
+        EK::Deref(a) | EK::Member(a, _) | EK::BitField(a, ..) | EK::Addr(a) | EK::Cast(a) => effectful(p, a),
+        EK::Bin(_, a, b) | EK::PtrAdd(a, b, _) => effectful(p, a) || effectful(p, b),
+        _ => e.children().into_iter().any(|c| effectful(p, c)),
+    }
+}
+
 fn beside_prev<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
     fn has_prev(e: &Expr) -> bool {
         matches!(e.kind, EK::Prev) || e.children().into_iter().any(has_prev)
@@ -4431,6 +4453,12 @@ impl Prior {
         })
     }
 }
+
+/// What `CExec::activity` counts.
+type Activity = (usize, u64, u64, usize);
+
+/// Most pairs of a store and another access that `CExec::parts_meet` looks at one by one.
+const MEET_PAIRS: usize = 1 << 12;
 
 /// One access to world memory through a typed lvalue (or an untyped copy), for the aliasing
 /// rules of the language.
@@ -6349,6 +6377,12 @@ pub struct CExec<'a> {
     access_seq: u64,
     /// Loads made so far (see `activity`).
     loads: u64,
+    /// What the expressions read and stored through lvalues, in the order they did, since
+    /// the outermost function's full expression began: (address, size, a store).  For the
+    /// orders of evaluation the language leaves open (see `parts_meet`).
+    rw: Vec<(T, u32, bool)>,
+    /// Where the stores are in `rw`.
+    rw_stores: Vec<usize>,
     /// Values of expressions evaluated ahead of their turn (see `Ctx::order`): the next
     /// evaluation of the expression is that value.
     pre: Vec<(*const Expr, T)>,
@@ -7180,6 +7214,8 @@ impl<'a> CExec<'a> {
             world_loads: 0,
             access_seq: 0,
             loads: 0,
+            rw: Vec::new(),
+            rw_stores: Vec::new(),
             pre: Vec::new(),
             seq_points: 0,
             restricts: Vec::new(),
@@ -7721,6 +7757,7 @@ impl<'a> CExec<'a> {
     /// of its ways kept apart (see `Ctx::indet_join`).
     fn read_raw(&mut self, ctx: &mut Ctx, addr: T, size: u8) -> T {
         self.loads += 1;
+        self.rw.push((addr, size as u32, false));
         if ctx.region(addr).is_none() {
             self.world_loads += 1;
         }
@@ -8792,8 +8829,26 @@ impl<'a> CExec<'a> {
         let noted = self.noted.take().filter(|x| x.addr == addr && x.size == size);
         self.whole_object_access(ctx, addr, size, (ty, noted.as_ref()), root)?;
         let float = self.prog().is_float(ty);
+        self.rw_store(addr, size);
         ctx.mem_write_typed(&mut self.mem, addr, size as u8, v, float);
         Ok(())
+    }
+
+    /// A full expression begins (a statement's, a condition, an initializer): what the
+    /// expressions before it read and stored is sequenced before it, and of no concern to
+    /// the orders left open in it.  (Of the outermost function only: a function followed
+    /// runs inside a full expression of its caller.)
+    fn full_expression(&mut self) {
+        if self.frames.len() == 1 {
+            self.rw.clear();
+            self.rw_stores.clear();
+        }
+    }
+
+    /// The source stores `size` bytes at `addr` through an lvalue (see `rw`).
+    fn rw_store(&mut self, addr: T, size: u32) {
+        self.rw_stores.push(self.rw.len());
+        self.rw.push((addr, size, true));
     }
 
     /// An access of `size` bytes at `addr` through a pointer of unknown target, computed from
@@ -9366,6 +9421,7 @@ impl<'a> CExec<'a> {
             let hi = ctx.tm.extract(unit, top, (n * 8) as u8 - top);
             acc = ctx.tm.concat(hi, acc);
         }
+        self.rw_store(addr, n);
         ctx.mem_write(&mut self.mem, addr, n as u8, acc);
         Ok(ctx.tm.resize(f, p.bits(ty), p.is_signed(ty)))
     }
@@ -9469,11 +9525,15 @@ impl<'a> CExec<'a> {
             let writes: Vec<(T, u8, T)> = (chunks.into_iter())
                 .map(|(off, n, v)| (const_at(ctx, dst, off), n as u8, v))
                 .collect();
+            for w in &writes {
+                self.rw_store(w.0, w.1 as u32);
+            }
             ctx.mem_write_consts(&mut self.mem, &writes);
             return;
         }
         for (off, n, v) in chunks {
             let a = ctx.tm.add_const(dst, off as u64);
+            self.rw_store(a, n);
             ctx.mem_write(&mut self.mem, a, n as u8, v);
         }
     }
@@ -10313,6 +10373,19 @@ impl<'a> CExec<'a> {
                 r
             }
             EK::PtrAdd(ptr, idx, es) => {
+                // The pointer and the count are evaluated in either order, as the operands
+                // of any operator (C11 6.5p3; of `t[i]` too, which is `*(t + i)`): the
+                // pointer first, or the count where one of the two does something
+                // (`t[(*i)++][*j]`, `(*i)++[a + *j]`, which GCC and clang read differently).
+                let t0 = self.activity();
+                let open = (effectful(self.prog(), ptr) || effectful(self.prog(), idx))
+                    .then(|| ctx.order_point(crate::sym::ORDER_OPERANDS, e as *const Expr as usize));
+                if let Some((true, _)) = open {
+                    let root = self.ptr_root.take();
+                    self.eval_ahead(ctx, idx)?;
+                    self.ptr_root = root;
+                }
+                let counted = self.activity();
                 // (`(p + i) + j` forms `p + i` too.)
                 self.forming = forming;
                 let (pv, mut bounds) = self.pointer(ctx, ptr)?;
@@ -10326,7 +10399,12 @@ impl<'a> CExec<'a> {
                     bounds = Some((pv, size));
                 }
                 let root = self.ptr_root.take();
+                let pointed = self.activity();
                 let iv = self.eval(ctx, idx)?;
+                if let Some((other, at)) = open {
+                    let mid = if other { counted } else { pointed };
+                    self.note_order(ctx, (crate::sym::ORDER_OPERANDS, at), t0, mid);
+                }
                 // (The count may itself have evaluated pointers.)
                 self.ptr_root = root;
                 let iv = ctx.tm.resize(iv, 32, true);
@@ -10489,9 +10567,15 @@ impl<'a> CExec<'a> {
         ctx.tm.zext(b, 32)
     }
 
-    /// Calls and volatile accesses, loads, and stores to world memory so far.
-    fn activity(&self) -> (usize, u64, u64) {
-        (self.events.len() + self.volatile.len(), self.loads, self.mem.stores)
+    /// Calls and volatile accesses, loads, and stores to world memory so far, and how far
+    /// `rw` goes.
+    fn activity(&self) -> Activity {
+        (
+            self.events.len() + self.volatile.len(),
+            self.loads,
+            self.mem.stores,
+            self.rw.len(),
+        )
     }
 
     /// What has been observably done so far (see `Observed`): the calls and volatile accesses
@@ -10569,24 +10653,96 @@ impl<'a> CExec<'a> {
     /// execution if one part did something observable and the other observed or did
     /// something too.  Remembered for the driver, which then tries the other orders before
     /// it reports a difference, and for the path (`Ctx::flip_order`).
-    fn note_order(
+    fn note_order(&mut self, ctx: &mut Ctx, point: (u8, usize), before: Activity, mid: Activity) {
+        let now = self.activity();
+        self.note_parts(ctx, point, (before, mid), (mid, now));
+    }
+
+    /// `note_order` of two parts not evaluated one right after the other: each from the
+    /// `activity` before it to the one after it.
+    fn note_parts(
         &mut self,
         ctx: &mut Ctx,
         (kind, idx): (u8, usize),
-        before: (usize, u64, u64),
-        mid: (usize, u64, u64),
+        x: (Activity, Activity),
+        y: (Activity, Activity),
     ) {
-        let now = self.activity();
-        let (x_obs, x_loads) = (mid.0 != before.0, mid.1 != before.1);
-        let (y_obs, y_loads) = (now.0 != mid.0, now.1 != mid.1);
-        // The ordinary store in one operand of a binary operator may affect a
-        // load in the other. For `(*size)++ >= *limit` GCC can load the limit
-        // after incrementing the count. Try both orders instead of assuming the
-        // two pointers are distinct. Separate full expressions stay sequenced.
-        let store_load =
-            kind == crate::sym::ORDER_OPERANDS && ((mid.2 != before.2 && y_loads) || (now.2 != mid.2 && x_loads));
-        if store_load || (x_obs && (y_obs || y_loads)) || (y_obs && x_loads) {
+        let (x_obs, x_loads) = (x.1.0 != x.0.0, x.1.1 != x.0.1);
+        let (y_obs, y_loads) = (y.1.0 != y.0.0, y.1.1 != y.0.1);
+        if (x_obs && (y_obs || y_loads)) || (y_obs && x_loads) || self.parts_meet(ctx, x, y) {
             ctx.order_noted(kind, idx);
+        }
+    }
+
+    /// One of two parts of an expression that the language does not sequence (each given by
+    /// the `activity` before and after it) stored where the other read or stored: a side
+    /// effect and an access of bytes that may be the same.  The store of `p->n++` may affect
+    /// a load in the other operand: for `(*size)++ >= *limit` and for `code[p->n++] = *re`
+    /// GCC loads after it has stored the count, clang before.  Nothing sequences the two
+    /// (C11 6.5p2-3, 6.5.16p3: the operands are unsequenced, and the store of an increment
+    /// is sequenced after the value it yields only), so either order is the source's, and
+    /// both are tried instead of taking the two places to be distinct (`note_order`).  Where
+    /// the two are the same scalar object the behaviour is undefined; where they only share
+    /// bytes (a `char` read of an `int` being incremented) it is arguably not, and either
+    /// order is what holds in both readings.  What is sequenced stays so: the parts are
+    /// those of one order point, never two full expressions or the operands of `&&`, `||`,
+    /// `?:` and the comma operator.
+    ///
+    /// Two accesses may share a byte unless they are known to lie apart: at a known distance
+    /// from each other, in two different local objects, or one in a local object that no
+    /// pointer of unknown target can point into.  A store to world memory that `rw`
+    /// does not have (one made otherwise than through an lvalue) may meet any load.
+    fn parts_meet(&mut self, ctx: &mut Ctx, x: (Activity, Activity), y: (Activity, Activity)) -> bool {
+        let stores = |s: &Self, (from, to): (Activity, Activity)| {
+            let lo = s.rw_stores.partition_point(|&i| i < from.3);
+            let hi = s.rw_stores.partition_point(|&i| i < to.3);
+            lo..hi.max(lo)
+        };
+        let (xs, ys) = (stores(self, x), stores(self, y));
+        for (mine, (from, to), theirs) in [(xs, x, y), (ys, y, x)] {
+            // (Stores to world memory made otherwise: more of them than `rw` has.)
+            let world = (self.rw_stores[mine.clone()].iter())
+                .filter(|&&i| self.rw.get(i).is_some_and(|t| ctx.region(t.0).is_none()))
+                .count() as u64;
+            if to.2.saturating_sub(from.2) > world && theirs.1.1 != theirs.0.1 {
+                return true;
+            }
+            let n = self.rw.len();
+            let theirs = theirs.0.3.min(n)..theirs.1.3.min(n);
+            // (Too many pairs to look at, of two functions followed, say: taken to meet,
+            // which only has the other order tried where the binary differs.)
+            if mine.len().saturating_mul(theirs.len()) > MEET_PAIRS {
+                return true;
+            }
+            for k in mine {
+                let Some(&(a, an, _)) = self.rw.get(self.rw_stores[k]) else {
+                    continue;
+                };
+                for j in theirs.clone() {
+                    let (b, bn, _) = self.rw[j];
+                    if self.may_share(ctx, (a, an), (b, bn)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `an` bytes at `a` and `bn` bytes at `b` may have a byte in common, as far as
+    /// is known without asking the prover (see `parts_meet`).
+    fn may_share(&self, ctx: &mut Ctx, (a, an): (T, u32), (b, bn): (T, u32)) -> bool {
+        if an == 0 || bn == 0 {
+            return false;
+        }
+        if let Some(d) = ctx.tm.const_diff(a, b) {
+            let d = d as u32;
+            return d < bn || d.wrapping_neg() < an;
+        }
+        match (ctx.region(a), ctx.region(b)) {
+            (Some(x), Some(y)) => x == y,
+            (Some(r), None) | (None, Some(r)) => self.mem.exposed.iter().any(|e| e.base == r),
+            (None, None) => true,
         }
     }
 
@@ -10839,8 +10995,24 @@ impl<'a> CExec<'a> {
                 Ok(self.pointer(ctx, e)?.0)
             }
             EK::PtrDiff(a, b, es) => {
+                // (In either order where one of the two does something, as `EK::PtrAdd`.)
+                let t0 = self.activity();
+                let open = (effectful(p, a) || effectful(p, b))
+                    .then(|| ctx.order_point(crate::sym::ORDER_OPERANDS, e as *const Expr as usize));
+                if let Some((true, _)) = open {
+                    self.eval_ahead(ctx, b)?;
+                }
+                let t1 = self.activity();
                 let va = self.eval(ctx, a)?;
+                let t1 = if let Some((true, _)) = open {
+                    t1
+                } else {
+                    self.activity()
+                };
                 let vb = self.eval(ctx, b)?;
+                if let Some((_, at)) = open {
+                    self.note_order(ctx, (crate::sym::ORDER_OPERANDS, at), t0, t1);
+                }
                 let d = ctx.tm.sub(va, vb);
                 // Pointers into the same array differ by a multiple of the element size, so the
                 // division is exact: shift out the power of two, multiply by the inverse of the odd part.
@@ -11126,7 +11298,28 @@ impl<'a> CExec<'a> {
                     return Ok(if *post { old } else { nv });
                 }
                 let seq0 = self.access_seq;
+                // Where finding the object `a` of `a op= b` does something itself
+                // (`t[p->n++] += *q`), `b` is evaluated after that or before it (C11 6.5.16p3:
+                // the operands are unsequenced): GCC finds `a` first, clang evaluates `b` first.
+                let mut others = Vec::new();
+                let effect = effectful(p, lv);
+                if effect && !beside_prev(newv, &mut others) {
+                    others.clear();
+                }
+                let f0 = self.activity();
+                let finding = (!others.is_empty())
+                    .then(|| ctx.order_point(crate::sym::ORDER_COMPOUND, &**lv as *const Expr as usize));
+                if let Some((true, _)) = finding {
+                    for o in &others {
+                        self.eval_ahead(ctx, o)?;
+                    }
+                }
+                let f1 = self.activity();
                 let (addr, bounds) = self.lvalue(ctx, lv)?;
+                let f2 = self.activity();
+                if let Some((true, at)) = finding {
+                    self.note_parts(ctx, (crate::sym::ORDER_COMPOUND, at), (f0, f1), (f1, f2));
+                }
                 let vol = self.observable(ctx, lv, addr);
                 if !vol {
                     self.note_rt_volatile(lv, false);
@@ -11137,11 +11330,11 @@ impl<'a> CExec<'a> {
                 let t0 = self.activity();
                 let (ahead, at) = ctx.order_point(crate::sym::ORDER_COMPOUND, e as *const Expr as usize);
                 if ahead {
-                    let mut others = Vec::new();
-                    if beside_prev(newv, &mut others) {
-                        for o in others {
-                            self.eval_ahead(ctx, o)?;
-                        }
+                    if !effect && !beside_prev(newv, &mut others) {
+                        others.clear();
+                    }
+                    for o in &others {
+                        self.eval_ahead(ctx, o)?;
                     }
                 }
                 let t1 = self.activity();
@@ -11151,12 +11344,17 @@ impl<'a> CExec<'a> {
                     self.note_lvalue(ctx, lv, addr, false)?;
                     self.load(ctx, addr, lv.ty, bounds)?
                 };
-                let t1 = if ahead { t1 } else { self.activity() };
+                let t2 = self.activity();
                 self.prev.push(old);
                 let nv = self.eval(ctx, newv);
                 self.prev.pop();
                 let nv = nv?;
-                self.note_order(ctx, (crate::sym::ORDER_COMPOUND, at), t0, t1);
+                self.note_order(ctx, (crate::sym::ORDER_COMPOUND, at), t0, if ahead { t1 } else { t2 });
+                if let Some((false, at)) = finding {
+                    // (`b` was evaluated ahead of the read, or with the new value.)
+                    let b = if ahead { (t0, t1) } else { (t2, self.activity()) };
+                    self.note_parts(ctx, (crate::sym::ORDER_COMPOUND, at), (f1, f2), b);
+                }
                 if vol {
                     self.volatile_write(ctx, lv, addr, nv)?;
                 } else {
@@ -12151,10 +12349,14 @@ impl<'a> CExec<'a> {
                 }
                 seen.push(self.activity());
             }
-            // (Any two of them: one that did something observable, another that looked.)
+            // (Any two of them: one that did something observable, another that looked; or
+            // one that stored where another read or stored, see `parts_meet`.)
             let did = |i: usize| seen[i + 1].0 != seen[i].0;
             let looked = |i: usize| seen[i + 1].1 != seen[i].1;
-            if (0..n).any(|i| did(i) && (0..n).any(|j| j != i && (did(j) || looked(j)))) {
+            let part = |i: usize| (seen[i], seen[i + 1]);
+            if (0..n).any(|i| did(i) && (0..n).any(|j| j != i && (did(j) || looked(j))))
+                || (0..n).any(|i| (i + 1..n).any(|j| self.parts_meet(ctx, part(i), part(j))))
+            {
                 ctx.order_noted(crate::sym::ORDER_ARGS, at);
             }
         } else if indirect {
@@ -17189,6 +17391,7 @@ impl<'a> CExec<'a> {
                     self.cov.push(op.cov);
                     crate::explain::report::at_src(ctx.pc.len(), op.cov);
                 }
+                self.full_expression();
                 match &op.kind {
                     OpKind::Eval(e) => {
                         self.eval(ctx, e)?;
@@ -17215,6 +17418,7 @@ impl<'a> CExec<'a> {
                 self.cov.push(blk.term_cov);
                 crate::explain::report::at_src(ctx.pc.len(), blk.term_cov);
             }
+            self.full_expression();
             match &blk.term {
                 Term::Jump(t) => b = *t,
                 Term::Br(c, t, f) => {
