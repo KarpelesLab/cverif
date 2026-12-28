@@ -26,6 +26,11 @@
 //! * and where the function has its second turn, so has that one: the whole report is the
 //!   one of a run where nothing happened.
 //!
+//! A function also looks whether it is asked to give up where it builds no term (issue
+//! #256: at the steps of its paths, in the solver's search, as it turns terms into
+//! circuits), and unwinds from there as well: the same is asked of runs in which a function
+//! is given up at one of all its looks, over a source whose proof is the solver's work.
+//!
 //! The test skips itself when the cross compiler is not installed.
 
 #[path = "support/cc_cache.rs"]
@@ -85,7 +90,12 @@ const UNITS: &[(&str, &[&str], &str, usize, &str)] = &[
         1,
         "floating-point contraction the build may allow",
     ),
+    ("solver_work.c", M3, "-O1", 1, "a proof that is the solver's work"),
 ];
+
+/// The units in which a function is also given up at looks that are not terms (see
+/// `cverif::mem::count_looks`).
+const LOOKS: &[&str] = &["solver_work.c", "loops3.c", "give_up.c"];
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -142,7 +152,9 @@ struct Unit {
     image: Image,
     opts: Options,
     free: Report,
+    /// The terms of a run, or all its looks while those are what is counted (`looks`).
     terms: usize,
+    looks: bool,
 }
 
 impl Unit {
@@ -171,7 +183,8 @@ fn units() -> Vec<Unit> {
         // (One thread: every function verified after one given up is on the thread that
         // unwound.)
         opts.jobs = 1;
-        opts.work_limit = 30_000;
+        // (The search of `solver_work.c` goes on to the limit, in every run of the sweep.)
+        opts.work_limit = if file == "solver_work.c" { 10_000 } else { 30_000 };
         let mut unit = Unit {
             name: file,
             share,
@@ -180,6 +193,7 @@ fn units() -> Vec<Unit> {
             opts,
             free: Report::default(),
             terms: 0,
+            looks: false,
         };
         cverif::mem::give_up_at_term(FAR, 0, false);
         unit.free = unit.run();
@@ -216,8 +230,9 @@ fn said(f: &FuncReport, apart: bool) -> String {
 /// what is wrong with the report.
 fn disturbed(u: &Unit, first: usize, every: usize, turn: bool, bad: &mut Vec<String>) -> usize {
     let what = format!(
-        "{}: given up at term {first} of {}{}{}",
+        "{}: given up at {} {first} of {}{}{}",
         u.name,
+        if u.looks { "look" } else { "term" },
         u.terms,
         if every == 0 {
             String::new()
@@ -396,10 +411,10 @@ fn a_function_given_up_leaves_the_others_as_they_are() {
     // (A second turn is had under a limit on the run's memory: one far above what there is.)
     cverif::mem::set_limit(1 << 46);
     let work = move || {
-        let units = units();
+        let mut units = units();
         let mut bad = Vec::new();
         let mut points = 0;
-        for u in &units {
+        for u in &mut units {
             let t0 = std::time::Instant::now();
             assert!(
                 !u.free.funcs.iter().any(|f| of_the_run(&f.status)),
@@ -426,8 +441,48 @@ fn a_function_given_up_leaves_the_others_as_they_are() {
                 let first = 1 + (2 * k + 1) * u.terms / (2 * singles);
                 points += disturbed(u, first, 0, true, &mut bad);
             }
+            let terms = u.terms;
+            let mut looks = 0;
+            // The same where a function is given up at any of its looks, not only at a term:
+            // at a step of a path, in the solver's search, as a term is turned into a
+            // circuit.  What is counted is every look, of which the terms are a part.
+            if full || LOOKS.contains(&u.name) {
+                cverif::mem::count_looks(true);
+                cverif::mem::give_up_at_term(FAR, 0, false);
+                let counted = u.run();
+                looks = FAR - cverif::mem::test_terms_left();
+                cverif::mem::give_up_at_term(0, 0, false);
+                if (outcome(&u.free), rest(&u.free)) != (outcome(&counted), rest(&counted)) {
+                    bad.push(format!("{}: the run in which every look is counted differs", u.name));
+                }
+                if looks <= terms {
+                    bad.push(format!("{}: {looks} looks for {terms} terms", u.name));
+                }
+                // (The solver's search looks at every round: most looks of that unit are its.)
+                if u.name == "solver_work.c" && looks < 4 * terms {
+                    bad.push(format!(
+                        "{}: {looks} looks for {terms} terms: the solver is to look",
+                        u.name
+                    ));
+                }
+                (u.terms, u.looks) = (looks, true);
+                let runs = if full { 12 } else { 1 };
+                for k in 0..runs {
+                    let every = looks / (5 + k % 3) + 1;
+                    let first = 1 + (k * 7919 + 13) % every;
+                    points += disturbed(u, first, every, false, &mut bad);
+                    points += disturbed(u, first + every / 2, every, true, &mut bad);
+                }
+                let singles = if full { 24 } else { 2 };
+                for k in 0..singles {
+                    let first = 1 + (2 * k + 1) * looks / (2 * singles);
+                    points += disturbed(u, first, 0, true, &mut bad);
+                }
+                cverif::mem::count_looks(false);
+                (u.terms, u.looks) = (terms, false);
+            }
             eprintln!(
-                "{}: {} functions, {} terms, {:?}",
+                "{}: {} functions, {} terms, {looks} looks, {:?}",
                 u.name,
                 u.free.funcs.len(),
                 u.terms,

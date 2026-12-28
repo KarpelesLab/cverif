@@ -2015,6 +2015,7 @@ impl Solver {
     ) -> Option<SatResult> {
         let mut local_conflicts = 0u64;
         loop {
+            crate::mem::look();
             let confl = self.propagate();
             #[cfg(test)]
             if self.paranoid

@@ -79,8 +79,10 @@ types, calling conventions, overflow assumptions and source constructs.
     mapped count against those limits and are not seen. The run backs off earlier
     than without, and an allocation can still fail; then what is said under
     [Speed and limits](usage.md#speed-and-limits) of a failed allocation holds.
-  - The memory is looked at every 10 ms, and a function asked to give up does so at
-    the next term it builds. What is allocated in between is not held back: the
+  - The memory is looked at every 10 ms, and a function asked to give up does so
+    where it next looks: at the next term it builds, at the next step of a path, at
+    the next round of the solver's search or the next term it turns into a circuit.
+    What is allocated in between is not held back: the
     margins (an eighth of the limit, at least 32 MB) are there for it, and measured
     runs stay under the limit (`tests/memory_budget.rs`), but nothing bounds it. A
     single allocation larger than the margin is not held back either.

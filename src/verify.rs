@@ -13101,7 +13101,8 @@ thread_local! {
 /// noted for the next one.
 ///
 /// A verification can end by unwinding from wherever it builds a term (its cap on terms,
-/// memory running out: `mem::answer`) and, where the verifier has a defect, from anywhere
+/// memory running out: `mem::answer`), from wherever else it looks whether it is asked to
+/// give its memory up (`mem::look`) and, where the verifier has a defect, from anywhere
 /// (`internal_error`), and its thread goes on: with the same function once more
 /// (`mem::second_turn`), with the rest of the function that was verifying this one, with
 /// the next function.  None of them may see what the one given up left here, so

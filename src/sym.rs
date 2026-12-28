@@ -1457,6 +1457,7 @@ impl Ctx {
     }
 
     pub fn check_deadline(&self) -> R<()> {
+        crate::mem::look();
         if self.abandon {
             return Err(Stop::Truncated("abandoned".into()));
         }

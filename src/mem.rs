@@ -16,7 +16,9 @@
 //! 2. An allocation that still fails (the first part of the reserve is used up, or cannot
 //!    serve it) waits for memory, a few seconds at most, and the function in progress that
 //!    holds the most memory gives its verification up for it ([`pressed`]).  It stops at
-//!    its next term as it does at its cap on terms, by unwinding: it is `BOUNDED`, `out of
+//!    its next term as it does at its cap on terms, by unwinding (or where it next looks
+//!    while it builds none: at a step of a path, in the solver's search, see [`look`]): it
+//!    is `BOUNDED`, `out of
 //!    memory` (see [`STOPPED`]), what it held is freed, the allocations that waited are
 //!    served, the reserve is set aside again, and the run goes on with every other
 //!    function.  Its result says that another run may end otherwise, and no cache keeps
@@ -88,8 +90,8 @@ const LAST: usize = 16 << 20;
 const WAIT_MS: u64 = 10_000;
 
 /// How long a function asked for an allocation that waits has to answer, before another one
-/// is asked in its place (a function looks as it builds a term, and builds none for a while
-/// in some of its work).
+/// is asked in its place (a function looks as it builds a term and in the loops of its
+/// longest work, see [`look`], and does neither for a while in some of what it does).
 const ANSWER_MS: u64 = 50;
 
 /// The detail of a function given up for memory.  (It names the time limit on purpose:
@@ -1128,6 +1130,22 @@ pub(crate) fn pressed() -> bool {
     PRESSED.load(Relaxed)
 }
 
+/// A function looks whether it is asked to give its memory up where its work builds no
+/// term: at each step of a path and wherever it looks at its clock, at each round of the
+/// solver's search, at each term it turns into a circuit (one load, as [`pressed`]; then
+/// [`answer`]).
+///
+/// A function that only looked as it built a term went on for as long as such work lasted,
+/// whatever was asked of it and whatever it allocated, and the watch of a limit waited for
+/// it (issue #256).  It unwinds from here as it does from a term: what its verification
+/// owns goes with it, and nothing of that is used afterwards (see `verify::ThreadState`).
+#[inline]
+pub(crate) fn look() {
+    if PRESSED.load(Relaxed) {
+        answer_at(false);
+    }
+}
+
 /// A function saw [`pressed`] as it was about to build a term: give it up (a panic whose
 /// payload is [`Exhausted`], which `verify::caught_limit` turns into its result) if this
 /// thread verifies one (see [`enter`]) and it is the one asked.
@@ -1137,15 +1155,27 @@ pub(crate) fn pressed() -> bool {
 /// others go on, and stop looking when nothing is asked any more.
 #[cold]
 pub(crate) fn answer() {
+    answer_at(true);
+}
+
+/// [`answer`]; `term`: at a term, not between two (see [`look`]).
+#[cold]
+fn answer_at(term: bool) {
     let own = SLOT.with(|s| s.get());
     if own == 0 {
         return;
     }
-    if STARVE_AT.load(Relaxed) != 0 {
+    // (What the tests count is the terms, as they did before a function looked anywhere
+    // else; with `count_looks`, every look.)
+    let counted = term || TEST_LOOKS.load(Relaxed);
+    if counted && STARVE_AT.load(Relaxed) != 0 {
         starve_at_this_term();
     }
     if TEST_TERMS.load(Relaxed) != 0 {
-        return answer_test();
+        if counted {
+            answer_test();
+        }
+        return;
     }
     if OPEN.load(SeqCst) && CHOSEN.load(SeqCst) == 0 && OPEN.swap(false, SeqCst) {
         // (This function is in progress: there is one to choose.)
@@ -1391,7 +1421,8 @@ fn answer_test() {
 /// function, is given up there, as it is when memory runs out; then, with `every` not 0,
 /// the one that builds every `every`-th term after it.  With `asked`, as the watch of a
 /// limit asks: under a limit ([`set_limit`]) the function has its second turn.  `term` 0
-/// ends it.  (A term is where a function can be given up at all: see [`pressed`].)
+/// ends it.  (A term is where a function is given up most of the time, see [`pressed`];
+/// with [`count_looks`] every place where it looks is counted, see [`look`].)
 #[doc(hidden)]
 pub fn give_up_at_term(term: usize, every: usize, asked: bool) {
     TEST_EVERY.store(every, Relaxed);
@@ -1466,6 +1497,19 @@ fn hold(name: &str) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
+}
+
+/// For tests ([`count_looks`]): what [`give_up_at_term`] and [`starve_from_term`] count is
+/// every look of a function, not only its terms.
+static TEST_LOOKS: AtomicBool = AtomicBool::new(false);
+
+/// For tests: [`give_up_at_term`] and [`starve_from_term`] count every place where a
+/// function looks whether it is asked to give up (see [`look`]: the steps of its paths,
+/// the rounds of the solver's search, the terms it turns into circuits), not only the
+/// terms it builds, so that a function is given up at those as well.
+#[doc(hidden)]
+pub fn count_looks(on: bool) {
+    TEST_LOOKS.store(on, Relaxed);
 }
 
 // ----- a limit on the memory of the run -----

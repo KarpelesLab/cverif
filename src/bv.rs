@@ -1211,6 +1211,7 @@ impl Prover {
         let mut stack = vec![root];
         let mut missing = Vec::new();
         while let Some(&t) = stack.last() {
+            crate::mem::look();
             if self.bits.contains_key(&t) {
                 stack.pop();
                 continue;
