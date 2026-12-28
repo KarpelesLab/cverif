@@ -2494,3 +2494,10 @@ lib	rust::symbols::tests::only_the_root_of_a_path_is_a_crate_that_shares_its_nam
 lib	rust::symbols::tests::outlined_prefix_and_suffix_helpers	0.0
 lib	rust::symbols::tests::outlined_slice_helpers_require_the_complete_core_path	0.0
 lib	rust::symbols::tests::size_optimized_slice_helpers_match_their_enclosing_functions	0.0
+alloc_align	a_comparison_that_needs_the_promise_is_open	0.0
+alloc_align	a_store_the_source_gives_no_alignment_for_is_a_difference	0.0
+alloc_align	an_allocator_whose_code_gives_the_alignment_is_proved	0.0
+alloc_align	an_unknown_build_names_both_readings	0.0
+alloc_align	more_than_the_promise_is_a_difference	0.0
+alloc_align	not_where_the_functions_are_not_built_ins	0.0
+alloc_align	the_reported_function_is_open_on_the_promise	0.1

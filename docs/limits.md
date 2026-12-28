@@ -567,6 +567,25 @@ types, calling conventions, overflow assumptions and source constructs.
   or access to external memory. A comparison that needs
   these contracts is INCONCLUSIVE because the allocator's implementation
   has no independent proof of freshness.
+- **The alignment of what those four functions return** (see
+  [how-it-works.md](how-it-works.md#a-new-block-of-malloc-calloc-realloc-or-aligned_alloc))
+  is not verified of the allocator's code, so it proves nothing: a function
+  that relies on the alignment of an allocator's result (a doubleword store
+  into a new block that the source clears with `memset`) is INCONCLUSIVE until
+  the image's allocator is proved to keep the promise, which cverif cannot do
+  yet. The result says so (`the comparison relies on unverified C library
+  allocation contracts for the alignment of the result of malloc (PROVED under
+  those contracts)`). That reading is made only in a hosted program, for calls
+  in units whose options leave the built-in on; elsewhere the same code is a
+  MISMATCH. `-fno-builtin-NAME` for one of the four turns it off for all four
+  in that unit. Only the alignment both C11 and C23 promise is read (for the
+  types that fit in the size asked for): code relying on 8 bytes of alignment
+  for a smaller block, as GCC's does, is a MISMATCH. A function that returns
+  what an allocation function returned (a wrapper) and an allocator under
+  another name (also one `malloc` is a macro for) promise nothing: an access
+  the compiler aligned on their account must have its alignment from the
+  source's own access (a store through a pointer to a structure, C11
+  6.3.2.3p7), or is a MISMATCH.
 - **Output calls the compiler replaces** (`puts` for `printf("text\n")`, see
   [how-it-works.md](how-it-works.md#output-calls-the-compiler-replaces)) are
   taken for the forms listed there only, and so are the calls they delete

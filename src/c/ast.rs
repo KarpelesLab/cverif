@@ -890,6 +890,17 @@ pub(crate) fn string_builtin(name: &str) -> u8 {
     }
 }
 
+/// The bit of `malloc`, `calloc`, `realloc` and `aligned_alloc` in the same record: one for
+/// the four, like the one above, so a unit that turns the built-in of one of them off
+/// (`-fno-builtin-malloc`) is read as turning off all four, which asks no less of the binary
+/// (see `c::exec::CExec::allocation_alignment`).  0 for any other.
+pub(crate) fn alloc_builtin(name: &str) -> u8 {
+    match name {
+        "malloc" | "calloc" | "realloc" | "aligned_alloc" => 64,
+        _ => 0,
+    }
+}
+
 impl Program {
     /// Is the output function `name` (see [`output_builtin`]) declared as the C library's
     /// wherever the program declares it: with external linkage and the library's type?
@@ -1008,8 +1019,9 @@ pub struct Program {
     /// known (see `verify::Protector`).
     pub(crate) unit_ssp: Vec<Option<u8>>,
     /// For each translation unit, the output functions of the C library that are not the
-    /// compiler's built-ins there ([`output_builtin`] bits; all of them under
-    /// `-ffreestanding` or `-fno-builtin`); None where the unit's options are not known.
+    /// compiler's built-ins there ([`output_builtin`] bits, with [`string_builtin`]'s and
+    /// [`alloc_builtin`]'s; all of them under `-ffreestanding` or `-fno-builtin`); None
+    /// where the unit's options are not known.
     pub(crate) unit_output_off: Vec<Option<u8>>,
     /// The other readings of the program: for units whose source depends on what only the
     /// compiler knows (not_sure answers), the program read with each other answer that

@@ -218,6 +218,17 @@ the unit's own recorded options, else from `--options` or the direct switches;
 says, such a call is INCONCLUSIVE (`not_sure`) until `-fhosted`,
 `-ffreestanding` or `--options` is given.
 
+The same decides how code is read that relies on the alignment the C library
+promises of what `malloc`, `calloc`, `realloc` and `aligned_alloc` return (a
+new block cleared with a doubleword store), which a compiler does where they
+are its built-ins: see [A new block of `malloc`, `calloc`, `realloc` or
+`aligned_alloc`](how-it-works.md#a-new-block-of-malloc-calloc-realloc-or-aligned_alloc).
+In a hosted build such a function is INCONCLUSIVE (`the comparison relies on
+unverified C library allocation contracts for the alignment of the result of
+malloc`): the allocator is not proved to keep the promise. Under
+`-ffreestanding`, `-fno-builtin` or `-fno-builtin-malloc` the same code is a
+MISMATCH, and where nothing says, the result names both.
+
 The options also say what the source
 means: `-fwrapv` (signed overflow wraps around), `-fno-strict-aliasing`,
 `-ffp-contract=` and `-fsigned-char` are read as recorded, and `-ftrapv`,

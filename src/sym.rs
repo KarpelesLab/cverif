@@ -540,6 +540,12 @@ pub struct Ctx {
     pub(crate) unlinked_builtin: std::collections::BTreeSet<String>,
     /// Hosted allocation calls, whose freshness the compiler may use.
     pub(crate) allocators: std::collections::BTreeSet<&'static str>,
+    /// The allocation functions called where the alignment of what they return is the C
+    /// library's promise (`c::exec::CExec::allocation_alignment`), and whether the program
+    /// defines the function itself.
+    pub(crate) aligned_allocators: std::collections::BTreeSet<(&'static str, bool)>,
+    /// A call of one of them was given that promise (in a reading made with it).
+    pub(crate) alignment_assumed: bool,
     /// A binary calloc call replacing a source malloc, for a retry.
     pub(crate) calloc_fold: Option<usize>,
     /// Whether the conditions of the current path are satisfiable together with the model
@@ -872,6 +878,8 @@ impl Ctx {
             unlinked_library: Default::default(),
             unlinked_builtin: Default::default(),
             allocators: Default::default(),
+            aligned_allocators: Default::default(),
+            alignment_assumed: false,
             calloc_fold: None,
             hang_dropped: false,
             overflow_guessed: false,

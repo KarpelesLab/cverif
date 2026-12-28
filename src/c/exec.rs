@@ -208,6 +208,11 @@ pub struct CEnv<'a> {
     pub(crate) trial_allocations: bool,
     /// Event at which the binary called calloc instead of malloc (#218).
     pub(crate) trial_calloc: Option<usize>,
+    /// What the allocation functions of the C library return is aligned as the library
+    /// promises, where their calls are the compiler's built-ins (see
+    /// `CExec::allocation_alignment`, #261): the reading a difference is verified again
+    /// under, which proves nothing of the function (`verify::verify_attempt`).
+    pub(crate) allocation_alignment: bool,
     /// Functions the image has code for and the program no definition of: the C library's
     /// routines, when they are, whose code a call of one of them reaches (see
     /// `library_here`).
@@ -461,6 +466,7 @@ impl CEnv<'_> {
             hosted_funcs,
             trial_allocations,
             trial_calloc,
+            allocation_alignment,
             lib_code,
             lib_unresolved,
             rust_zip_copies,
@@ -517,7 +523,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{hosted_known:?};{hosted_funcs:?};{trial_allocations:?};{trial_calloc:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};{unlinked_builtins:?};{library_inputs:?};",
+            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{hosted_known:?};{hosted_funcs:?};{trial_allocations:?};{trial_calloc:?};{allocation_alignment:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};{unlinked_builtins:?};{library_inputs:?};",
             sorted(veneers)
         )?;
         write!(
@@ -3406,6 +3412,7 @@ impl<'a> CEnv<'a> {
             library_inputs: false,
             trial_allocations: false,
             trial_calloc: None,
+            allocation_alignment: false,
             rust_zip_copies: false,
             aliasing: effective_aliasing(prog, Aliasing::default()),
             keeps: Default::default(),
@@ -12422,6 +12429,8 @@ impl<'a> CExec<'a> {
         // (What this call is given of the library's meaning: see `Event::library`.)
         self.pending_library = false;
         if f.body.is_some() && !opaque {
+            // (An allocation function of the program's own, followed: noted, #261.)
+            self.allocation_followed(ctx, f);
             // Structure arguments are designated by address; `run_function` copies them.
             let mut vals = Vec::with_capacity(args.len());
             for (i, a) in args.iter().enumerate() {
@@ -13511,6 +13520,10 @@ impl<'a> CExec<'a> {
             if name == "malloc" && self.env.trial_calloc.is_some_and(|k| k + 1 == self.events.len()) {
                 self.pending_malloc = Some((self.observed(), self.world_loads));
             }
+        }
+        // (What the library promises of the alignment of a new block: #261.)
+        if let Some(r) = r.filter(|_| again.is_none()) {
+            self.allocation_alignment(ctx, f, &pure_args, r)?;
         }
         // The C library's searches return a null pointer or a pointer into what they search
         // (see `searched_at`).

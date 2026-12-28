@@ -2889,6 +2889,71 @@ an access whose alignment they do not decide to be aligned, and the trapping
 way of an access does not count towards the limit of branches per path (it
 ends the path at once).
 
+### A new block of `malloc`, `calloc`, `realloc` or `aligned_alloc`
+
+One alignment the source does not give is the library's: what `malloc`,
+`calloc` and `realloc` return is a null pointer or one "suitably aligned so
+that it may be assigned to a pointer to any type of object with a fundamental
+alignment requirement" (C11 7.22.3p1; C23 adds "and size less than or equal
+to the size requested"), and what `aligned_alloc` returns is aligned as asked.
+A compiler whose built-ins these functions are relies on it. GCC clears a new
+block of eight bytes with one `strd` where the source wrote
+`memset(p, 0, 8)`, which promises nothing of `p`, and computes
+`(uintptr_t)malloc(n) & 7` as 0:
+
+    data_t *d = malloc(sizeof(data_t));     bl   malloc
+    if (!d) Abort("malloc");                cbnz r0, ...
+    memset(d, 0, sizeof(data_t));           strd r3, r3, [r4]
+
+That store is not a difference, and it is not proved either. The promise is
+the library's, and the allocator is code of the image like any other: nothing
+proves that it returns such blocks (which address it returns next is a state
+of the program, not something one function shows), and cverif gives a routine
+of the image the library's meaning only where its bytes are proved to have it.
+So a function is first read without the promise, a difference found so is
+read again with it, and a comparison that it settles is reported open, as one
+that needs what the library promises of the new object is (the allocation
+contracts of [limits.md](limits.md#general)):
+
+    INCONCLUSIVE  make  28 bytes  2 paths  the comparison relies on unverified C library allocation contracts for the alignment of the result of malloc (PROVED under those contracts)
+
+A difference that the promise does not settle is a difference, shown as found
+with it (a block of four bytes at an address that is 4 more than a multiple
+of 8, not one at an odd address). A function that needs none of it has the
+result it had.
+
+The second reading is made where the build makes the promise the compiler's
+to take, as for the other meanings of the library's functions (see [A build
+that does not say whether it is hosted](#a-build-that-does-not-say-whether-it-is-hosted)):
+the function is declared with the library's name, type and external linkage,
+the program is hosted (where the name is the library's whoever defines the
+function, C11 7.1.3), and the options of the unit of the calling function, and
+of every function it is inlined into, leave the built-in on: not
+`-ffreestanding`, `-fno-builtin` or `-fno-builtin-malloc` (for any one of the
+four, read as for all four). Built so, GCC makes two `str` or a call of
+`memset`, which need no alignment, and the function is proved; code that
+stores a doubleword there all the same is a MISMATCH. Where nothing says how
+the unit was built, the function is verified as a freestanding program's too
+and the result names both readings:
+
+    INCONCLUSIVE  make  28 bytes  2 paths  not_sure: where the C library's functions are the compiler's built-ins (a hosted build): the comparison relies on unverified C library allocation contracts for the alignment of the result of malloc (PROVED under those contracts); but where they are not (-ffreestanding or -fno-builtin; say which build it is with -fhosted, -ffreestanding or --options): MISMATCH: binary traps (the access at 0x10012 is at an address that is not a multiple of 4, which faults on every M-profile core) where the source does not
+
+What the second reading takes is the least C11 and C23 promise, as a
+condition of the result: it is null, or a multiple of 8 where at least 8
+bytes were asked for, of 4 where at least 4, of 2 where at least 2 (`calloc`:
+the product of its arguments; `realloc`: its second), and for `aligned_alloc`
+a multiple of the alignment asked for where that is a constant power of two.
+GCC itself takes 8 for every size, as C11's words allow: a binary that relies
+on it for a smaller block is a difference.
+
+An allocation function the program defines is followed into its definition
+first, like any other function: where its code gives the alignment (a block
+at a fixed aligned address), the caller is proved, on no promise. Where it
+does not, the call is read as the library's in the second reading and the
+result says `malloc, which the program defines`. A function that only returns
+what `malloc` returned is not one of the library's: its callers have the
+alignment their own accesses give, no more.
+
 ## Endless loops and functions that do not return
 
 A loop that never ends and does nothing (`for (;;) {}`, the usual body of a

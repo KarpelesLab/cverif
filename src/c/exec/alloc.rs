@@ -1,6 +1,10 @@
 //! A second reading of calls to hosted allocators (#217). A comparison
 //! that needs these promises is inconclusive until they can be verified
 //! against the callees. Ordinary calls which already match need none of them.
+//!
+//! The alignment of what they return (#261) is read the same way, a second time and only
+//! where the first reading found a difference, and a comparison that needs it is open for
+//! the same reason: see `CExec::allocation_alignment`.
 
 use super::*;
 
@@ -17,7 +21,17 @@ fn size_arg(p: &Program, t: TypeId) -> bool {
 }
 
 fn allocator(p: &Program, f: &Func) -> Option<&'static str> {
-    if f.is_static || f.body.is_some() || f.ty.variadic || !f.ty.proto || !matches!(p.ty(f.ty.ret), Type::Ptr(VOID)) {
+    if f.body.is_some() {
+        return None;
+    }
+    declared_allocator(p, f)
+}
+
+/// `f` is declared as one of the C library's allocation functions: its name (reserved for
+/// the library's function in a hosted program, C11 7.1.3), external linkage and the
+/// library's type.  Whether the program defines it too is the caller's to ask.
+fn declared_allocator(p: &Program, f: &Func) -> Option<&'static str> {
+    if f.is_static || f.ty.variadic || !f.ty.proto || !matches!(p.ty(f.ty.ret), Type::Ptr(VOID)) {
         return None;
     }
     match (&*f.name, f.ty.params.as_slice()) {
@@ -41,6 +55,139 @@ impl CExec<'_> {
         let name = allocator(self.prog(), f)?;
         ctx.allocators.insert(name);
         self.env.trial_allocations.then_some(name)
+    }
+
+    /// The alignment of what a call of `malloc`, `calloc`, `realloc` or `aligned_alloc`
+    /// returned (`base`), where the call is one of the C library's function to the
+    /// compiler of the code that makes it (#261).
+    ///
+    /// The library's function returns a null pointer or one "suitably aligned so that it
+    /// may be assigned to a pointer to any type of object with a fundamental alignment
+    /// requirement" (C11 7.22.3p1; C23 7.24.3p1 adds "and size less than or equal to the
+    /// size requested"), and `aligned_alloc` one of the alignment asked for (C11
+    /// 7.22.3.1).  A compiler whose built-in the function is relies on it: GCC for ARM
+    /// stores a doubleword (`strd`, which faults at an address that is not a multiple of
+    /// 4) where the source clears a new block of 8 bytes with `memset`, and computes
+    /// `(uintptr_t)malloc(n) & 7` as 0; not under `-ffreestanding`, `-fno-builtin` or
+    /// `-fno-builtin-malloc`.  The source's access promises nothing there (a `memset`
+    /// through a pointer to `void`), so without this the store was a trap the source does
+    /// not make.
+    ///
+    /// When it holds, by the build and not by the name alone, as for the other functions
+    /// of the library a hosted compiler knows (`library_arguments`, `string_builtin_on`):
+    /// the function is declared as the library's (`declared_allocator`); the program is a
+    /// hosted one, where the name is the library's whoever defines the function (C11
+    /// 7.1.3); and the options of the unit of every frame's function leave the built-in on
+    /// (`Program::unit_output_off`: not `-ffreestanding`, `-fno-builtin`, nor
+    /// `-fno-builtin-NAME` for one of the four).  Where nothing says whether the program
+    /// is hosted or how a unit was built, this is the hosted reading of it and the path
+    /// says so (`Ctx::hosted_guessed`): the function is verified as a freestanding
+    /// program's too, and the result names both readings (`verify::hosted_reading`).
+    ///
+    /// What is taken is the least the two standards promise, as a condition on the
+    /// result: it is null, or a multiple of 8 where at least 8 bytes were asked for, of 4
+    /// where at least 4, of 2 where at least 2 (the fundamental alignments of the types
+    /// that fit, the greatest being that of `long long` and `double`, 8 under the AAPCS);
+    /// for `aligned_alloc`, a multiple of the alignment asked for, where that is a
+    /// constant power of two.  GCC itself takes 8 for every size, which C11's words allow
+    /// and C23's do not: a binary that relies on more than this is a difference.
+    ///
+    /// It is a promise of the library's, which the allocator's code is not verified to
+    /// keep (it cannot be, function by function: the next address is a state of the
+    /// program), and the allocator is code of the image like any other.  So it proves
+    /// nothing: it is not taken on the first reading of a function, which only notes the
+    /// calls it would hold for (`Ctx::aligned_allocators`); a difference is verified again
+    /// with it (`CEnv::allocation_alignment`), and a comparison that it settles is reported
+    /// open (`Ctx::alignment_assumed`, `verify::verify_attempt`), a difference that it does
+    /// not settle is a difference.  A function that needs none of it has the result it
+    /// had.
+    pub(super) fn allocation_alignment(&mut self, ctx: &mut Ctx, f: &Func, args: &[T], base: T) -> R<()> {
+        if self.rust_body()
+            || args.len() != f.ty.params.len()
+            || args.iter().any(|&a| ctx.tm.width(a) != 32)
+            || ctx.tm.width(base) != 32
+        {
+            return Ok(());
+        }
+        let Some(name) = declared_allocator(self.prog(), f) else {
+            return Ok(());
+        };
+        let (off, unknown) = self.builtins_off();
+        if off & crate::c::ast::alloc_builtin(name) != 0 || !self.env.hosted {
+            return Ok(());
+        }
+        ctx.aligned_allocators.insert((name, f.body.is_some()));
+        if !self.env.allocation_alignment {
+            return Ok(());
+        }
+        ctx.hosted_guessed |= unknown || !self.env.hosted_known;
+        ctx.alignment_assumed = true;
+        let zero = ctx.tm.konst(32, 0);
+        let failed = ctx.tm.eq(base, zero);
+        let aligned = |ctx: &mut Ctx, bits: u8, asked: Option<T>| {
+            let low = ctx.tm.extract(base, 0, bits);
+            let none = ctx.tm.konst(bits, 0);
+            let ok = ctx.tm.eq(low, none);
+            let ok = match asked {
+                Some(asked) => ctx.tm.or(asked, ok),
+                None => ok,
+            };
+            let ok = ctx.tm.or(failed, ok);
+            ctx.assume(ok)
+        };
+        if name == "aligned_alloc" {
+            return match ctx.tm.as_const(args[0]) {
+                Some(a) if a > 1 && a.is_power_of_two() => aligned(ctx, a.trailing_zeros() as u8, None),
+                _ => Ok(()),
+            };
+        }
+        // (The size asked for, in 64 bits: the product of `calloc`'s two does not wrap.)
+        let size = match name {
+            "calloc" => {
+                let a = ctx.tm.zext(args[0], 64);
+                let b = ctx.tm.zext(args[1], 64);
+                ctx.tm.mul(a, b)
+            }
+            "realloc" => ctx.tm.zext(args[1], 64),
+            _ => ctx.tm.zext(args[0], 64),
+        };
+        // (The greatest fundamental alignment, `_Alignof(max_align_t)`: that of the widest
+        // integer and floating types of the program's own table of types.)
+        let most = self.prog().align_of(LLONG).max(self.prog().align_of(DOUBLE));
+        for (bytes, bits) in [(8, 3), (4, 2), (2, 1)] {
+            if u64::from(most) < bytes {
+                continue;
+            }
+            let least = ctx.tm.konst(64, bytes);
+            let smaller = ctx.tm.ult(size, least);
+            if ctx.tm.is_true(smaller) {
+                continue;
+            }
+            aligned(ctx, bits, Some(smaller))?;
+            // (A block of a known size: the alignments below follow from this one.)
+            if ctx.tm.is_false(smaller) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// A call of one of those functions that is followed into the definition the program
+    /// has of it, under the same conditions: noted like a call compared as a call
+    /// (`allocation_alignment`), and given nothing.  The definition is what the call does;
+    /// what the caller's compiler took of the name it does not show.  A difference found so
+    /// is read again with the promise, in which the call is compared as a call first.
+    pub(super) fn allocation_followed(&mut self, ctx: &mut Ctx, f: &Func) {
+        if self.rust_body() {
+            return;
+        }
+        let Some(name) = declared_allocator(self.prog(), f) else {
+            return;
+        };
+        let (off, _) = self.builtins_off();
+        if off & crate::c::ast::alloc_builtin(name) == 0 && self.env.hosted {
+            ctx.aligned_allocators.insert((name, true));
+        }
     }
 
     /// A non-null result names an object of the requested size. No object

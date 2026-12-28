@@ -15742,10 +15742,70 @@ fn verify_attempt(
             why_mismatch = None;
         }
     }
+    // A difference found where the source called an allocation function of the C library in
+    // code whose compiler takes the call for one of its built-in (a hosted program, a unit
+    // whose options leave the built-in on): the compiler may have relied on the alignment
+    // the library promises of the result (#261, see `CExec::allocation_alignment`), which
+    // the first reading does not take.  Read again with it: a difference that is still
+    // there stands, and is the one shown (the first reading's may be of a block the library
+    // does not return).  A comparison that the promise settles is not a proof: the allocator
+    // is code of the image, which nothing proves to return such blocks, so the result is
+    // open, as for what the library promises of the new object (#217, the reading after
+    // this one, which that reading makes within it).  Where nothing says how the units were
+    // built, the result is marked, and `hosted_reading` verifies the function as a
+    // freestanding program's too.
+    //
+    // (A difference of an attempt that names a callee to follow is not its result.  An
+    // allocation function the program defines is followed first, like any other: only
+    // where that leaves a difference is the call read as the library's.)
+    let mut differs_aligned = false;
+    if retry.is_none()
+        && matches!(out.report.status, Status::Mismatch(_))
+        && !ctx.aligned_allocators.is_empty()
+        && !env.allocation_alignment
+        && !env.unlinked_as_library
+        && !env.unlinked_builtins
+    {
+        let mut aligned = env.clone();
+        aligned.allocation_alignment = true;
+        let again = verify_function(prog, image, &aligned, fid, opts);
+        let relied = again.report.assumes.iter().any(|a| a == ALIGNMENT_RELIED);
+        let guessed = again.report.assumes.iter().any(|a| a == HOSTED_GUESS);
+        match &again.report.status {
+            Status::Mismatch(_) => {
+                differs_aligned = true;
+                out.report = again.report;
+                out.cov = again.cov;
+                out.bytes = again.bytes;
+            }
+            // (Proved by a reading in which no call was given the promise: a result like
+            // any other.)
+            Status::Proved | Status::Bounded(_) if !relied => {
+                out.report = again.report;
+                out.cov = again.cov;
+                out.bytes = again.bytes;
+            }
+            status => {
+                out.report.status = match status {
+                    // (The reading after this one, made with this one's promise.)
+                    Status::Inconclusive(why) if why.starts_with(ALLOCATION_CONTRACTS) => status.clone(),
+                    _ => Status::Inconclusive(allocation_contracts(&[], Some(&ctx.aligned_allocators), status.label())),
+                };
+                out.cov.clear();
+                out.bytes.clear();
+                ct_hooks::ct_unsettled(&mut out.report);
+                if guessed && !out.report.assumes.iter().any(|a| a == HOSTED_GUESS) {
+                    out.report.assumes.push(HOSTED_GUESS.into());
+                }
+            }
+        }
+        why_mismatch = None;
+    }
     if let Status::Mismatch(why) = &out.report.status
         && (!ctx.unlinked_library.is_empty() || !ctx.allocators.is_empty())
         && !env.unlinked_as_library
         && !env.unlinked_builtins
+        && !differs_aligned
     {
         let mut as_library = env.clone();
         as_library.unlinked_as_library = true;
@@ -15762,11 +15822,12 @@ fn verify_attempt(
             out.report.status = again.report.status;
         } else if as_library.trial_allocations {
             let names: Vec<_> = ctx.allocators.iter().copied().collect();
-            out.report.status = Status::Inconclusive(format!(
-                "the comparison relies on unverified C library allocation contracts for {} ({} under those contracts)",
-                names.join(", "),
-                again.report.status.label()
-            ));
+            // (Within a reading made with the promise of an alignment: that too.)
+            let aligned = (again.report.assumes.iter().any(|a| a == ALIGNMENT_RELIED))
+                .then_some(&ctx.aligned_allocators)
+                .filter(|a| !a.is_empty());
+            out.report.status =
+                Status::Inconclusive(allocation_contracts(&names, aligned, again.report.status.label()));
             out.cov.clear();
             out.bytes.clear();
             ct_hooks::ct_unsettled(&mut out.report);
@@ -16166,6 +16227,15 @@ fn verify_attempt(
     }
     if ctx.ram_code && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report.assumes.push(RAM_CODE.into());
+    }
+    // (A reading with the alignment the library promises of a new block, in which a call was
+    // given it: marked for the attempt that asked for the reading, which reports no proof of
+    // it.  See `CExec::allocation_alignment`.)
+    if ctx.alignment_assumed
+        && matches!(out.report.status, Status::Proved | Status::Bounded(_))
+        && !out.report.assumes.iter().any(|a| a == ALIGNMENT_RELIED)
+    {
+        out.report.assumes.push(ALIGNMENT_RELIED.into());
     }
     if ctx.output_rewritten && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
         out.report.assumes.push(OUTPUT_AS_LIBRARY.into());
@@ -16627,6 +16697,48 @@ fn readings(
     uncertain
 }
 
+/// How the result of a comparison starts that needs what the C library promises of an
+/// allocation, which the allocator of the image is not proved to keep (#217, #261).
+const ALLOCATION_CONTRACTS: &str = "the comparison relies on unverified C library allocation contracts for ";
+
+/// In such a result: the promise is the alignment of what the functions named return.
+const ALIGNMENT_OF: &str = "the alignment of the result of ";
+
+/// What a reading made with that promise (`CEnv::allocation_alignment`) names where it gave
+/// a call the promise and found no difference.  It is read by the attempt that asked for
+/// the reading (`verify_attempt`), which reports the comparison open; no result shows it.
+const ALIGNMENT_RELIED: &str = "(read with the alignment the C library promises of a new block)";
+
+/// The result of a comparison that needs what the library promises of the allocation
+/// functions `names` (that a new object is apart from the others and as large as asked
+/// for) or of the alignment of what the functions `aligned` return (with whether the
+/// program defines each itself), and is `label` with it.
+fn allocation_contracts(names: &[&str], aligned: Option<&BTreeSet<(&'static str, bool)>>, label: &str) -> String {
+    let mut of = names.join(", ");
+    if let Some(aligned) = aligned {
+        let list = |own: bool| {
+            let v: Vec<&str> = aligned.iter().filter(|n| n.1 == own).map(|n| n.0).collect();
+            v.join(", ")
+        };
+        let (library, own) = (list(false), list(true));
+        if !of.is_empty() {
+            of.push_str(", and for ");
+        }
+        of.push_str(ALIGNMENT_OF);
+        of.push_str(&match (library.is_empty(), own.is_empty()) {
+            (_, true) => library,
+            (true, _) => format!("{own}, which the program defines"),
+            _ => format!("{library}, and of {own}, which the program defines"),
+        });
+    }
+    format!("{ALLOCATION_CONTRACTS}{of} ({label} under those contracts)")
+}
+
+/// Is `s` such a result for an alignment?
+fn alignment_unverified(s: &Status) -> bool {
+    matches!(s, Status::Inconclusive(why) if why.starts_with(ALLOCATION_CONTRACTS) && why.contains(ALIGNMENT_OF))
+}
+
 /// The two readings of a program of which nothing says whether it is hosted, as the results
 /// name them (see `hosted_reading`).
 const HOSTED_READ: &str = "the C library's functions are the compiler's built-ins (a hosted build)";
@@ -16699,15 +16811,17 @@ fn hosted_reading(env: &CEnv, image: &Image, opts: &Options, preset: &Preset, ou
 /// Takes `HOSTED_GUESS` out of what the result `o` names, and says whether the result is due
 /// its other reading (`hosted_reading`): it was read by whether the program is hosted, and
 /// is a proof or a difference.  (A result that is neither stays what it is: the other
-/// reading could not make it either.)
+/// reading could not make it either.)  Also a comparison left open on the alignment the
+/// library promises of a new block (`alignment_unverified`), which is a hosted program's
+/// only: the result then says what the function is in the other build too.
 fn hosted_guess_taken(o: &mut FuncOutcome) -> bool {
     let n = o.report.assumes.len();
     o.report.assumes.retain(|a| a != HOSTED_GUESS);
     o.report.assumes.len() != n
-        && matches!(
+        && (matches!(
             o.report.status,
             Status::Proved | Status::Bounded(_) | Status::Mismatch(_)
-        )
+        ) || alignment_unverified(&o.report.status))
 }
 
 /// The result `o` of a function read as a hosted program's, made the weaker of that and
@@ -16717,6 +16831,9 @@ fn weaker_hosted_reading(o: &mut FuncOutcome, a: Option<&FuncReport>) {
     let ok = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
     let (first, what) = (HOSTED_READ, FREESTANDING_READ);
     let status = match a.map(|a| &a.status) {
+        // (Open on an allocation's alignment where hosted, see `hosted_guess_taken`: it
+        // stays so.)
+        None if alignment_unverified(&o.report.status) => None,
         None if ok(&o.report.status) => Some(Status::Inconclusive(format!(
             "not_sure: proved where {first}, but not verified where {what}"
         ))),
@@ -16741,6 +16858,14 @@ fn weaker_hosted_reading(o: &mut FuncOutcome, a: Option<&FuncReport>) {
             ))),
             (Status::Mismatch(why), t) => Some(Status::Inconclusive(format!(
                 "not_sure: where {first}: MISMATCH: {why}; but where {what}: {}: {}",
+                t.label(),
+                t.detail()
+            ))),
+            (Status::Inconclusive(why), t) if ok(t) => Some(Status::Inconclusive(format!(
+                "not_sure: where {first}: {why}; but proved where {what}"
+            ))),
+            (Status::Inconclusive(why), t) => Some(Status::Inconclusive(format!(
+                "not_sure: where {first}: {why}; but where {what}: {}: {}",
                 t.label(),
                 t.detail()
             ))),
