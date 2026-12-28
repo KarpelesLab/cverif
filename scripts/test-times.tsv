@@ -2357,3 +2357,9 @@ work_limit_monotone	the_unrolled_fill_is_proved_at_every_budget	12.9
 ambiguous	a_function_nothing_reached_is_listed_beside_its_namesakes	0.0
 build_options	the_report_says_where_the_reading_is_from	0.3
 widths	a_call_without_the_arguments_of_the_definition	0.0
+escape_slot	a_difference_where_the_address_is_not_there	0.0
+escape_slot	an_unaligned_place_is_not_the_local	0.0
+escape_slot	compiled_family_is_proved	0.5
+escape_slot	compiled_mutants_are_differences	0.5
+escape_slot	the_record_is_published_before_the_call	0.0
+escape_slot	wrong_binaries_are_not_proved	0.1

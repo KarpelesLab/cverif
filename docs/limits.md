@@ -476,6 +476,19 @@ types, calling conventions, overflow assumptions and source constructs.
   writes through it (a syntactic analysis that errs towards "kept"); a
   compiler that proves more than that about a callee may release the local
   earlier than the model allows, which shows as a false `MISMATCH`.
+- The address of a local stored where a callee can read it places the local
+  where the binary's value shows one place for it, also in a cell that a later
+  store of the same path may have overwritten (see
+  [how it works](how-it-works.md#how-it-works), #257). It is `UNSUPPORTED`
+  ("the address of a local object escapes") where the value shows no one
+  place: several would do (one byte of the address in a large frame), the
+  place is not aligned for the local's type, or the two values differ and the
+  source's holds part of the address on the inputs on which it does not hold
+  all of it (a later store that may replace one byte of it, in a binary that
+  makes that store first). So is a local whose contents at the call
+  differ only on the inputs on which the later store did replace the address:
+  the source lets a callee reach a local on every input once its address was
+  stored, and nothing shows that the callee finds it there.
 - Peripheral registers: every access the source makes to a volatile object
   must be reproduced in order, and the binary may make no other access to a
   constant address in a peripheral range (`--mmio`). An extra read through a

@@ -67,7 +67,23 @@ by a later call.
 
 The source gives a local's address no
 value of its own; it is fixed where the binary shows where it keeps the local
-(passed to a callee, stored in memory compared at a call or the return). Where
+(passed to a callee, stored in memory compared at a call or the return). The
+value compared need not hold the address on every input: where the address is
+stored in a record and a later store of the same path may land on it
+(`p->ptr = &local; *slot = p;`, where by ISO C's effective-type rules `slot`
+may point at `p->ptr`; a byte stored through a `char *`), the callee finds the
+address on the inputs where the later store missed it and the later value on
+the others, on which every place would do. The local is placed where the
+binary's value has it on the former, if that is the only place in the frame
+for which the two values agree there, and the whole value is then compared on
+every input (#257): a binary that makes the later store after the call, or not
+at all, is a difference on an input of the second kind. The place is checked
+as any other (inside the frame, above the stack pointer at the call, aligned,
+apart from the other locals), and the local's contents are compared at the
+call on every input, since the source lets a callee reach a local once its
+address was stored where one can read it; a difference in them on the inputs
+of the second kind alone is `UNSUPPORTED`, not a difference, since nothing
+there tells the callee where the local is. Where
 the two sides part ways (one calls or returns where the other does not) on a
 path whose branches read such an address back, through a pointer that may point
 at the global the source stored it in, the local is placed where the binary's

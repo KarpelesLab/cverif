@@ -4138,6 +4138,9 @@ struct Escapes {
     map: BTreeMap<T, (T, i64, u32)>,
     /// The same for objects of dynamic size: C object base -> (address in the binary's frame, size).
     dynamic: BTreeMap<T, (T, T)>,
+    /// For a local placed from a value that holds its address on some inputs only (see
+    /// `only_place`): C object base -> the inputs on which that value does.
+    there: BTreeMap<T, T>,
     /// The binary's stack pointer at the event being matched: a local the callee can reach
     /// lies above it.
     sp: Option<T>,
@@ -4972,14 +4975,14 @@ fn match_value(
         result
     };
     if ctx.tm.width(c) != 32 {
-        bind_from_bits(ctx, job, esc, &ev.escaped, (c, b), what)?;
+        bind_from_bits(ctx, job, esc, &ev.escaped, (c, b), what, PLACE_CASES)?;
         return prove(ctx, esc);
     }
     if let Some(r) = literal_pointer(ctx, job, cx, (c, b), what) {
         return r;
     }
     let Some((base, off)) = ctx.private_split(c) else {
-        bind_from_bits(ctx, job, esc, &ev.escaped, (c, b), what)?;
+        bind_from_bits(ctx, job, esc, &ev.escaped, (c, b), what, PLACE_CASES)?;
         return prove(ctx, esc);
     };
     let Some(obj) = ev.escaped.iter().find(|e| e.base == base) else {
@@ -5120,6 +5123,11 @@ fn slot_candidates(ctx: &mut Ctx, job: &Job, b: T) -> Vec<i64> {
 /// (see `bind_slot`, which checks that the place can hold the local).  When no place is found,
 /// or several would do (the value does not tell them apart, as a single byte of the address in
 /// a large frame does not), nothing is fixed, and the comparison that follows reports the escape.
+/// The value need not hold the address on every input (a cell the source stored the address
+/// in, which a later store of the path may have overwritten): the place is the only one on
+/// the inputs on which it does (`only_place`, which looks at `cases` cases of the choices
+/// in the value at most, none when 0), and the comparison that follows is of the whole
+/// value, on every input.
 ///
 /// Sound for whichever place is chosen: the standard leaves the address of a local open, so
 /// the binary may choose any place that can hold it, and from then on the source's object and
@@ -5133,6 +5141,7 @@ fn bind_from_bits(
     escaped: &[crate::sym::Escaped],
     (c, b): (T, T),
     what: &str,
+    cases: u32,
 ) -> R<()> {
     for base in ctx.address_bases(c) {
         let Some(obj) = escaped.iter().find(|e| e.base == base) else {
@@ -5166,9 +5175,9 @@ fn bind_from_bits(
         let zero = ctx.tm.konst(32, 0);
         let al = ctx.tm.eq(low, zero);
         let agree = ctx.tm.eq(c, b);
-        let mut want = ctx.tm.and(above, below);
-        want = ctx.tm.and(want, al);
-        want = ctx.tm.and(want, agree);
+        let mut frame = ctx.tm.and(above, below);
+        frame = ctx.tm.and(frame, al);
+        let want = ctx.tm.and(frame, agree);
         let mut cands = slot_candidates(ctx, job, b);
         // Failing those, a place for which the solver finds the two values equal on some input.
         let not_want = ctx.tm.not(want);
@@ -5186,22 +5195,23 @@ fn bind_from_bits(
                 continue;
             }
             let bb = ctx.tm.add_const(sp0, d as u64);
-            let same = ctx.tm.eq(base, bb);
-            ctx.pc.push(same);
-            let fits = ctx.check(agree).is_ok();
-            ctx.pc.pop();
-            if !fits {
-                continue;
-            }
-            // The only place: no other one in the frame makes the values agree on any input.
-            let other = ctx.tm.ne(base, bb);
-            let elsewhere = ctx.tm.and(want, other);
-            let never = ctx.tm.not(elsewhere);
-            if ctx.check(never).is_err() {
-                break;
-            }
+            // The only place: the values agree there, and no other one in the frame makes
+            // them agree on any input (of those on which the value holds the address at
+            // all: see `only_place`).
+            let mut cases = cases;
+            let there = match only_place(ctx, (base, bb), frame, (c, b), &mut cases) {
+                Ok(there) => there,
+                // (Several places would do.)
+                Err(true) => break,
+                Err(false) => continue,
+            };
             return match bind_slot(ctx, job, esc, escaped, obj, (bb, d), what) {
-                Ok(_) => Ok(()),
+                Ok(_) => {
+                    if !ctx.tm.is_true(there) {
+                        esc.there.insert(base, there);
+                    }
+                    Ok(())
+                }
                 Err(Stop::Mismatch(m, _)) => Err(Stop::Unsupported(format!(
                     "{m} (a place found from a value computed from the address of the local)"
                 ))),
@@ -5210,6 +5220,105 @@ fn bind_from_bits(
         }
     }
     Ok(())
+}
+
+/// Most cases `only_place` asks about for one value compared at a call.
+const PLACE_CASES: u32 = 8;
+
+/// Whether `bb` is the only place in the frame (`frame`: inside it and aligned, said of
+/// `base`) for which the source's value `c`, computed from the address `base` of a local, is
+/// the binary's `b`.  Ok(case) when, on the inputs of `case`, the two agree with the local
+/// at `bb` and no other place makes them agree on any input: `case` is a condition some
+/// input of the path meets and that says nothing of where a local without a place is, the
+/// true one where that holds of the inputs as a whole.  Err(whether the two agree at `bb` on
+/// every input) otherwise.
+///
+/// A value need not hold the address on every input.  A cell the source stored the address
+/// in, which a later store of the path may have overwritten (`p->ptr = &local; *slot = p;`,
+/// where `slot` may point at `p->ptr`), holds a choice between the later value and the
+/// address, and on the inputs that choose the former every place agrees.  Those inputs say
+/// nothing of the place, which takes nothing from what the others say.  So a choice of `c`
+/// is made one way and then the other, in both values, and the question asked again of the
+/// inputs that go that way, where the value is still computed from the address.  On each
+/// input of the case `bb` is the only place the local can have, which is what
+/// `bind_from_bits` requires of the inputs as a whole; on the others the place is the
+/// same one, a local having one place on a path (`match_value`), and the local is compared
+/// there too (`Escapes::there` says how a difference on those alone is reported).
+///
+/// Where the two do not agree at `bb` on every input, the binary is wrong wherever it keeps
+/// the local, if the value is computed from the address in that case only: on its inputs no
+/// other place will do, and on the others no place makes a difference.  The local is placed
+/// then too, and the comparison that follows names an input on which the two differ.  A
+/// value computed from the address on both ways of a choice is not taken so: another place
+/// might do for the inputs of the other way.
+fn only_place(ctx: &mut Ctx, (base, bb): (T, T), frame: T, (c, b): (T, T), cases: &mut u32) -> Result<T, bool> {
+    use crate::term::Node;
+    let agree = ctx.tm.eq(c, b);
+    let same = ctx.tm.eq(base, bb);
+    ctx.pc.push(same);
+    let fits = ctx.check(agree).is_ok();
+    ctx.pc.pop();
+    if fits {
+        let other = ctx.tm.ne(base, bb);
+        let mut elsewhere = ctx.tm.and(frame, agree);
+        elsewhere = ctx.tm.and(elsewhere, other);
+        let never = ctx.tm.not(elsewhere);
+        if ctx.check(never).is_ok() {
+            return Ok(ctx.tm.tru());
+        }
+    }
+    // The choice nearest the top of `c`, on a condition that does not depend on where a
+    // local without a place is (assuming one that does would say something of the place).
+    let mut choice = None;
+    let (mut seen, mut queue) = (HashSet::new(), std::collections::VecDeque::from([c]));
+    while let Some(x) = queue.pop_front() {
+        if !seen.insert(x) || seen.len() > 256 {
+            continue;
+        }
+        let n = ctx.tm.node(x);
+        if let Node::Ite(k, then, _) = *n
+            && !ctx.mentions_unbound_private(k)
+        {
+            choice = Some((k, then));
+            break;
+        }
+        if !matches!(n, Node::Load(..)) {
+            queue.extend(crate::bv::Prover::children_of(n));
+        }
+    }
+    let Some((k, then)) = choice else { return Err(fits) };
+    // (First the way that keeps the address where the choice is made.)
+    let first = ctx.address_bases(then).contains(&base);
+    for way in [first, !first] {
+        let cw = ctx.tm.resolve(c, k, way, &mut HashMap::new());
+        let bw = ctx.tm.resolve(b, k, way, &mut HashMap::new());
+        if cw == c || !ctx.address_bases(cw).contains(&base) {
+            continue;
+        }
+        if !fits {
+            let rest = ctx.tm.resolve(c, k, !way, &mut HashMap::new());
+            if ctx.address_bases(rest).contains(&base) {
+                continue;
+            }
+        }
+        if *cases == 0 {
+            break;
+        }
+        *cases -= 1;
+        let lit = if way { k } else { ctx.tm.not(k) };
+        ctx.pc.push(lit);
+        // (A case no input takes says nothing of any place: every question holds there.)
+        let none = ctx.tm.fals();
+        let found = match ctx.check(none) {
+            Err(Some(_)) => only_place(ctx, (base, bb), frame, (cw, bw), cases).ok(),
+            _ => None,
+        };
+        ctx.pc.pop();
+        if let Some(rest) = found {
+            return Ok(ctx.tm.and(lit, rest));
+        }
+    }
+    Err(fits)
 }
 
 /// The two sides part ways here: the binary calls, returns or stops where the source's next
@@ -5676,7 +5785,9 @@ fn bind_parting_stored(
         }
         let what = format!("where the two sides part: value stored at {}", ctx.tm.show(addr));
         let n = ctx.pc.len();
-        let ok = bind_from_bits(ctx, job, esc, &escaped, (cv, bv), &what).is_ok();
+        // (Only from a value that shows the place on every input: the witness asked for
+        // afterwards has the local there on its own input.)
+        let ok = bind_from_bits(ctx, job, esc, &escaped, (cv, bv), &what, 0).is_ok();
         // (What `bind_slot` added: the equalities that place the locals.)
         fixed.extend(ctx.pc.drain(n..));
         if !ok {
@@ -6185,6 +6296,29 @@ fn match_memory(
                     job.found.set(Some((fid, why.clone())));
                     ctx.abandon = true;
                 }
+            }
+            // A local placed from a value that holds its address on some inputs only
+            // (`Escapes::there`): the source lets the callee reach it on every input
+            // (`CExec::note_escape`), so its contents are compared on every one, but only
+            // on those is the callee known to find the address and read them.  A
+            // difference on the others alone is not shown to be one.
+            if let (Err(Stop::Mismatch(_, model)), Some(&there)) = (&checked, esc.there.get(&obj.base))
+                && !model
+                    .as_ref()
+                    .is_some_and(|env| ctx.tm.eval(there, env, &mut Default::default()) != 0)
+            {
+                let at = ctx.pc.len();
+                ctx.pc.push(there);
+                let again = match_value(ctx, job, cx, esc, ev, (v, bv), &what);
+                ctx.pc.remove(at);
+                // (What a comparison made of those inputs alone ends with is no end of the
+                // path: not one the source leaves undefined, nor one that halts.)
+                return match again {
+                    Ok(()) | Err(Stop::Undefined | Stop::Halt) => Err(Stop::Unsupported(format!(
+                        "{what}: differs only where the value that showed the place of the local need not hold its address (a later store may have replaced it), and nothing shows that the callee reaches the local there"
+                    ))),
+                    e => e,
+                };
             }
             checked?;
         }
