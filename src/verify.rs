@@ -12963,7 +12963,7 @@ fn predicated_loop(image: &Image, s: &crate::image::Symbol) -> bool {
 
 fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let run = |opts: &Options| {
-        guarded(prog, env, fid, opts, || {
+        guarded(prog, image, env, fid, opts, || {
             // (For the tests of `guarded`.)
             if std::env::var("CVERIF_TEST_PANIC").is_ok_and(|n| n == *prog.funcs[fid as usize].name) {
                 panic!("requested by CVERIF_TEST_PANIC");
@@ -13347,7 +13347,21 @@ pub(crate) fn internal_error(what: &str) -> String {
 ///
 /// `opts`: of a function marked constant time whose verification ended so, the timing was
 /// not checked, and its result says that (as `not_started` does), instead of nothing.
-fn guarded(prog: &Program, env: &CEnv, fid: u32, opts: &Options, run: impl Fn() -> FuncOutcome) -> FuncOutcome {
+///
+/// `image`: the result of a verification that ended so (a defect, the cap on terms, memory
+/// that ran out) claims nothing, no path and no byte, and still says what it is the result
+/// of: the function's address and the size its symbol has, as the result of an attempt that
+/// came to its end does and as `not_started` does.  So whoever reads the report knows which
+/// bytes nothing was established about (issue #254: the size was 0, and the bytes of the
+/// function could not be told from the report).
+fn guarded(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+    run: impl Fn() -> FuncOutcome,
+) -> FuncOutcome {
     let start = Instant::now();
     // (For an attempt that is made again from the start: whether the clock had struck, and
     // where the function's clock was.  What else an attempt given up leaves on this thread,
@@ -13394,14 +13408,17 @@ fn guarded(prog: &Program, env: &CEnv, fid: u32, opts: &Options, run: impl Fn() 
             // address, as `not_started` and the copy's own results say, not the function's.)
             let own = env.func_addr[fid as usize];
             let addr = opts.at.or(own).unwrap_or(0);
+            // (The symbol an attempt reports the function by, see `verify_attempt`: none
+            // where no code was located for the function, and then there is no extent.)
+            let sym = opts.at.or(own).and_then(|a| image.func_at(a));
             FuncOutcome {
                 report: FuncReport {
                     name: match opts.at {
                         Some(a) if own != Some(a) => copy_name(&f.name, a),
                         _ => f.name.to_string(),
                     },
-                    addr,
-                    size: 0,
+                    addr: sym.map_or(addr, |s| s.addr),
+                    size: sym.map_or(0, |s| s.size),
                     // A stop at the cap on terms is a limit reached, like the work limit:
                     // nothing was proved or refuted past it.
                     status: match failure {
@@ -22810,7 +22827,7 @@ fn private_conventions(
         callers.sort_unstable();
         let again = run_jobs(&callers, opts.jobs, |c| {
             crate::timing::clocked(|| {
-                guarded(prog, env, c, opts, || {
+                guarded(prog, image, env, c, opts, || {
                     verify_following(prog, image, env, c, opts, &follow)
                 })
             })

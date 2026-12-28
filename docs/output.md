@@ -251,7 +251,16 @@ function in a state, take the function's own `"address"` and `"size"` from
 `"functions"` and add up what the ranges in that state have between
 `address` and `address + size` (`"start"` is the first byte of a range,
 `"end"` the one after its last); `scripts/scoreboard.py` does so for the
-unproved bytes. The report gives no address for what it did not verify
+unproved bytes. Every entry of `"functions"` has the two, whatever its
+result: `"size"` is the size the function's symbol has in the image, also
+for a function whose verification did not come to an end (`INCONCLUSIVE`
+with `internal error`, `BOUNDED` with `memory limit` or `out of memory`, a
+function that was not started), which has no path (`"paths": 0`) and
+proves none of its bytes (they are unproved in the ranges, unless the
+proof of another function covers them: a caller verified with the call
+followed), and for each further copy of a function, by the copy's own
+address. It is 0 only where the image has no function symbol at that
+address. The report gives no address for what it did not verify
 (`"unreached_binary_functions"`, `"library_trusted"`): bytes that no entry
 of `"functions"` holds can be told apart by the symbol table of the image
 only. The exception is an unreached function whose name the image has at
