@@ -476,7 +476,15 @@ a label at the call site. An expression capture can include explicit type
 arguments such as `read::<u32, u8>(x)`. Lint attributes on statements,
 expressions and match arms leave evaluation unchanged. A `meta` capture
 can carry an attribute path, delimited arguments or a literal name-value
-pair. Generated items use the same `cfg`
+pair. A `vis` capture takes `pub`, a restriction such as `pub(crate)`,
+`pub(super)`, `pub(self)` or `pub(in path)`, or nothing. Another
+parenthesis after `pub` stays with what follows, such as the fields of
+`pub (u32)`. At the end of the input it matches nothing, not even the
+empty visibility. A forwarded visibility stays opaque, also when it is
+empty: only a `vis` or `tt` capture of another macro takes it, and a
+literal `pub` does not match it. One that reaches the definition of
+another macro, or a capture that needs its syntax read such as `ty`,
+prevents reading the crate. Generated items use the same `cfg`
 selection as ordinary source items. Local variables and labels introduced
 in an expansion have their own scope. Captured
 tokens keep the caller's scope, including when forwarded to another

@@ -65,25 +65,45 @@ fn status<'a>(report: &'a Report, name: &str) -> &'a Status {
 /// Verify the object of a corpus crate against the crate, then against the
 /// text with `old` replaced by `new`: the same crate saying something else.
 fn proved_and_changed(test: &str, file: &str, function: &str, old: &str, new: &str) {
+    proved_and_each_changed(test, file, &[function], &[(function, old, new)]);
+}
+
+/// Every function named is proved against the object of the corpus crate.
+/// Each change of the text is the same crate saying something else in one
+/// place: the function it names no longer agrees with that object.
+fn proved_and_each_changed(test: &str, file: &str, proved: &[&str], changes: &[(&str, &str, &str)]) {
     if !target_ready() {
         return;
     }
     let src = corpus(file);
     let dir = scratch(test);
     let text = std::fs::read_to_string(&src).unwrap();
-    assert_eq!(text.matches(old).count(), 1, "{old}");
-    let changed = cverif::rust::parse_text(file, &text.replace(old, new)).unwrap();
+    let changed: Vec<_> = changes
+        .iter()
+        .map(|(_, old, new)| {
+            assert_eq!(text.matches(old).count(), 1, "{old}");
+            cverif::rust::parse_text(file, &text.replace(old, new)).unwrap_or_else(|e| panic!("{new}: {e}"))
+        })
+        .collect();
     let program = cverif::c::parse_files(std::slice::from_ref(&src), &Default::default()).unwrap();
     for level in ["2", "s"] {
         let image = compile(&src, &dir, level, &[]);
         let report = verify(&program, &image, &Default::default());
-        assert_eq!(status(&report, function), &Status::Proved, "opt-level={level}");
-        let report = verify(&changed, &image, &Default::default());
-        assert!(
-            matches!(status(&report, function), Status::Mismatch(_)),
-            "opt-level={level}: {:?}",
-            status(&report, function)
-        );
+        for function in proved {
+            assert_eq!(
+                status(&report, function),
+                &Status::Proved,
+                "{function} at opt-level={level}"
+            );
+        }
+        for (program, (function, _, new)) in changed.iter().zip(changes) {
+            let report = verify(program, &image, &Default::default());
+            assert!(
+                matches!(status(&report, function), Status::Mismatch(_)),
+                "{new} at opt-level={level}: {:?}",
+                status(&report, function)
+            );
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -281,4 +301,67 @@ fn a_dependency_named_alloc_is_not_the_standard_library() {
     let status = cargo_status("alloc-name", &[firmware], plain, &[(&main, source)]).unwrap();
     assert!(matches!(status, Status::Unsupported(_)), "{status:?}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_vis_fragment_is_the_visibility_rustc_takes() {
+    proved_and_each_changed(
+        "vis",
+        "vis.rs",
+        &[
+            "public", "scoped", "private", "upward", "within", "total", "arms", "shapes",
+        ],
+        &[
+            // What the macro makes is what is compared.
+            ("public", "wrapping_add(11)", "wrapping_add(12)"),
+            ("private", "x ^ 0x55", "x ^ 0x54"),
+            ("total", "0 $(+ self.$field as u32)*", "1 $(+ self.$field as u32)*"),
+            // A forwarded visibility goes to the `vis` arm, also when empty,
+            // and a written `pub` to the arm that spells it.
+            (
+                "arms",
+                "($v:vis $n:ident) => { 2u32 };\n    ($($t:tt)*)",
+                "($v:vis $n:ident) => { 3u32 };\n    ($($t:tt)*)",
+            ),
+            ("arms", "(pub $n:ident) => { 1u32 };", "(pub $n:ident) => { 3u32 };"),
+            ("arms", "forward!(pub a)", "pick!(pub a)"),
+            ("arms", "forward!(a)", "pick!(pub a)"),
+            // Only a token tree takes it where an identifier is asked for.
+            ("arms", "($t:tt $m:ident) => { 2u32 };", "($t:tt $m:ident) => { 3u32 };"),
+            ("arms", "through!(a)", "kind!(pub a)"),
+            // No visibility is matched at the end of the input.
+            ("arms", "tail!(a) << 24", "tail!(a pub) << 24"),
+            ("arms", "tail!(a pub) << 28", "tail!(a) << 28"),
+            // `pub (u16)` is `pub` and a parenthesis, `pub(crate)` is whole.
+            ("shapes", "shape!(pub (u16))", "shape!(pub(crate) u16)"),
+            ("shapes", "shape!(pub(crate) u8)", "shape!(pub (crate::Pair))"),
+            ("shapes", "shape!((u64))", "shape!(u64)"),
+            ("shapes", "shape!(pub(self) u8)", "shape!(pub (self::Pair))"),
+            ("shapes", "shape!(pub (self::Pair))", "shape!(pub(self) Pair)"),
+            (
+                "shapes",
+                "shape!(pub(in crate::inner) u8)",
+                "shape!(pub (crate::inner))",
+            ),
+            ("shapes", "shape!(pub (super::Pair, u8))", "shape!(pub(super) u8)"),
+        ],
+    );
+    let text = std::fs::read_to_string(corpus("vis.rs")).unwrap();
+    let read = |extra: &str| cverif::rust::parse_text("vis.rs", &format!("{text}\n{extra}"));
+    assert!(read("define!(pub(crate) fn more(x) { x });").is_ok());
+    for extra in [
+        // A visibility that reaches a macro definition stays opaque in it.
+        "macro_rules! make { ($v:vis fn) => { macro_rules! made { () => { $v fn late() {} }; } }; } make!(pub fn);",
+        "macro_rules! make { ($v:vis fn) => { macro_rules! made { () => { $v fn late() {} }; } }; } make!(fn);",
+        "macro_rules! make { ($v:vis fn) => { $v macro_rules! made { () => {}; } }; } make!(fn);",
+        // A fragment that needs its syntax read does not take one.
+        "macro_rules! ty { ($t:ty) => { type Late = $t; }; } macro_rules! pass { ($v:vis fn) => { ty!($v); }; } pass!(fn);",
+        "macro_rules! ty { ($t:ty) => { type Late = $t; }; } macro_rules! pass { ($v:vis fn) => { ty!($v); }; } pass!(pub fn);",
+        // Nor is a forwarded path the keyword of a restriction.
+        "macro_rules! at { ($p:path) => { define!(pub($p) fn late(x) { x }); }; } at!(crate);",
+        // An invocation cannot have a visibility of its own.
+        "macro_rules! call { ($v:vis fn) => { $v define!(fn late(x) { x }); }; } call!(fn);",
+    ] {
+        assert!(read(extra).is_err(), "{extra}");
+    }
 }

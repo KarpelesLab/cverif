@@ -23,7 +23,7 @@ pub(super) fn is_standard(path: &str) -> bool {
     builtin::standard(path.rsplit("::").next().unwrap())
 }
 
-use super::{Options, Result, Token, Tokens, cfg, cfg::cursor, modules};
+use super::{Options, Result, Token, Tokens, cfg, cfg::cursor, lex::EMPTY_VIS, modules};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -169,6 +169,8 @@ pub(super) fn expand<'s>(
     };
     let mut out = Vec::with_capacity(tokens.len());
     expander.items(cursor(&tokens), &mut out, module, 0)?;
+    // Matching is over. An empty visibility is no token of the program.
+    out.retain(|t| t.text != EMPTY_VIS);
     Ok(Expansion {
         calls: expander.calls,
         exports: expander.exports,
@@ -244,10 +246,16 @@ impl<'s> Expander<'_, 's> {
                 out.extend_from_slice(start);
                 break;
             }
+            // An item made by a macro can begin with an empty visibility.
+            // It stays among the attributes copied below until the end.
+            let visibility = src.eat(EMPTY_VIS);
             if src.peek() == "macro_rules" && src.t.get(1).is_some_and(|t| t.text == "!") {
                 src.next()?;
                 src.next()?;
                 let name = src.ident()?;
+                if visibility {
+                    return Err(format!("unsupported visibility on macro '{name}'"));
+                }
                 if name == "cfg" {
                     return Err("a macro definition shadows cfg!".into());
                 }
@@ -270,6 +278,11 @@ impl<'s> Expander<'_, 's> {
                     // An unresolved cfg or custom attribute may change what
                     // name it defines, or expand into other items.
                     return Err(format!("unresolved attribute on macro '{name}'"));
+                }
+                // A visibility a macro captured stays one opaque fragment in
+                // the macro it helps to define. A body is read as plain text.
+                if group.t.iter().any(rules::is_visibility) {
+                    return Err(format!("opaque Rust macro fragment in macro '{name}'"));
                 }
                 if exported && self.sources.paths.local.contains_key(name) {
                     self.calls.exported.insert(name.to_owned());

@@ -260,7 +260,8 @@ fn items<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>, de
         }
         let tokens = c.t;
         let mut head = c;
-        if head.eat("pub") && head.peek() == "(" {
+        // (The empty visibility of a macro's item: see `lex::EMPTY_VIS`.)
+        if !head.eat(lex::EMPTY_VIS) && head.eat("pub") && head.peek() == "(" {
             head.group("(")?;
         }
         let module = matches!(head.peek(), "mod" | "impl" | "trait");

@@ -3,7 +3,7 @@
 //! change the meaning of a valid invocation.
 
 use super::{Result, Token, Tokens, opening};
-use crate::rust::lex::{Fragment, FragmentKind};
+use crate::rust::lex::{EMPTY_VIS, Fragment, FragmentKind};
 use std::collections::HashMap;
 
 type Bindings<'s> = HashMap<&'s str, Value<'s>>;
@@ -214,7 +214,14 @@ fn matches<'s>(
             if vars.insert(name, Value::One(value)).is_some() {
                 return Err("duplicate macro capture".into());
             }
-        } else if input.t.first().is_some_and(|t| t.fragment.is_some()) {
+        } else if token == EMPTY_VIS {
+            // A matcher that a macro wrote with a visibility of its own.
+            return Err("opaque Rust macro fragment".into());
+        } else if input
+            .t
+            .first()
+            .is_some_and(|t| t.fragment.is_some() || t.text == EMPTY_VIS)
+        {
             return Ok(false);
         } else if opening(token) {
             if input.peek() != token {
@@ -235,7 +242,9 @@ fn matches<'s>(
 }
 
 fn tree(input: &mut Tokens<'_, '_>) -> Result<()> {
-    if let Some(fragment) = input.t.first().and_then(|t| t.fragment) {
+    if input.peek() == EMPTY_VIS {
+        input.next()?;
+    } else if let Some(fragment) = input.t.first().and_then(|t| t.fragment) {
         input.t = input
             .t
             .get(fragment.len as usize..)
@@ -317,12 +326,78 @@ fn pattern(kind: &str, input: &mut Tokens<'_, '_>, unique: bool) -> Result<()> {
     Ok(())
 }
 
+/// A token that begins a forwarded visibility. The empty one is known by
+/// its spelling, which nothing else has.
+pub(super) fn is_visibility(token: &Token<'_>) -> bool {
+    token.text == EMPTY_VIS || token.fragment.is_some_and(|f| f.kind == FragmentKind::Vis)
+}
+
+/// A visibility is `pub`, `pub(crate)`, `pub(self)`, `pub(super)`,
+/// `pub(in path)` or nothing at all. Any other parenthesis after `pub`
+/// belongs to what follows, such as the field list of a tuple struct.
+/// The fragment is opaque where it is transcribed, also when it is empty:
+/// a literal `pub` or an `ident` of another macro does not match it.
+fn visibility<'s>(input: &mut Tokens<'_, 's>) -> Result<Vec<Token<'s>>> {
+    let before = input.t;
+    let marker = Fragment {
+        len: 1,
+        kind: FragmentKind::Vis,
+    };
+    if is_visibility(&before[0]) {
+        tree(input)?;
+        return Ok(before[..before.len() - input.t.len()].to_vec());
+    }
+    if before[0].fragment.is_none() && input.eat("pub") {
+        // A parenthesis that another fragment brought is that fragment.
+        if input.peek() == "(" && input.t[0].fragment.is_none() {
+            let mut rest = *input;
+            let inner = rest.group("(")?;
+            let restricted = match inner.peek() {
+                "crate" | "self" | "super" => inner.t.len() == 1,
+                "in" => true,
+                _ => false,
+            };
+            if restricted {
+                // A forwarded path is not the keyword it may spell.
+                if inner.t.iter().any(|t| t.fragment.is_some()) {
+                    return Err("opaque Rust macro fragment".into());
+                }
+                *input = rest;
+            }
+        }
+        let mut captured = before[..before.len() - input.t.len()].to_vec();
+        captured[0].fragment = Some(Fragment {
+            len: captured.len().try_into().map_err(|_| "Rust macro fragment limit")?,
+            ..marker
+        });
+        return Ok(captured);
+    }
+    Ok(vec![Token {
+        fragment: Some(marker),
+        local: None,
+        text: EMPTY_VIS,
+        line: before[0].line,
+    }])
+}
+
 fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Option<Vec<Token<'s>>>> {
     let before = input.t;
+    // Even a visibility, which can be empty, needs a token to stand before.
     if before.is_empty() {
         return Ok(None);
     }
     let first = input.peek();
+    if kind == "vis" {
+        return visibility(input).map(Some);
+    }
+    if is_visibility(&before[0]) && kind != "tt" {
+        // Only a visibility or a token tree takes a visibility. These
+        // other fragments are told by their first token, which this is not.
+        if matches!(kind, "ident" | "literal" | "lifetime" | "block") {
+            return Ok(None);
+        }
+        return Err("opaque Rust macro fragment".into());
+    }
     if let Some(fragment) = before[0].fragment
         && !matches!(kind, "expr" | "expr_2021" | "tt" | "pat" | "pat_param")
     {

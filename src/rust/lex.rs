@@ -7,8 +7,14 @@
 pub(super) enum FragmentKind {
     Meta,
     Pattern,
+    Vis,
     Other,
 }
+
+/// What an empty visibility leaves where it is transcribed. A matcher sees
+/// it as the one fragment it is, and no item is ever read with it: the
+/// lexer cannot build this spelling.
+pub(super) const EMPTY_VIS: &str = "<vis>";
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Fragment {
