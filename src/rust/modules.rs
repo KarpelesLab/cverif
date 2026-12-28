@@ -103,6 +103,9 @@ pub(super) struct Names {
     // index across body and block scopes, which have separate imports.
     aliases_by_module: Arc<HashMap<String, Vec<String>>>,
     globs: globs::Globs,
+    // Modules that re-export the root of the standard core library with a
+    // glob, each with the names it declares itself (see `core_reexports`).
+    core_globs: Arc<HashMap<String, HashSet<String>>>,
     macro_bindings: globs::MacroMembers,
     dependencies: HashMap<String, Option<Arc<Library>>>,
     local_names: HashSet<String>,
@@ -303,6 +306,9 @@ impl Names {
         body: Option<Cursor<'_>>,
     ) -> Result<()> {
         self.globs.note(module, visible, head, body);
+        if head.peek() != "mod" && !self.globs.populated.contains(module) {
+            self.globs.populated.insert(module.into());
+        }
         self.note_prelude_shadows(module, head, body);
         // no_std crates can import core as std. Any other local binding
         // of std might supply a type named str instead of a module.
@@ -754,6 +760,10 @@ impl Names {
                     });
                     break;
                 }
+                if let Some(rest) = self.core_reexport(&prefix) {
+                    next = Some(format!("core::{rest}{}", &full[prefix.len()..]));
+                    break;
+                }
             }
             match next {
                 Some(name) => full = name,
@@ -768,6 +778,19 @@ impl Names {
                 }
             }
         }
+    }
+
+    /// The name a path reaches through a module that re-exports the root of
+    /// core, when the module has no item, import or macro of that name: by
+    /// elimination the glob supplies it. The path is that of the core item.
+    fn core_reexport<'a>(&self, prefix: &'a str) -> Option<&'a str> {
+        if self.core_globs.is_empty() {
+            return None;
+        }
+        let (module, name) = prefix.rsplit_once("::")?;
+        let declared = self.core_globs.get(module)?;
+        (!declared.contains(name.strip_prefix("r#").unwrap_or(name)) && self.macro_binding(prefix).is_none())
+            .then_some(name)
     }
 
     /// Parse a use tree including nested groups, self and renaming.
@@ -817,6 +840,10 @@ impl Names {
             }
         };
         let local = if c.eat("as") { c.ident()? } else { leaf };
+        // A bare first segment is looked up in the scope of this module.
+        if !matches!(path.split("::").next(), Some("crate" | "self" | "super")) {
+            self.globs.populated.insert(module.into());
+        }
         if local == "_" {
             if *visible == Visibility::Public {
                 self.globs.opaque.insert(module.into());

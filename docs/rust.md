@@ -416,6 +416,20 @@ imports and globs from unavailable modules or enums with unresolved
 variant lists prevent reading the crate. Cross-crate globs require a
 resolved Cargo dependency as described above.
 
+A module can re-export the root of the standard core library with
+`pub use core::*;`, as in `pub mod _core { pub use core::*; }`. cverif
+keeps no list of what core holds. A path through such a module, such as
+`crate::_core::cmp::max` or `super::mem::swap` from a nested module, names
+the item of core when the module declares nothing of that name, and is
+then read as `core::cmp::max` is. A nested module or an import through
+`crate`, `self` or `super` of the same name comes first. Beside the glob
+the module can hold only nested modules and such imports. Any other item
+or import would be read in a scope where the glob can hide a prelude
+name, and prevents reading the crate. So do a second glob in the module,
+a glob import of the module itself (also from a dependent crate), a
+binding of the name `core` anywhere in the crate, and the same glob at
+the crate root. Globs of `std` and of the modules of core stay unread.
+
 The front end expands lexical `macro_rules!` definitions in modules,
 including definitions inherited by child files. `#[macro_use] mod helpers;`
 makes macros from a local module visible to subsequent items in its parent.

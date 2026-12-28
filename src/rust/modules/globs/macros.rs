@@ -52,7 +52,7 @@ impl Globs {
 }
 
 impl Names {
-    fn macro_binding(&self, key: &str) -> Option<&MacroBinding> {
+    pub(in crate::rust::modules) fn macro_binding(&self, key: &str) -> Option<&MacroBinding> {
         let (module, name) = split(key);
         self.macro_bindings.get(module)?.get(name)
     }

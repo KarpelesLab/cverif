@@ -59,6 +59,10 @@ pub(super) struct Globs {
     traits: HashSet<String>,
     enums: HashSet<String>,
     pub(super) opaque: HashSet<String>,
+    // Modules with an item whose own text is read in the module's scope:
+    // anything but a nested module or an import through crate, self or
+    // super. A glob of unknown extent could change what such text means.
+    pub(super) populated: HashSet<String>,
 }
 
 impl Globs {
@@ -252,22 +256,57 @@ impl Names {
         }
     }
 
+    /// `use core::*` brings in whatever the root of core holds, which is not
+    /// listed here. In a module with nothing else but nested modules and
+    /// imports through crate, self or super, no text is read in a scope the
+    /// glob could change, and a path through the module to a name the
+    /// module does not declare can only be the item of core.
+    fn core_reexports(&mut self, globs: &mut Globs) {
+        if self.core_shadowed {
+            return;
+        }
+        let mut found = HashMap::new();
+        for (module, path, _) in &globs.pending {
+            if path == "core" && !module.is_empty() && !globs.populated.contains(module) {
+                let declared = globs.members.get(module).into_iter().flatten();
+                found.insert(module.clone(), declared.map(|(name, _)| name.clone()).collect());
+            }
+        }
+        for (module, path, _) in &globs.pending {
+            if path != "core" {
+                found.remove(module);
+            }
+        }
+        // The names of the module are not a known set for anyone's glob.
+        globs.opaque.extend(found.keys().cloned());
+        self.core_globs = Arc::new(found);
+    }
+
     pub(in crate::rust) fn finish_imports(
         &mut self,
         exported: &HashSet<String>,
         private: &HashSet<String>,
     ) -> Result<Exports> {
         let mut globs = std::mem::take(&mut self.globs);
+        self.core_reexports(&mut globs);
         let mut deferred = self.classify_imports(&mut globs, exported, private)?;
         let mut imports = BTreeMap::<String, Vec<(String, Visibility)>>::new();
         for module in deferred.keys() {
             imports.entry(module.clone()).or_default();
         }
         for (module, path, visible) in std::mem::take(&mut globs.pending) {
+            if self.core_globs.contains_key(&module) {
+                continue;
+            }
             // Even a single segment can designate a crate in a use path.
             let mut source = self.qualify(&module, &path, Some("*"))?;
             if !source.starts_with('@') {
                 source = self.resolve(&module, &path)?;
+            }
+            if self.core_globs.contains_key(&source) {
+                return Err(format!(
+                    "unsupported Rust glob import '{path}::*' of a module that re-exports core"
+                ));
             }
             if self.standard_item(&source) == Some("cmp::Ordering") {
                 for variant in ["Less", "Equal", "Greater"] {
@@ -391,6 +430,10 @@ impl Names {
             {
                 return Err(format!("ambiguous Rust string module '{}'", alias.path));
             }
+        }
+        // A glob elsewhere can have brought in another `core` since.
+        if self.core_shadowed && !self.core_globs.is_empty() {
+            return Err("ambiguous Rust glob import 'core::*'".into());
         }
         let mut exports = Exports {
             modules: BTreeMap::new(),

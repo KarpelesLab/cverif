@@ -365,3 +365,140 @@ fn a_vis_fragment_is_the_visibility_rustc_takes() {
         assert!(read(extra).is_err(), "{extra}");
     }
 }
+
+#[test]
+fn a_glob_of_core_is_read_where_no_scope_depends_on_what_it_holds() {
+    proved_and_each_changed(
+        "glob",
+        "glob.rs",
+        &["larger", "smaller", "least", "local", "clamped", "named", "exchanged"],
+        &[
+            // A path through the module is the item of core it names.
+            ("larger", "prelude::cmp::max(a, b)", "prelude::cmp::min(a, b)"),
+            ("smaller", "_core::cmp::min(a, b)", "_core::cmp::max(a, b)"),
+            (
+                "least",
+                "pub use self::cmp::min as least;",
+                "pub use self::cmp::max as least;",
+            ),
+            ("clamped", "super::cmp::min(x, 100)", "super::cmp::max(x, 100)"),
+            (
+                "exchanged",
+                "self::prelude::mem::replace(a, 7)",
+                "self::prelude::mem::replace(b, 7)",
+            ),
+            // What the module declares itself is found before the glob.
+            ("local", "x.wrapping_mul(3)", "x.wrapping_mul(5)"),
+            ("named", "a.rotate_left(b & 31)", "a.rotate_right(b & 31)"),
+        ],
+    );
+    if !target_ready() {
+        return;
+    }
+    let src = corpus("glob.rs");
+    let dir = scratch("glob-shadow");
+    let text = std::fs::read_to_string(&src).unwrap();
+    let image = compile(&src, &dir, "2", &[]);
+    let read = |text: &str| cverif::rust::parse_text("glob.rs", text);
+    // Without the declarations of the module, the same paths name what the
+    // glob brings: other functions than those that were compiled, or none.
+    let start = text.find("    pub mod hint {").unwrap();
+    let end = text.find("    pub use crate::tools::swap as replace;").unwrap();
+    let unshadowed = read(&format!("{}{}", &text[..start], &text[end..])).unwrap();
+    let report = verify(&unshadowed, &image, &Default::default());
+    assert_ne!(status(&report, "local"), &Status::Proved);
+    assert_eq!(status(&report, "larger"), &Status::Proved);
+    let unnamed = read(&text.replace("    pub use crate::tools::swap as replace;\n", "")).unwrap();
+    let report = verify(&unnamed, &image, &Default::default());
+    assert!(matches!(status(&report, "named"), Status::Unsupported(_)));
+    std::fs::remove_dir_all(dir).unwrap();
+    for (old, new) in [
+        // An item read in the scope of the module could mean what the glob
+        // brings instead of what a prelude gives.
+        (
+            "    pub use core::*;\n    // A name",
+            "    pub use core::*;\n    pub fn here() {}\n    // A name",
+        ),
+        (
+            "    pub use core::*;\n    // A name",
+            "    pub use core::*;\n    pub struct Here(u32);\n    // A name",
+        ),
+        (
+            "    pub use core::*;\n    // A name",
+            "    pub use core::*;\n    pub use core::fmt::Debug;\n    // A name",
+        ),
+        (
+            "    pub use core::*;\n    // A name",
+            "    pub use core::*;\n    pub use tools::swap;\n    // A name",
+        ),
+        (
+            "    pub use core::*;\n    // A name",
+            "    pub use core::*;\n    pub use crate::tools::*;\n    // A name",
+        ),
+        (
+            "    pub use core::*;\n    // A name",
+            "    pub use core::{*, fmt};\n    // A name",
+        ),
+        // Nor is the set of its names known to a glob of the module.
+        ("use prelude::mem;", "use prelude::mem; use prelude::*;"),
+        (
+            "use prelude::mem;",
+            "use prelude::mem; mod more { use crate::_export::_core::*; }",
+        ),
+        // `core` has to be the standard library.
+        ("mod tools {", "mod core {} mod tools {"),
+        ("use prelude::mem;", "use prelude::mem; use tools as core;"),
+        ("use prelude::mem;", "use prelude::mem; extern crate self as core;"),
+        // The root holds the rest of the crate, and std is not core.
+        ("use prelude::mem;", "use prelude::mem; use core::*;"),
+        ("        pub use core::*;", "        pub use std::*;"),
+        ("        pub use core::*;", "        pub use core::cmp::*;"),
+    ] {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        assert!(read(&text.replace(old, new)).is_err(), "{new}");
+    }
+    // A macro bound under the name of one of core is not the standard one.
+    let shadowed = format!(
+        "{}\n{}",
+        text.replace(
+            "    pub use core::*;\n    // A name",
+            "    pub use core::*;\n    pub(crate) use crate::stop as assert;\n    // A name"
+        ),
+        "macro_rules! stop { ($e:expr) => { if !$e { return 7; } }; }\n\
+         pub(crate) use stop;\n\
+         #[unsafe(no_mangle)]\n\
+         pub extern \"C\" fn guarded(x: u32) -> u32 { prelude::assert!(x < 5); x }\n\
+         #[unsafe(no_mangle)]\n\
+         pub extern \"C\" fn plain(x: u32) -> u32 { _export::_core::assert!(x < 5 || x > 2); x }"
+    );
+    let program = read(&shadowed).unwrap();
+    let guarded = program.funcs.iter().find(|f| &*f.name == "guarded").unwrap();
+    assert!(guarded.unsupported.is_some());
+    let plain = program.funcs.iter().find(|f| &*f.name == "plain").unwrap();
+    assert!(plain.unsupported.is_none(), "{:?}", plain.unsupported);
+}
+
+#[test]
+fn a_dependency_with_a_glob_of_core_is_read() {
+    let dir = scratch("glob-dependency");
+    let (main, lib) = (dir.join("main.rs"), dir.join("helpers.rs"));
+    let stream = [
+        artifact(&lib, "helpers@1", "helpers", "lib"),
+        artifact(&main, "firmware", "firmware", "lib"),
+    ];
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"helpers","pkg":"helpers@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"helpers@1","deps":[]}
+    ]}}"#;
+    let library = "pub mod _core { pub use core::*; } pub fn step(x: u32) -> u32 { x.wrapping_add(3) }";
+    let check = |source: &str, library: &str| cargo_status("glob", &stream, graph, &[(&main, source), (&lib, library)]);
+    let function = "#[no_mangle] pub fn f(x: u32) -> u32 { helpers::step(x) }";
+    assert_eq!(check(function, library).unwrap(), Status::Proved);
+    let other = library.replace("wrapping_add(3)", "wrapping_add(4)");
+    assert!(matches!(check(function, &other), Ok(Status::Mismatch(_))));
+    // What the module of the dependency holds is not a known set of names.
+    assert!(check(&format!("use helpers::_core::*; {function}"), library).is_err());
+    let through = "#[no_mangle] pub fn f(x: u32) -> u32 { helpers::_core::cmp::max(x, 3) }";
+    assert!(matches!(check(through, library), Ok(Status::Unsupported(_))));
+    std::fs::remove_dir_all(dir).unwrap();
+}
