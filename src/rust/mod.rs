@@ -886,6 +886,10 @@ impl<'a> Export<'a> {
             "inline" | "cold" | "must_use" | "allow" | "expect" | "deny" | "warn" | "forbid" | "doc"
             | "link_section" | "used" | "deprecated" => {}
             _ if inner => return Err(format!("unsupported Rust file attribute '{key}'")),
+            // Built-in attributes that say how the test harness runs a
+            // test. They change nothing in the function they stand on,
+            // and no import can take their names: rustc rejects one.
+            "should_panic" | "ignore" => {}
             "naked" => {
                 attr.done()?;
                 if std::mem::replace(&mut self.naked, true) {

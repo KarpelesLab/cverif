@@ -897,3 +897,14 @@ fn diagnostic_attributes_leave_the_item_as_written() {
         assert!(read(extra).is_err(), "{extra}");
     }
 }
+
+#[test]
+fn should_panic_and_ignore_say_nothing_about_the_function() {
+    proved_and_changed("test-attrs", "test_attrs.rs", "kept", "x ^ 0x3c", "x ^ 0x3d");
+    let text = std::fs::read_to_string(corpus("test_attrs.rs")).unwrap();
+    let read = |extra: &str| cverif::rust::parse_text("test_attrs.rs", &format!("{text}\n{extra}"));
+    assert!(read("").is_ok());
+    // They are attributes of a function, not of a module or a crate.
+    assert!(read("pub mod more { #![should_panic] }").is_err());
+    assert!(read("pub mod more { #![ignore] }").is_err());
+}

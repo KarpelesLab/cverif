@@ -232,7 +232,7 @@ match a compiled library's path. Supply metadata for optional,
 target-specific, registry and other dependencies. Calls through unresolved
 paths stay unsupported.
 
-## Attributes for tools
+## Attributes for tools and tests
 
 `#[rustfmt::skip]` informs a formatter, and the attributes of the
 `diagnostic` namespace, such as `#[diagnostic::on_unimplemented(...)]`
@@ -243,6 +243,11 @@ it is written. A module, a crate or an import named `rustfmt` or
 macro: a crate that uses one of these attributes and names its tool
 anywhere else is not read. Attributes of other tools, such as `clippy::`,
 still prevent reading the crate.
+
+`#[should_panic]` and `#[ignore]`, with or without arguments, say how the
+test harness runs a test. A function with `#[test]` is no part of the
+firmware and stays unsupported. On any other function the two attributes
+change nothing, and the function is verified as it is written.
 
 ## Conditional compilation
 
