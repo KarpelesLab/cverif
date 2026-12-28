@@ -484,3 +484,25 @@ fn an_unread_function_takes_the_fitting_from_what_it_names() {
         }
     }
 }
+
+/// The calls that were read are not every way into an internal function that the unit's
+/// assembly names (`ASM`: a file-scope `asm` whose label branches to `read_data`, with
+/// whatever its own caller left in `r1`), or that has another name (`ALIAS`: an `alias`
+/// attribute, its string in two literals, and a call by that name with any width).  The
+/// image of `fit_live()` is right for the widths 8 and 32 only: `read_data` is compared
+/// for every width there, and is a MISMATCH.  Both were fitted to the calls read, and
+/// PROVED for them as if no other existed.
+#[test]
+fn assembly_or_another_name_takes_the_fitting_from_a_function() {
+    for variant in ["-DASM", "-DALIAS"] {
+        let command = format!("{ON} {variant}");
+        for live_first in [true, false] {
+            let (live, one) = (("fit_live.c", Some(command.as_str())), ("fit_live_one.c", Some(ON)));
+            let units = if live_first { [live, one] } else { [one, live] };
+            let r = run(&fit_live(), &units);
+            let what = format!("{variant}, the unit read first: {live_first}");
+            mismatch(&r.report, "read_data", &what);
+            assert_eq!(given(&r.report, "read_data"), None, "{what}\n{}", describe(&r.report));
+        }
+    }
+}

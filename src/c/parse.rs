@@ -1316,17 +1316,22 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 self.expect("(")?;
                 let mut depth = 1;
+                // (Adjacent literals are one string: `asm("na" "me")`.)
+                let mut whole: Vec<u8> = Vec::new();
                 while depth > 0 {
+                    if let Tok::Str(b) = &self.tok().tok {
+                        whole.extend_from_slice(b);
+                    } else if !whole.is_empty() {
+                        // (An asm label: an object so named may be referred to by it.)
+                        let name: Rc<str> = String::from_utf8_lossy(&std::mem::take(&mut whole)).into();
+                        self.prog.attr_names.insert(name);
+                    }
                     if self.is("(") {
                         depth += 1;
                     } else if self.is(")") {
                         depth -= 1;
                     } else if matches!(self.tok().tok, Tok::Eof) {
                         return err(self.loc(), "unterminated attribute");
-                    } else if let Tok::Str(b) = &self.tok().tok {
-                        // (An asm label: an object so named may be referred to by it.)
-                        let name: Rc<str> = String::from_utf8_lossy(b).into();
-                        self.prog.attr_names.insert(name);
                     }
                     self.pos += 1;
                 }
@@ -1402,15 +1407,20 @@ impl<'a> Parser<'a> {
         if self.peek_at(1).is_punct("(") {
             let mut n = 1;
             let mut depth = 0;
+            // (Adjacent literals are one string: `alias("na" "me")`.)
+            let mut whole: Vec<u8> = Vec::new();
             loop {
                 let t = self.peek_at(n).clone();
+                if let Tok::Str(b) = &t.tok {
+                    whole.extend_from_slice(b);
+                } else if !whole.is_empty() {
+                    let s: Rc<str> = String::from_utf8_lossy(&std::mem::take(&mut whole)).into();
+                    self.prog.attr_names.insert(s);
+                }
                 if t.is_punct("(") {
                     depth += 1;
                 } else if t.is_punct(")") {
                     depth -= 1;
-                } else if let Tok::Str(b) = &t.tok {
-                    let s: Rc<str> = String::from_utf8_lossy(b).into();
-                    self.prog.attr_names.insert(s);
                 }
                 if depth == 0 || matches!(t.tok, Tok::Eof) {
                     break;

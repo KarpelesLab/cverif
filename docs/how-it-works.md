@@ -841,7 +841,9 @@ because each caller is itself verified to pass what the source passes, and
 nothing else can reach the function: the function's line therefore lists its
 callers among what it rests on (`modulo c: MISMATCH` when a caller is not
 proved). Nothing of the kind is done for a
-function with external linkage, one whose address is taken, or one that a
+function with external linkage, one whose address is taken, one that the
+program's assembly names (a file-scope `asm` that branches to it enters it
+with any arguments) or that an attribute gives another name (`alias`), or one that a
 function the front end could not read names, by an identifier or by a word
 of a string literal of its body, after preprocessing: such a body may call
 it with anything, or hand its address out. A function no such body names

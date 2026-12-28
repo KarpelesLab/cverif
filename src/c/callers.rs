@@ -691,6 +691,15 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         let name = &*prog.funcs[i].name;
         prog.unread_names.contains(name) || assembly.contains(name) || scan.asm_words.contains(name)
     };
+    // Assembly that was read enters the functions it names whatever the unit's other
+    // functions are: a file-scope `asm` whose label branches to one calls it with whatever
+    // its own caller left in the registers.  So does another name an attribute gives the
+    // function (`alias("f")`: `Program::attr_names`): a call of that name is a call of
+    // the function that the calls read here do not count.
+    let by_text = |i: usize| {
+        let name = &*prog.funcs[i].name;
+        assembly.contains(name) || scan.asm_words.contains(name) || prog.attr_names.contains(name)
+    };
     let eligible: Vec<bool> = (0..n)
         .map(|i| {
             let f = &prog.funcs[i];
@@ -699,6 +708,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
                 && !f.variadic_def
                 && !scan.taken[i]
                 && !((unread_anywhere || unread.contains(&prog.func_unit[i])) && named(i))
+                && !by_text(i)
                 && scan.calls.iter().any(|c| c.1 == i as u32)
         })
         .collect();
