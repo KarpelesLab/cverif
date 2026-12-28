@@ -8,6 +8,8 @@
 
 mod builtin;
 mod external;
+mod include;
+pub(super) use include::{Included, freeze};
 mod paths;
 pub(super) use paths::Calls;
 mod rules;
@@ -48,6 +50,10 @@ pub(super) type Exports = HashMap<String, Arc<[String]>>;
 pub(super) struct Sources<'s> {
     paths: paths::Paths<'s>,
     pub files: HashMap<&'s str, &'s str>,
+    // The directory of each module's file, where its relative `include!`
+    // paths start, and the texts read for those paths.
+    dirs: HashMap<&'s str, &'s std::path::Path>,
+    includes: HashMap<&'s std::path::Path, &'s str>,
     // Discovery can repeat with more files and dependencies. Only the
     // final expansion can report a missing item macro as an error.
     pub discovering: bool,
@@ -80,6 +86,12 @@ struct Expander<'o, 's> {
     children: HashMap<String, Scope<'s>>,
     remaining: usize,
     context: u32,
+    // The directory of the file whose text is being expanded.
+    dir: std::path::PathBuf,
+    // Nesting of the items a macro of the crate produced.
+    generated: usize,
+    // Nesting of the items an `include!` brought.
+    included: usize,
 }
 
 fn opening(s: &str) -> bool {
@@ -87,9 +99,27 @@ fn opening(s: &str) -> bool {
 }
 
 impl<'s> Sources<'s> {
-    pub(super) fn new(files: HashMap<&'s str, &'s str>, libraries: Option<&'s super::Libraries>) -> Self {
+    pub(super) fn new(
+        sources: impl Iterator<Item = &'s super::files::Source>,
+        libraries: Option<&'s super::Libraries>,
+    ) -> Self {
+        let mut files = HashMap::new();
+        let mut dirs = HashMap::new();
+        let mut includes = HashMap::new();
+        for source in sources {
+            files.insert(source.module.as_str(), source.text());
+            dirs.insert(source.module.as_str(), source.directory());
+            includes.extend(
+                source
+                    .includes()
+                    .iter()
+                    .map(|(path, text)| (path.as_path(), text.as_ref())),
+            );
+        }
         Self {
             files,
+            dirs,
+            includes,
             discovering: libraries.is_none(),
             libraries,
             paths: paths::Paths::default(),
@@ -141,7 +171,7 @@ pub(super) fn expand<'s>(
             t[0].text == "macro_use"
                 || t[1].text == "!"
                     && (sources.libraries.is_none()
-                        || matches!(t[0].text, "macro_rules" | "cfg")
+                        || matches!(t[0].text, "macro_rules" | "cfg" | "include")
                         || builtin::standard(t[0].text))
         })
     {
@@ -166,6 +196,14 @@ pub(super) fn expand<'s>(
         children: HashMap::new(),
         remaining: 200_000,
         context: 0,
+        dir: sources
+            .dirs
+            .get(module)
+            .copied()
+            .unwrap_or(std::path::Path::new(""))
+            .to_owned(),
+        generated: 0,
+        included: 0,
     };
     let mut out = Vec::with_capacity(tokens.len());
     expander.items(cursor(&tokens), &mut out, module, 0)?;
@@ -266,6 +304,9 @@ impl<'s> Expander<'_, 's> {
                 {
                     return Err(format!("an exported macro may shadow {name}!"));
                 }
+                // At the root an exported macro is found by name before a
+                // standard one, wherever it is defined.
+                self.calls.include_shadow |= exported && include::names(name);
                 let open = src.peek();
                 if !opening(open) {
                     return Err("invalid macro_rules definition".into());
@@ -314,6 +355,18 @@ impl<'s> Expander<'_, 's> {
                     return Err(format!("unsupported attributes on item macro '{name}!'"));
                 }
                 let Some(generated) = self.invoke(&name, args, line)? else {
+                    if name == "include" {
+                        // No macro of the crate has this name here: it is
+                        // the standard one, which reads a file as items.
+                        let (items, dir) = self.include(args, line)?;
+                        let items = cfg::select(items, self.opts)?;
+                        let outer = std::mem::replace(&mut self.dir, dir);
+                        self.included += 1;
+                        self.items(cursor(&items), out, module, depth + 1)?;
+                        self.included -= 1;
+                        self.dir = outer;
+                        continue;
+                    }
                     // An imported macro may itself declare the file
                     // exporting this definition.
                     if self.sources.discovering {
@@ -323,7 +376,9 @@ impl<'s> Expander<'_, 's> {
                     return Err(format!("unsupported Rust item macro '{name}!'"));
                 };
                 let generated = cfg::select(generated, self.opts)?;
+                self.generated += 1;
                 self.items(cursor(&generated), out, module, depth + 1)?;
+                self.generated -= 1;
                 continue;
             }
             let before = src.t;
@@ -383,6 +438,11 @@ impl<'s> Expander<'_, 's> {
                     }
                     out.push(whole.last().unwrap().clone());
                 } else {
+                    // Where the file of a module declared in an included
+                    // file is looked for is not the including file's rule.
+                    if self.included > 0 {
+                        return Err(format!("the file of module '{child}' is declared in an included file"));
+                    }
                     out.extend_from_slice(whole);
                     self.remaining = self
                         .remaining
@@ -399,7 +459,15 @@ impl<'s> Expander<'_, 's> {
                         let tokens = cfg::select(super::lex::lex(text)?, self.opts)?;
                         let children = std::mem::take(&mut self.children);
                         let exports = std::mem::take(&mut self.exports);
+                        let dir = self
+                            .sources
+                            .dirs
+                            .get(child.as_str())
+                            .copied()
+                            .unwrap_or(std::path::Path::new(""));
+                        let outer = std::mem::replace(&mut self.dir, dir.to_owned());
                         self.items(cursor(&tokens), &mut Vec::new(), &child, depth + 1)?;
+                        self.dir = outer;
                         self.children = children;
                         self.exports = exports;
                     }

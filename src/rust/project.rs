@@ -101,6 +101,7 @@ pub fn parse_with_metadata(
         return Err("--rust-layout requires a standalone Rust crate".into());
     }
     let mut scripts = BTreeMap::new();
+    let mut out_dirs = BTreeMap::<String, Option<String>>::new();
     let mut targets = Vec::new();
     for (n, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -117,6 +118,31 @@ pub fn parse_with_metadata(
                 {
                     return Err(format!("ambiguous build-script flags for {package}"));
                 }
+                // A package built for the host and for the target runs its
+                // script twice. Which run a crate was compiled after is not
+                // recorded, so two directories leave OUT_DIR unknown. So
+                // does a script that sets the variable itself.
+                let mut dir = match msg.optional("out_dir")? {
+                    Some(Json::Str(dir)) => Some(dir.clone()),
+                    _ => None,
+                };
+                let sets_it = |pair: &Json| match pair {
+                    Json::Arr(pair) => matches!(pair.first(), Some(Json::Str(key)) if key == "OUT_DIR"),
+                    _ => true,
+                };
+                match msg.optional("env")? {
+                    None => {}
+                    Some(Json::Arr(pairs)) if !pairs.iter().any(sets_it) => {}
+                    Some(_) => dir = None,
+                }
+                out_dirs
+                    .entry(package)
+                    .and_modify(|known| {
+                        if *known != dir {
+                            *known = None;
+                        }
+                    })
+                    .or_insert(dir);
             }
             "compiler-artifact" => {
                 let target = msg.field("target")?;
@@ -173,6 +199,7 @@ pub fn parse_with_metadata(
                 artifact.target.options.add_cfg(flag)?;
             }
         }
+        artifact.target.options.out_dir = out_dirs.get(&artifact.package).cloned().flatten();
         let path = artifact.target.path.clone();
         if let Some(other) = out.insert(path.clone(), artifact) {
             let current = &out[&path];

@@ -652,6 +652,12 @@ impl Names {
                 .any(|lib| lib.macros.contains_key(name) || lib.exports.root_may_have(name))
     }
 
+    /// Whether an import of any module, named or by glob, binds this name
+    /// as an item or as a macro.
+    pub(super) fn binds(&self, name: &str) -> bool {
+        self.aliases.keys().any(|key| key.rsplit("::").next() == Some(name)) || self.binds_macro(name)
+    }
+
     pub(super) fn has_imports(&self) -> bool {
         !self.anonymous_imports.is_empty() || !self.aliases.is_empty() || !self.block.imports.is_empty()
     }

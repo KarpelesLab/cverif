@@ -57,6 +57,10 @@ impl Names {
         self.macro_bindings.get(module)?.get(name)
     }
 
+    pub(in crate::rust::modules) fn binds_macro(&self, name: &str) -> bool {
+        self.macro_bindings.values().any(|module| module.contains_key(name))
+    }
+
     /// An explicit macro import wins over #[macro_use]. A glob may
     /// repeat the very same export, but competing origins are ambiguous.
     /// Also reject a named import whose definition was never resolved.

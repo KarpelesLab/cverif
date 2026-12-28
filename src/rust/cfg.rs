@@ -30,6 +30,10 @@ pub struct Options {
     /// The build links several packages under this crate's name. This is
     /// the name the items of this one go by here, unlike that of any crate.
     pub(crate) instance: Option<String>,
+    /// The directory the build script of this package wrote to, which is
+    /// what `env!("OUT_DIR")` gave the compiler. Cargo's messages record
+    /// it. Unknown where they name none, or more than one for the package.
+    pub(crate) out_dir: Option<String>,
 }
 
 impl Options {

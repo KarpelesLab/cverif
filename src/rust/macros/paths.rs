@@ -21,6 +21,10 @@ pub(in crate::rust) struct Calls {
     pub(in crate::rust) exported: HashSet<String>,
     /// The crate imports the macros of the standard alloc library.
     pub(in crate::rust) standard_alloc: bool,
+    /// A file was read for the standard `include!`.
+    pub(super) included: bool,
+    /// The crate exports a macro under a name `include!` is written with.
+    pub(super) include_shadow: bool,
 }
 
 impl Calls {
@@ -30,9 +34,16 @@ impl Calls {
         self.private.extend(calls.private);
         self.exported.extend(calls.exported);
         self.standard_alloc |= calls.standard_alloc;
+        self.included |= calls.included;
+        self.include_shadow |= calls.include_shadow;
     }
 
     pub(in crate::rust) fn validate(&self, names: &Names) -> Result<()> {
+        // The standard `include!`, `concat!` and `env!` come last in the
+        // lookup of their names. With all imports known, none may bind one.
+        if self.included && (self.include_shadow || ["include", "concat", "env"].iter().any(|name| names.binds(name))) {
+            return Err("an import or an exported macro may shadow include!, concat! or env!".into());
+        }
         for (key, origin) in &self.prelude {
             let (module, name) = key;
             if !names.prelude_compatible(module, name, origin, self.resolved.contains_key(key)) {

@@ -502,3 +502,238 @@ fn a_dependency_with_a_glob_of_core_is_read() {
     assert!(matches!(check(through, library), Ok(Status::Unsupported(_))));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A copy of the corpus crate `inc`, whose files a test can then change.
+fn include_crate(test: &str) -> PathBuf {
+    let dir = scratch(test);
+    std::fs::create_dir_all(dir.join("src/gen")).unwrap();
+    for file in ["lib.rs", "part.rs", "gen/more.rs", "gen/deep.rs"] {
+        std::fs::copy(corpus("inc").join(file), dir.join("src").join(file)).unwrap();
+    }
+    dir
+}
+
+fn change(path: &Path, old: &str, new: &str) -> String {
+    let text = std::fs::read_to_string(path).unwrap();
+    assert_eq!(text.matches(old).count(), 1, "{old}");
+    std::fs::write(path, text.replace(old, new)).unwrap();
+    text
+}
+
+#[test]
+fn an_included_file_is_read_as_items_of_the_including_module() {
+    if !target_ready() {
+        return;
+    }
+    let dir = include_crate("include");
+    let root = dir.join("src/lib.rs");
+    let read = || cverif::c::parse_files(std::slice::from_ref(&root), &Default::default());
+    for level in ["2", "s"] {
+        let image = compile(&root, &dir, level, &[]);
+        let report = verify(&read().unwrap(), &image, &Default::default());
+        for name in ["part", "deep", "top"] {
+            assert_eq!(status(&report, name), &Status::Proved, "{name} at opt-level={level}");
+        }
+        // The files are what is compared: each one saying something else
+        // than what was compiled shows in the functions that come from it.
+        for (file, old, new, differs, same) in [
+            ("src/part.rs", "x.wrapping_mul(7)", "x.wrapping_mul(9)", "part", "deep"),
+            ("src/part.rs", "$e.wrapping_mul(3)", "$e.wrapping_mul(5)", "top", "part"),
+            (
+                "src/gen/deep.rs",
+                "x.rotate_left(9)",
+                "x.rotate_left(8)",
+                "deep",
+                "part",
+            ),
+            ("src/gen/more.rs", "deep(x) ^ 0x10", "deep(x) ^ 0x20", "top", "deep"),
+        ] {
+            let path = dir.join(file);
+            let original = change(&path, old, new);
+            let report = verify(&read().unwrap(), &image, &Default::default());
+            std::fs::write(&path, original).unwrap();
+            assert!(matches!(status(&report, differs), Status::Mismatch(_)), "{file}: {new}");
+            assert_eq!(status(&report, same), &Status::Proved, "{file}: {new}");
+        }
+        // A macro of the crate under the name `include` is what the
+        // invocation names: no file is read for it.
+        let original = change(
+            &root,
+            "include!(\"part.rs\");",
+            "macro_rules! include { ($p:literal) => { #[unsafe(no_mangle)] pub extern \"C\" fn part(x: u32) -> u32 { x } \
+             macro_rules! scaled { ($e:expr) => { $e.wrapping_mul(3) }; } }; }\ninclude!(\"part.rs\");",
+        );
+        let report = read().map(|program| verify(&program, &image, &Default::default()));
+        std::fs::write(&root, original).unwrap();
+        assert!(!report.is_ok_and(|report| status(&report, "part") == &Status::Proved));
+    }
+    let refused = |file: &str, old: &str, new: &str| {
+        let path = dir.join(file);
+        let original = change(&path, old, new);
+        let result = read();
+        std::fs::write(&path, original).unwrap();
+        result.err().unwrap_or_else(|| panic!("{file}: {new} is read"))
+    };
+    let include = "include!(\"part.rs\");";
+    for (file, old, new, why) in [
+        // The file has to be there, and its path has to be one that is known.
+        ("src/lib.rs", include, "include!(\"absent.rs\");", "was not read"),
+        (
+            "src/lib.rs",
+            include,
+            "include!(concat!(\"part\", stringify!(.rs)));",
+            "include! argument",
+        ),
+        ("src/lib.rs", include, "include!(\"part\\x2ers\");", "include! argument"),
+        (
+            "src/lib.rs",
+            include,
+            "include!(concat!(env!(\"OUT_DIR\"), \"/part.rs\"));",
+            "--cargo-messages",
+        ),
+        (
+            "src/lib.rs",
+            include,
+            "include!(concat!(env!(\"HOME\"), \"/part.rs\"));",
+            "include! argument",
+        ),
+        // Where an invocation that a macro wrote looks for its file, and
+        // what an attribute makes of one, is not read.
+        (
+            "src/lib.rs",
+            include,
+            "macro_rules! bring { () => { include!(\"part.rs\"); }; } bring!();",
+            "macro expansion",
+        ),
+        (
+            "src/lib.rs",
+            include,
+            "#[rustfmt::skip] include!(\"part.rs\");",
+            "attributes on item macro",
+        ),
+        // Nor is the file of a module that an included file declares, or
+        // an inner attribute there, which rustc rejects.
+        (
+            "src/part.rs",
+            "macro_rules! scaled",
+            "mod child;\nmacro_rules! scaled",
+            "declared in an included file",
+        ),
+        (
+            "src/part.rs",
+            "// Items of",
+            "#![allow(dead_code)]\n// Items of",
+            "inner attribute",
+        ),
+        // The names an include is written with must be the standard ones.
+        (
+            "src/lib.rs",
+            include,
+            "include!(\"part.rs\"); mod names { pub fn env() {} } use names::env;",
+            "may shadow",
+        ),
+        (
+            "src/lib.rs",
+            include,
+            "include!(\"part.rs\"); use core::concat;",
+            "may shadow",
+        ),
+        (
+            "src/lib.rs",
+            include,
+            "#[macro_export] macro_rules! concat { () => {}; } include!(\"part.rs\");",
+            "concat!",
+        ),
+        (
+            "src/lib.rs",
+            include,
+            "include!(\"part.rs\"); #[macro_export] macro_rules! env { () => {}; }",
+            "may shadow",
+        ),
+        (
+            "src/lib.rs",
+            "    include!(\"gen/more.rs\");",
+            "    macro_rules! concat { ($a:expr, $b:expr) => { \"gen/more.rs\" }; }\n    \
+             include!(concat!(\"gen/\", \"more.rs\"));",
+            "may shadow concat!",
+        ),
+    ] {
+        let err = refused(file, old, new);
+        assert!(err.contains(why), "{new}: {err}");
+    }
+    // The same text without its files cannot be read either.
+    let text = std::fs::read_to_string(&root).unwrap();
+    assert!(cverif::rust::parse_text("lib.rs", &text).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn script(package: &str, out_dir: &Path, env: &str) -> String {
+    let dir = out_dir.display().to_string().replace('\\', "\\\\");
+    format!(
+        r#"{{"reason":"build-script-executed","package_id":"{package}","linked_libs":[],"linked_paths":[],"cfgs":[],"env":[{env}],"out_dir":"{dir}"}}"#
+    )
+}
+
+#[test]
+fn an_include_under_out_dir_reads_the_file_the_build_script_wrote() {
+    let dir = scratch("out-dir");
+    let (main, out, other) = (dir.join("main.rs"), dir.join("out"), dir.join("host"));
+    for generated in [&out, &other] {
+        std::fs::create_dir_all(generated).unwrap();
+    }
+    let bindings = "pub fn step(x: u32) -> u32 { x.wrapping_add(3) }";
+    std::fs::write(out.join("bindings.rs"), bindings).unwrap();
+    std::fs::write(
+        other.join("bindings.rs"),
+        bindings.replace("wrapping_add(3)", "wrapping_add(4)"),
+    )
+    .unwrap();
+    let source = "include!(concat!(env!(\"OUT_DIR\"), \"/bindings.rs\"));\n\
+                  #[no_mangle] pub fn f(x: u32) -> u32 { step(x) }";
+    let graph = r#"{"resolve":{"nodes":[{"id":"firmware","deps":[]}]}}"#;
+    let firmware = artifact(&main, "firmware", "firmware", "lib");
+    let check = |stream: &[String]| cargo_status("out-dir", stream, graph, &[(&main, source)]);
+    // The directory is the one Cargo's messages give for the package.
+    let known = [script("firmware", &out, ""), firmware.clone()];
+    assert_eq!(check(&known).unwrap(), Status::Proved);
+    let elsewhere = [script("firmware", &other, ""), firmware.clone()];
+    assert!(matches!(check(&elsewhere), Ok(Status::Mismatch(_))));
+    // The file there is what is compared.
+    std::fs::write(
+        out.join("bindings.rs"),
+        bindings.replace("wrapping_add(3)", "wrapping_sub(3)"),
+    )
+    .unwrap();
+    assert!(matches!(check(&known), Ok(Status::Mismatch(_))));
+    std::fs::write(out.join("bindings.rs"), bindings).unwrap();
+    // Without one directory for the package, the file is not known: no
+    // script message, the script of another package, two runs with two
+    // directories, or a script that sets OUT_DIR itself.
+    for stream in [
+        vec![firmware.clone()],
+        vec![script("other", &out, ""), firmware.clone()],
+        vec![
+            script("firmware", &out, ""),
+            script("firmware", &other, ""),
+            firmware.clone(),
+        ],
+        vec![
+            script("firmware", &out, r#"["OUT_DIR","/elsewhere"]"#),
+            firmware.clone(),
+        ],
+    ] {
+        let err = check(&stream).unwrap_err();
+        assert!(err.contains("OUT_DIR"), "{err}");
+    }
+    // Two runs that agree, or another variable, leave it known.
+    let twice = [
+        script("firmware", &out, ""),
+        script("firmware", &out, r#"["KIND","a"]"#),
+        firmware.clone(),
+    ];
+    assert_eq!(check(&twice).unwrap(), Status::Proved);
+    // A crate read on its own has no build script to ask.
+    let alone = cverif::c::parse_files(std::slice::from_ref(&main), &Default::default());
+    assert!(alone.err().unwrap().contains("--cargo-messages"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

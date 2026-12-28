@@ -159,8 +159,8 @@ cverif target/thumbv7em-none-eabi/release/sensor --cargo-messages build.jsonl
 ```
 
 cverif reads each crate root using its build name, enabled features,
-build-script `cfg` settings, debug assertions, test mode and overflow
-profile. Use `--cargo-crate sensor` to select the crate and its resolved
+build-script `cfg` settings and output directory, debug assertions, test
+mode and overflow profile. Use `--cargo-crate sensor` to select the crate and its resolved
 library dependencies. This excludes unrelated targets such as host build
 dependencies. Procedural macro and build-script targets are skipped.
 Supply the original files at the paths recorded by Cargo. The messages
@@ -471,6 +471,36 @@ standard library, which adds no other macro. A dependency named `alloc`
 supplies its own macros instead, and one that was not read (a procedural
 macro crate) prevents reading the crate. So does `#[macro_use]` on `std`,
 `core` or any crate that is not a dependency of the build.
+
+`include!("tables.rs");` in item position reads that file as items of the
+module that invokes it. A relative path starts at the directory of the
+file that holds the invocation, also inside an inline module, and an
+included file names its own includes from where it is. The path can be a
+plain string literal, or `concat!` of such literals and `env!("OUT_DIR")`,
+as in `include!(concat!(env!("OUT_DIR"), "/bindings.rs"));`. `OUT_DIR` is
+the `out_dir` that Cargo's `build-script-executed` message records for
+the package (see [Cargo builds](#cargo-builds)). cverif does not run the
+build script: it reads the file that is in that directory now, and a
+file that differs from the one that was compiled shows as a mismatch.
+Macros and items of an included file are in scope as if written in
+place, and locations inside it are reported at the line of the
+invocation. These cases prevent reading the crate:
+
+- the file is absent, or the path is written any other way (an escape in
+  the literal, another macro or variable in `concat!`);
+- `OUT_DIR` is not known: no `--cargo-messages`, no build-script message
+  for the package, two runs of its script with different directories, or
+  a script that sets `OUT_DIR` itself;
+- the invocation has attributes or comes out of a macro expansion;
+- the included file declares the file of a module (`mod child;`) or starts
+  with an inner attribute;
+- an import or an exported macro of the crate has the name `include`,
+  `concat` or `env`, or the textual scope defines `concat!` or `env!`.
+
+A macro of the crate named `include` in the textual scope is used as
+that macro. An `include!` in an expression or a function body is not
+expanded and leaves that function unsupported. Reading a source string
+with `rust::parse_text` has no files to include.
 
 An item macro from a dependency can emit `mod packet;`, a module with
 a literal `#[path]`, or a `#[macro_use]` module. cverif follows those

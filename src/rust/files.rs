@@ -13,9 +13,12 @@ pub(crate) struct Source {
     text: Arc<str>,
     dir: PathBuf,
     depth: usize,
+    // The files this one names with `include!`, read with it.
+    includes: Arc<macros::Included>,
 }
 
 impl Source {
+    /// A text without a file of its own, which can include none.
     pub(crate) fn root(path: &Path, text: &str) -> Self {
         Self {
             path: path.into(),
@@ -23,19 +26,41 @@ impl Source {
             text: text.into(),
             dir: path.parent().unwrap_or(Path::new("")).into(),
             depth: 0,
+            includes: Arc::default(),
         }
     }
 
-    fn read(path: &Path, module: &str, dir: &Path, depth: usize) -> Result<Self> {
+    fn read(path: &Path, module: &str, dir: &Path, depth: usize, opts: &Options) -> Result<Self> {
+        let text: Arc<str> = std::fs::read_to_string(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .into();
+        let mut includes = macros::Included::new();
+        macros::freeze(&text, path.parent().unwrap_or(Path::new("")), opts, &mut includes);
         Ok(Self {
             path: path.into(),
             module: module.to_owned(),
-            text: std::fs::read_to_string(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?
-                .into(),
+            text,
             dir: dir.into(),
             depth,
+            includes: Arc::new(includes),
         })
+    }
+
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The directory of the file, where its relative `include!` paths start.
+    pub(super) fn directory(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new(""))
+    }
+
+    pub(super) fn includes(&self) -> &macros::Included {
+        &self.includes
+    }
+
+    fn included_files(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.includes.keys().filter_map(|path| path.canonicalize().ok())
     }
 
     fn expand<'s>(
@@ -49,11 +74,11 @@ impl Source {
     }
 }
 
-fn texts<'s>(sources: &'s [Source], libraries: Option<&'s super::Libraries>) -> macros::Sources<'s> {
-    macros::Sources::new(
-        sources.iter().map(|s| (s.module.as_str(), s.text.as_ref())).collect(),
-        libraries,
-    )
+fn texts<'s>(
+    sources: impl Iterator<Item = &'s Source>,
+    libraries: Option<&'s super::Libraries>,
+) -> macros::Sources<'s> {
+    macros::Sources::new(sources, libraries)
 }
 
 /// The loader orders parents before children. Keep inherited definitions
@@ -72,7 +97,7 @@ fn expand<'s>(
     libraries: &'s super::Libraries,
     discovering: bool,
 ) -> Result<(Vec<Vec<Token<'s>>>, macros::Exports, macros::Calls)> {
-    let mut files = texts(sources, Some(libraries));
+    let mut files = texts(sources.iter(), Some(libraries));
     files.discovering = discovering;
     let raw = sources
         .iter()
@@ -182,7 +207,7 @@ fn discover(mut sources: Vec<Source>, opts: &Options, libraries: &super::Librari
                         return Err(format!("cyclic Rust module at {}", child.path.display()));
                     }
                 }
-                next.push(Source::read(&child.path, &child.module, &child.dir, child.depth)?);
+                next.push(Source::read(&child.path, &child.module, &child.dir, child.depth, opts)?);
             }
         }
         if next.is_empty() {
@@ -228,6 +253,8 @@ pub(crate) fn prepare(
                     nested.insert(file);
                 }
             }
+            // A file one of them includes is part of this crate as well.
+            nested.extend(sources.iter().flat_map(Source::included_files));
             Ok(Arc::new(CrateFiles::new(sources, loader.deferred)))
         });
         inputs.insert(path.clone(), result);
@@ -256,11 +283,9 @@ pub(crate) fn prepare(
         read_cargo(&roots, &inputs);
         for files in inputs.values().flatten() {
             if let Some(Ok(sources)) = files.expanded.as_ref().and_then(OnceLock::get) {
-                nested.extend(
-                    sources[files.initial.len()..]
-                        .iter()
-                        .filter_map(|f| f.path.canonicalize().ok()),
-                );
+                let found = &sources[files.initial.len()..];
+                nested.extend(found.iter().filter_map(|f| f.path.canonicalize().ok()));
+                nested.extend(found.iter().flat_map(Source::included_files));
             }
         }
     }
@@ -311,7 +336,7 @@ impl Loader<'_> {
         if self.loaded > u16::MAX as usize {
             return Err("too many Rust module files".into());
         }
-        let source = Source::read(path, module, dir, depth)?;
+        let source = Source::read(path, module, dir, depth, self.opts)?;
         let attrs = path.parent().unwrap_or(Path::new(""));
         // A #[macro_use] file can define the next item, including another
         // external module. Freeze the prefix through that file, then expand
@@ -320,7 +345,11 @@ impl Loader<'_> {
         let mut loaded = 0;
         loop {
             let mut expansion = source
-                .expand(self.opts, scope.clone(), &texts(&prefix, None))
+                .expand(
+                    self.opts,
+                    scope.clone(),
+                    &texts(std::iter::once(&source).chain(&prefix), None),
+                )
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             self.deferred |= expansion.deferred;
             let mut children = Vec::new();
