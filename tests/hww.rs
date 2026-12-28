@@ -4859,7 +4859,7 @@ fn has_c23(cc: &Cc) -> bool {
 /// change nothing the program does are read and dropped, `[[gnu::packed]]` packs, with GCC
 /// and clang in `-std=gnu11` and `-std=c23`; a missing fall-through, a wrong element and a
 /// structure that is not packed are differences.  An attribute the model does not know is
-/// `UNSUPPORTED`.
+/// `UNSUPPORTED`; `[[gnu::cleanup(f)]]` is modelled (issue #263, see `cleanup_attr.rs`).
 #[test]
 fn c23_attributes() {
     let src = corpus("c23_attrs.c");
@@ -4898,6 +4898,10 @@ fn c23_attributes() {
                 let r = check(&build(cc, &unknown, &[std, opt]), &unknown);
                 assert_eq!(r.funcs.len(), 3, "{what}\n{}", describe(&r));
                 for f in &r.funcs {
+                    if f.name == "cleanup" {
+                        assert_eq!(f.status, Status::Proved, "{what}\n{}", describe(&r));
+                        continue;
+                    }
                     assert!(
                         matches!(&f.status, Status::Unsupported(m) if m.contains("is not modelled")),
                         "{what}\n{}",
@@ -4987,9 +4991,11 @@ fn typedef_alignment() {
 /// not show may call it); attributes that change nothing the program does are dropped.  All
 /// are proved with GCC and clang; binaries built without one member's `packed` are
 /// differences, as is one where GCC specialised the `used` function for its callers.
-/// Attributes the model does not represent (`mode`, `cleanup`, one nobody knows) make the
-/// function unsupported, also when the binary was built as if they were not there: before,
-/// they were ignored, and such binaries were proved.
+/// Attributes the model does not represent (`mode`, one nobody knows) make the function
+/// unsupported, also when the binary was built as if they were not there: before, they were
+/// ignored, and such binaries were proved.  `cleanup` is modelled (issue #263, see
+/// `cleanup_attr.rs`): the function is proved, and the binary built without the attribute,
+/// which does not call the cleanup function, is a difference.
 #[test]
 fn gnu_attributes() {
     let src = corpus("gnu_attrs.c");
@@ -5037,6 +5043,14 @@ fn gnu_attributes() {
                 let r = check(&build(cc, &unmodelled, &[opt, m]), &unmodelled);
                 assert_eq!(r.funcs.len(), 3, "{what} {m}\n{}", describe(&r));
                 for f in &r.funcs {
+                    if f.name == "cleanup_call" {
+                        if m == "-DMUTANT=0" {
+                            assert_eq!(f.status, Status::Proved, "{what} {m}\n{}", describe(&r));
+                        } else {
+                            assert!(matches!(f.status, Status::Mismatch(_)), "{what} {m}\n{}", describe(&r));
+                        }
+                        continue;
+                    }
                     assert!(
                         matches!(&f.status, Status::Unsupported(m) if m.contains("is not modelled")),
                         "{what} {m}\n{}",

@@ -25,6 +25,36 @@ enum Sym {
     Nested(u32),
 }
 
+/// One attribute `cleanup(func)` read in the declaration of a variable of a block (see
+/// `Parser::gnu_attr`).
+#[derive(Clone)]
+struct CleanupAttr {
+    /// The token of the attribute's name.
+    at: usize,
+    /// Written `[[gnu::cleanup(func)]]`, not `__attribute__((cleanup(func)))`.
+    std: bool,
+    func: Rc<str>,
+    loc: Loc,
+}
+
+/// What the parser holds of the attribute `cleanup` (see `Parser::local_decl`).
+#[derive(Default)]
+struct Cleanups {
+    /// The attribute may be read: the specifiers or a declarator of a declaration in a
+    /// block are being parsed, and nothing nested in them (a parameter, a member, a type
+    /// name, the specifier of a structure or an enumeration, a statement expression),
+    /// where the attribute would not be the declared variable's.
+    ok: bool,
+    /// Those read so, not yet given to a variable.
+    seen: Vec<CleanupAttr>,
+    /// The token after the name of the declarator read last.
+    name_end: usize,
+    /// The variables with a cleanup function declared so far in the block being read:
+    /// where in the block's statements the scope of each starts, and the call of its
+    /// function (see `scope_cleanups`).
+    scope: Vec<(usize, Expr)>,
+}
+
 /// A GNU C nested function (a function defined inside a block of another one), read as the
 /// statements of its body in the enclosing function: its parameters and locals are locals of
 /// the enclosing function, and the names it uses are those in scope where it is defined.
@@ -223,6 +253,8 @@ pub struct Parser<'a> {
     auto_fill: Option<(u8, bool)>,
     /// `__attribute__((uninitialized))` seen since last reset: the variable is not filled.
     uninit_seen: bool,
+    /// The attributes `cleanup` of the declaration and of the block being read.
+    cleanup: Cleanups,
     /// Attributes `may_alias` read and not yet given to a type: the definition of a
     /// structure or union takes those of its specifier, and a typedef, an object, a member,
     /// a parameter or a type name those of its declaration (see `Parser::take_may_alias`);
@@ -844,6 +876,7 @@ pub(crate) fn parse_unit_decls(
         knr_types: HashMap::new(),
         auto_fill,
         uninit_seen: false,
+        cleanup: Cleanups::default(),
         may_alias_pending: 0,
         may_alias_std: false,
         char_spelled: false,
@@ -1251,6 +1284,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The index of the first token at or after token `n` that does not belong to a C23
+    /// attribute specifier (`[[...]]`), or to one of several that follow each other.
+    fn past_std_attrs(&self, mut n: usize) -> usize {
+        let is = |n: usize, p: &str| self.toks.get(n).is_some_and(|t| t.is_punct(p));
+        while is(n, "[") && is(n + 1, "[") {
+            let mut depth = 0;
+            while n < self.toks.len() {
+                if is(n, "[") || is(n, "(") || is(n, "{") {
+                    depth += 1;
+                } else if is(n, "]") || is(n, ")") || is(n, "}") {
+                    depth -= 1;
+                }
+                n += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        n
+    }
+
     fn is_typename_at(&self, n: usize) -> bool {
         match self.peek_at(n).ident() {
             Some(s) => TYPE_KEYWORDS.contains(&&**s) || matches!(self.lookup(s), Some(Sym::Typedef(_))),
@@ -1372,7 +1426,7 @@ impl<'a> Parser<'a> {
     /// Every attribute GCC and clang know falls in one of three kinds:
     ///
     /// - Those the model represents: read here (`packed`, `aligned`, `may_alias`,
-    ///   `noreturn`, `weak`, `alias`, ...) and used where the declaration is.
+    ///   `noreturn`, `weak`, `alias`, `cleanup`, ...) and used where the declaration is.
     /// - Those that change nothing a program does, which are dropped: they ask for or
     ///   silence diagnostics, choose how code is placed, inlined or instrumented, or only
     ///   let the compiler assume something the source does not say (`nonnull`, `pure`,
@@ -1381,8 +1435,8 @@ impl<'a> Parser<'a> {
     ///   it, gives every one of those a meaning, so a binary that relied on it is reported
     ///   as a difference, never proved against a meaning the program does not have.
     /// - Those that change what the program means and that the model does not represent:
-    ///   a type of another size (`mode`, other vector sizes), code run at the end of a scope
-    ///   (`cleanup`), bytes in another order (`scalar_storage_order`), another calling
+    ///   a type of another size (`mode`, other vector sizes), bytes in another order
+    ///   (`scalar_storage_order`), another calling
     ///   convention (`transparent_union`, `pcs`), an object that is another's
     ///   (`alias` on an object), an object the startup code does not initialise (`noinit`),
     ///   or an optimisation option that changes the language (`optimize("wrapv")`).  They
@@ -1474,6 +1528,31 @@ impl<'a> Parser<'a> {
             "no_stack_protector" => self.no_ssp_seen = true,
             "cmse_nonsecure_call" => self.nonsecure_seen = true,
             "uninitialized" => self.uninit_seen = true,
+            // `cleanup(func)`: `func` is called with the variable's address when control
+            // leaves the variable's scope (see `SK::Cleanup`).  It is a variable's of a
+            // block only (anywhere else GCC ignores it, with a warning): read where
+            // `local_decl` says such a declaration is being read, and given to the variable
+            // there.  (The same tokens read again are the same attribute.)
+            "cleanup" => {
+                if !self.cleanup.ok || !self.decl_attr_applies() {
+                    return refuse(
+                        "here it is not in the declaration of a variable of a block (but of a parameter, a member, \
+                         a type, a statement or a declaration outside a function)",
+                    );
+                }
+                let func = match self.peek_at(2).ident() {
+                    Some(f) if self.peek_at(1).is_punct("(") && self.peek_at(3).is_punct(")") => f.clone(),
+                    _ => return refuse("its argument is not the name of a function"),
+                };
+                if !self.cleanup.seen.iter().any(|c| c.at == self.pos) {
+                    self.cleanup.seen.push(CleanupAttr {
+                        at: self.pos,
+                        std: spelled.starts_with("[["),
+                        func,
+                        loc,
+                    });
+                }
+            }
             "cverif_secret" => self.secret_seen |= MARK_SECRET,
             "cverif_public" => self.secret_seen |= MARK_PUBLIC,
             "cverif_constant_time" => self.ct_seen = true,
@@ -1746,7 +1825,11 @@ impl<'a> Parser<'a> {
                     // Both compilers follow `may_alias` on an enumeration, whose type the model
                     // does not tell from its integer type: it then counts everywhere.
                     let outer = std::mem::take(&mut self.may_alias_pending);
-                    base = Some(self.enum_spec()?);
+                    // (`cleanup` in the specifier of an enumeration is no variable's.)
+                    let cleanup_ok = std::mem::replace(&mut self.cleanup.ok, false);
+                    let e = self.enum_spec();
+                    self.cleanup.ok = cleanup_ok;
+                    base = Some(e?);
                     if std::mem::replace(&mut self.may_alias_pending, outer) > 0 {
                         self.prog.may_alias_untracked = true;
                     }
@@ -1893,7 +1976,10 @@ impl<'a> Parser<'a> {
         // declaration declares.)
         let outer_may_alias = std::mem::take(&mut self.may_alias_pending);
         let outer_std = self.may_alias_std;
+        // (Nor is `cleanup` there a variable's.)
+        let cleanup_ok = std::mem::replace(&mut self.cleanup.ok, false);
         let r = self.record_spec1(is_union);
+        self.cleanup.ok = cleanup_ok;
         self.aligned = outer_aligned;
         self.member_packed = outer_packed;
         self.may_alias_pending += outer_may_alias;
@@ -2638,6 +2724,9 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        if name.is_some() {
+            self.cleanup.name_end = self.pos;
+        }
         self.last_params = Vec::new();
         self.last_param_restrict = Vec::new();
         self.last_param_secret = Vec::new();
@@ -2921,9 +3010,14 @@ impl<'a> Parser<'a> {
     fn type_name(&mut self) -> Res<TypeId> {
         // (A type name is read inside other declarations: their attributes are not its.)
         let outer = std::mem::take(&mut self.may_alias_pending);
-        let (base, _) = self.declspec()?;
-        self.last_const = false;
-        let d = self.declarator(base)?;
+        // (Nor is `cleanup` in it a variable's.)
+        let cleanup_ok = std::mem::replace(&mut self.cleanup.ok, false);
+        let d = self.declspec().and_then(|(base, _)| {
+            self.last_const = false;
+            self.declarator(base)
+        });
+        self.cleanup.ok = cleanup_ok;
+        let d = d?;
         if d.name.is_some() {
             return err(d.loc, "unexpected identifier in type name");
         }
@@ -4171,6 +4265,7 @@ impl<'a> Parser<'a> {
         self.local_regs.clear();
         self.uses_entry_reg = false;
         self.nested.clear();
+        self.cleanup = Cleanups::default();
         self.cur_ret = ft.ret;
         self.cur_fn = id;
         self.cur_fn_name = self.prog.funcs[id as usize].name.clone();
@@ -4600,6 +4695,7 @@ impl<'a> Parser<'a> {
         self.expect("{")?;
         self.enter();
         let mut stmts = Vec::new();
+        let outer = std::mem::take(&mut self.cleanup.scope);
         while !self.eat("}") {
             if matches!(self.tok().tok, Tok::Eof) {
                 return err(self.loc(), "unexpected end of file in block");
@@ -4607,6 +4703,7 @@ impl<'a> Parser<'a> {
             self.block_item(&mut stmts)?;
         }
         self.leave();
+        scope_cleanups(&mut stmts, std::mem::replace(&mut self.cleanup.scope, outer));
         Ok(SK::Block(stmts))
     }
 
@@ -4618,8 +4715,16 @@ impl<'a> Parser<'a> {
         // An attribute on its own is a statement: `__attribute__((fallthrough));`.
         if self.is_kw("__attribute__") {
             let save = (self.pos, self.may_alias_pending, self.may_alias_std);
-            self.attrs()?;
+            // (`cleanup` may start a declaration, which reads it again: not kept here.)
+            let (cleanup_ok, seen) = (std::mem::replace(&mut self.cleanup.ok, true), self.cleanup.seen.len());
+            let r = self.attrs();
+            self.cleanup.ok = cleanup_ok;
+            let on_nothing = self.cleanup.seen.drain(seen..).next();
+            r?;
             if self.eat(";") {
+                if let Some(c) = on_nothing {
+                    return err(c.loc, "the attribute cleanup on no declaration is not modelled");
+                }
                 return Ok(());
             }
             // (Read again by the declaration or the statement it starts.)
@@ -4647,10 +4752,27 @@ impl<'a> Parser<'a> {
         self.pinned_seen = false;
         self.aligned = 0;
         self.may_alias_left();
-        let (base, spec) = self.declspec()?;
+        // The attributes `cleanup` of this declaration: those among its specifiers are every
+        // declarator's, those in a declarator its own (see `gnu_attr`, `take_cleanup`).
+        if let Some(c) = self.cleanup.seen.first() {
+            return err(c.loc, "the attribute cleanup on no declaration is not modelled");
+        }
+        let lead = self.past_std_attrs(self.pos);
+        self.cleanup.ok = true;
+        let spec = self.declspec();
+        self.cleanup.ok = false;
+        let (base, spec) = spec?;
+        let spec_cleanup = std::mem::take(&mut self.cleanup.seen);
+        if let Some(c) = spec_cleanup.iter().find(|c| c.std && c.at >= lead) {
+            return err(
+                c.loc,
+                "the attribute [[gnu::cleanup]] after the type of a declaration is not the variable's (GCC \
+                 ignores it there): not modelled",
+            );
+        }
         let spec_uninit = std::mem::take(&mut self.uninit_seen);
         if self.eat(";") {
-            return Ok(());
+            return self.no_cleanup(&spec_cleanup, "a declaration that declares no variable");
         }
         let spec_aligned = self.aligned;
         let spec_may_alias = self.may_alias_pending;
@@ -4662,7 +4784,9 @@ impl<'a> Parser<'a> {
             self.vla_dim = None;
             self.vla_ok = !spec.typedef && !spec.is_static && !spec.is_extern;
             self.asm_label = None;
+            self.cleanup.ok = true;
             let d = self.declarator(base);
+            self.cleanup.ok = false;
             self.vla_ok = false;
             let mut d = d?;
             if !spec.typedef {
@@ -4670,6 +4794,7 @@ impl<'a> Parser<'a> {
             }
             let label = self.asm_label.take();
             if let Some(count) = self.vla_dim.take() {
+                self.no_cleanup(&spec_cleanup, "a variable-length array")?;
                 let name = d.name.clone().unwrap_or_else(|| "?".into());
                 let Type::Array(elem, None) = self.prog.ty(d.ty).clone() else {
                     return err(
@@ -4758,6 +4883,16 @@ impl<'a> Parser<'a> {
                     _ => return err(d.loc, format!("register variable in `{l}` is not modelled")),
                 }
             }
+            // (GCC ignores the attribute on a typedef, a function and a static variable, with
+            // a warning; on a variable declared `extern` in the block it calls the function.)
+            let automatic =
+                !spec.typedef && !spec.is_extern && !spec.is_static && !matches!(self.prog.ty(d.ty), Type::Func(_));
+            if !automatic {
+                self.no_cleanup(
+                    &spec_cleanup,
+                    "a typedef, a function or a variable declared static or extern",
+                )?;
+            }
             if spec.typedef {
                 if self.made_typeless || self.spec_typeless {
                     self.typeless_typedefs.insert(name.clone());
@@ -4832,6 +4967,7 @@ impl<'a> Parser<'a> {
                 });
                 // (`__attribute__((uninitialized))` after the declarator.)
                 self.attrs()?;
+                let cleanup = self.take_cleanup(&spec_cleanup)?;
                 if !self.is("=")
                     && let Some((byte, clang)) = self.auto_fill.filter(|_| !self.uninit_seen)
                 {
@@ -4898,12 +5034,105 @@ impl<'a> Parser<'a> {
                 if self.prog.size_of(self.locals[var as usize].ty).is_none() {
                     return err(d.loc, format!("variable {name} has incomplete type"));
                 }
+                // The variable's scope, for its cleanup function, is what follows in the
+                // block: the statements after those of this declarator (the other
+                // declarators of the declaration included, as GCC has it).  After a label
+                // these statements are the label's, not the block's (see `stmt_inner`).
+                if let Some(c) = cleanup {
+                    if matches!(
+                        out.first().map(|s| &s.kind),
+                        Some(SK::Label(_) | SK::Case(..) | SK::Default)
+                    ) {
+                        return err(
+                            c.loc,
+                            format!("{name}, declared with the attribute cleanup right after a label, is not modelled"),
+                        );
+                    }
+                    let call = self.cleanup_call(&c, var)?;
+                    self.cleanup.scope.push((out.len(), call));
+                }
             }
             if !self.eat(",") {
                 break;
             }
         }
         self.expect(";")
+    }
+
+    /// The declarator just read, or the declaration (`spec`: the attributes `cleanup` among
+    /// its specifiers), declares `what`, which is no automatic variable: an attribute
+    /// `cleanup` on it is refused.
+    fn no_cleanup(&mut self, spec: &[CleanupAttr], what: &str) -> Res<()> {
+        let own = std::mem::take(&mut self.cleanup.seen);
+        match spec.iter().chain(&own).next() {
+            Some(c) => err(c.loc, format!("the attribute cleanup on {what} is not modelled")),
+            None => Ok(()),
+        }
+    }
+
+    /// The attribute `cleanup` of the automatic variable whose declarator was just read, if
+    /// it has one: among the specifiers of its declaration (`spec`) or in the declarator.
+    ///
+    /// Written `__attribute__((cleanup(f)))`, it is the variable's wherever it stands in
+    /// the declaration: GCC treats an attribute that applies to declarations only, written
+    /// where one of the type would stand, as the declaration's.  Written
+    /// `[[gnu::cleanup(f)]]` it is the variable's at the start of the declaration and right
+    /// after the variable's name (C23 6.7, 6.7.7.1); anywhere else it would be a type's,
+    /// where GCC ignores it.  Two on one variable are refused: GCC calls one of the two
+    /// functions, by an order it does not document.
+    fn take_cleanup(&mut self, spec: &[CleanupAttr]) -> Res<Option<CleanupAttr>> {
+        let own = std::mem::take(&mut self.cleanup.seen);
+        let after_name = self.cleanup.name_end..self.past_std_attrs(self.cleanup.name_end);
+        if let Some(c) = own.iter().find(|c| c.std && !after_name.contains(&c.at)) {
+            return err(
+                c.loc,
+                "the attribute [[gnu::cleanup]] in a declarator, other than right after the variable's name, is \
+                 not the variable's (GCC ignores it there): not modelled",
+            );
+        }
+        let mut all = spec.iter().chain(&own);
+        match (all.next(), all.next()) {
+            (c, None) => Ok(c.cloned()),
+            (_, Some(c)) => err(c.loc, "two attributes cleanup on one variable are not modelled"),
+        }
+    }
+
+    /// The call `func(&var)` that the attribute `cleanup(func)` of local `var` makes when
+    /// control leaves the variable's scope: what the same call written there would be (the
+    /// address converted to the type of the parameter), its value not used.
+    fn cleanup_call(&mut self, c: &CleanupAttr, var: u32) -> Res<Expr> {
+        let loc = c.loc;
+        let refuse = |why: &str| err(loc, format!("the attribute cleanup({}) is not modelled: {why}", c.func));
+        let Some(Sym::Func(f)) = self.lookup(&c.func).cloned() else {
+            return refuse("its argument is not a function declared before it");
+        };
+        let ft = (self.decl_ty.get(&f).cloned()).unwrap_or_else(|| self.prog.funcs[f as usize].ty.clone());
+        let param = match ft.params.as_slice() {
+            &[param] if ft.proto && !ft.variadic && self.prog.is_ptr(param) => param,
+            _ => return refuse("its function is not declared with one parameter, a pointer"),
+        };
+        let fty = self.prog.intern(Type::Func(ft.clone()));
+        let callee = self.rval(Expr {
+            kind: EK::Func(f),
+            ty: fty,
+            loc,
+        });
+        let ty = self.locals[var as usize].ty;
+        let addr = Expr {
+            kind: EK::Addr(Box::new(Expr {
+                kind: EK::Local(var),
+                ty,
+                loc,
+            })),
+            ty: self.prog.ptr_to(ty),
+            loc,
+        };
+        let arg = self.conv(addr, param);
+        Ok(Expr {
+            kind: EK::Call(Box::new(callee), vec![arg]),
+            ty: ft.ret,
+            loc,
+        })
     }
 
     /// The body of a loop: a statement (see `EK::RoundEnd`).
@@ -5078,6 +5307,8 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     self.expect("(")?;
                     self.enter();
+                    let outer = std::mem::take(&mut self.cleanup.scope);
+                    let first = self.locals.len() as u32;
                     let init = if self.eat(";") {
                         None
                     } else if self.is_typename() {
@@ -5102,9 +5333,36 @@ impl<'a> Parser<'a> {
                         Some(self.rval(e))
                     };
                     self.expect(")")?;
+                    // A variable of the first clause with a cleanup function: its scope is
+                    // the rest of the loop (C11 6.8.5p5), which the function is called at
+                    // the end of, not of each round.  `for (decl; c; s) body` is then read
+                    // as `{ decl; for (; c; s) body }`, which is the same loop unless a
+                    // `break` or `continue` leaves a statement expression of the
+                    // declaration (see `lower::HEADER`).
+                    let own = std::mem::replace(&mut self.cleanup.scope, outer);
+                    if !own.is_empty() && self.prog.stmt_exprs.keys().any(|t| *t >= first) {
+                        return err(
+                            loc,
+                            "a statement expression with control flow in a for statement that declares a variable \
+                             with the attribute cleanup is not modelled",
+                        );
+                    }
                     let body = self.body()?;
                     self.leave();
-                    return mk(SK::For(init, cond, step, Box::new(body)));
+                    if own.is_empty() {
+                        return mk(SK::For(init, cond, step, Box::new(body)));
+                    }
+                    // (Only a declaration declares such a variable.)
+                    let mut v = match init.map(|i| i.kind) {
+                        Some(SK::Block(v)) => v,
+                        _ => Vec::new(),
+                    };
+                    v.push(Stmt {
+                        kind: SK::For(None, cond, step, Box::new(body)),
+                        loc,
+                    });
+                    scope_cleanups(&mut v, own);
+                    return mk(SK::Block(v));
                 }
                 "switch" => {
                     self.pos += 1;
@@ -6468,17 +6726,22 @@ impl<'a> Parser<'a> {
                     self.enter();
                     let vla_total = self.vla_total;
                     let mut stmts = Vec::new();
+                    // (A block of its own for the attribute `cleanup`, and no part of the
+                    // declaration it may be read in.)
+                    let outer = std::mem::take(&mut self.cleanup);
                     while !self.eat("}") {
                         if matches!(self.tok().tok, Tok::Eof) {
                             return err(loc, "unexpected end of file in statement expression");
                         }
                         self.block_item(&mut stmts)?;
                     }
+                    let own = std::mem::replace(&mut self.cleanup, outer).scope;
                     self.leave();
                     self.expect(")")?;
-                    if !stmts
-                        .iter()
-                        .all(|s| matches!(s.kind, SK::Expr(_) | SK::Empty | SK::Init { .. }))
+                    if !own.is_empty()
+                        || !stmts
+                            .iter()
+                            .all(|s| matches!(s.kind, SK::Expr(_) | SK::Empty | SK::Init { .. }))
                     {
                         if self.vla_total != vla_total {
                             return err(
@@ -6486,7 +6749,13 @@ impl<'a> Parser<'a> {
                                 "a variable-length array declared in a statement expression with control flow is not modelled",
                             );
                         }
-                        return self.stmt_expr(stmts, loc);
+                        // (The value is computed, then the cleanup functions are called.)
+                        let t = self.locals.len() as u32;
+                        let e = self.stmt_expr(stmts, loc)?;
+                        if let Some(se) = self.prog.stmt_exprs.get_mut(&t) {
+                            scope_cleanups(&mut se.stmts, own);
+                        }
+                        return Ok(e);
                     }
                     let mut acc: Option<Expr> = None;
                     for st in stmts {
@@ -7432,6 +7701,22 @@ pub fn asm_operand(text: &str, reg: &str) -> String {
     out
 }
 
+/// The statements `stmts` of a block in which the variables of `own` are declared with the
+/// attribute `cleanup` (where the scope of each starts in `stmts`, and the call of its
+/// function, in the order of the declarations): what follows each declaration becomes the
+/// body of an `SK::Cleanup`, a later variable's inside an earlier one's, so that the
+/// functions are called in the reverse order of the declarations.
+fn scope_cleanups(stmts: &mut Vec<Stmt>, own: Vec<(usize, Expr)>) {
+    for (start, call) in own.into_iter().rev() {
+        let body = stmts.split_off(start.min(stmts.len()));
+        let loc = call.loc;
+        stmts.push(Stmt {
+            kind: SK::Cleanup { call, body },
+            loc,
+        });
+    }
+}
+
 /// Whether statement `s` (with the statements inside it) names local `var`.
 fn stmt_mentions_local(s: &Stmt, var: u32) -> bool {
     fn mentions(e: &Expr, var: u32) -> bool {
@@ -7456,6 +7741,7 @@ fn stmt_mentions_local(s: &Stmt, var: u32) -> bool {
                 || stmt_mentions_local(b, var)
         }
         SK::Return(Some(x)) => e(x),
+        SK::Cleanup { call, body } => e(call) || body.iter().any(|t| stmt_mentions_local(t, var)),
         SK::Case(..)
         | SK::Default
         | SK::Break
@@ -7493,6 +7779,10 @@ fn addressed_locals_stmt(s: &Stmt, from: u32, out: &mut Vec<u32>) {
             addressed_locals_stmt(b, from, out);
         }
         SK::Return(Some(x)) => e(x, out),
+        SK::Cleanup { call, body } => {
+            e(call, out);
+            body.iter().for_each(|t| addressed_locals_stmt(t, from, out));
+        }
         SK::Case(..)
         | SK::Default
         | SK::Break
@@ -7622,6 +7912,7 @@ fn stray_jump(s: &Stmt, in_loop: bool, in_switch: bool) -> Option<Loc> {
             .and_then(|i| stray_jump(i, in_loop, in_switch))
             .or_else(|| c.iter().chain(n).find_map(e))
             .or_else(|| stray_jump(b, true, in_switch)),
+        SK::Cleanup { call, body } => e(call).or_else(|| body.iter().find_map(|t| stray_jump(t, in_loop, in_switch))),
         SK::Break
         | SK::Continue
         | SK::Case(..)
@@ -7701,6 +7992,11 @@ impl Rewrite<'_> {
                 out.push(jump);
                 SK::Block(out)
             }
+            // (Its `return` leaves the scope by the jump it becomes.)
+            SK::Cleanup { call, body } => SK::Cleanup {
+                call: self.expr(call),
+                body: body.iter().map(|t| self.stmt(t)).collect(),
+            },
             k @ (SK::Case(..) | SK::Default | SK::Break | SK::Continue | SK::Empty) => k.clone(),
         };
         Stmt { kind, loc: s.loc }

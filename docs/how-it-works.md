@@ -692,6 +692,40 @@ local that lives now and that such a pointer may point into: the binary may
 have given it the dead one's place, so an access inside it is followed as an
 access to that local.
 
+### Variables with a cleanup function (`__attribute__((cleanup(f)))`)
+
+GNU C lets a variable of a block name a function that is called with the
+variable's address when the variable goes out of scope. Firmware uses it to
+zero a buffer of secrets or to give a lock back on every way out of a
+function, without writing the call before each `return`. The attribute is
+part of what the program does: a reading that dropped it would prove a binary
+that never zeroes the buffer.
+
+The front end reads the declaration and what follows it in its block as one
+statement with a way out: the call `f(&var)` is placed wherever control leaves
+that part of the block — where control falls off its end, and before each
+`return`, `break`, `continue` and `goto` inside it whose target is outside.
+The calls of several variables are nested, so the variable declared last is
+cleaned first. A `return` computes its value first, then the calls run, then
+the function returns the value computed: a cleanup function that changes the
+variable returned does not change the result. The variable of the first
+clause of a `for` statement is cleaned once, when the loop ends; a variable of
+a loop's body at the end of each round; one of a statement expression when
+the expression ends, after its value is taken. The placed call is an ordinary
+call: it is compared with the binary's as any call the source writes, whether
+the compiler kept it or expanded the function in place, and it has no
+coverage point of its own.
+
+This is what the GCC manual says and what GCC and clang were seen to do for
+each of these forms. Where they were seen to differ, or where the model has no
+answer, the function is `UNSUPPORTED` rather than read one way: a jump into
+the scope past the declaration (GCC calls the function on a variable nothing
+initialised, clang refuses the program), a `return` of a structure inside the
+scope (GCC copies it out before the function runs, clang may make the variable
+the function's result and return what the cleanup left), two `cleanup`
+attributes on one variable (GCC calls one of the two). The other refused forms
+are in [limits.md](limits.md).
+
 ### Callees that never return zero
 
 A compiler that sees a callee may work out that it never returns zero and

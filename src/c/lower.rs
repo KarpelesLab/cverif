@@ -16,6 +16,22 @@ const HEADER: usize = usize::MAX;
 struct Switch {
     cases: Vec<(u64, u64, usize)>,
     default: Option<usize>,
+    /// How many `cleanups` were in scope where the `switch` is.
+    cleanups: usize,
+}
+
+/// A variable declared with the `cleanup` attribute in whose scope the statement being
+/// lowered is (see `SK::Cleanup`).
+#[derive(Clone)]
+struct Cleanup {
+    /// Which scope this is: the same statements placed twice are two.
+    id: u32,
+    /// The call of the attribute's function with the variable's address.
+    call: Expr,
+    /// The lengths of `breaks` and `conts` where the scope starts: a `break` (`continue`)
+    /// leaves the scope if its target is one of those, not a later one.
+    breaks: usize,
+    conts: usize,
 }
 
 struct Lower<'a> {
@@ -37,6 +53,14 @@ struct Lower<'a> {
     /// value (see [`StmtExpr`]), and those placed.
     pending: HashMap<u32, StmtExpr>,
     placed: HashSet<u32>,
+    /// The variables with a cleanup function in whose scope the current statement is,
+    /// outermost first, and how many scopes were entered so far.
+    cleanups: Vec<Cleanup>,
+    cleanup_count: u32,
+    /// For each of `jumps`, the `cleanups` at the `goto`; for each label (its block), the
+    /// scopes it stands in.
+    jump_cleanups: Vec<Vec<Cleanup>>,
+    label_cleanups: HashMap<usize, Vec<u32>>,
 }
 
 pub fn lower(prog: &mut Program, fid: u32, body: &Stmt) -> Res<Body> {
@@ -55,9 +79,40 @@ pub fn lower(prog: &mut Program, fid: u32, body: &Stmt) -> Res<Body> {
         jumps: Vec::new(),
         pending,
         placed: HashSet::new(),
+        cleanups: Vec::new(),
+        cleanup_count: 0,
+        jump_cleanups: Vec::new(),
+        label_cleanups: HashMap::new(),
     };
     l.cur = l.new_block();
     l.stmt(body)?;
+    // A `goto` runs the cleanup functions of the variables whose scope it leaves, the
+    // last declared first, before their lifetimes end (below).  One into the scope of
+    // such a variable from outside it (past its declaration: GCC then runs the function
+    // on a variable nothing initialised, clang refuses the jump) is not modelled.
+    for (k, from) in std::mem::take(&mut l.jump_cleanups).into_iter().enumerate() {
+        let (b, target) = (l.jumps[k].0, l.jumps[k].1);
+        let loc = l.blocks[b].term_loc;
+        let to = match l.label_cleanups.get(&target) {
+            Some(to) => to.as_slice(),
+            None if from.is_empty() => continue,
+            None => {
+                return err(
+                    loc,
+                    "a goto out of the scope of a variable with the attribute cleanup, to a label that is not defined",
+                );
+            }
+        };
+        if to.len() > from.len() || to.iter().zip(&from).any(|(t, f)| *t != f.id) {
+            return err(
+                loc,
+                "a goto into the scope of a variable with the attribute cleanup, past its declaration, is not modelled",
+            );
+        }
+        for c in from[to.len()..].iter().rev() {
+            l.blocks[b].ops.push(c.op());
+        }
+    }
     for (b, _, mut dead) in std::mem::take(&mut l.jumps) {
         if !dead.is_empty() {
             dead.sort_unstable();
@@ -134,6 +189,18 @@ pub fn lower(prog: &mut Program, fid: u32, body: &Stmt) -> Res<Body> {
         }
     }
     Ok(Body { blocks })
+}
+
+impl Cleanup {
+    /// The call, as an operation.  It is no statement of the source: like the bookkeeping
+    /// of lifetimes, it has no coverage point.
+    fn op(&self) -> Op {
+        Op {
+            kind: OpKind::Eval(self.call.clone()),
+            loc: self.call.loc,
+            cov: NO_COV,
+        }
+    }
 }
 
 /// The truth value of a controlling expression that is an integer constant.
@@ -722,6 +789,7 @@ impl Lower<'_> {
                 self.switches.push(Switch {
                     cases: Vec::new(),
                     default: None,
+                    cleanups: self.cleanups.len(),
                 });
                 self.breaks.push(end);
                 self.stmt(body)?;
@@ -741,6 +809,13 @@ impl Lower<'_> {
                 let Some(sw) = self.switches.last_mut() else {
                     return err(loc, "case label outside switch");
                 };
+                // (The `switch` would jump past the declaration, into the variable's scope.)
+                if sw.cleanups != self.cleanups.len() {
+                    return err(
+                        loc,
+                        "a case label in the scope of a variable with the attribute cleanup declared inside the switch is not modelled",
+                    );
+                }
                 match &s.kind {
                     SK::Case(lo, hi) => sw.cases.push((*lo, *hi, b)),
                     _ => sw.default = Some(b),
@@ -756,6 +831,7 @@ impl Lower<'_> {
                         "a break out of a statement expression in the controlling expression of a loop or switch is not modelled",
                     );
                 }
+                self.leave_cleanups(|c, l| c.breaks == l.breaks.len());
                 let n = self.new_block();
                 self.goto(t, n, loc);
             }
@@ -769,6 +845,7 @@ impl Lower<'_> {
                         "a continue out of a statement expression in the controlling expression of a loop or switch is not modelled",
                     );
                 }
+                self.leave_cleanups(|c, l| c.conts == l.conts.len());
                 let n = self.new_block();
                 self.goto(t, n, loc);
             }
@@ -777,6 +854,44 @@ impl Lower<'_> {
                     Some(e) => Some(self.hoist(e)?),
                     None => None,
                 };
+                // The value is computed first, then the cleanup functions run: what they do
+                // to the variables does not change it.  So do GCC and clang for a scalar.
+                // For a structure or a union GCC copies the value first too, where clang
+                // may make the variable returned the function's result itself, which the
+                // cleanup functions then change: one meaning for each compiler.
+                let e = match e {
+                    Some(e) if !self.cleanups.is_empty() && matches!(self.prog.ty(e.ty), Type::Record(_)) => {
+                        return err(
+                            e.loc,
+                            "a return of a structure or a union in the scope of a variable with the attribute cleanup is not modelled (GCC copies the value before the cleanup function runs, clang may not)",
+                        );
+                    }
+                    Some(e) if !self.cleanups.is_empty() && e.ty != VOID => {
+                        let (ty, loc) = (e.ty, e.loc);
+                        let local = Expr {
+                            kind: EK::Local(self.temp(ty)),
+                            ty,
+                            loc,
+                        };
+                        let set = Expr {
+                            kind: EK::Assign(Box::new(local.clone()), Box::new(e)),
+                            ty,
+                            loc,
+                        };
+                        self.blocks[self.cur].ops.push(Op {
+                            kind: OpKind::Eval(set),
+                            loc,
+                            cov: NO_COV,
+                        });
+                        Some(Expr {
+                            kind: EK::Load(Box::new(local)),
+                            ty,
+                            loc,
+                        })
+                    }
+                    e => e,
+                };
+                self.leave_cleanups(|_, _| true);
                 let cur = self.cur;
                 self.finish(cur, Term::Ret(e), loc, true);
                 self.cur = self.new_block();
@@ -784,15 +899,45 @@ impl Lower<'_> {
             SK::Goto(name) => {
                 let t = self.label(name);
                 self.jumps.push((self.cur, t, Vec::new()));
+                self.jump_cleanups.push(self.cleanups.clone());
                 let n = self.new_block();
                 self.goto(t, n, loc);
             }
             SK::Label(name) => {
                 let b = self.label(name);
                 self.targets.push(b);
+                self.label_cleanups
+                    .insert(b, self.cleanups.iter().map(|c| c.id).collect());
                 self.goto(b, b, loc);
+            }
+            SK::Cleanup { call, body } => {
+                let c = Cleanup {
+                    id: self.cleanup_count,
+                    call: call.clone(),
+                    breaks: self.breaks.len(),
+                    conts: self.conts.len(),
+                };
+                self.cleanup_count += 1;
+                self.cleanups.push(c);
+                for s in body {
+                    self.stmt(s)?;
+                }
+                // Control falls out of the scope.
+                let c = self.cleanups.pop().expect("pushed above");
+                self.blocks[self.cur].ops.push(c.op());
             }
         }
         Ok(())
+    }
+
+    /// Before a jump out of the current statement: the calls of the cleanup functions of
+    /// the variables whose scope it leaves (the innermost ones, as far as `leaves` says),
+    /// the last declared first.
+    fn leave_cleanups(&mut self, leaves: impl Fn(&Cleanup, &Self) -> bool) {
+        let ops: Vec<Op> = (self.cleanups.iter().rev())
+            .take_while(|c| leaves(c, self))
+            .map(Cleanup::op)
+            .collect();
+        self.blocks[self.cur].ops.extend(ops);
     }
 }

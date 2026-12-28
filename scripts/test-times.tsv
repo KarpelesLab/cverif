@@ -2459,3 +2459,9 @@ lto_units	unique_statics_next_to_a_unit_without_lto	0.1
 lib	c::exec::tests::symbols_of_lto_partitions_are_candidates_by_their_recorded_unit	0.0
 lib	image::tests::debug_records_say_the_unit_of_a_function_or_an_object	0.0
 lib	lines::tests::a_placed_entry_is_its_declaring_units	0.0
+cleanup_attr	cleanups_are_proved	0.3
+cleanup_attr	modelled_forms_are_read	0.0
+cleanup_attr	other_cleanups_are_differences	0.6
+cleanup_attr	the_attribute_outside_a_block_is_refused	0.0
+cleanup_attr	the_reported_function_is_proved	0.3
+cleanup_attr	unmodelled_forms_are_unsupported	0.0

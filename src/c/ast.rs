@@ -745,6 +745,16 @@ pub enum SK {
     Goto(Rc<str>),
     Label(Rc<str>),
     Empty,
+    /// The rest of a block after the declaration of a variable with GNU C's `cleanup`
+    /// attribute: `body` is what follows the declaration up to the end of its block, and
+    /// `call` (the attribute's function called with the variable's address) is evaluated
+    /// whenever control leaves `body`: by falling out of it, by `break`, `continue` or
+    /// `goto` to a place outside it, and by `return` once the value returned is computed
+    /// (see `lower`).  Not when a call inside does not return.
+    Cleanup {
+        call: Expr,
+        body: Vec<Stmt>,
+    },
 }
 
 /// Control-flow graph of a function body.

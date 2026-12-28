@@ -746,18 +746,43 @@ types, calling conventions, overflow assumptions and source constructs.
   `aligned` on a typedef of a structure, union or array, which gives the type that
   alignment, lower or higher, as GCC documents and clang does: it places the
   objects and members of the type, an argument of it is passed by its natural
-  alignment; `may_alias`, `noreturn`, `weak`, `alias` of a function, `naked`, ...); those that
+  alignment; `may_alias`, `noreturn`, `weak`, `alias` of a function, `naked`, `cleanup`
+  on a variable of a block, see below, ...); those that
   change nothing a program does are dropped (diagnostics, inlining, placement,
   instrumentation, and assumptions such as `pure`, `const`, `nonnull`, `malloc`,
   which can only turn a binary that relies on them into a difference); `used`,
   `constructor`, `interrupt` and the like make the function's parameters
   unconstrained (code the source does not show may call it). Any other attribute
-  — `mode`, other vector types, `cleanup`, `scalar_storage_order`, `transparent_union`,
+  — `mode`, other vector types, `scalar_storage_order`, `transparent_union`,
   `pcs`, `noinit`, `alias` of an object, an `optimize` option other than a level, a
   code-generation choice or the stack protector's, `aligned` on a typedef of a scalar or pointer type that
   changes its alignment (refused where the typedef is named), and every attribute
   cverif does not know — is refused: in a function body it makes the function
   `UNSUPPORTED`, elsewhere the unit is not read.
+- `__attribute__((cleanup(f)))` (also `__cleanup__`, and `[[gnu::cleanup(f)]]` at the
+  start of the declaration or right after the variable's name) on a variable of a block
+  with automatic storage: `f` is called with the variable's address whenever control
+  leaves the variable's scope, as GCC documents and as GCC and clang do — at the end of
+  the block, at a `return` (after the value returned is computed), at a `break`, a
+  `continue` or a `goto` that leaves the scope (one back to before the declaration
+  included); several variables are cleaned in the reverse order of their declarations;
+  a variable of the body of a loop at the end of each round, one of the first clause of
+  a `for` statement once, when the loop ends; one of a statement expression when the
+  expression ends, after its value is taken. The call is an ordinary call of `f`,
+  compared like one written there (`f` need not be defined in the sources). Nothing
+  is called where a call inside the scope does not return (`longjmp`, a `noreturn`
+  function), as the compilers have it. What is not modelled is `UNSUPPORTED`, with the
+  form named: a `goto` or a `case` label that enters the scope past the declaration
+  (GCC then runs `f` on a variable nothing initialised, clang refuses the program); a
+  declaration with the attribute right after a label; two `cleanup` attributes on one
+  variable; the attribute on a variable-length array; a `return` of a structure or a
+  union inside the scope (GCC copies the value before `f` runs, clang may return the
+  variable itself, which `f` then changes); a statement expression with control flow in
+  a `for` statement whose first clause declares such a variable; an argument that is
+  not a function declared with one parameter, a pointer. Where GCC ignores the
+  attribute with a warning (a `static` or `extern` variable, a typedef, a parameter, a
+  member, `[[gnu::cleanup(f)]]` after the type or after an array declarator) it is
+  refused rather than dropped.
 - `#pragma pack` (and `_Pragma("pack(...)")`): the structures and unions defined
   under it are laid out as GCC and clang lay them out, in the forms the two read
   alike: `()`, `(N)`, `(push)`, `(push, N)`, `(push, id)`, `(push, id, N)`,

@@ -1,7 +1,8 @@
 /* GNU attributes that change what the program means and that the model does not represent:
  * each function is reported unsupported, not verified without them.  MUTANT builds the
  * binary without the attribute, as a model that ignored it would read the source: it must
- * not be proved either. */
+ * not be proved either.  (`cleanup` is modelled, issue #263: its function is proved, and
+ * the binary without the attribute is a difference.) */
 #if MUTANT
 #define ATTR(a)
 #else
