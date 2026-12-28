@@ -1568,6 +1568,11 @@ fn a_macro_left_in_a_block_stops_the_crate_unless_it_adds_no_item() {
             "pub fn other() { extern crate dep as alloc; alloc::vec![1u8]; }",
             invoke,
         ),
+        // Without std no outer scope has these names, and a glob of the
+        // block could be what gives them.
+        (empty, "pub fn other() { use dep::*; std::println!(\"x\"); }", invoke),
+        (empty, "pub fn other() { use dep::*; println!(\"x\"); }", invoke),
+        (empty, "pub fn other() { use dep::*; alloc::vec![1u8]; }", invoke),
         // A file that is not read, whose text is a block with its items.
         (empty, "pub fn other() -> u32 { include!(\"part.rs\") }", invoke),
         // An attribute or a derive of another crate rewrites what it
@@ -1655,6 +1660,9 @@ fn a_macro_left_in_a_block_stops_the_crate_unless_it_adds_no_item() {
     for new in [
         "pub fn other() { use core::assert as check; check!(true); }",
         "pub fn other() { ::core::assert!(true); }",
+        "pub fn other() { use dep::*; core::assert!(true); assert!(true); }",
+        "pub fn other() { std::println!(\"x\"); println!(\"x\"); }",
+        "pub fn other() { #[test] fn check() {} }",
         "extern crate alloc;\npub fn other() { alloc::vec![1u8]; }",
         "pub fn other() { #[rustfmt::skip] struct Local; }",
         "pub fn other() { #[cfg_attr(target_arch = \"arm\", inline)] fn local() {} }",

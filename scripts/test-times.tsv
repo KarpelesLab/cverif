@@ -2564,3 +2564,7 @@ rust_skipped	naming_core_again_leaves_it_the_dependency_of_that_name	0.0
 rust_skipped	naming_core_again_leaves_it_the_standard_library	0.1
 lib	c::target::tests::optimize_operands_that_name_strict_aliasing	0.0
 lib	rust::macros::extent::tests::whether_a_type_begins_is_certain_or_refused	0.0
+rust_skipped	a_macro_exported_from_a_block_is_the_macro_of_the_crate_root	0.4
+rust_skipped	a_macro_left_in_a_block_stops_the_crate_unless_it_adds_no_item	0.1
+rust_skipped	a_macro_reexported_through_a_dependency_of_a_dependency_is_known	1.8
+rust_skipped	a_module_that_an_unknown_condition_leaves_out_adds_nothing_to_the_crate	0.8
