@@ -402,6 +402,9 @@ thread_local! {
     static HIGH_HERE: Cell<isize> = const { Cell::new(0) };
     /// The state of this thread's job (see [`job`]): `IN_JOB` and what follows; 0: none.
     static JOB: Cell<u8> = const { Cell::new(0) };
+    /// The most a function verified on this thread held since [`most_from_here`] (see
+    /// [`most_held`]).
+    static MOST_HERE: Cell<isize> = const { Cell::new(0) };
     /// What this thread allocated less what it freed (bytes) since it last added that to
     /// [`LIVE`].
     static UNCOUNTED: Cell<isize> = const { Cell::new(0) };
@@ -455,7 +458,10 @@ fn add(bytes: isize) {
     // (What the function this thread verifies holds: see `HELD`.)
     let slot = SLOT.try_with(|s| s.get()).unwrap_or(0);
     if slot != 0 {
-        HELD[slot - 1].fetch_add(bytes, Relaxed);
+        let held = HELD[slot - 1].fetch_add(bytes, Relaxed) + bytes;
+        if bytes > 0 {
+            MOST[slot - 1].fetch_max(held, Relaxed);
+        }
     }
 }
 
@@ -1253,6 +1259,20 @@ pub(crate) fn job() -> Job {
     Job(JOB.with(|j| j.get() == 0 && j.replace(IN_JOB) == 0))
 }
 
+/// This thread starts on a function of the run: [`most_held`] is of what it verifies from
+/// here on.
+pub(crate) fn most_from_here() {
+    MOST_HERE.with(|m| m.set(0));
+}
+
+/// The most memory the verification of a function held on this thread since
+/// [`most_from_here`], in every way it was tried (bytes: what the thread allocated less
+/// what it freed since the function was entered, see [`enter`]); 0 where nothing was
+/// verified since, or the allocator does not count.
+pub(crate) fn most_held() -> usize {
+    MOST_HERE.with(|m| m.get()).max(0) as usize
+}
+
 /// See [`job`].
 pub(crate) struct Job(bool);
 
@@ -1666,6 +1686,13 @@ pub fn peak_used() -> usize {
     PEAK_USED.load(Relaxed)
 }
 
+/// Whether the memory in use was above the first mark of the limit when its watch last
+/// looked (see [`set_limit`]): nothing new starts then while something is in progress.
+/// False without a limit.
+pub fn short() -> bool {
+    OVER.load(Relaxed)
+}
+
 /// How often the watch of the limit asked for a function's verification to be given up.
 pub fn times_asked() -> usize {
     ASKED.load(Relaxed)
@@ -1976,6 +2003,8 @@ static SLOTS: [Mutex<Slot>; SLOT_COUNT] = [const { Mutex::new(Slot { name: [0; 9
 /// For each slot, the bytes its thread allocated less those it freed since the function
 /// was entered: what the function's verification holds (a thread frees what it allocated).
 static HELD: [AtomicIsize; SLOT_COUNT] = [const { AtomicIsize::new(0) }; SLOT_COUNT];
+/// For each slot, the most `HELD` was for the function in it.
+static MOST: [AtomicIsize; SLOT_COUNT] = [const { AtomicIsize::new(0) }; SLOT_COUNT];
 /// The slot, plus one, of the function the watch of the limit asks to give up (0: none; a
 /// failed allocation asks with `CHOSEN`, see [`answer`]).
 static TARGET: AtomicUsize = AtomicUsize::new(0);
@@ -2009,6 +2038,24 @@ fn press_largest(least: usize) -> bool {
     TARGET.store(i + 1, SeqCst);
     PRESSED.store(true, SeqCst);
     true
+}
+
+/// What the verification of each function in progress holds: its name (as far as it is
+/// kept: 96 bytes) and the bytes its thread allocated less those it freed since the
+/// function was entered, the one that holds the most first.  For what is said of the memory
+/// of a run (the progress log, the warning when a limit is passed): it allocates, so it is
+/// not for where an allocation failed.
+pub fn held_by_functions() -> Vec<(String, usize)> {
+    let mut all = Vec::new();
+    for (i, slot) in SLOTS.iter().enumerate() {
+        let Ok(s) = slot.try_lock() else { continue };
+        if s.len != 0 {
+            let name = String::from_utf8_lossy(&s.name[..s.len]).into_owned();
+            all.push((name, HELD[i].load(Relaxed).max(0) as usize));
+        }
+    }
+    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    all
 }
 
 /// This thread verifies the function `name` until the value returned is dropped: the
@@ -2048,6 +2095,7 @@ pub(crate) fn enter(name: &str) -> Entered {
         s.len = n;
         settle();
         HELD[i].store(0, Relaxed);
+        MOST[i].store(0, Relaxed);
         WANTS[i].store(0, SeqCst);
         FLAGS[i].store(0, SeqCst);
         TURNS[i].fetch_add(1, SeqCst);
@@ -2091,6 +2139,8 @@ impl Drop for Entered {
                 rest();
             }
             over(self.slot);
+            let most = MOST[self.slot - 1].load(Relaxed);
+            let _ = MOST_HERE.try_with(|m| m.set(m.get().max(most)));
             let _ = PROTECTED.compare_exchange(self.slot, 0, Relaxed, Relaxed);
             SLOTS[self.slot - 1].lock().unwrap_or_else(|e| e.into_inner()).len = 0;
             SLOT.with(|c| c.set(self.outer));

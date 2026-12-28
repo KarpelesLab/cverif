@@ -13197,6 +13197,9 @@ const THREAD_LOCALS: &[(&str, &str, &str)] = &[
     ("mem.rs", "HELD_HERE", "count"),
     ("mem.rs", "HIGH_HERE", "count"),
     ("mem.rs", "JOB", "scope"),
+    // (The most a function held since the thread wrote its `start` line in the progress
+    // log, for its `done` line: see `mem::most_from_here`.)
+    ("mem.rs", "MOST_HERE", "attempt"),
     ("mem.rs", "SLOT", "scope"),
     ("mem.rs", "UNCOUNTED", "count"),
     // (Which of the heap's locks the thread's blocks are under: given at its first

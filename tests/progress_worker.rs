@@ -12,7 +12,8 @@
 //! * every result of the report has its two lines, whether a worker verified it or not
 //!   (issue #237: see also `every_result_of_the_report_has_its_lines_in_the_progress_log`
 //!   in `time_limit_wait.rs`);
-//! * the fields the lines always had are as they were.
+//! * the fields the lines always had are as they were; the `done` line of a function that
+//!   a worker verified says before the worker what its verification held (issue #256).
 //!
 //! The tests that build C skip themselves without `arm-none-eabi-gcc`.
 
@@ -147,7 +148,16 @@ fn workers(round: &[Line], jobs: usize) -> HashMap<(String, String), Option<Stri
             }
             "done" => {
                 let fields = ["event", "name", "address", "status", "detail", "work", "ms", "cached"];
+                // (Then the most memory its verification held, in bytes, where a worker
+                // verified it, and only there.)
+                let own = match own.split_last() {
+                    Some((&"held", before)) => before,
+                    _ => own,
+                };
                 assert_eq!(own, fields, "{}", line.text);
+                let held = line.get("held").map(|h| h.parse::<u64>());
+                assert!(!matches!(held, Some(Err(_))), "{}", line.text);
+                assert_eq!(held.is_some(), line.worker().is_some(), "{}", line.text);
                 let started = by
                     .get(&subject)
                     .unwrap_or_else(|| panic!("ends unstarted: {}", line.text));

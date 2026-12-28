@@ -147,6 +147,26 @@ making such a check). `N` is at most the `-j` of the run, and less where the sys
 fewer threads start (the run says so on the standard error). Threads of other names verify nothing the log has lines for (see
 [usage.md](usage.md#speed-and-limits)).
 
+Two more fields say where the memory of a run goes; they come before `worker`, which
+stays the last field of a line, and a reader that does not know them can pass over them:
+
+- `"held":N` on the `done` line of a function that a worker verified: the most bytes its
+  verification held at once, in every way it was tried (what its thread allocated less
+  what it freed since the function started, counted in steps of 256 KiB at the finest,
+  so a small function may say 0 or a few hundred bytes; always 0 in a program that uses
+  the library without its allocator, which is what counts). The functions with the
+  largest values are those a run under a memory limit gives up first;
+- `"memory":{"limit":L,"in_use":U,"allocated":A,"in_progress":[{"name":...,"held":N},...]}`
+  on the `start` and `done` lines written while the run is short of memory under a
+  limit (`--memory-limit`, or the one the system sets): `U`, the memory in use that is
+  compared with the limit `L`, is above the mark where nothing new starts (see
+  [usage.md](usage.md#speed-and-limits)); `A` is the bytes allocated; `in_progress`
+  has each function being verified at that moment with the bytes it holds, the largest
+  first. `A` less the sum of those is what no function holds (the program as read, the
+  results so far, work that is not the verification of a function), and `U` less `A`
+  is what the allocator keeps free and the stacks of the threads. A run that the system
+  ends for its memory has, in the last such lines, what held it.
+
 (A run that has no memory for an allocation of its own does not stop there: it gives one
 function up, `BOUNDED` with `out of memory`, and writes its report. If it cannot go on all the same,
 it names the functions it was verifying on the standard error before it ends.) The lines come in the order the functions start and end, which depends on the

@@ -97,9 +97,12 @@ impl Progress {
     /// on none where the line is not written by the thread that goes on to verify it.
     pub(super) fn start(&self, name: &str, addr: u32, worker: Option<&str>) {
         if self.on() {
+            // (What the `done` line says the function held is of this thread from here.)
+            crate::mem::most_from_here();
             let text = format!(
-                "{{\"event\":\"start\",\"name\":{},\"address\":{addr}{}}}\n",
+                "{{\"event\":\"start\",\"name\":{},\"address\":{addr}{}{}}}\n",
                 crate::explain::json_str(name),
+                memory(),
                 by(worker)
             );
             self.line(text, None);
@@ -111,7 +114,7 @@ impl Progress {
     pub(super) fn done(&self, r: &FuncReport, worker: Option<&str>) {
         if self.on() {
             let text = format!(
-                "{{\"event\":\"done\",\"name\":{},\"address\":{},\"status\":{},\"detail\":{},\"work\":{},\"ms\":{},\"cached\":{}{}}}\n",
+                "{{\"event\":\"done\",\"name\":{},\"address\":{},\"status\":{},\"detail\":{},\"work\":{},\"ms\":{},\"cached\":{}{}{}{}}}\n",
                 crate::explain::json_str(&r.name),
                 r.addr,
                 crate::explain::json_str(&r.status.label().to_lowercase()),
@@ -119,6 +122,8 @@ impl Progress {
                 r.work,
                 r.millis,
                 r.cached,
+                held(worker),
+                memory(),
                 by(worker)
             );
             self.line(text, Some((&r.name, r.addr)));
@@ -148,10 +153,42 @@ impl Progress {
     }
 }
 
+/// On the `done` line of a function that `worker` verified: the most memory its verification
+/// held (bytes; see `mem::most_held`: on this thread since the function's `start` line,
+/// which the same thread wrote), so that the functions a run's memory goes to can be found
+/// in its log (#256).  Nothing where no worker verified it; 0 where the process does not
+/// count its allocations (another allocator than `mem::Reserve`).
+fn held(worker: Option<&str>) -> String {
+    worker.map_or_else(String::new, |_| format!(",\"held\":{}", crate::mem::most_held()))
+}
+
+/// On a line written while the run is short of memory under a limit (the memory in use is
+/// above the limit's first mark, see `mem::set_limit`): the limit, the memory in use and
+/// the bytes allocated, and what the verification of each function in progress holds, the
+/// largest first.  What is allocated and held by none of them is the difference (#256: a
+/// run that the system ends for its memory leaves in its log what held it).  Nothing
+/// otherwise.
+fn memory() -> String {
+    if !crate::mem::short() {
+        return String::new();
+    }
+    let functions: Vec<String> = (crate::mem::held_by_functions().iter())
+        .map(|(name, held)| format!("{{\"name\":{},\"held\":{held}}}", crate::explain::json_str(name)))
+        .collect();
+    // (What is in use is no less than what is allocated: read in that order.)
+    let allocated = crate::mem::live_bytes();
+    format!(
+        ",\"memory\":{{\"limit\":{},\"in_use\":{},\"allocated\":{allocated},\"in_progress\":[{}]}}",
+        crate::mem::limit(),
+        crate::mem::in_use().max(allocated),
+        functions.join(",")
+    )
+}
+
 /// The last field of a line about work that `worker` does: its name, for the function a
 /// thread was verifying when it failed to be found from the name the failure is reported
 /// under.  Nothing where no worker does the work (the fields before it are those the lines
-/// always had).
+/// always had, and then what a line says of memory: see `held` and `memory`).
 fn by(worker: Option<&str>) -> String {
     worker.map_or_else(String::new, |w| format!(",\"worker\":{}", crate::explain::json_str(w)))
 }
@@ -199,8 +236,9 @@ mod tests {
         // (Without a log nothing is asked of the thread.)
         assert_eq!(run_jobs(&[0], 1, |_| Progress(None).worker()), [None]);
 
-        // The field is the last of its line, after those the lines always had, and is left
-        // out where no worker does the work.
+        // The field is the last of its line, after those the lines always had and what the
+        // function held (nothing here: no function was verified), and both are left out
+        // where no worker does the work.
         let report = assembly_report(&Default::default(), "f", 16, Status::Proved, &[]).report;
         log.start("f", 16, Some("cverif-worker-2"));
         log.done(&report, Some("cverif-worker-2"));
@@ -212,7 +250,7 @@ mod tests {
             r#"{"event":"done","name":"f","address":16,"status":"proved","detail":"","work":0,"ms":0,"cached":false"#;
         let lines = [
             r#"{"event":"start","name":"f","address":16,"worker":"cverif-worker-2"}"#.to_string(),
-            format!(r#"{done},"worker":"cverif-worker-2"}}"#),
+            format!(r#"{done},"held":0,"worker":"cverif-worker-2"}}"#),
             r#"{"event":"start","name":"f","address":16}"#.to_string(),
             format!("{done}}}"),
             r#"{"event":"end"}"#.to_string(),
@@ -249,7 +287,7 @@ mod tests {
             r#"{"event":"start","name":"f","address":16}"#.to_string(),
             done("f", 16, ""),
             r#"{"event":"start","name":"g","address":32,"worker":"cverif-worker-1"}"#.to_string(),
-            done("g", 32, r#","worker":"cverif-worker-1""#),
+            done("g", 32, r#","held":0,"worker":"cverif-worker-1""#),
             r#"{"event":"start","name":"g","address":48}"#.to_string(),
             done("g", 48, ""),
             r#"{"event":"end"}"#.to_string(),
