@@ -2258,6 +2258,8 @@ pub(super) fn ct_callees(prog: &Program, image: &Image, env: &CEnv, opts: &Optio
         let mut verdict: HashMap<String, (String, Option<String>)> = HashMap::new();
         for f in &report.funcs {
             let claim = match &f.constant_time {
+                // (Marked, and only proved as its callers call it: see `ct_fitted`.)
+                Some(o) if o.claim == "inconclusive" && o.note.starts_with(CT_FITTED) => CT_FITTED_STATE.to_string(),
                 Some(o) => o.claim.to_string(),
                 // (Verified without the constant-time check: a routine in assembly.)
                 None if matches!(f.status, Status::Proved | Status::Bounded(_)) => "not checked".into(),
@@ -2547,6 +2549,9 @@ struct Inputs {
     written: HashMap<String, crate::ct::Writes>,
     nonnull: HashMap<String, BTreeSet<usize>>,
     fixed: HashMap<String, BTreeSet<u32>>,
+    /// The functions that are not checked on their own: the checks follow their code from
+    /// the functions that call them (see `ct_fitted`).
+    followed: BTreeSet<String>,
 }
 
 impl Inputs {
@@ -2559,8 +2564,105 @@ impl Inputs {
             .with_store_masks(&self.masks)
             .with_secret_ret(&self.secret_ret);
         next.set_round(&self.slots, &self.written, &self.nonnull, &self.fixed);
+        next.set_followed(&self.followed);
         next
     }
+}
+
+/// How the note of a claim starts that is not established because the compiler fitted a
+/// function to its callers (see `ct_fitted`).
+pub(super) const CT_FITTED: &str = "constant time not checked under a changed calling interface";
+
+/// The note of a function marked constant time whose code the compiler fitted to its
+/// callers (see `ct_fitted`): its marks name parameters of the source, and where the
+/// binary's function takes them is not known.  `callers`: those it is proved equal to its
+/// source as called from, where that is known (`private_conventions`).
+pub(super) fn ct_fitted_note(callers: &[String]) -> String {
+    let unknown = "where the binary's function takes what is marked secret is not known";
+    match callers {
+        [] => format!("{CT_FITTED}: {unknown}"),
+        _ => format!(
+            "{CT_FITTED}: equal to the source as called from {}, but {unknown}",
+            callers.join(", ")
+        ),
+    }
+}
+
+/// What the claim of a function is called, by the results that rest on it, where it is
+/// not checked because the compiler fitted the function to its callers.
+const CT_FITTED_STATE: &str = "not checked under a changed calling interface";
+
+/// What a result that gave secrets to `name`, a function followed from its callers (see
+/// `ct_fitted`), says where a check made with it followed still gave it secrets by a call.
+fn ct_rests_on_fitted(name: &str) -> String {
+    format!("constant time not established: it rests on {name}: {CT_FITTED_STATE}")
+}
+
+/// What the result of a check says that followed the functions `through` (see `ct_fitted`)
+/// and did not find the binary equal to the source with them, where the function's own
+/// verdict is not a difference.
+fn ct_followed_differs(through: &[String]) -> String {
+    format!(
+        "{CT_FITTED}: the code of {}, followed from this function, is not shown to be the source's",
+        through.join(", ")
+    )
+}
+
+/// The functions whose code the verification of `fid` follows on both sides for the checks
+/// of constant time (see `ct::Spec::follows`): those the obligations of the round name
+/// that the function may reach by its own calls, and by the calls of what it follows on
+/// the way (a function with no code of its own to compare a call with, or one of these).
+///
+/// Following a function is never less than comparing its call as a call: the binary's
+/// instructions of the function are then executed where the caller enters them, with the
+/// registers and the memory the caller's own code leaves, and the checker sees each of
+/// them with the secrets that reach it (as it does for a function the compiler put
+/// inline, and for a clone no interface fits: see `bind_clones`).
+pub(super) fn ct_followed(prog: &Program, env: &CEnv, opts: &Options, fid: u32) -> Vec<u32> {
+    let Some(spec) = &opts.ct_spec else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::from([fid]);
+    let mut work = vec![fid];
+    while let Some(f) = work.pop() {
+        for g in super::direct_callees(prog, f) {
+            let gu = g as usize;
+            if prog.funcs[gu].body.is_none() || seen.len() >= 200 || !seen.insert(g) {
+                continue;
+            }
+            // (Compared as a call unless the round says to follow it: what it calls is
+            // not reached from here.)
+            let compared = opts.modular && env.callable.get(gu).copied().unwrap_or(false);
+            let follows = spec.follows(&prog.funcs[gu].name);
+            if compared && !follows {
+                continue;
+            }
+            if follows {
+                out.push(g);
+            }
+            work.push(g);
+        }
+    }
+    out
+}
+
+/// Whether `fid`, which differs from its source when it is verified alone for a check of
+/// constant time, may be a function the compiler fitted to its callers: one that only the
+/// calls of its translation unit enter (`private_conventions` has the same condition).
+///
+/// Such a function is not checked on its own.  GCC and clang give a function of internal
+/// linkage that is not inlined the interface its callers need: a parameter is left out or
+/// passed elsewhere, a value no caller passes is taken as never passed (a loop's entry
+/// test goes).  Under the source's signature it then differs, and is the source's
+/// function only as its callers call it, which is how it is proved.  The secrets a caller
+/// gives it are in no register the source's signature tells: so the check of each
+/// function that calls it follows its code (`ct::Spec::follows`), and it is there that
+/// its instructions are checked, for the secrets that caller gives it, where the binary
+/// has them.
+fn ct_fitted(image: &Image, env: &CEnv, fid: u32) -> bool {
+    let local = (env.func_addr[fid as usize])
+        .and_then(|a| image.func_at(a))
+        .is_some_and(|s| !s.global);
+    local && env.callers.private.get(fid as usize).copied().unwrap_or(false)
 }
 
 /// The checks that the rounds of `ct_auto` made and that got the time to end, for the rounds
@@ -3039,6 +3141,13 @@ fn ct_rounds(
     };
     let mut secret_ret: HashSet<String> = HashSet::new();
     let mut tried: HashSet<String> = HashSet::new();
+    // The functions that differ when they are verified alone and whose verdict is not a
+    // difference: not checked on their own, followed from the checks of their callers
+    // (see `ct_fitted`).  What is known of one is known for the rest of the rounds.
+    let mut followed: BTreeSet<String> = BTreeSet::new();
+    // (The checks made again for one of them, once each: one that still gives it secrets
+    // by a call then rests on a function that is not checked.)
+    let mut refollowed: HashSet<(u32, Option<u32>, String)> = HashSet::new();
     let mut cur = spec.clone();
     let mut rounds = 0;
     const ROUNDS: usize = 64;
@@ -3077,6 +3186,7 @@ fn ct_rounds(
             d.facts.clone().filter(|f| !f.is_empty())
         };
         let grow: Vec<String> = (want.iter())
+            .filter(|(n, _)| !followed.contains(*n))
             .filter(|(n, d)| {
                 !(cur.marked(n).is_some_and(|h| h.covers(d)) && (checked(n) || tried.contains(*n)))
                     || next_facts(n, d) != given.get(*n).cloned()
@@ -3086,8 +3196,10 @@ fn ct_rounds(
         let grow_facts: Vec<Option<crate::ct::Facts>> = grow.iter().map(|n| next_facts(n, &want[n])).collect();
         // A function given secrets that could not be checked may leave them anywhere.
         // Add the stores from the checks below, once we know which checks are stale.
+        // (So may one that is followed, where a check gave it secrets by a call.)
+        let unchecked = |n: &&String| !checked(n) && (tried.contains(*n) || followed.contains(*n));
         let mut more = dirty.clone();
-        more.extend(want.keys().filter(|n| !checked(n) && tried.contains(*n)).cloned());
+        more.extend(want.keys().filter(unchecked).cloned());
         // The functions whose return value may depend on the secrets: likewise.
         let mut more_ret = secret_ret.clone();
         for o in outs.iter() {
@@ -3095,7 +3207,7 @@ fn ct_rounds(
                 more_ret.insert(base(&o.report.name).to_string());
             }
         }
-        more_ret.extend(want.keys().filter(|n| !checked(n) && tried.contains(*n)).cloned());
+        more_ret.extend(want.keys().filter(unchecked).cloned());
         // A getter can have a secret return value for one caller and a
         // public one for another. Keep only the exact entry word common
         // to every returning machine path, for a single verified body.
@@ -3246,13 +3358,17 @@ fn ct_rounds(
                 }
             }
         }
+        // A check that gave secrets to a function followed from now on is made again, with
+        // the function's code followed: once, see `refollowed`.
+        let refollow = |i: usize, c: &Outcome| {
+            (c.needs.iter().map(|n| &n.0))
+                .chain(c.later.keys())
+                .any(|n| followed.contains(n) && !refollowed.contains(&(fids[i], ats[i], n.clone())))
+        };
         let again: Vec<usize> = (0..outs.len())
             .filter(|&i| {
-                outs[i]
-                    .report
-                    .constant_time
-                    .as_ref()
-                    .is_some_and(|c| c.assumed_clean.iter().any(|n| more.contains(n)) || stale(c))
+                (outs[i].report.constant_time.as_ref())
+                    .is_some_and(|c| c.assumed_clean.iter().any(|n| more.contains(n)) || stale(c) || refollow(i, c))
             })
             .collect();
         // Settled, but for the checks that their share of the time left cut short
@@ -3313,6 +3429,7 @@ fn ct_rounds(
                 ));
             }
             rounds = 0;
+            refollowed.clear();
             seed = wr.clone();
             // These are starting guesses. The first new check of each
             // initializer replaces its seed, even if the check fails.
@@ -3434,6 +3551,7 @@ fn ct_rounds(
             written: wr.clone(),
             nonnull: nonnull.clone(),
             fixed: fixed.clone(),
+            followed: followed.clone(),
         };
         cur = std::sync::Arc::new(inputs.spec(&spec));
         // (The checks of this round that were made before, in this run: see `Made`.)
@@ -3450,6 +3568,16 @@ fn ct_rounds(
             ..opts.clone()
         };
         let mut jobs: Vec<(u32, Option<u32>)> = again.iter().map(|&i| (fids[i], ats[i])).collect();
+        for &i in &again {
+            let Some(c) = &outs[i].report.constant_time else {
+                continue;
+            };
+            for n in (c.needs.iter().map(|n| &n.0)).chain(c.later.keys()) {
+                if followed.contains(n) {
+                    refollowed.insert((fids[i], ats[i], n.clone()));
+                }
+            }
+        }
         jobs.extend(restart_jobs);
         for n in &grow {
             let Some(fid) = body_of(prog, env, n) else {
@@ -3709,6 +3837,14 @@ fn ct_rounds(
                 }
                 (None, None) => not_started(prog, image, env, fid, at, &with),
             };
+            let differs = matches!(o.report.status, Status::Mismatch(_));
+            // (The functions the check followed for the round, where it found a difference.)
+            let through: Vec<String> = match differs {
+                true => (ct_followed(prog, env, &with, fid).iter())
+                    .map(|&g| prog.funcs[g as usize].name.to_string())
+                    .collect(),
+                false => Vec::new(),
+            };
             match found {
                 // A check cut short by the clock found less than the violation the
                 // function's first, complete check found for its own marks: that one stands.
@@ -3719,27 +3855,40 @@ fn ct_rounds(
                 {
                     outs[i] = own(fid, at).expect("checked above");
                 }
-                // A function of the later queue that differs when checked alone:
-                // that queue settles it (see `private_conventions`), with no claim.
-                Some(i) if outs[i].report.not_started() && matches!(o.report.status, Status::Mismatch(_)) => {}
-                Some(i) => {
-                    // (A difference the first run settled otherwise, as one of the calling
-                    // conventions of `private_conventions`: the verdict on equivalence stands,
-                    // constant time is not established.)
-                    if matches!(o.report.status, Status::Mismatch(_))
-                        && !matches!(outs[i].report.status, Status::Mismatch(_))
-                    {
-                        let mut ct = o.report.constant_time.take();
-                        if let Some(c) = &mut ct {
-                            c.claim = "inconclusive";
-                            c.note = "constant time not checked: the binary differs from the source as verified alone"
-                                .into();
-                            c.violation = None;
-                            c.source = None;
-                            c.violations.clear();
-                            c.callee_violations.clear();
-                            c.cut_short = None;
+                // A function that differs when it is verified alone for the check, while its
+                // verdict is not a difference, or is one the later queue has yet to give (see
+                // `private_conventions`): it is not checked on its own.  One that only its
+                // translation unit calls is followed from the checks of its callers from now
+                // on (`ct_fitted`), and has no claim of its own; a claim it had (its own marks)
+                // is not established.
+                Some(i) if differs && through.is_empty() && !matches!(outs[i].report.status, Status::Mismatch(_)) => {
+                    let later = outs[i].report.not_started();
+                    if !later || ct_fitted(image, env, fid) {
+                        followed.insert(prog.funcs[fid as usize].name.to_string());
+                    }
+                    // (`private_conventions` has said so already of the one it proved.  A
+                    // violation that an earlier check of it found stands.)
+                    let r = &mut outs[i].report;
+                    let said = |c: &Outcome| c.claim == "inconclusive" && c.note.starts_with(CT_FITTED);
+                    let violation = matches!(r.status, Status::CtViolation(_));
+                    if !later && !violation && r.constant_time.as_ref().is_some_and(|c| !said(c)) {
+                        let note = ct_fitted_note(&[]);
+                        r.constant_time = Some(ct_unchecked(&note));
+                        if matches!(r.status, Status::Proved | Status::Bounded(_)) {
+                            r.status = Status::Inconclusive(note);
                         }
+                    }
+                }
+                // (One of the later queue, with functions followed: that queue settles it.)
+                Some(i) if differs && outs[i].report.not_started() => {}
+                Some(i) => {
+                    // (With functions followed, a difference where the function's own
+                    // verdict is none: one of them is not the source's function as this
+                    // one calls it.  The verdict on equivalence stands, and says of that
+                    // function what was found; constant time is not established.)
+                    if differs && !matches!(outs[i].report.status, Status::Mismatch(_)) {
+                        let note = ct_followed_differs(&through);
+                        let ct = o.report.constant_time.take().map(|_| ct_unchecked(&note));
                         o = FuncOutcome {
                             report: FuncReport {
                                 constant_time: ct,
@@ -3753,13 +3902,14 @@ fn ct_rounds(
                         if o.report.constant_time.is_some()
                             && matches!(o.report.status, Status::Proved | Status::Bounded(_))
                         {
-                            o.report.status = Status::Inconclusive(
-                                "constant time not checked: the binary differs from the source as verified alone"
-                                    .into(),
-                            );
+                            o.report.status = Status::Inconclusive(note);
                         }
                     }
                     outs[i] = o;
+                }
+                // (A function with no result of its own that differs alone: followed too.)
+                None if differs && through.is_empty() && ct_fitted(image, env, fid) => {
+                    followed.insert(prog.funcs[fid as usize].name.to_string());
                 }
                 None => {
                     outs.push(o);
@@ -3771,6 +3921,27 @@ fn ct_rounds(
     }
     if sim {
         return false;
+    }
+    // A check that still gave secrets by a call to a function that is followed (the call is
+    // not one of the source's calls of it that the check could follow) rests on a function
+    // that is not checked: its claim is not established.
+    for o in outs.iter_mut() {
+        let Some(c) = &mut o.report.constant_time else { continue };
+        // (What it gives after an indirect call that is not checked, `later`, is what
+        // the pass for those calls settles.)
+        let later = c.later.keys().filter(|_| late.is_some());
+        let Some(name) = (c.needs.iter().map(|n| &n.0).chain(later)).find(|n| followed.contains(*n)) else {
+            continue;
+        };
+        if matches!(o.report.status, Status::Mismatch(_) | Status::CtViolation(_)) || c.claim == "violation" {
+            continue;
+        }
+        let note = ct_rests_on_fitted(name);
+        c.claim = "inconclusive";
+        c.note = note.clone();
+        if matches!(o.report.status, Status::Proved | Status::Bounded(_)) {
+            o.report.status = Status::Inconclusive(note);
+        }
     }
     if cut {
         for i in 0..outs.len() {

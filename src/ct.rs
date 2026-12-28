@@ -553,6 +553,10 @@ mod given {
         pub(crate) secret_ret: HashSet<String>,
         /// Getters that returned the same entry word on every returning path.
         pub(crate) slot_returns: HashMap<String, u32>,
+        /// Functions with code in the image that are not checked on their own: a check
+        /// follows their code from the function that calls them, on both sides, where it
+        /// would compare the call as a call (see [`super::Spec::follows`]).
+        pub(crate) followed: HashSet<String>,
     }
 
     /// One of the maps.
@@ -571,9 +575,10 @@ mod given {
         Facts,
         SecretRet,
         SlotReturns,
+        Followed,
     }
 
-    const MAPS: [Map; 13] = [
+    const MAPS: [Map; 14] = [
         Map::Funcs,
         Map::Memory,
         Map::Places,
@@ -587,6 +592,7 @@ mod given {
         Map::Facts,
         Map::SecretRet,
         Map::SlotReturns,
+        Map::Followed,
     ];
 
     impl Maps {
@@ -606,6 +612,7 @@ mod given {
                 Map::Facts => self.facts.get(name) == o.facts.get(name),
                 Map::SecretRet => self.secret_ret.contains(name) == o.secret_ret.contains(name),
                 Map::SlotReturns => self.slot_returns.get(name) == o.slot_returns.get(name),
+                Map::Followed => self.followed.contains(name) == o.followed.contains(name),
             }
         }
     }
@@ -614,7 +621,7 @@ mod given {
     #[derive(Debug, Default)]
     pub(crate) struct Reads {
         /// The names each map was asked about, the maps in the order of `MAPS`.
-        seen: Mutex<[HashSet<String>; 13]>,
+        seen: Mutex<[HashSet<String>; 14]>,
         /// The maps were reached as a whole: anything may have been read.
         all: AtomicBool,
     }
@@ -769,6 +776,11 @@ mod given {
             self.saw(Map::SlotReturns, name);
             self.maps.slot_returns.get(name).copied()
         }
+
+        pub(crate) fn followed(&self, name: &str) -> bool {
+            self.saw(Map::Followed, name);
+            self.maps.followed.contains(name)
+        }
     }
 
     #[cfg(test)]
@@ -818,6 +830,24 @@ mod given {
             assert!(copy.secret_ret("g"));
             assert_eq!(reads.len(), 5);
             assert!(!seen.agrees(&Given::new(maps(&["f"], &[])), &reads));
+        }
+
+        /// Whether a function is followed is read like the rest (issue #270): a check that
+        /// asked it of one function is the check of a round that follows another, and not
+        /// of one that follows that function.
+        #[test]
+        fn whether_a_function_is_followed_is_read_by_name() {
+            let round = Given::new(maps(&[], &[]));
+            let (seen, reads) = round.watched();
+            assert!(!seen.followed("f"));
+            assert_eq!(reads.len(), 1);
+            let mut other = maps(&[], &[]);
+            other.followed.insert("g".into());
+            assert!(seen.agrees(&Given::new(other.clone()), &reads));
+            assert!(seen.same_of(&Given::new(other.clone()), ["f"].into_iter()));
+            assert!(!seen.same_of(&Given::new(other.clone()), ["g"].into_iter()));
+            other.followed.insert("f".into());
+            assert!(!seen.agrees(&Given::new(other), &reads));
         }
 
         /// A spec built on a watched one has read all of it: nothing but the same maps
@@ -1576,6 +1606,29 @@ impl Spec {
         maps.written.clone_from(written);
         maps.nonnull_stores.clone_from(nonnull);
         maps.fixed_stores.clone_from(fixed);
+    }
+
+    /// The functions that the checks of a round do not make on their own (see
+    /// [`Spec::follows`] and `verify::ct_hooks::Inputs::followed`).
+    pub(crate) fn set_followed(&mut self, names: &BTreeSet<String>) {
+        let maps = self.given.edit();
+        maps.followed = names.iter().cloned().collect();
+    }
+
+    /// Whether a check follows the code of `name` from the function that calls it, on the
+    /// source's side and on the binary's, where it would compare the call as a call.
+    ///
+    /// So is a function that cannot be checked on its own: one that only the calls of its
+    /// translation unit enter, whose code the compiler fitted to those calls (a parameter
+    /// left out or moved, a value its callers never pass taken as never passed), so that
+    /// compared with the source under the source's signature it differs, and is the source
+    /// function only as its callers call it (`verify::private_conventions`).  What such a
+    /// function is given by a call is then in no known register: the secrets of a caller
+    /// reach its instructions as the caller's own code passes them, and the caller's check
+    /// is what checks them, on the paths of the caller, like the instructions of a
+    /// function the binary has inline.
+    pub(crate) fn follows(&self, name: &str) -> bool {
+        self.given.followed(name)
     }
 
     /// The entry word a getter returned on every returning path, if the checks found one.

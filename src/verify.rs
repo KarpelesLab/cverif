@@ -13888,6 +13888,9 @@ fn verify_reading(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Op
     let mut opaque = if opts.modular { env.callable.clone() } else { Vec::new() };
     opaque.resize(prog.funcs.len(), false);
     opaque[fid as usize] = false;
+    for f in ct_hooks::ct_followed(prog, env, opts, fid) {
+        opaque[f as usize] = false;
+    }
     // An attempt that names a callee to follow stops at the path where the two sides call
     // different functions (or where the induction met one), before the paths it has not
     // explored yet: its status is still the one it started with, and says nothing.  Only an
@@ -14027,8 +14030,9 @@ fn verify_following_once(
         // Every callee is followed, but a call to one of the program's own `memcpy`,
         // `memmove` or `memset` is first taken for the library call the compiler may have
         // made of it (see `CEnv::is_library`).
+        let followed = ct_hooks::ct_followed(prog, env, opts, fid);
         let lib: Vec<bool> = (0..env.library.len())
-            .map(|i| !follow.contains(&(i as u32)) && env.as_library(i))
+            .map(|i| !follow.contains(&(i as u32)) && !followed.contains(&(i as u32)) && env.as_library(i))
             .collect();
         if lib.iter().any(|&l| l) {
             let (o, culprit) = verify_attempt(
@@ -14052,7 +14056,7 @@ fn verify_following_once(
     if !prog.funcs[fid as usize].opaque && direct_callees(prog, fid).contains(&fid) {
         opaque[fid as usize] = true;
     }
-    for &f in follow {
+    for &f in follow.iter().chain(&ct_hooks::ct_followed(prog, env, opts, fid)) {
         opaque[f as usize] = false;
     }
     // A callee the source may call (from the function or from what it follows on the way)
@@ -23362,6 +23366,16 @@ fn private_conventions(
                 "as called from {}: the compiler changed how this internal function is called",
                 names.join(", ")
             ));
+            // (Marked constant time itself: its marks are of the source's parameters, and
+            // where the binary's function takes them is not known.  The claim is not
+            // established, and the result is not proved, as wherever a claim is not: see
+            // `ct_hooks::ct_verdict`.  What its callers give it is checked with each of
+            // them, its code followed: see `ct_hooks::ct_fitted`.)
+            if r.constant_time.is_some() {
+                let note = ct_hooks::ct_fitted_note(&names);
+                r.constant_time = Some(ct_hooks::ct_unchecked(&note));
+                r.status = Status::Inconclusive(note);
+            }
         } else {
             let r = &mut outs[i].report;
             r.status = Status::Inconclusive(format!(
