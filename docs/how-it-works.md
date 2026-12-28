@@ -707,6 +707,55 @@ across its calls of the program's own `memcmp`), and the same check of the
 callee's source applies. A `memcmp` that counts its calls in a global keeps
 nothing.
 
+A compiler sees more of such a callee than that: through which of its pointer
+parameters it stores (GCC's modref summaries). secp256k1's
+`secp256k1_eckey_pubkey_parse` tests `pub[0]`, calls
+`secp256k1_fe_set_b32_limit(&x, pub + 1)`, which stores only through its first
+parameter, and reads `pub[0]` again: GCC reads the byte once (#266). A call
+compared as a call, to a function defined in the caller's unit whose own
+source stores only through some of its pointer parameters and to its own
+locals, where each of those parameters is given a pointer into a local of the
+caller, leaves memory of the world and every other local as it was on both
+sides; the locals it is given so are unknown after it, whole. Where a store
+goes is read from how the pointer stored through is formed in the callee's
+source: a pointer parameter, or a local pointer (not volatile, its address
+never taken) with every value it is given, in whatever order; pointer
+arithmetic on one (C11 6.5.6p8: the result points into the same array object
+or just past it, anything else is undefined); the address of a member or an
+element reached through one; a conversion to another pointer type; the address
+of a local of the callee. Anything else may point anywhere: a pointer loaded
+from memory, an integer made a pointer, the result of a call, the address of
+an object with static storage. A callee that stores through one of those, or
+to an object with static storage by name, that reads or writes a volatile
+object, has inline assembly, a variable-length array, `alloca`, a compound
+literal or variable arguments, that calls through a pointer, or calls a
+function whose source is not read in full, that the linker may replace, or
+that callers may take for the C library's of its name (the program's own
+`memcpy`), may write anything, as before; so does one that calls such a
+callee. A callee that calls another one hands it pointers formed the same
+way, and stores where that one does: the sets of parameters are the least
+ones that fit every function at once, which covers recursion (by induction on
+the depth of the calls an execution makes, every store is where the sets
+say).
+
+Nothing new is assumed of the program. That a store through a pointer into an
+object stays in that object is what the C standard says (an access outside it
+is undefined), and is what already places a local apart from memory of the
+world for the stores the caller makes itself. What the caller's proof rests
+on is, as for every call compared as a call, the callee being its source
+(`modulo` in the report): code that is the callee's source stores where the
+source does, which is part of what the callee's own result says. A caller
+proved beside a callee that is not is reported with that callee's verdict,
+and is not counted among the functions that rest only on proved ones. A
+binary that keeps a value across a call that may change it is still found:
+where the callee's source stores through another parameter too, to an object
+of the file or through a pointer it loads, or calls a function defined
+elsewhere; where the callee is given a pointer that is not into a local of
+the caller (one the caller was handed, which may point at the value); where a
+pointer got after the local's address was handed out may point into the
+local; and where the value is in the local the callee stores in
+(`tests/callee_writes.rs`).
+
 The pieces GCC splits a function into (`f.part.0` after partial inlining, which
 leaves `f` as a test and a jump to the piece; `f.cold`) are code of the
 function, not functions: the jumps back in a piece that `f` (or a function

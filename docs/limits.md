@@ -507,6 +507,22 @@ types, calling conventions, overflow assumptions and source constructs.
   writes through it (a syntactic analysis that errs towards "kept"); a
   compiler that proves more than that about a callee may release the local
   earlier than the model allows, which shows as a false `MISMATCH`.
+- A callee compared as a call is taken to store only where its own source
+  shows it (see
+  [how it works](how-it-works.md#callees-that-never-return-zero), #266):
+  through pointer parameters, each given a pointer into a local of the caller.
+  The analysis is syntactic and errs towards "may write anything". It gives
+  nothing for a callee that stores to an object with static storage, through a
+  pointer it loads from memory or makes of an integer, or by a library routine
+  (`memcpy`, `memset`: one without source here, or the program's own that
+  callers take for the library's); for a callee defined in another translation
+  unit, or written in Rust or in assembly; and where the pointer passed is not
+  into a local of the caller (a pointer the caller was given, the address of a
+  static object), even where the caller's compiler can tell that the store
+  misses the value it keeps. Nor does it say which bytes of the local are
+  stored: the whole local is unknown after the call. A compiler that keeps a
+  value across such a call shows as a false `MISMATCH` where following the
+  callee does not settle it.
 - The address of a local stored where a callee can read it places the local
   where the binary's value shows one place for it, also in a cell that a later
   store of the same path may have overwritten (see

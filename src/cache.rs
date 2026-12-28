@@ -287,6 +287,8 @@ impl<'a> Cache<'a> {
             env.unlinked_as_library,
             env.unlinked_builtins,
         ));
+        // Where the callees' sources may store (see `writes::written_params`).
+        base.debug(&env.written_params);
 
         let mut whole = Digest::new();
         whole.debug(&(&prog.funcs, &prog.globals, &prog.strings));

@@ -156,6 +156,11 @@ pub struct CEnv<'a> {
     /// For each function: its source writes no memory (see `results::writes_nothing`; filled
     /// in by the verifier, empty means none).
     pub writes_nothing: Vec<bool>,
+    /// For each function: the pointer parameters its source may store through, bit `i` for
+    /// parameter `i`, where it stores nowhere else but in its own objects; `None` for one
+    /// that may write anything (see `writes::written_params`; filled in by the verifier,
+    /// empty means nothing is known of any).
+    pub(crate) written_params: Vec<Option<u32>>,
     /// Functions whose code in this binary callers may not rely on: an object file defines
     /// them weakly, and the linker may put another definition in their place.  A call to one
     /// is always compared as a call.
@@ -442,6 +447,7 @@ impl CEnv<'_> {
             nonzero_result,
             result_range,
             writes_nothing,
+            written_params,
             replaceable,
             register_use,
             same_code,
@@ -532,6 +538,9 @@ impl CEnv<'_> {
         }
         if !register_use.is_empty() {
             write!(out, ";{register_use:?}")?;
+        }
+        if written_params.iter().any(|w| w.is_some()) {
+            write!(out, ";{written_params:?}")?;
         }
         Ok(())
     }
@@ -3259,6 +3268,7 @@ impl<'a> CEnv<'a> {
             nonzero_result: Vec::new(),
             result_range: Vec::new(),
             writes_nothing: Vec::new(),
+            written_params: Vec::new(),
             replaceable: Vec::new(),
             register_use: Vec::new(),
             same_code: Vec::new(),
@@ -6028,6 +6038,10 @@ pub struct CExec<'a> {
     /// The next event is a call of one of the C library's pure functions (see
     /// `PURE_WRITES_NOTHING`): it writes no memory at all.
     pending_pure: bool,
+    /// The next event is a call of a function of the program whose source stores only in
+    /// these locals of the caller, besides its own objects (see `written_locals`): world
+    /// memory and every other local it can reach are as they were after it.
+    pending_locals: Option<Vec<T>>,
     /// The call being made has a meaning the C library gives its name (see
     /// `CEnv::library_here`): `Event::library`.
     pending_library: bool,
@@ -6975,6 +6989,7 @@ impl<'a> CExec<'a> {
             pure_carried: Vec::new(),
             pending_range: None,
             pending_pure: false,
+            pending_locals: None,
             pending_library: false,
             pending_world: None,
             pending_string: None,
@@ -13281,6 +13296,10 @@ impl<'a> CExec<'a> {
                     // fact is used; what makes it true is the callee's source, whose code
                     // stands for it as for every call compared as a call.)
                     self.pending_pure = true;
+                } else if let Some(locals) = self.written_locals(ctx, fid, opaque && !library && !twice, args, &vals) {
+                    // A function of the program whose source stores only through pointer
+                    // parameters that are given locals of the caller here.
+                    self.pending_locals = Some(locals);
                 }
                 // (Every meaning given above is the library's: the binary's call rests on the
                 // code it reaches, see `verify`.)
@@ -14702,6 +14721,7 @@ impl<'a> CExec<'a> {
         if noreturn {
             self.pending_range = None;
             self.pending_pure = false;
+            self.pending_locals = None;
             self.pending_world = None;
             self.pending_string = None;
         }
@@ -14743,10 +14763,13 @@ impl<'a> CExec<'a> {
         let appends_at = strcat.then(|| self.string_end(ctx, args[0].0)).flatten();
         let escaped = self.escapes(ctx, &args, k, noreturn);
         self.pending_world = None;
-        // A library function that writes only a local, or nothing at all: world memory is
-        // what it was.  (The local is one of the objects the call can reach, which `escapes`
-        // made unknown where the call may write it.)
-        let keeps_world = self.pending_range.take().is_some() | std::mem::take(&mut self.pending_pure);
+        // A library function that writes only a local, or nothing at all, or a function of
+        // the program that stores only in locals of the caller (`written_locals`): world
+        // memory is what it was.  (The local is one of the objects the call can reach, which
+        // `escapes` made unknown where the call may write it.)
+        let keeps_world = self.pending_range.take().is_some()
+            | std::mem::take(&mut self.pending_pure)
+            | self.pending_locals.take().is_some();
         let writes = if keeps_world {
             self.mem.world.clone()
         } else {
@@ -14999,6 +15022,10 @@ impl<'a> CExec<'a> {
                 .collect(),
             _ => Vec::new(),
         };
+        // A function of the program that stores only in some locals of the caller (see
+        // `written_locals`): every other local it can reach keeps every byte, and those are
+        // unknown after it, whole.
+        let written = self.pending_locals.clone().filter(|_| !noreturn);
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.escaped.len() {
@@ -15103,7 +15130,10 @@ impl<'a> CExec<'a> {
                     dyn_size: e.dynamic.as_ref().map(|d| d.size),
                     // (After a call that leaves world memory as it was, pointers read
                     // from it may be read again: from the snapshot it is in on.)
-                    since: self.mem.epoch + u32::from(self.pending_range.is_none() && !self.pending_pure),
+                    since: self.mem.epoch
+                        + u32::from(
+                            self.pending_range.is_none() && !self.pending_pure && self.pending_locals.is_none(),
+                        ),
                     since_event: (k as u32).saturating_add(1),
                     alias: None,
                     old: Vec::new(),
@@ -15123,6 +15153,10 @@ impl<'a> CExec<'a> {
                     continue;
                 }
                 let range = if untouched.contains(&e.base) { Some(None) } else { range };
+                let range = match &written {
+                    Some(locals) if !locals.contains(&e.base) => Some(None),
+                    _ => range,
+                };
                 if let Some(written) = range {
                     // Bytes outside [lo, hi) of the destination's object, and every byte of
                     // the other objects, keep the value they had (the same value on both
@@ -15713,6 +15747,71 @@ impl<'a> CExec<'a> {
             && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
             && self.env.writes_nothing.get(fid as usize).copied().unwrap_or(false)
             && self.same_unit(fid)
+    }
+
+    /// The locals of the caller that a call of the program's function `fid` with the
+    /// arguments `vals` may store in, where the call is compared as a call and stores
+    /// nowhere else but in the callee's own objects; `None` where it may store anywhere the
+    /// callee can reach.  (`plain`: compared as a call, as the function its source defines
+    /// and not as the library's of its name, and not one that may return twice.)
+    ///
+    /// The callee's source stores only through some of its pointer parameters
+    /// (`writes::written_params`): into the objects the arguments passed for those point
+    /// into.  Each of them points into a local here (a value formed from the local's
+    /// address, `Ctx::private_split`, which is where the source's own store through it
+    /// would go: a store outside the local is undefined, C11 6.5.6p8, and the local is its
+    /// own object, apart from memory of the world and from every other local, as for the
+    /// stores this function makes itself).  So the call leaves world memory as it was,
+    /// like the other locals it can reach, whatever it reads there; the locals it is
+    /// given so are unknown after it, whole (`escapes`): which of their bytes it stores is
+    /// not looked at.
+    ///
+    /// GCC keeps a value it loaded before such a call (its modref summaries: secp256k1's
+    /// `secp256k1_eckey_pubkey_parse` reads `pub[0]` once around
+    /// `secp256k1_fe_set_b32_limit(&x, pub + 1)`).  As for a callee that writes nothing
+    /// (`own_pure`), what makes the fact true is the callee's source, whose code stands for
+    /// it as for every call compared as a call (`modulo`): code that is its source stores
+    /// where the source does, which is part of what the callee's own result says.  And as
+    /// there, only for a callee defined in the caller's translation unit, which is where a
+    /// compiler sees it, and not one the linker may replace.
+    fn written_locals(
+        &self,
+        ctx: &mut Ctx,
+        fid: u32,
+        plain: bool,
+        args: &[Expr],
+        vals: &[(T, bool)],
+    ) -> Option<Vec<T>> {
+        let f = &self.env.prog.funcs[fid as usize];
+        if !plain
+            || f.body.is_none()
+            || self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
+            || !self.same_unit(fid)
+            // (One value for each argument, and an argument for each parameter: the
+            // parameter a value is passed for is the one of its index.)
+            || args.len() != vals.len()
+            || vals.len() != f.nparams
+        {
+            return None;
+        }
+        let stored = self.env.written_params.get(fid as usize).copied().flatten()?;
+        let mut locals = Vec::new();
+        for (i, &(v, _)) in vals.iter().enumerate().take(32) {
+            if stored >> i & 1 == 0 {
+                continue;
+            }
+            if ctx.tm.width(v) != 32 {
+                return None;
+            }
+            let (base, _) = ctx.private_split(v)?;
+            if !self.objs.contains_key(&base) {
+                return None;
+            }
+            if !locals.contains(&base) {
+                locals.push(base);
+            }
+        }
+        Some(locals)
     }
 
     fn same_unit(&self, fid: u32) -> bool {

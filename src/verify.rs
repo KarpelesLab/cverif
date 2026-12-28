@@ -6183,7 +6183,11 @@ fn overwritten(ctx: &mut Ctx, job: &Job, ev: &Event) -> Option<(T, u32, u32)> {
     }
     // (The library's function: a hosted program's call of it, or a call of the compiler's
     // built-in, `Event::builtin`, whose contract is the same in a freestanding program.)
+    // (One the source gave the library's meaning, `Event::library`: a function of the
+    // program of one of these names that stores only in a local, `CExec::written_locals`,
+    // keeps world memory too, and may read what it is given.)
     let copy = ev.keeps_world
+        && ev.library
         && ev.asm.is_none()
         && !ev.noreturn
         && !ev.returns_twice
@@ -13702,6 +13706,7 @@ fn grow_env(env: &mut CEnv, old: usize, new: usize) {
     grow(&mut env.nonzero_result, old, new, false);
     grow(&mut env.result_range, old, new, Default::default());
     grow(&mut env.writes_nothing, old, new, false);
+    grow(&mut env.written_params, old, new, None);
     grow(&mut env.register_use, old, new, Default::default());
     grow(&mut env.replaceable, old, new, false);
     grow(&mut env.library_proved, old, new, false);
@@ -21087,6 +21092,16 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             crate::c::exec::RETURNS_TWICE,
         );
         env.writes_nothing = crate::c::results::writes_nothing(prog, &env.replaceable);
+        // (Nothing is said either of a function of the program that callers may take for
+        // the library's of its name, `CEnv::is_library`, in a hosted reading of the program
+        // or another: what a call of it stores is then what the library's function does,
+        // which is not read from its body.)
+        let hosted = std::mem::replace(&mut env.hosted, true);
+        let unknown: Vec<bool> = (prog.funcs.iter().enumerate())
+            .map(|(i, f)| env.replaceable.get(i).copied().unwrap_or(false) || env.is_library(f))
+            .collect();
+        env.hosted = hosted;
+        env.written_params = crate::c::writes::written_params(prog, &unknown);
     }
     env.register_use = crate::c::results::register_use(prog, &env.replaceable);
     crate::timing::mark("callable");

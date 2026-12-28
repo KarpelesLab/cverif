@@ -2416,3 +2416,12 @@ memory_overrun	the_watch_does_not_wait_for_a_function_that_does_not_answer	21.6
 lib	mem::tests::memory_swapped_out_is_in_use_as_much_as_resident_memory	0.0
 lib	mem::tests::the_functions_that_are_never_asked_hold_less_than_the_margin_together	0.0
 lib	mem::tests::the_watch_asks_the_next_function_when_one_does_not_answer	0.0
+callee_writes	a_callee_that_stores_elsewhere_keeps_nothing	0.1
+callee_writes	mutants_are_not_proved	0.6
+callee_writes	the_byte_read_before_the_call_is_kept	0.2
+callee_writes	the_corpus_is_proved	1.0
+callee_writes	the_local_stored_in_is_read_again	0.3
+callee_writes	wrong_binaries_are_not_proved	0.0
+lib	c::writes::tests::stores_elsewhere	0.0
+lib	c::writes::tests::stores_through_parameters	0.0
+lib	c::writes::tests::unknown_functions	0.0
