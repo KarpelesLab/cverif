@@ -1010,3 +1010,52 @@ fn attributes_of_an_item_macro_invocation_stay_with_the_invocation() {
         assert!(read(old, new).is_err(), "{new}");
     }
 }
+
+#[test]
+fn braces_of_a_const_argument_are_no_item_body() {
+    proved_and_each_changed(
+        "const-braces",
+        "const_braces.rs",
+        &["doubled", "last"],
+        &[
+            ("doubled", "N * 2", "N * 3"),
+            ("doubled", "Buffer::<8>::width()", "Buffer::<9>::width()"),
+            ("last", "x.wrapping_sub(9)", "x.wrapping_sub(8)"),
+        ],
+    );
+    if !target_ready() {
+        return;
+    }
+    let src = corpus("const_braces.rs");
+    let dir = scratch("const-braces-impls");
+    let text = std::fs::read_to_string(&src).unwrap();
+    let image = compile(&src, &dir, "2", &[]);
+    let read = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        cverif::rust::parse_text("const_braces.rs", &text.replace(old, new)).unwrap()
+    };
+    // Each impl is the one its header names: another body under the same
+    // header, or the body of the other header, is not what was compiled.
+    for (function, old, new) in [
+        ("scaled", "x.wrapping_mul(3)", "x.wrapping_mul(7)"),
+        (
+            "scaled",
+            "impl Scale for Buffer<{ 1 + 2 }>",
+            "impl Scale for Buffer<{ 1 + 1 }>",
+        ),
+        ("scaled", "<Buffer<{ 1 + 2 }> as Scale>", "<Buffer<{ 2 + 2 }> as Scale>"),
+        ("four", "        4\n", "        6\n"),
+        // The impl that the build leaves out goes with its body.
+        ("four", "target_pointer_width = \"32\"", "target_pointer_width = \"16\""),
+    ] {
+        let report = verify(&read(old, new), &image, &Default::default());
+        assert_ne!(status(&report, function), &Status::Proved, "{new}");
+        assert_eq!(status(&report, "last"), &Status::Proved, "{new}");
+    }
+    let program = cverif::rust::parse_text("const_braces.rs", &text).unwrap();
+    let report = verify(&program, &image, &Default::default());
+    for function in ["four", "scaled"] {
+        assert!(!matches!(status(&report, function), Status::Mismatch(_)), "{function}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

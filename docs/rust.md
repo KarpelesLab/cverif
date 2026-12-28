@@ -337,6 +337,13 @@ use them. An inline `const { ... }` block can evaluate a scalar or array
 result or check an assertion. It has no access to surrounding runtime
 locals. Use a suffix or a type annotation when the result type is ambiguous.
 
+A braced const argument can also stand in the header of an item, as in
+`impl Buffer<{ N + 1 }> { ... }` or `fn make() -> Buffer<{ 4 }> { ... }`.
+The braces belong to the header and the body of the item comes after
+them. Such an argument is not evaluated yet: a function that needs the
+impl or the signature is unsupported on its own, and the rest of the
+crate is read.
+
 A constant can hold a fixed array of up to 16,384 scalar elements.
 Initializers include lists, repetitions, byte string copies such as
 `*b"RUST"` and calls to supported `const fn` items. A function can take

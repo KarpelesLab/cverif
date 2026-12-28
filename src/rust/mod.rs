@@ -510,6 +510,15 @@ impl<'a> Cursor<'a> {
 }
 
 impl Tokens<'_, '_> {
+    /// Whether the braces that start here stand in a list of generic
+    /// arguments, as the const argument of `Array<{ N + 1 }>` does: a `,`
+    /// or the `>` that closes the list follows them. The body of an item
+    /// is followed by neither, so these braces belong to its header.
+    fn generic_argument(&self) -> bool {
+        let mut after = *self;
+        after.group("{").is_ok() && matches!(after.peek(), "," | ">" | ">>" | ">=" | ">>=")
+    }
+
     fn item(&mut self) -> Result<(Self, Option<Self>)> {
         let before = *self;
         // A block in an initializer or a type alias's const argument
@@ -524,7 +533,7 @@ impl Tokens<'_, '_> {
                     self.next()?;
                     break None;
                 }
-                "{" if initializer => {
+                "{" if initializer || self.generic_argument() => {
                     self.group("{")?;
                 }
                 "{" => break Some(self.group("{")?),

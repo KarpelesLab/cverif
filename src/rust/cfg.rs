@@ -277,7 +277,8 @@ fn items<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>, de
                     c.next()?;
                     break None;
                 }
-                "{" if !until_semi => break Some(c.group("{")?),
+                // (Braces among generic arguments are no body: see `item`.)
+                "{" if !until_semi && !c.generic_argument() => break Some(c.group("{")?),
                 g @ ("(" | "[" | "{") => {
                     c.group(g)?;
                 }
