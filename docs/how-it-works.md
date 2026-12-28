@@ -595,6 +595,9 @@ built at `-O2` or above, `-Os` or `-Oz`), whether it was built with strict alias
 not known: a function whose proof assumed something of the types of accesses
 made in that unit's code is verified again with no type-based rule there, and
 is proved only if proved both ways (otherwise INCONCLUSIVE, `not_sure`).
+As for a unit built without the rule, that covers what is taken from types
+on a path after that unit's code has run on it (a function of it followed
+from a function of a unit whose options are known), not only while it runs.
 
 ### Signed overflow and `-fwrapv`
 

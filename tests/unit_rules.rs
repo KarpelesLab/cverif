@@ -367,6 +367,20 @@ fn code_inlined_from_a_unit_without_the_rule_may_meet_any_access() {
     }
     let r = run(&image, &[("inline_a.c", Some(ON)), ("set.rs", None)]);
     mismatch(&r.report, "f", "set in Rust, through a raw pointer");
+    // Where the options of `set`'s unit are not known, it may have been built without the
+    // rule: `f` is proved only if it is proved without, and it is not (not_sure).  The
+    // object is named after `set` has returned, in code of the unit that has the rule,
+    // and that was taken for the rule holding: `f` was PROVED with no condition.
+    for (a, b) in [(Some(ON), None), (None, Some(ON)), (None, None)] {
+        let r = run(&image, &[("inline_a.c", a), ("inline_b.c", b)]);
+        let s = status(&r.report, "f");
+        assert!(
+            matches!(s, Status::Inconclusive(why) if why.starts_with("not_sure")),
+            "f's unit: {a:?}; set's unit: {b:?}: f is {} {}",
+            s.label(),
+            s.detail()
+        );
+    }
 }
 
 /// In one image, a C function GCC built with strict aliasing and a Rust function that

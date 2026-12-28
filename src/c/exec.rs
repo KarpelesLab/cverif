@@ -6168,6 +6168,11 @@ pub struct CExec<'a> {
     /// `claims`...) may be of that code, and nothing more is taken from the types of what
     /// those lists hold (see `aliasing`).
     untyped_ran: bool,
+    /// Code of a unit whose options are not recorded has run on this path
+    /// (`in_guessed_unit`): what those lists hold may be of that code, and what is taken
+    /// from the types of it rests on that unit's having been built with strict aliasing
+    /// (see `typed_rule`).
+    guessed_ran: bool,
     /// Locals whose address the outside world knew and whose lifetime has ended on this
     /// path (the latest few, see `retire`): an access through a pointer of unknown target
     /// does not touch one (`whole_object_access`).
@@ -7043,6 +7048,7 @@ impl<'a> CExec<'a> {
             claims_outside_gcc: false,
             claims_typeless: false,
             untyped_ran: false,
+            guessed_ran: false,
             touched: Vec::new(),
             named: Vec::new(),
             unknown_derefs: Vec::new(),
@@ -7161,8 +7167,10 @@ impl<'a> CExec<'a> {
     /// gives (a condition between the access being made, or an object being named, and
     /// what the path noted before) would otherwise tie something such code did, which may
     /// meet anything.  (Between two recorded accesses the test is exact: `pair_aliasing`.)
+    /// For the same reason the first case holds once code of a unit whose options are not
+    /// recorded has run on the path (`guessed_ran`), not only while it runs.
     fn aliasing(&self) -> Aliasing {
-        if self.untyped_ran || (strictest(STRICT_TYPELESS) && self.in_guessed_unit()) {
+        if self.untyped_ran || (strictest(STRICT_TYPELESS) && (self.guessed_ran || self.in_guessed_unit())) {
             Aliasing::Off
         } else {
             iso_only(self.env.aliasing, self.in_gcc_units())
@@ -7498,9 +7506,12 @@ impl<'a> CExec<'a> {
     /// A condition is about to be assumed because of the types of two accesses (or of an
     /// access and an object): where some unit's options are not recorded, that rests on its
     /// having been built with strict aliasing, and a proof that relies on it is verified
-    /// again without (`Ctx::aliasing_guessed`).
+    /// again without (`Ctx::aliasing_guessed`).  That is so while code of such a unit runs
+    /// and after it has (`guessed_ran`): the other access, or the pointer the object is
+    /// told from, may be one that code made, and a function of a unit built with the rule
+    /// that has it inline (at link time) is no reason to take the rule for it.
     fn typed_rule(&self, ctx: &mut Ctx) {
-        if self.in_guessed_unit() {
+        if self.guessed_ran || self.in_guessed_unit() {
             ctx.aliasing_guessed = true;
         }
     }
@@ -16169,6 +16180,9 @@ impl<'a> CExec<'a> {
             return Err(Stop::Truncated("call depth limit".into()));
         }
         self.untyped_ran |= p.func_untyped(fid);
+        self.guessed_ran |= (p.func_def_unit.get(fid as usize).copied().flatten())
+            .or_else(|| p.func_unit.get(fid as usize).copied())
+            .is_some_and(|u| p.unit_aliasing_guessed.get(u as usize).copied().unwrap_or(false));
         if let Some(a) = p.rust.get(&fid) {
             ctx.rust_seen = true;
             if !p.rust_layouts.is_empty() {
@@ -16750,6 +16764,7 @@ impl<'a> CExec<'a> {
         self.claims_outside_gcc |= a.claims_outside_gcc;
         self.claims_typeless |= a.claims_typeless;
         self.untyped_ran |= a.untyped_ran;
+        self.guessed_ran |= a.guessed_ran;
         self.touched.retain(|g| a.touched.contains(g));
         // Likewise the objects accessed by name and the accesses through pointers of unknown
         // origin: each is only there to assume, when the other kind is met later on the path,
