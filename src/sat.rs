@@ -77,6 +77,11 @@ const ID: usize = 2;
 const F_LEARNT: u32 = 1;
 const F_DELETED: u32 = 2;
 const LBD_SHIFT: u32 = 3;
+/// During a compaction, in the place of the flags of a clause that was moved (its copy has
+/// them): a watcher was found for its first literal (and, the next bit, for its second),
+/// and the clause is binary (see `Solver::collect_garbage`).
+const MOVED_SEEN: u32 = 1;
+const MOVED_BIN: u32 = 4;
 
 /// Variable assignment values. A literal's value is `assigns[var] ^ sign`,
 /// which is `V_TRUE`, `V_FALSE`, or something `>= V_UNDEF`.  An unassigned variable's byte
@@ -102,38 +107,36 @@ struct Watcher {
 }
 
 impl Watcher {
-    /// Fetch a nonbinary clause and put the watch being processed second.
-    /// Keep the watch and arena offset in the diagnostic if the reference
-    /// is bad, even in a release build with proof logging off.
+    /// Fetch a nonbinary clause and put the watch being processed second.  None if the
+    /// watcher is not of a clause that watches `watched`: looked at in release builds too,
+    /// with proof logging on or off, and propagation stops there with what
+    /// `Solver::invalid_watch` reports (never goes on past such a watcher).
     #[inline]
-    fn literals(self, arena: &mut [u32], watched: Lit) -> &mut [u32] {
+    fn literals(self, arena: &mut [u32], watched: Lit) -> Option<&mut [u32]> {
         let c = self.cref as usize;
         let start = c + HDR;
-        let Some(&len) = arena.get(c) else {
-            self.invalid(watched, arena);
-        };
-        let len = len as usize;
+        let len = *arena.get(c)? as usize;
         if len < 3 || len > arena.len().saturating_sub(start) {
-            self.invalid(watched, arena);
+            return None;
         }
         if arena[start] == watched.0 {
             arena.swap(start, start + 1);
         } else if arena[start + 1] != watched.0 {
-            self.invalid(watched, arena);
+            return None;
         }
-        &mut arena[start..start + len]
+        Some(&mut arena[start..start + len])
     }
 
-    #[cold]
-    fn invalid(self, watched: Lit, arena: &[u32]) -> ! {
-        let c = self.cref as usize;
-        let words = arena.get(c..).unwrap_or_default();
-        panic!(
-            "invalid watch of {watched:?} with blocker {:?} at clause {c} in {} words, header and first literals {:?}",
-            self.blocker,
-            arena.len(),
-            &words[..words.len().min(HDR + 2)]
-        )
+    /// Whether the watcher, in the list of `watched`, is of a clause that is there, is not
+    /// deleted and has that literal among its first two.
+    fn watches(self, arena: &[u32], watched: Lit) -> bool {
+        let c = (self.cref & !BIN) as usize;
+        let len = arena.get(c).map_or(0, |&len| len as usize);
+        len >= 2
+            && (len == 2) == (self.cref & BIN != 0)
+            && len <= arena.len().saturating_sub(c + HDR)
+            && arena[c + 1] & F_DELETED == 0
+            && arena[c + HDR..c + HDR + 2].contains(&watched.0)
     }
 }
 
@@ -480,6 +483,17 @@ pub struct Solver {
     simp_next_props: u64,
     /// Compact the arena after every clause deletion (testing aid).
     always_gc: bool,
+    /// A call that changes the search state is in progress: `solve`, or the propagation
+    /// of a unit clause being added.  A call that unwound (a panic in it) leaves this
+    /// set, and the solver is then not used again (see `usable`).
+    in_call: bool,
+    /// Compactions of the arena so far, and the count of conflicts at the last one, where
+    /// the watches were last found whole (see `collect_garbage`).
+    compactions: u64,
+    compacted_at: u64,
+    /// Debugging aid (`CVERIF_SAT_CHECK`): the whole state is checked (`state_error`)
+    /// before and after every `solve`.
+    check: bool,
     /// Debugging aid (`CVERIF_SAT_RECORD`): every call made to the solver, so that a broken
     /// state can be replayed (see `Record`).
     record: Option<Box<Record>>,
@@ -493,6 +507,9 @@ pub struct Solver {
     /// Minimise learnt clauses with `lit_redundant_classic` (tests compare the two).
     #[cfg(test)]
     classic_minimise: bool,
+    /// Unwind from the search at the conflict of this count (tests).
+    #[cfg(test)]
+    unwind_at: Option<u64>,
 }
 
 /// Debugging aid: with `CVERIF_SAT_RECORD` set to a directory, every solver records the calls
@@ -629,6 +646,15 @@ impl Drop for Record {
     }
 }
 
+/// Debugging aid: with `CVERIF_SAT_CHECK` set, every solver checks its whole state before
+/// and after each solve, and reports the first solve around which it is broken (with
+/// `CVERIF_SAT_RECORD`, the calls that led there are saved).  Each check walks every
+/// clause and every watch list.
+fn check_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CVERIF_SAT_CHECK").is_some())
+}
+
 impl Default for Solver {
     fn default() -> Solver {
         Solver::new()
@@ -685,6 +711,10 @@ impl Solver {
             simp_trail: 0,
             simp_next_props: 0,
             always_gc: false,
+            in_call: false,
+            compactions: 0,
+            compacted_at: 0,
+            check: check_always(),
             record: Record::start(),
             #[cfg(test)]
             paranoid: false,
@@ -692,6 +722,53 @@ impl Solver {
             clock_at: None,
             #[cfg(test)]
             classic_minimise: false,
+            #[cfg(test)]
+            unwind_at: None,
+        }
+    }
+
+    /// Refuse to go on from the state a call that unwound left behind.
+    ///
+    /// A panic inside `solve` (a broken state found, a defect) leaves the search where it
+    /// was: a decision level above 0 with its assignments on the trail, the watch list
+    /// that was being walked with watchers twice or missing, the marks of a focused solve.
+    /// Every entry point takes the state between calls for granted (level 0, every
+    /// assignment a fact, the watches whole): a clause added after that would lose the
+    /// literals that are false under the assignments of the search, and a later `Unsat`
+    /// would be about other clauses than those given.  The prover keeps no solver past a
+    /// verification that unwound; one that did is told here instead of being answered.
+    #[inline]
+    fn usable(&self) {
+        if self.in_call {
+            self.unwound();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwound(&self) -> ! {
+        panic!(
+            "sat: the solver is used after a call to it unwound: its state is not one to go on from (decision \
+             level {}, {} of {} trail literal(s) propagated, focused {}, {} conflict(s))",
+            self.decision_level(),
+            self.qhead,
+            self.trail.len(),
+            self.focused,
+            self.conflicts
+        )
+    }
+
+    /// `CVERIF_SAT_CHECK`: the whole state must be one CDCL can reach, `when` a solve.
+    #[cold]
+    #[inline(never)]
+    fn checked(&mut self, when: &str) {
+        if let Some(e) = self.state_error(true) {
+            self.save_record();
+            panic!(
+                "sat: the state of the solver is broken {when} a solve ({} conflict(s), {} compaction(s), the last at \
+                 conflict {}): {e}",
+                self.conflicts, self.compactions, self.compacted_at
+            );
         }
     }
 
@@ -775,6 +852,7 @@ impl Solver {
     /// literals already assigned at level 0. Returns false if the formula is
     /// now known to be unsatisfiable (and stays so forever).
     pub fn add_clause(&mut self, lits: &[Lit]) -> bool {
+        self.usable();
         debug_assert_eq!(self.decision_level(), 0);
         if let Some(r) = &mut self.record {
             r.op(Record::ADD, &[], lits.iter().map(|l| l.0));
@@ -850,12 +928,14 @@ impl Solver {
                     self.empty_id = id;
                 }
                 1 => {
+                    self.in_call = true;
                     self.enqueue(c[0], NO_REF);
                     self.unit_id[c[0].var() as usize] = id;
                     let confl = self.propagate();
                     if confl != NO_REF {
                         self.refute(confl);
                     }
+                    self.in_call = false;
                 }
                 _ => {
                     let cr = self.alloc_clause(&c, false, 0, id);
@@ -921,12 +1001,14 @@ impl Solver {
                 self.empty_id = 0;
             }
             1 => {
+                self.in_call = true;
                 self.enqueue(c[0], NO_REF);
                 self.unit_id[c[0].var() as usize] = 0;
                 let confl = self.propagate();
                 if confl != NO_REF {
                     self.refute(confl);
                 }
+                self.in_call = false;
             }
             _ => {
                 let cr = self.alloc_clause(&c[..j], false, 0, 0);
@@ -985,6 +1067,82 @@ impl Solver {
     #[inline]
     fn closed(&self, l: Lit) -> bool {
         self.focused && self.allow[l.var() as usize] == 0
+    }
+
+    /// The report of a watcher `w` that propagation found not to be of a clause watching
+    /// its literal `watched` (`Watcher::literals`), in the list it was walking: the first
+    /// `kept` watchers of that list are back in place, those from `next` on are not looked
+    /// at yet; `taken` is the list where it is not in its place (`propagate_logged`).
+    ///
+    /// Beyond the words at the reference, it says what tells the ways to such a state
+    /// apart (issue #254, where only the first two literals were known): whether the
+    /// clause there holds the literal at all (a watcher left behind when the clause's
+    /// watch moved, or one that is there twice, if it does; the reference to another
+    /// clause if not), from which lists the clause is watched (its own two, with this one
+    /// over; or not both of them, where the arena and the lists disagree), how many of the
+    /// other watchers are wrong as well (none: one watcher went wrong; many, in lists next
+    /// to each other or in one: memory that is not what the solver wrote), and whether the
+    /// arena was ever compacted.
+    #[cold]
+    #[inline(never)]
+    fn invalid_watch(&self, w: Watcher, watched: Lit, kept: usize, next: usize, taken: Option<&[Watcher]>) -> ! {
+        let arena = &self.arena[..];
+        let at = (!watched).0 as usize;
+        let walked = taken.unwrap_or(&self.watches[at][..]);
+        let c = w.cref as usize;
+        let words = arena.get(c..).unwrap_or_default();
+        let len = words.first().map_or(0, |&l| l as usize);
+        let lits = (len >= 2).then(|| words.get(HDR..HDR + len)).flatten();
+        let held = match lits {
+            Some(lits) => match lits.iter().position(|&l| l == watched.0) {
+                Some(k) => format!("the clause has the literal at position {k} of {len}"),
+                None => format!("none of the clause's {len} literals is that one"),
+            },
+            None => "no clause is there".to_string(),
+        };
+        let deleted = lits.is_some() && words[1] & F_DELETED != 0;
+        // The other lists, by the literal they are of, and the rest of this one: the
+        // watchers put back, and those not looked at yet.
+        let lists = || (self.watches.iter().enumerate()).filter(|&(i, _)| i != at);
+        let rest = || walked[..kept].iter().chain(&walked[next..]);
+        // Where the clause is watched from.
+        let same = |o: &&Watcher| o.cref & !BIN == w.cref & !BIN;
+        let mut from: Vec<String> = Vec::new();
+        let mut others = 0;
+        for (i, list) in lists() {
+            let n = list.iter().filter(same).count();
+            others += n;
+            if n > 0 && from.len() < 8 {
+                from.push(format!(
+                    "{:?}{}",
+                    !Lit(i as u32),
+                    if n > 1 { format!(" (x{n})") } else { String::new() }
+                ));
+            }
+        }
+        let again = rest().filter(same).count();
+        // The other watchers that are not of a clause watching their literal.
+        let (mut wrong, mut all, mut wrong_lists) = (0usize, 0usize, 0usize);
+        for (i, list) in lists() {
+            let n = list.iter().filter(|o| !o.watches(arena, !Lit(i as u32))).count();
+            (wrong, all, wrong_lists) = (wrong + n, all + list.len(), wrong_lists + usize::from(n > 0));
+        }
+        let here = rest().filter(|o| !o.watches(arena, watched)).count();
+        panic!(
+            "invalid watch of {watched:?} with blocker {:?} at clause {c} in {} words, header and first literals {:?}; \
+             {held}{}; the clause is watched {others} time(s) from other lists (of [{}]) and {again} more time(s) from \
+             this one; of the other watchers, {here} of {} in this list and {wrong} of {all} in the other lists \
+             ({wrong_lists} of them) are wrong as well; {} conflict(s), {} compaction(s), the last at conflict {}",
+            w.blocker,
+            arena.len(),
+            &words[..words.len().min(HDR + 2)],
+            if deleted { " and is deleted" } else { "" },
+            from.join(", "),
+            rest().count(),
+            self.conflicts,
+            self.compactions,
+            self.compacted_at,
+        )
     }
 
     /// Unit propagation. Returns the conflicting clause or `NO_REF`.
@@ -1069,7 +1227,9 @@ impl Solver {
                     enqueue!(w.blocker, w.cref & !BIN);
                     continue;
                 }
-                let lits = w.literals(arena, false_lit);
+                let Some(lits) = w.literals(arena, false_lit) else {
+                    self.invalid_watch(w, false_lit, j, i, None)
+                };
                 let len = lits.len();
                 let first = Lit(lits[0]);
                 let nw = Watcher {
@@ -1157,7 +1317,9 @@ impl Solver {
                     self.enqueue(w.blocker, w.cref & !BIN);
                     continue;
                 }
-                let lits = w.literals(&mut self.arena, false_lit);
+                let Some(lits) = w.literals(&mut self.arena, false_lit) else {
+                    self.invalid_watch(w, false_lit, j, i, Some(&ws[..]))
+                };
                 let len = lits.len();
                 let first = Lit(lits[0]);
                 let nw = Watcher {
@@ -1611,34 +1773,157 @@ impl Solver {
     }
 
     /// Compact the arena. Requires that no watcher or reason refers to a
-    /// deleted clause.
+    /// deleted clause, and checks it, with the rest of what the watches must be: every
+    /// watcher is of a clause that is kept and is in the list of one of the clause's first
+    /// two literals, and every such clause has one for each of the two, no more.
+    ///
+    /// (In release builds too.  A watcher of a clause that is not kept was given the word
+    /// at the clause's old place as its new place, the clause's length: a reference to a
+    /// place a few words into the new arena, inside one of its first clauses, which
+    /// propagation then read as a clause if the words there passed for one, and whose
+    /// words it then moved and gave as the reason of an assignment.  That is the one way
+    /// found from watches that are not whole to an answer `Unsat` that the clauses do not
+    /// justify (a watcher too many is otherwise stopped at by propagation, a watcher
+    /// missing loses a propagation and can only give a model that is none); a watcher
+    /// left behind in a list is such a watcher once its clause is deleted.  The check
+    /// costs a bit per word of the arena and a few words of each clause, which the walk
+    /// reads anyway, at a compaction, which copies every clause.)
     fn collect_garbage(&mut self) {
         let mut new: Vec<u32> = Vec::with_capacity(self.arena.len() - self.wasted);
+        // Where the clauses that are kept were: a bit for each word of the old arena.
+        let mut kept = vec![0u64; self.arena.len() / 64 + 1];
         for list in [&mut self.clauses, &mut self.learnts] {
             for cr in list.iter_mut() {
                 let old = *cr as usize;
-                let total = HDR + self.arena[old] as usize + (self.arena[old + 1] & F_LEARNT) as usize;
+                assert!(
+                    kept[old / 64] >> (old % 64) & 1 == 0,
+                    "sat: at a compaction, clause {old} is listed twice"
+                );
+                let len = self.arena[old];
+                let total = HDR + len as usize + (self.arena[old + 1] & F_LEARNT) as usize;
                 let n = new.len() as u32;
                 new.extend_from_slice(&self.arena[old..old + total]);
-                // Leave a forwarding pointer behind.
+                // Leave a forwarding pointer behind, and room for the marks of the watchers.
                 self.arena[old] = n;
+                self.arena[old + 1] = if len == 2 { MOVED_BIN } else { 0 };
+                kept[old / 64] |= 1 << (old % 64);
                 *cr = n;
             }
         }
-        for ws in &mut self.watches {
+        let is_kept = |kept: &[u64], c: usize| kept.get(c / 64).is_some_and(|w| w >> (c % 64) & 1 != 0);
+        let mut found = 0usize;
+        let mut bad: Option<(usize, Watcher)> = None;
+        'lists: for (i, ws) in self.watches.iter_mut().enumerate() {
+            // (The clauses of list `i` watch the negation of literal `i`.)
+            let l = i as u32 ^ 1;
             for w in ws.iter_mut() {
-                w.cref = self.arena[(w.cref & !BIN) as usize] | (w.cref & BIN);
+                let c = (w.cref & !BIN) as usize;
+                if !is_kept(&kept, c) {
+                    bad = Some((i, *w));
+                    break 'lists;
+                }
+                // (The literals of a clause that was moved are still at its old place.)
+                let k = usize::from(self.arena[c + HDR] != l);
+                let marks = self.arena[c + 1];
+                if self.arena[c + HDR + k] != l
+                    || marks & (MOVED_SEEN << k) != 0
+                    || (marks & MOVED_BIN != 0) != (w.cref & BIN != 0)
+                {
+                    bad = Some((i, *w));
+                    break 'lists;
+                }
+                self.arena[c + 1] = marks | MOVED_SEEN << k;
+                found += 1;
+                w.cref = self.arena[c] | (w.cref & BIN);
             }
+        }
+        let clauses = self.clauses.len() + self.learnts.len();
+        if bad.is_some() || found != 2 * clauses {
+            self.broken_watches(bad, found, clauses, &kept, &new);
         }
         for l in &self.trail {
             let v = l.var() as usize;
-            if self.vardata[v].reason != NO_REF {
-                debug_assert_eq!(self.arena[self.vardata[v].reason as usize + 1] & F_DELETED, 0);
-                self.vardata[v].reason = self.arena[self.vardata[v].reason as usize];
+            let r = self.vardata[v].reason;
+            if r != NO_REF {
+                assert!(
+                    is_kept(&kept, r as usize),
+                    "sat: at a compaction, the reason of {l:?} (clause {r}) is not a clause that is kept"
+                );
+                self.vardata[v].reason = self.arena[r as usize];
             }
         }
         self.arena = new;
         self.wasted = 0;
+        self.compactions += 1;
+        self.compacted_at = self.conflicts;
+        debug_assert_eq!(self.state_error(false), None);
+    }
+
+    /// What a compaction found wrong with the watches (see `collect_garbage`): the watcher
+    /// `bad` (of the list of that number), or `found` watchers for `clauses` clauses.
+    /// `kept`: where the clauses that are kept were in the arena, which still has their
+    /// literals there; their lengths and flags are in their copies, in `new`.
+    #[cold]
+    #[inline(never)]
+    fn broken_watches(
+        &mut self,
+        bad: Option<(usize, Watcher)>,
+        found: usize,
+        clauses: usize,
+        kept: &[u64],
+        new: &[u32],
+    ) -> ! {
+        self.save_record();
+        let so_far = format!(
+            "{} conflict(s), {} compaction(s) before this one, the last at conflict {}",
+            self.conflicts, self.compactions, self.compacted_at
+        );
+        let Some((i, w)) = bad else {
+            panic!(
+                "sat: at a compaction, {found} watcher(s) for {clauses} clause(s): a clause is not watched by both \
+                 of its first two literals; {so_far}"
+            );
+        };
+        let is_kept = |c: usize| kept.get(c / 64).is_some_and(|b| b >> (c % 64) & 1 != 0);
+        let l = !Lit(i as u32);
+        let c = (w.cref & !BIN) as usize;
+        let words = self.arena.get(c..).unwrap_or_default();
+        let shown = &words[..words.len().min(HDR + 2)];
+        let what = if !is_kept(c) {
+            // Whether a clause starts there: the clauses follow each other from the start
+            // of the arena, those deleted since the last compaction among them.
+            let mut at = 0;
+            while at < c && at + 1 < self.arena.len() {
+                let (len, flags) = if is_kept(at) {
+                    let copy = self.arena[at] as usize;
+                    (new[copy], new[copy + 1])
+                } else {
+                    (self.arena[at], self.arena[at + 1])
+                };
+                at += HDR + len as usize + (flags & F_LEARNT) as usize;
+            }
+            if at != c || words.len() < 2 {
+                format!("refers to no clause (the words there: {shown:?})")
+            } else if words[1] & F_DELETED != 0 {
+                format!("refers to a clause that is deleted (the words there: {shown:?})")
+            } else {
+                format!("refers to a clause that is not listed (the words there: {shown:?})")
+            }
+        } else if words[HDR] != l.0 && words[HDR + 1] != l.0 {
+            format!(
+                "refers to a clause that does not watch that literal (its first two: {:?})",
+                &words[HDR..HDR + 2]
+            )
+        } else if (words[1] & MOVED_BIN != 0) != (w.cref & BIN != 0) {
+            "is marked binary where the clause is not, or the reverse".to_string()
+        } else {
+            "is the second watcher of that literal for its clause".to_string()
+        };
+        panic!(
+            "sat: at a compaction, the watcher of {l:?} with blocker {:?} at clause {c} in {} words {what}; {so_far}",
+            w.blocker,
+            self.arena.len()
+        )
     }
 
     /// Throw away the less useful half of the learnt clauses.
@@ -1859,6 +2144,14 @@ impl Solver {
     pub(crate) fn state_error(&self, marks_clear: bool) -> Option<String> {
         let n = self.num_vars() as usize;
         let mut pos = vec![usize::MAX; n];
+        for w in self.trail_lim.windows(2) {
+            if w[0] > w[1] {
+                return Some(format!("decision levels out of order: {:?}", self.trail_lim));
+            }
+        }
+        // (The levels that start at or before a position: they start in order, so one walk
+        // counts them for every position.  A solver of the prover has thousands of both.)
+        let mut level = 0usize;
         for (i, l) in self.trail.iter().enumerate() {
             let v = l.var() as usize;
             if pos[v] != usize::MAX {
@@ -1868,17 +2161,14 @@ impl Solver {
             if self.val(*l) != V_TRUE {
                 return Some(format!("trail literal {:?} at {i} is not true", l));
             }
-            let level = self.trail_lim.iter().filter(|&&lim| lim <= i).count() as u32;
-            if self.vardata[v].level != level {
+            while self.trail_lim.get(level).is_some_and(|&lim| lim <= i) {
+                level += 1;
+            }
+            if self.vardata[v].level as usize != level {
                 return Some(format!(
                     "trail literal {:?} at {i} has level {} where its position says {level}",
                     l, self.vardata[v].level
                 ));
-            }
-        }
-        for w in self.trail_lim.windows(2) {
-            if w[0] > w[1] {
-                return Some(format!("decision levels out of order: {:?}", self.trail_lim));
             }
         }
         if self.trail_lim.last().is_some_and(|&l| l > self.trail.len()) {
@@ -2190,6 +2480,10 @@ impl Solver {
     }
 
     fn out_of_budget(&mut self, at_conflict: bool) -> bool {
+        #[cfg(test)]
+        if at_conflict && self.unwind_at == Some(self.conflicts) {
+            panic!("test: unwinding from the search at conflict {}", self.conflicts);
+        }
         if self.propagations >= self.prop_limit {
             return true;
         }
@@ -2216,6 +2510,21 @@ impl Solver {
     /// level 0. `Unsat` caused only by the assumptions does not make the
     /// solver permanently unsatisfiable.
     pub fn solve(&mut self, assumptions: &[Lit], max_conflicts: u64) -> SatResult {
+        self.usable();
+        self.in_call = true;
+        if self.check {
+            self.checked("before");
+        }
+        let r = self.solve_at_level_0(assumptions, max_conflicts);
+        if self.check {
+            self.checked("after");
+        }
+        self.in_call = false;
+        r
+    }
+
+    /// `solve`, which watches that the call comes to its end (see `usable`).
+    fn solve_at_level_0(&mut self, assumptions: &[Lit], max_conflicts: u64) -> SatResult {
         debug_assert_eq!(self.decision_level(), 0);
         if !self.focused
             && let Some(r) = &mut self.record
@@ -2960,6 +3269,8 @@ mod tests {
         s: Solver,
         /// Every clause added, for model checking.
         clauses: Vec<Vec<Lit>>,
+        /// Check the whole state of the solver after every clause (a walk over all of them).
+        each: bool,
     }
 
     impl Circuit {
@@ -2967,11 +3278,17 @@ mod tests {
             Circuit {
                 s: Solver::new(),
                 clauses: Vec::new(),
+                each: false,
             }
         }
         fn clause(&mut self, c: &[Lit]) {
             self.s.add_clause(c);
             self.clauses.push(c.to_vec());
+            if self.each
+                && let Some(e) = self.s.state_error(true)
+            {
+                panic!("after the clause {c:?}: {e}");
+            }
         }
         fn fresh(&mut self) -> Lit {
             pos(self.s.new_var())
@@ -3701,6 +4018,660 @@ mod tests {
                 what.contains("invalid watch") && what.contains("clause 4 in 6 words"),
                 "{what}"
             );
+        }
+    }
+
+    /// The state the two reports of issue #254 show: a watcher of a clause left in the list
+    /// of a literal that the clause has stopped watching (its watch moved on to another
+    /// literal, as propagation moves it).  Propagation stops at it, and says what tells
+    /// that state from a reference to something that is no clause: the clause holds the
+    /// literal, past its first two, and its own two watchers are where they belong.
+    #[test]
+    fn a_watcher_left_behind_is_described() {
+        for logged in [false, true] {
+            let mut s = Solver::new();
+            if logged {
+                s.enable_proof();
+            }
+            s.add_clause(&[pos(0), pos(1), pos(2)]);
+            let id = s.arena[ID];
+            let left = s.watches[neg(0).0 as usize][0];
+            assert_eq!((left.cref, left.blocker), (0, pos(1)));
+            // The first literal is made false: the clause watches its third one instead.
+            s.trail_lim.push(s.trail.len());
+            s.enqueue(neg(0), NO_REF);
+            assert_eq!(s.propagate(), NO_REF);
+            s.cancel_until(0);
+            assert_eq!(s.arena[HDR..HDR + 3], [pos(1).0, pos(2).0, pos(0).0]);
+            assert_eq!(s.state_error(true), None);
+            // The watcher that was taken out of the list is there again.
+            s.watches[neg(0).0 as usize].push(left);
+            let e = s.state_error(true).expect("the state is broken");
+            assert!(e.contains("unexpected watch of Lit(0) at clause 0"), "{e}");
+            s.trail_lim.push(s.trail.len());
+            s.enqueue(neg(0), NO_REF);
+            let what = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.propagate()))
+                .expect_err("the watcher stops propagation");
+            let what = what.downcast_ref::<String>().expect("a message");
+            let start = format!(
+                "invalid watch of Lit(0) with blocker Lit(2) at clause 0 in 6 words, header and first literals [3, 0, {id}, 2, 4];"
+            );
+            for part in [
+                start.as_str(),
+                "the clause has the literal at position 2 of 3;",
+                "watched 2 time(s) from other lists (of [Lit(2), Lit(4)]) and 0 more time(s) from this one;",
+                "of the other watchers, 0 of 0 in this list and 0 of 2 in the other lists (0 of them) are wrong as well;",
+                "0 conflict(s), 0 compaction(s)",
+            ] {
+                assert!(what.contains(part), "{part}: {what}");
+            }
+        }
+    }
+
+    /// A compaction of the arena goes through with watches that are whole, and refuses any
+    /// that are not, in a release build too, whatever is wrong with them.  The first case
+    /// is the one that matters for the answers: the watcher left behind of
+    /// `a_watcher_left_behind_is_described`, whose clause is then deleted.  The sweep takes
+    /// the watchers of a deleted clause out of the lists of its first two literals, so that
+    /// one stays; the compaction gave it the clause's length as its new place, the middle
+    /// of whatever clause came first in the new arena, and propagation could take the words
+    /// there for a clause.
+    #[test]
+    fn a_compaction_refuses_watches_that_are_not_whole() {
+        let compact = |spoil: &dyn Fn(&mut Solver)| -> String {
+            let mut s = Solver::new();
+            s.add_clause(&[pos(0), pos(1), pos(2)]);
+            s.add_clause(&[pos(3), pos(4), pos(5)]);
+            s.add_clause(&[pos(6), pos(7)]);
+            s.add_clause(&[neg(3), neg(4), pos(6), pos(7)]);
+            assert_eq!(s.clauses, [0, 6, 12, 17]);
+            assert_eq!(s.state_error(true), None);
+            spoil(&mut s);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.collect_garbage())) {
+                Ok(()) => {
+                    assert_eq!(s.state_error(true), None);
+                    assert_eq!((s.compactions, s.wasted), (1, 0));
+                    assert_eq!(s.solve(&[neg(0), neg(1), neg(6)], NO_LIMIT), SatResult::Sat);
+                    assert!(s.model_value(2) && s.model_value(7));
+                    assert_eq!(s.solve(&[neg(6), neg(7)], NO_LIMIT), SatResult::Unsat);
+                    String::new()
+                }
+                Err(e) => e.downcast_ref::<String>().expect("a message").clone(),
+            }
+        };
+        let list = |l: Lit| (!l).0 as usize;
+        // Whole, with and without a clause deleted before it.
+        assert_eq!(compact(&|_| ()), "");
+        let delete = |s: &mut Solver, cr: u32| {
+            s.clauses.retain(|&c| c != cr);
+            s.mark_deleted(cr);
+            let lists = std::mem::take(&mut s.swept);
+            for l in lists {
+                let arena = &s.arena;
+                s.watches[l as usize].retain(|w| arena[(w.cref & !BIN) as usize + 1] & F_DELETED == 0);
+            }
+        };
+        assert_eq!(compact(&|s| delete(s, 6)), "");
+        // The watcher left behind (see above), its clause kept and its clause deleted.
+        let leave_behind = |s: &mut Solver| {
+            let left = s.watches[list(pos(0))][0];
+            s.trail_lim.push(s.trail.len());
+            s.enqueue(neg(0), NO_REF);
+            assert_eq!(s.propagate(), NO_REF);
+            s.cancel_until(0);
+            s.watches[list(pos(0))].push(left);
+        };
+        let what = compact(&leave_behind);
+        assert!(
+            what.contains("the watcher of Lit(0) with blocker Lit(2) at clause 0 in 24 words refers to a clause that does not watch that literal (its first two: [2, 4])"),
+            "{what}"
+        );
+        let what = compact(&|s| {
+            leave_behind(s);
+            delete(s, 0);
+        });
+        assert!(
+            what.contains(
+                "the watcher of Lit(0) with blocker Lit(2) at clause 0 in 24 words refers to a clause that is deleted"
+            ),
+            "{what}"
+        );
+        assert!(what.contains("0 compaction(s) before this one"), "{what}");
+        // The watchers of a clause that is not deleted and not listed either.
+        let what = compact(&|s| s.clauses.retain(|&c| c != 6));
+        assert!(
+            what.contains("at clause 6 in 24 words refers to a clause that is not listed"),
+            "{what}"
+        );
+        // A watcher twice, a watcher missing, one of the wrong kind, one of no clause.
+        let what = compact(&|s| {
+            let twice = s.watches[list(pos(4))][0];
+            s.watches[list(pos(4))].push(twice);
+        });
+        assert!(
+            what.contains("is the second watcher of that literal for its clause"),
+            "{what}"
+        );
+        let what = compact(&|s| s.watches[list(pos(7))].truncate(0));
+        assert!(what.contains("7 watcher(s) for 4 clause(s)"), "{what}");
+        let what = compact(&|s| s.watches[list(pos(6))][0].cref &= !BIN);
+        assert!(
+            what.contains("is marked binary where the clause is not, or the reverse"),
+            "{what}"
+        );
+        let what = compact(&|s| s.watches[list(pos(3))][0].cref = 8);
+        assert!(
+            what.contains("at clause 8 in 24 words refers to no clause (the words there: [0, 6, 8, 10, 12])"),
+            "{what}"
+        );
+        let what = compact(&|s| s.watches[list(pos(3))][0].cref = 4000);
+        assert!(
+            what.contains("at clause 4000 in 24 words refers to no clause (the words there: [])"),
+            "{what}"
+        );
+    }
+
+    /// A solver that a call unwound from refuses every further call (the prover keeps none
+    /// past a verification that unwound; this is what makes sure of it).  What the refusal
+    /// is for: the search state is left as it was, here with the first assumption still
+    /// assigned, and a clause added then loses the literals that are false under it, so
+    /// that the clauses are found unsatisfiable when they are not.
+    #[test]
+    fn a_solver_that_unwound_is_not_used_again() {
+        let (a, d, b, c) = (0, 1, 2, 3);
+        let unwound = || {
+            let mut s = Solver::new();
+            s.add_clause(&[neg(a), neg(d), pos(b)]);
+            s.add_clause(&[neg(d), neg(b), pos(c)]);
+            s.add_clause(&[neg(d), neg(b), neg(c)]);
+            // (The first conflict, under the two assumptions: `!d || !a` is learnt, and the
+            // search is back at the first assumption.)
+            s.unwind_at = Some(1);
+            let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.solve(&[pos(a), pos(d)], NO_LIMIT)))
+                .expect_err("the solve unwinds");
+            assert!(
+                e.downcast_ref::<String>()
+                    .is_some_and(|m| m.contains("unwinding from the search"))
+            );
+            s.unwind_at = None;
+            assert_eq!((s.decision_level(), s.val(pos(a)), s.val(pos(d))), (1, V_TRUE, V_FALSE));
+            s
+        };
+        let refused = |call: &dyn Fn(&mut Solver)| {
+            let mut s = unwound();
+            let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&mut s)))
+                .expect_err("the solver is not used again");
+            let e = e.downcast_ref::<String>().expect("a message");
+            assert!(
+                e.contains("the solver is used after a call to it unwound") && e.contains("decision level 1"),
+                "{e}"
+            );
+        };
+        refused(&|s| {
+            s.add_clause(&[neg(a)]);
+        });
+        refused(&|s| {
+            s.add_clause(&[pos(b), pos(c), pos(4), pos(5)]);
+        });
+        refused(&|s| {
+            s.solve(&[], NO_LIMIT);
+        });
+        refused(&|s| {
+            s.solve_focused(&[pos(d)], NO_LIMIT, &[a, d, b, c]);
+        });
+        // What going on gave: `a` is false in a model of the clauses, and with `!a` added
+        // (dropped: `a` is assigned, by the assumption of the solve that unwound) there is
+        // none any more.  (A build with debug assertions stops at the decision level.)
+        let mut s = unwound();
+        s.in_call = false;
+        let went_on = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let added = s.add_clause(&[neg(a)]);
+            (added, s.solve(&[], NO_LIMIT))
+        }));
+        if cfg!(debug_assertions) {
+            assert!(went_on.is_err());
+        } else {
+            assert_eq!(went_on.ok(), Some((false, SatResult::Unsat)));
+        }
+        // And a solver whose calls all came to their end goes on, also after a solve that a
+        // budget stopped.
+        let mut s = Solver::new();
+        pigeonhole(&mut s, 7, 6);
+        assert_eq!(s.solve(&[], 3), SatResult::Unknown);
+        assert!(!s.in_call);
+        s.add_clause(&[neg(a)]);
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Unsat);
+        assert!(!s.add_clause(&[pos(a)]) && !s.in_call);
+    }
+
+    /// The debugging aid `CVERIF_SAT_CHECK` (here set on the solver): a state that is
+    /// broken is reported at the next solve, before any work on it.
+    #[test]
+    fn a_checked_solver_reports_a_broken_state_at_the_next_solve() {
+        let mut s = Solver::new();
+        s.check = true;
+        s.add_clause(&[pos(0), pos(1), pos(2)]);
+        s.add_clause(&[neg(0), pos(1), neg(2)]);
+        assert_eq!(s.solve(&[neg(1)], NO_LIMIT), SatResult::Sat);
+        let i = s.watches.iter().position(|ws| !ws.is_empty()).expect("a watcher");
+        let twice = s.watches[i][0];
+        s.watches[i].push(twice);
+        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.solve(&[neg(1)], NO_LIMIT)))
+            .expect_err("the state is checked");
+        let e = e.downcast_ref::<String>().expect("a message");
+        assert!(
+            e.contains("the state of the solver is broken before a solve") && e.contains("unexpected watch of"),
+            "{e}"
+        );
+    }
+
+    /// How a word of `Words` is computed from the words before it.
+    #[derive(Clone, Copy)]
+    enum Node {
+        Input,
+        /// The sum, by three circuits.
+        Add(usize, usize),
+        AddMaj(usize, usize),
+        AddSelect(usize, usize),
+        Mul(usize, usize),
+        Xor(usize, usize),
+    }
+
+    /// Words over one solver, blasted one after the other as the prover blasts the terms of
+    /// a function, and what each of them must be for given inputs.
+    struct Words {
+        c: Circuit,
+        width: usize,
+        nodes: Vec<Node>,
+        lits: Vec<Vec<Lit>>,
+        /// The count of the solver's variables when each word was made: those of the word
+        /// and of every word before it.
+        made: Vec<u32>,
+        /// Pairs of words that are equal whatever the inputs are.
+        twins: Vec<(usize, usize)>,
+        /// By word: the bits of an input that a unit clause has given a value for good,
+        /// and those values.
+        known: Vec<(u64, u64)>,
+    }
+
+    impl Words {
+        fn mask(&self) -> u64 {
+            (1u64 << self.width) - 1
+        }
+
+        fn push(&mut self, node: Node) -> usize {
+            let (x, y) = match node {
+                Node::Input => (Vec::new(), Vec::new()),
+                Node::Add(a, b) | Node::AddMaj(a, b) | Node::AddSelect(a, b) | Node::Mul(a, b) | Node::Xor(a, b) => {
+                    (self.lits[a].clone(), self.lits[b].clone())
+                }
+            };
+            let lits = match node {
+                Node::Input => self.c.word(self.width),
+                Node::Add(..) => {
+                    let zero = self.c.constant(false);
+                    self.c.ripple(&x, &y, zero).0
+                }
+                Node::AddMaj(..) => self.c.adder_maj(&x, &y),
+                Node::AddSelect(..) => self.c.carry_select(&x, &y, 3).0,
+                Node::Mul(..) => self.c.mul(&x, &y),
+                Node::Xor(..) => (0..self.width).map(|i| self.c.xor(x[i], y[i])).collect(),
+            };
+            self.nodes.push(node);
+            self.lits.push(lits);
+            self.made.push(self.c.s.num_vars());
+            self.known.push((0, 0));
+            self.nodes.len() - 1
+        }
+
+        /// A bit of an input gets its value for good, by a unit clause, as a fact the
+        /// prover adds does: what the bit feeds is settled without a search from then on,
+        /// and the clauses that are satisfied for good are deleted before the next solve
+        /// (in numbers that have the arena compacted).
+        fn settle(&mut self, rng: &mut Rng) {
+            let i = rng.below(self.nodes.len() as u64) as usize;
+            let bit = rng.below(self.width as u64) as usize;
+            if !matches!(self.nodes[i], Node::Input) || self.known[i].0 >> bit & 1 == 1 {
+                return;
+            }
+            let value = rng.below(2);
+            self.known[i].0 |= 1 << bit;
+            self.known[i].1 |= value << bit;
+            let l = self.lits[i][bit];
+            self.c.clause(&[if value == 1 { l } else { !l }]);
+        }
+
+        /// A new word over two of those there are, at times with a twin made another way.
+        fn grow(&mut self, rng: &mut Rng) {
+            let n = self.nodes.len() as u64;
+            let (a, b) = (rng.below(n) as usize, rng.below(n) as usize);
+            match rng.below(8) {
+                0 => {
+                    self.push(Node::Input);
+                }
+                1 => {
+                    self.push(Node::Xor(a, b));
+                }
+                2..=4 => {
+                    let p = self.push(Node::Add(a, b));
+                    if rng.below(2) == 0 {
+                        let other = if rng.below(2) == 0 {
+                            Node::AddMaj(b, a)
+                        } else {
+                            Node::AddSelect(b, a)
+                        };
+                        let q = self.push(other);
+                        self.twins.push((p, q));
+                    }
+                }
+                _ => {
+                    let p = self.push(Node::Mul(a, b));
+                    if rng.below(2) == 0 {
+                        let q = self.push(Node::Mul(b, a));
+                        self.twins.push((p, q));
+                    }
+                }
+            }
+        }
+
+        /// What the words up to `upto` are where the inputs among them are `inputs` (by the
+        /// index of the word; the entries of the other words are not read).
+        fn values(&self, upto: usize, inputs: &[u64]) -> Vec<u64> {
+            let mask = self.mask();
+            let mut v: Vec<u64> = Vec::with_capacity(upto + 1);
+            for i in 0..=upto {
+                let x = match self.nodes[i] {
+                    Node::Input => inputs[i] & mask,
+                    Node::Add(a, b) | Node::AddMaj(a, b) | Node::AddSelect(a, b) => v[a].wrapping_add(v[b]) & mask,
+                    Node::Mul(a, b) => v[a].wrapping_mul(v[b]) & mask,
+                    Node::Xor(a, b) => v[a] ^ v[b],
+                };
+                v.push(x);
+            }
+            v
+        }
+
+        /// One query and what follows it, as the prover makes them: under assumptions (the
+        /// bits of inputs that are fixed, the bits asked of a word), on all the clauses or
+        /// on those of the words up to the one asked about (`solve_focused`), with or
+        /// without a budget of conflicts, a limit on propagations, a deadline; after a model,
+        /// a clause that excludes it and the same query again.  Every answer is compared
+        /// with what the words compute: by all the values of the bits left open where they
+        /// are few, by construction else.
+        fn query(&mut self, rng: &mut Rng, what: &str) {
+            let last = self.nodes.len() - 1;
+            let (width, mask) = (self.width, self.mask());
+            let base: Vec<u64> = (self.known.iter())
+                .map(|&(known, value)| rng.next() & mask & !known | value)
+                .collect();
+            let fixed = |w: &Words, i: usize, bit: usize| {
+                let l = w.lits[i][bit];
+                if base[i] >> bit & 1 == 1 { l } else { !l }
+            };
+            let mut asm: Vec<Lit> = Vec::new();
+            // The last word the query is about, and the variables made for it alone.
+            let mut top = rng.below(last as u64 + 1) as usize;
+            let mut own = 0..0;
+            // Whether there is a model.
+            let truth: bool;
+            // The bits of inputs left open, and their values (bit `k` of each: the bit
+            // `free[k]`) under which the assumptions hold.
+            let mut free: Vec<(usize, usize)> = Vec::new();
+            let mut models: Vec<u64> = Vec::new();
+            let mut budget = NO_LIMIT;
+            let kind = rng.below(20);
+            if kind < 8 && !self.twins.is_empty() {
+                // Two words that are equal differ: there is no model, and finding that out
+                // takes conflicts (more than the budget, for the wider ones).
+                let (p, q) = self.twins[rng.below(self.twins.len() as u64) as usize];
+                top = p.max(q);
+                let before = self.c.s.num_vars();
+                let (lp, lq) = (self.lits[p].clone(), self.lits[q].clone());
+                asm.push(self.c.differ(&lp, &lq));
+                own = before..self.c.s.num_vars();
+                let open = [0, 2, 10][rng.below(3) as usize];
+                for i in (0..=top).filter(|&i| matches!(self.nodes[i], Node::Input)) {
+                    for bit in 0..width {
+                        if open == 0 || rng.below(open) == 0 {
+                            continue;
+                        }
+                        asm.push(fixed(self, i, bit));
+                    }
+                }
+                truth = false;
+                budget = 20 + rng.below(if width >= 24 { 1200 } else { 4000 });
+            } else if kind < 14 {
+                // Some bits of a word are given, and all but a few bits of the inputs.
+                let mut all: Vec<(usize, usize)> = (0..=top)
+                    .filter(|&i| matches!(self.nodes[i], Node::Input))
+                    .flat_map(|i| (0..width).map(move |bit| (i, bit)))
+                    .filter(|&(i, bit)| self.known[i].0 >> bit & 1 == 0)
+                    .collect();
+                for _ in 0..(1 + rng.below(12)).min(all.len() as u64) {
+                    free.push(all.swap_remove(rng.below(all.len() as u64) as usize));
+                }
+                asm.extend(all.iter().map(|&(i, bit)| fixed(self, i, bit)));
+                let with = |combo: u64| {
+                    let mut inputs = base.clone();
+                    for (k, &(i, bit)) in free.iter().enumerate() {
+                        inputs[i] = inputs[i] & !(1 << bit) | (combo >> k & 1) << bit;
+                    }
+                    inputs
+                };
+                let asked = (rng.next() & mask) | 1 << rng.below(width as u64);
+                let target = if rng.below(2) == 0 {
+                    self.values(top, &with(rng.next()))[top]
+                } else {
+                    rng.next() & mask
+                };
+                models = (0..1u64 << free.len())
+                    .filter(|&combo| (self.values(top, &with(combo))[top] ^ target) & asked == 0)
+                    .collect();
+                truth = !models.is_empty();
+                for bit in (0..width).filter(|&bit| asked >> bit & 1 == 1) {
+                    let l = self.lits[top][bit];
+                    asm.push(if target >> bit & 1 == 1 { l } else { !l });
+                }
+                if rng.below(2) == 0 {
+                    budget = 1 + rng.below(300);
+                }
+            } else {
+                // The inputs are all given, and one bit of a word, right or wrong.
+                for i in (0..=last).filter(|&i| matches!(self.nodes[i], Node::Input)) {
+                    asm.extend((0..width).map(|bit| fixed(self, i, bit)));
+                }
+                let (bit, wrong) = (rng.below(width as u64) as usize, rng.below(2) == 0);
+                let l = self.lits[top][bit];
+                asm.push(if (self.values(top, &base)[top] >> bit & 1 == 1) != wrong {
+                    l
+                } else {
+                    !l
+                });
+                truth = !wrong;
+            }
+            // On all the clauses (0, 1), on those of the words up to `top` (2), or on those
+            // of some of their variables (3), where only an `Unsat` says something.
+            let mode = rng.below(4);
+            let mut vars: Vec<u32> = Vec::new();
+            if mode >= 2 {
+                vars.extend(0..self.made[top]);
+                vars.extend(own);
+                if mode == 3 {
+                    vars.retain(|_| rng.below(8) != 0);
+                }
+            }
+            if rng.below(6) == 0 {
+                self.c.s.prop_limit = self.c.s.propagations + rng.below(50_000);
+            }
+            if rng.below(10) == 0 {
+                // (Looked at when the count of conflicts is a multiple of 256: soon.)
+                self.c.s.deadline = Some(Instant::now());
+                self.c.s.conflicts = (self.c.s.conflicts | 0xff) - rng.below(3);
+            }
+            let mut excluded: Vec<u64> = Vec::new();
+            for round in 0..4 {
+                let what = format!("{what} round {round} (mode {mode}, kind {kind})");
+                let r = if mode >= 2 {
+                    self.c.s.solve_focused(&asm, budget, &vars)
+                } else {
+                    self.c.s.solve(&asm, budget)
+                };
+                assert_eq!(self.c.s.decision_level(), 0, "{what}");
+                let expect = if free.is_empty() {
+                    truth
+                } else {
+                    models.len() > excluded.len()
+                };
+                match r {
+                    SatResult::Unsat => {
+                        assert!(!expect, "{what}: a wrong UNSAT");
+                        break;
+                    }
+                    SatResult::Sat if mode != 3 => {
+                        assert!(expect, "{what}: a wrong SAT");
+                        // The model is one of the words: each is what its inputs make it.
+                        let upto = if mode == 2 { top } else { last };
+                        let model: Vec<u64> = (0..=upto).map(|i| self.c.value(&self.lits[i])).collect();
+                        assert_eq!(model, self.values(upto, &model), "{what}");
+                        assert!(
+                            asm.iter().all(|l| self.c.s.model_value(l.var()) != l.is_neg()),
+                            "{what}: an assumption does not hold in the model"
+                        );
+                        if mode < 2 {
+                            assert!(model_ok(&self.c.s, &self.c.clauses, &asm), "{what}");
+                        }
+                        if free.is_empty() {
+                            break;
+                        }
+                        // Another model, if there is one: this one is excluded by a clause
+                        // that an assumption of this query alone turns on.
+                        let combo = (free.iter().enumerate()).fold(0u64, |acc, (k, &(i, bit))| {
+                            let l = self.lits[i][bit];
+                            acc | u64::from(self.c.s.model_value(l.var()) != l.is_neg()) << k
+                        });
+                        assert!(models.contains(&combo) && !excluded.contains(&combo), "{what}");
+                        excluded.push(combo);
+                        let on = self.c.fresh();
+                        let mut block = vec![!on];
+                        for (k, &(i, bit)) in free.iter().enumerate() {
+                            let l = self.lits[i][bit];
+                            block.push(if combo >> k & 1 == 1 { !l } else { l });
+                        }
+                        self.c.clause(&block);
+                        asm.push(on);
+                        if mode == 2 {
+                            vars.push(on.var());
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            self.c.s.prop_limit = u64::MAX;
+            self.c.s.deadline = None;
+        }
+    }
+
+    /// One solver driven as the prover drives one, at the sizes the prover's reach (issue
+    /// #254: tens of thousands of variables, an arena of millions of words, thousands of
+    /// learnt clauses, the default schedule of reductions), with the whole state checked
+    /// before and after every solve and after every word added (`each`: after every
+    /// clause, and after every propagation of the search).  `schedule`: 0 the default
+    /// reductions of the learnt clauses, 1 frequent ones, 2 one every few conflicts with a
+    /// compaction each time, 3 frequent ones with proof logging on (the other propagation
+    /// loop).  Returns the conflicts, reductions and compactions it made and the words of
+    /// its arena.
+    fn stress(seed: u64, width: usize, words: usize, queries: usize, schedule: u64, each: bool) -> [u64; 4] {
+        let mut rng = Rng(seed | 1);
+        let mut w = Words {
+            c: Circuit::new(),
+            width,
+            nodes: Vec::new(),
+            lits: Vec::new(),
+            made: Vec::new(),
+            twins: Vec::new(),
+            known: Vec::new(),
+        };
+        w.c.each = each;
+        let s = &mut w.c.s;
+        (s.check, s.paranoid) = (true, each);
+        if schedule > 0 {
+            s.reduce_first = if schedule == 2 {
+                1 + rng.below(20)
+            } else {
+                20 + rng.below(400)
+            };
+            s.reduce_inc = rng.below(if schedule == 2 { 5 } else { 40 });
+            s.next_reduce = s.reduce_first;
+            s.always_gc = schedule == 2;
+        }
+        if schedule == 3 {
+            s.enable_proof();
+        }
+        for _ in 0..3 {
+            w.push(Node::Input);
+        }
+        for q in 0..queries {
+            let what = format!("seed {seed:#x} width {width} query {q}");
+            if w.nodes.len() < words && (w.nodes.len() < 6 || rng.below(3) != 0) {
+                w.grow(&mut rng);
+                if let Some(e) = w.c.s.state_error(true) {
+                    panic!("{what}: after a word was added: {e}");
+                }
+            }
+            if rng.below(8) == 0 {
+                w.c.s.pin(rng.below(w.c.s.num_vars() as u64) as u32);
+            }
+            if rng.below(6) == 0 {
+                w.settle(&mut rng);
+                if let Some(e) = w.c.s.state_error(true) {
+                    panic!("{what}: after a bit was settled: {e}");
+                }
+            }
+            w.query(&mut rng, &what);
+            // (The steps of the proof so far are not kept.)
+            drop(w.c.s.take_proof());
+        }
+        if let Some(e) = w.c.s.state_error(true) {
+            panic!("seed {seed:#x} width {width}: at the end: {e}");
+        }
+        let s = &w.c.s;
+        [s.conflicts, s.reductions, s.compactions, s.arena.len() as u64]
+    }
+
+    /// `stress` at several sizes: a small one with every step checked, then larger ones up
+    /// to the size of the solvers of issue #254.  `CVERIF_SAT_STRESS=<rounds>` runs it that
+    /// many times over, each round with other seeds (from `CVERIF_SAT_STRESS_SEED`), and
+    /// says what each run exercised; one round is what the tests make.
+    #[test]
+    fn large_circuits_solved_in_pieces_keep_their_watches() {
+        let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+        let rounds = env("CVERIF_SAT_STRESS");
+        let seed0 = env("CVERIF_SAT_STRESS_SEED").unwrap_or(254);
+        // (width, words, queries, schedule, every step checked)
+        let mut sizes = vec![
+            (5, 14, 60, 2, true),
+            (8, 30, 150, 1, false),
+            (8, 30, 100, 3, false),
+            (12, 40, 100, 0, false),
+            (16, 50, 80, 0, false),
+        ];
+        if !cfg!(debug_assertions) {
+            sizes.push((24, 60, 60, 1, false));
+            sizes.push((32, 70, 60, 0, false));
+        }
+        for round in 0..rounds.unwrap_or(1) {
+            for (k, &(width, words, queries, schedule, each)) in sizes.iter().enumerate() {
+                let seed = (seed0 << 32 | round << 8 | k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let t = Instant::now();
+                let [conflicts, reductions, compactions, arena] = stress(seed, width, words, queries, schedule, each);
+                if rounds.is_some() {
+                    eprintln!(
+                        "stress seed {seed:#x} width {width}: {conflicts} conflicts, {reductions} reductions, \
+                         {compactions} compactions, {arena} words, {:?}",
+                        t.elapsed()
+                    );
+                }
+            }
         }
     }
 

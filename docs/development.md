@@ -138,6 +138,20 @@ as well, every solver's record is written when it is dropped.
 `CVERIF_SAT_REPLAY=<file> cargo test --release --lib replay_a_record` replays a record
 with the solver's whole state checked at every step. The solver is deterministic
 given its calls: a failure the replay does not reproduce did not come from the calls.
+The solver also checks, at every compaction of its clause arena, that each clause is
+watched by exactly its first two literals and that every watcher is of a clause that is
+kept, and it refuses to be used again once a call to it has unwound; both are internal
+errors whose message says what was found (as the one of a watcher that propagation finds
+at a clause that does not watch its literal: whether the clause holds the literal, from
+which lists it is watched, and how many compactions there were). With `CVERIF_SAT_CHECK`
+set, every solver checks its whole state before and after each solve and reports the
+first solve around which it is broken: a walk over every clause and watch list each
+time, for finding where a state breaks and not for ordinary runs.
+`CVERIF_SAT_STRESS=<rounds> cargo test --release --lib large_circuits_solved_in_pieces --
+--nocapture` drives solvers of the sizes the prover's reach as the prover drives them
+(clauses added between solves, assumptions, focused solves, budgets, facts, models
+excluded), the whole state checked at every step and every answer compared with what
+the circuits compute, `<rounds>` times over with other seeds (`CVERIF_SAT_STRESS_SEED`).
 `tests/qemu_diff.rs` runs random Thumb
 instructions, IT blocks and short sequences on QEMU's Cortex-M0, M3, M4 and M33
 boards (`qemu-system-arm`) and compares registers, flags, memory and faults with

@@ -2363,3 +2363,11 @@ escape_slot	compiled_family_is_proved	0.5
 escape_slot	compiled_mutants_are_differences	0.5
 escape_slot	the_record_is_published_before_the_call	0.0
 escape_slot	wrong_binaries_are_not_proved	0.1
+internal_error	a_function_given_up_for_memory_keeps_its_extent	0.0
+internal_error	a_function_past_the_cap_on_terms_keeps_its_extent	0.0
+internal_error	an_internal_error_keeps_the_extent_of_the_function	0.0
+lib	sat::tests::a_checked_solver_reports_a_broken_state_at_the_next_solve	0.0
+lib	sat::tests::a_compaction_refuses_watches_that_are_not_whole	0.0
+lib	sat::tests::a_solver_that_unwound_is_not_used_again	0.0
+lib	sat::tests::a_watcher_left_behind_is_described	0.0
+lib	sat::tests::large_circuits_solved_in_pieces_keep_their_watches	5.2
