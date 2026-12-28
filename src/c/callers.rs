@@ -47,6 +47,15 @@
 //! source passes (the argument of the call event, or the callee followed with the actual
 //! value), and code of the binary that is not a verified function is not counted as proved
 //! anyway.
+//!
+//! A function with external linkage can be entered from anywhere, and is verified for every
+//! value.  What the calls of it in the sources that were read pass is worked out all the
+//! same (`source_calls`), for a function that differs from its source: a link-time
+//! optimised link compiles an external function that only its own objects refer to for
+//! what its callers pass, as it does a static.  The function is then verified once more for
+//! those values, which changes no verdict: where that is a proof, the result says that the
+//! difference lies outside what the calls of the sources pass, and that whether anything
+//! else calls the function is not known.  Nothing here says that nothing else does.
 
 use super::ast::{EK, Expr, OpKind, Program, Term, Type};
 use std::collections::{BTreeSet, HashSet};
@@ -258,11 +267,15 @@ struct Scan<'a> {
     statement: bool,
     /// The words of the assembly statements visited: what their text may name.
     asm_words: HashSet<String>,
+    /// Functions with a call made through another type than the one they are defined with:
+    /// a conversion of the function, or the declaration of a unit that does not agree with
+    /// the definition (see `as_defined`).
+    retyped: Vec<bool>,
 }
 
 /// The words of the text of an assembly statement or body: a symbol it names is one of
 /// them, and so is each part of a name such as `foo.isra.0` or `.text.foo`.
-fn asm_words(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn asm_words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
         .filter(|word| !word.is_empty())
 }
@@ -272,6 +285,39 @@ fn direct(e: &Expr) -> Option<u32> {
         EK::Func(f) => Some(*f),
         EK::Addr(f) | EK::Cast(f) => direct(f),
         _ => None,
+    }
+}
+
+/// Is `e`, the function called at a direct call, the function under the type it is defined
+/// with?  Not through a conversion (`((int (*)(int))f)(x)`), and not through the
+/// declaration of a unit that gives a parameter another representation than the definition
+/// does (another width, signedness or kind), another number of parameters or no prototype
+/// where the definition has one: the call then passes its arguments as that type says, not
+/// as values of the definition's parameters (C11 6.5.2.2p9 leaves it undefined).
+fn as_defined(p: &Program, e: &Expr, def: &super::ast::FuncType) -> bool {
+    match &e.kind {
+        EK::Addr(f) => as_defined(p, f, def),
+        EK::Func(_) => {
+            let Type::Func(ft) = p.ty(e.ty) else { return false };
+            let kind = |t| {
+                let scalar = p.is_scalar(t);
+                (
+                    scalar,
+                    scalar.then(|| (p.bits(t), p.is_signed(t), p.is_float(t), p.is_ptr(t))),
+                    matches!(p.ty(p.unqual(t)), Type::Bool),
+                    (!scalar).then(|| p.size_of(t)),
+                )
+            };
+            ft.proto == def.proto
+                && ft.variadic == def.variadic
+                && ft.params.len() == def.params.len()
+                && ft
+                    .params
+                    .iter()
+                    .zip(&def.params)
+                    .all(|(&a, &b)| a == b || kind(a) == kind(b))
+        }
+        _ => false,
     }
 }
 
@@ -519,6 +565,10 @@ impl Scan<'_> {
                         if !statement {
                             self.used[callee as usize] = true;
                         }
+                        let def = &self.prog.funcs[callee as usize].ty;
+                        if !as_defined(self.prog, f, def) || args.len() != def.params.len() {
+                            self.retyped[callee as usize] = true;
+                        }
                         let params = &self.prog.funcs[callee as usize].ty.params;
                         let vals = (args.iter().enumerate())
                             .map(|(i, a)| params.get(i).map_or(Arg::Unknown, |&t| self.arg(a, t)))
@@ -562,6 +612,53 @@ pub fn callers(prog: &Program) -> Callers {
 /// (`exported[f]`: the image has a global symbol at the function's address, as an `alias`
 /// attribute or a linker script makes one).
 pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
+    facts(prog, exported, false)
+}
+
+/// What the calls of the sources that were read pass to each function with external linkage
+/// all of whose calls there are known: `given`, `below`, `nonzero`, `nonzero_address` and
+/// `alignment` say it as they do for a function with internal linkage, and say nothing of
+/// any other function with external linkage.  (For the functions with internal linkage
+/// everything is as `callers_except` has it.)
+///
+/// The calls are all known where the function is defined and not variadic, and the sources
+/// reach it by its direct calls in the functions that were read and in no other way:
+///
+/// - nothing takes its address (an expression, the initial value of an object), and no
+///   attribute says that it is entered from elsewhere;
+/// - no body the front end could not read names it, in any unit (such a body may call it
+///   with anything), nor does assembly text of the program, nor a string of an attribute
+///   (`alias("f")`, an asm label: a call by that other name is a call of it).  (The
+///   assembly files given as sources are not part of the program: the caller of this
+///   looks at their words, `asm_words`);
+/// - it is not weak, nor named by a `#pragma weak` (`Program::may_be_weak`): the link may
+///   put another definition in its place, and `#pragma weak g = f` makes `g` a name of it;
+/// - no other function of the program has its name: an inline definition of it in another
+///   unit (C11 6.7.4p7: a call there may use either), the compiler's built-in of the name
+///   (`__builtin_memcpy` calls the program's `memcpy`), or a static, whose calls are not
+///   told from its own here;
+/// - every call is made through the type it is defined with (`as_defined`), so that what
+///   the call passes are values of its parameters;
+/// - there is a call.
+///
+/// What a call passes is then what it passes to a function with internal linkage: a
+/// constant, the address of an object, a value its caller tested.  One of the caller's own
+/// parameters handed on counts only where the caller has internal linkage and is itself
+/// only entered by the calls of its unit (`private`): a caller with external linkage may
+/// be given anything.
+///
+/// This is a statement about the sources that were read, in executions the language
+/// defines, and about nothing else: the image may hold other calls of the function
+/// (objects without source, assembly files, which the caller of this has to look at;
+/// calls the compiler makes of a function of that name on its own), and so may a source
+/// that was not read.  Nothing is to be assumed of the function's arguments on the
+/// strength of it.
+pub(crate) fn source_calls(prog: &Program, exported: &[bool]) -> Callers {
+    facts(prog, exported, true)
+}
+
+/// `callers_except`, or with `sources` what `source_calls` says besides.
+fn facts(prog: &Program, exported: &[bool], sources: bool) -> Callers {
     let n = prog.funcs.len();
     let mut scan = Scan {
         prog,
@@ -577,6 +674,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         used: vec![false; n],
         statement: false,
         asm_words: HashSet::new(),
+        retyped: vec![false; n],
     };
     for g in &prog.globals {
         if let Some(init) = &g.init {
@@ -712,16 +810,41 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
                 && scan.calls.iter().any(|c| c.1 == i as u32)
         })
         .collect();
+    // With `sources`, the functions with external linkage all of whose calls in the sources
+    // are among `scan.calls` (see `source_calls`).
+    let mut names: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    if sources {
+        for f in &prog.funcs {
+            *names.entry(&*f.name).or_default() += 1;
+        }
+    }
+    let external = |i: usize| {
+        let f = &prog.funcs[i];
+        sources
+            && !f.is_static
+            && f.body.is_some()
+            && !f.variadic_def
+            && !by_source[i]
+            && !named(i)
+            && !by_text(i)
+            && !prog.may_be_weak(&f.name)
+            && names.get(&*f.name) == Some(&1)
+            && !scan.retyped[i]
+            && scan.calls.iter().any(|c| c.1 == i as u32)
+    };
+    let fitted: Vec<bool> = (0..n).map(|i| eligible[i] || external(i)).collect();
     // Start from "no value at all" and add what each call passes until nothing changes; a
     // parameter that receives something unknown is given up for good.
+    // (A caller hands on what its own callers pass only where those are all known to be
+    // the calls of its unit, `eligible`: of a function with external linkage they are not.)
     let mut sets: Given = (0..n)
-        .map(|i| vec![eligible[i].then(BTreeSet::new); prog.funcs[i].ty.params.len()])
+        .map(|i| vec![fitted[i].then(BTreeSet::new); prog.funcs[i].ty.params.len()])
         .collect();
     loop {
         let mut changed = false;
         for (caller, callee, args, _) in &scan.calls {
             let (caller, callee) = (*caller as usize, *callee as usize);
-            if !eligible[callee] {
+            if !fitted[callee] {
                 continue;
             }
             for k in 0..sets[callee].len() {
@@ -730,7 +853,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
                 }
                 let add: Option<BTreeSet<u64>> = match args.get(k) {
                     Some(Arg::Const(c)) => Some([*c].into()),
-                    Some(Arg::Param(i)) if !scan.dirty[caller].contains(i) => {
+                    Some(Arg::Param(i)) if eligible[caller] && !scan.dirty[caller].contains(i) => {
                         sets[caller].get(*i as usize).cloned().flatten()
                     }
                     _ => None,
@@ -760,13 +883,13 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     // The bounds, the same way: the least bound every call stays below, growing until
     // nothing changes; one unknown argument and there is none.
     let mut below: Vec<Vec<Option<u64>>> = (0..n)
-        .map(|i| vec![eligible[i].then_some(0); prog.funcs[i].ty.params.len()])
+        .map(|i| vec![fitted[i].then_some(0); prog.funcs[i].ty.params.len()])
         .collect();
     loop {
         let mut changed = false;
         for (caller, callee, args, _) in &scan.calls {
             let (caller, callee) = (*caller as usize, *callee as usize);
-            if !eligible[callee] {
+            if !fitted[callee] {
                 continue;
             }
             for k in 0..below[callee].len() {
@@ -774,7 +897,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
                 let add: Option<u64> = match args.get(k) {
                     Some(Arg::Const(c)) if *c < 1 << 16 => Some(*c + 1),
                     Some(Arg::Narrow(bits)) => Some(1 << *bits),
-                    Some(Arg::Param(i)) if !scan.dirty[caller].contains(i) => {
+                    Some(Arg::Param(i)) if eligible[caller] && !scan.dirty[caller].contains(i) => {
                         below[caller].get(*i as usize).copied().flatten()
                     }
                     _ => None,
@@ -794,9 +917,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     // induction on the calls in the order they are made, every one passes a nonzero value,
     // since a private function is only entered by these calls and a caller's parameter it
     // passes on unchanged was nonzero on entry).
-    let mut nonzero: Vec<Vec<bool>> = (0..n)
-        .map(|i| vec![eligible[i]; prog.funcs[i].ty.params.len()])
-        .collect();
+    let mut nonzero: Vec<Vec<bool>> = (0..n).map(|i| vec![fitted[i]; prog.funcs[i].ty.params.len()]).collect();
     loop {
         let mut changed = false;
         for (caller, callee, args, nz) in &scan.calls {
@@ -808,7 +929,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
                 let ok = nz.get(k).is_some_and(|z| *z != Nz::Unknown)
                     || match args.get(k) {
                         Some(Arg::Const(c)) => *c != 0,
-                        Some(Arg::Param(i)) if !scan.dirty[caller].contains(i) => {
+                        Some(Arg::Param(i)) if eligible[caller] && !scan.dirty[caller].contains(i) => {
                             nonzero[caller].get(*i as usize).copied().unwrap_or(false)
                         }
                         _ => false,
@@ -838,7 +959,9 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
                     Some(Nz::Address) => true,
                     Some(Nz::Value) => false,
                     _ => match args.get(k) {
-                        Some(Arg::Param(i)) => nonzero_address[caller].get(*i as usize).copied().unwrap_or(false),
+                        Some(Arg::Param(i)) if eligible[caller] => {
+                            nonzero_address[caller].get(*i as usize).copied().unwrap_or(false)
+                        }
                         _ => false,
                     },
                 };
@@ -870,11 +993,11 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     }
     if std::env::var_os("CVERIF_DEBUG").is_some() {
         for (i, f) in prog.funcs.iter().enumerate() {
-            if f.is_static && f.body.is_some() {
+            if (f.is_static || fitted[i]) && f.body.is_some() {
                 eprintln!(
                     "callers of {}: eligible={} taken={} calls={:?} sets={:?}",
                     f.name,
-                    eligible[i],
+                    fitted[i],
                     scan.taken[i],
                     scan.calls
                         .iter()
@@ -889,7 +1012,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     // Every eligible function has at least one call. Meet the local
     // alignments there, dropping to one for even one unknown argument.
     let mut alignment: Vec<Vec<u32>> = (0..n)
-        .map(|i| vec![if eligible[i] { 8 } else { 1 }; prog.funcs[i].ty.params.len()])
+        .map(|i| vec![if fitted[i] { 8 } else { 1 }; prog.funcs[i].ty.params.len()])
         .collect();
     let mut callers = vec![Vec::new(); n];
     for (caller, callee, args, _) in &scan.calls {
@@ -1042,6 +1165,100 @@ mod tests {
                 (true, Some(vec![6]))
             ]
         );
+    }
+
+    /// What the calls of the sources pass to a function with external linkage (#259): known
+    /// where every call of it is read and made by the type it is defined with, and nothing
+    /// else of the sources reaches it.  `callers_except` says nothing of such a function.
+    #[test]
+    fn the_calls_of_the_sources_of_an_external_function() {
+        let facts = |uses: &str| {
+            let src = format!(
+                "char a[16], b[32];\n\
+                 int f(char *p, unsigned n) {{ return p[n - 1]; }}\n\
+                 int g(unsigned n) {{ return f(a, sizeof a) + f(b, sizeof b) + n; }}\n\
+                 {uses}\n"
+            );
+            let prog = crate::c::parse_text("t.c", &src, &crate::c::Options::default()).unwrap();
+            let f = prog.funcs.iter().position(|f| &*f.name == "f").unwrap();
+            let exported: Vec<bool> = prog.funcs.iter().map(|f| !f.is_static).collect();
+            let plain = super::callers_except(&prog, &exported);
+            assert!(!plain.private[f], "{uses}");
+            assert_eq!(
+                (&plain.given[f], &plain.nonzero[f]),
+                (&vec![None, None], &vec![false, false]),
+                "{uses}"
+            );
+            let c = super::source_calls(&prog, &exported);
+            // (Never a function only its callers enter, and the statics are as they were.)
+            assert_eq!(
+                (&c.private, &c.result_unused, &c.unused_params),
+                (&plain.private, &plain.result_unused, &plain.unused_params)
+            );
+            for (i, g) in prog.funcs.iter().enumerate().filter(|g| g.1.is_static) {
+                assert_eq!(
+                    (&c.given[i], &c.nonzero[i], &c.below[i]),
+                    (&plain.given[i], &plain.nonzero[i], &plain.below[i]),
+                    "{}",
+                    g.name
+                );
+            }
+            (
+                c.nonzero[f][0] && c.nonzero_address[f][0],
+                c.given[f][1].clone().map(|s| s.into_iter().collect::<Vec<_>>()),
+            )
+        };
+        let nothing = (false, None);
+        assert_eq!(facts(""), (true, Some(vec![16, 32])));
+        // One more call, with another constant.
+        assert_eq!(facts("int h(void) { return f(a, 8); }"), (true, Some(vec![8, 16, 32])));
+        // A caller's own parameters: of a function with external linkage they are anything,
+        assert_eq!(facts("int h(char *p, unsigned n) { return f(p, n); }"), nothing);
+        // of one only its unit calls, what those calls pass.
+        assert_eq!(
+            facts("static int s(unsigned n) { return f(a, n); }\nint h(void) { return s(4); }"),
+            (true, Some(vec![4, 16, 32]))
+        );
+        // A null pointer, a length that is computed.
+        assert_eq!(facts("int h(void) { return f(0, 16); }"), (false, Some(vec![16, 32])));
+        assert_eq!(facts("int h(unsigned n) { return f(a, n + 1); }"), (true, None));
+        // Its address taken: by an object, by an expression.
+        assert_eq!(facts("int (*t)(char *, unsigned) = f;"), nothing);
+        assert_eq!(facts("void *h(void) { return (void *)f; }"), nothing);
+        // A call through another type.
+        assert_eq!(
+            facts("int h(void) { return ((int (*)(char *, int))f)(a, 16); }"),
+            nothing
+        );
+        // Assembly that names it, a body that was not read and names it, another name for it,
+        // an attribute that says it is entered from elsewhere.
+        assert_eq!(facts("void h(void) { __asm__(\"bl f\"); }"), nothing);
+        assert_eq!(
+            facts("void *h(void) { f(a, 16); return __builtin_frame_address(0); }"),
+            nothing
+        );
+        assert_eq!(
+            facts("int f2(char *, unsigned) __attribute__((alias(\"f\")));"),
+            nothing
+        );
+        assert_eq!(facts("int f(char *, unsigned) __attribute__((used));"), nothing);
+        assert_eq!(facts("#pragma weak f2 = f\nint f2(char *, unsigned);"), nothing);
+        assert_eq!(facts("int f(char *, unsigned) __attribute__((weak));"), nothing);
+        // A body that was not read and does not name it changes nothing.
+        assert_eq!(
+            facts("void *h(void) { return __builtin_frame_address(0); }"),
+            (true, Some(vec![16, 32]))
+        );
+        // The call that a variable's `cleanup` attribute makes is one of the calls that are
+        // read: it passes the variable's address.
+        let src = "void w(int *p) { *p = 0; }\n\
+                   int h(void) { int x __attribute__((cleanup(w))) = 1; return x; }\n";
+        let prog = crate::c::parse_text("t.c", src, &crate::c::Options::default()).unwrap();
+        let at = |name: &str| prog.funcs.iter().position(|f| &*f.name == name).unwrap();
+        let exported: Vec<bool> = prog.funcs.iter().map(|f| !f.is_static).collect();
+        let c = super::source_calls(&prog, &exported);
+        assert_eq!(c.callers[at("w")], [at("h") as u32]);
+        assert!(c.nonzero[at("w")][0] && c.nonzero_address[at("w")][0]);
     }
 
     /// Quotients and remainders of constants are constants, with C's rounding towards zero;

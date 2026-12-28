@@ -148,6 +148,11 @@ pub struct Options {
     /// the share cut short says so (see `clock_said`), and is not one the function's own
     /// limit cut.
     share_of: Option<Duration>,
+    /// (Set by the verifier.)  This function, which differs from its source on its own, is
+    /// verified for the argument values that the calls of it in the sources pass, as these
+    /// facts have them (`c::callers::source_calls`), whatever its linkage: see
+    /// `source_calls_again`.  The result is no verdict of the function.
+    source_calls: Option<(u32, std::sync::Arc<crate::c::callers::Callers>)>,
 }
 
 /// With a run deadline and functions marked constant time, the marked functions and the
@@ -477,6 +482,7 @@ impl Default for Options {
             known_library: None,
             spare: None,
             share_of: None,
+            source_calls: None,
         }
     }
 }
@@ -615,6 +621,50 @@ pub struct FuncReport {
     /// All calls to binary32 widening helpers were proved to exclude
     /// signalling NaNs. Missing evidence, including on a cache hit, is false.
     pub(crate) widen_non_snan: bool,
+    /// For a function that differs from its source (`MISMATCH`): the difference lies outside
+    /// the argument values that the calls of it in the C sources pass, for which the
+    /// function is proved (see [`SourceCalls`]).  The verdict is the function's for every
+    /// input and stays what it is; None where nothing of the kind was established.
+    pub source_calls: Option<SourceCalls>,
+}
+
+/// What was established of a function that differs from its source, for the argument values
+/// that the calls of it in the C sources that were read pass (see `source_calls_again`): for
+/// those the binary's function does what the source's does.  Whether anything else calls the
+/// function (code without source, assembly, Rust, a call the compiler makes on its own) is
+/// not known, and nothing is claimed of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SourceCalls {
+    /// The argument values, in the words of [`FuncReport::given`]: `dst != 0 (an object's
+    /// address), dst_len in {16, 32}`.
+    pub proved_for: String,
+    /// What that proof rests on, as [`FuncReport::modulo`]: the functions it compared as
+    /// calls, with the verdict each got on its own.
+    pub modulo: Vec<(String, String)>,
+    /// The assumptions that proof needed, as [`FuncReport::assumes`].
+    pub assumes: Vec<String>,
+}
+
+impl SourceCalls {
+    /// The finding in words, as the text report has it on the function's line.
+    pub fn text(&self) -> String {
+        let mut proof = format!("proved for {}", self.proved_for);
+        let open: Vec<String> = (self.modulo.iter())
+            .filter(|m| m.1 != "PROVED")
+            .map(|m| format!("{}: {}", m.0, m.1))
+            .collect();
+        if !open.is_empty() {
+            proof.push_str(&format!(", modulo {}", open.join(", ")));
+        }
+        if !self.assumes.is_empty() {
+            proof.push_str(&format!(", assuming {}", self.assumes.join(", ")));
+        }
+        format!(
+            "the difference lies outside the arguments of every call of it in the C sources read ({proof}); \
+             whether anything else calls it is not known"
+        )
+    }
 }
 
 /// An `asm` statement whose instructions could all be written in C.
@@ -11777,6 +11827,7 @@ fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges:
             call_align: Vec::new(),
             given_no_snan: false,
             widen_non_snan: false,
+            source_calls: None,
             note: None,
             no_snan: false,
             constant_time: None,
@@ -13482,6 +13533,7 @@ fn guarded(
                     call_align: Vec::new(),
                     given_no_snan: false,
                     widen_non_snan: false,
+                    source_calls: None,
                     note: None,
                     no_snan: false,
                     constant_time: (opts.ct_spec.as_ref())
@@ -14489,6 +14541,7 @@ fn verify_attempt(
             call_align: Vec::new(),
             given_no_snan: false,
             widen_non_snan: false,
+            source_calls: None,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -14970,8 +15023,15 @@ fn verify_attempt(
     // A function that can only be entered from the calls in its translation unit is
     // verified for the argument values those calls pass: the compiler specialises it for
     // them (see `c::callers` for why that is the whole truth).
-    if !sym.global
-        && let Some(given) = env.callers.given.get(fid as usize)
+    // (`in_sources`: or, whatever can enter it, for the values the calls of it in the
+    // sources pass, where that is what is asked: see `source_calls_again`.)
+    let in_sources = (opts.source_calls.as_ref()).filter(|s| s.0 == fid).map(|s| &*s.1);
+    let callers = match in_sources {
+        Some(facts) => Some(facts),
+        None => (!sym.global).then_some(&env.callers),
+    };
+    if let Some(callers) = callers
+        && let Some(given) = callers.given.get(fid as usize)
     {
         let mut said = Vec::new();
         for (i, set) in given.iter().enumerate() {
@@ -14985,7 +15045,7 @@ fn verify_attempt(
                     .get(i)
                     .map_or_else(|| format!("argument {}", i + 1), |l| l.name.to_string())
             };
-            let bound = (env.callers.below.get(fid as usize)).and_then(|b| b.get(i).copied().flatten());
+            let bound = (callers.below.get(fid as usize)).and_then(|b| b.get(i).copied().flatten());
             if let (None, Some(bound), Some(&v)) = (set, bound, args.get(i))
                 && ctx.tm.width(v) == 32
             {
@@ -14993,7 +15053,7 @@ fn verify_attempt(
                 pre.push(ctx.tm.ult(v, k));
                 said.push(format!("{} < {bound}", name()));
             }
-            if let Some(&align) = env.callers.alignment.get(fid as usize).and_then(|a| a.get(i))
+            if let Some(&align) = callers.alignment.get(fid as usize).and_then(|a| a.get(i))
                 && align > 1
                 && let Some(&v) = args.get(i)
                 && ctx.tm.width(v) == 32
@@ -15004,7 +15064,7 @@ fn verify_attempt(
                 pre.push(ctx.tm.eq(low, zero));
                 said.push(format!("{} aligned to {align} bytes", name()));
             }
-            let nonzero = (env.callers.nonzero.get(fid as usize)).is_some_and(|b| b.get(i).copied().unwrap_or(false));
+            let nonzero = (callers.nonzero.get(fid as usize)).is_some_and(|b| b.get(i).copied().unwrap_or(false));
             if let (None, true, Some(&v)) = (set, nonzero, args.get(i)) {
                 let z = ctx.tm.konst(ctx.tm.width(v), 0);
                 let eq = ctx.tm.eq(v, z);
@@ -15012,7 +15072,7 @@ fn verify_attempt(
                 // (Nonzero because a call passes an address: the C rule that makes it so is
                 // named, see `c::callers::address_nonzero`.)
                 let address =
-                    (env.callers.nonzero_address.get(fid as usize)).is_some_and(|b| b.get(i).copied().unwrap_or(false));
+                    (callers.nonzero_address.get(fid as usize)).is_some_and(|b| b.get(i).copied().unwrap_or(false));
                 said.push(if address {
                     format!("{} != 0 (an object's address)", name())
                 } else {
@@ -15042,7 +15102,10 @@ fn verify_attempt(
             });
         }
         if !said.is_empty() {
-            out.report.given = Some(format!("for {}: all callers", said.join(", ")));
+            out.report.given = Some(match in_sources {
+                Some(_) => said.join(", "),
+                None => format!("for {}: all callers", said.join(", ")),
+            });
         }
     }
     let result_unused = unused_result(env, image, fid);
@@ -20920,6 +20983,10 @@ fn both_placements(mut first: Report, second: Report, moved: &crate::image::Move
                 _ => {}
             }
         }
+        // (What is said of a difference is said of the object wherever it is placed.)
+        if other.map(|o| &o.source_calls) != Some(&f.source_calls) {
+            f.source_calls = None;
+        }
         let limited = of_the_run(&f.status) || other.is_some_and(|o| of_the_run(&o.status));
         let worse = match other {
             // (Of two results that a limit left open, the one of the run: it says that
@@ -20966,7 +21033,8 @@ fn both_placements(mut first: Report, second: Report, moved: &crate::image::Move
             .map(|f| (f.name.clone(), f.status.label().to_string()))
             .collect();
         for f in &mut first.funcs {
-            for m in &mut f.modulo {
+            let of_calls = f.source_calls.iter_mut().flat_map(|c| &mut c.modulo);
+            for m in f.modulo.iter_mut().chain(of_calls) {
                 if let Some(v) = verdict.get(&m.0) {
                     m.1 = v.clone();
                 }
@@ -22084,6 +22152,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let uncertain_data = readings(&env, image, opts, preset, &known, &mut outs, &fids, &mut report);
     hosted_reading(&env, image, opts, preset, &mut outs);
     ct_hooks::ct_callees_not_reached(prog, &env, &mut outs, &fids);
+    // (The functions that differ, once more for what the calls of the sources pass: the
+    // proofs, each with the place of its function in `outs`, which is its place in the
+    // report from `first_out` on.)
+    let in_sources = source_calls_again(prog, image, &env, opts, &exported, &mut outs, (&fids, &ats));
+    let first_out = report.funcs.len();
     for o in outs {
         cov.extend(o.cov);
         bytes.extend(o.bytes);
@@ -22138,7 +22211,15 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     report.unmatched_only = selection.unmatched();
     crate::timing::mark("library routines");
     crate::timing::mark("verify functions");
+    // (The proofs for the calls of the sources are held to what every proof is: they are
+    // looked at with the results, and taken out again.  Before the results, so that what
+    // is looked up by a function's name there is the function's own result, not its proof.)
+    let held = in_sources.len();
+    report.funcs.splice(0..0, in_sources.iter().map(|p| p.1.clone()));
     unproved_library(image, &env, &mut report.funcs);
+    let in_sources: Vec<(usize, FuncReport)> = (in_sources.iter().map(|p| first_out + p.0))
+        .zip(report.funcs.drain(..held))
+        .collect();
     // A functional contract can hold while the timing check a caller
     // needs is bounded. Settle those callers before recording verdicts
     // on call edges and computing which proofs are unconditional.
@@ -22170,6 +22251,29 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         for m in &mut f.modulo {
             m.1 = verdict.get(&m.0).cloned().unwrap_or_else(|| "NOT VERIFIED".to_string());
         }
+    }
+    // A function that still differs, and is proved for what the calls of it in the sources
+    // pass, says so, with what that proof rests on (see `source_calls_again`).  (Of itself,
+    // where it calls itself: for the arguments of those calls, which are calls of the
+    // sources, the usual induction.)
+    for (k, proof) in in_sources {
+        let f = &mut report.funcs[k];
+        if !matches!(f.status, Status::Mismatch(_)) || proof.status != Status::Proved || proof.name != f.name {
+            continue;
+        }
+        let Some(proved_for) = proof.given else { continue };
+        let modulo = (proof.modulo.into_iter())
+            .filter(|m| m.0 != f.name)
+            .map(|m| {
+                let status = verdict.get(&m.0).cloned().unwrap_or_else(|| "NOT VERIFIED".to_string());
+                (m.0, status)
+            })
+            .collect();
+        f.source_calls = Some(SourceCalls {
+            proved_for,
+            modulo,
+            assumes: proof.assumes,
+        });
     }
     let trusted: BTreeSet<&String> = (report.funcs.iter())
         .flat_map(|f| f.modulo.iter().map(|m| &m.0))
@@ -22972,6 +23076,123 @@ fn private_rust_call(prog: &Program, env: &CEnv, fid: u32, todo: &[u32]) -> bool
         && prog.rust.contains_key(caller)
         && env.func_addr[*caller as usize] != env.func_addr[i]
         && !env.copies.values().any(|f| f == caller || *f == fid)
+}
+
+/// The functions with external linkage that differ from their source on their own, each
+/// verified once more for the argument values that the calls of it in the C sources pass
+/// (issue #259).  Returns the proofs, each with the place in `outs` of the function it is of.
+///
+/// A link-time optimised link compiles an external function that only the objects of the
+/// link refer to as it does a static: for what its callers pass (a null test goes where
+/// every caller passes the address of an object, a test of the length where every caller
+/// passes `sizeof` of a buffer), under its own global symbol.  Verified for every input,
+/// which is what its linkage calls for, such a function differs from its source, on an
+/// input that no call of the sources passes.
+///
+/// Whether the function is only entered by those calls is not something the image is
+/// asked here: its symbol is global, and code that was not read (an object without source,
+/// an assembly file, Rust, a call the compiler makes of a routine of that name on its own,
+/// an address worked out from another one) may enter it with anything.  So the verdict is
+/// not touched: the function is not its source's for every input, and it stays `MISMATCH`,
+/// in the counts and in the exit status.  What is added is a fact about the difference that
+/// the sources do establish: the function is proved for the values their calls pass
+/// (`c::callers::source_calls`: where every call of it in them can be read and nothing
+/// takes its address), so the difference lies outside them.  It is said with its limits:
+/// "in the C sources read", and "whether anything else calls it is not known".
+///
+/// Sound, as a proof under a condition is: the condition is put before the function's
+/// paths as for a static fitted to its callers (`verify_attempt`), nothing else of what a
+/// static gets is taken (the result is compared, every argument is), and the proof is held
+/// to what every proof is held to (the unknown build facts inside `verify_function`, the
+/// routines of the library it rests on, see `unproved_library`).  The calls the function
+/// makes of itself are calls of the sources, so their arguments are among the values, and
+/// a proof that compares them as calls rests on itself as any recursive function's does.
+/// Not looked at:
+///
+/// - a function with internal linkage (it is fitted to its callers, or exported under
+///   another name), a clone, a routine in assembly, a Rust function;
+/// - one with the name of a routine the compiler calls on its own (`library::spec`: the
+///   sources then do not show every call the compiler made from them), or that an assembly
+///   file given as a source names (its routines may call it with anything);
+/// - a program with other readings (`Program::readings`, `not_sure`: the calls of the
+///   sources are then not one set), and a proof read by whether the program is hosted
+///   where nothing says (`HOSTED_GUESS`): the other reading was not looked at;
+/// - where the calls of the sources say nothing of any argument: nothing to verify for.
+fn source_calls_again(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    exported: &[bool],
+    outs: &mut [FuncOutcome],
+    (fids, ats): (&[u32], &[Option<u32>]),
+) -> Vec<(usize, FuncReport)> {
+    if !prog.readings.is_empty() || !prog.not_sure.is_empty() || run_deadline_reached(opts) {
+        return Vec::new();
+    }
+    let differs = |k: usize| {
+        let (r, fid) = (&outs[k].report, fids[k]);
+        let f = &prog.funcs[fid as usize];
+        matches!(r.status, Status::Mismatch(_))
+            && r.given.is_none()
+            && !r.assembly
+            && r.library.is_none()
+            && !f.is_static
+            && !prog.rust.contains_key(&fid)
+            && !env.clones.contains_key(&fid)
+            && crate::library::spec(&f.name).is_none()
+    };
+    let mut again: Vec<u32> = (0..outs.len()).filter(|&k| differs(k)).map(|k| k as u32).collect();
+    if again.is_empty() {
+        return Vec::new();
+    }
+    // (A routine of an assembly file given as a source that names the function may call it
+    // with anything: the words of those files, as `c::callers` takes the words of the
+    // assembly of the C sources.)
+    let by_assembly: HashSet<&str> = (opts.asm_sources.iter())
+        .flat_map(|(_, text)| crate::c::callers::asm_words(text))
+        .collect();
+    again.retain(|&k| !by_assembly.contains(&*prog.funcs[fids[k as usize] as usize].name));
+    let facts = std::sync::Arc::new(crate::c::callers::source_calls(prog, exported));
+    // (Where the calls say something of an argument.)
+    let said = |fid: u32| {
+        let of = |v: &Vec<Vec<bool>>| v.get(fid as usize).is_some_and(|p| p.contains(&true));
+        (facts.given.get(fid as usize)).is_some_and(|p| p.iter().any(Option::is_some))
+            || (facts.below.get(fid as usize)).is_some_and(|p| p.iter().any(Option::is_some))
+            || (facts.alignment.get(fid as usize)).is_some_and(|p| p.iter().any(|&a| a > 1))
+            || of(&facts.nonzero)
+    };
+    again.retain(|&k| said(fids[k as usize]));
+    let proofs = run_jobs(&again, opts.jobs, |k| {
+        let fid = fids[k as usize];
+        let for_calls = Options {
+            source_calls: Some((fid, facts.clone())),
+            at: ats[k as usize],
+            ct_spec: None,
+            dump: 0,
+            // (The library contracts are settled by now.)
+            defer_library: false,
+            share_of: None,
+            spare: None,
+            ..opts.clone()
+        };
+        (!run_deadline_reached(&for_calls)).then(|| verify_function(prog, image, env, fid, &for_calls))
+    });
+    let mut kept = Vec::new();
+    for (k, proof) in again.into_iter().zip(proofs) {
+        let Some(mut proof) = proof else { continue };
+        let r = &mut outs[k as usize].report;
+        r.millis += proof.report.millis;
+        r.sat_calls += proof.report.sat_calls;
+        r.conflicts += proof.report.conflicts;
+        r.work += proof.report.work;
+        r.cert.add(&proof.report.cert);
+        let guessed = hosted_guess_taken(&mut proof);
+        if proof.report.status == Status::Proved && !guessed && proof.report.given.is_some() {
+            kept.push((k as usize, proof.report));
+        }
+    }
+    kept
 }
 
 /// Functions with internal linkage that differ from their source when compared on their own.
@@ -23903,6 +24124,7 @@ mod tests {
                 call_align: Vec::new(),
                 given_no_snan: false,
                 widen_non_snan: false,
+                source_calls: None,
                 note: None,
                 no_snan: false,
                 constant_time: None,

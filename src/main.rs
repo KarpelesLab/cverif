@@ -1441,6 +1441,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
         {
             line.push_str(&format!("  (assuming {a}: --compiler)"));
         }
+        // (A difference that no call of the function in the sources reaches.)
+        if matches!(f.status, Status::Mismatch(_))
+            && let Some(calls) = &f.source_calls
+        {
+            line.push_str(&format!("  ({})", calls.text()));
+        }
         if !f.hazards.is_empty() {
             let kind = match (f.hazards.iter().any(|h| !h.write), f.hazards.iter().any(|h| h.write)) {
                 (true, true) => "read and store",

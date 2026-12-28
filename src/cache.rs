@@ -1081,6 +1081,7 @@ fn parse(text: &str) -> Option<Entry> {
         call_align: Vec::new(),
         given_no_snan: false,
         widen_non_snan: false,
+        source_calls: None,
         note: None,
         no_snan: false,
         constant_time: None,

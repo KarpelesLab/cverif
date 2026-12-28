@@ -419,6 +419,32 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         if let Some(n) = &f.note {
             let _ = write!(o, ",\"note\":{}", json_str(n));
         }
+        // A difference that lies outside what the calls of the function in the C sources pass.
+        if matches!(f.status, Status::Mismatch(_))
+            && let Some(calls) = &f.source_calls
+        {
+            let _ = write!(
+                o,
+                ",\"source_calls\":{{\"proved_for\":{},\"modulo\":[",
+                json_str(&calls.proved_for)
+            );
+            for (j, m) in calls.modulo.iter().enumerate() {
+                let _ = write!(
+                    o,
+                    "{}{{\"name\":{},\"status\":{}}}",
+                    if j > 0 { "," } else { "" },
+                    json_str(&m.0),
+                    json_str(&m.1.to_lowercase())
+                );
+            }
+            let assumes: Vec<String> = calls.assumes.iter().map(|a| json_str(a)).collect();
+            let _ = write!(
+                o,
+                "],\"assumes\":[{}],\"note\":{}}}",
+                assumes.join(","),
+                json_str(&calls.text())
+            );
+        }
         if let Some(ct) = &f.constant_time {
             let _ = write!(
                 o,
