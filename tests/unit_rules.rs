@@ -52,6 +52,12 @@ struct Run {
 /// Verify `image` against the corpus files `units`, each with the command its unit was
 /// built with (as its compilation database entry gives it), or none: options not known.
 fn run(image: &Image, units: &[(&str, Option<&str>)]) -> Run {
+    run_by(image, units, None)
+}
+
+/// Likewise, with the compiler that built the units named as `--compiler` names it.
+fn run_by(image: &Image, units: &[(&str, Option<&str>)], compiler: Option<&str>) -> Run {
+    let compiler = compiler.map(|c| cverif::c::target::Compiler::parse(c).unwrap());
     let image = image.clone();
     let units: Vec<(PathBuf, Option<String>)> = (units.iter())
         .map(|(name, command)| (corpus(name), command.map(String::from)))
@@ -60,6 +66,7 @@ fn run(image: &Image, units: &[(&str, Option<&str>)]) -> Run {
         .stack_size(32 << 20)
         .spawn(move || {
             let mut copts = cverif::c::Options::for_image(&image);
+            copts.compiler = compiler;
             for (path, command) in &units {
                 if let Some(command) = command {
                     let args = ccdb::split_command(&format!("{command} {}", path.display()));
@@ -618,6 +625,155 @@ fn saving_and_restoring_options_gives_no_function_options_of_its_own() {
             s.detail()
         );
         assert!(!r.facts.contains("GCC's strict aliasing"), "{tag}: {}", r.facts);
+    }
+}
+
+/// `pun` and `plain`, the same function twice: a store through an `int *`, one through a
+/// `float *`, and the value the first points to.  arm-none-eabi-gcc 16.2.1 `-mcpu=cortex-m4
+/// -mthumb -Os` keeps the 1 across the second store under strict aliasing (`plain`, and
+/// `pun` where `keeps`), and reads it again where the function is built without the rule
+/// (`pun` under `optimize("no-strict-aliasing")`):
+///
+/// ```text
+/// movs r3, #1                     movs r3, #1
+/// movs r2, #0                     str  r3, [r0, #0]
+/// str  r3, [r0, #0]               movs r3, #0
+/// str  r2, [r1, #0]               str  r3, [r1, #0]
+/// mov  r0, r3                     ldr  r0, [r0, #0]
+/// bx   lr                         bx   lr
+/// ```
+fn puns(keeps: bool) -> Image {
+    const KEEPS: [u16; 6] = [0x2301, 0x2200, 0x6003, 0x600a, 0x4618, 0x4770];
+    const READS: [u16; 6] = [0x2301, 0x6003, 0x2300, 0x600b, 0x6800, 0x4770];
+    let pun = if keeps { KEEPS } else { READS };
+    image(
+        &[pun, KEEPS].concat(),
+        "00008000 0000000c T pun\n0000800c 0000000c T plain\n",
+    )
+}
+
+const PUN: &str = "int pun(int *i, float *f) {\n  *i = 1;\n  *f = 0.0f;\n  return *i;\n}\n";
+const PLAIN: &str = "int plain(int *i, float *f) {\n  *i = 1;\n  *f = 0.0f;\n  return *i;\n}\n";
+
+/// A unit GCC built with strict aliasing, said so (a function with options of its own
+/// takes GCC's default for the level from its unit, not what the command line names).
+const STRICT: &str = "arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -Os -fstrict-aliasing -c";
+const GCC: Option<&str> = Some("gcc-16.2.1");
+
+#[track_caller]
+fn not_sure(r: &Report, name: &str, what: &str) {
+    let s = status(r, name);
+    assert!(
+        matches!(s, Status::Inconclusive(why) if why.starts_with("not_sure")),
+        "{what}: {name} is {} {}\n{}",
+        s.label(),
+        s.detail(),
+        describe(r)
+    );
+}
+
+/// A function GCC builds without strict aliasing, by an `optimize` attribute or under a
+/// `#pragma GCC optimize` that names `no-strict-aliasing`, is held to no type-based rule,
+/// like the code of a unit built with `-fno-strict-aliasing`; the other functions of the
+/// unit keep the unit's.  It was held to ISO C's effective types, under which the path
+/// where the two pointers meet is undefined: a `pun` that keeps the 1 was PROVED under the
+/// pragma, though GCC reads the value again there and the build gives that path a meaning
+/// (with the attribute the file was refused).
+///
+/// So: GCC's code is proved, `pun` and `plain`; a `pun` that keeps the value is a
+/// MISMATCH, with `plain` beside it still proved; and the report says how many functions
+/// are held to no rule.  Where the unit's compiler is not known the attribute and the
+/// pragma say nothing certain (clang ignores both): `pun` that keeps is then proved one
+/// way only, which is not proved.
+#[test]
+fn a_function_built_without_the_rule_is_held_to_none() {
+    let (push, off, pop) = (
+        "#pragma GCC push_options\n",
+        "#pragma GCC optimize(\"no-strict-aliasing\")\n",
+        "#pragma GCC pop_options\n",
+    );
+    for (tag, before, after) in [
+        (
+            "attribute",
+            "__attribute__((optimize(\"no-strict-aliasing\")))\n".to_string(),
+            "",
+        ),
+        (
+            "attribute-f",
+            "__attribute__((optimize(\"-fno-strict-aliasing\")))\n".to_string(),
+            "",
+        ),
+        (
+            "attribute-level",
+            "__attribute__((optimize(\"O2\", \"no-strict-aliasing\")))\n".to_string(),
+            "",
+        ),
+        ("pragma", format!("{push}{off}"), pop),
+        (
+            "pragma-list",
+            format!("{push}#pragma GCC optimize(\"O2,-fno-strict-aliasing\")\n"),
+            "#pragma GCC reset_options\n",
+        ),
+        // (A declaration under the pragma is enough, wherever the definition is.)
+        (
+            "pragma-declared",
+            format!("{push}{off}int pun(int *i, float *f);\n{pop}"),
+            "",
+        ),
+        (
+            "operator",
+            "_Pragma(\"GCC push_options\")\n_Pragma(\"GCC optimize (\\\"no-strict-aliasing\\\")\")\n".to_string(),
+            "_Pragma(\"GCC pop_options\")\n",
+        ),
+    ] {
+        let src = write(&format!("untyped-{tag}.c"), &format!("{before}{PUN}{after}{PLAIN}"));
+        let units = [(src.as_str(), Some(STRICT))];
+        let r = run_by(&puns(false), &units, GCC);
+        proved(&r.report, "pun", tag);
+        proved(&r.report, "plain", tag);
+        let said = r.report.aliasing_untyped.as_deref().unwrap_or_default();
+        assert!(said.contains("1 function GCC built without it"), "{tag}: {said}");
+        let r = run_by(&puns(true), &units, GCC);
+        mismatch(&r.report, "pun", tag);
+        proved(&r.report, "plain", tag);
+        // The compiler not known: no fact, and no proof of the `pun` that keeps.
+        let r = run(&puns(true), &units);
+        not_sure(&r.report, "pun", tag);
+        assert_eq!(r.report.aliasing_untyped, None, "{tag}");
+        proved(&run(&puns(false), &units).report, "pun", tag);
+    }
+    // The controls: without the attribute or the pragma, after the `pop_options` that ends
+    // it, and under one that turns the rule on again, the `pun` that keeps is GCC's code.
+    for (tag, before) in [
+        ("none", String::new()),
+        ("ended", format!("{push}{off}{pop}")),
+        ("on-again", format!("{off}#pragma GCC optimize(\"strict-aliasing\")\n")),
+        (
+            "attribute-on-again",
+            "__attribute__((optimize(\"no-strict-aliasing\", \"strict-aliasing\")))\n".to_string(),
+        ),
+    ] {
+        let src = write(&format!("typed-{tag}.c"), &format!("{before}{PUN}{PLAIN}"));
+        let r = run_by(&puns(true), &[(src.as_str(), Some(STRICT))], GCC);
+        proved(&r.report, "pun", tag);
+        assert_eq!(r.report.aliasing_untyped, None, "{tag}");
+    }
+}
+
+/// An `optimize` pragma whose operands do not tell whether it turns the rule off (no
+/// option GCC knows, though it has `alias` in it; no string at all) leaves it not known
+/// for the unit: a `pun` that keeps the value is proved one way only, which is not
+/// proved, and one that reads it again is proved both ways.
+#[test]
+fn an_optimize_pragma_that_cannot_be_read_leaves_the_rule_not_known() {
+    for (tag, own) in [
+        ("no-option", "#pragma GCC optimize(\"fno-strict-aliasing\")\n"),
+        ("no-string", "#pragma GCC optimize(LEVEL)\n"),
+    ] {
+        let src = write(&format!("unread-{tag}.c"), &format!("{own}{PUN}{PLAIN}"));
+        let units = [(src.as_str(), Some(STRICT))];
+        not_sure(&run_by(&puns(true), &units, GCC).report, "pun", tag);
+        proved(&run_by(&puns(false), &units, GCC).report, "pun", tag);
     }
 }
 

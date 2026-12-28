@@ -579,6 +579,23 @@ from what a pointer read before by its type either, since the object, or the
 pointer, may be that code's. Two accesses both made in code under the rule
 keep it, whatever ran between them.
 
+A function can be built without the rule in a unit that has it: GCC builds
+one declared with `__attribute__((optimize("no-strict-aliasing")))`, or
+declared where a `#pragma GCC optimize("no-strict-aliasing")` is in force (up
+to the `pop_options` or `reset_options` that ends it, or an
+`optimize("strict-aliasing")`), with that option, whatever the unit's.
+Where GCC is known to have built the unit (its records, or `--compiler`),
+the code of such a function is held to no type-based assumption in the same
+way, and the other functions of the unit keep theirs; the `aliasing:` line
+counts them (`none in the code of 1 function GCC built without it
+(optimize("no-strict-aliasing"), by attribute or pragma)`). clang ignores
+the attribute and the pragma, so in a unit whose compiler is not known to be
+GCC whether the rule held is not known, as for a unit whose options are not
+recorded (below). Likewise for the whole unit where an `optimize` pragma has
+operands that do not tell whether it turns the rule off (no string, or an
+option with `alias` in it that is neither `no-strict-aliasing` nor
+`strict-aliasing`, with or without `-f`).
+
 Rust has no effective-type rule. Where the Rust code of a program accesses
 memory with no type of its own (a raw pointer dereferenced, bytes read as
 another type, an `asm!` memory operand), every Rust unit of the program is

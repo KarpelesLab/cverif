@@ -216,6 +216,9 @@ pub struct Parser<'a> {
     /// An `optimize` attribute that names the stack protector was seen in the current
     /// external declaration: what it asks for (see `Program::optimize_ssp`).
     optimize_ssp_seen: Option<Option<bool>>,
+    /// An `optimize` attribute that names `no-strict-aliasing` was seen in the current
+    /// external declaration (see `Program::optimize_untyped`).
+    optimize_untyped_seen: bool,
     /// The last asm label (`asm("name")` after a declarator).
     asm_label: Option<String>,
     /// Local register variables of the current function: local -> register.
@@ -866,6 +869,7 @@ pub(crate) fn parse_unit_decls(
         returns_twice_seen: false,
         no_ssp_seen: false,
         optimize_ssp_seen: None,
+        optimize_untyped_seen: false,
         asm_label: None,
         local_regs: HashMap::new(),
         uses_entry_reg: false,
@@ -954,8 +958,10 @@ impl PackStruct {
 
 /// From which token on (an index) GCC builds the functions declared there with which stack
 /// protector, where a `#pragma GCC optimize` decides it: None the one of the unit's options,
-/// `Some(Some(false))` none, `Some(Some(true))` one, `Some(None)` not known.
-type OptimizeMarks = Vec<(usize, Option<Option<bool>>)>;
+/// `Some(Some(false))` none, `Some(Some(true))` one, `Some(None)` not known.  And whether
+/// without strict aliasing, where one names `no-strict-aliasing`
+/// (`Program::optimize_untyped`).
+type OptimizeMarks = Vec<(usize, Option<Option<bool>>, bool)>;
 
 /// The unit's tokens without its `#pragma weak`s (the tokens the preprocessor made of them,
 /// `lex::PRAGMA_WEAK`), whose names are noted in the program (`Program::weak_pragma`): the
@@ -992,7 +998,10 @@ fn weak_pragmas(prog: &mut Program, mut toks: Vec<Token>) -> Vec<Token> {
 /// `push_options` saves what is in force and `pop_options` goes back to the last one saved;
 /// `reset_options` goes back to the unit's options.  A `pop_options` with nothing saved is
 /// dropped with a warning: where an `optimize` is in force then, what follows is taken as
-/// not known.
+/// not known.  And those that turn strict aliasing off or on by name, in the same way
+/// (measured, GCC 16.2.1: `no-strict-aliasing` holds up to the `pop_options` or
+/// `reset_options` that ends it, or a later `optimize("strict-aliasing")`; a
+/// `pop_options` with nothing saved leaves it in force).
 ///
 /// As GCC and clang do (measured, GCC 16.2 and clang 22 for ARM): `(N)` sets the limit and
 /// `()` or `(0)` lifts it; `(push)` saves the limit in force, with a name where it gives
@@ -1026,22 +1035,32 @@ fn pack_pragmas(toks: Vec<Token>, by_option: PackStruct) -> Result<(Vec<Token>, 
     let mut saved: Vec<(Option<String>, u32)> = Vec::new();
     let mut optimize_marks: OptimizeMarks = Vec::new();
     let mut protector: Option<Option<bool>> = None;
-    let mut protectors: Vec<Option<Option<bool>>> = Vec::new();
+    let mut untyped = false;
+    let mut protectors: Vec<(Option<Option<bool>>, bool)> = Vec::new();
     for t in toks {
         if let Some(what) = options(&t) {
-            match &*what {
-                "push" => protectors.push(protector),
+            // (What it does to the protector, then to strict aliasing: see
+            // `lex::options_pragma`.)
+            let (what, aliasing) = what.split_once(' ').unwrap_or((&what, ""));
+            match what {
+                "push" => protectors.push((protector, untyped)),
                 "pop" => match protectors.pop() {
-                    Some(p) => protector = p,
+                    Some(p) => (protector, untyped) = p,
                     None => protector = protector.map(|_| None),
                 },
-                "reset" => protector = None,
+                "reset" => (protector, untyped) = (None, false),
+                "keep" => {}
                 "off" => protector = Some(Some(false)),
                 "on" => protector = Some(Some(true)),
                 _ => protector = Some(None),
             }
-            if optimize_marks.last().and_then(|m| m.1) != protector {
-                optimize_marks.push((out.len(), protector));
+            match aliasing {
+                "untyped" => untyped = true,
+                "typed" => untyped = false,
+                _ => {}
+            }
+            if optimize_marks.last().map_or((None, false), |m| (m.1, m.2)) != (protector, untyped) {
+                optimize_marks.push((out.len(), protector, untyped));
             }
             continue;
         }
@@ -1106,7 +1125,7 @@ pub(crate) struct UnitDecls {
     /// Where a `#pragma GCC optimize` decides the stack protector GCC builds the functions
     /// declared there with: from which token on (an index of `toks`), which (see
     /// `OptimizeMarks`).  The tokens of the declarations do not say it.
-    pub optimized: Vec<(usize, Option<Option<bool>>)>,
+    pub optimized: Vec<(usize, Option<Option<bool>>, bool)>,
     /// The unit's tokens as the parser left them (it rewrites some: `spans` index these),
     /// without its `#pragma pack`s.
     pub toks: Vec<Token>,
@@ -1140,9 +1159,27 @@ impl<'a> Parser<'a> {
     /// `Program::optimize_ssp`).
     fn declared_under_pragma(&mut self, id: u32) {
         let k = self.optimize_marks.partition_point(|m| m.0 <= self.pos);
-        if let Some(asked) = k.checked_sub(1).and_then(|k| self.optimize_marks[k].1) {
-            let name = self.prog.funcs[id as usize].name.clone();
+        let Some(&(_, protector, untyped)) = k.checked_sub(1).map(|k| &self.optimize_marks[k]) else {
+            return;
+        };
+        let name = self.prog.funcs[id as usize].name.clone();
+        if untyped {
+            self.asks_untyped(name.clone());
+        }
+        if let Some(asked) = protector {
             self.asks_protector(name, asked);
+        }
+    }
+
+    /// A declaration of function `name` in this unit has GCC build it without strict
+    /// aliasing: an `optimize` attribute on it, or a `#pragma GCC optimize` in force where
+    /// it is declared, names `no-strict-aliasing` (see `Program::optimize_untyped`).
+    fn asks_untyped(&mut self, name: Rc<str>) {
+        // (The unit being parsed is the next one of the program.)
+        let unit = self.prog.units.len() as u16;
+        let units = self.prog.optimize_untyped.entry(name).or_default();
+        if !units.contains(&unit) {
+            units.push(unit);
         }
     }
 
@@ -1570,8 +1607,11 @@ impl<'a> Parser<'a> {
             "used" | "externally_visible" | "constructor" | "destructor" | "interrupt" | "isr"
             | "cmse_nonsecure_entry" => self.entered_seen = true,
             // An optimisation level, or an option that only chooses how code is generated;
-            // any other option may change the language (`wrapv`, `fast-math`,
-            // `no-strict-aliasing`, ...).  The stack protector's options change what the
+            // any other option may change the language (`wrapv`, `fast-math`, ...).
+            // `no-strict-aliasing` does, in a way that is modelled: GCC builds the function
+            // without the rule, and its code is held to none (`Program::optimize_untyped`;
+            // the last of it and `strict-aliasing` named is the one in force, see
+            // `target::gcc_optimize_strict_aliasing`).  The stack protector's options change what the
             // function means in a build with a guard, and nothing else (see
             // `target::gcc_optimize_keeps_unit_options`): what they ask for is kept
             // (`Program::optimize_ssp`).  Unless every operand names the stack protector,
@@ -1581,6 +1621,7 @@ impl<'a> Parser<'a> {
                 if self.peek_at(1).is_punct("(") {
                     let mut n = 2;
                     let mut ssp = self.optimize_ssp_seen;
+                    let mut untyped = self.optimize_untyped_seen;
                     loop {
                         let t = self.peek_at(n);
                         if t.is_punct(")") {
@@ -1597,6 +1638,15 @@ impl<'a> Parser<'a> {
                                     None => asked,
                                     Some(before) => before.filter(|b| Some(*b) == asked),
                                 });
+                                true
+                            }
+                            Tok::Str(s)
+                                if matches!(
+                                    super::target::gcc_optimize_strict_aliasing(&t.text()),
+                                    Some(Some(_))
+                                ) && !s.contains(&b',') =>
+                            {
+                                untyped = super::target::gcc_optimize_strict_aliasing(&t.text()) == Some(Some(false));
                                 true
                             }
                             Tok::Str(s) => {
@@ -1634,6 +1684,7 @@ impl<'a> Parser<'a> {
                         n += 1;
                     }
                     self.optimize_ssp_seen = ssp;
+                    self.optimize_untyped_seen = untyped;
                 }
             }
             // Diagnostics only.
@@ -3044,6 +3095,7 @@ impl<'a> Parser<'a> {
         self.returns_twice_seen = false;
         self.no_ssp_seen = false;
         self.optimize_ssp_seen = None;
+        self.optimize_untyped_seen = false;
         self.pinned_seen = false;
         self.alias_seen = false;
         self.entered_seen = false;
@@ -3155,6 +3207,9 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(asked) = self.optimize_ssp_seen {
                     self.asks_protector(name.clone(), asked);
+                }
+                if self.optimize_untyped_seen {
+                    self.asks_untyped(name.clone());
                 }
                 if self.entered_seen {
                     self.prog.entered_elsewhere.insert(name.clone());
@@ -3496,6 +3551,9 @@ impl<'a> Parser<'a> {
                     let old = std::mem::replace(&mut self.prog.funcs[id as usize].name, l.clone());
                     for (_, asked) in self.prog.optimize_ssp.remove(&old).unwrap_or_default() {
                         self.asks_protector(l.clone(), asked);
+                    }
+                    if let Some(units) = self.prog.optimize_untyped.remove(&old) {
+                        self.prog.optimize_untyped.entry(l.clone()).or_default().extend(units);
                     }
                 }
                 let f = &mut self.prog.funcs[id as usize];

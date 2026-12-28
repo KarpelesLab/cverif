@@ -1122,6 +1122,17 @@ pub struct Program {
     /// says of a function is nothing to the unit that defines it.  clang ignores the
     /// attribute and the pragma and goes by the unit's options (see `verify::protector`).
     pub(crate) optimize_ssp: HashMap<Rc<str>, Vec<(u16, Option<bool>)>>,
+    /// Names of functions that GCC builds without strict aliasing whatever their unit's
+    /// options: declared with an `optimize` attribute that names `no-strict-aliasing`
+    /// (`__attribute__((optimize("no-strict-aliasing")))`), or where a `#pragma GCC
+    /// optimize` that names it is in force (`target::gcc_optimize_strict_aliasing`), with
+    /// the units that declare them so (indices of `units`).  Where GCC is known to have
+    /// built the unit that defines such a function, its code is held to no type-based
+    /// aliasing rule, like the code of a unit built with `-fno-strict-aliasing`
+    /// (`func_untyped`).  clang ignores the attribute and the pragma: of a unit that is
+    /// not known to be GCC's, whether it was built with the rule is then not known
+    /// (`unit_aliasing_guessed`).
+    pub(crate) optimize_untyped: HashMap<Rc<str>, Vec<u16>>,
     /// Names of functions declared with an attribute saying they may be entered from code
     /// the source does not show (`used`, `constructor`, `interrupt`, ...): their callers are
     /// not only the calls of the source (see `callers`).
@@ -1256,12 +1267,30 @@ impl Program {
     }
 
     /// Whether the code of function `fid` is held to no type-based aliasing rule: the unit
-    /// that defines it (else the one that first declared it) is one of `unit_untyped`.
+    /// that defines it (else the one that first declared it) is one of `unit_untyped`, or
+    /// is one GCC built and has the function built without the rule (`optimize_untyped`).
     pub(crate) fn func_untyped(&self, fid: u32) -> bool {
         let fid = fid as usize;
         (self.func_def_unit.get(fid).copied().flatten())
             .or_else(|| self.func_unit.get(fid).copied())
-            .is_some_and(|u| self.unit_untyped.get(u as usize).is_some_and(|w| w.is_some()))
+            .is_some_and(|u| {
+                self.unit_untyped.get(u as usize).is_some_and(|w| w.is_some())
+                    || (!self.optimize_untyped.is_empty() && self.func_optimized_untyped(fid, u))
+            })
+    }
+
+    /// Whether GCC built the function `fid`, of unit `u`, without strict aliasing by an
+    /// `optimize` attribute or pragma of that unit (`optimize_untyped`): the unit is one
+    /// GCC is known to have built (its records, or `--compiler`).
+    fn func_optimized_untyped(&self, fid: usize, u: u16) -> bool {
+        self.unit_gcc_facts.get(u as usize).is_some_and(|f| f.gcc.is_some())
+            && (self.optimize_untyped.get(&self.funcs[fid].name)).is_some_and(|units| units.contains(&u))
+    }
+
+    /// Whether the unit `u` has a function its `optimize` attributes or pragmas would have
+    /// GCC build without strict aliasing (`optimize_untyped`).
+    pub(crate) fn unit_optimizes_untyped(&self, u: u16) -> bool {
+        self.optimize_untyped.values().any(|units| units.contains(&u))
     }
 
     /// Whether the code of every unit is held to no type-based aliasing rule: the program
@@ -1271,13 +1300,29 @@ impl Program {
     }
 
     /// The units whose code is held to no type-based aliasing rule while the others keep
-    /// theirs, for the report's "aliasing" line: None where no unit is, and where every
-    /// one is (the run as a whole then has none, which the line says by itself).
+    /// theirs, and the functions of the others that are (`optimize_untyped`), for the
+    /// report's "aliasing" line: None where no unit and no function is, and where every
+    /// unit is (the run as a whole then has none, which the line says by itself).
     pub fn untyped_units_described(&self) -> Option<String> {
         let n = self.unit_untyped.len();
         let count = |why: Untyped| self.unit_untyped.iter().filter(|w| **w == Some(why)).count();
         let (options, rust) = (count(Untyped::Options), count(Untyped::Rust));
-        if options + rust == 0 || self.all_untyped() {
+        // (The functions of the other units that GCC built without the rule: those the
+        // program defines.)
+        let funcs = if self.optimize_untyped.is_empty() {
+            0
+        } else {
+            (0..self.funcs.len())
+                .filter(|&fid| {
+                    self.funcs[fid].body.is_some()
+                        && self.func_def_unit.get(fid).copied().flatten().is_some_and(|u| {
+                            self.unit_untyped.get(u as usize).is_some_and(|w| w.is_none())
+                                && self.func_optimized_untyped(fid, u)
+                        })
+                })
+                .count()
+        };
+        if options + rust + funcs == 0 || self.all_untyped() {
             return None;
         }
         let mut parts = Vec::new();
@@ -1291,9 +1336,20 @@ impl Program {
                 "{rust} of {n} units in Rust (its code accesses memory with no type of its own: raw pointers and the like)"
             ));
         }
+        if funcs > 0 {
+            parts.push(format!(
+                "{funcs} function{} GCC built without it (optimize(\"no-strict-aliasing\"), by attribute or pragma)",
+                if funcs == 1 { "" } else { "s" }
+            ));
+        }
         Some(format!(
-            "none in the code of {}; the other units keep theirs",
-            parts.join(", nor of ")
+            "none in the code of {}; the {} keep theirs",
+            parts.join(", nor of "),
+            if options + rust > 0 {
+                "other units"
+            } else {
+                "other functions"
+            }
         ))
     }
 

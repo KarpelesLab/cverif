@@ -994,9 +994,12 @@ fn function_options_keep_gcc_strict_aliasing_out() {
 /// included (GCC folds the load of `f` with the pragma as without).  The unit's options
 /// are then each function's, and GCC's rule proves `f`, the result naming it.  Mutants: a
 /// binary that returns another value is a mismatch; and a pragma with an operand that sets
-/// a level or another option beside it, in the same list or the same string, still keeps
+/// a level beside it, in the same list or the same string, still keeps
 /// GCC's rule out (the code built without the pragma, `-DBUILT`, is not_sure, never proved).
 /// `push_options` before the pragma and `pop_options` after it change neither (#262).
+/// One that names `no-strict-aliasing` beside it has GCC build the functions after it
+/// without the rule, and they are held to none: the code built without the pragma, which
+/// folds the load, is then a difference.
 #[test]
 fn a_stack_protector_pragma_leaves_the_units_options_each_functions() {
     use cverif::verify::GCC_ALIASING;
@@ -1038,10 +1041,6 @@ fn a_stack_protector_pragma_leaves_the_units_options_each_functions() {
     for (tag, own) in [
         ("list", "#pragma GCC optimize (\"no-stack-protector\", \"O1\")\n"),
         ("string", "#pragma GCC optimize (\"no-stack-protector,O1\")\n"),
-        (
-            "option",
-            "#pragma GCC optimize (\"no-stack-protector\", \"no-strict-aliasing\")\n",
-        ),
         ("number", "#pragma GCC optimize (\"no-stack-protector\", 1)\n"),
         (
             "_pragma",
@@ -1058,6 +1057,22 @@ fn a_stack_protector_pragma_leaves_the_units_options_each_functions() {
         let r = check(&obj, &src, None).unwrap();
         expect_not_sure(&r, &["f"], &format!("mixed {tag}"));
     }
+    for (tag, own) in [
+        (
+            "list",
+            "#pragma GCC optimize (\"no-stack-protector\", \"no-strict-aliasing\")\n",
+        ),
+        (
+            "string",
+            "#pragma GCC optimize (\"no-stack-protector,-fno-strict-aliasing\")\n",
+        ),
+    ] {
+        let own = format!("#ifndef BUILT\n{own}#endif\n");
+        let src = write(&format!("structs-ssp-untyped-{tag}.c"), &format!("{own}{body}"));
+        let obj = compile(&src, &format!("ssp-untyped-{tag}"), &["-Os", "-g", "-DBUILT"]).unwrap();
+        let r = check(&obj, &src, None).unwrap();
+        expect(&r, &["f"], false, &format!("untyped {tag}"));
+    }
 }
 
 /// Issue #190's follow-up: the attribute form, `__attribute__((optimize("no-stack-protector")))`
@@ -1067,8 +1082,10 @@ fn a_stack_protector_pragma_leaves_the_units_options_each_functions() {
 /// are string literals naming the stack protector the unit's options stay each function's,
 /// and GCC's rule proves `f`.  Mutants: a binary that returns another value is a mismatch;
 /// a level or a number beside the operand keeps GCC's rule out (the code built without the
-/// attribute, `-DBUILT`, is not_sure, never proved); another option, in the list or in the
-/// same string, is refused as before.
+/// attribute, `-DBUILT`, is not_sure, never proved); `no-strict-aliasing` beside it has GCC
+/// build the function without the rule, and it is held to none (that code, which folds
+/// the load, is then a difference); another option, in the list or in the same string, is
+/// refused as before.
 #[test]
 fn a_stack_protector_attribute_leaves_the_units_options_each_functions() {
     use cverif::verify::GCC_ALIASING;
@@ -1133,10 +1150,17 @@ fn a_stack_protector_attribute_leaves_the_units_options_each_functions() {
         let r = check(&obj, &src, None).unwrap();
         expect_not_sure(&r, &["f"], &format!("mixed {tag}"));
     }
+    let own = "__attribute__((optimize(\"no-stack-protector\", \"no-strict-aliasing\")))\n";
+    let src = write(
+        "structs-ssp-attr-untyped.c",
+        &on(&format!("#ifndef BUILT\n{own}#endif\n")),
+    );
+    let obj = compile(&src, "ssp-attr-untyped", &["-Os", "-g", "-DBUILT"]).unwrap();
+    expect(&check(&obj, &src, None).unwrap(), &["f"], false, "untyped");
     for (tag, own) in [
         (
             "option",
-            "__attribute__((optimize(\"no-stack-protector\", \"no-strict-aliasing\")))\n",
+            "__attribute__((optimize(\"no-stack-protector\", \"wrapv\")))\n",
         ),
         ("string", "__attribute__((optimize(\"no-stack-protector,O1\")))\n"),
         ("joined", "__attribute__((optimize(\"no-stack-protector\" \"-all\")))\n"),

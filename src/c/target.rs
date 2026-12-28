@@ -1082,6 +1082,62 @@ pub(crate) fn gcc_optimize_stack_protector(operand: &str) -> Option<Option<bool>
     asked
 }
 
+/// What the operands of `optimize` (`text`, as for `gcc_optimize_keeps_unit_options`) say
+/// of strict aliasing by name: `Some(Some(false))` where the option they leave in force is
+/// `no-strict-aliasing`, `Some(Some(true))` where it is `strict-aliasing`, `Some(None)`
+/// where they name neither; None where that cannot be told.
+///
+/// GCC builds the function with the option named, whatever the unit's options: its manual
+/// says of the attribute that the function is compiled with other optimization options
+/// than the command line's, and of the pragma that it sets them for the functions that
+/// follow.  Measured with GCC 16.2.1 at `-Os`, on a function that stores through an `int *`,
+/// then through a `float *`, and returns what the first points to: with
+/// `"no-strict-aliasing"` or `"-fno-strict-aliasing"`, alone, after or before a level in
+/// the same string or in another operand, it reads the `int` again; with
+/// `"strict-aliasing"` named after it, it keeps the value (the last one named is in
+/// force); `"fno-strict-aliasing"` and `" no-strict-aliasing"` are no option (a warning,
+/// and the value is kept).  clang 22 ignores the attribute and the pragma altogether.
+///
+/// Read so: string literals and numbers separated by commas, in parentheses or not, a
+/// string being a list of options separated by commas.  An option that has `alias` in it
+/// and is neither of the two, with or without `-f`, and a form not read here (no literal,
+/// an escape in one) cannot be told.
+pub(crate) fn gcc_optimize_strict_aliasing(text: &str) -> Option<Option<bool>> {
+    let text = text.trim();
+    let text = match text.strip_prefix('(') {
+        Some(inner) => inner.strip_suffix(')')?,
+        None => text,
+    };
+    if text.contains('\\') {
+        return None;
+    }
+    let mut named = None;
+    let mut rest = text.trim();
+    loop {
+        if let Some((operand, after)) = rest.strip_prefix('"').and_then(|r| r.split_once('"')) {
+            for option in operand.split(',') {
+                match option.strip_prefix("-f").unwrap_or(option) {
+                    "no-strict-aliasing" => named = Some(false),
+                    "strict-aliasing" => named = Some(true),
+                    other if other.contains("alias") => return None,
+                    _ => {}
+                }
+            }
+            rest = after.trim_start();
+        } else {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None;
+            }
+            rest = rest[digits..].trim_start();
+        }
+        match rest.strip_prefix(',') {
+            Some(more) => rest = more.trim_start(),
+            None => return rest.is_empty().then_some(named),
+        }
+    }
+}
+
 /// Whether the operands of `optimize`, as written after the word in `#pragma GCC optimize`
 /// or in the attribute (`__attribute__((optimize("no-stack-protector")))`; `text`:
 /// string literals separated by commas, in parentheses or not), leave strict aliasing and
@@ -2184,6 +2240,36 @@ mod tests {
             "(\"ffp-contract=off\")",
         ] {
             assert!(!gcc_optimize_keeps_unit_options(changes), "{changes}");
+        }
+    }
+
+    /// What the operands say of strict aliasing by name: the option they leave in force,
+    /// none, or that it cannot be told.
+    #[test]
+    fn optimize_operands_that_name_strict_aliasing() {
+        for (text, says) in [
+            ("(\"no-strict-aliasing\")", Some(Some(false))),
+            ("\"-fno-strict-aliasing\"", Some(Some(false))),
+            ("(\"O2,no-strict-aliasing\")", Some(Some(false))),
+            ("( \"no-strict-aliasing\" , \"O2\" )", Some(Some(false))),
+            ("(2, \"no-strict-aliasing\")", Some(Some(false))),
+            ("(\"no-strict-aliasing\", \"strict-aliasing\")", Some(Some(true))),
+            ("(\"strict-aliasing,-fno-strict-aliasing\")", Some(Some(false))),
+            ("(\"O1\")", Some(None)),
+            ("(3)", Some(None)),
+            ("(\"no-stack-protector\", \"unroll-loops\")", Some(None)),
+            // (No option of GCC's, which drops each with a warning.)
+            ("(\"fno-strict-aliasing\")", None),
+            ("(\" no-strict-aliasing\")", None),
+            ("(\"no-strict-aliasing=1\")", None),
+            // (Not read.)
+            ("(LEVEL)", None),
+            ("(\"O2\" \"no-strict-aliasing\")", None),
+            ("(\"no-strict-\\x61liasing\")", None),
+            ("(\"O2\"", None),
+            ("", None),
+        ] {
+            assert_eq!(gcc_optimize_strict_aliasing(text), says, "{text}");
         }
     }
 

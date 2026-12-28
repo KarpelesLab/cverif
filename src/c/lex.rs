@@ -548,6 +548,11 @@ pub struct Preprocessor {
     /// (`#pragma GCC optimize`, or `_Pragma` of it): the unit's own options are then not
     /// known to be each function's (see `c::GccFacts::aliasing`).
     pub(crate) function_options: bool,
+    /// A `#pragma GCC optimize` was met, in any reading, whose operands do not tell whether
+    /// it turns strict aliasing off for the functions after it
+    /// (`target::gcc_optimize_strict_aliasing`): whether the unit's functions were built
+    /// with the rule is then not known (see `c::GccFacts::optimize_unread`).
+    pub(crate) aliasing_unread: bool,
     depth: u32,
     counter: u32,
     /// The main source file, for `__BASE_FILE__`.
@@ -906,6 +911,15 @@ fn function_options(words: &[&str], operands: Option<&str>) -> bool {
     }
 }
 
+/// Whether the words of a pragma are those of a `#pragma GCC optimize` whose operands do
+/// not tell what it does to strict aliasing (`Preprocessor::aliasing_unread`).
+fn aliasing_unread(words: &[&str], operands: Option<&str>) -> bool {
+    match words {
+        ["GCC", "optimize", ..] => operands.is_none_or(|o| super::target::gcc_optimize_strict_aliasing(o).is_none()),
+        _ => false,
+    }
+}
+
 /// The operands of `#pragma GCC optimize`, as text, from the tokens of the directive after
 /// `pragma`; None where it does not begin with those two words.
 fn optimize_operands(rest: &[Token]) -> Option<String> {
@@ -933,7 +947,7 @@ pub(crate) const PRAGMA_OPTIMIZE: &str = "#pragma optimize ";
 /// protector asks for what it says, the last one named being the one in force; an option
 /// with `stack` in it that is none of those, and a form not read here (GCC drops some with
 /// a warning, takes others) leave it unknown.
-fn options_pragma(rest: &[Token]) -> Option<&'static str> {
+fn protector_pragma(rest: &[Token]) -> Option<&'static str> {
     let word = |k: usize| rest.get(k).and_then(|t| t.ident()).map(|i| &**i);
     if word(0) != Some("GCC") {
         return None;
@@ -985,6 +999,30 @@ fn options_pragma(rest: &[Token]) -> Option<&'static str> {
         }
     }
     asked
+}
+
+/// What a pragma does to the options GCC builds the functions declared after it with, of
+/// those cverif reads from it: what it does to the stack protector (`protector_pragma`),
+/// followed by ` untyped` where a `#pragma GCC optimize` turns strict aliasing off by name
+/// (`"no-strict-aliasing"`) and by ` typed` where it turns it on
+/// (`target::gcc_optimize_strict_aliasing`), `keep` standing for a protector left as it
+/// is.  None for a pragma that does neither.
+fn options_pragma(rest: &[Token]) -> Option<&'static str> {
+    let protector = protector_pragma(rest);
+    let aliasing = optimize_operands(rest)
+        .and_then(|o| super::target::gcc_optimize_strict_aliasing(&o))
+        .flatten();
+    Some(match (protector, aliasing) {
+        (p, None) => return p,
+        (None, Some(false)) => "keep untyped",
+        (None, Some(true)) => "keep typed",
+        (Some("off"), Some(false)) => "off untyped",
+        (Some("off"), Some(true)) => "off typed",
+        (Some("on"), Some(false)) => "on untyped",
+        (Some("on"), Some(true)) => "on typed",
+        (Some(_), Some(false)) => "unknown untyped",
+        (Some(_), Some(true)) => "unknown typed",
+    })
 }
 
 /// The pragma that sets the largest alignment of the members of the structures defined after
@@ -1268,6 +1306,7 @@ impl Preprocessor {
             once: Vec::new(),
             fp_contract_off: false,
             function_options: false,
+            aliasing_unread: false,
             depth: 0,
             counter: 0,
             base_file: None,
@@ -1979,6 +2018,7 @@ impl Preprocessor {
                             let operands = (text.trim_start().strip_prefix("GCC"))
                                 .and_then(|r| r.trim_start().strip_prefix("optimize"));
                             self.function_options |= function_options(&words, operands);
+                            self.aliasing_unread |= aliasing_unread(&words, operands);
                             if words.first() == Some(&PACK) {
                                 // (The string's tokens are the pragma's, as in the directive.)
                                 let toks = tokenize(&text, t.loc.file)?;
@@ -2521,6 +2561,7 @@ impl Preprocessor {
                             self.ambient |= d;
                         }
                         self.function_options |= function_options(&words, optimize_operands(rest).as_deref());
+                        self.aliasing_unread |= aliasing_unread(&words, optimize_operands(rest).as_deref());
                         if let Some(what) = options_pragma(rest) {
                             self.options_pragma_seen(what, d);
                         }
@@ -2600,6 +2641,7 @@ impl Preprocessor {
                     self.fp_dep |= ctx;
                 }
                 self.function_options |= function_options(&words, optimize_operands(rest).as_deref());
+                self.aliasing_unread |= aliasing_unread(&words, optimize_operands(rest).as_deref());
                 if words.first() == Some(&PACK) {
                     let t = self.pragma_pack(loc, &rest[0], &rest[1..], ctx)?;
                     self.emit(out, t, conds, true);
@@ -2681,11 +2723,12 @@ impl Preprocessor {
     /// A pragma that may change the stack protector of the functions declared after it
     /// (`what`, see [`options_pragma`]) is read, or is skipped here and read by another
     /// reading, under `ctx`: which protector every function declared from here on is built
-    /// with may depend on what decides that.  Only once the unit has an `optimize` that names
-    /// the stack protector: `push_options` and `pop_options` around anything else change
-    /// nothing of what cverif reads.
+    /// with may depend on what decides that (and whether with strict aliasing, where the
+    /// pragma names it).  Only once the unit has an `optimize` that names the stack
+    /// protector or strict aliasing: `push_options` and `pop_options` around anything else
+    /// change nothing of what cverif reads.
     fn options_pragma_seen(&mut self, what: &str, ctx: Dep) {
-        if matches!(what, "off" | "on" | "unknown") {
+        if !matches!(what, "push" | "pop" | "reset") {
             self.options_set = true;
         }
         self.options_pending |= ctx;

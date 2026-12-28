@@ -653,6 +653,10 @@ pub(crate) struct GccFacts {
     /// GCC built the unit: its major version.  (What is said of GCC's `optimize` pragma and
     /// attribute rests on it, see `verify::protector`.)
     pub gcc: Option<(u32, FactSource)>,
+    /// The unit has a `#pragma GCC optimize` whose operands do not tell whether it turns
+    /// strict aliasing off (`lex::Preprocessor::aliasing_unread`): whether its functions
+    /// were built with the rule is not known (`Semantics::aliasing_known`).
+    pub optimize_unread: bool,
     /// Where cverif's command line says otherwise than the unit's records (which are taken).
     pub notes: Vec<String>,
     /// The compiler the unit is read as built by, and what says so (see `unit_compiler`).
@@ -907,6 +911,7 @@ fn own_options_only(mut facts: GccFacts, pp: &lex::Preprocessor, toks: &[lex::To
         facts.default_contract = None;
         facts.reciprocal_math = ReciprocalMath::Off;
     }
+    facts.optimize_unread = pp.aliasing_unread;
     facts
 }
 
@@ -1033,7 +1038,7 @@ fn semantics(t: &target::Target, recorded: &target::Target, facts: &GccFacts) ->
                 given_wrapv.then_some(true)
             },
             strict_aliasing,
-            aliasing_known: !strict_aliasing || gcc_aliasing || explicit_strict,
+            aliasing_known: !strict_aliasing || ((gcc_aliasing || explicit_strict) && !facts.optimize_unread),
             signed_char,
             ssp: None,
             gcc_aliasing,
@@ -1046,7 +1051,8 @@ fn semantics(t: &target::Target, recorded: &target::Target, facts: &GccFacts) ->
             // of it is a claim about the build, not taken.)
             ssp: Some(f.stack_protector),
             strict_aliasing,
-            aliasing_known: true,
+            // (But for a pragma that may have turned the rule off for some functions.)
+            aliasing_known: !strict_aliasing || !facts.optimize_unread,
             gcc_aliasing,
             output_off,
         },
@@ -1218,7 +1224,12 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         prog.unit_output_off.push(pre.sem.output_off);
         prog.unit_untyped
             .push((!pre.sem.strict_aliasing).then_some(ast::Untyped::Options));
-        prog.unit_aliasing_guessed.push(!pre.sem.aliasing_known);
+        // (A function an `optimize` attribute or pragma has GCC build without the rule, in a
+        // unit that is not known to be GCC's: clang ignores both, so whether the unit's
+        // code is under the rule is not known.  See `Program::optimize_untyped`.)
+        let asked = facts.gcc.is_none() && prog.unit_optimizes_untyped(prog.unit_untyped.len() as u16 - 1);
+        prog.unit_aliasing_guessed
+            .push(!pre.sem.aliasing_known || (pre.sem.strict_aliasing && asked));
         prog.unit_gcc_aliasing.push(pre.sem.gcc_aliasing);
         prog.unit_gcc_facts.push(facts);
         prog.func_unit.resize(prog.funcs.len(), 0);
@@ -2008,7 +2019,12 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
         } else {
             (!sem.strict_aliasing).then_some(ast::Untyped::Options)
         });
-        prog.unit_aliasing_guessed.push(!sem.aliasing_known);
+        // (A function an `optimize` attribute or pragma has GCC build without the rule, in a
+        // unit that is not known to be GCC's: clang ignores both, so whether the unit's
+        // code is under the rule is not known.  See `Program::optimize_untyped`.)
+        let asked = pre.facts.gcc.is_none() && pre.rust.is_none() && prog.unit_optimizes_untyped(unit);
+        prog.unit_aliasing_guessed
+            .push(!sem.aliasing_known || (sem.strict_aliasing && asked));
         prog.unit_gcc_aliasing.push(sem.gcc_aliasing);
         let mut facts = pre.facts.clone();
         facts.compiler_assumed |= std::mem::take(&mut prog.enum_rule_used)

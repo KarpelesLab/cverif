@@ -735,6 +735,7 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
             .map(|x| format!("no_stack_protector {x}")),
     );
     names.extend(prog.optimize_ssp.iter().map(|x| format!("optimize_ssp {x:?}")));
+    names.extend(prog.optimize_untyped.iter().map(|x| format!("optimize_untyped {x:?}")));
     names.extend(prog.restrict_params.iter().map(|x| format!("restrict {x:?}")));
     // Which symbols may be weak: the address of any other is not null (`Program::may_be_weak`).
     names.extend(prog.weak_syms.iter().map(|x| format!("weak {x}")));

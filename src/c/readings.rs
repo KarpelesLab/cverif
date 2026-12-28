@@ -134,8 +134,15 @@ pub(super) fn view(pre: &Pre, decls: &UnitDecls) -> View {
         // (Nor is a `#pragma GCC optimize` that decides the stack protector of the functions
         // declared after it.)
         let at = decls.optimized.partition_point(|m| m.0 <= a.min(b));
-        if let Some(asked) = at.checked_sub(1).and_then(|k| decls.optimized[k].1) {
-            texts[0].push_str(&format!(" #optimize({asked:?})"));
+        if let Some(&(_, asked, untyped)) = at.checked_sub(1).map(|k| &decls.optimized[k]) {
+            if let Some(asked) = asked {
+                texts[0].push_str(&format!(" #optimize({asked:?})"));
+            }
+            // (Nor one that has the functions declared after it built without strict
+            // aliasing.)
+            if untyped {
+                texts[0].push_str(" #optimize(untyped)");
+            }
         }
         for (part, range) in [(0, a.min(b)..body), (1, body..b)] {
             let mut seen: HashSet<&Rc<str>> = HashSet::new();
