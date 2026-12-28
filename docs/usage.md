@@ -229,6 +229,14 @@ malloc`): the allocator is not proved to keep the promise. Under
 `-ffreestanding`, `-fno-builtin` or `-fno-builtin-malloc` the same code is a
 MISMATCH, and where nothing says, the result names both.
 
+And whether a null pointer passed to `memcpy`, `memmove` or `memset` with a
+nonzero count leaves the path undefined, as it does for the library's
+functions, which a hosted compiler relies on (it drops a later test of the
+pointer): see [A null pointer passed to `memcpy`, `memmove` or
+`memset`](how-it-works.md#a-null-pointer-passed-to-memcpy-memmove-or-memset).
+Under `-ffreestanding`, `-fno-builtin` or `-fno-builtin-memset` it is an
+argument like another.
+
 The options also say what the source
 means: `-fwrapv` (signed overflow wraps around), `-fno-strict-aliasing`,
 `-ffp-contract=` and `-fsigned-char` are read as recorded, and `-ftrapv`,

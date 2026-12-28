@@ -7598,6 +7598,33 @@ impl<'a> CExec<'a> {
         true
     }
 
+    /// Is a call of `f`, one of `memcpy`, `memmove` and `memset` that is read as the C
+    /// library's function, a call of the compiler's built-in in the code that is running?
+    /// Then its compiler takes of the arguments what the library's function is defined for:
+    /// see the null pointers of a copy or a fill in `call`.
+    ///
+    /// A call written `__builtin_NAME`, always (`library_call`).  An ordinary one in a
+    /// hosted program, where the name is the library's (C11 7.1.3), in code whose options
+    /// leave the built-in on, as for the other functions of the library a hosted compiler
+    /// knows (`string_builtin_on`, `allocation_alignment`): not in a unit built
+    /// `-ffreestanding`, `-fno-builtin` or `-fno-builtin-memset` (or the like for another of
+    /// the three, `ast::memory_builtin`), where the call is an ordinary one of whatever
+    /// function the program links, and a null pointer an argument like another.  Where
+    /// nothing says whether the program is hosted, or how a unit was built, this is the
+    /// hosted reading of it, and the path says so (`Ctx::hosted_guessed`): the function is
+    /// verified as a freestanding program's too (`verify::hosted_reading`).
+    fn memory_builtin_on(&self, ctx: &mut Ctx, f: &crate::c::ast::Func) -> bool {
+        if f.builtin {
+            return true;
+        }
+        let (off, unknown) = self.builtins_off();
+        if !self.env.hosted || off & crate::c::ast::memory_builtin(&f.name) != 0 {
+            return false;
+        }
+        ctx.hosted_guessed |= unknown || !self.env.hosted_known;
+        true
+    }
+
     /// The output functions of the C library that are not the compiler's built-ins in the
     /// code that is running (`Program::unit_output_off` of the unit of every frame's
     /// function: a call the compiler rewrites is rewritten in the unit it is written in, or
@@ -13251,6 +13278,32 @@ impl<'a> CExec<'a> {
                 {
                     let dst = vals[0].0;
                     if n > 0 {
+                        // A null pointer is no argument of the library's function: "if an
+                        // argument to a function has an invalid value (such as [...] a null
+                        // pointer [...]), the behavior is undefined" (C11 7.1.4p1, which
+                        // 7.24.1p2 keeps for these).  The compiler whose built-in the
+                        // function is takes it so: GCC drops a test of the pointer that
+                        // follows the call, and where it makes `calloc` of a `malloc` and
+                        // the `memset` of the new block, it stores nothing where the block
+                        // is null, also on a path that reaches the `memset` (through a call
+                        // that reports the failure and returns).  So the path on which one
+                        // of the pointers is null is undefined, like one that stores through
+                        // a null pointer (`deref_nonnull`), where the call is the built-in's
+                        // (`memory_builtin_on`): the source's fill of 8 bytes at address 0
+                        // was a store the binary does not make, a difference.  Only for a
+                        // count that is not zero, which is what every edition of the
+                        // standard leaves undefined, and not for a pointer into a local,
+                        // which is not null (asked of the others only: the answer may rest
+                        // on a reading of the build).
+                        for a in [Some(dst), (&*f.name != "memset").then_some(vals[1].0)] {
+                            let Some(a) = a.filter(|&a| ctx.tm.width(a) == 32 && ctx.region(a).is_none()) else {
+                                continue;
+                            };
+                            let ok = ctx.tm.nonzero(a);
+                            if !ctx.tm.is_true(ok) && self.memory_builtin_on(ctx, f) {
+                                ctx.assume(ok)?;
+                            }
+                        }
                         // Both ranges lie in the objects their pointers point into (#81).
                         let nk = ctx.tm.konst(32, n);
                         self.range_in_object(ctx, dst, nk)?;

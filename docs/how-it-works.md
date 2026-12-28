@@ -2100,6 +2100,32 @@ Whatever the program is, `the program's strlen differs from the library's` is
 said only of a difference for arguments the library's function is defined
 for: what a definition returns for a null pointer is not one.
 
+### A null pointer passed to `memcpy`, `memmove` or `memset`
+
+The same holds at a call. A copy or a fill of a known, nonzero number of bytes
+is read as the stores it makes, and a null pointer is no argument of the
+library's function (C11 7.1.4p1, 7.24.1p2): where the call is the compiler's
+built-in, the path on which the destination or the source is null is
+undefined, like a store through a null pointer, and nothing is asked of the
+binary there. A hosted GCC relies on it. It drops a test of the pointer that
+follows the call (`memset(d, 0, 4); if (!d) return 1;` returns 0), and where
+it makes `calloc` of a `malloc` and the `memset` of the new block, it stores
+nothing where the block is null, also when the source reaches the `memset`
+there (`if (!d) fail("malloc");` with a `fail` that returns): such a function
+is `INCONCLUSIVE` on the allocation contracts, as without the test, where it
+used to be a `MISMATCH` for the 8 bytes the source "stored" at address 0.
+
+The call is the built-in's in a hosted program, in code whose options leave
+the built-in on: not under `-ffreestanding`, `-fno-builtin` or
+`-fno-builtin-memset` (`-fno-builtin-NAME` for one of the three turns it off
+for all three), where the call is an ordinary one of whatever function the
+program links and a null pointer is an argument like another; code that
+relies on it there is a `MISMATCH`. Where nothing says which the build is, the
+function is verified both ways and is `INCONCLUSIVE` (`not_sure`) if they
+differ. A call written `__builtin_memset` is the built-in's in every build.
+A count of zero excludes nothing (later editions of the standard define
+it), nor does a count that is not a constant.
+
 ## Volatile bit-fields
 
 Volatile bit-fields are accessed as the AAPCS requires ("Volatile bit-fields –

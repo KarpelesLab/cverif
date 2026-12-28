@@ -4,11 +4,27 @@ use cverif::image::Image;
 use cverif::verify::{Options, Status, verify};
 
 fn compare(code: &[u16], symbols: &str, source: &str, hosted: bool) -> Status {
+    compare_built(code, symbols, source, Some(hosted), None, false)
+}
+
+/// Likewise, for a program that says whether it is hosted or does not (`hosted`), built
+/// with the options `flags` where given.  `unaligned`: the code may access memory at any
+/// address, as GCC's objects for the Cortex-M4 say of theirs.
+fn compare_built(
+    code: &[u16],
+    symbols: &str,
+    source: &str,
+    hosted: Option<bool>,
+    flags: Option<&str>,
+    unaligned: bool,
+) -> Status {
     let bytes: Vec<_> = code.iter().flat_map(|x| x.to_le_bytes()).collect();
     let mut image = Image::from_raw(&bytes, 0x8000, symbols).unwrap();
     image.profile = image.profile.declared(Some("cortex-m4"), None).unwrap();
+    image.profile.unaligned = unaligned;
     let mut options = cverif::c::Options::for_image(&image);
-    options.hosted = Some(hosted);
+    options.hosted = hosted;
+    options.command_line = flags.map(|f| f.split_whitespace().map(String::from).collect());
     let p = cverif::c::parse_text("alloc.c", source, &options).unwrap();
     let mut opts = Options::default();
     opts.only.push("f".into());
@@ -155,4 +171,150 @@ fn a_full_zero_fill_of_malloc_can_be_folded_into_calloc() {
     assert!(matches!(other, Status::Mismatch(_)), "{other:?}");
     let free = compare(&code, nm, source, false);
     assert!(matches!(free, Status::Mismatch(_)), "{free:?}");
+}
+
+/// GCC makes `calloc` of a `malloc` and the `memset` of the new block also where a call
+/// that reports the failure stands between the two and returns: on that path the source
+/// fills 8 bytes at a null pointer, which is undefined (no argument of the library's
+/// `memset` is one, C11 7.1.4p1 and 7.24.1p2), and the binary stores nothing.  The fill was
+/// modelled as a store at address 0 and reported as one the binary does not make.
+///
+/// arm-none-eabi-gcc 16.2.1 `-mcpu=cortex-m4 -mthumb -O2`, of `f` below and of the one
+/// that returns after `fail()` alike:
+///
+/// ```text
+///     push {lr}; movs r1, #1; sub sp, #12; movs r0, #8; bl calloc; cbz r0, 1f
+/// 0:  add sp, #12; pop {pc}
+/// 1:  str r0, [sp, #4]; bl fail; ldr r0, [sp, #4]; b 0b
+/// ```
+///
+/// The comparison still rests on what the library promises of the new block (#217): it is
+/// open, not proved.  In a freestanding program `malloc` and `memset` are functions like
+/// others and the code is a difference.  The mutant is code that does store on that path
+/// (`strd r0, r0, [r0]` after `fail()`, GCC's for two stores written there, built
+/// `-ffreestanding -fno-delete-null-pointer-checks`): a difference from the source that
+/// returns after `fail()`, whose path there is defined and stores nothing; none from the
+/// one that goes on to the `memset`, which leaves the path undefined.
+#[test]
+fn a_fill_of_a_block_that_is_null_asks_nothing_of_the_binary() {
+    let code = [
+        0xb500, 0x2101, 0xb083, 0x2008, 0xf000, 0xf809, 0xb108, 0xb003, 0xbd00, 0x9001, 0xf000, 0xf804, 0x9801, 0xe7f8,
+        0x4770, 0x4770, 0x4770,
+    ];
+    let nm = "8000 1c T f\n801c 2 T malloc\n801e 2 T calloc\n8020 2 T fail\n";
+    let stores = [
+        0xb500, 0x2101, 0xb083, 0x2008, 0xf000, 0xf80d, 0xb108, 0xb003, 0xbd00, 0x9001, 0xf000, 0xf808, 0x9801, 0xe9c0,
+        0x0000, 0xb003, 0xbd00, 0xbf00, 0x4770, 0x4770, 0x4770,
+    ];
+    let stores_nm = "8000 22 T f\n8024 2 T malloc\n8026 2 T calloc\n8028 2 T fail\n";
+    let goes_on = "
+        void *malloc(unsigned);
+        void *memset(void *, int, unsigned);
+        void fail(void);
+        void *f(void) {
+            void *d = malloc(8);
+            if (!d) {
+                fail();
+            }
+            memset(d, 0, 8);
+            return d;
+        }";
+    let returns = goes_on.replace("fail();", "fail(); return 0;");
+    assert_ne!(returns, goes_on);
+    let open = |s: &Status| matches!(s, Status::Inconclusive(m) if m.contains("calloc") && m.contains("PROVED"));
+    for source in [goes_on, &returns] {
+        let s = compare(&code, nm, source, true);
+        assert!(open(&s), "{source}: {s:?}");
+        let s = compare(&code, nm, source, false);
+        assert!(matches!(s, Status::Mismatch(_)), "freestanding, {source}: {s:?}");
+        // (Another size, another fill: differences on the path where the block is not null.)
+        for changed in [
+            source.replace("malloc(8)", "malloc(12)"),
+            source.replace("memset(d, 0, 8)", "memset(d, 1, 8)"),
+        ] {
+            let s = compare(&code, nm, &changed, true);
+            assert!(matches!(s, Status::Mismatch(_)), "{changed}: {s:?}");
+        }
+    }
+    let s = compare(&stores, stores_nm, &returns, true);
+    assert!(
+        matches!(s, Status::Mismatch(_)),
+        "a store on the path that returns: {s:?}"
+    );
+    let s = compare(&stores, stores_nm, goes_on, true);
+    assert!(open(&s), "a store on the undefined path: {s:?}");
+    // What comes before the fill is still asked for: `fail` may not return, and code that
+    // does not call it where the block is null (two `nop` for the `bl`) differs.
+    let mut silent = code;
+    (silent[10], silent[11]) = (0xbf00, 0xbf00);
+    for source in [goes_on, &returns] {
+        let s = compare(&silent, nm, source, true);
+        assert!(matches!(s, Status::Mismatch(_)), "no call of fail, {source}: {s:?}");
+    }
+    // Not the built-in's call (`-fno-builtin-memset`): an ordinary call of the program's
+    // function, for which a null pointer is an argument like another.
+    let s = compare_built(&code, nm, goes_on, Some(true), Some("-O2 -fno-builtin-memset"), false);
+    assert!(matches!(s, Status::Mismatch(_)), "-fno-builtin-memset: {s:?}");
+}
+
+/// The same of the test a compiler drops: after `memset(d, 0, 4)` or `memcpy(d, s, 4)` of
+/// the library, no pointer of the call is null, and GCC (16.2.1, `-O2`) returns 0 from a
+/// function that tests one afterwards (`movs r3, #0; str r3, [r0]; mov r0, r3; bx lr`).
+/// That was a difference for the null pointer.  It is one where the call is not the
+/// built-in's: in a freestanding program, under `-fno-builtin-memset` (which is read as
+/// turning off all three), and for a count of zero, which later editions of the standard
+/// define.  Where nothing says which the program is, it is proved one way only.  A call
+/// written `__builtin_memset` is the built-in's in every build.
+#[test]
+fn a_null_test_after_a_fill_or_a_copy_is_the_built_ins_to_drop() {
+    let set = (
+        [0x2300u16, 0x6003, 0x4618, 0x4770],
+        "void *memset(void *, int, unsigned);
+         int f(char *d) { memset(d, 0, 4); if (!d) return 1; return 0; }"
+            .to_string(),
+    );
+    let copy = |tested: &str| {
+        (
+            [0x680bu16, 0x6003, 0x2000, 0x4770],
+            format!(
+                "void *memcpy(void *, const void *, unsigned);
+                 int f(char *d, const char *s) {{ memcpy(d, s, 4); if (!{tested}) return 1; return 0; }}"
+            ),
+        )
+    };
+    let nm = "8000 8 T f\n";
+    const BUILT: &str = "-O2";
+    let compare_built = |code: &[u16], nm: &str, source: &str, hosted: Option<bool>, flags: Option<&str>| {
+        compare_built(code, nm, source, hosted, flags, true)
+    };
+    for (code, source) in [set.clone(), copy("d"), copy("s")] {
+        let s = compare_built(&code, nm, &source, Some(true), Some(BUILT));
+        assert_eq!(s, Status::Proved, "{source}");
+        let s = compare_built(&code, nm, &source, Some(false), Some(BUILT));
+        assert!(matches!(s, Status::Mismatch(_)), "freestanding, {source}: {s:?}");
+        let s = compare_built(&code, nm, &source, Some(true), Some("-O2 -fno-builtin-memset"));
+        assert!(matches!(s, Status::Mismatch(_)), "-fno-builtin-memset, {source}: {s:?}");
+        let s = compare_built(&code, nm, &source, None, None);
+        assert!(
+            matches!(&s, Status::Inconclusive(m) if m.starts_with("not_sure")),
+            "nothing said, {source}: {s:?}"
+        );
+        // (A binary that returns 1: a difference where no pointer is null.)
+        let mut wrong = code;
+        wrong[2] = 0x2001;
+        let s = compare_built(&wrong, nm, &source, Some(true), Some(BUILT));
+        assert!(matches!(s, Status::Mismatch(_)), "returns 1, {source}: {s:?}");
+    }
+    let (code, source) = set;
+    // movs r0, #0; bx lr
+    let nothing = [0x2000, 0x4770];
+    let zero = source.replace("memset(d, 0, 4)", "memset(d, 0, 0)");
+    let s = compare_built(&nothing, "8000 4 T f\n", &zero, Some(true), Some(BUILT));
+    assert!(matches!(s, Status::Mismatch(_)), "a count of zero: {s:?}");
+    let spelled = source.replace("memset(d, 0, 4)", "__builtin_memset(d, 0, 4)");
+    assert_ne!(spelled, source);
+    for hosted in [true, false] {
+        let s = compare_built(&code, nm, &spelled, Some(hosted), Some(BUILT));
+        assert_eq!(s, Status::Proved, "__builtin_memset, hosted {hosted}");
+    }
 }

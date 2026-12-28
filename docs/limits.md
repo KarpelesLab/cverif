@@ -606,7 +606,10 @@ types, calling conventions, overflow assumptions and source constructs.
   call may release memory and ends this tracking. The retry also recognizes
   a direct `calloc(n, 1)` or `calloc(1, n)` in place of `malloc(n)` and a
   zero fill of that whole block, with no intervening call, volatile access
-  or access to external memory. A comparison that needs
+  or access to external memory (on the path where the block is null, a fill
+  of it is undefined and asks nothing, whatever stands between: see
+  [how-it-works.md](how-it-works.md#a-null-pointer-passed-to-memcpy-memmove-or-memset)).
+  A comparison that needs
   these contracts is INCONCLUSIVE because the allocator's implementation
   has no independent proof of freshness.
 - **The alignment of what those four functions return** (see
