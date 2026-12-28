@@ -131,7 +131,10 @@ A function with internal linkage that the program only ever calls directly may
 be specialised by the compiler to its callers: argument ranges propagated into
 it, its result left undefined when no caller uses it. Its code is verified
 through its callers, which follow calls into it; on its own, a difference is
-reported as `INCONCLUSIVE`, not as a mismatch. An object with internal linkage
+reported as `INCONCLUSIVE`, not as a mismatch. (A function with external linkage
+is verified for every argument, whatever its callers pass: see
+[External functions compiled for their callers](#external-functions-compiled-for-their-callers).)
+An object with internal linkage
 that a relocatable object does not contain at all (the compiler deleted it, for
 example a static that is only ever written) is kept by the source side alone:
 its stores are not compared, and a result that depends on its contents is
@@ -897,6 +900,59 @@ When every call passes the address of a local, the verifier can also use the
 weakest alignment guaranteed by all of those locals, up to eight bytes. The
 caller must place its local at the required alignment. A pointer parameter's
 type alone gives no such guarantee for an inlined `memcpy`.
+
+### External functions compiled for their callers
+
+A link-time optimised link (`-flto`) treats a function with external linkage
+that only the objects of the link refer to as it does a `static`: GCC compiles
+it for the arguments its callers pass (the null test of a pointer goes where
+every caller passes the address of an object, the test of a length where every
+caller passes `sizeof` of a buffer) and keeps its name and its global symbol.
+cverif verifies a function with external linkage for every argument, which is
+what its linkage calls for: whatever is in the image may call it, and that
+nothing else does is not established (branches and address words can be looked
+for in a final image, an address computed from another one or in code without
+source cannot be ruled out). So such a function is a `MISMATCH`, on an input no
+caller passes, and stays one: in the counts, the verdict and the exit status.
+
+What the sources do establish is added to it. A function with external linkage
+that differs is verified once more for the argument values that the calls of it
+in the C sources pass, worked out as for a `static` (see above) over every unit:
+constants, non-null addresses, bounds, the alignment of locals. Where that is a
+proof, the line says where the difference lies:
+
+```
+MISMATCH     copy       38 bytes     2 paths     111 ms  return value: source gives 0xffffffff, binary gives 0x0 for r0=0x0 r1=0x1 r2=0x40000000 r3=0x0  (the difference lies outside the arguments of every call of it in the C sources read (proved for dst != 0 (an object's address), dst_len in {16, 32}); whether anything else calls it is not known)
+```
+
+(In the JSON, `"source_calls"`, see [output.md](output.md#what-the-output-means).)
+The proof is one under a condition, held to what every proof is held to: what
+it rests on is named with it (`, modulo g: MISMATCH` for a callee compared as a
+call that is not proved, `, assuming ...`), and the result of the function is
+compared, as is every argument. It says nothing of calls that are not in the
+sources that were read: code without source, a source that was skipped, a call
+the compiler makes on its own, an assembly file that builds the function's name
+with a macro.
+
+The values are known only where the sources reach the function by direct calls
+that were read and in no other way. Nothing is added where the sources take its
+address (an expression, the initial value of an object), an attribute says it is
+entered from elsewhere (`used`, `interrupt`...) or gives it another name
+(`alias`, an asm label), it is weak or a `#pragma weak` names it, assembly
+names it (an `asm` statement or definition, or an assembly file given as a
+source), a function the front end could not read names it (in any unit),
+another function of the program has its name (an inline definition in another unit, which a call there may use or
+not; the compiler's built-in of that name; a `static`), or a call is made through
+another type than the function is defined with (a conversion, or a declaration
+of another unit that does not agree with the definition); nor for a variadic
+function, a function with the name of a routine the compiler calls on its own
+(`memcpy`, `__aeabi_uidiv`: the sources do not show those calls), a clone, a
+Rust function, or where no call says anything of an argument. A caller's own
+parameter passed on counts only where the caller is a `static` fitted to its
+callers; of a caller with external linkage it is any value. In a program whose
+source has several readings (a feature query only the compiler can answer), and
+for a proof that was read by whether the program is hosted where nothing says,
+nothing is added either.
 
 ### Library functions a hosted compiler computes itself
 

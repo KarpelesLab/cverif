@@ -358,6 +358,38 @@ types, calling conventions, overflow assumptions and source constructs.
   such function, up to 16 values); a compiler that derives a range from
   computed arguments still gets a `MISMATCH`, or `INCONCLUSIVE` when the
   function could not be proved through its callers either.
+- A function with external linkage is verified for every argument, also where
+  a link-time optimised link (`-flto`) compiled it for what its callers pass,
+  as GCC does for an external function that only the objects of the link refer
+  to: it is then a `MISMATCH`, on an input no caller passes. Where it is proved
+  for the argument values that the calls of it in the C sources pass, its line
+  says so (`the difference lies outside the arguments of every call of it in
+  the C sources read (proved for ...)`, see
+  [how it works](how-it-works.md#external-functions-compiled-for-their-callers)),
+  and it stays a `MISMATCH`: it is not `PROVED (for ...: all callers)`. That
+  verdict would need all of the following established on the image, none of it
+  assumed from a name or from the link being a link-time optimised one: the
+  image is a final executable and the function is not its entry point; every
+  branch to the function that the image holds lies in a function whose source
+  was read, at a call that source makes of it; its address, with and without
+  the Thumb bit, is in no word the image loads; no source or assembly text
+  takes its address or names it otherwise; it is not variadic, a clone, one of
+  several of its name, a routine with a library meaning or called from Rust;
+  and every executable byte of the image belongs to a function whose source was
+  read or to a routine proved against its specification, so that no code that
+  was not read can reach the function by an address it computes (relative to
+  the program counter or to a base register, a `movw`/`movt` pair, a table of
+  offsets). The last of these rarely holds in a firmware, and cverif does not
+  check them. The note itself is limited to what the calls say as written: an
+  argument that is a parameter of a caller with external linkage is any value
+  (GCC follows such a caller's own callers), and known bits of a computed
+  argument (`addr & ~0xfff`) are not worked out, so a function specialised on
+  those is a `MISMATCH` without the note. The note speaks of the sources that
+  were read and of nothing else: a call from an object without source or from a
+  source that was skipped is not looked at, and may pass anything. An assembly
+  file given as a source withholds the note from the functions it names; what
+  a routine of it passes is not worked out, and a name it builds with a macro
+  is not seen.
 - A function whose proof needs the compilers' aliasing rule beyond ISO C's
   effective types (allocated storage never reused for another type) is
   INCONCLUSIVE (`not_sure`), not proved: the semantics GCC and clang

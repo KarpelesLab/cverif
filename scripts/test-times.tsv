@@ -2527,3 +2527,11 @@ lib	verify::ct_ahead::tests::a_check_that_got_to_its_end_is_taken_wherever_it_re
 lib	verify::ct_ahead::tests::the_latest_results_of_a_check_are_kept	0.0
 lib	verify::ct_ahead::tests::the_rounds_foreseen_have_made_ahead_what_is_not_made	0.0
 lib	verify::progress::tests::the_lines_of_a_check_of_constant_time_are_beside_those_of_the_result	0.0
+unsequenced	a_binary_that_is_neither_order_differs	0.3
+unsequenced	a_comma_in_an_operand_keeps_its_order	0.4
+unsequenced	both_compilers_emit_is_proved	0.0
+unsequenced	either_order_is_the_source	0.9
+unsequenced	emit_changed_differs	0.0
+unsequenced	the_compilers_code_is_proved	0.5
+unsequenced	the_loop_of_the_issue_is_no_difference	25.7
+unsequenced	what_c_sequences_stays_sequenced	0.1
