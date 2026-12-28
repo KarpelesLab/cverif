@@ -431,8 +431,12 @@ does not change the imported macro.
 
 With Cargo dependency information, `helpers::add!(x)` and
 `use helpers::add as inc;` can use exported macros and public re-exports.
-A crate root can also start with `#[macro_use] extern crate helpers;` or a
-selection such as `#[macro_use(add)] extern crate helpers;`. A `$crate`
+A crate root can also declare `#[macro_use] extern crate helpers;` or a
+selection such as `#[macro_use(add)] extern crate helpers;`. The
+declaration can stand anywhere among the items of the root file. Its
+macros are in scope in the whole crate, including the items before it.
+One inside a module or produced by a macro prevents reading the crate.
+A `$crate`
 path inside an expansion resolves functions and nested macro calls in
 the defining library, even when an intermediate crate renamed the macro.
 A glob such as `use helpers::*;` or `use crate::tools::*;` imports
@@ -441,6 +445,18 @@ function with the same name can coexist. An explicit macro import takes
 precedence over a glob or a `#[macro_use]` crate import. A glob can
 repeat the same export as `#[macro_use]`. Competing definitions from
 globs and cyclic glob dependencies remain unsupported.
+
+`#[macro_use] extern crate alloc;` names the standard alloc library
+when the build has no dependency called `alloc`. It brings `vec!` and
+`format!` into scope. Neither is expanded, since what they build needs
+the allocator: a function that uses one is `UNSUPPORTED` on its own and
+the rest of the crate is read. A definition of the same name in the
+textual scope or a named import still comes first, as it does in rustc.
+Every verdict of such a crate names the assumption that `alloc` is the
+standard library, which adds no other macro. A dependency named `alloc`
+supplies its own macros instead, and one that was not read (a procedural
+macro crate) prevents reading the crate. So does `#[macro_use]` on `std`,
+`core` or any crate that is not a dependency of the build.
 
 An item macro from a dependency can emit `mod packet;`, a module with
 a literal `#[path]`, or a `#[macro_use]` module. cverif follows those

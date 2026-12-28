@@ -16049,6 +16049,11 @@ fn verify_attempt(
     if ctx.rust.core_paths {
         out.report.assumes.push(RUST_CORE_PATHS.into());
     }
+    if ctx.rust.standard_alloc {
+        out.report.assumes.push(
+            "Rust #[macro_use] extern crate alloc names the standard alloc library: it brings vec! and format! into scope and no other macro".into(),
+        );
+    }
     if ctx.rust.native_tagged_abi {
         out.report.assumes.push(
             "For native Rust Option, Result and Poll with an explicit tag, the leading unsigned tag is as wide as the smallest non-unit payload. Each payload follows at its own natural alignment".into(),

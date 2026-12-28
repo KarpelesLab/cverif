@@ -35,6 +35,9 @@ pub(super) struct Definition<'s> {
     body: Arc<[Token<'s>]>,
     // The original export identifies the same macro across re-exports.
     prelude: Option<Arc<[String]>>,
+    // A macro of the standard alloc library. Its name is bound, and no
+    // expansion of it is modelled: an invocation stays as it is written.
+    opaque: bool,
 }
 
 pub(super) type Scope<'s> = Vec<Definition<'s>>;
@@ -183,9 +186,13 @@ impl<'s> Expander<'_, 's> {
         if depth > 40 {
             return Err("Rust item macro expansion limit".into());
         }
-        // #[macro_use] extern crate imports are visible before their
-        // declaration. Require them at the root before any possible use.
-        let mut prelude = depth == 0 && module.is_empty();
+        // #[macro_use] extern crate imports are visible in the whole crate,
+        // also before their declaration. Collect those the root file itself
+        // declares before the first item is expanded.
+        let root = depth == 0 && module.is_empty();
+        if root {
+            self.prelude_imports(src)?;
+        }
         while !src.t.is_empty() && self.missing.is_none() {
             self.module.clear();
             self.module.push_str(module);
@@ -237,7 +244,6 @@ impl<'s> Expander<'_, 's> {
                 out.extend_from_slice(start);
                 break;
             }
-            prelude &= src.peek() == "extern" && src.t.get(1).is_some_and(|t| t.text == "crate");
             if src.peek() == "macro_rules" && src.t.get(1).is_some_and(|t| t.text == "!") {
                 src.next()?;
                 src.next()?;
@@ -277,6 +283,7 @@ impl<'s> Expander<'_, 's> {
                 self.defs.push(Definition {
                     name,
                     prelude: None,
+                    opaque: false,
                     body: group.t.into(),
                 });
                 continue;
@@ -331,8 +338,13 @@ impl<'s> Expander<'_, 's> {
             }
             let import = macro_use.is_some();
             if let Some(range) = macro_use {
-                if prelude {
-                    self.import_crate(head, selected.as_deref())?;
+                if head.peek() == "extern" && head.t.get(1).is_some_and(|t| t.text == "crate") {
+                    // The root file's own declarations were imported before
+                    // its first item. One that an expansion produced, or a
+                    // module holds, comes after uses that did not see it.
+                    if !root {
+                        return Err("unsupported Rust #[macro_use] import".into());
+                    }
                 } else if head.peek() != "mod" || selected.is_some() {
                     return Err("unsupported Rust #[macro_use] import".into());
                 }
@@ -435,6 +447,9 @@ impl<'s> Expander<'_, 's> {
         } else {
             return Ok(None);
         };
+        if def.opaque {
+            return Ok(None);
+        }
         self.context = self.context.checked_add(1).ok_or("Rust macro invocation limit")?;
         rules::expand(cursor(&def.body), args, line, self.context, &mut self.remaining).map(Some)
     }

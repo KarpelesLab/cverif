@@ -38,11 +38,9 @@ impl<'s> Expander<'_, 's> {
             head.ident()?;
         }
         head.done()?;
-        let path = self
-            .opts
-            .dependencies
-            .get(name)
-            .ok_or_else(|| format!("unknown Rust macro dependency '{name}'"))?;
+        let Some(path) = self.opts.dependencies.get(name) else {
+            return self.import_standard(name, selected);
+        };
         let Some(libraries) = self.sources.libraries else {
             // Carry the pending import into external child files during
             // discovery. The second pass must find the actual library.
@@ -50,6 +48,7 @@ impl<'s> Expander<'_, 's> {
                 name: "<pending import>",
                 body: Arc::from([]),
                 prelude: Some(Arc::from([])),
+                opaque: false,
             });
             return Ok(());
         };
@@ -74,7 +73,78 @@ impl<'s> Expander<'_, 's> {
                 name,
                 body: tokens(body),
                 prelude: Some(body.clone()),
+                opaque: false,
             });
+        }
+        Ok(())
+    }
+
+    /// A crate that is no dependency of the build comes with the compiler.
+    /// The standard alloc library exports `vec!` and `format!`. Their names
+    /// are bound like those of any #[macro_use] crate, so a definition in
+    /// the textual scope or a named import still comes first. Neither has
+    /// an expansion here: what they build needs the allocator.
+    fn import_standard(&mut self, name: &str, selected: Option<&[&str]>) -> Result<()> {
+        if name != "alloc" || self.opts.opaque_dependencies.contains(name) {
+            return Err(format!("unknown Rust macro dependency '{name}'"));
+        }
+        const EXPORTED: [&str; 2] = ["format", "vec"];
+        if selected.is_some_and(|names| names.iter().any(|n| !EXPORTED.contains(n))) {
+            return Err(format!("unknown macro in Rust dependency '{name}'"));
+        }
+        for exported in EXPORTED {
+            if selected.is_some_and(|names| !names.contains(&exported)) {
+                continue;
+            }
+            if self.defs.iter().any(|d| d.name == exported) {
+                return Err(format!("ambiguous Rust macro import '{exported}'"));
+            }
+            self.defs.push(Definition {
+                name: exported,
+                body: Arc::from([]),
+                // One origin for each import: no other binding is this one.
+                prelude: Some(Arc::from([format!("<{name}>::{exported}")])),
+                opaque: true,
+            });
+        }
+        self.calls.standard_alloc = true;
+        Ok(())
+    }
+
+    /// The macros of a #[macro_use] crate are in scope in the whole crate,
+    /// whatever the place of the declaration among the items of the root.
+    pub(super) fn prelude_imports(&mut self, mut src: Tokens<'_, 's>) -> Result<()> {
+        while !src.t.is_empty() {
+            let mut imported = false;
+            let mut selected = None;
+            while src.eat("#") {
+                src.eat("!");
+                let mut attr = src.group("[")?;
+                if attr.eat("macro_use") {
+                    imported = true;
+                    if attr.peek() == "(" {
+                        let mut args = attr.group("(")?;
+                        let mut names = Vec::new();
+                        while !args.t.is_empty() {
+                            names.push(args.ident()?);
+                            if !args.eat(",") {
+                                args.done()?;
+                            }
+                        }
+                        selected = Some(names);
+                    }
+                }
+            }
+            if src.t.is_empty() {
+                break;
+            }
+            let (mut head, _) = src.item()?;
+            if head.eat("pub") && head.peek() == "(" {
+                head.group("(")?;
+            }
+            if imported && head.peek() == "extern" && head.t.get(1).is_some_and(|t| t.text == "crate") {
+                self.import_crate(head, selected.as_deref())?;
+            }
         }
         Ok(())
     }

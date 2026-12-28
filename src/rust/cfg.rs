@@ -24,6 +24,9 @@ pub struct Options {
     /// A same-named Cargo dependency supplies all runtime definitions.
     pub(crate) reexport_only: bool,
     pub(crate) dependencies: std::collections::BTreeMap<String, std::path::PathBuf>,
+    /// Names the build gives to dependencies whose library was not read (a
+    /// procedural macro crate). Such a name is taken: it is no standard crate.
+    pub(crate) opaque_dependencies: BTreeSet<String>,
     /// The build links several packages under this crate's name. This is
     /// the name the items of this one go by here, unlike that of any crate.
     pub(crate) instance: Option<String>,

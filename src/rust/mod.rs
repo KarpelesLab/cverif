@@ -73,6 +73,9 @@ pub(crate) struct Assumptions {
     pub pin_poll: bool,
     pub enum_values: bool,
     pub core_paths: bool,
+    /// The crate takes `#[macro_use] extern crate alloc` for the standard
+    /// alloc library, which leaves the macros of the prelude as they are.
+    pub standard_alloc: bool,
     pub pair_abi: bool,
     pub poll_abi: bool,
     pub return_variant: Option<tagged::ReturnVariant>,
@@ -1462,6 +1465,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
                 || non_null_option
                 || poll_abi
                 || enum_core_paths,
+            standard_alloc: false,
             non_null_values,
             non_null_dangling: false,
             poll_abi,
@@ -1793,6 +1797,9 @@ pub(crate) fn parse_unit(
                 }
                 if parser.core_paths {
                     parser.prog.rust.get_mut(&id).unwrap().core_paths = true;
+                }
+                if macro_calls.standard_alloc {
+                    parser.prog.rust.get_mut(&id).unwrap().standard_alloc = true;
                 }
                 if parser.unchecked {
                     parser.prog.rust.get_mut(&id).unwrap().unchecked = true;

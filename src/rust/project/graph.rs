@@ -261,6 +261,10 @@ pub(super) fn resolve(
             if let Some(&lib) = libraries.get(package.as_str()) {
                 target.options.dependencies.insert(name, lib.target.path.clone());
                 pending.push(lib);
+            } else {
+                // No library of this package was read (a procedural macro
+                // crate). Its name still stands for it in the source.
+                target.options.opaque_dependencies.insert(name);
             }
         }
         selected.insert(target.path.clone(), target);

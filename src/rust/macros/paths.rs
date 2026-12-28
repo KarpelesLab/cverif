@@ -19,6 +19,8 @@ pub(in crate::rust) struct Calls {
     pub(super) prelude: HashMap<(String, String), Arc<[String]>>,
     pub(in crate::rust) private: HashSet<String>,
     pub(in crate::rust) exported: HashSet<String>,
+    /// The crate imports the macros of the standard alloc library.
+    pub(in crate::rust) standard_alloc: bool,
 }
 
 impl Calls {
@@ -27,6 +29,7 @@ impl Calls {
         self.prelude.extend(calls.prelude);
         self.private.extend(calls.private);
         self.exported.extend(calls.exported);
+        self.standard_alloc |= calls.standard_alloc;
     }
 
     pub(in crate::rust) fn validate(&self, names: &Names) -> Result<()> {
@@ -150,6 +153,7 @@ impl<'s> Paths<'s> {
                 let def = Definition {
                     name,
                     prelude: None,
+                    opaque: false,
                     body: group.t.into(),
                 };
                 textual.insert(name, def.clone());
@@ -222,6 +226,7 @@ impl<'s> Paths<'s> {
             Definition {
                 name,
                 prelude: None,
+                opaque: false,
                 body: external::tokens(body),
             }
         } else if let Some((def, visible)) = self.private.get(&target) {

@@ -113,3 +113,172 @@ fn global_allocator_registers_a_static_and_the_crate_is_read() {
         assert!(cverif::rust::parse_text("ga.rs", &changed).is_err(), "{new}");
     }
 }
+
+const ALLOC: &str = "standard alloc library";
+
+#[test]
+fn macro_use_alloc_binds_vec_and_format_without_stopping_the_crate() {
+    if !target_ready() {
+        return;
+    }
+    let src = corpus("macro_use_alloc.rs");
+    let dir = scratch("alloc");
+    let text = std::fs::read_to_string(&src).unwrap();
+    let program = cverif::c::parse_files(std::slice::from_ref(&src), &Default::default()).unwrap();
+    let read = |text: &str| cverif::rust::parse_text("macro_use_alloc.rs", text);
+    // The local macro is the one a later `vec!` names. With another body it
+    // is another function, and without it the name is the allocating macro.
+    let changed = read(&text.replace("wrapping_add($b)", "wrapping_sub($b)")).unwrap();
+    let start = text.find("macro_rules! vec").unwrap();
+    let end = text.find("#[unsafe(no_mangle)]\npub extern \"C\" fn local").unwrap();
+    let removed = read(&format!("{}{}", &text[..start], &text[end..])).unwrap();
+    for level in ["2", "s"] {
+        let image = compile(&src, &dir, level, &[]);
+        let report = verify(&program, &image, &Default::default());
+        for name in ["scale", "local"] {
+            assert_eq!(status(&report, name), &Status::Proved, "{name} at opt-level={level}");
+            let function = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(function.assumes.iter().any(|a| a.contains(ALLOC)), "{name}");
+        }
+        // What allocates is not modelled: these two alone are left out.
+        for name in ["count", "text"] {
+            assert!(
+                matches!(status(&report, name), Status::Unsupported(_)),
+                "{name}: {:?}",
+                status(&report, name)
+            );
+        }
+        let report = verify(&changed, &image, &Default::default());
+        assert!(matches!(status(&report, "local"), Status::Mismatch(_)));
+        assert_eq!(status(&report, "scale"), &Status::Proved);
+        let report = verify(&removed, &image, &Default::default());
+        assert!(matches!(status(&report, "local"), Status::Unsupported(_)));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    for (old, new) in [
+        // Only `vec!` and `format!` come from the library.
+        ("#[macro_use]", "#[macro_use(vec, write)]"),
+        // The declaration loads macros at the crate root only.
+        (
+            "#[macro_use]\nextern crate alloc;",
+            "mod inner { #[macro_use] extern crate alloc; }",
+        ),
+        (
+            "#[macro_use]\nextern crate alloc;",
+            "macro_rules! load { () => { #[macro_use] extern crate alloc; } } load!();",
+        ),
+        // No other crate that comes with the compiler is read this way.
+        ("extern crate alloc;", "extern crate std;"),
+        ("extern crate alloc;", "extern crate proc_macro;"),
+        // An exported macro is at the root for every module, before the import.
+        ("macro_rules! vec", "#[macro_export] macro_rules! vec"),
+        ("macro_rules! vec", "#[macro_export] macro_rules! format"),
+    ] {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        assert!(read(&text.replace(old, new)).is_err(), "{new}");
+    }
+    assert!(read(&text.replace("#[macro_use]", "#[macro_use(vec)]")).is_ok());
+}
+
+fn artifact(path: &Path, package: &str, name: &str, kind: &str) -> String {
+    let path = path.display().to_string().replace('\\', "\\\\");
+    format!(
+        r#"{{"reason":"compiler-artifact","package_id":"{package}","target":{{"kind":["{kind}"],"name":"{name}","src_path":"{path}"}},"features":[],"profile":{{"debug_assertions":false,"test":false,"overflow_checks":false}}}}"#
+    )
+}
+
+/// The status of `f` in a firmware crate of a Cargo build, checked against
+/// code that adds 3 to its argument.
+fn cargo_status(test: &str, stream: &[String], graph: &str, sources: &[(&Path, &str)]) -> Result<Status, String> {
+    let _ = test;
+    for (path, text) in sources {
+        std::fs::write(path, text).unwrap();
+    }
+    let mut opts = cverif::c::Options::default();
+    opts.rust_targets =
+        cverif::rust::project::parse_with_metadata(&stream.join("\n"), Some(graph), &opts.rust, Some("firmware"))?;
+    let paths = opts.rust_targets.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+    let program = cverif::c::parse_files(&paths, &opts)?;
+    let image = Image::from_raw(&[3, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let report = verify(&program, &image, &Default::default());
+    Ok(report.funcs.iter().find(|f| f.name == "f").unwrap().status.clone())
+}
+
+#[test]
+fn macro_use_crates_are_in_scope_whatever_their_place_at_the_root() {
+    let dir = scratch("macro-use-place");
+    let (main, lib) = (dir.join("main.rs"), dir.join("helpers.rs"));
+    let stream = [
+        artifact(&lib, "helpers@1", "helpers", "lib"),
+        artifact(&main, "firmware", "firmware", "lib"),
+    ];
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"helpers","pkg":"helpers@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"helpers@1","deps":[]}
+    ]}}"#;
+    let library = "#[macro_export] macro_rules! add { ($v:expr) => { $v.wrapping_add(3) }; }";
+    let check =
+        |source: &str, library: &str| cargo_status("place", &stream, graph, &[(&main, source), (&lib, library)]);
+    let import = "#[macro_use] extern crate helpers;";
+    let function = "#[no_mangle] pub fn f(x: u32) -> u32 { add!(x) }";
+    for source in [
+        format!("{import} {function}"),
+        format!("{function} {import}"),
+        format!("pub mod a {{ {function} }} pub fn other() {{}} {import}"),
+        format!("use core::cmp::max; {function} pub mod b {{}} {import} pub mod c {{}}"),
+    ] {
+        assert_eq!(check(&source, library).unwrap(), Status::Proved, "{source}");
+        let other = library.replace("wrapping_add(3)", "wrapping_add(4)");
+        assert!(matches!(check(&source, &other), Ok(Status::Mismatch(_))), "{source}");
+    }
+    // A definition in the textual scope still comes first, where it is in scope.
+    let shadow = "macro_rules! add { ($v:expr) => { $v.wrapping_add(4) }; }";
+    assert!(matches!(
+        check(&format!("{shadow} {function} {import}"), library),
+        Ok(Status::Mismatch(_))
+    ));
+    assert_eq!(
+        check(&format!("{function} {shadow} {import}"), library).unwrap(),
+        Status::Proved
+    );
+    for source in [
+        // Not at the root, or made by an expansion after uses that did not see it.
+        format!("{function} mod inner {{ {import} }}"),
+        format!("{function} macro_rules! load {{ () => {{ {import} }} }} load!();"),
+    ] {
+        assert!(check(&source, library).is_err(), "{source}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_dependency_named_alloc_is_not_the_standard_library() {
+    let dir = scratch("alloc-name");
+    let (main, lib) = (dir.join("main.rs"), dir.join("other.rs"));
+    let source = "#[macro_use] extern crate alloc; #[no_mangle] pub fn f(x: u32) -> u32 { vec![x, 3] }";
+    let library = "#[macro_export] macro_rules! vec { ($a:expr, $b:expr) => { $a.wrapping_add($b) }; }";
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"alloc","pkg":"other@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"other@1","deps":[]}
+    ]}}"#;
+    let firmware = artifact(&main, "firmware", "firmware", "lib");
+    // The build's `alloc` is a library of its own: its `vec!` is the one meant.
+    let stream = [artifact(&lib, "other@1", "other", "lib"), firmware.clone()];
+    let check = |stream: &[String], library: &str| {
+        cargo_status("alloc-name", stream, graph, &[(&main, source), (&lib, library)])
+    };
+    assert_eq!(check(&stream, library).unwrap(), Status::Proved);
+    let other = library.replace("wrapping_add", "wrapping_sub");
+    assert!(matches!(check(&stream, &other), Ok(Status::Mismatch(_))));
+    // A package of that name that is not read (a procedural macro crate)
+    // still owns the name. Its macros are not known, so the crate is refused.
+    let stream = [artifact(&lib, "other@1", "other", "proc-macro"), firmware.clone()];
+    let err = check(&stream, library).unwrap_err();
+    assert!(err.contains("unknown Rust macro dependency 'alloc'"), "{err}");
+    // Without such a dependency the name is the standard library's, and the
+    // function that needs its `vec!` is the only thing left out.
+    let plain = r#"{"resolve":{"nodes":[{"id":"firmware","deps":[]}]}}"#;
+    let status = cargo_status("alloc-name", &[firmware], plain, &[(&main, source)]).unwrap();
+    assert!(matches!(status, Status::Unsupported(_)), "{status:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
