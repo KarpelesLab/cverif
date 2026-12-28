@@ -1701,3 +1701,97 @@ fn a_macro_left_in_a_block_stops_the_crate_unless_it_adds_no_item() {
     assert_eq!(status(&report, "standard"), &Status::Proved);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_macro_exported_from_a_block_is_the_macro_of_the_crate_root() {
+    let dir = scratch("block-export");
+    let (main, lib) = (dir.join("main.rs"), dir.join("helpers.rs"));
+    let stream = [
+        artifact(&lib, "helpers@1", "helpers", "lib"),
+        artifact(&main, "firmware", "firmware", "lib"),
+    ];
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"helpers","pkg":"helpers@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"helpers@1","deps":[]}
+    ]}}"#;
+    let library = "#![no_std]\n#[macro_export] macro_rules! add { ($v:expr) => { $v.wrapping_add(3) }; }";
+    let check = |source: &str| cargo_status("block-export", &stream, graph, &[(&main, source), (&lib, library)]);
+    let function = "#[unsafe(no_mangle)] pub extern \"C\" fn f(x: u32) -> u32 { add!(x) }";
+    let local = "macro_rules! add { ($v:expr) => { $v.wrapping_add(4) }; }";
+    let exported = "unexpanded Rust attribute 'macro_export' inside an item";
+    for import in ["#[macro_use] extern crate helpers;", "use helpers::*;"] {
+        // The macro of the dependency adds 3, as the code does.
+        let plain = format!("#![no_std]\n{import} pub fn other() {{}} {function}");
+        assert_eq!(check(&plain).unwrap(), Status::Proved, "{import}");
+        // A macro of a block ends with its block, and `f` is outside.
+        let scoped = plain.replace("{}", &format!("{{ {local} }}"));
+        assert_eq!(check(&scoped).unwrap(), Status::Proved, "{import}");
+        // Exported, it is a macro of the crate root, which rustc finds
+        // for `f` before the one of the dependency.
+        let root = plain.replace("{}", &format!("{{ #[macro_export] {local} }}"));
+        let refused = check(&root).unwrap_err();
+        assert!(refused.contains(exported), "{import}: {refused}");
+    }
+    // The same for a path to the root, and for a constant's block.
+    for source in [
+        format!(
+            "pub fn other() {{ #[macro_export] {local} }} {}",
+            function.replace("add!", "crate::add!")
+        ),
+        format!(
+            "const _: () = {{ #[macro_export] {local} }}; {}",
+            function.replace("add!", "crate::add!")
+        ),
+        format!("#[macro_use] extern crate helpers; const N: u32 = {{ #[macro_export] {local} 1 }}; {function}"),
+    ] {
+        let refused = check(&source).unwrap_err();
+        assert!(refused.contains(exported), "{source}: {refused}");
+    }
+    // In the block that defines one, no other macro of the name is used.
+    let inside = format!(
+        "#[macro_use] extern crate helpers; {}",
+        function.replace("add!", &format!("{local} add!"))
+    );
+    assert!(matches!(check(&inside), Ok(Status::Unsupported(_))));
+    if target_ready() {
+        // rustc's own answer: with the macro exported from the block, `f`
+        // adds 4. The crate read without it, where `f` uses the macro of
+        // the dependency, is not the crate that was compiled.
+        let rlib = dir.join("libhelpers.rlib");
+        let built = Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-type=rlib",
+                "--crate-name=helpers",
+                "--target",
+                TARGET,
+            ])
+            .arg(&lib)
+            .arg("-o")
+            .arg(&rlib)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let import = "#[macro_use] extern crate helpers;";
+        let plain = format!("#![no_std]\n{import} pub fn other() {{}} {function}");
+        let root = plain.replace("{}", &format!("{{ #[macro_export] {local} }}"));
+        let external = format!("helpers={}", rlib.display());
+        let mut opts = cverif::c::Options::default();
+        opts.rust_targets =
+            cverif::rust::project::parse_with_metadata(&stream.join("\n"), Some(graph), &opts.rust, Some("firmware"))
+                .unwrap();
+        let paths = opts.rust_targets.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+        std::fs::write(&main, &plain).unwrap();
+        let program = cverif::c::parse_files(&paths, &opts).unwrap();
+        let image = compile(&main, &dir, "2", &["--extern", &external]);
+        assert_eq!(
+            status(&verify(&program, &image, &Default::default()), "f"),
+            &Status::Proved
+        );
+        std::fs::write(&main, &root).unwrap();
+        let image = compile(&main, &dir, "2", &["--extern", &external]);
+        let report = verify(&program, &image, &Default::default());
+        assert!(matches!(status(&report, "f"), Status::Mismatch(_)));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
