@@ -1624,13 +1624,59 @@ clang choose differently (`MMIO |= f()` reads the register before the call
 with one and after it with the other; clang loads `p->op` in `p->op(p, f())`
 before it calls `f`). The source is run in
 one order first; if the binary differs from that and the order could have been
-observed (a call or volatile access on one side, anything the other side reads
-or does), the other orders are tried, and the function is a `MISMATCH` only if
+observed, the other orders are tried, and the function is a `MISMATCH` only if
 it differs in every one of them (and not proved, but not a difference either,
-if one of them could not be decided). What is sequenced stays sequenced:
-statements, `&&`, `||`, `?:`, the comma operator, and a call's arguments
-before the call. Initialiser lists and the operands of subscripts are run
-left to right only.
+if one of them could not be decided). The order could have been observed where
+one side makes a call or a volatile access and the other side reads or does
+anything, and where one side stores, as a side effect, to bytes the other side
+may read or store (see below). What is sequenced stays sequenced:
+statements, `&&`, `||`, `?:`, the comma operator, a call's arguments
+before the call, and a read the value stored is computed from before the store
+(`n = n + *q`, `n += *q`).
+
+Where one of the two has a side effect, the same holds of the pointer and the
+count of a subscript or of pointer arithmetic (`t[(*i)++][*j]`, `p + n`), of two
+pointers subtracted, and of where the object of `a op= b` is relative to `b`
+(`t[p->n++] += *q`: GCC finds the object first, clang evaluates `*q` first).
+Initialiser lists are run left to right only.
+
+#### A side effect and a read that are not sequenced
+
+In `code[prog->bytelen++] = *re` the store to `prog->bytelen` and the read of
+`*re` are unsequenced: the two sides of an assignment are (C11 6.5.16p3), and
+the store of `++` is sequenced after the value the increment yields only
+(6.5.2.4p2), not before anything else in the expression. Where `re` points into
+`prog->bytelen`, the byte read is the old one or the new one: GCC stores first,
+clang reads first. Both are the source's, so the binary is compared with each
+before a difference is reported, as for a call: it is proved where it does
+what *one* order does (the same order on every input that takes the same
+branches up to that expression), and a binary that does neither is a `MISMATCH`.
+
+C11 6.5p2 makes it undefined behaviour when a side effect on a scalar object is
+unsequenced relative to a value computation using the value of the same scalar
+object. cverif does **not** assume that away for a read: whether a `char` read
+of one byte of the `int` being stored is an access to "the same scalar object"
+can be argued both ways, and accepting either order and nothing else is right
+under both readings (if it is undefined, anything is allowed, and two outcomes
+are less than anything). Nothing is said in the report for it, because nothing
+is assumed. Two *stores* that are not sequenced are another matter, as before:
+the store of an assignment and a store that one of its operands makes as a side
+effect (`code[n++] = v` with `code[n]` a byte of `n`), both through pointers,
+are taken not to overlap, a condition for defined behaviour that `--explain`
+lists with the others.
+
+Two accesses are taken to have a byte in common unless they are known not to:
+at a known distance from each other (two members of one structure), in two
+different local objects, or one in a local object that no pointer of unknown
+origin can point into.
+
+Only whole operands are ordered. An order in which the evaluations of two
+unsequenced operands interleave is not tried, though C allows it: the store of
+`i++` made after a read in an enclosing expression (`a[i++]` with the element
+read before `i` is stored), or `f(n++) + *q` with `*q` read after `n` is stored
+and before the call. GCC and clang have been seen to store where the increment
+is evaluated, and to make neither. The counterexample of a `MISMATCH` is the one
+of the last order tried.
 
 ### Loops the compiler makes library calls of
 
