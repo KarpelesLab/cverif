@@ -1059,3 +1059,97 @@ fn braces_of_a_const_argument_are_no_item_body() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_type_or_a_path_is_taken_in_an_arm_that_a_later_arm_could_replace() {
+    proved_and_each_changed(
+        "arms",
+        "arms.rs",
+        &[
+            "by_one",
+            "by_six",
+            "by_none",
+            "types",
+            "paths",
+            "forwarded_types",
+            "forwarded_paths",
+            "forwarded_others",
+        ],
+        &[
+            ("by_one", "adder!($name: $t, 1);", "adder!($name: $t, 2);"),
+            ("by_six", "adder!(by_six: u32, 6);", "adder!(by_six: u32, 7);"),
+            ("by_none", "adder!(by_none: u32,);", "adder!(by_none: u32);"),
+            // What follows the type selects the arm.
+            ("types", "kind!(Option<u32>)", "kind!(Option<u32>, x)"),
+            ("types", "kind!(u32 x) << 9", "kind!(u32, x) << 9"),
+            ("types", "kind!([u8; 4] = x) << 6", "kind!([u8; 4]) << 6"),
+            ("types", "kind!(&u32, 5) << 15", "kind!(&u32 5) << 15"),
+            ("types", "kind!(!x) << 18", "kind!(!) << 18"),
+            ("types", "kind!(5) << 12", "kind!(u8) << 12"),
+            ("types", "($t:ty) => {\n        1u32", "($t:ty) => {\n        5u32"),
+            (
+                "types",
+                "($t:ty = $($rest:tt)*) => {\n        3u32",
+                "($t:ty = $($rest:tt)*) => {\n        2u32",
+            ),
+            // A qualified path and a macro invocation are no `path`.
+            (
+                "paths",
+                "named!(<u32 as Default>::default) << 4",
+                "named!(u32::default) << 4",
+            ),
+            ("paths", "named!(kind!(u32)) << 8", "named!(kind) << 8"),
+            ("paths", "named!(a + b) << 10", "named!(a, b) << 10"),
+            // A forwarded type ends where it was captured, whatever follows.
+            ("forwarded_types", "kind!($t + Send) << 12", "kind!($t) << 12"),
+            ("forwarded_types", "kind!($t<u8>) << 18", "kind!($t) << 18"),
+            ("forwarded_types", "named!($t) << 21", "named!($t x) << 21"),
+            ("forwarded_paths", "named!($p::c) << 18", "named!($p) << 18"),
+            ("forwarded_paths", "kind!($p<u8>) << 6", "kind!($p) << 6"),
+            // An expression begins no type.
+            (
+                "forwarded_others",
+                "kind!($e) | kind!($e, 1) << 3",
+                "kind!(u8) | kind!($e, 1) << 3",
+            ),
+            ("forwarded_others", "kind!($m) << 12", "kind!(u8) << 12"),
+        ],
+    );
+    let text = std::fs::read_to_string(corpus("arms.rs")).unwrap();
+    let read = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        cverif::rust::parse_text("arms.rs", &text.replace(old, new))
+    };
+    let unsupported = |program: &cverif::c::ast::Program, name: &str| {
+        let function = program.funcs.iter().find(|f| &*f.name == name).unwrap();
+        function.unsupported.is_some()
+    };
+    // Whether rustc tries a type at these depends on the edition, or the
+    // type is a list of bounds that is not followed: the function that
+    // makes the invocation is left out, alone.
+    for new in [
+        "kind!('a + Send)",
+        "kind!(?Sized)",
+        "kind!(async)",
+        "kind!(gen)",
+        "kind!(u32 + Send)",
+        "kind!(Option<u32>= x)",
+    ] {
+        let program = read("kind!(Option<u32>)", new).unwrap();
+        assert!(unsupported(&program, "types"), "{new}");
+        assert!(!unsupported(&program, "paths"), "{new}");
+    }
+    // A forwarded path goes on as a type before `+` and `!`.
+    for new in ["kind!($p + Send) << 6", "kind!($p!()) << 6"] {
+        let program = read("kind!($p<u8>) << 6", new).unwrap();
+        assert!(unsupported(&program, "forwarded_paths"), "{new}");
+    }
+    // An expression is still taken only where no later arm could match.
+    let more = "macro_rules! first { ($e:expr) => { 1u32 }; ($e:expr, $f:expr) => { 2u32 }; }\n\
+                #[unsafe(no_mangle)]\npub extern \"C\" fn exprs(x: u32) -> u32 { x ^ first!(x) }";
+    let program = cverif::rust::parse_text("arms.rs", &format!("{text}\n{more}")).unwrap();
+    assert!(unsupported(&program, "exprs") && !unsupported(&program, "types"));
+    // In an item macro the crate stays unread.
+    assert!(read("adder!(by_six: u32, 6);", "adder!(by_six: 'a + Send, 6);").is_err());
+    assert!(read("adder!(by_six: u32, 6);", "adder!(by_six: u32 + Send, 6);").is_err());
+}

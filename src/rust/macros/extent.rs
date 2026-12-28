@@ -224,7 +224,17 @@ fn path(input: &mut Tokens<'_, '_>, depth: usize, macros: bool) -> Result<()> {
 
 /// The extent of a `ty` fragment. A `+` after a type that is no `dyn` or
 /// `impl` makes a list of bounds in some editions and an error in others.
-pub(super) fn type_fragment(input: &mut Tokens<'_, '_>) -> Result<bool> {
+///
+/// False means that rustc does not try a type at this token: the arm does
+/// not match, and without `last` a later arm is tried. That has to be as
+/// certain as an extent. A lifetime and `?` begin a list of bounds, which
+/// is not followed here, and `async`, `await`, `try` and `gen` begin a
+/// type in the editions where they are names and none in the others.
+pub(super) fn type_fragment(input: &mut Tokens<'_, '_>, last: bool) -> Result<bool> {
+    let first = input.peek();
+    if !last && (lifetime(first) || first == "?" || first != "dyn" && BY_EDITION.contains(&first)) {
+        return doubt();
+    }
     if !ty(input, 0, true)? {
         return Ok(false);
     }
@@ -234,10 +244,13 @@ pub(super) fn type_fragment(input: &mut Tokens<'_, '_>) -> Result<bool> {
     Ok(true)
 }
 
-/// The extent of a `path` fragment.
+/// The extent of a `path` fragment: a path as a type has it, without a
+/// qualified start. rustc tries none at `<`, so `<T as Trait>::Out` is no
+/// `path` and leaves the arm unmatched. A keyword there is an error of
+/// the build, in the editions where it is one.
 pub(super) fn path_fragment(input: &mut Tokens<'_, '_>) -> Result<bool> {
     let first = input.peek();
-    if !matches!(first, "<" | "<<" | "::") && !segment(first) {
+    if first != "::" && !segment(first) {
         return Ok(false);
     }
     path(input, 0, false)?;
@@ -398,7 +411,7 @@ mod tests {
         let tokens = lex(text).unwrap();
         let mut input = cursor(&tokens);
         let found = match kind {
-            "ty" => type_fragment(&mut input),
+            "ty" => type_fragment(&mut input, true),
             "path" => path_fragment(&mut input),
             _ => expression(&mut input),
         };
@@ -493,12 +506,75 @@ mod tests {
         }
         for (text, extent) in [
             ("a::b::C<D>::E, z", "a::b::C<D>::E"),
-            ("<T as Trait>::f = 1", "<TasTrait>::f"),
             ("core::ops::Add<Rhs> for X", "core::ops::Add<Rhs>"),
+            ("::core::ops::Add<Rhs>::Output, z", "::core::ops::Add<Rhs>::Output"),
             ("Fn(u8) -> u8, z", "Fn(u8)->u8"),
             ("m!(a), z", "m"),
         ] {
             assert_eq!(taken("path", text).as_deref(), Some(extent), "{text}");
+        }
+        // rustc tries no `path` at a qualified start, nor at a token that
+        // is no name: the arm is left without an error.
+        for text in [
+            "<T as Trait>::f = 1",
+            "<<T>::A>::B, z",
+            "&a, z",
+            "(a), z",
+            "'a, z",
+            "5, z",
+        ] {
+            assert_eq!(taken("path", text).as_deref(), Some(""), "{text}");
+        }
+    }
+
+    /// In an arm that a later arm could replace, "no type begins here"
+    /// sends rustc on to that arm. It is said only where every edition
+    /// agrees: rustc 1.101 selects the second arm of `($t:ty) => ..;
+    /// ($($x:tt)*) => ..` for the first list in the editions 2015 to
+    /// 2024, and the first arm for at least one of them in the second.
+    #[test]
+    fn whether_a_type_begins_is_certain_or_refused() {
+        let begins = |text: &str| {
+            let tokens = lex(text).unwrap();
+            type_fragment(&mut cursor(&tokens), false)
+        };
+        for text in [
+            "5",
+            "-1",
+            "struct",
+            "true",
+            "const { }",
+            "\"s\"",
+            "b'a'",
+            "{}",
+            "|",
+            "=",
+            "#",
+            "where",
+            "as",
+            "mut",
+        ] {
+            assert_eq!(begins(text), Ok(false), "{text}");
+        }
+        for text in [
+            "'a + Send",
+            "?Sized",
+            "? Sized + Send",
+            "async",
+            "await",
+            "try",
+            "gen",
+            "'_",
+        ] {
+            assert!(begins(text).is_err(), "{text}");
+        }
+        // A type and then something else: the type is taken, and the arm
+        // does not match for what is left.
+        for (text, rest) in [("u8 x", 1), ("Vec<u8> x", 1), ("u8 as u16", 2), ("A { }", 2), ("!x", 1)] {
+            let tokens = lex(text).unwrap();
+            let mut input = cursor(&tokens);
+            assert_eq!(type_fragment(&mut input, false), Ok(true), "{text}");
+            assert_eq!(input.t.len(), rest, "{text}");
         }
     }
 

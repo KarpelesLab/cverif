@@ -8,6 +8,9 @@ pub(super) enum FragmentKind {
     Meta,
     Pattern,
     Vis,
+    Type,
+    Path,
+    /// An expression, a literal or a block.
     Other,
 }
 

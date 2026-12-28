@@ -404,10 +404,26 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
         if kind == "lifetime" {
             return Ok(None);
         }
-        if !last && !(kind == "meta" && fragment.kind == FragmentKind::Meta) {
-            return Err("opaque Rust macro fragment".into());
+        if !last {
+            // What rustc does with a fragment that an outer macro captured,
+            // where a later arm could still take the input. A type is one
+            // whole type, and a path one whole path, also as a type that
+            // is a path. An expression, a literal, a block, a pattern and
+            // a meta item begin no type: the arm does not match.
+            match (kind, fragment.kind) {
+                ("meta", FragmentKind::Meta)
+                | ("ty", FragmentKind::Type | FragmentKind::Path)
+                | ("path", FragmentKind::Path | FragmentKind::Type) => {}
+                ("ty", FragmentKind::Other | FragmentKind::Pattern | FragmentKind::Meta) => return Ok(None),
+                _ => return Err("opaque Rust macro fragment".into()),
+            }
         }
         tree(input)?;
+        // A path goes on as a type before `+` and `!`: a list of bounds
+        // in some editions, and the arguments of a macro.
+        if !last && kind == "ty" && fragment.kind == FragmentKind::Path && matches!(input.peek(), "+" | "!") {
+            return Err("ambiguous Rust macro fragment boundary".into());
+        }
         return Ok(Some(before[..before.len() - input.t.len()].to_vec()));
     }
     match kind {
@@ -471,13 +487,18 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
             }
         }
         "expr" | "expr_2021" | "ty" | "path" => {
-            // Only take a syntax fragment when no later arm could be the
-            // one rustc selected. The invocation is assumed valid Rust.
-            if !last {
+            // rustc tries the arms in order, and a fragment it starts
+            // on is an error of the build where it does not parse. So a
+            // type or a path is taken in any arm: its extent is followed
+            // token by token, and what follows it decides whether the arm
+            // matches. An expression is only followed up to the `,`, `;`
+            // or `=>` that has to come after it in the arm that matches:
+            // it is taken only when no later arm could be that one.
+            if !last && !matches!(kind, "ty" | "path") {
                 return Err("ambiguous Rust macro fragment".into());
             }
             let found = match kind {
-                "ty" => extent::type_fragment(input)?,
+                "ty" => extent::type_fragment(input, last)?,
                 "path" => extent::path_fragment(input)?,
                 _ => extent::expression(input)?,
             };
@@ -513,6 +534,8 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
             kind: match kind {
                 "meta" => FragmentKind::Meta,
                 "pat" | "pat_param" => FragmentKind::Pattern,
+                "ty" => FragmentKind::Type,
+                "path" => FragmentKind::Path,
                 _ => FragmentKind::Other,
             },
         });

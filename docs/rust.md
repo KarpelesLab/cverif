@@ -588,8 +588,21 @@ rustc ends it:
 Where cverif cannot tell, the capture fails with "ambiguous Rust macro
 fragment boundary": a type followed by `+` without `dyn` or `impl`, a
 `>` that the source joins with the next token as in `Vec<u8>= x`, and a
-`<` or `|` in an expression after a token it has no rule for. These
-captures are taken only in an arm that no later arm could replace.
+`<` or `|` in an expression after a token it has no rule for.
+
+rustc tries the arms of a macro in order, and a fragment that it starts
+on and cannot parse is an error of the build, not a reason to try the
+next arm. So a `ty` or `path` capture is taken in any arm, as in
+`($t:ty) => ...; ($t:ty, $($l:lifetime)?) => ...`: the type ends where
+rustc ends it, and the arm does not match when the rest of its matcher
+does not fit what follows. A `path` begins with a name or `::`, never
+with the `<` of a qualified path. In an arm that a later arm could
+replace, a type that begins with a lifetime or `?` (a list of bounds), or
+with `async`, `await`, `try` or `gen` (names in some editions only),
+fails with the same message. A fragment that an outer macro captured is
+whole for the inner one: a type matches `ty`, a path matches `path` and
+`ty`, and an expression, a literal or a block begins no type. An `expr`
+capture is still taken only in an arm that no later arm could replace.
 Lint attributes on statements,
 expressions and match arms leave evaluation unchanged. A `meta` capture
 can carry an attribute path, delimited arguments or a literal name-value
