@@ -456,7 +456,15 @@ for the program as a whole and only where they hold for every C unit given: `lon
 type of its own, distinct from `int` (GCC's and clang's rule; with a unit whose compiler
 is not known, `long` is read as `int`, which assumes less), and vectors in calls follow
 one compiler's convention (all units GCC's, or all clang's; otherwise a call that passes
-a vector is `UNSUPPORTED`).
+a vector is `UNSUPPORTED`). One unit without a record is enough: a source file whose code
+the link left out entirely (nothing calls it) has no compile unit in the image, and where
+the image names two compilers (a library built elsewhere adds its own to `.comment`)
+nothing says which built it. Where the debug information of another
+unit records a type name as a `long`, that unit's own compiler tells the two apart: its
+functions are `UNSUPPORTED` with ``the image's debug information says `DWORD` is a `long`,
+and `long` is read as `int` in every unit, because the compiler of pal.c is not identified
+...: name it with --compiler`` (`--compiler gcc-15.2.1`; this is no misreading of the
+source, and where no unit's compiler is identified the functions are verified).
 
 ### Not sure: what only the compiler knows
 
