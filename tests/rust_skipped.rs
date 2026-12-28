@@ -1296,3 +1296,73 @@ fn naming_core_again_leaves_it_the_dependency_of_that_name() {
     assert!(!matches!(check(&standard, library), Ok(Status::Proved)));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// An impl that stands in a block has the reach of one in the module. It
+/// is not read with the block, and what it adds cannot be left out: a
+/// function that holds a `Guard` would be read without its destructor.
+#[test]
+fn an_impl_inside_a_block_stops_the_crate() {
+    let read = |item: &str| {
+        let text = format!(
+            "#![no_std]\npub struct Guard(*mut u32);\n{item}\n\
+             #[no_mangle]\npub unsafe extern \"C\" fn f(p: *mut u32, x: u32) -> u32 {{\n    \
+             let _guard = Guard(p);\n    x.wrapping_add(1)\n}}\n"
+        );
+        cverif::rust::parse_text("nested.rs", &text)
+    };
+    let destructor = "impl Drop for Guard { fn drop(&mut self) { unsafe { *self.0 = 7 } } }";
+    let method = "impl Guard { pub fn get(&self) -> u32 { 2 } }";
+    for item in [
+        format!("const _: () = {{ {destructor} }};"),
+        format!("pub static WORD: u32 = {{ {destructor} 3 }};"),
+        format!("pub fn other() {{ {destructor} }}"),
+        format!("pub fn other() {{ let _x = 1; {method} }}"),
+        format!("pub fn other() {{ if true {{ }} {method} }}"),
+        format!("pub fn other() {{ #[allow(dead_code)] {method} }}"),
+        "pub fn other() { unsafe impl Send for Guard {} }".to_owned(),
+        format!("pub fn other() {{ mod inner {{ use super::Guard; {destructor} }} }}"),
+        format!("pub mod m {{ use crate::Guard; pub fn other() {{ {destructor} }} }}"),
+        format!("pub struct Sized([u8; {{ {method} 3 }}]);"),
+        format!("impl Guard {{ pub fn one(&self) -> u32 {{ {destructor} 1 }} }}"),
+        format!("pub trait One {{ fn one(&self) -> u32 {{ {destructor} 1 }} }}"),
+        // A macro used for a statement leaves its items in the block.
+        format!("macro_rules! add {{ () => {{ {destructor} }}; }}\npub fn other() {{ add!(); }}"),
+        format!("macro_rules! add {{ () => {{ {method} {destructor} }}; }}\npub fn other() {{ add! {{}} }}"),
+        // A type of the block beside it does not make the impl its own.
+        format!("pub fn other() {{ struct Local(u32); {destructor} }}"),
+        "pub fn other() { type Local = Guard; impl Local { pub fn get(&self) -> u32 { 2 } } }".to_owned(),
+        "pub fn other() { struct Local(u32); impl From<Local> for Guard { fn from(_: Local) -> Guard { loop {} } } }"
+            .to_owned(),
+        "pub trait Mark {}\npub fn other() { struct Local(u32); impl<T> Mark for T {} }".to_owned(),
+        "pub fn other() { struct Local(u32); impl Drop for self::Guard { fn drop(&mut self) {} } }".to_owned(),
+        "pub fn other() { struct Local(u32); impl Local { fn get() {} } { impl Guard { fn get() {} } } }".to_owned(),
+    ] {
+        let result = read(&item);
+        assert!(
+            result.as_ref().is_err_and(|e| e.contains("impl inside a block")),
+            "{item}: {:?}",
+            result.err()
+        );
+    }
+    // In a module the impl is read, and `impl Trait` is a type wherever
+    // it stands. An impl for a type that its own block declares reaches
+    // nothing outside the block, also when the name is one of the crate.
+    for item in [
+        format!("pub mod m {{ use crate::Guard; {method} }}"),
+        "pub fn other() { struct Local(u32); impl Drop for Local { fn drop(&mut self) {} } }".to_owned(),
+        "pub fn other() { impl Local { fn get(&self) -> u32 { self.0 } } struct Local(u32); }".to_owned(),
+        "pub fn other() { struct Guard(u32); impl Drop for Guard { fn drop(&mut self) {} } }".to_owned(),
+        "pub fn other() { enum Kind<T> { A(T) } impl<T: Copy> Clone for Kind<T> where T: Copy { fn clone(&self) -> Self { loop {} } } }"
+            .to_owned(),
+        "macro_rules! add { () => { struct Local(u32); impl Local { fn get(&self) -> u32 { self.0 } } }; }\npub fn other() { add!(); }"
+            .to_owned(),
+        "pub fn other(x: impl Copy) -> impl Copy { x }".to_owned(),
+        "pub fn other(x: (impl Copy, u8)) -> (impl Copy, u8) { x }".to_owned(),
+        "pub fn other() { fn inner(x: (impl Copy, [u8; { 3 }])) -> (impl Copy) { x.0 } }".to_owned(),
+        "pub fn other() -> (impl Fn(u32) -> u32) { |x| x }".to_owned(),
+        "pub trait Wide<const N: usize> {}\npub fn other(x: (impl Wide<{ 1 + 2 }>, u8)) -> u8 { x.1 }".to_owned(),
+    ] {
+        let result = read(&item);
+        assert!(result.is_ok(), "{item}: {:?}", result.err());
+    }
+}

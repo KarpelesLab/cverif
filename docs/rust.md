@@ -880,6 +880,14 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Only complete paths in Rust v0 or legacy mangling match. A nested item
   with the same final name does not count. Ambiguous paths are left unbound.
   Use `--crate-name` for a custom build name.
+- An `impl` written inside a block, such as the body of a function or
+  `const _: () = { impl Drop for Guard { ... } };`, has the reach of an
+  impl of the module: it can give a type of the crate a destructor, or a
+  method that comes before a trait's. It is not read, and it prevents
+  reading the crate ("unsupported Rust impl inside a block"), also when a
+  macro used as a statement produces it. A macro inside a function that
+  cannot be expanded leaves only that function unsupported: an impl it
+  would produce is not seen.
 - Block-local `use` declarations can name known `core` and `std` items
   or functions and constants reached through `crate`, `self` and `super`.
   Groups and aliases such as `use core::task::{Poll, ready as require};`

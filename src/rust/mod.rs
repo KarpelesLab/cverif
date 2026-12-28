@@ -1054,6 +1054,145 @@ struct Crate<'a> {
     external: HashMap<&'a str, Cursor<'a>>,
 }
 
+/// Whether an impl follows the `impl` that stands first in a group of
+/// parentheses, as a macro used for a statement leaves it, and not the
+/// type `impl Trait`: its body is a group of braces that no `,` or `>`
+/// follows. Braces before those hold a const argument of the header.
+fn impl_item(rest: &[Token<'_>]) -> bool {
+    let mut depth = 0usize;
+    let mut body = None;
+    for (i, token) in rest.iter().enumerate() {
+        match token.text {
+            "{" if depth == 0 && body.is_none() => {
+                body = Some(i);
+                depth = 1;
+            }
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                let Some(inner) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = inner;
+                if depth == 0 && body.take().is_some() {
+                    let after = rest.get(i + 1).map_or("", |t| t.text);
+                    if !matches!(after, "," | ">" | ">>" | ">=" | ">>=") {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The index after the `>` that closes the list of generics at `start`.
+fn after_generics(tokens: &[Token<'_>], start: usize) -> Option<usize> {
+    let (mut angles, mut groups) = (0usize, 0usize);
+    for (i, token) in tokens.iter().enumerate().skip(start) {
+        match token.text {
+            "(" | "[" | "{" => groups += 1,
+            ")" | "]" | "}" => groups = groups.checked_sub(1)?,
+            _ if groups > 0 => {}
+            "<" => angles += 1,
+            "<<" => angles += 2,
+            ">" => angles = angles.checked_sub(1)?,
+            ">>" => angles = angles.checked_sub(2)?,
+            _ => {}
+        }
+        if angles == 0 && groups == 0 {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+/// Whether the impl at `at` is for a struct, an enum or a union that the
+/// group opened at `open` declares itself. Such a type has no name
+/// outside the block, and every item of a block is in scope in all of
+/// it: the impl is for that type and reaches nothing else in the crate.
+fn owner_in_block(item: &[Token<'_>], open: usize, at: usize) -> bool {
+    let name = |token: &Token<'_>| -> String { token.text.strip_prefix("r#").unwrap_or(token.text).to_owned() };
+    let mut declared = std::collections::HashSet::new();
+    let mut depth = 0usize;
+    for (i, token) in item.iter().enumerate().skip(open + 1) {
+        match token.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => match depth.checked_sub(1) {
+                Some(inner) => depth = inner,
+                None => break,
+            },
+            "struct" | "enum" | "union" if depth == 0 => {
+                if let Some(next) = item.get(i + 1) {
+                    declared.insert(name(next));
+                }
+            }
+            _ => {}
+        }
+    }
+    // The type the impl is for: after the `for` of a trait impl, which no
+    // `<` follows, or after the generics of an inherent one.
+    let mut owner = at + 1;
+    if item.get(owner).is_some_and(|t| t.text == "<") {
+        let Some(after) = after_generics(item, owner) else {
+            return false;
+        };
+        owner = after;
+    }
+    let mut depth = 0usize;
+    for (i, token) in item.iter().enumerate().skip(at + 1) {
+        match token.text {
+            "{" if depth == 0 => break,
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => match depth.checked_sub(1) {
+                Some(inner) => depth = inner,
+                None => return false,
+            },
+            "for" if depth == 0 && item.get(i + 1).is_some_and(|t| t.text != "<") => {
+                owner = i + 1;
+                break;
+            }
+            _ => {}
+        }
+    }
+    item.get(owner).is_some_and(|t| declared.contains(&name(t)))
+        && item
+            .get(owner + 1)
+            .is_some_and(|t| matches!(t.text, "{" | "<" | "where"))
+}
+
+/// The line of an impl that stands in a block: the body of a function,
+/// the initializer of a constant, the length of an array. rustc gives it
+/// the reach of an impl of the module, so it can add a destructor to a
+/// type of the crate or a method that comes before a trait's. It is read
+/// with the block or not at all, and nothing can stand for it. An impl
+/// for a type that the same block declares is left to the block.
+fn impl_in_block(item: &[Token<'_>]) -> Option<u32> {
+    let mut open = Vec::new();
+    for (i, token) in item.iter().enumerate() {
+        match token.text {
+            "(" | "[" | "{" => open.push(i),
+            ")" | "]" | "}" => {
+                open.pop();
+            }
+            "impl" => {
+                let Some(&group) = open.last() else { continue };
+                let before = item[..i].iter().rev().find(|t| !matches!(t.text, "unsafe" | "default"));
+                let found = match before.map_or("", |t| t.text) {
+                    "{" | "}" | ";" | "]" => true,
+                    "(" => impl_item(&item[i + 1..]),
+                    _ => false,
+                };
+                if found && !owner_in_block(item, group, i) {
+                    return Some(token.line);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: usize) -> Result<()> {
     if depth > 48 {
         return Err("Rust module nesting limit".into());
@@ -1073,7 +1212,14 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
             krate.names.import(module, &visible, &mut src)?;
             continue;
         }
+        let whole = src.t;
         let (mut head, body) = src.item()?;
+        // The items of a module are read one by one, each with this check.
+        if head.peek() != "mod"
+            && let Some(line) = impl_in_block(&whole[..whole.len() - src.t.len()])
+        {
+            return Err(format!("unsupported Rust impl inside a block on line {line}"));
+        }
         if head.peek() == "extern"
             && head.t.get(1).is_some_and(|t| t.text == "crate")
             && (export.unsupported.is_some() || export.symbol.is_some())
