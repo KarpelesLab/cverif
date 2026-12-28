@@ -392,12 +392,24 @@ impl<'s> Expander<'_, 's> {
                 if open != "{" {
                     src.expect(";")?;
                 }
-                if !attrs.is_empty() {
+                // An attribute on an invocation is an attribute of the
+                // invocation: rustc does not hand it on to the items that
+                // come out. A lint level, documentation, `deprecated` and
+                // the formatter's `skip` are read as nothing there. Any
+                // other could be a macro that rewrites the invocation.
+                let inert = !unknown && !exported && !local_inner && !visibility;
+                if !attrs.is_empty() && !inert {
                     return Err(format!("unsupported attributes on item macro '{name}!'"));
                 }
+                self.calls.formatting |= formatting;
                 let home = first.and_then(|t| self.home_of(t, &name));
                 let Some(generated) = self.invoke(home, &name, args, line)? else {
                     if name == "include" && home.is_none() {
+                        // Where the file is looked for is only known of an
+                        // invocation that is written bare.
+                        if !attrs.is_empty() {
+                            return Err("unsupported attributes on item macro 'include!'".into());
+                        }
                         // No macro of the crate has this name here: it is
                         // the standard one, which reads a file as items.
                         let (items, dir) = self.include(args, line)?;

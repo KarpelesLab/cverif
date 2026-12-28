@@ -465,6 +465,14 @@ A macro definition can carry documentation, lint attributes,
 prevents reading the crate, since it could change what the definition
 means.
 
+An attribute on an item macro invocation, as in `#[rustfmt::skip]` before
+`impl_all! { u8, u16 }`, is an attribute of the invocation. rustc does not
+hand it on to the items the macro makes. Documentation, lint attributes,
+`#[deprecated]` and `#[rustfmt::skip]` there are read as nothing. Any
+other attribute on an invocation prevents reading the crate: it could be
+a macro that rewrites the invocation, or a condition that is not known.
+An `include!` with attributes is not read either.
+
 With `#[macro_export(local_inner_macros)]`, a name that the macro writes
 itself names a macro at the root of the macro's own crate, as
 `$crate::inner!(x)` does for `inner!(x)`. The name keeps that root

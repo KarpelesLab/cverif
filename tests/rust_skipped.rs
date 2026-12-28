@@ -966,3 +966,47 @@ fn a_fragment_ends_where_rustc_ends_it() {
     let function = |name: &str| program.funcs.iter().find(|f| &*f.name == name).unwrap();
     assert!(function("below").unsupported.is_some() && function("cast").unsupported.is_none());
 }
+
+#[test]
+fn attributes_of_an_item_macro_invocation_stay_with_the_invocation() {
+    proved_and_each_changed(
+        "macro-attrs",
+        "macro_attrs.rs",
+        &["by_three", "by_five", "by_seven", "turned"],
+        &[
+            // What the invocation says is what is compared.
+            ("by_three", "by_three: 3", "by_three: 4"),
+            ("by_seven", "by_seven: 7", "by_seven: 8"),
+            ("turned", "turned, 9", "turned, 8"),
+            ("by_five", "x.wrapping_add($n)", "x.wrapping_sub($n)"),
+        ],
+    );
+    let text = std::fs::read_to_string(corpus("macro_attrs.rs")).unwrap();
+    let read = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        cverif::rust::parse_text("macro_attrs.rs", &text.replace(old, new))
+    };
+    let skip = "#[rustfmt::skip]\nsteps!";
+    let allow = "#[allow(dead_code)]";
+    // rustc reads these as nothing on an invocation, whatever they say.
+    for new in ["#[deprecated]", "#[warn(missing_docs)]", "#[expect(unused)]"] {
+        assert!(read(allow, new).is_ok(), "{new}");
+    }
+    for (old, new) in [
+        // An attribute that is not known to be inert could be a macro that
+        // rewrites the invocation, or a condition that removes it.
+        (skip, "#[custom]\nsteps!"),
+        (skip, "#[tools::rewrite]\nsteps!"),
+        (skip, "#[rustfmt::other]\nsteps!"),
+        (skip, "#[clippy::skip]\nsteps!"),
+        (skip, "#[cfg(feature = \"more\")]\nsteps!"),
+        (skip, "#[cfg_attr(feature = \"more\", custom)]\nsteps!"),
+        (skip, "#[derive(Clone)]\nsteps!"),
+        (skip, "#[macro_use]\nsteps!"),
+        (skip, "#[macro_export]\nsteps!"),
+        // A module named like the tool comes before the tool.
+        ("pub struct Counter {", "mod rustfmt {}\npub struct Counter {"),
+    ] {
+        assert!(read(old, new).is_err(), "{new}");
+    }
+}
