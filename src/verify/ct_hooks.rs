@@ -1,6 +1,7 @@
 //! Where the equivalence driver hands over to the constant-time checker (`crate::ct`): calls,
 //! the setting up of the checker of a function, and the verdict.
 
+use super::progress::{Check, Progress};
 use super::*;
 use crate::ct::{Arg, Checker, Outcome, Show, Violation};
 
@@ -2675,8 +2676,20 @@ pub(super) fn ct_auto(
     fids: &mut Vec<u32>,
     ats: &mut Vec<Option<u32>>,
     mut made: Option<&mut Made>,
+    progress: &Progress,
 ) -> bool {
-    let cut = ct_pass(prog, image, env, opts, outs, fids, ats, None, made.as_deref_mut());
+    let cut = ct_pass(
+        prog,
+        image,
+        env,
+        opts,
+        outs,
+        fids,
+        ats,
+        None,
+        made.as_deref_mut(),
+        progress,
+    );
     let mut late = BTreeMap::new();
     let mut callers = Vec::new();
     for (i, o) in outs.iter().enumerate() {
@@ -2709,6 +2722,7 @@ pub(super) fn ct_auto(
             &mut Vec::new(),
             Some(&late),
             made,
+            progress,
         );
     let mut diagnostics: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -2863,6 +2877,7 @@ fn ct_pass(
     ats: &mut Vec<Option<u32>>,
     late: Option<&BTreeMap<String, crate::ct::Need>>,
     mut kept: Option<&mut Made>,
+    progress: &Progress,
 ) -> bool {
     let Some(spec) = opts.ct_spec.clone() else { return false };
     fn base(n: &str) -> &str {
@@ -3418,6 +3433,20 @@ fn ct_pass(
             // (For tests: the deadline falls on this check after a number of paths.)
             let falls = falls_on.filter(|on| on.0 == &*prog.funcs[fid as usize].name);
             let falling = falls.map(|on| crate::timing::fall_after_paths(on.1));
+            // (The check's start and end in the progress log, as they happen, with the
+            // worker that makes it: which check a round waits for is in no other place.)
+            let said = Check { round: rounds };
+            let worker = progress.worker();
+            if progress.on() {
+                let name = &prog.funcs[fid as usize].name;
+                match at {
+                    Some(a) => progress.check_start(&super::copy_name(name, a), a, said, worker.as_deref()),
+                    None => {
+                        let addr = env.func_addr[fid as usize].unwrap_or(0);
+                        progress.check_start(name, addr, said, worker.as_deref())
+                    }
+                }
+            }
             let (o, clock) = crate::timing::clocked(|| {
                 if at.is_none() && env.clones.contains_key(&fid) {
                     verify_clone(prog, image, env, fid, &o)
@@ -3425,6 +3454,7 @@ fn ct_pass(
                     verify_function(prog, image, env, fid, &o)
                 }
             });
+            progress.check_done(&o.report, said, worker.as_deref());
             if falling.is_some_and(|falling| falling.fell()) {
                 fell.store(true, Relaxed);
             }

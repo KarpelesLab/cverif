@@ -19,6 +19,14 @@
 //! Every result of the functions and of their copies has its two lines before the `end` of
 //! its round, also one that no worker verified as a function: see [`Progress::settled`]
 //! (#237).
+//!
+//! The checks of constant time that are made once the functions are verified (the rounds of
+//! `ct_hooks::ct_pass`: a function checked for the secrets its callers give it) have two
+//! lines each as well, as they start and end, which say so (`"phase":"ct"`, with the round
+//! the check is of): a round ends with its slowest check, and nothing else told which one
+//! that was (#267).  They are lines of their own, beside those of the results: a check is
+//! not a result (the same function may be checked in several rounds, and a check may be
+//! made that no round uses), so they count for nothing in what [`Progress::settled`] writes.
 
 use super::FuncReport;
 use std::collections::HashSet;
@@ -96,12 +104,23 @@ impl Progress {
     /// The verification of `name` at `addr` starts, on `worker` (see [`Progress::worker`]);
     /// on none where the line is not written by the thread that goes on to verify it.
     pub(super) fn start(&self, name: &str, addr: u32, worker: Option<&str>) {
+        self.start_of(name, addr, None, worker);
+    }
+
+    /// A check of constant time starts on `worker`: `name` at `addr`, for the secrets it is
+    /// given, as `check` says (see [`Check`]).
+    pub(super) fn check_start(&self, name: &str, addr: u32, check: Check, worker: Option<&str>) {
+        self.start_of(name, addr, Some(check), worker);
+    }
+
+    fn start_of(&self, name: &str, addr: u32, check: Option<Check>, worker: Option<&str>) {
         if self.on() {
             // (What the `done` line says the function held is of this thread from here.)
             crate::mem::most_from_here();
             let text = format!(
-                "{{\"event\":\"start\",\"name\":{},\"address\":{addr}{}{}}}\n",
+                "{{\"event\":\"start\",\"name\":{},\"address\":{addr}{}{}{}}}\n",
                 crate::explain::json_str(name),
+                phase(check),
                 memory(),
                 by(worker)
             );
@@ -112,9 +131,19 @@ impl Progress {
     /// The verification of a function ended with `r`, on `worker`: the one its `start` line
     /// names.
     pub(super) fn done(&self, r: &FuncReport, worker: Option<&str>) {
+        self.done_of(r, None, worker);
+    }
+
+    /// The check of constant time whose `start` line says `check` ended with `r`, on
+    /// `worker`.  It is no `done` line of the function or copy: see the module's description.
+    pub(super) fn check_done(&self, r: &FuncReport, check: Check, worker: Option<&str>) {
+        self.done_of(r, Some(check), worker);
+    }
+
+    fn done_of(&self, r: &FuncReport, check: Option<Check>, worker: Option<&str>) {
         if self.on() {
             let text = format!(
-                "{{\"event\":\"done\",\"name\":{},\"address\":{},\"status\":{},\"detail\":{},\"work\":{},\"ms\":{},\"cached\":{}{}{}{}}}\n",
+                "{{\"event\":\"done\",\"name\":{},\"address\":{},\"status\":{},\"detail\":{},\"work\":{},\"ms\":{},\"cached\":{}{}{}{}{}}}\n",
                 crate::explain::json_str(&r.name),
                 r.addr,
                 crate::explain::json_str(&r.status.label().to_lowercase()),
@@ -122,11 +151,12 @@ impl Progress {
                 r.work,
                 r.millis,
                 r.cached,
+                phase(check),
                 held(worker),
                 memory(),
                 by(worker)
             );
-            self.line(text, Some((&r.name, r.addr)));
+            self.line(text, check.is_none().then_some((&r.name, r.addr)));
         }
     }
 
@@ -151,6 +181,19 @@ impl Progress {
     pub(super) fn end(&self) {
         self.line("{\"event\":\"end\"}\n".to_string(), None);
     }
+}
+
+/// What the two lines of a check of constant time say of it (see `ct_hooks::ct_pass`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Check {
+    /// The round of checks it is of, as the phase timings number them (`CVERIF_TIMING`).
+    pub(super) round: usize,
+}
+
+/// On the lines of a check of constant time, after the fields the lines of a function have:
+/// that it is one, and its round.  Nothing on the lines of a function.
+fn phase(check: Option<Check>) -> String {
+    check.map_or_else(String::new, |c| format!(",\"phase\":\"ct\",\"round\":{}", c.round))
 }
 
 /// On the `done` line of a function that `worker` verified: the most memory its verification

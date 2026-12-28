@@ -21794,7 +21794,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let callee_checks = opts.ct_spec.is_some() && !opts.ct.no_callees;
     if later.is_empty() {
         if callee_checks {
-            ct_hooks::ct_auto(prog, image, &env, &ct_opts, &mut outs, &mut fids, &mut ats, None);
+            ct_hooks::ct_auto(prog, image, &env, &ct_opts, &mut outs, &mut fids, &mut ats, None, &progress);
         }
     } else {
         // The later queue: every function still waiting, cheapest first, then their copies.
@@ -21869,8 +21869,8 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             let not_verified = (outs.iter().zip(&fids)).any(|(o, &f)| waiting(o) && marked(f));
             let checks = Some(&mut made);
             let verified = outs.len();
-            let short =
-                callee_checks && ct_hooks::ct_auto(prog, image, &env, &stage, &mut outs, &mut fids, &mut ats, checks);
+            let short = callee_checks
+                && ct_hooks::ct_auto(prog, image, &env, &stage, &mut outs, &mut fids, &mut ats, checks, &progress);
             let resume = own.filter(|_| short || not_verified);
             crate::timing::mark("constant-time functions and callees");
             *queue_end.lock().unwrap() = opts.deadline;
@@ -22013,7 +22013,8 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 (outs, fids, ats) = first;
             } else {
                 made.again = true;
-                ct_hooks::ct_auto(prog, image, &env, opts, &mut outs, &mut fids, &mut ats, Some(&mut made));
+                let checks = Some(&mut made);
+                ct_hooks::ct_auto(prog, image, &env, opts, &mut outs, &mut fids, &mut ats, checks, &progress);
             }
             crate::timing::mark("constant-time callees, after the other functions");
         }

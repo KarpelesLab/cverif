@@ -366,10 +366,19 @@ fn a_function_that_waits_until_the_run_deadline_was_not_started() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Whether a line of a progress log is one of a result, and not one of the two that each
+/// check of constant time has beside those (`"phase":"ct"`, issue #267: a check is made for
+/// a round of them, and is no result of the report).
+fn of_a_result(line: &&str) -> bool {
+    !line.contains(",\"phase\":\"ct\",")
+}
+
 /// The `done` lines of function `name` in a progress log.
 fn done<'a>(log: &'a str, name: &str) -> Vec<&'a str> {
     let key = format!("{{\"event\":\"done\",\"name\":\"{name}\",");
-    log.lines().filter(|l| l.starts_with(&key)).collect()
+    (log.lines().filter(of_a_result))
+        .filter(|l| l.starts_with(&key))
+        .collect()
 }
 
 /// Under `--timeout` a function has a share of the time the run has left, which may be a
@@ -735,7 +744,7 @@ fn a_check_given_up_for_memory_every_time_says_out_of_memory() {
 /// The names of the functions a progress log says were started, in that order.
 fn started(log: &str) -> Vec<&str> {
     let key = "{\"event\":\"start\",\"name\":\"";
-    (log.lines())
+    (log.lines().filter(of_a_result))
         .filter_map(|l| l.strip_prefix(key))
         .map(|l| l.split('"').next().unwrap())
         .collect()
@@ -1977,7 +1986,7 @@ fn pairs(log: &str, r: &Run) -> Vec<(String, usize, bool)> {
     let mut ended: HashMap<String, (usize, bool)> = HashMap::new();
     let mut lines = log.lines();
     assert_eq!(lines.next_back(), Some("{\"event\":\"end\"}"), "{log}");
-    for line in lines {
+    for line in lines.filter(of_a_result) {
         if let Some(fields) = line.strip_prefix("{\"event\":\"start\",") {
             let result = subject(fields);
             assert!(results.contains(&result), "a line for no result: {line}\n{}", r.out);
@@ -2058,7 +2067,9 @@ fn every_result_of_the_report_has_its_lines_in_the_progress_log() {
     let (pairs, text, whole) = logged(&["--timeout", "3600"], &[]);
     assert_eq!(pairs.len(), ROUNDS.len() + copied.len());
     assert_eq!(
-        text.lines().filter(|l| l.contains("\"event\":\"done\"")).count(),
+        (text.lines().filter(of_a_result))
+            .filter(|l| l.contains("\"event\":\"done\""))
+            .count(),
         pairs.len()
     );
     for (name, n, worker) in &pairs {

@@ -94,11 +94,14 @@ fn string(text: &str) -> Option<(String, &str)> {
 }
 
 /// The rounds of a log (a relocatable object is verified in two placements): the lines of
-/// each, without the `end` that closes it.
+/// each, without the `end` that closes it.  The lines of the results, that is: the two that
+/// each check of constant time has beside those (`"phase":"ct"`, issue #267) are those of
+/// no result, and `ct_rounds.rs` says what they are.
 fn rounds(log: &Path) -> Vec<Vec<Line>> {
     let text = std::fs::read_to_string(log).unwrap_or_else(|e| panic!("{}: {e}", log.display()));
     let mut all = vec![Vec::new()];
-    for line in text.lines().map(Line::parse) {
+    let of_a_result = |line: &Line| line.get("phase").is_none();
+    for line in text.lines().map(Line::parse).filter(of_a_result) {
         if line.event() == "end" {
             assert_eq!(line.text, r#"{"event":"end"}"#);
             all.push(Vec::new());
