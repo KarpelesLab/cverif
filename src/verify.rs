@@ -22843,6 +22843,7 @@ impl Code {
             })
         };
         let mut seen: BTreeSet<u32> = BTreeSet::new();
+        let mut conditional: BTreeSet<u32> = BTreeSet::new();
         let mut work = vec![sym.addr];
         while let Some(a) = work.pop() {
             if !c.contains(a) {
@@ -22865,6 +22866,9 @@ impl Code {
                 continue;
             };
             let next = a.wrapping_add(insn.len as u32);
+            if skipped_on(image, a, &insn, &mut conditional) {
+                work.push(next);
+            }
             match insn.op {
                 Op::B { cond: Cond::Al, target } => work.push(target),
                 Op::B { target, .. } | Op::Cbz { target, .. } => work.extend([target, next]),
@@ -22892,6 +22896,30 @@ impl Code {
     }
 }
 
+/// For the walks that follow machine code instruction by instruction without its flags
+/// (`Code::of_following`, `binary_callees`, `entered_past`): is the instruction `insn` at
+/// `a` one of an IT block, which the block's condition may skip?  Then the instruction
+/// after it is reached whatever it does: `bxne lr` returns or does nothing, and the code
+/// after a function's early return (clang's `cmp r2, #33; itt ne; movne r0, #0; bxne lr`)
+/// is the rest of the function, with every call it makes.  `conditional` holds the
+/// instructions of the blocks whose `IT` the walk has met, which is where a walk reaches
+/// them from: an `IT` adds the one to four instructions it governs (by the lowest set bit
+/// of its mask).
+fn skipped_on(image: &Image, a: u32, insn: &crate::thumb::decode::Insn, conditional: &mut BTreeSet<u32>) -> bool {
+    use crate::thumb::decode::{Op, decode};
+    if let Op::It { mask, .. } = insn.op {
+        let mut at = a.wrapping_add(insn.len as u32);
+        for _ in 0..4u32.saturating_sub((mask & 0xf).trailing_zeros()) {
+            conditional.insert(at);
+            let Some(i) = (image.read(at, 4).or_else(|| image.read(at, 2))).and_then(|b| decode(b, at, true)) else {
+                break;
+            };
+            at = at.wrapping_add(i.len as u32);
+        }
+    }
+    conditional.contains(&a)
+}
+
 /// The addresses the machine code in `range` calls directly (`BL`), found by following its
 /// branches from the start of the range.  None where it may transfer control elsewhere in a
 /// way that names no address: a call or a jump through a register, a load into the program
@@ -22906,6 +22934,7 @@ fn binary_callees(image: &Image, veneers: &HashMap<u32, u32>, range: Code) -> Op
     use crate::thumb::decode::{Cond, Op, decode};
     let inside = |a: u32| range.contains(a);
     let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut conditional: BTreeSet<u32> = BTreeSet::new();
     let mut out = BTreeSet::new();
     let mut work = vec![range.start()];
     while let Some(a) = work.pop() {
@@ -22923,6 +22952,9 @@ fn binary_callees(image: &Image, veneers: &HashMap<u32, u32>, range: Code) -> Op
             .or_else(|| image.read(a, 2))
             .and_then(|b| decode(b, a, false))?;
         let next = a.wrapping_add(insn.len as u32);
+        if skipped_on(image, a, &insn, &mut conditional) {
+            work.push(next);
+        }
         match insn.op {
             Op::B { cond: Cond::Al, target } => work.push(target),
             Op::B { target, .. } | Op::Cbz { target, .. } => work.extend([target, next]),
@@ -22987,6 +23019,7 @@ fn entered_past(prog: &Program, image: &Image, env: &CEnv, fid: u32, entry: u32,
         None if !call => work.push(t),
         None => {}
     };
+    let mut conditional: BTreeSet<u32> = BTreeSet::new();
     while let Some(a) = work.pop() {
         if image.is_data_in_code(a) || seen.len() > 20_000 || !seen.insert(a) {
             continue;
@@ -22995,6 +23028,9 @@ fn entered_past(prog: &Program, image: &Image, env: &CEnv, fid: u32, entry: u32,
             continue;
         };
         let next = a.wrapping_add(insn.len as u32);
+        if skipped_on(image, a, &insn, &mut conditional) {
+            work.push(next);
+        }
         match insn.op {
             Op::B { cond: Cond::Al, target } => visit(target, &mut work, false),
             Op::B { target, .. } | Op::Cbz { target, .. } => work.extend([target, next]),

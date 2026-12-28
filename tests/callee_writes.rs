@@ -457,6 +457,129 @@ fn the_local_stored_in_is_read_again() {
     }
 }
 
+/// The issue's function with one callee, as clang compiles it: see `EARLY_PARSE`.
+const EARLY: &str = r#"
+typedef struct { unsigned n[10]; } fe;
+int set_xo(fe *elem, const fe *x, int odd);
+
+__attribute__((noinline)) static int set_b32(fe *r, const unsigned char *a)
+{
+    unsigned i;
+    for (i = 0; i < 10; i++) {
+        r->n[i] = (unsigned)a[3 * i] | ((unsigned)a[3 * i + 1] << 8) | ((unsigned)a[3 * i + 2] << 16);
+    }
+    return !((r->n[9] == 0x3FFFFFu) & (r->n[0] >= 0x3FFFC2Fu));
+}
+
+int parse(fe *elem, const unsigned char *pub, unsigned size)
+{
+    if (size == 33 && (pub[0] == 2 || pub[0] == 3)) {
+        fe x;
+        return set_b32(&x, pub + 1) && set_xo(elem, &x, pub[0] == 3);
+    }
+    return 0;
+}
+"#;
+
+/// `parse` of `EARLY` as clang 22 emits it at `-Os` for a Cortex-M4, `set_b32` and
+/// `set_xo` after it.  It returns early in an IT block, before it sets up its frame, and
+/// keeps `pub[0]` in r5 across the call of `set_b32`:
+///
+/// ```text
+/// cmp  r2, #33
+/// itt  ne
+/// movne r0, #0
+/// bxne lr                  return 0, or go on
+/// push {r4, r5, r7, lr}
+/// sub  sp, #40
+/// ldrb r5, [r1, #0]        pub[0]
+/// mov  r4, r0
+/// and.w r0, r5, #254
+/// cmp  r0, #2
+/// bne  1f
+/// adds r1, #1
+/// mov  r0, sp
+/// bl   set_b32
+/// cbz  r0, 1f
+/// subs r0, r5, #3          pub[0] == 3, of the byte read before the call
+/// clz  r0, r0
+/// lsrs r2, r0, #5
+/// mov  r1, sp
+/// mov  r0, r4
+/// bl   set_xo
+/// cmp  r0, #0
+/// it   ne
+/// movne r0, #1
+/// b    2f
+/// 1: movs r0, #0
+/// 2: add sp, #40
+/// pop  {r4, r5, r7, pc}
+/// ```
+const EARLY_PARSE: &[u16] = &[
+    0x2a21, 0xbf1c, 0x2000, 0x4770, 0xb5b0, 0xb08a, 0x780d, 0x4604, 0xf005, 0x00fe, 0x2802, 0xd110, 0x3101, 0x4668,
+    0xf000, 0xf810, 0xb158, 0x1ee8, 0xfab0, 0xf080, 0x0942, 0x4669, 0x4620, 0xf000, 0xf82c, 0x2800, 0xbf18, 0x2001,
+    0xe000, 0x2000, 0xb00a, 0xbdb0,
+];
+
+/// `set_b32` of `EARLY` likewise.
+const EARLY_SET_B32: &[u16] = &[
+    0xb580, 0x2200, 0xeb02, 0x0342, 0xeb01, 0x0c03, 0xf831, 0xe003, 0xf89c, 0x3002, 0xea4e, 0x4303, 0xf840, 0x3022,
+    0x3201, 0x2a0a, 0xd1f0, 0x6801, 0x6a40, 0xf64f, 0x72ff, 0xf2c0, 0x023f, 0x1a80, 0xf64f, 0x422f, 0xf2c0, 0x32ff,
+    0xbf18, 0x2001, 0x4291, 0xf04f, 0x0100, 0xbf38, 0x2101, 0x4308, 0xbd80,
+];
+
+/// A call the binary makes after a return in an IT block is a call it makes.
+///
+/// Which callees the source follows from the start is chosen by what the binary's code
+/// calls (a callee it never calls is one it has inline).  The walk that finds the calls
+/// took `bxne lr` for the end of the code, as if the instruction were not one of an IT
+/// block, saw no call at all in clang's `parse`, and had the source follow `set_b32`
+/// inline though the binary calls it.  The call is now seen: it is compared as a call,
+/// `parse` rests on `set_b32` being its source, and the byte read before the call is kept
+/// across it by what the callee's source stores (as on GCC's code).  A `parse` that passes
+/// another value than `pub[0] == 3` is still not the source's.
+#[test]
+fn a_call_after_a_return_in_an_it_block_is_compared_as_a_call() {
+    let image = |parse: &[u16]| {
+        let mut image = raw(&[
+            ("parse", false, parse),
+            ("set_b32", true, EARLY_SET_B32),
+            ("set_xo", false, BX_LR),
+        ]);
+        // (As clang's object declares, `Tag_CPU_unaligned_access`: its `set_b32` loads
+        // two of the three bytes as a halfword, wherever they are.)
+        image.profile.unaligned = true;
+        image
+    };
+    let r = verify_text(&image(EARLY_PARSE), EARLY, None);
+    for f in &r.funcs {
+        assert_eq!(f.status, Status::Proved, "{}\n{}", f.name, describe(&r));
+    }
+    let parse = func(&r, "parse");
+    assert!(parse.modulo.iter().any(|m| m.0 == "set_b32"), "{}", describe(&r));
+    assert!(parse.unconditional, "{}", describe(&r));
+    assert!(parse.assumes.is_empty(), "{:?}", parse.assumes);
+    // `subs r0, r5, #2`: `pub[0] == 2` is passed.
+    let mut wrong = EARLY_PARSE.to_vec();
+    assert_eq!(wrong[17], 0x1ee8);
+    wrong[17] = 0x1ea8;
+    let r = verify_text(&image(&wrong), EARLY, Some("parse"));
+    match &func(&r, "parse").status {
+        Status::Mismatch(why) => assert!(why.contains("argument 3 of call"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // And one that returns before the call where the source goes on (`cmp r2, #32`).
+    let mut wrong = EARLY_PARSE.to_vec();
+    assert_eq!(wrong[0], 0x2a21);
+    wrong[0] = 0x2a20;
+    let r = verify_text(&image(&wrong), EARLY, Some("parse"));
+    assert!(
+        matches!(func(&r, "parse").status, Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 // ----- compiled ----------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
