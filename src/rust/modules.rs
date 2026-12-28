@@ -39,8 +39,16 @@ pub(super) fn join(module: &str, name: &str) -> String {
 // Import trees record their own bindings. In the remaining item headers
 // only an extern crate alias binds a name after `as`. A projection like
 // `<Word as core::ops::Add>::Output` uses the standard crate name.
+//
+// `extern crate core;` binds `core` to the crate of that name, which is
+// what the name means without the declaration: no_std puts the same
+// declaration at the root itself. A Cargo dependency of that name shadows
+// the library with or without it, and is recorded with the dependencies.
 pub(super) fn shadows_root(head: Cursor<'_>, root: &str) -> bool {
     let extern_crate = head.peek() == "extern" && head.t.get(1).is_some_and(|t| t.text == "crate");
+    if extern_crate && head.t.iter().skip(2).map(|t| t.text).eq(["core"]) {
+        return false;
+    }
     head.t.windows(2).any(|pair| {
         let keyword = pair[0].text;
         (matches!(keyword, "mod" | "enum" | "trait" | "struct" | "union" | "type")
@@ -861,6 +869,13 @@ impl Names {
         // collecting all declarations, including later aliases and globs.
         if primitive_name(local) && !(local == "str" && matches!(path.as_str(), "core::str" | "std::str")) {
             return Err(format!("import may shadow the primitive type '{local}'"));
+        }
+        // `use core;` and `use core::{self, fmt};` give the name to the
+        // crate it names already, here and where a glob takes it: nothing
+        // is declared. Anything else that binds the name, in this module
+        // or elsewhere, marks the library as shadowed on its own.
+        if path == local && matches!(local, "core" | "std") {
+            return Ok(());
         }
         self.core_shadowed |= local == "core";
         self.std_shadowed |= local == "std";

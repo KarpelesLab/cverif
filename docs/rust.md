@@ -429,6 +429,14 @@ the primitive string type. If a local module shares a primitive's name,
 an item path such as `char::MAX` resolves through that module. An import
 that could redefine a primitive type still prevents reading the crate.
 
+`extern crate core;`, `use core;` and `use core::{self, fmt};` give the
+name `core` to the crate it names already, and declare nothing; the same
+holds for `use std;`. Any other item, import or extern crate alias named
+`core` or `std` could be something else: the functions that use paths of
+the library are then unsupported, and an import of `core::str` prevents
+reading the crate. A Cargo dependency of that name is the crate meant,
+with or without such a declaration.
+
 Module-level globs such as `use crate::ops::*` and `use super::*` can
 import visible items from known local modules. `use Kind::*` brings the
 variants of a local enum into scope for construction and pattern matching.

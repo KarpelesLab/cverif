@@ -1226,3 +1226,73 @@ fn an_import_from_a_child_that_globs_its_parent_is_no_cycle() {
     );
     assert!(around.is_err_and(|e| e.contains("ambiguous Rust glob import")));
 }
+
+#[test]
+fn naming_core_again_leaves_it_the_standard_library() {
+    proved_and_each_changed(
+        "core_self",
+        "core_self.rs",
+        &["sized", "aligned"],
+        &[
+            ("sized", "mem::size_of::<u64>()", "mem::size_of::<u32>()"),
+            ("sized", "core::mem::size_of::<u16>()", "core::mem::size_of::<u8>()"),
+            ("sized", "core::cmp::max(words(x), y)", "core::cmp::min(words(x), y)"),
+            (
+                "aligned",
+                "core::mem::align_of::<u64>()",
+                "core::mem::align_of::<u16>()",
+            ),
+        ],
+    );
+    let text = std::fs::read_to_string(corpus("core_self.rs")).unwrap();
+    let read = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        cverif::rust::parse_text("core_self.rs", &text.replace(old, new))
+    };
+    // Another thing named `core` anywhere in the crate: `core::str` could
+    // be another module, and the crate is not read.
+    for (old, new) in [
+        ("    use core;\n", "    use crate::sizes as core;\n"),
+        ("    use core;\n", "    use core;\n    mod inner { pub mod core {} }\n"),
+        (
+            "    use core::{self, mem};",
+            "    use core::{mem::{self as core}, mem};",
+        ),
+        ("extern crate core;", "extern crate alloc as core;"),
+        ("extern crate core;", "mod core {}"),
+        ("extern crate core;", "pub mod other { pub mod core {} }"),
+    ] {
+        assert!(read(old, new).is_err(), "{new}");
+    }
+}
+
+#[test]
+fn naming_core_again_leaves_it_the_dependency_of_that_name() {
+    let dir = scratch("core-name");
+    let (main, lib) = (dir.join("main.rs"), dir.join("other.rs"));
+    let library = "pub fn add(x: u32) -> u32 { x.wrapping_add(3) }";
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"core","pkg":"other@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"other@1","deps":[]}
+    ]}}"#;
+    let stream = [
+        artifact(&lib, "other@1", "other", "lib"),
+        artifact(&main, "firmware", "firmware", "lib"),
+    ];
+    let check =
+        |source: &str, library: &str| cargo_status("core-name", &stream, graph, &[(&main, source), (&lib, library)]);
+    let function = "#[no_mangle] pub fn f(x: u32) -> u32 { m::g(x) }";
+    for source in [
+        format!("pub mod m {{ use core::{{self, add}}; pub fn g(x: u32) -> u32 {{ core::add(x) }} }} {function}"),
+        format!("pub mod m {{ use core; pub fn g(x: u32) -> u32 {{ core::add(x) }} }} {function}"),
+        format!("extern crate core; pub mod m {{ pub fn g(x: u32) -> u32 {{ core::add(x) }} }} {function}"),
+    ] {
+        assert_eq!(check(&source, library).unwrap(), Status::Proved, "{source}");
+        let other = library.replace("wrapping_add(3)", "wrapping_add(4)");
+        assert!(matches!(check(&source, &other), Ok(Status::Mismatch(_))), "{source}");
+    }
+    // The standard library is not what `core` names in this build.
+    let standard = format!("pub mod m {{ use core; pub fn g(x: u32) -> u32 {{ core::cmp::max(x, 3) }} }} {function}");
+    assert!(!matches!(check(&standard, library), Ok(Status::Proved)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
