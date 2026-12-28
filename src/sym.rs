@@ -4733,9 +4733,16 @@ pub struct Event {
     pub returns_twice: bool,
     /// How the hard-float procedure call standard passes the arguments (see [`crate::hardfp`]).
     pub fp: FpSig,
-    /// A call of a library function that writes only a range it is given, in a local
-    /// (`memcpy`, `memmove`, `memset`): world memory is not replaced at the call and the
-    /// snapshot id stays.
+    /// The call leaves memory of the world as it was: world memory is not replaced at the
+    /// call and the snapshot id stays.  A call of a library function that writes only a
+    /// range it is given, in a local (`memcpy`, `memmove`, `memset`, `strncpy`, the string
+    /// copies), or that writes nothing (`c::exec::PURE_WRITES_NOTHING`, an output function
+    /// given nothing to write); and a call of a function of the program whose source
+    /// writes no memory (`c::results::writes_nothing`) or stores only in locals of the
+    /// caller (`CExec::written_locals`).  `library` tells the two apart: only of the
+    /// library's function is it known which bytes of the local it writes, all of them and
+    /// without reading them (`verify::overwritten`); a function of the program may store
+    /// anywhere in the local it is given, and read it.
     pub keeps_world: bool,
     /// The source body returns the known result from the arguments alone on this path.
     pub(crate) can_elide: bool,
