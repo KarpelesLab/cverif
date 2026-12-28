@@ -146,10 +146,39 @@ The field is left out where no worker verifies the function: for a result taken 
 cache (`"cached":true`), for the two lines of a function or a copy settled as a callee
 given secrets, which are written once that check is over, and for a routine of an
 assembly file. A worker whose last `start` line has
-its `done` line was not verifying a function of the log (it was between two of them, or
-making such a check). `N` is at most the `-j` of the run, and less where the system let
+its `done` line was not verifying a function of the log (it was between two of them).
+`N` is at most the `-j` of the run, and less where the system let
 fewer threads start (the run says so on the standard error). Threads of other names verify nothing the log has lines for (see
-[usage.md](usage.md#speed-and-limits)).
+[usage.md](usage.md#speed-and-limits)), but those that make checks of constant time
+ahead of their round (below).
+
+The checks of constant time that are made once the functions are verified (a function
+checked for the secrets its callers give it, in rounds: see
+[constant-time.md](constant-time.md#results)) have lines of their own, which say
+`"phase":"ct"`. They are beside the lines of the results and count for none of what is
+said above: a reader that wants the results passes over every line that has a `phase`.
+
+- `{"event":"round","phase":"ct","round":N,"checks":K,"expected_ms":M}` as round `N`
+  starts: it has `K` checks to make, and the slowest of them took `M` ms the last time
+  its function was verified or checked. A round ends with its slowest check, so `M` is
+  about what the round lasts where that check is not made already (below). The rounds
+  are numbered from 1, and again from 1 where they are made again from the start (see
+  [usage.md](usage.md#speed-and-limits)).
+- Each check has a `start` line as a thread takes it and a `done` line as it ends, with
+  the fields of a function's lines and, after `cached` (after `address` on a `start`
+  line), `"phase":"ct","round":N`. `status` and `detail` are those of the check: a
+  function may be `proved` as a function and `ct-violation` in a check, and may be
+  checked in several rounds, for more secrets each time. The check that a round waits
+  for is the one with a `start` line of that round and no `done` line; its function can
+  be verified alone with `--only`.
+- A check started before its round, while an earlier round is still waiting for a slow
+  check, says `"ahead":true` after `round`, which is then the round it is expected to be
+  of. It is made by a thread named `cverif-ahead-N` (`"worker"`; `N` at most the `-j`
+  of the run), and never more than `-j` checks are made at once, those of the round in
+  progress included. Its round takes its result if it gives the check what it was
+  started with; such a check has no further lines. A check made ahead that the rounds
+  no longer ask for is stopped, and its `done` line says `"status":"dropped"`: it has no
+  result, and nothing of it is in the report.
 
 Two more fields say where the memory of a run goes; they come before `worker`, which
 stays the last field of a line, and a reader that does not know them can pass over them:

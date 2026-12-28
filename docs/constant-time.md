@@ -312,6 +312,13 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   check that was not made says so, as above.
 * Under `--timeout`, the marked functions and the functions they give secrets to are
   checked before the other functions (see [Speed and limits](usage.md#speed-and-limits)).
+* The checks of callers and callees are made in rounds, each given what the checks before
+  it found. A check that a later round gives the same as an earlier one, in everything it
+  looked at, is not made again, and the threads that a round leaves idle make the checks
+  of the next rounds ahead; a result is taken only where the check was given what its
+  round gives it, so the report does not depend on this (see
+  [Speed and limits](usage.md#speed-and-limits), and
+  [the progress log](output.md#progress-log) for what a run says of its checks).
 * The checks of callers and callees are repeated until they settle, and a violation found
   on the way can be taken back: a caller's first check may take the address of a local
   buffer as secret until the words its callee writes are known. When `--timeout` stops the

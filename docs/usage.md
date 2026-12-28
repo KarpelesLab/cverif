@@ -822,6 +822,66 @@ checked: no time left under --timeout`, see
 is in it, a violation included, and the checks that the first part had made
 count whenever the deadline comes.
 
+The rounds of checks are a fixed point: each round is given what the checks
+before it found (which functions are given which secrets, which of them leave
+secrets in memory or return them, which words they write), and makes every
+check that this changes; they end when a round changes nothing, and are made
+once more from the start when the words that functions write are known. A round
+is over when its slowest check is. Two things keep a slow check from holding up
+the rest, with or without `--timeout`, and neither changes a result:
+
+- A check is not made twice. A check is one function verified under what its
+  round gives it, and it looks at little of that: what its own function is
+  given, and what is known of the functions it calls. A later round that gives
+  it the same in everything it looked at takes its result, where the check got
+  to its end (not one that the clock cut or that was given up for memory).
+- Checks are made ahead of their round. While a round waits, the threads it
+  leaves idle make the checks that the next rounds will ask for, as far as the
+  results so far tell what those rounds will give them. When its round comes, a
+  check made ahead is taken under the same rule: only if the round gives it
+  what it was started with in everything it looked at. Otherwise the round
+  makes the check itself, as it always did; what was made ahead and is not
+  asked for is stopped. So what a round waits for is what its results really
+  depend on, and the checks of functions that do not call the slow one go on
+  beside it.
+
+The checks of a round go first: one that finds every thread busy has the place
+of a check made ahead. Nothing is made ahead with `-j 1`, while the run is short
+of memory under a limit, once the deadline of the run is reached, or in the
+first part of a run under `--timeout`, where the idle workers verify the
+functions of the second queue. The report is the same in every case: the rounds
+are the same rounds, and only where the result of a check comes from differs.
+Past the end of the time of the checks, a round takes nothing: a function whose
+check was made ahead of a round that did not get its time is reported as not
+checked. (With the environment variable `CVERIF_CT_AHEAD=0`, every round makes
+all of its checks itself, as before 0.2.10.)
+
+What this saves depends on the program. The checks of functions that do not
+depend on a slow one no longer wait for it. A chain of checks that do depend on
+each other is made one after the other, as it must be: a function, then the
+callees it gives its secrets to, then the function again once what they do with
+them is known.
+
+To choose `--timeout` for a program with constant-time marks, count three
+parts: the marked functions; every other function, as without marks; and the
+rounds of checks. A check of a function costs about what its verification
+does, more where it is given much (the `ms` of its `done` lines in the
+progress log say both). The rounds cost at least the longest chain of checks
+that depend on each other (a function, then the callee it gives its secrets
+to, then that one's callee), about twice that where they are made again from
+the start, and at most the slowest check of each round added up (with `-j 1`,
+every check of every round). `--progress` shows where a run is: each round says
+how many checks it has and how long the slowest took the last time
+(`"event":"round"`, see [output.md](output.md#progress-log)), and each check
+says when it starts and ends; with the environment variable `CVERIF_TIMING=1`
+the run also prints the time of each round on the standard error as it ends
+(`constant-time checks: round N, K to make`, and how many of the `K` were found
+made). The first part of the run has half of the time, so a
+deadline that is to let the checks end in it is at least twice what the marked
+functions and the rounds take; with less, the checks go on after the other
+functions, with what is left. A run without `--timeout` has no such parts, and
+`--time-limit` alone bounds each check.
+
 A function that `--timeout` left no time to start is `BOUNDED` with
 `time limit; not started: run deadline reached`, 0 paths and 0 ms, and the
 summary counts these functions (also one that waited for memory until then,
