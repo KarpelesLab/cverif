@@ -996,6 +996,7 @@ fn function_options_keep_gcc_strict_aliasing_out() {
 /// binary that returns another value is a mismatch; and a pragma with an operand that sets
 /// a level or another option beside it, in the same list or the same string, still keeps
 /// GCC's rule out (the code built without the pragma, `-DBUILT`, is not_sure, never proved).
+/// `push_options` before the pragma and `pop_options` after it change neither (#262).
 #[test]
 fn a_stack_protector_pragma_leaves_the_units_options_each_functions() {
     use cverif::verify::GCC_ALIASING;
@@ -1013,6 +1014,11 @@ fn a_stack_protector_pragma_leaves_the_units_options_each_functions() {
         (
             "string",
             "#pragma GCC optimize (\"stack-protector-all,no-stack-protector\")\n",
+        ),
+        // (Saved before and restored after: neither sets an option, #262.)
+        (
+            "pop",
+            "#pragma GCC push_options\n#pragma GCC optimize (\"no-stack-protector\")\n#pragma GCC pop_options\n",
         ),
     ] {
         let src = write(&format!("structs-ssp-{tag}.c"), &format!("{own}{body}"));
@@ -1043,7 +1049,7 @@ fn a_stack_protector_pragma_leaves_the_units_options_each_functions() {
         ),
         (
             "pop",
-            "#pragma GCC push_options\n#pragma GCC optimize (\"no-stack-protector\")\n#pragma GCC pop_options\n",
+            "#pragma GCC push_options\n#pragma GCC optimize (\"no-stack-protector\", \"O1\")\n#pragma GCC pop_options\n",
         ),
     ] {
         let own = format!("#ifndef BUILT\n{own}#endif\n");

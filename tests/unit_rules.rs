@@ -9,6 +9,10 @@
 //! read takes the fitting to their callers from the internal functions it names, not from
 //! every internal function of its unit.
 //!
+//! Options of a function's own (issue #262): `#pragma GCC push_options`, `pop_options` and
+//! `reset_options` set none, so a unit that only has those (one that includes
+//! `<arm_acle.h>`) keeps what its options say for every function.
+//!
 //! Each image is kept here as its bytes (the compiler and options that made them are named
 //! with each), so the tests need no compiler: what the units were built with is told to
 //! cverif as a compilation database would, unit by unit.  The mutants are the same bytes
@@ -505,4 +509,154 @@ fn assembly_or_another_name_takes_the_fitting_from_a_function() {
             assert_eq!(given(&r.report, "read_data"), None, "{what}\n{}", describe(&r.report));
         }
     }
+}
+
+/// Issue #137's two structures of unrelated types, arm-none-eabi-gcc 16.2.1 `-mcpu=cortex-m4
+/// -mthumb -Os`: `f` returns the 1 it stored through `s` though `t->b` was stored in
+/// between, which is right under GCC's rule and not under ISO C's effective types alone.
+/// `wrong`: the same code returning the 2 it stored through `t`.
+fn structs(wrong: bool) -> Image {
+    let ret = if wrong { 0x4610 } else { 0x4618 };
+    image(
+        &[0x2000, 0x4770, 0x2301, 0x2202, 0x6003, 0x600a, ret, 0x4770],
+        "00008000 00000004 T main\n00008004 0000000c T f\n",
+    )
+}
+
+const STRUCTS: &str = "struct S { int a; };\nstruct T { int b; };\n\
+    int f(struct S *s, struct T *t) {\n  s->a = 1;\n  t->b = 2;\n  return s->a;\n}\n\
+    int main(void) { return 0; }\n";
+
+/// A source file of a test, written where the tests keep their files: its path.
+fn write(name: &str, text: &str) -> String {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unit_rules");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path.display().to_string()
+}
+
+fn relies_on_gccs_rule(r: &Report, name: &str) -> bool {
+    let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+    f.assumes.iter().any(|a| a == cverif::verify::GCC_ALIASING)
+}
+
+/// Issue #262: `#pragma GCC push_options` and `pop_options` (as `<arm_acle.h>` has around
+/// some of its definitions), and `reset_options`, set no option: after them a function is
+/// built with the unit's options, as before them.  A unit that has them, with nothing or
+/// a `target` pragma or one that names the stack protector only between them, keeps GCC's
+/// strict aliasing for its functions, and `f`, which relies on it, is proved under it.
+/// The two pragmas alone took the rule from the whole unit (`f` was not_sure).
+///
+/// Mutants: the binary that returns the other value, and the same binary where the unit's
+/// options say `-fno-strict-aliasing`, are a MISMATCH under each of them; and a pragma
+/// that does set options, a level, still keeps GCC's rule out of the unit, whether or not
+/// a `pop_options` or `reset_options` follows it (`f` is not_sure, never proved).
+#[test]
+fn saving_and_restoring_options_gives_no_function_options_of_its_own() {
+    for (tag, own) in [
+        ("none", ""),
+        ("pop", "#pragma GCC push_options\n#pragma GCC pop_options\n"),
+        ("reset", "#pragma GCC reset_options\n"),
+        (
+            "target",
+            "#pragma GCC push_options\n#pragma GCC target (\"thumb\")\n#pragma GCC pop_options\n",
+        ),
+        (
+            "protector",
+            "#pragma GCC push_options\n#pragma GCC optimize (\"no-stack-protector\")\n#pragma GCC pop_options\n",
+        ),
+        (
+            "operator",
+            "_Pragma(\"GCC push_options\")\n_Pragma(\"GCC pop_options\")\n_Pragma(\"GCC reset_options\")\n",
+        ),
+    ] {
+        let src = write(&format!("options-{tag}.c"), &format!("{own}{STRUCTS}"));
+        let r = run(&structs(false), &[(&src, Some(ON))]);
+        proved(&r.report, "f", tag);
+        assert!(relies_on_gccs_rule(&r.report, "f"), "{tag}\n{}", describe(&r.report));
+        assert!(r.facts.contains("GCC's strict aliasing"), "{tag}: {}", r.facts);
+        mismatch(&run(&structs(true), &[(&src, Some(ON))]).report, "f", tag);
+        mismatch(&run(&structs(false), &[(&src, Some(OFF))]).report, "f", tag);
+    }
+    for (tag, own) in [
+        ("level", "#pragma GCC optimize (\"O1\")\n"),
+        (
+            "level-pop",
+            "#pragma GCC push_options\n#pragma GCC optimize (\"O1\")\n#pragma GCC pop_options\n",
+        ),
+        (
+            "level-reset",
+            "#pragma GCC optimize (\"O1\")\n#pragma GCC reset_options\n",
+        ),
+        (
+            "operator-level",
+            "_Pragma(\"GCC push_options\")\n_Pragma(\"GCC optimize (\\\"O1\\\")\")\n_Pragma(\"GCC pop_options\")\n",
+        ),
+    ] {
+        let src = write(&format!("options-{tag}.c"), &format!("{own}{STRUCTS}"));
+        let r = run(&structs(false), &[(&src, Some(ON))]);
+        let s = status(&r.report, "f");
+        assert!(
+            matches!(s, Status::Inconclusive(why) if why.starts_with("not_sure")),
+            "{tag}: f is {} {}",
+            s.label(),
+            s.detail()
+        );
+        assert!(!r.facts.contains("GCC's strict aliasing"), "{tag}: {}", r.facts);
+    }
+}
+
+/// Issue #262 as reported: a unit that includes the compiler's own `<arm_acle.h>` keeps
+/// GCC's strict aliasing.  Run where the ARM compiler is installed and its header is the
+/// case in question (it saves and restores the options, and has no pragma that sets any),
+/// with the header found as the unit's command says; a header this front end cannot read
+/// is another matter, and is passed over.
+#[test]
+fn the_compilers_arm_acle_header_leaves_the_unit_its_options() {
+    let Ok(out) = std::process::Command::new("arm-none-eabi-gcc")
+        .arg("-print-file-name=include")
+        .output()
+    else {
+        return;
+    };
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let Ok(header) = std::fs::read_to_string(Path::new(&dir).join("arm_acle.h")) else {
+        return;
+    };
+    let has = |words: &str| {
+        header
+            .lines()
+            .any(|l| l.split_whitespace().collect::<Vec<_>>().join(" ") == words)
+    };
+    if !has("#pragma GCC push_options") || !has("#pragma GCC pop_options") || header.contains("optimize") {
+        return;
+    }
+    if dir.contains([' ', '"', '\'', '\\']) {
+        return;
+    }
+    let src = write("options-acle.c", &format!("#include <arm_acle.h>\n{STRUCTS}"));
+    let command = format!("arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -Os -ffreestanding -isystem {dir} -c");
+    let r = run(&structs(false), &[(&src, Some(&command))]);
+    if matches!(status(&r.report, "f"), Status::Unsupported(_)) {
+        return;
+    }
+    // (The unit keeps the rule, and `f` is not left not_sure for want of it; what else a
+    // header of another version may declare is not this test's.)
+    assert!(r.facts.contains("GCC's strict aliasing"), "{}", r.facts);
+    let s = status(&r.report, "f");
+    assert!(
+        !matches!(s, Status::Inconclusive(why) if why.starts_with("not_sure")),
+        "f is {} {}",
+        s.label(),
+        s.detail()
+    );
+    if matches!(s, Status::Proved) {
+        assert!(relies_on_gccs_rule(&r.report, "f"), "{}", describe(&r.report));
+    }
+    mismatch(
+        &run(&structs(true), &[(&src, Some(&command))]).report,
+        "f",
+        "with <arm_acle.h>",
+    );
 }

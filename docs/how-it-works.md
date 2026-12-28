@@ -315,7 +315,10 @@ default, in two tiers:
    `optimize` is not one, nor a pragma or an attribute whose operands only
    name the stack protector, `#pragma GCC optimize("no-stack-protector")` or
    `__attribute__((optimize("no-stack-protector")))`, which leaves
-   the rest of the unit's options as they are), a
+   the rest of the unit's options as they are, nor `#pragma GCC push_options`,
+   `pop_options` or `reset_options`, which set no option and go back to
+   the unit's own unless an `optimize` pragma set others: a unit that
+   includes `<arm_acle.h>`, which has such a pair, keeps its rule), a
    function whose proof needed it is verified again with tier 1 only in
    that code, and is proved only if proved so; otherwise it is INCONCLUSIVE
    (`not_sure: proved where accesses through incompatible types never meet

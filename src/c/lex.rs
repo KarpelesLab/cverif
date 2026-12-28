@@ -545,9 +545,8 @@ pub struct Preprocessor {
     /// `#pragma STDC FP_CONTRACT OFF` was met (see `FpContract`).
     pub fp_contract_off: bool,
     /// A pragma that may give functions options of their own was met, in any reading
-    /// (`#pragma GCC optimize`, `#pragma GCC pop_options` / `reset_options`, `_Pragma` of
-    /// any of them): the unit's own options are then not known to be each function's (see
-    /// `c::GccFacts::aliasing`).
+    /// (`#pragma GCC optimize`, or `_Pragma` of it): the unit's own options are then not
+    /// known to be each function's (see `c::GccFacts::aliasing`).
     pub(crate) function_options: bool,
     depth: u32,
     counter: u32,
@@ -879,8 +878,23 @@ struct Cond {
 }
 
 /// Whether the words of a pragma may give the functions after it options of their own:
-/// `#pragma GCC optimize (...)`, or `pop_options` / `reset_options`, which go back to other
-/// ones.  (`push_options` alone changes nothing.)
+/// `#pragma GCC optimize (...)`.
+///
+/// `push_options`, `pop_options` and `reset_options` give none.  They set nothing: the
+/// first saves the options in force, the second goes back to the ones last saved, the
+/// third to the unit's.  What they go back to is the unit's own options, or options that
+/// an `optimize` pragma before them set, and it is that pragma that counts here, for the
+/// whole unit and in any reading.  (`<arm_acle.h>` has a `push_options` and a
+/// `pop_options` around some of its definitions, with nothing but `target` pragmas
+/// between them: a unit that includes it has no function with options of its own, issue
+/// #262.  Measured with GCC 16.2.1, as for `target::gcc_optimize_keeps_unit_options`:
+/// after `push_options` and `pop_options`, after `reset_options`, after a `pop_options`
+/// with nothing saved, and after any of them with a function, a `target` pragma or an
+/// `optimize` pragma of another level between, a function keeps a value across a store
+/// of another type, contracts `a * b + c` and joins two divisions by one divisor exactly
+/// where it does without the pragmas, under each of `-Os`, `-O1`, `-O1
+/// -fstrict-aliasing`, `-O2`, `-O2 -fno-strict-aliasing`, `-O3`, `-Og`, the three
+/// `-ffp-contract` settings, `-std=c11`, `-std=gnu11` and `-ffast-math`.)
 ///
 /// `operands`: what follows `optimize`, as text.  A pragma whose operands leave what
 /// cverif takes from the unit's options as it is (`target::gcc_optimize_keeps_unit_options`:
@@ -888,7 +902,6 @@ struct Cond {
 fn function_options(words: &[&str], operands: Option<&str>) -> bool {
     match words {
         ["GCC", "optimize", ..] => !operands.is_some_and(super::target::gcc_optimize_keeps_unit_options),
-        ["GCC", "pop_options" | "reset_options", ..] => true,
         _ => false,
     }
 }
