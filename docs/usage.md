@@ -459,7 +459,9 @@ one compiler's convention (all units GCC's, or all clang's; otherwise a call tha
 a vector is `UNSUPPORTED`). One unit without a record is enough: a source file whose code
 the link left out entirely (nothing calls it) has no compile unit in the image, and where
 the image names two compilers (a library built elsewhere adds its own to `.comment`)
-nothing says which built it. Where the debug information of another
+nothing says which built it. Read with `long` as `int`, a `_Generic` selection or a
+`__builtin_types_compatible_p` whose answer is the difference between the two types is
+not answered (its function is `UNSUPPORTED`). And where the debug information of another
 unit records a type name as a `long`, that unit's own compiler tells the two apart: its
 functions are `UNSUPPORTED` with ``the image's debug information says `DWORD` is a `long`,
 and `long` is read as `int` in every unit, because the compiler of pal.c is not identified

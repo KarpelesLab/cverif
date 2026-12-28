@@ -2068,6 +2068,31 @@ impl Program {
         self.intern(Type::Ptr(t))
     }
 
+    /// Whether the type `t` is, or is made of (through pointers, arrays and function types),
+    /// a 4-byte integer type in a program that reads `long` as `int` (`distinct_long`): the
+    /// type the compiler has there may be the other of the two, so whether `t` is the same
+    /// type as another one that reads alike is not known.
+    pub(crate) fn long_not_told(&self, t: TypeId) -> bool {
+        if self.distinct_long {
+            return false;
+        }
+        let (mut todo, mut seen) = (vec![t], 0);
+        while let Some(t) = todo.pop() {
+            seen += 1;
+            match self.ty(self.unqual(t)) {
+                _ if seen > 64 => return true,
+                Type::Int { size: 4, .. } => return true,
+                Type::Ptr(to) | Type::Array(to, _) => todo.push(*to),
+                Type::Func(f) => {
+                    todo.push(f.ret);
+                    todo.extend(f.params.iter().copied());
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     pub fn is_integer(&self, t: TypeId) -> bool {
         matches!(self.ty(t), Type::Bool | Type::Int { .. })
     }

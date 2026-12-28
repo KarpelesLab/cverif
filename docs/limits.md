@@ -783,7 +783,11 @@ types, calling conventions, overflow assumptions and source constructs.
   binary names its compiler, `long` is a type distinct from `int` for the
   aliasing rules, as both GCC and clang treat it (and `int32_t` is the
   compiler's: `long` for GCC); when it names none, `int` and `long` are
-  assumed to alias.
+  assumed to alias. The same holds for every unit as soon as the compiler of
+  one is not identified (see
+  [usage.md](usage.md#the-standard-and-the-predefined-macros-of-each-unit):
+  `--compiler` names it); a `_Generic` or `__builtin_types_compatible_p` that
+  asks whether a type is `int` or `long` is then not answered (`UNSUPPORTED`).
 - A GNU statement expression `({ ... })` may contain any statement. One with
   control flow inside is evaluated, statements first, before the rest of the
   expression it is in (after the operands with calls to its left, as GCC and

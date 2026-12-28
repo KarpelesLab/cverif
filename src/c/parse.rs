@@ -399,6 +399,10 @@ const TYPE_KEYWORDS: &[&str] = &[
 /// Tag of the structure behind `va_list`.
 pub const VA_LIST: &str = "__va_list";
 
+/// Why a question of type identity (`_Generic`, `__builtin_types_compatible_p`) is not
+/// answered in a program that reads `long` as `int` (`Program::long_not_told`).
+const LONG_NOT_TOLD: &str = "`int` and `long` are read as one type where the compiler of a unit is not known, and the answer depends on which of the two a type here is: name the compiler (--compiler)";
+
 /// What `secret_seen` and the parameter marks hold: `cverif_secret`, `cverif_public`, and
 /// `cverif_public` after a `*` of the declarator (`T *PUBLIC p`: the memory the pointer points
 /// to, for an object or a member; for a parameter, `MARK_PUBLIC` means that already).
@@ -7071,6 +7075,10 @@ impl<'a> Parser<'a> {
                         self.expect(")")?;
                         let (a, b) = (self.prog.without_may_alias(a), self.prog.without_may_alias(b));
                         let same = self.prog.unqual(a) == self.prog.unqual(b);
+                        // (Two types read as one because `long` is read as `int` may be two.)
+                        if same && self.prog.long_not_told(a) {
+                            return err(loc, format!("__builtin_types_compatible_p: {LONG_NOT_TOLD}"));
+                        }
                         return Ok(self.konst(same as u64, INT, loc));
                     }
                     "__builtin_choose_expr" => {
@@ -7117,6 +7125,7 @@ impl<'a> Parser<'a> {
                         let cty = self.prog.without_may_alias(ctrl.ty);
                         let cty = self.prog.unqual(cty);
                         let (mut chosen, mut fallback) = (None, None);
+                        let mut matching = 0;
                         while self.eat(",") {
                             if self.eat_kw("default") {
                                 self.expect(":")?;
@@ -7126,12 +7135,23 @@ impl<'a> Parser<'a> {
                                 let t = self.prog.without_may_alias(t);
                                 self.expect(":")?;
                                 let e = self.assign()?;
-                                if self.prog.unqual(t) == cty && chosen.is_none() {
-                                    chosen = Some(e);
+                                if self.prog.unqual(t) == cty {
+                                    matching += 1;
+                                    if chosen.is_none() {
+                                        chosen = Some(e);
+                                    }
                                 }
                             }
                         }
                         self.expect(")")?;
+                        // Read with `long` as `int`, the controlling type may be the other of
+                        // the two, and so may the type of an association.  The one C selects
+                        // is then known only where a single association can be it and nothing
+                        // is selected by default: the compiler, which accepted the source,
+                        // selected one.
+                        if matching > 0 && (matching > 1 || fallback.is_some()) && self.prog.long_not_told(cty) {
+                            return err(loc, format!("_Generic: {LONG_NOT_TOLD}"));
+                        }
                         return match chosen.or(fallback) {
                             Some(e) => Ok(e),
                             None => err(loc, "_Generic: no association matches the controlling type"),

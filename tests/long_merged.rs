@@ -12,6 +12,8 @@
 //!   compiler tells `long` from `int`), and the reason given is the unit whose compiler is
 //!   missing and the option that names it; where no unit's compiler is identified, the
 //!   functions are verified.
+//! - it does not answer a question whose answer is the difference between the two types
+//!   (`_Generic`, `__builtin_types_compatible_p`).
 //!
 //! The corpus is `tests/corpus/long_merged`.  The tests need the ARM compiler and are
 //! skipped without it.
@@ -232,4 +234,52 @@ fn no_compiler_identified_is_no_misreading() {
         &[MERGED],
         "no compiler identified, short for long",
     );
+}
+
+/// Whether two types are one, where they read alike only because `long` is read as `int`,
+/// is not answered: the compiler's answer is the difference between them.  (Answered, it
+/// made a binary that takes `long` for `int` proved, and the right one a difference.)  What
+/// does not depend on it is answered as before.
+#[test]
+fn type_identity_is_not_answered_between_int_and_long() {
+    const ASKED: &[&str] = &["pick", "same"];
+    const REST: &[&str] = &["only", "none", "apart", "main"];
+    let keep = ["pick", "same", "only", "none", "apart"];
+    for (wrong, flags) in [
+        (false, &["-g0", "-fno-ident"][..]),
+        (true, &["-g0", "-fno-ident", "-DWRONG"]),
+    ] {
+        let Some(elf) = build(&[("generic.c", flags)], &keep) else {
+            return;
+        };
+        let r = check(&elf, &["generic.c"], &[], None);
+        let what = format!("no compiler identified, wrong {wrong}");
+        expect_refused(
+            &r,
+            ASKED,
+            &["`int` and `long` are read as one type", "--compiler"],
+            &[],
+            &what,
+        );
+        expect_proved(&r, REST, &what);
+    }
+    // With the compiler identified, the two are two types: the question has its answer.
+    let Some(elf) = build(&[("generic.c", &["-g"])], &keep) else {
+        return;
+    };
+    let r = check(&elf, &["generic.c"], &[], None);
+    expect_proved(&r, ASKED, "GCC");
+    expect_proved(&r, REST, "GCC");
+    let Some(elf) = build(&[("generic.c", &["-g", "-DWRONG"])], &keep) else {
+        return;
+    };
+    let r = check(&elf, &["generic.c"], &[], None);
+    for name in ASKED {
+        let f = func(&r, name);
+        assert!(
+            matches!(f.status, Status::Mismatch(_)),
+            "GCC, wrong: {name}: {:?}",
+            f.status
+        );
+    }
 }
