@@ -341,6 +341,9 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         let _ = writeln!(o, "  \"source_read_as\": {},", json_str(source));
     }
     let _ = writeln!(o, "  \"aliasing\": {},", json_str(r.aliasing));
+    if let Some(units) = &r.aliasing_untyped {
+        let _ = writeln!(o, "  \"aliasing_untyped\": {},", json_str(units));
+    }
     // Assumptions in force beyond the model's own, and the functions they were applied in.
     o.push_str("  \"assumptions\": [");
     if r.no_snan {

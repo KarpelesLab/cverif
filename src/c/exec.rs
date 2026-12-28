@@ -565,13 +565,17 @@ pub enum Aliasing {
     Compiler,
 }
 
-/// The aliasing rules a program is held to when cverif is told `given`: none where one of
-/// its units was built without strict aliasing (`-fno-strict-aliasing`, or GCC below `-O2`,
-/// as the unit's recorded or given options say): such a unit's code may rely on accesses
-/// through incompatible types meeting, and the rules of other units would be checked
-/// against code inlined from it.
+/// The aliasing rules a program is held to as a whole when cverif is told `given`: none
+/// where the code of every one of its units is held to none (each was built with
+/// `-fno-strict-aliasing`, as its recorded or given options say, or is Rust code that
+/// accesses memory with no type of its own: `Program::unit_untyped`).  Where only some
+/// are, the program keeps `given`, and what holds of an access is decided where it is made
+/// (`CExec::aliasing`): such a unit's code may rely on accesses through incompatible types
+/// meeting, and so may the code of another unit it was inlined into, but the compiler of a
+/// unit built with the rule relied on it between that unit's own accesses whatever the
+/// other units were built with.
 pub fn effective_aliasing(prog: &Program, given: Aliasing) -> Aliasing {
-    if prog.strict_aliasing_off { Aliasing::Off } else { given }
+    if prog.all_untyped() { Aliasing::Off } else { given }
 }
 
 thread_local! {
@@ -4346,6 +4350,9 @@ struct Access {
     guard: Option<T>,
     /// Made in code of a unit whose options are not recorded (see `CExec::in_guessed_unit`).
     guessed: bool,
+    /// Made in code held to no type-based rule (see `CExec::in_untyped_unit`): it may meet
+    /// an access of any type.
+    untyped: bool,
     /// Made in code of units GCC is known to have built with strict aliasing only (see
     /// `CExec::in_gcc_units`).  Not so for an access to a structure or union that holds an
     /// array of `char` made where the version of GCC does not tell how it reads one (see
@@ -6156,6 +6163,11 @@ pub struct CExec<'a> {
     /// Some claim was made in code a GCC built that tells a structure that holds an array
     /// of `char` from nothing by its type (see `typeless_units`).
     claims_typeless: bool,
+    /// Code held to no type-based rule has run on this path (`in_untyped_unit`): what was
+    /// noted of the accesses and the objects met so far (`named`, `unknown_derefs`,
+    /// `claims`...) may be of that code, and nothing more is taken from the types of what
+    /// those lists hold (see `aliasing`).
+    untyped_ran: bool,
     /// Locals whose address the outside world knew and whose lifetime has ended on this
     /// path (the latest few, see `retire`): an access through a pointer of unknown target
     /// does not touch one (`whole_object_access`).
@@ -7030,6 +7042,7 @@ impl<'a> CExec<'a> {
             dead_exposed: Vec::new(),
             claims_outside_gcc: false,
             claims_typeless: false,
+            untyped_ran: false,
             touched: Vec::new(),
             named: Vec::new(),
             unknown_derefs: Vec::new(),
@@ -7140,12 +7153,32 @@ impl<'a> CExec<'a> {
     /// facts are read the way that asks most (`STRICT_TYPELESS`, see
     /// `verify::verify_function`): such a unit may have been built with
     /// `-fno-strict-aliasing`, where accesses through incompatible types may meet.
+    ///
+    /// None either once code of a unit held to no type-based rule has run on this path
+    /// (`untyped_ran`: a C unit built with `-fno-strict-aliasing`, Rust code that accesses
+    /// raw memory, see `Program::unit_untyped`).  A compiler applies its type-based
+    /// reasoning to two accesses only where it compiled both under the rule: what this
+    /// gives (a condition between the access being made, or an object being named, and
+    /// what the path noted before) would otherwise tie something such code did, which may
+    /// meet anything.  (Between two recorded accesses the test is exact: `pair_aliasing`.)
     fn aliasing(&self) -> Aliasing {
-        if strictest(STRICT_TYPELESS) && self.in_guessed_unit() {
+        if self.untyped_ran || (strictest(STRICT_TYPELESS) && self.in_guessed_unit()) {
             Aliasing::Off
         } else {
             iso_only(self.env.aliasing, self.in_gcc_units())
         }
+    }
+
+    /// Whether code held to no type-based aliasing rule is running: the function of some
+    /// frame (the innermost, or one it was called or inlined from) is defined in a unit of
+    /// `Program::unit_untyped`.  The compiler of such a unit assumed nothing of the types of
+    /// its accesses, and one that inlines its code into a function of another unit (at link
+    /// time) does not know them to follow the rule either: an access made there may meet
+    /// any other.  Likewise the code of a unit built with the rule that such a function
+    /// has inline: the function as a whole was compiled without it.
+    fn in_untyped_unit(&self) -> bool {
+        let p = self.prog();
+        self.untyped_ran && self.frames.iter().any(|f| p.func_untyped(f.func))
     }
 
     /// Whether only code of units GCC is known to have built with strict aliasing is
@@ -7443,9 +7476,12 @@ impl<'a> CExec<'a> {
 
     /// The aliasing rules that hold between the access being made, `x`, and an earlier one,
     /// `y`: none where either was made in code of a unit whose options are not recorded,
-    /// when the build facts are read the way that asks most (see `aliasing`).
+    /// when the build facts are read the way that asks most (see `aliasing`); and none
+    /// where either was made in code held to no type-based rule (`in_untyped_unit`), which
+    /// may meet anything.  Two accesses both made in code under the rule keep it, whatever
+    /// ran between them: that is the pair their compiler reasoned about.
     fn pair_aliasing(&self, x: &Access, y: &Access) -> Aliasing {
-        if strictest(STRICT_TYPELESS) && (x.guessed || y.guessed) {
+        if x.untyped || y.untyped || (strictest(STRICT_TYPELESS) && (x.guessed || y.guessed)) {
             Aliasing::Off
         } else {
             iso_only(self.env.aliasing, x.gcc && y.gcc)
@@ -8029,9 +8065,12 @@ impl<'a> CExec<'a> {
     /// the path makes later, in the rounds of a loop too.
     fn store_apart_from_object(&mut self, ctx: &mut Ctx, x: &Access, (base, size, gty): (T, u32, TypeId)) -> R<()> {
         let p = self.prog();
+        // (Nor once code held to no type-based rule has run: the object may have been
+        // named there, see `aliasing`.)
         if !x.store
             || x.via.at.is_none()
             || record_of(p, x.base).is_none()
+            || self.untyped_ran
             || self.pair_aliasing(x, x) == Aliasing::Off
             || p.aliases_all(gty)
             || through_may_alias(p, x, false)
@@ -8203,6 +8242,7 @@ impl<'a> CExec<'a> {
             sp: self.seq_points,
             guard: None,
             guessed: self.in_guessed_unit(),
+            untyped: self.in_untyped_unit(),
             gcc: self.access_in_gcc_units(base, union),
             typeless: self.typeless_units() == Some(true),
             unsure: self.access_unsure(base, union),
@@ -16128,6 +16168,7 @@ impl<'a> CExec<'a> {
         if self.frames.len() >= ctx.limits.max_call_depth {
             return Err(Stop::Truncated("call depth limit".into()));
         }
+        self.untyped_ran |= p.func_untyped(fid);
         if let Some(a) = p.rust.get(&fid) {
             ctx.rust_seen = true;
             if !p.rust_layouts.is_empty() {
@@ -16708,6 +16749,7 @@ impl<'a> CExec<'a> {
             .retain(|d| a.dead_exposed.iter().any(|x| x.base == d.base));
         self.claims_outside_gcc |= a.claims_outside_gcc;
         self.claims_typeless |= a.claims_typeless;
+        self.untyped_ran |= a.untyped_ran;
         self.touched.retain(|g| a.touched.contains(g));
         // Likewise the objects accessed by name and the accesses through pointers of unknown
         // origin: each is only there to assume, when the other kind is met later on the path,

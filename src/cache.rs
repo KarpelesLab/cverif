@@ -664,11 +664,12 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
     d.debug(&prog.typeless_records);
     // Whether each unit's floating-point expressions may be contracted.
     d.debug(&(&prog.unit_fp_contract, &prog.unit_fp_contract_guessed));
-    // Whether each unit's signed overflow wraps, whether any was built without strict
-    // aliasing or may have been, and the stack protector each unit's options ask for.
+    // Whether each unit's signed overflow wraps, which units' code is held to no type-based
+    // aliasing rule (and whether Rust code said so) or may have been built without one, and
+    // the stack protector each unit's options ask for.
     d.debug(&(
         &prog.unit_wrapv,
-        prog.strict_aliasing_off,
+        (prog.strict_aliasing_off, &prog.unit_untyped),
         &prog.unit_aliasing_guessed,
         &prog.unit_ssp,
         &prog.unit_output_off,

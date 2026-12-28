@@ -842,6 +842,19 @@ pub(crate) struct ReadingCaller {
     pub combined: bool,
 }
 
+/// Why the code of a translation unit is held to no type-based aliasing rule
+/// (`Program::unit_untyped`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Untyped {
+    /// A C unit built with `-fno-strict-aliasing`, as its recorded options or the ones
+    /// cverif was given for it say: the compiler assumed nothing of the types of its
+    /// accesses, and its code may rely on accesses through incompatible types meeting.
+    Options,
+    /// A Rust unit of a program whose Rust code accesses memory with no type of its own
+    /// (`Program::strict_aliasing_off`): Rust has no effective-type rule.
+    Rust,
+}
+
 /// The bit of an output function of the C library in the per-unit record of those that are
 /// not the compiler's built-ins (`Program::unit_output_off`): the functions whose calls the
 /// compilers turn into calls of simpler ones (see `verify::output_call`).  0 for any other.
@@ -997,10 +1010,17 @@ pub struct Program {
     pub(crate) not_sure: Vec<(u32, String)>,
     /// Likewise for initializers the front end could not read every way.
     pub(crate) not_sure_data: Vec<(usize, String)>,
-    /// Some translation unit was built without strict aliasing (`-fno-strict-aliasing`, or
-    /// GCC below `-O2`, which does not turn it on): the whole program is held to no
-    /// type-based aliasing rule (see `exec::effective_aliasing`).
+    /// Rust code of the program reads or writes memory with no type of its own (a raw
+    /// pointer dereferenced, a reference to bytes read as another type, an `asm!` memory
+    /// operand...): set by the Rust front end where it reads such code.  Rust has no
+    /// effective-type rule, so the code of every Rust unit of the program is then held to
+    /// no type-based aliasing rule (`unit_untyped`); the C units keep their own.
     pub(crate) strict_aliasing_off: bool,
+    /// For each translation unit, why its code is held to no type-based aliasing rule, if
+    /// it is not (see [`Untyped`]): an access made while a function of such a unit runs
+    /// (the innermost, or one it was called or inlined from) may meet an access of any
+    /// type, whatever unit made the other (see `exec::CExec::aliasing`).
+    pub(crate) unit_untyped: Vec<Option<Untyped>>,
     /// For each translation unit, whether its options are not recorded: whether it was
     /// built with strict aliasing is not known (see `exec::CExec::aliasing`).
     pub(crate) unit_aliasing_guessed: Vec<bool>,
@@ -1191,15 +1211,12 @@ impl Program {
             };
             Some(format!("{what} in {} of {n} units ({whence})", rec + cl))
         };
-        // (Strict aliasing where it is in force: not where a unit, or cverif's own option,
-        // turns it off for the program.)
+        // (Strict aliasing where it is in force: not in a unit whose options, or cverif's
+        // own, turn it off.  What another unit was built with changes nothing here.)
         let parts: Vec<String> = [
             part(
                 "GCC's strict aliasing (-O2, -O3, -Os or -fstrict-aliasing; its rule beyond ISO C's effective types included)",
-                &|i| {
-                    (self.unit_gcc_facts[i].aliasing)
-                        .filter(|_| self.unit_gcc_aliasing.get(i).copied().unwrap_or(false) && !self.strict_aliasing_off)
-                },
+                &|i| (self.unit_gcc_facts[i].aliasing).filter(|_| self.unit_gcc_aliasing.get(i).copied().unwrap_or(false)),
             ),
             part(
                 "__FILE_NAME__ defined (GCC 12 or later: the file's base name)",
@@ -1214,6 +1231,48 @@ impl Program {
         .flatten()
         .collect();
         (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    /// Whether the code of function `fid` is held to no type-based aliasing rule: the unit
+    /// that defines it (else the one that first declared it) is one of `unit_untyped`.
+    pub(crate) fn func_untyped(&self, fid: u32) -> bool {
+        let fid = fid as usize;
+        (self.func_def_unit.get(fid).copied().flatten())
+            .or_else(|| self.func_unit.get(fid).copied())
+            .is_some_and(|u| self.unit_untyped.get(u as usize).is_some_and(|w| w.is_some()))
+    }
+
+    /// Whether the code of every unit is held to no type-based aliasing rule: the program
+    /// as a whole then is (see `exec::effective_aliasing`).
+    pub(crate) fn all_untyped(&self) -> bool {
+        !self.unit_untyped.is_empty() && self.unit_untyped.iter().all(|w| w.is_some())
+    }
+
+    /// The units whose code is held to no type-based aliasing rule while the others keep
+    /// theirs, for the report's "aliasing" line: None where no unit is, and where every
+    /// one is (the run as a whole then has none, which the line says by itself).
+    pub fn untyped_units_described(&self) -> Option<String> {
+        let n = self.unit_untyped.len();
+        let count = |why: Untyped| self.unit_untyped.iter().filter(|w| **w == Some(why)).count();
+        let (options, rust) = (count(Untyped::Options), count(Untyped::Rust));
+        if options + rust == 0 || self.all_untyped() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if options > 0 {
+            parts.push(format!(
+                "{options} of {n} units built with -fno-strict-aliasing (as recorded or given)"
+            ));
+        }
+        if rust > 0 {
+            parts.push(format!(
+                "{rust} of {n} units in Rust (its code accesses memory with no type of its own: raw pointers and the like)"
+            ));
+        }
+        Some(format!(
+            "none in the code of {}; the other units keep theirs",
+            parts.join(", nor of ")
+        ))
     }
 
     /// The compiler the unit `u` is read as built by (Unknown: none is identified, and for

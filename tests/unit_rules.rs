@@ -1,0 +1,383 @@
+//! What one unit's build says holds of that unit's code, and of no other's.
+//!
+//! Strict aliasing (issue #258): a unit GCC built with the rule keeps it whatever the other
+//! units of the image are (a C unit built with `-fno-strict-aliasing`, Rust code that reads
+//! raw memory); an access made in code that is not under the rule may meet any other, also
+//! where that code runs inside a function of a unit that is (inlined at link time).
+//!
+//! Each image is kept here as its bytes (the compiler and options that made them are named
+//! with each), so the tests need no compiler: what the units were built with is told to
+//! cverif as a compilation database would, unit by unit.  The mutants are the same bytes
+//! under options that give the source another meaning.
+
+use cverif::c::ccdb;
+use cverif::image::Image;
+use cverif::verify::{Options, Report, Status, verify};
+use std::path::{Path, PathBuf};
+
+/// GCC's own command for a unit built with its strict aliasing, and without.
+const ON: &str = "arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -Os -c";
+const OFF: &str = "arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -Os -fno-strict-aliasing -c";
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/unit_rules")
+        .join(name)
+}
+
+/// The image of `words` (Thumb code, little-endian halfwords) at 0x8000 with the symbols
+/// `symbols` (`nm` format), for a Cortex-M4.
+fn image(words: &[u16], symbols: &str) -> Image {
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut image = Image::from_raw(&bytes, 0x8000, symbols).unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m4").unwrap();
+    image
+}
+
+/// What the run says of the program besides the functions' verdicts.
+struct Run {
+    report: Report,
+    /// The "source read as" part about GCC's facts (`Program::gcc_facts_described`).
+    facts: String,
+}
+
+/// Verify `image` against the corpus files `units`, each with the command its unit was
+/// built with (as its compilation database entry gives it), or none: options not known.
+fn run(image: &Image, units: &[(&str, Option<&str>)]) -> Run {
+    let image = image.clone();
+    let units: Vec<(PathBuf, Option<String>)> = (units.iter())
+        .map(|(name, command)| (corpus(name), command.map(String::from)))
+        .collect();
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let mut copts = cverif::c::Options::for_image(&image);
+            for (path, command) in &units {
+                if let Some(command) = command {
+                    let args = ccdb::split_command(&format!("{command} {}", path.display()));
+                    let unit = ccdb::unit_options(&args, path.parent().unwrap()).unwrap();
+                    copts.per_file.push((path.clone(), unit));
+                }
+            }
+            let copts = copts.with_target(&image);
+            let files: Vec<PathBuf> = units.iter().map(|u| u.0.clone()).collect();
+            let prog = cverif::c::parse_files(&files, &copts).expect("parse the units");
+            let mut opts = Options::default();
+            opts.work_limit = 30_000;
+            opts.jobs = 1;
+            Run {
+                report: verify(&prog, &image, &opts),
+                facts: prog.gcc_facts_described().unwrap_or_default(),
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn describe(r: &Report) -> String {
+    (r.funcs.iter())
+        .map(|f| {
+            format!(
+                "  {} {} {} {:?}",
+                f.name,
+                f.status.label(),
+                f.status.detail(),
+                f.assumes
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn status<'a>(r: &'a Report, name: &str) -> &'a Status {
+    &(r.funcs.iter())
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{name} missing\n{}", describe(r)))
+        .status
+}
+
+#[track_caller]
+fn proved(r: &Report, name: &str, what: &str) {
+    let s = status(r, name);
+    assert!(
+        matches!(s, Status::Proved),
+        "{what}: {name} is {} {}\n{}",
+        s.label(),
+        s.detail(),
+        describe(r)
+    );
+}
+
+#[track_caller]
+fn mismatch(r: &Report, name: &str, what: &str) {
+    let s = status(r, name);
+    assert!(
+        matches!(s, Status::Mismatch(_)),
+        "{what}: {name} is {} {}\n{}",
+        s.label(),
+        s.detail(),
+        describe(r)
+    );
+}
+
+/// Issue #258's `drv.c`, arm-none-eabi-gcc 16.2.1 `-mcpu=cortex-m4 -mthumb -Os`: `start`
+/// loads `d->sod` (0x800e) before it stores `drv.ls_fs = d` (0x8010), which is right where
+/// a `struct desc` read through `d` cannot be the `struct driver` object `drv`.
+fn drv() -> Image {
+    image(
+        &[
+            0x2000, 0x4770, 0x4b09, 0x791a, 0x2a01, 0xd808, 0xb150, 0x6802, 0x6018, 0x79d2, 0x715a, 0x2202, 0x711a,
+            0x2000, 0x4770, 0xf06f, 0x0003, 0x4770, 0xf06f, 0x0008, 0x4770, 0xbf00, 0x903c, 0x0000, 0x4770, 0x0000,
+            0x4800, 0x4770, 0x903c, 0x0000,
+        ],
+        "00008000 00000004 T main\n00008004 0000002c T start\n00008030 00000002 T enable\n\
+         00008034 00000008 T handle\n0000903c 00000008 b drv\n",
+    )
+}
+
+/// Issue #258: a Rust function that dereferences a raw pointer, read with the program,
+/// leaves the C unit GCC built with strict aliasing under GCC's rule: `start` is proved as
+/// it is without the Rust file, and the run says which units are held to no rule.  The Rust
+/// file alone turned the rule off for every unit, and `start` was a MISMATCH.
+///
+/// Mutants: the same code where the C unit's own options say `-fno-strict-aliasing`.  There
+/// `d` may point to `drv` itself, the store changes `d->sod`, and the binary that read it
+/// before is wrong: MISMATCH, with the Rust file and without it.
+#[test]
+fn rust_code_leaves_a_c_unit_its_own_rule() {
+    let image = drv();
+    let alone = run(&image, &[("drv.c", Some(ON))]);
+    proved(&alone.report, "start", "the C unit alone");
+    assert_eq!(alone.report.aliasing, "compiler");
+    assert_eq!(alone.report.aliasing_untyped, None);
+
+    let mixed = run(&image, &[("drv.c", Some(ON)), ("lib.rs", None)]);
+    proved(&mixed.report, "start", "with a Rust unit that reads raw memory");
+    assert_eq!(mixed.report.aliasing, "compiler");
+    let said = mixed.report.aliasing_untyped.as_deref().unwrap_or_default();
+    assert!(said.contains("1 of 2 units in Rust"), "{said}");
+    assert!(!said.contains("-fno-strict-aliasing"), "{said}");
+    // (GCC's rule is named for the C unit, as without the Rust file.)
+    assert!(
+        mixed.facts.contains("GCC's strict aliasing") && mixed.facts.contains("in 1 of 2 units"),
+        "{}",
+        mixed.facts
+    );
+
+    let off = run(&image, &[("drv.c", Some(OFF))]);
+    mismatch(&off.report, "start", "-fno-strict-aliasing");
+    assert_eq!(off.report.aliasing, "off");
+    let off = run(&image, &[("drv.c", Some(OFF)), ("lib.rs", None)]);
+    mismatch(&off.report, "start", "-fno-strict-aliasing, with the Rust unit");
+    // (No unit is under a rule: the run as a whole has none.)
+    assert_eq!(off.report.aliasing, "off");
+    assert_eq!(off.report.aliasing_untyped, None);
+    assert!(!off.facts.contains("GCC's strict aliasing"), "{}", off.facts);
+}
+
+/// The command line's report of the same run: `start` is PROVED, the "source read as" line
+/// names GCC's strict aliasing for the C unit, and the "aliasing" line says which units'
+/// code is held to no rule (the Rust unit) instead of "no type-based assumption" for the
+/// whole run; so does the JSON report.  With the C unit built with `-fno-strict-aliasing`
+/// no unit is under a rule, and the line says that.
+#[test]
+fn the_report_says_which_units_are_held_to_no_rule() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unit_rules");
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = drv();
+    let seg = &image.segments[0];
+    std::fs::write(dir.join("drv.bin"), &seg.data).unwrap();
+    std::fs::write(
+        dir.join("drv.sym"),
+        "00008000 00000004 T main\n00008004 0000002c T start\n00008030 00000002 T enable\n\
+         00008034 00000008 T handle\n0000903c 00000008 b drv\n",
+    )
+    .unwrap();
+    let json = |s: &Path| s.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+    let cli = |command: &str, tag: &str| {
+        let db = dir.join(format!("{tag}.json"));
+        let src = corpus("drv.c");
+        std::fs::write(
+            &db,
+            format!(
+                "[{{\"directory\": \"{}\", \"file\": \"{}\", \"command\": \"{command} drv.c\"}}]",
+                json(src.parent().unwrap()),
+                json(&src)
+            ),
+        )
+        .unwrap();
+        let report = dir.join(format!("{tag}-report.json"));
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .arg(dir.join("drv.bin"))
+            .args(["--base", "0x8000", "--cpu", "cortex-m4", "--symbols"])
+            .arg(dir.join("drv.sym"))
+            .arg("--compile-commands")
+            .arg(&db)
+            .arg(corpus("lib.rs"))
+            .arg("--json")
+            .arg(&report)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let line = |start: &str| {
+            (text.lines().find(|l| l.starts_with(start)))
+                .unwrap_or_else(|| panic!("no {start} line\n{text}\n{}", String::from_utf8_lossy(&out.stderr)))
+                .to_string()
+        };
+        (
+            line("aliasing:"),
+            line("source read as:"),
+            (text.lines().find(|l| l.split_whitespace().nth(1) == Some("start")))
+                .unwrap_or_default()
+                .to_string(),
+            std::fs::read_to_string(&report).unwrap(),
+        )
+    };
+    let (aliasing, read_as, start, report) = cli(ON, "on");
+    assert!(start.starts_with("PROVED"), "{start}");
+    assert!(aliasing.contains("type-based (default)"), "{aliasing}");
+    assert!(
+        aliasing.contains("in this run none in the code of 1 of 2 units in Rust"),
+        "{aliasing}"
+    );
+    assert!(!aliasing.contains("no type-based assumption"), "{aliasing}");
+    assert!(
+        read_as.contains("GCC's strict aliasing") && read_as.contains("in 1 of 2 units"),
+        "{read_as}"
+    );
+    assert!(report.contains("\"aliasing\": \"compiler\""), "{report}");
+    assert!(
+        report.contains("\"aliasing_untyped\": \"none in the code of 1 of 2 units in Rust"),
+        "{report}"
+    );
+
+    let (aliasing, read_as, start, report) = cli(OFF, "off");
+    assert!(start.starts_with("MISMATCH"), "{start}");
+    assert!(aliasing.contains("no type-based assumption"), "{aliasing}");
+    assert!(!aliasing.contains("in this run"), "{aliasing}");
+    assert!(!read_as.contains("GCC's strict aliasing"), "{read_as}");
+    assert!(
+        report.contains("\"aliasing\": \"off\"") && !report.contains("aliasing_untyped"),
+        "{report}"
+    );
+}
+
+/// Two units with issue #258's function each (`start_a`, `start_b`), both compiled as
+/// `drv()`: in both the load of `d->sod` comes before the store.
+fn two() -> Image {
+    image(
+        &[
+            0x2000, 0x4770, 0x4b09, 0x791a, 0x2a01, 0xd808, 0xb150, 0x6802, 0x6018, 0x79d2, 0x715a, 0x2202, 0x711a,
+            0x2000, 0x4770, 0xf06f, 0x0003, 0x4770, 0xf06f, 0x0008, 0x4770, 0xbf00, 0x9074, 0x0000, 0x4770, 0x0000,
+            0x4800, 0x4770, 0x9074, 0x0000, 0x4b09, 0x791a, 0x2a01, 0xd808, 0xb150, 0x6802, 0x6018, 0x79d2, 0x715a,
+            0x2202, 0x711a, 0x2000, 0x4770, 0xf06f, 0x0003, 0x4770, 0xf06f, 0x0008, 0x4770, 0xbf00, 0x907c, 0x0000,
+            0x4770, 0x0000, 0x4800, 0x4770, 0x907c, 0x0000,
+        ],
+        "00008000 00000004 T main\n00008004 0000002c T start_a\n00008030 00000002 T enable_a\n\
+         00008034 00000008 T handle_a\n0000803c 0000002c T start_b\n00008068 00000002 T enable_b\n\
+         0000806c 00000008 T handle_b\n00009074 00000008 b drv_a\n0000907c 00000008 b drv_b\n",
+    )
+}
+
+/// A unit built with `-fno-strict-aliasing` takes the rule from its own code only: of two
+/// units with the same function, the one GCC built with strict aliasing is proved and the
+/// other is a MISMATCH, whichever of the two it is and whether Rust code is read with them.
+/// One such unit turned the rule off for both.
+#[test]
+fn only_the_unit_built_with_the_rule_has_it() {
+    let image = two();
+    let both = run(&image, &[("start_a.c", Some(ON)), ("start_b.c", Some(ON))]);
+    proved(&both.report, "start_a", "both with the rule");
+    proved(&both.report, "start_b", "both with the rule");
+    assert_eq!(both.report.aliasing_untyped, None);
+
+    for (a, b, on, off) in [(ON, OFF, "start_a", "start_b"), (OFF, ON, "start_b", "start_a")] {
+        for rust in [false, true] {
+            let mut units = vec![("start_a.c", Some(a)), ("start_b.c", Some(b))];
+            if rust {
+                units.push(("lib.rs", None));
+            }
+            let r = run(&image, &units);
+            let what = format!("{on} with the rule, {off} without, Rust {rust}");
+            proved(&r.report, on, &what);
+            mismatch(&r.report, off, &what);
+            assert_eq!(r.report.aliasing, "compiler", "{what}");
+            let said = r.report.aliasing_untyped.as_deref().unwrap_or_default();
+            let n = units.len();
+            assert!(
+                said.contains(&format!("1 of {n} units built with -fno-strict-aliasing")),
+                "{what}: {said}"
+            );
+            assert_eq!(
+                said.contains(&format!("1 of {n} units in Rust")),
+                rust,
+                "{what}: {said}"
+            );
+            assert!(r.facts.contains(&format!("in 1 of {n} units")), "{what}: {}", r.facts);
+        }
+    }
+
+    let neither = run(&image, &[("start_a.c", Some(OFF)), ("start_b.c", Some(OFF))]);
+    mismatch(&neither.report, "start_a", "neither with the rule");
+    mismatch(&neither.report, "start_b", "neither with the rule");
+    assert_eq!(neither.report.aliasing, "off");
+}
+
+/// `int f(float *q) { int r = G; *q = 2.0f; return r; }` and
+/// `unsigned rd2(unsigned *p, float *q) { *p = 1; *q = 2.0f; return 1; }`,
+/// arm-none-eabi-gcc 16.2.1 `-mcpu=cortex-m4 -mthumb -Os`: `f` reads the `int` object `G`
+/// before it stores the `float`, and `rd2` returns the 1 it stored through `p`; each is
+/// what its source of the tests below computes only where the two pointers do not meet.
+fn apart() -> Image {
+    image(
+        &[
+            0x2000, 0x4770, 0x4b03, 0x681b, 0xf04f, 0x4280, 0x6002, 0x4618, 0x4770, 0xbf00, 0x9028, 0x0000, 0x2301,
+            0xf04f, 0x4280, 0x6003, 0x600a, 0x4618, 0x4770,
+        ],
+        "00008000 00000004 T main\n00008004 00000014 T f\n00008018 0000000e T rd2\n00009028 00000004 B G\n",
+    )
+}
+
+/// An access made in code that is not under the rule may meet any other, also where that
+/// code runs inside a function of a unit that is: `f` stores the `float` in `set`, another
+/// unit's function that has no code of its own in the image (inlined at link time), and
+/// then reads the `int` object `G`.  With both units built with strict aliasing the binary,
+/// which reads `G` first, is proved.  Mutants: `set`'s unit built with
+/// `-fno-strict-aliasing` (its store may change `G`: no compiler that inlines it knows
+/// otherwise), `f`'s unit built so (the function as a whole is then compiled without the
+/// rule), and `set` written in Rust with a raw pointer: each is a MISMATCH, though the
+/// object is named, after the store, in code that is under the rule.
+#[test]
+fn code_inlined_from_a_unit_without_the_rule_may_meet_any_access() {
+    let image = apart();
+    let r = run(&image, &[("inline_a.c", Some(ON)), ("inline_b.c", Some(ON))]);
+    proved(&r.report, "f", "both units with the rule");
+    for (a, b) in [(ON, OFF), (OFF, ON), (OFF, OFF)] {
+        let r = run(&image, &[("inline_a.c", Some(a)), ("inline_b.c", Some(b))]);
+        mismatch(&r.report, "f", &format!("f's unit: {a}; set's unit: {b}"));
+    }
+    let r = run(&image, &[("inline_a.c", Some(ON)), ("set.rs", None)]);
+    mismatch(&r.report, "f", "set in Rust, through a raw pointer");
+}
+
+/// In one image, a C function GCC built with strict aliasing and a Rust function that
+/// writes through raw pointers: the C function, whose own store of a `float` cannot change
+/// the `int` object it reads afterwards, is proved; the Rust function, whose binary
+/// returns the 1 it stored through `p` though the store through `q` may have changed it
+/// (Rust has no rule about the types of two raw pointers), is a MISMATCH.  Mutant of the C
+/// side: its unit built with `-fno-strict-aliasing`, where the same binary is wrong too.
+#[test]
+fn a_rust_function_is_held_to_no_rule_beside_a_c_unit_that_is() {
+    let image = apart();
+    let r = run(&image, &[("own.c", Some(ON)), ("rd2.rs", None)]);
+    proved(&r.report, "f", "the C function, under GCC's rule");
+    mismatch(&r.report, "rd2", "the Rust function, whose pointers may meet");
+    let said = r.report.aliasing_untyped.as_deref().unwrap_or_default();
+    assert!(said.contains("1 of 2 units in Rust"), "{said}");
+
+    let r = run(&image, &[("own.c", Some(OFF)), ("rd2.rs", None)]);
+    mismatch(&r.report, "f", "the C function, built with -fno-strict-aliasing");
+    mismatch(&r.report, "rd2", "the Rust function");
+    assert_eq!(r.report.aliasing, "off");
+}

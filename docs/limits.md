@@ -376,7 +376,8 @@ types, calling conventions, overflow assumptions and source constructs.
   difference is a `MISMATCH`. On an enumeration, and written
   `[[gnu::may_alias]]` outside a typedef or a structure definition, the
   attribute turns the type-based rules off for the whole program, as
-  `-fno-strict-aliasing` does: see
+  cverif's own `-fno-strict-aliasing` does (a unit built with that option
+  loses them for its own code only): see
   [how it works](how-it-works.md#strict-aliasing).
 - An access through a member of a union may alias any other access, as clang
   reads it. In units GCC is known to have built with strict aliasing it may

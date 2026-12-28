@@ -2007,9 +2007,12 @@ requirements.
   promoted to static storage remain unsupported here.
   Each access must satisfy the validity and alignment rules of
   the corresponding Rust operation. A raw
-  dereference disables C type-based alias assumptions for the program,
-  including mixed-language calls. Rust borrows also disable C type-based
-  alias assumptions. Raw pointers and shared references can access
+  dereference disables C type-based alias assumptions for the Rust code of
+  the program (every Rust unit), including a Rust body followed from a C
+  function. Rust borrows also disable them there. The C units keep the
+  rule their own options give them
+  (see [how it works](how-it-works.md#strict-aliasing)), and the run's
+  `aliasing:` line names the units held to none. Raw pointers and shared references can access
   partially overlapping ranges. For example, `p.write(q.read())` with
   `u128` pointers copies the full value even when the two addresses
   differ by only eight bytes. Mutable slice parameters have the separate

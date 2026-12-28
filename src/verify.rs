@@ -637,6 +637,10 @@ pub struct Report {
     pub unmatched_only: Vec<String>,
     /// The aliasing rules the source was held to: `compiler`, `standard` or `off`.
     pub aliasing: &'static str,
+    /// The units whose code was held to no type-based aliasing rule while the others kept
+    /// `aliasing` (built with `-fno-strict-aliasing`, or Rust code that accesses raw
+    /// memory), as text: None where no unit was, or every one (`aliasing` is then `off`).
+    pub aliasing_untyped: Option<String>,
     /// Source coverage points: (proved, total).
     pub src: (usize, usize),
     /// Code bytes of the binary: (proved, total).
@@ -20926,8 +20930,8 @@ fn recount(r: &mut Report) {
 }
 
 fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
-    // A unit built without strict aliasing holds the program to no type-based rule,
-    // whatever cverif was told (see `exec::effective_aliasing`).
+    // A program whose units were all built without strict aliasing is held to no
+    // type-based rule, whatever cverif was told (see `exec::effective_aliasing`).
     let unaliased;
     let opts = match crate::c::exec::effective_aliasing(prog, opts.aliasing) {
         a if a != opts.aliasing => {
@@ -21191,6 +21195,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             crate::c::exec::Aliasing::Standard => "standard",
             crate::c::exec::Aliasing::Off => "off",
         },
+        aliasing_untyped: (opts.aliasing != crate::c::exec::Aliasing::Off)
+            .then(|| prog.untyped_units_described())
+            .flatten(),
         ..Default::default()
     };
     let mut cov: BTreeSet<u32> = BTreeSet::new();

@@ -13025,10 +13025,11 @@ fn rounds(
 /// body must be disjoint from that field (checked in size_assumption).
 /// Rely on type-based disjointness only for known strict GCC builds,
 /// with neither unions nor may_alias types along the access path.
+/// (The unit of every frame, below: what another unit was built with, or
+/// Rust code elsewhere in the program, takes nothing from GCC's rule there.)
 fn count_field(job: &Job, frames: &[Frame], e: &Expr) -> Option<u32> {
     let p = job.prog;
     if job.env.aliasing != crate::c::exec::Aliasing::Compiler
-        || p.strict_aliasing_off
         || !matches!(
             p.ty(e.ty),
             Type::Int {

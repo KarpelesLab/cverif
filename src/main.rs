@@ -1763,8 +1763,10 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
         println!("assumptions:     {name} ({meaning})");
     }
     if !rust_only {
+        // (What holds of each unit: a unit built with -fno-strict-aliasing, and Rust code,
+        // take nothing from the units built with the rule.)
         println!(
-            "aliasing:        {}",
+            "aliasing:        {}{}",
             match r.aliasing {
                 "standard" => "ISO C effective types only (--standard-aliasing)",
                 "off" => "no type-based assumption (-fno-strict-aliasing)",
@@ -1772,7 +1774,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
                     "type-based (default): GCC's rule, beyond ISO C's effective types, where GCC built the code \
                   with strict aliasing (-O2, -O3, -Os or -fstrict-aliasing, as recorded or given); elsewhere a proof \
                   that needs it is verified again under ISO C's rules alone, and where the options are not known, \
-                  also with none; none at all where a unit was built with -fno-strict-aliasing",
+                  also with none; none for an access made in the code of a unit built with -fno-strict-aliasing, \
+                  or of Rust code that accesses raw memory, which may meet an access of any type",
+            },
+            match &r.aliasing_untyped {
+                Some(units) => format!("; in this run {units}"),
+                None => String::new(),
             }
         );
     }

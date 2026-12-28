@@ -430,6 +430,15 @@ a raw image, which records nothing, or both where the command line says
 more than the records do. The text report adds a reminder that `-D` and
 `-U` override the macros the reading predefines.
 
+The `aliasing:` line (JSON: `aliasing`, one of `compiler`, `standard`,
+`off`) says which [aliasing rules](how-it-works.md#strict-aliasing) the
+source was held to. Each unit is read by its own build: where some units'
+code is held to no type-based rule while the others keep theirs (a C unit
+built with `-fno-strict-aliasing`, Rust code that accesses raw memory), the
+line ends with `in this run none in the code of N of M units ...; the other
+units keep theirs` (JSON: `aliasing_untyped`, absent otherwise). `off` is a
+run in which no unit is under a rule.
+
 A verdict says what it rests on. Besides the conditions for defined behaviour of the
 source (`assuming:` in `--explain`), a result may carry one of these notes; each is
 explained where it is linked (in the JSON: `"assumes"`, and the run's `assumptions`).

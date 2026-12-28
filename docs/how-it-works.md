@@ -557,9 +557,33 @@ strict aliasing. A clang driver blocks this inference. With no compiler
 identified, or several in the image and no identified driver, cverif keeps
 the accesses that either compiler allows to alias.
 
-A program one of whose units records (or is
-given with `--options`) `-fno-strict-aliasing` gets no type-based assumption
-either.
+A unit that records (or is given with `--options` or its compilation
+database entry) `-fno-strict-aliasing` gets no type-based assumption for its
+own code, and takes none from the other units: GCC applies its type-based
+reasoning to a pair of accesses only where it compiled both under the rule,
+so two accesses made in units built with strict aliasing keep it whatever
+the image's other units were built with. An access made while a function of a
+unit built without the rule runs may meet an access of any type. That
+includes the code of such a function inlined into a function of another unit
+at link time (no compiler that inlines it knows its accesses to follow the
+rule) and the code of a unit built with the rule that such a function has
+inline (the function as a whole was compiled without it). Once such code has
+run on a path, an object the source names later is not taken to be apart
+from what a pointer read before by its type either, since the object, or the
+pointer, may be that code's. Two accesses both made in code under the rule
+keep it, whatever ran between them.
+
+Rust has no effective-type rule. Where the Rust code of a program accesses
+memory with no type of its own (a raw pointer dereferenced, bytes read as
+another type, an `asm!` memory operand), every Rust unit of the program is
+held to no type-based assumption, in the same way: the C units keep the rule
+their own options give them, and a Rust body followed from a C function is
+code that is not under the rule. The run's `aliasing:` line names the units
+held to none (`in this run none in the code of 1 of 3 units built with
+-fno-strict-aliasing ..., nor of 1 of 3 units in Rust ...`), and the "source
+read as" line the units GCC's rule holds in; where every unit is held to
+none, the line says `no type-based assumption`, as with cverif's own
+`-fno-strict-aliasing`, which is for the whole run.
 Where a unit's options are not recorded (clang without
 `-grecord-command-line`; no `-g`) and the command line given to cverif
 (`--options`, a compilation database) does not settle it (it names neither

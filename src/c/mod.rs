@@ -1216,7 +1216,8 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         prog.unit_wrapv.push(pre.sem.wrapv);
         prog.unit_ssp.push(pre.sem.ssp);
         prog.unit_output_off.push(pre.sem.output_off);
-        prog.strict_aliasing_off |= !pre.sem.strict_aliasing;
+        prog.unit_untyped
+            .push((!pre.sem.strict_aliasing).then_some(ast::Untyped::Options));
         prog.unit_aliasing_guessed.push(!pre.sem.aliasing_known);
         prog.unit_gcc_aliasing.push(pre.sem.gcc_aliasing);
         prog.unit_gcc_facts.push(facts);
@@ -2001,7 +2002,12 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
         prog.unit_wrapv.push(sem.wrapv);
         prog.unit_ssp.push(sem.ssp);
         prog.unit_output_off.push(sem.output_off);
-        prog.strict_aliasing_off |= !sem.strict_aliasing;
+        prog.unit_untyped.push(if pre.rust.is_some() {
+            // (Settled below, once every Rust unit was read.)
+            None
+        } else {
+            (!sem.strict_aliasing).then_some(ast::Untyped::Options)
+        });
         prog.unit_aliasing_guessed.push(!sem.aliasing_known);
         prog.unit_gcc_aliasing.push(sem.gcc_aliasing);
         let mut facts = pre.facts.clone();
@@ -2011,6 +2017,18 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
         prog.unit_gcc_facts.push(facts);
         prog.func_unit.resize(prog.funcs.len(), unit);
         prog.global_unit.resize(prog.globals.len(), unit);
+    }
+    // Rust has no effective-type rule: where some Rust code of the program accesses memory
+    // with no type of its own (`Program::strict_aliasing_off`, which a unit read later may
+    // set, and whose body a function of another Rust unit may follow), the code of every
+    // Rust unit is held to no type-based rule.  The C units keep what their options say.
+    if prog.strict_aliasing_off {
+        // (One unit per path, in order: see above.)
+        for (unit, pre) in pres.iter().enumerate() {
+            if pre.rust.is_some() {
+                prog.unit_untyped[unit] = Some(ast::Untyped::Rust);
+            }
+        }
     }
     for full in opts.rust.enum_empty.keys() {
         if !prog.rust_enum_empty.values().any(|(_, name)| name == full) {
