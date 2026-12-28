@@ -97,7 +97,73 @@ impl Names {
     fn external_macro(&self, path: &str) -> Option<MacroBinding> {
         let (name, item) = path.strip_prefix('@')?.split_once("::")?;
         let lib = self.dependencies.get(name)?.as_deref()?;
-        Some(MacroBinding::external(lib, item, lib.macros.get(item)?))
+        if let Some(body) = lib.macros.get(item) {
+            return Some(MacroBinding::external(lib, item, body));
+        }
+        // The module on the way can be one that the dependency re-exports
+        // from a crate of its own, or that crate itself.
+        let (module, name) = path.rsplit_once("::")?;
+        let (lib, module) = self.dependency_module(module)?;
+        let item = join(&module, name);
+        Some(MacroBinding::external(lib, &item, lib.macros.get(&item)?))
+    }
+
+    /// The library that a path into a dependency ends in, and the module
+    /// of it that the path names, through the re-exports on the way.
+    fn dependency_module(&self, path: &str) -> Option<(&Library, String)> {
+        let mut names = self;
+        let mut path = path.to_owned();
+        for _ in 0..128 {
+            let rest = path.strip_prefix('@')?;
+            let (name, module) = rest.split_once("::").unwrap_or((rest, ""));
+            let lib = names.dependencies.get(name)?.as_deref()?;
+            if module.is_empty() {
+                return Some((lib, String::new()));
+            }
+            names = &lib.names;
+            path = names.resolve("", &join("crate", module)).ok()?;
+            if !path.starts_with('@') {
+                return Some((lib, path));
+            }
+        }
+        None
+    }
+
+    /// The module that an import has to wait for, with the rest of its
+    /// path: the first on the way whose globs are not done and can bring
+    /// the next name. A module the crate declares is not brought by a glob.
+    fn awaited<'p>(&self, target: &'p str, pending: &HashSet<&str>) -> Option<(&'p str, &'p str)> {
+        if target.starts_with('@') {
+            return None;
+        }
+        let mut end = 0;
+        loop {
+            let (module, rest) = (&target[..end], &target[end..]);
+            let rest = rest.strip_prefix("::").unwrap_or(rest);
+            let (next, more) = rest.split_once("::").unwrap_or((rest, ""));
+            if pending.contains(module) && (more.is_empty() || !self.modules.contains(&join(module, next))) {
+                return Some((module, rest));
+            }
+            if more.is_empty() {
+                return None;
+            }
+            end = target.len() - more.len() - 2;
+        }
+    }
+
+    /// Every library that the crate can reach: a macro of any of them can
+    /// come to a name of the crate through the re-exports of the others.
+    fn reachable(&self) -> Vec<&Library> {
+        let mut pending: Vec<&Library> = self.dependencies.values().flatten().map(|lib| &**lib).collect();
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        while let Some(lib) = pending.pop() {
+            if seen.insert(std::ptr::from_ref(lib)) {
+                found.push(lib);
+                pending.extend(lib.names.dependencies.values().flatten().map(|lib| &**lib));
+            }
+        }
+        found
     }
 
     fn ordinary_target(&self, globs: &Globs, key: &str) -> bool {
@@ -141,10 +207,15 @@ impl Names {
                 },
             );
         }
-        if private.is_empty()
-            && exported.is_empty()
-            && !self.dependencies.values().flatten().any(|lib| !lib.macros.is_empty())
-        {
+        // Without a macro in the crate or in any library it can reach, no
+        // import names one. A direct dependency that has none can still
+        // re-export a module of its own dependency that has.
+        let reachable: HashSet<String> = self
+            .reachable()
+            .iter()
+            .flat_map(|lib| lib.macros.keys().map(|path| split(path).1.to_owned()))
+            .collect();
+        if private.is_empty() && exported.is_empty() && reachable.is_empty() {
             globs.declare_named();
             return Ok(deferred);
         }
@@ -183,8 +254,7 @@ impl Names {
             } else if let Some(binding) = self.external_macro(&target) {
                 binding
             } else {
-                let (source, item) = split(&target);
-                if pending.contains(source) {
+                if let Some((source, item)) = self.awaited(&target, &pending) {
                     candidates.push(Deferred {
                         source: source.into(),
                         key: key.clone(),
@@ -224,18 +294,11 @@ impl Names {
         possible.extend(private.iter().chain(exported).map(|path| split(path).1.to_owned()));
         // A glob of a dependency can reach a module that the dependency
         // re-exports from one of its own.
-        let mut libraries: Vec<&Library> = self.dependencies.values().flatten().map(|lib| &**lib).collect();
-        let mut seen = HashSet::new();
-        while let Some(lib) = libraries.pop() {
-            if seen.insert(std::ptr::from_ref(lib)) {
-                possible.extend(lib.macros.keys().map(|path| split(path).1.to_owned()));
-                libraries.extend(lib.names.dependencies.values().flatten().map(|lib| &**lib));
-            }
-        }
+        possible.extend(reachable);
         loop {
             let known = possible.len();
             for alias in &candidates {
-                if possible.contains(&alias.item) {
+                if possible.contains(split(&alias.item).1) {
                     possible.insert(split(&alias.key).1.to_owned());
                 }
             }
@@ -244,7 +307,7 @@ impl Names {
             }
         }
         for alias in candidates {
-            if possible.contains(&alias.item) {
+            if possible.contains(split(&alias.item).1) {
                 let module = split(&alias.key).0.to_owned();
                 deferred.entry(module).or_default().push(alias);
             }
@@ -267,6 +330,41 @@ impl Names {
         sources: &[(String, Visibility)],
     ) -> Result<()> {
         let (module, name) = split(&alias.key);
+        if alias.item.contains("::") {
+            // The globs of the source brought the module that the path
+            // goes on through. It is followed from there, now.
+            let path = join(&alias.source, &alias.item);
+            let known = |p: &str| self.macro_binding(p).is_some();
+            let target = self.resolve_until("", &join("crate", &path), &known)?;
+            let found = self
+                .macro_binding(&target)
+                .cloned()
+                .or_else(|| self.external_macro(&target));
+            let Some(mut binding) = found else {
+                // What a module of the crate holds under the name, once
+                // every glob is done, is not worked out from here.
+                if !target.starts_with('@') {
+                    return Err(format!("unsupported Rust import '{}' through a glob", alias.key));
+                }
+                globs.declare(module, name, &alias.visible);
+                return Ok(());
+            };
+            if !binding.visible.contains(module) {
+                return Err(format!("private Rust macro import '{}'", alias.key));
+            }
+            binding.glob = false;
+            binding.visible = binding.visible.max(alias.visible.clone());
+            self.macro_bindings
+                .entry(module.into())
+                .or_default()
+                .insert(name.into(), binding);
+            if self.ordinary_target(globs, &alias.key) {
+                globs.declare(module, name, &alias.visible);
+            } else {
+                Arc::make_mut(&mut self.aliases).remove(&alias.key);
+            }
+            return Ok(());
+        }
         if let Some(mut binding) = self
             .macro_bindings
             .get(&alias.source)
@@ -333,19 +431,16 @@ impl Names {
         Ok(())
     }
 
-    pub(in crate::rust) fn reexport_macros(
-        &self,
-        exports: &Exports,
-        macros: &mut crate::rust::macros::Exports,
-    ) -> Result<()> {
-        'modules: for (module, items) in &self.macro_bindings {
-            let mut path = module.as_str();
-            while !path.is_empty() {
-                let (parent, name) = split(path);
-                if !exports.modules.get(parent).is_some_and(|m| m.contains(name)) {
-                    continue 'modules;
-                }
-                path = parent;
+    /// The macros that another crate can name in this one, by the path
+    /// of the module that holds each. A public module inside a private
+    /// one counts: the crate can re-export it under another path, and
+    /// that path is followed to this one. A path that rustc keeps private
+    /// names nothing in a crate that compiles.
+    pub(in crate::rust) fn reexport_macros(&self, macros: &mut crate::rust::macros::Exports) -> Result<()> {
+        for (module, items) in &self.macro_bindings {
+            // The macros a glob took from a dependency are that crate's.
+            if module.starts_with('@') {
+                continue;
             }
             for (item, binding) in items {
                 if binding.visible != Visibility::Public {

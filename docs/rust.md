@@ -523,6 +523,22 @@ precedence over a glob or a `#[macro_use]` crate import. A glob can
 repeat the same export as `#[macro_use]`. Competing definitions from
 globs and cyclic glob dependencies remain unsupported.
 
+A re-export is followed through the dependencies of a dependency. With
+`pub use deep::prelude;` in one crate, `pub use middle::prelude::add;`
+or `pub use middle::prelude::*;` in the next brings the macro that
+`deep` put in its `prelude`, and so does a path through a crate that
+was re-exported (`pub extern crate deep;`, then `middle::deep::add`) or
+through a public module inside a private one that the root re-exports.
+`#[macro_use] extern crate near;` then brings the macro with the rest
+of the root of `near`, under the name it has there. This matters for a
+name the standard library has too: such a `write!` is the macro of
+`deep`, not the standard one. An import whose path goes through a
+module that a glob brings, as in `mod m { pub use middle::*; }` with
+`pub use m::prelude::add;`, waits for that glob. Where what it names is
+then a module of the crate with no macro of that name, the import is
+not worked out and prevents reading the crate ("unsupported Rust import
+... through a glob").
+
 An import that names an item of a module with glob imports, such as
 `pub use self::inner::Item;` beside `mod inner { use super::*; ... }`,
 could be the import of a macro that a glob brings into that module. It

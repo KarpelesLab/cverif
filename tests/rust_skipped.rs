@@ -1795,3 +1795,87 @@ fn a_macro_exported_from_a_block_is_the_macro_of_the_crate_root() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_macro_reexported_through_a_dependency_of_a_dependency_is_known() {
+    let dir = scratch("transitive-macro");
+    let (main, near, middle, deep) = (
+        dir.join("main.rs"),
+        dir.join("near.rs"),
+        dir.join("middle.rs"),
+        dir.join("deep.rs"),
+    );
+    let stream = [
+        artifact(&deep, "deep@1", "deep", "lib"),
+        artifact(&middle, "middle@1", "middle", "lib"),
+        artifact(&near, "near@1", "near", "lib"),
+        artifact(&main, "firmware", "firmware", "lib"),
+    ];
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"near","pkg":"near@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"near@1","deps":[{"name":"middle","pkg":"middle@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"middle@1","deps":[{"name":"deep","pkg":"deep@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"deep@1","deps":[]}
+    ]}}"#;
+    // The macro has the name of a standard one, which is what its name
+    // would be taken for where the re-export is not followed.
+    let adds = "#[macro_export] macro_rules! write { ($v:expr) => { $v.wrapping_add(3) }; }";
+    let implements = "#[macro_export] macro_rules! write { ($t:ident) => {
+        impl Drop for $t { fn drop(&mut self) { unsafe { *self.0 = 7 } } }
+    }; }";
+    let modules = [
+        "pub mod prelude { MACRO pub use crate::write; }",
+        "mod inner { pub mod prelude { MACRO pub use crate::write; } } pub use inner::prelude;",
+        "mod inner { MACRO pub use crate::write; } pub mod prelude { pub use crate::inner::*; }",
+    ];
+    let value = "#[no_mangle] pub fn f(x: u32) -> u32 { write!(x) }";
+    let guard = "pub struct Guard(*mut u32); pub fn other() { write!(Guard); }
+        #[no_mangle] pub fn f(x: u32, p: *mut u32) -> u32 { let _guard = Guard(p); x.wrapping_add(3) }";
+    for (middle_text, near_text) in [
+        // No direct dependency of `near` has a macro of its own.
+        (
+            "pub use deep::prelude;",
+            "mod m { pub use middle::prelude::*; } pub use m::write;",
+        ),
+        ("pub use deep::prelude;", "pub use middle::prelude::write;"),
+        ("pub use deep::prelude;", "pub use middle::prelude::*;"),
+        (
+            "pub use deep::prelude;",
+            "mod m { pub use middle::*; } pub use m::prelude::write;",
+        ),
+        ("pub extern crate deep;", "pub use middle::deep::prelude::write;"),
+        ("pub extern crate deep;", "pub use middle::deep::write;"),
+        ("pub use deep as inner;", "pub use middle::inner::write;"),
+        (
+            "pub mod again { pub use deep::prelude::*; }",
+            "pub use middle::again::write;",
+        ),
+    ] {
+        for module in modules {
+            for import in ["#[macro_use] extern crate near;", "use near::write;", "use near::*;"] {
+                let check = |deep_text: &str, body: &str| {
+                    let sources = [
+                        (&*main, &*format!("{import} {body}")),
+                        (&*near, near_text),
+                        (&*middle, middle_text),
+                        (&*deep, &*module.replace("MACRO", deep_text)),
+                    ];
+                    cargo_status("transitive-macro", &stream, graph, &sources)
+                };
+                let case = format!("{middle_text} / {near_text} / {module} / {import}");
+                // rustc expands the macro of `deep`, whose code this is.
+                assert_eq!(check(adds, value).unwrap(), Status::Proved, "{case}");
+                let other = adds.replace("wrapping_add(3)", "wrapping_add(4)");
+                assert!(matches!(check(&other, value), Ok(Status::Mismatch(_))), "{case}");
+                // The standard `write!` would add nothing to the crate.
+                // This one gives `Guard` a destructor that `f` runs.
+                let result = check(implements, guard);
+                assert!(
+                    result.as_ref().is_err_and(|e| e.contains("impl inside a block")),
+                    "{case}: {result:?}"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

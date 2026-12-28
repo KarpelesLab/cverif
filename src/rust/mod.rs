@@ -1855,7 +1855,7 @@ pub(crate) fn parse_unit(
             return Err(format!("an import may shadow the Rust attribute '{name}'"));
         }
     }
-    krate.names.reexport_macros(&exports, &mut macros)?;
+    krate.names.reexport_macros(&mut macros)?;
     if opts.instance.is_none() && opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
         return Err("configured crate name differs from #![crate_name]".into());
     }
