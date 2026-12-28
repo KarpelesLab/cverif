@@ -12288,6 +12288,7 @@ fn locate_blocks(
     f: &crate::c::ast::Func,
     sym: &crate::image::Symbol,
 ) -> Result<(HashMap<u32, (String, Option<u8>, u32)>, Vec<(u32, u32)>), String> {
+    use crate::thumb::decode::{Op, decode};
     let (mut blocks, mut bytes) = (HashMap::new(), Vec::new());
     for b in &f.asm_blocks {
         let regs: Vec<Option<u8>> = match (b.operand, b.low || image.thumb1_only()) {
@@ -12325,6 +12326,26 @@ fn locate_blocks(
                 "inline assembly {}: not the first thing the binary's {} does",
                 b.name, f.name
             ));
+        }
+        // A branch of the statement to this function's own code outside the statement comes
+        // back to C: the statement is then no end of the path, whatever its last instruction
+        // is (what the binary does from there would be compared with nothing).
+        let (mut pc, body) = (*a, sym.addr..sym.addr + sym.size);
+        while pc < m.end {
+            let bytes = image.read(pc, 4).or_else(|| image.read(pc, 2));
+            let Some(insn) = bytes.and_then(|x| decode(x, pc, false)) else {
+                break;
+            };
+            if let Op::B { target, .. } | Op::Bl { target } | Op::Cbz { target, .. } = insn.op
+                && body.contains(&target)
+                && !(*a..m.end).contains(&target)
+            {
+                return Err(format!(
+                    "inline assembly {}: it branches to {target:#x}, which is in the code of {} outside the statement",
+                    b.name, f.name
+                ));
+            }
+            pc += u32::from(insn.len);
         }
         let first_end = m.ranges.first().map_or(*a, |r| r.1);
         for &(lo, _) in m.ranges.iter().filter(|r| r.0 > *a && r.0 < m.end) {

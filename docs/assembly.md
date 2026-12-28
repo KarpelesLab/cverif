@@ -205,12 +205,18 @@ expressions, ARM state, floating point.
 ## Assembly statements inside a C function
 
 Assembly statements inside a C function are compared as a block in two
-cases. A statement that never falls through (it ends in `b`, `bx` or
-`pop {..., pc}`: MicroPython's `nlr_jump` restores the registers from a buffer
-and returns through the saved link register) ends the path like a call to a
-function that does not return: the binary must reach these instructions, with
-the statement's input operand in a register and with the memory the source
-has at that point. `ldr sp, =symbol` as the first statement of a naked
+cases. A statement that never falls through (it ends in `b`, `bx`,
+`pop {..., pc}` or another load of several registers with PC among them:
+MicroPython's `nlr_jump` restores the registers from a buffer and returns
+through the saved link register) ends the path like a call to a function
+that does not return: the binary must reach these instructions, with the
+statement's input operand in a register and with the memory the source has
+at that point. A last instruction that an `it` of the statement makes
+conditional (`it ne` / `bxne r0`) falls through when the condition does not
+hold: such a statement is not one of these, and the binary may not have the
+statement's instructions in an IT block of its own. Nor is a statement that
+branches to the function's own code outside itself (`b label`, with the
+label in a later statement): it comes back to C. `ldr sp, =symbol` as the first statement of a naked
 function (a reset handler) is a stack switch, after which the C body is
 verified for any stack. In both cases the instructions must be in the
 function's code exactly once, nothing may jump into their middle, and such a

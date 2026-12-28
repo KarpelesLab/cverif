@@ -1754,6 +1754,110 @@ fn a_load_of_pc_is_the_end_of_the_path() {
     );
 }
 
+/// A jump that is conditional is not the end of the path.  In the source: a statement whose
+/// last instruction an `it` of it makes conditional falls through when the condition does
+/// not hold, and what follows it is the function's.  In the binary: the instructions of a
+/// statement that never falls through are not in an IT block, where they would be passed
+/// over.  Each binary below returns 6 where the source returns 5, or goes on where the
+/// source does not.
+#[test]
+fn a_conditional_jump_is_not_the_end_of_the_path() {
+    let not_proved = |source: &str, code: &[u16], genuine: bool| {
+        let s = status_of(source, code);
+        assert!(
+            matches!(s, Status::Unsupported(_)) || (!genuine && matches!(s, Status::Mismatch(_))),
+            "{source}\n{code:04x?}: {}: {}",
+            s.label(),
+            s.detail()
+        );
+    };
+    // push {r4, lr}; cmp r0, #0; it ne; ldmiane.w r0, {r4, pc}; movs r0, #k; pop {r4, pc}
+    let load = r#"int f(const unsigned *p) {
+        __asm__ volatile("cmp %0, #0\n it ne\n ldmiane %0, {r4, pc}" : : "r"(p) : "r4", "lr", "memory", "cc");
+        return 5; }"#;
+    not_proved(load, &[0xb510, 0x2800, 0xbf18, 0xe890, 0x8010, 0x2005, 0xbd10], true);
+    not_proved(load, &[0xb510, 0x2800, 0xbf18, 0xe890, 0x8010, 0x2006, 0xbd10], false);
+    // cmp r0, #0; it ne; bxne r0; movs r0, #k; bx lr
+    let jump = r#"int f(void (*p)(void)) {
+        __asm__ volatile("cmp %0, #0\n it ne\n bxne %0" : : "r"(p) : "memory", "cc");
+        return 5; }"#;
+    not_proved(jump, &[0x2800, 0xbf18, 0x4700, 0x2005, 0x4770], true);
+    not_proved(jump, &[0x2800, 0xbf18, 0x4700, 0x2006, 0x4770], false);
+    // the second of an `ite`, and a pop
+    let pop = r#"int f(unsigned x) {
+        __asm__ volatile("cmp %0, #0\n ite eq\n moveq r1, #1\n popne {r4, pc}" : : "r"(x) : "r1", "cc");
+        return 5; }"#;
+    not_proved(pop, &[0x2800, 0xbf0c, 0x2101, 0xbd10, 0x2006, 0x4770], false);
+
+    // The statement without the condition is the end of the path (`bx r0` and nothing
+    // more is what a compiler makes of the function) ...
+    let always = r#"int f(void (*p)(void)) {
+        __asm__ volatile("bx %0" : : "r"(p) : "memory");
+        __builtin_unreachable(); }"#;
+    assert_eq!(status_of(always, &[0x4700]), Status::Proved);
+    // ... and so is one whose `it` is over before its last instruction ...
+    let before = r#"int f(void (*p)(void)) {
+        __asm__ volatile("cmp %0, #0\n it eq\n moveq r1, #1\n bx %0" : : "r"(p) : "r1", "cc", "memory");
+        __builtin_unreachable(); }"#;
+    assert_eq!(status_of(before, &[0x2800, 0xbf08, 0x2101, 0x4700]), Status::Proved);
+    // ... but not in a binary that has it in an IT block and goes on to return:
+    // push {lr}; cmp r0, #0; it ne; bxne r0; movs r0, #6; pop {pc}
+    not_proved(always, &[0xb500, 0x2800, 0xbf18, 0x4700, 0x2006, 0xbd00], false);
+    // push {r4, lr}; cmp r0, #0; it ne; ldmiane.w r0, {r4, pc}; movs r0, #6; pop {r4, pc}
+    let loads = r#"int f(const unsigned *p) {
+        __asm__ volatile("ldmia %0, {r4, pc}" : : "r"(p) : "r4", "lr", "memory");
+        __builtin_unreachable(); }"#;
+    assert_eq!(status_of(loads, &[0xb510, 0xe890, 0x8010]), Status::Proved);
+    not_proved(loads, &[0xb510, 0x2800, 0xbf18, 0xe890, 0x8010, 0x2006, 0xbd10], false);
+}
+
+/// A statement that never falls through but branches to the function's own code comes
+/// back to C: it is not the end of the path, and what the binary does from there is not
+/// taken for compared.  Each function below returns through the code after its statement,
+/// which the mutant changes.
+#[test]
+fn a_statement_that_branches_back_into_its_function_is_not_the_end_of_the_path() {
+    if !have(GCC) {
+        return;
+    }
+    let src = tmp("asm_back.c");
+    std::fs::write(
+        &src,
+        "#ifndef MUTANT\n#define MUTANT 0\n#endif\n\
+         int skipper(void (*p)(void)) {\n\
+         __asm__ volatile(\"cbz %0, skip_here\\n bx %0\" : : \"r\"(p) : \"memory\");\n\
+         __asm__ volatile(\"skip_here:\");\n\
+         return 6 + MUTANT; }\n\
+         int jumper(int x) {\n\
+         __asm__ volatile(\"b jump_here\");\n\
+         x = 5;\n\
+         __asm__ volatile(\"jump_here:\");\n\
+         return x + MUTANT; }\n\
+         int caller(void (*p)(void)) {\n\
+         __asm__ volatile(\"bl call_here\\n bx %0\" : : \"r\"(p) : \"memory\", \"lr\");\n\
+         __asm__ volatile(\"call_here:\");\n\
+         return 6 + MUTANT; }\n",
+    )
+    .unwrap();
+    for level in ["-Os", "-O2"] {
+        for mutant in [0, 1] {
+            let r = check(
+                &compile(GCC, &src, "cortex-m3", level, &[&format!("-DMUTANT={mutant}")]),
+                &src,
+            );
+            assert_eq!(r.funcs.len(), 3, "{level} {mutant}\n{}", describe(&r));
+            for f in &r.funcs {
+                assert!(
+                    matches!(f.status, Status::Unsupported(_))
+                        || (mutant == 1 && matches!(f.status, Status::Mismatch(_))),
+                    "{level} mutant {mutant}\n{}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// The reproducer of issue #253 as GCC compiles it, at each level: proved, and a build
 /// whose statement loads other registers, or loads them from another place, is not.
 #[test]

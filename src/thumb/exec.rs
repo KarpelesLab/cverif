@@ -5589,6 +5589,13 @@ impl Machine {
             if !self.blocks.is_empty()
                 && let Some((name, r, next)) = self.blocks.get(&pc).cloned()
             {
+                // (The statement is the source's whenever it is reached: one the binary has
+                // in an IT block, and passes over when the condition does not hold, is not.)
+                if in_it {
+                    return Err(Stop::Unsupported(format!(
+                        "inline assembly {name}: its instructions are in an IT block of the binary at {pc:#x}"
+                    )));
+                }
                 let arg = r.map(|r| self.regs[r as usize]);
                 self.pc = next;
                 return Ok(Exit::Asm { name, arg, out: None });

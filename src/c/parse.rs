@@ -5432,11 +5432,25 @@ impl<'a> Parser<'a> {
         {
             return Err(": data or directives in the statement".into());
         }
-        let terminal = match items.last() {
-            Some(Item::Insn(Op::B { cond: Cond::Al, .. } | Op::Bx { .. }, _)) => true,
-            Some(Item::Insn(Op::LoadMulti { regs, .. }, _)) => regs & 0x8000 != 0,
-            _ => false,
-        };
+        // (An instruction that an `it` of the statement makes conditional is passed over
+        // when the condition does not hold: a statement that ends in one falls through.)
+        let (mut in_it, mut conditional) = (0u32, false);
+        for i in &items {
+            match i {
+                Item::Insn(Op::It { mask, .. }, _) => in_it = 4 - (mask & 0xf).trailing_zeros().min(3),
+                Item::Insn(..) | Item::LoadLit(..) => {
+                    conditional = in_it > 0;
+                    in_it = in_it.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        let terminal = !conditional
+            && match items.last() {
+                Some(Item::Insn(Op::B { cond: Cond::Al, .. } | Op::Bx { .. }, _)) => true,
+                Some(Item::Insn(Op::LoadMulti { regs, .. }, _)) => regs & 0x8000 != 0,
+                _ => false,
+            };
         let sets_sp = !terminal && input.is_none() && naked && matches!(items[..], [Item::LoadLit(13, _)]);
         if sets_sp && !self.asm_blocks.is_empty() {
             return Err(": the stack is switched after other assembly".into());
