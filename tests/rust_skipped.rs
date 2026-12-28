@@ -1366,3 +1366,26 @@ fn an_impl_inside_a_block_stops_the_crate() {
         assert!(result.is_ok(), "{item}: {:?}", result.err());
     }
 }
+
+/// The method tells the impl of `Drop`, under whatever path the trait is
+/// written, and `r#drop` is the same name.
+#[test]
+fn a_destructor_under_a_raw_name_is_not_left_out() {
+    let read = |item: &str| {
+        let text = format!(
+            "#![no_std]\npub struct Guard(*mut u32);\n{item}\n\
+             #[no_mangle]\npub unsafe extern \"C\" fn f(p: *mut u32, x: u32) -> u32 {{\n    \
+             let _guard = Guard(p);\n    x.wrapping_add(1)\n}}\n"
+        );
+        cverif::rust::parse_text("raw.rs", &text)
+    };
+    for item in [
+        "impl Drop for Guard { fn r#drop(&mut self) { unsafe { *self.0 = 7 } } }",
+        "use core::ops::Drop as Last;\nimpl Last for Guard { fn r#drop(&mut self) { unsafe { *self.0 = 7 } } }",
+        "use core::ops::Drop as Last;\nimpl Last for Guard { fn drop(&mut self) { unsafe { *self.0 = 7 } } }",
+        "use core::ops as o;\nimpl o::Drop for Guard { fn r#drop(&mut self) { unsafe { *self.0 = 7 } } }",
+    ] {
+        assert!(read(item).is_err(), "{item}");
+    }
+    assert!(read("impl Drop for Guard { fn drop(&mut self) { unsafe { *self.0 = 7 } } }").is_ok());
+}

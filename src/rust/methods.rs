@@ -536,6 +536,11 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
         for pair in body.t.windows(2) {
             if pair[0].text == "fn" {
                 let name = pair[1].text;
+                // `r#drop` is the same name. The trait may be written
+                // with any path, so the method is what tells its impl.
+                if name == "r#drop" && !is_trait {
+                    return Err("unresolved Rust destructor body".into());
+                }
                 if name == "drop" && !is_trait {
                     for (owner, bindings) in drops::owners(krate, d)? {
                         let mut items = members(d, owner, Some(drops::TRAIT), &mut krate.name)?;
