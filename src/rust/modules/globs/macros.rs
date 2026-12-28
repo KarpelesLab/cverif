@@ -149,6 +149,7 @@ impl Names {
             return Ok(deferred);
         }
         let mut macro_only = Vec::new();
+        let mut candidates = Vec::new();
         let pending = globs
             .pending
             .iter()
@@ -184,7 +185,7 @@ impl Names {
             } else {
                 let (source, item) = split(&target);
                 if pending.contains(source) {
-                    deferred.entry(module.into()).or_default().push(Deferred {
+                    candidates.push(Deferred {
                         source: source.into(),
                         key: key.clone(),
                         item: item.into(),
@@ -204,6 +205,49 @@ impl Names {
                 .entry(module.into())
                 .or_default()
                 .insert(name.into(), binding);
+        }
+        // An import that names an item of a module with glob imports waits
+        // for that module only where the name could be a macro there: the
+        // globs of the module can bring one in. A glob gives a macro the
+        // name it has, and an import waiting here gives its own name to
+        // what it finds under the name it asks for. So a name that no
+        // macro has now, in this crate or in a dependency, and that no
+        // waiting import could make of such a name, is no macro anywhere
+        // when the globs are done. An import of it is an ordinary one,
+        // declared with the others: making it wait would turn a module
+        // that imports from its child, which globs it back, into a cycle.
+        let mut possible: HashSet<String> = self
+            .macro_bindings
+            .values()
+            .flat_map(|names| names.keys().cloned())
+            .collect();
+        possible.extend(private.iter().chain(exported).map(|path| split(path).1.to_owned()));
+        // A glob of a dependency can reach a module that the dependency
+        // re-exports from one of its own.
+        let mut libraries: Vec<&Library> = self.dependencies.values().flatten().map(|lib| &**lib).collect();
+        let mut seen = HashSet::new();
+        while let Some(lib) = libraries.pop() {
+            if seen.insert(std::ptr::from_ref(lib)) {
+                possible.extend(lib.macros.keys().map(|path| split(path).1.to_owned()));
+                libraries.extend(lib.names.dependencies.values().flatten().map(|lib| &**lib));
+            }
+        }
+        loop {
+            let known = possible.len();
+            for alias in &candidates {
+                if possible.contains(&alias.item) {
+                    possible.insert(split(&alias.key).1.to_owned());
+                }
+            }
+            if possible.len() == known {
+                break;
+            }
+        }
+        for alias in candidates {
+            if possible.contains(&alias.item) {
+                let module = split(&alias.key).0.to_owned();
+                deferred.entry(module).or_default().push(alias);
+            }
         }
         for key in macro_only {
             Arc::make_mut(&mut self.aliases).remove(&key);

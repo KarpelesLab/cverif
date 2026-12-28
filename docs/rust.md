@@ -515,6 +515,14 @@ precedence over a glob or a `#[macro_use]` crate import. A glob can
 repeat the same export as `#[macro_use]`. Competing definitions from
 globs and cyclic glob dependencies remain unsupported.
 
+An import that names an item of a module with glob imports, such as
+`pub use self::inner::Item;` beside `mod inner { use super::*; ... }`,
+could be the import of a macro that a glob brings into that module. It
+waits for the module only when the name is one a macro has, in the crate
+or in a dependency, or one that such an import gives to a macro. So a
+module can import the items of a child that globs it back, as long as no
+macro has their names; when one has, this is "cyclic Rust glob imports".
+
 `#[macro_use] extern crate alloc;` names the standard alloc library
 when the build has no dependency called `alloc`. It brings `vec!` and
 `format!` into scope. Neither is expanded, since what they build needs

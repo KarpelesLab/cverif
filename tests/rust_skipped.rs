@@ -1153,3 +1153,76 @@ fn a_type_or_a_path_is_taken_in_an_arm_that_a_later_arm_could_replace() {
     assert!(read("adder!(by_six: u32, 6);", "adder!(by_six: 'a + Send, 6);").is_err());
     assert!(read("adder!(by_six: u32, 6);", "adder!(by_six: u32 + Send, 6);").is_err());
 }
+
+#[test]
+fn an_import_from_a_child_that_globs_its_parent_is_no_cycle() {
+    proved_and_each_changed(
+        "child_glob",
+        "child_glob.rs",
+        &["stepped", "twiced", "chained"],
+        &[
+            // The child reads the parent's function through its glob.
+            (
+                "stepped",
+                "pub fn base() -> u32 {\n        3",
+                "pub fn base() -> u32 {\n        4",
+            ),
+            // Its own function comes before the parent's of the same name.
+            (
+                "stepped",
+                "fn scale() -> u32 {\n            7",
+                "fn scale() -> u32 {\n            5",
+            ),
+            (
+                "stepped",
+                "fn scale() -> u32 {\n            7",
+                "fn unused() -> u32 {\n            7",
+            ),
+            (
+                "twiced",
+                "pub fn scale() -> u32 {\n        5",
+                "pub fn scale() -> u32 {\n        6",
+            ),
+            ("twiced", "$e.wrapping_mul(2)", "$e.wrapping_mul(4)"),
+            ("chained", "x.wrapping_mul(3)", "x.wrapping_mul(5)"),
+            ("chained", "$e.wrapping_mul(2)", "$e.wrapping_mul(4)"),
+        ],
+    );
+    let text = std::fs::read_to_string(corpus("child_glob.rs")).unwrap();
+    let read = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        cverif::rust::parse_text("child_glob.rs", &text.replace(old, new))
+    };
+    let cyclic = |result: Result<cverif::c::ast::Program, String>| {
+        assert!(result.is_err_and(|e| e.contains("cyclic Rust glob imports")));
+    };
+    // A macro of the crate has the name: the import could be its import,
+    // through the glob of the child, and has to wait for the child.
+    cyclic(read(
+        "pub mod outer {",
+        "#[macro_export]\nmacro_rules! apply { () => { 0u32 }; }\npub mod outer {",
+    ));
+    // The same when the name is one that an import gives to a macro.
+    cyclic(read(
+        "pub use self::inner::apply;",
+        "pub use self::inner::apply;\n    pub use self::inner::twice as wide;\n    pub use crate::tools::twice;",
+    ));
+    // A macro that goes around: rustc resolves it, and it is refused.
+    cyclic(read(
+        "pub mod outer {",
+        "pub use self::again::double as wide;\nmod again { pub use super::*; }\npub mod outer {",
+    ));
+    // Two globs that read each other are still a cycle.
+    cyclic(read(
+        "pub mod outer {",
+        "pub mod left { pub use super::right::*; }\npub mod right { pub use super::left::*; }\npub mod outer {",
+    ));
+    // The name comes to the child by a glob of its own, and the parent's
+    // import of it comes back by the other: not followed.
+    let around = read(
+        "    mod inner {\n        use super::*;",
+        "    pub mod third {\n        pub fn value() -> u32 {\n            9\n        }\n    }\n    \
+         pub use self::inner::value;\n    mod inner {\n        pub use super::third::*;\n        use super::*;",
+    );
+    assert!(around.is_err_and(|e| e.contains("ambiguous Rust glob import")));
+}
