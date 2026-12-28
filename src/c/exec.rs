@@ -8863,6 +8863,16 @@ impl<'a> CExec<'a> {
         }
     }
 
+    /// Whether the function being executed is one of a C source.  The orders of evaluation
+    /// that the executor tries besides those of two operands, of the two sides of an
+    /// assignment and of the arguments of a call are C's: Rust evaluates from left to
+    /// right, and its front end builds the expressions of a Rust function for the orders
+    /// the executor had when it was written (`rust::order`), so nothing more is turned
+    /// round there.
+    fn c_orders(&self) -> bool {
+        !(self.frames.last()).is_some_and(|f| self.prog().rust.contains_key(&f.func))
+    }
+
     /// The source stores `size` bytes at `addr` through an lvalue (see `rw`).
     fn rw_store(&mut self, addr: T, size: u32) {
         self.rw_stores.push(self.rw.len());
@@ -10396,7 +10406,7 @@ impl<'a> CExec<'a> {
                 // pointer first, or the count where one of the two does something
                 // (`t[(*i)++][*j]`, `(*i)++[a + *j]`, which GCC and clang read differently).
                 let t0 = self.activity();
-                let open = (effectful(self.prog(), ptr) || effectful(self.prog(), idx))
+                let open = ((effectful(self.prog(), ptr) || effectful(self.prog(), idx)) && self.c_orders())
                     .then(|| ctx.order_point(crate::sym::ORDER_OPERANDS, e as *const Expr as usize));
                 if let Some((true, _)) = open {
                     let root = self.ptr_root.take();
@@ -10936,11 +10946,10 @@ impl<'a> CExec<'a> {
                 // So what a comma operator in an operand sequences before the operand's
                 // value is evaluated first, in the order the comma gives it, and then the
                 // operands in either order: one more order of the source's, tried as the
-                // others are.  (Not of a Rust function, whose operands are evaluated from
-                // left to right: `rust::order` builds its expressions for that.)
+                // others are.  (Not of a Rust function, see `c_orders`.)
                 let mut early = Vec::new();
                 let comma = comma_prefix(a, &mut early).or(comma_prefix(b, &mut early));
-                let comma = comma.filter(|_| !(self.frames.last()).is_some_and(|f| p.rust.contains_key(&f.func)));
+                let comma = comma.filter(|_| self.c_orders());
                 let s0 = self.activity();
                 let early_at = comma.map(|c| ctx.order_point(crate::sym::ORDER_SPLIT, c as *const Expr as usize));
                 if let Some((true, _)) = early_at {
@@ -11046,7 +11055,7 @@ impl<'a> CExec<'a> {
             EK::PtrDiff(a, b, es) => {
                 // (In either order where one of the two does something, as `EK::PtrAdd`.)
                 let t0 = self.activity();
-                let open = (effectful(p, a) || effectful(p, b))
+                let open = ((effectful(p, a) || effectful(p, b)) && self.c_orders())
                     .then(|| ctx.order_point(crate::sym::ORDER_OPERANDS, e as *const Expr as usize));
                 if let Some((true, _)) = open {
                     self.eval_ahead(ctx, b)?;
@@ -11351,7 +11360,7 @@ impl<'a> CExec<'a> {
                 // (`t[p->n++] += *q`), `b` is evaluated after that or before it (C11 6.5.16p3:
                 // the operands are unsequenced): GCC finds `a` first, clang evaluates `b` first.
                 let mut others = Vec::new();
-                let effect = effectful(p, lv);
+                let effect = effectful(p, lv) && self.c_orders();
                 if effect && !beside_prev(newv, &mut others) {
                     others.clear();
                 }
