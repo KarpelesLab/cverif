@@ -2535,3 +2535,6 @@ unsequenced	emit_changed_differs	0.0
 unsequenced	the_compilers_code_is_proved	0.5
 unsequenced	the_loop_of_the_issue_is_no_difference	25.7
 unsequenced	what_c_sequences_stays_sequenced	0.1
+lib	verify::ct_ahead::tests::a_check_stopped_ahead_finds_a_routine_that_does_not_divide_as_any_other_does	0.0
+lib	verify::ct_ahead::tests::a_check_stopped_ahead_leaves_what_a_routine_keeps_as_its_code_says	0.0
+lib	verify::ct_ahead::tests::nothing_is_started_ahead_while_checks_of_the_round_wait_for_a_thread	0.0

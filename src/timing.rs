@@ -54,8 +54,13 @@ pub(crate) fn restore_clock(state: bool) {
     CLOCK_STRUCK.with(|c| c.set(state));
 }
 
+/// Whether `deadline` is reached.  What has no deadline is never cut, not by a stop either
+/// (see [`droppable`]): a computation that is given none is one whose answer must not depend
+/// on when or by whom it is made, since it is kept for the whole run (what the code of a
+/// routine keeps, whether a routine divides: `verify::code_keeps`,
+/// `verify::qualify::refuted_division`).
 pub(crate) fn deadline_reached(deadline: Option<Instant>) -> bool {
-    let reached = dropped() || deadline.is_some_and(|d| fallen() || past(d));
+    let reached = deadline.is_some_and(|d| fallen() || past(d));
     if reached {
         clock_struck();
     }
@@ -117,11 +122,17 @@ thread_local! {
 
 /// Run `f`, the verification of a function whose result is used only if `dropped` is not
 /// set by the time it ends (a check of constant time made ahead of its round, see
-/// `verify::ct_ahead`): once it is set, every deadline of the function is reached
+/// `verify::ct_ahead`): once it is set, every deadline the function has is reached
 /// ([`deadline_reached`], [`past`], [`wall_reached`]), so the function ends where it next
 /// looks at its clock, as one whose time is over, and the thread is free for work that is
 /// asked for.  What it returns then is the result of a function the clock cut, which its
 /// maker drops unread: nothing of it is kept.
+///
+/// What the function computes with no deadline runs to its end all the same
+/// ([`deadline_reached`] of none): those are the answers that depend on the image alone and
+/// that every later function of the run reads from a table.  A stop that cut one short
+/// would leave a wrong answer there for the rest of the run.  They are bounded by their own
+/// limits of steps, so the stop waits for little.
 pub(crate) fn droppable<V>(dropped: &std::sync::Arc<std::sync::atomic::AtomicBool>, f: impl FnOnce() -> V) -> V {
     /// (Taken back on whatever way out.)
     struct Outer(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
@@ -651,7 +662,8 @@ mod tests {
         });
         assert_eq!(seen.0, (false, false, false, false));
         assert!(!seen.1);
-        assert_eq!(seen.2, (true, true, true, true));
+        // (All the deadlines it has; what has none is not cut.)
+        assert_eq!(seen.2, (true, true, false, true));
         // (It ends as what the clock cut: its maker sees that the clock struck.)
         assert!(seen.3);
         assert!(!past(far) && !deadline_reached(None) && !wall_reached(), "taken back");

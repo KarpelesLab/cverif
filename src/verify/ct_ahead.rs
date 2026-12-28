@@ -220,6 +220,8 @@ struct Now {
     index: usize,
     jobs: Vec<Job>,
     found: HashMap<Job, (FuncOutcome, bool)>,
+    /// How many of its checks a thread of the round has taken up ([`Ahead::begins`]).
+    begun: usize,
 }
 
 #[derive(Default)]
@@ -252,6 +254,14 @@ struct State {
 }
 
 impl State {
+    /// The checks of the round in progress that no thread of the round has taken up yet.
+    /// While there are some, nothing is started ahead: a thread of the round that ends a
+    /// check takes the next one at once, and a check started ahead in between would be
+    /// stopped for it ([`Ahead::inline`]), once for each check of the round.
+    fn waiting(&self) -> usize {
+        (self.now.as_ref()).map_or(0, |now| now.jobs.len().saturating_sub(now.begun))
+    }
+
     /// The checks made ahead that threads are making and that are still asked for.
     fn active(&self) -> usize {
         (self.tasks.iter())
@@ -587,10 +597,25 @@ impl<'a> Ahead<'a> {
             index,
             jobs: jobs.to_vec(),
             found: HashMap::new(),
+            begun: 0,
         });
         st.news += 1;
         drop(st);
         self.wake.notify_all();
+    }
+
+    /// A thread of the round takes up one of the checks of the round in progress (to find
+    /// it made, to make it, or to leave it unmade): see `State::waiting`.
+    pub(super) fn begins(&self) {
+        let mut st = self.lock();
+        if let Some(now) = &mut st.now {
+            now.begun += 1;
+        }
+        let none_waits = st.waiting() == 0;
+        drop(st);
+        if none_waits {
+            self.wake.notify_all();
+        }
     }
 
     /// The round in progress has the result `out` for its check `job` (`slow`: the clock
@@ -845,7 +870,9 @@ impl<'a> Ahead<'a> {
                 if st.over {
                     return;
                 }
-                let room = st.inline + st.active() < self.cap.min(crate::mem::parallel_capacity()) && !self.no_room();
+                let room = st.waiting() == 0
+                    && st.inline + st.active() < self.cap.min(crate::mem::parallel_capacity())
+                    && !self.no_room();
                 let next = (st.tasks.iter_mut()).find(|t| !t.taken && !t.dropped.load(Relaxed));
                 if room && let Some(task) = next {
                     task.taken = true;
@@ -1207,5 +1234,75 @@ mod tests {
         assert!(seen.waits.contains(&jobs[3]));
         let st = ahead.lock();
         assert!(!(st.tasks.iter()).any(|t| t.order.job == jobs[3] && seen.wanted.contains(&t.id)));
+    }
+
+    /// While checks of the round in progress wait for a thread of the round, nothing is
+    /// started ahead: the thread that ends a check takes the next one at once, and a check
+    /// started ahead in between would be stopped for it, once for each check of the round.
+    #[test]
+    fn nothing_is_started_ahead_while_checks_of_the_round_wait_for_a_thread() {
+        let image = image();
+        let prog = crate::c::parse_text("a.c", "void helper(unsigned *p) {}", &Default::default()).unwrap();
+        let env = CEnv::new(&prog, &image);
+        let opts = Options {
+            jobs: 2,
+            ..Options::default()
+        };
+        let progress = Progress::open(None);
+        let run = Run {
+            prog: &prog,
+            image: &image,
+            env: &env,
+            opts: &opts,
+            progress: &progress,
+        };
+        let ahead = Ahead::new(run).expect("no test hook is set");
+        assert_eq!(ahead.lock().waiting(), 0, "before the first round");
+        let jobs: Vec<Job> = (0..3).map(|f| (f, None)).collect();
+        ahead.round_starts(0, &jobs);
+        assert_eq!(ahead.lock().waiting(), 3);
+        ahead.begins();
+        ahead.begins();
+        assert_eq!(ahead.lock().waiting(), 1, "one check has no thread yet");
+        ahead.begins();
+        assert_eq!(ahead.lock().waiting(), 0, "every check of the round has its thread");
+        // (Between two rounds nothing waits.)
+        ahead.round_ends(&[], false);
+        assert_eq!(ahead.lock().waiting(), 0);
+    }
+
+    /// What a routine's code keeps (`code_keeps`) is found once for the image and kept in a
+    /// table every check of the run reads (`CEnv::keeps`): it has no clock of its own, so
+    /// that it says the same whoever asks first.  A check made ahead that is stopped
+    /// (`timing::droppable`) while it asks must not leave there another answer than the
+    /// code's: every later check, of any round, pass or queue, would read it.
+    #[test]
+    fn a_check_stopped_ahead_leaves_what_a_routine_keeps_as_its_code_says() {
+        // mov r3,sp; subs r0,#1; bne 1000; bx lr
+        let code = [0x466b_u16, 0x3801, 0xd1fc, 0x4770];
+        let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+        let image = Image::from_raw(&bytes, 0x1000, "00001000 T loop_fn\n").unwrap();
+        let says = code_keeps(&image, &Default::default(), 0x1000, false);
+        assert_eq!(says.keep, 0x1006, "r1, r2 and r12");
+        // The table of the run, and a check made ahead that is stopped when it asks.
+        let table = KeepsMemo::default();
+        let stopped = Arc::new(AtomicBool::new(true));
+        crate::timing::droppable(&stopped, || code_keeps(&image, &table, 0x1000, false));
+        // A check of the round itself, on a thread that nothing stopped.
+        assert_eq!(code_keeps(&image, &table, 0x1000, false), says);
+    }
+
+    /// Likewise what shows that a routine does not divide (`qualify::refuted_division`,
+    /// which `division_refuted` keeps for the run in `CEnv::refutes`): the same answer on a
+    /// thread whose check was stopped as on any other.
+    #[test]
+    fn a_check_stopped_ahead_finds_a_routine_that_does_not_divide_as_any_other_does() {
+        // bx lr: returns its first argument
+        let image = image();
+        let says = qualify::refuted_division(&image, 0x1001, false);
+        assert_eq!(says.as_deref(), Some("it returns 100 for 100 / 7, not 14"));
+        let stopped = Arc::new(AtomicBool::new(true));
+        let ahead = crate::timing::droppable(&stopped, || qualify::refuted_division(&image, 0x1001, false));
+        assert_eq!(ahead, says);
     }
 }

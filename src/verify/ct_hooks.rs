@@ -3504,6 +3504,10 @@ fn ct_rounds(
         let check = |i: u32| {
             let (fid, at) = jobs[i as usize];
             let job = (fid, at);
+            // (Nothing is started ahead while checks of the round wait for a thread.)
+            if let Some(ahead) = ahead {
+                ahead.begins();
+            }
             // (Made before, to its end: it needs no time.)
             let before = known.and_then(|k| k.get(&job));
             if let Some((o, true)) = before {
