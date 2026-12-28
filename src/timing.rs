@@ -55,7 +55,7 @@ pub(crate) fn restore_clock(state: bool) {
 }
 
 pub(crate) fn deadline_reached(deadline: Option<Instant>) -> bool {
-    let reached = deadline.is_some_and(|d| fallen() || past(d));
+    let reached = dropped() || deadline.is_some_and(|d| fallen() || past(d));
     if reached {
         clock_struck();
     }
@@ -106,6 +106,37 @@ pub(crate) fn path_explored() {
 /// [`fall_after_paths`]).
 fn fallen() -> bool {
     PATHS_LEFT.with(|c| c.get()) == Some(0)
+}
+
+thread_local! {
+    /// What a thread makes that nothing may come to need (see [`droppable`]): set, the
+    /// result is asked for no longer.
+    static DROPPED: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, the verification of a function whose result is used only if `dropped` is not
+/// set by the time it ends (a check of constant time made ahead of its round, see
+/// `verify::ct_ahead`): once it is set, every deadline of the function is reached
+/// ([`deadline_reached`], [`past`], [`wall_reached`]), so the function ends where it next
+/// looks at its clock, as one whose time is over, and the thread is free for work that is
+/// asked for.  What it returns then is the result of a function the clock cut, which its
+/// maker drops unread: nothing of it is kept.
+pub(crate) fn droppable<V>(dropped: &std::sync::Arc<std::sync::atomic::AtomicBool>, f: impl FnOnce() -> V) -> V {
+    /// (Taken back on whatever way out.)
+    struct Outer(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            DROPPED.with(|d| *d.borrow_mut() = self.0.take());
+        }
+    }
+    let _outer = Outer(DROPPED.with(|d| d.borrow_mut().replace(dropped.clone())));
+    f()
+}
+
+/// Whether what this thread makes is asked for no longer (see [`droppable`]).
+fn dropped() -> bool {
+    DROPPED.with(|d| (d.borrow().as_ref()).is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 /// The clock of the function a thread verifies: see [`function_clock`].
@@ -244,9 +275,10 @@ pub(crate) fn work_starts() {
 /// Whether the deadline that no wait moves (see [`function_clock`]) is reached for the
 /// function this thread verifies.
 pub(crate) fn wall_reached() -> bool {
-    (CLOCK.with(|c| c.get()))
-        .and_then(|c| c.wall)
-        .is_some_and(|w| fallen() || Instant::now() >= w)
+    dropped()
+        || (CLOCK.with(|c| c.get()))
+            .and_then(|c| c.wall)
+            .is_some_and(|w| fallen() || Instant::now() >= w)
 }
 
 /// Until when a wait that is not counted (see [`waiting`]) lasts at most, for a function
@@ -269,6 +301,9 @@ pub(crate) fn wait_end(deadline: Option<Instant>) -> Option<Instant> {
 /// later by the time the function waited (see [`function_clock`]), but never later than its
 /// wall.  (The usual case costs one look at the clock: nothing was waited for.)
 pub(crate) fn past(deadline: Instant) -> bool {
+    if dropped() {
+        return true;
+    }
     let now = Instant::now();
     if now < deadline {
         return false;
@@ -583,5 +618,47 @@ mod tests {
         ] {
             assert_eq!(shared_limit(other, share, own), other);
         }
+    }
+
+    /// What is made for a result that may be dropped sees every deadline reached once it
+    /// is, on the thread that makes it and for as long as it makes it: no other thread,
+    /// and nothing the thread does afterwards.
+    #[test]
+    fn work_that_is_dropped_sees_its_deadlines_reached() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let far = Instant::now() + Duration::from_secs(3600);
+        let flag = Arc::new(AtomicBool::new(false));
+        let seen = droppable(&flag, || {
+            let before = (
+                past(far),
+                deadline_reached(Some(far)),
+                deadline_reached(None),
+                wall_reached(),
+            );
+            flag.store(true, Relaxed);
+            // (Another thread makes something else.)
+            let other = std::thread::scope(|s| s.spawn(|| past(far) || deadline_reached(None)).join().unwrap());
+            let (after, struck) = clocked(|| {
+                (
+                    past(far),
+                    deadline_reached(Some(far)),
+                    deadline_reached(None),
+                    wall_reached(),
+                )
+            });
+            (before, other, after, struck)
+        });
+        assert_eq!(seen.0, (false, false, false, false));
+        assert!(!seen.1);
+        assert_eq!(seen.2, (true, true, true, true));
+        // (It ends as what the clock cut: its maker sees that the clock struck.)
+        assert!(seen.3);
+        assert!(!past(far) && !deadline_reached(None) && !wall_reached(), "taken back");
+        // (Nested: the outer one is back when the inner one ends.)
+        let inner = Arc::new(AtomicBool::new(false));
+        let nested = droppable(&flag, || (droppable(&inner, || past(far)), past(far)));
+        assert_eq!(nested, (false, true));
+        restore_clock(false);
     }
 }

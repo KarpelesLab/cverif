@@ -1,7 +1,7 @@
 //! Where the equivalence driver hands over to the constant-time checker (`crate::ct`): calls,
 //! the setting up of the checker of a function, and the verdict.
 
-use super::progress::{Check, Progress};
+use super::progress::Progress;
 use super::*;
 use crate::ct::{Arg, Checker, Outcome, Show, Violation};
 
@@ -638,11 +638,7 @@ pub(super) fn ct_event(
                 }
             }
         }
-        public_result_word = spec
-            .slot_returns
-            .get(name)
-            .copied()
-            .filter(|a| facts.public_slots.contains(a));
+        public_result_word = spec.slot_return(name).filter(|a| facts.public_slots.contains(a));
         let borrowed = callee
             .filter(|_| all)
             .and_then(|fid| borrowed_secrets(ctx, job, ct, m, ev, fid, &vals));
@@ -868,7 +864,7 @@ pub(super) fn ct_event(
     // Exclude only the stores whose own paths rule out this argument.
     // Other parameters (including aliases), fixed stores and a dirty
     // world still have their usual effects.
-    if let Some(guarded) = spec.nonnull_stores.get(name) {
+    if let Some(guarded) = spec.nonnull_stores(name) {
         behind.retain(|&i| {
             let null = vals
                 .get(i)
@@ -944,7 +940,7 @@ pub(super) fn ct_event(
         // Static objects have the same addresses in both functions. Keep
         // the callee's writes there for our callers, and for our own loads
         // after the call, even at addresses that may alias a parameter.
-        if let Some(words) = spec.fixed_stores.get(name) {
+        if let Some(words) = spec.fixed_stores(name) {
             if !ct.dirty {
                 ct.fixed_stores.extend(words);
                 ct.dirty = ct.fixed_stores.len() > crate::ct::PLACE_WORDS as usize;
@@ -2562,10 +2558,7 @@ impl Inputs {
             .with_dirty_params(&self.params)
             .with_store_masks(&self.masks)
             .with_secret_ret(&self.secret_ret);
-        next.slot_returns.clone_from(&self.slots);
-        next.written.clone_from(&self.written);
-        next.nonnull_stores.clone_from(&self.nonnull);
-        next.fixed_stores.clone_from(&self.fixed);
+        next.set_round(&self.slots, &self.written, &self.nonnull, &self.fixed);
         next
     }
 }
@@ -2863,9 +2856,23 @@ fn cut_after(value: &str, again: bool) -> Option<CutAfter> {
     }
 }
 
+/// How the rounds of `ct_rounds` get the results of their checks.
+enum Rounds<'r, 'a> {
+    /// The rounds of the run.  Each check is made by the round, or found made where
+    /// results are kept (`ct_ahead::Ahead::find`): in an earlier round, or ahead of this one.
+    Made(Option<&'r ct_ahead::Ahead<'a>>),
+    /// The rounds as they will go on, as far as the results so far tell: nothing is made
+    /// here, and nothing of the run changes (see `ct_ahead::Ahead::foresee`).
+    Foreseen(&'r ct_ahead::Ahead<'a>, &'r mut ct_ahead::Look),
+}
+
 /// The fixed point of `ct_auto`, for the functions marked (or, with `late`, for those that
 /// later calls give secrets to).  Whether its checks did not get the time they are to have
 /// (see `ct_auto`): its time ran out before they had settled, or on one of them.
+///
+/// The rounds are those of `ct_rounds`.  With more than one thread, and no other function
+/// for the idle ones to verify, the same rounds are foreseen beside them, from the results
+/// the pass starts from, and the checks they will ask for are made ahead: see `ct_ahead`.
 #[allow(clippy::too_many_arguments)]
 fn ct_pass(
     prog: &Program,
@@ -2876,10 +2883,71 @@ fn ct_pass(
     fids: &mut Vec<u32>,
     ats: &mut Vec<Option<u32>>,
     late: Option<&BTreeMap<String, crate::ct::Need>>,
-    mut kept: Option<&mut Made>,
+    kept: Option<&mut Made>,
     progress: &Progress,
 ) -> bool {
+    let run = ct_ahead::Run {
+        prog,
+        image,
+        env,
+        opts,
+        progress,
+    };
+    let Some(ahead) = ct_ahead::Ahead::new(run) else {
+        return ct_rounds(&run, outs, fids, ats, late, kept, Rounds::Made(None));
+    };
+    if !ahead.plans() || opts.ct_spec.is_none() {
+        return ct_rounds(&run, outs, fids, ats, late, kept, Rounds::Made(Some(&ahead)));
+    }
+    let first: Vec<FuncOutcome> = outs.iter().map(FuncOutcome::copy).collect();
+    let (first_fids, first_ats) = (fids.clone(), ats.clone());
+    let ahead = &ahead;
+    std::thread::scope(|s| {
+        // (The threads started here end with the pass, on whatever way out.)
+        let _over = ahead.until_over();
+        let foresee = move |look: &mut ct_ahead::Look| {
+            let mut outs: Vec<FuncOutcome> = first.iter().map(FuncOutcome::copy).collect();
+            let (mut fids, mut ats) = (first_fids.clone(), first_ats.clone());
+            let rounds = Rounds::Foreseen(ahead, look);
+            ct_rounds(&run, &mut outs, &mut fids, &mut ats, late, None, rounds);
+        };
+        // (Without the thread nothing is made ahead: the rounds are as they were.)
+        let planner = std::thread::Builder::new()
+            .name("cverif-ahead".into())
+            .stack_size(8 << 20);
+        let _ = planner.spawn_scoped(s, move || ahead.plan(s, foresee));
+        ct_rounds(&run, outs, fids, ats, late, kept, Rounds::Made(Some(ahead)))
+    })
+}
+
+/// The rounds of `ct_pass`: see `ct_auto` for what they settle, and `Rounds` for where the
+/// results of their checks come from.
+fn ct_rounds(
+    run: &ct_ahead::Run,
+    outs: &mut Vec<FuncOutcome>,
+    fids: &mut Vec<u32>,
+    ats: &mut Vec<Option<u32>>,
+    late: Option<&BTreeMap<String, crate::ct::Need>>,
+    mut kept: Option<&mut Made>,
+    mut mode: Rounds,
+) -> bool {
+    let ct_ahead::Run {
+        prog,
+        image,
+        env,
+        opts,
+        progress,
+    } = *run;
     let Some(spec) = opts.ct_spec.clone() else { return false };
+    // (The rounds foreseen make nothing, have all the time, and say nothing.)
+    let sim = matches!(mode, Rounds::Foreseen(..));
+    let ahead = match &mode {
+        Rounds::Made(ahead) => *ahead,
+        Rounds::Foreseen(..) => None,
+    };
+    // (In the rounds foreseen: the functions whose checks are in progress.  Their results
+    // are not known, and they are not taken as functions that could not be checked.)
+    let mut in_progress: HashSet<String> = HashSet::new();
     fn base(n: &str) -> &str {
         n.split_once(" @ 0x").map_or(n, |s| s.0)
     }
@@ -2920,7 +2988,7 @@ fn ct_pass(
         None => (usize::MAX, None),
     };
     let (last, fell) = (AtomicUsize::new(rounds_with_time), AtomicBool::new(false));
-    let out_of_time = |made: usize| run_deadline_reached(opts) || made >= last.load(Relaxed);
+    let out_of_time = |made: usize| !sim && (run_deadline_reached(opts) || made >= last.load(Relaxed));
     // The deadline came while a check was made: its result is what the check had found
     // by then, and not what it finds.
     let mut struck = false;
@@ -2958,6 +3026,11 @@ fn ct_pass(
     let mut cur = spec.clone();
     let mut rounds = 0;
     const ROUNDS: usize = 64;
+    if !sim {
+        // (The time of each round is said as it ends: what came before the first one,
+        // the functions themselves, is not that round's.)
+        crate::timing::mark("functions, before the rounds of constant-time checks");
+    }
     loop {
         let mut want = late.cloned().unwrap_or_default();
         for o in outs.iter() {
@@ -2969,7 +3042,9 @@ fn ct_pass(
                 }
             }
         }
-        let checked = |n: &str| (outs.iter()).any(|o| o.report.name == n && o.report.constant_time.is_some());
+        let checked = |n: &str| {
+            in_progress.contains(n) || (outs.iter()).any(|o| o.report.name == n && o.report.constant_time.is_some())
+        };
         // The facts each function is to be checked assuming (see `ct::Need::facts`): what
         // every call that gives it secrets in the latest checks shows, for a function only
         // checked direct calls enter (see `facts_apply`), none otherwise. These facts are not kept
@@ -3213,7 +3288,7 @@ fn ct_pass(
             }
             restarted = true;
             unmade.clear();
-            if opts.deadline.is_some() || cut_after.is_some() {
+            if !sim && (opts.deadline.is_some() || cut_after.is_some()) {
                 settled = Some((
                     outs.iter().map(copy).collect(),
                     fids.clone(),
@@ -3377,11 +3452,27 @@ fn ct_pass(
             0 => String::new(),
             n => format!(", {n} of them made before"),
         };
-        crate::timing::mark(&format!(
-            "constant-time checks: round {rounds}, {} to make{before}",
-            jobs.len()
-        ));
         let idx: Vec<u32> = (0..jobs.len() as u32).collect();
+        // (Once more with a function's own time limit, and from then on while that lets
+        // the check end: see `whole_again`.  With the limit, the function's own where this
+        // one is a share: not said of one that had the whole limit once, that one was its
+        // own.)
+        let limit_of = |job: &(u32, Option<u32>)| {
+            let limit = if whole.contains(job) && !slow.contains(job) {
+                opts.time_limit
+            } else {
+                share(slow.contains(job))
+            };
+            let share_of = (limit < opts.time_limit && !whole.contains(job)).then_some(opts.time_limit);
+            (limit, share_of)
+        };
+        // (How long the slowest check of the round took the last time its function was
+        // verified or checked: what the round is expected to last, for the progress log.)
+        let expected = (jobs.iter())
+            .filter_map(|job| (0..fids.len()).find(|&i| fids[i] == job.0 && ats[i] == job.1))
+            .map(|i| outs[i].report.millis as u64)
+            .max()
+            .unwrap_or(0);
         // (The checks of this round that were given up for memory: see `cut_by_clock`.)
         let given_up: std::sync::Mutex<HashSet<(u32, Option<u32>)>> = Default::default();
         // (Those made now that memory did not give up, each with whether it got to its end:
@@ -3400,6 +3491,9 @@ fn ct_pass(
             // (Made before, to its end: it needs no time.)
             let before = known.and_then(|k| k.get(&job));
             if let Some((o, true)) = before {
+                if let Some(ahead) = ahead {
+                    ahead.settled(job, o, false);
+                }
                 return Some(o.copy());
             }
             // (Cut by the clock in the first part: what it had found then is its result
@@ -3416,67 +3510,100 @@ fn ct_pass(
             {
                 crate::mem::give_up_at_term(1, 0, false);
             }
-            // (Once more with a function's own time limit, and from then on while that
-            // lets the check end: see `whole_again`.)
-            let limit = if whole.contains(&job) && !slow.contains(&job) {
-                opts.time_limit
-            } else {
-                share(slow.contains(&job))
-            };
-            let o = Options {
-                at,
-                time_limit: limit,
-                // (Not said of one that had the whole limit once: that one was its own.)
-                share_of: (limit < opts.time_limit && !whole.contains(&job)).then_some(opts.time_limit),
-                ..with.clone()
-            };
+            let (limit, share_of) = limit_of(&job);
             // (For tests: the deadline falls on this check after a number of paths.)
             let falls = falls_on.filter(|on| on.0 == &*prog.funcs[fid as usize].name);
             let falling = falls.map(|on| crate::timing::fall_after_paths(on.1));
-            // (The check's start and end in the progress log, as they happen, with the
-            // worker that makes it: which check a round waits for is in no other place.)
-            let said = Check { round: rounds };
-            let worker = progress.worker();
-            if progress.on() {
-                let name = &prog.funcs[fid as usize].name;
-                match at {
-                    Some(a) => progress.check_start(&super::copy_name(name, a), a, said, worker.as_deref()),
-                    None => {
-                        let addr = env.func_addr[fid as usize].unwrap_or(0);
-                        progress.check_start(name, addr, said, worker.as_deref())
+            // The same check made already, in an earlier round or ahead of this one, is
+            // not made again: its result is the one this check gives (see `ct_ahead`).
+            let answer = match ahead.and_then(|ahead| ahead.find(job, &cur)) {
+                Some(out) => ct_ahead::Answer {
+                    out,
+                    clock: false,
+                    given_up: false,
+                },
+                None => {
+                    let _inline = ahead.map(|ahead| ahead.inline());
+                    // (What the check reads of the obligations of the round is recorded
+                    // where its result may stand for a later one.)
+                    let (spec, reads) = match ahead {
+                        Some(_) => {
+                            let (spec, reads) = cur.watched();
+                            (std::sync::Arc::new(spec), Some(reads))
+                        }
+                        None => (cur.clone(), None),
+                    };
+                    let order = ct_ahead::Order {
+                        job,
+                        spec,
+                        limit,
+                        share_of,
+                        round: rounds,
+                        ahead: false,
+                    };
+                    let name = &*prog.funcs[fid as usize].name;
+                    let answer = ct_ahead::make(run, &order, None, || {
+                        if let Some(ahead) = ahead {
+                            ahead.hold(name);
+                        }
+                    });
+                    if let (Some(ahead), Some(reads)) = (ahead, reads) {
+                        ahead.made(&order, reads, &answer);
                     }
+                    answer
                 }
-            }
-            let (o, clock) = crate::timing::clocked(|| {
-                if at.is_none() && env.clones.contains_key(&fid) {
-                    verify_clone(prog, image, env, fid, &o)
-                } else {
-                    verify_function(prog, image, env, fid, &o)
-                }
-            });
-            progress.check_done(&o.report, said, worker.as_deref());
+            };
+            let (o, clock) = (answer.out, answer.clock);
             if falling.is_some_and(|falling| falling.fell()) {
                 fell.store(true, Relaxed);
             }
             let detail = o.report.status.detail();
-            if crate::mem::stopped() {
+            if answer.given_up {
                 given_up.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
             } else if !detail.contains(crate::mem::STOPPED) {
                 let whole = !clock && !crate::timing::of_the_run(detail);
                 ended.lock().unwrap_or_else(|e| e.into_inner()).insert(job, whole);
             }
-            match before {
+            let o = match before {
                 Some((old, _)) if earlier_stands(&old.report, &o.report) => {
                     not_now.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
                     Some(old.copy())
                 }
                 // (A check that waited for memory until the deadline was not made either.)
                 _ => (!o.report.not_started()).then_some(o),
+            };
+            if let (Some(ahead), Some(o)) = (ahead, &o) {
+                ahead.settled(job, o, cut_by_clock(&o.report, answer.given_up));
             }
+            o
         };
-        let results = match &opts.spare {
-            Some(pool) => pool.checks(idx.len(), |i| check(i as u32)),
-            None => run_jobs(&idx, opts.jobs, check),
+        // (In the rounds foreseen: the checks that the clock cut short, see `slow`.)
+        let mut foreseen_slow = Vec::new();
+        let results: Vec<Option<FuncOutcome>> = match &mut mode {
+            Rounds::Foreseen(ahead, look) => {
+                let found = ahead.foresee(look, &mut in_progress, made, rounds, &jobs, &cur, &limit_of);
+                let Some(found) = found else { return false };
+                (jobs.iter().zip(found))
+                    .map(|(job, (o, slow))| {
+                        if slow {
+                            foreseen_slow.push(*job);
+                        }
+                        o
+                    })
+                    .collect()
+            }
+            Rounds::Made(ahead) => {
+                if !jobs.is_empty() {
+                    progress.round(rounds, jobs.len(), expected);
+                }
+                if let Some(ahead) = ahead {
+                    ahead.round_starts(made, &jobs);
+                }
+                match &opts.spare {
+                    Some(pool) => pool.checks(idx.len(), |i| check(i as u32)),
+                    None => run_jobs(&idx, opts.jobs, check),
+                }
+            }
         };
         made += 1;
         // (The deadline that fell on a check of this round leaves the later rounds no time.)
@@ -3484,10 +3611,38 @@ fn ct_pass(
         if fell {
             last.fetch_min(made, Relaxed);
         }
-        cut |= results.iter().any(|o| o.is_none());
+        cut |= !sim && results.iter().any(|o| o.is_none());
         let given_up = given_up.into_inner().unwrap_or_else(|e| e.into_inner());
         let not_now = not_now.into_inner().unwrap_or_else(|e| e.into_inner());
-        for (job, o) in jobs.iter().zip(&results) {
+        // (What the rounds foreseen go by: the results of this round as it took them.  It
+        // went as they go if every check was made and the time of the checks is not over.)
+        let found_made = ahead.map_or(0, |ahead| {
+            let found: Vec<(Option<&FuncOutcome>, bool)> = (jobs.iter().zip(&results))
+                .map(|(job, o)| {
+                    let slow = (o.as_ref()).is_some_and(|o| cut_by_clock(&o.report, given_up.contains(job)));
+                    (o.as_ref(), slow)
+                })
+                .collect();
+            let plain = found.iter().all(|f| f.0.is_some())
+                && not_now.is_empty()
+                && given_up.is_empty()
+                && !fell
+                && !run_deadline_reached(opts);
+            ahead.round_ends(&found, plain)
+        });
+        if !sim {
+            // (The time since the last mark is this round's: what its checks took.)
+            let found_made = match found_made {
+                0 => String::new(),
+                n => format!(" ({n} found made, in an earlier round or ahead of this one)"),
+            };
+            crate::timing::mark(&format!(
+                "constant-time checks: round {rounds}, {} to make{before}{found_made}",
+                jobs.len()
+            ));
+        }
+        slow.extend(foreseen_slow);
+        for (job, o) in jobs.iter().zip(&results).filter(|_| !sim) {
             // (A proof or a difference that the first part found is a whole result.)
             let whole = |o: &FuncOutcome| matches!(o.report.status, Status::Proved | Status::Mismatch(_));
             let mut open = (o.as_ref()).is_none_or(|o| not_now.contains(job) && !whole(o));
@@ -3520,6 +3675,8 @@ fn ct_pass(
             let found = (0..fids.len()).find(|&i| fids[i] == fid && ats[i] == at);
             let mut o = match (o, found) {
                 (Some(o), _) => o,
+                // (Foreseen: a check that is not made yet leaves what it would replace.)
+                (None, _) if sim => continue,
                 (None, Some(i)) => {
                     ct_not_rechecked(&mut outs[i]);
                     continue;
@@ -3585,6 +3742,9 @@ fn ct_pass(
                 }
             }
         }
+    }
+    if sim {
+        return false;
     }
     if cut {
         for i in 0..outs.len() {

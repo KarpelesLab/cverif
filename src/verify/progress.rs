@@ -27,6 +27,9 @@
 //! that was (#267).  They are lines of their own, beside those of the results: a check is
 //! not a result (the same function may be checked in several rounds, and a check may be
 //! made that no round uses), so they count for nothing in what [`Progress::settled`] writes.
+//! A check started before its round (`ct_ahead`) says so (`"ahead":true`), and one that was
+//! stopped because no round came to need it ends `dropped`.  Each round has a line as it
+//! starts, with how many checks it has to make ([`Progress::round`]).
 
 use super::FuncReport;
 use std::collections::HashSet;
@@ -140,14 +143,35 @@ impl Progress {
         self.done_of(r, Some(check), worker);
     }
 
+    /// A round of the checks of constant time starts (`"event":"round"`): its number, as on
+    /// the lines of its checks, how many checks it has to make, and how long the slowest of
+    /// them took the last time its function was verified or checked (`expected_ms`: what
+    /// the round is expected to last, a round ending with its slowest check; one made ahead
+    /// of the round costs it nothing).
+    pub(super) fn round(&self, round: usize, checks: usize, expected_ms: u64) {
+        if self.on() {
+            let text = format!(
+                "{{\"event\":\"round\",\"phase\":\"ct\",\"round\":{round},\"checks\":{checks},\"expected_ms\":{expected_ms}}}\n"
+            );
+            self.line(text, None);
+        }
+    }
+
     fn done_of(&self, r: &FuncReport, check: Option<Check>, worker: Option<&str>) {
         if self.on() {
+            // (A check that was stopped has no result: what its report reads is what the
+            // function had found when it was told to stop.)
+            let dropped = check.is_some_and(|c| c.dropped);
+            let (status, detail) = match dropped {
+                true => ("dropped".to_string(), DROPPED),
+                false => (r.status.label().to_lowercase(), r.status.detail()),
+            };
             let text = format!(
                 "{{\"event\":\"done\",\"name\":{},\"address\":{},\"status\":{},\"detail\":{},\"work\":{},\"ms\":{},\"cached\":{}{}{}{}{}}}\n",
                 crate::explain::json_str(&r.name),
                 r.addr,
-                crate::explain::json_str(&r.status.label().to_lowercase()),
-                crate::explain::json_str(r.status.detail()),
+                crate::explain::json_str(&status),
+                crate::explain::json_str(detail),
                 r.work,
                 r.millis,
                 r.cached,
@@ -187,13 +211,26 @@ impl Progress {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Check {
     /// The round of checks it is of, as the phase timings number them (`CVERIF_TIMING`).
+    /// For a check made ahead: the round it was expected to be of when it started.
     pub(super) round: usize,
+    /// Started before its round, while an earlier one was still in progress.
+    pub(super) ahead: bool,
+    /// On the `done` line of a check made ahead: it was stopped, no round having come to
+    /// need it as it was started, and has no result.
+    pub(super) dropped: bool,
 }
 
+/// The detail of the `done` line of a check that was stopped (see [`Check::dropped`]).
+const DROPPED: &str = "made ahead of its round, which did not come to need it";
+
 /// On the lines of a check of constant time, after the fields the lines of a function have:
-/// that it is one, and its round.  Nothing on the lines of a function.
+/// that it is one, its round, and whether it was started ahead of it.  Nothing on the lines
+/// of a function.
 fn phase(check: Option<Check>) -> String {
-    check.map_or_else(String::new, |c| format!(",\"phase\":\"ct\",\"round\":{}", c.round))
+    check.map_or_else(String::new, |c| {
+        let ahead = if c.ahead { ",\"ahead\":true" } else { "" };
+        format!(",\"phase\":\"ct\",\"round\":{}{ahead}", c.round)
+    })
 }
 
 /// On the `done` line of a function that `worker` verified: the most memory its verification
@@ -304,6 +341,55 @@ mod tests {
     /// A result that no worker verified has its two lines once, without a worker: not again
     /// where the log has its `done` line, whoever wrote it.  The same name at another address
     /// is another result (a further copy of the function), and has its own (#237).
+    /// The two lines of a check of constant time say that it is one, and its round, after
+    /// the fields the lines of a function have and before what they say of memory and of
+    /// the worker; one made ahead says so, and one that was stopped has no result.  They
+    /// are not the lines of the result: the function still gets those.
+    #[test]
+    fn the_lines_of_a_check_of_constant_time_are_beside_those_of_the_result() {
+        use super::Check;
+        let kept = Kept::default();
+        let log = Progress::to(Box::new(kept.clone()));
+        let r = assembly_report(&Default::default(), "f", 0x40, Status::Proved, &[]).report;
+        let check = Check {
+            round: 3,
+            ahead: false,
+            dropped: false,
+        };
+        log.round(3, 2, 1500);
+        log.check_start("f", 0x40, check, Some("cverif-worker-2"));
+        log.check_done(&r, check, Some("cverif-worker-2"));
+        let ahead = Check { ahead: true, ..check };
+        log.check_start("f", 0x40, ahead, Some("cverif-ahead-1"));
+        let dropped = Check { dropped: true, ..ahead };
+        log.check_done(&r, dropped, Some("cverif-ahead-1"));
+        log.settled(&r);
+        let text = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            r#"{"event":"round","phase":"ct","round":3,"checks":2,"expected_ms":1500}"#
+        );
+        assert_eq!(
+            lines[1],
+            r#"{"event":"start","name":"f","address":64,"phase":"ct","round":3,"worker":"cverif-worker-2"}"#
+        );
+        let done = r#"{"event":"done","name":"f","address":64,"status":"proved","detail":"","work":0,"ms":0,"cached":false,"phase":"ct","round":3,"held":"#;
+        assert!(lines[2].starts_with(done), "{}", lines[2]);
+        assert!(lines[2].ends_with(r#","worker":"cverif-worker-2"}"#), "{}", lines[2]);
+        assert_eq!(
+            lines[3],
+            r#"{"event":"start","name":"f","address":64,"phase":"ct","round":3,"ahead":true,"worker":"cverif-ahead-1"}"#
+        );
+        let stopped = r#"{"event":"done","name":"f","address":64,"status":"dropped","detail":"made ahead of its round, which did not come to need it","work":0,"ms":0,"cached":false,"phase":"ct","round":3,"ahead":true,"held":"#;
+        assert!(lines[4].starts_with(stopped), "{}", lines[4]);
+        // The result has its own two lines, which name no worker: no check wrote them.
+        assert_eq!(lines[5], r#"{"event":"start","name":"f","address":64}"#);
+        assert!(lines[6].starts_with(r#"{"event":"done","name":"f","address":64,"status":"proved""#));
+        assert!(!lines[6].contains("phase"), "{}", lines[6]);
+        assert_eq!(lines.len(), 7, "{text}");
+    }
+
     #[test]
     fn a_result_that_no_worker_verified_has_its_lines_once() {
         let kept = Kept::default();

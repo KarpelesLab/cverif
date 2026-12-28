@@ -14,6 +14,7 @@ use crate::thumb::exec::{Callee, Exit, MOV_PC, Machine, image_init};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+mod ct_ahead;
 mod ct_hooks;
 mod div64;
 mod euclid;
@@ -13219,6 +13220,8 @@ const THREAD_LOCALS: &[(&str, &str, &str)] = &[
     // (Put back, with what struck meanwhile, by `timing::clocked`; nothing reads it
     // outside one.)
     ("timing.rs", "CLOCK_STRUCK", "scope"),
+    // (Set and taken back by `timing::droppable`, around a check made ahead of its round.)
+    ("timing.rs", "DROPPED", "scope"),
     // (For tests: set and taken back by the value `timing::fall_after_paths` returns.)
     ("timing.rs", "PATHS_LEFT", "scope"),
     ("verify.rs", "CONTRACT_SEEN", "state"),
@@ -21794,7 +21797,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let callee_checks = opts.ct_spec.is_some() && !opts.ct.no_callees;
     if later.is_empty() {
         if callee_checks {
-            ct_hooks::ct_auto(prog, image, &env, &ct_opts, &mut outs, &mut fids, &mut ats, None, &progress);
+            ct_hooks::ct_auto(
+                prog, image, &env, &ct_opts, &mut outs, &mut fids, &mut ats, None, &progress,
+            );
         }
     } else {
         // The later queue: every function still waiting, cheapest first, then their copies.
@@ -21870,7 +21875,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             let checks = Some(&mut made);
             let verified = outs.len();
             let short = callee_checks
-                && ct_hooks::ct_auto(prog, image, &env, &stage, &mut outs, &mut fids, &mut ats, checks, &progress);
+                && ct_hooks::ct_auto(
+                    prog, image, &env, &stage, &mut outs, &mut fids, &mut ats, checks, &progress,
+                );
             let resume = own.filter(|_| short || not_verified);
             crate::timing::mark("constant-time functions and callees");
             *queue_end.lock().unwrap() = opts.deadline;
@@ -22014,7 +22021,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             } else {
                 made.again = true;
                 let checks = Some(&mut made);
-                ct_hooks::ct_auto(prog, image, &env, opts, &mut outs, &mut fids, &mut ats, checks, &progress);
+                ct_hooks::ct_auto(
+                    prog, image, &env, opts, &mut outs, &mut fids, &mut ats, checks, &progress,
+                );
             }
             crate::timing::mark("constant-time callees, after the other functions");
         }

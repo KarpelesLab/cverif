@@ -482,50 +482,382 @@ fn intersect_guards(words: &mut BTreeMap<(usize, u32), StoreMask>, other: &BTree
     });
 }
 
+/// What the rounds of checks add to the marks of a program (`verify::ct_hooks::ct_auto`),
+/// function by function, and which of it a check has looked at.
+///
+/// A check of a function is that function verified under a [`Spec`].  Of the spec, only
+/// this part changes from one round of checks to the next, and a check looks at little of
+/// it: what its own function is checked for, and what the checks so far say of the
+/// functions it calls.  The driver starts a check before the round it is of where it
+/// expects what the round will give it, and takes the result only where the round, once it
+/// comes, gives the check the same in everything the check looked at ([`Spec::agrees`]):
+/// the check is then the one the round would have made, step for step, since each of its
+/// steps is a function of the program, the image, the options and what it has read so far.
+///
+/// So that this holds by construction, the maps are private to this module: a spec that is
+/// shared is read through the functions below only, each of which records what it was asked
+/// (by map and by name) where the spec is watched ([`Given::watched`]).  A map as a whole
+/// is reached only through `&mut` ([`Given::edit`]), to build the spec of a round; done to
+/// a watched spec, that is recorded as having read everything.
+mod given {
+    use super::{Facts, Mark, StoreMask, Writes};
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
+
+    /// The maps, by function name.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub(crate) struct Maps {
+        /// Constant-time functions by name, with the marks of their parameters.
+        pub(crate) funcs: HashMap<String, Vec<Mark>>,
+        /// Functions checked with every byte of memory secret (see [`super::Need`]).
+        pub(crate) memory: HashSet<String>,
+        /// Functions checked with the words of memory at these addresses secret (see
+        /// [`super::Need::places`]), and not in `memory`.
+        pub(crate) places: HashMap<String, BTreeSet<u32>>,
+        /// Functions checked with some registers that carry none of their parameters secret
+        /// at the entry, with their mask (see [`super::Need::regs`]).
+        pub(crate) regs: HashMap<String, u64>,
+        /// Functions with code in the image that may leave secrets in memory (see
+        /// [`super::Checker::dirty`]); the others are taken not to until their check says
+        /// otherwise.
+        pub(crate) dirty: HashSet<String>,
+        /// The words in static objects that a function may leave secret
+        /// (see [`super::Checker::fixed_stores`]).
+        pub(crate) fixed_stores: HashMap<String, BTreeSet<u32>>,
+        /// Pointer parameters behind which a function may store secrets
+        /// (by position, see [`super::Checker::dirty_params`]).
+        pub(crate) dirty_params: HashMap<String, BTreeSet<usize>>,
+        /// The subset for which every possible secret store requires a
+        /// nonnull argument (see `Checker::nonnull_stores`).
+        pub(crate) nonnull_stores: HashMap<String, BTreeSet<usize>>,
+        /// Where behind those parameters they may store them (see
+        /// [`super::Checker::dirty_extents`]): by position, a mask of the 4-byte words from
+        /// the address the parameter holds on, `None` where no bound is known.  A parameter
+        /// of `dirty_params` missing here has none.
+        pub(crate) dirty_extents: HashMap<String, BTreeMap<usize, Option<StoreMask>>>,
+        /// Functions with code in the image whose check found words behind pointer
+        /// parameters that every path that returns writes (see
+        /// [`super::Checker::written_words`]): by position, a mask of the 4-byte words from
+        /// the address the parameter holds on, and whether that is only for an argument that
+        /// is not null.  A function missing here is taken to write none.
+        pub(crate) written: HashMap<String, Writes>,
+        /// Functions checked for their callers' secrets assuming what every call of theirs
+        /// shows of its arguments (see [`super::Need::facts`]); a function missing here
+        /// assumes nothing.
+        pub(crate) facts: HashMap<String, Facts>,
+        /// Functions with code in the image whose return value may depend on the secrets
+        /// they are given (see [`super::Checker::returned`]); the others are taken to return
+        /// a public value until their check says otherwise (see
+        /// [`super::Spec::returns_public`]).
+        pub(crate) secret_ret: HashSet<String>,
+        /// Getters that returned the same entry word on every returning path.
+        pub(crate) slot_returns: HashMap<String, u32>,
+    }
+
+    /// One of the maps.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Map {
+        Funcs,
+        Memory,
+        Places,
+        Regs,
+        Dirty,
+        FixedStores,
+        DirtyParams,
+        NonnullStores,
+        DirtyExtents,
+        Written,
+        Facts,
+        SecretRet,
+        SlotReturns,
+    }
+
+    const MAPS: [Map; 13] = [
+        Map::Funcs,
+        Map::Memory,
+        Map::Places,
+        Map::Regs,
+        Map::Dirty,
+        Map::FixedStores,
+        Map::DirtyParams,
+        Map::NonnullStores,
+        Map::DirtyExtents,
+        Map::Written,
+        Map::Facts,
+        Map::SecretRet,
+        Map::SlotReturns,
+    ];
+
+    impl Maps {
+        /// Whether `map` holds the same for `name` here and in `o`.
+        fn same(&self, o: &Maps, map: Map, name: &str) -> bool {
+            match map {
+                Map::Funcs => self.funcs.get(name) == o.funcs.get(name),
+                Map::Memory => self.memory.contains(name) == o.memory.contains(name),
+                Map::Places => self.places.get(name) == o.places.get(name),
+                Map::Regs => self.regs.get(name) == o.regs.get(name),
+                Map::Dirty => self.dirty.contains(name) == o.dirty.contains(name),
+                Map::FixedStores => self.fixed_stores.get(name) == o.fixed_stores.get(name),
+                Map::DirtyParams => self.dirty_params.get(name) == o.dirty_params.get(name),
+                Map::NonnullStores => self.nonnull_stores.get(name) == o.nonnull_stores.get(name),
+                Map::DirtyExtents => self.dirty_extents.get(name) == o.dirty_extents.get(name),
+                Map::Written => self.written.get(name) == o.written.get(name),
+                Map::Facts => self.facts.get(name) == o.facts.get(name),
+                Map::SecretRet => self.secret_ret.contains(name) == o.secret_ret.contains(name),
+                Map::SlotReturns => self.slot_returns.get(name) == o.slot_returns.get(name),
+            }
+        }
+    }
+
+    /// What was read of a watched spec so far (see [`Given`]).
+    #[derive(Debug, Default)]
+    pub(crate) struct Reads {
+        /// The names each map was asked about, the maps in the order of `MAPS`.
+        seen: Mutex<[HashSet<String>; 13]>,
+        /// The maps were reached as a whole: anything may have been read.
+        all: AtomicBool,
+    }
+
+    impl Reads {
+        /// How many (map, name) pairs were read.
+        #[cfg(test)]
+        pub(crate) fn len(&self) -> usize {
+            let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.iter().map(HashSet::len).sum()
+        }
+    }
+
+    /// The maps of a spec, and who watches what is read of them.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct Given {
+        /// (Shared by the copies of a spec until one is built on: a check has its own
+        /// watched copy of the spec of its round, which costs it no copy of the maps.)
+        maps: Arc<Maps>,
+        /// (A copy is watched as the spec it was made from is: what a check derives from
+        /// its spec is read by that check.)
+        reads: Option<Arc<Reads>>,
+    }
+
+    impl Given {
+        pub(crate) fn new(maps: Maps) -> Given {
+            Given {
+                maps: Arc::new(maps),
+                reads: None,
+            }
+        }
+
+        /// The maps, to build another spec from this one.
+        pub(crate) fn edit(&mut self) -> &mut Maps {
+            if let Some(r) = &self.reads {
+                r.all.store(true, Relaxed);
+            }
+            Arc::make_mut(&mut self.maps)
+        }
+
+        /// The maps, to add to what they hold of the functions `names` as
+        /// [`super::Spec::with_callees`] does: what that reads of them, and writes from it,
+        /// is what a check that builds its spec so has read, and no more.
+        pub(crate) fn edit_callees<'a>(&mut self, names: impl Iterator<Item = &'a String>) -> &mut Maps {
+            for name in names {
+                for map in [Map::Funcs, Map::Memory, Map::Places, Map::Regs, Map::Facts] {
+                    self.saw(map, name);
+                }
+            }
+            Arc::make_mut(&mut self.maps)
+        }
+
+        /// Whether these maps and those of `o` hold the same of every function of `names`.
+        pub(crate) fn same_of<'a>(&self, o: &Given, mut names: impl Iterator<Item = &'a str>) -> bool {
+            Arc::ptr_eq(&self.maps, &o.maps) || names.all(|n| MAPS.iter().all(|&map| self.maps.same(&o.maps, map, n)))
+        }
+
+        /// The same maps, with what is read of them from now on recorded in the value
+        /// returned.
+        pub(crate) fn watched(&self) -> (Given, Arc<Reads>) {
+            let reads = Arc::new(Reads::default());
+            let given = Given {
+                maps: self.maps.clone(),
+                reads: Some(reads.clone()),
+            };
+            (given, reads)
+        }
+
+        /// Whether these maps and those of `o` hold the same in everything `reads` records.
+        pub(crate) fn agrees(&self, o: &Given, reads: &Reads) -> bool {
+            if Arc::ptr_eq(&self.maps, &o.maps) {
+                return true;
+            }
+            if reads.all.load(Relaxed) {
+                return self.maps == o.maps;
+            }
+            let seen = reads.seen.lock().unwrap_or_else(|e| e.into_inner());
+            (MAPS.iter().zip(seen.iter())).all(|(&map, names)| names.iter().all(|n| self.maps.same(&o.maps, map, n)))
+        }
+
+        fn saw(&self, map: Map, name: &str) {
+            if let Some(r) = &self.reads {
+                let mut seen = r.seen.lock().unwrap_or_else(|e| e.into_inner());
+                let names = &mut seen[MAPS.iter().position(|&m| m == map).expect("a map of MAPS")];
+                if !names.contains(name) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+
+        pub(crate) fn marks(&self, name: &str) -> Option<&Vec<Mark>> {
+            self.saw(Map::Funcs, name);
+            self.maps.funcs.get(name)
+        }
+
+        pub(crate) fn memory(&self, name: &str) -> bool {
+            self.saw(Map::Memory, name);
+            self.maps.memory.contains(name)
+        }
+
+        pub(crate) fn places(&self, name: &str) -> Option<&BTreeSet<u32>> {
+            self.saw(Map::Places, name);
+            self.maps.places.get(name)
+        }
+
+        pub(crate) fn regs(&self, name: &str) -> Option<u64> {
+            self.saw(Map::Regs, name);
+            self.maps.regs.get(name).copied()
+        }
+
+        pub(crate) fn dirty(&self, name: &str) -> bool {
+            self.saw(Map::Dirty, name);
+            self.maps.dirty.contains(name)
+        }
+
+        pub(crate) fn fixed_stores(&self, name: &str) -> Option<&BTreeSet<u32>> {
+            self.saw(Map::FixedStores, name);
+            self.maps.fixed_stores.get(name)
+        }
+
+        pub(crate) fn dirty_params(&self, name: &str) -> Option<&BTreeSet<usize>> {
+            self.saw(Map::DirtyParams, name);
+            self.maps.dirty_params.get(name)
+        }
+
+        pub(crate) fn nonnull_stores(&self, name: &str) -> Option<&BTreeSet<usize>> {
+            self.saw(Map::NonnullStores, name);
+            self.maps.nonnull_stores.get(name)
+        }
+
+        pub(crate) fn dirty_extents(&self, name: &str) -> Option<&BTreeMap<usize, Option<StoreMask>>> {
+            self.saw(Map::DirtyExtents, name);
+            self.maps.dirty_extents.get(name)
+        }
+
+        pub(crate) fn written(&self, name: &str) -> Option<&Writes> {
+            self.saw(Map::Written, name);
+            self.maps.written.get(name)
+        }
+
+        pub(crate) fn facts(&self, name: &str) -> Option<&Facts> {
+            self.saw(Map::Facts, name);
+            self.maps.facts.get(name)
+        }
+
+        pub(crate) fn secret_ret(&self, name: &str) -> bool {
+            self.saw(Map::SecretRet, name);
+            self.maps.secret_ret.contains(name)
+        }
+
+        pub(crate) fn slot_return(&self, name: &str) -> Option<u32> {
+            self.saw(Map::SlotReturns, name);
+            self.maps.slot_returns.get(name).copied()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Given, Maps};
+        use std::collections::{BTreeSet, HashSet};
+
+        fn maps(dirty: &[&str], secret_ret: &[&str]) -> Maps {
+            Maps {
+                dirty: dirty.iter().map(|n| n.to_string()).collect(),
+                secret_ret: secret_ret.iter().map(|n| n.to_string()).collect(),
+                ..Default::default()
+            }
+        }
+
+        /// A watched spec records what is asked of it, by map and by name, also where the
+        /// answer is that the map holds nothing; two specs agree for a check when they
+        /// answer everything it asked alike, whatever else they hold.
+        #[test]
+        fn what_a_check_reads_is_recorded_and_decides_whether_two_rounds_agree() {
+            let round = Given::new(maps(&["f"], &["g"]));
+            let (seen, reads) = round.watched();
+            assert_eq!(reads.len(), 0);
+            // (Not watched: the spec of the round records nothing.)
+            assert!(round.dirty("f"));
+            assert_eq!(reads.len(), 0);
+            assert!(seen.dirty("f") && !seen.dirty("h") && !seen.secret_ret("f"));
+            assert!(seen.dirty("f"), "asked twice, recorded once");
+            assert_eq!(reads.len(), 3);
+            // The same in what was read: `g` returns a secret in one and not in the other,
+            // `k` is dirty in one only, and the check asked neither.
+            assert!(seen.agrees(&Given::new(maps(&["f", "k"], &[])), &reads));
+            // What it read differs: `f` is not dirty, `h` is, `f` returns a secret.
+            assert!(!seen.agrees(&Given::new(maps(&[], &["g"])), &reads));
+            assert!(!seen.agrees(&Given::new(maps(&["f", "h"], &["g"])), &reads));
+            assert!(!seen.agrees(&Given::new(maps(&["f"], &["f", "g"])), &reads));
+            // The map matters, not only the name: `h` returning a secret was not asked.
+            assert!(seen.agrees(&Given::new(maps(&["f"], &["h"])), &reads));
+            // A map that holds nothing for a name is an answer like another.
+            let mut words = maps(&["f"], &["g"]);
+            words.fixed_stores.insert("f".into(), BTreeSet::from([8]));
+            assert!(seen.agrees(&Given::new(words.clone()), &reads));
+            assert_eq!(seen.fixed_stores("f"), None);
+            assert!(!seen.agrees(&Given::new(words), &reads));
+            // (A copy of a watched spec is watched as it is.)
+            let copy = seen.clone();
+            assert!(copy.secret_ret("g"));
+            assert_eq!(reads.len(), 5);
+            assert!(!seen.agrees(&Given::new(maps(&["f"], &[])), &reads));
+        }
+
+        /// A spec built on a watched one has read all of it: nothing but the same maps
+        /// agrees then.  What `with_callees` adds for the functions it names is read of
+        /// those functions only.
+        #[test]
+        fn a_spec_built_on_a_watched_one_has_read_what_it_was_built_from() {
+            let round = Given::new(maps(&["f"], &["g"]));
+            let (mut seen, reads) = round.watched();
+            let names = ["f".to_string()];
+            seen.edit_callees(names.iter()).memory.insert("f".into());
+            assert_eq!(reads.len(), 5);
+            assert!(round.agrees(&Given::new(maps(&["k"], &[])), &reads));
+            let mut marked = maps(&["f"], &["g"]);
+            marked.regs.insert("f".into(), 1);
+            assert!(!round.agrees(&Given::new(marked), &reads));
+            let (mut seen, reads) = round.watched();
+            seen.edit().dirty.insert("k".into());
+            assert!(round.agrees(&round.clone(), &reads));
+            assert!(round.agrees(&Given::new(maps(&["f"], &["g"])), &reads));
+            assert!(!round.agrees(&Given::new(maps(&["f"], &["g", "z"])), &reads));
+            // (Every function of some names, in every map.)
+            let other = Given::new(maps(&["f"], &["g", "z"]));
+            assert!(round.same_of(&other, ["f", "g"].into_iter()));
+            assert!(!round.same_of(&other, ["f", "z"].into_iter()));
+            let all: HashSet<&str> = HashSet::from(["f"]);
+            assert!(round.same_of(&other, all.into_iter()));
+        }
+    }
+}
+
+pub(crate) use given::Reads;
+
 /// What a program marks, located in the image.
 #[derive(Clone, Debug)]
 pub struct Spec {
     pub timing: Timing,
-    /// Constant-time functions by name, with the marks of their parameters.
-    funcs: HashMap<String, Vec<Mark>>,
-    /// Functions checked with every byte of memory secret (see [`Need`]).
-    memory: HashSet<String>,
-    /// Functions checked with the words of memory at these addresses secret (see
-    /// [`Need::places`]), and not in `memory`.
-    places: HashMap<String, BTreeSet<u32>>,
-    /// Functions checked with some registers that carry none of their parameters secret at
-    /// the entry, with their mask (see [`Need::regs`]).
-    regs: HashMap<String, u64>,
-    /// Functions with code in the image that may leave secrets in memory (see
-    /// [`Checker::dirty`]); the others are taken not to until their check says otherwise.
-    dirty: HashSet<String>,
-    /// The words in static objects that a function may leave secret
-    /// (see [`Checker::fixed_stores`]).
-    pub(crate) fixed_stores: HashMap<String, BTreeSet<u32>>,
-    /// Pointer parameters behind which a function may store secrets
-    /// (by position, see [`Checker::dirty_params`]).
-    dirty_params: HashMap<String, BTreeSet<usize>>,
-    /// The subset for which every possible secret store requires a
-    /// nonnull argument (see `Checker::nonnull_stores`).
-    pub(crate) nonnull_stores: HashMap<String, BTreeSet<usize>>,
-    /// Where behind those parameters they may store them (see [`Checker::dirty_extents`]): by
-    /// position, a mask of the 4-byte words from the address the parameter holds on, `None`
-    /// where no bound is known.  A parameter of `dirty_params` missing here has none.
-    dirty_extents: HashMap<String, BTreeMap<usize, Option<StoreMask>>>,
-    /// Functions with code in the image whose check found words behind pointer parameters
-    /// that every path that returns writes (see [`Checker::written_words`]): by position, a
-    /// mask of the 4-byte words from the address the parameter holds on, and whether that is
-    /// only for an argument that is not null.  A function missing here is taken to write none.
-    pub(crate) written: HashMap<String, Writes>,
-    /// Functions checked for their callers' secrets assuming what every call of theirs shows
-    /// of its arguments (see [`Need::facts`]); a function missing here assumes nothing.
-    facts: HashMap<String, Facts>,
-    /// Functions with code in the image whose return value may depend on the secrets they are
-    /// given (see [`Checker::returned`]); the others are taken to return a public value until
-    /// their check says otherwise (see [`Spec::returns_public`]).
-    secret_ret: HashSet<String>,
-    /// Getters that returned the same entry word on every returning path.
-    pub(crate) slot_returns: HashMap<String, u32>,
+    /// The marks of the functions and what the rounds of checks add to them, by function:
+    /// see [`given`].
+    given: given::Given,
     /// Functions with code in the image that a call giving them secrets has checked as constant
     /// time (see [`Spec::with_callees`]), by name, with their number of parameters; `None` with
     /// `--no-ct-callees`.
@@ -1167,19 +1499,10 @@ impl Spec {
         }
         Some(Spec {
             timing: Timing::of(&image.profile),
-            funcs,
-            memory: HashSet::new(),
-            places: HashMap::new(),
-            regs: HashMap::new(),
-            dirty: HashSet::new(),
-            fixed_stores: HashMap::new(),
-            dirty_params: HashMap::new(),
-            nonnull_stores: HashMap::new(),
-            dirty_extents: HashMap::new(),
-            written: HashMap::new(),
-            facts: HashMap::new(),
-            secret_ret: HashSet::new(),
-            slot_returns: HashMap::new(),
+            given: given::Given::new(given::Maps {
+                funcs,
+                ..Default::default()
+            }),
             bodies: None,
             objects,
             public,
@@ -1203,19 +1526,78 @@ impl Spec {
     }
 
     pub fn is_ct(&self, name: &str) -> bool {
-        self.funcs.contains_key(name)
+        self.given.marks(name).is_some()
     }
 
     /// The marks of a function marked constant time, as a [`Need`] it is checked for.
     pub fn marked(&self, name: &str) -> Option<Need> {
-        let marks = self.funcs.get(name)?.clone();
+        let marks = self.given.marks(name)?.clone();
         Some(Need {
             marks,
-            memory: self.memory.contains(name),
-            places: self.places.get(name).cloned().unwrap_or_default(),
-            regs: self.regs.get(name).copied().unwrap_or(0),
-            facts: self.facts.get(name).cloned(),
+            memory: self.given.memory(name),
+            places: self.given.places(name).cloned().unwrap_or_default(),
+            regs: self.given.regs(name).unwrap_or(0),
+            facts: self.given.facts(name).cloned(),
         })
+    }
+
+    /// This spec, with what is read from now on of what the rounds of checks add to the
+    /// marks recorded in the value returned: for one check (see [`given`]).
+    pub(crate) fn watched(&self) -> (Spec, Arc<Reads>) {
+        let (given, reads) = self.given.watched();
+        let spec = Spec { given, ..self.clone() };
+        (spec, reads)
+    }
+
+    /// Whether a check that read `reads` of this spec was given the same by `o`: the
+    /// obligations of the two rounds differ at most in what the check did not look at (the
+    /// rest of a spec is the program's, and the same in every round).
+    pub(crate) fn agrees(&self, o: &Spec, reads: &Reads) -> bool {
+        self.given.agrees(&o.given, reads)
+    }
+
+    /// Whether this spec and `o` give the same of every function of `names`: what a check
+    /// that looks at those functions alone is given.
+    pub(crate) fn same_of<'a>(&self, o: &Spec, names: impl Iterator<Item = &'a str>) -> bool {
+        self.given.same_of(&o.given, names)
+    }
+
+    /// What a round of checks gives beside the callees' needs and the sets the builders
+    /// below add (see `verify::ct_hooks::Inputs`).
+    pub(crate) fn set_round(
+        &mut self,
+        slots: &HashMap<String, u32>,
+        written: &HashMap<String, Writes>,
+        nonnull: &HashMap<String, BTreeSet<usize>>,
+        fixed: &HashMap<String, BTreeSet<u32>>,
+    ) {
+        let maps = self.given.edit();
+        maps.slot_returns.clone_from(slots);
+        maps.written.clone_from(written);
+        maps.nonnull_stores.clone_from(nonnull);
+        maps.fixed_stores.clone_from(fixed);
+    }
+
+    /// The entry word a getter returned on every returning path, if the checks found one.
+    pub(crate) fn slot_return(&self, name: &str) -> Option<u32> {
+        self.given.slot_return(name)
+    }
+
+    /// The pointer parameters of `name` behind which it stores secrets only where the
+    /// argument is not null (see `Checker::nonnull_stores`).
+    pub(crate) fn nonnull_stores(&self, name: &str) -> Option<&BTreeSet<usize>> {
+        self.given.nonnull_stores(name)
+    }
+
+    /// The words in static objects that `name` may leave secret (see
+    /// [`Checker::fixed_stores`]).
+    pub(crate) fn fixed_stores(&self, name: &str) -> Option<&BTreeSet<u32>> {
+        self.given.fixed_stores(name)
+    }
+
+    /// The words `name` writes behind its pointer parameters on every path that returns.
+    pub(crate) fn written(&self, name: &str) -> Option<&Writes> {
+        self.given.written(name)
     }
 
     /// The functions whose code is in the image, by name with their number of parameters:
@@ -1233,13 +1615,13 @@ impl Spec {
     /// May a call to `name` that was given secrets leave secrets in memory?  Always for a
     /// function whose code is not checked here.
     pub fn is_dirty(&self, name: &str) -> bool {
-        self.body(name).is_none() || self.dirty.contains(name)
+        self.body(name).is_none() || self.given.dirty(name)
     }
 
     /// The same, with the functions of `dirty` taken to leave secrets in memory.
     pub fn with_dirty(&self, dirty: &HashSet<String>) -> Spec {
         let mut s = self.clone();
-        s.dirty.extend(dirty.iter().cloned());
+        s.given.edit().dirty.extend(dirty.iter().cloned());
         s
     }
 
@@ -1248,14 +1630,14 @@ impl Spec {
     /// [`Checker::returned`]); taken so until its check says otherwise, which the driver
     /// settles (`verify::ct_hooks::ct_auto`).
     pub fn returns_public(&self, name: &str) -> bool {
-        self.body(name).is_some() && !self.secret_ret.contains(name)
+        self.body(name).is_some() && !self.given.secret_ret(name)
     }
 
     /// The same, with the functions of `names` taken to return a value that may depend on the
     /// secrets they are given.
     pub fn with_secret_ret(&self, names: &HashSet<String>) -> Spec {
         let mut s = self.clone();
-        s.secret_ret.extend(names.iter().cloned());
+        s.given.edit().secret_ret.extend(names.iter().cloned());
         s
     }
 
@@ -1263,9 +1645,7 @@ impl Spec {
     /// store values that depend on them, where that is all it may leave in memory (see
     /// [`Checker::dirty_params`]).
     pub fn dirty_params(&self, name: &str) -> Vec<usize> {
-        self.dirty_params
-            .get(name)
-            .map_or_else(Vec::new, |s| s.iter().copied().collect())
+        (self.given.dirty_params(name)).map_or_else(Vec::new, |s| s.iter().copied().collect())
     }
 
     /// Where behind its pointer parameter `i` (of [`Spec::dirty_params`]) a call to `name`,
@@ -1277,7 +1657,7 @@ impl Spec {
     }
 
     pub(crate) fn store_mask(&self, name: &str, i: usize) -> Option<StoreMask> {
-        self.dirty_extents.get(name).and_then(|e| e.get(&i).copied().flatten())
+        (self.given.dirty_extents(name)).and_then(|e| e.get(&i).copied().flatten())
     }
 
     /// The same, with the functions of `extents` taken to store secrets behind those of their
@@ -1292,8 +1672,9 @@ impl Spec {
         extents: &HashMap<String, BTreeMap<usize, Option<M>>>,
     ) -> Spec {
         let mut s = self.clone();
+        let maps = s.given.edit();
         for (n, e) in extents {
-            let have = s.dirty_extents.entry(n.clone()).or_default();
+            let have = maps.dirty_extents.entry(n.clone()).or_default();
             for (&i, &w) in e {
                 join_mask(have, i, w.map(Into::into));
             }
@@ -1305,8 +1686,7 @@ impl Spec {
     /// that returns (see [`Checker::written_words`]), as a mask (0 where none is known), and
     /// whether that is only where the argument is not null.
     pub fn written_words(&self, name: &str, i: usize) -> (u64, bool) {
-        self.written
-            .get(name)
+        (self.given.written(name))
             .and_then(|w| w.direct.get(&i))
             .map(|&(mask, nonnull)| (mask as u64, nonnull))
             .unwrap_or((0, false))
@@ -1319,7 +1699,7 @@ impl Spec {
     /// `verify::ct_hooks::ct_auto`.)
     pub fn with_written(&self, written: &HashMap<String, BTreeMap<usize, (u64, bool)>>) -> Spec {
         let mut s = self.clone();
-        s.written = written
+        s.given.edit().written = written
             .iter()
             .map(|(n, w)| {
                 (
@@ -1338,8 +1718,12 @@ impl Spec {
     /// pointer parameters.
     pub fn with_dirty_params(&self, params: &HashMap<String, BTreeSet<usize>>) -> Spec {
         let mut s = self.clone();
+        let maps = s.given.edit();
         for (n, p) in params {
-            s.dirty_params.entry(n.clone()).or_default().extend(p.iter().copied());
+            maps.dirty_params
+                .entry(n.clone())
+                .or_default()
+                .extend(p.iter().copied());
         }
         s
     }
@@ -1384,7 +1768,8 @@ impl Spec {
     /// The same, with the functions of `need` marked constant time for (at least) the secrets
     /// listed there, in addition to their own marks.
     pub fn with_callees(&self, need: &HashMap<String, Need>) -> Spec {
-        let mut s = self.clone();
+        let mut spec = self.clone();
+        let s = spec.given.edit_callees(need.keys());
         for (name, n) in need {
             // (A function marked here already is checked for what its marks say, for any
             // caller: assuming nothing of its arguments, unless an earlier call of this gave
@@ -1421,7 +1806,7 @@ impl Spec {
                 s.regs.insert(name.clone(), have.regs);
             }
         }
-        s
+        spec
     }
 
     /// The checker for one attempt at proving function `fid`, given the symbolic arguments the
@@ -1463,7 +1848,7 @@ impl Spec {
         others: &[(T, String, u64)],
     ) -> Option<Checker> {
         let f = &prog.funcs[fid as usize];
-        let marks = self.funcs.get(&*f.name)?;
+        let marks = self.given.marks(&f.name)?;
         let mut c = Checker {
             spec: self.clone(),
             secret: HashSet::new(),
@@ -1501,9 +1886,7 @@ impl Spec {
             dirty_params: BTreeSet::new(),
             nonnull_stores: BTreeSet::new(),
             pointer_inputs: BTreeMap::new(),
-            private_outputs: self
-                .facts
-                .get(&*f.name)
+            private_outputs: (self.given.facts(&f.name))
                 .map(|f| f.private_outputs.clone())
                 .unwrap_or_default(),
             dirty_extents: BTreeMap::new(),
@@ -1538,9 +1921,7 @@ impl Spec {
             used_words: BTreeMap::new(),
             assumed_public_return: BTreeSet::new(),
             entry_public: HashMap::new(),
-            entry_slots: self
-                .facts
-                .get(&*f.name)
+            entry_slots: (self.given.facts(&f.name))
                 .map(|f| f.public_slots.clone())
                 .unwrap_or_default(),
             footprint: Vec::new(),
@@ -1667,7 +2048,7 @@ impl Spec {
             // What every call shows of the argument: no address of the run is 0 (see
             // [`Facts`]), `(p + lo - 1) mod 2^32 < 2^32 - n`, of the value as the source sees
             // it and of the word that carries it.
-            if let Some(&(lo, n)) = self.facts.get(&*f.name).and_then(|x| x.spans.get(&i))
+            if let Some(&(lo, n)) = self.given.facts(&f.name).and_then(|x| x.spans.get(&i))
                 && n > 0
                 && n < 1 << 32
             {
@@ -1692,7 +2073,7 @@ impl Spec {
             }
         }
         // Checked for callers that may leave secrets in the registers that carry no parameter.
-        if let Some(&mask) = self.regs.get(&*f.name) {
+        if let Some(mask) = self.given.regs(&f.name) {
             let mut params: HashSet<T> = HashSet::new();
             for &a in args.iter().chain(words.iter().flatten()) {
                 params.extend(sym_leaves(ctx, a));
@@ -1711,9 +2092,9 @@ impl Spec {
         }
         // Checked for a caller that may have left secrets anywhere in memory: every byte the
         // function reads from memory it was not given (world memory from the entry on) is secret.
-        if self.memory.contains(&*f.name) {
+        if self.given.memory(&f.name) {
             c.entry_world = true;
-        } else if let Some(words) = self.places.get(&*f.name) {
+        } else if let Some(words) = self.given.places(&f.name) {
             // Checked for callers that left secrets in memory only at these words: they are
             // secret in every snapshot (see `Checker::meets_entry_places`), as runs of bytes.
             c.entry_places = fixed_runs(words);
@@ -4142,7 +4523,7 @@ impl Checker {
     /// covers. Secret stores by the wrapper still take precedence.
     pub(crate) fn call_writes(&mut self, ctx: &mut Ctx, callee: &str, i: usize, args: &[T], record: bool) -> StoreMask {
         let mut mask = self.writes_at(ctx, callee, i, args[i], record);
-        if let Some(writes) = self.spec.written.get(callee) {
+        if let Some(writes) = self.spec.written(callee) {
             for &(_, j) in writes.sized.range((i, 0)..=(i, usize::MAX)) {
                 if let Some(&n) = args.get(j)
                     && ctx.tm.width(n) == 32
@@ -4188,7 +4569,7 @@ impl Checker {
             return 0;
         }
         let spec = self.spec.clone();
-        let Some(writes) = spec.written.get(callee) else {
+        let Some(writes) = spec.written(callee) else {
             return 0;
         };
         let (mask, nonnull) = writes.direct.get(&i).copied().unwrap_or_default();
@@ -5314,7 +5695,7 @@ pub fn call_policy(spec: &Spec, name: &str, n: usize) -> (Vec<Arg>, bool) {
         p.resize(n, Arg::Public);
         return (p, false);
     }
-    if let Some(marks) = spec.funcs.get(name) {
+    if let Some(marks) = spec.given.marks(name) {
         let p = (0..n)
             .map(|i| match marks.get(i) {
                 Some(m) if m.value => Arg::Value,
