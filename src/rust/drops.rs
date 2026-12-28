@@ -19,7 +19,11 @@ pub(super) fn owners<'a>(krate: &Crate<'a>, d: &Decl<'a>) -> Result<Vec<(TypeId,
         None
     };
     if head.eat("Drop") {
-        if names.is_imported(&modules::join(&d.module, "Drop")) {
+        // An import of the name is the trait where it names the library's:
+        // `use core::ops::Drop;`, also through a re-export of the crate.
+        if names.is_imported(&modules::join(&d.module, "Drop"))
+            && names.standard_item(&names.resolve(&d.module, "Drop")?) != Some("ops::Drop")
+        {
             return Err("ambiguous Rust Drop import".into());
         }
     } else {

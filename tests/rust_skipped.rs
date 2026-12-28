@@ -1389,3 +1389,72 @@ fn a_destructor_under_a_raw_name_is_not_left_out() {
     }
     assert!(read("impl Drop for Guard { fn drop(&mut self) { unsafe { *self.0 = 7 } } }").is_ok());
 }
+
+#[test]
+fn an_import_of_the_standard_drop_is_the_trait() {
+    proved_and_each_changed(
+        "drop_import",
+        "drop_import.rs",
+        &["guarded"],
+        &[
+            ("guarded", "unsafe { *self.0 = 7 }", "unsafe { *self.0 = 8 }"),
+            ("guarded", "x.wrapping_add(1)", "x.wrapping_add(2)"),
+            // Without the destructor nothing is written.
+            ("guarded", "let _guard = private::Guard(p);", "let _guard = p;"),
+        ],
+    );
+    let text = std::fs::read_to_string(corpus("drop_import.rs")).unwrap();
+    let read = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        cverif::rust::parse_text("drop_import.rs", &text.replace(old, new))
+    };
+    // The name is imported from somewhere else, or `core` is not known to
+    // be the library: the impl could be one of another trait.
+    for (old, new) in [
+        ("pub use core::ops::Drop;", "pub use crate::other::Drop;"),
+        ("pub use core::ops::Drop;", "pub use core::ops::Deref as Drop;"),
+        (
+            "pub use core::ops::Drop;",
+            "pub use core::ops::Drop;\n    mod inner { pub mod core {} }",
+        ),
+        ("pub use core::ops::Drop;", "pub use super::core::ops::Drop;"),
+    ] {
+        let other = "pub mod other { pub trait Drop { fn drop(&mut self); } }\n";
+        let result = cverif::rust::parse_text("drop_import.rs", &format!("{}{other}", text.replace(old, new)));
+        assert!(result.is_err(), "{new}");
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+    }
+    // An impl of `Drop` without a method that is read is still refused,
+    // with the name in the place of the trait.
+    for (old, new) in [
+        (
+            "fn drop(&mut self) {\n            unsafe { *self.0 = 7 }\n        }",
+            "fn r#drop(&mut self) {\n            unsafe { *self.0 = 7 }\n        }",
+        ),
+        (
+            "impl<T: ?Sized + Drop> core::ops::Index<usize> for Detect<T> {",
+            "impl<T: ?Sized> Drop for Detect<T> {",
+        ),
+        (
+            "impl<T: ?Sized + Drop> core::ops::Index<usize> for Detect<T> {",
+            "impl<T: ?Sized + Copy> core::ops::Drop for Detect<T> {",
+        ),
+    ] {
+        let result = read(old, new);
+        assert!(
+            result.as_ref().is_err_and(|e| e.contains("destructor body")),
+            "{new}: {:?}",
+            result.err()
+        );
+    }
+    // The name in a bound, in a where clause or in the type the impl is
+    // for leaves an impl of another trait what it is.
+    for new in [
+        "impl<T: ?Sized> core::ops::Index<usize> for Detect<T> where T: Drop {",
+        "impl<T: ?Sized + for<'a> PartialEq<&'a u8> + Drop> core::ops::Index<usize> for Detect<T> {",
+        "impl core::ops::Index<usize> for Detect<dyn Drop> {",
+    ] {
+        let result = read("impl<T: ?Sized + Drop> core::ops::Index<usize> for Detect<T> {", new);
+        assert!(result.is_ok(), "{new}: {:?}", result.err());
+    }
+}

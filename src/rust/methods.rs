@@ -503,6 +503,31 @@ pub(super) fn record_trait_names(krate: &mut Crate<'_>) {
     }
 }
 
+/// Whether `Drop` is written in the place of the trait of an impl, whose
+/// head is given after `impl`: between the generics and the `for` that
+/// no `<` follows. Among the bounds of the generics, or in the type the
+/// impl is for, the name does not make the impl one of `Drop`.
+fn names_drop(head: Cursor<'_>) -> bool {
+    let (mut angles, mut groups) = (0usize, 0usize);
+    let mut generics = head.peek() == "<";
+    for (i, token) in head.t.iter().enumerate() {
+        match token.text {
+            "(" | "[" | "{" => groups += 1,
+            ")" | "]" | "}" => groups = groups.saturating_sub(1),
+            _ if groups > 0 => {}
+            "<" => angles += 1,
+            "<<" => angles += 2,
+            ">" => angles = angles.saturating_sub(1),
+            ">>" => angles = angles.saturating_sub(2),
+            "for" if head.t.get(i + 1).is_none_or(|t| t.text != "<") => return false,
+            "Drop" if !generics => return true,
+            _ => {}
+        }
+        generics &= angles > 0 || groups > 0;
+    }
+    false
+}
+
 /// Count all trait declarations and record the modules where supertraits,
 /// attributes or unexpanded macros can introduce additional methods.
 pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, HashSet<String>)> {
@@ -527,10 +552,7 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
         if !is_trait && !(head.eat("impl") && head.t.iter().any(|t| t.text == "for")) {
             continue;
         }
-        if !is_trait
-            && head.t.iter().any(|t| t.text == "Drop")
-            && !body.t.windows(2).any(|t| t[0].text == "fn" && t[1].text == "drop")
-        {
+        if !is_trait && names_drop(head) && !body.t.windows(2).any(|t| t[0].text == "fn" && t[1].text == "drop") {
             return Err("unresolved Rust destructor body".into());
         }
         for pair in body.t.windows(2) {

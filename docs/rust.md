@@ -2332,6 +2332,13 @@ requirements.
   The verifier runs destructors in reverse binding order on scope exit,
   including early returns and loop exits. It saves the return value
   before running these destructors.
+  The trait is written `Drop` or `core::ops::Drop`. A module can import
+  the name from the library first, as in `pub use core::ops::Drop;`; an
+  import of the name from anywhere else, or the trait under another
+  name, prevents reading the crate. An impl is one of `Drop` by its
+  `fn drop`: the name `Drop` among the bounds of another impl, as in
+  `impl<T: Drop> Index<usize> for Probe<T>`, changes nothing, and a
+  method written `fn r#drop` prevents reading the crate.
 - A whole guard can move to another local binding, including on just
   one branch. A moved guard can be reinitialized. In `g = replacement;`,
   the replacement is evaluated before the old value is dropped. The
