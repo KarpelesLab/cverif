@@ -67,12 +67,25 @@ types, calling conventions, overflow assumptions and source constructs.
   [Speed and limits](usage.md#speed-and-limits)) is something the run steers by, not
   a guarantee:
   - What is counted is this process: the bytes it has allocated and, on Linux, its
-    resident anonymous memory. A control group's limit also counts the other processes
+    anonymous memory, resident and swapped out. A control group's limit also
+    counts the other processes
     of the group, the page cache and the kernel's memory for them; none of that is
     seen, so a group shared with other work needs a `--memory-limit` below what the
     group leaves. cgroup v1 limits are not read. On other systems than Linux only
     `--memory-limit` sets a limit, and only allocated bytes are counted: what the
     allocator keeps for itself and the stacks of the threads come on top.
+  - With the GNU C library, memory that the functions of a thread freed can stay
+    resident, and so in use, though no function holds it. The allocator is asked
+    to give back what it holds free when memory is short, and gives back the free
+    blocks inside each thread's arena, not the free end of one: tens of megabytes
+    for each thread that has verified functions (measured after four functions
+    ended: 65 MB resident with 1 MB allocated, 89 MB free at the ends of three
+    arenas; a piece of an arena is 64 MiB at most).
+    Under a limit of a few hundred megabytes with several threads the functions
+    that start next are given up for it (`BOUNDED`, `out of memory`), which the
+    warning and the progress log show as memory in use that is not allocated; a
+    lower `-j` leaves less of it. The build for a `musl` target gives back all it
+    holds free.
   - A limit on address space or data (`ulimit -v`, `ulimit -d`) is taken as a limit
     on the memory in use, which is less than the address space: each thread's stack
     (32 MB, 64 MB for the first) and the memory the allocator has freed but keeps
@@ -84,8 +97,20 @@ types, calling conventions, overflow assumptions and source constructs.
     the next round of the solver's search or the next term it turns into a circuit.
     What is allocated in between is not held back: the
     margins (an eighth of the limit, at least 32 MB) are there for it, and measured
-    runs stay under the limit (`tests/memory_budget.rs`), but nothing bounds it. A
-    single allocation larger than the margin is not held back either.
+    runs stay under the limit (`tests/memory_budget.rs`, `tests/memory_overrun.rs`),
+    but nothing bounds it. A single allocation larger than the margin is not held
+    back either. Work of a
+    function that does none of these for a while is not stopped while it lasts (a
+    single propagation of the solver, one large term turned into a circuit, a wait
+    for a proof another thread is making): the function is asked, the others are asked
+    after it, a tenth of a second apart, and what it holds stays held until it
+    looks. A function that holds less than an eighth of the margin (less with more
+    than eight in progress, so that all of those together hold less than the
+    margin) is never asked.
+  - One function is asked at a time, a tenth of a second apart: where many
+    functions grow fast together, the memory in use passes the second mark by what
+    they allocate until enough of them have been asked. The run says so when it
+    passes the limit itself (see [Speed and limits](usage.md#speed-and-limits)).
   - The reading of the sources cannot be given up. Under the limit fewer source
     files are read at once, down to one, by an estimate (the most a file took so
     far); if reading one file with what the others left in memory does not fit, or

@@ -897,8 +897,9 @@ runs about as fast as the other build. A version up to 0.2.6 built for
 `--memory-limit <size>` (bytes, or a number with `K`, `M`, `G` or `T`: `96G`)
 makes the run back off before that happens. The `cverif` command then looks at
 its memory every few milliseconds: at the bytes it has allocated and, on Linux,
-at its resident anonymous memory (`RssAnon` in `/proc/self/status`), whichever
-is more. Without the option, on Linux, the limit is the smallest of what the
+at its anonymous memory, resident and swapped out (`RssAnon` and `VmSwap` in
+`/proc/self/status`), whichever is more. Without the option, on Linux, the
+limit is the smallest of what the
 system sets for the process: `memory.max` and `memory.high` of its control group
 and of the groups above it (cgroup v2), and the limits on its address space and
 its data (`ulimit -v`, `ulimit -d`). `--memory-limit 0` runs without any. Under
@@ -914,24 +915,47 @@ third of L):
   instead of more memory. A warning says so when the sources as read already
   take that much;
 - above ⅞ L, the verification of the function that holds the most memory is
-  given up (if it holds an eighth of the margin or more: giving up a function
-  that holds next to nothing frees nothing), then the next one if that was not
-  enough. A function given up so is
+  given up (if it holds an eighth of the margin or more, and less where more
+  than eight functions are in progress: giving up a function that holds next to
+  nothing frees nothing), then, every tenth of a second for as long as the
+  memory in use stays above ⅞ L, the one that holds the most of those not asked
+  yet. A function gives up where it looks: as it builds a term, at each step of
+  a path, in the solver's search. One whose work does none of these for a while
+  goes on that long, and the others are asked without waiting for it (versions
+  up to 0.2.8 asked no other function until it had answered, and looked only as
+  a term was built: a function that was in the solver when memory ran short
+  left the others to take memory for as long as its search lasted, and a run
+  went to three times its limit and more). A function given up so is
   verified once more, from the start, by the worker that has it, after the
   functions given up before it; during that second turn every other function in
-  progress is given up before it is. It has its time limit from the start as
+  progress that holds enough to be asked is asked before it is, and it is
+  spared for a second while one of them has still to answer, unless the memory
+  in use is above L itself. It has its time limit from the start as
   well: neither the turn it was given up in nor the wait for the second one is
   taken from it. So functions that fit in the limit one at a
   time but not together are all verified, one after the other where they must
   be, and a function ends `BOUNDED` with `out of memory` only when its
-  verification did not fit in what the limit left with nothing else in progress
-  that could be given up. Such a result is one of the run, as above: the cache
-  does not keep it and the summary counts it;
+  verification did not fit in what the limit left beside what the other
+  functions in progress went on holding (those that hold too little to be
+  asked, and one that did not answer). Such a result is one of the run, as
+  above: the cache does not keep it and the summary counts it;
 - with the GNU C library, and with the allocator of the build for the `musl`
   targets, memory the allocator holds free is given back to the
-  system when the resident memory is above ¾ L and well above what is
+  system when the memory in use is above ¾ L and well above what is
   allocated. The parallel scheduler also asks for unused pages back when
   the process exceeds 4 GiB with over 1 GiB beyond its live allocations.
+
+A run whose memory in use passes L all the same says so on the standard error
+when it does, and again for each quarter of L it goes further: what is
+allocated, what of the process is resident and swapped out, what the
+verification of each function in progress holds (and whether it was asked to
+give up and has not yet), and what none of them holds. The progress log has
+the same on its lines while memory is short, and on each function's `done`
+line what its verification held at most (see
+[output.md](output.md#progress-log)), so a run that the system ends for its
+memory leaves what held it. The warning at the end of a run in which functions
+were given up also says so if one of them went on for a second or more after
+it was asked.
 
 What this does not promise is in [limits.md](limits.md#general) (the limit is
 not a guarantee: the reading of the sources cannot be given up, and only this

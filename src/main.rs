@@ -1308,10 +1308,19 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
                 MEMORY_LIMIT_FROM.get().map_or("--memory-limit", |s| s.as_str())
             ),
         };
+        // (A function that went on for long after it was asked: its work looked at nothing
+        // meanwhile, and the limit did not hold it back for that long.)
+        let slow = match cverif::mem::slowest_answer_ms() {
+            ms if ms >= 1000 => format!(
+                "; a function that was asked to give up went on for {ms} ms first, in work that does not look \
+                 whether it is asked, and the memory in use was not held back meanwhile"
+            ),
+            _ => String::new(),
+        };
         eprintln!(
             "cverif: warning: out of memory: the verification of a function was given up {given_up} time(s) to go \
              on with the others (BOUNDED, out of memory, where the function has no other result){limit}; a lower \
-             -j needs less memory"
+             -j needs less memory{slow}"
         );
     }
     if let Some((count, most)) = cverif::mem::mappings_exhausted() {
@@ -1980,6 +1989,22 @@ fn main() -> ExitCode {
         {
             cverif::mem::hold_attempts(n);
         }
+    }
+    // (`CVERIF_TEST_PAUSE=name:ms`: the verification of that function goes on for `ms`
+    // milliseconds without looking whether it is asked to give up, as one whose work builds
+    // no term and makes no step for that long, see `cverif::mem::pause_function`; from the
+    // first look at which it holds `CVERIF_TEST_PAUSE_HELD` bytes, and until
+    // `CVERIF_TEST_PAUSE_UNTIL` more functions have been given up, if that is earlier.)
+    if let Ok(v) = std::env::var("CVERIF_TEST_PAUSE")
+        && let Some((name, ms)) = v.rsplit_once(':')
+    {
+        let number = |key: &str| std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        cverif::mem::pause_function(
+            name,
+            ms.parse().unwrap_or(0),
+            number("CVERIF_TEST_PAUSE_HELD"),
+            number("CVERIF_TEST_PAUSE_UNTIL"),
+        );
     }
     let args = match parse_args() {
         Ok(Some(a)) => a,

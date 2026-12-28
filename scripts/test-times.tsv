@@ -2409,3 +2409,10 @@ lib	thumb::assembler::tests::multi_register_transfers_are_encoded_as_gnu_as_enco
 lib	thumb::assembler::tests::multi_register_transfers_gnu_as_refuses_are_refused	0.0
 lib	thumb::assembler::tests::operands_in_capitals	0.0
 lib	thumb::decode::tests::wide_multiple_register_transfers	0.0
+memory_overrun	a_function_in_its_second_turn_is_asked_when_the_others_hold_nothing	11.9
+memory_overrun	a_function_in_the_solver_does_not_let_the_others_pass_the_limit	25.1
+memory_overrun	nothing_starts_beside_a_function_while_memory_is_short	2.7
+memory_overrun	the_watch_does_not_wait_for_a_function_that_does_not_answer	21.6
+lib	mem::tests::memory_swapped_out_is_in_use_as_much_as_resident_memory	0.0
+lib	mem::tests::the_functions_that_are_never_asked_hold_less_than_the_margin_together	0.0
+lib	mem::tests::the_watch_asks_the_next_function_when_one_does_not_answer	0.0

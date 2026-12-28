@@ -167,6 +167,10 @@ stays the last field of a line, and a reader that does not know them can pass ov
   is what the allocator keeps free and the stacks of the threads. A run that the system
   ends for its memory has, in the last such lines, what held it.
 
+A run whose memory in use passes the limit also says so on the standard error at that
+moment, with the same figures (and what of the process is resident and swapped out),
+and again for each quarter of the limit it goes further.
+
 (A run that has no memory for an allocation of its own does not stop there: it gives one
 function up, `BOUNDED` with `out of memory`, and writes its report. If it cannot go on all the same,
 it names the functions it was verifying on the standard error before it ends.) The lines come in the order the functions start and end, which depends on the

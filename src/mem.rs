@@ -385,9 +385,10 @@ fn rest() {
     PRESSED.store(false, SeqCst);
     if CHOSEN.load(SeqCst) != 0
         || OPEN.load(SeqCst)
-        || TARGET.load(SeqCst) != 0
+        || WATCHED_COUNT.load(SeqCst) != 0
         || TEST_TERMS.load(SeqCst) != 0
         || STARVE_AT.load(SeqCst) != 0
+        || TEST_PAUSE_MS.load(SeqCst) != 0
     {
         PRESSED.store(true, SeqCst);
     }
@@ -1183,6 +1184,9 @@ fn answer_at(term: bool) {
         }
         return;
     }
+    if FLAGS[own - 1].load(Relaxed) & PAUSING != 0 {
+        pause(own);
+    }
     if OPEN.load(SeqCst) && CHOSEN.load(SeqCst) == 0 && OPEN.swap(false, SeqCst) {
         // (This function is in progress: there is one to choose.)
         choose();
@@ -1192,14 +1196,13 @@ fn answer_at(term: bool) {
         rest();
         give_up(own);
     }
-    // (The watch of a limit names the function: that one answers, and has a second turn.)
-    let target = TARGET.load(SeqCst);
-    if target == own && TARGET.compare_exchange(target, 0, SeqCst, SeqCst).is_ok() {
+    // (The watch of a limit names the functions: one it asks answers, and has a second turn.)
+    if FLAGS[own - 1].load(SeqCst) & WATCHED != 0 && unwatch(own, true) {
         rest();
         JOB.with(|j| j.set(j.get() | JOB_ASKED));
         give_up(own);
     }
-    if target == 0 && CHOSEN.load(SeqCst) == 0 && !OPEN.load(SeqCst) {
+    if WATCHED_COUNT.load(SeqCst) == 0 && CHOSEN.load(SeqCst) == 0 && !OPEN.load(SeqCst) {
         rest();
     }
 }
@@ -1211,6 +1214,8 @@ fn give_up(own: usize) -> ! {
     if FLAGS[own - 1].fetch_or(ANSWERED, SeqCst) & ANSWERED == 0 {
         UNWINDING.fetch_add(1, SeqCst);
     }
+    // (Since when it unwinds, for the watch of a limit: see `Watched`.)
+    ASKED_AT[own - 1].store(now_ms(), Relaxed);
     std::panic::panic_any(Exhausted)
 }
 
@@ -1532,6 +1537,78 @@ pub fn count_looks(on: bool) {
     TEST_LOOKS.store(on, Relaxed);
 }
 
+/// For tests ([`pause_function`]): the function that goes on without looking; for how long
+/// (milliseconds; 0: no such test); the bytes it takes first; and until how many more
+/// functions have been given up (0: for the whole time).
+static TEST_PAUSE: Mutex<Option<String>> = Mutex::new(None);
+static TEST_PAUSE_MS: AtomicU64 = AtomicU64::new(0);
+static TEST_PAUSE_HELD: AtomicUsize = AtomicUsize::new(0);
+static TEST_PAUSE_UNTIL: AtomicUsize = AtomicUsize::new(0);
+
+/// For the tests of the executable (`CVERIF_TEST_PAUSE=name:ms`, with
+/// `CVERIF_TEST_PAUSE_HELD` and `CVERIF_TEST_PAUSE_UNTIL`): at its first look (see
+/// [`look`]) the verification of the function `name` takes `held` bytes of memory and goes
+/// on for `ms` milliseconds without looking whether it is asked to give up, as one whose
+/// work builds no term and makes no step for that long, or that waits for another thread:
+/// nothing that is asked of it meanwhile is answered, and what it holds stays held.  It
+/// looks again earlier once `given_up` more functions have been given up (0: not earlier),
+/// so that a run in which the others are asked in its place does not last the whole time.
+/// Once in a run, and said on the standard error.  `ms` 0 ends it.
+#[doc(hidden)]
+pub fn pause_function(name: &str, ms: u64, held: usize, given_up: usize) {
+    *TEST_PAUSE.lock().unwrap_or_else(|e| e.into_inner()) = (ms != 0).then(|| name.to_string());
+    TEST_PAUSE_HELD.store(held, SeqCst);
+    TEST_PAUSE_UNTIL.store(given_up, SeqCst);
+    TEST_PAUSE_MS.store(ms, SeqCst);
+    // (Every function looks from now on: that one is to see where it is.)
+    PRESSED.store(true, SeqCst);
+    if ms == 0 {
+        rest();
+    }
+}
+
+/// [`enter`] under [`pause_function`]: whether `name` is the function to pause.
+#[cold]
+fn pauses(name: &str) -> bool {
+    TEST_PAUSE.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(name)
+}
+
+/// [`answer`] under [`pause_function`], by the function to pause.
+#[cold]
+fn pause(own: usize) {
+    FLAGS[own - 1].fetch_and(!PAUSING, SeqCst);
+    // (Once in a run: no function is paused after this one.)
+    let ms = TEST_PAUSE_MS.swap(0, SeqCst);
+    if ms == 0 {
+        return;
+    }
+    let until = TEST_PAUSE_UNTIL.load(SeqCst);
+    // (Written to, so that it is memory the process has; and counted now, not when the
+    // thread next says what it allocated.)
+    let block = vec![1u8; TEST_PAUSE_HELD.load(SeqCst)];
+    settle();
+    eprintln!(
+        "cverif: test: a function goes on without looking, holding {} bytes",
+        block.len()
+    );
+    let (start, from) = (std::time::Instant::now(), GIVEN_UP.load(Relaxed));
+    // (Not past the deadline of the run, as nothing a function does is.)
+    while start.elapsed().as_millis() < ms as u128
+        && !crate::timing::wall_reached()
+        && (until == 0 || GIVEN_UP.load(Relaxed) - from < until)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    eprintln!(
+        "cverif: test: the function looks again after {} ms, {} function(s) given up meanwhile",
+        start.elapsed().as_millis(),
+        GIVEN_UP.load(Relaxed) - from
+    );
+    drop(block);
+    settle();
+    rest();
+}
+
 // ----- a limit on the memory of the run -----
 
 /// The limit on the memory of the process (bytes; 0: none), see [`set_limit`].
@@ -1544,6 +1621,8 @@ static OVER: AtomicBool = AtomicBool::new(false);
 static IN_PROGRESS: AtomicUsize = AtomicUsize::new(0);
 /// When work that had to wait for memory was last let start ([`now_ms`]).
 static ADMITTED_AT: AtomicU64 = AtomicU64::new(0);
+/// The watch of the limit has looked at the memory in use (see `short_now`).
+static LOOKED: AtomicBool = AtomicBool::new(false);
 /// The memory in use as the limit's watch last saw it.
 static USED: AtomicUsize = AtomicUsize::new(0);
 /// Source files being read (see [`admit_reading`]), and the most memory the reading of one
@@ -1558,8 +1637,12 @@ static ASKED: AtomicUsize = AtomicUsize::new(0);
 /// How often the watch looks.
 const WATCH_MS: u64 = 10;
 /// The watch asks for a function to be given up this far apart at least: what one frees
-/// as it unwinds shows before the next is asked.
+/// as it unwinds shows before the next is asked.  (And at most, while the memory in use is
+/// above the mark: the next is asked then whether or not the last one has given up.)
 const ASK_MS: u64 = 100;
+/// How long the function that has its second turn is spared while another one that the
+/// watch asked has not given up, or has not freed what it held (see `next_asked`).
+const PATIENCE_MS: u64 = 1000;
 /// Work that waited for memory starts this far apart: what each needs shows as it runs.
 const APART_MS: u64 = 100;
 
@@ -1574,9 +1657,10 @@ fn marks(limit: usize) -> (usize, usize) {
 /// Keep the memory of this process under `bytes`, as far as the run can (0: no limit).
 ///
 /// What is kept under the limit is the memory the process uses: the bytes in allocations
-/// made through [`Reserve`] ([`live_bytes`]) and, on Linux, its resident anonymous memory
-/// (`RssAnon` in `/proc/self/status`), which also has what the allocator below keeps and the
-/// stacks.  A thread started here (once) looks at both every few milliseconds, and
+/// made through [`Reserve`] ([`live_bytes`]) and, on Linux, its anonymous memory, resident
+/// and swapped out (`RssAnon` and `VmSwap` in `/proc/self/status`), which also has what the
+/// allocator below keeps and the stacks.  A thread started here (once) looks at both every
+/// few milliseconds, and
 ///
 /// * above three quarters of the limit (see `marks`), no function's verification starts
 ///   while another is in progress ([`admit`]): the run goes on with less at once, down to
@@ -1584,19 +1668,25 @@ fn marks(limit: usize) -> (usize, usize) {
 ///   ([`admit_reading`]);
 /// * above seven eighths, a function's verification is given up, as when an allocation
 ///   fails (the module's description): the one that holds the most memory, if that is at
-///   least an eighth of the margin (4 MB or more), then the next if that was not enough.  A function given up so is verified once more by the worker
-///   that has it, after those given up before it, and is then the last one asked (see
-///   `second_turn`): it ends `out of memory` only if the limit is too small for it with
-///   nothing else in progress that could be given up;
+///   least an eighth of the margin (4 MB or more; less with more than eight functions in
+///   progress, see `least_held`), then every tenth of a second the one that holds the most
+///   of those not asked yet, for as long as the memory in use stays above the mark,
+///   whether or not those asked before have given up (see `press_next`).  A function given
+///   up so is verified once more by the worker that has it, after those given up before
+///   it, and is then the last one asked (see `second_turn` and `next_asked`): it ends `out
+///   of memory` only if the limit is too small for it beside what the other functions in
+///   progress hold once each of them that holds enough to be asked has been;
 /// * with glibc (`malloc_trim`) and with the heap of the `musl` targets, memory the
-///   allocator holds free is given back to the system when resident memory is above the
+///   allocator holds free is given back to the system when the memory in use is above the
 ///   first mark and well above what is allocated.
 ///
 /// Nothing is promised: the memory in use between two looks, what a single function or the
 /// reading of a single source file needs before it can be stopped (the reading of the
-/// sources cannot be given up at all), and with another allocator than [`Reserve`] the
-/// whole of it, are not held back.  Whether the limit holds on a given run is for the
-/// documentation of the command (`docs/limits.md`) to qualify and for the run to show.
+/// sources cannot be given up at all; a function is stopped where it looks, see [`look`]),
+/// and with another allocator than [`Reserve`] the whole of it, are not held back.  Whether
+/// the limit holds on a given run is for the documentation of the command
+/// (`docs/limits.md`) to qualify and for the run to show: when the memory in use passes
+/// the limit, the run says so on the standard error with what holds it (`say_over`).
 pub fn set_limit(bytes: usize) {
     LIMIT.store(bytes, Relaxed);
     if bytes == 0 {
@@ -1651,7 +1741,8 @@ pub fn limit() -> usize {
 }
 
 /// The memory of the process that a limit is compared with (see [`set_limit`]): the bytes
-/// in allocations or, on Linux, its resident anonymous memory if that is more.
+/// in allocations or, on Linux, its anonymous memory, resident and swapped out, if that is
+/// more.
 pub fn in_use() -> usize {
     live_bytes().max(os::resident())
 }
@@ -1690,6 +1781,21 @@ pub fn peak_used() -> usize {
 /// looked (see [`set_limit`]): nothing new starts then while something is in progress.
 /// False without a limit.
 pub fn short() -> bool {
+    short_now()
+}
+
+/// [`short`].  Before the watch has looked for the first time, which is some milliseconds
+/// after the limit is set, the memory in use is looked at here: a run that has read its
+/// sources in less time than that, and holds more than the mark with them, starts its
+/// first functions one at a time as well.
+fn short_now() -> bool {
+    let limit = LIMIT.load(Relaxed);
+    if limit == 0 {
+        return false;
+    }
+    if !LOOKED.load(Relaxed) {
+        OVER.store(in_use() > marks(limit).0, Relaxed);
+    }
     OVER.load(Relaxed)
 }
 
@@ -1699,11 +1805,16 @@ pub fn times_asked() -> usize {
 }
 
 fn watch_limit() {
-    let (mut trimmed, mut asked) = (0u64, 0u64);
+    let (mut trimmed, mut trim_ms, mut asked) = (0u64, 0u64, 0u64);
+    let (mut said, mut said_at) = (0usize, 0u64);
     loop {
         std::thread::sleep(std::time::Duration::from_millis(WATCH_MS));
         let limit = LIMIT.load(Relaxed);
         let budget = PARALLEL_BUDGET.load(Relaxed);
+        if limit == 0 && WATCHED_COUNT.load(SeqCst) != 0 {
+            // (No limit any more: nothing is asked.)
+            withdraw();
+        }
         if limit == 0 && budget == 0 {
             continue;
         }
@@ -1716,13 +1827,16 @@ fn watch_limit() {
         let mut used = in_use();
         // (Free memory the allocator holds is no reason to hold work back, or to give a
         // function up: it goes back to the system first.)
-        // (Not too often between the marks; above the second, before every request.)
+        // (Not too often between the marks; above the second, before every request.  Nor
+        // for most of the watch's time, where it takes long: the watch sees nothing while
+        // the allocator gives memory back.)
         let now = now_ms();
-        let apart = if used > high { ASK_MS / 2 } else { 500 };
+        let apart = (if used > high { ASK_MS / 2 } else { 500 }).max(4 * trim_ms);
         let pressure = used > gate && used.saturating_sub(live) > limit / 32;
         let idle_pages = budget != 0 && used > budget / 2 && used.saturating_sub(live) > budget / 8;
         if (pressure || idle_pages) && now.saturating_sub(trimmed) >= apart && trim() {
             trimmed = now_ms();
+            trim_ms = trimmed.saturating_sub(now);
             used = in_use();
         }
         USED.store(used, Relaxed);
@@ -1731,13 +1845,99 @@ fn watch_limit() {
         }
         PEAK_USED.fetch_max(used, Relaxed);
         OVER.store(used > gate, Relaxed);
-        // (One at a time: the next once the one asked has answered, or is over.)
-        let least = (limit - high) / 8;
-        if used > high && now.saturating_sub(asked) >= ASK_MS && TARGET.load(Relaxed) == 0 && press_largest(least) {
+        LOOKED.store(true, Relaxed);
+        // (Said where the run has not held the limit, with what holds the memory; and again
+        // for each quarter of the limit it goes further, a second apart at least.)
+        if used > limit && used > said.saturating_add(limit / 4) && (said_at == 0 || now - said_at >= 1000) {
+            (said, said_at) = (used, now.max(1));
+            say_over(limit, used);
+        }
+        if used <= high {
+            // (Below the second mark again: what was asked and not answered is asked no more.)
+            if WATCHED_COUNT.load(SeqCst) != 0 {
+                withdraw();
+            }
+            continue;
+        }
+        // One more function is asked, that far after the last one: what that one frees as
+        // it unwinds shows first.  Whether or not it has given up: one that has not looks
+        // at nothing at present (or its thread waits for another, or for the processor),
+        // and waiting for it left every other function in progress to take memory for as
+        // long as that lasted, without a bound (issue #256: a run reached three times its
+        // limit and more).  It stays asked, and gives up when it looks, unless the memory
+        // in use is below the mark again by then.  Above the limit itself the function in
+        // its second turn is not spared for one that does not answer (see `next_asked`).
+        let now = now_ms();
+        if now.saturating_sub(asked) >= ASK_MS && press_next(limit - high, now, used <= limit) {
             asked = now;
             ASKED.fetch_add(1, Relaxed);
         }
     }
+}
+
+/// The memory in use, `used`, is over the limit `limit`: say so on the standard error, and
+/// what holds it, as far as the run knows: what is allocated, what of the process is
+/// resident and swapped out, what the verification of each function in progress holds (the
+/// largest first; and whether the watch has asked it to give up and it has not yet), and
+/// what is held by none of them.  (On the watch's thread, which may allocate: nothing
+/// failed.)
+#[cold]
+fn say_over(limit: usize, used: usize) {
+    use std::fmt::Write;
+    const MOST_NAMED: usize = 24;
+    let live = live_bytes();
+    let (resident, swapped) = os::resident_and_swapped();
+    let now = now_ms();
+    let mut held: Vec<(usize, String, Option<u64>)> = Vec::new();
+    for (i, slot) in SLOTS.iter().enumerate() {
+        let Ok(s) = slot.try_lock() else { continue };
+        if s.len != 0 {
+            let asked = FLAGS[i].load(Relaxed) & WATCHED != 0;
+            held.push((
+                HELD[i].load(Relaxed).max(0) as usize,
+                String::from_utf8_lossy(&s.name[..s.len]).into_owned(),
+                asked.then(|| now.saturating_sub(ASKED_AT[i].load(Relaxed))),
+            ));
+        }
+    }
+    held.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let by_functions: usize = held.iter().map(|h| h.0).sum();
+    let mut text = format!(
+        "cverif: warning: the memory in use is over the limit of the run: {} MB of {} MB ({} MB allocated",
+        used >> 20,
+        limit >> 20,
+        live >> 20
+    );
+    if resident != 0 || swapped != 0 {
+        let _ = write!(
+            text,
+            "; {} MB resident, {} MB swapped out",
+            resident >> 20,
+            swapped >> 20
+        );
+    }
+    text.push_str("). ");
+    if held.is_empty() {
+        text.push_str("No function is being verified");
+    } else {
+        text.push_str("The functions being verified hold: ");
+        for (k, (bytes, name, asked)) in held.iter().take(MOST_NAMED).enumerate() {
+            let _ = write!(text, "{}{name} {} MB", if k == 0 { "" } else { ", " }, bytes >> 20);
+            if let Some(ms) = asked {
+                let _ = write!(text, " (asked to give up {ms} ms ago)");
+            }
+        }
+        if held.len() > MOST_NAMED {
+            let _ = write!(text, ", and {} more", held.len() - MOST_NAMED);
+        }
+    }
+    let _ = write!(
+        text,
+        "; {} MB allocated are held by none of them (the program, the results so far, work that is not the \
+         verification of a function)",
+        live.saturating_sub(by_functions) >> 20
+    );
+    eprintln!("{text}");
 }
 
 /// Work that takes memory is about to start (the verification of a function): under a limit ([`set_limit`]) with the memory in use above its first
@@ -1749,12 +1949,18 @@ pub(crate) fn admit() -> Admitted {
     if LIMIT.load(Relaxed) != 0 {
         let mut waited = false;
         loop {
+            // (One always goes on: the one that finds nothing in progress, and takes that
+            // place as it finds it, so that of two that look in the same instant one
+            // starts and not both.)
+            if IN_PROGRESS.compare_exchange(0, 1, Relaxed, Relaxed).is_ok() {
+                return Admitted;
+            }
             // (Nor past the deadline of the run, for the function this thread verifies:
             // what is let start then ends at its first look at the clock.)
-            if IN_PROGRESS.load(Relaxed) == 0 || crate::timing::wall_reached() {
+            if crate::timing::wall_reached() {
                 break;
             }
-            if !OVER.load(Relaxed) {
+            if !short_now() {
                 if !waited {
                     break;
                 }
@@ -1855,12 +2061,26 @@ pub fn system_limit() -> Option<(usize, String)> {
 
 #[cfg(target_os = "linux")]
 mod os {
-    /// The resident anonymous memory of the process (0 if it cannot be read).
+    /// The anonymous memory of the process, resident and swapped out (0 if it cannot be
+    /// read).
     pub(super) fn resident() -> usize {
+        let (resident, swapped) = resident_and_swapped();
+        resident.saturating_add(swapped)
+    }
+
+    /// The resident anonymous memory of the process, and what of its anonymous memory is
+    /// swapped out (`RssAnon` and `VmSwap` of `/proc/self/status`; 0 for what cannot be
+    /// read).  Read without allocating.
+    ///
+    /// Both count: a page swapped out is memory the process uses as much as one that is
+    /// resident, and a process that the system swaps out has less and less resident the
+    /// more it takes (issue #256: 10 GB of a process three times over its limit were
+    /// swapped out).
+    pub(super) fn resident_and_swapped() -> (usize, usize) {
         use std::io::Read;
         let mut buf = [0u8; 4096];
         let Ok(mut f) = std::fs::File::open("/proc/self/status") else {
-            return 0;
+            return (0, 0);
         };
         let mut n = 0;
         while n < buf.len() {
@@ -1869,9 +2089,14 @@ mod os {
                 Ok(k) => n += k,
             }
         }
-        (std::str::from_utf8(&buf[..n]).ok())
-            .and_then(|text| field(text, "RssAnon:"))
-            .map_or(0, |kb| kb.saturating_mul(1024))
+        // (What does not fit the array is past both fields.)
+        std::str::from_utf8(&buf[..n]).map_or((0, 0), status_fields)
+    }
+
+    /// `RssAnon` and `VmSwap` of the text of `/proc/self/status`, in bytes.
+    pub(super) fn status_fields(text: &str) -> (usize, usize) {
+        let bytes = |key: &str| field(text, key).map_or(0, |kb| kb.saturating_mul(1024));
+        (bytes("RssAnon:"), bytes("VmSwap:"))
     }
 
     /// The memory mappings of the process (the lines of `/proc/self/maps`) and the most
@@ -1977,6 +2202,10 @@ mod os {
         0
     }
 
+    pub(super) fn resident_and_swapped() -> (usize, usize) {
+        (0, 0)
+    }
+
     pub(super) fn mappings() -> Option<(usize, usize)> {
         None
     }
@@ -2005,9 +2234,15 @@ static SLOTS: [Mutex<Slot>; SLOT_COUNT] = [const { Mutex::new(Slot { name: [0; 9
 static HELD: [AtomicIsize; SLOT_COUNT] = [const { AtomicIsize::new(0) }; SLOT_COUNT];
 /// For each slot, the most `HELD` was for the function in it.
 static MOST: [AtomicIsize; SLOT_COUNT] = [const { AtomicIsize::new(0) }; SLOT_COUNT];
-/// The slot, plus one, of the function the watch of the limit asks to give up (0: none; a
-/// failed allocation asks with `CHOSEN`, see [`answer`]).
-static TARGET: AtomicUsize = AtomicUsize::new(0);
+/// How many functions the watch of the limit asks to give up at present (their slots have
+/// `WATCHED`: see `press_next`; a failed allocation asks with `CHOSEN`, see [`answer`]).
+static WATCHED_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// For each slot, when the watch asked its function and, once that one has given up, since
+/// when it unwinds ([`now_ms`]).
+static ASKED_AT: [AtomicU64; SLOT_COUNT] = [const { AtomicU64::new(0) }; SLOT_COUNT];
+/// The longest a function that the watch asked went on before it gave up, or ended, or
+/// was asked no more (milliseconds).
+static SLOWEST_MS: AtomicU64 = AtomicU64::new(0);
 /// For each slot, how many times a function was entered in it or left it: odd while one is
 /// in progress there (see `token`).
 static TURNS: [AtomicUsize; SLOT_COUNT] = [const { AtomicUsize::new(0) }; SLOT_COUNT];
@@ -2016,28 +2251,157 @@ static TURNS: [AtomicUsize; SLOT_COUNT] = [const { AtomicUsize::new(0) }; SLOT_C
 static WANTS: [AtomicUsize; SLOT_COUNT] = [const { AtomicUsize::new(0) }; SLOT_COUNT];
 /// For each slot, what is noted of its function while allocations fail (see `Candidate`):
 /// it is `STUCK`; it was `PASSED` over, having not answered in time; it has `ANSWERED` and
-/// not unwound yet (see `give_up`).
+/// not unwound yet (see `give_up`).  And under a limit: the watch asks it to give up
+/// (`WATCHED`, see `press_next`).  For tests: it is to go on for a while without looking
+/// (`PAUSING`, see [`pause_function`]).
 static FLAGS: [AtomicU8; SLOT_COUNT] = [const { AtomicU8::new(0) }; SLOT_COUNT];
 const STUCK: u8 = 1;
 const PASSED: u8 = 2;
 const ANSWERED: u8 = 4;
+const WATCHED: u8 = 8;
+const PAUSING: u8 = 16;
 
-/// Ask the function in progress that holds the most memory to give up.  Whether there is
-/// one that holds at least `least` bytes (giving up one that holds less frees nothing to
-/// speak of: where the memory in use is what the program itself takes, or what the
-/// allocator cannot give back, the functions that need little are verified all the same).
-fn press_largest(least: usize) -> bool {
-    // (The function that has its second turn is the last one asked: see `second_turn`.)
+/// A function in progress, as the watch of a limit sees it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Watched {
+    /// Its slot, plus one, and the turn of that slot (see `token`).
+    slot: usize,
+    turn: usize,
+    /// The bytes its verification holds (see `HELD`).
+    held: isize,
+    /// The watch asks it to give up, and it has not yet.
+    asked: bool,
+    /// It has given up and is unwinding: what it holds is being freed.
+    unwinding: bool,
+    /// How long ago the watch asked it or, if it is unwinding, it gave up (milliseconds).
+    ago: u64,
+    /// It has its second turn (see [`second_turn`]): asked after the others.
+    later: bool,
+}
+
+/// The functions in progress, as `next_asked` takes them.  Allocates nothing.
+fn watched(now: u64) -> impl Iterator<Item = Watched> {
     let protected = PROTECTED.load(Relaxed);
-    let largest = (0..SLOT_COUNT)
-        .filter(|&i| SLOTS[i].try_lock().is_ok_and(|s| s.len != 0))
-        .max_by_key(|&i| (i + 1 != protected, HELD[i].load(Relaxed)));
-    let Some(i) = largest.filter(|&i| HELD[i].load(Relaxed) >= least as isize) else {
+    (0..SLOT_COUNT).filter_map(move |i| {
+        // (As `in_progress` reads a slot.)
+        let turn = TURNS[i].load(SeqCst);
+        if turn & 1 == 0 {
+            return None;
+        }
+        let flags = FLAGS[i].load(SeqCst);
+        let w = Watched {
+            slot: i + 1,
+            turn,
+            held: HELD[i].load(Relaxed),
+            asked: flags & WATCHED != 0,
+            unwinding: flags & ANSWERED != 0,
+            ago: now.saturating_sub(ASKED_AT[i].load(Relaxed)),
+            later: i + 1 == protected,
+        };
+        (TURNS[i].load(SeqCst) == turn).then_some(w)
+    })
+}
+
+/// The least a function must hold for the watch to ask it, under a limit whose second mark
+/// is `margin` below it, with `in_progress` functions in progress: an eighth of the margin,
+/// and less where more than eight are in progress, so that those which are never asked hold
+/// less than the margin together.  (Giving up one that holds less frees nothing to speak
+/// of: where the memory in use is what the program itself takes, or what the allocator
+/// cannot give back, the functions that need little are verified all the same.)
+fn least_held(margin: usize, in_progress: usize) -> usize {
+    margin / in_progress.max(8)
+}
+
+/// Who the watch of a limit asks next to give up, of the functions in progress `all`: the
+/// one that holds the most memory of those that hold `least` bytes or more and are not
+/// asked yet (nor unwinding: what such a one holds is being freed); of two that hold as
+/// much, the first; None: no one.
+///
+/// The function that has its second turn is the last one asked (see [`second_turn`]):
+/// only where no other one can be, and none that was asked less than [`PATIENCE_MS`] ago
+/// has still to free what it held (it is unwinding) or, if `patient`, to give up.  It is
+/// asked then, whatever else is in progress: a function that holds less than `least` is
+/// never asked, and one that does not answer (its work looks at nothing at present, or it
+/// waits for another thread) frees nothing, while the function in its second turn went on
+/// taking memory past the limit for as long as either was in progress (issue #256).
+/// `patient` is for the memory in use between the second mark and the limit, which is
+/// what the margin is for; above the limit a function that has not answered is not waited
+/// for at all.
+fn next_asked(all: impl Iterator<Item = Watched>, least: usize, patient: bool) -> Option<Watched> {
+    let (mut best, mut last, mut awaited) = (None::<Watched>, None, false);
+    for w in all {
+        if w.held < least as isize {
+            continue;
+        }
+        if w.unwinding {
+            awaited |= !w.later && w.ago < PATIENCE_MS;
+        } else if w.asked {
+            awaited |= patient && !w.later && w.ago < PATIENCE_MS;
+        } else if w.later {
+            last = Some(w);
+        } else if best.is_none_or(|b| w.held > b.held) {
+            best = Some(w);
+        }
+    }
+    best.or(last.filter(|_| !awaited))
+}
+
+/// Ask one more function in progress to give up (see `next_asked`), under a limit whose
+/// second mark is `margin` below it.  Whether one was asked.
+fn press_next(margin: usize, now: u64, patient: bool) -> bool {
+    let least = least_held(margin, watched(now).count());
+    let Some(w) = next_asked(watched(now), least, patient) else {
         return false;
     };
-    TARGET.store(i + 1, SeqCst);
+    let i = w.slot - 1;
+    ASKED_AT[i].store(now, Relaxed);
+    if FLAGS[i].fetch_or(WATCHED, SeqCst) & WATCHED == 0 {
+        WATCHED_COUNT.fetch_add(1, SeqCst);
+    }
+    if TURNS[i].load(SeqCst) != w.turn {
+        // (It was over meanwhile, and what it held is free: nothing is asked of the slot,
+        // nor of the next function in it.  `Entered::drop` ends the turn first and takes
+        // the request back then, so one of the two sees the other.)
+        unwatch(w.slot, false);
+        return false;
+    }
     PRESSED.store(true, SeqCst);
     true
+}
+
+/// What the watch asked of the function in the slot `slot` less one is asked no more (it
+/// gives up, it is over, or the memory in use is below the mark again), if it was asked.
+/// Whether it was.  `timed`: how long the function went on since it was asked counts for
+/// [`slowest_answer_ms`].
+fn unwatch(slot: usize, timed: bool) -> bool {
+    let was = FLAGS[slot - 1].fetch_and(!WATCHED, SeqCst) & WATCHED != 0;
+    if was {
+        WATCHED_COUNT.fetch_sub(1, SeqCst);
+        if timed {
+            let took = now_ms().saturating_sub(ASKED_AT[slot - 1].load(Relaxed));
+            SLOWEST_MS.fetch_max(took, Relaxed);
+        }
+    }
+    was
+}
+
+/// The memory in use is below the second mark again: no function is asked any more.
+fn withdraw() {
+    for slot in 1..=SLOT_COUNT {
+        if FLAGS[slot - 1].load(SeqCst) & WATCHED != 0 {
+            unwatch(slot, true);
+        }
+    }
+    rest();
+}
+
+/// The longest a function that the watch of the limit asked to give up went on before it
+/// did (or ended, or was asked no more because memory was free again), in milliseconds: a
+/// function looks as it builds a term, at each step of a path and at each conflict of the
+/// solver, so more than some tens of milliseconds says that it was in work that does none
+/// of these, during which the limit could not hold it back.
+pub fn slowest_answer_ms() -> u64 {
+    SLOWEST_MS.load(Relaxed)
 }
 
 /// What the verification of each function in progress holds: its name (as far as it is
@@ -2097,7 +2461,13 @@ pub(crate) fn enter(name: &str) -> Entered {
         HELD[i].store(0, Relaxed);
         MOST[i].store(0, Relaxed);
         WANTS[i].store(0, SeqCst);
-        FLAGS[i].store(0, SeqCst);
+        // (What the watch asked of a function that was in the slot is not asked of this one.)
+        if FLAGS[i].swap(0, SeqCst) & WATCHED != 0 {
+            WATCHED_COUNT.fetch_sub(1, SeqCst);
+        }
+        if TEST_PAUSE_MS.load(Relaxed) != 0 && pauses(name) {
+            FLAGS[i].fetch_or(PAUSING, SeqCst);
+        }
         TURNS[i].fetch_add(1, SeqCst);
         SLOT.with(|c| c.set(i + 1));
         if JOB.with(|j| j.get()) & JOB_TURN != 0 {
@@ -2129,13 +2499,13 @@ impl Drop for Entered {
         settle();
         if self.slot != 0 {
             // (A request for this function has no one to answer it any more; what it held
-            // is freed as it ends, which is what a failed allocation asked it for.)
-            let target = TARGET.compare_exchange(self.slot, 0, SeqCst, SeqCst).is_ok();
-            // (The turn ends first, and the request is taken back then: see `choose`.)
+            // is freed as it ends, which is what it was asked for.  The turn ends first, and
+            // the request is taken back then: see `choose` and `press_next`.)
             let was = token(self.slot);
             TURNS[self.slot - 1].fetch_add(1, SeqCst);
+            let watched = unwatch(self.slot, true);
             let chosen = CHOSEN.compare_exchange(was, 0, SeqCst, SeqCst).is_ok();
-            if target || chosen {
+            if watched || chosen {
                 rest();
             }
             over(self.slot);
@@ -2332,6 +2702,158 @@ mod tests {
             }
             assert_ne!(token_of(slot, 1), token_of(slot % SLOT_COUNT + 1, 1));
         }
+    }
+
+    /// Who the watch of a limit asks next (`next_asked`): the function that holds the most
+    /// of those not asked yet, one after the other whether or not those asked have given
+    /// up, and the one that has its second turn when no other can be asked (#256: the
+    /// watch waited for the one function it had asked, however long that went on, and never
+    /// asked the function in its second turn while another was in progress).
+    #[test]
+    fn the_watch_asks_the_next_function_when_one_does_not_answer() {
+        use super::{PATIENCE_MS, Watched, next_asked};
+        let running = |slot: usize, held: isize| Watched {
+            slot,
+            turn: 1,
+            held,
+            asked: false,
+            unwinding: false,
+            ago: u64::MAX,
+            later: false,
+        };
+        let asked = |slot, held, ago| Watched {
+            asked: true,
+            ago,
+            ..running(slot, held)
+        };
+        let unwinding = |slot, held, ago| Watched {
+            unwinding: true,
+            ago,
+            ..running(slot, held)
+        };
+        let later = |slot, held| Watched {
+            later: true,
+            ..running(slot, held)
+        };
+        let pick = |all: &[Watched], least: usize| next_asked(all.iter().copied(), least, true).map(|w| w.slot);
+        // (Above the limit itself: see below.)
+        let over = |all: &[Watched], least: usize| next_asked(all.iter().copied(), least, false).map(|w| w.slot);
+        assert_eq!(pick(&[], 0), None, "no function in progress");
+        // The one that holds the most, wherever it is among them; of two, the first.
+        assert_eq!(pick(&[running(1, 10), running(2, 30), running(3, 20)], 5), Some(2));
+        assert_eq!(pick(&[running(4, 8), running(5, 8)], 5), Some(4));
+        // Not one that holds less than the least: giving it up frees nothing.
+        assert_eq!(pick(&[running(1, 4), running(2, 3)], 5), None);
+        assert_eq!(pick(&[running(1, 4), running(2, 5)], 5), Some(2));
+        // One that was asked and has not given up is not waited for: the next is asked,
+        // whatever the first holds and however long ago it was asked.  (It was the only
+        // one asked, for as long as it went on.)
+        for ago in [0, 49, 50, PATIENCE_MS, 1 << 40] {
+            let deaf = asked(2, 300, ago);
+            assert_eq!(pick(&[running(1, 10), deaf, running(3, 20)], 5), Some(3), "{ago} ms");
+            assert_eq!(pick(&[asked(1, 10, ago), deaf, running(3, 20)], 5), Some(3), "{ago} ms");
+            assert_eq!(pick(&[asked(1, 10, ago), deaf, asked(3, 20, ago)], 5), None, "{ago} ms");
+            // Nor is one that unwinds asked again: what it holds is being freed.
+            assert_eq!(pick(&[unwinding(1, 100, ago), running(3, 20)], 5), Some(3), "{ago} ms");
+            assert_eq!(pick(&[unwinding(1, 100, ago)], 5), None, "{ago} ms");
+        }
+        // The function that has its second turn is the last one asked: not while another
+        // can be, whatever each holds.
+        assert_eq!(pick(&[later(1, 900), running(2, 10)], 5), Some(2));
+        assert_eq!(pick(&[running(2, 10), later(1, 900)], 5), Some(2));
+        // It is asked when it is alone (as it always was) ...
+        assert_eq!(pick(&[later(1, 900)], 5), Some(1));
+        assert_eq!(pick(&[later(1, 4)], 5), None, "it holds nothing to speak of");
+        // ... and when the others hold too little to be asked: it was never asked while
+        // one of them was in progress, and took memory without a bound for that long.
+        assert_eq!(pick(&[later(1, 900), running(2, 4), running(3, 1)], 5), Some(1));
+        // While another one that was asked a moment ago has still to give up, or to free
+        // what it held, the function in its second turn is spared ...
+        for ago in [0, 1, PATIENCE_MS - 1] {
+            assert_eq!(pick(&[later(1, 900), asked(2, 10, ago)], 5), None, "{ago} ms");
+            assert_eq!(pick(&[later(1, 900), unwinding(2, 10, ago)], 5), None, "{ago} ms");
+            assert_eq!(
+                pick(&[asked(2, 10, ago), later(1, 900), running(3, 2)], 5),
+                None,
+                "{ago} ms"
+            );
+        }
+        // ... but not for longer: one that does not answer frees nothing, and the memory
+        // in use stays above the mark while the function in its second turn takes more.
+        for ago in [PATIENCE_MS, PATIENCE_MS + 1, 1 << 40] {
+            assert_eq!(pick(&[later(1, 900), asked(2, 10, ago)], 5), Some(1), "{ago} ms");
+            assert_eq!(pick(&[later(1, 900), unwinding(2, 10, ago)], 5), Some(1), "{ago} ms");
+            // (Of several, each must have had its time.)
+            assert_eq!(
+                pick(&[later(1, 900), asked(2, 10, ago), asked(3, 10, 0)], 5),
+                None,
+                "{ago} ms"
+            );
+        }
+        // Above the limit itself, one that has not given up is not waited for at all; one
+        // that is unwinding still is, for what it holds is being freed.
+        for ago in [0, 1, PATIENCE_MS - 1] {
+            assert_eq!(over(&[later(1, 900), asked(2, 10, ago)], 5), Some(1), "{ago} ms");
+            assert_eq!(over(&[later(1, 900), unwinding(2, 10, ago)], 5), None, "{ago} ms");
+            assert_eq!(
+                over(&[later(1, 900), asked(2, 10, ago), running(3, 9)], 5),
+                Some(3),
+                "{ago} ms"
+            );
+        }
+        assert_eq!(over(&[later(1, 900), unwinding(2, 10, PATIENCE_MS)], 5), Some(1));
+        // One that was asked and holds too little now is not what is waited for.
+        assert_eq!(pick(&[later(1, 900), asked(2, 4, 0)], 5), Some(1));
+        // A function in its second turn that was asked is asked once, as any other.
+        let again = Watched {
+            later: true,
+            ..asked(1, 900, 0)
+        };
+        assert_eq!(pick(&[again], 5), None);
+        assert_eq!(pick(&[again, running(2, 10)], 5), Some(2));
+    }
+
+    /// The least a function holds to be asked (`least_held`): an eighth of the margin, and
+    /// less with more functions in progress, so that those never asked hold less than the
+    /// margin together whatever `-j` (#256: with 18 at once under a limit of 32 GB, they
+    /// could hold 9 GB that no request would free, with 4 GB of margin).
+    #[test]
+    fn the_functions_that_are_never_asked_hold_less_than_the_margin_together() {
+        use super::{least_held, marks};
+        for limit in [100usize << 20, 1 << 30, 32 << 30] {
+            let (gate, high) = marks(limit);
+            let margin = limit - high;
+            assert_eq!(high - gate, margin);
+            for n in [0usize, 1, 2, 8] {
+                assert_eq!(least_held(margin, n), margin / 8, "{limit} {n}");
+            }
+            for n in [9usize, 18, 64, 512] {
+                let least = least_held(margin, n);
+                assert!(least <= margin / 8 && least > 0, "{limit} {n}");
+                // (Each of them holds less than `least`.)
+                assert!(n * least <= margin, "{limit} {n}");
+            }
+        }
+    }
+
+    /// What is compared with a limit has what the system swapped out (`status_fields`):
+    /// a process that is swapped out has less resident the more it takes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_swapped_out_is_in_use_as_much_as_resident_memory() {
+        use super::os::{resident, resident_and_swapped, status_fields};
+        let status = "Name:\tcverif\nVmPeak:\t  999999 kB\nVmHWM:\t   88888 kB\nVmRSS:\t    7000 kB\n\
+                      RssAnon:\t    5000 kB\nRssFile:\t    2000 kB\nRssShmem:\t       0 kB\nVmData:\t   77777 kB\n\
+                      VmSwap:\t    3000 kB\nThreads:\t5\n";
+        assert_eq!(status_fields(status), (5000 << 10, 3000 << 10));
+        // (Lines ending as the files of another system do; a field that is not there.)
+        assert_eq!(status_fields(&status.replace('\n', "\r\n")), (5000 << 10, 3000 << 10));
+        assert_eq!(status_fields("RssAnon:\t   12 kB\n"), (12 << 10, 0));
+        assert_eq!(status_fields("VmSwap:\t   12 kB\n"), (0, 12 << 10));
+        assert_eq!(status_fields(""), (0, 0));
+        // This process: it has resident memory, and both are what `resident` adds up.
+        assert!(resident_and_swapped().0 > 0);
+        assert!(resident() > 0);
     }
 
     /// The last part of the reserve (`Last`): blocks of the layouts asked for, apart from
