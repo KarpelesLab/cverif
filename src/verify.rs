@@ -13864,6 +13864,13 @@ fn grow_env(env: &mut CEnv, old: usize, new: usize) {
     grow(&mut env.library, old, new, false);
     grow(&mut env.alias_of, old, new, None);
     grow(&mut env.borrowed, old, new, Vec::new());
+    if !env.borrowed_guessed.is_empty() {
+        grow(&mut env.borrowed_guessed, old, new, false);
+    }
+    if !env.borrowed_through.is_empty() {
+        grow(&mut env.borrowed_through, old, new, Vec::new());
+        grow(&mut env.borrowed_bodies, old, new, Vec::new());
+    }
     grow(&mut env.nonzero_result, old, new, false);
     grow(&mut env.result_range, old, new, Default::default());
     grow(&mut env.writes_nothing, old, new, false);
@@ -13888,6 +13895,92 @@ fn grow_env(env: &mut CEnv, old: usize, new: usize) {
     grow(&mut c.unused_params, old, new, Vec::new());
 }
 
+/// Which pointer parameters each function of the program only borrows, for this reading of
+/// the program (`borrowed_facts`).
+struct BorrowedFacts {
+    /// `CEnv::borrowed`.
+    borrowed: Vec<Vec<bool>>,
+    /// `CEnv::borrowed_guessed`.
+    guessed: Vec<bool>,
+    /// `CEnv::borrowed_through`.
+    through: Vec<Vec<u32>>,
+    /// `CEnv::borrowed_bodies`.
+    bodies: Vec<Vec<bool>>,
+}
+
+impl BorrowedFacts {
+    fn set(self, env: &mut CEnv) {
+        env.borrowed = self.borrowed;
+        env.borrowed_guessed = self.guessed;
+        env.borrowed_through = self.through;
+        env.borrowed_bodies = self.bodies;
+    }
+}
+
+/// Which pointer parameters each function of the program only borrows
+/// (`borrow::borrowed_params_read`, `wipe` as there), the calls of functions with the names
+/// of C library functions read as this reading of the program reads them.
+///
+/// The fact is read through the calls a function makes, and has to be one about the
+/// function each call is read as where the function that makes it is verified:
+///
+/// - A call of `strlen(p)` the program only declares is the library's function in a hosted
+///   program, which keeps no pointer, and a call of whatever has the name in a freestanding
+///   one, which may keep `p`: the function that makes it is verified there as one that
+///   makes that call, whatever the call does.  Where nothing says which the program is,
+///   the functions of which the two readings differ are marked (`CEnv::borrowed_guessed`),
+///   and a result that took what is said of one is verified under the other reading too.
+/// - A call of the program's own `memcpy` is what its body says and, in a hosted program,
+///   may be the library's `memcpy` as well (`CEnv::is_library`), which returns its first
+///   argument whatever the body returns: a caller told that the pointer was not kept would
+///   be proved beside a callee verified to return it.  So a pointer handed to one of those
+///   is borrowed only where both say so, which holds either way; the functions of which
+///   that is less than the bodies alone say are marked with the functions it was read
+///   through (`CEnv::borrowed_through`), and a difference found with what is said of one is
+///   looked at again by the bodies alone (`verify_calls`).
+fn borrowed_facts(prog: &Program, env: &CEnv, wipe: Option<usize>) -> BorrowedFacts {
+    use crate::c::borrow::{LibraryNames, borrowed_params_read};
+    let n = prog.funcs.len();
+    let defined: Vec<bool> = prog.funcs.iter().map(|f| env.is_library(f)).collect();
+    let read = |declared: bool, defined: &[bool]| {
+        borrowed_params_read(prog, &env.replaceable, wipe, LibraryNames { declared, defined })
+    };
+    let mut facts = BorrowedFacts {
+        borrowed: read(env.hosted, &defined),
+        guessed: Vec::new(),
+        through: Vec::new(),
+        bodies: Vec::new(),
+    };
+    if defined.contains(&true) {
+        let bodies = read(env.hosted, &[]);
+        let mut through: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for g in (0..n).filter(|&g| facts.borrowed[g] != bodies[g]) {
+            // (The functions of `defined` it reaches by its calls.)
+            let (mut seen, mut work) = (BTreeSet::from([g as u32]), vec![g as u32]);
+            while let Some(f) = work.pop() {
+                for c in direct_callees(prog, f) {
+                    if seen.insert(c) {
+                        work.push(c);
+                    }
+                }
+            }
+            through[g] = seen.into_iter().filter(|&c| defined[c as usize]).collect();
+        }
+        if through.iter().any(|t| !t.is_empty()) {
+            (facts.through, facts.bodies) = (through, bodies);
+        }
+    }
+    if !env.hosted_known && env.hosted {
+        // (As `hosted_reading` will read the program: no call is the library's by its name.)
+        let other = read(false, &[]);
+        let guessed: Vec<bool> = facts.borrowed.iter().zip(&other).map(|(a, b)| a != b).collect();
+        if guessed.contains(&true) {
+            facts.guessed = guessed;
+        }
+    }
+    facts
+}
+
 /// Verify one function (`verify_named`), what a callee stores read both ways where it calls
 /// one of the program's functions that a hosted compiler may take for the C library's.
 ///
@@ -13906,22 +13999,30 @@ fn grow_env(env: &mut CEnv, old: usize, new: usize) {
 /// `memcpy`, `memmove`, `memset` and `strcpy` with a body that stores nowhere has such a
 /// callee.)
 fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
-    if env.writes_through.iter().all(|t| t.is_empty()) {
+    if env.writes_through.iter().all(|t| t.is_empty()) && env.borrowed_through.iter().all(|t| t.is_empty()) {
         return verify_named(prog, image, env, fid, opts);
     }
     // (A note of this function's own: the environment is shared with the others.)
     let mut noted = env.clone();
     noted.writes_by_reading = Default::default();
+    noted.borrowed_by_reading = Default::default();
     let mut o = verify_named(prog, image, &noted, fid, opts);
-    let asked = std::mem::take(&mut *noted.writes_by_reading.lock().unwrap_or_else(|e| e.into_inner()));
+    let stores = std::mem::take(&mut *noted.writes_by_reading.lock().unwrap_or_else(|e| e.into_inner()));
+    // (The same of the pointers such a callee keeps: `borrowed_facts`.)
+    let keeps = std::mem::take(&mut *noted.borrowed_by_reading.lock().unwrap_or_else(|e| e.into_inner()));
     let Status::Mismatch(why) = &o.report.status else {
         return o;
     };
+    let asked: BTreeSet<u32> = stores.union(&keeps).copied().collect();
     if asked.is_empty() {
         return o;
     }
     let mut bodies = env.clone();
     bodies.writes_through = Vec::new();
+    if !env.borrowed_bodies.is_empty() {
+        bodies.borrowed = env.borrowed_bodies.clone();
+        (bodies.borrowed_through, bodies.borrowed_bodies) = (Vec::new(), Vec::new());
+    }
     let again = verify_named(prog, image, &bodies, fid, opts).report;
     let spent = (again.millis, again.sat_calls, again.conflicts, again.work);
     // (What the second result was read by is what the result is read by: whether the
@@ -13935,8 +14036,14 @@ fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opti
         let mut names: Vec<&str> = asked.iter().map(|&l| &*prog.funcs[l as usize].name).collect();
         names.sort_unstable();
         names.dedup();
+        // (What the library's function does that the program's does not.)
+        let (library, own) = match (stores.is_empty(), keeps.is_empty()) {
+            (false, true) => ("stores", "stores nothing"),
+            (true, _) => ("returns a pointer it is given", "does not"),
+            (false, false) => ("stores or returns a pointer it is given", "does not"),
+        };
         o.report.status = Status::Inconclusive(format!(
-            "not_sure: where a call of the program's own {} in a function it calls is the C library's function (the compiler's built-in), which stores: MISMATCH: {why}; but where it is the program's function, which stores nothing{}: {}{}",
+            "not_sure: where a call of the program's own {} in a function it calls is the C library's function (the compiler's built-in), which {library}: MISMATCH: {why}; but where it is the program's function, which {own}{}: {}{}",
             names.join(" or "),
             // (What settles it, where nothing said which program this is.)
             if env.hosted_known {
@@ -21560,20 +21667,22 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             *r |= *e;
         }
     }
+    // The functions whose calls do not return, as the calls are read where the functions
+    // that make them are verified: the facts read from the paths of a body (what a function
+    // returns, what its callers pass) end a path where the source side does, and nowhere
+    // else.  Not by a name: a function the program defines under the name of the library's
+    // `abort` returns where its body does, and one an object file leaves to the link is not
+    // known to be the library's (`CEnv::noreturn_calls`).
+    let noreturn = env.noreturn_calls();
     if opts.modular {
-        env.borrowed = crate::c::borrow::borrowed_params_except(prog, &env.replaceable);
-        env.nonzero_result = crate::c::results::nonzero_results(
-            prog,
-            &env.replaceable,
-            crate::c::exec::NORETURN,
-            crate::c::exec::RETURNS_TWICE,
-        );
-        env.result_range = crate::c::results::result_ranges(
-            prog,
-            &env.replaceable,
-            crate::c::exec::NORETURN,
-            crate::c::exec::RETURNS_TWICE,
-        );
+        borrowed_facts(prog, &env, None).set(&mut env);
+        // (Of what a callee does, only that its call does not return enters these two: no
+        // value of a call is looked through.  And a call read as the library's function
+        // takes neither, `CExec::call_inner`.)
+        env.nonzero_result =
+            crate::c::results::nonzero_results_of(prog, &env.replaceable, &noreturn, crate::c::exec::RETURNS_TWICE);
+        env.result_range =
+            crate::c::results::result_ranges_of(prog, &env.replaceable, &noreturn, crate::c::exec::RETURNS_TWICE);
         // What a function's source writes is read from the bodies, its own and those of
         // the functions it calls.  One of the program's functions that callers may take for
         // the C library's of its name (`CEnv::is_library`) has two meanings, its body's and
@@ -21607,10 +21716,17 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         env.hosted = hosted;
         env.written_params = crate::c::writes::written_params(prog, &unknown);
     }
+    // (Read through the bodies of the callees, those callers may take for the C library's
+    // of their name included, and right under either meaning of their calls: what the body
+    // reads of the register variables is no less than what the library's function does,
+    // which reads none; and neither assigns one, no source that is read does and the
+    // compiler's own code for a built-in leaves the registers the unit keeps for them.)
     env.register_use = crate::c::results::register_use(prog, &env.replaceable);
     crate::timing::mark("callable");
     if opts.modular {
         env.callable = events.iter().zip(&elsewhere).map(|(&c, &e)| c || e).collect();
+        // (Two definitions alike call the same functions, read the same way in this
+        // environment: alike under either meaning of those calls.)
         env.same_code = same_definitions(prog, &env.callable);
     }
     env.aliasing = opts.aliasing;
@@ -21628,7 +21744,10 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             })
         })
         .collect();
-    env.callers = crate::c::callers::callers_except(prog, &exported);
+    // (What the callers pass is read from the calls the sources write.  A call read as
+    // the library's function, of a function the program defines, is one the binary may
+    // not make: the calls its body makes are then among those counted, never beyond them.)
+    env.callers = crate::c::callers::callers_read(prog, &exported, &noreturn);
     crate::timing::mark("caller facts");
     bind_clones(prog, image, &mut env);
     // A clone that is the function under no interface tried stays what it was before:
@@ -22036,12 +22155,12 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         && let Some(Some(o)) = early.get(&job)
         && proved_wipe(&o.report)
     {
-        let borrowed = crate::c::borrow::borrowed_params_with_wipe(prog, &env.replaceable, Some(fid));
+        let facts = borrowed_facts(prog, &env, Some(fid));
         let changed: HashSet<_> = (0..prog.funcs.len())
-            .filter(|&i| borrowed[i] != env.borrowed[i])
+            .filter(|&i| facts.borrowed[i] != env.borrowed[i])
             .map(|i| &*prog.funcs[i].name)
             .collect();
-        env.borrowed = borrowed;
+        facts.set(&mut env);
         let again: Vec<_> = (0..outs.len() as u32)
             .filter(|&i| {
                 let r = &outs[i as usize].report;
@@ -23446,7 +23565,7 @@ fn source_calls_again(
         .flat_map(|(_, text)| crate::c::callers::asm_words(text))
         .collect();
     again.retain(|&k| !by_assembly.contains(&*prog.funcs[fids[k as usize] as usize].name));
-    let facts = std::sync::Arc::new(crate::c::callers::source_calls(prog, exported));
+    let facts = std::sync::Arc::new(crate::c::callers::source_calls(prog, exported, &env.noreturn_calls()));
     // (Where the calls say something of an argument.)
     let said = |fid: u32| {
         let of = |v: &Vec<Vec<bool>>| v.get(fid as usize).is_some_and(|p| p.contains(&true));

@@ -27,21 +27,52 @@ use std::collections::HashSet;
 /// marked in `unknown` (those whose definition in the source may not be the one that runs),
 /// nor of those whose name is in `noreturn_lib` or `prog.noreturn` (they do not return).
 ///
+/// A name of `noreturn_lib` is one of a function the program does not define (see
+/// `noreturn_calls`): a function the program defines under it returns where its body does.
+///
 /// A function that calls one that may return twice (`setjmp`, listed in `twice_lib` or
 /// `prog.returns_twice`) is left out: after the second return its locals changed since the
 /// first hold indeterminate values (C11 7.13.2.1p3), which the analysis does not follow.
 pub fn nonzero_results(prog: &Program, unknown: &[bool], noreturn_lib: &[&str], twice_lib: &[&str]) -> Vec<bool> {
-    (0..prog.funcs.len())
-        .map(|fid| !unknown.get(fid).copied().unwrap_or(false) && never_zero(prog, fid as u32, noreturn_lib, twice_lib))
+    nonzero_results_of(prog, unknown, &noreturn_calls(prog, noreturn_lib), twice_lib)
+}
+
+/// For every function: does a call of it not return, by what the source declares
+/// (`prog.noreturn`: `_Noreturn`, the `noreturn` attribute) or by its name, one of
+/// `noreturn_lib`?
+///
+/// A name counts only for a function the program does not define.  `abort` is the C
+/// library's function where the library provides it; a program that defines a function
+/// called `abort` has a function with that body, which returns if the body does, and its
+/// call is run or compared as a call of that function (`c::exec::CExec::call_inner`, which
+/// takes no function with a body for one that does not return but by its declaration).  A
+/// path that goes on past such a call is a path of the program: a caller that tests
+/// `if (!x) abort(); return x;` returns zero where `abort` returns, and whoever was told
+/// that it never does would drop the test of its result.
+///
+/// Whoever knows more of the names says so in a list of its own, per function: of a
+/// function the program only declares, whether its call is read as one of the library's
+/// function at all (`c::exec::CEnv::noreturn_by_name`).
+pub(crate) fn noreturn_calls(prog: &Program, noreturn_lib: &[&str]) -> Vec<bool> {
+    (prog.funcs.iter())
+        .map(|f| prog.noreturn.contains(&*f.name) || (f.body.is_none() && noreturn_lib.contains(&&*f.name)))
         .collect()
 }
 
-fn never_zero(prog: &Program, fid: u32, noreturn_lib: &[&str], twice_lib: &[&str]) -> bool {
+/// `nonzero_results`, with the functions whose calls do not return marked in `noreturn`
+/// (by function, see `noreturn_calls`).
+pub(crate) fn nonzero_results_of(prog: &Program, unknown: &[bool], noreturn: &[bool], twice_lib: &[&str]) -> Vec<bool> {
+    (0..prog.funcs.len())
+        .map(|fid| !unknown.get(fid).copied().unwrap_or(false) && never_zero(prog, fid as u32, noreturn, twice_lib))
+        .collect()
+}
+
+fn never_zero(prog: &Program, fid: u32, noreturn: &[bool], twice_lib: &[&str]) -> bool {
     let f = &prog.funcs[fid as usize];
     if !prog.is_scalar(f.ty.ret) || prog.is_float(f.ty.ret) {
         return false;
     }
-    let Some(at) = nonzero_locals(prog, fid, noreturn_lib, twice_lib) else {
+    let Some(at) = nonzero_locals(prog, fid, noreturn, twice_lib) else {
         return false;
     };
     let body = f.body.as_ref().expect("analysed");
@@ -65,11 +96,12 @@ fn never_zero(prog: &Program, fid: u32, noreturn_lib: &[&str], twice_lib: &[&str
 /// plain locals known to be nonzero before each of its operations and, last, before its
 /// terminator (None: not reached, every fact holds).  None for a function the analysis does
 /// not follow: no body, one the front end could not read in full, or one that calls a
-/// function that may return twice.
+/// function that may return twice.  `noreturn` marks the functions whose calls do not
+/// return (see `noreturn_calls`): a path ends at a call of one.
 pub(crate) fn nonzero_locals(
     prog: &Program,
     fid: u32,
-    noreturn_lib: &[&str],
+    noreturn: &[bool],
     twice_lib: &[&str],
 ) -> Option<Vec<Vec<Option<HashSet<u32>>>>> {
     let f = &prog.funcs[fid as usize];
@@ -105,12 +137,11 @@ pub(crate) fn nonzero_locals(
             }
         }
     }
-    let noreturn = |name: &str| noreturn_lib.contains(&name) || prog.noreturn.contains(name);
     // The effect of one operation; false if it does not return.
     let op_step = |op: &Op, facts: &mut HashSet<u32>| match &op.kind {
         OpKind::Eval(e) => {
             step(prog, e, &plain, facts);
-            !stops(e, &noreturn, prog)
+            !stops(e, noreturn)
         }
         OpKind::Init { var, items, .. } => {
             for it in items {
@@ -318,11 +349,12 @@ fn local_of(prog: &Program, e: &Expr) -> Option<u32> {
     }
 }
 
-/// Does evaluating `e` as a statement end in a call that does not return?
-fn stops(e: &Expr, noreturn: &dyn Fn(&str) -> bool, prog: &Program) -> bool {
+/// Does evaluating `e` as a statement end in a call that does not return: a direct call of
+/// one of the functions marked in `noreturn` (see `noreturn_calls`)?
+fn stops(e: &Expr, noreturn: &[bool]) -> bool {
     match &e.kind {
-        EK::Cast(x) => stops(x, noreturn, prog),
-        EK::Call(f, _) => direct(f).is_some_and(|f| noreturn(&prog.funcs[f as usize].name)),
+        EK::Cast(x) => stops(x, noreturn),
+        EK::Call(f, _) => direct(f).is_some_and(|f| noreturn.get(f as usize).copied().unwrap_or(false)),
         _ => false,
     }
 }
@@ -381,18 +413,31 @@ const MAX_RANGES: usize = 8;
 
 /// For every function of integer result type: the values it may return (empty: not known,
 /// or the whole range of its type).  Nothing is said of the functions marked in `unknown`,
-/// of those that do not return, nor of those the front end could not read in full.
+/// of those that do not return, nor of those the front end could not read in full.  (A name
+/// of `noreturn_lib` is one of a function the program does not define, as for
+/// `nonzero_results`.)
 pub fn result_ranges(prog: &Program, unknown: &[bool], noreturn_lib: &[&str], twice_lib: &[&str]) -> Vec<ValueSet> {
+    result_ranges_of(prog, unknown, &noreturn_calls(prog, noreturn_lib), twice_lib)
+}
+
+/// `result_ranges`, with the functions whose calls do not return marked in `noreturn` (by
+/// function, see `noreturn_calls`).
+pub(crate) fn result_ranges_of(
+    prog: &Program,
+    unknown: &[bool],
+    noreturn: &[bool],
+    twice_lib: &[&str],
+) -> Vec<ValueSet> {
     (0..prog.funcs.len())
         .map(|fid| {
             if unknown.get(fid).copied().unwrap_or(false) {
                 return Vec::new();
             }
             let f = &prog.funcs[fid];
-            if noreturn_lib.contains(&&*f.name) || prog.noreturn.contains(&*f.name) {
+            if noreturn.get(fid).copied().unwrap_or(false) {
                 return Vec::new();
             }
-            let set = returned_values(prog, fid as u32, noreturn_lib, twice_lib).unwrap_or_default();
+            let set = returned_values(prog, fid as u32, noreturn, twice_lib).unwrap_or_default();
             match type_range(prog, f.ty.ret) {
                 Some(all) if set != vec![all] => set,
                 _ => Vec::new(),
@@ -626,7 +671,7 @@ fn narrow(
 }
 
 /// The values the function's `return`s give (see above); None if not known.
-fn returned_values(prog: &Program, fid: u32, noreturn_lib: &[&str], twice_lib: &[&str]) -> Option<ValueSet> {
+fn returned_values(prog: &Program, fid: u32, noreturn: &[bool], twice_lib: &[&str]) -> Option<ValueSet> {
     let f = &prog.funcs[fid as usize];
     type_range(prog, f.ty.ret)?;
     let body = f.body.as_ref()?;
@@ -640,7 +685,6 @@ fn returned_values(prog: &Program, fid: u32, noreturn_lib: &[&str], twice_lib: &
         return None;
     }
     let twice = |name: &str| twice_lib.contains(&name) || prog.returns_twice.contains(name);
-    let noreturn = |name: &str| noreturn_lib.contains(&name) || prog.noreturn.contains(name);
     // The locals only ever read or assigned as a whole, of integer type, with the range
     // of their type.
     let mut plain: Vec<bool> = f
@@ -698,7 +742,7 @@ fn returned_values(prog: &Program, fid: u32, noreturn_lib: &[&str], twice_lib: &
                     _ => break,
                 }
             }
-            !stops(e, &noreturn, prog)
+            !stops(e, noreturn)
         }
         OpKind::Init { var, items, .. } => {
             for it in items {

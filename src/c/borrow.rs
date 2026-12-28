@@ -19,6 +19,17 @@
 //! What a borrowed pointer says nothing about is the contents of the object it points to:
 //! a pointer stored *in* that object is read by the callee like any other value, and the
 //! event code treats what such pointers lead to as handed over for good.
+//!
+//! A call of a function with a name of the C library's (`memcpy`, `strlen`) has the meaning
+//! the function it is read as has, and the claim has to be one about that function
+//! (`LibraryNames`).  Where the program only declares the name, the library's function is
+//! what the call means in a hosted program, and in any program where it is spelled
+//! `__builtin_memcpy`; in a freestanding program `memcpy(p, q, n)` calls whatever function
+//! has the name, which may keep `p`.  Where the program defines the function, its body says
+//! what it does, and a hosted compiler may still take a call of it for the library's
+//! (`c::exec::CEnv::is_library`), whose `memcpy` returns its first argument whatever the
+//! body returns: a function that passes its pointer on to it is verified under either
+//! meaning, so the pointer is borrowed only where it is under both.
 
 use super::ast::*;
 use std::collections::BTreeSet;
@@ -28,21 +39,55 @@ use std::collections::BTreeSet;
 const RETURNS_FIRST: [&str; 4] = ["memcpy", "memmove", "memset", "strcpy"];
 const ONLY_ACCESS: [&str; 5] = ["memcmp", "strlen", "strcmp", "strncmp", "strnlen"];
 
+/// How the calls of functions with the names of C library functions are read (see the
+/// module documentation).
+#[derive(Clone, Copy)]
+pub(crate) struct LibraryNames<'a> {
+    /// A call of a function the program only declares under such a name is one of the
+    /// library's function: the program is read as a hosted one.  (A call of the compiler's
+    /// built-in, `Func::builtin` or a name spelled `__builtin_`, is one in any program.)
+    pub(crate) declared: bool,
+    /// The functions the program defines whose calls a hosted compiler may take for those
+    /// of the library's function of their name (`c::exec::CEnv::is_library`; none in a
+    /// freestanding program).
+    pub(crate) defined: &'a [bool],
+}
+
 /// For every function, for every parameter: is it a pointer the function only borrows?
+///
+/// The program is read as a hosted one none of whose own definitions callers take for the
+/// library's (see `borrowed_params_except`).
 pub fn borrowed_params(prog: &Program) -> Vec<Vec<bool>> {
     borrowed_params_except(prog, &[])
 }
 
 /// The same, with nothing assumed about the functions marked in `unknown` (those whose
 /// definition in the source may not be the one that runs).
+///
+/// A function the program only declares under the name of one of the C library's is taken
+/// to be that function, as in a hosted program, and one the program defines to do what its
+/// body says.  That is a statement about the sources alone: whoever verifies a program
+/// knows how its calls are read and says so (`borrowed_params_read`).
 pub fn borrowed_params_except(prog: &Program, unknown: &[bool]) -> Vec<Vec<bool>> {
-    borrowed_params_with_wipe(prog, unknown, None)
+    let names = LibraryNames {
+        declared: true,
+        defined: &[],
+    };
+    borrowed_params_read(prog, unknown, None, names)
 }
 
+/// `borrowed_params_except`, the calls of functions with the names of C library functions
+/// read as `names` says.
+///
 /// A linked wipe proved to return no value and store only zeros cannot
 /// keep the destination. Identify its declaration by index, never by
 /// the spelling of a call. This lets the same fixpoint check wrappers.
-pub(crate) fn borrowed_params_with_wipe(prog: &Program, unknown: &[bool], wipe: Option<usize>) -> Vec<Vec<bool>> {
+pub(crate) fn borrowed_params_read(
+    prog: &Program,
+    unknown: &[bool],
+    wipe: Option<usize>,
+    names: LibraryNames,
+) -> Vec<Vec<bool>> {
     let mut res: Vec<Vec<bool>> = prog
         .funcs
         .iter()
@@ -65,7 +110,7 @@ pub(crate) fn borrowed_params_with_wipe(prog: &Program, unknown: &[bool], wipe: 
         let mut changed = false;
         for (fid, f) in prog.funcs.iter().enumerate() {
             for i in 0..f.nparams {
-                if res[fid][i] && !only_borrows(prog, f, i as u32, &res, wipe) {
+                if res[fid][i] && !only_borrows(prog, f, i as u32, &res, wipe, names) {
                     res[fid][i] = false;
                     changed = true;
                 }
@@ -81,6 +126,7 @@ struct Walk<'a> {
     prog: &'a Program,
     res: &'a [Vec<bool>],
     wipe: Option<usize>,
+    names: LibraryNames<'a>,
     /// Locals that may hold the pointer or something computed from it.
     held: BTreeSet<u32>,
     grew: bool,
@@ -89,12 +135,20 @@ struct Walk<'a> {
 /// The pointer is kept somewhere the analysis does not follow.
 struct Kept;
 
-fn only_borrows(prog: &Program, f: &Func, param: u32, res: &[Vec<bool>], wipe: Option<usize>) -> bool {
+fn only_borrows(
+    prog: &Program,
+    f: &Func,
+    param: u32,
+    res: &[Vec<bool>],
+    wipe: Option<usize>,
+    names: LibraryNames,
+) -> bool {
     let Some(body) = &f.body else { return false };
     let mut w = Walk {
         prog,
         res,
         wipe,
+        names,
         held: BTreeSet::from([param]),
         grew: true,
     };
@@ -255,12 +309,28 @@ impl Walk<'_> {
                     let Some(g) = target else { return Err(Kept) };
                     let gf = &self.prog.funcs[g];
                     let name = gf.name.strip_prefix("__builtin_").unwrap_or(&gf.name);
-                    if gf.body.is_some() {
-                        if !self.res[g].get(k).copied().unwrap_or(false) {
-                            return Err(Kept);
-                        }
-                    } else if self.wipe == Some(g) && k == 0 && args.len() == 2 {
+                    // Is the call one of the C library's function of the name, or may it
+                    // be?  One of the compiler's built-in is, in any program; one of a
+                    // function the program only declares, in a hosted program (C11 7.1.3,
+                    // 7.24: the name is the library's there), and in a freestanding one it
+                    // calls whatever has the name; one of a function the program defines,
+                    // where a hosted compiler takes it for the library's, which the
+                    // function that makes the call may be verified by as well as by the
+                    // body (`c::exec::CExec::own_library`).
+                    let library = if gf.body.is_some() {
+                        self.names.defined.get(g).copied().unwrap_or(false)
+                    } else {
+                        gf.builtin || gf.name.starts_with("__builtin_") || self.names.declared
+                    };
+                    if gf.body.is_some() && !self.res[g].get(k).copied().unwrap_or(false) {
+                        return Err(Kept);
+                    }
+                    if gf.body.is_some() && !library {
+                        // (What the body says is all the call is.)
+                    } else if gf.body.is_none() && self.wipe == Some(g) && k == 0 && args.len() == 2 {
                         continue;
+                    } else if !library {
+                        return Err(Kept);
                     } else if RETURNS_FIRST.contains(&name) {
                         first |= k == 0;
                     } else if !ONLY_ACCESS.contains(&name) {

@@ -611,8 +611,22 @@ pub fn callers(prog: &Program) -> Callers {
 /// The same, when some functions can be entered in ways the source does not show
 /// (`exported[f]`: the image has a global symbol at the function's address, as an `alias`
 /// attribute or a linker script makes one).
+///
+/// A path of a caller ends at a call of a function the source declares `noreturn`, and at
+/// no other: nothing is taken from the name of a function (`callers_read` is told which
+/// calls do not return).
 pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
-    facts(prog, exported, false)
+    callers_read(prog, exported, &super::results::noreturn_calls(prog, &[]))
+}
+
+/// `callers_except`, with the functions whose calls do not return marked in `noreturn`
+/// (`results::noreturn_calls`): a call a caller makes after a test that ends in one of them
+/// is made with what the test left (`if (!n) abort(); f(n);` passes a nonzero `n`).  Whoever
+/// marks a function says that its call is read so where the caller is verified: a function
+/// the program defines under the name of the library's `abort` returns where its body does,
+/// and the call after it is then made with a zero too.
+pub(crate) fn callers_read(prog: &Program, exported: &[bool], noreturn: &[bool]) -> Callers {
+    facts(prog, exported, false, noreturn)
 }
 
 /// What the calls of the sources that were read pass to each function with external linkage
@@ -653,12 +667,12 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
 /// calls the compiler makes of a function of that name on its own), and so may a source
 /// that was not read.  Nothing is to be assumed of the function's arguments on the
 /// strength of it.
-pub(crate) fn source_calls(prog: &Program, exported: &[bool]) -> Callers {
-    facts(prog, exported, true)
+pub(crate) fn source_calls(prog: &Program, exported: &[bool], noreturn: &[bool]) -> Callers {
+    facts(prog, exported, true, noreturn)
 }
 
-/// `callers_except`, or with `sources` what `source_calls` says besides.
-fn facts(prog: &Program, exported: &[bool], sources: bool) -> Callers {
+/// `callers_read`, or with `sources` what `source_calls` says besides.
+fn facts(prog: &Program, exported: &[bool], sources: bool, noreturn: &[bool]) -> Callers {
     let n = prog.funcs.len();
     let mut scan = Scan {
         prog,
@@ -695,7 +709,7 @@ fn facts(prog: &Program, exported: &[bool], sources: bool) -> Callers {
         }
         let Some(body) = &f.body else { continue };
         scan.caller = i as u32;
-        let known = super::results::nonzero_locals(prog, i as u32, super::exec::NORETURN, super::exec::RETURNS_TWICE);
+        let known = super::results::nonzero_locals(prog, i as u32, noreturn, super::exec::RETURNS_TWICE);
         // What is known before point `k` of block `b`, less what the expression there assigns
         // (it may do so before it makes a call).
         let facts_at = |b: usize, k: usize, e: &Expr| {
@@ -1189,7 +1203,7 @@ mod tests {
                 (&vec![None, None], &vec![false, false]),
                 "{uses}"
             );
-            let c = super::source_calls(&prog, &exported);
+            let c = super::source_calls(&prog, &exported, &[]);
             // (Never a function only its callers enter, and the statics are as they were.)
             assert_eq!(
                 (&c.private, &c.result_unused, &c.unused_params),
@@ -1256,7 +1270,7 @@ mod tests {
         let prog = crate::c::parse_text("t.c", src, &crate::c::Options::default()).unwrap();
         let at = |name: &str| prog.funcs.iter().position(|f| &*f.name == name).unwrap();
         let exported: Vec<bool> = prog.funcs.iter().map(|f| !f.is_static).collect();
-        let c = super::source_calls(&prog, &exported);
+        let c = super::source_calls(&prog, &exported, &[]);
         assert_eq!(c.callers[at("w")], [at("h") as u32]);
         assert!(c.nonzero[at("w")][0] && c.nonzero_address[at("w")][0]);
     }

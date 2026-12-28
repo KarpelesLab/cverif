@@ -147,6 +147,24 @@ pub struct CEnv<'a> {
     /// For each function and parameter: a pointer the function only borrows (see
     /// `borrow::borrowed_params`; filled in by the verifier, empty means none).
     pub borrowed: Vec<Vec<bool>>,
+    /// For each function: `borrowed` is not what it would be were the program read as a
+    /// freestanding one, where nothing says which it is (`hosted_known`): a call that takes
+    /// what `borrowed` says of the function is read by the hosted reading
+    /// (`Ctx::hosted_guessed`).  Empty where the program is known to be one or the other.
+    pub(crate) borrowed_guessed: Vec<bool>,
+    /// For each function of which `borrowed` says less than the bodies alone do: the
+    /// program's functions it was read through whose calls a hosted compiler may take for
+    /// those of the C library's function of their name, which returns a pointer it is given
+    /// where the body does not (see `verify::borrowed_facts`; empty means none).
+    pub(crate) borrowed_through: Vec<Vec<u32>>,
+    /// What `borrowed` is by the bodies alone, where `borrowed_through` names a function
+    /// (empty: the same): the second of the two ways a function is then verified
+    /// (`verify::verify_calls`).
+    pub(crate) borrowed_bodies: Vec<Vec<bool>>,
+    /// The functions of `borrowed_through` for the callees whose `borrowed` a call took: the
+    /// answer was one of this reading of the program's calls.  (Shared like
+    /// `writes_by_reading`.)
+    pub(crate) borrowed_by_reading: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<u32>>>,
     /// For each function: it never returns zero (see `results::nonzero_results`; filled in
     /// by the verifier, empty means none).
     pub nonzero_result: Vec<bool>,
@@ -381,6 +399,44 @@ impl CEnv<'_> {
                 || !self.lib_unresolved.contains(&*f.name))
     }
 
+    /// Is a call of `f` one that does not return by the name of `f` alone: one of the C
+    /// library's `abort`, `exit` and the like (`NORETURN`), which the source need not
+    /// declare `noreturn`?
+    ///
+    /// Only where the call is read as one of the library's function (`library_here`): of a
+    /// function the program does not define, whose code is here or is not asked of the
+    /// input.  A function the program defines under such a name is that function, which
+    /// returns where its body does; and the call of one an object file leaves to the link
+    /// is a call of a function of which nothing is known.  What the source's call does
+    /// after such a call is then part of the function, here and in every fact that is
+    /// read from the paths of a body (`noreturn_calls`).
+    pub(crate) fn noreturn_by_name(&self, f: &crate::c::ast::Func) -> bool {
+        NORETURN.contains(&&*f.name) && self.library_here(f, false)
+    }
+
+    /// For every function of the program: does a call of it not return, as the call is
+    /// read where the function that makes it is verified (`CExec::call_inner`)?  One the
+    /// source declares `noreturn` (C11 6.7.4p8: its returning is undefined), or the
+    /// library's by its name (`noreturn_by_name`); a name that is another name of one of the
+    /// program's definitions (`alias_of`) is that definition.
+    ///
+    /// The facts read from the paths of a function's body end a path at such a call
+    /// (`results::nonzero_results_of`, `results::result_ranges_of`, `callers::callers_read`):
+    /// they are facts about the function as it is verified only if they end it where this
+    /// does, so they are given this list and no list of names.  (Asked of the environment
+    /// the functions are first verified with: the readings that take more calls for the
+    /// library's, `unlinked_as_library` and `unlinked_builtins`, end more paths, and a fact
+    /// that holds on every path of the first holds on those that are left.)
+    pub(crate) fn noreturn_calls(&self) -> Vec<bool> {
+        let p = self.prog;
+        (0..p.funcs.len())
+            .map(|i| {
+                let f = &p.funcs[self.alias_of.get(i).copied().flatten().map_or(i, |a| a as usize)];
+                p.noreturn.contains(&f.name) || self.noreturn_by_name(f)
+            })
+            .collect()
+    }
+
     /// One of the program's own functions that a hosted compiler takes for the C library's
     /// function of its name: `memcpy`, `memmove`, `memset` and `strlen` (see above).
     ///
@@ -494,6 +550,10 @@ impl CEnv<'_> {
             alias_of,
             canon,
             borrowed,
+            borrowed_guessed,
+            borrowed_through,
+            borrowed_bodies,
+            borrowed_by_reading: _,
             nonzero_result,
             result_range,
             writes_nothing,
@@ -597,6 +657,13 @@ impl CEnv<'_> {
         }
         if writes_through.iter().any(|t| !t.is_empty()) {
             write!(out, ";{writes_through:?}")?;
+        }
+        // (Each under its name: the text of one is the text another could have.)
+        if borrowed_guessed.contains(&true) {
+            write!(out, ";guessed{borrowed_guessed:?}")?;
+        }
+        if borrowed_through.iter().any(|t| !t.is_empty()) {
+            write!(out, ";through{borrowed_through:?}{borrowed_bodies:?}")?;
         }
         Ok(())
     }
@@ -2119,6 +2186,9 @@ fn escapes(
             // A direct call to the hosted library does not publish its
             // pointer arguments. memcpy, memmove and memset do return their
             // destination, which may escape via the result (#219).
+            // (Only of a function the program does not define: one it defines publishes
+            // what it is given whatever its body does with it, so nothing here is read
+            // from a body that a call read as the library's would not run.)
             if self.hosted
                 && args.len() == 3
                 && let EK::Addr(target) = &callee.kind
@@ -3425,6 +3495,10 @@ impl<'a> CEnv<'a> {
             alias_of: Vec::new(),
             canon: HashMap::new(),
             borrowed: Vec::new(),
+            borrowed_guessed: Vec::new(),
+            borrowed_through: Vec::new(),
+            borrowed_bodies: Vec::new(),
+            borrowed_by_reading: Default::default(),
             nonzero_result: Vec::new(),
             result_range: Vec::new(),
             writes_nothing: Vec::new(),
@@ -13552,6 +13626,8 @@ impl<'a> CExec<'a> {
         // (A function declared `noreturn` that returns is undefined: what the declaration
         // says of the source.  The library's `abort` without that declaration is the
         // library's meaning of the name, which needs its code.)
+        // (`here`: no function of that list is one the program's own definition stands
+        // for, so this is `library_here` as `CEnv::noreturn_by_name` asks it.)
         let by_name = NORETURN.contains(&&*f.name) && here && !p.noreturn.contains(&f.name);
         let noreturn = by_name || p.noreturn.contains(&f.name);
         let twice = RETURNS_TWICE.contains(&&*f.name) || p.returns_twice.contains(&f.name);
@@ -13670,6 +13746,10 @@ impl<'a> CExec<'a> {
             })
             // A function of the program that is compared as a call returns what its source
             // says: where that is plainly one of its parameters, the caller's compiler knew.
+            // (Read from the function's own returns, through no call it makes.  Of a call
+            // read as the library's function, `library`, this is the body's answer where
+            // the library's function has none above: the result then rests on the program's
+            // definition being the library's, `Ctx::library_used`, which says it.)
             .or_else(|| {
                 // (Not of a definition the linker may replace: the one that runs may differ.)
                 let fixed = !self.env.replaceable.get(fid as usize).copied().unwrap_or(false);
@@ -13686,7 +13766,19 @@ impl<'a> CExec<'a> {
         {
             // The callee's own source shows which pointers it does not keep; the caller's
             // compiler may have relied on that.
+            // (Read through the calls the callee makes, each as the function it is read
+            // as: `borrow::LibraryNames`.  Where nothing says whether the program is
+            // hosted and that changes what is said of this callee, the path says that it
+            // was read as a hosted program's.)
             self.pending_borrow = b.clone();
+            ctx.hosted_guessed |= self.env.borrowed_guessed.get(fid as usize).copied().unwrap_or(false);
+            // (And where it says less than the bodies alone, the calls the callee makes
+            // being taken either way, a difference found with it is one of that way of
+            // taking them: `verify::verify_calls`.)
+            if let Some(through) = self.env.borrowed_through.get(fid as usize).filter(|t| !t.is_empty()) {
+                let mut noted = (self.env.borrowed_by_reading.lock()).unwrap_or_else(|e| e.into_inner());
+                noted.extend(through);
+            }
         }
         // A pure function of the C library called again with the same arguments, nothing
         // stored and nothing else called since: the value of the first call (see

@@ -291,6 +291,9 @@ impl<'a> Cache<'a> {
         // "writes nothing" was read through (`results::writes_nothing_through`).
         base.debug(&env.written_params);
         base.debug(&env.writes_through);
+        // How "only borrowed" was read where the calls of a callee may be the C library's
+        // (`verify::borrowed_facts`).
+        base.debug(&(&env.borrowed_guessed, &env.borrowed_through, &env.borrowed_bodies));
 
         let mut whole = Digest::new();
         whole.debug(&(&prog.funcs, &prog.globals, &prog.strings));

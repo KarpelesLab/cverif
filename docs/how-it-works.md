@@ -756,7 +756,12 @@ compared as a call, the result is assumed nonzero where the callee's own
 source shows it: every `return` gives a nonzero constant, or a local (scalar,
 whose address is never taken) that a nonzero constant was assigned to or that
 a branch found nonzero on every way to the `return`, a call to a function that
-does not return ending a way. Nothing is assumed of a callee the linker may
+does not return ending a way: one the source declares `noreturn`, or one the
+program does not define whose call is read as the C library's `abort`, `exit`
+and the like (a name an object file leaves to the link is a call of a function
+of which nothing is known, which returns). A function the program defines
+under one of those names returns where its body does. Nothing
+is assumed of a callee the linker may
 replace, of one that calls `setjmp` or another function that returns twice,
 or of a library function taken for its standard meaning. Like every call
 compared as a call, the caller's proof then rests on the callee being its
@@ -1847,6 +1852,30 @@ built-in), which stores: MISMATCH: ...; but where it is the program's
 function, which stores nothing: PROVED`): a difference only if it is one both
 ways. In a freestanding program (`-ffreestanding`) the call is the program's
 function and the caller is proved.
+
+The same holds of which pointers such a callee keeps. A compiler that sees a
+callee sees that it only uses a pointer it is given while it runs, and keeps a
+local it lent it in a register afterwards; cverif reads that from the callee's
+source, through the functions it calls. A pointer handed on to the program's
+own `memcpy`, `memmove`, `memset` or `strcpy` is one the library's function
+returns, whatever the program's body returns (its `strchr` returns a pointer
+into what it is given), and the function that hands it on is verified in a
+hosted program as one that calls the library's:
+the pointer is taken as only lent where both the body and the library's
+function leave it so, which holds either way. A caller that can only be right
+where the body's answer holds is `INCONCLUSIVE` (`not_sure: where a call of
+the program's own memcpy in a function it calls is the C library's function
+(the compiler's built-in), which returns a pointer it is given: MISMATCH: ...;
+but where it is the program's function, which does not: PROVED`).
+
+A function the program only declares under one of these names (`strlen(s)` in
+a function that hands its parameter on to it) is the library's function in a
+hosted program, which keeps no pointer, and whatever function has that name in
+a freestanding one, which may keep it: the pointer is only lent in the first
+and may be kept in the second. Where nothing says which the program is, a
+caller that relies on it is verified both ways (`not_sure: proved where the C
+library's functions are the compiler's built-ins (a hosted build), but where
+they are not ...`).
 
 ### Explicit built-ins (`__builtin_memcpy` and the like)
 
