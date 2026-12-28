@@ -1,6 +1,7 @@
-/* The same unreadable helper as in specialise.c, but called: what it does with the unit's
- * internal functions is unknown, so none of them is verified for its callers' arguments
- * only. */
+/* The same unreadable helper as in specialise.c, but called.  What it does with the
+ * internal functions it names is unknown, so those are not verified for their callers'
+ * arguments only (`emit`, which it calls with any flags).  One it does not name it cannot
+ * reach, and that one still is (`tally`). */
 
 #define NOINLINE __attribute__((noinline))
 
@@ -11,13 +12,17 @@ NOINLINE static int emit(int n, const int *a, unsigned char flags) {
     return sink(a[n] + (flags & 1), (flags & 4) ? 1 : 2);
 }
 
-static inline void *unreadable(int n) {
-    (void)n;
+NOINLINE static int tally(int n, const int *a, unsigned char flags) {
+    return sink(a[n] - (flags & 1), (flags & 4) ? 3 : 4);
+}
+
+static inline void *unreadable(int n, const int *a) {
+    sink(emit(n, a, (unsigned char)n), 0);
     return __builtin_frame_address(0);
 }
 
-void use_it(int n) {
-    keep(unreadable(n));
+void use_it(int n, const int *a) {
+    keep(unreadable(n, a));
 }
 
 int emit_w(int n, const int *a) {
@@ -26,4 +31,12 @@ int emit_w(int n, const int *a) {
 
 int emit_r(int n, const int *a) {
     return emit(n, a, 1);
+}
+
+int tally_w(int n, const int *a) {
+    return tally(n, a, 4);
+}
+
+int tally_r(int n, const int *a) {
+    return tally(n, a, 1);
 }

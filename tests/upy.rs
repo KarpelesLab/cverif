@@ -1679,11 +1679,30 @@ fn internal_functions_fitted_to_their_callers(tc: &Toolchain, level: &str) {
             "{ctx}: pick is not verified for its callers' arguments\n{}",
             describe(&r)
         );
-        // Where such a function is used, nothing is known about the callers.
+        // Where such a function is used, nothing is known about the callers of what it
+        // names (`emit`); a function it does not name keeps its own (`tally`, #262).
         let live = check(&tc.compile("specialise_live.c", level), &["specialise_live.c"], opts());
         for f in &live.funcs {
-            assert!(f.given.is_none(), "{ctx}: {} fitted in an unread unit", f.name);
+            assert!(
+                f.given.is_none() || f.name == "tally",
+                "{ctx}: {} fitted though a function that was not read names it\n{}",
+                f.name,
+                describe(&live)
+            );
+            let unread = f.name == "use_it";
+            assert!(
+                unread || matches!(f.status, Status::Proved),
+                "{ctx}: {} with the unread helper in use\n{}",
+                f.name,
+                describe(&live)
+            );
         }
+        let tally = live.funcs.iter().find(|f| f.name == "tally");
+        assert!(
+            tally.is_none_or(|f| f.given.is_some()),
+            "{ctx}: tally is not verified for its callers' arguments\n{}",
+            describe(&live)
+        );
         for (n, names) in MUTANTS {
             let obj = tc.compile_with("specialise.c", level, &format!("MUTANT={n}"));
             let r = check(&obj, &["specialise.c"], opts());

@@ -5,6 +5,10 @@
 //! raw memory); an access made in code that is not under the rule may meet any other, also
 //! where that code runs inside a function of a unit that is (inlined at link time).
 //!
+//! Callers of an internal function (issue #262): a function body the front end could not
+//! read takes the fitting to their callers from the internal functions it names, not from
+//! every internal function of its unit.
+//!
 //! Each image is kept here as its bytes (the compiler and options that made them are named
 //! with each), so the tests need no compiler: what the units were built with is told to
 //! cverif as a compilation database would, unit by unit.  The mutants are the same bytes
@@ -380,4 +384,103 @@ fn a_rust_function_is_held_to_no_rule_beside_a_c_unit_that_is() {
     mismatch(&r.report, "f", "the C function, built with -fno-strict-aliasing");
     mismatch(&r.report, "rd2", "the Rust function");
     assert_eq!(r.report.aliasing, "off");
+}
+
+/// Issue #262's unit, arm-none-eabi-gcc 16.2.1 `-mcpu=cortex-m4 -mthumb -Os`: every call of
+/// the internal `read_data` passes 8 or 32 for `n_bits`, and its code relies on that (with
+/// `d->n_bits` zero it reads once, which is what the source does for a width up to 32).
+fn fit() -> Image {
+    image(
+        &[
+            0x2000, 0x4770, 0xe92d, 0x41f0, 0x7907, 0x4606, 0x4688, 0xb187, 0x428f, 0xd20e, 0x2500, 0x462c, 0x4630,
+            0xf000, 0xf820, 0x40a0, 0x443c, 0xb2e4, 0x45a0, 0xea45, 0x0500, 0xd8f5, 0x4628, 0xe8bd, 0x81f0, 0x4630,
+            0xe8bd, 0x41f0, 0xf000, 0xb811, 0x2120, 0xf7ff, 0xbfe1, 0xb570, 0x4606, 0x460c, 0x188d, 0x42ac, 0xd100,
+            0xbd70, 0x2108, 0x4630, 0xf7ff, 0xffd6, 0xf804, 0x0b01, 0xe7f5, 0x6803, 0x7a9a, 0x07d2, 0xd5fc, 0x6a18,
+            0x4770,
+        ],
+        "00008000 00000004 T main\n00008004 00000038 t read_data\n0000803c 00000006 T read32\n\
+         00008042 0000001c T read_buf8\n0000805e 0000000c T read_one\n",
+    )
+}
+
+/// The same unit with one more function, `odd`, which calls `read_data` with 8 and the
+/// inline `rbit` (the plain variant of `fit_live.c`), compiled the same way.
+fn fit_live() -> Image {
+    image(
+        &[
+            0x2000, 0x4770, 0x6803, 0x7a9a, 0x07d2, 0xd5fc, 0x6a18, 0x4770, 0xe92d, 0x41f0, 0x7907, 0x4606, 0x4688,
+            0xb187, 0x428f, 0xd20e, 0x2500, 0x462c, 0x4630, 0xf7ff, 0xffed, 0x40a0, 0x443c, 0xb2e4, 0x45a0, 0xea45,
+            0x0500, 0xd8f5, 0x4628, 0xe8bd, 0x81f0, 0x4630, 0xe8bd, 0x41f0, 0xf7ff, 0xbfde, 0x2120, 0xf7ff, 0xbfe1,
+            0xb570, 0x4606, 0x460c, 0x188d, 0x42ac, 0xd100, 0xbd70, 0x2108, 0x4630, 0xf7ff, 0xffd6, 0xf804, 0x0b01,
+            0xe7f5, 0xb510, 0xfa91, 0xf4a1, 0x2108, 0xf7ff, 0xffcd, 0x4420, 0xbd10,
+        ],
+        "00008000 00000004 T main\n00008004 0000000c T read_one\n00008010 00000038 t read_data\n\
+         00008048 00000006 T read32\n0000804e 0000001c T read_buf8\n0000806a 00000010 T odd\n",
+    )
+}
+
+/// What the report says `name` was verified for, where it was fitted to its callers.
+fn given<'a>(r: &'a Report, name: &str) -> Option<&'a str> {
+    (r.funcs.iter().find(|f| f.name == name))
+        .unwrap_or_else(|| panic!("{name} missing\n{}", describe(r)))
+        .given
+        .as_deref()
+}
+
+const FITTED: Option<&str> = Some("for n_bits in {8, 32}: all callers");
+
+/// Issue #262: a unit that defines an inline function the front end cannot read (`rbit`,
+/// which uses an ARM built-in), called by another inline function that nothing calls,
+/// keeps the callers of its internal functions: `read_data` is verified for the widths
+/// its callers pass, and proved.  The two inline functions took that from every internal
+/// function of the unit, and `read_data`, compared for any width, was a MISMATCH.
+#[test]
+fn an_unread_inline_function_leaves_the_unit_its_callers() {
+    let r = run(&fit(), &[("fit.c", Some(ON)), ("fit_one.c", Some(ON))]);
+    proved(&r.report, "read_data", "issue #262");
+    assert_eq!(given(&r.report, "read_data"), FITTED, "{}", describe(&r.report));
+    for name in ["read32", "read_buf8", "read_one", "main"] {
+        proved(&r.report, name, "issue #262");
+    }
+}
+
+/// The same where the unread inline function is in use: `odd`, which calls it, cannot be
+/// verified, and `read_data`, which it does not name, is still fitted to its callers, of
+/// which `odd` is one: its line says so (`modulo odd`).
+#[test]
+fn an_unread_function_in_use_reaches_only_what_it_names() {
+    for units in [["fit_live.c", "fit_live_one.c"], ["fit_live_one.c", "fit_live.c"]] {
+        let r = run(&fit_live(), &units.map(|u| (u, Some(ON))));
+        proved(&r.report, "read_data", "the unread function names no internal function");
+        assert_eq!(given(&r.report, "read_data"), FITTED, "{}", describe(&r.report));
+        assert!(
+            matches!(status(&r.report, "odd"), Status::Unsupported(_)),
+            "{}",
+            describe(&r.report)
+        );
+        let modulo = &r.report.funcs.iter().find(|f| f.name == "read_data").unwrap().modulo;
+        assert!(modulo.iter().any(|(f, _)| f == "odd"), "{modulo:?}");
+    }
+}
+
+/// Mutants: the image of `fit_live()`, whose `read_data` is right for the widths 8 and 32
+/// only, against sources it is no build of.  A function the front end cannot read calls
+/// `read_data` with any width (`CALLED`), stores its address where a caller calls it from
+/// with another width (`TAKEN`), or is itself a function with external linkage that calls
+/// it, declared by a header in a unit read before the one that defines it (`EXTERNAL`).
+/// In each `read_data` is entered with more than the calls that were read pass: it is
+/// compared for every width, and is a MISMATCH, in whichever order the units are read.
+#[test]
+fn an_unread_function_takes_the_fitting_from_what_it_names() {
+    for variant in ["-DCALLED", "-DTAKEN", "-DEXTERNAL"] {
+        let command = format!("{ON} {variant}");
+        for live_first in [true, false] {
+            let (live, one) = (("fit_live.c", Some(command.as_str())), ("fit_live_one.c", Some(ON)));
+            let units = if live_first { [live, one] } else { [one, live] };
+            let r = run(&fit_live(), &units);
+            let what = format!("{variant}, the unit read first: {live_first}");
+            mismatch(&r.report, "read_data", &what);
+            assert_eq!(given(&r.report, "read_data"), None, "{what}\n{}", describe(&r.report));
+        }
+    }
 }

@@ -841,8 +841,15 @@ because each caller is itself verified to pass what the source passes, and
 nothing else can reach the function: the function's line therefore lists its
 callers among what it rests on (`modulo c: MISMATCH` when a caller is not
 proved). Nothing of the kind is done for a
-function with external linkage, one whose address is taken, or one in a
-unit with a function the front end could not read.
+function with external linkage, one whose address is taken, or one that a
+function the front end could not read names, by an identifier or by a word
+of a string literal of its body, after preprocessing: such a body may call
+it with anything, or hand its address out. A function no such body names
+cannot be reached by one (it has internal linkage, and no pointer to it
+exists), so a unit that includes a header with inline functions the front
+end cannot read keeps the callers of its own internal functions; a caller
+that calls an unread function is `UNSUPPORTED`, and the function fitted to
+it then says `modulo` that caller.
 
 When every call passes the address of a local, the verifier can also use the
 weakest alignment guaranteed by all of those locals, up to eight bytes. The

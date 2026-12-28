@@ -9,7 +9,7 @@
 //! The values are read off the source: a parameter has a known set when every call passes
 //! a constant, or one of the caller's own parameters that has a known set.  Anything else
 //! (one call with a computed argument, the address taken anywhere, a function of the unit
-//! the front end could not read) leaves the parameter unconstrained.
+//! the front end could not read that names the function) leaves the parameter unconstrained.
 //!
 //! A parameter is also known to be nonzero when every call passes a nonzero constant, a
 //! local of the caller known to be nonzero at the call by `results::nonzero_locals` (a test
@@ -256,6 +256,15 @@ struct Scan<'a> {
     used: Vec<bool>,
     /// The expression being visited is a whole expression statement.
     statement: bool,
+    /// The words of the assembly statements visited: what their text may name.
+    asm_words: HashSet<String>,
+}
+
+/// The words of the text of an assembly statement or body: a symbol it names is one of
+/// them, and so is each part of a name such as `foo.isra.0` or `.text.foo`.
+fn asm_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .filter(|word| !word.is_empty())
 }
 
 fn direct(e: &Expr) -> Option<u32> {
@@ -473,11 +482,13 @@ impl Scan<'_> {
             | EK::Alloca(a, ..)
             | EK::LogNot(a) => self.expr(a),
             EK::Asm(a) => {
+                self.asm_words.extend(asm_words(&a.template).map(String::from));
                 for o in a.outputs.iter().chain(&a.inputs) {
                     self.expr(&o.expr);
                 }
             }
             EK::AsmBlock(a) => {
+                self.asm_words.extend(asm_words(&a.name).map(String::from));
                 if let Some(x) = &a.input {
                     self.expr(x);
                 }
@@ -565,6 +576,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         dirty: vec![BTreeSet::new(); n],
         used: vec![false; n],
         statement: false,
+        asm_words: HashSet::new(),
     };
     for g in &prog.globals {
         if let Some(init) = &g.init {
@@ -575,7 +587,8 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
             }
         }
     }
-    // A unit with a function the front end could not read may do anything with its statics.
+    // A unit with a function the front end could not read may do anything with the statics
+    // that function names (see `named`, below).
     let mut unread = BTreeSet::new();
     let mut unread_funcs = Vec::new();
     for (i, f) in prog.funcs.iter().enumerate() {
@@ -623,7 +636,9 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
     // that was read calls or mentions, in a unit where the same holds for every unread
     // function (an unused `static inline` of a header, typically).  Code only reachable
     // from such functions is dead: whatever starts executing one of them is itself one of
-    // them, and none can be entered from outside the unit or from what was read.
+    // them, and none can be entered from outside the unit or from what was read.  (One that
+    // a function that was read does call counts as able to run, whether or not that
+    // function ever runs itself: which of the read functions are dead is not worked out.)
     // (Taken by the source, or entered from code it does not show: see `called_directly`.)
     let by_source = scan.taken.clone();
     // Unrelated skipped functions need not erase the facts of checked
@@ -636,18 +651,46 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
         .filter_map(|f| f.asm.as_deref())
         .chain(prog.funcs.iter().flat_map(|f| f.asm_blocks.iter().map(|b| &*b.text)))
         .chain(prog.file_asm.iter().map(|(_, text)| text.as_str()))
-        .flat_map(|text| text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')))
-        .filter(|word| !word.is_empty())
+        .flat_map(asm_words)
         .collect();
     for (i, t) in scan.taken.iter_mut().enumerate() {
         *t |= exported.get(i).copied().unwrap_or(false);
     }
     let mentioned = |i: usize| scan.taken[i] || scan.calls.iter().any(|c| c.1 == i as u32);
+    // The units such a function's body may be in: the one that defines it, where that is
+    // recorded, and the one that first declared it.  For a function with internal linkage
+    // these are one unit.  One with external linkage whose body was skipped has no unit
+    // recorded for it, and the unit that first declared it may be another than the one
+    // with the body (a header's prototype, in a unit read before): the body may be in any.
+    let mut unread_anywhere = false;
     for &i in &unread_funcs {
         if !prog.funcs[i].is_static || mentioned(i) {
             unread.insert(prog.func_unit[i]);
+            match prog.func_def_unit.get(i).copied().flatten() {
+                Some(unit) => {
+                    unread.insert(unit);
+                }
+                None => unread_anywhere |= !prog.funcs[i].is_static,
+            }
         }
     }
+    // What a body that was not read can do with a function with internal linkage, it does
+    // by the function's name: no other unit can refer to the function (C11 6.2.2p3), and
+    // within its unit a call of it, or the pointer to it that a call through a pointer
+    // needs, is written with its identifier, by that body or by code that was read (whose
+    // calls and uses are all in `scan`).  The names such bodies mention are recorded with
+    // the program (`Program::unread_names`: every identifier and every word of a string
+    // literal of a skipped body, after preprocessing, so a macro cannot hide one);
+    // `assembly` has those of the bodies in assembly that were read and kept as text, and
+    // `scan.asm_words` those of the assembly statements that were read one by one (a
+    // `naked` function's with operands).  A function none of them names is entered by the
+    // calls that were read and no others, also in a unit with such bodies (the inline
+    // functions of a header that use a built-in the front end does not know: a unit that
+    // includes it keeps the callers of its own statics, #262).
+    let named = |i: usize| {
+        let name = &*prog.funcs[i].name;
+        prog.unread_names.contains(name) || assembly.contains(name) || scan.asm_words.contains(name)
+    };
     let eligible: Vec<bool> = (0..n)
         .map(|i| {
             let f = &prog.funcs[i];
@@ -655,7 +698,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
                 && f.body.is_some()
                 && !f.variadic_def
                 && !scan.taken[i]
-                && !unread.contains(&prog.func_unit[i])
+                && !((unread_anywhere || unread.contains(&prog.func_unit[i])) && named(i))
                 && scan.calls.iter().any(|c| c.1 == i as u32)
         })
         .collect();
@@ -879,7 +922,7 @@ pub fn callers_except(prog: &Program, exported: &[bool]) -> Callers {
             .map(|i| {
                 !by_source[i]
                     && if prog.funcs[i].is_static {
-                        !unread.contains(&prog.func_unit[i])
+                        !unread_anywhere && !unread.contains(&prog.func_unit[i])
                     } else {
                         unread.is_empty()
                     }
@@ -923,6 +966,72 @@ mod tests {
         }
         exported[index("both")] = true;
         assert_eq!(super::callers_except(&prog, &exported).alignment[index("both")], [1]);
+    }
+
+    /// A body the front end could not read reaches the internal functions it names, by an
+    /// identifier (one a macro expands to as well) or by a word of a string literal, and
+    /// those a function it names passes its own parameter to; no other internal function
+    /// of its unit (#262).  One that nothing mentions reaches nothing: it cannot run.
+    #[test]
+    fn an_unread_body_reaches_what_it_names() {
+        let src = |used: &str| {
+            format!(
+                "static int called(int x) {{ return x; }}\n\
+                 static int by_macro(int x) {{ return x; }}\n\
+                 static int by_text(int x) {{ return x; }}\n\
+                 static int target(int x) {{ return x; }}\n\
+                 static int passes(int x) {{ return target(x); }}\n\
+                 static int other(int x) {{ return x; }}\n\
+                 #define VIA by_macro\n\
+                 static void *unread(int v) {{\n\
+                     __asm__(\"bl by_text\");\n\
+                     called(v); VIA(v); passes(v);\n\
+                     return __builtin_frame_address(0);\n\
+                 }}\n\
+                 void *live(int v) {{\n\
+                     called(1); by_macro(2); by_text(3); passes(4); target(5); other(6);\n\
+                     return {used};\n\
+                 }}\n"
+            )
+        };
+        let private = |used: &str| {
+            let prog = crate::c::parse_text("t.c", &src(used), &crate::c::Options::default()).unwrap();
+            let c = super::callers_except(&prog, &vec![false; prog.funcs.len()]);
+            let unread = prog.funcs.iter().position(|f| &*f.name == "unread").unwrap();
+            assert!(prog.funcs[unread].unsupported.is_some());
+            let of = |name: &str| {
+                let i = prog.funcs.iter().position(|f| &*f.name == name).unwrap();
+                (
+                    c.private[i],
+                    c.given[i][0].clone().map(|s| s.into_iter().collect::<Vec<_>>()),
+                )
+            };
+            ["called", "by_macro", "by_text", "passes", "target", "other"].map(of)
+        };
+        // In use: what it names is entered with anything, and so is what that passes on.
+        assert_eq!(
+            private("unread(v)"),
+            [
+                (false, None),
+                (false, None),
+                (false, None),
+                (false, None),
+                (true, None),
+                (true, Some(vec![6]))
+            ]
+        );
+        // Nothing calls it, nothing takes its address: it does not run.
+        assert_eq!(
+            private("(void *)0"),
+            [
+                (true, Some(vec![1])),
+                (true, Some(vec![2])),
+                (true, Some(vec![3])),
+                (true, Some(vec![4])),
+                (true, Some(vec![4, 5])),
+                (true, Some(vec![6]))
+            ]
+        );
     }
 
     /// Quotients and remainders of constants are constants, with C's rounding towards zero;
