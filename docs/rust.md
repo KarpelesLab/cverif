@@ -268,6 +268,18 @@ Thumb architecture, pointer width and byte order. Unknown conditions can
 leave a function unsupported or a file unreadable. The report records the
 supplied settings.
 
+A module under a condition that is not known is left out, and whether
+rustc compiled it is not known either. An `impl` in it would hold for the
+whole crate, so the crate is read only where the module adds nothing to
+the rest of it: its text is in the file being read, it holds no `impl`
+and no `mod child;`, it exports no macro, and every macro and attribute
+that is left in it is one of those that add no item (see "Modules and
+macros"). A `#[cfg(test)] mod tests { ... }` with test functions and
+assertions is passed over this way. A module with an `impl`, or one in a
+file of its own such as `#[cfg(feature = "std")] mod imp;`, prevents
+reading the crate until the condition is given, with `--cfg`,
+`--rust-cfg` or the messages of a Cargo build.
+
 Rust can call functions declared in an `extern "C"` block. For example,
 this declaration lets Rust call the C function `unsigned increment(unsigned)`
 as `unsafe { bump(x) }`.

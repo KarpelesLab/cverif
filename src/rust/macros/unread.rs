@@ -295,15 +295,17 @@ struct Scan<'n, 'a> {
     opts: &'n Options,
     module: &'n str,
     item: &'a [Token<'a>],
+    // The depth of grouping from which the text is that of a block.
+    outside: usize,
     declared: Option<Bindings<'a>>,
 }
 
 impl<'a> Scan<'_, 'a> {
     /// What a block of the item makes of this name, if anything.
     fn declared(&mut self, name: &str) -> Option<Option<String>> {
-        let item = self.item;
+        let (item, outside) = (self.item, self.outside);
         self.declared
-            .get_or_insert_with(|| block_bindings(item, 1))
+            .get_or_insert_with(|| block_bindings(item, outside))
             .get(plain(name))
             .cloned()
     }
@@ -364,11 +366,22 @@ impl<'a> Scan<'_, 'a> {
     }
 
     fn invocation(&mut self, path: &[&str], absolute: bool) -> bool {
-        match self.standard(path, absolute) {
-            Some(("alloc", item)) => alloc_macro(&item),
-            Some(("core", item)) => core_macro(&item),
-            Some((_, item)) => core_macro(&item) || std_macro(&item),
-            None => false,
+        let Some((library, item)) = self.standard(path, absolute) else {
+            return false;
+        };
+        // A glob in a block brings names that are not listed. Where an
+        // outer scope has the name too, rustc rejects the use as
+        // ambiguous, and `core` with its macros is always there. `std`,
+        // `alloc` and their macros are not, in a crate without std: there
+        // the glob could be what gives the name.
+        let always = library == "core" || library == "prelude" && core_macro(&item);
+        if !always && !absolute && self.declared("*").is_some() {
+            return false;
+        }
+        match library {
+            "alloc" => alloc_macro(&item),
+            "core" => core_macro(&item),
+            _ => core_macro(&item) || std_macro(&item),
         }
     }
 
@@ -441,6 +454,10 @@ impl<'a> Scan<'_, 'a> {
                 }
                 Ok(true)
             }
+            // The attribute of the standard prelude, unless a name of the
+            // block is the same. An import of the crate under that name
+            // is refused wherever the attribute is used.
+            "test" => Ok(c.t.is_empty() && self.declared("test").is_none()),
             _ => Ok(inert(key)),
         }
     }
@@ -449,7 +466,13 @@ impl<'a> Scan<'_, 'a> {
 /// Check one item of a module, as it stands after expansion, for a macro
 /// that was left in it: an invocation or an attribute. Called once the
 /// imports of the crate are known.
-pub(in crate::rust) fn check(names: &Names, opts: &Options, module: &str, item: &[Token<'_>]) -> Result<()> {
+pub(in crate::rust) fn check(
+    names: &Names,
+    opts: &Options,
+    module: &str,
+    item: &[Token<'_>],
+    outside: usize,
+) -> Result<()> {
     if !item.iter().any(|t| matches!(t.text, "!" | "#")) {
         return Ok(());
     }
@@ -458,6 +481,7 @@ pub(in crate::rust) fn check(names: &Names, opts: &Options, module: &str, item: 
         opts,
         module,
         item,
+        outside,
         declared: None,
     };
     // The fields of a struct and the variants of an enum take no macro

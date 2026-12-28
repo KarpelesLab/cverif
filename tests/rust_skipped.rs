@@ -1624,7 +1624,7 @@ fn a_macro_left_in_a_block_stops_the_crate_unless_it_adds_no_item() {
         // A macro of a block that is handed the keyword it has not got,
         // and a macro in hand that holds an impl and is not expanded.
         (empty, &*pasted, invoke),
-        ("        1u32\n", &*held, invoke),
+        ("        1u32", &*held, invoke),
         (
             "kind!(u32 + Send)",
             "kind!(u32 + Send, dep::attach_drop!(Guard))",
@@ -1877,5 +1877,102 @@ fn a_macro_reexported_through_a_dependency_of_a_dependency_is_known() {
             }
         }
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_module_that_an_unknown_condition_leaves_out_adds_nothing_to_the_crate() {
+    proved_and_changed(
+        "cfg-module",
+        "cfg_module.rs",
+        "held",
+        "x.wrapping_add(1)",
+        "x.wrapping_add(2)",
+    );
+    let text = std::fs::read_to_string(corpus("cfg_module.rs")).unwrap();
+    let read = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        cverif::rust::parse_text("cfg_module.rs", &text.replace(old, new))
+    };
+    let destructor = "impl Drop for Guard { fn drop(&mut self) { unsafe { *self.0 = 7 } } }";
+    let with_impl = format!("use super::*;\n    {destructor}");
+    let module = "that an attribute leaves out";
+    let invoke = "may add items to the crate";
+    for (old, new, why) in [
+        // An impl of the module holds for the crate, if the module does.
+        ("use super::*;", &*with_impl, module),
+        ("use super::*;", "use super::*;\n    impl Sample {}", module),
+        // A file that is not read, of the module or inside it.
+        (
+            "mod checks {",
+            "mod checks;\nmod other {",
+            "file of the module 'checks' is not read",
+        ),
+        ("use super::*;", "use super::*;\n    mod inner;", module),
+        // A macro that is not read, in a function or among the items.
+        ("assert!(s.0 < 0x8000_0000);", "dep::attach_drop!(Guard);", invoke),
+        ("use super::*;", "use super::*;\n    use dep::assert;", invoke),
+        ("#[test]", "#[dep::attach(Guard)]", "unexpanded Rust attribute 'dep'"),
+        (
+            "#[derive(Clone, Copy)]",
+            "#[derive(dep::Attach)]",
+            "unexpanded Rust attribute 'derive'",
+        ),
+        ("use super::*;", "use dep::test;", "unexpanded Rust attribute 'test'"),
+        (
+            "use super::*;",
+            "#[macro_export] macro_rules! plus { () => { 1 }; }",
+            "exported macro 'plus' is in a module that an attribute leaves out",
+        ),
+    ] {
+        let result = read(old, new);
+        assert!(
+            result.as_ref().is_err_and(|e| e.contains(why)),
+            "{new}: {:?}",
+            result.err()
+        );
+    }
+    // A macro of the module itself is expanded there, as anywhere.
+    let local = "use super::*;\n    macro_rules! assert { ($($t:tt)*) => { 1 }; }";
+    let result = read("use super::*;", local);
+    assert!(result.is_ok(), "{:?}", result.err());
+    // A macro of such a module is not one the rest of the crate can be
+    // read with: under two modules of one name with opposite conditions,
+    // which of the two rustc compiled is not known. A module that lets
+    // its macro out by an import is refused, used or not.
+    let one = "#[cfg(feature = \"a\")]\nmod imp { macro_rules! k { () => { 1u32 }; } pub(crate) use k; pub fn own() -> u32 { k!() } }";
+    let two = one
+        .replace("#[cfg(feature", "#[cfg(not(feature")
+        .replace("\")]", "\"))]")
+        .replace("1u32", "2u32");
+    let pick = "#[unsafe(no_mangle)]\npub extern \"C\" fn pick() -> u32 { imp::k!() }";
+    let imported = "use imp::k;\n#[unsafe(no_mangle)]\npub extern \"C\" fn pick() -> u32 { k!() }";
+    let kept = one.replace(" pub(crate) use k;", "");
+    assert!(cverif::rust::parse_text("cfg_module.rs", &format!("{text}\n{kept}")).is_ok());
+    for source in [
+        format!("{text}\n{one}"),
+        format!("{text}\n{kept}\n{pick}"),
+        format!("{text}\n{one}\n{pick}"),
+        format!("{text}\n{one}\n{two}\n{pick}"),
+        format!("{text}\n{one}\n{imported}"),
+        format!("{text}\n{one}\n{two}\n{imported}"),
+    ] {
+        assert!(cverif::rust::parse_text("cfg_module.rs", &source).is_err(), "{source}");
+    }
+    // An attribute macro on the module rewrites it into anything.
+    assert!(read("#[cfg(feature = \"checks\")]", "#[dep::when]").is_err());
+    if !target_ready() {
+        return;
+    }
+    // rustc's own answer: built with the feature, a destructor written in
+    // the module runs in `held`. The crate read without the module is not
+    // that crate, and without the feature it is not known which one it is.
+    let program = cverif::rust::parse_text("cfg_module.rs", &text).unwrap();
+    let dir = scratch("cfg-module-on");
+    let main = dir.join("cfg_module.rs");
+    std::fs::write(&main, text.replace("use super::*;", &with_impl)).unwrap();
+    let image = compile(&main, &dir, "2", &["--cfg", "feature=\"checks\""]);
+    let report = verify(&program, &image, &Default::default());
+    assert!(matches!(status(&report, "held"), Status::Mismatch(_)));
     std::fs::remove_dir_all(dir).unwrap();
 }

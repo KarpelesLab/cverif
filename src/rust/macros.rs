@@ -102,6 +102,9 @@ struct Expander<'o, 's> {
     generated: usize,
     // Nesting of the items an `include!` brought.
     included: usize,
+    // How many of the modules around the item have an attribute that
+    // leaves them out of the crate that is read.
+    left_out: usize,
     // The expansions of macros with `local_inner_macros`, by context, and
     // the root of the crate each of those macros belongs to.
     homes: HashMap<u32, &'s str>,
@@ -257,6 +260,7 @@ pub(super) fn expand<'s>(
             .to_owned(),
         generated: 0,
         included: 0,
+        left_out: 0,
         homes: HashMap::new(),
     };
     let mut out = Vec::with_capacity(tokens.len());
@@ -358,6 +362,14 @@ impl<'s> Expander<'_, 's> {
                 }
                 if name == "cfg" {
                     return Err("a macro definition shadows cfg!".into());
+                }
+                // Whether rustc compiled a module that an attribute leaves
+                // out here is not known, and neither is whether the root
+                // of the crate has the macro it exports.
+                if exported && self.left_out > 0 {
+                    return Err(format!(
+                        "the exported macro '{name}' is in a module that an attribute leaves out"
+                    ));
                 }
                 // Exported macros can be visible at the crate root
                 // outside their textual scope, even from a child file.
@@ -517,9 +529,18 @@ impl<'s> Expander<'_, 's> {
             if head.eat("mod") {
                 let child = modules::join(module, head.ident()?);
                 if let Some(body) = body {
+                    // With #[macro_use] the attributes were looked at above.
+                    let left_out = if import {
+                        0
+                    } else {
+                        let export = cursor(attrs).attributes(module, &mut String::new())?;
+                        usize::from(export.unsupported.is_some() || export.symbol.is_some())
+                    };
                     out.extend_from_slice(&whole[..whole.len() - body.t.len() - 1]);
                     let mark = self.defs.len();
+                    self.left_out += left_out;
                     self.items(body, out, &child, depth + 1)?;
+                    self.left_out -= left_out;
                     if !import {
                         self.defs.truncate(mark);
                     }

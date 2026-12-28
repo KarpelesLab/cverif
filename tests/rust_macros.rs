@@ -280,11 +280,18 @@ fn exported_macro_paths_and_imports_have_module_scope() {
             "use crate::{pick as chosen};",
             "mod other { use crate::pick as chosen; }",
         ),
-        src.replace("mod definitions", "#[cfg(unknown)] mod definitions"),
     ] {
         let refused = cverif::rust::parse_text("app.rs", &bad).err().unwrap();
         assert!(refused.contains("may add items to the crate"), "{bad}: {refused}");
     }
+    // Whether rustc compiled the module is not known, and neither is
+    // whether the root of the crate has the macro.
+    let unknown = src.replace("mod definitions", "#[cfg(unknown)] mod definitions");
+    let refused = cverif::rust::parse_text("app.rs", &unknown).err().unwrap();
+    assert!(
+        refused.contains("exported macro 'pick' is in a module that an attribute leaves out"),
+        "{refused}"
+    );
 }
 
 #[test]

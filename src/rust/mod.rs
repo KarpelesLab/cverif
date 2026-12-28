@@ -1054,7 +1054,10 @@ struct Crate<'a> {
     external: HashMap<&'a str, Cursor<'a>>,
     // Every item of a module as it stands after expansion, with its
     // module: checked for macros left in it once the imports are known.
-    expanded: Vec<(String, &'a [Token<'a>])>,
+    // The number is the depth of grouping from which the text is that of
+    // a block: one for an item with its head, none for the text of a
+    // module that is not read.
+    expanded: Vec<(String, &'a [Token<'a>], usize)>,
 }
 
 /// Whether an impl follows the `impl` that stands first in a group of
@@ -1223,7 +1226,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
             if let Some(line) = impl_in_block(item) {
                 return Err(format!("unsupported Rust impl inside a block on line {line}"));
             }
-            krate.expanded.push((module.to_owned(), item));
+            krate.expanded.push((module.to_owned(), item, 1));
         }
         if head.peek() == "extern"
             && head.t.get(1).is_some_and(|t| t.text == "crate")
@@ -1275,13 +1278,33 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         if head.eat("mod") {
             let name = head.ident()?;
             head.done()?;
+            let path = modules::join(module, name);
             if export.unsupported.is_none() && export.symbol.is_none() {
-                let path = modules::join(module, name);
                 krate.names.add_module(&path)?;
                 let body = body
                     .or_else(|| krate.external.remove(path.as_str()))
                     .ok_or_else(|| format!("external module '{path}' needs a source file"))?;
                 items(krate, &path, body, depth + 1)?;
+            } else {
+                // An attribute leaves the module out: a condition that is
+                // not known, for one. Whether rustc compiled it is not
+                // known either, and an impl in it would hold for the whole
+                // crate. So it has to be a module that adds nothing to
+                // the rest: its text is in hand, with no impl, no module
+                // in another file, and no macro that could make either.
+                let body = body.or_else(|| krate.external.remove(path.as_str())).ok_or_else(|| {
+                    format!("the file of the module '{path}' is not read: an attribute leaves the module out, and an impl there would hold for the crate")
+                })?;
+                for (i, token) in body.t.iter().enumerate() {
+                    let file = token.text == "mod" && body.t.get(i + 2).is_some_and(|t| t.text == ";");
+                    if token.text == "impl" || file {
+                        return Err(format!(
+                            "unsupported Rust {} on line {} in the module '{path}' that an attribute leaves out",
+                            token.text, token.line
+                        ));
+                    }
+                }
+                krate.expanded.push((path, body.t, 0));
             }
             continue;
         }
@@ -1819,8 +1842,8 @@ pub(crate) fn parse_unit(
     macro_calls.validate(&krate.names)?;
     // A macro that is left in an item was not read. With the imports
     // known, each one has to be a macro that adds no item to the crate.
-    for (module, item) in std::mem::take(&mut krate.expanded) {
-        macros::check_unread(&krate.names, opts, &module, item)?;
+    for (module, item, outside) in std::mem::take(&mut krate.expanded) {
+        macros::check_unread(&krate.names, opts, &module, item, outside)?;
     }
     // A module, a crate or an import with the name of a tool comes before
     // the tool: an attribute under it would be a macro of the crate.
