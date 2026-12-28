@@ -33,7 +33,9 @@
 //! cmp cmn tst teq lsl lsr asr ror`, with `s` and condition suffixes), `movw movt` (also of
 //! `#:lower16:value` / `#:upper16:value`), `mul mla mls
 //! udiv sdiv`, `ldr ldrb ldrh ldrsb ldrsh str strb strh` with every addressing mode, PC-relative
-//! labels and `=value`, `ldrd strd push pop ldm ldmdb stm`, `b bl bx blx cbz cbnz tbb tbh`
+//! labels and `=value`, `ldrd strd`, `push pop ldm ldmdb stm stmdb` under each of their names
+//! (a statement GNU `as` has no instruction for is refused; of one register it is the `ldr` or
+//! `str` GNU `as` makes of it), `b bl bx blx cbz cbnz tbb tbh`
 //! and conditional branches,
 //! `it` blocks, `adr`, signed and unsigned extends (including rotation, add and paired bytes),
 //! `rev rev16 revsh clz rbit`, `nop bkpt svc udf wfi
@@ -175,6 +177,7 @@ const BASES: &[(&str, bool)] = &[
     ("ldrsb", false),
     ("ldrsh", false),
     ("ldmia", false),
+    ("stmea", false),
     ("ldmfd", false),
     ("ldmdb", false),
     ("ldmea", false),
@@ -655,6 +658,8 @@ impl Parser {
         }
     }
 
+    /// A register list: names and ranges `ra-rb` with `ra` below `rb`, as GNU as reads them
+    /// (`{r1-r1}`, `{r3-r1}` and an empty item are errors there).
     fn reglist(&self, s: &str) -> Result<u16, String> {
         let inner = s
             .trim()
@@ -671,7 +676,7 @@ impl Parser {
             let (Some(a), Some(b)) = (a, b) else {
                 return bad("register list");
             };
-            if a > b {
+            if a > b || (a == b && part.contains('-')) {
                 return bad("register list");
             }
             for r in a..=b {
@@ -944,33 +949,32 @@ impl Parser {
                 sym,
             ))
         };
-        let multi = |load: bool, before: bool| -> Result<Item, String> {
-            let [base, list] = a.as_slice() else {
-                return bad("operands");
+        // A load or store of several registers: `ldm`, `ldmdb`, `stm`, `stmdb`, `push` or
+        // `pop` (`kind`).  A statement GNU as has no instruction for is not read: SP in the
+        // list, PC stored, PC and LR both loaded, a base that is both loaded and written back,
+        // PC as the base (`assembler::multi_as`, in the unified syntax of ARMv7-M, where
+        // every form of the family exists).  The operation is what is compared, whatever its
+        // encoding: of one register, GNU as makes a `ldr` or `str` (see `canon`).
+        let multi = |kind: &str| -> Result<Item, String> {
+            let (rn, wback, regs) = match (kind, a.as_slice()) {
+                ("push" | "pop", _) => (13, true, self.reglist(rest)?),
+                (_, [base, list]) => {
+                    let (base, wback) = match base.strip_suffix('!') {
+                        Some(b) => (b.trim_end(), true),
+                        None => (*base, false),
+                    };
+                    (reg(base).ok_or("register expected")?, wback, self.reglist(list)?)
+                }
+                _ => return bad("operands"),
             };
-            let wback = base.ends_with('!');
-            let rn = reg(base.strip_suffix('!').unwrap_or(base)).ok_or("register expected")?;
-            let regs = self.reglist(list)?;
-            if load && before {
-                if rn == 15 || regs & 0x2000 != 0 || regs & 0xc000 == 0xc000 || (wback && regs & (1 << rn) != 0) {
-                    return bad("invalid ldmdb registers");
-                }
-                // A single-register LDMDB is assembled as a pre-indexed LDR.
-                if regs.count_ones() == 1 {
-                    return plain(Op::Load {
-                        rt: regs.trailing_zeros() as Reg,
-                        size: 4,
-                        signed: false,
-                        addr: Addr::Base {
-                            rn,
-                            offset: Offset::Imm(-4),
-                            index: true,
-                            wback,
-                        },
-                    });
-                }
-            }
-            plain(if load {
+            let wide = match m.rsplit_once('.') {
+                Some((_, "w")) => Some(true),
+                Some((_, "n")) => Some(false),
+                _ => None,
+            };
+            super::assembler::multi_as(kind, rn as u32, wback, regs as u32, wide, super::assembler::Target::V7M)?;
+            let before = matches!(kind, "ldmdb" | "stmdb" | "push");
+            plain(if matches!(kind, "ldm" | "ldmdb" | "pop") {
                 Op::LoadMulti {
                     rn,
                     regs,
@@ -1169,22 +1173,11 @@ impl Parser {
             "strh" => mem(2, false, false),
             "ldrd" | "strd" => self.dual(&a, base == "ldrd"),
             "tbb" | "tbh" => self.table_branch(rest, base == "tbh"),
-            "push" => plain(Op::StoreMulti {
-                rn: 13,
-                regs: self.reglist(rest)?,
-                wback: true,
-                before: true,
-            }),
-            "pop" => plain(Op::LoadMulti {
-                rn: 13,
-                regs: self.reglist(rest)?,
-                wback: true,
-                before: false,
-            }),
-            "ldm" | "ldmia" | "ldmfd" => multi(true, false),
-            "ldmdb" | "ldmea" => multi(true, true),
-            "stm" | "stmia" => multi(false, false),
-            "stmdb" | "stmfd" => multi(false, true),
+            "push" | "pop" => multi(base),
+            "ldm" | "ldmia" | "ldmfd" => multi("ldm"),
+            "ldmdb" | "ldmea" => multi("ldmdb"),
+            "stm" | "stmia" | "stmea" => multi("stm"),
+            "stmdb" | "stmfd" => multi("stmdb"),
             "b" => Ok(Item::Insn(
                 Op::B { cond: c, target: 0 },
                 Some(self.value(a.first().ok_or("target expected")?)?),
@@ -2424,22 +2417,27 @@ fn canon(op: Op) -> Op {
             rn: rn.min(rm),
             rm: rn.max(rm),
         },
-        // push / pop of one register
+        // A transfer of one register: `push`, `pop`, `ldm` and `stm` of it are the `ldr` or
+        // `str` GNU as assembles them to (`push {r8}` is `str r8, [sp, #-4]!` and `ldmia r0,
+        // {r4}` is `ldr r4, [r0]`).
         Op::Store {
             rt,
             size: 4,
             addr:
                 Addr::Base {
-                    rn: 13,
-                    offset: Offset::Imm(-4),
-                    index: true,
-                    wback: true,
+                    rn,
+                    offset: Offset::Imm(k),
+                    index,
+                    wback,
                 },
-        } => Op::StoreMulti {
-            rn: 13,
-            regs: 1 << rt,
-            wback: true,
-            before: true,
+        } => match one_of_many(rt, rn, k, index, wback) {
+            Some(before) => Op::StoreMulti {
+                rn,
+                regs: 1 << rt,
+                wback,
+                before,
+            },
+            None => op,
         },
         Op::Load {
             rt,
@@ -2447,18 +2445,37 @@ fn canon(op: Op) -> Op {
             signed: false,
             addr:
                 Addr::Base {
-                    rn: 13,
-                    offset: Offset::Imm(4),
-                    index: false,
-                    wback: true,
+                    rn,
+                    offset: Offset::Imm(k),
+                    index,
+                    wback,
                 },
-        } => Op::LoadMulti {
-            rn: 13,
-            regs: 1 << rt,
-            wback: true,
-            before: false,
+        } => match one_of_many(rt, rn, k, index, wback) {
+            Some(before) => Op::LoadMulti {
+                rn,
+                regs: 1 << rt,
+                wback,
+                before,
+            },
+            None => op,
         },
         o => o,
+    }
+}
+
+/// Whether the load or store of the word `rt` at `[rn, #k]` (`index`), `[rn, #k]!` (`index`
+/// and `wback`) or `[rn], #k` (`wback`) is what a load or store of several registers does
+/// with a list of that one register: Some(the address is decremented before, as `ldmdb` and
+/// `stmdb` do).  Never with PC as the base (there is no such `ldm`), nor when the register is
+/// the base and is written back (a `ldm` that would be UNPREDICTABLE).
+fn one_of_many(rt: Reg, rn: Reg, k: i32, index: bool, wback: bool) -> Option<bool> {
+    if rn == 15 || (wback && rt == rn) {
+        return None;
+    }
+    match (k, index, wback) {
+        (0, true, false) | (4, false, true) => Some(false),
+        (-4, true, _) => Some(true),
+        _ => None,
     }
 }
 
@@ -2662,6 +2679,20 @@ pub(crate) fn compare_in_section(
             return Err(Fail::Unsupported(format!(
                 "instruction at {pc:#x} {}",
                 image.profile.refusal(need)
+            )));
+        }
+        // A 32-bit load or store of several registers that is UNPREDICTABLE is what no
+        // statement says: of one register (the statement is a `ldr` or `str`, see `canon`),
+        // with the base in the list and written back, with LR and PC both loaded.
+        if insn.len == 4
+            && let Op::LoadMulti { rn, regs, wback, .. } | Op::StoreMulti { rn, regs, wback, .. } = insn.op
+            && (regs.count_ones() < 2
+                || (wback && regs >> rn & 1 != 0)
+                || (matches!(insn.op, Op::LoadMulti { .. }) && regs >> 14 == 3))
+        {
+            return Err(Fail::Differs(format!(
+                "the binary has the UNPREDICTABLE `{}` at {pc:#x}",
+                insn.op
             )));
         }
         Ok(insn)
@@ -3519,6 +3550,107 @@ mod tests {
             // a name that has no value in the case it is written in
             ".equ mask, 3\n MOVS R0, #MASK",
             ".equ mask, 3\n .equ MASK, 5\n MOVS R0, #Mask",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The loads and stores of several registers: a statement GNU as has no instruction for
+    /// is not read, and of one register the instruction is the `ldr` or `str` GNU as makes.
+    #[test]
+    fn multi_register_transfers() {
+        assert_eq!(
+            ops("ldmia r0, {r4, lr}"),
+            [Op::LoadMulti {
+                rn: 0,
+                regs: 0x4010,
+                wback: false,
+                before: false
+            }]
+        );
+        assert_eq!(
+            ops("stmfd sp!, {r4-r6, lr}"),
+            [Op::StoreMulti {
+                rn: 13,
+                regs: 0x4070,
+                wback: true,
+                before: true
+            }]
+        );
+        for (other, plain) in [
+            ("ldm r0, {r4, lr}", "ldmia r0, {r4, lr}"),
+            ("ldmfd r0, {r4, lr}", "ldmia r0, {r4, lr}"),
+            ("ldmia.w r0, {r4, lr}", "ldmia r0, {r4, lr}"),
+            ("ldmea r0!, {r4, pc}", "ldmdb r0!, {r4, pc}"),
+            ("stm r0!, {r1, r2}", "stmia r0!, {r1, r2}"),
+            ("stmea r0!, {r1, r2}", "stmia r0!, {r1, r2}"),
+            ("stmfd r0!, {r1, r2}", "stmdb r0!, {r1, r2}"),
+            ("stmdb sp!, {r4, lr}", "push {r4, lr}"),
+            ("ldmia sp!, {r4, pc}", "pop {r4, pc}"),
+            ("push {r4 - r6, lr}", "push {r4, r5, r6, lr}"),
+        ] {
+            assert_eq!(ops(other), ops(plain), "{other}");
+        }
+        for (many, one) in [
+            ("ldmia r0, {r4}", "ldr r4, [r0]"),
+            ("ldmia r0, {lr}", "ldr lr, [r0]"),
+            ("ldmia r0!, {r4}", "ldr r4, [r0], #4"),
+            ("ldmdb r0, {r4}", "ldr r4, [r0, #-4]"),
+            ("ldmdb r0!, {r4}", "ldr r4, [r0, #-4]!"),
+            ("ldmia sp, {r4}", "ldr r4, [sp]"),
+            ("stmia r0, {r4}", "str r4, [r0]"),
+            ("stmia r0!, {r4}", "str r4, [r0], #4"),
+            ("stmdb r0, {r4}", "str r4, [r0, #-4]"),
+            ("stmdb r0!, {r4}", "str r4, [r0, #-4]!"),
+            ("push {r8}", "str r8, [sp, #-4]!"),
+            ("pop {r8}", "ldr r8, [sp], #4"),
+        ] {
+            assert_eq!(canon(ops(many)[0]), canon(ops(one)[0]), "{many}");
+        }
+        for (many, other) in [
+            ("ldmia r0, {r4}", "ldr r4, [r0], #4"),
+            ("ldmia r0, {r4}", "ldr r4, [r0, #4]"),
+            ("ldmia r0, {r4}", "ldr r5, [r0]"),
+            ("ldmia r0, {r4}", "ldr r4, [r1]"),
+            ("ldmia r0, {r4}", "ldrb r4, [r0]"),
+            ("ldmia r0, {r4}", "str r4, [r0]"),
+            ("ldmia r0!, {r4}", "ldr r4, [r0, #4]!"),
+            ("ldmdb r0, {r4}", "ldr r4, [r0, #-4]!"),
+            ("ldmia r0, {r4}", "ldmia r0, {r4, r5}"),
+            ("ldmia r0, {r4, lr}", "ldmia r0!, {r4, lr}"),
+            ("ldmia r0, {r4, lr}", "ldmia r0, {r4, pc}"),
+            ("ldmia r0, {r4, lr}", "ldmia r1, {r4, lr}"),
+            ("ldmia r0, {r4, lr}", "ldmdb r0, {r4, lr}"),
+            ("ldmia r0, {r4, lr}", "stmia r0, {r4, lr}"),
+        ] {
+            assert_ne!(canon(ops(many)[0]), canon(ops(other)[0]), "{many}");
+        }
+        for bad in [
+            "ldmia r0, {r4, sp}",
+            "stmia r0, {r4, sp}",
+            "stmia r0, {r4, pc}",
+            "ldmia r0, {r4, lr, pc}",
+            "pop {r4, lr, pc}",
+            "pop {sp}",
+            "push {pc}",
+            "push {sp}",
+            "ldmia pc, {r0, r1}",
+            "ldmia r0!, {r0, r1}",
+            "ldmia r0!, {r0}",
+            "ldmdb r1!, {r1, r2}",
+            "stmia r0!, {r0, r8}",
+            "stmia r1!, {r0, r1}",
+            "stmia sp, {r8}",
+            "ldmia.n r0, {r4, lr}",
+            "pop.n {r4, lr}",
+            "push {}",
+            "push {r4,}",
+            "push {r4-r4}",
+            "push {r5-r4}",
+            "push r4",
+            "ldmia r0, r1",
+            "ldmib r0, {r1, r2}",
+            "stmda r0, {r1, r2}",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

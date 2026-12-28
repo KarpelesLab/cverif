@@ -117,7 +117,9 @@ invocations inside macros), `.rept n` and `.irp p, values` up to `.endr`,
 and the instructions of the Thumb decoder: data processing with
 immediate, register and shifted-register operands, `movw movt mul mla mls udiv
 sdiv umull umlal umaal smull smlal ubfx sbfx bfi bfc`, loads and stores,
-`push pop ldm ldmdb stm stmdb`, branches, `cbz cbnz tbb tbh`, `it` blocks, `adr`, extends, `rev*`, `clz`, `rbit`, and
+`push pop ldm ldmdb stm stmdb` under every name GNU as has for them (see
+[Loads and stores of several registers](#loads-and-stores-of-several-registers)),
+branches, `cbz cbnz tbb tbh`, `it` blocks, `adr`, extends, `rev*`, `clz`, `rbit`, and
 the system instructions of the table below.
 
 For `uxtb uxth sxtb sxth` and the corresponding extend-and-add forms
@@ -161,9 +163,40 @@ written out in an assembly file, `0x` without a digit (0 for GNU as), a
 character written with a backslash (`'\''`) or without its closing quote, a
 division by zero (GNU as warns and goes on), comparisons and `&& ||`.
 
+### Loads and stores of several registers
+
+`ldm ldmia ldmfd`, `ldmdb ldmea`, `stm stmia stmea`, `stmdb stmfd`, `push`
+and `pop` are the instructions GNU as makes of them, in each syntax and with
+`.n` or `.w`, and what GNU as refuses is `UNSUPPORTED` (the inline assembler
+is compared with GNU as 2.47 on every combination of name, width, base,
+write-back and list):
+
+- LR and PC are registers of a list like any other in the 32-bit
+  instructions: `ldmia r0, {r4, lr}` is `e890 4010`. A load may not have
+  both, a store may not have PC, no list has SP, and the base may not be in
+  the list of a transfer that writes it back.
+- With one register in the list the instruction is the `ldr` or `str` that
+  does the same, never an `ldm` or `stm` of one register (which is
+  UNPREDICTABLE in 32 bits): `ldmia r0, {r4}` is `ldr r4, [r0]`, `push {r8}`
+  is `str r8, [sp, #-4]!`. A binary that has the UNPREDICTABLE instruction
+  there is a difference.
+- The 16-bit `ldmia` / `stmia` are chosen as GNU as chooses them: a store
+  with `!`, a load with `!` exactly when the base is not loaded. In the
+  older syntax they are the only ones, and write the base back whatever the
+  statement says.
+- Inside an IT block, an instruction that loads PC must be the last (the
+  rule for any branch; GNU as lets the 16-bit `pop {..., pc}` through, cverif
+  does not).
+
+Stricter than GNU as, which only warns or errs silently: a 16-bit `stmia`
+whose base is in the list without being its lowest register (the value
+stored is UNKNOWN), and `ldmia sp, {rt}` / `stmia sp, {rt}` of a register
+above r7 (GNU as 2.47 assembles `stmia sp, {r8}` to `ldr r0, [sp]`).
+
 In the older divided syntax
 (`.syntax divided`, GCC's default for ARMv6-M) a 16-bit instruction written
-without `s` is the flag-setting one. Not supported: `.irpc`, `.altmacro`,
+without `s` is the flag-setting one, and a width suffix (`.n`, `.w`) is an
+error. Not supported: `.irpc`, `.altmacro`,
 macro arguments whose meaning depends on GNU's blank and quote stripping
 otherwise (an error, not a guess), conditional assembly, expressions with symbols beyond
 symbol ± constant and the label differences above, comparisons and `&& ||` in
@@ -415,7 +448,8 @@ The summary line counts them and the JSON report lists them under `"asm_lints"` 
 ## Not modelled
 
 Not modelled (`UNSUPPORTED`, with the text of the statement and the reason): an
-instruction that reads or writes sp, lr or pc other than `mov Rd, pc` or a branch inside the text (in a
+instruction that reads or writes sp, lr or pc other than `mov Rd, pc`, a branch inside the text or a
+write of LR by a statement that names `lr` among its clobbers (below) (in a
 function that is not naked), an `msr` to `MSP`, `PSP` or `CONTROL` (which change the stack
 under the running function) or to the flags, an `mrs` of `APSR` or `xPSR` (CMSIS
 `__get_APSR`: the flags the compiler's code left, which the source does not say), special
@@ -424,3 +458,11 @@ reference to a symbol, an access to a peripheral register from the text, exclusi
 (`ldrex`/`strex`), operands wider than 32 bits in core registers (and in floating-point
 registers, what the section on the meaning of a statement lists), `asm goto`,
 and naked functions with C statements outside the two cases above.
+
+A statement that names `lr` (or `r14`) among its clobbers may write LR: the
+compiler then keeps nothing there across the statement, the return address
+included, and no C reads what the statement leaves in it. `ldmia %0, {r4,
+lr}` with the clobbers `"r4", "lr"` is a load of two words like `ldmia %0,
+{r4, r8}`. Without the clobber the statement stays `UNSUPPORTED`, as does an
+instruction that reads LR, and one that also reads or writes SP or PC: `bl`,
+`pop {r4, lr}`, and `ldmia %0, {r4, pc}`, which is a branch.

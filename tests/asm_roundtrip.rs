@@ -581,6 +581,274 @@ fn ours_each(text: &str, t: Target) -> Result<Vec<Vec<u8>>, String> {
     }
 }
 
+/// The two places where cverif is stricter than GNU as 2.47 on a load or store of several
+/// registers, both where the statement names nothing a binary can be compared with:
+/// - `stmia` whose base is in the list and is not its lowest register, in the 16-bit
+///   encoding: the value stored for the base is UNKNOWN (GNU as warns);
+/// - `ldmia sp, {rt}` / `stmia sp, {rt}` of a register above r7: GNU as 2.47 puts the
+///   register's number in a field of three bits, and `stmia sp, {r8}` comes out as `ldr r0,
+///   [sp]`.
+fn stricter_than_gas(case: &Case, syntax: Syntax) -> bool {
+    let Case {
+        store,
+        before,
+        base,
+        wback,
+        list,
+        wide,
+        ..
+    } = *case;
+    let low = list & !0xff == 0;
+    let sixteen = !before && base < 8 && low && wide != Some(true) && (syntax == Syntax::Divided || wback);
+    let unknown = store && sixteen && list & (1 << base) != 0 && list & ((1 << base) - 1) != 0;
+    let high_at_sp = !before && base == 13 && !wback && list.count_ones() == 1 && !low;
+    unknown || (high_at_sp && syntax == Syntax::Unified)
+}
+
+/// A load or store of several registers: the statement, and what it says.  `list` is 0 for
+/// a statement that is only assembled (another spelling of a list, a list that is none).
+struct Case {
+    text: String,
+    store: bool,
+    /// `ldmdb`, `stmdb` and their other names (not `push`, which is written without a base).
+    before: bool,
+    base: u16,
+    wback: bool,
+    list: u16,
+    wide: Option<bool>,
+}
+
+/// The loads and stores of several registers (`ldm`, `stm`, `push`, `pop` and every other
+/// name they have), with every kind of base and of list, with `!` and without, with `.n`,
+/// with `.w` and with neither: cverif's assembler accepts what GNU as accepts, refuses what
+/// it refuses, and the first encoding it gives is, byte for byte, the one GNU as makes.  Its
+/// other encodings are the ones GNU as makes of the statement with `.n` and with `.w`.
+#[test]
+fn multi_register_transfers_match_gnu_as() {
+    if !have_as() {
+        eprintln!("skipping: {AS} not installed");
+        return;
+    }
+    const REGS: [&str; 16] = [
+        "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr", "pc",
+    ];
+    const LISTS: [u16; 26] = [
+        0x0001, 0x0002, 0x0010, 0x0080, 0x0100, 0x1000, 0x2000, 0x4000, 0x8000, 0x0003, 0x0006, 0x00ff, 0x0110, 0x4010,
+        0x8010, 0xc010, 0xc000, 0x2010, 0x4003, 0x0300, 0x4ff0, 0x5fff, 0x8080, 0x4100, 0x00f0, 0x0012,
+    ];
+    let spell = |list: u16| -> String {
+        let names: Vec<&str> = (0..16).filter(|r| list >> r & 1 != 0).map(|r| REGS[r]).collect();
+        format!("{{{}}}", names.join(", "))
+    };
+    let mut cases: Vec<Case> = Vec::new();
+    let widths = [("", None), (".n", Some(false)), (".w", Some(true))];
+    for (m, store, before) in [
+        ("ldm", false, false),
+        ("ldmia", false, false),
+        ("ldmfd", false, false),
+        ("ldmdb", false, true),
+        ("ldmea", false, true),
+        ("stm", true, false),
+        ("stmia", true, false),
+        ("stmea", true, false),
+        ("stmdb", true, true),
+        ("stmfd", true, true),
+    ] {
+        for (suffix, wide) in widths {
+            for base in [0u16, 1, 4, 7, 8, 12, 13, 14, 15] {
+                for wback in [false, true] {
+                    for list in LISTS {
+                        let bang = if wback { "!" } else { "" };
+                        cases.push(Case {
+                            text: format!("\t{m}{suffix} {}{bang}, {}", REGS[base as usize], spell(list)),
+                            store,
+                            before,
+                            base,
+                            wback,
+                            list,
+                            wide,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for (m, store) in [("push", true), ("pop", false)] {
+        for (suffix, wide) in widths {
+            for list in LISTS {
+                cases.push(Case {
+                    text: format!("\t{m}{suffix} {}", spell(list)),
+                    store,
+                    before: false,
+                    base: 13,
+                    wback: true,
+                    list,
+                    wide,
+                });
+            }
+        }
+    }
+    // Other spellings of a list, and lists that are none.
+    for text in [
+        "push {r4-r6}",
+        "push {r4 - r6, lr}",
+        "push { r4 , r5 }",
+        "push {r6, r4}",
+        "push {r4, r4}",
+        "push {r4-r6, r5-r7}",
+        "push {R4, LR}",
+        "PUSH {r4, lr}",
+        "push {r4-r12, lr}",
+        "push {r4-ip}",
+        "push {fp, ip}",
+        "push {}",
+        "push {r4,}",
+        "push {,r4}",
+        "push {r4-r4}",
+        "push {r6-r4}",
+        "push {r16}",
+        "push {r04}",
+        "push r4",
+        "push {r4",
+        "ldmia r0, {}",
+        "ldmia r0 !, {r1, r2}",
+        "ldmia r0, {r1, r2}^",
+        "ldmia r0, r1",
+        "ldmia {r1, r2}",
+        "ldmib r0, {r1, r2}",
+        "ldmda r0, {r1, r2}",
+        "stmib r0, {r1, r2}",
+        "stmda r0, {r1, r2}",
+        "ldmed r0, {r1, r2}",
+        "stmfa r0, {r1, r2}",
+    ] {
+        cases.push(Case {
+            text: format!("\t{text}"),
+            store: false,
+            before: false,
+            base: 0,
+            wback: false,
+            list: 0,
+            wide: None,
+        });
+    }
+    let texts: Vec<String> = cases.iter().map(|c| c.text.clone()).collect();
+    let place: std::collections::HashMap<&str, usize> =
+        texts.iter().enumerate().map(|(k, t)| (t.as_str(), k)).collect();
+    let (mut failures, mut drift) = (Vec::new(), Vec::new());
+    let mut checked = 0;
+    for (cpu, syn, t) in [
+        ("cortex-m3", "unified", Target::V7M),
+        ("cortex-m0", "unified", Target::V6M),
+        ("cortex-m3", "divided", Target::V7M.with_syntax(Syntax::Divided)),
+        ("cortex-m0", "divided", Target::V6M.with_syntax(Syntax::Divided)),
+    ] {
+        let gas = gas_each(&texts, cpu, syn, &format!("multi-{cpu}-{syn}"));
+        // What GNU as makes of the same statement with a width suffix: the statement is
+        // generated with each, so the answer is in `gas`.
+        let with_width = |text: &str, wide: bool| -> Option<&Vec<u8>> {
+            let (m, rest) = text.trim_start().split_once(' ')?;
+            let want = format!("\t{m}{} {rest}", if wide { ".w" } else { ".n" });
+            gas[*place.get(want.as_str())?].as_ref()
+        };
+        for (k, case) in cases.iter().enumerate() {
+            let Case { text, list, wide, .. } = case;
+            let ours = ours_each(text, t);
+            let strict = *list != 0 && stricter_than_gas(case, t.syntax);
+            match (&gas[k], ours) {
+                (None, Err(_)) => {}
+                (None, Ok(o)) => drift.push(format!("{cpu}/{syn}: `{text}`: GNU as refuses it, ours: {o:02x?}")),
+                (Some(_), Err(_)) if strict => {}
+                (Some(g), Err(e)) => drift.push(format!("{cpu}/{syn}: `{text}`: GNU as {g:02x?}, ours: {e}")),
+                (Some(g), Ok(o)) => {
+                    checked += 1;
+                    if strict {
+                        failures.push(format!("{cpu}/{syn}: `{text}`: accepted, {o:02x?} (GNU as {g:02x?})"));
+                    } else if o[0] != *g {
+                        drift.push(format!("{cpu}/{syn}: `{text}`: GNU as {g:02x?}, ours {o:02x?}"));
+                    } else if *list == 0 {
+                        // (another spelling of a list: the first encoding is what is compared)
+                    } else if wide.is_none() {
+                        // The other encodings: GNU as's with `.n` and with `.w`, no other.
+                        let others: Vec<&Vec<u8>> = [false, true].iter().filter_map(|&w| with_width(text, w)).collect();
+                        if syn == "unified" && !others.iter().all(|x| o.contains(x)) {
+                            drift.push(format!(
+                                "{cpu}/{syn}: `{text}`: ours {o:02x?} lack one of {others:02x?}"
+                            ));
+                        }
+                        if !o[1..].iter().all(|x| others.contains(&x)) {
+                            drift.push(format!("{cpu}/{syn}: `{text}`: ours {o:02x?}, GNU as's {others:02x?}"));
+                        }
+                    } else if o.len() != 1 {
+                        drift.push(format!("{cpu}/{syn}: `{text}`: more than one encoding: {o:02x?}"));
+                    }
+                }
+            }
+        }
+    }
+    conclude(failures, drift);
+    assert!(checked > 4000, "only {checked} checked");
+}
+
+/// The same inside an IT block, where a load of PC is a branch: GNU as wants it last, and
+/// so does cverif (also the 16-bit `pop`, which GNU as lets through).
+#[test]
+fn multi_register_transfers_in_it_blocks_match_gnu_as() {
+    if !have_as() {
+        return;
+    }
+    let texts: Vec<String> = [
+        "\tit eq\n\tldmiaeq r0, {r4, lr}",
+        "\tit eq\n\tldmiaeq r0, {r4, pc}",
+        "\tit ne\n\tldmiane r0!, {r1, r2}",
+        "\tit eq\n\tldmiaeq r0, {r4}",
+        "\tit eq\n\tldmiaeq r0, {pc}",
+        "\tit eq\n\tpopeq {r4, pc}",
+        "\tit eq\n\tpopeq {r4, lr}",
+        "\tit eq\n\tpusheq {r4, lr}",
+        "\tit eq\n\tstmdbeq r0!, {r4, lr}",
+        "\tit eq\n\tldmdbeq r0, {r4, pc}",
+        "\titt eq\n\tldmiaeq r0, {r4, lr}\n\tldmiaeq r1, {r4, pc}",
+        "\titt eq\n\tmoveq r0, #1\n\tpopeq {r4, pc}",
+        "\tite eq\n\tldmiaeq r0, {r4, lr}\n\tldmiane r0, {r4, pc}",
+        // not the last: refused
+        "\titt eq\n\tldmiaeq r0, {r4, pc}\n\tmoveq r0, #1",
+        "\titt eq\n\tldmiaeq r0, {pc}\n\tmoveq r0, #1",
+        "\titt eq\n\tldmdbeq r0, {r4, pc}\n\tmoveq r0, #1",
+        "\titt eq\n\tpopeq.w {r4, pc}\n\tmoveq r0, #1",
+        "\titt eq\n\tpopeq.w {pc}\n\tmoveq r0, #1",
+        "\tite eq\n\tpopeq {r4, r8, pc}\n\tmovne r0, #1",
+        "\titt eq\n\tbxeq lr\n\tmoveq r0, #1",
+        "\tite eq\n\tmoveq pc, lr\n\tmovne r0, #1",
+    ]
+    .iter()
+    .map(|t| t.to_string())
+    .collect();
+    let gas = gas_each(&texts, "cortex-m3", "unified", "multi-it");
+    let mut drift = Vec::new();
+    for (text, g) in texts.iter().zip(&gas) {
+        match (g, ours_each(text, Target::V7M)) {
+            (None, Err(_)) => {}
+            (Some(g), Ok(o)) if o[0] == *g => {}
+            (g, o) => drift.push(format!("`{text}`: GNU as {g:02x?}, ours {o:02x?}")),
+        }
+    }
+    if gas.iter().filter(|g| g.is_some()).count() != 13 {
+        drift.push(format!(
+            "GNU as takes {} of them",
+            gas.iter().filter(|g| g.is_some()).count()
+        ));
+    }
+    // The one statement GNU as takes and cverif does not: the 16-bit `pop` of PC that is
+    // not the last of its block, which is as UNPREDICTABLE as the 32-bit one.
+    let text = "\titt eq\n\tpopeq {r4, pc}\n\tmoveq r0, #1".to_string();
+    if gas_each(std::slice::from_ref(&text), "cortex-m3", "unified", "multi-it-pop")[0].is_none() {
+        drift.push(format!("GNU as refuses `{text}`"));
+    }
+    conclude(Vec::new(), drift);
+    assert!(ours_each(&text, Target::V7M).is_err());
+}
+
 /// Integers in every place an assembly text has one, in every spelling: cverif reads the
 /// value GNU as reads, and reads none where GNU as refuses the spelling.
 #[test]

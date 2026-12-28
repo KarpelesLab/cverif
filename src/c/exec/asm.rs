@@ -202,14 +202,28 @@ fn fp_clobber(name: &str) -> Option<u32> {
 
 /// [`check_insn`] for C inline assembly. A PC read is an event. Floating-point operations
 /// on registers are ordinary instructions, including copying comparison flags from FPSCR.
-fn check_inline(i: &Insn, base: u32, end: u32) -> Result<Kind, String> {
+///
+/// `lr_clobbered`: the statement names LR among its clobbers.  The compiler then keeps
+/// nothing in LR across the statement (it saves the return address before, as the binary
+/// shows or does not), and nothing of the source reads what the statement leaves there: an
+/// instruction that writes LR is an ordinary one (`ldmia r0, {r4, lr}`, `mov lr, r1`).  One
+/// that reads LR, or that reads or writes SP or PC as well (`bl`, `ldmia r0, {r4, pc}`, a
+/// transfer at SP), has no meaning for the source whatever is declared.
+fn check_inline(i: &Insn, base: u32, end: u32, lr_clobbered: bool) -> Result<Kind, String> {
     use crate::thumb::vfp::VfpOp;
     if i.mov_from_pc().is_some() {
         return Ok(Kind::System);
     }
     let op = &i.op;
     let Op::Vfp(v) = op else {
-        return check_insn(op, base, end);
+        let kind = check_insn(op, base, end)?;
+        let only_writes_lr =
+            tasm::regs_of(op).is_some_and(|(reads, writes)| reads & 0xe000 == 0 && writes & 0xe000 == 0x4000);
+        return Ok(if kind == Kind::Control && lr_clobbered && only_writes_lr {
+            Kind::Ordinary
+        } else {
+            kind
+        });
     };
     let core = |rs: &[Reg]| {
         if rs.iter().all(|&r| r < 13) {
@@ -502,7 +516,8 @@ impl<'a> CExec<'a> {
         let end = code.end;
         for &(addr, _, _) in &code.insns {
             let o = (addr - ASM_BASE) as usize;
-            match decode(&code.bytes[o..], addr, false).map(|i| check_inline(&i, ASM_BASE, end)) {
+            let lr_clobbered = clobbered & (1 << 14) != 0;
+            match decode(&code.bytes[o..], addr, false).map(|i| check_inline(&i, ASM_BASE, end, lr_clobbered)) {
                 Some(Ok(Kind::Ordinary | Kind::System)) => {}
                 Some(Ok(Kind::Control)) => {
                     return unsupported(format!(
@@ -907,6 +922,7 @@ pub fn check_meaning(a: &Asm) -> Result<(), String> {
     } else {
         substitute(a, &ops, 0)?
     };
+    let lr_clobbered = a.clobbers.iter().any(|c| tasm::reg_of(c) == Some(14));
     let stmts = tasm::parse(&text)?;
     // Why not, said of the text as it is: what an instruction of it does that has no
     // meaning here, found in the first reading of the text that assembles (issue #246:
@@ -929,7 +945,7 @@ pub fn check_meaning(a: &Asm) -> Result<(), String> {
             for &(addr, _, _) in &code.insns {
                 let o = (addr - ASM_BASE) as usize;
                 let checked = match decode(&code.bytes[o..], addr, false) {
-                    Some(i) => check_inline(&i, ASM_BASE, code.end),
+                    Some(i) => check_inline(&i, ASM_BASE, code.end, lr_clobbered),
                     None => Err("truncated instruction".into()),
                 };
                 match checked {

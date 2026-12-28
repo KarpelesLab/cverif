@@ -17,7 +17,15 @@ uint32_t read_sp_wide(void)
     return r;
 }
 
+/* Nothing makes the compiler keep the return address elsewhere than in LR. */
 void set_lr(uint32_t v)
+{
+    __asm volatile("mov lr, %0" : : "r"(v));
+}
+
+/* With LR among the clobbers it does, and the write is an ordinary one (issue #253): this
+ * one has a meaning. */
+void set_saved_lr(uint32_t v)
 {
     __asm volatile("mov lr, %0" : : "r"(v) : "lr");
 }

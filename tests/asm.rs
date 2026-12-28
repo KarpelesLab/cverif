@@ -567,6 +567,7 @@ fn unmodellable_asm_is_unsupported() {
         // says of the wide form without Thumb-2, the last reading of the text tried.)
         ("read_sp_wide", Some("`mov.w r0, sp` uses sp, lr or pc")),
         ("set_lr", Some("uses sp, lr or pc")),
+        ("set_saved_lr", None),
         ("set_psp", Some("switching stacks is not modelled")),
         ("external_branch", Some("unknown symbol `some_function`")),
         ("exclusive", Some("exclusive access instructions are not modelled")),
@@ -1604,6 +1605,201 @@ fn a_literal_load_is_the_movw_gnu_as_makes_of_it() {
             s.label(),
             s.detail()
         );
+    }
+}
+
+/// Issue #253. A statement that names LR among its clobbers may write it: the compiler
+/// keeps nothing there across the statement, and `ldmia %0, {r4, lr}` is a load of two words
+/// like `ldmia %0, {r4, r8}`.  The code is what GCC 16 makes of each function at -Os; a
+/// binary that loads other registers, from another base, or that writes the base back, is
+/// not the source.
+#[test]
+fn a_load_into_a_clobbered_lr_is_an_ordinary_load() {
+    // push {r4, lr}; ldmia.w r0, {r4, lr}; pop {r4, pc}
+    let reproducer = r#"void f(const unsigned *p) {
+        __asm__ volatile("ldmia %0, {r4, lr}" : : "r"(p) : "r4", "lr", "memory"); }"#;
+    assert_eq!(status_of(reproducer, &[0xb510, 0xe890, 0x4010, 0xbd10]), Status::Proved);
+    assert_eq!(
+        status_of(
+            &reproducer.replace("\"lr\"", "\"r14\""),
+            &[0xb510, 0xe890, 0x4010, 0xbd10]
+        ),
+        Status::Proved
+    );
+    // push {r4, r5, lr}; ldmia.w r0, {r4, r5, lr}; add r0, r5; pop {r4, r5, pc}
+    let second = r#"unsigned f(const unsigned *p) {
+        register unsigned v __asm__("r5");
+        __asm__ volatile("ldmia %1, {r4, r5, lr}" : "=r"(v) : "r"(p) : "r4", "lr", "memory");
+        return v + (unsigned)p; }"#;
+    assert_eq!(
+        status_of(second, &[0xb530, 0xe890, 0x4030, 0x4428, 0xbd30]),
+        Status::Proved
+    );
+    for (what, load) in [
+        ("another list", [0xe890, 0x4020]),
+        ("a register more", [0xe890, 0x4032]),
+        ("another base", [0xe891, 0x4030]),
+        ("the base written back", [0xe8b0, 0x4030]),
+        ("the words before the base", [0xe910, 0x4030]),
+    ] {
+        let s = status_of(second, &[0xb530, load[0], load[1], 0x4428, 0xbd30]);
+        assert!(
+            matches!(s, Status::Mismatch(_)),
+            "{what}: {}: {}",
+            s.label(),
+            s.detail()
+        );
+    }
+    // push {lr}; ldmia.w r0, {r3, lr}; add r0, r3; pop {pc}
+    let first = r#"unsigned f(const unsigned *p) {
+        unsigned v;
+        __asm__ volatile("ldmia %1, {%0, lr}" : "=r"(v) : "r"(p) : "lr", "memory");
+        return v + (unsigned)p; }"#;
+    assert_eq!(
+        status_of(first, &[0xb500, 0xe890, 0x4008, 0x4418, 0xbd00]),
+        Status::Proved
+    );
+    for (what, load) in [
+        ("another register", [0xe890, 0x4004]),
+        ("another base", [0xe891, 0x4008]),
+        ("the base written back", [0xe8b0, 0x4008]),
+    ] {
+        let s = status_of(first, &[0xb500, load[0], load[1], 0x4418, 0xbd00]);
+        assert!(
+            matches!(s, Status::Mismatch(_)),
+            "{what}: {}: {}",
+            s.label(),
+            s.detail()
+        );
+    }
+    // push {lr}; mov lr, r0; pop {pc}
+    let moved = r#"void f(unsigned x) { __asm__ volatile("mov lr, %0" : : "r"(x) : "lr"); }"#;
+    assert_eq!(status_of(moved, &[0xb500, 0x4686, 0xbd00]), Status::Proved);
+}
+
+/// What still has no meaning for the source: LR written without the clobber that makes
+/// the compiler save it, LR read, a transfer at SP, a call.
+#[test]
+fn lr_without_the_clobber_stays_without_a_meaning() {
+    let code = [0xb510, 0xe890, 0x4010, 0xbd10];
+    for (statement, why) in [
+        (
+            r#""ldmia %0, {r4, lr}" : : "r"(p) : "r4", "memory""#,
+            "uses sp, lr or pc",
+        ),
+        (r#""ldmia %0, {r4, lr}" : : "r"(p) : "r4", "cc""#, "uses sp, lr or pc"),
+        (
+            r#""ldmia %0!, {r4, lr}\n pop {r4, lr}" : : "r"(p) : "r4", "lr", "memory""#,
+            "uses sp, lr or pc",
+        ),
+        (
+            r#""ldmia sp, {r4, lr}" : : "r"(p) : "r4", "lr", "memory""#,
+            "uses sp, lr or pc",
+        ),
+        (r#""mov r4, lr" : : "r"(p) : "r4", "lr""#, "uses sp, lr or pc"),
+        (r#""bl 1f\n1:" : : "r"(p) : "r4", "lr""#, "uses sp, lr or pc"),
+        // not instructions GNU as has
+        (
+            r#""ldmia %0, {r4, lr, pc}" : : "r"(p) : "r4", "lr", "memory""#,
+            "inline assembly is not modelled",
+        ),
+        (
+            r#""ldmia %0, {r4, sp}" : : "r"(p) : "r4", "lr", "memory""#,
+            "inline assembly is not modelled",
+        ),
+    ] {
+        let source = format!("void f(const unsigned *p) {{ __asm__ volatile({statement}); }}");
+        match status_of(&source, &code) {
+            Status::Unsupported(text) => assert!(text.contains(why), "{statement}: {text}"),
+            other => panic!("{statement}: {}: {}", other.label(), other.detail()),
+        }
+    }
+}
+
+/// A load of PC is a branch, whatever the statement clobbers: it is not a load of words
+/// that goes on.  The statement is the end of the path, like `bx %0` (see `asm_src.rs`,
+/// `assembly_statements_inside_c_functions`): the binary must have it, with the register
+/// that holds the operand; a binary that goes on after loading LR, or that loads PC from
+/// elsewhere, is not the source.
+#[test]
+fn a_load_of_pc_is_the_end_of_the_path() {
+    let source = r#"void f(const unsigned *p) {
+        __asm__ volatile("ldmia %0, {r4, pc}" : : "r"(p) : "r4", "lr", "memory"); }"#;
+    // push {r4, lr}; ldmia.w r0, {r4, pc}; pop {r4, pc}
+    assert_eq!(status_of(source, &[0xb510, 0xe890, 0x8010, 0xbd10]), Status::Proved);
+    for (what, load) in [
+        ("LR for PC", [0xe890, 0x4010]),
+        ("another base", [0xe891, 0x8010]),
+        ("another list", [0xe890, 0x8020]),
+        ("the base written back", [0xe8b0, 0x8010]),
+        ("the words before the base", [0xe910, 0x8010]),
+    ] {
+        let s = status_of(source, &[0xb510, load[0], load[1], 0xbd10]);
+        assert!(
+            matches!(s, Status::Mismatch(_) | Status::Unsupported(_)),
+            "{what}: {}: {}",
+            s.label(),
+            s.detail()
+        );
+    }
+    // Of PC alone the instruction is `ldr pc, [r0]`, as GNU as makes it.
+    let one = r#"void f(const unsigned *p) { __asm__ volatile("ldmia %0, {pc}" : : "r"(p) : "memory"); }"#;
+    assert_eq!(status_of(one, &[0xf8d0, 0xf000, 0x4770]), Status::Proved);
+    let s = status_of(one, &[0xe890, 0x8000, 0x4770]);
+    assert!(
+        matches!(s, Status::Mismatch(_) | Status::Unsupported(_)),
+        "{}: {}",
+        s.label(),
+        s.detail()
+    );
+}
+
+/// The reproducer of issue #253 as GCC compiles it, at each level: proved, and a build
+/// whose statement loads other registers, or loads them from another place, is not.
+#[test]
+fn a_load_into_a_clobbered_lr_as_gcc_compiles_it() {
+    if !have(GCC) {
+        return;
+    }
+    let src = tmp("ldm_lr.c");
+    std::fs::write(
+        &src,
+        "#if MUTANT == 1\n#define LIST \"{r5, lr}\"\n#else\n#define LIST \"{r4, r5, lr}\"\n#endif\n\
+         #if MUTANT == 2\n#define FROM(p) ((p) + 1)\n#else\n#define FROM(p) (p)\n#endif\n\
+         void load_words(const unsigned *p) {\n\
+         __asm__ volatile(\"ldmia %0, {r4, lr}\" : : \"r\"(p) : \"r4\", \"lr\", \"memory\"); }\n\
+         unsigned second(const unsigned *p) { register unsigned v __asm__(\"r5\");\n\
+         __asm__ volatile(\"ldmia %1, \" LIST : \"=r\"(v) : \"r\"(p) : \"r4\", \"lr\", \"memory\");\n\
+         return v + (unsigned)p; }\n\
+         unsigned first(const unsigned *p) { unsigned v;\n\
+         __asm__ volatile(\"ldmia %1, {%0, lr}\" : \"=r\"(v) : \"r\"(FROM(p)) : \"lr\", \"memory\");\n\
+         return v + (unsigned)p; }\n",
+    )
+    .unwrap();
+    for cpu in ["cortex-m3", "cortex-m4"] {
+        for level in ["-O0", "-Os", "-O2"] {
+            let r = check(&compile(GCC, &src, cpu, level, &[]), &src);
+            assert!(
+                r.funcs.len() == 3 && r.funcs.iter().all(|f| f.status == Status::Proved),
+                "{cpu} {level}\n{}",
+                describe(&r)
+            );
+            for (mutant, changed) in [("-DMUTANT=1", "second"), ("-DMUTANT=2", "first")] {
+                let r = check(&compile(GCC, &src, cpu, level, &[mutant]), &src);
+                for f in &r.funcs {
+                    assert_eq!(
+                        matches!(f.status, Status::Mismatch(_)),
+                        f.name == changed,
+                        "{cpu} {level} {mutant}\n{}",
+                        describe(&r)
+                    );
+                    assert!(
+                        f.name == changed || f.status == Status::Proved,
+                        "{cpu} {level} {mutant}"
+                    );
+                }
+            }
+        }
     }
 }
 

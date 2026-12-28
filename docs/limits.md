@@ -444,7 +444,11 @@ types, calling conventions, overflow assumptions and source constructs.
   static table holds are only checked to be in the code of their function (see
   [output.md](output.md#what-the-output-means)) and are listed as not verified.
 - Inline assembly that cannot be given a meaning (see [assembly.md](assembly.md): sp/lr/pc
-  outside naked functions, symbols, exclusive accesses, `asm goto`). What system
+  outside naked functions, other than a write of LR by a statement that names `lr` among
+  its clobbers; symbols, exclusive accesses, `asm goto`; a statement or a number GNU as
+  does not accept, see [Numbers](assembly.md#numbers) and
+  [Loads and stores of several registers](assembly.md#loads-and-stores-of-several-registers)).
+  What system
   instructions do is not modelled, only that both sides perform the same ones, and
   interrupts are not modelled at all: an interrupt handler is verified as a function of
   its own.

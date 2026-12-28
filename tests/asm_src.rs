@@ -1842,3 +1842,139 @@ fn numbers_of_an_assembly_file_are_read_as_gnu_as_reads_them() {
         );
     }
 }
+
+/// Issue #253, for a function written in assembly: a load or store of several registers is
+/// the instruction GNU as makes of it (of one register, a `ldr` or `str`), with LR or PC in
+/// the list as with any other register; another list, base, direction or a write-back the
+/// source does not have is a difference, and what GNU as has no instruction for is not read.
+#[test]
+fn multi_register_transfers_of_a_naked_function() {
+    let status = |body: &str, code: &[u16]| {
+        let bytes: Vec<u8> = code.iter().flat_map(|h| h.to_le_bytes()).collect();
+        naked_status(body, &bytes, bytes.len(), "cortex-m3")
+    };
+    for (body, code) in [
+        (r"ldmia r0, {r4, lr}\n\tbx lr", &[0xe890, 0x4010, 0x4770][..]),
+        (r"ldmia r0, {r4, pc}", &[0xe890, 0x8010]),
+        (r"ldmfd r0!, {r4, lr}\n\tbx lr", &[0xe8b0, 0x4010, 0x4770]),
+        (r"ldmdb r0, {r4, lr}\n\tbx lr", &[0xe910, 0x4010, 0x4770]),
+        (r"stmia r0, {r4, lr}\n\tbx lr", &[0xe880, 0x4010, 0x4770]),
+        (r"stmea r0, {r4, lr}\n\tbx lr", &[0xe880, 0x4010, 0x4770]),
+        (r"stmdb r0!, {r1, r2}\n\tbx lr", &[0xe920, 0x0006, 0x4770]),
+        (r"ldmia r0!, {r1, r2}\n\tbx lr", &[0xc806, 0x4770]),
+        (r"push {r4, lr}\n\tpop {r4, pc}", &[0xb510, 0xbd10]),
+        (r"stmfd sp!, {r4, lr}\n\tldmia sp!, {r4, pc}", &[0xb510, 0xbd10]),
+        (
+            r"push {r4-r11, lr}\n\tpop {r4-r11, pc}",
+            &[0xe92d, 0x4ff0, 0xe8bd, 0x8ff0],
+        ),
+        // One register: the `ldr` or `str` GNU as makes of it.
+        (r"ldmia r0, {r4}\n\tbx lr", &[0x6804, 0x4770]),
+        (r"ldmia r0, {r8}\n\tbx lr", &[0xf8d0, 0x8000, 0x4770]),
+        (r"ldmia r0, {lr}\n\tbx lr", &[0xf8d0, 0xe000, 0x4770]),
+        (r"ldmia r0!, {r8}\n\tbx lr", &[0xf850, 0x8b04, 0x4770]),
+        (r"ldmdb r0, {r4}\n\tbx lr", &[0xf850, 0x4c04, 0x4770]),
+        (r"ldmia sp, {r4}\n\tbx lr", &[0x9c00, 0x4770]),
+        (r"stmia r0, {r4}\n\tbx lr", &[0x6004, 0x4770]),
+        (r"stmdb r0!, {r8}\n\tbx lr", &[0xf840, 0x8d04, 0x4770]),
+        (
+            r"push {r8}\n\tpop {r8}\n\tbx lr",
+            &[0xf84d, 0x8d04, 0xf85d, 0x8b04, 0x4770],
+        ),
+    ] {
+        assert_eq!(status(body, code), Status::Proved, "{body}");
+    }
+    for (body, code) in [
+        // another list, another base, a write-back, PC for LR, the other direction, a store
+        (r"ldmia r0, {r4, lr}\n\tbx lr", &[0xe890, 0x4020, 0x4770][..]),
+        (r"ldmia r0, {r4, lr}\n\tbx lr", &[0xe890, 0x4030, 0x4770]),
+        (r"ldmia r0, {r4, lr}\n\tbx lr", &[0xe890, 0x0110, 0x4770]),
+        (r"ldmia r0, {r4, lr}\n\tbx lr", &[0xe891, 0x4010, 0x4770]),
+        (r"ldmia r0, {r4, lr}\n\tbx lr", &[0xe8b0, 0x4010, 0x4770]),
+        (r"ldmia r0, {r4, lr}\n\tbx lr", &[0xe890, 0x8010, 0x4770]),
+        (r"ldmia r0, {r4, lr}\n\tbx lr", &[0xe910, 0x4010, 0x4770]),
+        (r"ldmia r0, {r4, lr}\n\tbx lr", &[0xe880, 0x4010, 0x4770]),
+        (r"ldmia r0!, {r1, r2}\n\tbx lr", &[0xc906, 0x4770]),
+        (r"ldmia r0!, {r1, r2}\n\tbx lr", &[0xc80a, 0x4770]),
+        (r"ldmia r0!, {r1, r2}\n\tbx lr", &[0xc006, 0x4770]),
+        // one register: another register, base, offset, size, a write-back
+        (r"ldmia r0, {r4}\n\tbx lr", &[0x6805, 0x4770]),
+        (r"ldmia r0, {r4}\n\tbx lr", &[0x680c, 0x4770]),
+        (r"ldmia r0, {r4}\n\tbx lr", &[0x6844, 0x4770]),
+        (r"ldmia r0, {r4}\n\tbx lr", &[0x7804, 0x4770]),
+        (r"ldmia r0, {r4}\n\tbx lr", &[0xc810, 0x4770]),
+        (r"ldmia r0, {r4}\n\tbx lr", &[0x6004, 0x4770]),
+        (r"ldmia r0!, {r8}\n\tbx lr", &[0xf8d0, 0x8000, 0x4770]),
+        (r"push {r8}\n\tbx lr", &[0xf84d, 0x8c04, 0x4770]),
+        // the 32-bit `ldm` / `stm` of one register, which is UNPREDICTABLE and which no
+        // assembler makes of the statement, nor of the `ldr` that does the same
+        (r"ldmia r0, {r4}\n\tbx lr", &[0xe890, 0x0010, 0x4770]),
+        (r"ldr r4, [r0]\n\tbx lr", &[0xe890, 0x0010, 0x4770]),
+        (r"ldmia r0!, {r8}\n\tbx lr", &[0xe8b0, 0x0100, 0x4770]),
+        (r"push {r8}\n\tbx lr", &[0xe92d, 0x0100, 0x4770]),
+        (r"pop {r8}\n\tbx lr", &[0xe8bd, 0x0100, 0x4770]),
+        // the base loaded and written back
+        (r"ldmia r0!, {r1, r2}\n\tbx lr", &[0xe8b0, 0x0007, 0x4770]),
+    ] {
+        assert!(matches!(status(body, code), Status::Mismatch(_)), "{body}: {code:04x?}");
+    }
+    for body in [
+        r"ldmia r0, {r4, sp}\n\tbx lr",
+        r"ldmia r0, {r4, lr, pc}",
+        r"stmia r0, {r4, pc}\n\tbx lr",
+        r"ldmia r0!, {r0, r1}\n\tbx lr",
+        r"ldmia pc, {r0, r1}\n\tbx lr",
+        r"push {pc}\n\tbx lr",
+        r"pop {r4, lr, pc}",
+        r"ldmia.n r0, {r4, lr}\n\tbx lr",
+        r"ldmib r0, {r4, lr}\n\tbx lr",
+    ] {
+        assert!(
+            matches!(status(body, &[0xe890, 0x4010, 0x4770]), Status::Unsupported(_)),
+            "{body}"
+        );
+    }
+}
+
+/// The same for an assembly file, as GNU as assembles it (the compiled reproducer): every
+/// form of the family in one routine, and builds in which one statement is another.
+#[test]
+fn multi_register_transfers_of_an_assembly_file() {
+    if !have_gcc() {
+        return;
+    }
+    let text = |a: &str, b: &str| {
+        format!(
+            ".syntax unified\n.cpu cortex-m3\n.thumb\n.text\n.global f\n.type f,%function\n.thumb_func\n\
+             f: push {{r4-r8, lr}}\n {a}\n ldmia r0!, {{r1, r2}}\n ldm r0, {{r0, r1}}\n ldmia r1, {{r4}}\n \
+             {b}\n ldmia r1!, {{r8}}\n ldmdb r1, {{r5, r6}}\n ldmea r1!, {{r7}}\n stmia r1, {{r4, r5}}\n \
+             stmia r1!, {{r4, r5}}\n stmia.w r1!, {{r4, r5}}\n stmdb r1!, {{r4, lr}}\n stmfd r1, {{r4}}\n \
+             stmea r1, {{r8}}\n push {{r8}}\n pop {{r8}}\n push {{lr}}\n pop {{lr}}\n it eq\n ldmiaeq r1, {{r4, lr}}\n \
+             pop {{r4-r8, pc}}\n .size f, .-f\n"
+        )
+    };
+    let source = text("ldmia r0, {r4, lr}", "ldmia r1, {r8}");
+    let image = build(&source, "s", &[]);
+    let r = check(&image, &no_c(), &[("f.s", &source)]);
+    assert_eq!(*status(&r, "f"), Status::Proved, "{}", describe(&r));
+    for (a, b) in [
+        ("ldmia r0, {r5, lr}", "ldmia r1, {r8}"),
+        ("ldmia r0, {r4, r12}", "ldmia r1, {r8}"),
+        ("ldmia r1, {r4, lr}", "ldmia r1, {r8}"),
+        ("ldmia r0!, {r4, lr}", "ldmia r1, {r8}"),
+        ("ldmdb r0, {r4, lr}", "ldmia r1, {r8}"),
+        ("stmia r0, {r4, lr}", "ldmia r1, {r8}"),
+        ("ldmia r0, {r4, lr}", "ldmia r1, {r7}"),
+        ("ldmia r0, {r4, lr}", "ldmia r1!, {r8}"),
+        ("ldmia r0, {r4, lr}", "ldmia r2, {r8}"),
+        ("ldmia r0, {r4, lr}", "ldr r8, [r1, #4]"),
+    ] {
+        let image = build(&text(a, b), "s", &[]);
+        let r = check(&image, &no_c(), &[("f.s", &source)]);
+        assert!(
+            matches!(status(&r, "f"), Status::Mismatch(_)),
+            "{a} / {b}\n{}",
+            describe(&r)
+        );
+    }
+}

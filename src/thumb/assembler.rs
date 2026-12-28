@@ -670,19 +670,19 @@ fn parse_shift(s: &str) -> Option<Opnd> {
     (0..=32).contains(&n).then_some(Opnd::Shift(kind, n as u8))
 }
 
+/// The registers between the braces of a list, as GNU as reads them: names and ranges
+/// `ra-rb` with `ra` below `rb`, at least one (an empty list, an empty item or `r1-r1` is an
+/// error there; a register named twice or out of order only a warning).
 fn parse_list(s: &str) -> Result<u16, String> {
     let mut m = 0u16;
     for item in s.split(',') {
         let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
         if let Some((a, b)) = item.split_once('-') {
             let (a, b) = (
                 reg_of(a.trim()).ok_or(format!("bad register `{a}`"))?,
                 reg_of(b.trim()).ok_or(format!("bad register `{b}`"))?,
             );
-            if a > b {
+            if a >= b {
                 return Err(format!("bad register range `{item}`"));
             }
             for r in a..=b {
@@ -1207,6 +1207,10 @@ pub fn encode(
     res: &dyn Fn(&str) -> Option<u32>,
     lit: Option<u32>,
 ) -> Result<Vec<Enc>, String> {
+    if t.syntax == Syntax::Divided && i.wide.is_some() {
+        // (GNU as: "bad instruction", for every mnemonic)
+        return err(i, "a width suffix is of the unified syntax");
+    }
     let i = &divided_fixup(i, t);
     let c = Ctx {
         i,
@@ -1243,14 +1247,8 @@ fn divided_fixup(i: &Insn, t: Target) -> Insn {
             i.ops.push(Opnd::Imm(0));
         }
     }
-    if matches!(i.mnem.as_str(), "ldm" | "stm")
-        && let Some(Opnd::Reg(rn)) = i.ops.first()
-        && let Some(Opnd::List(l)) = i.ops.get(1)
-        && (i.mnem == "stm" || l >> rn & 1 == 0)
-    {
-        // Thumb-1 `ldm`/`stm` write the base back (unless `ldm` loads it).
-        i.ops[0] = Opnd::RegWb(*rn);
-    }
+    // (`ldm` / `stm`, which write the base back in this syntax whatever is written: see
+    // `multi_as`.)
     if i.mnem == "nop" {
         // The pre-UAL `nop` is `mov r8, r8`.
         i.mnem = "mov".into();
@@ -2445,13 +2443,19 @@ fn lit_load(c: &Ctx, rt: u32, tgt: u32, v: &mut Vec<Enc>) -> Result<(), String> 
     Ok(())
 }
 
+/// The instructions that load or store several registers: `ldm` (`ldmia`, `ldmfd`), `ldmdb`
+/// (`ldmea`), `stm` (`stmia`, `stmea`), `stmdb` (`stmfd`), `push` and `pop`.
+///
+/// The first encoding is the one GNU as makes of the statement, and what GNU as refuses is
+/// refused (see [`multi_as`]).  Where the statement names no width, the encodings GNU as
+/// makes of it with `.n` and with `.w` follow: the same operation, in the other width.
 fn encode_multi(c: &Ctx, v: &mut Vec<Enc>) -> Result<(), String> {
     let i = c.i;
     let ops = c.ops();
     let m = i.mnem.as_str();
     let (rn, wback, list) = match m {
-        "push" | "pop" => match ops.first() {
-            Some(Opnd::List(l)) => (13u32, true, *l as u32),
+        "push" | "pop" => match ops {
+            [Opnd::List(l)] => (13u32, true, *l as u32),
             _ => return err(i, "register list expected"),
         },
         _ => {
@@ -2460,62 +2464,176 @@ fn encode_multi(c: &Ctx, v: &mut Vec<Enc>) -> Result<(), String> {
                 Some(Opnd::RegWb(r)) => (*r as u32, true),
                 _ => return err(i, "base register expected"),
             };
-            match ops.get(1) {
-                Some(Opnd::List(l)) => (rn, wb, *l as u32),
+            match ops {
+                [_, Opnd::List(l)] => (rn, wb, *l as u32),
                 _ => return err(i, "register list expected"),
             }
         }
     };
+    v.push(multi_as(m, rn, wback, list, i.wide, c.t).or_else(|why| err(i, why))?);
+    if i.wide.is_none() && c.t.syntax == Syntax::Unified {
+        for wide in [false, true] {
+            if let Ok(e) = multi_as(m, rn, wback, list, Some(wide), c.t)
+                && !v.contains(&e)
+            {
+                v.push(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What GNU as makes of a load or store of the registers `list` at the base `rn`, written
+/// with `!` (`wback`) or without and with the width suffix `wide`: one encoding, or an error
+/// where GNU as has one.  Every case is from GNU as 2.47 (`do_t_ldmstm`, `do_t_push_pop` and
+/// `encode_thumb2_multi` of its `tc-arm.c`) and compared with it in `tests/asm_roundtrip.rs`.
+///
+/// In the unified syntax:
+/// - `push`, `pop`, and `stmdb sp!` / `ldmia sp!`, which are the same: the 16-bit `push` /
+///   `pop` when the list has r0-r7 and LR (`push`) or PC (`pop`) only;
+/// - `ldmia` / `stmia` of one register without `!`: the 16-bit `ldr` / `str rt, [rn]` for low
+///   registers, and `ldr` / `str rt, [sp]`;
+/// - `ldmia` / `stmia` of low registers at a low base: the 16-bit instruction, which for a
+///   store always writes the base back and for a load writes it back when it is not loaded,
+///   so only when the statement says the same;
+/// - anything else is 32 bits wide (ARMv7-M): the list may not have SP, nor the base when
+///   it is written back; a load may have PC or LR but not both, a store no PC; and of one
+///   register it is not `ldm` / `stm`, which need two, but the `ldr` / `str` that does the
+///   same (`ldr rt, [rn], #4` for `ldmia rn!, {rt}`, `str rt, [rn, #-4]!` for `stmdb`).
+///
+/// In the older syntax only the 16-bit `ldmia` / `stmia` / `push` / `pop` exist, and `ldmia`
+/// / `stmia` write the base back as the instruction does, whatever the statement says (GNU
+/// as warns).
+///
+/// Stricter than GNU as in two places, both where the statement has no meaning to compare:
+/// a 16-bit `stmia` whose base is in the list and is not its lowest register stores an
+/// UNKNOWN value (GNU as warns), and `ldmia sp, {rt}` / `stmia sp, {rt}` of a high register
+/// comes out of GNU as 2.47 as another instruction altogether (`stmia sp, {r8}` as `ldr r0,
+/// [sp]`).
+pub(super) fn multi_as(
+    m: &str,
+    rn: u32,
+    wback: bool,
+    list: u32,
+    wide: Option<bool>,
+    t: Target,
+) -> Result<Enc, &'static str> {
     let load = matches!(m, "ldm" | "ldmdb" | "pop");
     let before = matches!(m, "ldmdb" | "stmdb" | "push");
-    if list == 0 {
-        return err(i, "empty register list");
+    let low = list & !0xff == 0;
+    let single = list.count_ones() == 1;
+    let rt = list.trailing_zeros();
+    let in_list = list >> rn & 1 != 0;
+    let h = |x: u32| -> Result<Enc, &'static str> { Ok(vec![x as u16]) };
+    // (a 16-bit `stm` stores the base's old value only when it is the first stored)
+    let unknown = !load && in_list && list & ((1 << rn) - 1) != 0;
+    // The higher register a 16-bit `push` / `pop` can have.
+    let extra: u32 = if load { 1 << 15 } else { 1 << 14 };
+    if list == 0 || list > 0xffff || rn > 15 {
+        return Err("bad register list");
     }
-    let push = m == "push" || (m == "stmdb" && rn == 13 && wback);
-    let pop = m == "pop" || (m == "ldm" && rn == 13 && wback);
-    if list.count_ones() == 1 && rn == 13 && wback && (push || pop) && list & !0xff != 0 && c.t.thumb2 {
-        let rt = list.trailing_zeros();
-        if load {
-            v.push(vec![0xf85d, ((rt << 12) | 0x0b04) as u16]);
-        } else {
-            v.push(vec![0xf84d, ((rt << 12) | 0x0d04) as u16]);
-        }
+    if matches!(m, "ldmdb" | "stmdb") && !t.thumb2 {
+        // (ARMv6-M has `push` for `stmdb sp!`, but not the name)
+        return Err("no encoding for this target");
     }
-    match m {
-        _ if push => {
-            if list & !0x40ff == 0 {
-                v.push(vec![(0xb400 | ((list >> 14 & 1) << 8) | (list & 0xff)) as u16]);
+    if t.syntax == Syntax::Divided {
+        return match m {
+            "push" | "pop" if list & !(0xff | extra) == 0 => {
+                h(if load { 0xbc00 } else { 0xb400 } | ((list & extra != 0) as u32) << 8 | list & 0xff)
             }
+            "push" | "pop" => Err("push and pop take r0-r7 and lr (push) or pc (pop) only here"),
+            "ldm" | "stm" if rn < 8 && low && unknown => Err("the value stored for the base register is unknown"),
+            "ldm" | "stm" if rn < 8 && low => h(if load { 0xc800 } else { 0xc000 } | rn << 8 | list),
+            "ldm" | "stm" => Err("the base and the registers must be r0-r7 here"),
+            _ => Err("not an instruction of the older syntax"),
+        };
+    }
+    if rn == 15 {
+        return Err("pc cannot be the base register");
+    }
+    let narrow = wide != Some(true);
+    if m == "push" || m == "pop" || (rn == 13 && wback && matches!(m, "stmdb" | "ldm")) {
+        if narrow && list & !(0xff | extra) == 0 {
+            return h(if load { 0xbc00 } else { 0xb400 } | ((list & extra != 0) as u32) << 8 | list & 0xff);
         }
-        _ if pop => {
-            if list & !0x80ff == 0 {
-                v.push(vec![(0xbc00 | ((list >> 15 & 1) << 8) | (list & 0xff)) as u16]);
+        return multi_wide(load, !load, 13, true, list, wide, t);
+    }
+    if rn == 13 {
+        if !wback && !before && single {
+            // (GNU as takes this form whatever the width asked for, and shifts any register's
+            // number into the encoding)
+            if rt > 7 {
+                return Err("GNU as assembles this to another instruction: write `ldr` or `str`");
             }
+            if !narrow {
+                return Err("no encoding of the width asked for");
+            }
+            return h(if load { 0x9800 } else { 0x9000 } | rt << 8);
         }
-        "stm" if wback && rn < 8 && list & !0xff == 0 => {
-            v.push(vec![(0xc000 | (rn << 8) | list) as u16]);
+    } else if narrow && !before && rn < 8 && low {
+        if !wback && single {
+            return h(if load { 0x6800 } else { 0x6000 } | rn << 3 | rt);
         }
-        "ldm" if rn < 8 && list & !0xff == 0 && (wback != (list >> rn & 1 != 0)) => {
-            v.push(vec![(0xc800 | (rn << 8) | list) as u16]);
+        // (the 16-bit instruction writes the base back, but for a load of the base)
+        let as_written = if load { wback != in_list } else { wback };
+        if as_written {
+            if unknown {
+                return Err("the value stored for the base register is unknown");
+            }
+            return h(if load { 0xc800 } else { 0xc000 } | rn << 8 | list);
         }
-        _ => {}
     }
-    if list.count_ones() == 1 && rn == 13 && wback && (push || pop) && list & !0xff == 0 {
+    multi_wide(load, before, rn, wback, list, wide, t)
+}
+
+/// The 32-bit encoding of a load or store of several registers (LDM / STM encoding T2, LDMDB
+/// / STMDB encoding T1; of one register LDR / STR encodings T3 and T4), with the conditions
+/// under which the instruction is not UNPREDICTABLE.
+fn multi_wide(
+    load: bool,
+    before: bool,
+    rn: u32,
+    wback: bool,
+    list: u32,
+    wide: Option<bool>,
+    t: Target,
+) -> Result<Enc, &'static str> {
+    if wide == Some(false) {
+        return Err("no encoding of the width asked for");
+    }
+    if !t.thumb2 {
+        return Err("no encoding for this target");
+    }
+    if list & (1 << 13) != 0 {
+        return Err("sp is not allowed in the register list");
+    }
+    if wback && list >> rn & 1 != 0 {
+        return Err("the base register is in the list of a transfer that writes it back");
+    }
+    if load && list >> 14 == 3 {
+        return Err("lr and pc cannot both be in the register list");
+    }
+    if !load && list >> 15 != 0 {
+        return Err("pc is not allowed in the register list");
+    }
+    if list.count_ones() == 1 {
+        // One register: `ldr` / `str rt, [rn]`, `[rn, #-4]`, `[rn], #4` or `[rn, #-4]!`.
+        let (hw1, mode) = match (before, wback) {
+            (false, false) => (0xf8c0, 0x000),
+            (true, false) => (0xf840, 0xc04),
+            (false, true) => (0xf840, 0xb04),
+            (true, true) => (0xf840, 0xd04),
+        };
         let rt = list.trailing_zeros();
-        if load {
-            v.push(vec![0xf85d, ((rt << 12) | 0x0b04) as u16]);
-        } else {
-            v.push(vec![0xf84d, ((rt << 12) | 0x0d04) as u16]);
-        }
+        return Ok(vec![(hw1 | (load as u32) << 4 | rn) as u16, (rt << 12 | mode) as u16]);
     }
-    let base = match (load, before) {
+    let hw1 = match (load, before) {
         (false, false) => 0xe880,
         (true, false) => 0xe890,
         (false, true) => 0xe900,
         (true, true) => 0xe910,
     };
-    v.push(vec![(base | ((wback as u32) << 5) | rn) as u16, list as u16]);
-    Ok(())
+    Ok(vec![(hw1 | (wback as u32) << 5 | rn) as u16, list as u16])
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2538,6 +2656,17 @@ pub struct Assembled {
 /// IT-block state while walking statements: number of instructions left in the block.
 fn it_len(i: &Insn) -> u32 {
     if i.mnem == "it" { i.it.len() as u32 + 1 } else { 0 }
+}
+
+/// An instruction that writes the PC (a branch, `pop {pc}`, `ldmia r0, {r4, pc}`) inside an
+/// IT block must be the block's last, `it_left` being the instructions left in the block with
+/// this one: anywhere else it is UNPREDICTABLE, and GNU as refuses it ("branch must be last
+/// instruction in IT block"; all but the 16-bit `pop`, which it lets through).
+fn last_in_it(i: &Insn, op: Option<&Op>, it_left: u32) -> Result<(), String> {
+    if it_left > 1 && op.and_then(regs_of).is_some_and(|(_, writes)| writes & 0x8000 != 0) {
+        return err(i, "an instruction that writes pc must be the last of its IT block");
+    }
+    Ok(())
 }
 
 /// Assemble `stmts` at `base`.  `sym` resolves names that are not labels of the text.
@@ -2615,8 +2744,10 @@ pub fn assemble(stmts: &[Stmt], base: u32, t: Target, sym: &dyn Fn(&str) -> Opti
                     for h in e {
                         bytes.extend_from_slice(&h.to_le_bytes());
                     }
+                    let op = decode(&enc_bytes(e), pc, in_it).map(|d| d.op);
+                    last_in_it(i, op.as_ref(), it_left)?;
                     let uses_pool = matches!(
-                        decode(&enc_bytes(e), pc, in_it).map(|d| d.op),
+                        op,
                         Some(Op::Load {
                             addr: super::decode::Addr::Lit(_),
                             ..
@@ -2796,6 +2927,7 @@ pub fn match_identity(
                 let in_it = it_left > 0;
                 let b = read(pc, 4).or_else(|| read(pc, 2)).ok_or("text runs past the image")?;
                 let insn = decode(&b, pc, in_it).ok_or("truncated instruction")?;
+                last_in_it(i, Some(&insn.op), it_left)?;
                 let bin = &b[..insn.len as usize];
                 // The target the binary's instruction designates (for labels and symbols).
                 let tgt = match insn.op {
@@ -3290,6 +3422,203 @@ mod tests {
             .iter()
             .map(|e| e.iter().map(|h| format!("{h:04x}")).collect::<Vec<_>>().join(" "))
             .collect())
+    }
+
+    const DIVIDED: Target = Target::V6M.with_syntax(Syntax::Divided);
+
+    /// The loads and stores of several registers: each statement with the bytes GNU as 2.47
+    /// makes of it (the first encoding) and those it makes with `.n` and `.w` (the others).
+    #[test]
+    fn multi_register_transfers_are_encoded_as_gnu_as_encodes_them() {
+        for (text, t, want) in [
+            // The registers of the issue: LR and PC are in the list of a 32-bit load.
+            ("ldmia r0, {r4, lr}", Target::V7M, &["e890 4010"][..]),
+            ("ldmia.w r0, {r4, lr}", Target::V7M, &["e890 4010"]),
+            ("ldm r0, {r4, lr}", Target::V7M, &["e890 4010"]),
+            ("ldmfd r0, {r4, lr}", Target::V7M, &["e890 4010"]),
+            ("ldmia r0, {r4, pc}", Target::V7M, &["e890 8010"]),
+            ("ldmia r0, {r4, r8}", Target::V7M, &["e890 0110"]),
+            ("ldmia r0!, {r4, lr}", Target::V7M, &["e8b0 4010"]),
+            ("ldmia r0, {lr}", Target::V7M, &["f8d0 e000"]),
+            ("ldmia r0, {pc}", Target::V7M, &["f8d0 f000"]),
+            ("ldmia r12, {r0-r3}", Target::V7M, &["e89c 000f"]),
+            ("ldmia sp, {r1, r2}", Target::V7M, &["e89d 0006"]),
+            ("ldmdb r0, {r4, lr}", Target::V7M, &["e910 4010"]),
+            ("ldmea r0!, {r1, r2}", Target::V7M, &["e930 0006"]),
+            ("stmia r0, {r4, lr}", Target::V7M, &["e880 4010"]),
+            ("stmea r0, {r4, lr}", Target::V7M, &["e880 4010"]),
+            ("stmia r1, {r0, r1}", Target::V7M, &["e881 0003"]),
+            ("stmdb r0!, {r1, r2}", Target::V7M, &["e920 0006"]),
+            ("stmfd r0, {r4, lr}", Target::V7M, &["e900 4010"]),
+            // The 16-bit instruction where it is the statement, the 32-bit one otherwise.
+            ("ldmia r0!, {r1, r2}", Target::V7M, &["c806", "e8b0 0006"]),
+            ("ldmia.n r0!, {r1, r2}", Target::V7M, &["c806"]),
+            ("ldmia.w r0!, {r1, r2}", Target::V7M, &["e8b0 0006"]),
+            ("ldmia r0, {r0, r1}", Target::V7M, &["c803", "e890 0003"]),
+            ("ldmia r0, {r1, r2}", Target::V7M, &["e890 0006"]),
+            ("stmia r0!, {r1, r2}", Target::V7M, &["c006", "e8a0 0006"]),
+            ("stmia r0!, {r0, r1}", Target::V7M, &["c003"]),
+            ("stmia r0, {r1, r2}", Target::V7M, &["e880 0006"]),
+            // One register: a `ldr` or `str`, never an `ldm` or `stm` of one.
+            ("ldmia r0, {r4}", Target::V7M, &["6804", "f8d0 4000"]),
+            ("ldmia.n r0, {r4}", Target::V7M, &["6804"]),
+            ("ldmia r0, {r8}", Target::V7M, &["f8d0 8000"]),
+            ("ldmia r0!, {r4}", Target::V7M, &["c810", "f850 4b04"]),
+            ("ldmia r0!, {r8}", Target::V7M, &["f850 8b04"]),
+            ("ldmdb r0, {r4}", Target::V7M, &["f850 4c04"]),
+            ("ldmdb sp!, {r1}", Target::V7M, &["f85d 1d04"]),
+            ("ldmia sp, {r4}", Target::V7M, &["9c00"]),
+            ("stmia r0, {r4}", Target::V7M, &["6004", "f8c0 4000"]),
+            ("stmia r0!, {r0}", Target::V7M, &["c001"]),
+            ("stmia sp!, {r1}", Target::V7M, &["f84d 1b04"]),
+            ("stmdb sp, {r1}", Target::V7M, &["f84d 1c04"]),
+            // `push`, `pop` and their other spellings.
+            ("push {r4, lr}", Target::V7M, &["b510", "e92d 4010"]),
+            ("stmdb sp!, {r4, lr}", Target::V7M, &["b510", "e92d 4010"]),
+            ("stmfd sp!, {r4, lr}", Target::V7M, &["b510", "e92d 4010"]),
+            ("push {r4-r12, lr}", Target::V7M, &["e92d 5ff0"]),
+            ("push {r8}", Target::V7M, &["f84d 8d04"]),
+            ("push.w {r4}", Target::V7M, &["f84d 4d04"]),
+            ("push {lr}", Target::V7M, &["b500", "f84d ed04"]),
+            ("pop {r4, pc}", Target::V7M, &["bd10", "e8bd 8010"]),
+            ("ldmia sp!, {r4, pc}", Target::V7M, &["bd10", "e8bd 8010"]),
+            ("pop {r4, lr}", Target::V7M, &["e8bd 4010"]),
+            ("ldmia sp!, {r1, lr}", Target::V7M, &["e8bd 4002"]),
+            ("pop {lr}", Target::V7M, &["f85d eb04"]),
+            ("pop {pc}", Target::V7M, &["bd00", "f85d fb04"]),
+            ("pop.w {pc}", Target::V7M, &["f85d fb04"]),
+            // ARMv6-M has the 16-bit instructions only.
+            ("ldmia r0!, {r1, r2}", Target::V6M, &["c806"]),
+            ("ldmia r0, {r0, r1}", Target::V6M, &["c803"]),
+            ("ldmia r0, {r4}", Target::V6M, &["6804"]),
+            ("stmia r0!, {r1, r2}", Target::V6M, &["c006"]),
+            ("push {r4, lr}", Target::V6M, &["b510"]),
+            ("pop {r4, pc}", Target::V6M, &["bd10"]),
+            // The older syntax: the 16-bit `ldmia` and `stmia`, with `!` or without.
+            ("ldmia r0!, {r1, r2}", DIVIDED, &["c806"]),
+            ("ldmia r0, {r1, r2}", DIVIDED, &["c806"]),
+            ("ldmia r0, {r1}", DIVIDED, &["c802"]),
+            ("ldmfd r0!, {r0, r1}", DIVIDED, &["c803"]),
+            ("stmia r0, {r1, r2}", DIVIDED, &["c006"]),
+            ("stmea r1!, {r1, r2}", DIVIDED, &["c106"]),
+            ("push {r4, lr}", DIVIDED, &["b510"]),
+            ("pop {r4, pc}", DIVIDED, &["bd10"]),
+        ] {
+            let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+            assert_eq!(encodings(text, t), Ok(want), "{text} ({t:?})");
+        }
+    }
+
+    /// What GNU as refuses, and the two forms it accepts that say nothing a binary can be
+    /// compared with.
+    #[test]
+    fn multi_register_transfers_gnu_as_refuses_are_refused() {
+        for (text, t) in [
+            // a load of both LR and PC, a store of PC, SP in a list, PC as the base
+            ("ldmia r0, {r4, lr, pc}", Target::V7M),
+            ("pop {r4, lr, pc}", Target::V7M),
+            ("stmia r0, {r4, pc}", Target::V7M),
+            ("push {pc}", Target::V7M),
+            ("ldmia r0, {r4, sp}", Target::V7M),
+            ("stmia r0, {r4, sp}", Target::V7M),
+            ("push {sp}", Target::V7M),
+            ("pop {sp}", Target::V7M),
+            ("push {r4-lr}", Target::V7M),
+            ("ldmia pc, {r0, r1}", Target::V7M),
+            ("stmdb pc!, {r0, r1}", Target::V7M),
+            // the base written back and in the list
+            ("ldmia r0!, {r0}", Target::V7M),
+            ("ldmia r0!, {r0, r1}", Target::V7M),
+            ("ldmia r0!, {r0, r8}", Target::V7M),
+            ("stmia r0!, {r0, r8}", Target::V7M),
+            ("ldmdb r1!, {r1, r2}", Target::V7M),
+            // no list, no register in it, a range that is none
+            ("ldmia r0, {}", Target::V7M),
+            ("push {}", Target::V7M),
+            ("push {r4,}", Target::V7M),
+            ("push {,r4}", Target::V7M),
+            ("push {r4-r4}", Target::V7M),
+            ("push {r5-r4}", Target::V7M),
+            ("push {r16}", Target::V7M),
+            // a width the statement has no encoding of
+            ("ldmia.n r0, {r1, r2}", Target::V7M),
+            ("ldmia.n r0, {r4, lr}", Target::V7M),
+            ("ldmdb.n r0, {r4}", Target::V7M),
+            ("pop.n {lr}", Target::V7M),
+            ("ldmia.w sp, {r4}", Target::V7M),
+            // GNU as warns: the value stored for the base is UNKNOWN
+            ("stmia r1!, {r0, r1}", Target::V7M),
+            ("stmia r1, {r0, r1}", DIVIDED),
+            // GNU as 2.47 makes `ldr r0, [sp]` of the first and `ldr r6, [sp]` of the second
+            ("stmia sp, {r8}", Target::V7M),
+            ("ldmia sp, {lr}", Target::V7M),
+            // ARMv6-M: what needs 32 bits
+            ("ldmia r0, {r4, lr}", Target::V6M),
+            ("ldmia r0, {r1, r2}", Target::V6M),
+            ("ldmia r0!, {r0, r1}", Target::V6M),
+            ("ldmdb r0!, {r1, r2}", Target::V6M),
+            // (`push` it is, but ARMv6-M does not have the name)
+            ("stmdb sp!, {r4, lr}", Target::V6M),
+            ("stmfd sp!, {r4}", Target::V6M),
+            ("stmia r0, {r1, r2}", Target::V6M),
+            ("push {r8}", Target::V6M),
+            ("pop {r4, lr}", Target::V6M),
+            ("ldmia.w r0!, {r1, r2}", Target::V6M),
+            // the older syntax: low registers, `ldmia` and `stmia` only, no width
+            ("ldmia r0, {r4, lr}", DIVIDED),
+            ("ldmia r8!, {r1, r2}", DIVIDED),
+            ("ldmia sp!, {r1, r2}", DIVIDED),
+            ("ldmdb r0!, {r1, r2}", DIVIDED),
+            ("stmdb sp!, {r4, lr}", DIVIDED),
+            ("push {r8}", DIVIDED),
+            ("pop {r4, lr}", DIVIDED),
+            ("ldmia.n r0!, {r1, r2}", DIVIDED),
+            ("push.n {r4}", DIVIDED),
+            ("nop.n", DIVIDED),
+        ] {
+            let got = parse(text).and_then(|s| match s.as_slice() {
+                [Stmt::Insn(i)] => encode(i, 0x8000, false, t, &|_| None, None),
+                other => Err(format!("{other:?}")),
+            });
+            assert!(got.is_err(), "{text} ({t:?}): {got:04x?}");
+        }
+    }
+
+    /// Inside an IT block a load of PC is a branch, and a branch is the block's last
+    /// instruction or the block is UNPREDICTABLE.
+    #[test]
+    fn a_load_of_pc_ends_its_it_block() {
+        let bytes = |text: &str| {
+            let stmts = parse(text).unwrap();
+            assemble(&stmts, 0x8000, Target::V7M, &|_| None).map(|a| a.bytes)
+        };
+        let words = |w: &[u16]| w.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>();
+        assert_eq!(
+            bytes("it eq\n ldmiaeq r0, {r4, lr}"),
+            Ok(words(&[0xbf08, 0xe890, 0x4010]))
+        );
+        assert_eq!(
+            bytes("it eq\n ldmiaeq r0, {r4, pc}"),
+            Ok(words(&[0xbf08, 0xe890, 0x8010]))
+        );
+        assert_eq!(
+            bytes("itt eq\n ldmiaeq r0, {r4, lr}\n ldmiaeq r1, {r4, pc}"),
+            Ok(words(&[0xbf04, 0xe890, 0x4010, 0xe891, 0x8010]))
+        );
+        assert_eq!(
+            bytes("itt eq\n moveq r0, #1\n popeq {r4, pc}"),
+            Ok(words(&[0xbf04, 0x2001, 0xbd10]))
+        );
+        for text in [
+            "itt eq\n ldmiaeq r0, {r4, pc}\n moveq r0, #1",
+            "itt eq\n ldmiaeq r0, {pc}\n moveq r0, #1",
+            "itt eq\n popeq {r4, pc}\n moveq r0, #1",
+            "itt eq\n popeq.w {pc}\n moveq r0, #1",
+            "itt eq\n bxeq lr\n moveq r0, #1",
+            "ite eq\n moveq pc, lr\n movne r0, #1",
+        ] {
+            assert!(bytes(text).is_err(), "{text}");
+        }
     }
 
     /// `ldr rt, =value`: on Thumb-2 GNU as moves a value a `mov`, a `mvn` or a `movw` holds,
