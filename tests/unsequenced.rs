@@ -14,7 +14,8 @@
 //! of the `int` being stored is arguably not an access to "the same scalar object"): nothing
 //! is assumed of it, the binary must do there what one of the two orders does.  So:
 //!
-//! * the compilers' code, and code that makes the two in either order, are proved;
+//! * the compilers' code, and code that makes the two in either order, are proved (in a
+//!   loop shaped like the issue's function, it is at least no difference);
 //! * code that does neither, on every input or only where `re` points into `prog->bytelen`,
 //!   differs;
 //! * what C sequences stays sequenced: the comma operator, `&&`, `||`, `?:`, the arguments
@@ -254,6 +255,31 @@ fn what_c_sequences_stays_sequenced() {
             };
             all_differ(&check(&image, "seq.c", &[]), SEQUENCED, &|_| true, &what);
         }
+    }
+}
+
+/// The expression in a loop, as the issue has it (`loop.c`): no compiler's code is a
+/// difference (GCC's, which stores first, was; a loop that is not proved is not decided,
+/// never different), and code that emits another byte is one.
+#[test]
+fn the_loop_of_the_issue_is_no_difference() {
+    for cc in [GCC, CLANG] {
+        let Some(image) = build(cc, &["-Os"], "loop.c") else {
+            continue;
+        };
+        let r = check(&image, "loop.c", &[]);
+        assert_eq!(r.funcs.len(), 1, "{}\n{}", cc.0, describe(&r));
+        assert!(!r.has_mismatch(), "{}\n{}", cc.0, describe(&r));
+        let Some(image) = build(cc, &["-Os", "-DWRONG"], "loop.c") else {
+            continue;
+        };
+        let r = check(&image, "loop.c", &[]);
+        assert!(
+            matches!(r.funcs[0].status, Status::Mismatch(_)),
+            "{}, another byte emitted\n{}",
+            cc.0,
+            describe(&r)
+        );
     }
 }
 
