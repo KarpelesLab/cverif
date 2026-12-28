@@ -2,7 +2,7 @@
 //! must stop rule selection: trying a later, more general arm could silently
 //! change the meaning of a valid invocation.
 
-use super::{Result, Token, Tokens, opening};
+use super::{Result, Token, Tokens, extent, opening};
 use crate::rust::lex::{EMPTY_VIS, Fragment, FragmentKind};
 use std::collections::HashMap;
 
@@ -241,7 +241,7 @@ fn matches<'s>(
     Ok(true)
 }
 
-fn tree(input: &mut Tokens<'_, '_>) -> Result<()> {
+pub(super) fn tree(input: &mut Tokens<'_, '_>) -> Result<()> {
     if input.peek() == EMPTY_VIS {
         input.next()?;
     } else if let Some(fragment) = input.t.first().and_then(|t| t.fragment) {
@@ -476,17 +476,12 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
             if !last {
                 return Err("ambiguous Rust macro fragment".into());
             }
-            while !matches!(input.peek(), "," | ";" | "=>" | "") {
-                if input.peek() == "::" && input.t.get(1).is_some_and(|t| t.text == "<") {
-                    turbofish(input)?;
-                    continue;
-                }
-                if matches!(input.peek(), "|" | "||" | "<" | "<<") {
-                    return Err("ambiguous Rust macro fragment boundary".into());
-                }
-                tree(input)?;
-            }
-            if before.len() == input.t.len() {
+            let found = match kind {
+                "ty" => extent::type_fragment(input)?,
+                "path" => extent::path_fragment(input)?,
+                _ => extent::expression(input)?,
+            };
+            if !found {
                 return Ok(None);
             }
         }

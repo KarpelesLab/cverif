@@ -472,10 +472,23 @@ fn a_glob_of_core_is_read_where_no_scope_depends_on_what_it_holds() {
          pub extern \"C\" fn plain(x: u32) -> u32 { _export::_core::assert!(x < 5 || x > 2); x }"
     );
     let program = read(&shadowed).unwrap();
-    let guarded = program.funcs.iter().find(|f| &*f.name == "guarded").unwrap();
-    assert!(guarded.unsupported.is_some());
-    let plain = program.funcs.iter().find(|f| &*f.name == "plain").unwrap();
-    assert!(plain.unsupported.is_none(), "{:?}", plain.unsupported);
+    for name in ["guarded", "plain"] {
+        let function = program.funcs.iter().find(|f| &*f.name == name).unwrap();
+        assert!(function.unsupported.is_none(), "{name}: {:?}", function.unsupported);
+    }
+    // It is the macro of the crate: what that one returns is compared.
+    if target_ready() {
+        let dir = scratch("glob-shadow");
+        let src = dir.join("glob.rs");
+        std::fs::write(&src, &shadowed).unwrap();
+        let image = compile(&src, &dir, "2", &[]);
+        let report = verify(&program, &image, &Default::default());
+        assert_eq!(status(&report, "guarded"), &Status::Proved);
+        let other = read(&shadowed.replace("return 7", "return 8")).unwrap();
+        let report = verify(&other, &image, &Default::default());
+        assert!(matches!(status(&report, "guarded"), Status::Mismatch(_)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]
@@ -907,4 +920,49 @@ fn should_panic_and_ignore_say_nothing_about_the_function() {
     // They are attributes of a function, not of a module or a crate.
     assert!(read("pub mod more { #![should_panic] }").is_err());
     assert!(read("pub mod more { #![ignore] }").is_err());
+}
+
+#[test]
+fn a_fragment_ends_where_rustc_ends_it() {
+    proved_and_each_changed(
+        "boundary",
+        "boundary.rs",
+        &["below", "cast", "summed", "checked", "third", "shifted"],
+        &[
+            ("below", "pick!(x < y, x | y, x << 2)", "pick!(x < y, x | y, x << 3)"),
+            ("below", "pick!(x < y, x | y, x << 2)", "pick!(x <= y, x | y, x << 2)"),
+            ("cast", "x as u16 as u32 | 1 < y", "x as u16 as u32 | 3 < y"),
+            ("cast", "x as u16 as u32 | 1 < y", "x as u8 as u32 | 1 < y"),
+            // The part after the type is the optional one of the matcher.
+            ("summed", "constant!(SUM: u32 = 5, 2);", "constant!(SUM: u32 = 4, 2);"),
+            ("summed", "constant!(SUM: u32 = 5, 2);", "constant!(SUM: u32, 2);"),
+            ("summed", "Option<u32>, 1 << 4", "Option<u32>, 1 << 5"),
+            (
+                "checked",
+                "| u16 | [u8; 4] = x.checked_add(1); 9",
+                "| u16 = x.checked_add(1); 9",
+            ),
+            ("checked", "x.checked_add(1); 9", "x.checked_add(2); 9"),
+            ("third", "[1, x, x | 8, x << 2] } 2", "[1, x, x | 8, x << 2] } 3"),
+            ("shifted", "x << 1 | 1", "x << 1 | 3"),
+        ],
+    );
+    let text = std::fs::read_to_string(corpus("boundary.rs")).unwrap();
+    let read = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        cverif::rust::parse_text("boundary.rs", &text.replace(old, new))
+    };
+    // Where the end of a type is not certain, the item macro stays
+    // unexpanded and the crate unread.
+    for (old, new) in [
+        ("constant!(SUM: u32 = 5, 2);", "constant!(SUM: Send + Sync = 5, 2);"),
+        ("constant!(SUM: u32 = 5, 2);", "constant!(SUM: Vec<u32>= 5, 2);"),
+        ("constant!(SUM: u32 = 5, 2);", "constant!(SUM: Vec<u32 = 5, 2);"),
+    ] {
+        assert!(read(old, new).is_err(), "{new}");
+    }
+    // In an expression the function is left out, alone.
+    let program = read("pick!(x < y, x | y, x << 2)", "pick!(x @ y < y, x | y, x << 2)").unwrap();
+    let function = |name: &str| program.funcs.iter().find(|f| &*f.name == name).unwrap();
+    assert!(function("below").unsupported.is_some() && function("cast").unsupported.is_none());
 }

@@ -1,0 +1,591 @@
+//! Where a type, a path or an expression given to a macro ends. rustc's
+//! parser takes the longest one, and the matcher goes on from the token
+//! after it. A comma inside generic arguments or among the parameters of
+//! a closure does not end the fragment, and a `=` after a type does. Only
+//! the extent is decided here: the tokens are handed on as they are.
+//!
+//! Every function stops with an error where it cannot tell. Nothing is
+//! taken from an input that it does not follow token by token.
+
+use super::rules::tree;
+use super::{Result, Tokens, opening};
+
+const DOUBT: &str = "ambiguous Rust macro fragment boundary";
+
+fn doubt<T>() -> Result<T> {
+    Err(DOUBT.into())
+}
+
+/// Words that no edition takes for a name in a path.
+const RESERVED: [&str; 43] = [
+    "as", "break", "const", "continue", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let",
+    "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "static", "struct", "trait", "true", "type",
+    "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro", "override", "priv",
+    "typeof", "unsized", "virtual", "yield",
+];
+
+/// Words of an expression that an operand follows.
+const BEFORE_OPERAND: [&str; 17] = [
+    "if", "match", "while", "loop", "for", "in", "else", "unsafe", "move", "return", "break", "continue", "let",
+    "static", "const", "mut", "ref",
+];
+
+/// Names in one edition, keywords in another.
+const BY_EDITION: [&str; 5] = ["async", "await", "dyn", "try", "gen"];
+
+fn lifetime(word: &str) -> bool {
+    word.starts_with('\'') && !word[1..].contains('\'')
+}
+
+/// A name, a number or a literal: one operand, or the end of one.
+fn word(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '"' | '\'')) || text.starts_with("@$")
+}
+
+/// A word that can be a segment of a path. `@$` begins the root of
+/// another crate, which only an expansion writes.
+fn segment(text: &str) -> bool {
+    (text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') || text.starts_with("@$"))
+        && text != "_"
+        && !text.contains(['"', '\''])
+        && !RESERVED.contains(&text)
+}
+
+/// From `<` to the `>` that closes it. Between them only the nesting is
+/// followed: in a type nothing but another list of arguments uses these
+/// tokens outside a delimited group. `>>` closes two lists. A `>` joined
+/// with what follows the list, as in `>=`, is left to rustc to split.
+fn angles(input: &mut Tokens<'_, '_>) -> Result<()> {
+    if !matches!(input.peek(), "<" | "<<") {
+        return doubt();
+    }
+    let mut depth = 0usize;
+    loop {
+        match input.peek() {
+            "<" => depth += 1,
+            "<<" => depth += 2,
+            ">" => depth -= 1,
+            ">>" if depth >= 2 => depth -= 2,
+            ">>" | ">=" | ">>=" | "<=" | "<<=" | "<-" | ";" | "=>" | "" => return doubt(),
+            _ => {
+                tree(input)?;
+                continue;
+            }
+        }
+        input.next()?;
+        if depth == 0 {
+            return Ok(());
+        }
+        if depth > 64 {
+            return doubt();
+        }
+    }
+}
+
+/// A type that has to follow `&`, `*const` or `->`. rustc takes no list
+/// of bounds there.
+fn inner(input: &mut Tokens<'_, '_>, depth: usize) -> Result<()> {
+    if !ty(input, depth + 1, false)? {
+        return doubt();
+    }
+    Ok(())
+}
+
+/// One type. False where the first token begins none: nothing is taken.
+/// With `plus`, the bounds after `dyn` and `impl` are a list joined by `+`.
+fn ty(input: &mut Tokens<'_, '_>, depth: usize, plus: bool) -> Result<bool> {
+    if depth > 32 {
+        return doubt();
+    }
+    if input.t.first().is_some_and(|t| t.fragment.is_some()) {
+        // What an outer macro captured is whole. Whether rustc lets a
+        // path among these fragments go on is not followed here.
+        tree(input)?;
+        if matches!(input.peek(), "<" | "<<" | "::" | "(" | "!") {
+            return doubt();
+        }
+        return Ok(true);
+    }
+    let first = input.peek();
+    match first {
+        "(" | "[" => tree(input)?,
+        "!" | "_" => {
+            input.next()?;
+        }
+        "*" => {
+            input.next()?;
+            if !input.eat("const") && !input.eat("mut") {
+                return doubt();
+            }
+            inner(input, depth)?;
+        }
+        "&" | "&&" => {
+            input.next()?;
+            if lifetime(input.peek()) {
+                input.next()?;
+            }
+            input.eat("mut");
+            inner(input, depth)?;
+        }
+        "for" | "unsafe" | "extern" | "fn" => {
+            if input.eat("for") {
+                angles(input)?;
+            }
+            input.eat("unsafe");
+            if input.eat("extern") && input.peek().starts_with('"') {
+                input.next()?;
+            }
+            // `for<'a> Trait` is a list of bounds without `dyn`.
+            if !input.eat("fn") || input.peek() != "(" {
+                return doubt();
+            }
+            tree(input)?;
+            if input.eat("->") {
+                inner(input, depth)?;
+            }
+        }
+        "dyn" | "impl" => {
+            input.next()?;
+            bounds(input, depth, plus)?;
+        }
+        "<" | "<<" | "::" => path(input, depth, true)?,
+        _ if segment(first) => path(input, depth, true)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn bounds(input: &mut Tokens<'_, '_>, depth: usize, plus: bool) -> Result<()> {
+    loop {
+        let first = input.peek();
+        if lifetime(first) {
+            input.next()?;
+        } else if first == "(" {
+            tree(input)?;
+        } else {
+            input.eat("?");
+            if input.eat("for") {
+                angles(input)?;
+            }
+            if input.peek() != "::" && !segment(input.peek()) {
+                return doubt();
+            }
+            path(input, depth, false)?;
+        }
+        if !plus || !input.eat("+") {
+            return Ok(());
+        }
+    }
+}
+
+/// A path as a type has it: generic arguments with or without `::` before
+/// them, and the parenthesized arguments of the `Fn` traits with their
+/// result. Where a type is expected, a path before `!` names a macro.
+fn path(input: &mut Tokens<'_, '_>, depth: usize, macros: bool) -> Result<()> {
+    if matches!(input.peek(), "<" | "<<") {
+        angles(input)?;
+        if input.peek() != "::" {
+            return doubt();
+        }
+    }
+    input.eat("::");
+    loop {
+        if !segment(input.peek()) {
+            return doubt();
+        }
+        input.next()?;
+        if input.peek() == "::" && input.t.get(1).is_some_and(|t| matches!(t.text, "<" | "<<")) {
+            input.next()?;
+        }
+        match input.peek() {
+            "<" | "<<" => angles(input)?,
+            "(" => {
+                tree(input)?;
+                if input.eat("->") {
+                    inner(input, depth)?;
+                }
+                if input.peek() == "::" {
+                    return doubt();
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        if !input.eat("::") {
+            break;
+        }
+    }
+    if macros && input.peek() == "!" && input.t.get(1).is_some_and(|t| opening(t.text)) {
+        input.next()?;
+        tree(input)?;
+    }
+    Ok(())
+}
+
+/// The extent of a `ty` fragment. A `+` after a type that is no `dyn` or
+/// `impl` makes a list of bounds in some editions and an error in others.
+pub(super) fn type_fragment(input: &mut Tokens<'_, '_>) -> Result<bool> {
+    if !ty(input, 0, true)? {
+        return Ok(false);
+    }
+    if input.peek() == "+" {
+        return doubt();
+    }
+    Ok(true)
+}
+
+/// The extent of a `path` fragment.
+pub(super) fn path_fragment(input: &mut Tokens<'_, '_>) -> Result<bool> {
+    let first = input.peek();
+    if !matches!(first, "<" | "<<" | "::") && !segment(first) {
+        return Ok(false);
+    }
+    path(input, 0, false)?;
+    Ok(true)
+}
+
+/// After the parameters of a closure: its result type, which a block follows.
+fn closure_result(input: &mut Tokens<'_, '_>) -> Result<()> {
+    if input.eat("->") {
+        inner(input, 0)?;
+        if input.peek() != "{" {
+            return doubt();
+        }
+    }
+    Ok(())
+}
+
+/// The extent of an expression: up to the first `,`, `;` or `=>` that no
+/// group, no generic argument list and no closure parameter list holds.
+///
+/// `<` and `|` have two readings each. Where an operand is expected, `<`
+/// opens a qualified path and `|` the parameters of a closure, and both
+/// lists can hold a comma. After an operand they are operators, except
+/// that the type after `as` takes a `<` for its arguments. So the scan
+/// follows which of the two places it is at. Once it meets a token it has
+/// no rule for, it no longer knows, and from there on a `<` or a `|` stops
+/// it, as each did before this distinction was made.
+pub(super) fn expression(input: &mut Tokens<'_, '_>) -> Result<bool> {
+    let start = input.t.len();
+    let mut operand = true;
+    let mut sure = true;
+    loop {
+        let text = input.peek();
+        if matches!(text, "," | ";" | "=>" | "") {
+            break;
+        }
+        if input.t[0].fragment.is_some() || opening(text) {
+            tree(input)?;
+            operand = false;
+            continue;
+        }
+        if text == "::" {
+            input.next()?;
+            operand = true;
+            if matches!(input.peek(), "<" | "<<") {
+                angles(input)?;
+                operand = false;
+            }
+            continue;
+        }
+        if !sure {
+            if matches!(text, "<" | "<<" | "|" | "||") {
+                return doubt();
+            }
+            tree(input)?;
+            continue;
+        }
+        match text {
+            "#" if input.t.get(1).is_some_and(|t| t.text == "[") => {
+                input.next()?;
+                tree(input)?;
+            }
+            "<" | "<<" if operand => {
+                angles(input)?;
+                if input.peek() != "::" {
+                    return doubt();
+                }
+            }
+            "|" if operand => {
+                input.next()?;
+                while input.peek() != "|" {
+                    if matches!(input.peek(), "" | "||" | ";" | "=>") {
+                        return doubt();
+                    }
+                    tree(input)?;
+                }
+                input.next()?;
+                closure_result(input)?;
+            }
+            "||" if operand => {
+                input.next()?;
+                closure_result(input)?;
+            }
+            "as" if !operand => {
+                input.next()?;
+                let after = input.t;
+                if !matches!(ty(input, 0, false), Ok(true)) {
+                    input.t = after;
+                    sure = false;
+                }
+            }
+            "." => {
+                // A field, a method or `await`: a name whatever it spells.
+                input.next()?;
+                if word(input.peek()) && !lifetime(input.peek()) {
+                    input.next()?;
+                    operand = false;
+                } else {
+                    sure = false;
+                }
+            }
+            "?" if !operand => {
+                input.next()?;
+            }
+            // The name of a macro before its arguments.
+            "!" if !operand && input.t.get(1).is_some_and(|t| opening(t.text)) => {
+                input.next()?;
+                tree(input)?;
+            }
+            "!" if !operand => {
+                input.next()?;
+                sure = false;
+            }
+            // An operator before its operand, or between two.
+            "!" | "-" | "*" | "&" | "&&" | "+" | "/" | "%" | "^" | "|" | "||" | "<" | "<<" | ">" | ">>" | "=="
+            | "!=" | "<=" | ">=" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "&=" | "|=" | "<<=" | ">>="
+            | ".." | "..=" => {
+                input.next()?;
+                operand = true;
+            }
+            // A label, before a loop or after `break`.
+            _ if lifetime(text) => {
+                input.next()?;
+                input.eat(":");
+                operand = true;
+            }
+            _ if BEFORE_OPERAND.contains(&text) => {
+                input.next()?;
+                operand = true;
+            }
+            _ if BY_EDITION.contains(&text) => {
+                input.next()?;
+                if matches!(input.peek(), "<" | "<<" | "|" | "||") {
+                    return doubt();
+                }
+                operand = true;
+            }
+            _ if word(text) && (matches!(text, "true" | "false") || !RESERVED.contains(&text)) => {
+                input.next()?;
+                operand = false;
+            }
+            _ => {
+                tree(input)?;
+                sure = false;
+            }
+        }
+    }
+    Ok(input.t.len() != start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expression, path_fragment, type_fragment};
+    use crate::rust::{cfg::cursor, lex::lex};
+
+    /// The tokens taken from the input, without spaces, or None for doubt.
+    fn taken(kind: &str, text: &str) -> Option<String> {
+        let tokens = lex(text).unwrap();
+        let mut input = cursor(&tokens);
+        let found = match kind {
+            "ty" => type_fragment(&mut input),
+            "path" => path_fragment(&mut input),
+            _ => expression(&mut input),
+        };
+        let rest = input.t.len();
+        found
+            .ok()
+            .map(|_| tokens[..tokens.len() - rest].iter().map(|t| t.text).collect())
+    }
+
+    /// Each extent is the one rustc 1.101 prints with stringify! for a
+    /// fragment of this kind before the token that follows it here.
+    #[test]
+    fn a_type_ends_where_rustc_ends_it() {
+        for (text, extent) in [
+            ("u8|u16 = 60;", "u8"),
+            ("Amount> for Amount {}", "Amount"),
+            ("Amount { type Output = X; }", "Amount"),
+            ("NumOpResult<Amount>; fn", "NumOpResult<Amount>"),
+            ("Vec<Vec<u8>>, x", "Vec<Vec<u8>>"),
+            ("HashMap<K, V> = x", "HashMap<K,V>"),
+            ("&'a mut [u8; N], y", "&'amut[u8;N]"),
+            ("*const dyn Tr, y", "*constdynTr"),
+            ("fn(u8, u16) -> Option<u8>, z", "fn(u8,u16)->Option<u8>"),
+            (
+                "unsafe extern \"C\" fn(*const u8) -> !, z",
+                "unsafeextern\"C\"fn(*constu8)->!",
+            ),
+            ("for<'a> fn(&'a u8) -> &'a u8, z", "for<'a>fn(&'au8)->&'au8"),
+            ("dyn Fn(u8) -> u8 + Send + 'static, z", "dynFn(u8)->u8+Send+'static"),
+            ("impl Iterator<Item = u8> + Clone, z", "implIterator<Item=u8>+Clone"),
+            ("<T as Trait>::Out<u8>, z", "<TasTrait>::Out<u8>"),
+            ("<<T as A>::B as C>::D, z", "<<TasA>::BasC>::D"),
+            ("::core::option::Option<u8>, z", "::core::option::Option<u8>"),
+            ("Self::Output {}", "Self::Output"),
+            ("(u8, u16), z", "(u8,u16)"),
+            ("[u8], z", "[u8]"),
+            ("!, z", "!"),
+            ("_, z", "_"),
+            ("Box<dyn Fn(A, B) -> C>, z", "Box<dynFn(A,B)->C>"),
+            ("Foo<{ N + 1 }, 3>, z", "Foo<{N+1},3>"),
+            ("m!(a, b), z", "m!(a,b)"),
+            (
+                "core::marker::PhantomData<fn() -> T>, z",
+                "core::marker::PhantomData<fn()->T>",
+            ),
+            ("u32 as u64", "u32"),
+            ("T where T: X", "T"),
+            ("&dyn A, z", "&dynA"),
+            ("Foo::<u8>::Bar, z", "Foo::<u8>::Bar"),
+            ("Fn(u8) -> u8, z", "Fn(u8)->u8"),
+            ("u8 : x", "u8"),
+            ("&&T, z", "&&T"),
+            ("*mut *const T, z", "*mut*constT"),
+            ("[T; { 1 < 2 } as usize], z", "[T;{1<2}asusize]"),
+            ("dyn A, z", "dynA"),
+            ("impl A, z", "implA"),
+            ("Option<&'a str> | u8", "Option<&'astr>"),
+            ("crate::Foo = 1", "crate::Foo"),
+            ("u8 => x", "u8"),
+            ("u8; x", "u8"),
+            ("&'static str, z", "&'staticstr"),
+            ("dyn for<'a> Fn(&'a u8) + 'static, z", "dynfor<'a>Fn(&'au8)+'static"),
+            ("impl ?Sized + A, z", "impl?Sized+A"),
+            ("Foo<'a, T>, z", "Foo<'a,T>"),
+            ("a::b::C<D>::E, z", "a::b::C<D>::E"),
+            ("&mut dyn A, z", "&mutdynA"),
+            ("extern \"C\" fn(), z", "extern\"C\"fn()"),
+            ("fn() -> (), z", "fn()->()"),
+            ("Option<fn(u8) -> u8>, z", "Option<fn(u8)->u8>"),
+            ("u8", "u8"),
+            ("Vec<u8>", "Vec<u8>"),
+            ("A<B<C<D>>>, z", "A<B<C<D>>>"),
+            ("A<B<C<D>>> = 1", "A<B<C<D>>>"),
+        ] {
+            assert_eq!(taken("ty", text).as_deref(), Some(extent), "{text}");
+        }
+        // No type begins with these, and nothing is taken.
+        for text in ["= 5", ", x", "'a, x", "where T: X", "1, x"] {
+            assert_eq!(taken("ty", text).as_deref(), Some(""), "{text}");
+        }
+        // Left to rustc: bounds without `dyn`, a `>` joined with the next
+        // token, a list that is not closed.
+        for text in [
+            "A + B, z",
+            "for<'a> Fn(&'a u8), z",
+            "Vec<u8>= x",
+            "Vec<u8, x",
+            "*u8, z",
+            "dyn A + , z",
+        ] {
+            assert_eq!(taken("ty", text), None, "{text}");
+        }
+        for (text, extent) in [
+            ("a::b::C<D>::E, z", "a::b::C<D>::E"),
+            ("<T as Trait>::f = 1", "<TasTrait>::f"),
+            ("core::ops::Add<Rhs> for X", "core::ops::Add<Rhs>"),
+            ("Fn(u8) -> u8, z", "Fn(u8)->u8"),
+            ("m!(a), z", "m"),
+        ] {
+            assert_eq!(taken("path", text).as_deref(), Some(extent), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_expression_ends_where_rustc_ends_it() {
+        for (text, extent) in [
+            ("a < b, c", "a<b"),
+            ("a << 2, c", "a<<2"),
+            ("a | b, c", "a|b"),
+            ("a || b, c", "a||b"),
+            ("|x, y| x + y, c", "|x,y|x+y"),
+            ("|| a < b, c", "||a<b"),
+            ("move |x: Vec<u8, A>| -> u8 { x[0] }, c", "move|x:Vec<u8,A>|->u8{x[0]}"),
+            ("x as u32 + 1, c", "xasu32+1"),
+            ("x as fn(u8, u8) -> u8, c", "xasfn(u8,u8)->u8"),
+            ("<T as Tr<A, B>>::f(x), c", "<TasTr<A,B>>::f(x)"),
+            ("foo::<A, B>(1), c", "foo::<A,B>(1)"),
+            ("if a < b { 1 } else { 2 }, c", "ifa<b{1}else{2}"),
+            ("x.len() < y.len(), c", "x.len()<y.len()"),
+            (
+                "core::mem::size_of::<usize>() >= 4, c",
+                "core::mem::size_of::<usize>()>=4",
+            ),
+            ("a as usize, c", "aasusize"),
+            ("a as *const Foo<A, B>, c", "aas*constFoo<A,B>"),
+            ("&raw const x, c", "&rawconstx"),
+            ("'a: loop { break 'a 1 }, c", "'a:loop{break'a1}"),
+            ("return x < y, c", "returnx<y"),
+            ("!a | b, c", "!a|b"),
+            ("-x << 1, c", "-x<<1"),
+            ("0..n, c", "0..n"),
+            ("x = |a| a, c", "x=|a|a"),
+            ("a < b && c > d, e", "a<b&&c>d"),
+            ("matches!(x, A | B) | y, c", "matches!(x,A|B)|y"),
+            ("a as u8 as u16, c", "aasu8asu16"),
+            ("x as usize - 1 < n, c", "xasusize-1<n"),
+            ("(a, b) < (c, d), e", "(a,b)<(c,d)"),
+            ("x as T::Out, c", "xasT::Out"),
+            ("|x| -> Vec<u8, A> { x }, c", "|x|->Vec<u8,A>{x}"),
+            ("async move { 1 }, c", "asyncmove{1}"),
+            ("unsafe { f() } < 3, c", "unsafe{f()}<3"),
+            ("x as &dyn Tr, c", "xas&dynTr"),
+            ("1 + 2 => rest", "1+2"),
+            ("a | b; rest", "a|b"),
+            ("x.0 < y.1, c", "x.0<y.1"),
+            ("a < <T>::B, c", "a<<T>::B"),
+            ("f(a < b, c > d), e", "f(a<b,c>d)"),
+            ("x as Foo<A, B>, c", "xasFoo<A,B>"),
+            ("&mut a | b, c", "&muta|b"),
+            ("*p < 3, c", "*p<3"),
+            ("a..=b | c, d", "a..=b|c"),
+            ("x? < y, c", "x?<y"),
+            ("vec![1, 2] < w, c", "vec![1,2]<w"),
+            ("S { a: 1, b: 2 }, c", "S{a:1,b:2}"),
+            ("a as u32 as u64 | b, c", "aasu32asu64|b"),
+            ("|a: u8, b: u8| a | b, c", "|a:u8,b:u8|a|b"),
+            ("move || -> u8 { 1 }, c", "move||->u8{1}"),
+            ("|| -> Foo<A, B> { x }, c", "||->Foo<A,B>{x}"),
+            ("<Foo<A, B>>::new() < y, c", "<Foo<A,B>>::new()<y"),
+            ("a.b::<C, D>() < e, f", "a.b::<C,D>()<e"),
+            (
+                "if let Some(x) | None = y { 1 } else { 2 }, c",
+                "ifletSome(x)|None=y{1}else{2}",
+            ),
+            ("loop { break 1 } | 2, c", "loop{break1}|2"),
+            ("break, c", "break"),
+            ("return, c", "return"),
+            ("a < b", "a<b"),
+            ("a | b", "a|b"),
+        ] {
+            assert_eq!(taken("expr", text).as_deref(), Some(extent), "{text}");
+        }
+        // rustc rejects the first two: the type after `as` takes the `<`.
+        // In the others a token without a rule here comes before `<` or `|`.
+        for text in [
+            "x as i8 < 0, c",
+            "x as usize << 2, c",
+            "x @ y < z, c",
+            "a: T < b, c",
+            "yield x | y, c",
+            "async |x, y| x, c",
+            "< T, U > x, c",
+            "|x, y, c",
+        ] {
+            assert_eq!(taken("expr", text), None, "{text}");
+        }
+        // Without `<` or `|` such a token changes nothing.
+        assert_eq!(taken("expr", "x @ y + z, c").as_deref(), Some("x@y+z"));
+    }
+}

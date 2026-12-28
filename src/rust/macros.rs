@@ -7,6 +7,7 @@
 //! is a crate error, since the item could introduce a shadowing definition.
 
 mod builtin;
+mod extent;
 mod external;
 mod include;
 pub(super) use include::{Included, freeze};

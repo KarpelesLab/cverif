@@ -556,8 +556,26 @@ nested repetitions. A `pat` capture can include alternatives such as
 and a literal `|` in a matcher is edition-dependent and unsupported.
 A forwarded pattern stays opaque to literal matching, even through
 a `tt` capture. A `lifetime` capture keeps its spelling and can name
-a label at the call site. An expression capture can include explicit type
-arguments such as `read::<u32, u8>(x)`. Lint attributes on statements,
+a label at the call site. An `expr`, `ty` or `path` capture ends where
+rustc ends it:
+
+- a type or a path ends after its own generic arguments, as in
+  `Option<Vec<u8>>`, and before a token that is no part of it, such as
+  the `=`, `|`, `>` or `{` a matcher asks for next. A function pointer,
+  a reference, `dyn` and `impl` with their bounds, a qualified path such
+  as `<T as Trait>::Out` and a macro in type position are followed;
+- in an expression, `<`, `<<`, `|` and `||` after an operand are
+  operators, as in `a < b` and `x | 1`. Where an operand is expected, `<`
+  opens a qualified path and `|` the parameters of a closure, and the
+  commas in either do not end the expression. The type after `as` takes
+  its generic arguments, and so does the result type of a closure.
+
+Where cverif cannot tell, the capture fails with "ambiguous Rust macro
+fragment boundary": a type followed by `+` without `dyn` or `impl`, a
+`>` that the source joins with the next token as in `Vec<u8>= x`, and a
+`<` or `|` in an expression after a token it has no rule for. These
+captures are taken only in an arm that no later arm could replace.
+Lint attributes on statements,
 expressions and match arms leave evaluation unchanged. A `meta` capture
 can carry an attribute path, delimited arguments or a literal name-value
 pair. A `vis` capture takes `pub`, a restriction such as `pub(crate)`,

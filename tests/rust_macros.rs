@@ -107,7 +107,12 @@ fn captures_keep_explicit_type_arguments_together() {
     );
     assert_eq!(status(&nested, &[7, 0x20, 0x70, 0x47]), Status::Proved);
     let erased = "macro_rules! discard {($v:expr)=>{3u32}} #[no_mangle] fn f()->u32 {discard!(EXPR)}";
-    for invalid in ["x < y", "foo::<T(x)", "foo::<u32>>x", "a << b"] {
+    // A comparison, a shift and a closure are each one expression.
+    for whole in ["x < y", "a << b", "a | b", "|a, b| a", "x as Wide<A, B>"] {
+        let src = erased.replace("EXPR", whole);
+        assert_eq!(status(&src, &[3, 0x20, 0x70, 0x47]), Status::Proved, "{src}");
+    }
+    for invalid in ["foo::<T(x)", "foo::<u32>>x", "x as u8 < y"] {
         let src = erased.replace("EXPR", invalid);
         assert!(matches!(status(&src, code), Status::Unsupported(_)), "{src}");
     }
