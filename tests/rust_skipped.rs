@@ -871,3 +871,29 @@ fn local_inner_macros_of_a_dependency_names_that_dependency() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn diagnostic_attributes_leave_the_item_as_written() {
+    proved_and_changed(
+        "diagnostic",
+        "diagnostic.rs",
+        "stepped",
+        "x.wrapping_add(7)",
+        "x.wrapping_add(8)",
+    );
+    let text = std::fs::read_to_string(corpus("diagnostic.rs")).unwrap();
+    let read = |extra: &str| cverif::rust::parse_text("diagnostic.rs", &format!("{text}\n{extra}"));
+    assert!(read("").is_ok());
+    for extra in [
+        // The name of the tool has to be the tool: a module, a crate or an
+        // import of that name comes first, and its attributes are macros.
+        "mod diagnostic {}",
+        "mod tools { pub mod inner {} } use tools::inner as diagnostic;",
+        "extern crate core as diagnostic;",
+        // Other tools and a plain attribute of that name are not known.
+        "#[clippy::cognitive_complexity = \"5\"] pub fn more() {}",
+        "#[diagnostic] pub fn more() {}",
+    ] {
+        assert!(read(extra).is_err(), "{extra}");
+    }
+}

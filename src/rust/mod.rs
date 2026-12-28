@@ -836,6 +836,13 @@ impl<'a> Export<'a> {
             attr.expect("skip")?;
             return attr.done();
         }
+        // The attributes of this tool namespace are hints for the messages
+        // of the compiler, whatever their name and arguments: one it does
+        // not know is ignored. That the name is the tool's is checked once
+        // the crate is read.
+        if key == "diagnostic" && attr.eat("::") {
+            return Ok(());
+        }
         if attr.peek() == "::" {
             return Err(format!("unsupported attribute path '{key}::...'"));
         }
@@ -1646,7 +1653,7 @@ pub(crate) fn parse_unit(
     macro_calls.validate(&krate.names)?;
     // A module, a crate or an import with the name of a tool comes before
     // the tool: an attribute under it would be a macro of the crate.
-    for tool in ["rustfmt"] {
+    for tool in ["rustfmt", "diagnostic"] {
         let heads = |file: &Vec<Token>| {
             file.windows(3)
                 .filter(|w| w[0].text == "[" && w[1].text == tool && w[2].text == "::")

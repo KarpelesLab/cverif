@@ -234,12 +234,15 @@ paths stay unsupported.
 
 ## Attributes for tools
 
-`#[rustfmt::skip]` informs a formatter. The item or the macro definition
-under it is read as it is written. A module, a crate or an import named
-`rustfmt` comes before the tool, and an attribute under it would be a
-macro: a crate that uses the attribute and names `rustfmt` anywhere else
-is not read. Attributes of other tools, such as `clippy::`, still prevent
-reading the crate.
+`#[rustfmt::skip]` informs a formatter, and the attributes of the
+`diagnostic` namespace, such as `#[diagnostic::on_unimplemented(...)]`
+and `#[diagnostic::do_not_recommend]`, only shape the messages of the
+compiler. The item or the macro definition under one of them is read as
+it is written. A module, a crate or an import named `rustfmt` or
+`diagnostic` comes before the tool, and an attribute under it would be a
+macro: a crate that uses one of these attributes and names its tool
+anywhere else is not read. Attributes of other tools, such as `clippy::`,
+still prevent reading the crate.
 
 ## Conditional compilation
 
