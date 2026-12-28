@@ -1569,3 +1569,40 @@ fn a_call_passes_a_file_scope_register_on() {
         }
     }
 }
+
+/// The verdict on the one function of `source`, against the Thumb-2 code `code` at 0x8000.
+fn status_of(source: &str, code: &[u16]) -> Status {
+    let bytes: Vec<_> = code.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let mut image = Image::from_raw(&bytes, 0x8000, "00008000 T f\n").unwrap();
+    image.profile = image.profile.declared(Some("cortex-m3"), None).unwrap();
+    let p = cverif::c::parse_text("f.c", source, &cverif::c::Options::for_image(&image)).unwrap();
+    let mut r = verify(&p, &image, &Options::default());
+    assert_eq!(r.funcs.len(), 1, "{source}\n{}", describe(&r));
+    r.funcs.remove(0).status
+}
+
+/// A literal load of a naked function compared by identity: of a value of 16 bits that no
+/// `mov` or `mvn` holds, GNU as makes a `movw`, and the binary's `movw` of that value into
+/// that register is the statement; one of another value, and a `movt`, are not.
+#[test]
+fn a_literal_load_is_the_movw_gnu_as_makes_of_it() {
+    let source = r#"__attribute__((naked)) unsigned f(void) {
+        __asm__ volatile("ldr r0, =0x1ff\n bx lr" : : : "r0"); }"#;
+    // movw r0, #511; bx lr
+    assert_eq!(status_of(source, &[0xf240, 0x10ff, 0x4770]), Status::Proved);
+    // ldr r0, [pc, #0]; bx lr; .word 0x1ff (what an assembler without the move makes)
+    assert_eq!(status_of(source, &[0x4800, 0x4770, 0x01ff, 0x0000]), Status::Proved);
+    for (what, code) in [
+        ("another value", [0xf240, 0x10fe, 0x4770]),
+        ("another register", [0xf240, 0x11ff, 0x4770]),
+        ("the upper half", [0xf2c0, 0x10ff, 0x4770]),
+    ] {
+        let s = status_of(source, &code);
+        assert!(
+            matches!(s, Status::Mismatch(_)),
+            "{what}: {}: {}",
+            s.label(),
+            s.detail()
+        );
+    }
+}

@@ -2239,13 +2239,20 @@ fn encode_ldst(c: &Ctx, v: &mut Vec<Enc>) -> Result<(), String> {
     let (n16, scale, r16, w12, w8, size) = ldst_codes(m);
     match ops.get(1) {
         Some(Opnd::Lit(val)) if m == "ldr" => {
-            // Prefer a move when the value fits one (as GNU as does on Thumb-2).
+            // Prefer a move when the value fits one (as GNU as does on Thumb-2: `mov`,
+            // `mvn`, or `movw` of 16 bits).
             if val.sym.is_none() && c.t.thumb2 {
                 let k = val.add as u32;
                 if let Some(f) = modimm(k) {
                     v.push(dp_imm(2, false, 15, rt, f));
                 } else if let Some(f) = modimm(!k) {
                     v.push(dp_imm(3, false, 15, rt, f));
+                } else if k <= 0xffff && rt != 13 && rt != 15 {
+                    // (not into SP or PC, which GNU as loads from the pool whatever the value)
+                    v.push(vec![
+                        (0xf240 | (((k >> 11) & 1) << 10) | (k >> 12)) as u16,
+                        ((((k >> 8) & 7) << 12) | (rt << 8) | (k & 0xff)) as u16,
+                    ]);
                 }
             }
             let Some(tgt) = c.lit else {
@@ -2984,4 +2991,42 @@ pub fn regs_of(op: &Op) -> Option<(u16, u16)> {
         Op::Sat { rd, rn, .. } => (b(rn), b(rd)),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ldr rt, =value`: on Thumb-2 GNU as moves a value a `mov`, a `mvn` or a `movw` holds,
+    /// and loads the others, and every value into SP or PC, from the pool.
+    #[test]
+    fn a_literal_load_is_the_move_gnu_as_makes_of_it() {
+        let first = |text: &str, t: Target| -> String {
+            let stmts = parse(text).unwrap();
+            let [Stmt::Insn(i)] = stmts.as_slice() else {
+                panic!("{text}")
+            };
+            let e = encode(i, 0, false, t, &|_| None, Some(4)).unwrap();
+            e[0].iter().map(|h| format!("{h:04x}")).collect::<Vec<_>>().join(" ")
+        };
+        for (text, want) in [
+            ("ldr r0, =5", "f04f 0005"),
+            ("ldr r0, =0x100", "f44f 7080"),
+            ("ldr r0, =0xffffff00", "f06f 00ff"),
+            ("ldr r0, =0x1ff", "f240 10ff"),
+            ("ldr r0, =0xffff", "f64f 70ff"),
+            ("ldr r0, =0xf7ff", "f24f 70ff"),
+            ("ldr r8, =0x1ff", "f240 18ff"),
+            ("ldr lr, =0x1ff", "f240 1eff"),
+            ("ldr r0, =0x12345", "4800"),
+            ("ldr r0, =0xfffffe00", "4800"),
+            ("ldr sp, =0x1ff", "f8df d000"),
+            ("ldr pc, =0x1ff", "f8df f000"),
+        ] {
+            assert_eq!(first(text, Target::V7M), want, "{text}");
+        }
+        // ARMv6-M has none of the moves.
+        assert_eq!(first("ldr r0, =0x1ff", Target::V6M), "4800");
+        assert_eq!(first("ldr r0, =5", Target::V6M), "4800");
+    }
 }
