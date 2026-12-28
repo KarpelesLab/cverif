@@ -2315,9 +2315,11 @@ fn encode_ldst(c: &Ctx, v: &mut Vec<Enc>) -> Result<(), String> {
             // `mvn`, or `movw` of 16 bits).
             if val.sym.is_none() && c.t.thumb2 {
                 let k = val.add as u32;
-                if let Some(f) = modimm(k) {
+                // (No move into PC: `mov` / `mvn` of an immediate to PC is UNPREDICTABLE,
+                // and GNU as loads PC from the pool whatever the value.)
+                if let Some(f) = modimm(k).filter(|_| rt != 15) {
                     v.push(dp_imm(2, false, 15, rt, f));
-                } else if let Some(f) = modimm(!k) {
+                } else if let Some(f) = modimm(!k).filter(|_| rt != 15) {
                     v.push(dp_imm(3, false, 15, rt, f));
                 } else if k <= 0xffff && rt != 13 && rt != 15 {
                     // (not into SP or PC, which GNU as loads from the pool whatever the value)
@@ -3646,6 +3648,10 @@ mod tests {
             ("ldr r0, =0xfffffe00", "4800"),
             ("ldr sp, =0x1ff", "f8df d000"),
             ("ldr pc, =0x1ff", "f8df f000"),
+            // (no `mov` to PC, which is UNPREDICTABLE: PC is loaded from the pool)
+            ("ldr pc, =0x100", "f8df f000"),
+            ("ldr pc, =0xffffff00", "f8df f000"),
+            ("ldr sp, =0x100", "f44f 7d80"),
         ] {
             assert_eq!(first(text, Target::V7M), want, "{text}");
         }

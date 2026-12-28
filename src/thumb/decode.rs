@@ -1433,6 +1433,12 @@ fn decode32_multi(hw1: u32, hw2: u32) -> Option<Op> {
     if regs == 0 || regs & 0x2000 != 0 || (!load && regs & 0x8000 != 0) {
         return None;
     }
+    // UNPREDICTABLE, and so with no meaning to give the binary: a list of one register
+    // (the 32-bit `ldm` / `stm` need two; an assembler makes `ldr` / `str` of one), a load
+    // of both LR and PC, and the base written back when it is in the list.
+    if regs.count_ones() < 2 || (load && regs >> 14 == 3) || (wback && regs >> rn & 1 != 0) {
+        return None;
+    }
     if load {
         Some(Op::LoadMulti {
             rn,
@@ -2609,6 +2615,59 @@ mod tests {
         assert_eq!(text(&[0xc80e], 0), "ldmia r0!, {r1, r2, r3}");
         // ldmia r0, {r0, r1}: no writeback when rn is in the list
         assert_eq!(text(&[0xc803], 0), "ldmia r0, {r0, r1}");
+    }
+
+    /// The 32-bit loads and stores of several registers: those the architecture defines are
+    /// read, and an UNPREDICTABLE one is no instruction (the binary has no meaning there).
+    #[test]
+    fn wide_multiple_register_transfers() {
+        let op = |hw1: u16, hw2: u16| d(&[hw1, hw2], 0, false).op;
+        assert_eq!(
+            op(0xe890, 0x4010),
+            Op::LoadMulti {
+                rn: 0,
+                regs: 0x4010,
+                wback: false,
+                before: false
+            }
+        );
+        assert_eq!(
+            op(0xe8bd, 0x8010),
+            Op::LoadMulti {
+                rn: 13,
+                regs: 0x8010,
+                wback: true,
+                before: false
+            }
+        );
+        assert_eq!(
+            op(0xe92d, 0x4010),
+            Op::StoreMulti {
+                rn: 13,
+                regs: 0x4010,
+                wback: true,
+                before: true
+            }
+        );
+        // (the base loaded without being written back is defined)
+        assert!(matches!(op(0xe890, 0x0011), Op::LoadMulti { .. }));
+        for (hw1, hw2, what) in [
+            (0xe890, 0x0010, "ldmia.w r0, {r4}"),
+            (0xe880, 0x0010, "stmia.w r0, {r4}"),
+            (0xe910, 0x0010, "ldmdb r0, {r4}"),
+            (0xe92d, 0x0010, "stmdb sp!, {r4}"),
+            (0xe8bd, 0x0010, "ldmia.w sp!, {r4}"),
+            (0xe890, 0xc010, "ldmia.w r0, {r4, lr, pc}"),
+            (0xe8bd, 0xc000, "ldmia.w sp!, {lr, pc}"),
+            (0xe8b0, 0x0011, "ldmia.w r0!, {r0, r4}"),
+            (0xe8a0, 0x0011, "stmia.w r0!, {r0, r4}"),
+            (0xe890, 0x2010, "ldmia.w r0, {r4, sp}"),
+            (0xe880, 0x8010, "stmia.w r0, {r4, pc}"),
+            (0xe89f, 0x0030, "ldmia.w pc, {r4, r5}"),
+        ] {
+            let word = u32::from(hw1) << 16 | u32::from(hw2);
+            assert_eq!(op(hw1, hw2), Op::Unsupported(word), "{what}");
+        }
     }
 
     #[test]

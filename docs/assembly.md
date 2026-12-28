@@ -179,7 +179,10 @@ write-back and list):
   does the same, never an `ldm` or `stm` of one register (which is
   UNPREDICTABLE in 32 bits): `ldmia r0, {r4}` is `ldr r4, [r0]`, `push {r8}`
   is `str r8, [sp, #-4]!`. A binary that has the UNPREDICTABLE instruction
-  there is a difference.
+  there is a difference. In compiled code, whose instructions are executed
+  and not compared one by one, an UNPREDICTABLE transfer of several
+  registers (one register, LR with PC, the base written back while it is in
+  the list) is not an instruction either: the function is `UNSUPPORTED`.
 - The 16-bit `ldmia` / `stmia` are chosen as GNU as chooses them: a store
   with `!`, a load with `!` exactly when the base is not loaded. In the
   older syntax they are the only ones, and write the base back whatever the

@@ -2408,3 +2408,4 @@ lib	thumb::assembler::tests::local_label_references	0.0
 lib	thumb::assembler::tests::multi_register_transfers_are_encoded_as_gnu_as_encodes_them	0.0
 lib	thumb::assembler::tests::multi_register_transfers_gnu_as_refuses_are_refused	0.0
 lib	thumb::assembler::tests::operands_in_capitals	0.0
+lib	thumb::decode::tests::wide_multiple_register_transfers	0.0
