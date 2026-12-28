@@ -843,7 +843,10 @@ the rest, with or without `--timeout`, and neither changes a result:
   makes the check itself, as it always did; what was made ahead and is not
   asked for is stopped. So what a round waits for is what its results really
   depend on, and the checks of functions that do not call the slow one go on
-  beside it.
+  beside it. A check made ahead that its time limit cut short is the check of
+  its round, cut as the round's own would be, where it had no less time than
+  the round gives it: the round takes it as that, once, and does not spend the
+  limit a second time to be cut again.
 
 The checks of a round go first: one that finds every thread busy has the place
 of a check made ahead. Nothing is made ahead with `-j 1`, while the run is short

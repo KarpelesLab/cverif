@@ -25,7 +25,10 @@
 //! were given before), or one made ahead.  It takes a result only if the check ended by
 //! itself: one that the clock cut, or that was given up for memory, says what the run was
 //! like when it was made, and is made by the round as before (`Answer::whole`, the rule of
-//! `ct_hooks::Made`).
+//! `ct_hooks::Made`).  But for one case: a check made ahead for this very round that its
+//! time limit cut, with no less time than the round gives it, is this round's check cut by
+//! its time limit, and is taken as that, once (`State::take`).  Made again by the round it
+//! would take that time a second time, to be cut again.
 //!
 //! Checks are made ahead by threads that the round in progress leaves idle.  While a round
 //! waits for its slow checks, the rounds are foreseen on a thread of their own: the same
@@ -191,11 +194,14 @@ struct Task {
     adopted: bool,
 }
 
-/// The result of a check that got to its end, with what the check was given and what it
-/// read of it.
+/// The result of a check, with what the check was given and what it read of it: of one that
+/// got to its end, or of one made ahead that the clock cut short.
 struct Kept {
     /// The check made ahead that gave it (0: a check of a round).
     id: u64,
+    /// The clock cut it short, and this was its time limit (see [`State::take`]); None: it
+    /// got to its end.
+    cut: Option<Duration>,
     spec: Arc<Spec>,
     reads: Arc<Reads>,
     out: FuncOutcome,
@@ -235,6 +241,10 @@ struct State {
     over: bool,
     threads: usize,
     ids: u64,
+    /// The checks that are not made ahead any more in this pass: one was given up for
+    /// memory, was not started, or failed.  Made ahead again, it would go the same way
+    /// again; its round makes it.
+    not_ahead: HashSet<Job>,
     /// For tests (`CVERIF_CT_HOLD`): checks that wait for all that can be made ahead of
     /// them, and whether that is made.
     held: usize,
@@ -250,19 +260,77 @@ impl State {
     }
 
     /// The result kept for `job` of a check that was given what `cur` gives it (of the
-    /// check made ahead `id`, if one is named).
-    fn kept_for(&self, job: Job, cur: &Spec, id: Option<u64>) -> Option<FuncOutcome> {
-        (self.kept.get(&job)?.iter().rev())
-            .find(|k| id.is_none_or(|id| k.id == id) && k.spec.agrees(cur, &k.reads))
-            .map(|k| k.out.copy())
+    /// check made ahead `id`, if one is named): of one that got to its end, if there is
+    /// one, before one that the clock cut.
+    fn kept_for(&self, job: Job, cur: &Spec, id: Option<u64>) -> Option<&Kept> {
+        let all = self.kept.get(&job)?;
+        let fits = |k: &&Kept| id.is_none_or(|id| k.id == id) && k.spec.agrees(cur, &k.reads);
+        let whole = all.iter().rev().filter(|k| k.cut.is_none()).find(fits);
+        whole.or_else(|| all.iter().rev().filter(|k| k.cut.is_some()).find(fits))
     }
 
+    /// (The latest `KEPT`; one that the clock cut goes before one that got to its end.)
     fn keep(&mut self, job: Job, kept: Kept) {
         let all = self.kept.entry(job).or_default();
         if all.len() == KEPT {
-            all.remove(0);
+            all.remove(all.iter().position(|k| k.cut.is_some()).unwrap_or(0));
         }
         all.push(kept);
+    }
+
+    /// The result kept for the check `job` under `cur` (of the check made ahead `id`, if
+    /// one is named), as the answer of that check made now with the time limit `limit`.
+    ///
+    /// A check that got to its end gives what it gives whenever it is made.  One that the
+    /// clock cut short stands for the check of the round only if it was made ahead with no
+    /// less time than the round gives it: it is then that check, started earlier, and the
+    /// round takes what it found as it takes what its own check finds when the clock cuts
+    /// it (the check is slow, and no later round is given its result: it is taken once).
+    fn take(&mut self, job: Job, cur: &Spec, id: Option<u64>, limit: Duration) -> Option<Answer> {
+        let kept = self.kept_for(job, cur, id)?;
+        let (made, cut) = (kept.id, kept.cut);
+        if cut.is_some_and(|had| had < limit) {
+            return None;
+        }
+        let out = kept.out.copy();
+        if cut.is_some() {
+            (self.kept.get_mut(&job).expect("found there")).retain(|k| k.id != made);
+        }
+        Some(Answer {
+            out,
+            clock: cut.is_some(),
+            given_up: false,
+        })
+    }
+
+    /// The check made ahead `id` (`order`, which read `reads` of its obligations) ended:
+    /// with `answer`, or it failed.  `stopped`: it was asked for no longer.
+    fn made_ahead(&mut self, id: u64, order: &Order, reads: Arc<Reads>, stopped: bool, answer: Option<Answer>) {
+        self.tasks.retain(|t| t.id != id);
+        self.news += 1;
+        // (Stopped: what it had found is the result of no check.)
+        if stopped {
+            return;
+        }
+        let Some(answer) = answer else {
+            self.not_ahead.insert(order.job);
+            return;
+        };
+        let detail = answer.out.report.status.detail();
+        let memory = answer.given_up || detail.contains(crate::mem::STOPPED);
+        if memory || answer.out.report.not_started() {
+            self.not_ahead.insert(order.job);
+            return;
+        }
+        self.last.insert(order.job, reads.clone());
+        let kept = Kept {
+            id,
+            cut: (!answer.whole()).then_some(order.limit),
+            spec: order.spec.clone(),
+            reads,
+            out: answer.out,
+        };
+        self.keep(order.job, kept);
     }
 
     /// The check made ahead at `at` is asked for no longer.
@@ -281,6 +349,15 @@ impl State {
             }
         }
     }
+}
+
+/// What a round foreseen gives its checks (see [`Ahead::foresee`]): the obligations of the
+/// round, the time limit of each check, and the result of each that the round finds made
+/// in the first part of the run (`ct_hooks::Made`).
+pub(super) struct Given<'g> {
+    pub(super) cur: &'g Arc<Spec>,
+    pub(super) limit: &'g dyn Fn(&Job) -> (Duration, Option<Duration>),
+    pub(super) before: &'g dyn Fn(&Job) -> Option<FuncOutcome>,
 }
 
 /// What one run of the rounds foreseen has seen (see [`Ahead::foresee`]).
@@ -397,26 +474,29 @@ impl<'a> Ahead<'a> {
         names
     }
 
-    /// The result of the check `job` under the obligations `cur` of a round, where that
-    /// check was made already, in an earlier round or ahead of this one, and got to its
-    /// end; where it is being made ahead, once it is made.  None: the round makes it.
+    /// The answer of the check `job` under the obligations `cur` of a round, which gives it
+    /// the time limit `limit`, where that check was made already, in an earlier round or
+    /// ahead of this one; where it is being made ahead, once it is made.  None: the round
+    /// makes it.
     ///
     /// A result is taken only where `cur` gives the check the same in everything the check
     /// that gave it looked at: it is then the result of this check (see the module's
-    /// description).  A check in progress is waited for only where that is expected of it
-    /// (it agrees so far, and `cur` gives the same wherever the last check of the function
-    /// looked, or, for a first check, of the function and those it calls); otherwise it is
-    /// stopped.
-    pub(super) fn find(&self, job: Job, cur: &Spec) -> Option<FuncOutcome> {
+    /// description, and [`State::take`] for which results are taken).  A check in progress
+    /// is waited for only where that is expected of it (it has no less time than the round
+    /// gives, it agrees so far, and `cur` gives the same wherever the last check of the
+    /// function looked, or, for a first check, of the function and those it calls), and
+    /// for as long as it agrees; otherwise it is stopped.
+    pub(super) fn find(&self, job: Job, cur: &Spec, limit: Duration) -> Option<Answer> {
         let mut st = self.lock();
-        if let Some(out) = st.kept_for(job, cur, None) {
+        if let Some(answer) = st.take(job, cur, None, limit) {
             self.found.fetch_add(1, Relaxed);
-            return Some(out);
+            return Some(answer);
         }
         let at = (st.tasks.iter()).position(|t| t.order.job == job && !t.dropped.load(Relaxed))?;
         let task = &st.tasks[at];
         let id = task.id;
         let expected = task.taken
+            && task.order.limit >= limit
             && task.order.spec.agrees(cur, &task.reads)
             && match st.last.get(&job) {
                 Some(reads) => task.order.spec.agrees(cur, reads),
@@ -429,14 +509,21 @@ impl<'a> Ahead<'a> {
             return None;
         }
         st.tasks[at].adopted = true;
-        while st.tasks.iter().any(|t| t.id == id) {
-            st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+        while let Some(at) = st.tasks.iter().position(|t| t.id == id) {
+            // (It has read something that this round gives otherwise: it is not the check
+            // of this round, which waits for it no longer.)
+            if !st.tasks[at].order.spec.agrees(cur, &st.tasks[at].reads) {
+                st.tasks[at].adopted = false;
+                st.drop_task(at);
+                drop(st);
+                self.wake.notify_all();
+                return None;
+            }
+            st = (self.wake.wait_timeout(st, TICK)).unwrap_or_else(|e| e.into_inner()).0;
         }
-        let out = st.kept_for(job, cur, Some(id));
-        if out.is_some() {
-            self.found.fetch_add(1, Relaxed);
-        }
-        out
+        let answer = st.take(job, cur, Some(id), limit)?;
+        self.found.fetch_add(1, Relaxed);
+        Some(answer)
     }
 
     /// A thread of the round makes a check itself, until the value returned is dropped.
@@ -462,6 +549,7 @@ impl<'a> Ahead<'a> {
         if answer.whole() {
             let kept = Kept {
                 id: 0,
+                cut: None,
                 spec: order.spec.clone(),
                 reads,
                 out: answer.out.copy(),
@@ -545,15 +633,14 @@ impl<'a> Ahead<'a> {
     }
 
     /// One round of the rounds foreseen (`ct_pass` making nothing): round `index` of the
-    /// pass, numbered `round` in the log, has the checks `jobs` under the obligations
-    /// `cur`, each with the time limit `limit` gives it.  The result of each check that
-    /// has one, with whether the clock cut it short; None: nothing more is foreseen.
+    /// pass, numbered `round` in the log, has the checks `jobs`, and gives them `given`.
+    /// The result of each check that has one, with whether the clock cut it short; None:
+    /// nothing more is foreseen.
     ///
     /// The rounds that have ended give what they gave; the round in progress what it has
-    /// so far; the rounds after it what was made ahead, and what is not made is started.
-    /// `open` names the functions whose checks are in progress, which the rounds take as
-    /// checked: what they find is not known, and nothing is assumed of it.
-    #[allow(clippy::too_many_arguments)]
+    /// so far; the rounds after it what was made before or ahead, and what is not made is
+    /// started.  `open` names the functions whose checks are in progress, which the rounds
+    /// take as checked: what they find is not known, and nothing is assumed of it.
     pub(super) fn foresee(
         &self,
         look: &mut Look,
@@ -561,9 +648,9 @@ impl<'a> Ahead<'a> {
         index: usize,
         round: usize,
         jobs: &[Job],
-        cur: &Arc<Spec>,
-        limit: &dyn Fn(&Job) -> (Duration, Option<Duration>),
+        given: Given,
     ) -> Option<Vec<(Option<FuncOutcome>, bool)>> {
+        let Given { cur, limit, before } = given;
         let prog = self.run.prog;
         let mut st = self.lock();
         if st.over || st.troubled || st.log.len() != look.ended {
@@ -613,14 +700,26 @@ impl<'a> Ahead<'a> {
                 found.push((None, false));
                 continue;
             }
-            if let Some(out) = st.kept_for(*job, cur, None) {
+            if let Some(out) = before(job) {
+                found.push((Some(out), false));
+                continue;
+            }
+            // (One that the clock cut short is made: its round takes it, or makes its own.
+            // What it found is not what the next rounds go by.)
+            let kept = st.kept_for(*job, cur, None).map(|k| (k.cut.is_none(), k.out.copy()));
+            if let Some((true, out)) = kept {
                 found.push((Some(out), false));
                 continue;
             }
             found.push((None, false));
             waits(look, job);
+            if kept.is_some() || st.not_ahead.contains(job) {
+                continue;
+            }
             let made = (st.tasks.iter()).position(|t| t.order.job == *job && !t.dropped.load(Relaxed));
-            if let Some(at) = made {
+            if let Some(at) = made
+                && st.tasks[at].taken
+            {
                 if st.tasks[at].order.spec.agrees(cur, &st.tasks[at].reads) {
                     look.wanted.insert(st.tasks[at].id);
                     continue;
@@ -632,19 +731,26 @@ impl<'a> Ahead<'a> {
             }
             let (spec, reads) = cur.watched();
             let (limit, share_of) = limit(job);
+            let order = Order {
+                job: *job,
+                spec: Arc::new(spec),
+                limit,
+                share_of,
+                round,
+                ahead: true,
+            };
+            // (One that no thread has started yet is made as the round is foreseen now.)
+            if let Some(task) = made.and_then(|at| st.tasks.get_mut(at)).filter(|t| !t.taken) {
+                (task.order, task.reads) = (order, reads);
+                look.wanted.insert(task.id);
+                continue;
+            }
             st.ids += 1;
             let id = st.ids;
             look.wanted.insert(id);
             st.tasks.push(Task {
                 id,
-                order: Order {
-                    job: *job,
-                    spec: Arc::new(spec),
-                    limit,
-                    share_of,
-                    round,
-                    ahead: true,
-                },
+                order,
                 reads,
                 dropped: Arc::new(AtomicBool::new(false)),
                 taken: false,
@@ -659,7 +765,7 @@ impl<'a> Ahead<'a> {
     /// rounds from the start of the pass, making nothing ([`Ahead::foresee`]), each time
     /// something changed that they go by.  The threads that make the checks ahead are
     /// started in `scope` as there is work for them.
-    pub(super) fn plan<'s>(&'s self, scope: &'s std::thread::Scope<'s, '_>, foresee: impl Fn(&mut Look)) {
+    pub(super) fn plan<'s>(&'s self, scope: &'s std::thread::Scope<'s, '_>, mut foresee: impl FnMut(&mut Look)) {
         let mut seen = 0;
         loop {
             let mut st = self.lock();
@@ -756,22 +862,350 @@ impl<'a> Ahead<'a> {
             }));
             drop(job);
             let mut st = self.lock();
-            st.tasks.retain(|t| t.id != id);
-            if let Ok(answer) = made {
-                st.last.insert(order.job, reads.clone());
-                if !dropped.load(Relaxed) && answer.whole() {
-                    let kept = Kept {
-                        id,
-                        spec: order.spec.clone(),
-                        reads,
-                        out: answer.out,
-                    };
-                    st.keep(order.job, kept);
-                }
-            }
-            st.news += 1;
+            st.made_ahead(id, &order, reads, dropped.load(Relaxed), made.ok());
             drop(st);
             self.wake.notify_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ct::Options as Marks;
+
+    const JOB: Job = (0, None);
+
+    fn image() -> Image {
+        Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n").unwrap()
+    }
+
+    /// The obligations of a round in which the functions `dirty` may leave secrets behind
+    /// their first parameter.
+    fn round(dirty: &[&str]) -> Spec {
+        let prog = crate::c::parse_text("a.c", "void helper(unsigned *p) {}", &Default::default()).unwrap();
+        let mut marks = Marks::default();
+        marks.funcs.push(("helper".into(), vec!["0".into()]));
+        let spec = Spec::new(&prog, &image(), &[], &marks).unwrap();
+        spec.with_dirty_params(&dirty.iter().map(|n| (n.to_string(), [0].into())).collect())
+    }
+
+    /// Whether `spec` says that `name` may (see `round`): what a check asks of its round.
+    fn asks(spec: &Spec, name: &str) -> bool {
+        !spec.dirty_params(name).is_empty()
+    }
+
+    fn answer(status: Status, clock: bool, given_up: bool) -> Answer {
+        Answer {
+            out: assembly_report(&image(), "helper", 0x1000, status, &[]),
+            clock,
+            given_up,
+        }
+    }
+
+    /// A check made ahead under `spec` with a time limit of `secs`, which asked what the
+    /// round gives of `callee`.
+    fn ahead(spec: &Spec, secs: u64) -> (Order, Arc<Reads>) {
+        ahead_of(JOB, spec, secs)
+    }
+
+    fn ahead_of(job: Job, spec: &Spec, secs: u64) -> (Order, Arc<Reads>) {
+        let (spec, reads) = spec.watched();
+        asks(&spec, "callee");
+        let order = Order {
+            job,
+            spec: Arc::new(spec),
+            limit: Duration::from_secs(secs),
+            share_of: None,
+            round: 2,
+            ahead: true,
+        };
+        (order, reads)
+    }
+
+    const CUT: &str = "time limit; 3 paths proved; induction not-attempted: time limit reached first";
+
+    /// A check that got to its end is the same check whenever it is made: its result is
+    /// taken by every round that gives the check the same in what it read, whatever the
+    /// time limit, and by no round that gives it another answer there.
+    #[test]
+    fn a_check_that_got_to_its_end_is_taken_wherever_it_read_the_same() {
+        let mut st = State::default();
+        let (order, reads) = ahead(&round(&[]), 300);
+        st.made_ahead(7, &order, reads, false, Some(answer(Status::Proved, false, false)));
+        assert!(st.not_ahead.is_empty());
+        let secs = Duration::from_secs;
+        for limit in [1, 300, 1800] {
+            // (The round gives something else of `other`: the check did not ask.)
+            let taken = st
+                .take(JOB, &round(&["other"]), None, secs(limit))
+                .expect("the same check");
+            assert!(matches!(taken.out.report.status, Status::Proved));
+            assert!(!taken.clock && !taken.given_up && taken.whole());
+        }
+        assert!(st.take(JOB, &round(&[]), Some(7), secs(300)).is_some());
+        assert!(
+            st.take(JOB, &round(&[]), Some(8), secs(300)).is_none(),
+            "of another check made ahead"
+        );
+        // The round gives the check another answer to what it asked: not this check.
+        assert!(st.take(JOB, &round(&["callee"]), None, secs(300)).is_none());
+        assert!(st.take((1, None), &round(&[]), None, secs(300)).is_none());
+        assert!(st.take((0, Some(0x2000)), &round(&[]), None, secs(300)).is_none());
+    }
+
+    /// What the clock cut of a check made ahead is the check of its round cut by the clock,
+    /// where it had no less time than the round gives: taken as that (the clock struck),
+    /// once.  With less time than the round gives, the round makes its own.  A verdict
+    /// during which the clock struck is no more known to be the check's every time.
+    #[test]
+    fn a_check_made_ahead_that_the_clock_cut_is_taken_once_and_as_cut() {
+        let secs = Duration::from_secs;
+        for (status, clock) in [
+            (Status::Bounded(CUT.into()), true),
+            (Status::Bounded(CUT.into()), false),
+            (Status::Proved, true),
+        ] {
+            let mut st = State::default();
+            let (order, reads) = ahead(&round(&[]), 300);
+            st.made_ahead(7, &order, reads, false, Some(answer(status.clone(), clock, false)));
+            assert!(st.not_ahead.is_empty());
+            // (A round that gives the check more time than it had makes it.)
+            assert!(st.take(JOB, &round(&[]), None, secs(301)).is_none(), "{status:?}");
+            assert!(st.take(JOB, &round(&["callee"]), None, secs(300)).is_none());
+            let taken = st
+                .take(JOB, &round(&[]), None, secs(300))
+                .expect("the check of this round");
+            assert_eq!(taken.out.report.status, status);
+            assert!(taken.clock && !taken.given_up && !taken.whole(), "{status:?}");
+            assert!(
+                st.take(JOB, &round(&[]), None, secs(300)).is_none(),
+                "taken twice: {status:?}"
+            );
+            assert!(st.take(JOB, &round(&[]), None, secs(1)).is_none());
+        }
+        // With more time than the round gives (a share of the time left, which shrinks).
+        let mut st = State::default();
+        let (order, reads) = ahead(&round(&[]), 300);
+        st.made_ahead(
+            7,
+            &order,
+            reads,
+            false,
+            Some(answer(Status::Bounded(CUT.into()), true, false)),
+        );
+        assert!(st.take(JOB, &round(&[]), None, secs(40)).is_some_and(|a| a.clock));
+        // Where the same check got to its end too, that is its result, every time.
+        let cut = || Some(answer(Status::Bounded(CUT.into()), true, false));
+        for whole_first in [true, false] {
+            let mut st = State::default();
+            for whole in [whole_first, !whole_first] {
+                let (order, reads) = ahead(&round(&[]), 300);
+                let made = if whole {
+                    Some(answer(Status::Proved, false, false))
+                } else {
+                    cut()
+                };
+                st.made_ahead(7 + whole as u64, &order, reads, false, made);
+            }
+            for _ in 0..2 {
+                let taken = st.take(JOB, &round(&[]), None, secs(300)).expect("made to its end");
+                assert!(taken.whole() && taken.out.report.status == Status::Proved);
+            }
+            // (Kept beside it, while there is room: results that the clock cut go first.)
+            for id in 20..20 + KEPT as u64 {
+                let (order, reads) = ahead(&round(&["callee"]), 300);
+                st.made_ahead(id, &order, reads, false, cut());
+            }
+            assert_eq!(st.kept[&JOB].len(), KEPT);
+            assert!(st.take(JOB, &round(&[]), None, secs(300)).is_some_and(|a| a.whole()));
+        }
+    }
+
+    /// A check made ahead that was stopped gave the result of no check.  One that memory
+    /// gave up, that was not started, or that failed gave none either, and is not made
+    /// ahead again: its round makes it.
+    #[test]
+    fn a_check_made_ahead_that_did_not_run_its_course_gives_no_result() {
+        let secs = Duration::from_secs;
+        let cut = || Status::Bounded(CUT.into());
+        // Stopped, whatever it says (a check that is stopped sees its deadline reached).
+        for stopped in [answer(cut(), true, false), answer(Status::Proved, false, false)] {
+            let mut st = State::default();
+            let (order, reads) = ahead(&round(&[]), 300);
+            st.made_ahead(7, &order, reads, true, Some(stopped));
+            assert!(st.take(JOB, &round(&[]), None, secs(300)).is_none());
+            assert!(st.not_ahead.is_empty() && st.last.is_empty() && st.news == 1);
+        }
+        let given_up = [
+            Some(answer(cut(), true, true)),
+            Some(answer(Status::Proved, false, true)),
+            Some(answer(Status::Bounded(crate::mem::STOPPED.into()), false, false)),
+            Some(answer(Status::Bounded(NOT_STARTED.into()), true, false)),
+            None,
+        ];
+        for made in given_up {
+            let mut st = State::default();
+            let (order, reads) = ahead(&round(&[]), 300);
+            st.made_ahead(7, &order, reads, false, made);
+            assert!(st.take(JOB, &round(&[]), None, secs(300)).is_none());
+            assert!(st.take(JOB, &round(&[]), Some(7), secs(1)).is_none());
+            assert_eq!(st.not_ahead, [JOB].into());
+            assert!(st.kept.is_empty() && st.news == 1);
+        }
+    }
+
+    /// No more than `KEPT` results are kept for a check, the latest ones.
+    #[test]
+    fn the_latest_results_of_a_check_are_kept() {
+        let secs = Duration::from_secs;
+        let mut st = State::default();
+        let names: Vec<String> = (0..=KEPT).map(|i| format!("f{i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            let (order, reads) = ahead(&round(&[name, "callee"][..1 + i % 2]), 300);
+            asks(&order.spec, name);
+            st.made_ahead(
+                i as u64 + 1,
+                &order,
+                reads,
+                false,
+                Some(answer(Status::Proved, false, false)),
+            );
+        }
+        assert_eq!(st.kept[&JOB].len(), KEPT);
+        assert!(st.take(JOB, &round(&["f0"]), None, secs(300)).is_none(), "the oldest");
+        assert!(st.take(JOB, &round(&["f1", "callee"]), None, secs(300)).is_some());
+        assert!(st.take(JOB, &round(&["f1"]), None, secs(300)).is_none());
+        assert!(st.take(JOB, &round(&[names[KEPT].as_str()]), None, secs(300)).is_some());
+    }
+
+    /// The rounds foreseen: a round after the one in progress takes the results that are
+    /// made (in the first part of the run, in an earlier round, ahead) and has the others
+    /// made ahead, each once, under what the round is foreseen to give it now.  A check
+    /// whose result is not known is in progress for the rounds after its own.
+    #[test]
+    fn the_rounds_foreseen_have_made_ahead_what_is_not_made() {
+        let image = image();
+        let text = "void helper(unsigned *p) {} void b(void) {} void c(void) {} void d(void) {} void e(void) {}";
+        let prog = crate::c::parse_text("a.c", text, &Default::default()).unwrap();
+        let env = CEnv::new(&prog, &image);
+        let opts = Options {
+            jobs: 2,
+            ..Options::default()
+        };
+        let progress = Progress::open(None);
+        let run = Run {
+            prog: &prog,
+            image: &image,
+            env: &env,
+            opts: &opts,
+            progress: &progress,
+        };
+        let ahead = Ahead::new(run).expect("no test hook is set");
+        assert!(ahead.plans());
+        let jobs: Vec<Job> = (0..5).map(|f| (f, None)).collect();
+        let look = || Look {
+            ended: 0,
+            waits: HashSet::new(),
+            wanted: HashSet::new(),
+            stale: false,
+        };
+        let proved = || answer(Status::Proved, false, false);
+        let limit = |job: &Job| (Duration::from_secs(100 + job.0 as u64), None);
+        // Made in the first part of the run: `b`.
+        let before = |job: &Job| (job.0 == 1).then(|| proved().out);
+        let foresee = |look: &mut Look, open: &mut HashSet<String>, index: usize, jobs: &[Job], cur: &Arc<Spec>| {
+            let given = Given {
+                cur,
+                limit: &limit,
+                before: &before,
+            };
+            ahead.foresee(look, open, index, index + 1, jobs, given)
+        };
+        let cur = Arc::new(round(&[]));
+        // (No round has started: nothing is foreseen.)
+        let (mut seen, mut open) = (look(), HashSet::new());
+        assert!(foresee(&mut seen, &mut open, 0, &jobs[..1], &cur).is_none() && seen.stale);
+        // The round in progress checks `helper`, and has no result yet.
+        ahead.round_starts(0, &jobs[..1]);
+        // Made ahead, to its end: `c`.  Cut by the clock: `e`.
+        {
+            let mut st = ahead.lock();
+            let (order, reads) = ahead_of(jobs[2], &cur, 300);
+            st.made_ahead(90, &order, reads, false, Some(proved()));
+            let (order, reads) = ahead_of(jobs[4], &cur, 300);
+            st.made_ahead(
+                91,
+                &order,
+                reads,
+                false,
+                Some(answer(Status::Bounded(CUT.into()), true, false)),
+            );
+        }
+        let (mut seen, mut open) = (look(), HashSet::new());
+        let found = foresee(&mut seen, &mut open, 0, &jobs[..1], &cur).expect("the round in progress");
+        assert!(found.len() == 1 && found[0].0.is_none() && !seen.stale);
+        let found = foresee(&mut seen, &mut open, 1, &jobs, &cur).expect("the next round");
+        let made: Vec<bool> = found.iter().map(|f| f.0.is_some()).collect();
+        // (`helper`: in progress.  `d`: not made.  `e`: its round takes what the clock cut.)
+        assert_eq!(made, [false, true, true, false, false]);
+        assert!(found.iter().all(|f| !f.1));
+        assert_eq!(seen.waits, [jobs[0], jobs[3], jobs[4]].into());
+        assert_eq!(open, ["helper", "d", "e"].map(String::from).into());
+        let (id, first) = {
+            let st = ahead.lock();
+            assert_eq!(st.tasks.len(), 1, "one check to make ahead");
+            let task = &st.tasks[0];
+            assert_eq!(task.order.job, jobs[3]);
+            assert_eq!((task.order.limit, task.order.round), (Duration::from_secs(103), 2));
+            assert!(task.order.ahead && !task.taken && !task.adopted);
+            assert_eq!(seen.wanted, [task.id].into());
+            (task.id, task.order.spec.clone())
+        };
+        // A round after that one does without the checks in progress.
+        let found = foresee(&mut seen, &mut open, 2, &jobs[2..4], &cur).expect("the round after");
+        assert!(found[0].0.is_some() && found[1].0.is_none());
+        assert_eq!(ahead.lock().tasks.len(), 1);
+        // Foreseen again, the round giving its checks something else: the check that no
+        // thread has started is made under that.  Once a thread has it, it is kept while
+        // the round gives it the same in what it read, and made anew otherwise.
+        let other = Arc::new(round(&["callee"]));
+        let (mut seen, mut open) = (look(), HashSet::new());
+        foresee(&mut seen, &mut open, 0, &jobs[..1], &other).expect("the round in progress");
+        let found = foresee(&mut seen, &mut open, 1, &jobs, &other).expect("the next round");
+        // (`c` was made for a round that gives something else of `callee`.)
+        let made: Vec<bool> = found.iter().map(|f| f.0.is_some()).collect();
+        assert_eq!(made, [false, true, false, false, false]);
+        {
+            let mut st = ahead.lock();
+            assert_eq!(st.tasks.len(), 3, "`c`, `d` and `e`, under the obligations of now");
+            let task = (st.tasks.iter_mut()).find(|t| t.id == id).expect("the same check");
+            assert!(!Arc::ptr_eq(&task.order.spec, &first) && asks(&task.order.spec, "callee"));
+            assert!(seen.wanted.contains(&id) && seen.wanted.len() == 3);
+            task.taken = true;
+            // (The thread that makes it has asked what the round gives of `callee`.)
+        }
+        let (mut seen, mut open) = (look(), HashSet::new());
+        foresee(&mut seen, &mut open, 0, &jobs[..1], &other).expect("the round in progress");
+        foresee(&mut seen, &mut open, 1, &jobs, &other).expect("the next round");
+        assert!(seen.wanted.contains(&id) && ahead.lock().tasks.len() == 3);
+        let (mut seen, mut open) = (look(), HashSet::new());
+        foresee(&mut seen, &mut open, 0, &jobs[..1], &cur).expect("the round in progress");
+        foresee(&mut seen, &mut open, 1, &jobs, &cur).expect("the next round");
+        {
+            let st = ahead.lock();
+            let old = st.tasks.iter().find(|t| t.id == id).expect("until its thread ends it");
+            assert!(old.dropped.load(Relaxed) && !seen.wanted.contains(&id));
+            let new = (st.tasks.iter()).find(|t| t.order.job == jobs[3] && t.id != id);
+            assert!(new.is_some_and(|t| !t.taken && seen.wanted.contains(&t.id)));
+        }
+        // A check that was given up for memory is not made ahead again.
+        ahead.lock().not_ahead.insert(jobs[3]);
+        let (mut seen, mut open) = (look(), HashSet::new());
+        foresee(&mut seen, &mut open, 0, &jobs[..1], &other).expect("the round in progress");
+        foresee(&mut seen, &mut open, 1, &jobs, &other).expect("the next round");
+        assert!(seen.waits.contains(&jobs[3]));
+        let st = ahead.lock();
+        assert!(!(st.tasks.iter()).any(|t| t.order.job == jobs[3] && seen.wanted.contains(&t.id)));
     }
 }

@@ -2535,7 +2535,7 @@ fn facts_apply(prog: &Program, env: &CEnv, spec: &crate::ct::Spec, n: &str) -> b
 /// their obligations (`spec`) add to the marks of the program.  A check is one function
 /// verified under those obligations, so the same function with the same `Inputs` is the
 /// same check (see `Made`).
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct Inputs {
     /// What each function given secrets is checked for, with the facts it is checked assuming.
     callees: HashMap<String, crate::ct::Need>,
@@ -2610,6 +2610,18 @@ fn earlier_stands(old: &FuncReport, new: &FuncReport) -> bool {
 }
 
 impl Made {
+    /// A copy of what is kept now: for the rounds foreseen (`ct_ahead`), which find in it
+    /// what the rounds of the run find, and so do not have it made ahead.
+    fn copy(&self) -> Made {
+        let copy = |ended: &Ended| (ended.iter().map(|(job, (o, whole))| (*job, (o.copy(), *whole)))).collect();
+        Made {
+            rounds: (self.rounds.iter())
+                .map(|(inputs, ended)| (inputs.clone(), copy(ended)))
+                .collect(),
+            again: self.again,
+        }
+    }
+
     fn of(&self, inputs: &Inputs) -> Option<&Ended> {
         self.rounds.iter().find(|r| r.0 == *inputs).map(|r| &r.1)
     }
@@ -2901,6 +2913,10 @@ fn ct_pass(
     }
     let first: Vec<FuncOutcome> = outs.iter().map(FuncOutcome::copy).collect();
     let (first_fids, first_ats) = (fids.clone(), ats.clone());
+    // (What the first part of a run under a deadline made, as it is when the pass starts:
+    // what the rounds find there, the rounds foreseen find too.  What the pass adds to it,
+    // it made itself: that is in what `ahead` keeps.)
+    let mut before = kept.as_deref().map(Made::copy);
     let ahead = &ahead;
     std::thread::scope(|s| {
         // (The threads started here end with the pass, on whatever way out.)
@@ -2909,7 +2925,7 @@ fn ct_pass(
             let mut outs: Vec<FuncOutcome> = first.iter().map(FuncOutcome::copy).collect();
             let (mut fids, mut ats) = (first_fids.clone(), first_ats.clone());
             let rounds = Rounds::Foreseen(ahead, look);
-            ct_rounds(&run, &mut outs, &mut fids, &mut ats, late, None, rounds);
+            ct_rounds(&run, &mut outs, &mut fids, &mut ats, late, before.as_mut(), rounds);
         };
         // (Without the thread nothing is made ahead: the rounds are as they were.)
         let planner = std::thread::Builder::new()
@@ -3516,12 +3532,8 @@ fn ct_rounds(
             let falling = falls.map(|on| crate::timing::fall_after_paths(on.1));
             // The same check made already, in an earlier round or ahead of this one, is
             // not made again: its result is the one this check gives (see `ct_ahead`).
-            let answer = match ahead.and_then(|ahead| ahead.find(job, &cur)) {
-                Some(out) => ct_ahead::Answer {
-                    out,
-                    clock: false,
-                    given_up: false,
-                },
+            let answer = match ahead.and_then(|ahead| ahead.find(job, &cur, limit)) {
+                Some(answer) => answer,
                 None => {
                     let _inline = ahead.map(|ahead| ahead.inline());
                     // (What the check reads of the obligations of the round is recorded
@@ -3581,7 +3593,17 @@ fn ct_rounds(
         let mut foreseen_slow = Vec::new();
         let results: Vec<Option<FuncOutcome>> = match &mut mode {
             Rounds::Foreseen(ahead, look) => {
-                let found = ahead.foresee(look, &mut in_progress, made, rounds, &jobs, &cur, &limit_of);
+                // (Made in the first part of the run, to its end: found by the round.)
+                let before = |job: &(u32, Option<u32>)| {
+                    let made = known.and_then(|k| k.get(job)).filter(|c| c.1);
+                    made.map(|c| c.0.copy())
+                };
+                let given = ct_ahead::Given {
+                    cur: &cur,
+                    limit: &limit_of,
+                    before: &before,
+                };
+                let found = ahead.foresee(look, &mut in_progress, made, rounds, &jobs, given);
                 let Some(found) = found else { return false };
                 (jobs.iter().zip(found))
                     .map(|(job, (o, slow))| {

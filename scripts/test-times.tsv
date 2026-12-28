@@ -2501,3 +2501,17 @@ alloc_align	an_unknown_build_names_both_readings	0.0
 alloc_align	more_than_the_promise_is_a_difference	0.0
 alloc_align	not_where_the_functions_are_not_built_ins	0.0
 alloc_align	the_reported_function_is_open_on_the_promise	0.1
+ct_rounds	a_check_made_ahead_for_fewer_secrets_than_its_round_gives_it_is_not_taken	0.1
+ct_rounds	checks_are_made_while_a_slow_check_of_an_earlier_round_is_in_progress	0.1
+ct_rounds	every_check_has_its_two_lines	0.1
+ct_rounds	the_report_does_not_depend_on_the_threads_or_on_what_is_made_ahead	0.7
+ct_rounds	what_was_made_ahead_is_not_taken_past_the_end_of_the_time	0.3
+lib	ct::given::tests::a_spec_built_on_a_watched_one_has_read_what_it_was_built_from	0.0
+lib	ct::given::tests::what_a_check_reads_is_recorded_and_decides_whether_two_rounds_agree	0.0
+lib	timing::tests::work_that_is_dropped_sees_its_deadlines_reached	0.0
+lib	verify::ct_ahead::tests::a_check_made_ahead_that_did_not_run_its_course_gives_no_result	0.0
+lib	verify::ct_ahead::tests::a_check_made_ahead_that_the_clock_cut_is_taken_once_and_as_cut	0.0
+lib	verify::ct_ahead::tests::a_check_that_got_to_its_end_is_taken_wherever_it_read_the_same	0.0
+lib	verify::ct_ahead::tests::the_latest_results_of_a_check_are_kept	0.0
+lib	verify::ct_ahead::tests::the_rounds_foreseen_have_made_ahead_what_is_not_made	0.0
+lib	verify::progress::tests::the_lines_of_a_check_of_constant_time_are_beside_those_of_the_result	0.0
