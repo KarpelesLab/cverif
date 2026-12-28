@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.9](https://github.com/KarpelesLab/cverif/compare/v0.2.8...v0.2.9) - 2026-12-28
+
+### Added
+
+- *(progress)* the log says what each function held, and what holds the memory of a run short of it ([#256](https://github.com/KarpelesLab/cverif/pull/256))
+- *(verify)* a call passes a file-scope register variable on to the function that reads it ([#249](https://github.com/KarpelesLab/cverif/pull/249))
+
+### Fixed
+
+- *(mem)* the watch of a memory limit does not wait for a function that does not answer ([#256](https://github.com/KarpelesLab/cverif/pull/256))
+- *(mem)* a function asked to give its memory up looks in the solver too, not only as it builds a term ([#256](https://github.com/KarpelesLab/cverif/pull/256))
+- *(thumb)* an UNPREDICTABLE transfer of several registers in the binary is no instruction
+- *(asm)* a statement that may fall through or come back is not the end of the path ([#253](https://github.com/KarpelesLab/cverif/pull/253))
+- *(asm)* a statement that clobbers lr may load it, and ldm/stm are what GNU as makes of them ([#253](https://github.com/KarpelesLab/cverif/pull/253))
+- *(asm)* a number is read as GNU as reads it, with its C suffix ([#255](https://github.com/KarpelesLab/cverif/pull/255))
+- *(asm)* a literal load of a 16-bit value is the movw GNU as makes of it
+- *(sat)* watches are checked at every compaction, and a solver that unwound is not used again ([#254](https://github.com/KarpelesLab/cverif/pull/254))
+- *(report)* a function whose verification ends in an internal error or is given up keeps its size ([#254](https://github.com/KarpelesLab/cverif/pull/254))
+- *(verify)* a local is placed from a record a later store may have overwritten ([#257](https://github.com/KarpelesLab/cverif/pull/257))
+- *(c)* a call that passes fewer arguments than the function is defined with is not verified ([#251](https://github.com/KarpelesLab/cverif/pull/251))
+- *(report)* a function nothing reached is listed whatever else has its name ([#252](https://github.com/KarpelesLab/cverif/pull/252))
+- *(report)* the reading of the source names where it is from, not the image's records for every one ([#250](https://github.com/KarpelesLab/cverif/pull/250))
+- *(verify)* a routine of the image is read as the program is, and names no guess of the build ([#248](https://github.com/KarpelesLab/cverif/pull/248))
+- *(verify)* a pointer word whose function is not settled is not credited by the order of the sources ([#247](https://github.com/KarpelesLab/cverif/pull/247))
+- *(asm)* say what an inline instruction does that is not modelled, not that one target lacks its encoding ([#246](https://github.com/KarpelesLab/cverif/pull/246))
+- *(verify)* a wait for another thread's divider proof ends when its time has come, not before
+- *(verify)* read a hosted program's call of its own strcmp or strchr as a call of that function first ([#242](https://github.com/KarpelesLab/cverif/pull/242))
+
 ## [0.2.8](https://github.com/KarpelesLab/cverif/compare/v0.2.7...v0.2.8) - 2026-12-26
 
 ### Documentation
