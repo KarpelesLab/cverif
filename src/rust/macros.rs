@@ -102,7 +102,7 @@ struct Expander<'o, 's> {
     homes: HashMap<u32, &'s str>,
 }
 
-/// Words that no edition takes for a name: `if !(a)` invokes no macro.
+/// Words that no edition takes for the name of a macro.
 const KEYWORDS: [&str; 47] = [
     "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
     "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
@@ -169,7 +169,12 @@ fn invocation(src: &mut Tokens<'_, '_>) -> Option<String> {
     if c.peek() != "!" || !c.t.get(1).is_some_and(|t| opening(t.text)) {
         return None;
     }
-    let path = src.t[..src.t.len() - c.t.len()].iter().map(|t| t.text).collect();
+    let path: String = src.t[..src.t.len() - c.t.len()].iter().map(|t| t.text).collect();
+    // `if !(a)` invokes nothing: the group is read like any other, and a
+    // macro inside it is expanded.
+    if KEYWORDS.contains(&path.as_str()) {
+        return None;
+    }
     *src = c;
     Some(path)
 }
@@ -547,9 +552,9 @@ impl<'s> Expander<'_, 's> {
     }
 
     /// The same for the first token of an invocation. A path is looked up
-    /// as written, and a keyword is no invocation.
+    /// as written.
     fn home_of(&self, first: &Token<'s>, name: &str) -> Option<&'s str> {
-        if name.contains("::") || KEYWORDS.contains(&name) {
+        if name.contains("::") {
             return None;
         }
         self.home(first)

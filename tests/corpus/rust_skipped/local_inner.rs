@@ -32,11 +32,12 @@ macro_rules! halves {
     };
 }
 
-// A keyword before `!` invokes nothing.
+// A keyword before `!` invokes nothing, and a name in the group after
+// it is one the macro wrote like any other.
 #[macro_export(local_inner_macros)]
 macro_rules! unless_zero {
     ($a:expr) => {
-        if !($a == 0) { add_one!($a) } else { 0 }
+        if !(add_one!($a) == 1) { add_one!($a) } else { 0 }
     };
 }
 
