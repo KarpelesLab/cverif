@@ -306,7 +306,9 @@ pub const ORDER_COMPOUND: u8 = 4;
 /// The arguments of a call are evaluated from the last to the first.
 pub const ORDER_ARGS: u8 = 8;
 /// In `a = *p` where finding `a` calls a function, `p` is evaluated before `a` is found and
-/// `*p` is read after it (the default evaluates the two sides one after the other).
+/// `*p` is read after it (the default evaluates the two sides one after the other).  Of a
+/// binary operator with a comma operator in an operand (`x + (a, b)`), what the comma
+/// sequences before the operand's value (`a`) is evaluated before both operands.
 pub const ORDER_SPLIT: u8 = 16;
 
 /// Most order points turned round one by one per function (see `Ctx::flip_order`).

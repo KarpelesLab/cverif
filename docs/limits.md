@@ -494,13 +494,14 @@ types, calling conventions, overflow assumptions and source constructs.
   interface fits) and is a `MISMATCH` in its callers.
 - Of two operands that C does not sequence, the two orders of the whole operands
   are tried (see [how it works](how-it-works.md#orders-of-evaluation-the-language-leaves-open)),
-  not the orders in which their evaluations interleave: a binary that stores
-  the `i` of `a[i++]` after it has read the element, or reads `*q` of
-  `f(n++) + *q` between the store and the call (C allows both; GCC and clang
-  have not been seen to do either), is a `MISMATCH` on the inputs where the
-  read and the store share bytes. The items of an initializer list, and the
-  operands of a compound assignment to a bit-field, are evaluated in one order
-  only.
+  and the order GCC makes of a comma operator in an operand of a binary
+  operator, not the other orders in which their evaluations interleave: a
+  binary that stores the `i` of `a[i++]` after it has read the element, or
+  reads `*q` of `f(n++) + *q` between the store and the call (C allows both;
+  GCC and clang have not been seen to do either), is a `MISMATCH` on the
+  inputs where the read and the store share bytes. The items of an initializer
+  list, and the operands of a compound assignment to a bit-field, are
+  evaluated in one order only.
 - A local object used in its own initializer other than by its address or by
   assignments of each element's own value to that element (`int t[2] = { t[0] =
   f(), t[1] = g() };`) is `UNSUPPORTED`: the items are evaluated in an

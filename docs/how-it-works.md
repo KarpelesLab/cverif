@@ -1670,13 +1670,22 @@ at a known distance from each other (two members of one structure), in two
 different local objects, or one in a local object that no pointer of unknown
 origin can point into.
 
-Only whole operands are ordered. An order in which the evaluations of two
-unsequenced operands interleave is not tried, though C allows it: the store of
-`i++` made after a read in an enclosing expression (`a[i++]` with the element
-read before `i` is stored), or `f(n++) + *q` with `*q` read after `n` is stored
-and before the call. GCC and clang have been seen to store where the increment
-is evaluated, and to make neither. The counterexample of a `MISMATCH` is the one
-of the last order tried.
+Operands are ordered whole, but for what a compiler has been seen to do
+otherwise. With a comma operator in an operand of a binary operator, GCC
+evaluates `x + (a, b)` as `a`, then `x`, then `b` (as if it were `(a, x + b)`,
+at every optimisation level), where clang evaluates one operand after the
+other. The evaluations of two unsequenced operands may interleave as long as
+each keeps its own order, so this is one more order of the source's: what a
+comma operator sequences before the value of an operand is evaluated first,
+then the two operands in either order. The comma's own order is kept: a binary
+that evaluates `b` before `a` is a `MISMATCH`.
+
+No other order in which the evaluations of two operands interleave is tried,
+though C allows them: the store of `i++` made after a read in an enclosing
+expression (`a[i++]` with the element read before `i` is stored), or
+`f(n++) + *q` with `*q` read after `n` is stored and before the call. GCC and
+clang have been seen to store where the increment is evaluated, and to make
+neither. The counterexample of a `MISMATCH` is the one of the last order tried.
 
 ### Loops the compiler makes library calls of
 

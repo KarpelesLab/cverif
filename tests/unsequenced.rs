@@ -20,7 +20,9 @@
 //!   differs;
 //! * what C sequences stays sequenced: the comma operator, `&&`, `||`, `?:`, the arguments
 //!   of a call before the body of the callee, two statements, and a read that the value
-//!   stored is computed from.  Code that makes the two the other way round differs.
+//!   stored is computed from.  Code that makes the two the other way round differs;
+//! * with a comma operator in an operand, the other operand may come between its two parts
+//!   (GCC's order), and the two parts keep their order.
 //!
 //! The tests on the image's bytes run everywhere; those that compile the corpus need the
 //! cross compilers and are skipped without them.  None depends on the order a compiler
@@ -79,9 +81,15 @@ fn build((cc, target): (&str, &[&str]), flags: &[&str], name: &str) -> Option<Im
 
 /// `image` against the corpus file `name` read with the macros `defines`.
 fn check(image: &Image, name: &str, defines: &[&str]) -> Report {
+    let defines: Vec<(&str, &str)> = defines.iter().map(|d| (*d, "1")).collect();
+    check_defined(image, name, &defines)
+}
+
+/// `check` with a value for each macro.
+fn check_defined(image: &Image, name: &str, defines: &[(&str, &str)]) -> Report {
     let mut copts = cverif::c::Options::for_image(image);
-    for d in defines {
-        copts.defines.push(((*d).into(), "1".into()));
+    for (d, v) in defines {
+        copts.defines.push(((*d).into(), (*v).into()));
     }
     let prog = cverif::c::parse_files(&[corpus(name)], &copts).expect("parse C");
     let mut opts = Options::default();
@@ -254,6 +262,55 @@ fn what_c_sequences_stays_sequenced() {
                 continue;
             };
             all_differ(&check(&image, "seq.c", &[]), SEQUENCED, &|_| true, &what);
+        }
+    }
+}
+
+/// A comma operator in an operand of a binary operator (`comma.c`): what comes before the
+/// comma may be evaluated before the other operand and the rest after it, which is what GCC
+/// does, or the two operands one after the other.  The compilers' code and each of the three
+/// orders written out are the source; each written out differs from the two others.  The
+/// order that makes the comma's second store before its first is none of them.
+#[test]
+fn a_comma_in_an_operand_keeps_its_order() {
+    const FUNCS: usize = 4;
+    for cc in [GCC, CLANG] {
+        for level in LEVELS {
+            let Some(image) = build(cc, &[level], "comma.c") else {
+                continue;
+            };
+            all_proved(&check(&image, "comma.c", &[]), FUNCS, &format!("{} {level}", cc.0));
+        }
+        let orders = ["-DORDER=1", "-DORDER=2", "-DORDER=3"];
+        for (i, order) in orders.iter().enumerate() {
+            let what = format!("{} {order}", cc.0);
+            let Some(image) = build(cc, &["-Os", order], "comma.c") else {
+                continue;
+            };
+            all_proved(&check(&image, "comma.c", &[]), FUNCS, &what);
+            for (j, other) in orders.iter().enumerate() {
+                let r = check_defined(&image, "comma.c", &[("ORDER", &(j + 1).to_string())]);
+                let plus = r.funcs.iter().find(|f| f.name == "plus").expect("plus");
+                let what = format!("{what} against the source with {other}\n{}", describe(&r));
+                if i == j {
+                    assert_eq!(plus.status, Status::Proved, "{what}");
+                } else {
+                    assert!(matches!(plus.status, Status::Mismatch(_)), "{what}");
+                }
+            }
+        }
+        let Some(image) = build(cc, &["-Os", "-DORDER=4"], "comma.c") else {
+            continue;
+        };
+        let r = check(&image, "comma.c", &[]);
+        assert_eq!(r.funcs.len(), FUNCS, "{}\n{}", cc.0, describe(&r));
+        for f in &r.funcs {
+            let what = format!("{}, the second store first: {}\n{}", cc.0, f.name, describe(&r));
+            if f.name == "plus" {
+                assert!(matches!(f.status, Status::Mismatch(_)), "{what}");
+            } else {
+                assert_eq!(f.status, Status::Proved, "{what}");
+            }
         }
     }
 }

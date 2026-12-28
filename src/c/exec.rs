@@ -3980,6 +3980,24 @@ fn effectful(p: &Program, e: &Expr) -> bool {
     }
 }
 
+/// What a comma operator sequences before the value of `e` (of `(a, b, c)`: `a, b`; through
+/// conversions, and of a comma operator that the value is in turn), in the order C gives
+/// them, onto `out`.  The first such operator, if there is one.
+fn comma_prefix<'e>(mut e: &'e Expr, out: &mut Vec<&'e Expr>) -> Option<&'e Expr> {
+    let mut first = None;
+    loop {
+        match &e.kind {
+            EK::Cast(x) => e = x,
+            EK::Comma(a, b) => {
+                first = first.or(Some(e));
+                out.push(a);
+                e = b;
+            }
+            _ => return first,
+        }
+    }
+}
+
 fn beside_prev<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
     fn has_prev(e: &Expr) -> bool {
         matches!(e.kind, EK::Prev) || e.children().into_iter().any(has_prev)
@@ -10911,26 +10929,57 @@ impl<'a> CExec<'a> {
             }
             EK::Bin(op, a, b) => {
                 let site = self.contraction(e);
+                // The evaluations of the two operands may interleave, being unsequenced
+                // (C11 6.5p3), as long as each keeps its own order.  GCC makes one such
+                // order, at every level: of `x + (a, b)` it evaluates `a`, then `x`, then
+                // `b` (`(a, x + b)`), where clang evaluates one operand after the other.
+                // So what a comma operator in an operand sequences before the operand's
+                // value is evaluated first, in the order the comma gives it, and then the
+                // operands in either order: one more order of the source's, tried as the
+                // others are.  (Not of a Rust function, whose operands are evaluated from
+                // left to right: `rust::order` builds its expressions for that.)
+                let mut early = Vec::new();
+                let comma = comma_prefix(a, &mut early).or(comma_prefix(b, &mut early));
+                let comma = comma.filter(|_| !(self.frames.last()).is_some_and(|f| p.rust.contains_key(&f.func)));
+                let s0 = self.activity();
+                let early_at = comma.map(|c| ctx.order_point(crate::sym::ORDER_SPLIT, c as *const Expr as usize));
+                if let Some((true, _)) = early_at {
+                    for x in &early {
+                        self.eval_ahead(ctx, x)?;
+                    }
+                }
                 let t0 = self.activity();
                 let kind = crate::sym::ORDER_OPERANDS;
                 let (other, at) = ctx.order_point(kind, e as *const Expr as usize);
                 let first = self.events.len();
                 let split;
+                let mid;
                 let ((va, pa), (vb, pb)) = if other {
                     let vb = self.eval_operand(ctx, b)?;
                     split = self.events.len();
-                    let t1 = self.activity();
+                    mid = self.activity();
                     let va = self.eval_operand(ctx, a)?;
-                    self.note_order(ctx, (kind, at), t0, t1);
+                    self.note_order(ctx, (kind, at), t0, mid);
                     (va, vb)
                 } else {
                     let va = self.eval_operand(ctx, a)?;
                     split = self.events.len();
-                    let t1 = self.activity();
+                    mid = self.activity();
                     let vb = self.eval_operand(ctx, b)?;
-                    self.note_order(ctx, (kind, at), t0, t1);
+                    self.note_order(ctx, (kind, at), t0, mid);
                     (va, vb)
                 };
+                if let Some((ahead, at)) = early_at {
+                    // (What was evaluated first and the rest; or, with nothing evaluated
+                    // first, the two operands, one of which has it.)
+                    let now = self.activity();
+                    let (x, y) = if ahead {
+                        ((s0, t0), (t0, now))
+                    } else {
+                        ((t0, mid), (mid, now))
+                    };
+                    self.note_parts(ctx, (crate::sym::ORDER_SPLIT, at), x, y);
+                }
                 if split == first + 1
                     && self.events.len() == split + 1
                     && let Some(p) = ctx.order_trail.get_mut(at)
