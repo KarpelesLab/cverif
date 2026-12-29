@@ -7088,14 +7088,29 @@ impl<'a> Parser<'a> {
                     }
                     // The value of the first argument; the others are hints (and evaluated
                     // by no compiler when they have no side effects, which hints have not).
+                    // It is converted as an argument of the built-in's prototype is, and has
+                    // its result type: `long __builtin_expect(long, long)` (of an `unsigned`
+                    // it may be negative, and of a `long long` it is the low half), `void
+                    // *__builtin_assume_aligned(const void *, ...)`.
                     "__builtin_expect" | "__builtin_expect_with_probability" | "__builtin_assume_aligned" => {
+                        let ty = if &**name == "__builtin_assume_aligned" {
+                            self.prog.ptr_to(VOID)
+                        } else if self.prog.distinct_long {
+                            LONG
+                        } else {
+                            INT
+                        };
                         self.expect("(")?;
                         let e = self.assign()?;
                         while self.eat(",") {
                             self.assign()?;
                         }
                         self.expect(")")?;
-                        return Ok(self.rval(e));
+                        let e = self.rval(e);
+                        if !self.prog.is_scalar(e.ty) {
+                            return err(loc, "the first argument of this built-in is not a scalar");
+                        }
+                        return Ok(self.conv(e, ty));
                     }
                     "__builtin_prefetch" => {
                         self.expect("(")?;

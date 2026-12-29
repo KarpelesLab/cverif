@@ -358,3 +358,47 @@ fn the_type_of_a_conditional_of_two_pointers_is_not_taken_for_granted() {
         }
     }
 }
+
+/// The built-ins that pass a value on with a hint convert it as their prototype says and
+/// have its result type: `__builtin_expect` is a `long` (of an `unsigned` it may be
+/// negative, of a `long long` it is the low half), `__builtin_assume_aligned` a `void *`.
+/// They had the type of their argument, and the binary of a compiler that had computed so
+/// was proved, with `long` a type of its own and with `long` read as `int` alike.
+#[test]
+fn a_hint_has_the_type_of_its_prototype() {
+    const TYPED: &[&str] = &["negative", "nonzero", "probably", "after", "size"];
+    let keep = ["negative", "nonzero", "probably", "after", "size", "type", "usual"];
+    for wrong in [false, true] {
+        let flags: &[&str] = if wrong { &["-DWRONG"] } else { &[] };
+        // The unit alone: its compiler is identified, and `long` is a type of its own.
+        let mut alone = vec!["-g"];
+        alone.extend(flags);
+        let Some(elf) = build(&[("hint.c", &alone)], &keep) else {
+            return;
+        };
+        let r = check(&elf, &["hint.c"], &[], None);
+        let what = format!("the unit alone, wrong {wrong}");
+        expect_proved(&r, &["type", "usual", "main"], &what);
+        if wrong {
+            expect_mismatch(&r, TYPED, &what);
+        } else {
+            expect_proved(&r, TYPED, &what);
+        }
+        // No compiler identified: `long` is read as `int`, which has the width and the sign
+        // of `long`.
+        let mut bare = vec!["-g0", "-fno-ident"];
+        bare.extend(flags);
+        let Some(elf) = build(&[("hint.c", &bare)], &keep) else {
+            return;
+        };
+        let r = check(&elf, &["hint.c"], &[], None);
+        let what = format!("no compiler identified, wrong {wrong}");
+        expect_proved(&r, &["usual", "main"], &what);
+        expect_refused(&r, &["type"], &["`int` and `long` are read as one type"], &[], &what);
+        if wrong {
+            expect_mismatch(&r, TYPED, &what);
+        } else {
+            expect_proved(&r, TYPED, &what);
+        }
+    }
+}
