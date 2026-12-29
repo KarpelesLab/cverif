@@ -2535,3 +2535,78 @@ fn a_macro_that_stays_may_write_built_in_attributes() {
         );
     }
 }
+
+#[test]
+fn a_destructor_of_a_type_that_is_not_modelled_stops_no_other_function() {
+    let text = text_of(corpus("drop_unmodelled.rs"));
+    let read = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        cverif::rust::parse_text("drop_unmodelled.rs", &text.replace(old, new))
+    };
+    let holders = ["counted", "in_place", "through", "inferred", "discards", "dropped"];
+    // No function that lets a `Counter` go is read: each names the type,
+    // or calls a function that does.
+    let program = read("wrapping_add(7)", "wrapping_add(7)").unwrap();
+    let unsupported = |name: &str| {
+        let function = program.funcs.iter().find(|f| &*f.name == name).unwrap();
+        function.unsupported.is_some()
+    };
+    for name in holders {
+        assert!(unsupported(name), "{name}");
+    }
+    assert!(!unsupported("held") && !unsupported("plain"));
+    // A destructor that could be that of a type which is modelled stops
+    // the crate as before: for an alias, and for a name that a condition
+    // may give to another type.
+    let alias = read(
+        "impl Drop for Counter {",
+        "type Alias = Counter;\nimpl Drop for Alias {",
+    );
+    assert!(alias.err().unwrap().contains("unsupported Rust type 'Alias'"));
+    let either = read(
+        "pub struct Counter {",
+        "pub struct Second(pub *mut u32);\n#[cfg(not(feature = \"cell\"))]\npub type Other = Second;\n\
+         impl Drop for Other { fn drop(&mut self) {} }\n#[cfg(feature = \"cell\")]\npub struct Other(Cell<u32>);\n\
+         pub struct Counter {",
+    );
+    assert!(either.is_err());
+    // An impl under a condition for a type that is modelled is still one
+    // that may or may not hold.
+    let conditional = read(
+        "impl Drop for Guard {",
+        "#[cfg(feature = \"guard\")]\nimpl Drop for Guard {",
+    );
+    assert!(
+        conditional
+            .err()
+            .unwrap()
+            .contains("unsupported Rust Drop implementation")
+    );
+    if !target_ready() {
+        return;
+    }
+    proved_and_each_changed(
+        "drop-unmodelled",
+        "drop_unmodelled.rs",
+        &["held", "plain"],
+        &[
+            ("held", "*self.0 = 5", "*self.0 = 6"),
+            ("plain", "x.wrapping_mul(3)", "x.wrapping_mul(5)"),
+        ],
+    );
+    // The destructor that is not read is in the code of the functions
+    // that are not read. With another one in the source, none of them is
+    // proved against the object of this one.
+    let dir = scratch("drop-unmodelled-holders");
+    let other = read("wrapping_add(7)", "wrapping_add(8)").unwrap();
+    for level in ["2", "s"] {
+        let image = compile(&corpus("drop_unmodelled.rs"), &dir, level, &[]);
+        let report = verify(&other, &image, &Default::default());
+        for name in holders {
+            let proved = (report.funcs.iter()).any(|f| f.name == name && f.status == Status::Proved);
+            assert!(!proved, "{name} at opt-level={level}");
+        }
+        assert_eq!(status(&report, "held"), &Status::Proved, "opt-level={level}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

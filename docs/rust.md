@@ -2494,6 +2494,16 @@ requirements.
   `fn drop`: the name `Drop` among the bounds of another impl, as in
   `impl<T: Drop> Index<usize> for Probe<T>`, changes nothing, and a
   method written `fn r#drop` prevents reading the crate.
+  A `Drop` implementation for a struct or an enum that the front end
+  has no type for (one with a field of a type that is not read, such as
+  a `Cell` or a record of another crate) is passed over, and the rest of
+  the crate is read. Every function that could run that destructor
+  holds, names or receives a value of the type, and is unsupported for
+  it ("unsupported Rust type 'Counter'", "unsupported Rust callee
+  'make'"). The type has to be declared once by the crate itself, under
+  its own name and without parameters: an alias, an import or a name
+  under a condition could stand for a type that is modelled, and the
+  crate is then not read.
 - A whole guard can move to another local binding, including on just
   one branch. A moved guard can be reinitialized. In `g = replacement;`,
   the replacement is evaluated before the old value is dropped. The

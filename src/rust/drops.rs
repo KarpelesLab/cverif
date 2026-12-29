@@ -61,7 +61,11 @@ pub(super) fn owners<'a>(krate: &Crate<'a>, d: &Decl<'a>) -> Result<Vec<(TypeId,
         }
         owners
     } else {
-        let owner = head.scalar_type(names, &d.module)?;
+        let owner = match head.scalar_type(names, &d.module) {
+            Ok(owner) => owner,
+            Err(_) if target.t.is_empty() && unmodelled(krate, &base) => return Ok(vec![]),
+            Err(why) => return Err(why),
+        };
         head.done()?;
         if params.is_some_and(|args| !args.is_empty()) {
             return Err("unexpected parameters on Rust Drop implementation".into());
@@ -79,6 +83,38 @@ pub(super) fn owners<'a>(krate: &Crate<'a>, d: &Decl<'a>) -> Result<Vec<(TypeId,
         }
     }
     Ok(owners)
+}
+
+/// Whether the path is that of a struct, an enum or a union that the crate
+/// declares once, without parameters, and that the front end has no type
+/// for: one of its fields has a type that is not read, for one. Every
+/// expression of a function that is read has a type the front end knows,
+/// and a call of a function whose signature names another is refused. So
+/// no function that is read holds a value of such a type, nor of a type
+/// that contains one, and its destructor runs in none of them. An alias
+/// or an import under the path could be a type that is modelled, and is
+/// no such declaration.
+fn unmodelled(krate: &Crate<'_>, base: &str) -> bool {
+    let names = &krate.names;
+    let declarations = krate.decls.iter().filter(|item| {
+        let mut decl = item.head;
+        (decl.eat("struct") || decl.eat("enum") || decl.eat("union"))
+            && decl
+                .ident()
+                .is_ok_and(|name| modules::join(&item.module, name.strip_prefix("r#").unwrap_or(name)) == base)
+    });
+    let mut declared = declarations.clone();
+    let plain = declared.next().is_some_and(|item| {
+        let mut decl = item.head;
+        decl.next().is_ok() && decl.next().is_ok() && decl.peek() != "<" && item.export.unsupported.is_none()
+    });
+    plain
+        && declared.next().is_none()
+        && !names.is_imported(base)
+        && !names.types.named.contains_key(base)
+        && !names.types.markers.contains_key(base)
+        && !names.types.aliases.contains_key(base)
+        && !names.types.instances.contains_key(base)
 }
 
 /// Arrays and optional guards can first appear in local initializers,
