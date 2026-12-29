@@ -133,31 +133,108 @@ pub(super) struct Globs {
     // anything but a nested module or an import through crate, self or
     // super. A glob of unknown extent could change what such text means.
     pub(super) populated: HashSet<String>,
+    // path -> the narrower visibility and the kinds that have it, where a
+    // name is of two kinds with two visibilities: a function beside a type
+    // or a module, each declared or imported, or a tuple struct with a
+    // field less visible than the struct, whose constructor is visible
+    // where every field is. `members` keeps the wider one.
+    narrow: HashMap<String, (Visibility, u8)>,
+}
+
+/// Where the constructor of a tuple struct is visible beyond the struct
+/// itself: the least visibility among its fields. `None` for a struct
+/// without a field list. A list that is not understood counts as private.
+fn fields_visibility(mut head: Cursor<'_>, module: &str) -> Option<Visibility> {
+    let step = |c: &mut Cursor<'_>| match c.peek() {
+        open @ ("(" | "[" | "{") => c.group(open).is_ok(),
+        _ => c.next().is_ok(),
+    };
+    let angle = |text: &str| match text {
+        "<" => 1,
+        ">" => -1,
+        ">>" => -2,
+        _ => 0,
+    };
+    let private = Visibility::Local(module.into());
+    // The generic parameters come before the fields.
+    let mut depth = 0;
+    while !(head.peek() == "(" && depth <= 0) {
+        if matches!(head.peek(), "" | "where") {
+            return None;
+        }
+        depth += angle(head.peek());
+        if !step(&mut head) {
+            return Some(private);
+        }
+    }
+    let Ok(mut fields) = head.group("(") else {
+        return Some(private);
+    };
+    let mut least = Visibility::Public;
+    while !fields.t.is_empty() {
+        while fields.eat("#") {
+            if fields.group("[").is_err() {
+                return Some(private);
+            }
+        }
+        let Ok(visible) = visibility(&mut fields, module) else {
+            return Some(private);
+        };
+        least = least.max(visible);
+        // The type, to the comma that ends it.
+        let mut depth = 0;
+        while !fields.t.is_empty() && !(fields.peek() == "," && depth <= 0) {
+            depth += angle(fields.peek());
+            if !step(&mut fields) {
+                return Some(private);
+            }
+        }
+        fields.eat(",");
+    }
+    Some(least)
 }
 
 impl Globs {
     pub(super) fn declare(&mut self, module: &str, name: &str, visibility: &Visibility) {
+        self.declare_as(module, name, visibility, TYPE | VALUE);
+    }
+
+    /// Kinds of a name that are visible in `visibility` only, where the
+    /// name has a wider one too.
+    fn narrower(&mut self, path: String, visibility: &Visibility, kinds: u8) {
+        let known = self.narrow.entry(path).or_insert_with(|| (visibility.clone(), 0));
+        known.0 = known.0.clone().max(visibility.clone());
+        known.1 |= kinds;
+    }
+
+    /// Declare a name that may be of these kinds.
+    fn declare_as(&mut self, module: &str, name: &str, visibility: &Visibility, may: u8) {
         if name == "_" {
             return;
         }
         let name = name.strip_prefix("r#").unwrap_or(name);
-        self.members
-            .entry(module.into())
-            .or_default()
-            .entry(name.into())
-            .and_modify(|old| {
-                if visibility < old {
-                    *old = visibility.clone();
-                }
-            })
-            .or_insert_with(|| visibility.clone());
+        let path = join(module, name);
+        let names = self.members.entry(module.into()).or_default();
+        let Some(old) = names.get(name).cloned() else {
+            names.insert(name.into(), visibility.clone());
+            return;
+        };
+        if *visibility < old {
+            // What was declared so far is the narrower one. A name that
+            // an import declared is of no known kind.
+            names.insert(name.into(), visibility.clone());
+            let before = self.kinds.get(&path).map_or(TYPE | VALUE, |kinds| kinds.1);
+            self.narrower(path, &old, before);
+        } else if *visibility > old {
+            self.narrower(path, visibility, may);
+        }
     }
 
     fn kind(&mut self, module: &str, name: &str, visibility: &Visibility, sure: u8, may: u8) {
         if name == "_" {
             return;
         }
-        self.declare(module, name, visibility);
+        self.declare_as(module, name, visibility, may);
         let kinds = (self.kinds)
             .entry(join(module, name.strip_prefix("r#").unwrap_or(name)))
             .or_default();
@@ -217,6 +294,7 @@ impl Globs {
             }
         }
         let is_enum = head.peek() == "enum";
+        let tuple = head.peek() == "struct" && body.is_none();
         let (sure, may) = if head.eat("static") {
             head.eat("mut");
             (VALUE, VALUE)
@@ -233,6 +311,13 @@ impl Globs {
         };
         if let Some(name) = head.t.first() {
             self.kind(module, name.text, visible, sure, may);
+            if tuple
+                && let Some(least) = fields_visibility(head, module)
+                && least > *visible
+            {
+                let name = name.text.strip_prefix("r#").unwrap_or(name.text);
+                self.narrower(join(module, name), &least, VALUE);
+            }
             if is_enum {
                 let path = join(module, name.text);
                 if head.t.len() != 1
@@ -251,6 +336,8 @@ impl Globs {
 pub(in crate::rust) struct Exports {
     modules: BTreeMap<String, BTreeSet<String>>,
     kinds: HashMap<String, (u8, u8)>,
+    // The names of two kinds of which one is not exported.
+    narrow: HashMap<String, (Visibility, u8)>,
 }
 
 impl Exports {
@@ -422,6 +509,82 @@ impl Names {
         ))
     }
 
+    /// The kinds that the import `module::name` does not bring although
+    /// its path has them. A name can be of two kinds with two
+    /// visibilities: `pub mod size_of` beside a private `fn size_of`, or
+    /// `pub struct Wrapper(u32)`, whose constructor is as private as its
+    /// field. An import from where only one of the two is visible brings
+    /// that one, and here it is a path that leads to both. From another
+    /// crate, a struct without named fields may also be one with
+    /// `non_exhaustive`, whose constructor stays in its crate.
+    fn hidden(&self, globs: &Globs, module: &str, name: &str) -> u8 {
+        let hidden = std::cell::Cell::new(0);
+        let (mut names, mut narrow, mut kinds) = (self, &globs.narrow, None::<&HashMap<String, (u8, u8)>>);
+        let mut path = join(module, name);
+        for _ in 0..128 {
+            if let Some(rest) = path.strip_prefix('@') {
+                let Some((krate, item)) = rest.split_once("::") else {
+                    break;
+                };
+                let Some(lib) = names.dependencies.get(krate).and_then(Option::as_deref) else {
+                    break;
+                };
+                (names, narrow, kinds) = (&lib.names, &lib.exports.narrow, Some(&lib.exports.kinds));
+                path = item.to_owned();
+            }
+            let see = |hop: &str| {
+                let unseen = match (narrow.get(hop), kinds) {
+                    (Some((least, _)), None) if least.contains(module) => 0,
+                    (Some((_, unseen)), _) => *unseen,
+                    (None, _) => 0,
+                };
+                let both = kinds.is_some_and(|kinds| kinds.get(hop).is_some_and(|k| k.1 == TYPE | VALUE));
+                hidden.set(hidden.get() | unseen | if both { VALUE } else { 0 });
+            };
+            let target = names.resolve_until("", &join("crate", &path), &|hop| {
+                see(hop);
+                false
+            });
+            let Ok(target) = target else { break };
+            see(&target);
+            if !target.starts_with('@') {
+                break;
+            }
+            path = target;
+        }
+        hidden.get()
+    }
+
+    /// Read as the hidden item, the name of such an import fails in rustc
+    /// wherever nothing else is meant. A name of the standard prelude, a
+    /// primitive type or a crate means something by itself (rustc 1.101
+    /// calls `core::mem::size_of` there, not the private function), so an
+    /// import under one of those is refused where the kind it hides is
+    /// the kind of that name.
+    fn hidden_beside(&self, globs: &Globs) -> Result<()> {
+        for key in self.aliases.keys() {
+            let (module, name) = key.rsplit_once("::").unwrap_or(("", key));
+            let value = matches!(
+                name,
+                "Some" | "None" | "Ok" | "Err" | "drop" | "size_of" | "size_of_val" | "align_of" | "align_of_val"
+            );
+            let either = matches!(name, "Some" | "None" | "Ok" | "Err" | "cfg");
+            let kinds = match prelude_name(name) || primitive_name(name) || self.dependencies.contains_key(name) {
+                true if either => TYPE | VALUE,
+                true if value => VALUE,
+                true => TYPE,
+                false => continue,
+            };
+            if self.hidden(globs, module, name) & kinds != 0 {
+                return Err(format!(
+                    "the import '{key}' leads to a name of two kinds, one of them not visible here, and \
+                     '{name}' means something without an import"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn same_glob_target(&self, left: &str, right: &str) -> Result<bool> {
         if left == right {
             return Ok(true);
@@ -557,6 +720,34 @@ impl Names {
                             continue;
                         }
                         if globs.members.get(&module).is_some_and(|m| m.contains_key(name)) {
+                            // The import of the module does not bring a
+                            // kind that is hidden from it, and the glob
+                            // may: the name would be read as the hidden
+                            // item where rustc takes the one of the glob.
+                            // A glob that leads to the same item brings
+                            // nothing else.
+                            let key = join(&module, name);
+                            let hidden = match self.aliases.contains_key(&key) {
+                                true => self.hidden(&globs, &module, name),
+                                false => 0,
+                            };
+                            if hidden != 0 {
+                                let there = self.resolve("", &join("crate", &join(&source, name)));
+                                let same = match (self.resolve("", &join("crate", &key)), there) {
+                                    (Ok(here), Ok(there)) => self.same_glob_target(&here, &there).unwrap_or(false),
+                                    _ => false,
+                                };
+                                let given = match self.glob_kinds(&globs.kinds, &source, name) {
+                                    Ok((Some(kinds), passed)) => kinds.1 | passed,
+                                    _ => TYPE | VALUE,
+                                };
+                                if !same && hidden & given != 0 {
+                                    return Err(format!(
+                                        "the import '{key}' leads to a name of two kinds, one of them not visible \
+                                         here, and a glob import gives a '{name}' that may be of that kind"
+                                    ));
+                                }
+                            }
                             if !self.stands_before(&globs, &module, &source, name) {
                                 self.beside(&module, &source, name)?;
                             }
@@ -620,9 +811,11 @@ impl Names {
         if self.core_shadowed && !self.core_globs.is_empty() {
             return Err("ambiguous Rust glob import 'core::*'".into());
         }
+        self.hidden_beside(&globs)?;
         let mut exports = Exports {
             modules: BTreeMap::new(),
             kinds: globs.kinds,
+            narrow: globs.narrow,
         };
         for module in self.modules.iter().map(String::as_str).chain([""]) {
             if !globs.opaque.contains(module) {

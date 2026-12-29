@@ -3411,3 +3411,97 @@ fn a_feature_gate_of_rustdoc_leaves_the_crate_as_written() {
     assert!(check(&source.replace("doc_cfg", "never_type")).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn an_import_does_not_bring_what_its_module_hides_under_the_same_name() {
+    // `size_of` and `drop` mean the functions of the prelude where the
+    // glob brings only a module of that name: the private function beside
+    // it is not what the importing module calls.
+    let what = "leads to a name of two kinds, one of them not visible here";
+    let why = refusal(&text_of(corpus("hidden_name.rs")));
+    assert!(
+        why.contains("the import 'user::size_of'") && why.contains(what),
+        "{why}"
+    );
+    let twice = "mod e { pub mod drop { pub const N: u32 = 5; } fn drop(x: &mut u32) { *x = 9; } }";
+    let user = "pub fn k(x: &mut u32) { drop(x); }";
+    let picks = "mod c { pub mod pick { pub const N: u32 = 5; } fn pick() -> u32 { 10 } } \
+                 mod d { pub fn pick() -> u32 { 20 } }";
+    let made = "mod b { pub fn K(x: u32) -> u32 { x } } \
+                mod user { use super::a::K; use super::b::*; pub fn k(x: u32) -> u32 { K(x) } }";
+    // With a constructor that is visible, the import by name is the one
+    // rustc takes for both kinds.
+    let named = "mod b { pub fn K(x: u32) -> u32 { x } } \
+                 mod user { use super::a::K; use super::b::*; pub fn k() {} }";
+    for text in [
+        format!("{twice} mod user {{ use super::e::*; {user} }}"),
+        // A named import, and one under another name.
+        format!("{twice} mod user {{ use super::e::drop; {user} }}"),
+        "mod e { pub mod pick { pub const N: u32 = 5; } fn pick(x: &mut u32) { *x = 9; } } \
+         mod user { use super::e::pick as drop; pub fn k(x: &mut u32) { drop(x); } }"
+            .to_owned(),
+        // Through a re-export.
+        format!("{twice} mod all {{ pub use super::e::*; }} mod user {{ use super::all::*; {user} }}"),
+        // Under any name, where a glob gives the kind that the import of
+        // the module does not bring: rustc calls the function of `d`.
+        format!("{picks} mod user {{ use super::c::pick; use super::d::*; pub fn k() -> u32 {{ pick() }} }}"),
+        // The constructor of a tuple struct is as private as its fields.
+        format!("mod a {{ pub struct K(u32); }} {made}"),
+        format!("mod a {{ pub struct K<F: Fn(u32) -> u32>(pub F, pub [u8; 4], pub(self) u32); }} {made}"),
+        format!("mod a {{ pub struct K(#[allow(unused)] u32); }} {made}"),
+    ] {
+        assert!(refusal(&text).contains(what), "{text}");
+    }
+    // Where both are visible the import brings both, a name that means
+    // nothing by itself can only be an item rustc found, and a glob that
+    // leads to the same item brings nothing else.
+    for text in [
+        format!("{twice} mod user {{ use super::e::drop::N; pub fn k() -> u32 {{ N }} }}"),
+        "mod e { pub mod drop { pub const N: u32 = 5; } fn drop(x: &mut u32) { *x = 9; } \
+         mod user { use super::*; pub fn k(x: &mut u32) { drop(x); } } }"
+            .to_owned(),
+        "mod e { pub mod drop { pub const N: u32 = 5; } pub fn drop(x: &mut u32) { *x = 9; } } \
+         mod user { use super::e::*; pub fn k(x: &mut u32) { drop(x); } }"
+            .to_owned(),
+        format!("{picks} mod user {{ use super::c::*; pub fn k() -> u32 {{ pick::N }} }}"),
+        format!("{picks} mod user {{ use super::c::pick; pub fn k() -> u32 {{ pick::N }} }}"),
+        format!("mod a {{ pub struct K(pub u32); }} {named}"),
+        format!("mod a {{ pub struct K(pub(crate) u32, pub(in crate) u32); }} {named}"),
+        format!("mod a {{ pub struct K<T>(pub T, pub [u8; 4]); }} {named}"),
+        "mod a { pub struct K(u32); impl K { pub fn new(x: u32) -> K { K(x) } } } \
+         mod user { use super::a::K; use super::a::*; pub fn k(x: u32) -> K { K::new(x) } }"
+            .to_owned(),
+        "mod a { pub struct K(u32); pub struct Unit; } mod b { pub trait K {} pub struct Unit { pub x: u32 } } \
+         mod user { use super::a::K; use super::b::*; pub fn k() {} }"
+            .to_owned(),
+    ] {
+        let result = cverif::rust::parse_text("lib.rs", &text);
+        assert!(result.is_ok(), "{text}: {:?}", result.err());
+    }
+    // Without the hidden function beside it, the same crate is read, and
+    // its object is that of the prelude's function.
+    let text = text_of(corpus("hidden_name.rs"));
+    let from = text.find("mod sizes {").unwrap();
+    let to = text.find("mod plain {").unwrap();
+    let plain = format!("{}{}", &text[..from], &text[to..]);
+    if !target_ready() {
+        return;
+    }
+    let dir = scratch("hidden-name");
+    let path = dir.join("lib.rs");
+    std::fs::write(&path, &plain).unwrap();
+    let image = compile(&path, &dir, "2", &[]);
+    let read = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        cverif::c::parse_files(std::slice::from_ref(&path), &Default::default()).unwrap()
+    };
+    let report = verify(&read(&plain), &image, &Default::default());
+    assert_eq!(status(&report, "words"), &Status::Proved);
+    let report = verify(
+        &read(&plain.replace("WORDS: usize = 5", "WORDS: usize = 6")),
+        &image,
+        &Default::default(),
+    );
+    assert!(matches!(status(&report, "words"), Status::Mismatch(_)));
+    std::fs::remove_dir_all(dir).unwrap();
+}

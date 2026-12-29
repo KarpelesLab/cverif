@@ -608,7 +608,38 @@ not stand before, the crate is not read:
 ```text
 the glob import 'crate::names::*' gives a 'Drop' beside the 'Drop' of
 the module 'crate', and the two may be of different kinds
-``` Ambiguous names, cyclic glob
+```
+
+A name can also be of two kinds with two visibilities: `pub mod size_of
+{ .. }` beside a private `fn size_of`, or `pub struct Wrapper(u32);`,
+whose constructor is visible only where its field is. An import from
+another module brings the kind that is visible there and not the other,
+while the model follows one path for both. Read as the hidden item, the
+name is an error in rustc wherever nothing else gives it, so this cannot
+go wrong unless something does, and those two cases are refused. One is
+a name that means something by itself (`size_of::<u32>()` is then the
+function of the prelude, not the private one):
+
+```text
+the import 'user::size_of' leads to a name of two kinds, one of them
+not visible here, and 'size_of' means something without an import
+```
+
+The other is a glob import in the same module that gives the name in
+the hidden kind, which rustc then takes from the glob:
+
+```text
+the import 'user::pick' leads to a name of two kinds, one of them not
+visible here, and a glob import gives a 'pick' that may be of that kind
+```
+
+A glob that leads to the same item is no such case. From another crate,
+the constructor of any struct without named fields and of any enum
+variant counts as hidden (`#[non_exhaustive]` keeps it in its crate), so
+a glob of the variants of a dependency's enum with a variant named
+`None`, `Some`, `Ok` or `Err` is refused.
+
+Ambiguous names, cyclic glob
 imports and globs from unavailable modules or enums with unresolved
 variant lists prevent reading the crate. Cross-crate globs require a
 resolved Cargo dependency as described above.
