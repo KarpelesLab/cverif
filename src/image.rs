@@ -684,8 +684,13 @@ impl Image {
                     {
                         img.externals.entry(addr & !1).or_insert_with(|| name.clone());
                     }
-                } else if shndx == 0xfff1 && !relocatable && ty == 0 && !name.is_empty() {
+                } else if shndx == 0xfff1 && !relocatable && matches!(ty, 0 | 1) && !name.is_empty() {
                     // An absolute symbol of a linked image: defined by the linker script.
+                    // (Without a type, or with an object's where an object file defines the
+                    // name too and the script gives it a number or an address taken from a
+                    // section: `__stack_chk_guard = 0x2001fff8;` beside `uint32_t
+                    // __stack_chk_guard;`, as GNU ld 2.47 writes it.  The same symbol either
+                    // way: an address, and no object the image describes there, so no size.)
                     img.symbols.push(Symbol {
                         name: name.clone(),
                         addr,
@@ -2776,5 +2781,106 @@ mod tests {
         assert_eq!(unit("table", 0x200, SymKind::Object), None);
         assert_eq!(unit("unrecorded", 0x110, SymKind::Object), None);
         assert_eq!(unit("discarded", 0, SymKind::Object), None);
+    }
+
+    /// A linked ELF image of one section of code at 0x8000 and the global symbols given,
+    /// each as (name, value, size, type, section index: 1 the code's, 0xfff1 none, an
+    /// absolute symbol).
+    fn linked(symbols: &[(&str, u32, u32, u8, u16)]) -> Vec<u8> {
+        let mut strings = vec![0u8];
+        let mut table = vec![0u8; 16];
+        for (name, value, size, ty, section) in symbols {
+            table.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+            table.extend_from_slice(&value.to_le_bytes());
+            table.extend_from_slice(&size.to_le_bytes());
+            table.extend_from_slice(&[0x10 | ty, 0]);
+            table.extend_from_slice(&section.to_le_bytes());
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+        }
+        let names = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+        // bx lr, nop
+        let code = [0x70, 0x47, 0x00, 0xbf];
+        let mut file = vec![0u8; 52];
+        let at = |file: &mut Vec<u8>, data: &[u8]| {
+            let o = file.len() as u32;
+            file.extend_from_slice(data);
+            file.resize(file.len().next_multiple_of(4), 0);
+            (o, data.len() as u32)
+        };
+        let (text, symtab, strtab, shstrtab) = (
+            at(&mut file, &code),
+            at(&mut file, &table),
+            at(&mut file, &strings),
+            at(&mut file, names),
+        );
+        let shoff = file.len() as u32;
+        // (name, type, flags, address, offset, size, link, info, alignment, entry size)
+        let headers = [
+            [0; 10],
+            [
+                1,
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_EXEC,
+                0x8000,
+                text.0,
+                text.1,
+                0,
+                0,
+                2,
+                0,
+            ],
+            [7, SHT_SYMTAB, 0, 0, symtab.0, symtab.1, 3, 1, 4, 16],
+            [15, 3, 0, 0, strtab.0, strtab.1, 0, 0, 1, 0],
+            [23, 3, 0, 0, shstrtab.0, shstrtab.1, 0, 0, 1, 0],
+        ];
+        for v in headers.iter().flatten() {
+            file.extend_from_slice(&v.to_le_bytes());
+        }
+        file[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        file[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        file[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+        file[20..24].copy_from_slice(&1u32.to_le_bytes());
+        file[24..28].copy_from_slice(&0x8001u32.to_le_bytes());
+        file[32..36].copy_from_slice(&shoff.to_le_bytes());
+        file[40..42].copy_from_slice(&52u16.to_le_bytes());
+        file[42..44].copy_from_slice(&32u16.to_le_bytes());
+        file[46..48].copy_from_slice(&40u16.to_le_bytes());
+        file[48..50].copy_from_slice(&5u16.to_le_bytes());
+        file[50..52].copy_from_slice(&4u16.to_le_bytes());
+        file
+    }
+
+    /// A symbol a linker script defines is in no section: an absolute symbol.  GNU ld gives
+    /// it no type, or the type of the definition it replaces where an object file defines
+    /// the name too (`__stack_chk_guard = 0x2001fff8;` beside `uint32_t __stack_chk_guard;`
+    /// gives an absolute symbol typed as an object, of the object's size).  Both are the
+    /// same thing, an address with no object the image describes there, and both are kept as
+    /// that: the one typed as an object was dropped, and an image whose stack protector's
+    /// guard was one was taken to have no guard.  An absolute symbol typed as a function is
+    /// a function of another image, and one of another type (a file's name) is none.
+    #[test]
+    fn an_absolute_symbol_is_kept_whatever_type_the_linker_gave_it() {
+        let bytes = linked(&[
+            ("code", 0x8001, 4, 2, 1),
+            ("untyped", 0x2001_fff8, 0, 0, 0xfff1),
+            ("typed", 0x2001_fff0, 4, 1, 0xfff1),
+            ("elsewhere", 0x1000_0001, 0, 2, 0xfff1),
+            ("unit.c", 0, 0, 4, 0xfff1),
+        ]);
+        let image = Image::from_elf(&bytes).expect("a linked image");
+        assert_eq!(image.func("code").map(|s| (s.addr, s.size)), Some((0x8000, 4)));
+        for (name, addr) in [("untyped", 0x2001_fff8), ("typed", 0x2001_fff0)] {
+            let s = image.object(name).unwrap_or_else(|| panic!("no {name}"));
+            assert_eq!(
+                (s.addr, s.size, s.kind, s.global),
+                (addr, 0, SymKind::Other, true),
+                "{name}"
+            );
+            assert!(image.segment_at(s.addr).is_none(), "{name} is in no section");
+        }
+        assert!(image.object("elsewhere").is_none() && image.func("elsewhere").is_none());
+        assert_eq!(image.externals.get(&0x1000_0000).map(String::as_str), Some("elsewhere"));
+        assert!(image.symbols.iter().all(|s| s.name != "unit.c"));
     }
 }

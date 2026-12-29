@@ -17429,7 +17429,10 @@ fn weaker_hosted_reading(o: &mut FuncOutcome, a: Option<&FuncReport>) {
 /// Where the code reads the stack protector's guard, in an image built with one (that calls
 /// `__stack_chk_fail`): the address of the object `__stack_chk_guard`, or in a relocatable
 /// object where it is undefined, the address the loader gave its symbol (with bit 0 set, as
-/// for any undefined symbol of no type).
+/// for any undefined symbol of no type).  The object is whatever the image gives the name
+/// that is no function (`Image::object`): one of a section, or the address a linker script
+/// gives it (`__stack_chk_guard = _ram_end - 8;`), an absolute symbol with no type or with
+/// an object's.  Only the address is taken from it.
 fn stack_guard(image: &Image) -> Option<u32> {
     let protected =
         image.func("__stack_chk_fail").is_some() || image.externals.values().any(|n| n == "__stack_chk_fail");

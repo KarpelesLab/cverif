@@ -1542,6 +1542,17 @@ structure accesses also applies to this implicitly read object. A larger structu
 cannot lie over it. A scalar pointer can still designate the guard, and a linker
 label alone gives no evidence of the object's extent.
 
+The guard is where the image puts the name: an object of a section, or an address the
+linker script gives (`__stack_chk_guard = _ram_end - 8;`, the top of the stack in the
+legacy Trezor One firmware). GNU ld (2.47) writes such a symbol as an absolute one, with
+no type or, where an object file defines the name as well and the script gives a number or
+an address taken from a section, with the type and size of that definition; for an
+address taken from a memory region it leaves an object's symbol in a section the address is
+not in. All of these are found, and each is the label of the paragraph above: an address,
+with nothing said of what lies there. A symbol of that name that is a function is no guard,
+and an image with no other has no protector: a call of `__stack_chk_fail` is then a
+difference wherever the binary can make one.
+
 The protector the unit's recorded options ask for is part of what its source
 means, as `-fwrapv` is:
 
