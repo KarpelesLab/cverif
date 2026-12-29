@@ -20,6 +20,9 @@ pub(super) struct Control {
     // Preserve lexical scopes until drop elaboration knows which
     // outer bindings are live on the path to the block.
     pub guard_blocks: std::collections::BTreeMap<u32, Vec<Stmt>>,
+    // The first local of the scope that a temporary of the last expression
+    // of the block being read has before Rust 2024 (see `tail_temporary`).
+    pub tail_scope: usize,
 }
 
 fn unit(loc: Loc) -> Expr {

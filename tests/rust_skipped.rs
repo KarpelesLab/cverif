@@ -3021,3 +3021,60 @@ fn a_c_string_and_a_raw_lifetime_are_the_tokens_of_the_edition() {
     let plain = "pub fn f(x: u32) -> u32 { x.rotate_left(3) } pub fn g<'r>(x: &'r u32) -> u32 { *x }";
     assert!(cverif::rust::parse_text("lib.rs", plain).is_ok());
 }
+
+#[test]
+fn a_temporary_of_the_last_expression_of_a_block_is_dropped_where_the_edition_says() {
+    let what = "a temporary of the last expression of a block is dropped before";
+    edition_rule(
+        "edition/tail.rs",
+        &["kept", "returned", "nested"],
+        "2024",
+        &["2024"],
+        what,
+    );
+    // With the edition known and before Rust 2024, the order is not read.
+    let programs = readings(&corpus("edition/tail.rs"), &["2021", "2024"]);
+    for (year, program) in &programs {
+        for function in ["kept", "returned", "nested", "bound", "statement", "scoped"] {
+            let f = program.funcs.iter().find(|f| &*f.name == function).unwrap();
+            let edition = matches!(function, "kept" | "returned" | "nested");
+            assert_eq!(
+                f.unsupported.is_some(),
+                edition && *year != Some("2024"),
+                "{function} read as {year:?}: {:?}",
+                f.unsupported
+            );
+            if *year == Some("2021") && edition {
+                let why = f.unsupported.as_deref().unwrap();
+                assert!(why.contains("in Rust 2021, an order that is not read"), "{why}");
+            }
+        }
+    }
+    edition_change("edition/tail.rs", "2024", "kept", "Some(_) => c,", "Some(_) => c ^ 1,");
+    edition_change("edition/tail.rs", "2024", "nested", "value: 2 }", "value: 4 }");
+    if !target_ready() {
+        return;
+    }
+    // Where every edition drops in one order, every reading is the object
+    // of every edition.
+    let dir = scratch("edition-tail-same");
+    for compiled in ["2021", "2024"] {
+        let image = compile_edition(
+            &corpus("edition/tail.rs"),
+            &dir.join(format!("{compiled}.o")),
+            compiled,
+            &[],
+        );
+        for (year, program) in &programs {
+            let report = verify(program, &image, &Default::default());
+            for function in ["bound", "statement", "scoped"] {
+                assert_eq!(
+                    status(&report, function),
+                    &Status::Proved,
+                    "{function} read as {year:?} against {compiled}"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

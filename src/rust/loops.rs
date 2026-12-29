@@ -14,7 +14,7 @@ pub(super) enum Target {
 impl<'a> Parser<'_, 'a> {
     pub(super) fn ordinary_loop_body(&mut self, body: Cursor<'a>, depth: usize) -> Result<Stmt> {
         let outer = self.control.target.take();
-        let stmt = self.block(body, false, depth);
+        let stmt = self.temporary_scope(|p| p.block(body, false, depth));
         self.control.target = outer;
         stmt
     }
@@ -26,7 +26,7 @@ impl<'a> Parser<'_, 'a> {
         }
         self.control.value_depth += 1;
         let outer = self.control.target.replace(Target::Pending);
-        let body = self.block(body, false, depth + 1)?;
+        let body = self.temporary_scope(|p| p.block(body, false, depth + 1))?;
         let target = std::mem::replace(&mut self.control.target, outer);
         self.control.value_depth -= 1;
         // A loop with no break can only diverge or transfer control to an

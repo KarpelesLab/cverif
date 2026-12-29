@@ -2099,6 +2099,9 @@ pub(crate) fn parse_unit(
             let mut parser = Parser {
                 control: block_expr::Control {
                     nonreturning: prog.rust[&id].nonreturning,
+                    // The parameters are dropped after every temporary of
+                    // the body, in each edition.
+                    tail_scope: f.nparams,
                     ..Default::default()
                 },
                 futures: future::State::new(&f.locals, names),

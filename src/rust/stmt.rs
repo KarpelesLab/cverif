@@ -67,6 +67,56 @@ impl<'a> Parser<'_, 'a> {
         self.block_body(c, BlockTail::statement(tail), depth, None)
     }
 
+    /// Read what is a scope for temporaries in every edition: the body of
+    /// an `if` or of a loop, an `else` block, the body of a `match` arm, a
+    /// statement. A temporary of its last expression lives no longer than
+    /// it, so only what is declared from here on can be dropped between the
+    /// two places an edition drops that temporary at (`tail_temporary`).
+    pub(super) fn temporary_scope<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.control.tail_scope, self.locals.len());
+        let result = read(self);
+        self.control.tail_scope = outer;
+        result
+    }
+
+    /// A temporary with a destructor in the last expression of a block,
+    /// one that has no `;` after it. From Rust 2024 on it is dropped at the
+    /// end of that expression, before the variables of the block, and this
+    /// is the order the block is read with. Before, it is dropped at the
+    /// end of the enclosing scope for temporaries: after the variables of
+    /// the block, and of each block around it that this one is the last
+    /// expression of (rustc 1.101 prints `local temp` for Rust 2021 and
+    /// `temp local` for Rust 2024, also where an arm of the `match`
+    /// returns). The two orders are the same program only where no such
+    /// variable has a destructor. `moved`: a variable the temporary took
+    /// the value of.
+    pub(super) fn tail_temporary(&self, moved: Option<u32>) -> Result<()> {
+        let edition = self.names.edition;
+        if edition.tokens.is_some_and(|year| year >= 2024) {
+            return Ok(());
+        }
+        let between = |&&id: &&u32| {
+            id as usize >= self.control.tail_scope
+                && Some(id) != moved
+                && drops::needs_drop(self.prog, &self.names, self.locals[id as usize].ty)
+        };
+        let Some(&id) = self.scope.iter().find(between) else {
+            return Ok(());
+        };
+        let name = macros::spelling(&self.locals[id as usize].name);
+        Err(match edition.tokens {
+            Some(year) => format!(
+                "a temporary of the last expression of a block is dropped after '{name}' in Rust {year}, an order \
+                 that is not read"
+            ),
+            None => format!(
+                "a temporary of the last expression of a block is dropped before '{name}' from Rust 2024 on and \
+                 after it before, {}",
+                edition.untold()
+            ),
+        })
+    }
+
     pub(super) fn block_body(
         &mut self,
         mut c: Cursor<'a>,
@@ -551,13 +601,13 @@ impl<'a> Parser<'_, 'a> {
             };
             let depth = depth + arms.len();
             let mut no = other
-                .map(|b| self.block_body(b, end, depth, None).map(Box::new))
+                .map(|b| self.temporary_scope(|p| p.block_body(b, end, depth, None).map(Box::new)))
                 .transpose()?;
             for (condition, body) in arms.into_iter().rev() {
                 let loc = condition.test.loc;
                 let start = self.scope.len();
                 self.scope.extend(condition.bindings);
-                let yes = self.block_body(body, end, depth, condition.active)?;
+                let yes = self.temporary_scope(|p| p.block_body(body, end, depth, condition.active))?;
                 self.scope.truncate(start);
                 let branch = Stmt {
                     kind: SK::If(condition.test, Box::new(yes), no),
@@ -641,7 +691,15 @@ impl<'a> Parser<'_, 'a> {
             if !matches!(after.peek(), "." | "?") {
                 *c = after;
                 let end = BlockTail::after_block(c, tail);
-                return Ok(self.block_body(group, end, depth + 1, None)?.kind);
+                // A block that something follows is a statement. One that
+                // ends the block around it is the last expression of that
+                // block: its own last expression has the scope of that one.
+                let body = if c.t.is_empty() {
+                    self.block_body(group, end, depth + 1, None)
+                } else {
+                    self.temporary_scope(|p| p.block_body(group, end, depth + 1, None))
+                };
+                return Ok(body?.kind);
             }
         }
         // Only a final expression without a semicolon returns from the function.
@@ -655,8 +713,11 @@ impl<'a> Parser<'_, 'a> {
                     return Err("unsupported use of a Rust guard match value".into());
                 }
                 let end = BlockTail::after_block(c, tail && self.ret != VOID);
+                // With nothing after it, not even `;`, the match is the
+                // last expression of the block.
+                let last = c.t.is_empty();
                 c.eat(";");
-                return self.guard_match(input, inner, end, depth);
+                return self.guard_match(input, inner, end, last, depth);
             }
             let value = self.match_value(input, 0)?;
             self.expression_tail(c, (saved, value), 1, 0, false, tail.then_some(self.ret))?

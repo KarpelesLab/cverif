@@ -1171,17 +1171,24 @@ impl<'a> Parser<'_, 'a> {
             body
         };
         arms.eat(",");
-        self.block_body(body, end, depth + 1, binding)
+        self.temporary_scope(|p| p.block_body(body, end, depth + 1, binding))
     }
 
     /// A guard option has two cases. Each arm covers one tag, or a
     /// final catch-all covers all remaining cases. No guard or partial
     /// pattern may inspect a payload and then resume matching.
+    ///
+    /// `last`: the match is the last expression of its block. A scrutinee
+    /// that is a temporary then lives as long as the edition says. That
+    /// shows only where an arm leaves the guard in it: one that binds the
+    /// payload, or the whole value, has moved the guard out, and a `None`
+    /// has none.
     pub(super) fn guard_match(
         &mut self,
         input: pattern::Match<'a>,
         inner: TypeId,
         end: stmt::BlockTail,
+        last: bool,
         depth: usize,
     ) -> Result<SK> {
         let pattern::Match {
@@ -1190,11 +1197,19 @@ impl<'a> Parser<'_, 'a> {
             test,
             mut arms,
         } = input;
+        // `match { slot }` moves the variable into the temporary: it owns
+        // nothing from then on.
+        let moved = match source.t {
+            [open, name, close] if open.text == "{" && close.text == "}" => self.scoped_id(name.text),
+            _ => None,
+        };
         let (setup, slot) = self.guard_scrutinee(test, source)?;
         let present = self.option_method(slot.clone(), "is_some", None)?;
         let mut steps = Vec::new();
+        let temporary = setup.is_some();
         steps.extend(setup);
-        let mut first = None;
+        let mut first: Option<(bool, Stmt)> = None;
+        let mut kept = false;
         loop {
             arms.skip_lints()?;
             let mut scan = arms;
@@ -1225,6 +1240,14 @@ impl<'a> Parser<'_, 'a> {
                 }
             };
             arms.expect("=>")?;
+            // The arm is taken with a guard in the scrutinee: it names
+            // `Some`, or it is the arm for whatever the first is not.
+            let some = match (&first, tag) {
+                (None, Some(some)) => some,
+                (None, None) => true,
+                (Some((earlier, _)), _) => !earlier,
+            };
+            kept |= some && binding.is_none();
             let start = self.scope.len();
             if let Some((id, _)) = &binding {
                 self.scope.push(*id);
@@ -1255,6 +1278,9 @@ impl<'a> Parser<'_, 'a> {
             }
         }
         arms.done()?;
+        if last && temporary && kept {
+            self.tail_temporary(moved)?;
+        }
         Ok(SK::Block(steps))
     }
 

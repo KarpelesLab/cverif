@@ -490,7 +490,7 @@ impl<'a> Parser<'_, 'a> {
         self.names.resolve(self.module, &path).ok()
     }
 
-    fn scoped_id(&self, name: &str) -> Option<u32> {
+    pub(super) fn scoped_id(&self, name: &str) -> Option<u32> {
         self.scope
             .iter()
             .rev()

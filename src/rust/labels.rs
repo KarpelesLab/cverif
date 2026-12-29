@@ -136,7 +136,7 @@ impl<'a> Parser<'_, 'a> {
         let body = c.group("{")?;
         let (label, kind) = if is_loop {
             let outer = self.control.target.replace(Target::Named(slot));
-            let mut body = self.block(body, false, depth + 1)?;
+            let mut body = self.temporary_scope(|p| p.block(body, false, depth + 1))?;
             self.control.target = outer;
             let label = self.control.named.pop().unwrap();
             step(&mut body, &label);
