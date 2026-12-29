@@ -935,6 +935,8 @@ impl<'a> Export<'a> {
                 attr.done()?;
             }
             "no_std" | "no_main" if inner => {}
+            // A gate of rustdoc changes nothing that is compiled.
+            "feature" if inner && attr.group("(").is_ok_and(cfg::documentation_gates) => {}
             "inline" | "cold" | "must_use" | "allow" | "expect" | "deny" | "warn" | "forbid" | "doc"
             | "link_section" | "used" | "deprecated" => {}
             // What is left of a `cfg_attr` is one whose condition is not

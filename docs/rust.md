@@ -314,11 +314,19 @@ A `#[cfg_attr(condition, ...)]` whose condition is not decided adds its
 attributes or none. Where nothing is read from any of them, the item
 reads the same both ways and the attribute is passed over: a lint level,
 `doc`, `inline`, `cold`, `must_use`, `deprecated`, at the head of a file
-`no_std`, or another `cfg_attr` of only these. This covers
-`#[cfg_attr(docsrs, doc(cfg(feature = "std")))]` and
-`#![cfg_attr(not(feature = "std"), no_std)]`. With any other attribute
-(a derive, `repr`, `no_mangle`, `feature`, an attribute under a path)
-the crate is not read until the condition is given.
+`no_std` or a `feature` of rustdoc's gates, or another `cfg_attr` of only
+these. This covers `#[cfg_attr(docsrs, doc(cfg(feature = "std")))]`,
+`#![cfg_attr(not(feature = "std"), no_std)]` and
+`#![cfg_attr(docsrs, feature(doc_cfg))]`. With any other attribute
+(a derive, `repr`, `no_mangle`, another `feature`, an attribute under a
+path) the crate is not read until the condition is given.
+
+`#![feature(...)]` is read at the head of a crate where every gate it
+names is one of rustdoc: `doc_cfg`, `doc_auto_cfg`, `doc_cfg_hide`. These
+let `#[doc(cfg(...))]` and its relatives be written, which say how the
+documentation presents an item and are `doc` attributes, read from
+nowhere. Any other gate may change what the items of the crate mean, and
+a crate that names one is not read.
 
 Rust can call functions declared in an `extern "C"` block. For example,
 this declaration lets Rust call the C function `unsigned increment(unsigned)`

@@ -3359,3 +3359,55 @@ fn a_rule_of_an_edition_that_is_not_read_leaves_its_function_unread_in_each() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_feature_gate_of_rustdoc_leaves_the_crate_as_written() {
+    proved_and_changed("docsrs", "docsrs.rs", "tripled", "wrapping_mul(3)", "wrapping_mul(5)");
+    let body = "#[no_mangle] pub fn f(x: u32) -> u32 { x.wrapping_add(3) }";
+    // Under a condition that is not decided, or written outright.
+    for head in [
+        "#![cfg_attr(docsrs, feature(doc_cfg))]",
+        "#![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg,), allow(unused))]",
+        "#![cfg_attr(docsrs, cfg_attr(nightly, feature(doc_cfg_hide)))]",
+        "#![feature(doc_cfg)]",
+    ] {
+        let program = cverif::rust::parse_text("lib.rs", &format!("{head}\n{body}"));
+        let program = program.unwrap_or_else(|why| panic!("{head}: {why}"));
+        assert_eq!(program.funcs[0].unsupported, None, "{head}");
+    }
+    // Any other gate may change what the items mean, and the attribute
+    // means nothing on an item.
+    for head in [
+        "#![cfg_attr(docsrs, feature(doc_cfg, never_type))]",
+        "#![cfg_attr(docsrs, feature(doc_cfg), feature(specialization))]",
+        "#![cfg_attr(docsrs, feature(doc_cfg = \"x\"))]",
+        "#![cfg_attr(docsrs, feature(doc_cfg never_type))]",
+        "#![cfg_attr(docsrs, feature(doc_cfg), no_main)]",
+        "#![cfg_attr(docsrs, feature)]",
+        "#![feature(never_type)]",
+        "#![feature()]",
+    ] {
+        assert!(
+            cverif::rust::parse_text("lib.rs", &format!("{head}\n{body}")).is_err(),
+            "{head}"
+        );
+    }
+    let item = format!("#[cfg_attr(docsrs, feature(doc_cfg))]\n{body}");
+    let unread = match cverif::rust::parse_text("lib.rs", &item) {
+        Ok(program) => program.funcs[0].unsupported.is_some(),
+        Err(_) => true,
+    };
+    assert!(unread);
+    // In a Cargo build too, whose messages do not say whether `docsrs` is set.
+    let dir = scratch("docsrs-cargo");
+    let main = dir.join("main.rs");
+    let graph = r#"{"resolve":{"nodes":[{"id":"firmware","deps":[]}]}}"#;
+    let stream = [artifact(&main, "firmware", "firmware", "lib")];
+    let source = format!("#![cfg_attr(docsrs, feature(doc_cfg))]\n{body}");
+    let check = |text: &str| cargo_status("docsrs-cargo", &stream, graph, &[(&main, text)]);
+    assert_eq!(check(&source).unwrap(), Status::Proved);
+    let other = source.replace("wrapping_add(3)", "wrapping_add(4)");
+    assert!(matches!(check(&other), Ok(Status::Mismatch(_))));
+    assert!(check(&source.replace("doc_cfg", "never_type")).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}

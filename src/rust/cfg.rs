@@ -324,17 +324,48 @@ fn undecided(attribute: &str, condition: Tokens<'_, '_>, opts: &Options) -> Stri
     text
 }
 
+/// Whether the arguments of `#![feature(...)]` name only gates of rustdoc:
+/// `doc_cfg`, `doc_auto_cfg` and `doc_cfg_hide`. Each lets attributes be
+/// written that say how the documentation shows what an item is available
+/// with (`#[doc(cfg(...))]`, `#[doc(auto_cfg)]`, `#[doc(cfg_hide(...))]`:
+/// The Rust Unstable Book), which are `doc` attributes, read from nowhere.
+/// No rule an item is compiled by changes with one of these gates (rustc
+/// 1.101 emits the same code for a crate with and without `doc_cfg`), so
+/// the crate reads the same with and without the attribute. Any other
+/// gate may change what the items mean and is not accepted.
+pub(super) fn documentation_gates(mut args: Tokens<'_, '_>) -> bool {
+    while let Ok("doc_cfg" | "doc_auto_cfg" | "doc_cfg_hide") = args.ident() {
+        if args.t.is_empty() {
+            return true;
+        }
+        if !args.eat(",") {
+            return false;
+        }
+        if args.t.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether every attribute that a `cfg_attr` with these arguments could
 /// add is one the reader takes nothing from: a lint level, `doc`,
 /// `inline`, `cold`, `must_use`, `deprecated`, at the head of a file
-/// `no_std`, or another `cfg_attr` of only such. Each is built in, so no
-/// macro has its name, and an item reads the same with and without it.
+/// `no_std` or a `feature` of rustdoc's gates, or another `cfg_attr` of
+/// only such. Each is built in, so no macro has its name, and an item
+/// reads the same with and without it.
 pub(super) fn adds_nothing(mut args: Tokens<'_, '_>, inner: bool, depth: u32) -> bool {
     if depth > 16 || predicate(&mut args, &Options::default(), 0).is_err() || args.t.is_empty() {
         return false;
     }
     while args.eat(",") && !args.t.is_empty() {
         let Ok(key) = args.ident() else { return false };
+        if key == "feature" {
+            if !inner || !args.group("(").is_ok_and(documentation_gates) {
+                return false;
+            }
+            continue;
+        }
         let nested = match key {
             "allow" | "expect" | "warn" | "deny" | "forbid" | "doc" | "inline" | "cold" | "must_use" | "deprecated" => {
                 false
