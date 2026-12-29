@@ -2734,3 +2734,12 @@ lib	verify::ct_ahead::tests::a_thread_that_fails_with_no_check_in_hand_leaves_no
 lib	verify::ct_ahead::tests::checks_made_ahead_are_stopped_when_memory_is_short_and_not_made_ahead_again	0.0
 lib	verify::ct_hooks::tests::the_callers_that_hold_the_code_of_a_marked_function_are_named	0.0
 lib	verify::ct_hooks::tests::the_marks_of_a_function_without_code_are_applied_where_a_caller_passes_its_own_secrets	0.0
+guard_absolute	guard_given_by_the_linker_script	0.7
+guard_absolute	guard_that_is_not_a_word_of_its_own	0.3
+guard_absolute	wrong_checks_are_still_differences	1.0
+raw_table	a_data_mark_over_code_counts_for_nothing	0.0
+raw_table	an_altered_entry_is_a_difference_and_is_not_counted	0.0
+raw_table	an_entry_no_input_selects_is_not_counted	0.0
+raw_table	the_elf_file_and_the_raw_image_of_a_build_have_the_same_bytes_proved	0.3
+raw_table	the_entries_that_share_the_default_are_counted_in_a_raw_image	0.0
+lib	image::tests::an_absolute_symbol_is_kept_whatever_type_the_linker_gave_it	0.0
