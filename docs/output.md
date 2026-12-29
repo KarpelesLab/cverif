@@ -277,6 +277,29 @@ function its first byte is in (see below). 100% on both sides
 therefore means: every statement that has code is on a proved path, and every
 byte of the code sections is proved code, a proved constant, or padding.
 
+A word of a **table of addresses** (a `switch` compiled to
+`ldr pc, [table, index, lsl #2]`) is read when some input of a proved path
+selects it. Inputs without a case of their own go to the default through
+different words that hold the same address: each of those words is counted,
+and a word that no input selects is not, whatever it holds. The words that
+may be selected are those the path leaves the index a way to (the bound the
+code puts on it before the jump), in an ELF file, in a raw image and in an
+image stripped of its mapping symbols alike. A `$d` mapping symbol never makes
+a byte count: where the path puts no bound on the index, the range it marks
+only says which words are asked about.
+
+The same function as an ELF file and as a raw image with a symbol table has
+the same bytes proved. The totals can differ by the bytes that align data
+among the code. The halfword before a literal pool or a table, and the zero
+byte after a byte table of odd length, are left out of the total where the
+image marks the data: an ELF file does with its `$d` mapping symbols. A raw
+image marks none, so those bytes stay in its total as bytes that nothing
+accounts for. With `--discover` the pools and tables are found from the code
+that reads them, and the halfword before one is left out again. Such a run
+counts what lies outside the code it found, the fill after the last function
+included, as unproved: that those bytes are padding is a guess from their
+contents.
+
 A range that is set aside has the state `set-aside` in the JSON and says on
 whose word, as `"why"`: `declared by the user (--data)`, `declared by the
 user (--unknown)`, or what discovery classified the bytes as, with its

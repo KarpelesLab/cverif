@@ -44,6 +44,11 @@ carry constant-time marks after its names, for an ELF file as well (see
 [Marks in the symbol table](constant-time.md#marks-in-the-symbol-table)), and the
 mark `caller-frame=N` (see [Functions that run in their caller's
 frame](#functions-that-run-in-their-callers-frame---caller-frame)).
+The mapping symbols of an `nm --special-syms` table (`$t`, `$d`, `$a`) are
+read past: a symbol table marks no data among the code of a raw image, and
+the result is the same with or without them. What is a table or a literal
+pool there is what the proved paths read as one (see
+[What the two coverage figures count](output.md#what-the-two-coverage-figures-count)).
 
 What an ELF file loads is read from the sections that are allocated
 (`SHF_ALLOC`), by their flags and not by their names: code and data are read
