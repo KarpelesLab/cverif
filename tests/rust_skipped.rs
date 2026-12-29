@@ -2488,3 +2488,50 @@ fn a_refusal_for_a_macro_says_where_the_macro_is_from() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_macro_that_stays_may_write_built_in_attributes() {
+    proved_and_changed(
+        "unread-attr",
+        "unread_attr.rs",
+        "held",
+        "x.wrapping_add(1)",
+        "x.wrapping_add(2)",
+    );
+    let text = text_of(corpus("unread_attr.rs"));
+    let read = |old: &str, new: &str| {
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        cverif::rust::parse_text("unread_attr.rs", &text.replace(old, new))
+    };
+    // The function that holds the macro is not read. The rest is.
+    let program = read("2u32", "2u32").unwrap();
+    let function = |name: &str| program.funcs.iter().find(|f| &*f.name == name).unwrap();
+    assert!(function("undecided").unsupported.is_some());
+    assert!(function("held").unsupported.is_none());
+    // An attribute whose name a captured token gives, or goes on after,
+    // could be any macro. So could one under a path, and what a
+    // `cfg_attr` adds. A `#` apart from its bracket could stand before
+    // another, and one of the arguments could be put anywhere.
+    for (old, new) in [
+        ("#[inline(always)]", "#[$t]"),
+        ("#[inline(always)]", "#[inline $t]"),
+        ("#[inline(always)]", "#[inline::always]"),
+        ("#[inline(always)]", "#[dep::attach]"),
+        ("#[inline(always)]", "#[attach]"),
+        ("#[inline(always)]", "#[derive(Clone)]"),
+        ("#[inline(always)]", "#[cfg_attr(all(), attach)]"),
+        ("#[inline(always)]", "#[unsafe(no_mangle)]"),
+        ("#[inline(always)]", "#![allow(unused)]"),
+        ("#[cold]", "$(#)* [cold]"),
+        ("#[cold]", "# $t"),
+        ("#[must_use]", "#[must_use] #"),
+        ("kind!(u32 + Send)", "kind!(u32 + Send, #[inline])"),
+        ("kind!(u32 + Send)", "kind!(u32 + Send, #)"),
+    ] {
+        let refused = read(old, new).err().unwrap_or_else(|| panic!("{new} is read"));
+        assert!(
+            refused.contains("unexpanded Rust macro 'kind!' on line 44 may add items to the crate"),
+            "{new}: {refused}"
+        );
+    }
+}

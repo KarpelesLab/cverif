@@ -752,7 +752,15 @@ are:
   of its definition and of its arguments. Where neither holds `impl`,
   `macro_rules`, a `#`, or a `!` that could follow a name or a captured
   fragment, no expansion holds an impl, a macro definition, an
-  attribute or another macro.
+  attribute or another macro. A `#` of the definition is allowed where
+  the attribute it begins is written out there and is built in:
+  `#[inline]`, `#[cold]`, `#[must_use]`, `#[doc ...]`, `#[deprecated]`,
+  `#[cfg(...)]` or a lint level, with the name followed by `]`, `(` or
+  `=`. A transcription copies the tokens of a definition in order, so
+  that `#` stands before the same bracket in every expansion, and
+  rustc rejects a macro under the name of a built-in attribute. A `#`
+  among the arguments, one before a captured name (`#[$name]`), and
+  one before a path or a `cfg_attr` are refused.
 
 The function that holds such a macro is unsupported where the macro is
 not one the front end evaluates, and the rest of the crate is read. The

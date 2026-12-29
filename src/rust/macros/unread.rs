@@ -72,14 +72,49 @@ fn is_name(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && !KEYWORDS.contains(&text)
 }
 
+/// Whether the `#` at `at` of a definition begins a built-in attribute
+/// that is written out there: `[`, the name and what ends the name are
+/// tokens of the definition, in that order. A transcription copies the
+/// tokens of the definition in order and a group as a group, so in every
+/// expansion this `#` stands before the same bracket, which begins with
+/// the same name: a lint level, `inline`, `cold`, `must_use`, `doc`,
+/// `deprecated` or `cfg`. None of them is a macro, and no import takes
+/// the name of one. What the name is not followed by is `::` or a
+/// captured token, which could go on to the path of a macro.
+fn written_attribute(definition: &[Token<'_>], at: usize) -> bool {
+    let text = |k: usize| definition.get(at + k).map_or("", |t| t.text);
+    text(1) == "["
+        && matches!(
+            text(2),
+            "allow"
+                | "expect"
+                | "warn"
+                | "deny"
+                | "forbid"
+                | "inline"
+                | "cold"
+                | "must_use"
+                | "doc"
+                | "deprecated"
+                | "cfg"
+        )
+        && matches!(text(3), "]" | "(" | "=")
+}
+
 /// Whether no expansion built from this definition and these arguments
 /// holds an item that reaches outside its block. A `macro_rules!` macro
 /// only arranges the tokens of its body and of its arguments. An impl
 /// needs the keyword, a macro definition its own, an attribute a `#`, and
-/// another macro, which could bring any of them, a `!` after a name.
+/// another macro, which could bring any of them, a `!` after a name. A
+/// `#` of the definition is no concern where the attribute it begins is
+/// written out and built in. One the arguments bring could be put before
+/// any bracket.
 pub(super) fn itemless(definition: &[Token<'_>], args: &[Token<'_>]) -> bool {
-    let written = |t: &Token<'_>| matches!(t.text, "impl" | "macro_rules" | "#");
-    if definition.iter().chain(args).any(written) {
+    let written = |t: &Token<'_>| matches!(t.text, "impl" | "macro_rules");
+    if definition.iter().chain(args).any(written) || args.iter().any(|t| t.text == "#") {
+        return false;
+    }
+    if (definition.iter().enumerate()).any(|(i, t)| t.text == "#" && !written_attribute(definition, i)) {
         return false;
     }
     // A `!` that the arguments bring can be put after any name.
