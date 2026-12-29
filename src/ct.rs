@@ -1512,6 +1512,34 @@ impl Spec {
             .filter(|s| !s.writable)
             .map(|s| (s.addr, s.addr.wrapping_add(s.data.len() as u32)))
             .collect();
+        // Which code of the image is a function that does not return is a fact of the
+        // functions, which only the one who knows where each function's code is can tell:
+        // `Spec::set_noreturn`, which `verify` calls.  Until then, the code under a name is
+        // taken not to return only where no function of that name in the source returns
+        // (whichever of them the code is, it is one declared so): two units may each have a
+        // static function of one name, of which one returns.
+        let mut noreturn: HashMap<u32, String> = HashMap::new();
+        for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
+            let mut named = (prog.funcs.iter().enumerate())
+                .filter(|(_, f)| *f.name == *s.name)
+                .peekable();
+            if named.peek().is_some() && named.all(|(i, _)| prog.is_noreturn(i as u32)) {
+                noreturn.entry(s.addr & !1).or_insert_with(|| s.name.clone());
+            }
+        }
+        // The stack protector's failure handler (see `STACK_CHK_FAIL`), defined in the image
+        // or, in a relocatable object, external; unless the source defines one that returns
+        // (a branch into a call the source makes itself is then not one into a failure).
+        let returns = (prog.funcs.iter().enumerate())
+            .any(|(i, f)| *f.name == *STACK_CHK_FAIL && f.body.is_some() && !prog.is_noreturn(i as u32));
+        let chk = (image.symbols.iter())
+            .filter(|s| s.kind == SymKind::Func && s.name == STACK_CHK_FAIL)
+            .map(|s| s.addr)
+            .chain((image.externals.iter()).filter(|e| e.1 == STACK_CHK_FAIL).map(|e| *e.0))
+            .filter(|_| !returns);
+        for a in chk {
+            noreturn.insert(a & !1, STACK_CHK_FAIL.to_string());
+        }
         Some(Spec {
             timing: Timing::of(&image.profile),
             given: given::Given::new(given::Maps {
@@ -1523,11 +1551,7 @@ impl Spec {
             public,
             image: image_ranges,
             rom,
-            // (Which code of the image is a function that does not return is a fact of
-            // the functions, which only the one who knows where each function's code is
-            // can tell: `Spec::set_noreturn`.  Until then no code is taken not to return,
-            // and every branch condition has to be independent of the secrets.)
-            noreturn: HashMap::new(),
+            noreturn,
             readonly,
             declared: Public::new(prog, global_addr, opts),
         })
@@ -1650,7 +1674,9 @@ impl Spec {
     /// By address, of the function whose code is there: never of every function of a name.
     /// Two units may each have a static function of one name, one of which returns; a
     /// branch on a secret into a call of the one that returns is a leak like any other
-    /// (see `verify::ct_hooks::ct_noreturn`, which makes the map).
+    /// (see `verify::ct_hooks::ct_noreturn`, which makes the map).  It replaces what
+    /// [`Spec::new`] could tell without knowing where each function's code is: the names
+    /// under which no function of the source returns.
     pub(crate) fn set_noreturn(&mut self, at: HashMap<u32, String>) {
         self.noreturn = at;
     }
