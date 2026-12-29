@@ -154,7 +154,11 @@ pub struct Parser<'a> {
     literal_locals: Vec<u32>,
     last_restrict: bool,
     last_const: bool,
-    /// A noreturn attribute or `_Noreturn` was seen in the current external declaration.
+    /// A noreturn attribute or `_Noreturn` was seen that is the declarator's being read in
+    /// the current external declaration: among the declaration specifiers (every declarator
+    /// of the declaration then has it), before the declarator or after it (that one only).
+    /// Not one of a parameter, a member or a type name inside it (`noreturn_applies`): that
+    /// is said of another function, a pointer's.
     noreturn_seen: bool,
     /// `cmse_nonsecure_call` seen since the start of the declaration specifiers, not yet
     /// given to a function type (see `type_suffix`).
@@ -1562,7 +1566,7 @@ impl<'a> Parser<'a> {
                 self.prog.may_alias = true;
                 self.may_alias_pending += 1;
             }
-            "noreturn" => self.noreturn_seen = true,
+            "noreturn" => self.noreturn_seen |= self.decl_attr_applies(),
             "gnu_inline" => self.gnu_inline_seen = true,
             "weak" => {
                 self.weak_seen = true;
@@ -1803,7 +1807,7 @@ impl<'a> Parser<'a> {
                     None,
                     "deprecated" | "fallthrough" | "maybe_unused" | "nodiscard" | "unsequenced" | "reproducible",
                 ) => {}
-                (None, "noreturn" | "_Noreturn") => self.noreturn_seen = true,
+                (None, "noreturn" | "_Noreturn") => self.noreturn_seen |= self.decl_attr_applies(),
                 (Some("gnu"), _) => {
                     // As inside `__attribute__((...))`.
                     self.pos = name_at;
@@ -1849,7 +1853,7 @@ impl<'a> Parser<'a> {
                 "inline" => spec.is_inline = true,
                 "const" => spec.is_const = true,
                 "volatile" => spec.is_volatile = true,
-                "_Noreturn" => self.noreturn_seen = true,
+                "_Noreturn" => self.noreturn_seen |= self.decl_attr_applies(),
                 "_Atomic" if self.peek_at(1).is_punct("(") => {
                     // `_Atomic ( type-name )`, the atomic type specifier (C11 6.7.2.4).
                     let loc = self.loc();
@@ -2037,7 +2041,10 @@ impl<'a> Parser<'a> {
         let outer_std = self.may_alias_std;
         // (Nor is `cleanup` there a variable's.)
         let cleanup_ok = std::mem::replace(&mut self.cleanup.ok, false);
+        // (Nor is `noreturn` on a member what the declaration declares.)
+        let noreturn = self.noreturn_seen;
         let r = self.record_spec1(is_union);
+        self.noreturn_seen = noreturn;
         self.cleanup.ok = cleanup_ok;
         self.aligned = outer_aligned;
         self.member_packed = outer_packed;
@@ -2694,7 +2701,16 @@ impl<'a> Parser<'a> {
                 // `cverif_public` there is about the memory the pointer points to.)
                 let before = self.secret_seen & MARK_PUBLIC;
                 self.secret_seen &= !MARK_PUBLIC;
+                // (`noreturn` after the `*` of a pointer to a function is said of the
+                // function pointed to, not of a function that returns the pointer: clang's
+                // reading.  GCC gives it to the function declared, whose calls are then
+                // compared with code after them that GCC left out: a difference.)
+                let noreturn = self.noreturn_seen;
+                let to_func = matches!(self.prog.ty(self.prog.pointee(ty).unwrap_or(ty)), Type::Func(_));
                 ty = self.attrs_on_type(ty)?;
+                if to_func {
+                    self.noreturn_seen = noreturn;
+                }
                 if self.secret_seen & MARK_PUBLIC != 0 {
                     self.secret_seen = (self.secret_seen & !MARK_PUBLIC) | MARK_PTR_PUBLIC;
                 }
@@ -3071,10 +3087,13 @@ impl<'a> Parser<'a> {
         let outer = std::mem::take(&mut self.may_alias_pending);
         // (Nor is `cleanup` in it a variable's.)
         let cleanup_ok = std::mem::replace(&mut self.cleanup.ok, false);
+        // (Nor `noreturn` in it the function's that the declaration declares.)
+        let noreturn = self.noreturn_seen;
         let d = self.declspec().and_then(|(base, _)| {
             self.last_const = false;
             self.declarator(base)
         });
+        self.noreturn_seen = noreturn;
         self.cleanup.ok = cleanup_ok;
         let d = d?;
         if d.name.is_some() {
@@ -3131,7 +3150,12 @@ impl<'a> Parser<'a> {
         // declarator's own attributes ask for, to that one.)
         let spec_aligned = self.aligned;
         let spec_may_alias = self.may_alias_pending;
+        // (`noreturn` among the specifiers is every declarator's; one before or after a
+        // declarator is that declarator's, and says nothing of the next: in `void stop(void)
+        // __attribute__((noreturn)), log(int);` only `stop` does not return.)
+        let spec_noreturn = self.noreturn_seen;
         loop {
+            self.noreturn_seen = spec_noreturn;
             self.aligned = spec_aligned;
             self.may_alias_pending = self.may_alias_pending.max(spec_may_alias);
             self.last_const = spec.is_const;
@@ -3163,6 +3187,8 @@ impl<'a> Parser<'a> {
                 self.declare(name, Sym::Typedef(ty));
             } else if let Type::Func(mut ft) = self.prog.ty(d.ty).clone() {
                 self.knr_types.clear();
+                // (`noreturn` in the declaration of an old-style parameter is that parameter's.)
+                let noreturn = self.noreturn_seen;
                 if !ft.proto && !ft.params.is_empty() && self.is_typename() {
                     // Old-style definition: the parameter declarations follow the declarator.
                     while !self.is("{") {
@@ -3200,11 +3226,15 @@ impl<'a> Parser<'a> {
                         self.expect(";")?;
                     }
                 }
+                self.noreturn_seen = noreturn;
                 let id = self.declare_func(&name, label.as_ref(), ft.clone(), &spec, d.loc);
                 let name = self.prog.funcs[id as usize].name.clone();
                 self.declared_under_pragma(id);
                 self.attrs()?;
                 if self.noreturn_seen {
+                    // (Of this function, `Program::is_noreturn`; the name is kept for
+                    // those who read the set of names.)
+                    self.prog.noreturn_fns.insert(id);
                     self.prog.noreturn.insert(name.clone());
                 }
                 if self.returns_twice_seen {

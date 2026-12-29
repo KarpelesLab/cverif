@@ -3219,6 +3219,33 @@ Stores to the function's own local objects are not compared, even when their
 address was given away earlier. A
 call to a function declared `noreturn` ends the path in the same way.
 
+That a function does not return is a fact of that function, not of its name
+(C11 6.7.4p8: a function declared `_Noreturn` shall not return). A static
+function is its own unit's: one that returns is compared after its call though
+a static function of another unit has the same name and is declared
+`noreturn`. A function with external linkage is one function in every unit,
+so what one unit declares holds wherever it is called: declared `noreturn`
+where it is called and defined without the attribute in another unit, its
+returning is undefined, and the caller's code may have nothing after the call.
+The attribute is of the function whose declarator it is written before or
+after, or of every function of a declaration that has it among its
+specifiers: not of the next declarator of the list, nor of a function that
+only has a parameter, a member of its return type or an object declared beside
+it that points to a function that does not return. (Where GCC and clang
+differ, the reading that compares more is taken: an attribute after the `*`
+of a function that returns a pointer to a function is clang's, of the
+function pointed to; one on a `typedef` of a function type is GCC's, ignored.)
+
+The C library's `abort`, `exit` and the like need no declaration to end a
+path where the call is read as the library's function. A call of one that an
+object file leaves to the link is a call of a function of which nothing is
+known, after which the source goes on; a hosted compiler takes it for its
+built-in and leaves out what follows. A difference found there in a hosted
+program is looked at again with the call read as one that does not return: if
+it is gone, the result is INCONCLUSIVE (`the binary may rely on what the C
+library promises of abort, whose code is not in the input`), and nothing is
+proved. In a freestanding program (`-ffreestanding`) it stays a difference.
+
 ## One name at several addresses
 
 Function symbols that share an *address* are one piece of code and a call is

@@ -25,7 +25,7 @@ use std::collections::HashSet;
 
 /// For every function: is it known never to return zero?  Nothing is said of the functions
 /// marked in `unknown` (those whose definition in the source may not be the one that runs),
-/// nor of those whose name is in `noreturn_lib` or `prog.noreturn` (they do not return).
+/// nor of those declared `noreturn` or whose name is in `noreturn_lib` (they do not return).
 ///
 /// A name of `noreturn_lib` is one of a function the program does not define (see
 /// `noreturn_calls`): a function the program defines under it returns where its body does.
@@ -37,9 +37,9 @@ pub fn nonzero_results(prog: &Program, unknown: &[bool], noreturn_lib: &[&str], 
     nonzero_results_of(prog, unknown, &noreturn_calls(prog, noreturn_lib), twice_lib)
 }
 
-/// For every function: does a call of it not return, by what the source declares
-/// (`prog.noreturn`: `_Noreturn`, the `noreturn` attribute) or by its name, one of
-/// `noreturn_lib`?
+/// For every function: does a call of it not return, by what the source declares of that
+/// function (`Program::is_noreturn`: `_Noreturn`, the `noreturn` attribute) or by its name,
+/// one of `noreturn_lib`?
 ///
 /// A name counts only for a function the program does not define.  `abort` is the C
 /// library's function where the library provides it; a program that defines a function
@@ -54,8 +54,8 @@ pub fn nonzero_results(prog: &Program, unknown: &[bool], noreturn_lib: &[&str], 
 /// function the program only declares, whether its call is read as one of the library's
 /// function at all (`c::exec::CEnv::noreturn_by_name`).
 pub(crate) fn noreturn_calls(prog: &Program, noreturn_lib: &[&str]) -> Vec<bool> {
-    (prog.funcs.iter())
-        .map(|f| prog.noreturn.contains(&*f.name) || (f.body.is_none() && noreturn_lib.contains(&&*f.name)))
+    (prog.funcs.iter().enumerate())
+        .map(|(i, f)| prog.is_noreturn(i as u32) || (f.body.is_none() && noreturn_lib.contains(&&*f.name)))
         .collect()
 }
 

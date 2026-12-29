@@ -730,7 +730,8 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
     );
     // Where each coverage point is: a result carries the points it reached by number.
     d.debug(&(prog.ncov, &prog.cov_info, &prog.files, &prog.fortify_flags));
-    let mut names: Vec<String> = prog.noreturn.iter().map(|x| format!("noreturn {x}")).collect();
+    // (Which functions are declared `noreturn`, by function: `Program::is_noreturn`.)
+    let mut names: Vec<String> = prog.noreturn_fns.iter().map(|x| format!("noreturn {x}")).collect();
     names.extend(prog.returns_twice.iter().map(|x| format!("returns_twice {x}")));
     names.extend(
         prog.no_stack_protector

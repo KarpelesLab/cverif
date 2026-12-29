@@ -639,7 +639,7 @@ fn halts(p: &Program, b: &crate::c::ast::Block) -> bool {
         let EK::Addr(f) = &callee.kind else { return false };
         let EK::Func(id) = f.kind else { return false };
         let name = &p.funcs[id as usize].name;
-        crate::c::exec::NORETURN.contains(&&**name) || p.noreturn.contains(name)
+        crate::c::exec::NORETURN.contains(&&**name) || p.is_noreturn(id)
     })
 }
 

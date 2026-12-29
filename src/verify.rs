@@ -1567,7 +1567,7 @@ fn code_key(prog: &Program, fid: u32) -> Option<String> {
     let mut key = String::new();
     let locals: Vec<crate::c::ast::TypeId> = f.locals.iter().map(|l| l.ty).collect();
     let flags = (
-        prog.noreturn.contains(&f.name),
+        prog.is_noreturn(fid),
         prog.returns_twice.contains(&f.name),
         prog.naked.contains(&f.name),
         prog.constant_time.contains(&f.name),
@@ -7457,7 +7457,7 @@ fn own_pure_fid(job: &Job, fid: u32) -> bool {
     job.opaque.get(fid).copied().unwrap_or(false)
         && !taken_for_library(job, fid)
         && !job.env.replaceable.get(fid).copied().unwrap_or(false)
-        && !p.noreturn.contains(&f.name)
+        && !p.is_noreturn(fid as u32)
         && !p.returns_twice.contains(&f.name)
         && !crate::c::exec::RETURNS_TWICE.contains(&&*f.name)
         // (Where that is so however the calls the function makes are taken.)
@@ -14992,7 +14992,7 @@ fn verify_attempt(
             f.name
         ));
     }
-    if prog.naked.contains(&f.name) && !naked_noreturn_calls(prog, f) {
+    if prog.naked.contains(&f.name) && !naked_noreturn_calls(prog, fid) {
         verify_naked(prog, image, env, fid, sym, &mut out);
         if out.report.status == Status::Proved && prog.rust.contains_key(&fid) {
             out.report.assumes.push(RUST_CORE_PATHS.into());
@@ -18141,12 +18141,13 @@ fn never_returns(image: &Image, entry: u32, depth: u32, memo: &mut HashMap<u32, 
 /// a straight line of ordinary C calls with the usual ABI, provided the
 /// final call cannot return. Keep it opaque to its callers. In particular,
 /// do not use the stack-switch rule for falling off the end.
-fn naked_noreturn_calls(prog: &Program, f: &crate::c::ast::Func) -> bool {
+fn naked_noreturn_calls(prog: &Program, fid: u32) -> bool {
     use crate::c::ast::{EK, Expr, OpKind, Term};
     fn plain(e: &Expr) -> bool {
         !matches!(e.kind, EK::Asm(_) | EK::AsmBlock(_) | EK::Call(..)) && e.children().into_iter().all(plain)
     }
-    if !prog.noreturn.contains(&f.name)
+    let f = &prog.funcs[fid as usize];
+    if !prog.is_noreturn(fid)
         || f.ty.ret != VOID
         || f.ty.variadic
         || f.unsupported.is_some()
@@ -18174,7 +18175,7 @@ fn naked_noreturn_calls(prog: &Program, f: &crate::c::ast::Func) -> bool {
         if diverges || !args.iter().all(plain) {
             return false;
         }
-        diverges = prog.noreturn.contains(&prog.funcs[id as usize].name);
+        diverges = prog.is_noreturn(id);
     }
     diverges
 }

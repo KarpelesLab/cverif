@@ -416,9 +416,10 @@ impl CEnv<'_> {
 
     /// For every function of the program: does a call of it not return, as the call is
     /// read where the function that makes it is verified (`CExec::call_inner`)?  One the
-    /// source declares `noreturn` (C11 6.7.4p8: its returning is undefined), or the
-    /// library's by its name (`noreturn_by_name`); a name that is another name of one of the
-    /// program's definitions (`alias_of`) is that definition.
+    /// source declares `noreturn` (C11 6.7.4p8: its returning is undefined; of the function
+    /// itself, `Program::is_noreturn`, whatever another function of its name is declared),
+    /// or the library's by its name (`noreturn_by_name`); a name that is another name of
+    /// one of the program's definitions (`alias_of`) is that definition.
     ///
     /// The facts read from the paths of a function's body end a path at such a call
     /// (`results::nonzero_results_of`, `results::result_ranges_of`, `callers::callers_read`):
@@ -431,8 +432,8 @@ impl CEnv<'_> {
         let p = self.prog;
         (0..p.funcs.len())
             .map(|i| {
-                let f = &p.funcs[self.alias_of.get(i).copied().flatten().map_or(i, |a| a as usize)];
-                p.noreturn.contains(&f.name) || self.noreturn_by_name(f)
+                let i = self.alias_of.get(i).copied().flatten().map_or(i, |a| a as usize);
+                p.is_noreturn(i as u32) || self.noreturn_by_name(&p.funcs[i])
             })
             .collect()
     }
@@ -13023,6 +13024,21 @@ impl<'a> CExec<'a> {
                 ctx.unlinked_builtin.insert(f.name.to_string());
             }
         }
+        // (Likewise a call of a name whose library function does not return (`NORETURN`),
+        // which the source does not declare so and whose code is not here: read as a call
+        // of an unknown function, after which the source goes on, while a hosted compiler
+        // left out what follows the call of its built-in.  A difference found next to it
+        // is shown only if it stands where the call does not return, and nothing is proved
+        // by that reading.  Not in a freestanding program, whose compiler keeps what
+        // follows the call: the difference is one.)
+        if f.body.is_none()
+            && !here
+            && NORETURN.contains(&&*f.name)
+            && !self.prog().is_noreturn(fid)
+            && self.hosted_program(ctx)
+        {
+            ctx.unlinked_library.insert(f.name.to_string());
+        }
         // (What this call is given of the library's meaning: see `Event::library`.)
         self.pending_library = false;
         if f.body.is_some() && !opaque {
@@ -13609,7 +13625,7 @@ impl<'a> CExec<'a> {
                     return Ok(r);
                 }
                 // (Or appended to a string whose length the path does not show.)
-                if let Some(r) = self.literal_append(ctx, f, e, args, &vals)? {
+                if let Some(r) = self.literal_append(ctx, fid, e, args, &vals)? {
                     return Ok(r);
                 }
             }
@@ -13811,8 +13827,9 @@ impl<'a> CExec<'a> {
         // library's meaning of the name, which needs its code.)
         // (`here`: no function of that list is one the program's own definition stands
         // for, so this is `library_here` as `CEnv::noreturn_by_name` asks it.)
-        let by_name = NORETURN.contains(&&*f.name) && here && !p.noreturn.contains(&f.name);
-        let noreturn = by_name || p.noreturn.contains(&f.name);
+        // (Declared so: this function, not another of its name, `Program::is_noreturn`.)
+        let by_name = NORETURN.contains(&&*f.name) && here && !p.is_noreturn(fid);
+        let noreturn = by_name || p.is_noreturn(fid);
         let twice = RETURNS_TWICE.contains(&&*f.name) || p.returns_twice.contains(&f.name);
         self.pending_library |= by_name;
         self.fp_sig(&f.ty);
@@ -14622,13 +14639,14 @@ impl<'a> CExec<'a> {
     /// character stored over the one at `d + n`, which `n` being the length says is there
     /// (the compilers make nothing of such a call).  None where the call is not one of
     /// these: it is then an event like any other.
-    fn literal_append(&mut self, ctx: &mut Ctx, f: &Func, e: &Expr, args: &[Expr], vals: &[(T, bool)]) -> R<Option<T>> {
+    fn literal_append(&mut self, ctx: &mut Ctx, fid: u32, e: &Expr, args: &[Expr], vals: &[(T, bool)]) -> R<Option<T>> {
         let p = self.prog();
+        let f = &p.funcs[fid as usize];
         if &*f.name != "strcat"
             || vals.len() != 2
             || args.len() != 2
             || f.body.is_some()
-            || p.noreturn.contains(&f.name)
+            || p.is_noreturn(fid)
             || p.returns_twice.contains(&f.name)
         {
             return Ok(None);

@@ -1120,8 +1120,15 @@ pub struct Program {
     /// While a function is parsed: its GNU statement expressions with control flow inside,
     /// by the hidden local that holds the value (see [`StmtExpr`]).
     pub(crate) stmt_exprs: HashMap<u32, StmtExpr>,
-    /// Names of functions declared `_Noreturn` / `__attribute__((noreturn))`.
+    /// Names of functions declared `_Noreturn` / `__attribute__((noreturn))`.  A name is
+    /// not a function: two units may each have a static function of one name, one of
+    /// which returns.  Nothing is decided from this set; see `noreturn_fns`.
     pub noreturn: std::collections::HashSet<Rc<str>>,
+    /// The functions declared `_Noreturn` / `__attribute__((noreturn))`, by function id:
+    /// the function the declaration that carries it declares, as a call is resolved (a
+    /// static function of the unit, else the one function of external linkage of that
+    /// name).  See `Program::is_noreturn`, the only reader.
+    pub(crate) noreturn_fns: std::collections::HashSet<u32>,
     /// Names of functions declared `__attribute__((returns_twice))`.
     pub returns_twice: std::collections::HashSet<Rc<str>>,
     /// Names of functions declared `__attribute__((no_stack_protector))`: no stack protector
@@ -1233,6 +1240,30 @@ pub struct Program {
 }
 
 impl Program {
+    /// Is the function `fid` declared `_Noreturn` / `__attribute__((noreturn))`: does some
+    /// declaration of that very function carry it?  Its returning to its caller is then
+    /// undefined (C11 6.7.4p8), so a path of the source ends at a call of it.
+    ///
+    /// Of the function, never of its name: a static function is its unit's own, and what
+    /// another unit says of a function of the same name (a static one of its own, or the
+    /// external one) is nothing to it.  A function of external linkage is one function in
+    /// every unit (6.2.2p2), defined in the program or not (the library's `abort`), so what
+    /// one unit's declaration says holds of every call of it:
+    ///
+    /// - declared `noreturn` where it is called and defined without it in another unit:
+    ///   the caller's compiler was told and may have dropped the code after the call; if
+    ///   the definition returns, that is undefined, whatever the definition's unit says;
+    /// - defined (or declared in one unit) `noreturn` and called through a declaration
+    ///   without it: the caller's compiler kept the code after the call, which no defined
+    ///   execution reaches, the function being one that shall not return; the path ends at
+    ///   the call there too, and that code is not compared.
+    ///
+    /// Units that see no declaration of the function at all (one with a static function of
+    /// that name) do not call it.
+    pub(crate) fn is_noreturn(&self, fid: u32) -> bool {
+        self.noreturn_fns.contains(&fid)
+    }
+
     /// What is taken as known of GCC in the program's units, for the report's "source read
     /// as" line (None where nothing is): GCC's strict aliasing (with its rule beyond ISO C)
     /// and predefined macros, each with the units it holds in and whether any of it came from
