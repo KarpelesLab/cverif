@@ -1514,11 +1514,16 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
     trait is not known is then taken to give the type the method.
   - Anything else an import may bring is taken to be a trait with the
     method: an import without a name (`use path as _`), one that does
-    not resolve, and an item of the library that is neither one of the
+    not resolve, an item of the library that is neither one of the
     traits above nor one of the modules, types, functions and macros
     the verifier knows to be none ("the import of 'core::ops::Coroutine'
     may bring a trait into scope that has a method 'borrow', which is
-    then found before it").
+    then found before it"), and an item of a crate that is not given
+    (`use other::Take;` in a file that is read alone): such a trait may
+    have an impl for every type. An import is known to be no trait where
+    it names a module, a type or an alias of its crate, and, where every
+    `trait` of that crate was read, anything else under a module or a
+    type of that crate.
 
   The verifier has one type for `&T` and `&mut T`. A receiver that is a
   parameter of the function is the reference its type is written to be

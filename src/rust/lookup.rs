@@ -934,11 +934,11 @@ impl Parser<'_, '_> {
                 continue;
             };
             // What the path names, in the crate that declares it.
-            let (owner, item, lib) = match names.dependency_item(&path) {
-                Ok(Some((lib, item))) => (&lib.names, item, true),
+            let (owner, item, library) = match names.dependency_item(&path) {
+                Ok(Some((lib, item))) => (&lib.names, item, Some(lib)),
                 // The crate itself, under its name.
                 Ok(None) if path.starts_with('@') && !path.contains("::") => continue,
-                Ok(None) if !path.starts_with('@') => (names, path.clone(), false),
+                Ok(None) if !path.starts_with('@') => (names, path.clone(), None),
                 _ => {
                     scope.unknown = Some(format!("the import of '{}'", path.trim_start_matches('@')));
                     continue;
@@ -951,14 +951,33 @@ impl Parser<'_, '_> {
                     scope.unknown = Some(format!("the import of '{item}'"));
                 }
             } else if let Some(methods) = owner.lookup.traits.get(&item) {
-                if !lib {
+                if library.is_none() {
                     scope.local.push(item);
                 } else if let Some(method) = methods.get(name) {
                     scope.foreign.push((*method, path.trim_start_matches('@').to_owned()));
                 }
-            } else if !owner.lookup.complete && (lib || !self.known_item(&item)) {
-                // A `trait` of that crate was not read, and this may be it.
-                scope.unknown = Some(format!("the import of '{}'", path.trim_start_matches('@')));
+            } else {
+                // Anything else has to be known to be no trait. An item
+                // that the type namespace of its crate has under the path
+                // is none: no trait stands beside it. Where every `trait`
+                // of that crate was read, so is anything else the crate
+                // has, and anything under a module or a type of the crate.
+                // A path that leads out of the crate, to one that is not
+                // given, names something that is not known: it may be a
+                // trait, with an impl for every type.
+                let functions = library.map_or(self.functions, |lib| &lib.functions);
+                let nominal = |path: &str| owner.types.named.contains_key(path) || owner.lookup.nominal.contains(path);
+                let typed = nominal(&item) || owner.types.aliases.contains_key(&item) || owner.is_module("", &item);
+                let valued = functions.contains_key(&item)
+                    || owner.constants.contains_key(&item)
+                    || owner.const_names.contains(&item)
+                    || owner.statics.contains_key(&item);
+                let inside = item
+                    .rsplit_once("::")
+                    .is_none_or(|(parent, _)| owner.is_module("", parent) || nominal(parent));
+                if !(typed || owner.lookup.complete && (valued || inside)) {
+                    scope.unknown = Some(format!("the import of '{}'", path.trim_start_matches('@')));
+                }
             }
         }
         scope
@@ -975,19 +994,6 @@ impl Parser<'_, '_> {
             .or_else(|| interface.strip_prefix("core::"))?;
         let methods = STANDARD[standard(item)?].methods;
         methods.iter().find(|m| m.0 == name).map(|m| m.1)
-    }
-
-    /// Whether a path of the crate names something that is no trait.
-    fn known_item(&self, path: &str) -> bool {
-        let names = &*self.names;
-        self.functions.contains_key(path)
-            || names.types.named.contains_key(path)
-            || names.types.aliases.contains_key(path)
-            || names.constants.contains_key(path)
-            || names.const_names.contains(path)
-            || names.statics.contains_key(path)
-            || names.lookup.nominal.contains(path)
-            || names.is_module("", path)
     }
 
     /// Which reference a receiver is written to be: `&mut` (true) or `&`

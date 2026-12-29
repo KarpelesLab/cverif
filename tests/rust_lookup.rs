@@ -544,6 +544,29 @@ fn a_trait_has_to_be_in_scope() {
     read(&format!(
         "use core::{{borrow, cell::Cell, mem::swap}}; {borrowed} {call}"
     ));
+    // An item of a crate that is not given may be a trait with an impl
+    // for every type, whatever its name looks like. rustc 1.101 calls the
+    // method of such a trait of another crate that takes the receiver as
+    // it is, and not the type's own that borrows it (measured with a
+    // `count`: the object returns what the trait's gives).
+    for import in [
+        "use other::Take;",
+        "use other::k;",
+        "use other::deep::Thing as Mine;",
+        "extern crate other; use other::Take;",
+        "use crate::other::Take;",
+    ] {
+        refused(
+            &format!("{import} {borrowed} {call}"),
+            "may bring a trait into scope that has a method 'borrow'",
+        );
+    }
+    // What the crate declares is known: an item of a module of the crate
+    // is no trait where every trait of the crate was read.
+    read(&format!(
+        "mod other {{ pub fn k() {{}} pub struct Take; pub const N: u32 = 1; pub mod deep {{ pub type Thing = u32; }} }} \
+         use other::{{k, Take, N, deep, deep::Thing as Mine}}; {borrowed} {call}"
+    ));
     // The import of another module is not one of this module.
     read(&format!("mod other {{ use core::borrow::Borrow; }} {borrowed} {call}"));
     // A trait of the crate: in its own module, imported by name, by a glob
