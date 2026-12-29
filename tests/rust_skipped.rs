@@ -3505,3 +3505,63 @@ fn an_import_does_not_bring_what_its_module_hides_under_the_same_name() {
     assert!(matches!(status(&report, "words"), Status::Mismatch(_)));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_compile_error_under_a_condition_that_is_not_decided_is_not_in_the_build() {
+    proved_and_changed("unbuilt", "unbuilt.rs", "stepped", "3\n", "4\n");
+    let body = "pub struct G(pub u32); #[unsafe(no_mangle)] pub fn f(x: u32) -> u32 { x.wrapping_add(3) }";
+    let stop = "#[cfg(wide)] compile_error!(\"no wide build\");";
+    let writes = "macro_rules! compile_error { ($($t:tt)*) => { impl Drop for G { fn drop(&mut self) {} } }; }";
+    for (text, why) in [
+        // Without a condition, or with one that holds, there is no build.
+        ("compile_error!(\"never\");".to_owned(), "item macro 'compile_error!'"),
+        (
+            "#[cfg(all())] compile_error!(\"never\");".to_owned(),
+            "item macro 'compile_error!'",
+        ),
+        // A macro of the crate under that name writes what it likes, and
+        // one that is defined later may be the one of the crate root.
+        (format!("{writes} {stop}"), "attributes on item macro 'compile_error!'"),
+        (format!("{stop} #[macro_export] {writes}"), "may shadow compile_error!"),
+        (format!("{stop} mod later {{ {writes} }}"), "may shadow compile_error!"),
+        // So may an import.
+        (
+            format!(
+                "mod m {{ macro_rules! other {{ () => {{}}; }} pub(crate) use other as compile_error; }} use m::compile_error; {stop}"
+            ),
+            "compile_error",
+        ),
+        // Any other attribute, and a path, are not looked into.
+        (
+            "#[cfg(wide)] #[custom] compile_error!(\"\");".to_owned(),
+            "attributes on item macro 'compile_error!'",
+        ),
+        (
+            "#[cfg_attr(wide, custom)] compile_error!(\"\");".to_owned(),
+            "compile_error",
+        ),
+        (
+            "#[cfg(wide)] other::compile_error!(\"\");".to_owned(),
+            "attributes on item macro 'other::compile_error!'",
+        ),
+    ] {
+        let message = refusal(&format!("{text}\n{body}"));
+        assert!(message.contains(why), "{text}: {message}");
+    }
+    // With the condition given as set, the crate is one that does not build.
+    let mut opts = cverif::c::Options::default();
+    opts.rust.add_cfg("wide").unwrap();
+    let dir = scratch("unbuilt-set");
+    let path = dir.join("lib.rs");
+    std::fs::write(&path, format!("#![no_std]\n{stop}\n{body}")).unwrap();
+    let set = cverif::c::parse_files(std::slice::from_ref(&path), &opts);
+    assert!(set.err().is_some_and(|why| why.contains("item macro 'compile_error!'")));
+    let unset = cverif::c::parse_files(std::slice::from_ref(&path), &Default::default()).unwrap();
+    assert!(unset.funcs.iter().all(|f| f.unsupported.is_none()));
+    // Which is what rustc says of it.
+    if target_ready() {
+        assert!(compiles(&path, &dir, &[]));
+        assert!(!compiles(&path, &dir, &["--cfg", "wide"]));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -27,6 +27,11 @@ pub(in crate::rust) struct Calls {
     pub(super) included: bool,
     /// The crate exports a macro under a name `include!` is written with.
     pub(super) include_shadow: bool,
+    /// A `compile_error!` under a condition that is not decided was read
+    /// as the standard one, which no build with an object went through.
+    pub(super) unbuilt: bool,
+    /// The crate defines a macro named `compile_error`.
+    pub(super) error_shadow: bool,
     /// A macro of a crate of another edition was expanded in the crate,
     /// or one of a crate whose edition is not known.
     pub(in crate::rust) mixed: bool,
@@ -42,6 +47,8 @@ impl Calls {
         self.formatting |= calls.formatting;
         self.included |= calls.included;
         self.include_shadow |= calls.include_shadow;
+        self.unbuilt |= calls.unbuilt;
+        self.error_shadow |= calls.error_shadow;
         self.mixed |= calls.mixed;
     }
 
@@ -50,6 +57,12 @@ impl Calls {
         // lookup of their names. With all imports known, none may bind one.
         if self.included && (self.include_shadow || ["include", "concat", "env"].iter().any(|name| names.binds(name))) {
             return Err("an import or an exported macro may shadow include!, concat! or env!".into());
+        }
+        // The same for the `compile_error!` that was taken for the standard
+        // one: a macro of the crate or an import under that name could be
+        // the one meant, and that one writes items.
+        if self.unbuilt && (self.error_shadow || names.binds("compile_error")) {
+            return Err("a macro of the crate or an import may shadow compile_error!".into());
         }
         for (key, origin) in &self.prelude {
             let (module, name) = key;

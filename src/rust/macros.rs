@@ -254,7 +254,7 @@ pub(super) fn expand<'s>(
             t[0].text == "macro_use"
                 || t[1].text == "!"
                     && (sources.libraries.is_none()
-                        || matches!(t[0].text, "macro_rules" | "cfg" | "include")
+                        || matches!(t[0].text, "macro_rules" | "cfg" | "include" | "compile_error")
                         || builtin::standard(t[0].text))
         })
     {
@@ -414,6 +414,7 @@ impl<'s> Expander<'_, 's> {
                 // At the root an exported macro is found by name before a
                 // standard one, wherever it is defined.
                 self.calls.include_shadow |= exported && include::names(name);
+                self.calls.error_shadow |= name == "compile_error";
                 let open = src.peek();
                 if !opening(open) {
                     return Err("invalid macro_rules definition".into());
@@ -480,6 +481,20 @@ impl<'s> Expander<'_, 's> {
                 // the formatter's `skip` are read as nothing there. Any
                 // other could be a macro that rewrites the invocation.
                 let inert = !unknown && !exported && !local_inner && !visibility;
+                // The standard `compile_error!` under a condition that is
+                // not decided: a build in which the condition holds stops
+                // there and leaves no object, so in the build that left
+                // one the invocation is not there. Nothing is taken from
+                // that about the condition anywhere else.
+                if name == "compile_error"
+                    && !visibility
+                    && first.is_some_and(|t| self.home(t).is_none())
+                    && !self.defs.iter().any(|d| d.name == name)
+                    && self.conditional(cursor(attributes))
+                {
+                    self.calls.unbuilt = true;
+                    continue;
+                }
                 if !attrs.is_empty() && !inert {
                     return Err(format!(
                         "unsupported attributes on item macro '{name}!'{}",
@@ -659,6 +674,31 @@ impl<'s> Expander<'_, 's> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the attributes of an item are conditions, of which one at
+    /// least is not decided and none is known to fail, beside lint
+    /// levels: the item is there in some builds only. `cfg` is built in,
+    /// and no macro can have its name.
+    fn conditional(&self, mut attrs: Tokens<'_, 's>) -> bool {
+        let mut open = false;
+        while attrs.eat("#") {
+            let Ok(mut attr) = attrs.group("[") else {
+                return false;
+            };
+            let key = attr.peek();
+            let args = attr.next().and_then(|_| attr.group("("));
+            match key {
+                "cfg" if attr.t.is_empty() => match args.and_then(|args| cfg::expression(args, self.opts)) {
+                    Ok(None) => open = true,
+                    Ok(Some(true)) => {}
+                    _ => return false,
+                },
+                "allow" | "deny" | "warn" | "forbid" | "expect" if args.is_ok() && attr.t.is_empty() => {}
+                _ => return false,
+            }
+        }
+        open && attrs.t.is_empty()
     }
 
     /// What to add to a refusal that the attributes of an item cause,

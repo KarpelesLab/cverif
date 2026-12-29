@@ -310,6 +310,15 @@ condition on a `use`, an `extern crate`, a `Drop` implementation, a
 macro definition, an item macro or a `#[macro_use]` module, each of
 which prevents reading the crate while it is open.
 
+One item macro is read under an open condition: the standard
+`compile_error!`, as in `#[cfg(all(feature = "a", feature = "b"))]
+compile_error!("pick one");`. A build in which the condition holds stops
+there and leaves no object, so the invocation is not in the build whose
+object is verified, and it is left out. Nothing is concluded from it
+about the condition anywhere else. The name has to be written bare, with
+only conditions and lint levels on it, and no macro of the crate and no
+import may have the name `compile_error`.
+
 A `#[cfg_attr(condition, ...)]` whose condition is not decided adds its
 attributes or none. Where nothing is read from any of them, the item
 reads the same both ways and the attribute is passed over: a lint level,
