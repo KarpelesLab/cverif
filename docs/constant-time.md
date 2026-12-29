@@ -486,6 +486,54 @@ PROVED       sign         14 bytes     1 paths       0 ms  [constant time]
 Following a function's code is never less than comparing its call as a call: it is what is
 done for a function the compiler put inline, and for a clone no interface fits.
 
+#### Why a marked function that was fitted keeps its claim open
+
+The checks of its callers follow its code, and none of them is a check of its own marks.
+Its claim is not taken from them, for three reasons, each of which would let a function
+that is not constant time pass:
+
+1. A caller's check runs the code twice with what that caller computes, the two runs
+   differing in the *caller's* secrets. What the function's own marks call secret can be
+   the same in both runs (the caller passes something public for it), and then nothing of
+   the function is tested for it. Making the argument differ at the followed call needs
+   the place the binary takes it from there, and that is the interface that is not known:
+   the registers of the source's signature are the ones the code may no longer read.
+2. On one path of one caller an argument takes that path's values only. After
+   `t = y ? x & 1 : x | 2; f(t)` one bit of the argument is fixed on each path. A
+   function that branches on those two bits passes the check of every path of the caller,
+   and is not constant time in its parameter.
+3. Code fitted to its callers may read what is no parameter of the source at all: a
+   register every caller leaves a related value in. Within one caller's two runs it holds
+   the same; between callers, and between paths, it does not.
+
+What would establish the claim is a check of the function's instructions on their own, as
+machine code, in which everything the code reads counts as secret (every register, every
+byte it loads) except what is *proved* to carry an argument its marks leave public: a
+register or a stack slot shown, at every call of the function the image makes, on every
+path of every caller, to hold that argument of the source's call, and for a pointer whose
+pointee is public the bytes it points to. Three things are missing for it:
+
+- the place of each argument at the calls of a function whose code is followed. The
+  verifier compares what the caller and the code do together and never determines the
+  interface between them: that is why the function is `as called from`;
+- the proof that the image enters the code nowhere else. Internal linkage, an address that
+  is not taken and every `bl` to it lying in a function that was followed are part of
+  what `as called from` rests on today; an entry by a tail call from code that is not
+  compared, or by a computed branch, would have to be excluded as well;
+- a timing check of arbitrary code whose only public inputs are machine places. It exists
+  for the copy and fill routines of a library (below), which have one shape of loop, and
+  not for code with calls and loops of its own.
+
+None of this is done, and nothing weaker is sound, so the function stays `INCONCLUSIVE`
+with `constant time not checked under a changed calling interface`, and is counted as not
+checked. The ways to have its instructions checked today: mark the functions that call
+it, with the same secrets (each of their checks is then a check of its code for those
+secrets, in the calls that function makes); or keep the compiler from fitting it, after
+which it has the interface of its source and is checked on its own (`PROVED cmp_marked ...
+[constant time (every loop iteration, by induction)]` for the function of
+`tests/corpus/ct_interface/fitted_marked.c` once it is `__attribute__((noipa))` for GCC
+16, or has external linkage for clang 22, which fit it otherwise).
+
 Marking an unrelated function leaves library proofs unchanged. A library contract can
 establish what a routine returns or writes, including any alignment requirements that
 callers must meet. It gives no timing guarantee. A direct mark on the routine or a caller
