@@ -3608,10 +3608,11 @@ fn an_import_from_a_dependency_does_not_bring_what_stays_in_that_crate() {
     let beside = format!("mod b {{ pub fn K(x: u32) -> u32 {{ x }} }} use other::K; use b::*; {plain}");
     let why = check(&beside, "pub struct K(pub u32);").unwrap_err();
     assert!(why.contains(what), "{why}");
-    // A variant under a name of the prelude.
+    // A variant under a name of the prelude that is no value: one with
+    // named fields. `None` is then the prelude's where a value is meant.
     let why = check(
         &format!("use other::Parity::None; {plain}"),
-        "pub enum Parity { None, Even }",
+        "pub enum Parity { None { x: u32 }, Even }",
     )
     .unwrap_err();
     assert!(why.contains(what) && why.contains("'None'"), "{why}");
@@ -3628,8 +3629,119 @@ fn an_import_from_a_dependency_does_not_bring_what_stays_in_that_crate() {
             format!("use other::Parity::Even; {plain}"),
             "pub enum Parity { None, Even }",
         ),
+        // A variant without named fields is a value wherever it is
+        // visible, also in an enum that is `non_exhaustive` as a whole.
+        (
+            format!("use other::Parity::None; {plain}"),
+            "pub enum Parity { None, Even }",
+        ),
+        (
+            format!("use other::Parity::{{None, Some}}; {plain}"),
+            "#[non_exhaustive] pub enum Parity { #[allow(dead_code)] None, Some(u32) }",
+        ),
     ] {
         assert_eq!(check(&source, library), Ok(Status::Proved), "{source} with {library}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A crate `firmware` with one dependency `helpers`. `built` is the text
+/// rustc compiles against the library, and `read` the one that is verified
+/// against that object, with the messages of a Cargo build for the two.
+fn with_dependency(dir: &Path, library: &str, read: &str, built: &str) -> Result<Report, String> {
+    let (lib, main) = (dir.join("helpers.rs"), dir.join("main.rs"));
+    std::fs::write(&lib, library).unwrap();
+    std::fs::write(&main, built).unwrap();
+    let rlib = dir.join("libhelpers.rlib");
+    let result = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-type=rlib",
+            "--crate-name=helpers",
+            "--target",
+            TARGET,
+            "-C",
+            "opt-level=2",
+        ])
+        .arg(&lib)
+        .arg("-o")
+        .arg(&rlib)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let flag = format!("helpers={}", rlib.display());
+    let image = compile_edition(&main, &dir.join("main.o"), "2021", &["--extern", &flag]);
+    std::fs::write(&main, read).unwrap();
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"helpers","pkg":"helpers@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"helpers@1","deps":[]}
+    ]}}"#;
+    let messages = [
+        artifact(&lib, "helpers@1", "helpers", "lib"),
+        artifact(&main, "firmware", "firmware", "lib"),
+    ]
+    .join("\n");
+    let mut opts = cverif::c::Options::default();
+    opts.rust_targets =
+        cverif::rust::project::parse_with_metadata(&messages, Some(graph), &opts.rust, Some("firmware"))?;
+    let paths = opts.rust_targets.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+    let program = cverif::c::parse_files(&paths, &opts)?;
+    Ok(verify(&program, &image, &Default::default()))
+}
+
+/// A variant of a dependency's enum under a name of the prelude. Its
+/// constructor is a value wherever the variant is visible, unless the
+/// variant has named fields or is `#[non_exhaustive]` itself: then the
+/// import brings no value, and the name is the prelude's where one is
+/// meant. rustc 1.101 reads each of the four as the test says.
+#[test]
+fn a_variant_of_a_dependency_under_a_name_of_the_prelude_is_read_where_it_is_a_value() {
+    if !target_ready() {
+        eprintln!("skipping the variants of a dependency: install the {TARGET} target");
+        return;
+    }
+    let dir = scratch("variant-import");
+    let library = "#![no_std]\n\
+        #[non_exhaustive]\n#[derive(Clone, Copy, PartialEq, Eq)]\n#[repr(u8)]\n\
+        pub enum Parity { None = 3, Even = 4, Odd = 5 }\n\
+        pub enum Guard { #[non_exhaustive] None, Even }\n\
+        pub enum Shape { None { x: u32 }, Even }\n\
+        pub enum Level { #[non_exhaustive] Some(u32), Low }\n";
+    let head = "#[unsafe(no_mangle)]\npub extern \"C\" fn f(x: u32) -> u32";
+    // A unit variant of an enum that is `#[non_exhaustive]` as a whole: the
+    // attribute is about the list of variants, and the variant is a value.
+    let own = format!(
+        "#![no_std]\nuse helpers::Parity::{{self, None}};\n{head} {{\n    \
+         let p = if x == 0 {{ None }} else {{ Parity::Even }};\n    match p {{ None => 1, _ => 2 }}\n}}\n"
+    );
+    let report = with_dependency(&dir, library, &own, &own).unwrap();
+    assert_eq!(status(&report, "f"), &Status::Proved);
+    for (old, new) in [
+        ("if x == 0 { None }", "if x == 1 { None }"),
+        ("None => 1", "None => 3"),
+        ("{ None } else { Parity::Even }", "{ Parity::Even } else { None }"),
+    ] {
+        assert_eq!(own.matches(old).count(), 1, "{old}");
+        let report = with_dependency(&dir, library, &own.replace(old, new), &own).unwrap();
+        assert!(matches!(status(&report, "f"), Status::Mismatch(_)), "{new}");
+    }
+    // A variant that is `#[non_exhaustive]` itself, or has named fields, is
+    // no value outside its crate: `None` and `Some` are those of `Option`.
+    // What is read is never the variant.
+    let optional = format!(
+        "{head} {{\n    let p: Option<u32> = if x == 0 {{ None }} else {{ Some(x) }};\n    \
+         match p {{ None => 1, Some(v) => v }}\n}}\n"
+    );
+    for import in [
+        "use helpers::Guard::None;",
+        "use helpers::Shape::None;",
+        "use helpers::Level::Some;",
+    ] {
+        let text = format!("#![no_std]\n{import}\n{optional}");
+        match with_dependency(&dir, library, &text, &text) {
+            Ok(report) => assert!(matches!(status(&report, "f"), Status::Unsupported(_)), "{import}"),
+            Err(why) => assert!(why.contains("leads to a name of two kinds"), "{import}: {why}"),
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

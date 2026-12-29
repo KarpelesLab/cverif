@@ -139,6 +139,11 @@ pub(super) struct Globs {
     // field less visible than the struct, whose constructor is visible
     // where every field is. `members` keeps the wider one.
     narrow: HashMap<String, (Visibility, u8)>,
+    // The variants that are values wherever they are visible: those
+    // without named fields, of an enum whose variants were all read with
+    // their attributes. A `#[non_exhaustive]` on a variant keeps its
+    // constructor in its crate, and is no attribute that is read there.
+    open: HashSet<String>,
 }
 
 /// Where the constructor of a tuple struct is visible beyond the struct
@@ -251,9 +256,20 @@ impl Globs {
     // discriminants and payloads to the enum parser. A variant has its enum's
     // visibility, and a variant attribute can change which names exist.
     fn variants(&mut self, path: &str, visible: &Visibility, mut body: Cursor<'_>) -> Result<()> {
+        let mut open = Vec::new();
         while !body.t.is_empty() {
-            self.kind(path, body.variant_item()?, visible, TYPE, TYPE | VALUE);
+            let mut variant = body;
+            // One with named fields is no value under its name.
+            let record = variant.variant_name().is_ok() && variant.peek() == "{";
+            let name = body.variant_item()?;
+            self.kind(path, name, visible, TYPE, TYPE | VALUE);
+            if !record {
+                open.push(join(path, name.strip_prefix("r#").unwrap_or(name)));
+            }
         }
+        // Only where every variant was read: an attribute that is not
+        // may be on any of them.
+        self.open.extend(open);
         Ok(())
     }
 
@@ -338,6 +354,8 @@ pub(in crate::rust) struct Exports {
     kinds: HashMap<String, (u8, u8)>,
     // The names of two kinds of which one is not exported.
     narrow: HashMap<String, (Visibility, u8)>,
+    // The variants whose constructor is exported with them.
+    open: HashSet<String>,
 }
 
 impl Exports {
@@ -516,10 +534,14 @@ impl Names {
     /// field. An import from where only one of the two is visible brings
     /// that one, and here it is a path that leads to both. From another
     /// crate, a struct without named fields may also be one with
-    /// `non_exhaustive`, whose constructor stays in its crate.
+    /// `non_exhaustive`, whose constructor stays in its crate. A variant
+    /// of an enum is a value wherever it is visible, unless it has named
+    /// fields or is `non_exhaustive` itself: one that was read as neither
+    /// (`open`) hides nothing.
     fn hidden(&self, globs: &Globs, module: &str, name: &str) -> u8 {
         let hidden = std::cell::Cell::new(0);
         let (mut names, mut narrow, mut kinds) = (self, &globs.narrow, None::<&HashMap<String, (u8, u8)>>);
+        let mut open = None::<&HashSet<String>>;
         let mut path = join(module, name);
         for _ in 0..128 {
             if let Some(rest) = path.strip_prefix('@') {
@@ -530,6 +552,7 @@ impl Names {
                     break;
                 };
                 (names, narrow, kinds) = (&lib.names, &lib.exports.narrow, Some(&lib.exports.kinds));
+                open = Some(&lib.exports.open);
                 path = item.to_owned();
             }
             let see = |hop: &str| {
@@ -538,7 +561,8 @@ impl Names {
                     (Some((_, unseen)), _) => *unseen,
                     (None, _) => 0,
                 };
-                let both = kinds.is_some_and(|kinds| kinds.get(hop).is_some_and(|k| k.1 == TYPE | VALUE));
+                let both = kinds.is_some_and(|kinds| kinds.get(hop).is_some_and(|k| k.1 == TYPE | VALUE))
+                    && !open.is_some_and(|open| open.contains(hop));
                 hidden.set(hidden.get() | unseen | if both { VALUE } else { 0 });
             };
             let target = names.resolve_until("", &join("crate", &path), &|hop| {
@@ -812,10 +836,20 @@ impl Names {
             return Err("ambiguous Rust glob import 'core::*'".into());
         }
         self.hidden_beside(&globs)?;
+        // A variant of an enum that was declared twice, or whose variants
+        // were not all read, is not known to be one of these.
+        let open = (globs.open.iter())
+            .filter(|path| {
+                path.rsplit_once("::")
+                    .is_some_and(|(owner, _)| !globs.opaque.contains(owner))
+            })
+            .cloned()
+            .collect();
         let mut exports = Exports {
             modules: BTreeMap::new(),
             kinds: globs.kinds,
             narrow: globs.narrow,
+            open,
         };
         for module in self.modules.iter().map(String::as_str).chain([""]) {
             if !globs.opaque.contains(module) {

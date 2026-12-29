@@ -643,10 +643,18 @@ visible here, and a glob import gives a 'pick' that may be of that kind
 ```
 
 A glob that leads to the same item is no such case. From another crate,
-the constructor of any struct without named fields and of any enum
-variant counts as hidden (`#[non_exhaustive]` keeps it in its crate), so
-an import of a variant named `None`, `Some`, `Ok` or `Err` of a
-dependency's enum is refused.
+the constructor of any struct without named fields counts as hidden
+(`#[non_exhaustive]` keeps it in its crate). A variant of a dependency's
+enum is a value wherever it is visible, unless it has named fields or is
+`#[non_exhaustive]` itself; `#[non_exhaustive]` on the enum says nothing
+of its constructors. The variants are read with their attributes, so
+`use dep::Parity::None;` is read where `None` is a unit or tuple variant
+and every variant of `Parity` has only `default`, lint levels and `doc`
+on it. `None` is then the variant, as a value and in a pattern. Where
+the variant has named fields the import is refused with the message
+above, since `None` is still the prelude's wherever a value is meant,
+and where a variant of the enum has another attribute the name is not
+followed and a function that uses it is unsupported.
 
 Ambiguous names, cyclic glob
 imports and globs from unavailable modules or enums with unresolved
