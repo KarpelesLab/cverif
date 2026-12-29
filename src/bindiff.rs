@@ -2979,8 +2979,14 @@ fn run_seg(ctx: &mut Ctx, job: &Job, facts: &mut Facts, ctl: &SegCtl) -> R<SegEn
                 if sp.paired.contains_key(na.as_str()) {
                     facts.calls.insert(na.clone());
                 }
+                // (`sp.noreturn` is of the functions the images define, by the name they
+                // are paired under: a call under that name ends the path where it is a call
+                // of that function.  A function neither image defines may have the name
+                // too, the external one beside a static one of another unit, and returns
+                // for all its name says: what follows its call is compared.)
+                let external = (0..2).any(|s| sp.image(s).externals.values().any(|n| n == na));
                 if NORETURN.contains(&na.as_str())
-                    || sp.noreturn.contains(na.as_str())
+                    || (sp.noreturn.contains(na.as_str()) && !external)
                     || (0..2).any(|s| last_insn(sp.image(s), p.m[s].resume_pc()))
                 {
                     break;
@@ -3460,7 +3466,8 @@ fn source_delta(pa: &Program, pb: &Program) -> SrcDelta {
                 f.body.is_some(),
                 f.is_static,
                 f.opaque,
-                p.noreturn.contains(&f.name),
+                // (Of this function, not of every function of its name.)
+                p.is_noreturn(i as u32),
                 p.returns_twice.contains(&f.name),
                 borrowed.get(i),
                 callers.given.get(i),

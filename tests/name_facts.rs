@@ -398,6 +398,38 @@ fn a_static_function_of_a_header_does_not_return_in_any_unit() {
     assert!(f.status != Status::Proved && claim(f) != "proved", "{}", describe(&r));
 }
 
+/// Two versions of an object file compared without their source.  `stop_a.c` has a static
+/// `die` that does not return (its code loops for ever, which the comparison finds);
+/// `ext_old.c` and `ext_new.c` call the function of external linkage `die`, which the
+/// object does not define, and return `x + 7` and `x + 8` after it.  That a function does
+/// not return was kept by the name the functions are paired under, and the external
+/// function had the name: the comparison stopped at its call, `EQUIVALENT after_e`.
+#[test]
+fn a_call_of_an_external_function_is_not_one_of_the_static_function_that_does_not_return() {
+    use cverif::bindiff::{Options, Verdict, compare};
+    let (Some(old), Some(new)) = (
+        relocatable("old", &["stop_a.c", "ext_old.c"]),
+        relocatable("new", &["stop_a.c", "ext_new.c"]),
+    ) else {
+        return;
+    };
+    let mut opts = Options::default();
+    opts.verify.jobs = 2;
+    let c = compare(&old, &new, None, &opts);
+    let of = |name: &str| {
+        (c.funcs.iter())
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("{name} missing: {:?}", c.funcs))
+    };
+    assert!(
+        matches!(&of("after_e").verdict, Verdict::MayDiffer(d) | Verdict::Different(d) if d.contains("r0 at return")),
+        "{:?}",
+        of("after_e")
+    );
+    // The function that calls the static one is the same code in both, and is found so.
+    assert_eq!(of("guard_a").verdict, Verdict::Equivalent, "{:?}", of("guard_a"));
+}
+
 // ----- the constant-time marks ---------------------------------------------------------------
 
 /// `pub_a.c` then `pub_b.c`, with the data of `pub_b.c` after the code (`-Tdata=0x8040
