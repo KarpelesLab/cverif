@@ -541,8 +541,10 @@ types, calling conventions, overflow assumptions and source constructs.
   reads `*q` of `f(n++) + *q` between the store and the call (C allows both;
   GCC and clang have not been seen to do either), is a `MISMATCH` on the
   inputs where the read and the store share bytes. The items of an initializer
-  list, and the operands of a compound assignment to a bit-field, are
-  evaluated in one order only. Two side effects that two such operands make
+  list are evaluated in one order only. Of a compound assignment to a
+  bit-field (`d->f += (*n)++`) the field is read before or after the other
+  operand is evaluated, but where finding the field does something itself
+  (`t[(*i)++].f += *q`) it is found first only. Two side effects that two such operands make
   on one scalar object are undefined, and assumed not to happen, only where no
   sequence point follows either of them in its operand: `((*p)++, x) + (*q)++`
   is undefined with `p == q` too, and is compared there.
@@ -555,6 +557,22 @@ types, calling conventions, overflow assumptions and source constructs.
   allows it; GCC and clang have not been seen to). Of several such assignments
   on one path, the store is made first in all of them or in the first ones
   only, not in the last ones only.
+
+  The store of a structure, of a bit-field or to a local object is made after
+  the side effects only. Each of these limits can make right code a
+  `MISMATCH` and cannot prove wrong code: every order that is run is one of
+  the source's, the binary must do what one of them does, and nothing is
+  assumed of such a store (no `p != q`), so no input is left out. Whether a
+  compiler makes such a store first was looked for with GCC 16 (Cortex-M0
+  and Cortex-M4) and clang 22 at `-O1`, `-O2`, `-O3` and `-Os`, with and
+  without `-fno-strict-aliasing`, on several dozen assignments whose operands
+  increment through a pointer that may point into what is stored: a structure
+  (`*d = t[(*n)++]`, `d[(*n)++] = *t`, `*(*dd)++ = t[(*n)++]`,
+  `*d = *(*tt)++`), a bit-field (`d->f = (*n)++`, `d->f = t[(*n)++].f`,
+  `d[(*n)++].f = 5`, `d->f += (*n)++`), a local that a pointer was given the
+  address of (`x = (**pp)++`, `x = t[(**pp)++]`). None does: the code of every
+  one is the source's with the store made last. So no order was added for
+  them.
 - A local object used in its own initializer other than by its address or by
   assignments of each element's own value to that element (`int t[2] = { t[0] =
   f(), t[1] = g() };`) is `UNSUPPORTED`: the items are evaluated in an

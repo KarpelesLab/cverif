@@ -11829,11 +11829,30 @@ impl<'a> CExec<'a> {
                     let addr = ctx.tm.add_const(addr, *off as u64);
                     self.note_rt_volatile(lv, false);
                     self.note_bits(ctx, lv, addr, *bit, *bw, true)?;
+                    // The value of the bit-field is read and `b` is evaluated in either
+                    // order, as for any other `a op= b` (below): in `d->f += (*n)++` GCC
+                    // and clang store the count before they read the field.  (Where
+                    // finding the field does something itself, it is found first only.)
+                    let t0 = self.activity();
+                    let (ahead, at) = ctx.order_point(crate::sym::ORDER_COMPOUND, e as *const Expr as usize);
+                    if ahead {
+                        let mut others = Vec::new();
+                        if !beside_prev(newv, &mut others) {
+                            others.clear();
+                        }
+                        for o in &others {
+                            self.eval_ahead(ctx, o)?;
+                        }
+                    }
+                    let t1 = self.activity();
                     let old = self.bf_read(ctx, addr, bounds, *bit, *bw, e.ty)?;
+                    let t2 = self.activity();
                     self.prev.push(old);
                     let nv = self.eval(ctx, newv);
                     self.prev.pop();
-                    let nv = self.bf_write(ctx, addr, bounds, *bit, *bw, e.ty, nv?)?;
+                    let nv = nv?;
+                    self.note_order(ctx, (crate::sym::ORDER_COMPOUND, at), t0, if ahead { t1 } else { t2 })?;
+                    let nv = self.bf_write(ctx, addr, bounds, *bit, *bw, e.ty, nv)?;
                     return Ok(if *post { old } else { nv });
                 }
                 let seq0 = self.access_seq;

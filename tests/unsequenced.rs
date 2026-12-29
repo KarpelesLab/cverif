@@ -1140,3 +1140,54 @@ fn two_side_effects_that_are_sequenced_are_compared() {
         assert!(matches!(status, Status::Mismatch(_)), "{name}: {status:?}");
     }
 }
+
+// ----- the object of a compound assignment that is a bit-field -------------------------------
+//
+// In `a op= b` the value of `a` is read and `b` is evaluated in either order (C11
+// 6.5.16p3), a bit-field `a` as any other object.  It was read first only: `d->b += (*n)++`
+// as GCC and clang compile it, the count stored before the field is read, was a MISMATCH
+// where `n` points at the structure.  (The store of the field itself comes after both, in
+// every compiler's code: see `docs/limits.md`.)
+
+/// `add` of `fields.c` (`d->b += (*n)++`, `b` twelve bits from bit 4) against `code`.
+fn field(code: &[u16]) -> Status {
+    check_file("fields.c", "add", code, Aliasing::Off, GCC_16)
+}
+
+/// The count stored before the field is read (GCC's code, and clang's order), and the
+/// field read before the count is stored: both are the source.
+#[test]
+fn a_bit_field_is_read_before_or_after_the_other_operand() {
+    // ldr r2, [r1]; adds r3, r2, #1; str r3, [r1]; ldrh r3, [r0]; ubfx r1, r3, #4, #12;
+    // add r2, r1; bfi r3, r2, #4, #12; strh r3, [r0]; bx lr
+    let stored_first = [
+        0x680a, 0x1c53, 0x600b, 0x8803, 0xf3c3, 0x110b, 0x440a, 0xf362, 0x130f, 0x8003, 0x4770,
+    ];
+    // ldrh r3, [r0]; ldr r2, [r1]; ubfx ip, r3, #4, #12; add ip, r2; adds r2, #1; str r2, [r1];
+    // ldrh r3, [r0]; bfi r3, ip, #4, #12; strh r3, [r0]; bx lr
+    let read_first = [
+        0x8803, 0x680a, 0xf3c3, 0x1c0b, 0x4494, 0x3201, 0x600a, 0x8803, 0xf36c, 0x130f, 0x8003, 0x4770,
+    ];
+    assert_eq!(field(&stored_first), Status::Proved);
+    assert_eq!(field(&read_first), Status::Proved);
+}
+
+/// Either order and no other.  Nothing is assumed of the two (a bit-field is no scalar
+/// object of its own bytes), so code that puts 0x55 in the field where `n` points at the
+/// structure differs, and so does code that counts by two.
+#[test]
+fn a_bit_field_read_in_neither_order_differs() {
+    // (`cmp r0, r1` and `it eq; moveq r2, #0x55` before the field is inserted.)
+    let same = [
+        0x680a, 0x4288, 0xf102, 0x0301, 0x600b, 0x8803, 0xf3c3, 0x110b, 0x440a, 0xbf08, 0x2255, 0xf362, 0x130f, 0x8003,
+        0x4770,
+    ];
+    // (`adds r3, r2, #2` for the count.)
+    let two = [
+        0x680a, 0x1c93, 0x600b, 0x8803, 0xf3c3, 0x110b, 0x440a, 0xf362, 0x130f, 0x8003, 0x4770,
+    ];
+    for code in [&same[..], &two[..]] {
+        let status = field(code);
+        assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    }
+}

@@ -1724,6 +1724,9 @@ Where one of the two has a side effect, the same holds of the pointer and the
 count of a subscript or of pointer arithmetic (`t[(*i)++][*j]`, `p + n`), of two
 pointers subtracted, and of where the object of `a op= b` is relative to `b`
 (`t[p->n++] += *q`: GCC finds the object first, clang evaluates `*q` first).
+A bit-field that is the object of `a op= b` is read before or after `b` is
+evaluated like any other object (`d->f += (*n)++`: GCC and clang store the
+count, then read the field), but is found before `b` only.
 Initialiser lists are run left to right only.
 
 #### A side effect and a read that are not sequenced
