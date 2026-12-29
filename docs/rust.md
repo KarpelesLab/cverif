@@ -505,9 +505,62 @@ is not read:
 `::core`, `::std` and `::alloc` are the library unless an item of the
 crate has that name. `use ::{a, b};` and a rooted import inside a block
 are not read, and a path with a leading `::` in an expression or a type
-leaves its function unsupported. Only import paths are read by the
-edition. A macro of a crate with another edition that writes an import
-is read by the edition of the crate it is expanded in.
+leaves its function unsupported.
+
+### What else the edition changes
+
+A crate compiled as one edition and read by the rules of another is not
+the program rustc compiled. These rules are read by the edition, and
+where it is not known only what every edition reads the same is read:
+
+| Rule | Changes in | With the edition | Without it |
+| --- | --- | --- | --- |
+| Where the path of a `use` starts | 2018 | read | read where both starts are one item |
+| A temporary of the last expression of a block: dropped before the block's variables, or after them | 2024 | Rust 2024 is read; before, the function is unsupported where a variable with a destructor stands between the two places | the same functions are unsupported |
+| `into_iter()` on an array: elements, or references as by `iter()` | 2021 | read | unsupported |
+| `c"..."`, `cr"..."` and `'r#name` in a macro: one token, or several | 2021 | read | the invocation is not expanded |
+| `try_into` of the crate that borrows its receiver, behind `TryInto::try_into` of the prelude | 2021 | Rust 2018 without an import of `TryInto` is read; otherwise unsupported | unsupported |
+| `poll` on a pin: `Future::poll` of the prelude, or the future's own method | 2024 | Rust 2024, or an import of `Future`, is read; otherwise unsupported | unsupported unless `Future` is imported |
+| `into_future` of the crate that borrows its receiver, behind `IntoFuture::into_future` | 2024 | before Rust 2024 without an import is read; otherwise unsupported | unsupported |
+
+A refusal names the rule and, without the edition, how to give it:
+
+```text
+a temporary of the last expression of a block is dropped before '_local'
+from Rust 2024 on and after it before, and the edition is not known:
+give --edition, or the messages of the Cargo build
+```
+
+The other rules an edition changes are not read in either form, so no
+edition is needed for them: a `pat` capture beside a `|` and an `expr`
+capture of `_` or `const { }` are taken only in an arm no other arm
+could replace, a closure that captures a value with a destructor and a
+panic message with arguments leave their function unsupported, and so
+do `if let` on a temporary with a destructor, a `let` chain, a trait
+object without `dyn` and a path with a leading `::` outside an import.
+
+Two kinds of rule follow two editions. The prelude is that of the crate
+being compiled. Every other rule above follows the tokens it is written
+with, and what a macro writes keeps the edition of the crate that defines
+the macro: `use unit::SIZE;` written by a macro of a Rust 2015 crate
+starts at the root of the crate that invokes it, and `x.into_iter()`
+written by a macro of a Rust 2018 crate borrows the array, whatever the
+edition of the invoking crate. Each crate's macros and arguments are
+split into tokens by the edition of the crate that wrote them. Which
+token of an expansion came from which crate is not followed further: a
+crate that expands a macro of a crate of another edition (or of one whose
+edition is not known) is read like a crate without an edition for the
+rules that follow the tokens, with a refusal that says so:
+
+```text
+into_iter() on an array gives the elements from Rust 2021 on and
+references to them before, and the crate expands a macro of a crate of
+another edition, whose tokens keep that edition: which edition each
+token has is not followed
+```
+
+The macros of the standard library are read by what they do in the
+compiler of the build, not by an edition.
 
 `extern crate core;`, `use core;` and `use core::{self, fmt};` give the
 name `core` to the crate it names already, and declare nothing; the same
@@ -1362,6 +1415,24 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   preserves that lookup. Use `<T as Input>::read(x)` to name one of
   several competing bounds. Method calls that need primitive trait
   substitution or an unknown receiver type remain unsupported.
+  A method call is the first method the receiver fits as it is written,
+  then borrowed, then mutably borrowed. So a method of the crate that
+  borrows its receiver stands behind a method of the prelude that takes
+  it as it is, where the receiver's type implements that trait. What a
+  type implements from the library is not followed, and the call is
+  unsupported by the name and the number of arguments: `into`,
+  `try_into`, `into_iter`, `into_future`, `max`, `min` and `clamp` for a
+  method that borrows, and `eq`, `ne`, `lt`, `le`, `gt`, `ge`,
+  `partial_cmp`, `cmp`, `clone` and `as_ref` for one that borrows
+  mutably ("the method 'max' of the crate borrows its receiver, and
+  `Ord::max` of the prelude is found before it where the receiver's type
+  implements `Ord`"). A method of the same name with another number of
+  arguments is read: rustc would not compile the call as the prelude's.
+  The by-value methods of `Iterator` (`count`, `last`, `sum`, ...) are
+  not in that list: a type that implements `Iterator` and has a method
+  of its own of such a name, with the same number of arguments and
+  borrowing its receiver, is read as calling its own method, which is
+  not what rustc calls.
 - `extern "C" fn` and `extern fn` use the ARM calling convention. Rust's
   native ABI is unstable. For native functions cverif checks word-sized
   scalars and unit results under an explicit AAPCS assumption.
@@ -2000,6 +2071,9 @@ requirements.
   32-bit `usize`. Range adapters may need an explicit type for the
   bounds. Arrays and borrowed slices support direct iteration,
   `iter` and `iter_mut`. Borrowed collections also support `into_iter()`.
+  On an array itself `into_iter()` is read by the edition: it gives the
+  elements from Rust 2021 on, and before borrows the array as `iter()`
+  does (see [what else the edition changes](#what-else-the-edition-changes)).
   `windows` yields overlapping slices. On numeric arrays and slices,
   `array_windows::<N>()` yields overlapping `&[T; N]` references to the
   input. Specify a constant width from 1 through 16,384. Shorter inputs
@@ -2298,7 +2372,10 @@ requirements.
   construction or move an existing local into the pin. Construction
   evaluates the arguments and move captures once. Poll with a local
   `Context::from_waker(Waker::noop())` using `f.poll(&mut cx)` or
-  `f.as_mut().poll(&mut cx)`. The equivalent `Future::poll` call with
+  `f.as_mut().poll(&mut cx)`. The method call is `Future::poll` where
+  `Future` is in scope: by an import, or by the prelude from Rust 2024
+  on. Elsewhere rustc calls a `poll` of the future's own type, and the
+  function is unsupported. The equivalent `Future::poll` call with
   an imported or qualified trait can also take a temporary pin or
   context. A wrapper that takes `cx: &mut Context<'_>`
   can also call `pin!(future).poll(cx)`. Only the opaque pointer crosses
@@ -2638,7 +2715,12 @@ requirements.
   `None` and `_` leave a local in place. With `match slot.take()` or
   `match { slot }`, the temporary option owns any guard left after
   the selected arm and drops it at the end of the match. Arms can
-  also supply the function's return value in a final `match`.
+  also supply the function's return value in a final `match`. Where
+  such a `match` is the last expression of its block and an arm leaves
+  the guard in the temporary, Rust 2024 drops it before the variables
+  of the block and earlier editions after them: the function is read
+  with Rust 2024, and in another edition, or without one, only where no
+  variable with a destructor is declared between the two places.
   Use exhaustive arms without `if` guards. Nested match expressions
   that bind owners remain unsupported.
 - A semicolon after a block, an `if` with an `else`, or an `Option<Guard>`
