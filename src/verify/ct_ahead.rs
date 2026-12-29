@@ -58,14 +58,25 @@
 //! check.  That is before any function is asked to give its verification up, and such a
 //! check is never one that has a second turn.  A check that a thread was making when memory
 //! ran short is not made ahead again in the pass: started again when memory is free, it
-//! would take what it took, and its round makes it.  The threads that make checks ahead
-//! hold no permit of
-//! the workers' pool (`Permit`): a round's check would wait behind work it has the place
-//! of.  They are counted with the checks the threads of the round make instead, against
-//! what `-j` and the memory of the run allow at once (`Ahead::work`, `Ahead::inline`).  A
-//! check that was stopped counts until its thread has ended it, so nothing is started
-//! ahead in its place meanwhile; a check of the round does not wait for that, and the
-//! threads at work are more than that many for as long as a stop takes, and no longer.
+//! would take what it took, and its round makes it.
+//!
+//! The threads that make checks ahead hold no permit of the workers' pool (`Permit`): a
+//! round's check would wait behind work it has the place of.  They are counted with the
+//! checks the threads of the round make instead, against what `-j` and the memory of the
+//! run allow at once (`Ahead::work`, `Ahead::inline`).  A check that was stopped counts
+//! until its thread has ended it, so nothing is started ahead in its place meanwhile; a
+//! check of the round does not wait for that, and the threads at work are more than that
+//! many for as long as a stop takes, and no longer.
+//!
+//! No round waits for a check made ahead that will not come.  A thread that takes a check
+//! holds it through a guard ([`Taken`]): on whatever way the thread leaves it, the unwinding
+//! of a panic outside the check included (as it takes the check, as it hands its result
+//! in), the check is taken off as one that failed, and whoever waits for it is woken; its
+//! round makes it.  A thread of the pass that ends on such a failure, one that makes
+//! checks ahead or the one that foresees the rounds, leaves the pass as one in which
+//! nothing more is foreseen (`State::troubled`): the rounds make their checks themselves,
+//! and the failure is raised when the pass ends ([`Ahead::finish`]), as the failure of a
+//! worker of a pool is where its jobs end (`run_jobs`).
 
 use super::progress::{Check, Progress};
 use super::*;
@@ -292,6 +303,9 @@ struct State {
     /// them, and whether that is made.
     held: usize,
     released: bool,
+    /// What a thread of the pass ended on, the first that did (see [`Ahead::fail`]):
+    /// raised when the pass ends ([`Ahead::finish`]).
+    failed: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl State {
@@ -410,6 +424,15 @@ impl State {
         self.keep(order.job, kept);
     }
 
+    /// The thread that had the check made ahead `id`, of `job`, left it without handing a
+    /// result in: the check is taken off, as one that failed, and is not made ahead again
+    /// in this pass.  Its round makes it.
+    fn lost(&mut self, id: u64, job: Job) {
+        self.tasks.retain(|t| t.id != id);
+        self.not_ahead.insert(job);
+        self.news += 1;
+    }
+
     /// The check made ahead at `at` is asked for no longer.
     fn drop_task(&mut self, at: usize) {
         self.tasks[at].stop.stop();
@@ -481,6 +504,40 @@ pub(super) struct Ahead<'a> {
     wake: Condvar,
     /// How many checks of the round in progress were found made.
     found: AtomicUsize,
+    /// For tests: called at the points of the threads of the pass ([`Ahead::at`]), with the
+    /// state of the pass and the name of the point; it may wait there, or fail.
+    #[cfg(test)]
+    trip: Option<Trip>,
+}
+
+#[cfg(test)]
+type Trip = Box<dyn Fn(&Mutex<State>, &'static str) + Send + Sync>;
+
+/// A check made ahead in the hands of a thread: from the moment the thread takes it until
+/// this is dropped, on whatever way out.  If the check is still there then, the thread did
+/// not hand a result in (`State::made_ahead` takes the check off): it left by a panic that
+/// the check itself did not raise.  The check is taken off as one that failed, and whoever
+/// waits for it is woken (`Ahead::find` waits for as long as the check is there, and
+/// nothing else would ever take it off).
+///
+/// The thread must not hold the lock of the pass when this is dropped: it is declared
+/// before every guard of that lock the thread takes while it has the check, so that an
+/// unwinding releases them first.
+struct Taken<'s, 'a> {
+    ahead: &'s Ahead<'a>,
+    id: u64,
+    job: Job,
+}
+
+impl Drop for Taken<'_, '_> {
+    fn drop(&mut self) {
+        let mut st = self.ahead.lock();
+        if st.tasks.iter().any(|t| t.id == self.id) {
+            st.lost(self.id, self.job);
+        }
+        drop(st);
+        self.ahead.wake.notify_all();
+    }
 }
 
 /// A check of a round being made by a thread of the round, until dropped.
@@ -535,6 +592,8 @@ impl<'a> Ahead<'a> {
             state: Mutex::default(),
             wake: Condvar::new(),
             found: AtomicUsize::new(0),
+            #[cfg(test)]
+            trip: None,
         })
     }
 
@@ -880,10 +939,22 @@ impl<'a> Ahead<'a> {
     /// rounds from the start of the pass, making nothing ([`Ahead::foresee`]), each time
     /// something changed that they go by.  The threads that make the checks ahead are
     /// started in `scope` as there is work for them.
-    pub(super) fn plan<'s>(&'s self, scope: &'s std::thread::Scope<'s, '_>, mut foresee: impl FnMut(&mut Look)) {
+    ///
+    /// A panic of this thread, in `foresee` or here, ends it with the pass left as one in
+    /// which nothing is foreseen ([`Ahead::fail`]).
+    pub(super) fn plan<'s>(&'s self, scope: &'s std::thread::Scope<'s, '_>, foresee: impl FnMut(&mut Look)) {
+        let planned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.foresee_rounds(scope, foresee)));
+        if let Err(e) = planned {
+            self.fail(e);
+        }
+    }
+
+    /// [`Ahead::plan`], on its thread.
+    fn foresee_rounds<'s>(&'s self, scope: &'s std::thread::Scope<'s, '_>, mut foresee: impl FnMut(&mut Look)) {
         let mut seen = 0;
         loop {
             let mut st = self.lock();
+            self.at("plan");
             // (For tests: not before the check that is held waits.)
             let held = |st: &State| self.hold.is_none() || st.held > 0 || st.released;
             while !st.over && (st.news == seen || st.troubled || !held(&st)) {
@@ -911,6 +982,7 @@ impl<'a> Ahead<'a> {
             foresee(&mut look);
             let took = started.elapsed();
             let mut st = self.lock();
+            self.at("foreseen");
             if !look.stale && st.log.len() == look.ended {
                 // What the rounds as foreseen now do not ask for is stopped.
                 for at in (0..st.tasks.len()).rev() {
@@ -967,24 +1039,90 @@ impl<'a> Ahead<'a> {
         false
     }
 
-    /// Make checks ahead, on this thread, until the pass is over.
+    /// For tests: a point of a thread of the pass, at which a test may make it wait or
+    /// fail (`Ahead::trip`).  At "wait", "handing", "handed", "plan" and "foreseen" the
+    /// thread holds the lock of the pass.
+    #[cfg(test)]
+    fn at(&self, point: &'static str) {
+        if let Some(trip) = &self.trip {
+            trip(&self.state, point);
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn at(&self, _point: &'static str) {}
+
+    /// A thread of the pass, one that makes checks ahead or the one that foresees the
+    /// rounds, ended on `e`: a panic that nothing on it caught (one in a check made ahead
+    /// is caught there, and is the failure of that check).  The pass goes on as one in
+    /// which nothing more is foreseen: what is being made ahead and that no round waits
+    /// for is stopped, nothing is started, and the rounds make their checks themselves,
+    /// which is what they do where nothing is made ahead.  The failure is kept, to be
+    /// raised when the pass ends ([`Ahead::finish`]).
+    fn fail(&self, e: Box<dyn std::any::Any + Send>) {
+        let mut st = self.lock();
+        st.troubled = true;
+        st.released = true;
+        st.drop_all(false);
+        st.failed.get_or_insert(e);
+        st.news += 1;
+        drop(st);
+        self.wake.notify_all();
+    }
+
+    /// The pass is over and its threads have ended: what one of them ended on is raised
+    /// here, on the thread of the pass, as what a worker of a pool panicked with is raised
+    /// where its jobs end (`run_jobs`).  No result of the pass rests on what failed (a
+    /// round takes a check made ahead only as the check it would make itself), and a
+    /// failure is a defect of the verifier all the same: the run does not end as if it had
+    /// not happened.
+    pub(super) fn finish(&self) {
+        let failed = self.lock().failed.take();
+        if let Some(e) = failed {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    /// Make checks ahead, on this thread, until the pass is over.  A panic of this thread
+    /// outside a check ends it ([`Ahead::fail`]); the check it had, if it had one, is
+    /// taken off on the way ([`Taken`]).
     fn work(&self) {
+        let worked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.make_ahead()));
+        if let Err(e) = worked {
+            self.fail(e);
+        }
+    }
+
+    /// [`Ahead::work`], on its thread.
+    fn make_ahead(&self) {
+        self.at("start");
         loop {
             let mut st = self.lock();
-            let (id, order, reads, stop) = loop {
+            let (taken, order, reads, stop) = loop {
                 if st.over {
                     return;
                 }
+                self.at("wait");
                 let room = st.room(self.most()) && !self.no_room();
                 let next = (st.tasks.iter_mut()).find(|t| !t.taken && !t.dropped());
                 if room && let Some(task) = next {
+                    let (order, reads, stop) = (task.order.clone(), task.reads.clone(), task.stop.clone());
                     task.taken = true;
                     task.settle();
-                    break (task.id, task.order.clone(), task.reads.clone(), task.stop.clone());
+                    // (The check is this thread's from here on.  Nothing is done between
+                    // this and the release of the lock, which the guard takes if dropped.)
+                    let taken = Taken {
+                        ahead: self,
+                        id: task.id,
+                        job: order.job,
+                    };
+                    break (taken, order, reads, stop);
                 }
                 st = (self.wake.wait_timeout(st, TICK)).unwrap_or_else(|e| e.into_inner()).0;
             };
             drop(st);
+            self.at("taken");
             let job = start_job();
             // (Given up for memory, it is not verified once more: nothing needs it.)
             crate::mem::spare_job();
@@ -994,12 +1132,15 @@ impl<'a> Ahead<'a> {
                 make(&self.run, &order, Some(&stop), || ())
             }));
             drop(job);
+            self.at("made");
             let mut st = self.lock();
-            st.made_ahead(id, &order, reads, stop.stopped(), made.ok());
+            self.at("handing");
+            st.made_ahead(taken.id, &order, reads, stop.stopped(), made.ok());
             // (It stopped because memory was short: not made ahead again, see `not_ahead`.)
             if stop.short() {
                 st.not_ahead.insert(order.job);
             }
+            self.at("handed");
             drop(st);
             self.wake.notify_all();
         }
@@ -1507,6 +1648,260 @@ mod tests {
         st.tasks.extend([taken(1, 0)]);
         st.drop_all(false);
         assert!(st.tasks[0].dropped() && st.not_ahead.is_empty());
+    }
+
+    /// A pass over `helper` with two threads, for `test`; `trip`: see `Ahead::trip`.
+    fn pass(trip: Option<Trip>, test: impl FnOnce(&Ahead)) {
+        let image = image();
+        let prog = crate::c::parse_text("a.c", "void helper(unsigned *p) {}", &Default::default()).unwrap();
+        let env = CEnv::new(&prog, &image);
+        let opts = Options {
+            jobs: 2,
+            ..Options::default()
+        };
+        let progress = Progress::open(None);
+        let run = Run {
+            prog: &prog,
+            image: &image,
+            env: &env,
+            opts: &opts,
+            progress: &progress,
+        };
+        let mut ahead = Ahead::new(run).expect("no test hook is set");
+        ahead.trip = trip;
+        test(&ahead);
+    }
+
+    /// The check of `helper` under `cur`, for a thread to take.
+    fn asked_ahead(ahead: &Ahead, cur: &Spec) {
+        let (order, reads) = ahead_of(JOB, cur, 300);
+        ahead.lock().tasks.push(Task {
+            id: 1,
+            order,
+            reads,
+            stop: Arc::default(),
+            taken: false,
+            adopted: false,
+            spare: None,
+        });
+    }
+
+    /// What a test makes a thread of the pass fail with.
+    #[derive(Debug, PartialEq)]
+    struct Tripped(&'static str);
+
+    /// Fail at `point` (with no message: the hook of panics is not called).
+    fn fails_at(point: &'static str) -> Trip {
+        Box::new(move |_, at| {
+            if at == point {
+                std::panic::resume_unwind(Box::new(Tripped(point)));
+            }
+        })
+    }
+
+    /// No test waits without a bound: for this long, after which it has failed.
+    const LONG: Duration = Duration::from_secs(30);
+
+    /// Wait until `seen` says so of the state of the pass.  Whether it came to.
+    fn wait_until(state: &Mutex<State>, seen: impl Fn(&State) -> bool) -> bool {
+        let until = Instant::now() + LONG;
+        loop {
+            if seen(&state.lock().unwrap_or_else(|e| e.into_inner())) {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The failure that `Ahead::finish` raises, once.
+    fn raised(ahead: &Ahead) -> Option<Tripped> {
+        let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ahead.finish())).err()?;
+        // (Raised once: the pass has ended.)
+        ahead.finish();
+        Some(Tripped(
+            raised.downcast_ref::<Tripped>().expect("what the test failed with").0,
+        ))
+    }
+
+    /// A thread makes a check ahead and hands its result in; the round that asks for the
+    /// check finds it made, and the pass ends without a failure.  (What the tests below
+    /// take away from.)
+    #[test]
+    fn a_check_made_ahead_by_a_thread_is_found_by_its_round() {
+        pass(None, |ahead| {
+            let cur = round(&[]);
+            asked_ahead(ahead, &cur);
+            let made = std::thread::scope(|s| {
+                let _over = ahead.until_over();
+                let worker = verification_thread(format!("{AHEAD}1"), WORKER_STACK).spawn_scoped(s, || ahead.work());
+                wait_until(&ahead.state, |st| st.tasks.is_empty()) && worker.is_ok()
+            });
+            assert!(made, "the check is made");
+            let st = ahead.lock();
+            assert!(!st.troubled && st.failed.is_none() && st.not_ahead.is_empty());
+            drop(st);
+            let found = ahead.find(JOB, &cur, Duration::from_secs(300)).expect("made ahead");
+            assert!(found.whole(), "{:?}", found.out.report.status);
+            assert_eq!(raised(ahead), None);
+        });
+    }
+
+    /// No round waits for a check made ahead that will not come.  A thread has taken the
+    /// check and a round waits for it (`Ahead::find`); then the thread panics outside the
+    /// check: before it makes it, after it, as it hands the result in (the lock of the pass
+    /// held, before and after the result is in).  The round was left waiting for a check
+    /// that nothing would ever take off.  Now the check is taken off as the thread unwinds
+    /// and the round goes on (it makes the check itself, or has the result that was handed
+    /// in); nothing more is foreseen in the pass, and the failure is raised when it ends.
+    #[test]
+    fn a_round_does_not_wait_for_a_check_whose_thread_failed() {
+        use std::sync::atomic::AtomicBool;
+        for (wait_at, fail_at) in [
+            ("taken", "taken"),
+            ("made", "made"),
+            ("made", "handing"),
+            ("made", "handed"),
+        ] {
+            // The thread goes on to where it fails once a round waits for its check.
+            let waited = Arc::new(AtomicBool::new(false));
+            let seen = waited.clone();
+            let trip: Trip = Box::new(move |state, at| {
+                if at == wait_at {
+                    seen.store(wait_until(state, |st| st.tasks.iter().any(|t| t.adopted)), Relaxed);
+                }
+                if at == fail_at {
+                    std::panic::resume_unwind(Box::new(Tripped(fail_at)));
+                }
+            });
+            pass(Some(trip), |ahead| {
+                let cur = round(&[]);
+                asked_ahead(ahead, &cur);
+                let (taken, found, left) = std::thread::scope(|s| {
+                    let _over = ahead.until_over();
+                    let worker =
+                        verification_thread(format!("{AHEAD}1"), WORKER_STACK).spawn_scoped(s, || ahead.work());
+                    // The round comes to the check once a thread has it.
+                    let taken = worker.is_ok() && wait_until(&ahead.state, |st| st.tasks.iter().any(|t| t.taken));
+                    let (says, hears) = std::sync::mpsc::channel();
+                    let cur = &cur;
+                    s.spawn(move || {
+                        let found = ahead.find(JOB, cur, Duration::from_secs(300));
+                        let _ = says.send(found.is_some());
+                    });
+                    let found = hears.recv_timeout(LONG).ok();
+                    let left = ahead.lock().tasks.len();
+                    // (A round left waiting is let go, so that the test fails and ends.)
+                    ahead.lock().tasks.clear();
+                    (taken, found, left)
+                });
+                assert!(taken, "{fail_at}: a thread takes the check");
+                assert!(waited.load(Relaxed), "{fail_at}: a round waits for the check");
+                let found =
+                    found.unwrap_or_else(|| panic!("{fail_at}: the round waits for a check that will not come"));
+                let st = ahead.lock();
+                assert!(st.troubled, "{fail_at}: nothing more is foreseen");
+                assert_eq!(left, 0, "{fail_at}: the check is taken off");
+                // Lost before its result was in: there is none, and its round makes it.
+                if fail_at != "handed" {
+                    assert!(!found && st.kept.is_empty(), "{fail_at}");
+                    assert_eq!(st.not_ahead, [JOB].into(), "{fail_at}");
+                } else {
+                    assert!(found, "the result that was handed in");
+                }
+                drop(st);
+                assert_eq!(raised(ahead), Some(Tripped(fail_at)));
+            });
+        }
+    }
+
+    /// A thread that fails with no check in hand (as it starts, as it waits for one, the
+    /// lock of the pass held) ends, and the pass goes on with nothing made ahead: the
+    /// check that waited for a thread is taken off, and a round that asks for it makes it.
+    #[test]
+    fn a_thread_that_fails_with_no_check_in_hand_leaves_none_to_wait_for() {
+        for point in ["start", "wait"] {
+            pass(Some(fails_at(point)), |ahead| {
+                let cur = round(&[]);
+                asked_ahead(ahead, &cur);
+                // (On this thread: it returns, its failure caught.)
+                ahead.work();
+                let st = ahead.lock();
+                assert!(st.troubled && st.tasks.is_empty(), "{point}");
+                drop(st);
+                assert!(ahead.find(JOB, &cur, Duration::from_secs(300)).is_none(), "{point}");
+                assert_eq!(raised(ahead), Some(Tripped(point)));
+            });
+        }
+    }
+
+    /// The thread that foresees the rounds fails: in its own loop (the lock of the pass
+    /// held), in the rounds it replays, as it takes up what they asked for.  The pass is
+    /// left as one in which nothing is foreseen: what is being made ahead and that no
+    /// round waits for is stopped, what waited for a thread is taken off, a check that is
+    /// held for a test goes on, and the failure is raised when the pass ends, as a
+    /// worker's is.  It ended the run only where the rounds came to their end, with the
+    /// words of a scope whose thread panicked, and a check held for a test waited a minute.
+    #[test]
+    fn a_failure_of_the_thread_that_foresees_leaves_nothing_foreseen_and_is_raised() {
+        for point in ["plan", "foresee", "foreseen"] {
+            pass(Some(fails_at(point)), |ahead| {
+                let cur = Arc::new(round(&[]));
+                {
+                    // A check that a thread has, one that a round waits for, and one that
+                    // no thread has.
+                    let mut st = ahead.lock();
+                    st.tasks.extend([taken(1, 0), taken(2, 0), taken(3, 0)]);
+                    st.tasks[1].adopted = true;
+                    st.tasks[1].settle();
+                    st.tasks[2].taken = false;
+                    st.tasks[2].settle();
+                }
+                ahead.round_starts(0, &[JOB]);
+                // (On this thread: it returns, its failure caught.)
+                std::thread::scope(|s| {
+                    ahead.plan(s, |_| {
+                        if point == "foresee" {
+                            std::panic::resume_unwind(Box::new(Tripped(point)));
+                        }
+                    })
+                });
+                let st = ahead.lock();
+                assert!(st.troubled && st.released && !st.over, "{point}");
+                let left: Vec<(u64, bool)> = st.tasks.iter().map(|t| (t.id, t.dropped())).collect();
+                assert_eq!(left, [(1, true), (2, false)], "{point}");
+                drop(st);
+                // Nothing more is foreseen.
+                let mut look = Look {
+                    ended: 0,
+                    waits: HashSet::new(),
+                    wanted: HashSet::new(),
+                    stale: false,
+                };
+                let given = Given {
+                    cur: &cur,
+                    limit: &|_| (Duration::from_secs(100), None),
+                    before: &|_| None,
+                };
+                let foreseen = ahead.foresee(&mut look, &mut HashSet::new(), 0, 1, &[JOB], given);
+                assert!(foreseen.is_none() && look.stale, "{point}");
+                assert_eq!(raised(ahead), Some(Tripped(point)));
+            });
+        }
+        // (One that does not fail ends with the pass, and nothing is raised.)
+        pass(None, |ahead| {
+            ahead.round_starts(0, &[JOB]);
+            std::thread::scope(|s| {
+                let planner = s.spawn(move || ahead.plan(s, |_| ()));
+                assert!(wait_until(&ahead.state, |st| st.now.is_some()));
+                drop(ahead.until_over());
+                planner.join().expect("it ends with the pass");
+            });
+            assert!(!ahead.lock().troubled);
+            assert_eq!(raised(ahead), None);
+        });
     }
 
     /// What a routine's code keeps (`code_keeps`) is found once for the image and kept in a

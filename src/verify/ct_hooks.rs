@@ -3379,7 +3379,7 @@ fn ct_pass(
     // it made itself: that is in what `ahead` keeps.)
     let mut before = kept.as_deref().map(Made::copy);
     let ahead = &ahead;
-    std::thread::scope(|s| {
+    let no_time = std::thread::scope(|s| {
         // (The threads started here end with the pass, on whatever way out.)
         let _over = ahead.until_over();
         let foresee = move |look: &mut ct_ahead::Look| {
@@ -3394,7 +3394,10 @@ fn ct_pass(
             .stack_size(8 << 20);
         let _ = planner.spawn_scoped(s, move || ahead.plan(s, foresee));
         ct_rounds(&run, outs, fids, ats, late, kept, Rounds::Made(Some(ahead)))
-    })
+    });
+    // (What one of those threads ended on, if one failed: raised here, as a worker's is.)
+    ahead.finish();
+    no_time
 }
 
 /// The rounds of `ct_pass`: see `ct_auto` for what they settle, and `Rounds` for where the
