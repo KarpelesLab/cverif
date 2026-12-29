@@ -19,6 +19,11 @@
 //!   reported constant time where it branched on it; and a secret given to the function of
 //!   external linkage was accepted for the marks of a static one of another unit.
 //!
+//! * The value of an earlier call of a function that writes no memory, taken for a later
+//!   call with the same arguments: the earlier call has to be one of the same function.
+//!   No wrong result was found for this one (the tests keep the outcome that was right
+//!   before and after).
+//!
 //! The images are kept as their bytes (GCC 16.2.1, `-mcpu=cortex-m4 -mthumb -Os`, linked at
 //! 0x8000, the listings beside them), so the tests need no compiler; the one test that
 //! needs a call of a function the image does not have builds a relocatable object, and is
@@ -602,5 +607,82 @@ fn the_static_functions_of_a_header_carry_the_same_marks() {
                 describe(&r)
             );
         }
+    }
+}
+
+// ----- the value of an earlier call ------------------------------------------------------------
+
+/// `pure_x.c` then `pure_y.c`, written by hand (the two `get` at 0x8000 and 0x8020):
+///
+/// ```text
+/// 8000 <get>:   3001 4770                ; pure_x.c's: a + 1
+/// 8004 <top>:   b570 4605 460e
+///               f7ff fff9   bl   8000 <get>
+///               4604        mov  r4, r0
+///               b10e        cbz  r6, 8016
+///               4628 e000   mov  r0, r5 ; b 8018
+///               1c68        adds r0, r5, #1
+///               f000 f80a   bl   8030 <other>
+///               4420 bd70
+/// 8020 <get>:   4b02 4298 bf0c 2007 3001 4770 .word 0x5eed1234   ; pure_y.c's
+/// 8030 <other>: b508 f7ff fff5 f080 0005 bd08
+/// ```
+const PURE_XY: &[u16] = &[
+    0x3001, 0x4770, 0xb570, 0x4605, 0x460e, 0xf7ff, 0xfff9, 0x4604, 0xb10e, 0x4628, 0xe000, 0x1c68, 0xf000, 0xf80a,
+    0x4420, 0xbd70, 0x4b02, 0x4298, 0xbf0c, 0x2007, 0x3001, 0x4770, 0x1234, 0x5eed, 0xb508, 0xf7ff, 0xfff5, 0xf080,
+    0x0005, 0xbd08,
+];
+
+const PURE_XY_SYMBOLS: &str = "\
+00008000 00000004 t get
+00008004 0000001c T top
+00008020 00000010 t get
+00008030 0000000c T other
+";
+
+/// The same where, for `c` not zero, `top` takes `get(a) ^ 5` of its own unit's `get` for
+/// `other(a)`, which is `get(a) ^ 5` of the `get` of `pure_y.c`: the two differ for one
+/// argument only (`get` at 0x8024, `other` at 0x8034).
+///
+/// ```text
+/// 8010:         b116        cbz  r6, 8018
+///               f084 0005   eor.w r0, r4, #5
+///               e002        b.n  801e
+///               1c68        adds r0, r5, #1
+///               f000 f80b   bl   8034 <other>
+/// 801e:         4420 bd70 0000
+/// ```
+const PURE_XY_TAKEN: &[u16] = &[
+    0x3001, 0x4770, 0xb570, 0x4605, 0x460e, 0xf7ff, 0xfff9, 0x4604, 0xb116, 0xf084, 0x0005, 0xe002, 0x1c68, 0xf000,
+    0xf80b, 0x4420, 0xbd70, 0x0000, 0x4b02, 0x4298, 0xbf0c, 0x2007, 0x3001, 0x4770, 0x1234, 0x5eed, 0xb508, 0xf7ff,
+    0xfff5, 0xf080, 0x0005, 0xbd08,
+];
+
+const PURE_XY_TAKEN_SYMBOLS: &str = "\
+00008000 00000004 t get
+00008004 0000001e T top
+00008024 00000010 t get
+00008034 0000000c T other
+";
+
+/// A call of a function that writes no memory, made again with the same arguments, has the
+/// value of the first call: of the same function.  `top` calls its unit's static `get`,
+/// then a function of another unit that calls that unit's own static `get` with the same
+/// argument.  Code that takes the first value for the second call differs from the source
+/// where the two functions do, and is reported so; the right code is proved.
+#[test]
+fn the_value_of_an_earlier_call_is_that_of_the_same_function() {
+    for units in [["pure_x.c", "pure_y.c"], ["pure_y.c", "pure_x.c"]] {
+        let r = verify_units(&image(PURE_XY, PURE_XY_SYMBOLS), &units);
+        for f in &r.funcs {
+            assert_eq!(f.status, Status::Proved, "{}\n{}", f.name, describe(&r));
+        }
+        let r = verify_units(&image(PURE_XY_TAKEN, PURE_XY_TAKEN_SYMBOLS), &units);
+        let f = func(&r, "top");
+        assert!(
+            matches!(&f.status, Status::Mismatch(d) if d.contains("r0=0x5eed1234")),
+            "{}",
+            describe(&r)
+        );
     }
 }

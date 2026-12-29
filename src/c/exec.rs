@@ -14504,7 +14504,7 @@ impl<'a> CExec<'a> {
             .filter(|_| self.library_call(ctx, f));
         let own_pure = self.own_pure(fid, opaque, library, twice || noreturn);
         let again = (pure.is_some() || own_pure)
-            .then(|| self.pure_again(ctx, &f.name, &vals))
+            .then(|| self.pure_again(ctx, &f.name, own_pure.then_some(fid), &vals))
             .flatten();
         let pure_args: Vec<T> = vals.iter().map(|v| v.0).collect();
         let allocator = self.allocation_call(ctx, f, &pure_args);
@@ -14855,7 +14855,28 @@ impl<'a> CExec<'a> {
     /// address an argument is computed from, and those the outside world can reach (escaped,
     /// exposed: a pointer to them may be in memory).  No valid pointer to another local can
     /// be formed from the arguments.
-    fn pure_again(&self, ctx: &mut Ctx, name: &str, vals: &[(T, bool)]) -> Option<T> {
+    ///
+    /// The earlier call has to be one of the same function, which the name does not tell
+    /// where several functions have it: two units may each have a static function of one
+    /// name, and a static one may have the name of a library function that another unit
+    /// calls.  `callee` is the program's function called now, where the call is read as
+    /// what its source defines (`own_pure`): the earlier call is then one of that function
+    /// (`Event::origin`).  Otherwise the call now is of the library's function of the name
+    /// (or the value is asked for by name, `pure_now`): an earlier call of a function of
+    /// the program is one of it where that function is the program's definition of the
+    /// library's (`CEnv::is_library`: of external linkage, so the one function of the
+    /// name, C11 6.2.2p2), or where the name is of one function only.  The values a
+    /// segment starts with (`carry_pure`) are kept by name, and are those of calls found
+    /// so: a function of the program takes one where its name is of one function only.
+    fn pure_again(&self, ctx: &mut Ctx, name: &str, callee: Option<u32>, vals: &[(T, bool)]) -> Option<T> {
+        let p = self.env.prog;
+        let one = || p.funcs.iter().filter(|g| *g.name == *name).count() == 1;
+        let same = |earlier: Option<u32>| match (callee, earlier) {
+            (Some(f), Some(g)) => f == g,
+            (Some(_), None) => false,
+            (None, Some(g)) => self.env.is_library(&p.funcs[g as usize]) || one(),
+            (None, None) => true,
+        };
         let mut read: Vec<T> = self.escaped.clone();
         read.extend(self.mem.exposed.iter().map(|e| e.base));
         for v in vals {
@@ -14881,13 +14902,14 @@ impl<'a> CExec<'a> {
                 && ev.asm.is_none()
                 && ev.args.len() == vals.len()
                 && ev.args.iter().zip(vals).all(|(a, b)| a.0 == b.0)
+                && same(ev.origin.map(|o| o.0))
             {
                 return ev.ret.map(|r| r.0);
             }
         }
         // Every event of the segment is such a call: the values it started with (see
         // `carry_pure`) on the same terms.
-        if next != 0 {
+        if next != 0 || (callee.is_some() && !one()) {
             return None;
         }
         (self.pure_carried.iter().rev())
@@ -14907,7 +14929,7 @@ impl<'a> CExec<'a> {
     /// have now, as an earlier call's (see `pure_again`), if there is one.
     pub(crate) fn pure_now(&self, ctx: &mut Ctx, name: &str, args: &[T]) -> Option<T> {
         let vals: Vec<(T, bool)> = args.iter().map(|&a| (a, false)).collect();
-        self.pure_again(ctx, name, &vals)
+        self.pure_again(ctx, name, None, &vals)
     }
 
     /// The calls of pure library functions whose value a call with the same arguments
