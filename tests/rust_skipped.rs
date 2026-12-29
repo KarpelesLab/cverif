@@ -1951,6 +1951,57 @@ fn a_module_that_an_unknown_condition_leaves_out_adds_nothing_to_the_crate() {
     let local = "use super::*;\n    macro_rules! assert { ($($t:tt)*) => { 1 }; }";
     let result = read("use super::*;", local);
     assert!(result.is_ok(), "{:?}", result.err());
+    // A macro of the library by its path. The names of the crate have no
+    // such module, and `core` is the library where nothing in the text of
+    // the module declares the name.
+    let asserted = "assert!(s.0 < 0x8000_0000);";
+    for new in [
+        "core::assert!(s.0 < 0x8000_0000);",
+        "::core::assert!(s.0 < 0x8000_0000);",
+        "core::debug_assert!(s.0 < 0x8000_0000);",
+        "if s.0 == 0 { core::panic!(\"zero\") }",
+    ] {
+        let result = read(asserted, new);
+        assert!(result.is_ok(), "{new}: {:?}", result.err());
+    }
+    // `std` is not there in every crate: a glob of the module, as its
+    // `use super::*;` is, may be what gives the name. Without one it is
+    // the library or nothing.
+    let std = "std::assert!(s.0 < 0x8000_0000);";
+    assert!(read(asserted, std).is_err_and(|e| e.contains(invoke)));
+    let alone = text.replace("use super::*;", "").replace(asserted, std);
+    let result = cverif::rust::parse_text("cfg_module.rs", &alone);
+    assert!(result.is_ok(), "{:?}", result.err());
+    // A `core` that the module declares or imports is not the library,
+    // and neither is one that a path through the module itself names.
+    let pathed = text.replace(asserted, "core::assert!(s.0 < 0x8000_0000);");
+    for new in [
+        "use super::*;\n    mod core {}",
+        "use super::*;\n    use dep as core;",
+        "use super::*;\n    use dep::core;",
+        "use super::*;\n    extern crate dep as core;",
+        "use super::*;\n    pub struct core;",
+    ] {
+        let result = cverif::rust::parse_text("cfg_module.rs", &pathed.replace("use super::*;", new));
+        assert!(
+            result.as_ref().is_err_and(|e| e.contains(invoke)),
+            "{new}: {:?}",
+            result.err()
+        );
+    }
+    for new in [
+        "self::core::assert!(s.0 < 0x8000_0000);",
+        "super::checks::core::assert!(s.0 < 0x8000_0000);",
+        "crate::checks::core::assert!(s.0 < 0x8000_0000);",
+        "core::attach!(Guard);",
+    ] {
+        let result = read(asserted, new);
+        assert!(
+            result.as_ref().is_err_and(|e| e.contains(invoke)),
+            "{new}: {:?}",
+            result.err()
+        );
+    }
     // A macro of such a module is not one the rest of the crate can be
     // read with: under two modules of one name with opposite conditions,
     // which of the two rustc compiled is not known. A module that lets

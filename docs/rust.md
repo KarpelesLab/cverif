@@ -913,8 +913,12 @@ are:
   name has to be the library's: a bare name that no import and no macro
   of the crate takes, a path through `core`, `std` or `alloc` where that
   name is known to be the library, or an import of one of those, also
-  inside the block. `include!` is not in the list, and neither is a
-  standard macro that is not named here;
+  inside the block. In a module that an attribute leaves out, `core`,
+  `std` and `alloc` are the libraries where nothing in the text of the
+  module declares or imports such a name, so `core::assert!(..)` in a
+  `#[cfg(feature = "std")] mod imp;` is passed over as `assert!(..)` is.
+  `include!` is not in the list, and neither is a standard macro that is
+  not named here;
 - a `macro_rules!` macro whose definition is read, where one invocation
   could not be expanded. A `macro_rules!` macro only arranges the tokens
   of its definition and of its arguments. Where neither holds `impl`,

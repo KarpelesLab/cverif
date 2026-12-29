@@ -443,7 +443,30 @@ impl<'a> Scan<'_, 'a> {
                     return Some(("prelude", (*name).to_owned()));
                 }
             }
-            self.names.resolve(self.module, &spelled).ok()?
+            let resolved = self.names.resolve(self.module, &spelled).ok()?;
+            // The text of a module that an attribute leaves out is looked
+            // at as one block, and the names of the crate have no such
+            // module: a path that begins with a name comes back under the
+            // module's own path. Nothing of the module's text declares
+            // the name (see above), so it is what it is at the root of a
+            // crate without an item of the name: a library, or nothing. A
+            // path through `self`, `super` or `crate` names an item, which
+            // a glob of the module could bring.
+            let lexical = !matches!(spelled.split("::").next(), Some("self" | "super" | "crate"));
+            let inside = resolved
+                .strip_prefix(self.module)
+                .and_then(|rest| rest.strip_prefix("::"));
+            match inside {
+                Some(rest)
+                    if self.outside == 0
+                        && lexical
+                        && !self.module.is_empty()
+                        && !self.names.is_module("", self.module) =>
+                {
+                    rest.to_owned()
+                }
+                _ => resolved,
+            }
         };
         if let Some(item) = self.names.core_path(&resolved) {
             return Some(("core", item.to_owned()));
