@@ -5852,7 +5852,9 @@ impl<'a> Parser<'a> {
             }
         }
         let e = self.expr()?;
-        let e = self.rval(e);
+        // (Not promoted: a statement expression that ends here has this value, of a type
+        // that is its compiler's choice for a bit-field, see `stmt_expr`.)
+        let e = self.field_kept(e);
         self.expect(";")?;
         mk(SK::Expr(e))
     }
@@ -6307,13 +6309,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// May `e` be the value of a bit-field with the bit-field's type: `field_of`, or the read
-    /// of one that `rval` promoted (which a cast of it to `int` looks like as well).
-    fn field_shaped(&self, e: &Expr) -> bool {
-        self.field_of(e).is_some()
-            || matches!(&e.kind, EK::Cast(v) if matches!(&v.kind, EK::Load(l) if matches!(l.kind, EK::BitField(..))))
-    }
-
     /// Is the bit-field `(declared type, width, ..)` of `field_of` one whose type is not the
     /// type it is declared with: one narrower than that type.
     fn field_own_type(&self, (ty, width, _): (TypeId, u8, bool)) -> bool {
@@ -6593,13 +6588,36 @@ impl<'a> Parser<'a> {
         let SK::Expr(e) = std::mem::replace(&mut value.kind, SK::Empty) else {
             return err(loc, "unexpected statement in a statement expression");
         };
-        // (The value of a bit-field: promoted here, as every use of the value but a query
-        // of its type does, which is refused: see `field_type_asked`.)
-        let field = self.field_shaped(&e);
-        let e = self.operand(e, loc)?;
-        if field {
-            self.field_values.insert(t);
-        }
+        // The value of a bit-field narrower than its type (measured on GCC 16.2.1 and clang
+        // 22.1.8, `({ s->f; }) - 8 < 0` for `unsigned f : 3` and `sizeof(({ s->f; }))`): to
+        // GCC the statement expression has the bit-field's type, so its value is promoted
+        // as the bit-field's is, here, and a query of its type is refused (`field_type`);
+        // to clang it has the declared type, whichever of the expressions that keep a
+        // bit-field's type it ends in.
+        let e = match self.field_of(&e).filter(|f| self.field_own_type(*f)) {
+            None => self.operand(e, loc)?,
+            Some((decl, width, _)) => match self.built_by_gcc() {
+                Some(false) => e,
+                Some(true) => {
+                    self.field_values.insert(t);
+                    self.operand(e, loc)?
+                }
+                // (The same value either way where the declared type promotes as the
+                // bit-field does.)
+                None if width <= 32 && self.field_promoted(decl, width).is_none() => {
+                    self.field_values.insert(t);
+                    self.operand(e, loc)?
+                }
+                None => {
+                    return err(
+                        loc,
+                        "a statement expression whose value is a bit-field's has the type of the bit-field to GCC \
+                         and the type it is declared with to clang, and the compiler that built the unit is not \
+                         known: name it with --compiler",
+                    );
+                }
+            },
+        };
         let ty = e.ty;
         self.locals.push(Local {
             name: "<stmt-expr>".into(),
@@ -6734,6 +6752,22 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The value of `e` (`rval`), which for a bit-field is its value with the type of the
+    /// bit-field, not promoted: what the right operand of a comma and the last expression
+    /// of a statement expression hand on (`field_of`).
+    fn field_kept(&mut self, e: Expr) -> Expr {
+        if !matches!(e.kind, EK::BitField(..)) {
+            return self.rval(e);
+        }
+        self.may_alias_lost += self.prog.is_may_alias(e.ty) as u32;
+        let (ty, loc) = (self.prog.unqual(e.ty), e.loc);
+        Expr {
+            kind: EK::Load(Box::new(e)),
+            ty,
+            loc,
+        }
+    }
+
     fn expr(&mut self) -> Res<Expr> {
         let from = self.pos;
         let mut e = self.assign()?;
@@ -6746,17 +6780,7 @@ impl<'a> Parser<'a> {
             let rx = self.exact_of(right, &r).value();
             // (The value of a bit-field keeps the bit-field's type through a comma: it is
             // promoted where the comma expression is an operand, see `field_of`.)
-            let r = if matches!(r.kind, EK::BitField(..)) {
-                self.may_alias_lost += self.prog.is_may_alias(r.ty) as u32;
-                let (ty, loc) = (self.prog.unqual(r.ty), r.loc);
-                Expr {
-                    kind: EK::Load(Box::new(r)),
-                    ty,
-                    loc,
-                }
-            } else {
-                self.rval(r)
-            };
+            let r = self.field_kept(r);
             let ty = r.ty;
             e = Expr {
                 kind: EK::Comma(Box::new(l), Box::new(r)),
@@ -7731,7 +7755,8 @@ impl<'a> Parser<'a> {
                     self.expect(")")?;
                     // (One that ends in the value of a bit-field is read with a local for its
                     // value too: see `stmt_expr` for the type of that.)
-                    let field = matches!(stmts.last(), Some(Stmt { kind: SK::Expr(e), .. }) if self.field_shaped(e));
+                    let field =
+                        matches!(stmts.last(), Some(Stmt { kind: SK::Expr(e), .. }) if self.field_of(e).is_some());
                     if !own.is_empty()
                         || field
                         || !stmts

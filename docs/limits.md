@@ -905,7 +905,10 @@ types, calling conventions, overflow assumptions and source constructs.
   for a width that no standard type has a type that no name stands for:
   `_Generic` selects `default`, `sizeof(s->f = 1)` is 1 for `unsigned f :
   3`), to clang the declared type; the value before an increment (`s->f++`)
-  is an `int` to GCC and has the declared type to clang; and GCC computes
+  is an `int` to GCC and has the declared type to clang, and so has a
+  statement expression that ends in a bit-field (`({ s->f; })`), which has
+  the bit-field's type to GCC (a query of its type is `UNSUPPORTED`); and
+  GCC computes
   with a bit-field of 33 to 63 bits in a type of that width (`s->h << 30`
   loses the bits above it), where clang computes in the declared type.
   cverif follows the unit's compiler for the first two and refuses them
