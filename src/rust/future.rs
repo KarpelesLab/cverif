@@ -1098,10 +1098,13 @@ impl<'a> Parser<'_, 'a> {
             let module = std::mem::replace(&mut self.module, module);
             let caller_traits = self.array_traits;
             self.array_traits |= self.names.may_import_trait(self.module);
+            // What the traits of that module are is not looked at here.
+            let caller_imports = std::mem::replace(&mut self.imports_alone, false);
             let result = self.async_block(scope, Some(f.output), f.body, false, setup, depth);
             self.module = module;
             self.names = previous;
             self.array_traits = caller_traits;
+            self.imports_alone = caller_imports;
             return result.map(Some);
         }
         let Some(item @ ("future::ready" | "future::pending" | "future::poll_fn")) = self.names.standard_item(&path)

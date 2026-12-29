@@ -280,6 +280,7 @@ fn parser<'p, 'a>(
         core_paths: false,
         overflow_checks: true,
         array_traits: true,
+        imports_alone: false,
         prog,
     }
 }

@@ -983,6 +983,31 @@ impl Parser<'_, '_> {
         scope
     }
 
+    /// Whether no import of the module, and none of the block, brings a
+    /// trait that may have a method `name`: each is a trait whose methods
+    /// are all known and are others, or something known to be no trait.
+    /// A trait takes a call only by a method of its own: those of a trait
+    /// it requires are in scope where that trait is.
+    pub(super) fn imports_lack(&self, name: &str) -> bool {
+        let names = &*self.names;
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        let scope = self.lookup_scope(name);
+        scope.unknown.is_none()
+            && scope.foreign.is_empty()
+            && scope
+                .standard
+                .iter()
+                .all(|&i| STANDARD[i].methods.iter().all(|m| m.0 != name))
+            && scope.local.iter().all(|path| {
+                names.associated.complete_traits.contains(path)
+                    && names
+                        .lookup
+                        .traits
+                        .get(path)
+                        .is_some_and(|methods| !methods.contains_key(name))
+            })
+    }
+
     /// How the method `name` of a trait takes its receiver, by the path
     /// the front end has for the trait.
     fn declared_kind(&self, interface: &str, name: &str) -> Option<Kind> {

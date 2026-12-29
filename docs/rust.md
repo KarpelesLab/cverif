@@ -223,8 +223,17 @@ macros or modules. Each is then what a named import of it is. A record
 or a constant of a record that is not modelled leaves the function that
 uses it unsupported, and a trait among them may supply methods in the
 module that takes the glob, as an imported trait does: a call there that
-a trait method could compete for is unsupported ("possible trait method
-'len'"). Private and `pub(crate)` items stay inside their crate. Multiple
+a method of that trait could compete for is unsupported ("possible trait
+method 'len'"). An import competes for a call of a method of an array, a
+slice or a number only where it may have a method of that name: a trait
+of the crate or of a dependency whose declaration has one (the methods
+of a trait it requires are in scope where that trait is, not where it
+is), a trait of the standard library that the documentation gives one,
+an import without a name, one that does not resolve, an item of a crate
+that is not given, and an item of the library that is not known to be no
+trait. So `a.len()` is read beside
+`use core::fmt::Write;` or `use dep::Scale;`, and not beside `use
+dep::Measure;` where `Measure` has a `len`. Private and `pub(crate)` items stay inside their crate. Multiple
 globs can import the same definition through different re-exports, provided
 they reach the same library and item. An unresolved export, a re-export
 of an item of the standard library, or a name that might shadow

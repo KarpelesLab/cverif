@@ -3796,3 +3796,73 @@ fn a_variant_of_a_dependency_under_a_name_of_the_prelude_is_read_where_it_is_a_v
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A method of an array is the slice's where no trait in scope has one of
+/// the name for the array. An import is such a trait only where it may
+/// have a method of that name: a trait of a dependency with other methods,
+/// a trait of the library that the verifier has the methods of, and a
+/// type are none.
+#[test]
+fn an_import_without_a_method_of_the_name_takes_no_call_of_an_array() {
+    if !target_ready() {
+        eprintln!("skipping the imports beside an array's methods: install the {TARGET} target");
+        return;
+    }
+    let dir = scratch("import-methods");
+    let library = "#![no_std]\n\
+        pub trait Scale { fn scale(&self) -> u32; }\n\
+        impl Scale for [u32; 4] { fn scale(&self) -> u32 { 9 } }\n\
+        pub trait Measure { fn len(&self) -> usize; }\n\
+        impl Measure for [u32; 4] { fn len(&self) -> usize { 7 } }\n\
+        pub trait Wide: Measure { fn wide(&self) -> u32; }\n\
+        impl Wide for [u32; 4] { fn wide(&self) -> u32 { 3 } }\n\
+        pub struct Unit(pub u32);\n";
+    let text = |import: &str| {
+        format!(
+            "#![no_std]\n#![allow(unused_imports)]\n{import}\n#[unsafe(no_mangle)]\n\
+             pub extern \"C\" fn f(a: &[u32; 4]) -> usize {{ a.len() }}\n"
+        )
+    };
+    // With `Measure` in scope rustc calls its `len`, which gives 7.
+    let measured = text("use helpers::Measure;");
+    for import in [
+        "use helpers::Scale;",
+        "use helpers::{Scale, Unit};",
+        "use helpers::Scale as Other;",
+        // The methods of a trait that `Wide` requires are in scope where
+        // that trait is, and not where `Wide` is.
+        "use helpers::Wide;",
+        "use core::fmt::Write;",
+        "use core::ops::{Add, Deref};",
+    ] {
+        let own = text(import);
+        let report = with_dependency(&dir, library, &own, &own).unwrap();
+        assert_eq!(status(&report, "f"), &Status::Proved, "{import}");
+        let report = with_dependency(&dir, library, &own, &measured).unwrap();
+        assert!(matches!(status(&report, "f"), Status::Mismatch(_)), "{import}");
+    }
+    for import in [
+        "use helpers::Measure;",
+        "use helpers::Measure as Other;",
+        "use helpers::Measure as _;",
+        "use helpers::{Scale, Measure};",
+        "use helpers::*;",
+        // `ExactSizeIterator` has a `len`, and an item of the library that
+        // is not known may be a trait that has one.
+        "use core::iter::ExactSizeIterator;",
+        "use core::ops::Coroutine;",
+    ] {
+        let own = text(import);
+        let built = if import.contains("Coroutine") {
+            text("")
+        } else {
+            own.clone()
+        };
+        let report = with_dependency(&dir, library, &own, &built).unwrap();
+        match status(&report, "f") {
+            Status::Unsupported(why) => assert!(why.contains("possible trait method 'len'"), "{import}: {why}"),
+            other => panic!("{import}: {other:?}"),
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

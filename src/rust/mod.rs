@@ -1885,6 +1885,10 @@ struct Parser<'p, 'a> {
     core_paths: bool,
     overflow_checks: bool,
     array_traits: bool,
+    // `array_traits` is set for the imports of the module alone: every
+    // trait of the crate was read, with all its methods where it is one
+    // of this module.
+    imports_alone: bool,
 }
 
 pub(crate) fn parse_unit(
@@ -2024,6 +2028,7 @@ pub(crate) fn parse_unit(
     dynamic::collect(prog, &mut krate)?;
     statics::collect(prog, externs, &mut krate)?;
     let (declared, mut incomplete) = methods::collect(prog, &mut krate)?;
+    let unfinished = incomplete.clone();
     krate.names.lookup = Arc::new(lookup::collect(&krate, declared == trait_count));
     conversion::collect(prog, &mut krate)?;
     // Imports only affect method lookup in their own module. If any
@@ -2136,6 +2141,7 @@ pub(crate) fn parse_unit(
                     }),
                 overflow_checks: opts.overflow_checks,
                 array_traits: declared != trait_count || incomplete.contains(&module),
+                imports_alone: declared == trait_count && !unfinished.contains(&module),
                 prog,
             };
             if parser.prog.rust[&id].pin_poll {

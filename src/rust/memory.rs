@@ -1279,7 +1279,9 @@ impl<'a> Parser<'_, 'a> {
             // methods to builtin_shadows, including inherited local ones.
             && self.names.associated.complete_traits.len() == self.names.trait_count
             && !self.names.may_import_trait(self.module);
-        if self.array_traits && !const_length {
+        // An import that may be a trait takes the call only where that
+        // trait may have a method of the name.
+        if self.array_traits && !const_length && !(self.imports_alone && self.imports_lack(name)) {
             return Err(format!("possible trait method '{name}'"));
         }
         self.core_paths |= self.names.has_imports();
