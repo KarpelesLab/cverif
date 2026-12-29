@@ -1397,6 +1397,44 @@ impl Program {
             .map(|f| f.compiler)
     }
 
+    /// Where the function `fid` is read with `long` as `int` (`distinct_long`: the compiler
+    /// of some C unit is not identified, and the units share their types) although the
+    /// compiler of its own unit is identified, and has the two as two types: the units
+    /// whose compiler is not identified, as a reason names them ("a.c and of 2 other
+    /// units").  None for a function of one of those units (read so on its own too), of a
+    /// unit that is not C, and where `long` is a type of its own.
+    ///
+    /// That reading is wider than the unit's own: every execution its compiler's reading
+    /// defines is defined in it, with the same result (what tells the two types apart makes
+    /// executions undefined, as an access to an `int` through a `long` is, and nothing that
+    /// has another value for it is answered: `long_not_told`, `untold_pointer`).  So what is
+    /// proved under it is proved; a difference found under it may be one of an execution
+    /// the unit's compiler was free to ignore (see `verify::long_as_int_unsettles`).
+    pub(crate) fn long_as_int_though_told(&self, fid: u32) -> Option<String> {
+        use super::target::{Compiler, CompilerBy};
+        if self.distinct_long {
+            return None;
+        }
+        let unit = (self.func_def_unit.get(fid as usize).copied().flatten())
+            .or_else(|| self.func_unit.get(fid as usize).copied())?;
+        // (A unit whose compiler nobody was asked about, `Told`, is not C.)
+        let c_unit = |f: &super::GccFacts| f.compiler_by != CompilerBy::Told;
+        let own = self.unit_gcc_facts.get(unit as usize)?;
+        if !c_unit(own) || own.compiler == Compiler::Unknown {
+            return None;
+        }
+        let unknown: Vec<&str> = (self.unit_gcc_facts.iter().enumerate())
+            .filter(|(_, f)| c_unit(f) && f.compiler == Compiler::Unknown)
+            .filter_map(|(u, _)| self.units.get(u).map(String::as_str))
+            .collect();
+        let first = unknown.first()?;
+        Some(match unknown.len() - 1 {
+            0 => first.to_string(),
+            1 => format!("{first} and of one other unit"),
+            n => format!("{first} and of {n} other units"),
+        })
+    }
+
     /// How the compiler of each C unit is known, for the report's "source read as" line:
     /// None where every unit's is what the image names as a whole and none rests on it.
     pub fn compilers_described(&self) -> Option<String> {
@@ -1433,8 +1471,18 @@ impl Program {
             ));
         }
         if unknown > 0 {
+            // (Which: the first, since nothing else names it where every function is proved.)
+            let first = (self.units.iter().zip(&self.unit_gcc_facts))
+                .find(|(_, f)| f.compiler == Compiler::Unknown && f.compiler_by == CompilerBy::Image)
+                .map_or("", |(u, _)| u.as_str());
+            let which = match unknown - 1 {
+                _ if first.is_empty() => String::new(),
+                0 => format!("{first}: "),
+                1 => format!("{first} and one other: "),
+                n => format!("{first} and {n} others: "),
+            };
             parts.push(format!(
-                "{unknown} not known (no record of its own, and the image names no one compiler: --compiler)"
+                "{unknown} not known ({which}no record of its own, and the image names no one compiler: --compiler)"
             ));
         }
         (rec + cl + assumed + unknown > 0 && n > 0)

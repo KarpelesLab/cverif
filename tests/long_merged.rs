@@ -8,12 +8,17 @@
 //! - it is no misreading of the source.  A type name the debug information records as a
 //!   `long` used to be reported as "not read as the compiler read it" for every function,
 //!   as soon as one unit without a record (one the link left nothing of, for instance) was
-//!   read with units that have theirs.  Those functions are still refused (their unit's own
-//!   compiler tells `long` from `int`), and the reason given is the unit whose compiler is
-//!   missing and the option that names it; where no unit's compiler is identified, the
-//!   functions are verified.
+//!   read with units that have theirs.
+//! - it is wider than the reading of a unit whose own compiler is identified, which has the
+//!   two as two types: it defines every execution that one defines, with the same result,
+//!   and more (an `int` and a `long` may be one object).  So what it proves of such a
+//!   unit's function is proved; a difference it finds may be one of an execution the
+//!   compiler was free to ignore, and is INCONCLUSIVE (not_sure) until the missing compiler
+//!   is named (`--compiler`), which makes it a MISMATCH or a proof.
 //! - it does not answer a question whose answer is the difference between the two types
-//!   (`_Generic`, `__builtin_types_compatible_p`).
+//!   (`_Generic`, `__builtin_types_compatible_p`), nor what depends on the type of a
+//!   conditional expression of two pointers, which a compiler gives the type `void *` where
+//!   the two point to two types.
 //!
 //! The corpus is `tests/corpus/long_merged`.  The tests need the ARM compiler and are
 //! skipped without it.
@@ -121,41 +126,148 @@ fn expect_refused(r: &Report, names: &[&str], has: &[&str], lacks: &[&str], what
     }
 }
 
-const MISREAD: &str = "it was not read as the compiler read it";
-const MERGED: &str = "`long` is read as `int` in every unit";
-const WORDS: &[&str] = &["twice", "keeps", "main"];
+/// Every one of these functions is INCONCLUSIVE, not_sure: the difference found, then that
+/// its unit was read with `long` as `int` because the compiler of `spare.c` is not
+/// identified, and what names it.
+#[track_caller]
+fn expect_unsettled(r: &Report, names: &[&str], what: &str) {
+    for name in names {
+        let Status::Inconclusive(why) = &func(r, name).status else {
+            panic!("{what}: {name}: {:?}", func(r, name).status);
+        };
+        for h in [
+            "not_sure: MISMATCH: ",
+            MERGED,
+            "spare.c is not identified",
+            "--compiler",
+        ] {
+            assert!(why.contains(h), "{what}: {name}: {why}");
+        }
+    }
+}
 
-/// `words.c` with its debug information, `spare.c` without any, and an object that names a
-/// second compiler: the image does not say which compiler built `spare.c`.
+#[track_caller]
+fn expect_mismatch(r: &Report, names: &[&str], what: &str) {
+    for name in names {
+        let f = func(r, name);
+        assert!(
+            matches!(f.status, Status::Mismatch(_)),
+            "{what}: {name}: {:?}",
+            f.status
+        );
+    }
+}
+
+const MISREAD: &str = "it was not read as the compiler read it";
+const MERGED: &str = "its unit was read with `long` as `int`";
+const UNTOLD: &str = "the type of a conditional expression of two pointers is not known";
+const WORDS: &[&str] = &["twice", "keeps", "main"];
+/// The compiler `--compiler` names for the unit without a record.
+const NAMED: Option<&str> = Some("gcc-13.2.1");
+
+/// This unit with its debug information and these flags, `spare.c` without any, and an
+/// object that names a second compiler: the image does not say which compiler built
+/// `spare.c`.
+fn with_spare(unit: &str, flags: &[&str], keep: &[&str]) -> Option<Vec<u8>> {
+    let mut own = vec!["-g"];
+    own.extend(flags);
+    let mut kept = keep.to_vec();
+    kept.extend(["spare", "marked"]);
+    build(&[(unit, &own), ("spare.c", &["-g0"]), ("mark.c", &["-g0"])], &kept)
+}
+
+/// `words.c` so (see `with_spare`), built with these macros defined.
 fn two_compilers(defines: &[&str]) -> Option<Vec<u8>> {
-    let mut words = vec!["-g"];
     let defines: Vec<String> = defines.iter().map(|d| format!("-D{d}")).collect();
-    words.extend(defines.iter().map(String::as_str));
-    build(
-        &[("words.c", &words), ("spare.c", &["-g0"]), ("mark.c", &["-g0"])],
-        &["twice", "keeps", "spare", "marked"],
-    )
+    let flags: Vec<&str> = defines.iter().map(String::as_str).collect();
+    with_spare("words.c", &flags, &["twice", "keeps"])
 }
 
 /// The issue: a unit without a record, read with a unit whose record says `word_t` is a
-/// `long`.  The second is not said to be misread: what is missing is the compiler of the
-/// first, and naming it is all it takes.  Without the first unit there is nothing to name.
+/// `long`.  The second is not said to be misread, and its functions are verified: what is
+/// proved with `long` read as `int` is proved of them as their own compiler read them.
+/// With the compiler of the first named, and without the first unit, as before.
 #[test]
-fn a_unit_without_a_record_is_named_and_not_called_a_misreading() {
+fn a_unit_without_a_record_leaves_the_others_verified() {
     let Some(elf) = two_compilers(&[]) else { return };
     let r = check(&elf, &["words.c", "spare.c"], &[], None);
-    expect_refused(
-        &r,
-        WORDS,
-        &["debug information says `word_t`", MERGED, "spare.c", "--compiler"],
-        &[MISREAD],
-        "both units",
+    expect_proved(&r, &["twice", "main", "spare"], "both units");
+    // (`keeps`: see `what_the_compiler_made_of_two_types_is_not_called_a_difference`.)
+    let keeps = &func(&r, "keeps").status;
+    assert!(
+        matches!(keeps, Status::Proved | Status::Inconclusive(_)),
+        "both units: keeps: {keeps:?}"
     );
-    let r = check(&elf, &["words.c", "spare.c"], &[], Some("gcc-13.2.1"));
+    let r = check(&elf, &["words.c", "spare.c"], &[], NAMED);
     expect_proved(&r, WORDS, "both units, the compiler named");
     expect_proved(&r, &["spare"], "both units, the compiler named");
     let r = check(&elf, &["words.c"], &[], None);
     expect_proved(&r, WORDS, "the unit with a record alone");
+}
+
+/// With every function proved, no result names the unit whose compiler is missing: the
+/// report's "source read as" line does.
+#[test]
+fn the_unit_without_a_compiler_is_named_where_the_reading_is_described() {
+    let Some(elf) = two_compilers(&[]) else { return };
+    let image = cverif::inputs::load(&elf, 0, &[], &[], None).expect("load the image");
+    let copts = cverif::c::Options::for_image(&image);
+    let paths = [corpus("words.c"), corpus("spare.c")];
+    let prog = cverif::c::parse_files(&paths, &copts).expect("parse C");
+    let said = prog.compilers_described().expect("how the compilers are known");
+    assert!(
+        said.contains("1 not known (") && said.contains("spare.c: no record of its own") && said.contains("--compiler"),
+        "{said}"
+    );
+}
+
+/// A binary that is not the source's (another width, another value, a store left out) is
+/// not proved with `long` read as `int`; the difference found is not called one either,
+/// since that reading has executions the unit's compiler was free to ignore: INCONCLUSIVE,
+/// not_sure, naming the unit whose compiler is missing.  With it named, a MISMATCH.  The
+/// binary that is the source's is proved both ways.
+#[test]
+fn a_wrong_binary_is_a_difference_once_the_compiler_is_named() {
+    const WRONG: &[&str] = &["width", "value", "stores"];
+    let Some(right) = with_spare("wrong.c", &[], WRONG) else {
+        return;
+    };
+    let Some(wrong) = with_spare("wrong.c", &["-DWRONG"], WRONG) else {
+        return;
+    };
+    for compiler in [None, NAMED] {
+        let r = check(&right, &["wrong.c", "spare.c"], &[], compiler);
+        expect_proved(&r, WRONG, &format!("the right binary, {compiler:?}"));
+        expect_proved(&r, &["main", "spare"], &format!("the right binary, {compiler:?}"));
+    }
+    let r = check(&wrong, &["wrong.c", "spare.c"], &[], None);
+    expect_unsettled(&r, WRONG, "the wrong binary");
+    expect_proved(&r, &["main", "spare"], "the wrong binary");
+    let r = check(&wrong, &["wrong.c", "spare.c"], &[], NAMED);
+    expect_mismatch(&r, WRONG, "the wrong binary, the compiler named");
+    // Without the unit whose compiler is missing, the unit's own reading: a difference.
+    let r = check(&wrong, &["wrong.c"], &[], None);
+    expect_mismatch(&r, WRONG, "the wrong binary, its unit alone");
+}
+
+/// What the unit's compiler made of `int` and `long` being two types: a value kept across
+/// a store through a pointer to the other type.  With `long` read as `int` the two may be
+/// one object, and the binary differs where they are, which its compiler was free to
+/// ignore: INCONCLUSIVE, not_sure, and proved once the missing compiler is named.
+/// (Whether the compiler kept the value is seen in what its binary is to the same function
+/// of two pointers to one type: a difference.  Skipped where it did not.)
+#[test]
+fn what_the_compiler_made_of_two_types_is_not_called_a_difference() {
+    let Some(elf) = two_compilers(&[]) else { return };
+    let r = check(&elf, &["words.c", "spare.c"], &[], NAMED);
+    expect_proved(&r, &["keeps"], "the compiler named");
+    let one = check(&elf, &["words.c", "spare.c"], &["ONE_TYPE"], NAMED);
+    if !matches!(func(&one, "keeps").status, Status::Mismatch(_)) {
+        eprintln!("skipping {WHAT}: the compiler did not keep a `long` across a store to an `int`");
+        return;
+    }
+    let r = check(&elf, &["words.c", "spare.c"], &[], None);
+    expect_unsettled(&r, &["keeps"], "both units");
 }
 
 /// A source that gives the name another type than the unit's own record is still a
@@ -172,6 +284,9 @@ fn another_type_than_the_record_is_still_a_misreading() {
         &[],
         "int for long",
     );
+    // (Read with `long` as `int`, the two are one type: nothing to tell apart.)
+    let r = check(&elf, &["words.c", "spare.c"], &["AS_INT"], None);
+    expect_proved(&r, &["twice", "main"], "int for long, read as one type");
     for compiler in [None, Some("gcc-13.2.1")] {
         let r = check(&elf, &["words.c", "spare.c"], &["AS_SHORT"], compiler);
         let what = format!("short for long, {compiler:?}");
@@ -279,20 +394,6 @@ fn type_identity_is_not_answered_between_int_and_long() {
         assert!(
             matches!(f.status, Status::Mismatch(_)),
             "GCC, wrong: {name}: {:?}",
-            f.status
-        );
-    }
-}
-
-const UNTOLD: &str = "the type of a conditional expression of two pointers is not known";
-
-#[track_caller]
-fn expect_mismatch(r: &Report, names: &[&str], what: &str) {
-    for name in names {
-        let f = func(r, name);
-        assert!(
-            matches!(f.status, Status::Mismatch(_)),
-            "{what}: {name}: {:?}",
             f.status
         );
     }

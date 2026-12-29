@@ -13958,6 +13958,55 @@ fn verify_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opti
     with_spent(o, spent, (0, 0, 0, 0))
 }
 
+/// A difference found in a function that was read with `long` as `int` although its own
+/// compiler has the two as two types (`Program::long_as_int_though_told`: the compiler of
+/// another unit is not identified, and the units share their types) is not a difference of
+/// the function: INCONCLUSIVE, `not_sure`.
+///
+/// That reading defines every execution the compiler's reading defines, with the same
+/// result, and more: where the compiler takes an `int` and a `long` not to be one object
+/// (and keeps a value across a store through the other type), it has them meet.  So what it
+/// proves is proved of the function as its compiler read it, with nothing assumed, and the
+/// result stands; what it finds different may be an execution the compiler was free to
+/// ignore, and stands only where one is found with the two types apart, which naming the
+/// compiler (`--compiler`) settles.  The same for a function found not to be constant time.
+/// Says whether the result was one.
+fn long_as_int_unsettles(prog: &Program, fid: u32, r: &mut FuncReport) -> bool {
+    if !matches!(r.status, Status::Mismatch(_) | Status::CtViolation(_)) {
+        return false;
+    }
+    // (A routine written in assembly is compared with its text, which has no types.)
+    if prog.funcs[fid as usize].asm.is_some() {
+        return false;
+    }
+    let Some(units) = prog.long_as_int_though_told(fid) else {
+        return false;
+    };
+    r.status = Status::Inconclusive(format!(
+        "not_sure: {}: {}; but its unit was read with `long` as `int`, which are two types to its compiler (a \
+         difference found so may be none with the two apart), because the compiler of {units} is not \
+         identified: name it with --compiler",
+        r.status.label(),
+        r.status.detail()
+    ));
+    if let Some(c) = &mut r.constant_time
+        && c.claim == "violation"
+    {
+        c.claim = "inconclusive";
+        c.note = "constant time not established under every reading of the build or source".into();
+    }
+    ct_hooks::ct_unsettled(r);
+    true
+}
+
+/// `long_as_int_unsettles` of an outcome: nothing of such a function is proved.
+fn long_as_int_unsettles_outcome(prog: &Program, fid: u32, o: &mut FuncOutcome) {
+    if long_as_int_unsettles(prog, fid, &mut o.report) {
+        o.cov.clear();
+        o.bytes.clear();
+    }
+}
+
 /// Verify one function (`verify_reading`), a hosted program's ordinary calls of its own
 /// `memcmp`, `strcmp`, `strcpy` and `strchr` read both ways.
 ///
@@ -21762,13 +21811,15 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // A function the run deadline leaves no time to start says so, and is
     // not verified at all: nothing is claimed of it, and nothing is kept (#181).
     let attempt = |env: &CEnv, fid: u32, fopts: &Options| {
-        if run_deadline_reached(fopts) {
+        let mut o = if run_deadline_reached(fopts) {
             not_started(prog, image, env, fid, None, fopts)
         } else if env.clones.contains_key(&fid) {
             verify_clone(prog, image, env, fid, fopts)
         } else {
             verify_function(prog, image, env, fid, fopts)
-        }
+        };
+        long_as_int_unsettles_outcome(prog, fid, &mut o);
+        o
     };
     let one = |fid: u32| {
         let shared = fair_share();
@@ -22354,6 +22405,10 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // proofs, each with the place of its function in `outs`, which is its place in the
     // report from `first_out` on.)
     let in_sources = source_calls_again(prog, image, &env, opts, &exported, &mut outs, (&fids, &ats));
+    // (What the passes above made of a result: see `long_as_int_unsettles`.)
+    for (o, &fid) in outs.iter_mut().zip(&fids) {
+        long_as_int_unsettles_outcome(prog, fid, o);
+    }
     let first_out = report.funcs.len();
     for o in outs {
         cov.extend(o.cov);
@@ -22425,6 +22480,10 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         ct_hooks::ct_library_requests(&mut report, spec);
     }
     ct_hooks::ct_callees(prog, image, &env, opts, &mut report);
+    // (A violation settled since, for a callee's: see `long_as_int_unsettles`.)
+    for (f, &fid) in report.funcs[first_out..].iter_mut().zip(&fids) {
+        long_as_int_unsettles(prog, fid, f);
+    }
     // A result that is not a proof, of code that calls by a weak symbol of the object
     // file: it says that the call was not followed (see `Image::weak_call`).
     for f in &mut report.funcs {

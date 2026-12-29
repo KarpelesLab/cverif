@@ -1511,12 +1511,10 @@ fn on_readers(workers: usize, read: impl Fn() + Sync) {
 ///
 /// Where the program reads `long` as `int` (`Program::distinct_long`: the compiler of some
 /// unit is not identified) the two are one type of the model, by cverif's choice and not
-/// by a misreading of the source.  A name recorded as `long` and read as `int` is then no
-/// difference where no unit's compiler is identified.  Where one is, that unit would be
-/// read with `long` as its compiler has it but for the others: its functions are refused
-/// as before (a proof under the wider reading asks more than its compiler did, and what it
-/// finds may be no difference), and what is said is which units' compiler is missing and
-/// how to name it, not that the source was misread.
+/// by a misreading of the source: a name recorded as `long` and read as `int` is then no
+/// difference.  (A unit whose own compiler is identified is read so too, which is a wider
+/// reading than its compiler's: see `Program::long_as_int_though_told` for what that makes
+/// of its results.)
 fn recorded_types_differ(prog: &ast::Program, units: &[crate::lines::CompUnit]) -> Option<String> {
     use std::collections::BTreeMap;
     // name -> (size, unsigned, a 4-byte long), where every unit that records it agrees.
@@ -1554,14 +1552,7 @@ fn recorded_types_differ(prog: &ast::Program, units: &[crate::lines::CompUnit]) 
         };
         if got != (size, unsigned, long) {
             if !prog.distinct_long && (got.0, got.1) == (size, unsigned) {
-                match long_read_as_int(prog) {
-                    Some(why) => {
-                        return Some(format!(
-                            "the image's debug information says `{name}` is a `long`, and {why}"
-                        ));
-                    }
-                    None => continue,
-                }
+                continue;
             }
             let say = |(s, u, l): (u32, bool, bool)| {
                 format!(
@@ -1582,33 +1573,6 @@ fn recorded_types_differ(prog: &ast::Program, units: &[crate::lines::CompUnit]) 
         }
     }
     None
-}
-
-/// In a program that reads `long` as `int` (`Program::distinct_long`) although the compiler
-/// of some of its C units is identified: which units' is not, and how to name it.  None
-/// where no C unit's compiler is identified (no unit is read otherwise than it would be
-/// alone).
-fn long_read_as_int(prog: &ast::Program) -> Option<String> {
-    use target::{Compiler, CompilerBy};
-    // (A unit whose compiler nobody was asked about, `Told`, is not C.)
-    let c_units = || (prog.unit_gcc_facts.iter().enumerate()).filter(|(_, f)| f.compiler_by != CompilerBy::Told);
-    if !c_units().any(|(_, f)| f.compiler != Compiler::Unknown) {
-        return None;
-    }
-    let unknown: Vec<&str> = c_units()
-        .filter(|(_, f)| f.compiler == Compiler::Unknown)
-        .filter_map(|(u, _)| prog.units.get(u).map(String::as_str))
-        .collect();
-    let first = unknown.first()?;
-    let others = match unknown.len() - 1 {
-        0 => String::new(),
-        1 => " and of one other unit".to_string(),
-        n => format!(" and of {n} other units"),
-    };
-    Some(format!(
-        "`long` is read as `int` in every unit, because the compiler of {first}{others} is not identified \
-         (no record of its own that names one, and the image names no one compiler): name it with --compiler"
-    ))
 }
 
 /// What [`assemble`] gives: the program, and each unit's external declarations.
