@@ -303,6 +303,16 @@ condition on a `use`, an `extern crate`, a `Drop` implementation, a
 macro definition, an item macro or a `#[macro_use]` module, each of
 which prevents reading the crate while it is open.
 
+A `#[cfg_attr(condition, ...)]` whose condition is not decided adds its
+attributes or none. Where nothing is read from any of them, the item
+reads the same both ways and the attribute is passed over: a lint level,
+`doc`, `inline`, `cold`, `must_use`, `deprecated`, at the head of a file
+`no_std`, or another `cfg_attr` of only these. This covers
+`#[cfg_attr(docsrs, doc(cfg(feature = "std")))]` and
+`#![cfg_attr(not(feature = "std"), no_std)]`. With any other attribute
+(a derive, `repr`, `no_mangle`, `feature`, an attribute under a path)
+the crate is not read until the condition is given.
+
 Rust can call functions declared in an `extern "C"` block. For example,
 this declaration lets Rust call the C function `unsigned increment(unsigned)`
 as `unsafe { bump(x) }`.

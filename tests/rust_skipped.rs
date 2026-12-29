@@ -2294,6 +2294,65 @@ fn a_refusal_for_an_unknown_condition_names_it_and_what_decides_it() {
 }
 
 #[test]
+fn a_cfg_attr_under_an_unknown_condition_is_read_where_nothing_is_read_from_its_attributes() {
+    // The item is the same to the reader with and without each of these.
+    for text in [
+        "#[cfg_attr(docsrs, doc(cfg(feature = \"std\")))] pub fn f() {}",
+        "#[cfg_attr(feature = \"fast\", inline(always))] pub fn f() {}",
+        "#[cfg_attr(not(feature = \"std\"), allow(dead_code), must_use, cold, deprecated)] pub fn f() -> u32 { 1 }",
+        "#[cfg_attr(docsrs, cfg_attr(feature = \"std\", doc = \"with std\"))] pub fn f() {}",
+        "#![cfg_attr(not(feature = \"std\"), no_std)] #![cfg_attr(docsrs, deny(missing_docs))] pub fn f() {}",
+        "#[cfg_attr(docsrs, doc(hidden),)] pub struct Hidden(pub u32);",
+    ] {
+        let result = cverif::rust::parse_text("lib.rs", text);
+        assert!(result.is_ok(), "{text}: {:?}", result.err());
+    }
+    // One that could add anything else is not: a derive or an attribute
+    // macro writes items, a representation changes the layout, an export
+    // gives a symbol, and a `no_std` is read only at the head of a file.
+    for text in [
+        "#[cfg_attr(feature = \"std\", derive(Clone))] pub struct S(pub u32);",
+        "#[cfg_attr(feature = \"std\", repr(C))] pub struct S(pub u32);",
+        "#[cfg_attr(feature = \"std\", no_mangle)] pub fn f() {}",
+        "#[cfg_attr(feature = \"std\", dep::attach)] pub fn f() {}",
+        "#[cfg_attr(feature = \"std\", attach)] pub fn f() {}",
+        "#[cfg_attr(feature = \"std\", doc(hidden), attach)] pub fn f() {}",
+        "#[cfg_attr(feature = \"std\", allow::this)] pub fn f() {}",
+        "#[cfg_attr(feature = \"std\", doc = include_str!(\"x\"))] pub fn f() {}",
+        "#[cfg_attr(docsrs, cfg_attr(feature = \"std\", derive(Clone)))] pub struct S(pub u32);",
+        "#[cfg_attr(feature = \"std\", no_std)] pub fn f() {}",
+        "#[cfg_attr(feature = \"std\", path = \"other.rs\")] mod m;",
+        "#![cfg_attr(feature = \"std\", feature(never_type))] pub fn f() {}",
+        "#[cfg_attr(feature = \"std\")] pub fn f() {}",
+    ] {
+        assert!(refusal(text).contains("attribute 'cfg_attr'"), "{text}");
+    }
+    if !target_ready() {
+        return;
+    }
+    // Both crates that rustc can compile of such a text are the one read.
+    let dir = scratch("cfg-attr");
+    let path = dir.join("lib.rs");
+    let text = "#![cfg_attr(not(feature = \"std\"), no_std)]\n\
+                #[cfg_attr(feature = \"fast\", inline(always))]\n\
+                #[cfg_attr(docsrs, doc(hidden))]\n\
+                fn step(x: u32) -> u32 { x.wrapping_mul(3) }\n\
+                #[unsafe(no_mangle)]\n\
+                pub extern \"C\" fn f(x: u32) -> u32 { step(x).wrapping_add(1) }\n";
+    std::fs::write(&path, text).unwrap();
+    let program = cverif::c::parse_files(std::slice::from_ref(&path), &Default::default()).unwrap();
+    let changed = cverif::rust::parse_text("lib.rs", &text.replace("wrapping_mul(3)", "wrapping_mul(5)")).unwrap();
+    for flags in [&[][..], &["--cfg", "feature=\"fast\""], &["--cfg", "docsrs"]] {
+        let image = compile(&path, &dir, "2", flags);
+        let report = verify(&program, &image, &Default::default());
+        assert_eq!(status(&report, "f"), &Status::Proved, "{flags:?}");
+        let report = verify(&changed, &image, &Default::default());
+        assert!(matches!(status(&report, "f"), Status::Mismatch(_)), "{flags:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_refusal_for_a_macro_says_where_the_macro_is_from() {
     let guard = "pub struct Guard(pub *mut u32);";
     let not_given = "the source of the crate 'dep' is not given: a macro_rules! macro of a dependency is read with \

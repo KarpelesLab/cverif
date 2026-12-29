@@ -939,8 +939,13 @@ impl<'a> Export<'a> {
             | "link_section" | "used" | "deprecated" => {}
             // What is left of a `cfg_attr` is one whose condition is not
             // decided: with it the item has an attribute, without it none.
+            // Where each attribute it could add is one that nothing is
+            // read from, the item reads the same both ways.
             "cfg_attr" => {
                 let args = attr.group("(").ok();
+                if args.is_some_and(|args| cfg::adds_nothing(args, inner, 0)) {
+                    return attr.done();
+                }
                 let what = if inner {
                     "unsupported Rust file"
                 } else {

@@ -256,6 +256,42 @@ fn undecided(attribute: &str, condition: Tokens<'_, '_>, opts: &Options) -> Stri
     text
 }
 
+/// Whether every attribute that a `cfg_attr` with these arguments could
+/// add is one the reader takes nothing from: a lint level, `doc`,
+/// `inline`, `cold`, `must_use`, `deprecated`, at the head of a file
+/// `no_std`, or another `cfg_attr` of only such. Each is built in, so no
+/// macro has its name, and an item reads the same with and without it.
+pub(super) fn adds_nothing(mut args: Tokens<'_, '_>, inner: bool, depth: u32) -> bool {
+    if depth > 16 || predicate(&mut args, &Options::default(), 0).is_err() || args.t.is_empty() {
+        return false;
+    }
+    while args.eat(",") && !args.t.is_empty() {
+        let Ok(key) = args.ident() else { return false };
+        let nested = match key {
+            "allow" | "expect" | "warn" | "deny" | "forbid" | "doc" | "inline" | "cold" | "must_use" | "deprecated" => {
+                false
+            }
+            "no_std" if inner => false,
+            "cfg_attr" => true,
+            _ => return false,
+        };
+        // The value of the attribute: `= literal`, or one group.
+        if args.eat("=") {
+            if args.next().is_err() {
+                return false;
+            }
+        } else if args.peek() == "(" {
+            let Ok(group) = args.group("(") else { return false };
+            if nested && !adds_nothing(group, inner, depth + 1) {
+                return false;
+            }
+        } else if nested {
+            return false;
+        }
+    }
+    args.t.is_empty()
+}
+
 /// The condition that begins the arguments of a `cfg_attr`.
 pub(super) fn condition(args: &mut Tokens<'_, '_>, opts: &Options) -> Result<Option<bool>> {
     predicate(args, opts, 0)
