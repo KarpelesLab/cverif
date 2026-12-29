@@ -233,7 +233,10 @@ an import without a name, one that does not resolve, an item of a crate
 that is not given, and an item of the library that is not known to be no
 trait. So `a.len()` is read beside
 `use core::fmt::Write;` or `use dep::Scale;`, and not beside `use
-dep::Measure;` where `Measure` has a `len`. Private and `pub(crate)` items stay inside their crate. Multiple
+dep::Measure;` where `Measure` has a `len`. A function of a trait that
+takes no receiver competes for no call that compiles: `u32::from(x)`
+beside a trait in scope that gives `u32` another `from` is ambiguous to
+rustc (E0034). Private and `pub(crate)` items stay inside their crate. Multiple
 globs can import the same definition through different re-exports, provided
 they reach the same library and item. A re-export of an item of the
 standard library by its path there (`pub use core::cmp::max;`) is among

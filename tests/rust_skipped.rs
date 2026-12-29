@@ -3816,6 +3816,8 @@ fn an_import_without_a_method_of_the_name_takes_no_call_of_an_array() {
         impl Measure for [u32; 4] { fn len(&self) -> usize { 7 } }\n\
         pub trait Wide: Measure { fn wide(&self) -> u32; }\n\
         impl Wide for [u32; 4] { fn wide(&self) -> u32 { 3 } }\n\
+        pub trait Make { fn from(x: u8) -> Self; }\n\
+        impl Make for u16 { fn from(_: u8) -> u16 { 77 } }\n\
         pub struct Unit(pub u32);\n";
     let text = |import: &str| {
         format!(
@@ -3823,6 +3825,18 @@ fn an_import_without_a_method_of_the_name_takes_no_call_of_an_array() {
              pub extern \"C\" fn f(a: &[u32; 4]) -> usize {{ a.len() }}\n"
         )
     };
+    // A function of a trait that takes no receiver is found by the path of
+    // the type, beside those of every other trait in scope that the type
+    // implements: rustc 1.101 rejects `u32::from(x)` as ambiguous (E0034)
+    // where `Make` is implemented for `u32` too. So a call that compiles
+    // is the library's, and `Make` takes none.
+    let converted = "#![no_std]\nuse helpers::Make;\n#[unsafe(no_mangle)]\n\
+                     pub extern \"C\" fn f(x: u8) -> u32 { u32::from(x).wrapping_add(1) }\n";
+    let report = with_dependency(&dir, library, converted, converted).unwrap();
+    assert_eq!(status(&report, "f"), &Status::Proved);
+    let other = converted.replace("wrapping_add(1)", "wrapping_add(2)");
+    let report = with_dependency(&dir, library, &other, converted).unwrap();
+    assert!(matches!(status(&report, "f"), Status::Mismatch(_)));
     // With `Measure` in scope rustc calls its `len`, which gives 7.
     let measured = text("use helpers::Measure;");
     for import in [
