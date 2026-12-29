@@ -4,6 +4,7 @@ pub mod ast;
 pub mod borrow;
 pub mod callers;
 pub mod ccdb;
+pub(crate) mod exact;
 pub mod exec;
 pub mod has;
 pub mod idioms;

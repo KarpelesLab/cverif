@@ -4,13 +4,16 @@
 //! limited to what is needed to assign meaning.
 
 use super::ast::*;
+use super::exact::{self, Exact, Leaf, Tri, Xq};
 use super::lex::{CError, Loc, Res, Tok, Token, err, parse_int};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc as Rc; // shared read-only between verification threads
 
 #[derive(Clone, Debug)]
 enum Sym {
-    Typedef(TypeId),
+    /// A typedef name: its type, and what the model does not keep of it (an index into
+    /// `Parser::xs`).
+    Typedef(TypeId, u32),
     Local(u32),
     Global(u32),
     /// File-scope register variable, scoped to this translation unit.
@@ -71,6 +74,21 @@ struct NestedFn {
     inner: Vec<(u32, StmtExpr)>,
 }
 
+/// The type of an expression that has the value of a bit-field, where its type is asked
+/// (see `Parser::field_type`).
+enum Asked {
+    /// The type the expression has in the model.
+    Plain,
+    /// The type the bit-field is declared with (clang).
+    Declared(TypeId),
+    /// The standard type that has the bit-field's width and signedness (GCC, for a width
+    /// of 8, 16 or 32 bits).
+    Standard(TypeId),
+    /// A type of the bit-field's own, which is none that can be named (GCC, for any other
+    /// width): its size in bytes.
+    Own(u32),
+}
+
 #[derive(Default, Clone, Copy)]
 struct Spec {
     typedef: bool,
@@ -81,6 +99,9 @@ struct Spec {
     is_const: bool,
     is_volatile: bool,
     is_atomic: bool,
+    /// What the model does not keep of the type the specifiers name, qualifiers included
+    /// (an index into `Parser::xs`).
+    x: u32,
 }
 
 /// The declared parameter type still contains array bounds that its adjusted
@@ -88,6 +109,8 @@ struct Spec {
 struct Param {
     name: Option<Rc<str>>,
     declared: TypeId,
+    /// What the model does not keep of the declared type.
+    x: Xq,
 }
 
 struct Declarator {
@@ -102,6 +125,8 @@ struct Declarator {
     /// `__attribute__((cverif_public))` (`MARK_PUBLIC`).
     secret: Vec<u8>,
     is_const: bool,
+    /// What the model does not keep of the declared type (see `exact`).
+    x: Xq,
 }
 
 pub struct Parser<'a> {
@@ -152,6 +177,24 @@ pub struct Parser<'a> {
     sub_block: bool,
     /// The locals of the current function that are compound literals.
     literal_locals: Vec<u32>,
+    /// What the model's types do not keep (`exact`): of the declaration specifiers read
+    /// (`Spec::x` and `Sym::Typedef` index it; the first is "not known"),
+    xs: Vec<Xq>,
+    /// of the type name read last (`type_name`),
+    type_x: Xq,
+    /// of the expression read last whose type was followed: its first token, the token
+    /// after its last, its type in the model (see `exact_of`),
+    ex: Option<(usize, usize, TypeId, Xq)>,
+    /// and of what the unit declares: the locals of the function being read, the objects
+    /// and the functions by their index in the program (`Xq::default()` for one declared
+    /// twice with two answers), the members by structure and name.
+    local_x: HashMap<u32, Xq>,
+    global_x: HashMap<u32, Xq>,
+    func_x: HashMap<u32, Xq>,
+    field_x: HashMap<(u32, Rc<str>), Xq>,
+    /// The locals that hold the value of a statement expression that ends in the value of
+    /// a bit-field (see `field_type`).
+    field_values: HashSet<u32>,
     last_restrict: bool,
     last_const: bool,
     /// A noreturn attribute or `_Noreturn` was seen that is the declarator's being read in
@@ -329,11 +372,12 @@ fn unread_names(toks: &[Token]) -> Vec<Rc<str>> {
     };
     for t in toks {
         match &t.tok {
-            Tok::Str(b) => text.extend_from_slice(b),
+            Tok::Str(b) | Tok::U8Str(b) => text.extend_from_slice(b),
             Tok::WStr(b, n) => {
                 // (Each code unit's low byte: a name in it, if any, reads as in a narrow one.)
                 text.extend(b.chunks(usize::from((*n).max(1))).map(|c| c[0]));
             }
+            Tok::UStr(b) => text.extend(b.chunks(4).map(|c| c[0])),
             other => {
                 words(&mut text, &mut out);
                 if let Tok::Ident(name) = other {
@@ -408,6 +452,9 @@ pub const VA_LIST: &str = "__va_list";
 /// Why what depends on the type of a conditional expression of two pointers is not answered
 /// where that type is not known (`Program::untold_pointer`).
 const UNTOLD: &str = "the type of a conditional expression of two pointers is not known here (pointers to two types, or to `int` or `long` where the two are read as one type: --compiler): convert it to the type meant";
+
+/// What an answer about two types depends on where `exact::compatible` cannot give it.
+const EXACT_NOT_KEPT: &str = "whether two types here are compatible depends on what is not followed through this expression or type: a `const` or `restrict` on a pointed-to type, plain `char` (which is neither `signed char` nor `unsigned char`), `long double` (which is not `double`), or which enumerated type a type is";
 
 const LONG_NOT_TOLD: &str = "`int` and `long` are read as one type where the compiler of a unit is not known, and the answer depends on which of the two a type here is: name the compiler (--compiler)";
 
@@ -855,6 +902,14 @@ pub(crate) fn parse_unit_decls(
         loop_body: false,
         sub_block: false,
         literal_locals: Vec::new(),
+        xs: vec![Xq::default()],
+        type_x: Xq::default(),
+        ex: None,
+        local_x: HashMap::new(),
+        global_x: HashMap::new(),
+        func_x: HashMap::new(),
+        field_x: HashMap::new(),
+        field_values: HashSet::new(),
         last_restrict: false,
         last_const: false,
         noreturn_seen: false,
@@ -1375,7 +1430,7 @@ impl<'a> Parser<'a> {
 
     fn is_typename_at(&self, n: usize) -> bool {
         match self.peek_at(n).ident() {
-            Some(s) => TYPE_KEYWORDS.contains(&&**s) || matches!(self.lookup(s), Some(Sym::Typedef(_))),
+            Some(s) => TYPE_KEYWORDS.contains(&&**s) || matches!(self.lookup(s), Some(Sym::Typedef(..))),
             None => false,
         }
     }
@@ -1861,6 +1916,10 @@ impl<'a> Parser<'a> {
         let mut other: Option<&'static str> = None;
         let mut vector = 0;
         let mut typeless_typedef = false;
+        // What the model does not keep of the type named (`exact`): of a `base`, and the
+        // `restrict` among the specifiers (the `const` is `spec.is_const`).
+        let mut base_x: Option<Xq> = None;
+        let mut restrict = false;
         loop {
             self.attrs_with_vector(Some(&mut vector))?;
             let Some(id) = self.tok().ident().cloned() else {
@@ -1882,11 +1941,13 @@ impl<'a> Parser<'a> {
                     let t = self.type_name()?;
                     self.expect(")")?;
                     base = Some(self.atomic_type(t, loc)?);
+                    base_x = Some(Xq::of(std::mem::take(&mut self.type_x).x));
                     continue;
                 }
                 "_Atomic" => spec.is_atomic = true,
                 "register" => spec.is_register = true,
-                "restrict" | "auto" | "_Thread_local" => {}
+                "restrict" => restrict = true,
+                "auto" | "_Thread_local" => {}
                 "void" => other = Some("void"),
                 "_Bool" => other = Some("_Bool"),
                 "float" => other = Some("float"),
@@ -1901,6 +1962,7 @@ impl<'a> Parser<'a> {
                 "struct" | "union" => {
                     self.pos += 1;
                     base = Some(self.record_spec(&*id == "union")?);
+                    base_x = Some(Xq::leaf(Leaf::Plain));
                     continue;
                 }
                 "enum" => {
@@ -1913,6 +1975,7 @@ impl<'a> Parser<'a> {
                     let e = self.enum_spec();
                     self.cleanup.ok = cleanup_ok;
                     base = Some(e?);
+                    base_x = Some(Xq::leaf(Leaf::Enum));
                     if std::mem::replace(&mut self.may_alias_pending, outer) > 0 {
                         self.prog.may_alias_untracked = true;
                     }
@@ -1938,14 +2001,33 @@ impl<'a> Parser<'a> {
                         self.unmodelled_typedefs
                             .insert(t, "C23's nullptr_t is not modelled".to_string());
                         base = Some(t);
+                        base_x = None;
                         continue;
                     }
                     let t = if self.is_typename() {
-                        self.type_name()?
+                        let t = self.type_name()?;
+                        base_x = Some(std::mem::take(&mut self.type_x));
+                        t
                     } else {
-                        self.typeof_expr()?
+                        let from = self.pos;
+                        self.ex = None;
+                        let t = self.typeof_expr()?;
+                        // (The type of the expression as it is, qualifiers and all: no
+                        // value is taken, C23 6.7.2.5p4.)
+                        base_x = Some(match self.ex.clone() {
+                            Some((s, e, ty, x)) if (s, e) == (from, self.pos) && self.same_model_type(ty, t) => x,
+                            _ => Xq::default(),
+                        });
+                        t
                     };
                     self.expect(")")?;
+                    if &*id == "typeof_unqual" {
+                        // (Of an array it is the elements that lose their qualifiers.)
+                        base_x = base_x.map(|x| match x.x {
+                            Exact::Array(..) => Xq::default(),
+                            x => Xq::of(x),
+                        });
+                    }
                     base = Some(if &*id == "typeof_unqual" {
                         // (Whether the compilers drop `may_alias` here is not known: kept.)
                         let plain = self.prog.unqual(t);
@@ -1966,11 +2048,12 @@ impl<'a> Parser<'a> {
                         && !signed
                         && !unsigned;
                     match self.lookup(&id) {
-                        Some(Sym::Typedef(t)) if plain => {
+                        Some(Sym::Typedef(t, x)) if plain => {
                             if let Some(why) = self.unmodelled_typedefs.get(t) {
                                 return err(self.loc(), format!("{why} (typedef '{id}')"));
                             }
                             typeless_typedef = self.typeless_typedefs.contains(&id);
+                            base_x = Some(self.xs[*x as usize].clone());
                             base = Some(*t)
                         }
                         _ => break,
@@ -2020,7 +2103,69 @@ impl<'a> Parser<'a> {
         } else {
             ty
         };
+        let x = if vector != 0 {
+            Xq::default()
+        } else if base.is_some() {
+            base_x.unwrap_or_default()
+        } else {
+            Xq::leaf(match other {
+                Some("double") if n_long > 0 => Leaf::LongDouble,
+                Some("va_list") => return self.spec_done(ty, spec, Xq::default()),
+                Some(_) => Leaf::Plain,
+                None if n_char > 0 && !signed && !unsigned => Leaf::Char,
+                None => Leaf::Plain,
+            })
+        };
+        let quals = if spec.is_const { exact::CONST } else { 0 } | if restrict { exact::RESTRICT } else { 0 };
+        self.spec_done(ty, spec, x.qualified(quals))
+    }
+
+    /// The object or function `id` is declared with the exact type `x`: kept in `known`,
+    /// unless another declaration of it said otherwise (then nothing is known of it).
+    fn declared_exact(known: &mut HashMap<u32, Xq>, id: u32, x: &Xq) {
+        match known.get(&id) {
+            Some(had) if had != x => {
+                known.insert(id, Xq::default());
+            }
+            Some(_) => {}
+            None => {
+                known.insert(id, x.clone());
+            }
+        }
+    }
+
+    /// The result of `declspec`: `x` is what the model does not keep of the type `ty`.
+    fn spec_done(&mut self, ty: TypeId, mut spec: Spec, x: Xq) -> Res<(TypeId, Spec)> {
+        spec.x = if x == Xq::default() {
+            0
+        } else {
+            self.xs.push(x);
+            self.xs.len() as u32 - 1
+        };
         Ok((ty, spec))
+    }
+
+    /// Are `a` and `b` one type of the model, qualifiers and `may_alias` aside?
+    fn same_model_type(&mut self, a: TypeId, b: TypeId) -> bool {
+        let (a, b) = (self.prog.without_may_alias(a), self.prog.without_may_alias(b));
+        self.prog.unqual(a) == self.prog.unqual(b)
+    }
+
+    /// What the model does not keep of the expression just read, `e`, whose first token is
+    /// `from`: what was followed of exactly these tokens with this type (`Parser::ex`),
+    /// nothing otherwise.  (Two expressions made of the same tokens are one expression:
+    /// every operator adds a token of its own.)
+    fn exact_of(&self, from: usize, e: &Expr) -> Xq {
+        match &self.ex {
+            Some((s, end, ty, x)) if (*s, *end, *ty) == (from, self.pos, e.ty) => x.clone(),
+            _ => Xq::default(),
+        }
+    }
+
+    /// The expression read from the token `from` up to here, of type `ty`, is of the exact
+    /// type `x`.
+    fn set_exact(&mut self, from: usize, ty: TypeId, x: Xq) {
+        self.ex = (x != Xq::default()).then_some((from, self.pos, ty, x));
     }
 
     /// The `_Atomic`-qualified variant of `ty` (see `Program::atomic_of`).  An atomic
@@ -2177,6 +2322,8 @@ impl<'a> Parser<'a> {
         };
         let opened = self.pos - 1;
         let mut fields: Vec<Field> = Vec::new();
+        // (What the model does not keep of the types of the named members: `exact`.)
+        let mut field_xs: Vec<(Rc<str>, Xq)> = Vec::new();
         let mut zero_width: Vec<u64> = Vec::new();
         // The run of adjacent bit-fields being laid out (first bit, end bit), and those done.
         let mut run: Option<(u64, u64)> = None;
@@ -2205,7 +2352,8 @@ impl<'a> Parser<'a> {
             self.aligned = 0;
             self.secret_seen = 0;
             self.member_packed = false;
-            let (base, _) = self.declspec()?;
+            let (base, base_spec) = self.declspec()?;
+            let base_x = self.xs[base_spec.x as usize].clone();
             if self.eat(";") {
                 // anonymous struct/union member
                 raw.push((None, base, None, self.aligned, self.secret_seen, self.member_packed));
@@ -2225,7 +2373,7 @@ impl<'a> Parser<'a> {
                 } else {
                     self.in_fields += 1;
                     self.made_typeless = false;
-                    let d = self.declarator(base);
+                    let d = self.declarator(base, base_x.clone());
                     self.in_fields -= 1;
                     let made = self.made_typeless || base_typeless;
                     let d = d?;
@@ -2238,7 +2386,12 @@ impl<'a> Parser<'a> {
                     Some(d)
                 };
                 let (name, mut fty) = match d {
-                    Some(d) => (d.name, d.ty),
+                    Some(d) => {
+                        if let Some(n) = &d.name {
+                            field_xs.push((n.clone(), d.x));
+                        }
+                        (d.name, d.ty)
+                    }
                     None => (None, base),
                 };
                 let width = if self.eat(":") {
@@ -2428,6 +2581,9 @@ impl<'a> Parser<'a> {
         }
         let end = size.next_multiple_of(align) as u64 * 8;
         bit_runs.extend(run.take().map(|(a, b)| (a, b, end)));
+        for (n, x) in field_xs {
+            self.field_x.insert((idx, n), x);
+        }
         let r = &mut self.prog.records[idx as usize];
         r.fields = fields;
         r.zero_width = zero_width;
@@ -2707,13 +2863,14 @@ impl<'a> Parser<'a> {
         self.expect(";")
     }
 
-    fn pointers(&mut self, mut ty: TypeId) -> Res<TypeId> {
+    fn pointers(&mut self, mut ty: TypeId, mut x: Xq) -> Res<(TypeId, Xq)> {
         loop {
             self.attrs()?;
             if !self.eat("*") {
-                return Ok(ty);
+                return Ok((ty, x));
             }
             ty = self.prog.ptr_to(ty);
+            x = x.pointer_to();
             self.last_const = false;
             self.last_restrict = false;
             loop {
@@ -2737,8 +2894,10 @@ impl<'a> Parser<'a> {
                 self.secret_seen |= before;
                 if self.eat_kw("const") {
                     self.last_const = true;
+                    x = x.qualified(exact::CONST);
                 } else if self.eat_kw("restrict") {
                     self.last_restrict = true;
+                    x = x.qualified(exact::RESTRICT);
                 } else if self.eat_kw("volatile") {
                     // `int *volatile p`: the pointer itself is volatile (C11 6.7.6.1), as a
                     // local after a call that may return twice (C11 7.13.2.1p3).
@@ -2755,9 +2914,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn declarator(&mut self, base: TypeId) -> Res<Declarator> {
+    fn declarator(&mut self, base: TypeId, x: Xq) -> Res<Declarator> {
         self.nested()?;
-        let ty = self.pointers(base)?;
+        let (ty, x) = self.pointers(base, x)?;
         let loc = self.loc();
         // (Attributes may open a nested declarator: `void (__attribute__((x)) *f)(void)`.)
         let inner = self.past_attrs_at(1);
@@ -2791,7 +2950,7 @@ impl<'a> Parser<'a> {
             self.last_params = Vec::new();
             self.last_param_restrict = Vec::new();
             self.last_param_secret = Vec::new();
-            let ty = self.type_suffix(ty)?;
+            let (ty, x) = self.type_suffix(ty, x)?;
             let outer = (
                 std::mem::take(&mut self.last_params),
                 std::mem::take(&mut self.last_param_restrict),
@@ -2803,7 +2962,7 @@ impl<'a> Parser<'a> {
             let end = self.pos;
             self.pos = start;
             let ty = self.attrs_on_type(ty)?;
-            let mut d = self.declarator(ty)?;
+            let mut d = self.declarator(ty, x)?;
             self.nonsecure_seen = false;
             self.expect(")")?;
             self.pos = end;
@@ -2827,13 +2986,14 @@ impl<'a> Parser<'a> {
         self.last_param_restrict = Vec::new();
         self.last_param_secret = Vec::new();
         let is_const = self.last_const;
-        let ty = self.type_suffix(ty)?;
+        let (ty, x) = self.type_suffix(ty, x)?;
         let params = std::mem::take(&mut self.last_params);
         let restrict = std::mem::take(&mut self.last_param_restrict);
         let secret = std::mem::take(&mut self.last_param_secret);
         let mut vector = 0;
         self.attrs_with_vector(Some(&mut vector))?;
         let ty = if vector != 0 { self.vector_type(ty, vector)? } else { ty };
+        let x = if vector != 0 { Xq::default() } else { x };
         // `cmse_nonsecure_call` in the declaration of a typedef, an object or a type name
         // whose declarator builds no function type of its own, of a pointer to a function
         // (through a typedef: `typedef __attribute__((cmse_nonsecure_call)) cb_t ns_cb_t;`
@@ -2855,6 +3015,7 @@ impl<'a> Parser<'a> {
             restrict,
             secret,
             is_const,
+            x,
         })
     }
 
@@ -2893,7 +3054,7 @@ impl<'a> Parser<'a> {
         if p.is_volatile(ty) { p.volatile_of(q) } else { q }
     }
 
-    fn type_suffix(&mut self, mut ty: TypeId) -> Res<TypeId> {
+    fn type_suffix(&mut self, mut ty: TypeId, mut x: Xq) -> Res<(TypeId, Xq)> {
         // (What the specifiers said, before a parameter list or an array bound reads others.)
         let char_spelled = self.char_spelled;
         // C23 attributes after the name or an array declarator (`int x [[maybe_unused]]`,
@@ -2904,6 +3065,7 @@ impl<'a> Parser<'a> {
             self.std_attrs(&mut packed, Some(&mut vector))?;
             if vector != 0 {
                 ty = self.vector_type(ty, vector)?;
+                x = Xq::default();
             }
         }
         if self.eat("(") {
@@ -2917,6 +3079,7 @@ impl<'a> Parser<'a> {
             let mut secrets = Vec::new();
             let mut variadic = false;
             let mut proto = true;
+            let mut params_x = Vec::new();
             if self.eat(")") {
                 proto = false;
             } else if self.is_kw("void") && self.peek_at(1).is_punct(")") {
@@ -2926,8 +3089,13 @@ impl<'a> Parser<'a> {
                 proto = false;
                 loop {
                     let name = Some(self.ident()?);
-                    self.param_scope.push(Param { name, declared: INT });
+                    self.param_scope.push(Param {
+                        name,
+                        declared: INT,
+                        x: Xq::leaf(Leaf::Plain),
+                    });
                     params.push(INT);
+                    params_x.push(Exact::Leaf(Leaf::Plain));
                     if !self.eat(",") {
                         break;
                     }
@@ -2950,7 +3118,10 @@ impl<'a> Parser<'a> {
                     let saved_restrict = (std::mem::take(&mut self.last_param_restrict), self.last_restrict);
                     let saved_secret = std::mem::take(&mut self.last_param_secret);
                     self.last_restrict = false;
-                    let d = spec.and_then(|(base, _)| self.declarator(base));
+                    let d = spec.and_then(|(base, spec)| {
+                        let x = self.xs[spec.x as usize].clone();
+                        self.declarator(base, x)
+                    });
                     self.in_params -= 1;
                     let mut marks = std::mem::replace(&mut self.secret_seen, outer_secret);
                     if marks & MARK_PTR_PUBLIC != 0 {
@@ -2971,9 +3142,11 @@ impl<'a> Parser<'a> {
                     let pty = self.take_may_alias(pty);
                     self.may_alias_pending = outer_may_alias;
                     params.push(pty);
+                    params_x.push(d.x.clone().parameter());
                     self.param_scope.push(Param {
                         name: d.name,
                         declared: d.ty,
+                        x: d.x,
                     });
                     if !self.eat(",") {
                         self.expect(")")?;
@@ -2982,20 +3155,30 @@ impl<'a> Parser<'a> {
                 }
             }
             self.char_spelled = char_spelled;
-            let ret = self.type_suffix(ty)?;
+            let (ret, ret_x) = self.type_suffix(ty, x)?;
             self.last_params = self.param_scope.split_off(scope);
             self.last_param_restrict = restricts;
             self.last_param_secret = secrets;
-            return Ok(self.prog.intern(Type::Func(Rc::new(FuncType {
+            let ty = self.prog.intern(Type::Func(Rc::new(FuncType {
                 ret,
                 params,
                 variadic,
                 proto,
                 nonsecure,
-            }))));
+            })));
+            return Ok((ty, ret_x.returned_by(params_x)));
         }
         if self.eat("[") {
-            while self.eat_kw("static") || self.eat_kw("const") || self.eat_kw("restrict") || self.eat_kw("volatile") {}
+            // (Qualifiers here are those of the pointer a parameter so declared is: not
+            // kept, so the pointer's own are not known.)
+            let mut bracket_quals = false;
+            loop {
+                if self.eat_kw("const") || self.eat_kw("restrict") || self.eat_kw("volatile") {
+                    bracket_quals = true;
+                } else if !self.eat_kw("static") {
+                    break;
+                }
+            }
             let mut outer_vla = false;
             let mut param_bound = None;
             let n = if self.is("]") {
@@ -3057,7 +3240,11 @@ impl<'a> Parser<'a> {
             self.expect("]")?;
             let had = self.vla_dim.is_some();
             self.char_spelled = char_spelled;
-            let elem = self.type_suffix(ty)?;
+            let (elem, elem_x) = self.type_suffix(ty, x)?;
+            let mut x = elem_x.array_of();
+            if bracket_quals {
+                x.quals = None;
+            }
             if outer_vla && self.prog.size_of(elem).is_none_or(|s| s == 0) {
                 return err(
                     self.loc(),
@@ -3074,11 +3261,11 @@ impl<'a> Parser<'a> {
             if let Some(start) = param_bound {
                 let ty = self.prog.distinct_copy(ty);
                 self.param_bounds.insert(ty, start);
-                return Ok(ty);
+                return Ok((ty, x));
             }
-            return Ok(ty);
+            return Ok((ty, x));
         }
-        Ok(ty)
+        Ok((ty, x))
     }
 
     /// The type of the operand of `typeof`, an expression.  GCC and clang keep a `may_alias`
@@ -3093,6 +3280,17 @@ impl<'a> Parser<'a> {
         }
         let lost = self.may_alias_lost;
         let e = self.expr()?;
+        match self.field_type(&e, "typeof", e.loc)? {
+            Asked::Plain => {}
+            Asked::Declared(t) | Asked::Standard(t) => return Ok(t),
+            Asked::Own(_) => {
+                return err(
+                    e.loc,
+                    "typeof of a bit-field whose width is that of no standard type: GCC gives it a type of that \
+                     width (not modelled)",
+                );
+            }
+        }
         if !self.prog.may_alias
             || self.prog.is_may_alias(e.ty)
             || matches!(self.prog.ty(e.ty), Type::Void | Type::Func(_) | Type::Array(..))
@@ -3110,9 +3308,10 @@ impl<'a> Parser<'a> {
         let cleanup_ok = std::mem::replace(&mut self.cleanup.ok, false);
         // (Nor `noreturn` in it the function's that the declaration declares.)
         let noreturn = self.noreturn_seen;
-        let d = self.declspec().and_then(|(base, _)| {
+        let d = self.declspec().and_then(|(base, spec)| {
             self.last_const = false;
-            self.declarator(base)
+            let x = self.xs[spec.x as usize].clone();
+            self.declarator(base, x)
         });
         self.noreturn_seen = noreturn;
         self.cleanup.ok = cleanup_ok;
@@ -3120,6 +3319,7 @@ impl<'a> Parser<'a> {
         if d.name.is_some() {
             return err(d.loc, "unexpected identifier in type name");
         }
+        self.type_x = d.x;
         let ty = self.take_may_alias(d.ty);
         self.may_alias_pending = outer;
         self.may_alias_lost += self.prog.is_may_alias(ty) as u32;
@@ -3230,7 +3430,7 @@ impl<'a> Parser<'a> {
             self.may_alias_pending = self.may_alias_pending.max(spec_may_alias);
             self.last_const = spec.is_const;
             self.asm_label = None;
-            let mut d = self.declarator(base)?;
+            let mut d = self.declarator(base, self.xs[spec.x as usize].clone())?;
             if !spec.typedef {
                 d.ty = self.take_may_alias(d.ty);
             }
@@ -3254,7 +3454,8 @@ impl<'a> Parser<'a> {
                 if !self.unmodelled_typedefs.contains_key(&ty) {
                     self.prog.typedefs.entry(name.clone()).or_default().insert(ty);
                 }
-                self.declare(name, Sym::Typedef(ty));
+                self.xs.push(d.x);
+                self.declare(name, Sym::Typedef(ty, self.xs.len() as u32 - 1));
             } else if let Type::Func(mut ft) = self.prog.ty(d.ty).clone() {
                 self.knr_types.clear();
                 // (`noreturn` in the declaration of an old-style parameter is that parameter's.)
@@ -3262,9 +3463,9 @@ impl<'a> Parser<'a> {
                 if !ft.proto && !ft.params.is_empty() && self.is_typename() {
                     // Old-style definition: the parameter declarations follow the declarator.
                     while !self.is("{") {
-                        let (pbase, _) = self.declspec()?;
+                        let (pbase, pspec) = self.declspec()?;
                         loop {
-                            let pd = self.declarator(pbase)?;
+                            let pd = self.declarator(pbase, self.xs[pspec.x as usize].clone())?;
                             let Some(pname) = pd.name else {
                                 return err(pd.loc, "parameter name expected");
                             };
@@ -3298,6 +3499,7 @@ impl<'a> Parser<'a> {
                 }
                 self.noreturn_seen = noreturn;
                 let id = self.declare_func(&name, label.as_ref(), ft.clone(), &spec, d.loc);
+                Self::declared_exact(&mut self.func_x, id, &d.x);
                 let name = self.prog.funcs[id as usize].name.clone();
                 self.declared_under_pragma(id);
                 self.attrs()?;
@@ -3483,6 +3685,9 @@ impl<'a> Parser<'a> {
                     return self.expect(";");
                 }
                 self.global_var(&name, label.as_ref(), &d, &spec)?;
+                if let Some(Sym::Global(id)) = self.scopes[0].get(&name) {
+                    Self::declared_exact(&mut self.global_x, *id, &d.x);
+                }
                 // (The marks are this object's, `Program::ct_marks`: the one the
                 // declaration just read declares.)
                 let gid = match self.scopes[0].get(&name) {
@@ -3905,7 +4110,7 @@ impl<'a> Parser<'a> {
                     None => return err(loc, "array of incomplete type"),
                 };
                 // String literal initialising a char array.
-                let narrow = |t: &Tok| matches!(t, Tok::Str(_));
+                let narrow = |t: &Tok| matches!(t, Tok::Str(_) | Tok::U8Str(_));
                 let braced_str = esize == 1 && self.is("{") && self.string_init_at(1, narrow).is_some();
                 if esize == 1 && (self.string_init_at(0, narrow).is_some() || braced_str) {
                     if braced_str {
@@ -3941,7 +4146,11 @@ impl<'a> Parser<'a> {
                 }
                 // Wide string literal (`u"..."`, `U"..."`, `L"..."`) initialising an array of its
                 // code units (C11 6.7.9p15): optionally braced, adjacent literals concatenated.
-                let wide = |t: &Tok| matches!(t, Tok::WStr(_, u) if *u as u32 == esize);
+                let wide = |t: &Tok| match t {
+                    Tok::WStr(_, u) => *u as u32 == esize,
+                    Tok::UStr(_) => esize == 4,
+                    _ => false,
+                };
                 let braced_w = self.is("{") && self.string_init_at(1, wide).is_some();
                 if braced_w || self.string_init_at(0, wide).is_some() {
                     if braced_w {
@@ -3950,10 +4159,15 @@ impl<'a> Parser<'a> {
                     let parens = self.string_init_at(0, wide).unwrap_or(0);
                     self.pos += parens;
                     let mut units = Vec::new();
-                    while let Tok::WStr(b, u) = &self.tok().tok {
-                        if *u as u32 != esize {
-                            return err(loc, "concatenation of different kinds of wide string");
-                        }
+                    loop {
+                        let b = match &self.tok().tok {
+                            Tok::WStr(b, u) if *u as u32 == esize => b,
+                            Tok::UStr(b) if esize == 4 => b,
+                            Tok::WStr(..) | Tok::UStr(_) => {
+                                return err(loc, "concatenation of different kinds of wide string");
+                            }
+                            _ => break,
+                        };
                         units.extend(
                             b.chunks(esize as usize)
                                 .map(|c| c.iter().rev().fold(0u64, |v, &x| v << 8 | x as u64)),
@@ -4435,6 +4649,8 @@ impl<'a> Parser<'a> {
         self.prog.funcs[id as usize].return_conflict = None;
         self.prog.funcs[id as usize].variadic_def = ft.variadic;
         self.locals = Vec::new();
+        self.local_x.clear();
+        self.field_values.clear();
         self.auto_filled.clear();
         self.prog.stmt_exprs.clear();
         self.literal_locals.clear();
@@ -4457,6 +4673,10 @@ impl<'a> Parser<'a> {
                 .get(i)
                 .and_then(|p| p.name.clone())
                 .unwrap_or_else(|| "".into());
+            // (An old-style definition declares the types after the list: not followed.)
+            if let Some(p) = d.params.get(i).filter(|_| !self.knr_types.contains_key(&name)) {
+                self.local_x.insert(i as u32, p.x.clone().adjusted());
+            }
             let pty = self.knr_types.get(&name).copied().unwrap_or(pty);
             self.locals.push(Local {
                 name: name.clone(),
@@ -4574,6 +4794,9 @@ impl<'a> Parser<'a> {
                 .and_then(|p| p.name.clone())
                 .unwrap_or_else(|| "".into());
             let v = self.locals.len() as u32;
+            if let Some(p) = d.params.get(i) {
+                self.local_x.insert(v, p.x.clone().adjusted());
+            }
             self.locals.push(Local {
                 name: pname.clone(),
                 ty: pty,
@@ -4966,7 +5189,7 @@ impl<'a> Parser<'a> {
             self.vla_ok = !spec.typedef && !spec.is_static && !spec.is_extern;
             self.asm_label = None;
             self.cleanup.ok = true;
-            let d = self.declarator(base);
+            let d = self.declarator(base, self.xs[spec.x as usize].clone());
             self.cleanup.ok = false;
             self.vla_ok = false;
             let mut d = d?;
@@ -5079,7 +5302,8 @@ impl<'a> Parser<'a> {
                     self.typeless_typedefs.insert(name.clone());
                 }
                 let ty = self.typedef_type(&d)?;
-                self.declare(name, Sym::Typedef(ty));
+                self.xs.push(d.x);
+                self.declare(name, Sym::Typedef(ty, self.xs.len() as u32 - 1));
             } else if let Type::Func(ft) = self.prog.ty(d.ty).clone()
                 && self.is("{")
                 && !spec.is_extern
@@ -5087,6 +5311,7 @@ impl<'a> Parser<'a> {
                 return self.nested_def(name, ft, &d);
             } else if let Type::Func(ft) = self.prog.ty(d.ty).clone() {
                 let id = self.declare_func(&name, None, ft, &spec, d.loc);
+                Self::declared_exact(&mut self.func_x, id, &d.x);
                 self.declared_under_pragma(id);
                 let sym = self.prog.funcs[id as usize].name.clone();
                 self.note_weak(&sym, false);
@@ -5110,6 +5335,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                 };
+                Self::declared_exact(&mut self.global_x, gid, &d.x);
                 self.declare(name, Sym::Global(gid));
             } else if spec.is_static {
                 let id = self.prog.globals.len() as u32;
@@ -5125,6 +5351,7 @@ impl<'a> Parser<'a> {
                     loc: d.loc,
                     literal: false,
                 });
+                self.global_x.insert(id, d.x.clone());
                 self.declare(name, Sym::Global(id));
                 if self.pinned_seen || label.is_some() {
                     self.prog.pinned.insert(id);
@@ -5142,6 +5369,7 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 let var = self.locals.len() as u32;
+                self.local_x.insert(var, d.x.clone());
                 self.locals.push(Local {
                     name: name.clone(),
                     ty: d.ty,
@@ -5550,7 +5778,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     self.expect("(")?;
                     let e = self.expr()?;
-                    let e = self.rval(e);
+                    let e = self.operand(e, loc)?;
                     let pt = self.promote(e.ty);
                     let e = self.conv(e, pt);
                     self.expect(")")?;
@@ -6016,24 +6244,287 @@ impl<'a> Parser<'a> {
             _ => {
                 self.may_alias_lost += self.prog.is_may_alias(e.ty) as u32;
                 let ty = self.prog.unqual(e.ty);
-                // A bit-field narrower than int promotes to int.
-                let narrow = matches!(e.kind, EK::BitField(_, _, _, w) if w < 32)
-                    && matches!(self.prog.ty(ty), Type::Int { size: 4, .. });
+                // A bit-field narrower than int promotes to int, whatever type it is
+                // declared with (see `field_promoted`).
+                let promoted = match e.kind {
+                    EK::BitField(_, _, _, w) => self.field_promoted(ty, w),
+                    _ => None,
+                };
                 let v = Expr {
                     kind: EK::Load(Box::new(e)),
                     ty,
                     loc,
                 };
-                if narrow && ty != INT {
-                    return Expr {
+                match promoted {
+                    Some(to) if to != ty => Expr {
                         kind: EK::Cast(Box::new(v)),
-                        ty: INT,
+                        ty: to,
                         loc,
-                    };
+                    },
+                    _ => v,
                 }
-                v
             }
         }
+    }
+
+    /// The type the integer promotions give the value of a bit-field of `width` bits declared
+    /// with the type `ty`, where that is not the promotion of `ty` itself (C11 6.3.1.1p2:
+    /// "as restricted by the width, for a bit-field"): `int` for one narrower than `int`,
+    /// also where it is declared `unsigned`, `long long` or `unsigned long long`, and `int`
+    /// or `unsigned int` for one of 32 bits declared with a 64-bit type.  GCC 16.2.1 and
+    /// clang 22.1.8 agree on these (`sizeof(+s->f)`, `s->f - 1 < 0`).  `None` where the
+    /// declared type says it all: a type narrower than `int`, a bit-field of the full width
+    /// of its type, and one of 33 bits or more (see `operand` for those).
+    fn field_promoted(&self, ty: TypeId, width: u8) -> Option<TypeId> {
+        let Type::Int { size, signed, .. } = *self.prog.ty(self.prog.unqual(ty)) else {
+            return None;
+        };
+        match (size, width) {
+            (4 | 8, w) if w < 32 => Some(INT),
+            (8, 32) => Some(if signed { INT } else { UINT }),
+            _ => None,
+        }
+    }
+
+    /// The bit-field whose value `e` has with the type of the bit-field, where it is one: the
+    /// type it is declared with, its width, and whether `e` is its value before an
+    /// increment written after it.  A bit-field keeps its type, which is not the one it is
+    /// declared with, through the expressions that hand a value on unchanged: an
+    /// assignment to it, its increment, a comma expression that ends in it (measured on GCC
+    /// 16.2.1: `sizeof(s->a = 1)` is 4 for `unsigned long long a : 20`, and `_Generic`
+    /// matches none of the standard types; clang 22.1.8 gives each the declared type).  A
+    /// cast, and any operator that promotes its operands, give a value of an ordinary type.
+    fn field_of(&self, e: &Expr) -> Option<(TypeId, u8, bool)> {
+        match &e.kind {
+            EK::BitField(_, _, _, w) => Some((self.prog.unqual(e.ty), *w, false)),
+            EK::Load(l) if matches!(l.kind, EK::BitField(..)) => self.field_of(l),
+            EK::Assign(l, _) if matches!(l.kind, EK::BitField(..)) => self.field_of(l),
+            EK::AssignOp(l, _, post) if matches!(l.kind, EK::BitField(..)) => {
+                self.field_of(l).map(|(t, w, _)| (t, w, *post))
+            }
+            EK::Comma(_, r) => self.field_of(r),
+            _ => None,
+        }
+    }
+
+    /// May `e` be the value of a bit-field with the bit-field's type: `field_of`, or the read
+    /// of one that `rval` promoted (which a cast of it to `int` looks like as well).
+    fn field_shaped(&self, e: &Expr) -> bool {
+        self.field_of(e).is_some()
+            || matches!(&e.kind, EK::Cast(v) if matches!(&v.kind, EK::Load(l) if matches!(l.kind, EK::BitField(..))))
+    }
+
+    /// Is the bit-field `(declared type, width, ..)` of `field_of` one whose type is not the
+    /// type it is declared with: one narrower than that type.
+    fn field_own_type(&self, (ty, width, _): (TypeId, u8, bool)) -> bool {
+        // (A `_Bool` bit-field has the width of `_Bool`: GCC's `_Generic` matches it.)
+        !matches!(self.prog.ty(ty), Type::Bool) && self.prog.size_of(ty).is_some_and(|s| (width as u32) < s * 8)
+    }
+
+    /// Does `e` have the value of a statement expression that ends in the value of a
+    /// bit-field (`field_values`)?
+    fn field_value_held(&self, e: &Expr) -> bool {
+        match &e.kind {
+            EK::Load(l) => matches!(l.kind, EK::Local(t) if self.field_values.contains(&t)),
+            EK::Comma(_, r) => self.field_value_held(r),
+            _ => false,
+        }
+    }
+
+    /// The type of `e` where its type is asked (`_Generic`, `sizeof`, `typeof`) and `e` has
+    /// the value of a bit-field narrower than the type it is declared with (`field_of`),
+    /// for the bit-field itself and for each of the expressions that keep its type.
+    /// Measured on GCC 16.2.1 and clang 22.1.8:
+    ///
+    /// - clang gives it the declared type;
+    /// - GCC gives it an integer type of the bit-field's width and of the signedness of
+    ///   the declared type.  For a width of 8, 16 or 32 bits that is `signed char` or
+    ///   `unsigned char` (never plain `char`), `short` or `unsigned short`, `int` or
+    ///   `unsigned int`, whatever the declared type (`unsigned f : 8`, `long long f : 16`,
+    ///   an enumerated type).  For any other width it is none of the standard types
+    ///   (`_Generic` selects `default`), of 1 byte up to 8 bits, 2 up to 16, 4 up to 32 and
+    ///   8 beyond (`sizeof(s->a = 1)` is 4 for `unsigned long long a : 20`).
+    ///
+    /// Refused where the compiler is not known.
+    fn field_type(&mut self, e: &Expr, what: &str, loc: Loc) -> Res<Asked> {
+        if self.field_value_held(e) {
+            return err(
+                loc,
+                format!(
+                    "{what} of a statement expression whose value is a bit-field's: its type is the compiler's own (not modelled)"
+                ),
+            );
+        }
+        let Some(field) = self.field_of(e).filter(|f| self.field_own_type(*f)) else {
+            return Ok(Asked::Plain);
+        };
+        let signed = matches!(self.prog.ty(field.0), Type::Int { signed: true, .. });
+        match self.built_by_gcc() {
+            Some(true) => Ok(match (field.1, signed) {
+                (8, true) => Asked::Standard(SCHAR),
+                (8, false) => Asked::Standard(UCHAR),
+                (16, true) => Asked::Standard(SHORT),
+                (16, false) => Asked::Standard(USHORT),
+                (32, true) => Asked::Standard(INT),
+                (32, false) => Asked::Standard(UINT),
+                (w, _) => Asked::Own(match w {
+                    0..=8 => 1,
+                    9..=16 => 2,
+                    17..=32 => 4,
+                    _ => 8,
+                }),
+            }),
+            Some(false) => Ok(Asked::Declared(field.0)),
+            None => err(
+                loc,
+                format!(
+                    "{what} of a bit-field narrower than its type: GCC gives it a type of the bit-field's width \
+                     and clang the type it is declared with, and the compiler that built the unit is not known: \
+                     name it with --compiler"
+                ),
+            ),
+        }
+    }
+
+    /// What is followed of the type of `l op r`, of type `ty` in the model: the operands'
+    /// types `lt` and `rt` with what was followed of each.  A sum with a `long double` is
+    /// one, a pointer moved keeps its type, and an integer result is of the type the usual
+    /// arithmetic conversions give, never plain `char` or an enumerated type (measured:
+    /// `e + 0` of an `enum E e` is compatible with another enumerated type of the same
+    /// integer type, to GCC and clang).  The same holds for a conditional expression of
+    /// two arithmetic operands.
+    fn binary_exact(&self, ty: TypeId, (lt, lx): (TypeId, Xq), (rt, rx): (TypeId, Xq)) -> Xq {
+        let p = &*self.prog;
+        let long_double = |t: TypeId, x: &Xq| match x.x {
+            _ if p.unqual(t) != DOUBLE => Some(false),
+            Exact::Leaf(Leaf::LongDouble) => Some(true),
+            Exact::Leaf(Leaf::Plain) => Some(false),
+            _ => None,
+        };
+        let pointer = |t: TypeId| matches!(p.ty(p.unqual(t)), Type::Ptr(_) | Type::Array(..));
+        match p.ty(ty) {
+            Type::Float { size: 8 } => match (long_double(lt, &lx), long_double(rt, &rx)) {
+                (Some(a), Some(b)) => Xq::leaf(if a || b { Leaf::LongDouble } else { Leaf::Plain }),
+                _ => Xq::default(),
+            },
+            Type::Ptr(_) => match (pointer(lt), pointer(rt)) {
+                (true, false) => lx.value(),
+                (false, true) => rx.value(),
+                _ => Xq::default(),
+            },
+            Type::Int { .. } | Type::Bool | Type::Float { .. } => Xq::leaf(Leaf::Plain),
+            _ => Xq::default(),
+        }
+    }
+
+    /// The compiler that built the unit being parsed, for what GCC and clang do differently:
+    /// `Some(true)` for GCC, `Some(false)` for clang, `None` where it is not known.  A result
+    /// that rests on it says so where the compiler is only assumed.
+    fn built_by_gcc(&mut self) -> Option<bool> {
+        self.prog.enum_rule_used = true;
+        match self.prog.parsed_by {
+            super::target::Compiler::Gcc(..) => Some(true),
+            super::target::Compiler::Clang(..) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The value of `e` as an operand that is promoted (of an arithmetic operator, of a
+    /// conditional expression, of `switch`, an argument without a parameter): `rval`, and
+    /// for the value of a bit-field that kept the bit-field's type (`field_of`) the
+    /// promotion of that type.
+    ///
+    /// - An assignment to a bit-field narrower than `int`, or its increment written before
+    ///   it, promotes to `int` like a read of it (`(s->f = 7) - 8 < 0` is true for
+    ///   `unsigned f : 3` with both compilers).
+    /// - Its value before an increment written after it (`s->f++`) has the bit-field's
+    ///   type to GCC and the declared type to clang: `(s->f++) - 8 < 0` is true with GCC
+    ///   and false with clang.  The compiler of the unit decides.
+    /// - A bit-field of 33 to 63 bits has to GCC a type of its own width, in which it
+    ///   computes (`s->h << 30` loses the bits above the width, a comparison with `-1`
+    ///   converts the `-1` to that width): not modelled.  clang computes in the declared
+    ///   type, which is what is done here.
+    fn operand(&mut self, e: Expr, loc: Loc) -> Res<Expr> {
+        let Some(field) = self.field_of(&e) else {
+            return Ok(self.rval(e));
+        };
+        let (decl, width, post) = field;
+        let e = self.rval(e);
+        if width > 32 && self.field_own_type(field) {
+            return match self.built_by_gcc() {
+                Some(false) => Ok(e),
+                Some(true) => err(
+                    loc,
+                    format!(
+                        "arithmetic on a bit-field of {width} bits: GCC computes in a type of that width (not modelled)"
+                    ),
+                ),
+                None => err(
+                    loc,
+                    format!(
+                        "arithmetic on a bit-field of {width} bits: GCC computes in a type of that width and clang \
+                         in the declared type, and the compiler that built the unit is not known: name it with \
+                         --compiler"
+                    ),
+                ),
+            };
+        }
+        let Some(to) = self.field_promoted(decl, width) else {
+            return Ok(e);
+        };
+        if to == e.ty {
+            return Ok(e);
+        }
+        if post {
+            match self.built_by_gcc() {
+                Some(true) => {}
+                Some(false) => return Ok(e),
+                None => {
+                    return err(
+                        loc,
+                        "the value of a bit-field before its increment (`s->f++`) is promoted to int by GCC and \
+                         has the declared type to clang, and the compiler that built the unit is not known: name \
+                         it with --compiler",
+                    );
+                }
+            }
+        }
+        Ok(Expr {
+            kind: EK::Cast(Box::new(e)),
+            ty: to,
+            loc,
+        })
+    }
+
+    /// The old value `prev` of the bit-field `lv` in `lv op= x`, as the operand it is:
+    /// promoted as a read of the bit-field is (`s->f /= -1` divides an `int` for `unsigned
+    /// f : 3`).  For one of 33 to 63 bits the result of `/` and `%` depends on the type
+    /// GCC computes in (`operand`); the other operators give the same bits of the width
+    /// in either type.
+    fn field_prev(&mut self, lv: &Expr, prev: Expr, op: &str, loc: Loc) -> Res<Expr> {
+        let EK::BitField(_, _, _, width) = lv.kind else {
+            return Ok(prev);
+        };
+        if width > 32 && self.field_own_type((prev.ty, width, false)) && matches!(op, "/" | "%") {
+            if self.built_by_gcc() != Some(false) {
+                return err(
+                    loc,
+                    format!(
+                        "division of a bit-field of {width} bits: GCC computes in a type of that width (not \
+                         modelled), clang in the declared type: only a unit known to be clang's is read"
+                    ),
+                );
+            }
+            return Ok(prev);
+        }
+        Ok(match self.field_promoted(prev.ty, width) {
+            Some(to) if to != prev.ty => Expr {
+                kind: EK::Cast(Box::new(prev)),
+                ty: to,
+                loc,
+            },
+            _ => prev,
+        })
     }
 
     /// Convert to an rvalue of type `ty`.
@@ -6102,7 +6593,13 @@ impl<'a> Parser<'a> {
         let SK::Expr(e) = std::mem::replace(&mut value.kind, SK::Empty) else {
             return err(loc, "unexpected statement in a statement expression");
         };
-        let e = self.rval(e);
+        // (The value of a bit-field: promoted here, as every use of the value but a query
+        // of its type does, which is refused: see `field_type_asked`.)
+        let field = self.field_shaped(&e);
+        let e = self.operand(e, loc)?;
+        if field {
+            self.field_values.insert(t);
+        }
         let ty = e.ty;
         self.locals.push(Local {
             name: "<stmt-expr>".into(),
@@ -6195,7 +6692,11 @@ impl<'a> Parser<'a> {
     /// constant no signed type holds has no type in C; GCC gives it the type `long long`
     /// (the value wraps) and clang `unsigned long long`, each with a warning.
     fn int_constant_type(&mut self, v: u64, unsigned: bool, longs: u8, decimal: bool, loc: Loc) -> Res<TypeId> {
-        let (long, ulong) = if self.prog.distinct_long { (LONG, ULONG) } else { (INT, UINT) };
+        let (long, ulong) = if self.prog.distinct_long {
+            (LONG, ULONG)
+        } else {
+            (INT, UINT)
+        };
         let (int32, uint32, int64) = (v <= i32::MAX as u64, v <= u32::MAX as u64, v <= i64::MAX as u64);
         Ok(match (unsigned, longs) {
             (true, 0) if uint32 => UINT,
@@ -6234,19 +6735,35 @@ impl<'a> Parser<'a> {
     }
 
     fn expr(&mut self) -> Res<Expr> {
+        let from = self.pos;
         let mut e = self.assign()?;
         while self.is(",") {
             let loc = self.loc();
             self.pos += 1;
             let l = self.rval(e);
+            let right = self.pos;
             let r = self.assign()?;
-            let r = self.rval(r);
+            let rx = self.exact_of(right, &r).value();
+            // (The value of a bit-field keeps the bit-field's type through a comma: it is
+            // promoted where the comma expression is an operand, see `field_of`.)
+            let r = if matches!(r.kind, EK::BitField(..)) {
+                self.may_alias_lost += self.prog.is_may_alias(r.ty) as u32;
+                let (ty, loc) = (self.prog.unqual(r.ty), r.loc);
+                Expr {
+                    kind: EK::Load(Box::new(r)),
+                    ty,
+                    loc,
+                }
+            } else {
+                self.rval(r)
+            };
             let ty = r.ty;
             e = Expr {
                 kind: EK::Comma(Box::new(l), Box::new(r)),
                 ty,
                 loc,
             };
+            self.set_exact(from, ty, rx);
         }
         Ok(e)
     }
@@ -6261,7 +6778,10 @@ impl<'a> Parser<'a> {
     }
 
     fn assign(&mut self) -> Res<Expr> {
+        let from = self.pos;
         let lhs = self.cond()?;
+        // (An assignment has the type of its left operand, without the qualifiers.)
+        let lx = self.exact_of(from, &lhs).value();
         let loc = self.loc();
         let Tok::Punct(p) = self.tok().tok else {
             return Ok(lhs);
@@ -6274,6 +6794,7 @@ impl<'a> Parser<'a> {
                 return err(loc, "assignment to non-lvalue");
             }
             let rhs = self.conv(rhs, ty);
+            self.set_exact(from, ty, lx);
             return Ok(Expr {
                 kind: EK::Assign(Box::new(lhs), Box::new(rhs)),
                 ty,
@@ -6304,8 +6825,10 @@ impl<'a> Parser<'a> {
             ty,
             loc,
         };
+        let prev = self.field_prev(&lhs, prev, op, loc)?;
         let v = self.binop(op, prev, rhs, loc)?;
         let v = self.conv(v, ty);
+        self.set_exact(from, ty, lx);
         Ok(Expr {
             kind: EK::AssignOp(Box::new(lhs), Box::new(v), false),
             ty,
@@ -6315,10 +6838,13 @@ impl<'a> Parser<'a> {
 
     fn cond(&mut self) -> Res<Expr> {
         self.nested()?;
+        let from = self.pos;
         let c = self.binary(0)?;
         if !self.is("?") {
             return Ok(c);
         }
+        // (What is followed of the types of the second and third operands: `exact`.)
+        let mut xa = Xq::default();
         let (loc, asked) = (self.loc(), self.pos);
         self.pos += 1;
         let c = self.rval(c);
@@ -6370,6 +6896,7 @@ impl<'a> Parser<'a> {
             }
         } else {
             let a = self.expr()?;
+            xa = self.exact_of(asked + 1, &a).value();
             (c, a)
         };
         // (The tokens of the second operand, none where it is omitted, and of the third.)
@@ -6377,8 +6904,9 @@ impl<'a> Parser<'a> {
         self.expect(":")?;
         let third = self.pos;
         let b = self.cond()?;
+        let xb = self.exact_of(third, &b).value();
         let third = (third, self.pos);
-        let (a, b) = (self.rval(a), self.rval(b));
+        let (a, b) = (self.operand(a, loc)?, self.operand(b, loc)?);
         let nulls = (self.null_constant(&a, second), self.null_constant(&b, third));
         let ty = if self.prog.is_arith(a.ty) && self.prog.is_arith(b.ty) {
             self.usual(a.ty, b.ty)
@@ -6391,7 +6919,19 @@ impl<'a> Parser<'a> {
         } else {
             a.ty
         };
+        // Two arithmetic operands: the type of their sum.  Two operands of one type, all
+        // of it followed: that type (the composite of a type with itself, C11 6.5.15p6).
+        // Anything else (a null pointer constant, pointers to two types that differ in a
+        // qualifier, a pointer to `void`) is not followed.
+        let x = if self.prog.is_arith(a.ty) && self.prog.is_arith(b.ty) {
+            self.binary_exact(ty, (a.ty, xa), (b.ty, xb))
+        } else if a.ty == b.ty && a.ty == ty && xa == xb && xa.quals == Some(0) && xa.x.settled() {
+            xa
+        } else {
+            Xq::default()
+        };
         let (a, b) = (self.conv(a, ty), self.conv(b, ty));
+        self.set_exact(from, ty, x);
         Ok(Expr {
             kind: EK::Cond(Box::new(c), Box::new(a), Box::new(b)),
             ty,
@@ -6480,7 +7020,9 @@ impl<'a> Parser<'a> {
             ("/", 10),
             ("%", 10),
         ];
+        let from = self.pos;
         let mut l = self.cast()?;
+        let mut lx = self.exact_of(from, &l);
         loop {
             let Tok::Punct(p) = self.tok().tok else {
                 return Ok(l);
@@ -6490,8 +7032,13 @@ impl<'a> Parser<'a> {
             };
             let loc = self.loc();
             self.pos += 1;
+            let right = self.pos;
             let r = self.binary(prec + 1)?;
+            let rx = self.exact_of(right, &r);
+            let (lt, rt) = (l.ty, r.ty);
             l = self.binop(op, l, r, loc)?;
+            lx = self.binary_exact(l.ty, (lt, lx), (rt, rx));
+            self.set_exact(from, l.ty, lx.clone());
         }
     }
 
@@ -6518,7 +7065,11 @@ impl<'a> Parser<'a> {
     }
 
     fn binop(&mut self, op: &str, l: Expr, r: Expr, loc: Loc) -> Res<Expr> {
-        let (l, r) = (self.rval(l), self.rval(r));
+        let (l, r) = if op == "&&" || op == "||" {
+            (self.rval(l), self.rval(r))
+        } else {
+            (self.operand(l, loc)?, self.operand(r, loc)?)
+        };
         if self.prog.is_vector(l.ty) || self.prog.is_vector(r.ty) {
             return err(loc, format!("vector operator {op} is not modelled"));
         }
@@ -6643,6 +7194,7 @@ impl<'a> Parser<'a> {
     fn cast(&mut self) -> Res<Expr> {
         if self.is("(") && self.is_typename_at(1) {
             let loc = self.loc();
+            let from = self.pos;
             self.pos += 1;
             let (ty, is_const, is_volatile) = if self.scopes.len() < 2 {
                 // (Outside functions the qualifiers matter: a compound literal there is an
@@ -6650,21 +7202,26 @@ impl<'a> Parser<'a> {
                 let saved = self.last_const;
                 let (base, spec) = self.declspec()?;
                 self.last_const = spec.is_const;
-                let mut d = self.declarator(base)?;
+                let mut d = self.declarator(base, self.xs[spec.x as usize].clone())?;
                 self.last_const = saved;
                 if d.name.is_some() {
                     return err(d.loc, "unexpected identifier in type name");
                 }
+                self.type_x = std::mem::take(&mut d.x);
                 d.ty = self.take_may_alias(d.ty);
                 self.may_alias_lost += self.prog.is_may_alias(d.ty) as u32;
                 (d.ty, d.is_const, self.prog.object_is_volatile(d.ty))
             } else {
                 (self.type_name()?, false, false)
             };
+            // (What is followed of the type named: the type of a compound literal, and
+            // without its qualifiers that of a cast.)
+            let tx = std::mem::take(&mut self.type_x);
             self.expect(")")?;
             if self.is("{") {
                 if self.scopes.len() < 2 {
                     let e = self.file_literal(ty, is_const, is_volatile, loc)?;
+                    self.set_exact(from, e.ty, tx);
                     return self.postfix_ops(e);
                 }
                 let var = self.locals.len() as u32;
@@ -6683,16 +7240,20 @@ impl<'a> Parser<'a> {
                     ty,
                     loc,
                 };
+                self.set_exact(from, e.ty, tx);
                 return self.postfix_ops(e);
             }
             let ty = self.prog.unqual(ty);
             let e = self.cast()?;
             let e = self.rval(e);
+            self.set_exact(from, ty, Xq::of(tx.x));
             // (A product cast to its own floating type keeps the cast: the cast removes extra
             // range and precision, so the product cannot be contracted with a sum around it,
             // see `CExec::contraction`.)
             let product = matches!(e.kind, EK::Bin(BinOp::Mul, ..)) && self.prog.is_float(ty);
-            if e.ty == ty && !product {
+            // (Nor is the value of a bit-field that kept the bit-field's type one of the
+            // type it is declared with until it is cast to it: see `field_of`.)
+            if e.ty == ty && !product && self.field_of(&e).is_none() {
                 // Still an rvalue; wrap so it is not mistaken for an lvalue.
                 return Ok(e);
             }
@@ -6764,9 +7325,21 @@ impl<'a> Parser<'a> {
                     });
                 }
                 "+" | "-" | "~" => {
+                    let from = self.pos;
                     self.pos += 1;
+                    self.ex = None;
                     let e = self.cast()?;
-                    let e = self.rval(e);
+                    let x = self.exact_of(from + 1, &e);
+                    let e = self.operand(e, loc)?;
+                    // (`-x` is a `long double` where `x` is one, and of the promoted type,
+                    // no enumerated type, where `x` is an integer.)
+                    if e.ty == DOUBLE && matches!(x.x, Exact::Leaf(_)) {
+                        self.set_exact(from, DOUBLE, Xq::of(x.x));
+                    } else if matches!(self.prog.ty(e.ty), Type::Int { .. } | Type::Float { size: 4 }) {
+                        self.set_exact(from, e.ty, Xq::leaf(Leaf::Plain));
+                    } else {
+                        self.ex = None;
+                    }
                     if self.prog.is_vector(e.ty) {
                         return err(loc, format!("vector operator {p} is not modelled"));
                     }
@@ -6776,6 +7349,13 @@ impl<'a> Parser<'a> {
                     let ty = self.promote(e.ty);
                     let e = self.conv(e, ty);
                     return Ok(match p {
+                        // (The promoted value of a bit-field is not one that keeps the
+                        // bit-field's type: `field_of`.)
+                        "+" if self.field_of(&e).is_some() => Expr {
+                            kind: EK::Cast(bx(e)),
+                            ty,
+                            loc,
+                        },
                         "+" => e,
                         "-" => Expr {
                             kind: EK::Neg(bx(e)),
@@ -6803,12 +7383,16 @@ impl<'a> Parser<'a> {
                     });
                 }
                 "&" => {
+                    let from = self.pos;
                     self.pos += 1;
+                    self.ex = None;
                     let e = self.cast()?;
                     if !Self::is_lvalue(&e) || matches!(e.kind, EK::BitField(..)) {
                         return err(loc, "cannot take the address of an rvalue or bit-field");
                     }
                     let ty = self.prog.ptr_to(e.ty);
+                    let x = self.exact_of(from + 1, &e).pointer_to();
+                    self.set_exact(from, ty, x);
                     return Ok(Expr {
                         kind: EK::Addr(bx(e)),
                         ty,
@@ -6816,12 +7400,16 @@ impl<'a> Parser<'a> {
                     });
                 }
                 "*" => {
+                    let from = self.pos;
                     self.pos += 1;
+                    self.ex = None;
                     let e = self.cast()?;
+                    let x = self.exact_of(from + 1, &e).value().pointee();
                     let e = self.rval(e);
                     let Some(ty) = self.prog.pointee(e.ty) else {
                         return err(loc, "dereference of non-pointer");
                     };
+                    self.set_exact(from, ty, x);
                     self.told(e.ty, "dereference", loc)?;
                     return Ok(Expr {
                         kind: EK::Deref(bx(e)),
@@ -6830,9 +7418,14 @@ impl<'a> Parser<'a> {
                     });
                 }
                 "++" | "--" => {
+                    let from = self.pos;
                     self.pos += 1;
                     let e = self.unary()?;
-                    return self.incdec(e, p == "++", false, loc);
+                    // (As an assignment: the type of the operand, without its qualifiers.)
+                    let x = self.exact_of(from + 1, &e).value();
+                    let e = self.incdec(e, p == "++", false, loc)?;
+                    self.set_exact(from, e.ty, x);
+                    return Ok(e);
                 }
                 _ => {}
             }
@@ -6870,6 +7463,18 @@ impl<'a> Parser<'a> {
                 t
             } else {
                 let e = self.unary()?;
+                let ety = match self.field_type(&e, if align { "_Alignof" } else { "sizeof" }, loc)? {
+                    Asked::Plain => e.ty,
+                    Asked::Declared(t) | Asked::Standard(t) => t,
+                    Asked::Own(size) if !align => return Ok(self.konst(size as u64, UINT, loc)),
+                    Asked::Own(_) => {
+                        return err(
+                            loc,
+                            "_Alignof of a bit-field whose width is that of no standard type: GCC gives it a type \
+                             of that width (not modelled)",
+                        );
+                    }
+                };
                 // The size of a variable-length array is what its declaration computed.
                 if !align && let Some(size) = self.row_size(e.ty, loc) {
                     // Unlike a constant-size operand, this expression is evaluated.
@@ -6897,7 +7502,7 @@ impl<'a> Parser<'a> {
                         loc,
                     });
                 }
-                e.ty
+                ety
             };
             let v = if align {
                 self.prog.align_of(ty)
@@ -6939,9 +7544,20 @@ impl<'a> Parser<'a> {
 
     fn postfix_ops(&mut self, mut e: Expr) -> Res<Expr> {
         let bx = Box::new;
+        // What is followed of the type of `e` (`exact`), and where `e` starts.
+        let (from, mut x) = match &self.ex {
+            Some((from, end, ty, x)) if (*end, *ty) == (self.pos, e.ty) => (*from, x.clone()),
+            _ => (self.pos, Xq::default()),
+        };
         loop {
             let loc = self.loc();
+            self.set_exact(from, e.ty, x.clone());
             if self.eat("[") {
+                // (`a[i]` is `*(a + i)`: followed where `a` is the pointer.)
+                x = match self.prog.ty(self.prog.unqual(e.ty)) {
+                    Type::Ptr(_) | Type::Array(..) => x.value().pointee(),
+                    _ => Xq::default(),
+                };
                 let idx = self.expr()?;
                 self.expect("]")?;
                 if self.prog.is_vector(idx.ty) {
@@ -6961,6 +7577,7 @@ impl<'a> Parser<'a> {
                     loc,
                 };
             } else if self.eat("(") {
+                x = x.result();
                 let callee = self.rval(e);
                 // (A conditional expression of two pointers that read alike and may be of
                 // two types, `long` being read as `int`: no compiler calls through the
@@ -6980,7 +7597,7 @@ impl<'a> Parser<'a> {
                     let a = match fty.params.get(args.len()) {
                         Some(&pt) => self.conv(a, pt),
                         None => {
-                            let a = self.rval(a);
+                            let a = self.operand(a, loc)?;
                             let pt = if a.ty == FLOAT { DOUBLE } else { self.promote(a.ty) };
                             self.conv(a, pt)
                         }
@@ -7000,6 +7617,9 @@ impl<'a> Parser<'a> {
                 let arrow = self.is("->");
                 self.pos += 1;
                 let name = self.ident()?;
+                if arrow {
+                    x = x.value().pointee();
+                }
                 let base = if arrow {
                     let p = self.rval(e);
                     let Some(ty) = self.prog.pointee(p.ty) else {
@@ -7027,6 +7647,11 @@ impl<'a> Parser<'a> {
                 else {
                     return err(loc, format!("no member named {name}"));
                 };
+                // (A member has the qualifiers of the object it is in, C11 6.5.2.3p3.)
+                x = match self.field_x.get(&(r, name.clone())) {
+                    Some(member) => member.clone().within(x.quals),
+                    None => Xq::default(),
+                };
                 let fty = if self.prog.is_volatile(base.ty) {
                     self.prog.volatile_of(f.ty)
                 } else {
@@ -7051,6 +7676,7 @@ impl<'a> Parser<'a> {
                 let inc = self.is("++");
                 self.pos += 1;
                 e = self.incdec(e, inc, true, loc)?;
+                x = x.value();
             } else {
                 return Ok(e);
             }
@@ -7059,7 +7685,7 @@ impl<'a> Parser<'a> {
 
     fn string_literal(&mut self) -> Vec<u8> {
         let mut s = Vec::new();
-        while let Tok::Str(b) = &self.tok().tok {
+        while let Tok::Str(b) | Tok::U8Str(b) = &self.tok().tok {
             s.extend_from_slice(b);
             self.pos += 1;
         }
@@ -7078,6 +7704,9 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> Res<Expr> {
         let loc = self.loc();
         let t = self.tok().clone();
+        // (Where the expression starts, for what is followed of its type: `exact_of`.)
+        let from = self.pos;
+        self.ex = None;
         match &t.tok {
             Tok::Punct("(") => {
                 self.pos += 1;
@@ -7100,7 +7729,11 @@ impl<'a> Parser<'a> {
                     let own = std::mem::replace(&mut self.cleanup, outer).scope;
                     self.leave();
                     self.expect(")")?;
+                    // (One that ends in the value of a bit-field is read with a local for its
+                    // value too: see `stmt_expr` for the type of that.)
+                    let field = matches!(stmts.last(), Some(Stmt { kind: SK::Expr(e), .. }) if self.field_shaped(e));
                     if !own.is_empty()
+                        || field
                         || !stmts
                             .iter()
                             .all(|s| matches!(s.kind, SK::Expr(_) | SK::Empty | SK::Init { .. }))
@@ -7155,7 +7788,9 @@ impl<'a> Parser<'a> {
                     return Ok(acc.unwrap_or_else(|| self.konst(0, VOID, loc)));
                 }
                 let e = self.expr()?;
+                let x = self.exact_of(from + 1, &e);
                 self.expect(")")?;
+                self.set_exact(from, e.ty, x);
                 Ok(e)
             }
             Tok::Num(s) => {
@@ -7178,6 +7813,10 @@ impl<'a> Parser<'a> {
                 } else {
                     (DOUBLE, crate::fp::F64)
                 };
+                // (With the suffix `l` it is a `long double`, which the model reads as a
+                // `double`: the type is another, see `exact`.)
+                let long = !single && txt.len() != s.len();
+                self.set_exact(from, ty, Xq::leaf(if long { Leaf::LongDouble } else { Leaf::Plain }));
                 match crate::fp::parse_literal(fmt, txt) {
                     // Kept as a double; a single-precision value widens exactly.
                     Some(bits) => Ok(Expr {
@@ -7213,16 +7852,36 @@ impl<'a> Parser<'a> {
                 if self.prog.size_of(ty) == Some(2) && c > 0xffff {
                     return err(loc, "a character constant whose value its 16-bit type does not hold");
                 }
+                // (No plain `char` and no enumerated type: the type the model has.)
+                self.set_exact(from, ty, Xq::leaf(Leaf::Plain));
                 Ok(self.konst(c as u64, ty, loc))
             }
-            Tok::WStr(_, unit) => {
-                let unit = *unit;
+            Tok::WStr(..) | Tok::UStr(_) => {
+                // The element type: `char16_t`, `wchar_t`, or for the prefix `U`
+                // `char32_t`, which is the compiler's choice (`wide_type`).
+                let (unit, elem) = match &t.tok {
+                    Tok::WStr(_, 2) => (2, USHORT),
+                    Tok::WStr(..) => (4, UINT),
+                    _ => (4, self.wide_type(b'U', loc)?),
+                };
+                let char32 = matches!(t.tok, Tok::UStr(_));
+                // (The lexer reads `L"..."` with units of 4 bytes: under -fshort-wchar
+                // they are 2, `sizeof(L"ab")` is 6.)
+                if unit == 4 && !char32 && self.prog.short_wchar {
+                    return err(loc, "an `L` string literal under -fshort-wchar is not modelled");
+                }
+                let first = from;
                 let from = self.pos;
                 let mut s = Vec::new();
-                while let Tok::WStr(b, u) = &self.tok().tok {
-                    if *u != unit {
-                        return err(loc, "concatenation of different kinds of wide string");
-                    }
+                loop {
+                    let b = match &self.tok().tok {
+                        Tok::WStr(b, u) if !char32 && *u == unit => b,
+                        Tok::UStr(b) if char32 => b,
+                        Tok::WStr(..) | Tok::UStr(_) => {
+                            return err(loc, "concatenation of different kinds of wide string");
+                        }
+                        _ => break,
+                    };
                     s.extend_from_slice(b);
                     self.pos += 1;
                 }
@@ -7231,16 +7890,15 @@ impl<'a> Parser<'a> {
                 let id = self.prog.strings.len() as u32;
                 self.prog.strings.push(s.into());
                 self.note_not_sure_string(id, from);
-                let ty = self
-                    .prog
-                    .intern(Type::Array(if unit == 2 { USHORT } else { UINT }, Some(n)));
+                let ty = self.prog.intern(Type::Array(elem, Some(n)));
+                self.set_exact(first, ty, Xq::of(Exact::Array(0, Rc::new(Exact::Leaf(Leaf::Plain)))));
                 Ok(Expr {
                     kind: EK::Str(id),
                     ty,
                     loc,
                 })
             }
-            Tok::Str(_) => {
+            Tok::Str(_) | Tok::U8Str(_) => {
                 let from = self.pos;
                 let mut s = self.string_literal();
                 s.push(0);
@@ -7248,7 +7906,23 @@ impl<'a> Parser<'a> {
                 let id = self.prog.strings.len() as u32;
                 self.prog.strings.push(s.into());
                 self.note_not_sure_string(id, from);
+                // A literal with a `u8` part is an array of `char` before C23 and of
+                // `unsigned char` from C23 on (measured, GCC and clang: `u8"a" "b"` and
+                // `"a" u8"b"` as well), and the standard of the unit is not known here: the
+                // two are one type in the model unless plain `char` is signed, and which
+                // of them it is is not followed.
+                let utf8 = self.toks[from..self.pos].iter().any(|t| matches!(t.tok, Tok::U8Str(_)));
+                if utf8 && self.prog.signed_char {
+                    return err(
+                        loc,
+                        "a `u8` string literal under -fsigned-char is an array of `char` before C23 and of `unsigned char` \
+                         from C23 on: not modelled",
+                    );
+                }
                 let ty = self.prog.intern(Type::Array(self.prog.plain_char(), Some(n)));
+                // (An array of plain `char`, not `const`: C11 6.4.5p6.)
+                let elem = if utf8 { Exact::Unknown } else { Exact::Leaf(Leaf::Char) };
+                self.set_exact(from, ty, Xq::of(Exact::Array(0, Rc::new(elem))));
                 Ok(Expr {
                     kind: EK::Str(id),
                     ty,
@@ -7331,6 +8005,8 @@ impl<'a> Parser<'a> {
                         return Ok(self.konst(0, VOID, loc));
                     }
                     "__builtin_va_start" | "__builtin_va_end" | "__builtin_va_arg" | "__builtin_va_copy" => {
+                        // (What is followed of the type `va_arg` names: `exact`.)
+                        let mut va_x = Xq::default();
                         self.expect("(")?;
                         let ap = self.assign()?;
                         if !Self::is_lvalue(&ap) || self.prog.unqual(ap.ty) != self.va_list_type() {
@@ -7365,6 +8041,7 @@ impl<'a> Parser<'a> {
                                 if !self.prog.is_scalar(ty) && !matches!(self.prog.ty(ty), Type::Record(_)) {
                                     return err(loc, "va_arg of a non-scalar type");
                                 }
+                                va_x = Xq::of(std::mem::take(&mut self.type_x).x);
                                 Expr {
                                     kind: EK::VaArg(Box::new(ap)),
                                     ty,
@@ -7373,22 +8050,51 @@ impl<'a> Parser<'a> {
                             }
                         };
                         self.expect(")")?;
+                        self.set_exact(from, e.ty, va_x);
                         return Ok(e);
                     }
                     "__builtin_types_compatible_p" => {
                         self.expect("(")?;
                         let a = self.type_name()?;
+                        let ax = std::mem::take(&mut self.type_x);
                         self.expect(",")?;
                         let b = self.type_name()?;
+                        let bx = std::mem::take(&mut self.type_x);
                         self.expect(")")?;
                         let (a, b) = (self.prog.without_may_alias(a), self.prog.without_may_alias(b));
                         self.told(a, "__builtin_types_compatible_p", loc)?;
                         self.told(b, "__builtin_types_compatible_p", loc)?;
-                        let same = self.prog.unqual(a) == self.prog.unqual(b);
+                        // The qualifiers of the two types themselves are ignored (GCC's
+                        // manual; of an array they are its elements').
+                        let (ua, ub) = (self.prog.unqual(a), self.prog.unqual(b));
+                        let same = match exact::compatible(self.prog, ua, &ax.x, ub, &bx.x, true) {
+                            Tri::Yes => true,
+                            Tri::No => false,
+                            Tri::Maybe => {
+                                return err(loc, format!("__builtin_types_compatible_p: {EXACT_NOT_KEPT}"));
+                            }
+                        };
                         // (Two types read as one because `long` is read as `int` may be two.)
                         if same && self.prog.long_not_told(a) {
                             return err(loc, format!("__builtin_types_compatible_p: {LONG_NOT_TOLD}"));
                         }
+                        // `_Atomic` is one of the qualifiers ignored to GCC and makes
+                        // another type to clang (`_Atomic int` and `int`: 1 and 0).
+                        let same = if same && self.prog.is_atomic(a) != self.prog.is_atomic(b) {
+                            match self.built_by_gcc() {
+                                Some(gcc) => gcc,
+                                None => {
+                                    return err(
+                                        loc,
+                                        "__builtin_types_compatible_p of an atomic type and the type it is made of: 1 \
+                                         to GCC and 0 to clang, and the compiler that built the unit is not known: name \
+                                         it with --compiler",
+                                    );
+                                }
+                            }
+                        } else {
+                            same
+                        };
                         return Ok(self.konst(same as u64, INT, loc));
                     }
                     "__builtin_choose_expr" => {
@@ -7430,32 +8136,88 @@ impl<'a> Parser<'a> {
                     }
                     "_Generic" => {
                         self.expect("(")?;
+                        let first = self.pos;
+                        self.ex = None;
                         let ctrl = self.assign()?;
+                        // The type of the controlling expression is that of its value (C17
+                        // 6.5.1.1p2: an array is a pointer, qualifiers are dropped), with
+                        // what the model does not keep of it where that was followed.
+                        let mut cx = self.exact_of(first, &ctrl).value();
+                        let asked = self.field_type(&ctrl, "_Generic", loc)?;
                         let ctrl = self.rval(ctrl);
-                        let cty = self.prog.without_may_alias(ctrl.ty);
+                        let (cty, own) = match asked {
+                            Asked::Plain => (ctrl.ty, false),
+                            Asked::Declared(t) => (t, false),
+                            Asked::Standard(t) => {
+                                cx = Xq::leaf(Leaf::Plain);
+                                (t, false)
+                            }
+                            Asked::Own(_) => (ctrl.ty, true),
+                        };
+                        let cty = self.prog.without_may_alias(cty);
                         let cty = self.prog.unqual(cty);
                         self.told(cty, "_Generic", loc)?;
-                        let (mut chosen, mut fallback) = (None, None);
-                        let mut matching = 0;
+                        let (mut chosen, mut fallback, mut unsure) = (None, None, None);
+                        let (mut matching, mut unsure_count) = (0, 0);
                         while self.eat(",") {
                             if self.eat_kw("default") {
                                 self.expect(":")?;
                                 fallback = Some(self.assign()?);
                             } else {
                                 let t = self.type_name()?;
+                                let tx = std::mem::take(&mut self.type_x);
                                 let t = self.prog.without_may_alias(t);
                                 self.told(t, "_Generic", loc)?;
                                 self.expect(":")?;
                                 let e = self.assign()?;
-                                if self.prog.unqual(t) == cty {
-                                    matching += 1;
-                                    if chosen.is_none() {
-                                        chosen = Some(e);
+                                // (The type of a bit-field to GCC: no type that is named.)
+                                if own {
+                                    continue;
+                                }
+                                let plain = self.prog.unqual(t);
+                                let same = exact::compatible(self.prog, cty, &cx.x, plain, &tx.x, true);
+                                // A qualified type is the type of no value: the association
+                                // is never selected, since the controlling expression is
+                                // converted to its value.  A compiler from before that was
+                                // settled (DR 481) selects it for an lvalue so qualified.
+                                let qualified =
+                                    self.prog.is_volatile(t) || self.prog.is_atomic(t) || tx.quals != Some(0);
+                                if qualified && same != Tri::No {
+                                    return err(
+                                        loc,
+                                        "_Generic: an association whose type is qualified, or may be, and is otherwise \
+                                         the controlling expression's: whether it is selected depends on the compiler's \
+                                         version (not modelled)",
+                                    );
+                                }
+                                match same {
+                                    Tri::Yes => {
+                                        matching += 1;
+                                        if chosen.is_none() {
+                                            chosen = Some(e);
+                                        }
                                     }
+                                    Tri::Maybe => {
+                                        matching += 1;
+                                        unsure_count += 1;
+                                        unsure.get_or_insert(e);
+                                    }
+                                    Tri::No => {}
                                 }
                             }
                         }
                         self.expect(")")?;
+                        // An association that may be compatible, by what was not followed
+                        // (`exact`): it is the one selected where no other can be and
+                        // nothing is selected by default, since the compiler accepted the
+                        // source; and it is not where another is known to be compatible,
+                        // since two compatible associations are a constraint violation.
+                        if chosen.is_none() && unsure_count > 0 {
+                            if unsure_count > 1 || fallback.is_some() {
+                                return err(loc, format!("_Generic: {EXACT_NOT_KEPT}"));
+                            }
+                            chosen = unsure;
+                        }
                         // Read with `long` as `int`, the controlling type may be the other of
                         // the two, and so may the type of an association.  The one C selects
                         // is then known only where a single association can be it and nothing
@@ -7531,7 +8293,11 @@ impl<'a> Parser<'a> {
                         // `char *` or `void *`, whatever the unit declares: an undeclared
                         // function returns that, not the `int` of one called undeclared.)
                         if !known && self.lookup(plain).is_none() && drop.len() == 1 {
-                            let pointee = if plain.starts_with("mem") { VOID } else { self.prog.plain_char() };
+                            let pointee = if plain.starts_with("mem") {
+                                VOID
+                            } else {
+                                self.prog.plain_char()
+                            };
                             let ft = Rc::new(FuncType {
                                 ret: self.prog.ptr_to(pointee),
                                 params: Vec::new(),
@@ -7638,6 +8404,8 @@ impl<'a> Parser<'a> {
                         // (`__builtin_inf` is the `double` one: its last letter is no suffix.)
                         let single = matches!(&**name, "__builtin_inff" | "__builtin_huge_valf" | "__builtin_nanf");
                         let ty = if single { FLOAT } else { DOUBLE };
+                        let long = matches!(&**name, "__builtin_infl" | "__builtin_huge_vall" | "__builtin_nanl");
+                        self.set_exact(from, ty, Xq::leaf(if long { Leaf::LongDouble } else { Leaf::Plain }));
                         return Ok(Expr {
                             kind: EK::FConst(if nan { f64::NAN } else { f64::INFINITY }),
                             ty,
@@ -7705,6 +8473,9 @@ impl<'a> Parser<'a> {
                         let id = self.prog.strings.len() as u32;
                         self.prog.strings.push(s.into());
                         let ty = self.prog.intern(Type::Array(self.prog.plain_char(), Some(n)));
+                        // (`static const char __func__[]`, C11 6.4.2.2p1.)
+                        let x = Exact::Array(exact::CONST, Rc::new(Exact::Leaf(Leaf::Char)));
+                        self.set_exact(from, ty, Xq::of(x));
                         return Ok(Expr {
                             kind: EK::Str(id),
                             ty,
@@ -7725,6 +8496,19 @@ impl<'a> Parser<'a> {
                         });
                         if let Some((bn, ret, params)) = builtin {
                             let (ret, params) = self.builtin_types(bn, ret, params, loc)?;
+                            // (What the model does not keep of the type of a built-in of
+                            // the table: its arithmetic types are the ones named, the
+                            // `long double` of the `l` variants aside, and `void *` has no
+                            // qualifier.  Anything else is not followed.)
+                            let long = bn == "__builtin_fabsl";
+                            let leaf = |p: &Program, t: TypeId| match p.ty(t) {
+                                Type::Float { size: 8 } if long => Exact::Leaf(Leaf::LongDouble),
+                                Type::Ptr(v) if *v == VOID => Exact::Ptr(0, Rc::new(Exact::Leaf(Leaf::Plain))),
+                                Type::Ptr(_) => Exact::Unknown,
+                                _ => Exact::Leaf(Leaf::Plain),
+                            };
+                            let x = Xq::of(leaf(self.prog, ret))
+                                .returned_by(params.iter().map(|&t| leaf(self.prog, t)).collect());
                             let ft = Rc::new(FuncType {
                                 ret,
                                 params,
@@ -7733,6 +8517,7 @@ impl<'a> Parser<'a> {
                                 nonsecure: false,
                             });
                             let id = self.declare_func(&bn.into(), None, ft, &Spec::default(), loc);
+                            Self::declared_exact(&mut self.func_x, id, &x);
                             Sym::Func(id)
                         } else if let Some(plain @ ("memcpy" | "memmove" | "memset")) = name.strip_prefix("__builtin_")
                         {
@@ -7773,7 +8558,16 @@ impl<'a> Parser<'a> {
                         }
                     }
                 };
-                Ok(match sym {
+                let x = match &sym {
+                    Sym::Local(i) => self.local_x.get(i).cloned(),
+                    Sym::Global(i) => self.global_x.get(i).cloned(),
+                    Sym::Func(i) => self.func_x.get(i).cloned(),
+                    // (An enumeration constant of type `int` is an `int`, C11 6.7.2.2p3; one
+                    // given the type of its enumeration is not followed.)
+                    Sym::EnumConst(_, INT) => Some(Xq::leaf(Leaf::Plain)),
+                    _ => None,
+                };
+                let e = match sym {
                     Sym::Local(i) => Expr {
                         kind: EK::Local(i),
                         ty: self.locals[i as usize].ty,
@@ -7828,9 +8622,13 @@ impl<'a> Parser<'a> {
                         let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
                         self.konst(v as u64 & mask, ty, loc)
                     }
-                    Sym::Typedef(_) => return err(loc, format!("unexpected type name {name}")),
+                    Sym::Typedef(..) => return err(loc, format!("unexpected type name {name}")),
                     Sym::Nested(k) => return self.nested_call(k, loc),
-                })
+                };
+                if let Some(x) = x {
+                    self.set_exact(from, e.ty, x);
+                }
+                Ok(e)
             }
             _ => err(loc, format!("expression expected, found '{}'", t.text())),
         }

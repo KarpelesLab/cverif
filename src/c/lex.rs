@@ -49,8 +49,15 @@ pub enum Tok {
     /// A character constant with a prefix, of one character (`L'a'`, `u'a'`, `U'a'`): its
     /// value and the prefix (`b'L'`, `b'u'` or `b'U'`).  Its type is `wchar_t`, `char16_t`
     /// or `char32_t`, unsigned types here, which the unit's compiler and options choose
-    /// (the parser knows them): `L'\xffffffff' > 0`, and `sizeof(u'a')` is 2.
+    /// (the parser knows them): `L'\xffffffff' > 0`, and `sizeof(u'a')` is 2.  (The
+    /// `u8'a'` of C23 is not read as a constant: `u8` is an identifier before C23.)
     WChar(u32, u8),
+    /// A string literal with the prefix `U` (an array of `char32_t`): little-endian code
+    /// units of 4 bytes, no terminator.  (`WStr` is one with the prefix `L` or `u`.)
+    UStr(Rc<[u8]>),
+    /// A string literal with the prefix `u8`: its bytes, no terminator.  An array of `char`
+    /// before C23 and of `char8_t`, an `unsigned char`, from C23 on.
+    U8Str(Rc<[u8]>),
 }
 
 #[derive(Clone, Debug)]
@@ -210,8 +217,12 @@ impl Token {
         match &self.tok {
             Tok::Ident(s) => s.to_string(),
             Tok::Num(s) => s.to_string(),
-            Tok::Str(b) => {
-                let mut s = String::from("\"");
+            Tok::Str(b) | Tok::U8Str(b) => {
+                let mut s = String::from(if matches!(self.tok, Tok::U8Str(_)) {
+                    "u8\""
+                } else {
+                    "\""
+                });
                 for &c in b.iter() {
                     match c {
                         b'"' => s.push_str("\\\""),
@@ -225,6 +236,7 @@ impl Token {
                 s
             }
             Tok::WStr(..) => "L\"...\"".into(),
+            Tok::UStr(..) => "U\"...\"".into(),
             Tok::Char(c) | Tok::WChar(c, _) => format!("{c}"),
             Tok::PlainChar(c) => format!("{c}"),
             Tok::Punct(p) => p.to_string(),
@@ -478,14 +490,24 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
                     bytes.push(v as u8);
                 }
             }
-            if q == b'"' && unit == 1 {
+            // (`u8`: the only prefix with one-byte units.)
+            let u8_prefix = unit == 1 && c == b'u';
+            if q == b'"' && u8_prefix {
+                Tok::U8Str(bytes.into())
+            } else if q == b'"' && unit == 1 {
                 Tok::Str(bytes.into())
             } else if q == b'"' {
                 let enc: Vec<u8> = chars
                     .iter()
                     .flat_map(|v| v.to_le_bytes().into_iter().take(unit as usize))
                     .collect();
-                Tok::WStr(enc.into(), unit)
+                // (An array of `char32_t` is not one of `wchar_t`: `unsigned long` to GCC,
+                // where `L"..."` is an array of `unsigned int`.)
+                if b[start] == b'U' {
+                    Tok::UStr(enc.into())
+                } else {
+                    Tok::WStr(enc.into(), unit)
+                }
             } else if unit > 1 {
                 match chars[..] {
                     [c] => Tok::WChar(c, b[start]),
@@ -3781,6 +3803,14 @@ fn hash_token(h: &mut crate::fxhash::FxHasher, t: &Token) {
             h.write_u8(8);
             h.write_u8(*prefix);
             h.write_u32(*c);
+        }
+        Tok::UStr(b) => {
+            h.write_u8(9);
+            h.write(b);
+        }
+        Tok::U8Str(b) => {
+            h.write_u8(10);
+            h.write(b);
         }
     }
     h.write_u32(t.loc.line);

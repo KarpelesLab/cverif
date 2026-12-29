@@ -861,6 +861,58 @@ types, calling conventions, overflow assumptions and source constructs.
   and a difference found in a unit whose own compiler is identified is
   `INCONCLUSIVE` (not_sure) until the missing one is named: that unit's
   compiler may have relied on the two being two types.
+- The types of the program keep no `const` and no `restrict`, and read plain
+  `char` as the `unsigned char` (or `signed char`) it behaves as, `long
+  double` as `double` and an enumerated type as its integer type: an access
+  is the same either way. Which types are compatible is not: `const int *`
+  is not `int *`, plain `char` is neither of the other two, two enumerated
+  types are two types. So `_Generic` and `__builtin_types_compatible_p`
+  compare what the declarations say, which is followed from a declaration, a
+  typedef, a member, a parameter or a type name through the address and
+  dereference operators, subscripts, member accesses, calls, casts,
+  assignments, increments, the comma operator, arithmetic, and a conditional
+  expression whose second and third operands are arithmetic or of one type.
+  Where it was not followed (a conditional expression of a pointer and a
+  null pointer constant or of pointers that differ in a qualifier, a
+  statement expression, a parameter of an old-style definition or one
+  declared as an array with a qualifier between the brackets, a member of an
+  anonymous structure, the result of `__builtin_choose_expr`) and the answer
+  depends on it, the
+  expression is `UNSUPPORTED`; so is every question about which enumerated
+  type a type is, and a `_Generic` association whose own type is qualified
+  (`const int:`) where it would otherwise be the one selected: it is never
+  selected by a compiler that converts the controlling expression to its
+  value, and is by one from before that was settled. One association that
+  may be compatible, with no other that can be and no `default`, is the one
+  selected: the compiler accepted the source.
+- A constant has the type the standard's list gives its suffix and form. Two
+  types are the compiler's own: a decimal constant above `LLONG_MAX` without
+  `u` is a `long long` to GCC and an `unsigned long long` to clang, and
+  `char32_t` (`U'a'`, `U"..."`) is `unsigned long` to GCC and `unsigned int`
+  to clang, as is the `uint32_t` of `__builtin_bswap32`. They need the
+  compiler of the unit (`--compiler` where the image does not name it). A
+  character constant with a prefix and more than one code unit (`L'ab'`) is
+  not read, nor is an `L"..."` string under `-fshort-wchar` or the `u8'a'`
+  of C23. A `u8"..."` string is an array of `char` before C23 and of
+  `unsigned char` from C23 on: which of the two is not followed (a `_Generic`
+  that tells them apart is `UNSUPPORTED`), and under `-fsigned-char` the
+  literal is not read.
+- The value of a bit-field narrower than `int` promotes to `int` whatever
+  type it is declared with (C11 6.3.1.1p2), and so does the value of an
+  assignment to it. What its own type is, the standard leaves open, and the
+  compilers differ: to GCC it is an integer type of the bit-field's width
+  (`unsigned char` for `unsigned f : 8`, `short` for `long long f : 16`, and
+  for a width that no standard type has a type that no name stands for:
+  `_Generic` selects `default`, `sizeof(s->f = 1)` is 1 for `unsigned f :
+  3`), to clang the declared type; the value before an increment (`s->f++`)
+  is an `int` to GCC and has the declared type to clang; and GCC computes
+  with a bit-field of 33 to 63 bits in a type of that width (`s->h << 30`
+  loses the bits above it), where clang computes in the declared type.
+  cverif follows the unit's compiler for the first two and refuses them
+  where it is not known; arithmetic on a bit-field of 33 to 63 bits, and
+  `typeof` or `_Alignof` of an expression that keeps the type of a bit-field
+  whose width no standard type has, are `UNSUPPORTED` in a unit GCC built
+  (storing such a bit-field and reading it back are not arithmetic).
 - A conditional expression whose second and third operands are pointers to
   two types (neither of them `void`) has no type in C. GCC before 14 (or with
   `-fpermissive`) and clang accept it with a warning and give it the type
