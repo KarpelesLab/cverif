@@ -551,9 +551,7 @@ types, calling conventions, overflow assumptions and source constructs.
   of its operands, is a `MISMATCH` on the inputs where they share bytes (C
   allows it; GCC and clang have not been seen to). Of several such assignments
   on one path, the store is made first in all of them or in the first ones
-  only, not in the last ones only. Two scalar lvalues of one size at one
-  address are taken for the same object whatever their types (`*p = (*q)++`
-  with an `int *p` and a `float *q` is read with `p != q`).
+  only, not in the last ones only.
 - A local object used in its own initializer other than by its address or by
   assignments of each element's own value to that element (`int t[2] = { t[0] =
   f(), t[1] = g() };`) is `UNSUPPORTED`: the items are evaluated in an

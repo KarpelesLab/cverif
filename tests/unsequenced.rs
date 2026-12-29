@@ -657,10 +657,13 @@ fn a_difference_is_shown_where_the_two_stores_are_apart() {
 /// Two side effects on the same scalar object that are not sequenced are undefined (C11
 /// 6.5p2): `*p = (*q)++` with `p == q`.  That is what is assumed, and no more: the code that
 /// stores 0x55 there is the source, and code that stores it where `q` is the next `int`
-/// (two objects) is not.
+/// (two objects) is not.  (`same` of `types.c`, which is `f5`, with the compiler named:
+/// where nothing names it `long` is read as `int`, and two lvalues that read `int` are not
+/// known to be of one type, see `where_long_is_not_told_from_int_nothing_is_assumed`.)
 #[test]
 fn one_scalar_object_stored_twice_is_undefined() {
-    let (name, _, _, neither) = TWO_STORES[4];
+    let (name, neither) = ("same", TWO_STORES[4].3);
+    let check_stores = |name: &str, code: &[u16], aliasing| check_in(name, code, aliasing, GCC_16);
     for aliasing in [Aliasing::Off, Aliasing::Compiler] {
         assert_eq!(check_stores(name, neither, aliasing), Status::Proved, "{aliasing:?}");
         // ldr r3, [r1]; add.w ip, r3, #1; adds r2, r0, #4; cmp r1, r2; it eq; moveq r3, #0x55;
@@ -785,6 +788,146 @@ fn two_statements_whose_counts_are_stored_once() {
         assert_eq!(moved[7], 0x8451);
         moved[7] = 0x8491;
         let status = check_stores("twice", &moved, aliasing);
+        assert!(matches!(status, Status::Mismatch(_)), "{aliasing:?}: {status:?}");
+    }
+}
+
+// ----- which two lvalues are one scalar object ----------------------------------------------
+//
+// C11 6.5p2 is about "the same scalar object".  6.5p7 names the lvalue types through which
+// the stored value of one object may be accessed: its own type, a qualified version of it,
+// the signed or unsigned type that corresponds to it, a character type.  Two lvalues of one
+// size at one address whose types are the same but for qualifiers, or the signed and
+// unsigned versions of one integer type, are therefore lvalues for one object, and two
+// stores to it that are not sequenced are undefined whatever the unit was built with.
+//
+// Of two other scalar types of one size (an `int` and a `long`, an integer and a pointer)
+// the standard has no defined execution in which an lvalue of one accesses an object of the
+// other, and a unit built with `-fno-strict-aliasing` defines one: as an access to the same
+// bytes, with nothing that says the two lvalues are then one scalar object (GCC's manual
+// speaks of "an object of one type" at "the same address as an object of a different type").
+// They were taken to be one object, and code that stored something else where the two
+// pointers are equal was proved.  Nothing is assumed of them now: the two stores are made
+// in either order.
+
+/// The compiler a raw image is said to be built by, which has `long` a type of its own.
+const GCC_16: Option<&str> = Some("gcc-16.2.1");
+
+/// The function `name` of the corpus file `types.c` against `code`, held to the aliasing
+/// rules `aliasing`, the image built by `compiler` (`--compiler`) or by none that is known.
+/// (A file, not a text: `long` is a type of its own only in a program read from its units,
+/// each with its compiler.)
+fn check_in(name: &str, code: &[u16], aliasing: Aliasing, compiler: Option<&str>) -> Status {
+    let image = raw_fn(name, code);
+    let mut opts = Options::default();
+    opts.only = vec![name.into()];
+    opts.jobs = 2;
+    opts.aliasing = aliasing;
+    let mut copts = cverif::c::Options::for_image(&image);
+    if let Some(c) = compiler {
+        copts.compiler = Some(cverif::c::target::Compiler::parse(c).expect("the compiler's name"));
+    }
+    let prog = cverif::c::parse_files(&[corpus("types.c")], &copts).expect("parse C");
+    let r = verify(&prog, &image, &opts);
+    assert_eq!(r.funcs.len(), 1, "{name}\n{}", describe(&r));
+    r.funcs.into_iter().next().unwrap().status
+}
+
+/// `*p = (*q)++` for two objects of four bytes, and of one: (the side effect first, the
+/// assignment's store first, neither: 0x55 stored where the pointers are equal).  The
+/// first six are `f5` of `TWO_STORES` and the same with `ldrb` and `strb`.
+const WORDS: [&[u16]; 3] = [
+    &[0x680b, 0x1c5a, 0x600a, 0x6003, 0x4770],
+    &[0x680b, 0x6003, 0x3301, 0x600b, 0x4770],
+    &[0x680b, 0x1c5a, 0x4281, 0xbf08, 0x2355, 0x600a, 0x6003, 0x4770],
+];
+const BYTES: [&[u16]; 3] = [
+    &[0x780b, 0x1c5a, 0x700a, 0x7003, 0x4770],
+    &[0x780b, 0x7003, 0x3301, 0x700b, 0x4770],
+    &[0x780b, 0x1c5a, 0x4281, 0xbf08, 0x2355, 0x700a, 0x7003, 0x4770],
+];
+
+/// An `unsigned` lvalue and an `int` one, a `signed char` and an `unsigned char`, an `int`
+/// and a `may_alias` version of it: one object where the pointers are equal, under every
+/// rule, so the code that stores 0x55 there is the source (as for two lvalues of one type).
+#[test]
+fn the_signed_and_unsigned_types_are_one_object() {
+    for aliasing in [Aliasing::Off, Aliasing::Standard, Aliasing::Compiler] {
+        for (name, codes) in [("sign", WORDS), ("chars", BYTES), ("alias", WORDS)] {
+            for (code, what) in codes
+                .iter()
+                .zip(["the side effect first", "the store first", "neither"])
+            {
+                assert_eq!(
+                    check_in(name, code, aliasing, GCC_16),
+                    Status::Proved,
+                    "{name}, {what}, {aliasing:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Where nothing names the compiler, `long` is read as `int` (which asks less of the
+/// aliasing rules), and two lvalues that read `int` may be an `int` and a `long`: nothing is
+/// assumed of them, and the code that stores 0x55 where the pointers are equal differs.
+/// The character types are told from every other type, and stay one object.
+#[test]
+fn where_long_is_not_told_from_int_nothing_is_assumed() {
+    for name in ["sign", "wide"] {
+        for (code, what) in WORDS[..2].iter().zip(["the side effect first", "the store first"]) {
+            assert_eq!(
+                check_in(name, code, Aliasing::Off, None),
+                Status::Proved,
+                "{name}, {what}"
+            );
+        }
+        let status = check_in(name, WORDS[2], Aliasing::Off, None);
+        assert!(matches!(status, Status::Mismatch(_)), "{name}: {status:?}");
+    }
+    assert_eq!(check_in("chars", BYTES[2], Aliasing::Off, None), Status::Proved);
+}
+
+/// An `int` and a `long`, an `int` and a pointer: in a unit built with
+/// `-fno-strict-aliasing` the two may be the same bytes, and the code that stores 0x55
+/// there is neither order of the source's.  It was proved.  Either order still is, and
+/// under the compilers' rule the two never meet, which the result then rests on.
+#[test]
+fn two_scalar_types_of_one_size_are_not_taken_for_one_object() {
+    for name in ["wide", "ptr"] {
+        for aliasing in [Aliasing::Off, Aliasing::Standard, Aliasing::Compiler] {
+            for (code, what) in WORDS[..2].iter().zip(["the side effect first", "the store first"]) {
+                assert_eq!(
+                    check_in(name, code, aliasing, GCC_16),
+                    Status::Proved,
+                    "{name}, {what}, {aliasing:?}"
+                );
+            }
+        }
+        let status = check_in(name, WORDS[2], Aliasing::Off, GCC_16);
+        assert!(matches!(status, Status::Mismatch(_)), "{name}: {status:?}");
+        let typed = check_in(name, WORDS[2], Aliasing::Compiler, GCC_16);
+        assert!(
+            matches!(&typed, Status::Inconclusive(why) if why.starts_with("not_sure: ") && why.contains("MISMATCH")),
+            "{name}: {typed:?}"
+        );
+    }
+}
+
+/// A `long` that may alias any type (`may_alias`) and an `int`: the two may be the same
+/// bytes under every rule, the compilers' too, and are two types.  The code that stores
+/// 0x55 there differs whatever the unit was built with.
+#[test]
+fn a_type_that_may_alias_another_is_not_one_object_with_it() {
+    for aliasing in [Aliasing::Off, Aliasing::Standard, Aliasing::Compiler] {
+        for (code, what) in WORDS[..2].iter().zip(["the side effect first", "the store first"]) {
+            assert_eq!(
+                check_in("lalias", code, aliasing, GCC_16),
+                Status::Proved,
+                "{what}, {aliasing:?}"
+            );
+        }
+        let status = check_in("lalias", WORDS[2], aliasing, GCC_16);
         assert!(matches!(status, Status::Mismatch(_)), "{aliasing:?}: {status:?}");
     }
 }

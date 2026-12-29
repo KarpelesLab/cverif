@@ -4910,6 +4910,74 @@ fn through_may_alias(p: &Program, x: &Access, gcc: bool) -> bool {
 /// type declared `may_alias` is a character type there (what the attribute means).  As a
 /// member's type in the walks below it keeps the class of the type it is a variant of,
 /// which is what a pointer to that plain type may point to.
+/// Are two lvalues of the scalar types `a` and `b` at one address lvalues for one scalar
+/// object, whatever the unit was built with?  That is what C11 6.5p2 makes two unsequenced
+/// side effects undefined for ("the same scalar object"), and what is assumed not to
+/// happen (`CExec::unsequenced`).
+///
+/// An object is a region of storage with an effective type (6.5p6), and 6.5p7 names the
+/// lvalue types through which the stored value of that one object may be accessed: a type
+/// compatible with it, a qualified version, the signed or unsigned type that corresponds
+/// to it, a character type.  So two lvalues whose types are the same but for qualifiers,
+/// or the signed and the unsigned version of one integer type (the character types among
+/// them: all of one byte), designate one object where they are at one address, and a store
+/// through each is a side effect on it: in a unit built with the type-based rule and in
+/// one built without, the rule being about other types.
+///
+/// Two scalar types of one size that are neither (an `int` and a `long`, an integer and a
+/// pointer, two pointer types, a `_Bool` and a `char`) are not taken so.  ISO C has no
+/// defined execution in which an lvalue of one accesses an object declared with the
+/// other, which is what a unit built with the rule is held to where the accesses are made
+/// (`note_via`); storage with no declared type is given a new effective type by each such
+/// store (6.5p6), and a unit built with `-fno-strict-aliasing` defines every such access,
+/// as one to the same bytes.  Whether the two lvalues are then one scalar object, or two
+/// objects that share their storage as a `char` and the `int` it is a byte of do (GCC's
+/// manual has "an object of one type" residing "at the same address as an object of a
+/// different type"), can be argued both ways, and what holds in both readings is that the
+/// two stores are made in one order or in the other: nothing is assumed.
+///
+/// Nor of two lvalues whose types read alike here though they may be two types of C
+/// (`reads_as_two_types`).  (An enumerated type is read as the integer type it is
+/// compatible with, C11 6.7.2.2p4: an object of that type is one that lvalues of both
+/// access.)
+fn one_scalar_object(p: &Program, a: TypeId, b: TypeId) -> bool {
+    let (a, b) = (p.unqual(a), p.unqual(b));
+    if reads_as_two_types(p, a) || reads_as_two_types(p, b) {
+        return false;
+    }
+    a == b
+        || matches!(
+            (p.ty(a), p.ty(b)),
+            (Type::Int { size: x, long: l, .. }, Type::Int { size: y, long: m, .. }) if x == y && l == m
+        )
+}
+
+/// Whether the type `t` is, or is made of (through pointers, arrays and function types), a
+/// type that two types of C are read as: `double` and `long double`, of one representation
+/// here, and `int` and `long` where the program does not tell them apart
+/// (`Program::long_not_told`: the compiler of some unit is not known).  Two lvalues of such
+/// a type are not known to be of one type.
+fn reads_as_two_types(p: &Program, t: TypeId) -> bool {
+    if p.long_not_told(t) {
+        return true;
+    }
+    let (mut todo, mut seen) = (vec![t], 0);
+    while let Some(t) = todo.pop() {
+        seen += 1;
+        match p.ty(p.unqual(t)) {
+            _ if seen > 64 => return true,
+            Type::Float { size: 8 } => return true,
+            Type::Ptr(to) | Type::Array(to, _) => todo.push(*to),
+            Type::Func(f) => {
+                todo.push(f.ret);
+                todo.extend(f.params.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn access_class(p: &Program, t: TypeId) -> Class {
     if p.may_alias && p.char_like(t) {
         Class::Char
@@ -8264,8 +8332,10 @@ impl<'a> CExec<'a> {
     /// its store is sequenced after the values of its operands only (C11 6.5.16p3).
     ///
     /// Two unsequenced side effects on one scalar object are undefined (C11 6.5p2), and that
-    /// is all that is assumed: of a side effect of the size of this store, at a place not
-    /// known relative to it, that it is not at the same address.  Two stores that only
+    /// is all that is assumed: of a side effect made through an lvalue of the scalar type of
+    /// this store's (`one_scalar_object`: the same but for qualifiers, or the other of the
+    /// signed and unsigned versions of it), at a place not known relative to it, that it is
+    /// not at the same address.  Two stores that only
     /// share bytes (a `char` stored in a byte of the `int` the expression increments, an
     /// `int` in half of a `long long`, two members of a union) are not one scalar object:
     /// whether that is undefined can be argued both ways, as for a read (`parts_meet`), and
@@ -8336,12 +8406,21 @@ impl<'a> CExec<'a> {
                 self.assume_disjoint(ctx, addr, size, y.addr, y.size)?;
                 continue;
             }
-            // The same scalar object: two lvalues of scalar types of one size at one address.
-            // (A bit-field is some bits of the bytes its access covers, and a structure is
-            // not a scalar object though its members are: nothing is assumed of those.)
+            // The same scalar object: two lvalues of one scalar type at one address (see
+            // `one_scalar_object`).  (A bit-field is some bits of the bytes its access
+            // covers, and a structure is not a scalar object though its members are:
+            // nothing is assumed of those.  Nor of two scalar types of one size that are
+            // not one type, an `int` and a pointer: where the unit's rules let accesses
+            // through the two meet, they are two stores that share their bytes, made in
+            // either order like those of two sizes.)
             let p = self.prog();
             let whole = |t: TypeId, n: u32| p.is_scalar(t) && p.size_of(t) == Some(n);
-            if y.size == size && whole(ty, size) && whole(y.refty, y.size) && !y.via.bits {
+            if y.size == size
+                && whole(ty, size)
+                && whole(y.refty, y.size)
+                && !y.via.bits
+                && one_scalar_object(p, ty, y.refty)
+            {
                 let ne = ctx.tm.ne(addr, y.addr);
                 ctx.assume(ne)?;
             }

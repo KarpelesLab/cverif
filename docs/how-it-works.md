@@ -1752,7 +1752,7 @@ assignment is sequenced after the values of its operands, not after the stores
 they make as side effects (C11 6.5.16p3, 6.5.2.4p2): in `code[n++] = v` the
 store to `n` and the store to `code[n]` are unsequenced. Two side effects on the
 same scalar object are undefined (6.5p2), and that much is assumed: of two
-lvalues of scalar types of one size, both through pointers, that they are not at
+lvalues of one scalar type, both through pointers, that they are not at
 the same address (`*p = (*q)++` is read with `p != q`, a condition for defined
 behaviour that `--explain` lists with the others, as that inequality). Where the
 two stores only share bytes (`code[n]` a byte of `n`, an `int` that is half of
@@ -1762,6 +1762,25 @@ is what GCC and clang emit, or the assignment's store first. Code that stores
 anything else there is a `MISMATCH`. (Under the compilers' aliasing rule an `int`
 and a `short` or a `long long` never meet, which is then the assumption the
 result names, as for any two accesses.)
+
+One scalar type is the same type but for qualifiers, or the signed and the
+unsigned version of one integer type (two character types among them). Those
+are lvalue types through which C11 6.5p7 has the stored value of *one* object
+accessed, so two such lvalues at one address designate one object whatever the
+unit was built with, `-fno-strict-aliasing` included. Two other scalar types of
+one size (an `int` and a `long`, an integer and a pointer, two different
+pointer types) are not taken so. ISO C has no defined access of an object of one through an
+lvalue of the other; a unit built with `-fno-strict-aliasing` defines one, as an
+access to the same bytes, and whether the two lvalues are then one scalar object
+or two objects that share their storage can be argued both ways. Nothing is
+assumed of them: the two stores are made in one order or in the other, as for
+two that only share bytes, and code that stores something else where the two
+pointers are equal is a `MISMATCH` (under the compilers' rule the two never
+meet, the assumption the result then names). Nor is anything assumed of two
+lvalues that only read as one type: `long double` is read as `double`, and where
+the compiler of a unit is not known `long` is read as `int`, so two lvalues of a
+4-byte integer type may be an `int` and a `long` (name the compiler with
+`--compiler` for a raw image).
 
 The assignment's store is made first only where that is an order of the
 source's. A side effect that a comma operator, `&&`, `||`, `?:` or a call ends
