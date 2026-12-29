@@ -9585,6 +9585,23 @@ impl<'a> CExec<'a> {
         Ok(())
     }
 
+    /// How many bytes the global `g` holds, where the source says: the size of its type,
+    /// but for a type that ends in an array of no stated length (`open_ended`).  An object
+    /// of such a type is as long as the initializer of its definition makes it (GCC lets
+    /// the initializer of a static object give a flexible array member its elements; the
+    /// object is then longer than its type, and those elements are inside it), and nothing
+    /// is known of one the source only declares, or defines without an initializer.
+    fn global_extent(&self, g: u32) -> Option<u32> {
+        let p = self.prog();
+        let gl = &p.globals[g as usize];
+        let size = p.size_of(gl.ty)?;
+        if !open_ended(p, gl.ty, 0) {
+            return Some(size);
+        }
+        let init = gl.init.as_ref().filter(|_| gl.defined)?;
+        Some(size.max(u32::try_from(init.bytes.len()).ok()?))
+    }
+
     /// Is the global `g` an object all of whose bytes the source says, and that is part of
     /// no other object?  One the program defines (a declaration alone may be of a symbol of
     /// the linker script, which marks a place and is no object of that size, or of an object
@@ -10850,7 +10867,7 @@ impl<'a> CExec<'a> {
                         self.not_inside_global(ctx, a, ty, *g, base);
                     }
                 }
-                if let Some(size) = p.size_of(gty).filter(|&s| s > 0)
+                if let Some(size) = self.global_extent(*g).filter(|&s| s > 0)
                     && ctx.region(base).is_none()
                     && !self.named.iter().any(|x| x.0 == base)
                     && self.named.len() < 64
@@ -10877,7 +10894,7 @@ impl<'a> CExec<'a> {
                         self.store_apart_from_object(ctx, y, (base, size, gty))?;
                     }
                 }
-                Ok((base, p.size_of(p.globals[*g as usize].ty).map(|s| (base, s))))
+                Ok((base, self.global_extent(*g).map(|s| (base, s))))
             }
             EK::Str(s) => {
                 let base = self.str_addr(ctx, *s);
