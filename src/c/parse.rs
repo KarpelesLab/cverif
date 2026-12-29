@@ -1143,6 +1143,12 @@ pub(crate) struct UnitDecls {
     pub toks: Vec<Token>,
 }
 
+/// What is said where the source nests deeper than the stack of the thread that reads it
+/// holds (see `Parser::nested`).
+pub(crate) const NESTED_TOO_DEEP: &str = "nested too deeply here for the stack of the thread that reads the source \
+     (expressions, statements, declarators, initializers or types, one inside the other); a larger stack may do, \
+     which RUST_MIN_STACK sets in bytes";
+
 impl<'a> Parser<'a> {
     // ----- token helpers ------------------------------------------------
 
@@ -1156,6 +1162,19 @@ impl<'a> Parser<'a> {
 
     fn loc(&self) -> Loc {
         self.tok().loc
+    }
+
+    /// What the source nests (an operand in an expression, a statement in a statement, a
+    /// declarator, an initializer or a type in another) is read by a call made from inside
+    /// the call that reads what it is nested in: as deep as the source nests them, and the
+    /// stack of the thread has to hold all of them.  An error here where it is nearly used
+    /// up (see `stack::low`: on a thread that said what stack it has), instead of the
+    /// process ending a little further down with no report.
+    fn nested(&self) -> Res<()> {
+        if crate::stack::low() {
+            return err(self.loc(), NESTED_TOO_DEEP);
+        }
+        Ok(())
     }
 
     /// The limit `#pragma pack` puts on the alignment of the members of a structure at
@@ -1834,6 +1853,7 @@ impl<'a> Parser<'a> {
     // ----- types ----------------------------------------------------------
 
     fn declspec(&mut self) -> Res<(TypeId, Spec)> {
+        self.nested()?;
         self.nonsecure_seen = false;
         let mut spec = Spec::default();
         let mut base: Option<TypeId> = None;
@@ -2736,6 +2756,7 @@ impl<'a> Parser<'a> {
     }
 
     fn declarator(&mut self, base: TypeId) -> Res<Declarator> {
+        self.nested()?;
         let ty = self.pointers(base)?;
         let loc = self.loc();
         // (Attributes may open a nested declarator: `void (__attribute__((x)) *f)(void)`.)
@@ -3812,6 +3833,7 @@ impl<'a> Parser<'a> {
     /// Parse an initializer for an object of type `ty` at `off`, appending scalar stores.
     /// Returns the type, completed if it was an array of unknown size.
     fn initializer(&mut self, ty: TypeId, off: u32, items: &mut Vec<(u32, Expr)>, top: bool) -> Res<TypeId> {
+        self.nested()?;
         let loc = self.loc();
         match self.prog.ty(ty).clone() {
             Type::Array(elem, len) => {
@@ -5248,6 +5270,7 @@ impl<'a> Parser<'a> {
     /// however control leaves it (falling out, `break`, `goto`); a labelled statement can be
     /// reached from anywhere, so the same is said there.
     fn stmt(&mut self) -> Res<Stmt> {
+        self.nested()?;
         let loc = self.loc();
         let is_label = self
             .tok()
@@ -6130,6 +6153,7 @@ impl<'a> Parser<'a> {
     }
 
     fn cond(&mut self) -> Res<Expr> {
+        self.nested()?;
         let c = self.binary(0)?;
         if !self.is("?") {
             return Ok(c);
@@ -6561,6 +6585,7 @@ impl<'a> Parser<'a> {
     }
 
     fn unary(&mut self) -> Res<Expr> {
+        self.nested()?;
         let loc = self.loc();
         let bx = Box::new;
         if let Tok::Punct(p) = self.tok().tok {

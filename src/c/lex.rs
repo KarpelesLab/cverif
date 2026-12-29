@@ -3441,7 +3441,18 @@ impl IfEval<'_> {
         }
     }
 
+    /// The operands of a condition nest as deep as the source writes them, one call inside
+    /// the other: an error where the stack of the thread is nearly used up (as in the
+    /// parser, see `parse::Parser::nested`).
+    fn nested(&self) -> Res<()> {
+        if crate::stack::low() {
+            return err(self.loc, super::parse::NESTED_TOO_DEEP);
+        }
+        Ok(())
+    }
+
     fn ternary(&mut self) -> Res<i64> {
+        self.nested()?;
         let c = self.binary(0)?;
         if self.eat("?") {
             let ct = self.truth(c);
@@ -3566,6 +3577,7 @@ impl IfEval<'_> {
     }
 
     fn unary(&mut self) -> Res<i64> {
+        self.nested()?;
         if self.eat("!") {
             let v = self.unary()?;
             self.uns = false;

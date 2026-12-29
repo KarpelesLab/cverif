@@ -13447,6 +13447,9 @@ const THREAD_LOCALS: &[(&str, &str, &str)] = &[
     // (Which of the heap's locks the thread's blocks are under: given at its first
     // allocation and kept, whatever the thread verifies.)
     ("mem/heap.rs", "SHARD", "fixed"),
+    // (What stack the thread has: said for as long as the value of `stack::known` lives,
+    // which is as long as a thread started to verify runs.)
+    ("stack.rs", "STACK", "scope"),
     ("sym.rs", "ON", "fixed"),
     // (A function's clock: started and ended by `timing::function_clock`.)
     ("timing.rs", "CLOCK", "scope"),
@@ -20787,6 +20790,8 @@ fn several_addresses(prog: &Program, image: &Image, env: &mut CEnv, uncertain: &
 /// driver, which also parses the input, than for each worker in a full pool.
 const MAIN_STACK: usize = 64 << 20;
 const WORKER_STACK: usize = 32 << 20;
+/// The name of the thread of the run (see `main_thread`).
+const MAIN: &str = "cverif-main";
 
 /// The names of the threads that verify the functions, before the number each has in its
 /// pool (from 1): what a panic or a stack overflow on one is reported under, and what the
@@ -20802,17 +20807,38 @@ fn verification_stack(minimum: usize, configured: Option<&str>) -> usize {
     configured.and_then(|s| s.parse().ok()).unwrap_or(0).max(minimum)
 }
 
-fn verification_thread(name: String, minimum: usize) -> std::thread::Builder {
+/// A thread that verifies, which says as it starts what stack it has, for what recurses on
+/// it and asks how much of it is left (see `stack`).
+fn verification_thread(name: String, minimum: usize) -> crate::stack::Thread {
     // An explicit stack size overrides the standard library's RUST_MIN_STACK.
     let configured = std::env::var("RUST_MIN_STACK").ok();
-    std::thread::Builder::new()
-        .name(name)
-        .stack_size(verification_stack(minimum, configured.as_deref()))
+    crate::stack::Thread::new(name, verification_stack(minimum, configured.as_deref()))
 }
 
 /// Create the main verification thread builder used by the CLI.
 pub fn main_thread() -> std::thread::Builder {
-    verification_thread("cverif-main".into(), MAIN_STACK)
+    verification_thread(MAIN.into(), MAIN_STACK).builder()
+}
+
+/// A thread that reads the source beside others (`c::on_readers`), the `i`-th from 0, which
+/// says as it starts what stack it has: the one a thread has when none is asked for (2 MiB,
+/// or `RUST_MIN_STACK` if that is more).
+pub(crate) fn reader_thread(i: usize) -> crate::stack::Thread {
+    verification_thread(format!("cverif-reader-{}", i + 1), 2 << 20)
+}
+
+/// What stack the calling thread has, said for as long as the value lives, if it is the
+/// thread of the run and has not said it: its caller starts that thread from the builder of
+/// `main_thread`, so it cannot say its stack as it starts, as a worker does, and it is
+/// known here by the name that builder gives it (a thread of that name which another
+/// caller made with less stack is told it has more than it has, and goes on as a thread
+/// that says nothing does).  None on any other thread.
+pub(crate) fn main_stack() -> Option<crate::stack::Known> {
+    if std::thread::current().name() != Some(MAIN) {
+        return None;
+    }
+    let configured = std::env::var("RUST_MIN_STACK").ok();
+    crate::stack::known_late(verification_stack(MAIN_STACK, configured.as_deref()))
 }
 
 /// What a run that could start no thread to verify with unwinds with, having said so on

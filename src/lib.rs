@@ -22,6 +22,7 @@ pub(crate) mod ranges;
 pub mod report;
 pub mod rust;
 pub mod sat;
+pub(crate) mod stack;
 pub mod sym;
 pub mod term;
 pub mod thumb;

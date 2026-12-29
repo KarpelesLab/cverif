@@ -1256,6 +1256,8 @@ fn parse_units_collect(
     all: bool,
     rust: &crate::rust::files::Inputs,
 ) -> Result<ast::Program, Vec<(Option<usize>, String)>> {
+    // (The parser asks how much of the stack is left: see `parse::Parser::nested`.)
+    let _stack = crate::verify::main_stack();
     let global_defs: Vec<(String, Option<String>)> = opts
         .defines
         .iter()
@@ -1493,8 +1495,10 @@ fn parse_units_collect(
 fn on_readers(workers: usize, read: impl Fn() + Sync) {
     let refused = std::env::var_os("CVERIF_TEST_NO_READER_THREAD").is_some();
     std::thread::scope(|scope| {
+        // (Each says what stack it has, for what asks how much of it is left: the conditions
+        // of `#if`, see `lex`.  It has the stack a thread has when none is asked for.)
         let started = (0..workers)
-            .take_while(|_| !refused && std::thread::Builder::new().spawn_scoped(scope, &read).is_ok())
+            .take_while(|&i| !refused && crate::verify::reader_thread(i).spawn_scoped(scope, &read).is_ok())
             .count();
         if started == 0 {
             read();
