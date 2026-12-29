@@ -30,7 +30,12 @@ pub(super) fn is_standard(path: &str) -> bool {
     builtin::standard(path.rsplit("::").next().unwrap())
 }
 
-use super::{Options, Result, Token, Tokens, cfg, cfg::cursor, lex::EMPTY_VIS, modules};
+use super::{
+    Options, Result, Token, Tokens, cfg,
+    cfg::cursor,
+    lex::{EMPTY_VIS, split_before_2021},
+    modules,
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -52,6 +57,10 @@ pub(super) struct Definition<'s> {
     // A definition inside a block. Its uses are not expanded: within its
     // scope the name is this macro and no other of that name.
     block: bool,
+    // A macro of another crate: the one edition of the tokens of that
+    // crate, where they have one (see `cfg::Edition`). What the macro
+    // writes keeps it, whatever the edition of the crate that invokes it.
+    foreign: Option<Option<u16>>,
 }
 
 pub(super) type Scope<'s> = Vec<Definition<'s>>;
@@ -221,8 +230,16 @@ fn block_definition<'s>(src: &mut Tokens<'_, 's>) -> Option<Definition<'s>> {
         opaque: false,
         home: None,
         block: true,
+        foreign: None,
     })
 }
+
+/// Why an invocation is not expanded where the edition decides how its
+/// tokens split. In an expression it also stands for the invocation, so
+/// that the function it leaves unread says why.
+const UNTOLD_TOKENS: &str = "a C string literal or a raw lifetime in a macro is one token from Rust 2021 on and \
+                             several before, and the edition is not known: give --edition, or the messages of the \
+                             Cargo build";
 
 pub(super) fn expand<'s>(
     tokens: Vec<Token<'s>>,
@@ -442,6 +459,7 @@ impl<'s> Expander<'_, 's> {
                     opaque: false,
                     home: local_inner.then_some("crate"),
                     block: false,
+                    foreign: None,
                     body: group.t.into(),
                 });
                 continue;
@@ -597,7 +615,7 @@ impl<'s> Expander<'_, 's> {
                         };
                         // Only the definitions escape. The loader keeps the
                         // child's own items and descendants in its source file.
-                        let tokens = cfg::select(super::lex::lex(text)?, self.opts)?;
+                        let tokens = cfg::select(super::lex::lex_as(text, self.opts.edition)?, self.opts)?;
                         let children = std::mem::take(&mut self.children);
                         let exports = std::mem::take(&mut self.exports);
                         let dir = self
@@ -759,6 +777,20 @@ impl<'s> Expander<'_, 's> {
         if let Some(home) = def.home {
             self.homes.insert(self.context, home);
         }
+        // What a macro of a crate of another edition writes keeps that
+        // edition. From here on the crate has tokens of more than one.
+        let ours = self.opts.edition;
+        if def.foreign.is_some_and(|theirs| theirs.is_none() || theirs != ours) {
+            self.calls.mixed = true;
+        }
+        // How a C string literal and a raw lifetime split into tokens goes
+        // by the edition of the crate that wrote them. Where that is not
+        // known they were lexed as one token, which is not what an arm
+        // counts or compares before Rust 2021.
+        let untold = |known: bool, tokens: &[Token<'s>]| !known && tokens.iter().any(|t| split_before_2021(t.text));
+        if untold(def.foreign.unwrap_or(ours).is_some(), &def.body) || untold(ours.is_some(), args.t) {
+            return Err(UNTOLD_TOKENS.into());
+        }
         rules::expand(cursor(&def.body), args, line, self.context, &mut self.remaining)
     }
 
@@ -812,9 +844,12 @@ impl<'s> Expander<'_, 's> {
                     // A textual definition has precedence over every
                     // imported and prelude macro. Never let a failed
                     // expansion be recognized later as a builtin.
-                    self.unread(home, &name, args, line)?;
+                    let untold = matches!(&expansion, Err(why) if why == UNTOLD_TOKENS);
+                    self.unread(home, &name, args, line)
+                        .map_err(|why| if untold { format!("{why}: {UNTOLD_TOKENS}") } else { why })?;
+                    let text = if untold { UNTOLD_TOKENS } else { "<unexpanded>" };
                     out.push(Token {
-                        text: "<unexpanded>",
+                        text,
                         ..start[0].clone()
                     });
                 } else if builtin::standard(leaf) {

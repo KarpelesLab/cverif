@@ -1913,7 +1913,8 @@ pub(crate) fn parse_unit(
             .map(String::as_str)
             .collect(),
     };
-    krate.names.attach(opts, libraries, &tokens)?;
+    let edition = cfg::Edition::new(opts.edition, macro_calls.mixed);
+    krate.names.attach(opts, edition, libraries, &tokens)?;
     for ((source, tokens), &id) in sources.iter().zip(&tokens).zip(ids).skip(1) {
         if krate.external.insert(&source.module, Cursor::new(tokens, id)).is_some() {
             return Err(format!("ambiguous Rust module '{}'", source.module));

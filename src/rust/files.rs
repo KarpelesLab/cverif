@@ -92,7 +92,7 @@ impl Source {
         scope: macros::Scope<'s>,
         files: &macros::Sources<'s>,
     ) -> Result<macros::Expansion<'s>> {
-        let tokens = cfg::select(lex::lex(&self.text)?, options)?;
+        let tokens = cfg::select(lex::lex_as(&self.text, options.edition)?, options)?;
         macros::expand(tokens, options, &self.module, scope, files)
     }
 }
@@ -124,7 +124,7 @@ fn expand<'s>(
     files.discovering = discovering;
     let raw = sources
         .iter()
-        .map(|source| cfg::select(lex::lex(&source.text)?, opts))
+        .map(|source| cfg::select(lex::lex_as(&source.text, opts.edition)?, opts))
         .collect::<Result<Vec<_>>>()?;
     files.index(sources, &raw, opts)?;
     let mut calls = macros::Calls::default();

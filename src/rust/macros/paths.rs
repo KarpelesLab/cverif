@@ -27,6 +27,9 @@ pub(in crate::rust) struct Calls {
     pub(super) included: bool,
     /// The crate exports a macro under a name `include!` is written with.
     pub(super) include_shadow: bool,
+    /// A macro of a crate of another edition was expanded in the crate,
+    /// or one of a crate whose edition is not known.
+    pub(in crate::rust) mixed: bool,
 }
 
 impl Calls {
@@ -39,6 +42,7 @@ impl Calls {
         self.formatting |= calls.formatting;
         self.included |= calls.included;
         self.include_shadow |= calls.include_shadow;
+        self.mixed |= calls.mixed;
     }
 
     pub(in crate::rust) fn validate(&self, names: &Names) -> Result<()> {
@@ -106,7 +110,10 @@ impl<'s> Paths<'s> {
         if paths.deps.is_empty() && !tokens.iter().flatten().any(|t| t.text == "macro_rules") {
             return Ok(paths);
         }
-        paths.names.attach(opts, libraries, tokens)?;
+        // Nothing is expanded yet: every token is of the crate's own text.
+        paths
+            .names
+            .attach(opts, super::cfg::Edition::new(opts.edition, false), libraries, tokens)?;
         // A macro forwarded by a dependency can refer to a macro of
         // its own crate. Only the exporter can generate this prefix.
         for lib in libraries.values().filter(|lib| !lib.macros.is_empty()) {
@@ -176,6 +183,7 @@ impl<'s> Paths<'s> {
                     opaque: false,
                     home: local_inner.then_some("crate"),
                     block: false,
+                    foreign: None,
                     body: group.t.into(),
                 };
                 textual.insert(name, def.clone());
@@ -247,7 +255,10 @@ impl<'s> Paths<'s> {
         }
         let target = self.names.resolve_macro(module, path)?;
         let def = if let Some((dep, item)) = target.strip_prefix('@').and_then(|p| p.split_once("::")) {
-            let Some((name, body)) = self.deps.get(dep).and_then(|lib| lib.macros.get_key_value(item)) else {
+            let Some(lib) = self.deps.get(dep) else {
+                return Ok(None);
+            };
+            let Some((name, body)) = lib.macros.get_key_value(item) else {
                 return Ok(None);
             };
             *remaining = remaining.checked_sub(body.len()).ok_or("Rust macro import limit")?;
@@ -258,6 +269,7 @@ impl<'s> Paths<'s> {
                 opaque: false,
                 home,
                 block: false,
+                foreign: Some(lib.edition().tokens),
                 body,
             }
         } else if let Some((def, visible)) = self.private.get(&target) {

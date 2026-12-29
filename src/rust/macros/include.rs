@@ -75,7 +75,9 @@ pub(in crate::rust) fn target(mut args: Tokens<'_, '_>, dir: &Path, opts: &Optio
 /// only asks for a text that was kept here. A file that cannot be read is
 /// reported there, if it is needed.
 pub(in crate::rust) fn freeze(text: &str, dir: &Path, opts: &Options, out: &mut Included) {
-    let Ok(tokens) = lex::lex(text) else { return };
+    let Ok(tokens) = lex::lex_as(text, opts.edition) else {
+        return;
+    };
     for (i, token) in tokens.iter().enumerate() {
         if token.text != "include" || !tokens.get(i + 1).is_some_and(|t| t.text == "!") {
             continue;
@@ -125,7 +127,7 @@ impl<'s> Expander<'_, 's> {
             .remaining
             .checked_sub(8 + text.len() / 256)
             .ok_or("Rust macro expansion limit")?;
-        let mut tokens = lex::lex(text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut tokens = lex::lex_as(text, self.opts.edition).map_err(|e| format!("{}: {e}", path.display()))?;
         // rustc rejects an inner attribute at the head of an included file.
         if tokens.len() > 1 && tokens[0].text == "#" && tokens[1].text == "!" {
             return Err(format!("{}: inner attribute in an included file", path.display()));

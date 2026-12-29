@@ -2908,3 +2908,116 @@ fn a_glob_gives_what_a_dependency_declares_and_no_name_hides_another_kind() {
     assert!(why.contains(what), "{why}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The readings of one text: with no edition, and with each of the years.
+fn readings(path: &Path, years: &[&'static str]) -> Vec<(Option<&'static str>, cverif::c::ast::Program)> {
+    let read = |year: Option<&'static str>| {
+        let mut opts = cverif::c::Options::default();
+        if let Some(year) = year {
+            opts.rust.set_edition(year).unwrap();
+        }
+        (year, cverif::c::parse_files(&[path.to_owned()], &opts).unwrap())
+    };
+    std::iter::once(None)
+        .chain(years.iter().copied().map(Some))
+        .map(read)
+        .collect()
+}
+
+/// One rule that an edition changes, in a text that every edition
+/// compiles and that the editions before `since` and from it on compile
+/// to different code for each of `functions`. No reading is PROVED
+/// against the object of an edition of the other side, and none without
+/// the edition, whose refusal ends with `untold`. `own` lists the years
+/// whose reading is PROVED against the object of the same year: the
+/// others are refused there.
+fn edition_rule(file: &str, functions: &[&str], since: &str, own: &[&str], untold: &str) {
+    let years = ["2018", "2021", "2024"];
+    let path = corpus(file);
+    let programs = readings(&path, &years);
+    let unknown = "and the edition is not known: give --edition, or the messages of the Cargo build";
+    for function in functions {
+        let f = (programs[0].1.funcs.iter()).find(|f| &*f.name == *function).unwrap();
+        let why = f.unsupported.as_deref().unwrap_or_else(|| panic!("{function} is read"));
+        assert!(why.contains(untold) && why.contains(unknown), "{function}: {why}");
+    }
+    if !target_ready() {
+        return;
+    }
+    let dir = scratch(&file.replace(['/', '.'], "-"));
+    for compiled in years {
+        let image = compile_edition(&path, &dir.join(format!("{compiled}.o")), compiled, &[]);
+        for (year, program) in &programs {
+            let report = verify(program, &image, &Default::default());
+            for function in functions {
+                let found = status(&report, function);
+                let what = format!("{file}: {function} read as {year:?} against {compiled}: {found:?}");
+                match year {
+                    Some(year) if (*year >= since) != (compiled >= since) => {
+                        assert!(matches!(found, Status::Mismatch(_) | Status::Unsupported(_)), "{what}")
+                    }
+                    Some(year) if *year == compiled && own.contains(year) => {
+                        assert_eq!(found, &Status::Proved, "{what}")
+                    }
+                    Some(year) if own.contains(year) => {}
+                    _ => assert!(matches!(found, Status::Unsupported(_)), "{what}"),
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The same text saying something else is not the object of its edition.
+fn edition_change(file: &str, year: &str, function: &str, old: &str, new: &str) {
+    if !target_ready() {
+        return;
+    }
+    let dir = scratch(&format!("{}-{function}", file.replace(['/', '.'], "-")));
+    let image = compile_edition(&corpus(file), &dir.join("lib.o"), year, &[]);
+    let text = text_of(corpus(file));
+    assert!(text.contains(old), "{file}: {old}");
+    let mut opts = cverif::c::Options::default();
+    opts.rust.set_edition(year).unwrap();
+    let path = dir.join("lib.rs");
+    std::fs::write(&path, &text).unwrap();
+    let same = cverif::c::parse_files(std::slice::from_ref(&path), &opts).unwrap();
+    assert_eq!(
+        status(&verify(&same, &image, &Default::default()), function),
+        &Status::Proved
+    );
+    std::fs::write(&path, text.replace(old, new)).unwrap();
+    let other = cverif::c::parse_files(&[path], &opts).unwrap();
+    let found = status(&verify(&other, &image, &Default::default()), function).clone();
+    assert!(matches!(found, Status::Mismatch(_)), "{function}: {found:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_c_string_and_a_raw_lifetime_are_the_tokens_of_the_edition() {
+    let what = "a C string literal or a raw lifetime in a macro is one token from Rust 2021 on and several before";
+    edition_rule(
+        "edition/tokens.rs",
+        &["string", "lifetime"],
+        "2021",
+        &["2018", "2021", "2024"],
+        what,
+    );
+    edition_change(
+        "edition/tokens.rs",
+        "2018",
+        "string",
+        "wrapping_add(count!(c\"x\"))",
+        "wrapping_add(1)",
+    );
+    edition_change(
+        "edition/tokens.rs",
+        "2021",
+        "lifetime",
+        "wrapping_add(count!('r#x))",
+        "wrapping_add(3)",
+    );
+    // Outside a macro the pieces are never counted: every edition reads it.
+    let plain = "pub fn f(x: u32) -> u32 { x.rotate_left(3) } pub fn g<'r>(x: &'r u32) -> u32 { *x }";
+    assert!(cverif::rust::parse_text("lib.rs", plain).is_ok());
+}

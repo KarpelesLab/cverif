@@ -160,16 +160,32 @@ fn character(src: &str, quote: usize) -> Length {
     Ok(ident_end(s, start + len + 1))
 }
 
-fn token(src: &str) -> Length {
+/// Whether a token of this spelling is one token only from Rust 2021 on: a
+/// C string literal (`c"a"`, `cr"a"`, `cr#"a"#`) and a raw lifetime
+/// (`'r#name`). Before, `c` and `cr` are names followed by a string, and
+/// `'r` is a lifetime followed by `#` and a name (rustc 1.101 counts two
+/// and three token trees in a macro of Rust 2018, and one from Rust 2021
+/// on). The split shows only where tokens are counted or matched, which is
+/// in a macro: anywhere else Rust 2018 has no use for the pieces.
+pub(super) fn split_before_2021(text: &str) -> bool {
+    text.starts_with("c\"") || text.starts_with("cr\"") || text.starts_with("cr#") || text.starts_with("'r#")
+}
+
+/// `joined`: the text is of Rust 2021 or later, or of no known edition. A
+/// text of no known edition is lexed as Rust 2021 would, and the tokens
+/// above are refused where they are counted (see `split_before_2021`).
+fn token(src: &str, joined: bool) -> Length {
     let s = src.as_bytes();
     match s {
         [b'r', b'#', c, ..] if ident_start(*c) => Ok(ident_end(s, 2)),
         [b'r', b'#' | b'"', ..] => raw_string(s, 1),
-        [b'b' | b'c', b'r', b'#' | b'"', ..] => raw_string(s, 2),
+        [b'b', b'r', b'#' | b'"', ..] => raw_string(s, 2),
+        [b'c', b'r', b'#' | b'"', ..] if joined => raw_string(s, 2),
         [b'"', ..] => string(s, 0),
-        [b'b' | b'c', b'"', ..] => string(s, 1),
+        [b'b', b'"', ..] => string(s, 1),
+        [b'c', b'"', ..] if joined => string(s, 1),
         [b'b', b'\'', ..] => character(src, 1),
-        [b'\'', b'r', b'#', c, ..] if ident_start(*c) => Ok(ident_end(s, 3)),
+        [b'\'', b'r', b'#', c, ..] if joined && ident_start(*c) => Ok(ident_end(s, 3)),
         [b'\'', c, ..] if ident_start(*c) && s.get(2) != Some(&b'\'') => Ok(ident_end(s, 1)),
         [b'\'', ..] => character(src, 0),
         [b'0'..=b'9', ..] => number(s),
@@ -183,7 +199,15 @@ fn token(src: &str) -> Length {
     }
 }
 
+/// The tokens of a text that is no part of a crate with an edition of its
+/// own: an option, a text made here, the library's source.
 pub(super) fn lex(src: &str) -> Result<Vec<Token<'_>>, String> {
+    lex_as(src, None)
+}
+
+/// The tokens of a text of a crate of that edition.
+pub(super) fn lex_as(src: &str, edition: Option<u16>) -> Result<Vec<Token<'_>>, String> {
+    let joined = edition.is_none_or(|year| year >= 2021);
     let mut src = src.strip_prefix('\u{feff}').unwrap_or(src);
     // An interpreter directive can contain arbitrary text on its first line.
     if let Some(rest) = src.strip_prefix("#!")
@@ -198,7 +222,7 @@ pub(super) fn lex(src: &str) -> Result<Vec<Token<'_>>, String> {
             [b'/', b'/', ..] => (Ok(src.find('\n').unwrap_or(src.len())), false),
             [b'/', b'*', ..] => (block_comment(src.as_bytes()), false),
             [b' ' | b'\t'..=b'\r', ..] => (Ok(1), false),
-            _ => (token(src), true),
+            _ => (token(src, joined), true),
         };
         let (text, rest) = src.split_at(len.map_err(|why| format!("line {line}: {why}"))?);
         if keep {

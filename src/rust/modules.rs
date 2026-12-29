@@ -21,6 +21,13 @@ pub(crate) struct Library {
     pub(super) functions: HashMap<String, Function>,
 }
 
+impl Library {
+    /// What is known of the edition of the crate and of its tokens.
+    pub(super) fn edition(&self) -> super::cfg::Edition {
+        self.names.edition
+    }
+}
+
 #[derive(Clone)]
 struct Alias {
     glob: bool,
@@ -123,6 +130,8 @@ pub(super) struct Names {
     // The edition of the crate these are the names of, where the build
     // gave it, and the imports whose meaning depends on the edition.
     editions: Option<Editions>,
+    /// The same for every other rule that an edition changes.
+    pub edition: super::cfg::Edition,
 }
 
 /// In Rust 2015 the path of a `use` starts at the root of the crate. From
@@ -131,7 +140,10 @@ pub(super) struct Names {
 /// only if both say the same.
 #[derive(Clone, Default)]
 struct Editions {
+    // The one edition of the tokens of the crate, where they have one.
     known: Option<u16>,
+    // Why they have none, for a refusal.
+    untold: &'static str,
     // `::name` read as the crate `name`, with the edition not known.
     rooted: BTreeSet<String>,
     // `::core`, `::std` and `::alloc` read as the library, which a name
@@ -154,20 +166,18 @@ enum Start {
 }
 
 impl Editions {
-    const UNKNOWN: &str = "and the edition is not known: give --edition, or the messages of the Cargo build";
-
-    fn rooted(name: &str) -> String {
+    fn rooted(&self, name: &str) -> String {
         format!(
             "'::{name}' is the '{name}' of the crate root in Rust 2015 and the crate '{name}' from Rust 2018 on, {}",
-            Self::UNKNOWN
+            self.untold
         )
     }
 
-    fn bare(module: &str, name: &str) -> String {
+    fn bare(&self, module: &str, name: &str) -> String {
         format!(
             "the import '{name}' in the module '{module}' starts at the crate root in Rust 2015 and in the module \
              from Rust 2018 on, {}",
-            Self::UNKNOWN
+            self.untold
         )
     }
 }
@@ -331,6 +341,7 @@ impl Names {
     pub(super) fn attach(
         &mut self,
         opts: &super::Options,
+        edition: super::cfg::Edition,
         libraries: &Libraries,
         tokens: &[Vec<super::Token<'_>>],
     ) -> Result<()> {
@@ -358,8 +369,13 @@ impl Names {
             self.dependencies.insert(name.to_owned(), libraries.get(path).cloned());
         }
         self.alloc_shadowed |= opts.opaque_dependencies.contains("alloc");
+        // The path of an import goes by the edition of its tokens: a macro
+        // of a Rust 2015 crate writes an import that starts at the root of
+        // the crate it is expanded in, whatever the edition of that crate.
+        self.edition = edition;
         self.editions = Some(Editions {
-            known: opts.edition,
+            known: edition.tokens,
+            untold: edition.untold(),
             ..Editions::default()
         });
         Ok(())
@@ -440,7 +456,7 @@ impl Names {
         // exist. So where the root has none, only the crate is meant.
         for name in &editions.rooted {
             if self.binds_here("", name) {
-                return Err(Editions::rooted(name));
+                return Err(editions.rooted(name));
             }
         }
         // A path without `::` starts at the root in Rust 2015. Where the
@@ -449,7 +465,7 @@ impl Names {
             let here = self.globs.declares(&module, &name) || self.modules.contains(&join(&module, &name));
             let root = self.binds_here("", &name);
             if here && root {
-                return Err(Editions::bare(&module, &name));
+                return Err(editions.bare(&module, &name));
             }
             editions.compare.push((module, name, here, root));
         }
@@ -466,7 +482,7 @@ impl Names {
         let unlisted = self.core_globs.contains_key("");
         for name in &editions.rooted {
             if self.aliases.contains_key(name) || unlisted {
-                return Err(Editions::rooted(name));
+                return Err(editions.rooted(name));
             }
         }
         for (module, name, here, root) in &editions.compare {
@@ -487,7 +503,7 @@ impl Names {
                     || (self.aliases.get(name)).is_some_and(|alias| alias.path == format!("@{name}"))
             };
             if !same {
-                return Err(Editions::bare(module, name));
+                return Err(editions.bare(module, name));
             }
         }
         Ok(())

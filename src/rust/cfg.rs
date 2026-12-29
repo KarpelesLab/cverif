@@ -167,6 +167,48 @@ pub(crate) fn edition(year: &str) -> Option<u16> {
     }
 }
 
+/// What is known of the edition where the meaning of a text depends on it.
+/// rustc reads two kinds of rule by it. The prelude is that of the crate,
+/// whatever wrote the code. Every other rule goes by the edition of the
+/// tokens it is written with, and a token a macro writes keeps the edition
+/// of the crate that defines the macro (measured with rustc 1.101 for an
+/// import path, a block and its tail, an `if let`, a closure and
+/// `into_iter` on an array, each written by a macro of another edition).
+/// So a crate that expands such a macro has tokens of more than one
+/// edition. Which token is whose is not followed: every rule of the second
+/// kind is then read only where the editions agree, as it is where no
+/// edition was given at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Edition {
+    /// The edition of the crate.
+    pub krate: Option<u16>,
+    /// The edition of every token of the crate, where they have one.
+    pub tokens: Option<u16>,
+}
+
+impl Edition {
+    const UNKNOWN: &str = "and the edition is not known: give --edition, or the messages of the Cargo build";
+    const MIXED: &str = "and the crate expands a macro of a crate of another edition, whose tokens keep that edition:                          which edition each token has is not followed";
+
+    /// `mixed`: a macro of a crate of another edition, or of one whose
+    /// edition is not known, was expanded in the crate.
+    pub(crate) fn new(krate: Option<u16>, mixed: bool) -> Self {
+        Self {
+            krate,
+            tokens: krate.filter(|_| !mixed),
+        }
+    }
+
+    /// The end of a refusal for a rule that goes by the tokens, where
+    /// they have no one edition.
+    pub(crate) fn untold(&self) -> &'static str {
+        match self.krate {
+            Some(_) => Self::MIXED,
+            None => Self::UNKNOWN,
+        }
+    }
+}
+
 /// The predicates of a condition that the build options leave open. One
 /// with arguments of its own, such as `version("1.80")`, is not evaluated
 /// at all, and is given with them.

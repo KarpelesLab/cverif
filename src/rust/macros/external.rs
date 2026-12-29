@@ -62,6 +62,7 @@ impl<'s> Expander<'_, 's> {
                 opaque: false,
                 home: None,
                 block: false,
+                foreign: None,
             });
             return Ok(());
         };
@@ -90,6 +91,7 @@ impl<'s> Expander<'_, 's> {
                 opaque: false,
                 home,
                 block: false,
+                foreign: Some(lib.edition().tokens),
             });
         }
         Ok(())
@@ -129,6 +131,7 @@ impl<'s> Expander<'_, 's> {
                 opaque: true,
                 home: None,
                 block: false,
+                foreign: None,
             });
         }
         self.calls.standard_alloc = true;
