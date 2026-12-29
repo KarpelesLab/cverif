@@ -1464,23 +1464,83 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   several competing bounds. Method calls that need primitive trait
   substitution or an unknown receiver type remain unsupported.
   A method call is the first method the receiver fits as it is written,
-  then borrowed, then mutably borrowed. So a method of the crate that
-  borrows its receiver stands behind a method of the prelude that takes
-  it as it is, where the receiver's type implements that trait. What a
-  type implements from the library is not followed, and the call is
-  unsupported by the name and the number of arguments: `into`,
-  `try_into`, `into_iter`, `into_future`, `max`, `min` and `clamp` for a
-  method that borrows, and `eq`, `ne`, `lt`, `le`, `gt`, `ge`,
-  `partial_cmp`, `cmp`, `clone` and `as_ref` for one that borrows
-  mutably ("the method 'max' of the crate borrows its receiver, and
-  `Ord::max` of the prelude is found before it where the receiver's type
-  implements `Ord`"). A method of the same name with another number of
-  arguments is read: rustc would not compile the call as the prelude's.
-  The by-value methods of `Iterator` (`count`, `last`, `sum`, ...) are
-  not in that list: a type that implements `Iterator` and has a method
-  of its own of such a name, with the same number of arguments and
-  borrowing its receiver, is read as calling its own method, which is
-  not what rustc calls.
+  then borrowed, then mutably borrowed, and after those the same three
+  for what a reference points to. At each step a method of the type
+  itself comes before one of a trait in scope, and the name alone
+  decides. So a method of the crate that borrows its receiver stands
+  behind every method of that name that a trait in scope has at an
+  earlier step. For an iterator `it` with a `count(&self)` of its own,
+  `it.count()` is `Iterator::count`, which takes the iterator as it is.
+
+  A call is read as the method of the crate only where no trait in scope
+  can have one before it, and is unsupported otherwise ("the method
+  'max' of the crate borrows its receiver, and `Ord::max` of the prelude
+  is found before it where the receiver's type implements `Ord`"). The
+  refusal names both methods. What decides:
+
+  - A method of the same name with another number of parameters is not
+    the one the call names: rustc would not compile the call as that
+    method's.
+  - A trait of the crate is in scope in its own module and wherever an
+    import brings it, by name, by a glob or in a block. Its declaration
+    says how each method takes the receiver. The type implements it by
+    an `impl` of the crate, all of which are read. An impl for a type
+    parameter (`impl<X> Tr for X`, `impl<X> Tr for &X`) holds for every
+    type and every reference, whatever its bounds. An impl whose trait
+    or type does not resolve to a declaration, such as one for a type
+    alias, is taken to be one for the receiver's type.
+  - A trait of the standard library is in scope by the prelude of the
+    crate's edition or by an import. The verifier has the methods of the
+    traits of the prelude, and of `Any`, `Borrow`, `BorrowMut`,
+    `CloneToUninit`, `Error`, `Hash`, `Hasher`, `BuildHasher`,
+    `RangeBounds`, the formatting traits and the operator traits, as the
+    documentation of Rust 1.101 lists them, with how each takes its
+    receiver. A type of the crate implements one by an impl of the
+    crate, by a derive, or by an impl of the library. Those are `Into`,
+    `TryInto`, `Any`, `Borrow` and `BorrowMut` for every type;
+    `IntoIterator` for an iterator, `IntoFuture` for a future,
+    `ToOwned` for a type that is `Clone` and `ToString` for one that is
+    `Display`; `Clone`, `Copy` and `Deref` for every `&T`; and for a
+    reference to a type that implements them, the comparison,
+    formatting and hashing traits, `AsRef`, `AsMut`, `Iterator` and its
+    two subtraits, `Future`, `fmt::Write`, `Hasher`, `Error` and the
+    `Fn` traits. rustdoc 1.101 lists no other impl of the library for
+    a struct of a crate, whichever of these traits the struct has.
+  - A trait of a dependency that an import brings into scope is taken to
+    apply where it declares a method of the name that fits an earlier
+    step.
+  - A trait of the crate that is not read (the text has more `trait`
+    than declarations were read) may be one of the module: an impl whose
+    trait is not known is then taken to give the type the method.
+  - Anything else an import may bring is taken to be a trait with the
+    method: an import without a name (`use path as _`), one that does
+    not resolve, and an item of the library that is neither one of the
+    traits above nor one of the modules, types, functions and macros
+    the verifier knows to be none ("the import of 'core::ops::Coroutine'
+    may bring a trait into scope that has a method 'borrow', which is
+    then found before it").
+
+  The verifier has one type for `&T` and `&mut T`. A receiver that is a
+  parameter of the function is the reference its type is written to be
+  (`x: &It`, `x: &'a mut It`, `&self`, `&mut self`). Any other receiver
+  that is a reference, such as a `let` or a parameter whose type is an
+  alias, is looked up as both, and the call is read where both name the
+  method of the crate. So with `let x = &mut it;`, `x.count()` is
+  unsupported for the iterator above: on a `&mut It` it is
+  `Iterator::count` of `&mut It`, and on a `&It` it is the type's own.
+  Likewise `x.clone_from(y)` is `Clone::clone_from` of the reference
+  itself on a `&P`, and `x.eq(y)` is `PartialEq::eq` of `&mut P` on a
+  `&mut P`. Name the method by its path (`It::count(x)`) to have it
+  read.
+
+  A receiver whose type is a parameter, or `Self` in a method that a
+  trait gives a body, implements what its bounds say, which this rule
+  does not follow; nor does it follow what a number, a tuple or an array
+  implements, for a method that a trait of the crate gives one of them.
+  There the name and the number of arguments decide alone: `into`, `try_into`, `into_iter`, `into_future`, `max`, `min`
+  and `clamp` for a method that borrows, and `eq`, `ne`, `lt`, `le`,
+  `gt`, `ge`, `partial_cmp`, `cmp`, `clone` and `as_ref` for one that
+  borrows mutably.
 - `extern "C" fn` and `extern fn` use the ARM calling convention. Rust's
   native ABI is unstable. For native functions cverif checks word-sized
   scalars and unit results under an explicit AAPCS assumption.

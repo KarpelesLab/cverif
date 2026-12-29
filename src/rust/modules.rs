@@ -88,6 +88,8 @@ pub(super) struct Names {
     // concrete primitive has an inherent item with the same name.
     pub primitive_params: HashSet<String>,
     pub trait_methods: HashSet<String>,
+    /// What decides which method a call with a receiver names.
+    pub lookup: Arc<super::lookup::Facts>,
     // A local declaration can override an auto-borrowed standard method.
     // Implementing a standard trait on an unrelated type cannot.
     pub builtin_shadows: HashSet<String>,
@@ -756,6 +758,18 @@ impl Names {
             })
     }
 
+    /// The path that each named import of the module resolves to, with
+    /// those of the block being read, `None` for one that does not
+    /// resolve. And whether an import of the module binds no name.
+    pub(super) fn imported(&self, module: &str) -> (Vec<Option<String>>, bool) {
+        let paths = self
+            .module_aliases(module)
+            .map(|name| self.resolve("", name).ok())
+            .chain(self.block.imports.values().cloned().map(Some))
+            .collect();
+        (paths, self.anonymous_imports.contains(module))
+    }
+
     /// Keep the check for possible trait imports except for known items
     /// from the standard library. In particular
     /// a path under core::ptr could itself name a trait (e.g. Pointee).
@@ -774,7 +788,7 @@ impl Names {
             })
     }
 
-    fn known_import(&self, path: &str) -> bool {
+    pub(super) fn known_import(&self, path: &str) -> bool {
         if self.types.named.contains_key(path)
             || self.constants.get(path).is_some_and(|c| {
                 path.rsplit_once("::")

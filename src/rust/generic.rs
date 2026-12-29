@@ -17,6 +17,8 @@ struct Signature<'a> {
     free_path: Option<String>,
     params: Vec<Cursor<'a>>,
     result: Option<Cursor<'a>>,
+    // `&self` (false) or `&mut self` (true), which has no type written.
+    receiver: Option<bool>,
 }
 
 pub(super) struct Template<'a> {
@@ -223,14 +225,31 @@ impl<'a> Templates<'a> {
         self.signatures.get(&id)?.params.get(slot as usize).copied()
     }
 
+    /// How a parameter of a function is written to be a reference: `&mut`
+    /// (true) or `&` (false). `None` where its type does not start with
+    /// the `&`, as with an alias or a type parameter, whatever it is.
+    pub(super) fn declared_borrow(&self, id: u32, slot: u32) -> Option<bool> {
+        let signature = self.signatures.get(&id)?;
+        let mut ty = *signature.params.get(slot as usize)?;
+        if ty.t.is_empty() {
+            return signature.receiver.filter(|_| slot == 0);
+        }
+        (ty.peek() == "&").then(|| borrow(&mut ty).ok()).flatten()
+    }
+
     pub fn record_signature(&mut self, id: u32, mut head: Cursor<'a>, free_path: Option<String>) {
         let Ok(mut args) = head.group("(") else { return };
         let result = head.eat("->").then_some(head);
         let mut params = Vec::new();
+        let mut receiver = None;
         while !args.t.is_empty() {
             let Ok(mut param) = bounds::take_type(&mut args) else {
                 return;
             };
+            if params.is_empty() && param.peek() == "&" && !param.t.iter().any(|t| t.text == ":") {
+                let mut written = param;
+                receiver = borrow(&mut written).ok().filter(|_| written.t.len() == 1);
+            }
             // A receiver without a colon still occupies a local slot.
             param.t = param.t.splitn(2, |t| t.text == ":").nth(1).unwrap_or_default();
             params.push(param);
@@ -244,6 +263,7 @@ impl<'a> Templates<'a> {
                 free_path,
                 params,
                 result,
+                receiver,
             },
         );
     }

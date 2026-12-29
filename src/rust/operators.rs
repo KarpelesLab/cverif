@@ -14,7 +14,7 @@ pub(super) struct Operator {
     kind: Kind,
     pub token: &'static str,
     pub method: &'static str,
-    public: &'static str,
+    pub public: &'static str,
     pub interface: &'static str,
 }
 

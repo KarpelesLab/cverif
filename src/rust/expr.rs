@@ -716,7 +716,7 @@ impl<'a> Parser<'_, 'a> {
                     return self.clone_record(a);
                 }
             }
-            return self.direct_call(loc, &path, Some(a), args, depth);
+            return self.receiver_call(loc, &path, Some(a), true, args, depth);
         }
         self.check_builtin_method(name)?;
         self.check_generic_comparison(&a, name)?;

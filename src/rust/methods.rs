@@ -857,22 +857,17 @@ impl<'a> Parser<'_, 'a> {
         }
     }
 
-    /// A method call is the first method that the receiver fits as it is
-    /// written, then borrowed, then mutably borrowed; at each of the three,
-    /// one of the type's own before one of a trait in scope. `path` is a
-    /// method of the crate that borrows its receiver, with `params`
-    /// parameters. A trait of the prelude that has a method of the same
-    /// name may be found at an earlier step, where the receiver's type
-    /// implements it, and that is then the method rustc calls (rustc 1.101
-    /// calls `TryInto::try_into` and not the type's own `try_into(&self)`
-    /// in Rust 2021, and `Ord::max` and not the type's own `max(&self, _)`).
-    /// What the type implements is not followed: the name and the number
-    /// of arguments decide, since a call that rustc gives to the other
-    /// method with another number of arguments does not compile.
+    /// The rule of `lookup` for a receiver whose type is a parameter, or
+    /// `Self` in the body a trait gives a method: what such a type
+    /// implements is what its bounds say, which are not followed here, so
+    /// the name and the number of arguments decide alone. `path` is a
+    /// method that borrows its receiver, with `params` parameters, and a
+    /// trait of the prelude that has a method of that name may be found
+    /// at an earlier step.
     ///
     /// `borrowed`: the receiver is not a reference, and is borrowed for
     /// the call.
-    fn earlier_method(&self, path: &str, borrowed: bool, params: usize) -> Result<()> {
+    pub(super) fn earlier_by_name(&self, path: &str, borrowed: bool, params: usize) -> Result<()> {
         let name = path.rsplit("::").next().unwrap();
         let name = name.strip_prefix("r#").unwrap_or(name);
         // Taken as it is, by a trait every type implements, or one it may.
@@ -916,6 +911,20 @@ impl<'a> Parser<'_, 'a> {
         loc: Loc,
         path: &str,
         receiver: Option<Expr>,
+        args: Cursor<'a>,
+        depth: usize,
+    ) -> Result<Expr> {
+        self.receiver_call(loc, path, receiver, false, args, depth)
+    }
+
+    /// `direct_call`, with `named`: the receiver stands before the name of
+    /// the method (`x.name(..)`), which rustc then looks up by that name.
+    pub(super) fn receiver_call(
+        &mut self,
+        loc: Loc,
+        path: &str,
+        receiver: Option<Expr>,
+        named: bool,
         mut args: Cursor<'a>,
         depth: usize,
     ) -> Result<Expr> {
@@ -999,8 +1008,13 @@ impl<'a> Parser<'_, 'a> {
                 return Err(format!("'{path}' is not a Rust method"));
             }
             let ty = ft.params[0];
-            if memory::is_ref(self.prog, ty) {
-                self.earlier_method(path, x.ty != ty, ft.params.len())?;
+            if named {
+                let generic = !self.names.associated.bounds.is_empty()
+                    || matches!(self.names.associated.context, Some((_, true)));
+                if generic && memory::is_ref(self.prog, ty) {
+                    self.earlier_by_name(path, x.ty != ty, ft.params.len())?;
+                }
+                self.earlier_method(path, &x, ty, ft.params.len())?;
             }
             let value = if x.ty != ty && memory::is_ref(self.prog, ty) {
                 self.borrow(x)?

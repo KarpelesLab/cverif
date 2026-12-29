@@ -33,6 +33,7 @@ mod iterator;
 mod labels;
 mod layout;
 mod lex;
+mod lookup;
 mod loops;
 mod macros;
 mod memory;
@@ -2023,6 +2024,7 @@ pub(crate) fn parse_unit(
     dynamic::collect(prog, &mut krate)?;
     statics::collect(prog, externs, &mut krate)?;
     let (declared, mut incomplete) = methods::collect(prog, &mut krate)?;
+    krate.names.lookup = Arc::new(lookup::collect(&krate, declared == trait_count));
     conversion::collect(prog, &mut krate)?;
     // Imports only affect method lookup in their own module. If any
     // trait declaration was skipped, we cannot determine its scope.
