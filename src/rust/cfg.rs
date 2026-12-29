@@ -143,6 +143,116 @@ fn predicate(c: &mut Tokens<'_, '_>, opts: &Options, depth: u32) -> Result<Optio
     Ok(ans)
 }
 
+/// The predicates of a condition that the build options leave open. One
+/// with arguments of its own, such as `version("1.80")`, is not evaluated
+/// at all, and is given with them.
+fn open(c: &mut Tokens<'_, '_>, opts: &Options, depth: u32, out: &mut BTreeSet<String>) -> Result<()> {
+    if depth > 64 {
+        return Err("Rust cfg nesting limit".into());
+    }
+    let name = c.ident()?;
+    if c.peek() != "(" {
+        if !matches!(name, "true" | "false") {
+            let key = key(name, c)?;
+            if opts.check(&key).is_none() {
+                out.insert(key);
+            }
+        }
+        return Ok(());
+    }
+    let mut inner = c.group("(")?;
+    if !matches!(name, "not" | "any" | "all") {
+        out.insert(format!("{name}({})", spell(inner.t)));
+        return Ok(());
+    }
+    while !inner.t.is_empty() {
+        open(&mut inner, opts, depth + 1, out)?;
+        if !inner.eat(",") {
+            inner.done()?;
+        }
+    }
+    Ok(())
+}
+
+/// The tokens of a condition as one would write them.
+fn spell(tokens: &[Token<'_>]) -> String {
+    let mut text = String::new();
+    for token in tokens {
+        match token.text {
+            "=" => text.push_str(" = "),
+            "," => text.push_str(", "),
+            other => text.push_str(other),
+        }
+    }
+    // A comma may end the list.
+    if let Some(list) = text.strip_suffix(", ") {
+        text.truncate(list.len());
+    }
+    text
+}
+
+/// What to say of a `#[cfg]` that is not decided: the condition, the
+/// predicates the build options leave open, and the options that settle
+/// them. `--cfg` gives a predicate the build set. Only a complete list
+/// (`--rust-cfg`), or Cargo's record of the features, says that one was
+/// not set.
+pub(super) fn remedy(condition: Tokens<'_, '_>, opts: &Options) -> String {
+    undecided("cfg", condition, opts)
+}
+
+/// The same for the condition that begins the arguments of a `cfg_attr`.
+/// Where the build options are not at hand, every predicate of it is
+/// named but those that hold of any target read here.
+pub(super) fn remedy_attr(args: Tokens<'_, '_>, opts: Option<&Options>) -> String {
+    match opts {
+        Some(opts) => undecided("cfg_attr", args, opts),
+        None => undecided("cfg_attr", args, &Options::default()),
+    }
+}
+
+fn undecided(attribute: &str, condition: Tokens<'_, '_>, opts: &Options) -> String {
+    let mut predicates = BTreeSet::new();
+    let mut c = condition;
+    let read = open(&mut c, opts, 0, &mut predicates);
+    // What follows the condition of a `cfg_attr` is the attributes.
+    let spelled = match read {
+        Ok(()) if c.t.first().is_some_and(|t| t.text == ",") && c.t.len() > 1 => {
+            format!("{}, ...", spell(&condition.t[..condition.t.len() - c.t.len()]))
+        }
+        _ => spell(condition.t),
+    };
+    let mut text = format!("the condition #[{attribute}({spelled})] is not decided");
+    if read.is_err() || predicates.is_empty() {
+        return text;
+    }
+    let (evaluated, opaque): (Vec<_>, Vec<_>) = predicates.iter().partition(|p| !p.ends_with(')'));
+    if let Some(first) = opaque.first() {
+        text.push_str(&format!(": '{first}' is not evaluated"));
+        return text;
+    }
+    let flags = evaluated
+        .iter()
+        .map(|p| format!("--cfg '{p}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    text.push_str(&if evaluated.len() == 1 {
+        format!(
+            ": {flags} says that the build set it, and only the complete list of the build (--rust-cfg) \
+             says that it did not"
+        )
+    } else {
+        format!(
+            ": {flags} say which of them the build set, and only the complete list of the build \
+             (--rust-cfg) says which it did not"
+        )
+    });
+    let recorded = |p: &&String| p.starts_with("feature=") || matches!(p.as_str(), "test" | "debug_assertions");
+    if !opts.cargo && evaluated.iter().any(recorded) {
+        text.push_str("; --cargo-messages gives what a Cargo build set");
+    }
+    text
+}
+
 /// The condition that begins the arguments of a `cfg_attr`.
 pub(super) fn condition(args: &mut Tokens<'_, '_>, opts: &Options) -> Result<Option<bool>> {
     predicate(args, opts, 0)

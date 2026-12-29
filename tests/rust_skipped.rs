@@ -1991,3 +1991,304 @@ fn a_module_that_an_unknown_condition_leaves_out_adds_nothing_to_the_crate() {
     assert!(matches!(status(&report, "held"), Status::Mismatch(_)));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The corpus crate `cfg_file` in a directory of the test, where its files
+/// can be changed and taken away.
+fn cfg_file_crate(test: &str) -> PathBuf {
+    let dir = scratch(test);
+    for sub in ["sub", "outer", "elsewhere", "index"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    for file in [
+        "lib.rs",
+        "std_impls.rs",
+        "sub.rs",
+        "sub/deep.rs",
+        "outer/inner.rs",
+        "elsewhere/named.rs",
+        "index/mod.rs",
+    ] {
+        std::fs::copy(corpus("cfg_file").join(file), dir.join(file)).unwrap();
+    }
+    dir
+}
+
+/// Whether rustc compiles the crate with these flags.
+fn compiles(src: &Path, dir: &Path, flags: &[&str]) -> bool {
+    Command::new("rustc")
+        .args(["--edition=2024", "--crate-type=lib", "--emit=obj", "--target", TARGET])
+        .args(flags)
+        .arg(src)
+        .arg("-o")
+        .arg(dir.join("probe.o"))
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+#[test]
+fn a_file_module_under_an_unknown_condition_is_read_where_it_adds_nothing() {
+    let dir = cfg_file_crate("cfg-file");
+    let root = dir.join("lib.rs");
+    let read = || cverif::c::parse_files(std::slice::from_ref(&root), &Default::default());
+    let unsupported = |program: &cverif::c::ast::Program| {
+        let function = program.funcs.iter().find(|f| &*f.name == "held").unwrap();
+        function.unsupported.clone()
+    };
+    // Every module under a condition adds nothing, or has no file.
+    assert_eq!(unsupported(&read().unwrap()), None);
+    let refused = |file: &str, text: &str| {
+        let path = dir.join(file);
+        let original = text_of(&path);
+        std::fs::write(&path, text).unwrap();
+        let result = read();
+        std::fs::write(&path, original).unwrap();
+        result.err().unwrap_or_else(|| panic!("{file}: {text} is read"))
+    };
+    let destructor = "impl Drop for crate::Guard { fn drop(&mut self) { unsafe { *self.0 = 7 } } }";
+    let module = "in the module 'std_impls' that an attribute leaves out";
+    // The refusal names the condition and the options that decide it.
+    let remedy = "the condition #[cfg(feature = \"std\")] is not decided: --cfg 'feature=\"std\"' says that the \
+                  build set it, and only the complete list of the build (--rust-cfg) says that it did not; \
+                  --cargo-messages gives what a Cargo build set";
+    for (text, why) in [
+        // An impl of the file holds for the crate, if the module does.
+        (destructor, "unsupported Rust impl on line 1"),
+        ("pub struct Local;\nimpl Local {}", "unsupported Rust impl on line 2"),
+        // A file of the file is not looked for.
+        ("mod inner;", "unsupported Rust mod on line 1"),
+        ("pub mod inner { mod deeper; }", "unsupported Rust mod on line 1"),
+        // A macro or an attribute that is not read, and a macro that the
+        // root of the crate would have.
+        (
+            "pub fn other() { dep::attach_drop!(Guard); }",
+            "unexpanded Rust macro 'dep::attach_drop!' on line 1 may add items to the crate",
+        ),
+        (
+            "#[dep::attach(Guard)]\npub fn other() {}",
+            "unexpanded Rust attribute 'dep'",
+        ),
+        (
+            "#[macro_export] macro_rules! plus { () => { 1 }; }",
+            "the exported macro 'plus' is in a module that an attribute leaves out",
+        ),
+    ] {
+        let message = refused("std_impls.rs", text);
+        assert!(message.contains(why), "{text}: {message}");
+        assert!(message.contains(remedy), "{text}: {message}");
+        assert!(
+            message.contains(module) || why.contains("exported"),
+            "{text}: {message}"
+        );
+    }
+    // A macro the module lets out by an import is not one the rest of
+    // the crate can be read with.
+    let leaked = "macro_rules! k { () => { 1u32 }; }\npub(crate) use k;";
+    assert!(refused("std_impls.rs", leaked).contains("macro import 'std_impls::k'"));
+    // A macro of the file is expanded there, and one the parent has in
+    // scope where it declares the module is in scope in the file.
+    for text in [
+        "macro_rules! assert { ($($t:tt)*) => { 1 }; }\npub fn one() -> u32 { assert!(impl) }",
+        "pub fn one() -> u32 { assert!(true); 1 }",
+    ] {
+        let path = dir.join("std_impls.rs");
+        let original = change(&path, "use super::*;", text);
+        let result = read();
+        std::fs::write(&path, original).unwrap();
+        assert!(result.is_ok(), "{text}: {:?}", result.err());
+    }
+    // With the condition given the module is read like any other, and a
+    // module without a file is then missing.
+    let with = |feature: &str| {
+        let mut opts = cverif::c::Options::default();
+        opts.rust.add_cfg(&format!("feature=\"{feature}\"")).unwrap();
+        cverif::c::parse_files(std::slice::from_ref(&root), &opts)
+    };
+    let program = with("std").unwrap();
+    assert!(program.funcs.iter().any(|f| f.name.ends_with("std_impls::double")));
+    let missing = with("gone").err().unwrap();
+    assert!(missing.contains("missing Rust module 'gone'"), "{missing}");
+    // Both files of a module: rustc stops at the declaration too, and
+    // which one is meant is not said.
+    std::fs::create_dir_all(dir.join("std_impls")).unwrap();
+    std::fs::write(dir.join("std_impls/mod.rs"), "").unwrap();
+    let ambiguous = read().err().unwrap();
+    assert!(ambiguous.contains("ambiguous Rust module 'std_impls'"), "{ambiguous}");
+    std::fs::remove_dir_all(dir.join("std_impls")).unwrap();
+    // A text without files has none to look for.
+    let text = text_of(&root);
+    let alone = cverif::rust::parse_text("lib.rs", &text).err().unwrap();
+    assert!(
+        alone.contains("the file of the module 'std_impls' is not read"),
+        "{alone}"
+    );
+    if !target_ready() {
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    let program = read().unwrap();
+    for level in ["2", "s"] {
+        let image = compile(&root, &dir, level, &[]);
+        let report = verify(&program, &image, &Default::default());
+        assert_eq!(status(&report, "held"), &Status::Proved, "opt-level={level}");
+        let original = change(&dir.join("sub.rs"), "x.wrapping_mul(3)", "x.wrapping_mul(5)");
+        let report = verify(&read().unwrap(), &image, &Default::default());
+        std::fs::write(dir.join("sub.rs"), original).unwrap();
+        assert!(
+            matches!(status(&report, "held"), Status::Mismatch(_)),
+            "opt-level={level}"
+        );
+    }
+    // Where rustc looks for the file of each module is where it is read
+    // from. With a destructor in that file and the condition true, rustc
+    // compiles a crate in which `held` stores through its guard: not the
+    // crate that was read above, which is why the file has to be found
+    // and refused. Without the file rustc compiles no crate at all under
+    // the condition, so the crate of these files is the one without the
+    // module, and it is read.
+    for (file, feature) in [
+        ("std_impls.rs", "std"),
+        ("sub/deep.rs", "deep"),
+        ("outer/inner.rs", "inner"),
+        ("elsewhere/named.rs", "named"),
+        ("index/mod.rs", "index"),
+    ] {
+        let flag = format!("feature=\"{feature}\"");
+        let path = dir.join(file);
+        let original = text_of(&path);
+        std::fs::write(&path, destructor).unwrap();
+        let message = read().err().unwrap_or_else(|| panic!("{file} is not found"));
+        assert!(message.contains("unsupported Rust impl on line 1"), "{file}: {message}");
+        assert!(message.contains(&format!("--cfg '{flag}'")), "{file}: {message}");
+        let image = compile(&root, &dir, "2", &["--cfg", &flag]);
+        let report = verify(&program, &image, &Default::default());
+        assert!(matches!(status(&report, "held"), Status::Mismatch(_)), "{file}");
+        std::fs::remove_file(&path).unwrap();
+        assert!(!compiles(&root, &dir, &["--cfg", &flag]), "{file}");
+        assert_eq!(unsupported(&read().unwrap()), None, "{file}");
+        let image = compile(&root, &dir, "2", &[]);
+        let report = verify(&read().unwrap(), &image, &Default::default());
+        assert_eq!(status(&report, "held"), &Status::Proved, "{file}");
+        std::fs::write(&path, original).unwrap();
+    }
+    assert!(!compiles(&root, &dir, &["--cfg", "feature=\"gone\""]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What stops the reading of `text` as a crate of one file.
+fn refusal(text: &str) -> String {
+    cverif::rust::parse_text("lib.rs", text)
+        .err()
+        .unwrap_or_else(|| panic!("{text} is read"))
+}
+
+#[test]
+fn a_refusal_for_an_unknown_condition_names_it_and_what_decides_it() {
+    let guard = "pub struct Guard(pub *mut u32); macro_rules! m { () => {}; }";
+    let decides = "the condition #[cfg(feature = \"std\")] is not decided: --cfg 'feature=\"std\"' says that the \
+                   build set it, and only the complete list of the build (--rust-cfg) says that it did not; \
+                   --cargo-messages gives what a Cargo build set";
+    for (item, what) in [
+        ("use core::fmt;", "unsupported attribute on use statement on line 1"),
+        ("extern crate alloc;", "unsupported attribute on extern crate on line 1"),
+        (
+            "impl Drop for Guard { fn drop(&mut self) {} }",
+            "unsupported Rust Drop implementation",
+        ),
+        ("macro_rules! k { () => {}; }", "unresolved attribute on macro 'k'"),
+        ("m!();", "unsupported attributes on item macro 'm!'"),
+        (
+            "const _: () = { impl Guard {} };",
+            "unsupported Rust impl inside a block on line 1",
+        ),
+        (
+            "#[macro_use] mod inner { macro_rules! k { () => {}; } }",
+            "unresolved attribute on Rust #[macro_use] module",
+        ),
+        (
+            "mod inner { impl crate::Guard {} }",
+            "unsupported Rust impl on line 1 in the module 'inner' that an attribute leaves out",
+        ),
+    ] {
+        let message = refusal(&format!("{guard} #[cfg(feature = \"std\")] {item}"));
+        assert!(message.contains(what), "{item}: {message}");
+        assert!(message.ends_with(decides), "{item}: {message}");
+    }
+    // Each predicate that is open is named, and one that is decided for
+    // every target read here is not. One that is not evaluated is said.
+    for (condition, says) in [
+        (
+            "any(feature = \"a\", target_os = \"none\")",
+            "is not decided: --cfg 'feature=\"a\"', --cfg 'target_os=\"none\"' say which of them the build set, and \
+             only the complete list of the build (--rust-cfg) says which it did not; --cargo-messages gives what a \
+             Cargo build set",
+        ),
+        (
+            "all(feature = \"std\", target_pointer_width = \"32\")",
+            "is not decided: --cfg 'feature=\"std\"' says that the build set it",
+        ),
+        (
+            "not(debug_assertions)",
+            "is not decided: --cfg 'debug_assertions' says that the build set it",
+        ),
+        (
+            "docsrs",
+            "the condition #[cfg(docsrs)] is not decided: --cfg 'docsrs' says that the build set it, and only the \
+             complete list of the build (--rust-cfg) says that it did not",
+        ),
+        (
+            "version(\"1.80\")",
+            "the condition #[cfg(version(\"1.80\"))] is not decided: 'version(\"1.80\")' is not evaluated",
+        ),
+    ] {
+        let message = refusal(&format!("{guard} #[cfg({condition})] use core::fmt;"));
+        assert!(message.contains(&format!("#[cfg({condition})]")), "{message}");
+        assert!(message.contains(says), "{condition}: {message}");
+        // What a Cargo build records is offered only for what it records.
+        assert_eq!(
+            message.contains("--cargo-messages"),
+            condition != "docsrs" && !condition.starts_with("version"),
+            "{message}"
+        );
+    }
+    // A `cfg_attr` under such a condition adds an attribute or none.
+    let attribute = refusal(&format!(
+        "{guard} #[cfg_attr(feature = \"std\", derive(Clone))] pub struct Other;"
+    ));
+    assert!(
+        attribute.starts_with("lib.rs: unexpanded Rust attribute 'cfg_attr': "),
+        "{attribute}"
+    );
+    assert!(
+        attribute.contains("the condition #[cfg_attr(feature = \"std\", ...)] is not decided: --cfg 'feature=\"std\"'"),
+        "{attribute}"
+    );
+    let file = refusal("#![cfg_attr(not(test), feature(never_type))] pub fn f() {}");
+    assert!(file.contains("unsupported Rust file attribute 'cfg_attr': "), "{file}");
+    assert!(
+        file.contains("#[cfg_attr(not(test), ...)] is not decided: --cfg 'test' says"),
+        "{file}"
+    );
+    // The options named do decide it: with each the crate is read, or
+    // refused for what the item is and no longer for the condition.
+    let dir = scratch("cfg-remedy");
+    let path = dir.join("lib.rs");
+    let with = |text: &str, flags: &[&str], complete: bool| {
+        std::fs::write(&path, text).unwrap();
+        let mut opts = cverif::c::Options::default();
+        for flag in flags {
+            opts.rust.add_cfg(flag).unwrap();
+        }
+        opts.rust.complete = complete;
+        cverif::c::parse_files(std::slice::from_ref(&path), &opts).map(|_| ())
+    };
+    let import = format!("{guard} #[cfg(feature = \"std\")] use core::fmt; pub fn f() {{}}");
+    assert!(with(&import, &[], false).is_err());
+    assert_eq!(with(&import, &["feature=\"std\""], false), Ok(()));
+    assert_eq!(with(&import, &[], true), Ok(()));
+    let destructor = format!("{guard} #[cfg(feature = \"std\")] impl Guard {{}} pub fn f() {{}}");
+    assert_eq!(with(&destructor, &["feature=\"std\""], false), Ok(()));
+    assert_eq!(with(&destructor, &[], true), Ok(()));
+    std::fs::remove_dir_all(dir).unwrap();
+}

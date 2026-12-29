@@ -64,6 +64,9 @@ pub(super) struct Sources<'s> {
     // paths start, and the texts read for those paths.
     dirs: HashMap<&'s str, &'s std::path::Path>,
     includes: HashMap<&'s std::path::Path, &'s str>,
+    // The modules whose file is that of a module an attribute leaves out,
+    // with what leaves each out.
+    left_out: HashMap<&'s str, &'s str>,
     // Discovery can repeat with more files and dependencies. Only the
     // final expansion can report a missing item macro as an error.
     pub discovering: bool,
@@ -102,9 +105,9 @@ struct Expander<'o, 's> {
     generated: usize,
     // Nesting of the items an `include!` brought.
     included: usize,
-    // How many of the modules around the item have an attribute that
-    // leaves them out of the crate that is read.
-    left_out: usize,
+    // The modules around the item that an attribute leaves out of the
+    // crate that is read: what leaves each of them out.
+    left_out: Vec<String>,
     // The expansions of macros with `local_inner_macros`, by context, and
     // the root of the crate each of those macros belongs to.
     homes: HashMap<u32, &'s str>,
@@ -130,7 +133,11 @@ impl<'s> Sources<'s> {
         let mut files = HashMap::new();
         let mut dirs = HashMap::new();
         let mut includes = HashMap::new();
+        let mut left_out = HashMap::new();
         for source in sources {
+            if let Some(why) = source.left_out() {
+                left_out.insert(source.module.as_str(), why);
+            }
             files.insert(source.module.as_str(), source.text());
             dirs.insert(source.module.as_str(), source.directory());
             includes.extend(
@@ -144,6 +151,7 @@ impl<'s> Sources<'s> {
             files,
             dirs,
             includes,
+            left_out,
             discovering: libraries.is_none(),
             libraries,
             paths: paths::Paths::default(),
@@ -260,7 +268,12 @@ pub(super) fn expand<'s>(
             .to_owned(),
         generated: 0,
         included: 0,
-        left_out: 0,
+        left_out: sources
+            .left_out
+            .get(module)
+            .map(|why| (*why).to_owned())
+            .into_iter()
+            .collect(),
         homes: HashMap::new(),
     };
     let mut out = Vec::with_capacity(tokens.len());
@@ -350,6 +363,7 @@ impl<'s> Expander<'_, 's> {
                 out.extend_from_slice(start);
                 break;
             }
+            let attributes = &start[..start.len() - src.t.len()];
             // An item made by a macro can begin with an empty visibility.
             // It stays among the attributes copied below until the end.
             let visibility = src.eat(EMPTY_VIS);
@@ -366,9 +380,9 @@ impl<'s> Expander<'_, 's> {
                 // Whether rustc compiled a module that an attribute leaves
                 // out here is not known, and neither is whether the root
                 // of the crate has the macro it exports.
-                if exported && self.left_out > 0 {
+                if exported && let Some(why) = self.left_out.last() {
                     return Err(format!(
-                        "the exported macro '{name}' is in a module that an attribute leaves out"
+                        "the exported macro '{name}' is in a module that an attribute leaves out: {why}"
                     ));
                 }
                 // Exported macros can be visible at the crate root
@@ -393,7 +407,10 @@ impl<'s> Expander<'_, 's> {
                 if unknown {
                     // An unresolved cfg or custom attribute may change what
                     // name it defines, or expand into other items.
-                    return Err(format!("unresolved attribute on macro '{name}'"));
+                    return Err(format!(
+                        "unresolved attribute on macro '{name}'{}",
+                        self.undecided(attributes, module)
+                    ));
                 }
                 // A visibility a macro captured stays one opaque fragment in
                 // the macro it helps to define. A body is read as plain text.
@@ -444,7 +461,10 @@ impl<'s> Expander<'_, 's> {
                 // other could be a macro that rewrites the invocation.
                 let inert = !unknown && !exported && !local_inner && !visibility;
                 if !attrs.is_empty() && !inert {
-                    return Err(format!("unsupported attributes on item macro '{name}!'"));
+                    return Err(format!(
+                        "unsupported attributes on item macro '{name}!'{}",
+                        self.undecided(attributes, module)
+                    ));
                 }
                 self.calls.formatting |= formatting;
                 let home = first.and_then(|t| self.home_of(t, &name));
@@ -520,8 +540,8 @@ impl<'s> Expander<'_, 's> {
                 out.extend_from_slice(&attrs[range.end..]);
                 // In particular, an unresolved cfg must not expose definitions.
                 let export = cursor(&out[start..]).attributes(module, &mut String::new())?;
-                if export.unsupported.is_some() || export.symbol.is_some() {
-                    return Err("unresolved attribute on Rust #[macro_use] module".into());
+                if let Some(why) = export.left_out(self.opts) {
+                    return Err(format!("unresolved attribute on Rust #[macro_use] module: {why}"));
                 }
             } else {
                 out.extend_from_slice(attrs);
@@ -531,16 +551,18 @@ impl<'s> Expander<'_, 's> {
                 if let Some(body) = body {
                     // With #[macro_use] the attributes were looked at above.
                     let left_out = if import {
-                        0
+                        None
                     } else {
-                        let export = cursor(attrs).attributes(module, &mut String::new())?;
-                        usize::from(export.unsupported.is_some() || export.symbol.is_some())
+                        cursor(attrs)
+                            .attributes(module, &mut String::new())?
+                            .left_out(self.opts)
                     };
                     out.extend_from_slice(&whole[..whole.len() - body.t.len() - 1]);
                     let mark = self.defs.len();
-                    self.left_out += left_out;
+                    let outside = self.left_out.len();
+                    self.left_out.extend(left_out);
                     self.items(body, out, &child, depth + 1)?;
-                    self.left_out -= left_out;
+                    self.left_out.truncate(outside);
                     if !import {
                         self.defs.truncate(mark);
                     }
@@ -608,6 +630,17 @@ impl<'s> Expander<'_, 's> {
             }
         }
         Ok(())
+    }
+
+    /// What to add to a refusal that the attributes of an item cause,
+    /// where one of them is a condition that is not decided.
+    fn undecided(&self, attrs: &[Token<'s>], module: &str) -> String {
+        let read = cursor(attrs).attributes_with(module, &mut String::new(), Some(self.opts));
+        let why = match read {
+            Ok(export) => export.undecided(self.opts),
+            Err(why) => why.split_once("'cfg_attr': ").map(|(_, rest)| rest.to_owned()),
+        };
+        why.map(|why| format!(": {why}")).unwrap_or_default()
     }
 
     /// The crate root of the macro that wrote this name, where that macro

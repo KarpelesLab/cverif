@@ -70,7 +70,12 @@ pub(super) fn owners<'a>(krate: &Crate<'a>, d: &Decl<'a>) -> Result<Vec<(TypeId,
     };
     for &(owner, _) in &owners {
         if d.export.unsupported.is_some() || !names.types.is_struct(owner) {
-            return Err("unsupported Rust Drop implementation".into());
+            // Under a condition that is not decided, whether the type
+            // has this destructor is not known.
+            return Err(match d.export.undecided(krate.opts) {
+                Some(why) => format!("unsupported Rust Drop implementation: {why}"),
+                None => "unsupported Rust Drop implementation".into(),
+            });
         }
     }
     Ok(owners)

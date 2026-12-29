@@ -15,6 +15,14 @@ pub(crate) struct Source {
     depth: usize,
     // The files this one names with `include!`, read with it.
     includes: Arc<macros::Included>,
+    // The file of a module that an attribute leaves out of the crate that
+    // is read: a condition that is not known, for one. It is read to see
+    // that the module adds nothing to the rest of the crate. The text
+    // says what leaves it out, for a message.
+    left_out: Option<String>,
+    // Modules this file declares under such an attribute whose file was
+    // looked for where rustc looks for it, and is not there.
+    absent: Vec<String>,
 }
 
 impl Source {
@@ -27,6 +35,8 @@ impl Source {
             dir: path.parent().unwrap_or(Path::new("")).into(),
             depth: 0,
             includes: Arc::default(),
+            left_out: None,
+            absent: Vec::new(),
         }
     }
 
@@ -43,7 +53,20 @@ impl Source {
             dir: dir.into(),
             depth,
             includes: Arc::new(includes),
+            left_out: None,
+            absent: Vec::new(),
         })
+    }
+
+    /// What leaves the module of this file out of the crate that is read,
+    /// where an attribute does.
+    pub(super) fn left_out(&self) -> Option<&str> {
+        self.left_out.as_deref()
+    }
+
+    /// The modules declared here under such an attribute that have no file.
+    pub(super) fn absent(&self) -> &[String] {
+        &self.absent
     }
 
     pub(super) fn text(&self) -> &str {
@@ -166,19 +189,25 @@ fn discover(mut sources: Vec<Source>, opts: &Options, libraries: &super::Librari
             .collect::<HashMap<_, _>>();
         let mut seen = HashSet::new();
         let mut next = Vec::new();
+        let mut absent = Vec::with_capacity(sources.len());
         for (source, tokens) in sources.iter().zip(&expanded) {
             let attrs = source.path.parent().unwrap_or(Path::new(""));
-            let mut children = Vec::new();
-            scan(
-                Cursor::new(tokens, 0),
-                &source.module,
-                &source.dir,
-                attrs,
-                source.depth,
-                &mut children,
-            )
-            .map_err(|e| format!("{}: {e}", source.path.display()))?;
-            for child in children {
+            let mut found = Found::default();
+            // The modules a left-out file declares are not looked for.
+            if source.left_out.is_none() {
+                scan(
+                    Cursor::new(tokens, 0),
+                    &source.module,
+                    &source.dir,
+                    attrs,
+                    source.depth,
+                    opts,
+                    &mut found,
+                )
+                .map_err(|e| format!("{}: {e}", source.path.display()))?;
+            }
+            absent.push(found.absent);
+            for child in found.children {
                 if !seen.insert(child.module.clone()) {
                     return Err(format!("ambiguous Rust module '{}'", child.module));
                 }
@@ -207,8 +236,13 @@ fn discover(mut sources: Vec<Source>, opts: &Options, libraries: &super::Librari
                         return Err(format!("cyclic Rust module at {}", child.path.display()));
                     }
                 }
-                next.push(Source::read(&child.path, &child.module, &child.dir, child.depth, opts)?);
+                let mut file = Source::read(&child.path, &child.module, &child.dir, child.depth, opts)?;
+                file.left_out = child.left_out;
+                next.push(file);
             }
+        }
+        for (source, absent) in sources.iter_mut().zip(absent) {
+            source.absent = absent;
         }
         if next.is_empty() {
             if seen.len() + 1 != sources.len() {
@@ -242,21 +276,23 @@ pub(crate) fn prepare(
             active: HashSet::new(),
         };
         let root = path.parent().unwrap_or(Path::new(""));
-        let result = loader.read(path, "", root, 0, Vec::new()).and_then(|mut sources| {
-            // Without Cargo edges we already know every possible import.
-            if loader.deferred && loader.opts.dependencies.is_empty() {
-                sources = discover(sources, loader.opts, &super::Libraries::default())?;
-                loader.deferred = false;
-            }
-            for source in sources.iter().skip(1) {
-                if let Ok(file) = source.path.canonicalize() {
-                    nested.insert(file);
+        let result = loader
+            .read(path, "", root, 0, Vec::new(), None)
+            .and_then(|mut sources| {
+                // Without Cargo edges we already know every possible import.
+                if loader.deferred && loader.opts.dependencies.is_empty() {
+                    sources = discover(sources, loader.opts, &super::Libraries::default())?;
+                    loader.deferred = false;
                 }
-            }
-            // A file one of them includes is part of this crate as well.
-            nested.extend(sources.iter().flat_map(Source::included_files));
-            Ok(Arc::new(CrateFiles::new(sources, loader.deferred)))
-        });
+                for source in sources.iter().skip(1) {
+                    if let Ok(file) = source.path.canonicalize() {
+                        nested.insert(file);
+                    }
+                }
+                // A file one of them includes is part of this crate as well.
+                nested.extend(sources.iter().flat_map(Source::included_files));
+                Ok(Arc::new(CrateFiles::new(sources, loader.deferred)))
+            });
         inputs.insert(path.clone(), result);
     }
     let mut paths = paths.to_vec();
@@ -327,6 +363,7 @@ impl Loader<'_> {
         dir: &Path,
         depth: usize,
         scope: macros::Scope<'_>,
+        left_out: Option<String>,
     ) -> Result<Vec<Source>> {
         let canonical = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
         if !self.active.insert(canonical.clone()) {
@@ -336,13 +373,22 @@ impl Loader<'_> {
         if self.loaded > u16::MAX as usize {
             return Err("too many Rust module files".into());
         }
-        let source = Source::read(path, module, dir, depth, self.opts)?;
+        let mut source = Source::read(path, module, dir, depth, self.opts)?;
+        if left_out.is_some() {
+            // The file is read to see that the module adds nothing. The
+            // modules it declares are not looked for: one in a file of
+            // its own keeps the crate unread.
+            source.left_out = left_out;
+            self.active.remove(&canonical);
+            return Ok(vec![source]);
+        }
         let attrs = path.parent().unwrap_or(Path::new(""));
         // A #[macro_use] file can define the next item, including another
         // external module. Freeze the prefix through that file, then expand
         // with its macros in scope. Each file is read only once.
         let mut prefix = Vec::new();
         let mut loaded = 0;
+        let mut absent;
         loop {
             let mut expansion = source
                 .expand(
@@ -352,16 +398,19 @@ impl Loader<'_> {
                 )
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             self.deferred |= expansion.deferred;
-            let mut children = Vec::new();
+            let mut found = Found::default();
             scan(
                 Cursor::new(&expansion.tokens, 0),
                 module,
                 dir,
                 attrs,
                 depth,
-                &mut children,
+                self.opts,
+                &mut found,
             )
             .map_err(|e| format!("{}: {e}", path.display()))?;
+            let children = found.children;
+            absent = found.absent;
             if let Some(needed) = &expansion.missing
                 && (children.len() <= loaded || children.last().is_none_or(|child| &child.module != needed))
             {
@@ -370,7 +419,14 @@ impl Loader<'_> {
             let mut next = Vec::new();
             for child in children.into_iter().skip(loaded) {
                 let inherited = expansion.children.remove(&child.module).unwrap_or_default();
-                next.extend(self.read(&child.path, &child.module, &child.dir, child.depth, inherited)?);
+                next.extend(self.read(
+                    &child.path,
+                    &child.module,
+                    &child.dir,
+                    child.depth,
+                    inherited,
+                    child.left_out,
+                )?);
                 loaded += 1;
             }
             let complete = expansion.missing.is_none();
@@ -380,6 +436,7 @@ impl Loader<'_> {
             }
         }
         self.active.remove(&canonical);
+        source.absent = absent;
         prefix.insert(0, source);
         Ok(prefix)
     }
@@ -390,6 +447,16 @@ struct Child {
     path: PathBuf,
     dir: PathBuf,
     depth: usize,
+    left_out: Option<String>,
+}
+
+/// The modules a file declares in files of their own.
+#[derive(Default)]
+struct Found {
+    children: Vec<Child>,
+    // Declared under an attribute that leaves the module out, with no
+    // file where rustc looks for one.
+    absent: Vec<String>,
 }
 
 /// A file `m.rs` looks for `mod n;` under `m/`, but resolves a literal
@@ -402,13 +469,14 @@ fn scan(
     dir: &Path,
     attrs: &Path,
     depth: usize,
-    children: &mut Vec<Child>,
+    opts: &Options,
+    found: &mut Found,
 ) -> Result<()> {
     if depth > 48 {
         return Err("Rust module nesting limit".into());
     }
     while !src.t.is_empty() {
-        let export = src.attributes(module, &mut String::new())?;
+        let export = src.attributes_with(module, &mut String::new(), Some(opts))?;
         if src.t.is_empty() {
             break;
         }
@@ -416,7 +484,14 @@ fn scan(
             src.group("(")?;
         }
         let (mut head, body) = src.item()?;
-        if !head.eat("mod") || export.unsupported.is_some() || export.symbol.is_some() {
+        if !head.eat("mod") {
+            continue;
+        }
+        // An attribute leaves the module out: a condition that is not
+        // known, for one. An inline one is checked where it stands, and
+        // what it declares is not looked for.
+        let left_out = export.left_out(opts);
+        if left_out.is_some() && body.is_some() {
             continue;
         }
         let name = head.ident()?;
@@ -426,10 +501,15 @@ fn scan(
         let default = dir.join(name);
         if let Some(body) = body {
             let dir = custom.unwrap_or(default);
-            scan(body, &module, &dir, &dir, depth + 1, children)?;
+            scan(body, &module, &dir, &dir, depth + 1, opts, found)?;
             continue;
         }
         let (path, dir) = if let Some(path) = custom {
+            // With the condition true rustc reads this file or stops.
+            if left_out.is_some() && !path.is_file() {
+                found.absent.push(module);
+                continue;
+            }
             let dir = path.parent().ok_or("invalid Rust module path")?.to_owned();
             (path, dir)
         } else {
@@ -445,6 +525,10 @@ fn scan(
                         index.display()
                     ));
                 }
+                (false, false) if left_out.is_some() => {
+                    found.absent.push(module);
+                    continue;
+                }
                 (false, false) => {
                     return Err(format!(
                         "missing Rust module '{module}', tried {} and {}",
@@ -455,11 +539,12 @@ fn scan(
             };
             (path, default)
         };
-        children.push(Child {
+        found.children.push(Child {
             module,
             path,
             dir,
             depth: depth + 1,
+            left_out,
         });
     }
     Ok(())

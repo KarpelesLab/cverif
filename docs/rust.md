@@ -271,14 +271,37 @@ supplied settings.
 A module under a condition that is not known is left out, and whether
 rustc compiled it is not known either. An `impl` in it would hold for the
 whole crate, so the crate is read only where the module adds nothing to
-the rest of it: its text is in the file being read, it holds no `impl`
-and no `mod child;`, it exports no macro, and every macro and attribute
-that is left in it is one of those that add no item (see "Modules and
-macros"). A `#[cfg(test)] mod tests { ... }` with test functions and
-assertions is passed over this way. A module with an `impl`, or one in a
-file of its own such as `#[cfg(feature = "std")] mod imp;`, prevents
-reading the crate until the condition is given, with `--cfg`,
-`--rust-cfg` or the messages of a Cargo build.
+the rest of it: it holds no `impl` and no `mod child;`, it exports no
+macro, and every macro and attribute that is left in it is one of those
+that add no item (see "Modules and macros"). A `#[cfg(test)] mod tests
+{ ... }` with test functions and assertions is passed over this way.
+
+A module in a file of its own, such as `#[cfg(feature = "std")] mod
+imp;`, is held to the same test. Its file is read from where rustc looks
+for it: `imp.rs` or `imp/mod.rs` beside the file that declares it, or the
+file a `#[path]` names. Where there is no such file, the module is in no
+crate that rustc compiles from these files: with the condition false it
+is left out, and with the condition true rustc stops at the declaration.
+The crate is then read without it. A text that is given without its
+files has none to look in, and such a declaration prevents reading it.
+
+A refusal that a condition causes names the condition and what decides
+it:
+
+```text
+unsupported Rust impl on line 2 in the module 'imp' that an attribute
+leaves out: the condition #[cfg(feature = "std")] is not decided:
+--cfg 'feature="std"' says that the build set it, and only the complete
+list of the build (--rust-cfg) says that it did not; --cargo-messages
+gives what a Cargo build set
+```
+
+`--cfg` can only say that a predicate was set. That it was not set is
+known from a complete list, or from the messages of a Cargo build for
+the features, `test` and `debug_assertions`. The same is said for a
+condition on a `use`, an `extern crate`, a `Drop` implementation, a
+macro definition, an item macro or a `#[macro_use]` module, each of
+which prevents reading the crate while it is open.
 
 Rust can call functions declared in an `extern "C"` block. For example,
 this declaration lets Rust call the C function `unsigned increment(unsigned)`

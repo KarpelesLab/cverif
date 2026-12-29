@@ -113,7 +113,11 @@ impl<'s> Paths<'s> {
             paths.deps.insert(format!("${}", lib.macro_root), lib);
         }
         for (file, tokens) in files.iter().zip(tokens) {
-            paths.index(&file.module, cursor(tokens), 0)?;
+            // A module that an attribute leaves out is not indexed, in a
+            // file of its own as where it is written inline.
+            if file.left_out().is_none() {
+                paths.index(&file.module, cursor(tokens), 0)?;
+            }
         }
         if !paths.empty() {
             paths.names.finish_imports(

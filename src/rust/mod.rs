@@ -485,6 +485,12 @@ impl<'a> Cursor<'a> {
     }
 
     fn attributes(&mut self, module: &str, name: &mut String) -> Result<Export<'a>> {
+        self.attributes_with(module, name, None)
+    }
+
+    /// The same with the build options, which a refusal for a condition
+    /// that is not decided is worded with.
+    fn attributes_with(&mut self, module: &str, name: &mut String, opts: Option<&Options>) -> Result<Export<'a>> {
         let mut export = Export::default();
         while self.eat("#") {
             let inner = self.eat("!");
@@ -492,7 +498,7 @@ impl<'a> Cursor<'a> {
             if inner && !module.is_empty() && attr.peek() == "crate_name" {
                 return Err("crate name inside a module".into());
             }
-            export.attribute(attr, inner, name)?;
+            export.attribute(attr, inner, name, opts)?;
         }
         // The attribute registers a static as the allocator and leaves the
         // static itself as written. On any other item it is not this one.
@@ -779,6 +785,8 @@ struct Export<'a> {
     // have a special linker identity instead of their source path.
     skip_native: bool,
     path: Option<&'a str>,
+    // The condition of a `#[cfg]` that the build options do not decide.
+    condition: Option<Cursor<'a>>,
 }
 
 fn symbol_name<'a>(attr: &mut Cursor<'a>) -> Result<&'a str> {
@@ -793,6 +801,23 @@ fn symbol_name<'a>(attr: &mut Cursor<'a>) -> Result<&'a str> {
 }
 
 impl<'a> Export<'a> {
+    /// What leaves the item out of the crate that is read, where an
+    /// attribute does: a condition that is not decided, with what decides
+    /// it, or the attribute.
+    fn left_out(&self, opts: &Options) -> Option<String> {
+        match (self.undecided(opts), &self.unsupported) {
+            (Some(condition), Some(_)) => Some(condition),
+            (_, Some(why)) => Some(why.clone()),
+            (_, None) => self.symbol.map(|_| "unsupported export attribute".into()),
+        }
+    }
+
+    /// The condition among the attributes that the build options do not
+    /// decide, with what decides it, for a refusal that it causes.
+    fn undecided(&self, opts: &Options) -> Option<String> {
+        self.condition.map(|condition| cfg::remedy(condition, opts))
+    }
+
     fn representation(&mut self, mut args: Cursor<'a>) -> Result<()> {
         loop {
             let hint = args.next()?;
@@ -834,7 +859,13 @@ impl<'a> Export<'a> {
         }
     }
 
-    fn attribute(&mut self, mut attr: Cursor<'a>, inner: bool, krate: &mut String) -> Result<()> {
+    fn attribute(
+        &mut self,
+        mut attr: Cursor<'a>,
+        inner: bool,
+        krate: &mut String,
+        opts: Option<&Options>,
+    ) -> Result<()> {
         if attr.eat("unsafe") {
             let wrapped = attr.group("(")?;
             attr.done()?;
@@ -894,6 +925,20 @@ impl<'a> Export<'a> {
             "no_std" | "no_main" if inner => {}
             "inline" | "cold" | "must_use" | "allow" | "expect" | "deny" | "warn" | "forbid" | "doc"
             | "link_section" | "used" | "deprecated" => {}
+            // What is left of a `cfg_attr` is one whose condition is not
+            // decided: with it the item has an attribute, without it none.
+            "cfg_attr" => {
+                let args = attr.group("(").ok();
+                let what = if inner {
+                    "unsupported Rust file"
+                } else {
+                    "unexpanded Rust"
+                };
+                return Err(match args {
+                    Some(args) => format!("{what} attribute 'cfg_attr': {}", cfg::remedy_attr(args, opts)),
+                    None => format!("{what} attribute 'cfg_attr'"),
+                });
+            }
             _ if inner => return Err(format!("unsupported Rust file attribute '{key}'")),
             // Built-in attributes that say how the test harness runs a
             // test. They change nothing in the function they stand on,
@@ -946,6 +991,9 @@ impl<'a> Export<'a> {
                 }
             }
             "cfg" | "target_feature" | "test" | "panic_handler" | "rustfmt" => {
+                if key == "cfg" && self.condition.is_none() {
+                    self.condition = attr.group("(").ok();
+                }
                 self.skip_native |= matches!(key, "cfg" | "test" | "panic_handler");
                 self.unsupported = Some(format!("unsupported attribute '{key}'"));
             }
@@ -1056,8 +1104,12 @@ struct Crate<'a> {
     // module: checked for macros left in it once the imports are known.
     // The number is the depth of grouping from which the text is that of
     // a block: one for an item with its head, none for the text of a
-    // module that is not read.
-    expanded: Vec<(String, &'a [Token<'a>], usize)>,
+    // module that is not read, which comes with what leaves it out.
+    expanded: Vec<(String, &'a [Token<'a>], usize, Option<String>)>,
+    opts: &'a Options,
+    // Modules declared under an attribute that leaves them out, whose
+    // file was looked for where rustc looks for it and is not there.
+    absent: std::collections::HashSet<&'a str>,
 }
 
 /// Whether an impl follows the `impl` that stands first in a group of
@@ -1204,7 +1256,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         return Err("Rust module nesting limit".into());
     }
     while !src.t.is_empty() {
-        let mut export = src.attributes(module, &mut krate.name)?;
+        let mut export = src.attributes_with(module, &mut krate.name, Some(krate.opts))?;
         export.private = src.peek() != "pub";
         if src.t.is_empty() {
             break;
@@ -1212,8 +1264,11 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         let loc = src.loc();
         let visible = modules::visibility(&mut src, module)?;
         if src.eat("use") {
-            if export.unsupported.is_some() || export.symbol.is_some() {
-                return Err(format!("unsupported attribute on use statement on line {}", loc.line));
+            if let Some(why) = export.left_out(krate.opts) {
+                return Err(format!(
+                    "unsupported attribute on use statement on line {}: {why}",
+                    loc.line
+                ));
             }
             krate.names.import(module, &visible, &mut src)?;
             continue;
@@ -1224,15 +1279,23 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         if head.peek() != "mod" {
             let item = &whole[..whole.len() - src.t.len()];
             if let Some(line) = impl_in_block(item) {
-                return Err(format!("unsupported Rust impl inside a block on line {line}"));
+                // Without the item there is no block and no impl.
+                let refusal = format!("unsupported Rust impl inside a block on line {line}");
+                return Err(match export.undecided(krate.opts) {
+                    Some(why) => format!("{refusal}: {why}"),
+                    None => refusal,
+                });
             }
-            krate.expanded.push((module.to_owned(), item, 1));
+            krate.expanded.push((module.to_owned(), item, 1, None));
         }
         if head.peek() == "extern"
             && head.t.get(1).is_some_and(|t| t.text == "crate")
-            && (export.unsupported.is_some() || export.symbol.is_some())
+            && let Some(why) = export.left_out(krate.opts)
         {
-            return Err(format!("unsupported attribute on extern crate on line {}", loc.line));
+            return Err(format!(
+                "unsupported attribute on extern crate on line {}: {why}",
+                loc.line
+            ));
         }
         krate.names.note_item(module, &visible, head, body)?;
         krate.names.core_shadowed |= modules::shadows_root(head, "core");
@@ -1279,33 +1342,43 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
             let name = head.ident()?;
             head.done()?;
             let path = modules::join(module, name);
-            if export.unsupported.is_none() && export.symbol.is_none() {
+            let Some(why) = export.left_out(krate.opts) else {
                 krate.names.add_module(&path)?;
                 let body = body
                     .or_else(|| krate.external.remove(path.as_str()))
                     .ok_or_else(|| format!("external module '{path}' needs a source file"))?;
                 items(krate, &path, body, depth + 1)?;
-            } else {
-                // An attribute leaves the module out: a condition that is
-                // not known, for one. Whether rustc compiled it is not
-                // known either, and an impl in it would hold for the whole
-                // crate. So it has to be a module that adds nothing to
-                // the rest: its text is in hand, with no impl, no module
-                // in another file, and no macro that could make either.
-                let body = body.or_else(|| krate.external.remove(path.as_str())).ok_or_else(|| {
-                    format!("the file of the module '{path}' is not read: an attribute leaves the module out, and an impl there would hold for the crate")
-                })?;
-                for (i, token) in body.t.iter().enumerate() {
-                    let file = token.text == "mod" && body.t.get(i + 2).is_some_and(|t| t.text == ";");
-                    if token.text == "impl" || file {
-                        return Err(format!(
-                            "unsupported Rust {} on line {} in the module '{path}' that an attribute leaves out",
-                            token.text, token.line
-                        ));
-                    }
+                continue;
+            };
+            // An attribute leaves the module out: a condition that is
+            // not known, for one. Whether rustc compiled it is not
+            // known either, and an impl in it would hold for the whole
+            // crate. So it has to be a module that adds nothing to
+            // the rest: its text is in hand, with no impl, no module
+            // in another file, and no macro that could make either.
+            let Some(body) = body.or_else(|| krate.external.remove(path.as_str())) else {
+                // A module in a file that is not there is in no crate
+                // rustc compiles from these files: with the attribute
+                // taking it away there is none to read, and without, rustc
+                // stops at the declaration. So the crate has no such
+                // module, whatever the condition.
+                if krate.absent.contains(path.as_str()) {
+                    continue;
                 }
-                krate.expanded.push((path, body.t, 0));
+                return Err(format!(
+                    "the file of the module '{path}' is not read, and an impl there would hold for the crate: {why}"
+                ));
+            };
+            for (i, token) in body.t.iter().enumerate() {
+                let file = token.text == "mod" && body.t.get(i + 2).is_some_and(|t| t.text == ";");
+                if token.text == "impl" || file {
+                    return Err(format!(
+                        "unsupported Rust {} on line {} in the module '{path}' that an attribute leaves out: {why}",
+                        token.text, token.line
+                    ));
+                }
             }
+            krate.expanded.push((path, body.t, 0, Some(why)));
             continue;
         }
         krate.decls.push(Decl {
@@ -1800,6 +1873,12 @@ pub(crate) fn parse_unit(
         items: Vec::new(),
         external: HashMap::new(),
         expanded: Vec::new(),
+        opts,
+        absent: sources
+            .iter()
+            .flat_map(|source| source.absent())
+            .map(String::as_str)
+            .collect(),
     };
     krate.names.attach(opts, libraries, &tokens)?;
     for ((source, tokens), &id) in sources.iter().zip(&tokens).zip(ids).skip(1) {
@@ -1842,8 +1921,11 @@ pub(crate) fn parse_unit(
     macro_calls.validate(&krate.names)?;
     // A macro that is left in an item was not read. With the imports
     // known, each one has to be a macro that adds no item to the crate.
-    for (module, item, outside) in std::mem::take(&mut krate.expanded) {
-        macros::check_unread(&krate.names, opts, &module, item, outside)?;
+    for (module, item, outside, left_out) in std::mem::take(&mut krate.expanded) {
+        macros::check_unread(&krate.names, opts, &module, item, outside).map_err(|e| match left_out {
+            Some(why) => format!("{e} in the module '{module}' that an attribute leaves out: {why}"),
+            None => e,
+        })?;
     }
     // A module, a crate or an import with the name of a tool comes before
     // the tool: an attribute under it would be a macro of the crate.
