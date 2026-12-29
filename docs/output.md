@@ -51,6 +51,16 @@ Per function:
 | `UNSUPPORTED` | The function uses something cverif does not model yet. |
 | `CT-VIOLATION` | A function marked constant time whose machine code is not: the message gives the instruction, the source line and two secret inputs that show it (see [constant-time.md](constant-time.md)). |
 
+A function marked constant time always has a line, also where it has no code of its own
+in the image (inlined into its callers, built only as a copy that fits no calling
+interface, left out by the link, declared and not defined): `INCONCLUSIVE`, 0 bytes, with
+`constant time not checked: ...` and the reason (see
+[constant-time.md](constant-time.md#marked-functions-that-are-not-checked)). Such a
+result counts for no byte and no source statement, and has address 0 in the JSON and in
+the progress log, where it has its two lines like any result. Under `--only` the marked
+functions that are left out are counted under the `constant time:` line of the summary
+and named in the top-level JSON array `constant_time_not_selected` (absent when empty).
+
 Overall:
 
 - **Source coverage** — the share of statements and branch conditions that lie

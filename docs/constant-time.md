@@ -258,8 +258,10 @@ verdict:         CT-VIOLATION - a function marked constant time is not
   (`constant time not checked: no time left under --timeout for the check with the secrets
   its callers give it`). A violation found before the deadline stays. The summary line
   counts these functions: `5 not established (3 not checked)`; the count also includes
-  the functions whose binary differs from the source, and those marked functions that are
-  only proved as their callers call them (see [below](#internal-functions-the-compiler-fitted-to-their-callers)).
+  the functions whose binary differs from the source, those marked functions that are
+  only proved as their callers call them (see [below](#internal-functions-the-compiler-fitted-to-their-callers)),
+  and those that have no code of their own or are not checked for another reason (see
+  [Marked functions that are not checked](#marked-functions-that-are-not-checked)).
 * A function whose check did not run gave the functions it calls nothing, so they are not
   checked for the secrets it gives them. Those that no check gave secrets cannot say so on
   their own lines: they are `PROVED`, which says nothing of constant time. The function's
@@ -367,6 +369,67 @@ caller's claim is `INCONCLUSIVE` (`it rests on f: not verified`).  The C library
 routines (`memcpy`, `memset`, ...) given secret bytes are such callees: their code in the image
 is checked as constant time with the bytes behind their pointers secret, and a call that
 reaches no code (an object file) is one of an unknown function.
+
+### Marked functions that are not checked
+
+A marked function is checked where it is verified as a function: its own code, under its
+own marks. Every function that carries a mark, in the source, by `--constant-time` or in
+a symbol table, has a result with a claim all the same. One that is not checked is
+`INCONCLUSIVE`, with `constant time not checked: ...` and what kept it from being checked,
+and counts in the summary (`4 not established (4 not checked)`): a report without a
+violation never leaves a mark out.
+
+```
+INCONCLUSIVE cmp_marked   0 bytes   0 paths   0 ms  constant time not checked: the function has no code of its own in the image (its code is cmp_marked.constprop.0, which is the function under no calling interface that was tried, and is followed from its callers: selftest, shorttest); nothing checks its code for its own marks there (a function is checked for its own marks: marking its callers constant time, with the same secrets, checks its code for them)
+INCONCLUSIVE look         0 bytes   0 paths   0 ms  constant time not checked: the function has no code of its own in the image (inlined into its callers: mixed_look, other_look, top_look); the checks of top_look are checks of its code for its marks (marked constant time, each call passing for what it marks secret a parameter of the caller marked so), and nothing checks its code for them in mixed_look, other_look
+INCONCLUSIVE unused_ct    0 bytes   0 paths   0 ms  constant time not checked: the function has no code in the image (no function with code calls it)
+INCONCLUSIVE ext_mix      0 bytes   0 paths   0 ms  constant time not checked: the function is declared in the sources that were read, which do not define it, and the image has no code of it
+```
+
+* **No code of its own.** The compiler put the function inline in every caller, or built
+  one copy of it for a value every caller passes (`f.constprop.0`, a table and a length
+  built into the code), which is the source's function under no calling interface: such a
+  copy has no verdict of its own and is followed from the callers. The result has 0 bytes
+  and names the functions that hold the code: those with code that call it, directly or
+  through functions that have none either.
+* **Where its marks are applied.** A function is checked for its own marks, so code that
+  is inside a caller is checked for the caller's. The result says in which callers that
+  is a check for the function's marks too: a caller that is marked constant time itself
+  and at every call passes, for each parameter the function marks secret, a parameter of
+  its own marked the same way (the value for a value, the memory for a pointer's memory)
+  that it only reads. What those checks find is on the results of the callers: a leak in
+  the function's code is a violation of the caller, at the instruction. In every other
+  caller (not marked, passing another value, reached through a function without code)
+  nothing checks the code for the function's marks, the claim is open, and the result
+  says so. Marking those callers, with the same secrets, checks it.
+* **A function that has code of its own and is also put inline** in some callers is checked
+  on its own code; its copies inside callers are part of the callers, checked where they
+  are marked.
+* **No code at all**: nothing with code calls it (the link left it out), or the sources
+  that were read declare it and do not define it, or define it while the image only calls
+  it as an external function (`the code of the function is not in this image, which calls
+  it as an external function`). Where the image has code under its name and no source was
+  read for it, the result has that code's address and size (`the sources that were read
+  do not define the function ...`). A caller that gives such a function secrets says, as
+  before, that its claim rests on it (`it rests on ext_mix: not verified`).
+* **Written in assembly** (a `naked` function, a routine of an assembly file that a C
+  declaration marks): its instructions are compared with that text, and nothing checks
+  their timing. It is not `PROVED`: `constant time not checked: the function is written
+  in assembly (its instructions are compared with that text, and their timing is not
+  checked)`. So is a routine of the library that is proved against its contract only
+  (`the library contract does not establish constant time`).
+* **Fitted to its callers** with its code kept under its name: see below.
+* **The cache** is not one of the ways: a run with marks does not use it (it says so once),
+  so no result of a marked function is one that an earlier run without marks kept.
+* **Under `--only`** the run is of the functions asked for. A marked function that it
+  leaves out, and that no selected function gives secrets to, has no result; the summary
+  counts them (`6 more functions marked constant time not checked: not among those --only
+  selects, and given no secret by them`) and the JSON names them
+  (`"constant_time_not_selected"`). One that `--only` names and that has no code of its
+  own has its result, and is still a name that selected no function.
+
+A name given to `--constant-time` that no function of the sources has is an error, as
+before.
 
 ### Internal functions the compiler fitted to their callers
 

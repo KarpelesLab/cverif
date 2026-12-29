@@ -686,6 +686,9 @@ pub struct Report {
     pub funcs: Vec<FuncReport>,
     /// Names in [`Options::only`] that selected no function, once each in request order.
     pub unmatched_only: Vec<String>,
+    /// The functions marked constant time that [`Options::only`] leaves out and that no
+    /// check of the run reached, by name: the run says nothing of them.
+    pub constant_time_not_selected: Vec<String>,
     /// The aliasing rules the source was held to: `compiler`, `standard` or `off`.
     pub aliasing: &'static str,
     /// The units whose code was held to no type-based aliasing rule while the others kept
@@ -21890,8 +21893,12 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         clone_trial_deadline(Instant::now(), end, bound.len(), functions, jobs)
     });
     let rejected = rejected_clones(prog, image, &env, &bound, &trial, trials_end);
+    // (Those that fit no interface, for the results of the functions marked constant time
+    // that then have no code of their own: see `ct_hooks::ct_without_code`.)
+    let mut no_interface: Vec<(u32, String)> = Vec::new();
     for (&fid, rejected) in bound.iter().zip(rejected) {
         if rejected {
+            no_interface.extend(env.clones.get(&fid).map(|name| (fid, name.clone())));
             unbind(&mut env, fid);
         }
     }
@@ -22590,6 +22597,15 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     for o in outs.iter().chain(&assembled) {
         progress.settled(&o.report);
     }
+    // A function marked constant time that has no code of its own is a result all the same:
+    // one that says so (see `ct_hooks::ct_without_code`).
+    let ct_absent = {
+        let have: Vec<&FuncReport> = outs.iter().chain(&assembled).map(|o| &o.report).collect();
+        ct_hooks::ct_without_code(prog, image, &env, opts, &have, &no_interface)
+    };
+    for r in &ct_absent {
+        progress.settled(r);
+    }
     progress.end();
     for (o, &fid) in outs.iter_mut().zip(&fids) {
         if o.report.given.is_none() {
@@ -23123,6 +23139,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             report.unmatched.push((name, s.size));
         }
     }
+    // (Last: these results are those of no verification, and nothing above is to take
+    // them for one.)
+    ct_hooks::ct_unclaimed(prog, image, &env, opts, &mut report, ct_absent);
     report
 }
 

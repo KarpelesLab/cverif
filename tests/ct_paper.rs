@@ -12,7 +12,9 @@
 //! * `compiled_*`: `tests/corpus/ct_paper.c` built with GCC and clang for the Cortex-M0 and M3
 //!   at every level.  Every function is proved constant time or is a violation, never anything
 //!   else; for the compiler releases measured (GCC 16, LLVM clang 22) the violations are
-//!   exactly those listed in `COMPILER_LEAKS`.
+//!   exactly those listed in `COMPILER_LEAKS`.  A marked helper that a level puts inline in
+//!   every caller has no code to be either: it has a result all the same, which says so
+//!   and claims nothing (`no_code`).
 //!
 //! The tests skip a compiler that is not installed.
 
@@ -118,6 +120,16 @@ fn ct_proved(f: &FuncReport) -> bool {
 
 fn violation(f: &FuncReport) -> bool {
     matches!(f.status, Status::CtViolation(_))
+}
+
+/// Whether `f` is the result of a marked function that has no code of its own in the image
+/// (a helper put inline in every caller): it says so, and that its claim is not established.
+fn no_code(f: &FuncReport) -> bool {
+    let says = "constant time not checked: the function has no code of its own in the image (inlined into its \
+                callers: ";
+    f.size == 0
+        && matches!(&f.status, Status::Inconclusive(why) if why.starts_with(says))
+        && (f.constant_time.as_ref()).is_some_and(|c| c.claim == "inconclusive" && c.note.starts_with(says))
 }
 
 fn show(f: &FuncReport) -> String {
@@ -368,6 +380,14 @@ fn compiled(cc: Cc, cpu: &str) {
         let mut found = Vec::new();
         for f in r.funcs.iter().filter(|f| f.constant_time.is_some()) {
             let n = f.name.as_str();
+            // (A helper that has no code at this level: nothing of it is compiled code to
+            // decide.  Only a helper is ever in no code of its own here.)
+            if no_code(f) {
+                if !HELPERS.contains(&n) {
+                    bad.push(format!("  {} {cpu} {level}: {}", cc.name, show(f)));
+                }
+                continue;
+            }
             if violation(f) {
                 found.push(n);
             }
@@ -403,6 +423,16 @@ fn compiled(cc: Cc, cpu: &str) {
         ] {
             if !r.funcs.iter().any(|f| f.name == want) {
                 bad.push(format!("  {} {cpu} {level}: {want} was not verified", cc.name));
+            }
+        }
+        // Every helper is marked, and none ends without a result that has a claim: its
+        // own where the level keeps its code, and one that says it has none otherwise.
+        for helper in HELPERS {
+            if !r.funcs.iter().any(|f| f.name == *helper && f.constant_time.is_some()) {
+                bad.push(format!(
+                    "  {} {cpu} {level}: {helper} has no result with a claim",
+                    cc.name
+                ));
             }
         }
     }

@@ -327,6 +327,10 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
     );
     let missing: Vec<_> = r.unmatched_only.iter().map(|s| json_str(s)).collect();
     let _ = writeln!(o, "  \"unmatched_only\": [{}],", missing.join(", "));
+    if !r.constant_time_not_selected.is_empty() {
+        let apart: Vec<_> = r.constant_time_not_selected.iter().map(|s| json_str(s)).collect();
+        let _ = writeln!(o, "  \"constant_time_not_selected\": [{}],", apart.join(", "));
+    }
     let trusted: Vec<String> = (r.library_trusted.iter())
         .map(|(n, size)| format!("{{\"name\":{},\"size\":{size}}}", json_str(n)))
         .collect();

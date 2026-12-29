@@ -1535,7 +1535,7 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
     if stopped > 0 {
         println!("                 {stopped} of the bounded given up: the process ran out of memory");
     }
-    if r.funcs.iter().any(|f| f.constant_time.is_some()) {
+    if r.funcs.iter().any(|f| f.constant_time.is_some()) || !r.constant_time_not_selected.is_empty() {
         let claim = |c: &str| {
             r.funcs
                 .iter()
@@ -1581,6 +1581,14 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
         if callers > 0 {
             println!(
                 "                 {callers} of the not checked call functions that are not checked for the secrets they may give them (named in their results)"
+            );
+        }
+        // (The marks that the run did not look at: a run of some functions only.)
+        let apart = r.constant_time_not_selected.len();
+        if apart > 0 {
+            println!(
+                "                 {apart} more function{} marked constant time not checked: not among those --only selects, and given no secret by them",
+                if apart == 1 { "" } else { "s" }
             );
         }
     }

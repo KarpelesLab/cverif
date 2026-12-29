@@ -2665,6 +2665,365 @@ fn ct_fitted(image: &Image, env: &CEnv, fid: u32) -> bool {
     local && env.callers.private.get(fid as usize).copied().unwrap_or(false)
 }
 
+/// How many functions a note names at most, before it says how many more there are.
+const NAMED: usize = 8;
+
+/// `names`, the first `NAMED` of them, then how many more there are.
+fn named(names: &[String]) -> String {
+    let mut list: Vec<String> = names.iter().take(NAMED).cloned().collect();
+    if names.len() > NAMED {
+        list.push(format!("{} more", names.len() - NAMED));
+    }
+    list.join(", ")
+}
+
+/// The functions with code of their own whose code holds that of `fid`, which has none: the
+/// functions the source has calling it, directly (`true`) or through functions that have
+/// no code either.  By name.
+fn ct_holders(prog: &Program, env: &CEnv, fid: u32) -> Vec<(u32, bool)> {
+    let copies: HashSet<u32> = env.copies.values().copied().collect();
+    let has_code = |g: u32| env.func_addr[g as usize].is_some() || copies.contains(&g);
+    let callers = |g: u32| env.callers.callers.get(g as usize).cloned().unwrap_or_default();
+    let mut found: BTreeMap<u32, bool> = BTreeMap::new();
+    let (mut seen, mut work) = (HashSet::from([fid]), vec![(fid, true)]);
+    while let Some((g, direct)) = work.pop() {
+        for c in callers(g) {
+            if has_code(c) {
+                *found.entry(c).or_insert(false) |= direct;
+            } else if seen.insert(c) {
+                work.push((c, false));
+            }
+        }
+    }
+    let mut found: Vec<(u32, bool)> = found.into_iter().collect();
+    found.sort_by(|a, b| prog.funcs[a.0 as usize].name.cmp(&prog.funcs[b.0 as usize].name));
+    found
+}
+
+/// Whether the check of `caller` for its own marks is a check of the code of `fid` for the
+/// marks of `fid`, where `caller` has that code (the function has none of its own, and
+/// `caller` calls it): `caller` is marked constant time, and every call of the function it
+/// makes passes, for each parameter the function marks, a parameter of its own that it
+/// marks the same way and does nothing else with than read it.  The value the function's
+/// mark names is then, at each call, a value the caller's check holds secret as a whole,
+/// and its instructions are checked for it there.
+///
+/// Decided from the source's calls alone, so it says where the marks are applied, and
+/// nothing of what those checks find: that is on the results of the callers.
+fn ct_marks_applied(prog: &Program, spec: &crate::ct::Spec, caller: u32, fid: u32) -> bool {
+    use crate::c::ast::{EK, Expr};
+    let (c, f) = (&prog.funcs[caller as usize], &prog.funcs[fid as usize]);
+    let (Some(own), Some(theirs), Some(body)) = (spec.marked(&c.name), spec.marked(&f.name), &c.body) else {
+        return false;
+    };
+    // (A parameter the caller writes, or takes the address of, may hold another value at
+    // the call than the one its mark is about.)
+    fn other_use(e: &Expr, local: u32, read: bool) -> bool {
+        match &e.kind {
+            EK::Local(l) => *l == local && !read,
+            EK::Load(x) => other_use(x, local, true),
+            _ => e.children().into_iter().any(|x| other_use(x, local, false)),
+        }
+    }
+    fn calls<'e>(e: &'e Expr, fid: u32, out: &mut Vec<&'e [Expr]>) {
+        if let EK::Call(callee, args) = &e.kind
+            && let EK::Addr(g) = &callee.kind
+            && matches!(g.kind, EK::Func(id) if id == fid)
+        {
+            out.push(args);
+        }
+        e.children().into_iter().for_each(|x| calls(x, fid, out));
+    }
+    fn parameter(e: &Expr) -> Option<u32> {
+        match &e.kind {
+            EK::Cast(x) => parameter(x),
+            EK::Load(x) => match x.kind {
+                EK::Local(l) => Some(l),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let mut found = Vec::new();
+    body.exprs().for_each(|e| calls(e, fid, &mut found));
+    !found.is_empty()
+        && found.iter().all(|args| {
+            (theirs.marks.iter().enumerate()).all(|(i, m)| {
+                if !m.value && !m.pointee {
+                    return true;
+                }
+                let Some(p) = args.get(i).and_then(parameter) else {
+                    return false;
+                };
+                (p as usize) < c.nparams
+                    && own.marks.get(p as usize).is_some_and(|o| (o.value || !m.value) && (o.pointee || !m.pointee))
+                    // (A pointer's memory is what the mark is about: the value passed has
+                    // to be the caller's pointer.  A value's mark is about the value.)
+                    && !body.exprs().any(|e| other_use(e, p, false))
+            })
+        })
+}
+
+/// The result of a function marked constant time that no verification of the run gave
+/// one: `note` says what was not checked, and why.
+fn ct_no_result(image: &Image, name: &str, at: Option<(u32, u32)>, note: String) -> FuncReport {
+    let (addr, size) = at.unwrap_or((0, 0));
+    let mut r = super::assembly_report(image, name, addr, Status::Inconclusive(note.clone()), &[]).report;
+    (r.size, r.assembly) = (size, false);
+    r.constant_time = Some(ct_unchecked(&note));
+    r
+}
+
+/// The functions marked constant time (in the source, by `--constant-time` or in a symbol
+/// table) that have no code of their own in the image, each as a result that says so.
+///
+/// A marked function was checked where it had a result: verified as a function, under its
+/// marks.  One with no code of its own had none, and the report said nothing of it: its
+/// only code a clone that is the function under no interface (`bind_clones`: a constant
+/// every caller passes is built in), a function put inline in every caller, one the link
+/// left out, one the image only calls, one that is declared and never defined.  The person
+/// who marked it read a report with no violation in it.  So each is a result: `INCONCLUSIVE`,
+/// constant time not checked, with what the image has of it.
+///
+/// Where its code is inside the functions that call it, those are named, with whether their
+/// checks are checks of that code for the function's own marks (`ct_marks_applied`).  A
+/// function is checked for its own marks, so the code of this one is checked there for the
+/// secrets of the caller, which are its own only where the caller marks them the same way.
+///
+/// `have`: the results the run has so far, and `no_interface` the clones that fit no
+/// interface of their function, by function.  Under `--only`, for the functions it names
+/// (the others are counted, see `ct_unclaimed`).  Not a name the image has as a routine
+/// of the library, whose result, if it has one, comes with the contracts.
+pub(super) fn ct_without_code(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    have: &[&FuncReport],
+    no_interface: &[(u32, String)],
+) -> Vec<FuncReport> {
+    let Some(spec) = &opts.ct_spec else { return Vec::new() };
+    let selected = |name: &str| opts.only.is_empty() || opts.only.iter().any(|n| n == name);
+    let copies: HashSet<u32> = env.copies.values().copied().collect();
+    let has_code = |g: usize| env.func_addr[g].is_some() || copies.contains(&(g as u32));
+    let has_result = |name: &str| have.iter().any(|r| base_of(&r.name) == name);
+    let mut out = Vec::new();
+    // (A definition once: one in a header is a function of every unit that includes it.)
+    let mut seen: HashSet<(&str, u16, u32)> = HashSet::new();
+    for (fid, f) in prog.funcs.iter().enumerate() {
+        let name = &*f.name;
+        if f.builtin || !spec.is_ct(name) || !selected(name) {
+            continue;
+        }
+        let defined = |g: &crate::c::ast::Func| g.body.is_some() && *g.name == *name && !g.builtin;
+        if f.body.is_none() {
+            // Declared only: nothing of the sources to compare code with.
+            if prog.funcs.iter().any(defined) || has_result(name) || super::library_code(image, env, name) {
+                continue;
+            }
+            if !seen.insert((name, u16::MAX, 0)) {
+                continue;
+            }
+            let note = match image.func(name) {
+                Some(_) => format!(
+                    "{CT_NOT_CHECKED}: the sources that were read do not define the function (its code in the image \
+                     is compared with nothing)"
+                ),
+                None => format!(
+                    "{CT_NOT_CHECKED}: the function is declared in the sources that were read, which do not define \
+                     it, and the image has no code of it"
+                ),
+            };
+            let at = image.func(name).map(|s| (s.addr, s.size));
+            out.push(ct_no_result(image, name, at, note));
+            continue;
+        }
+        // (Every function of this definition: it has code if one of them has.)
+        let same = |g: &crate::c::ast::Func| defined(g) && g.loc.file == f.loc.file && g.loc.line == f.loc.line;
+        if !seen.insert((name, f.loc.file, f.loc.line)) {
+            continue;
+        }
+        let fids: Vec<usize> = (0..prog.funcs.len()).filter(|&g| same(&prog.funcs[g])).collect();
+        if fids.iter().any(|&g| has_code(g)) {
+            continue;
+        }
+        debug_assert!(fids.contains(&fid));
+        let mut holders: BTreeMap<u32, bool> = BTreeMap::new();
+        for &g in &fids {
+            for (c, direct) in ct_holders(prog, env, g as u32) {
+                // (Its marks are applied where every function of the definition that the
+                // caller calls has them applied.)
+                let applied = direct && ct_marks_applied(prog, spec, c, g as u32);
+                holders.entry(c).and_modify(|a| *a &= applied).or_insert(applied);
+            }
+        }
+        let mut by_name: Vec<(String, bool)> = (holders.iter())
+            .map(|(&c, &applied)| (prog.funcs[c as usize].name.to_string(), applied))
+            .collect();
+        by_name.sort();
+        by_name.dedup_by(|b, a| {
+            let same = a.0 == b.0;
+            a.1 &= !same || b.1;
+            same
+        });
+        let callers: Vec<String> = by_name.iter().map(|h| h.0.clone()).collect();
+        let clone = (no_interface.iter()).find(|c| fids.contains(&(c.0 as usize)));
+        // (Code the image has under a name that proposes the function, and that was not
+        // taken for it: a name decides nothing, and the result says what was done.)
+        let mut proposed: Vec<&str> = (image.symbols.iter())
+            .filter(|s| s.kind == crate::image::SymKind::Func && s.size > 0)
+            .filter(|s| s.name.len() > name.len() + 1 && super::base_name(&s.name) == name)
+            .map(|s| s.name.as_str())
+            .collect();
+        proposed.sort_unstable();
+        proposed.dedup();
+        let elsewhere = !f.is_static && image.meta.undefined.iter().any(|u| **u == *name);
+        let from = if callers.is_empty() {
+            String::new()
+        } else {
+            format!(", and is followed from its callers: {}", named(&callers))
+        };
+        let mut note = if let Some((_, clone)) = clone {
+            format!(
+                "{CT_NOT_CHECKED}: the function has no code of its own in the image (its code is {clone}, which \
+                 is the function under no calling interface that was tried{from})"
+            )
+        } else if !proposed.is_empty() {
+            format!(
+                "{CT_NOT_CHECKED}: the function has no code of its own in the image (the code named {} was not \
+                 taken for it{from})",
+                proposed.join(", ")
+            )
+        } else if elsewhere {
+            format!(
+                "{CT_NOT_CHECKED}: the code of the function is not in this image, which calls it as an external function"
+            )
+        } else if callers.is_empty() {
+            format!("{CT_NOT_CHECKED}: the function has no code in the image (no function with code calls it)")
+        } else {
+            format!(
+                "{CT_NOT_CHECKED}: the function has no code of its own in the image (inlined into its callers: {})",
+                named(&callers)
+            )
+        };
+        if !elsewhere && !callers.is_empty() {
+            let pick = |applied: bool| -> Vec<String> {
+                (by_name.iter().filter(|h| h.1 == applied))
+                    .map(|h| h.0.clone())
+                    .collect()
+            };
+            let (with, without) = (pick(true), pick(false));
+            let how = "marked constant time, each call passing for what it marks secret a parameter of the caller \
+                       marked so";
+            note.push_str(&match (with.is_empty(), without.is_empty()) {
+                (false, true) => format!(
+                    "; the checks of {} are checks of its code for its marks ({how})",
+                    named(&with)
+                ),
+                (false, false) => format!(
+                    "; the checks of {} are checks of its code for its marks ({how}), and nothing checks its code \
+                     for them in {}",
+                    named(&with),
+                    named(&without)
+                ),
+                _ => "; nothing checks its code for its own marks there (a function is checked for its own marks: \
+                      marking its callers constant time, with the same secrets, checks its code for them)"
+                    .to_string(),
+            });
+        }
+        if prog.funcs.iter().filter(|g| defined(g)).count() > fids.len() {
+            let file = prog.files.get(f.loc.file as usize).map_or("", |s| s.as_str());
+            let file = file.rsplit('/').next().unwrap_or(file);
+            note.push_str(&format!(" (the one defined at {file}:{})", f.loc.line));
+        }
+        out.push(ct_no_result(image, name, None, note));
+    }
+    out
+}
+
+/// What the claim of a function marked constant time says where the function has a result
+/// that no check of constant time gave (see `ct_unclaimed`).
+fn ct_unclaimed_note(r: &FuncReport) -> String {
+    if matches!(r.status, Status::Mismatch(_)) {
+        format!("{CT_NOT_CHECKED}: the binary differs from the source")
+    } else if r.assembly {
+        format!(
+            "{CT_NOT_CHECKED}: the function is written in assembly (its instructions are compared with that \
+             text, and their timing is not checked)"
+        )
+    } else if r.library.is_some() {
+        format!("{CT_NOT_CHECKED}: the library contract does not establish constant time")
+    } else {
+        format!("{CT_NOT_CHECKED}: the verification that gave this result made no check of constant time")
+    }
+}
+
+/// Every function marked constant time ends with a result that has a claim, or is counted:
+/// the last thing done to a report.
+///
+/// * A result of a marked function that no check of constant time gave (a routine written
+///   in assembly, which is compared with its text; a routine of the library proved against
+///   its contract) said nothing of its timing, and read `PROVED`.  It has the claim that
+///   says so, and is not proved: the mark asks for what was not established.
+/// * `absent`, the functions with no code of their own (`ct_without_code`), are results.
+/// * A marked function that still has no result (the image has it as a routine of the
+///   library that nothing was verified of) gets one.
+/// * Under `--only`, the marked functions it leaves out that no check reached are not
+///   results (the run is of the functions asked for): they are counted, by name
+///   (`Report::constant_time_not_selected`), so that the summary says how many marks the
+///   run did not look at.
+pub(super) fn ct_unclaimed(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    opts: &Options,
+    report: &mut Report,
+    absent: Vec<FuncReport>,
+) {
+    let Some(spec) = &opts.ct_spec else { return };
+    for r in &mut report.funcs {
+        if r.constant_time.is_some() || !spec.is_ct(base_of(&r.name)) {
+            continue;
+        }
+        let note = ct_unclaimed_note(r);
+        if matches!(r.status, Status::Proved | Status::Bounded(_)) {
+            r.status = Status::Inconclusive(note.clone());
+            r.unconditional = false;
+        }
+        r.constant_time = Some(ct_unchecked(&note));
+    }
+    report.funcs.extend(absent);
+    let selected = |name: &str| opts.only.is_empty() || opts.only.iter().any(|n| n == name);
+    let mut seen: HashSet<&str> = HashSet::new();
+    for f in &prog.funcs {
+        let name = &*f.name;
+        if f.builtin || !spec.is_ct(name) || !seen.insert(name) {
+            continue;
+        }
+        if report.funcs.iter().any(|r| base_of(&r.name) == name) {
+            continue;
+        }
+        if !selected(name) {
+            report.constant_time_not_selected.push(name.to_string());
+            continue;
+        }
+        let note = match image.func(name) {
+            Some(_) if super::library_code(image, env, name) => format!(
+                "{CT_NOT_CHECKED}: the sources that were read do not define the function, and its code in the \
+                 image was verified against nothing"
+            ),
+            _ => format!("{CT_NOT_CHECKED}: the function was not verified in this run"),
+        };
+        let at = image.func(name).map(|s| (s.addr, s.size));
+        report.funcs.push(ct_no_result(image, name, at, note));
+    }
+}
+
+/// The name of the function a result is of: that of a further copy names its address too.
+fn base_of(name: &str) -> &str {
+    name.split_once(" @ 0x").map_or(name, |s| s.0)
+}
+
 /// The checks that the rounds of `ct_auto` made and that got the time to end, for the rounds
 /// that are made again in the same run (see `verify_placed`: the checks that the first part
 /// of a run under `--timeout` did not finish are made after the other functions, from the
@@ -4725,5 +5084,126 @@ mod tests {
         ctx.pc.push(ne);
         c.stored(&mut ctx, data, key);
         assert!(c.nonnull_stores.is_empty());
+    }
+
+    /// The result of a marked function with no code of its own, for the source `text`
+    /// (`inner` is that function; the others have code, each a `bx lr` under its name):
+    /// what `ct_without_code` says of it.
+    fn without_code(text: &str, with_code: &[&str]) -> String {
+        use super::super::{CEnv, Options as Run};
+        let symbols: String = (with_code.iter().enumerate())
+            .map(|(i, name)| format!("{:x} T {name}\n", 0x1000 + 2 * i))
+            .collect();
+        let code: Vec<u8> = with_code.iter().flat_map(|_| [0x70, 0x47]).collect();
+        let image = Image::from_raw(&code, 0x1000, &symbols).unwrap();
+        let prog = crate::c::parse_text("a.c", text, &Default::default()).unwrap();
+        let mut env = CEnv::new(&prog, &image);
+        env.callers = crate::c::callers::callers_except(&prog, &vec![false; prog.funcs.len()]);
+        let spec = Spec::new(&prog, &image, &[], &Options::default()).expect("a function is marked");
+        let opts = Run {
+            ct_spec: Some(std::sync::Arc::new(spec)),
+            ..Run::default()
+        };
+        let found = super::ct_without_code(&prog, &image, &env, &opts, &[], &[]);
+        let [r] = &found[..] else {
+            panic!("{} results", found.len())
+        };
+        assert_eq!(r.name, "inner");
+        assert_eq!((r.addr, r.size, r.paths), (0, 0, 0));
+        let c = r.constant_time.as_ref().expect("a claim");
+        assert_eq!(c.claim, "inconclusive");
+        assert_eq!(r.status.detail(), c.note);
+        c.note.clone()
+    }
+
+    const CT: &str = "__attribute__((cverif_constant_time))";
+    const SECRET: &str = "__attribute__((cverif_secret))";
+
+    /// Where the code of a marked function is inside its callers, the check of a caller is
+    /// a check of that code for the function's own marks only where the caller is marked
+    /// itself and passes, for each parameter the function marks, a parameter of its own
+    /// marked the same way that it does nothing else with than read it.  Anything else (a
+    /// caller that is not marked, another value, the same parameter after the caller wrote
+    /// it, a value where the memory is marked) is said not to be one: the claim is open.
+    #[test]
+    fn the_marks_of_a_function_without_code_are_applied_where_a_caller_passes_its_own_secrets() {
+        let inner = format!("{CT} static unsigned inner({SECRET} unsigned s, unsigned p) {{ return s ^ p; }}");
+        let applied = "; the checks of top are checks of its code for its marks (";
+        let nowhere = "; nothing checks its code for its own marks there (";
+        let top = |params: &str, body: &str| format!("{inner}\n{CT} unsigned top({params}) {{ {body} }}");
+        let says = |params: &str, body: &str| without_code(&top(params, body), &["top"]);
+        let secret = format!("{SECRET} unsigned k, unsigned a");
+        // Its own secret, as it got it (also through a conversion).
+        assert!(says(&secret, "return inner(k, a) + 1;").contains(applied));
+        assert!(says(&secret, "return inner((unsigned char)k, a);").contains(applied));
+        assert!(says(&secret, "return inner(k, 1) + inner(k, a + 2);").contains(applied));
+        // Another value: a parameter it does not mark, something computed, a constant.
+        assert!(says(&secret, "return inner(a, k);").contains(nowhere));
+        assert!(says(&secret, "return inner(k + 1, a);").contains(nowhere));
+        assert!(says(&secret, "return inner(k ^ a, a);").contains(nowhere));
+        assert!(says(&secret, "return inner(7, a);").contains(nowhere));
+        // One call of several that passes something else.
+        assert!(says(&secret, "return inner(k, a) + inner(a, a);").contains(nowhere));
+        // Its secret parameter, which it wrote first, or whose address it took.
+        assert!(says(&secret, "k = a; return inner(k, a);").contains(nowhere));
+        assert!(says(&secret, "k += 1; return inner(k, a);").contains(nowhere));
+        assert!(says(&secret, "unsigned *q = &k; *q = a; return inner(k, a);").contains(nowhere));
+        // A caller that marks nothing, and one that is not marked at all.
+        assert!(says("unsigned k, unsigned a", "return inner(k, a);").contains(nowhere));
+        let plain = format!("{inner}\nunsigned top(unsigned k, unsigned a) {{ return inner(k, a); }}");
+        assert!(without_code(&plain, &["top"]).contains(nowhere));
+        // The memory a pointer points to is not its value, and the other way round.
+        let deref = format!("{CT} static unsigned inner(const unsigned char *{SECRET} s) {{ return s[0]; }}");
+        let over = |params: &str, arg: &str| {
+            let text = format!("{deref}\n{CT} unsigned top({params}) {{ return inner({arg}); }}");
+            without_code(&text, &["top"])
+        };
+        let pointer = format!("const unsigned char *{SECRET} key, const unsigned char *pub");
+        assert!(over(&pointer, "key").contains(applied));
+        assert!(over(&pointer, "pub").contains(nowhere));
+        assert!(over(&pointer, "key + 1").contains(nowhere));
+        assert!(over(&format!("{SECRET} unsigned v"), "(const unsigned char *)v").contains(nowhere));
+    }
+
+    /// The callers named are the functions with code that hold the function's: those that
+    /// call it, and those that call a function with no code that does.  Each is said to
+    /// apply the marks or not; one that reaches the function through another without code
+    /// does not.
+    #[test]
+    fn the_callers_that_hold_the_code_of_a_marked_function_are_named() {
+        let text = format!(
+            "{CT} static unsigned inner({SECRET} unsigned s) {{ return s * 3; }}\n\
+             static unsigned mid(unsigned s) {{ return inner(s) + 1; }}\n\
+             {CT} unsigned far({SECRET} unsigned k) {{ return mid(k); }}\n\
+             {CT} unsigned near({SECRET} unsigned k) {{ return inner(k); }}\n\
+             unsigned apart(unsigned k) {{ return k; }}"
+        );
+        let note = without_code(&text, &["far", "near", "apart"]);
+        assert_eq!(
+            note,
+            "constant time not checked: the function has no code of its own in the image (inlined into its \
+             callers: far, near); the checks of near are checks of its code for its marks (marked constant time, \
+             each call passing for what it marks secret a parameter of the caller marked so), and nothing checks \
+             its code for them in far"
+        );
+        // Every caller applies them.
+        let text = format!(
+            "{CT} static unsigned inner({SECRET} unsigned s) {{ return s * 3; }}\n\
+             {CT} unsigned near({SECRET} unsigned k) {{ return inner(k); }}"
+        );
+        assert_eq!(
+            without_code(&text, &["near"]),
+            "constant time not checked: the function has no code of its own in the image (inlined into its \
+             callers: near); the checks of near are checks of its code for its marks (marked constant time, each \
+             call passing for what it marks secret a parameter of the caller marked so)"
+        );
+        // Nothing with code calls it.
+        let text = format!(
+            "{CT} static unsigned inner({SECRET} unsigned s) {{ return s * 3; }}\nunsigned apart(void) {{ return 1; }}"
+        );
+        assert_eq!(
+            without_code(&text, &["apart"]),
+            "constant time not checked: the function has no code in the image (no function with code calls it)"
+        );
     }
 }

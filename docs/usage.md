@@ -1109,6 +1109,10 @@ still verifies `next_count` and identifies the missing `next_cout`. A selected
 function counts as a match even if its verification is bounded, inconclusive
 or unsupported.
 
+The functions marked constant time that `--only` leaves out are not checked,
+unless a selected function gives them secrets. The summary says how many
+there are (see [constant-time.md](constant-time.md#marked-functions-that-are-not-checked)).
+
 ## Certified answers
 
 `--certify` (or the environment variable `CVERIF_CERTIFY=1`) has every UNSAT
