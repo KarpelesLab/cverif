@@ -1246,7 +1246,7 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
          #define ATOMIC_FLAG_INIT { 0 }\n#define ATOMIC_VAR_INIT(v) (v)\n#define kill_dependency(y) (y)\n\
          #define atomic_init(p, v) __c11_atomic_init(p, v)\n\
          #define atomic_thread_fence(mo) __atomic_thread_fence(mo)\n#define atomic_signal_fence(mo) __atomic_signal_fence(mo)\n\
-         #define atomic_is_lock_free(p) (sizeof(*(p)) <= 4)\n\
+         #define atomic_is_lock_free(p) ((_Bool)(sizeof(*(p)) <= 4))\n\
          #define atomic_store_explicit(p, v, mo) __atomic_store_n(p, v, mo)\n#define atomic_store(p, v) __atomic_store_n(p, v, 5)\n\
          #define atomic_load_explicit(p, mo) __atomic_load_n(p, mo)\n#define atomic_load(p) __atomic_load_n(p, 5)\n\
          #define atomic_exchange_explicit(p, v, mo) __atomic_exchange_n(p, v, mo)\n#define atomic_exchange(p, v) __atomic_exchange_n(p, v, 5)\n\
@@ -1304,7 +1304,7 @@ const MODEL: &str = "\
 #define __cverif_overflow(op, wide, a, b, r) ({ typeof(a) __cv_a; typeof(b) __cv_b; (void)((__cv_a = (a)) + (__cv_b = (b))); typeof(r) __cv_r = (r); \
 __cverif_static_assert(sizeof(__cv_a) <= 4 && sizeof(__cv_b) <= 4 && sizeof(*__cv_r) <= 4, \"64-bit overflow built-ins are not modelled\"); \
 wide __cv_t = (wide)(long long)__cv_a op (wide)(long long)__cv_b; *__cv_r = (typeof(*__cv_r))__cv_t; \
-(wide)(long long)*__cv_r != __cv_t; })\n";
+(_Bool)((wide)(long long)*__cv_r != __cv_t); })\n";
 
 impl Preprocessor {
     /// `defines` holds `-D` and `-U` options in command-line order; a `None` value undefines.

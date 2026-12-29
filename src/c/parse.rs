@@ -6127,6 +6127,38 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The result and parameter types of the built-in `name` of `BUILTINS`, where the table's
+    /// are not its prototype's: `long __builtin_labs(long)` where `long` is a type of its
+    /// own, and `uint32_t __builtin_bswap32(uint32_t)`, whose `uint32_t` is `unsigned long`
+    /// to GCC and `unsigned int` to clang (measured with `_Generic` on both).  The values
+    /// are the same either way; the type shows in `_Generic`, `typeof` and what the result
+    /// is combined with.
+    fn builtin_types(&mut self, name: &str, ret: TypeId, params: &[TypeId], loc: Loc) -> Res<(TypeId, Vec<TypeId>)> {
+        let all = |t: TypeId| (t, vec![t; params.len()]);
+        if !self.prog.distinct_long {
+            return Ok((ret, params.to_vec()));
+        }
+        Ok(match name {
+            "__builtin_labs" => all(LONG),
+            "__builtin_bswap32" => {
+                self.prog.enum_rule_used = true;
+                match self.prog.parsed_by {
+                    super::target::Compiler::Gcc(..) => all(ULONG),
+                    super::target::Compiler::Clang(..) => all(UINT),
+                    _ => {
+                        return err(
+                            loc,
+                            "the type of __builtin_bswap32 (uint32_t) is unsigned long to GCC and unsigned int \
+                             to clang, and the compiler that built the unit is not known: name it with \
+                             --compiler",
+                        );
+                    }
+                }
+            }
+            _ => (ret, params.to_vec()),
+        })
+    }
+
     /// The type of a character with the prefix `L` (`wchar_t`), `u` (`char16_t`) or `U`
     /// (`char32_t`), in a character constant or a string literal.  GCC and clang agree on
     /// `unsigned int` for `wchar_t` (`unsigned short` under -fshort-wchar) and on `unsigned
@@ -7495,6 +7527,21 @@ impl<'a> Parser<'a> {
                         // an undeclared function it was before.)
                         let known = matches!(plain, "memcpy" | "memmove" | "memset")
                             || matches!(self.lookup(plain), Some(Sym::Func(_)));
+                        // (The result of the built-in has the type of its own prototype,
+                        // `char *` or `void *`, whatever the unit declares: an undeclared
+                        // function returns that, not the `int` of one called undeclared.)
+                        if !known && self.lookup(plain).is_none() && drop.len() == 1 {
+                            let pointee = if plain.starts_with("mem") { VOID } else { self.prog.plain_char() };
+                            let ft = Rc::new(FuncType {
+                                ret: self.prog.ptr_to(pointee),
+                                params: Vec::new(),
+                                variadic: false,
+                                proto: false,
+                                nonsecure: false,
+                            });
+                            let id = self.declare_func(&plain.into(), None, ft, &Spec::default(), loc);
+                            self.declared_under_pragma(id);
+                        }
                         self.toks[self.pos].tok = Tok::Ident(if known {
                             format!("__builtin_{plain}").into()
                         } else {
@@ -7588,7 +7635,9 @@ impl<'a> Parser<'a> {
                             }
                         }
                         self.expect(")")?;
-                        let ty = if name.ends_with('f') { FLOAT } else { DOUBLE };
+                        // (`__builtin_inf` is the `double` one: its last letter is no suffix.)
+                        let single = matches!(&**name, "__builtin_inff" | "__builtin_huge_valf" | "__builtin_nanf");
+                        let ty = if single { FLOAT } else { DOUBLE };
                         return Ok(Expr {
                             kind: EK::FConst(if nan { f64::NAN } else { f64::INFINITY }),
                             ty,
@@ -7675,9 +7724,10 @@ impl<'a> Parser<'a> {
                                 .then(|| ("__builtin_return_address", self.prog.ptr_to(VOID), &[UINT][..]))
                         });
                         if let Some((bn, ret, params)) = builtin {
+                            let (ret, params) = self.builtin_types(bn, ret, params, loc)?;
                             let ft = Rc::new(FuncType {
                                 ret,
-                                params: params.to_vec(),
+                                params,
                                 variadic: false,
                                 proto: true,
                                 nonsecure: false,
@@ -7699,10 +7749,15 @@ impl<'a> Parser<'a> {
                                 return Ok(self.builtin_function(plain, ft, loc));
                             }
                             s
-                        } else if self.is("(") && !name.starts_with("__builtin_") {
+                        } else if self.is("(")
+                            && !["__builtin_", "__atomic_", "__sync_", "__c11_atomic_"]
+                                .iter()
+                                .any(|p| name.starts_with(p))
+                        {
                             // A call of a function never declared: `int name()`, as the
                             // compilers that accept it read it.  (Not a built-in this
-                            // front end does not know: that one has a meaning of its own.)
+                            // front end does not know: that one has a meaning of its own,
+                            // and a type of its own: `__atomic_is_lock_free` is a `_Bool`.)
                             let ft = Rc::new(FuncType {
                                 ret: INT,
                                 params: Vec::new(),
