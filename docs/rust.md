@@ -645,8 +645,8 @@ visible here, and a glob import gives a 'pick' that may be of that kind
 A glob that leads to the same item is no such case. From another crate,
 the constructor of any struct without named fields and of any enum
 variant counts as hidden (`#[non_exhaustive]` keeps it in its crate), so
-a glob of the variants of a dependency's enum with a variant named
-`None`, `Some`, `Ok` or `Err` is refused.
+an import of a variant named `None`, `Some`, `Ok` or `Err` of a
+dependency's enum is refused.
 
 Ambiguous names, cyclic glob
 imports and globs from unavailable modules or enums with unresolved

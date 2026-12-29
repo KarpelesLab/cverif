@@ -3565,3 +3565,71 @@ fn a_compile_error_under_a_condition_that_is_not_decided_is_not_in_the_build() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn an_import_from_a_dependency_does_not_bring_what_stays_in_that_crate() {
+    let what = "leads to a name of two kinds, one of them not visible here";
+    let dir = scratch("hidden-dependency");
+    let (main, lib) = (dir.join("main.rs"), dir.join("other.rs"));
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"other","pkg":"other@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"other@1","deps":[]}
+    ]}}"#;
+    let stream = [
+        artifact(&lib, "other@1", "other", "lib"),
+        artifact(&main, "firmware", "firmware", "lib"),
+    ];
+    let check = |source: &str, library: &str| {
+        let source = format!("extern crate other; {source}");
+        cargo_status(
+            "hidden-dependency",
+            &stream,
+            graph,
+            &[(&main, &source), (&lib, library)],
+        )
+    };
+    let plain = "#[no_mangle] pub fn f(x: u32) -> u32 { x.wrapping_add(3) }";
+    // The private function of the dependency is not what `size_of` means
+    // here: rustc calls the one of the prelude, which gives 1.
+    let twice = "pub mod size_of { pub const N: usize = 3; } fn size_of<T>() -> usize { 99 } \
+                 pub fn own() -> usize { size_of::<u32>() }";
+    let sized = "#[no_mangle] pub fn f(x: u32) -> u32 { x.wrapping_add(size_of::<u8>() as u32 + 2) }";
+    let why = check(&format!("use other::*; {sized}"), twice).unwrap_err();
+    assert!(why.contains(what) && why.contains("'size_of'"), "{why}");
+    let why = check(&format!("use other::size_of; {sized}"), twice).unwrap_err();
+    assert!(why.contains(what), "{why}");
+    // `non_exhaustive` keeps a constructor in its crate, so `K(x)` is the
+    // function that the glob gives. Attributes are not looked at: every
+    // struct without named fields counts.
+    let made = "mod b { pub fn K(x: u32) -> u32 { x.wrapping_add(3) } } use other::K; use b::*; \
+                #[no_mangle] pub fn f(x: u32) -> u32 { K(x) }";
+    let why = check(made, "#[non_exhaustive] pub struct K(pub u32);").unwrap_err();
+    assert!(why.contains(what) && why.contains("a glob import gives a 'K'"), "{why}");
+    let beside = format!("mod b {{ pub fn K(x: u32) -> u32 {{ x }} }} use other::K; use b::*; {plain}");
+    let why = check(&beside, "pub struct K(pub u32);").unwrap_err();
+    assert!(why.contains(what), "{why}");
+    // A variant under a name of the prelude.
+    let why = check(
+        &format!("use other::Parity::None; {plain}"),
+        "pub enum Parity { None, Even }",
+    )
+    .unwrap_err();
+    assert!(why.contains(what) && why.contains("'None'"), "{why}");
+    // What stays read: the import alone, with a glob of the same crate,
+    // and a struct with named fields beside a function of another module.
+    for (source, library) in [
+        (format!("use other::K; {plain}"), "pub struct K(pub u32);"),
+        (format!("use other::K; use other::*; {plain}"), "pub struct K(pub u32);"),
+        (
+            format!("mod b {{ pub fn K(x: u32) -> u32 {{ x }} }} use other::K; use b::*; {plain}"),
+            "pub struct K { pub x: u32 }",
+        ),
+        (
+            format!("use other::Parity::Even; {plain}"),
+            "pub enum Parity { None, Even }",
+        ),
+    ] {
+        assert_eq!(check(&source, library), Ok(Status::Proved), "{source} with {library}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
