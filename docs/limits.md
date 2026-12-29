@@ -1045,6 +1045,13 @@ Limits of discovery:
 
 ## Limits of the constant-time claim
 
+* The marks of a function are read by its name.  Several functions of one name (static
+  ones of different units, or a static one and the external function of that name) that do
+  not carry the same marks are not checked: each marked one is `INCONCLUSIVE`, `constant
+  time not checked`, and a call of the name is a call of a function that is not marked (see
+  [constant-time.md](constant-time.md#marks-in-the-symbol-table)).  A
+  function given secrets is checked for its callers only where its name is that of one
+  definition and of no function the sources only declare.
 * What is modelled is the core's instruction timing.  Caches and branch predictors (Cortex-M7,
   cores with a flash accelerator) are not, beyond refusing secret-dependent addresses and
   branches, which is what they need; neither are bus contention, wait states and DMA, which

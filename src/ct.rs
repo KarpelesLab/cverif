@@ -907,6 +907,9 @@ pub struct Spec {
     readonly: Vec<String>,
     /// What is declared public.
     declared: Public,
+    /// The functions marked constant time whose marks are not read (see [`Spec::refused`]):
+    /// by function, with the reason.
+    refused: Arc<(BTreeMap<u32, String>, BTreeSet<String>)>,
 }
 
 /// The function code built with a stack protector calls when the canary it saved in its
@@ -941,25 +944,171 @@ fn param_names(f: &crate::c::ast::Func) -> Vec<String> {
         .collect()
 }
 
-/// Check that what the command line names exists in the program.
-pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
-    for (name, params) in &opts.funcs {
-        let Some(f) = prog.funcs.iter().find(|f| *f.name == **name && !f.builtin) else {
-            return Err(format!("--constant-time: no function {name} in the sources"));
+/// The marks the source carries, by the function and the object that carry them
+/// (`Program::ct_marks`, which the parser fills as it resolves each declaration): never by a
+/// name.  Two units may each have a static function, or a static object, of one name, of
+/// which only one is marked; read by name, the mark of one was the other's too.
+///
+/// A `Program` that other code than the parser filled may carry marks in its sets of names
+/// alone (`Program::constant_time` and the like, which are public): a name there that the
+/// marks of no function or object of that name account for is taken as the command line's
+/// is, of every function or object of the name.
+struct Declared {
+    /// Per function: marked constant time.
+    ct: Vec<bool>,
+    /// Per function: the parameters marked secret, and those marked public.
+    secret: Vec<BTreeSet<usize>>,
+    public: Vec<BTreeSet<usize>>,
+    /// Per object: secret, public, and what it points to public.
+    secret_obj: Vec<bool>,
+    public_obj: Vec<bool>,
+    pointee_obj: Vec<bool>,
+}
+
+impl Declared {
+    fn of(prog: &Program) -> Declared {
+        let m = &prog.ct_marks;
+        let named = |ids: &mut dyn Iterator<Item = u32>| -> HashSet<&str> {
+            ids.filter_map(|i| prog.funcs.get(i as usize).map(|f| &*f.name))
+                .collect()
         };
-        let names = param_names(f);
-        for p in params {
-            let Some((i, deref)) = param_ref(&names, p) else {
-                return Err(format!("--constant-time {name}: no parameter {p}"));
+        let ct_names = named(&mut m.constant_time.iter().copied());
+        let params = |of: &HashMap<u32, BTreeSet<usize>>, names: &HashMap<Arc<str>, BTreeSet<usize>>| {
+            let mut known: HashMap<&str, BTreeSet<usize>> = HashMap::new();
+            for (&i, set) in of {
+                if let Some(f) = prog.funcs.get(i as usize) {
+                    known.entry(&*f.name).or_default().extend(set.iter().copied());
+                }
+            }
+            (prog.funcs.iter().enumerate())
+                .map(|(i, f)| {
+                    let mut set = of.get(&(i as u32)).cloned().unwrap_or_default();
+                    if let Some(all) = names.get(&f.name).filter(|_| !f.builtin) {
+                        set.extend(
+                            all.iter()
+                                .filter(|p| !known.get(&*f.name).is_some_and(|k| k.contains(p))),
+                        );
+                    }
+                    set
+                })
+                .collect::<Vec<_>>()
+        };
+        let objects = |of: &HashSet<u32>, names: &HashSet<Arc<str>>| {
+            let known: HashSet<&str> = (of.iter())
+                .filter_map(|&i| prog.globals.get(i as usize).map(|g| &*g.name))
+                .collect();
+            (prog.globals.iter().enumerate())
+                .map(|(i, g)| of.contains(&(i as u32)) || (names.contains(&g.name) && !known.contains(&*g.name)))
+                .collect::<Vec<_>>()
+        };
+        Declared {
+            ct: (prog.funcs.iter().enumerate())
+                .map(|(i, f)| {
+                    m.constant_time.contains(&(i as u32))
+                        || (!f.builtin && prog.constant_time.contains(&f.name) && !ct_names.contains(&*f.name))
+                })
+                .collect(),
+            secret: params(&m.secret_params, &prog.secret_params),
+            public: params(&m.public_params, &prog.public_params),
+            secret_obj: objects(&m.secret_globals, &prog.secret_globals),
+            public_obj: objects(&m.public_globals, &prog.public_globals),
+            pointee_obj: objects(&m.public_pointee_globals, &prog.public_pointee_globals),
+        }
+    }
+}
+
+/// Where a function or an object of the sources is declared, for a message that has to tell
+/// two of one name apart: `file:line`.
+fn declared_at(prog: &Program, loc: crate::c::lex::Loc) -> String {
+    let file = prog.files.get(loc.file as usize).map_or("?", |s| s.as_str());
+    format!("{}:{}", file.rsplit(['/', '\\']).next().unwrap_or(file), loc.line)
+}
+
+/// The functions of the sources named `name`: every one of them is what a name on the
+/// command line (or in a symbol table) names.  Two units may each have a static function
+/// of the name; a name tells no unit, so none of them is picked over the other.
+fn functions_named<'a>(prog: &'a Program, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+    (prog.funcs.iter().enumerate())
+        .filter(move |(_, f)| *f.name == *name && !f.builtin)
+        .map(|f| f.0)
+}
+
+/// The marks of each function, from its own declarations and from the command line, which
+/// names every function of a name: `None` for a function that is not marked constant time.
+fn own_marks(prog: &Program, opts: &Options, declared: &Declared) -> Vec<Option<Vec<Mark>>> {
+    (prog.funcs.iter().enumerate())
+        .map(|(fid, f)| {
+            if f.builtin {
+                return None;
+            }
+            let cli: Vec<&(String, Vec<String>)> = opts.funcs.iter().filter(|c| *c.0 == *f.name).collect();
+            if !declared.ct[fid] && cli.is_empty() {
+                return None;
+            }
+            let n = f.ty.params.len();
+            let mut marks = vec![Mark::default(); n];
+            for &i in declared.secret[fid].iter().filter(|&&i| i < n) {
+                if prog.is_ptr(f.ty.params[i]) {
+                    marks[i].pointee = true;
+                } else {
+                    marks[i].value = true;
+                }
+            }
+            let names = param_names(f);
+            for (_, params) in cli {
+                for p in params {
+                    if let Some((i, deref)) = param_ref(&names, p) {
+                        if deref {
+                            marks[i].pointee = true;
+                        } else {
+                            marks[i].value = true;
+                        }
+                    }
+                }
+            }
+            Some(marks)
+        })
+        .collect()
+}
+
+/// Check that what the command line names exists in the program.
+///
+/// A name names every function, or every object, of the sources so called (two units may
+/// each have a static one): what is said of the name has to be sayable of each, so a
+/// parameter one of them does not have is an error that names that one.
+pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
+    let declared = Declared::of(prog);
+    for (name, params) in &opts.funcs {
+        let all: Vec<usize> = functions_named(prog, name).collect();
+        if all.is_empty() {
+            return Err(format!("--constant-time: no function {name} in the sources"));
+        }
+        for &fid in &all {
+            let f = &prog.funcs[fid];
+            // (Which one, where the name is of several.)
+            let which = if all.len() > 1 {
+                format!(
+                    " (the function declared at {}, one of {} of that name)",
+                    declared_at(prog, f.loc),
+                    all.len()
+                )
+            } else {
+                String::new()
             };
-            let ty = f.ty.params[i];
-            if deref
-                && !prog.is_ptr(ty)
-                && crate::rust::slice_max_len(prog, ty).is_none()
-                && crate::rust::tagged::borrow_variant(prog, ty).is_none()
-                && crate::rust::tagged::raw_variant(prog, ty).is_none()
-            {
-                return Err(format!("--constant-time {name}: parameter {p} is not a pointer"));
+            let names = param_names(f);
+            for p in params {
+                let Some((i, deref)) = param_ref(&names, p) else {
+                    return Err(format!("--constant-time {name}: no parameter {p}{which}"));
+                };
+                let ty = f.ty.params[i];
+                if deref
+                    && !prog.is_ptr(ty)
+                    && crate::rust::slice_max_len(prog, ty).is_none()
+                    && crate::rust::tagged::borrow_variant(prog, ty).is_none()
+                    && crate::rust::tagged::raw_variant(prog, ty).is_none()
+                {
+                    return Err(format!("--constant-time {name}: parameter {p} is not a pointer{which}"));
+                }
             }
         }
     }
@@ -968,21 +1117,24 @@ pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
             return Err(format!("--secret: no object {g} in the sources"));
         }
     }
+    let secret_obj = |g: usize| declared.secret_obj[g] || opts.secrets.iter().any(|s| **s == *prog.globals[g].name);
     for p in &opts.public {
         match resolve_public(prog, p)? {
-            PublicName::Object(g) => {
-                let name = &prog.globals[g].name;
-                if prog.secret_globals.contains(name) || opts.secrets.iter().any(|s| **s == **name) {
+            PublicName::Object(objects) => {
+                if objects.into_iter().any(secret_obj) {
                     return Err(format!("--public {p}: the object is also declared secret"));
                 }
             }
-            PublicName::Param(fid, i) => {
-                let f = &prog.funcs[fid];
-                let marked = prog.secret_params.get(&f.name).is_some_and(|s| s.contains(&i))
-                    || (opts.funcs.iter().filter(|c| *c.0 == *f.name))
-                        .any(|c| (c.1.iter()).any(|q| param_ref(&param_names(f), q).is_some_and(|r| r == (i, true))));
-                if marked {
-                    return Err(format!("--public {p}: the memory it points to is also declared secret"));
+            PublicName::Param(params) => {
+                for (fid, i) in params {
+                    let f = &prog.funcs[fid];
+                    let marked = declared.secret[fid].contains(&i)
+                        || (opts.funcs.iter().filter(|c| *c.0 == *f.name)).any(|c| {
+                            (c.1.iter()).any(|q| param_ref(&param_names(f), q).is_some_and(|r| r == (i, true)))
+                        });
+                    if marked {
+                        return Err(format!("--public {p}: the memory it points to is also declared secret"));
+                    }
                 }
             }
             PublicName::Member(..)
@@ -991,19 +1143,19 @@ pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
             | PublicName::PointeeObject(..) => {}
         }
     }
-    // (In order of name: the one named is the same from run to run.)
-    let mut globals: Vec<_> = prog.public_globals.iter().collect();
-    globals.sort();
-    for g in globals {
-        if prog.secret_globals.contains(g) {
-            return Err(format!("object {g} is declared both secret and public"));
+    // (In the order of the program: the one named is the same from run to run.)
+    for (i, g) in prog.globals.iter().enumerate() {
+        if declared.public_obj[i] && declared.secret_obj[i] {
+            return Err(format!("object {} is declared both secret and public", g.name));
         }
     }
-    let mut params: Vec<_> = prog.public_params.iter().collect();
-    params.sort_by(|a, b| a.0.cmp(b.0));
-    for (f, set) in params {
-        if let Some(i) = prog.secret_params.get(f).and_then(|s| s.intersection(set).next()) {
-            return Err(format!("parameter {} of {f} is declared both secret and public", i + 1));
+    for (fid, f) in prog.funcs.iter().enumerate() {
+        if let Some(i) = declared.secret[fid].intersection(&declared.public[fid]).next() {
+            return Err(format!(
+                "parameter {} of {} is declared both secret and public",
+                i + 1,
+                f.name
+            ));
         }
     }
     Ok(())
@@ -1013,18 +1165,19 @@ pub fn validate(prog: &Program, opts: &Options) -> Result<(), String> {
 
 /// What a name given to `--public` names.
 enum PublicName {
-    /// A global object (index).
-    Object(usize),
+    /// The global objects of the name (indices): every one, see `functions_named`.
+    Object(Vec<usize>),
     /// A member of the records named so (record ids, member name).
     Member(Vec<u32>, String),
     /// The records named so, as a whole.
     Type(Vec<u32>),
-    /// A pointer parameter of a function: (function index, position).
-    Param(usize, usize),
+    /// A pointer parameter of the functions of a name: (function index, position) of each.
+    Param(Vec<(usize, usize)>),
     /// What a pointer member of the records named so points to (record ids, member name).
     PointeeMember(Vec<u32>, String),
-    /// What a pointer object (or each element of an array of them) points to (index).
-    PointeeObject(usize),
+    /// What the pointer objects of the name (or each element of an array of them) point to
+    /// (indices).
+    PointeeObject(Vec<usize>),
 }
 
 /// The records a type name names: a structure or union tag, or a type name (`typedef`), in
@@ -1047,18 +1200,37 @@ fn records_named(prog: &Program, name: &str) -> Vec<u32> {
 fn resolve_public(prog: &Program, name: &str) -> Result<PublicName, String> {
     let bad = |why: String| Err(format!("--public {name}: {why}"));
     if let Some((func, param)) = name.split_once(':') {
-        let Some(fid) = prog.funcs.iter().position(|f| *f.name == *func && !f.builtin) else {
+        // (Every function of the name: the first one of two is not the one that was meant
+        // any more than the second.  What is said of the parameter is said of each, so each
+        // has to have it.)
+        let all: Vec<usize> = functions_named(prog, func).collect();
+        if all.is_empty() {
             return bad(format!("no function {func} in the sources"));
-        };
-        let f = &prog.funcs[fid];
-        return match param_ref(&param_names(f), param) {
-            Some((i, true)) if prog.is_ptr(f.ty.params[i]) => Ok(PublicName::Param(fid, i)),
-            Some((_, true)) => bad(format!("parameter {param} is not a pointer")),
-            Some((_, false)) => bad(format!(
-                "a parameter's value is public unless marked secret; `*{param}` names the memory it points to"
-            )),
-            None => bad(format!("{func} has no parameter {param}")),
-        };
+        }
+        let mut params = Vec::new();
+        for &fid in &all {
+            let f = &prog.funcs[fid];
+            let which = if all.len() > 1 {
+                format!(
+                    " (the function declared at {}, one of {} of that name)",
+                    declared_at(prog, f.loc),
+                    all.len()
+                )
+            } else {
+                String::new()
+            };
+            match param_ref(&param_names(f), param) {
+                Some((i, true)) if prog.is_ptr(f.ty.params[i]) => params.push((fid, i)),
+                Some((_, true)) => return bad(format!("parameter {param} is not a pointer{which}")),
+                Some((_, false)) => {
+                    return bad(format!(
+                        "a parameter's value is public unless marked secret; `*{param}` names the memory it points to"
+                    ));
+                }
+                None => return bad(format!("{func} has no parameter {param}{which}")),
+            }
+        }
+        return Ok(PublicName::Param(params));
     }
     if let Some(target) = name.strip_prefix('*') {
         // What a pointer member, or a pointer object, points to.
@@ -1081,13 +1253,26 @@ fn resolve_public(prog: &Program, name: &str) -> Result<PublicName, String> {
             }
             return Ok(PublicName::PointeeMember(recs, member.to_string()));
         }
-        let Some(g) = prog.globals.iter().position(|g| *g.name == *target) else {
+        // (Every object of the name, as for the functions of one.)
+        let all: Vec<usize> = (prog.globals.iter().enumerate())
+            .filter(|(_, g)| *g.name == *target)
+            .map(|g| g.0)
+            .collect();
+        if all.is_empty() {
             return bad(format!("no object {target} in the sources"));
-        };
-        if !pointer(prog.globals[g].ty) {
-            return bad(format!("object {target} is not a pointer"));
         }
-        return Ok(PublicName::PointeeObject(g));
+        if let Some(&g) = all.iter().find(|&&g| !pointer(prog.globals[g].ty)) {
+            return bad(if all.len() > 1 {
+                let at = declared_at(prog, prog.globals[g].loc);
+                format!(
+                    "object {target} is not a pointer (the one declared at {at}, one of {} of that name)",
+                    all.len()
+                )
+            } else {
+                format!("object {target} is not a pointer")
+            });
+        }
+        return Ok(PublicName::PointeeObject(all));
     }
     if let Some((ty, member)) = name.split_once('.') {
         let recs = records_named(prog, ty);
@@ -1099,8 +1284,12 @@ fn resolve_public(prog: &Program, name: &str) -> Result<PublicName, String> {
         }
         return Ok(PublicName::Member(recs, member.to_string()));
     }
-    if let Some(g) = prog.globals.iter().position(|g| *g.name == *name) {
-        return Ok(PublicName::Object(g));
+    let all: Vec<usize> = (prog.globals.iter().enumerate())
+        .filter(|(_, g)| *g.name == *name)
+        .map(|g| g.0)
+        .collect();
+    if !all.is_empty() {
+        return Ok(PublicName::Object(all));
     }
     let recs = records_named(prog, name);
     if recs.is_empty() {
@@ -1123,8 +1312,14 @@ struct Public {
     members: HashMap<u32, (u32, Ranges)>,
     /// Records public as a whole, with their names.
     whole: HashMap<u32, String>,
-    /// Pointer parameters whose memory is public: function -> positions.
+    /// Pointer parameters whose memory is public: function -> positions.  By name, of every
+    /// function of the name together: what a call of the name has to show of its arguments
+    /// (`Spec::public_params`), whichever of them it reaches.
     params: HashMap<String, BTreeSet<usize>>,
+    /// The same by function (index): what the check of that function assumes of its own
+    /// parameters.  Never by name: the declaration of one function is no assumption about
+    /// another one of its name.
+    own: HashMap<u32, BTreeSet<usize>>,
     /// Pointer parameters to a record public as a whole: function -> positions.
     typed: HashMap<String, BTreeSet<usize>>,
     /// Types of objects (a record, an array of records) with public parts: their record.
@@ -1154,24 +1349,24 @@ const MAX_PUBLIC_RANGES: usize = 4096;
 impl Public {
     fn new(prog: &Program, global_addr: &[Option<u32>], opts: &Options) -> Public {
         let mut p = Public::default();
-        let mut objects: BTreeSet<usize> = (prog.globals.iter().enumerate())
-            .filter(|(_, g)| prog.public_globals.contains(&g.name))
-            .map(|(i, _)| i)
-            .collect();
+        let declared = Declared::of(prog);
+        let mut objects: BTreeSet<usize> = (0..prog.globals.len()).filter(|&i| declared.public_obj[i]).collect();
         // (Labelled as the command line names them.)
         let mut cli_members: HashMap<(u32, String), String> = HashMap::new();
         let mut cli_pointees: HashMap<(u32, String), String> = HashMap::new();
         let mut pointee_objects: HashMap<usize, String> = (prog.globals.iter().enumerate())
-            .filter(|(_, g)| prog.public_pointee_globals.contains(&g.name))
+            .filter(|(i, _)| declared.pointee_obj[*i])
             .map(|(i, g)| (i, format!("*{}", g.name)))
             .collect();
-        for (f, set) in &prog.public_params {
-            p.params.entry(f.to_string()).or_default().extend(set.iter().copied());
+        for (fid, set) in declared.public.iter().enumerate().filter(|s| !s.1.is_empty()) {
+            let name = prog.funcs[fid].name.to_string();
+            p.params.entry(name).or_default().extend(set.iter().copied());
+            p.own.entry(fid as u32).or_default().extend(set.iter().copied());
         }
         for n in &opts.public {
             match resolve_public(prog, n) {
-                Ok(PublicName::Object(g)) => {
-                    objects.insert(g);
+                Ok(PublicName::Object(all)) => {
+                    objects.extend(all);
                 }
                 Ok(PublicName::Member(recs, m)) => {
                     cli_members.extend(recs.into_iter().map(|r| ((r, m.clone()), n.clone())));
@@ -1181,14 +1376,17 @@ impl Public {
                         p.whole.insert(r, n.clone());
                     }
                 }
-                Ok(PublicName::Param(fid, i)) => {
-                    p.params.entry(prog.funcs[fid].name.to_string()).or_default().insert(i);
+                Ok(PublicName::Param(params)) => {
+                    for (fid, i) in params {
+                        p.params.entry(prog.funcs[fid].name.to_string()).or_default().insert(i);
+                        p.own.entry(fid as u32).or_default().insert(i);
+                    }
                 }
                 Ok(PublicName::PointeeMember(recs, m)) => {
                     cli_pointees.extend(recs.into_iter().map(|r| ((r, m.clone()), n.clone())));
                 }
-                Ok(PublicName::PointeeObject(g)) => {
-                    pointee_objects.insert(g, n.clone());
+                Ok(PublicName::PointeeObject(all)) => {
+                    pointee_objects.extend(all.into_iter().map(|g| (g, n.clone())));
                 }
                 Err(_) => {}
             }
@@ -1442,42 +1640,48 @@ impl Public {
 impl Spec {
     /// None when nothing is marked constant time.
     pub fn new(prog: &Program, image: &Image, global_addr: &[Option<u32>], opts: &Options) -> Option<Spec> {
+        // The marks are a function's, and the checks read them by the function's name: of a
+        // name that several functions have (two units may each have a static one, or one a
+        // static one and another the external one), they are read where every function of
+        // the name carries the same, so that what is read under the name is true of
+        // whichever of them is meant.  Where they differ nothing is read under the name: a
+        // call of it is a call of a function that is not marked, and the marked ones are
+        // not checked, which their results say (`Spec::refused`).  Read by name alone, a
+        // secret given to the external function was accepted for the marks of a static one
+        // of another unit.
+        let declared_marks = Declared::of(prog);
+        let own = own_marks(prog, opts, &declared_marks);
+        let mut named: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (fid, f) in prog.funcs.iter().enumerate().filter(|f| !f.1.builtin) {
+            named.entry(&*f.name).or_default().push(fid);
+        }
         let mut funcs: HashMap<String, Vec<Mark>> = HashMap::new();
-        for f in &prog.funcs {
-            let cli: Vec<&(String, Vec<String>)> = opts.funcs.iter().filter(|c| *c.0 == *f.name).collect();
-            if !prog.constant_time.contains(&f.name) && cli.is_empty() {
+        let mut refused: BTreeMap<u32, String> = BTreeMap::new();
+        let mut mixed: BTreeSet<String> = BTreeSet::new();
+        for (name, fids) in named {
+            if fids.iter().all(|&g| own[g] == own[fids[0]]) {
+                if let Some(marks) = &own[fids[0]] {
+                    funcs.insert(name.to_string(), marks.clone());
+                }
                 continue;
             }
-            let n = f.ty.params.len();
-            let marks = funcs
-                .entry(f.name.to_string())
-                .or_insert_with(|| vec![Mark::default(); n]);
-            if marks.len() < n {
-                marks.resize(n, Mark::default());
-            }
-            if let Some(set) = prog.secret_params.get(&f.name) {
-                for &i in set.iter().filter(|&&i| i < n) {
-                    if prog.is_ptr(f.ty.params[i]) {
-                        marks[i].pointee = true;
-                    } else {
-                        marks[i].value = true;
-                    }
-                }
-            }
-            let names = param_names(f);
-            for (_, params) in cli {
-                for p in params {
-                    if let Some((i, deref)) = param_ref(&names, p) {
-                        if deref {
-                            marks[i].pointee = true;
-                        } else {
-                            marks[i].value = true;
-                        }
-                    }
-                }
+            // (Each declared at a place of its own; the copies of one declaration of a
+            // header, once.)
+            let mut at: Vec<String> = fids.iter().map(|&g| declared_at(prog, prog.funcs[g].loc)).collect();
+            at.dedup();
+            let why = format!(
+                "the sources have {} functions named {name} whose constant-time marks are not the same (declared at \
+                 {}), and the marks of a function are read by its name: none of them is checked, and a call of the \
+                 name is a call of a function that is not marked",
+                fids.len(),
+                at.join(", ")
+            );
+            mixed.insert(name.to_string());
+            for &g in fids.iter().filter(|&&g| own[g].is_some()) {
+                refused.insert(g as u32, why.clone());
             }
         }
-        if funcs.is_empty() {
+        if funcs.is_empty() && refused.is_empty() {
             return None;
         }
         let mut objects = Vec::new();
@@ -1488,7 +1692,9 @@ impl Spec {
                 continue;
             };
             let range = (addr, addr.wrapping_add(size.max(1)));
-            if prog.secret_globals.contains(&g.name) || opts.secrets.iter().any(|s| **s == *g.name) {
+            // (The object declared secret, not every object of its name; the command line
+            // names every object of a name, which makes more of them secret, never fewer.)
+            if declared_marks.secret_obj[i] || opts.secrets.iter().any(|s| **s == *g.name) {
                 if image.segment_at(addr).is_some_and(|s| !s.writable) {
                     readonly.push(g.name.to_string());
                 }
@@ -1554,7 +1760,23 @@ impl Spec {
             noreturn,
             readonly,
             declared: Public::new(prog, global_addr, opts),
+            refused: Arc::new((refused, mixed)),
         })
+    }
+
+    /// The functions marked constant time whose marks are not read, by function (index of
+    /// `Program::funcs`), each with what a result says of it: one of several functions of
+    /// a name that do not carry the same marks (see [`Spec::new`]).  None of them is
+    /// checked; each has a result that says so (`verify::ct_hooks::ct_unclaimed`).
+    pub(crate) fn refused(&self) -> &BTreeMap<u32, String> {
+        &self.refused.0
+    }
+
+    /// The pointer parameters (by position) of function `fid` whose memory its own
+    /// declarations (or the command line, of its name) declare public: what its check
+    /// assumes, so what every call that reaches its code has to show.
+    pub(crate) fn own_public_params(&self, fid: u32) -> Vec<usize> {
+        (self.declared.own.get(&fid)).map_or_else(Vec::new, |s| s.iter().copied().collect())
     }
 
     /// The pointer parameters (by position) of `name` whose memory is declared public, as a
@@ -1683,7 +1905,11 @@ impl Spec {
 
     /// The functions whose code is in the image, by name with their number of parameters:
     /// those a call that gives them secrets checks as constant time for what it gives them.
-    pub fn set_bodies(&mut self, bodies: HashMap<String, usize>) {
+    ///
+    /// Not a name whose functions do not carry the same marks ([`Spec::refused`]): nothing
+    /// is read under such a name, the code of its functions included.
+    pub fn set_bodies(&mut self, mut bodies: HashMap<String, usize>) {
+        bodies.retain(|n, _| !self.refused.1.contains(n));
         self.bodies = Some(bodies);
     }
 
@@ -2119,7 +2345,9 @@ impl Spec {
                 Some(&crate::c::ast::Type::Record(r)) => Some(r),
                 _ => None,
             };
-            let all = (self.declared.params.get(&*f.name)).is_some_and(|s| s.contains(&i));
+            // (What this function's own declarations say: never those of another function
+            // of its name, which are no assumption about this one's callers.)
+            let all = (self.declared.own.get(&fid)).is_some_and(|s| s.contains(&i));
             if mark.pointee && (all || rec.is_some_and(|r| self.declared.whole.contains_key(&r))) {
                 c.unsupported = Some(format!(
                     "the memory {name} points to is checked as secret, and declared public"

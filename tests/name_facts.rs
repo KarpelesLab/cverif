@@ -13,8 +13,16 @@
 //!   second was taken not to return: a function that branched on a secret into a call of
 //!   it, or leaked after the call, was reported constant time.
 //!
+//! * The constant-time marks (`cverif.h`): `CT`, `SECRET` and `PUBLIC` are said of the
+//!   function whose declaration carries them.  The memory that one static function
+//!   declared public was taken as public in the check of another of its name, which was
+//!   reported constant time where it branched on it; and a secret given to the function of
+//!   external linkage was accepted for the marks of a static one of another unit.
+//!
 //! The images are kept as their bytes (GCC 16.2.1, `-mcpu=cortex-m4 -mthumb -Os`, linked at
-//! 0x8000, the listings beside them), so the tests need no compiler.
+//! 0x8000, the listings beside them), so the tests need no compiler; the one test that
+//! needs a call of a function the image does not have builds a relocatable object, and is
+//! skipped without `arm-none-eabi-gcc`.
 
 use cverif::image::Image;
 use cverif::verify::{FuncReport, Options, Report, Status, verify};
@@ -43,16 +51,69 @@ fn verify_units(image: &Image, units: &[&str]) -> Report {
     verify_units_with(image, units, &cverif::ct::Options::default())
 }
 
+/// The units, read for `image`.
+fn parse(image: &Image, units: &[&str]) -> cverif::c::ast::Program {
+    let files: Vec<PathBuf> = units.iter().map(|u| corpus(u)).collect();
+    let mut copts = cverif::c::Options::for_image(image).with_target(image);
+    copts.include_dirs.push(root().join("include"));
+    cverif::c::parse_files(&files, &copts).expect("parse the units")
+}
+
+/// The units compiled by `arm-none-eabi-gcc` and linked into one relocatable object, in
+/// which a call of a function that no unit defines stays a call of an external function.
+/// `None` where the compiler is not installed.
+fn relocatable(tag: &str, units: &[&str]) -> Option<Image> {
+    use std::process::Command;
+    let has = |tool: &str| {
+        Command::new(tool)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !has("arm-none-eabi-gcc") || !has("arm-none-eabi-ld") {
+        return None;
+    }
+    let dir = std::env::temp_dir().join(format!("cverif-name-facts-{}-{tag}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory for the objects");
+    let mut objects = Vec::new();
+    for u in units {
+        let o = dir.join(format!("{u}.o"));
+        let done = Command::new("arm-none-eabi-gcc")
+            .args(["-mcpu=cortex-m4", "-mthumb", "-Os", "-ffreestanding", "-c", "-I"])
+            .arg(root().join("include"))
+            .arg(corpus(u))
+            .arg("-o")
+            .arg(&o)
+            .status()
+            .expect("run the compiler");
+        assert!(done.success(), "{u} does not compile");
+        objects.push(o);
+    }
+    let all = dir.join("all.o");
+    let done = Command::new("arm-none-eabi-ld")
+        .arg("-r")
+        .args(&objects)
+        .arg("-o")
+        .arg(&all)
+        .status()
+        .expect("run the linker");
+    assert!(done.success(), "the units do not link");
+    let bytes = std::fs::read(&all).expect("read the object");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut image = Image::from_elf(&bytes).expect("load the object");
+    image.profile = image.profile.declared(Some("cortex-m4"), None).expect("a known core");
+    Some(image)
+}
+
 fn verify_units_with(image: &Image, units: &[&str], ct: &cverif::ct::Options) -> Report {
     let image = image.clone();
     let ct = ct.clone();
-    let files: Vec<PathBuf> = units.iter().map(|u| corpus(u)).collect();
+    let units: Vec<String> = units.iter().map(|u| u.to_string()).collect();
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(move || {
-            let mut copts = cverif::c::Options::for_image(&image).with_target(&image);
-            copts.include_dirs.push(root().join("include"));
-            let prog = cverif::c::parse_files(&files, &copts).expect("parse the units");
+            let units: Vec<&str> = units.iter().map(String::as_str).collect();
+            let prog = parse(&image, &units);
             cverif::ct::validate(&prog, &ct).expect("the marks name what the sources have");
             let mut opts = Options::default();
             opts.jobs = 2;
@@ -327,4 +388,219 @@ fn a_static_function_of_a_header_does_not_return_in_any_unit() {
     unless_ends_in(&r, "guard_ha", "halt");
     let f = func(&r, "guard_hb");
     assert!(f.status != Status::Proved && claim(f) != "proved", "{}", describe(&r));
+}
+
+// ----- the constant-time marks ---------------------------------------------------------------
+
+/// `pub_a.c` then `pub_b.c`, with the data of `pub_b.c` after the code (`-Tdata=0x8040
+/// -Tbss=0x8044`):
+///
+/// ```text
+/// 8000 <use_a>:     684a 6880 4050 4770
+/// 8008 <h_curve>:   6903        ldr  r3, [r0, #16]      ; pub_b.c's: cv->a
+///                   b11b        cbz  r3, 8014
+///                   680b 6840 4418 4770
+///                   684b 6880 4058 4770
+/// 801c <h_unknown>: 4b02 7802 681b 601a 4770 bf00 .word 0x8040
+/// 802c <top_b>:     b538 4605 460c
+///                   f7ff fff3   bl   801c <h_unknown>
+///                   4629 4620 e8bd 4038
+///                   e7e3        b.n  8008 <h_curve>
+/// 8040 <g_dest>:    .word 0x8044
+/// ```
+const PUB_AB: &[u16] = &[
+    0x684a, 0x6880, 0x4050, 0x4770, 0x6903, 0xb11b, 0x680b, 0x6840, 0x4418, 0x4770, 0x684b, 0x6880, 0x4058, 0x4770,
+    0x4b02, 0x7802, 0x681b, 0x601a, 0x4770, 0xbf00, 0x8040, 0x0000, 0xb538, 0x4605, 0x460c, 0xf7ff, 0xfff3, 0x4629,
+    0x4620, 0xe8bd, 0x4038, 0xe7e3, 0x8044, 0x0000,
+];
+
+const PUB_AB_SYMBOLS: &str = "\
+00008000 00000008 T use_a
+00008008 00000014 t h_curve
+0000801c 00000010 T h_unknown
+0000802c 00000014 T top_b
+00008040 00000004 D g_dest
+00008044 00000004 B g_sink
+";
+
+/// The memory a parameter is declared to point to public is an assumption of the function
+/// that declares it.  `pub_a.c` has a static `h_curve` whose first parameter is `PUBLIC`
+/// (inline in its caller); `pub_b.c` has a static `h_curve` that declares nothing and
+/// branches on what its first parameter points to, called after a function that may have
+/// left the secrets anywhere.  Read by name, the declaration of the first was the second's:
+/// `PROVED h_curve [constant time, assuming public: h_curve:*cv, checked for caller top_b]`.
+/// With `pub_b.c` alone it always was the violation it is.
+#[test]
+fn memory_declared_public_is_declared_by_the_function() {
+    for units in [["pub_a.c", "pub_b.c"], ["pub_b.c", "pub_a.c"]] {
+        let r = verify_units(&image(PUB_AB, PUB_AB_SYMBOLS), &units);
+        violation(
+            &r,
+            "h_curve",
+            "the condition of the branch `cbz r3, 0x8014` depends on secrets",
+        );
+        violation(&r, "top_b", "gives secrets to h_curve, which is not constant time");
+        assert!(
+            !note(func(&r, "h_curve")).contains("assuming public"),
+            "{}",
+            describe(&r)
+        );
+        assert_eq!(func(&r, "use_a").status, Status::Proved, "{}", describe(&r));
+    }
+    // Said of the name on the command line, it is said of every function of the name,
+    // which the claims then name: the assumption is the person's, of both.
+    let mut ct = cverif::ct::Options::default();
+    ct.public.push("h_curve:*cv".into());
+    let r = verify_units_with(&image(PUB_AB, PUB_AB_SYMBOLS), &["pub_a.c", "pub_b.c"], &ct);
+    for name in ["h_curve", "top_b"] {
+        let f = func(&r, name);
+        assert!(
+            f.status == Status::Proved && claim(f) == "proved" && note(f).contains("assuming public: h_curve:*cv"),
+            "{name}\n{}",
+            describe(&r)
+        );
+    }
+}
+
+/// `mark_c.c`, `mark_d.c` and `mark_e.c` (whose source the tests do not give):
+///
+/// ```text
+/// 8000 <mix>:    4048 4770              ; mark_c.c's, static: k ^ n
+/// 8004 <use_c>:  e7fc
+/// 8006 <top_d>:  b508 2101
+///                f000 f803   bl   8014 <mix>
+///                3001 bd08 0000
+/// 8014 <mix>:    4b02 f000 000f 5c18 4408 4770 .word 0x8024   ; mark_e.c's: tab[k & 15] + n
+/// 8024 <tab>
+/// ```
+const MARK_CDE: &[u16] = &[
+    0x4048, 0x4770, 0xe7fc, 0xb508, 0x2101, 0xf000, 0xf803, 0x3001, 0xbd08, 0x0000, 0x4b02, 0xf000, 0x000f, 0x5c18,
+    0x4408, 0x4770, 0x8024, 0x0000, 0x0103, 0x0104, 0x0905, 0x0602, 0x0305, 0x0805, 0x0709, 0x0309,
+];
+
+const MARK_CDE_SYMBOLS: &str = "\
+00008000 00000004 t mix
+00008004 00000002 T use_c
+00008006 0000000c T top_d
+00008014 00000010 T mix
+00008024 00000010 R tab
+";
+
+/// The marks of a static function are not those of the function of external linkage of its
+/// name.  `mark_c.c` has a static `mix` marked constant time for its first parameter;
+/// `mark_d.c` gives a secret to the external `mix`, which nobody marked and whose code
+/// loads from an address made of it.  Read by name, the call was one of a marked function:
+/// `PROVED top_d [constant time]`.  Nothing is read under a name whose functions do not
+/// carry the same marks: the caller is not constant time, and the marked function says
+/// that it was not checked.
+#[test]
+fn the_marks_of_a_static_function_are_not_the_external_function_s() {
+    let refused = |f: &FuncReport, r: &Report| {
+        assert!(
+            matches!(f.status, Status::Inconclusive(_))
+                && claim(f) == "inconclusive"
+                && note(f).contains("2 functions named mix whose constant-time marks are not the same"),
+            "{}",
+            describe(r)
+        );
+    };
+    // The whole image: the external function's code is there, and is no function of the
+    // sources.
+    for units in [["mark_c.c", "mark_d.c"], ["mark_d.c", "mark_c.c"]] {
+        let r = verify_units(&image(MARK_CDE, MARK_CDE_SYMBOLS), &units);
+        refused(func_at(&r, 0x8000), &r);
+        let f = func(&r, "top_d");
+        assert!(
+            !matches!(f.status, Status::Proved | Status::Bounded(_)) && claim(f) != "proved",
+            "{}",
+            describe(&r)
+        );
+    }
+    // The two units as an object file, where the call is one of an external function.
+    let Some(object) = relocatable("mark", &["mark_c.c", "mark_d.c"]) else {
+        return;
+    };
+    for units in [["mark_c.c", "mark_d.c"], ["mark_d.c", "mark_c.c"]] {
+        let r = verify_units(&object, &units);
+        violation(&r, "top_d", "argument 1 of the call to mix depends on secrets");
+        refused(func(&r, "mix"), &r);
+    }
+}
+
+/// A name on the command line names every function of the name, and what it says has to be
+/// sayable of each: of two functions of a name it is never the first one's alone.
+#[test]
+fn a_name_on_the_command_line_names_every_function_of_the_name() {
+    let image = image(MARK_CDE, MARK_CDE_SYMBOLS);
+    let prog = parse(&image, &["mark_c.c", "mark_d.c"]);
+    let said = |funcs: &[(&str, &[&str])], public: &[&str]| {
+        let mut ct = cverif::ct::Options::default();
+        for (f, params) in funcs {
+            ct.funcs
+                .push((f.to_string(), params.iter().map(|p| p.to_string()).collect()));
+        }
+        ct.public.extend(public.iter().map(|p| p.to_string()));
+        cverif::ct::validate(&prog, &ct)
+    };
+    // (The declaration of mark_d.c is of a function without a definition: its parameters
+    // have no names to be named by.)
+    let e = said(&[("mix", &["k"])], &[]).unwrap_err();
+    assert!(
+        e.contains("no parameter k") && e.contains("one of 2 of that name"),
+        "{e}"
+    );
+    assert_eq!(said(&[("mix", &["0"])], &[]), Ok(()));
+    assert_eq!(said(&[("mix", &[])], &[]), Ok(()));
+    let e = said(&[], &["mix:*0"]).unwrap_err();
+    assert!(
+        e.contains("is not a pointer") && e.contains("one of 2 of that name"),
+        "{e}"
+    );
+    // One function of the name: as before.
+    let e = said(&[("top_d", &["k"])], &[]).unwrap_err();
+    assert_eq!(e, "--constant-time top_d: no parameter k");
+    assert_eq!(said(&[("top_d", &["key"])], &[]), Ok(()));
+}
+
+/// `blend_a.c` then `blend_b.c`, which include `blend.h`:
+///
+/// ```text
+/// 8000 <blend>:  ea81 00c0 4770
+/// 8006 <top_ba>: b508 2101 f7ff fff9 3001 bd08
+/// 8012 <blend>:  ea81 00c0 4770
+/// 8018 <top_bb>: b508 2102 f7ff fff9 3801 bd08
+/// ```
+const BLEND_AB: &[u16] = &[
+    0xea81, 0x00c0, 0x4770, 0xb508, 0x2101, 0xf7ff, 0xfff9, 0x3001, 0xbd08, 0xea81, 0x00c0, 0x4770, 0xb508, 0x2102,
+    0xf7ff, 0xfff9, 0x3801, 0xbd08,
+];
+
+const BLEND_AB_SYMBOLS: &str = "\
+00008000 00000006 t blend
+00008006 0000000c T top_ba
+00008012 00000006 t blend
+00008018 0000000c T top_bb
+";
+
+/// A static function of a header, marked constant time, is a function of every unit that
+/// includes it, and they all carry the same marks: each is checked under them, and each
+/// caller that gives its own a secret rests on them, as before.
+#[test]
+fn the_static_functions_of_a_header_carry_the_same_marks() {
+    for units in [["blend_a.c", "blend_b.c"], ["blend_b.c", "blend_a.c"]] {
+        let r = verify_units(&image(BLEND_AB, BLEND_AB_SYMBOLS), &units);
+        for f in [
+            func_at(&r, 0x8000),
+            func_at(&r, 0x8012),
+            func(&r, "top_ba"),
+            func(&r, "top_bb"),
+        ] {
+            assert!(
+                f.status == Status::Proved && claim(f) == "proved",
+                "{}\n{}",
+                f.name,
+                describe(&r)
+            );
+        }
+    }
 }

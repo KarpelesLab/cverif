@@ -939,6 +939,26 @@ impl Program {
     }
 }
 
+/// The constant-time marks of the source (`cverif.h`), by the function (index of
+/// `Program::funcs`) or object (index of `Program::globals`) whose declaration carries them,
+/// as a declaration is resolved: a static one of the unit, else the one of external linkage
+/// of that name (C11 6.2.2), whose marks add up over the units that declare it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CtMarks {
+    /// Functions declared `__attribute__((cverif_constant_time))`.
+    pub(crate) constant_time: std::collections::HashSet<u32>,
+    /// Parameters declared `cverif_secret` in some declaration of the function: positions.
+    pub(crate) secret_params: HashMap<u32, std::collections::BTreeSet<usize>>,
+    /// Pointer parameters declared `cverif_public` in some declaration of the function.
+    pub(crate) public_params: HashMap<u32, std::collections::BTreeSet<usize>>,
+    /// Objects declared `cverif_secret`.
+    pub(crate) secret_globals: std::collections::HashSet<u32>,
+    /// Objects declared `cverif_public`.
+    pub(crate) public_globals: std::collections::HashSet<u32>,
+    /// Pointer objects declared `cverif_public` after their `*`.
+    pub(crate) public_pointee_globals: std::collections::HashSet<u32>,
+}
+
 #[derive(Clone, Default)]
 pub struct Program {
     pub types: Vec<Type>,
@@ -1213,6 +1233,10 @@ pub struct Program {
     /// Pointer objects declared `__attribute__((cverif_public))` after their `*`: the memory
     /// they point to never holds a secret.
     pub public_pointee_globals: std::collections::HashSet<Rc<str>>,
+    /// The marks above by function and by object (see [`CtMarks`]): what is read.  A name
+    /// is not a function nor an object: two units may each have a static one of a name,
+    /// only one of them marked.  The sets of names are still filled, and decide nothing.
+    pub(crate) ct_marks: CtMarks,
     /// File-scope type names (`typedef`) of every unit, with the types they name.
     pub typedefs: HashMap<Rc<str>, std::collections::BTreeSet<TypeId>>,
     /// The program was declared freestanding (`Some(false)`) or hosted by the user

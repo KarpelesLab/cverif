@@ -3281,16 +3281,21 @@ impl<'a> Parser<'a> {
                     self.weak_decl.insert(id);
                 }
                 self.note_weak(&name, label.is_some());
+                // (The constant-time marks are this function's, `Program::ct_marks`; the
+                // names are kept for those who read the sets of names.)
                 if self.ct_seen {
                     self.prog.constant_time.insert(name.clone());
+                    self.prog.ct_marks.constant_time.insert(id);
                 }
-                for (mark, all) in [
-                    (MARK_SECRET, &mut self.prog.secret_params),
-                    (MARK_PUBLIC, &mut self.prog.public_params),
+                let marks = &mut self.prog.ct_marks;
+                for (mark, all, of) in [
+                    (MARK_SECRET, &mut self.prog.secret_params, &mut marks.secret_params),
+                    (MARK_PUBLIC, &mut self.prog.public_params, &mut marks.public_params),
                 ] {
                     if d.secret.iter().any(|&s| s & mark != 0) {
-                        let set = all.entry(name.clone()).or_default();
-                        set.extend(d.secret.iter().enumerate().filter(|p| p.1 & mark != 0).map(|p| p.0));
+                        let at = || d.secret.iter().enumerate().filter(|p| p.1 & mark != 0).map(|p| p.0);
+                        all.entry(name.clone()).or_default().extend(at());
+                        of.entry(id).or_default().extend(at());
                     }
                 }
                 if self.is("{") {
@@ -3429,14 +3434,23 @@ impl<'a> Parser<'a> {
                     return self.expect(";");
                 }
                 self.global_var(&name, label.as_ref(), &d, &spec)?;
+                // (The marks are this object's, `Program::ct_marks`: the one the
+                // declaration just read declares.)
+                let gid = match self.scopes[0].get(&name) {
+                    Some(Sym::Global(id)) => Some(*id),
+                    _ => None,
+                };
                 if self.secret_seen & MARK_SECRET != 0 {
                     self.prog.secret_globals.insert(label.clone().unwrap_or(name.clone()));
+                    self.prog.ct_marks.secret_globals.extend(gid);
                 }
                 if self.secret_seen & MARK_PUBLIC != 0 {
                     self.prog.public_globals.insert(label.clone().unwrap_or(name.clone()));
+                    self.prog.ct_marks.public_globals.extend(gid);
                 }
                 if self.secret_seen & MARK_PTR_PUBLIC != 0 && matches!(self.prog.ty(d.ty), Type::Ptr(_)) {
                     self.prog.public_pointee_globals.insert(label.unwrap_or(name));
+                    self.prog.ct_marks.public_pointee_globals.extend(gid);
                 }
             }
             if !self.eat(",") {

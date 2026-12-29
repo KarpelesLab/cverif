@@ -516,6 +516,12 @@ pub(super) fn ct_event(
         }
         _ => false,
     };
+    // A function whose code is here is checked for what the call gives it: the code of the
+    // one definition of that name (`ct_bodies`), which is what the call has to reach.
+    // Where the binary's call goes elsewhere (to code the image does not have, or to other
+    // code under the name), what that definition was checked for says nothing of the call,
+    // and the callee is a function without code here.
+    let body = (spec.body(name)).filter(|_| body_of(job.prog, job.env, name).is_some_and(|f| reaches(job, called, f)));
     let memory = crate::ct::mem_policy(name).is_none()
         && secret_in_memory(ctx, ct, m, ev)
         && !(ev.escaped.is_empty()
@@ -523,19 +529,26 @@ pub(super) fn ct_event(
             && m.mem.world.is_empty()
             && ev.arg_masks.is_empty()
             && job.call_map.borrow().is_none()
-            && spec.body(name).is_some()
+            && body.is_some()
             && ct.only_private_stores(ctx, &vals, &ev.args));
     // What a local object holds where its type declares it public must be public.
     for obj in &ev.escaped {
         ct.object_declared_public(ctx, obj.ty, &obj.pre, m.at);
     }
     // Memory a parameter of the callee declares public must not be secret memory.
-    for i in spec.public_params(name) {
+    // (What any function of the name declares, and what the function whose code the call
+    // reaches declares, whatever its name: its check assumed it.)
+    let mut declared_public = spec.public_params(name);
+    if let Some(g) = super::own_definition(job, called) {
+        declared_public.extend(spec.own_public_params(g));
+        declared_public.sort_unstable();
+        declared_public.dedup();
+    }
+    for i in declared_public {
         if let Some(&v) = vals.get(i) {
             ct.arg_declared_public(ctx, v, i + 1, m.at, name);
         }
     }
-    let body = spec.body(name);
     // The memory behind which arguments this call marks secret (see `ct::Checker::dirty_params`).
     let mut pointees: Vec<bool> = Vec::new();
     // Where a memory routine or linked leaf may leave new secrets,
@@ -2448,7 +2461,9 @@ pub(super) fn ct_unsettled(r: &mut FuncReport) {
 /// [`crate::ct::Checker::call_body_public`]): those of the source whose code is in the image and is
 /// verified against it, by name with their number of parameters.  Not: a routine written in
 /// assembly, one the linker may replace (weak) or that is not part of this image, and a name
-/// that several functions share (which one a call reaches is not told by the name).
+/// that several functions share (which one a call reaches is not told by the name): several
+/// definitions, or a definition and a function that is only declared (the external function
+/// of a name that a static one of another unit has too).
 ///
 /// A definition with no code of its own in the image does not share the name: a `static`
 /// function of a header that several units include, kept out of line in one unit and inlined
@@ -2483,6 +2498,15 @@ pub(super) fn ct_bodies(prog: &Program, image: &Image, env: &CEnv) -> HashMap<St
             && !env.replaceable.get(i).copied().unwrap_or(false);
         if !ok || out.insert(name.clone(), f.ty.params.len()).is_some() {
             shared.insert(name);
+        }
+    }
+    // A function of the name that the sources only declare is another function than the
+    // one they define (a declaration of the defined one is that function's own): the
+    // external function, where the definition is a static one of another unit.  Which of
+    // the two a call under the name is of, the name does not tell.
+    for f in prog.funcs.iter().filter(|f| f.body.is_none() && !f.builtin) {
+        if out.contains_key(&*f.name) {
+            shared.insert(f.name.to_string());
         }
     }
     for n in shared {
@@ -2564,6 +2588,16 @@ pub(super) fn ct_noreturn(
         }
     }
     out
+}
+
+/// Whether the binary's call to `called` reaches the code of function `fid`: its address or
+/// that of one of its copies, through a linker veneer if there is one.
+fn reaches(job: &Job, called: Option<u32>, fid: u32) -> bool {
+    let Some(at) = super::call_target(job, called) else {
+        return false;
+    };
+    job.env.func_addr[fid as usize].is_some_and(|a| a & !1 == at)
+        || job.env.copies.iter().any(|(&a, &g)| g == fid && a & !1 == at)
 }
 
 /// The definition named `name` that a call of the binary reaches: the one with code in the
@@ -2893,13 +2927,36 @@ pub(super) fn ct_without_code(
         let defined = |g: &crate::c::ast::Func| g.body.is_some() && *g.name == *name && !g.builtin;
         if f.body.is_none() {
             // Declared only: nothing of the sources to compare code with.
-            if prog.funcs.iter().any(defined) || has_result(name) || super::library_code(image, env, name) {
+            // (Where the sources define a function of the name too, that one is another
+            // function: a static one of a unit, this one the external function.  Its
+            // results are not results of this one, which has to have its own where the
+            // image shows it is part of the program: code under the name that is no
+            // function's of the sources, or a call the image leaves to the link.)
+            let bound = |a: u32| env.addr_to_func.contains_key(&(a & !1)) || env.copies.contains_key(&(a & !1));
+            let alone = (image.symbols.iter())
+                .find(|s| s.kind == SymKind::Func && s.name == name && !bound(s.addr))
+                .map(|s| (s.addr, s.size));
+            let skip = if prog.funcs.iter().any(defined) {
+                f.is_static
+                    || super::library_code(image, env, name)
+                    || (alone.is_none()
+                        && !image.externals.values().any(|n| n == name)
+                        && !image.meta.undefined.iter().any(|u| **u == *name))
+            } else {
+                has_result(name) || super::library_code(image, env, name)
+            };
+            if skip {
                 continue;
             }
             if !seen.insert((name, u16::MAX, 0)) {
                 continue;
             }
-            let note = match image.func(name) {
+            let at = if prog.funcs.iter().any(defined) {
+                alone
+            } else {
+                image.func(name).map(|s| (s.addr, s.size))
+            };
+            let note = match at {
                 Some(_) => format!(
                     "{CT_NOT_CHECKED}: the sources that were read do not define the function (its code in the image \
                      is compared with nothing)"
@@ -2909,7 +2966,6 @@ pub(super) fn ct_without_code(
                      it, and the image has no code of it"
                 ),
             };
-            let at = image.func(name).map(|s| (s.addr, s.size));
             out.push(ct_no_result(image, name, at, note));
             continue;
         }
@@ -3069,6 +3125,35 @@ pub(super) fn ct_unclaimed(
     }
     report.funcs.extend(absent);
     let selected = |name: &str| opts.only.is_empty() || opts.only.iter().any(|n| n == name);
+    // The marked functions of a name whose functions do not carry the same marks
+    // (`ct::Spec::refused`): nothing was read under the name, so none was checked, and each
+    // says so, by the function its result is of (the code at its address), not by the name.
+    let mut told: HashSet<(&str, u16, u32)> = HashSet::new();
+    for (&fid, why) in spec.refused() {
+        let f = &prog.funcs[fid as usize];
+        let note = format!("{CT_NOT_CHECKED}: {why}");
+        let its = |a: u32| {
+            env.func_addr[fid as usize].is_some_and(|x| x & !1 == a & !1)
+                || env.copies.iter().any(|(&c, &g)| g == fid && c & !1 == a & !1)
+        };
+        let mut found = false;
+        for r in (report.funcs.iter_mut()).filter(|r| base_of(&r.name) == &*f.name && its(r.addr)) {
+            found = true;
+            if matches!(r.status, Status::Proved | Status::Bounded(_)) {
+                r.status = Status::Inconclusive(note.clone());
+                r.unconditional = false;
+            }
+            r.constant_time = Some(ct_unchecked(&note));
+        }
+        // (One with no result of its own: a line for its declaration, once.)
+        if !found && told.insert((&*f.name, f.loc.file, f.loc.line)) {
+            if selected(&f.name) {
+                report.funcs.push(ct_no_result(image, &f.name, None, note));
+            } else {
+                report.constant_time_not_selected.push(f.name.to_string());
+            }
+        }
+    }
     let mut seen: HashSet<&str> = HashSet::new();
     for f in &prog.funcs {
         let name = &*f.name;

@@ -113,6 +113,30 @@ flags and any number of marked lines, each naming more secret parameters (the un
 more secrets only makes the claim stronger).  `--emit-symbols` writes the marks of the table it
 was given back after the names, one `ct=` list per function.
 
+A mark in the source is said of the function, or the object, whose declaration carries it,
+never of its name.  Two units may each have a static function of one name, and a static
+function may have the name of the external function of another unit: those are different
+functions, and `PUBLIC` on a parameter of one is no assumption about the other, nor is
+`SECRET` on an object of one unit a mark of a static object of that name in another.  A
+name on the command line or in a symbol table tells no unit, and names every function, or
+every object, of the sources so called: what it says has to be sayable of each (a parameter
+that one of them does not have is an error that names the one, exit status 2), and
+`--public F:*p` is then an assumption about each, which the claims name.
+
+The checks read the marks of a function by its name.  Where several functions of one name
+do not carry the same marks (one is marked constant time and another is not, or their
+secret parameters differ), nothing is read under the name: a call of it is a call of a
+function that is not marked, so secrets given to it are a violation, and each marked
+function of the name has a result that says it was not checked:
+
+```
+INCONCLUSIVE mix   4 bytes   1 paths   0 ms  constant time not checked: the sources have 2 functions named mix whose constant-time marks are not the same (declared at mark_c.c:13, mark_d.c:5), and the marks of a function are read by its name: none of them is checked, and a call of the name is a call of a function that is not marked
+```
+
+Giving one of them another name, or marking them the same way, has them checked.  The
+static functions of a header, which every unit that includes it has, carry the same marks
+and are checked as before.
+
 ## What is proved
 
 On every path of the machine code of a marked function explored by the equivalence proof,
@@ -841,7 +865,10 @@ counts as secret, and so does a value none of the callers uses.
 
 Not checked: functions whose code is not in the image (external functions, the C library, the
 compiler's run-time routines such as `__aeabi_lmul`), routines written in assembly, functions
-the linker may replace (weak), and a name several static functions share.  Secrets given to
+the linker may replace (weak), and a name several functions share (several definitions, or
+a definition and the external function of that name, which the sources only declare; and a
+call that does not reach the code of the definition is a call of a function without code
+here).  Secrets given to
 them, as arguments or in memory they may read, are violations unless the function is marked
 constant time for them or is one of the memory routines above.
 
