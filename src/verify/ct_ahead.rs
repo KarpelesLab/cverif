@@ -45,15 +45,33 @@
 //! the pass ends.
 //!
 //! The checks of a round go first: one that finds every thread busy stops a check made
-//! ahead to have its place.  Nothing is made ahead while the run is short of memory under
-//! a limit, once the run's deadline is reached, with one thread, or where the idle threads
-//! have other functions to verify (the first part of a run under `--timeout`, see
-//! `Spare`); the results that are not made again are taken there too.
+//! ahead to have its place.  Nothing is made ahead once the run's deadline is reached,
+//! with one thread, or where the idle threads have other functions to verify (the first
+//! part of a run under `--timeout`, see `Spare`); the results that are not made again are
+//! taken there too.
+//!
+//! A check made ahead is work that nothing may come to need, and memory is for what the run
+//! needs (`mem::spare`).  While the run is short of memory (above the first mark of a limit
+//! on it, or living on its reserve: `mem::spare_stops`) nothing is started ahead, and a
+//! check that is being made ahead stops by itself where it next looks at its clock
+//! (`timing::droppable`), unless a round waits for it by then: it is then that round's
+//! check.  That is before any function is asked to give its verification up, and such a
+//! check is never one that has a second turn.  A check that a thread was making when memory
+//! ran short is not made ahead again in the pass: started again when memory is free, it
+//! would take what it took, and its round makes it.  The threads that make checks ahead
+//! hold no permit of
+//! the workers' pool (`Permit`): a round's check would wait behind work it has the place
+//! of.  They are counted with the checks the threads of the round make instead, against
+//! what `-j` and the memory of the run allow at once (`Ahead::work`, `Ahead::inline`).  A
+//! check that was stopped counts until its thread has ended it, so nothing is started
+//! ahead in its place meanwhile; a check of the round does not wait for that, and the
+//! threads at work are more than that many for as long as a stop takes, and no longer.
 
 use super::progress::{Check, Progress};
 use super::*;
 use crate::ct::{Reads, Spec};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use crate::timing::Stop;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// A check: the function, and the address of the copy of it that is checked.
@@ -118,9 +136,10 @@ impl Answer {
 
 /// Make the check `order`, on this thread: its two lines in the progress log, with the
 /// thread that makes it, and the function verified under its obligations between them
-/// (`started` is called once the first line is written).  With `dropped`, the check ends
-/// at its next look at the clock once that is set, and its line says that it was stopped.
-pub(super) fn make(run: &Run, order: &Order, dropped: Option<&Arc<AtomicBool>>, started: impl FnOnce()) -> Answer {
+/// (`started` is called once the first line is written).  With `stop`, the check ends at
+/// its next look at the clock once it is stopped (see `timing::droppable`), and its line
+/// says so.
+pub(super) fn make(run: &Run, order: &Order, stop: Option<&Arc<Stop>>, started: impl FnOnce()) -> Answer {
     let Run {
         prog,
         image,
@@ -167,11 +186,11 @@ pub(super) fn make(run: &Run, order: &Order, dropped: Option<&Arc<AtomicBool>>, 
             }
         })
     };
-    let (out, clock) = match dropped {
-        Some(flag) => crate::timing::droppable(flag, check),
+    let (out, clock) = match stop {
+        Some(stop) => crate::timing::droppable(stop, check),
         None => check(),
     };
-    said.dropped = dropped.is_some_and(|flag| flag.load(Relaxed));
+    said.dropped = stop.is_some_and(|stop| stop.stopped());
     progress.check_done(&out.report, said, worker.as_deref());
     Answer {
         out,
@@ -186,12 +205,34 @@ struct Task {
     order: Order,
     /// What it has read of its obligations so far.
     reads: Arc<Reads>,
-    /// Set: its result is asked for no longer.
-    dropped: Arc<AtomicBool>,
+    /// What stops it: its result is asked for no longer, or memory runs short while no
+    /// round waits for it.
+    stop: Arc<Stop>,
     /// A thread has it.
     taken: bool,
     /// A check of a round waits for it.
     adopted: bool,
+    /// Held while a thread has it and no round waits for it: it is then work in progress
+    /// that nothing may come to need (`mem::spare`).
+    spare: Option<crate::mem::Spare>,
+}
+
+impl Task {
+    /// Whether its result is asked for no longer.
+    fn dropped(&self) -> bool {
+        self.stop.stopped()
+    }
+
+    /// `taken` or `adopted` changed: say what the check is now to the thread that makes
+    /// it, and to the memory of the run.
+    fn settle(&mut self) {
+        self.stop.need(self.adopted);
+        match (self.taken && !self.adopted, self.spare.is_some()) {
+            (true, false) => self.spare = Some(crate::mem::spare()),
+            (false, true) => self.spare = None,
+            _ => {}
+        }
+    }
 }
 
 /// The result of a check, with what the check was given and what it read of it: of one that
@@ -244,8 +285,8 @@ struct State {
     threads: usize,
     ids: u64,
     /// The checks that are not made ahead any more in this pass: one was given up for
-    /// memory, was not started, or failed.  Made ahead again, it would go the same way
-    /// again; its round makes it.
+    /// memory, was being made when memory ran short, was not started, or failed.  Made
+    /// ahead again, it would go the same way again; its round makes it.
     not_ahead: HashSet<Job>,
     /// For tests (`CVERIF_CT_HOLD`): checks that wait for all that can be made ahead of
     /// them, and whether that is made.
@@ -264,9 +305,35 @@ impl State {
 
     /// The checks made ahead that threads are making and that are still asked for.
     fn active(&self) -> usize {
-        (self.tasks.iter())
-            .filter(|t| t.taken && !t.dropped.load(Relaxed))
-            .count()
+        self.tasks.iter().filter(|t| t.taken && !t.dropped()).count()
+    }
+
+    /// The checks made ahead that threads are making: those still asked for, and those
+    /// that were stopped and that their threads have not ended yet (a check ends where it
+    /// next looks at its clock).
+    fn running(&self) -> usize {
+        self.tasks.iter().filter(|t| t.taken).count()
+    }
+
+    /// Whether a check may be started ahead now, where `most` checks may be made at once
+    /// (`-j`, and less where the memory of the run allows less): no check of the round
+    /// waits for a thread, and with the checks the threads of the round make and every
+    /// check made ahead that a thread still has, there are fewer than that.
+    fn room(&self, most: usize) -> bool {
+        self.waiting() == 0 && self.inline + self.running() < most
+    }
+
+    /// A thread of the round makes a check itself, where `most` checks may be made at
+    /// once: the checks of a round go first, so while there are more than that with those
+    /// made ahead, one of those that no round waits for is stopped, the last one started.
+    fn make_place(&mut self, most: usize) {
+        while self.inline + self.active() > most {
+            let free = |t: &Task| t.taken && !t.adopted && !t.dropped();
+            let Some(at) = (0..self.tasks.len()).rev().find(|&at| free(&self.tasks[at])) else {
+                break;
+            };
+            self.drop_task(at);
+        }
     }
 
     /// The result kept for `job` of a check that was given what `cur` gives it (of the
@@ -345,9 +412,24 @@ impl State {
 
     /// The check made ahead at `at` is asked for no longer.
     fn drop_task(&mut self, at: usize) {
-        self.tasks[at].dropped.store(true, Relaxed);
+        self.tasks[at].stop.stop();
         if !self.tasks[at].taken {
             self.tasks.remove(at);
+        }
+    }
+
+    /// The run is short of memory: the checks made ahead that no round waits for are asked
+    /// for no longer, and those that threads were making are not made ahead again in this
+    /// pass (see `not_ahead`).  Each of those sees the same by itself where it looks at its
+    /// clock (`timing::droppable`); this is for one that does not look for a while.
+    fn drop_short(&mut self) {
+        for at in (0..self.tasks.len()).rev() {
+            if !self.tasks[at].adopted {
+                if self.tasks[at].taken {
+                    self.not_ahead.insert(self.tasks[at].order.job);
+                }
+                self.drop_task(at);
+            }
         }
     }
 
@@ -502,7 +584,7 @@ impl<'a> Ahead<'a> {
             self.found.fetch_add(1, Relaxed);
             return Some(answer);
         }
-        let at = (st.tasks.iter()).position(|t| t.order.job == job && !t.dropped.load(Relaxed))?;
+        let at = (st.tasks.iter()).position(|t| t.order.job == job && !t.dropped())?;
         let task = &st.tasks[at];
         let id = task.id;
         let expected = task.taken
@@ -518,12 +600,17 @@ impl<'a> Ahead<'a> {
             self.wake.notify_all();
             return None;
         }
+        // (From here on it is this round's check: memory running short does not stop it.
+        // Where it was stopped for that in this very instant, it ends as stopped, and the
+        // round makes its own.)
         st.tasks[at].adopted = true;
+        st.tasks[at].settle();
         while let Some(at) = st.tasks.iter().position(|t| t.id == id) {
             // (It has read something that this round gives otherwise: it is not the check
             // of this round, which waits for it no longer.)
             if !st.tasks[at].order.spec.agrees(cur, &st.tasks[at].reads) {
                 st.tasks[at].adopted = false;
+                st.tasks[at].settle();
                 st.drop_task(at);
                 drop(st);
                 self.wake.notify_all();
@@ -536,19 +623,21 @@ impl<'a> Ahead<'a> {
         Some(answer)
     }
 
+    /// How many checks are made at once, those of the round in progress and those made
+    /// ahead together: as many as `-j`, and fewer where the memory of the run allows fewer
+    /// functions at once (`mem::parallel_capacity`, which the workers of a pool go by as
+    /// they take their permits).
+    fn most(&self) -> usize {
+        self.cap.min(crate::mem::parallel_capacity())
+    }
+
     /// A thread of the round makes a check itself, until the value returned is dropped.
     /// The checks of a round go first: where every thread is busy, a check made ahead that
     /// no round waits for is stopped (the last one started).
     pub(super) fn inline(&self) -> Inline<'_, 'a> {
         let mut st = self.lock();
         st.inline += 1;
-        while st.inline + st.active() > self.cap {
-            let free = |t: &Task| t.taken && !t.adopted && !t.dropped.load(Relaxed);
-            let Some(at) = (0..st.tasks.len()).rev().find(|&at| free(&st.tasks[at])) else {
-                break;
-            };
-            st.drop_task(at);
-        }
+        st.make_place(self.most());
         Inline(self)
     }
 
@@ -741,7 +830,7 @@ impl<'a> Ahead<'a> {
             if kept.is_some() || st.not_ahead.contains(job) {
                 continue;
             }
-            let made = (st.tasks.iter()).position(|t| t.order.job == *job && !t.dropped.load(Relaxed));
+            let made = (st.tasks.iter()).position(|t| t.order.job == *job && !t.dropped());
             if let Some(at) = made
                 && st.tasks[at].taken
             {
@@ -777,9 +866,10 @@ impl<'a> Ahead<'a> {
                 id,
                 order,
                 reads,
-                dropped: Arc::new(AtomicBool::new(false)),
+                stop: Arc::default(),
                 taken: false,
                 adopted: false,
+                spare: None,
             });
         }
         // (A round that has no result to go on from foresees nothing more.)
@@ -798,18 +888,18 @@ impl<'a> Ahead<'a> {
             let held = |st: &State| self.hold.is_none() || st.held > 0 || st.released;
             while !st.over && (st.news == seen || st.troubled || !held(&st)) {
                 st = (self.wake.wait_timeout(st, TICK)).unwrap_or_else(|e| e.into_inner()).0;
-                if self.no_room() {
-                    st.drop_all(false);
-                }
+                self.make_no_more(&mut st);
             }
             if st.over {
                 return;
             }
-            seen = st.news;
-            if self.no_room() {
-                st.drop_all(false);
+            // (No room now: the rounds are foreseen once there is, whether or not something
+            // changes meanwhile.  Nothing may: the checks of the round can all be waiting.)
+            if self.make_no_more(&mut st) {
+                drop(self.wake.wait_timeout(st, TICK));
                 continue;
             }
+            seen = st.news;
             let mut look = Look {
                 ended: st.log.len(),
                 waits: HashSet::new(),
@@ -856,40 +946,60 @@ impl<'a> Ahead<'a> {
         }
     }
 
-    /// Whether nothing is to be made ahead now: the run is short of memory under a limit,
-    /// or its deadline is reached.
+    /// Whether nothing is to be made ahead now: the run is short of memory (what is being
+    /// made ahead then stops by itself, see `timing::droppable`), or its deadline is
+    /// reached.
     fn no_room(&self) -> bool {
-        crate::mem::short() || run_deadline_reached(self.run.opts)
+        crate::mem::spare_stops() || run_deadline_reached(self.run.opts)
+    }
+
+    /// Where nothing is to be made ahead now ([`Ahead::no_room`]), what is being made
+    /// ahead and that no round waits for is stopped.  Whether that is so.
+    fn make_no_more(&self, st: &mut State) -> bool {
+        if crate::mem::spare_stops() {
+            st.drop_short();
+            return true;
+        }
+        if run_deadline_reached(self.run.opts) {
+            st.drop_all(false);
+            return true;
+        }
+        false
     }
 
     /// Make checks ahead, on this thread, until the pass is over.
     fn work(&self) {
         loop {
             let mut st = self.lock();
-            let (id, order, reads, dropped) = loop {
+            let (id, order, reads, stop) = loop {
                 if st.over {
                     return;
                 }
-                let room = st.waiting() == 0
-                    && st.inline + st.active() < self.cap.min(crate::mem::parallel_capacity())
-                    && !self.no_room();
-                let next = (st.tasks.iter_mut()).find(|t| !t.taken && !t.dropped.load(Relaxed));
+                let room = st.room(self.most()) && !self.no_room();
+                let next = (st.tasks.iter_mut()).find(|t| !t.taken && !t.dropped());
                 if room && let Some(task) = next {
                     task.taken = true;
-                    break (task.id, task.order.clone(), task.reads.clone(), task.dropped.clone());
+                    task.settle();
+                    break (task.id, task.order.clone(), task.reads.clone(), task.stop.clone());
                 }
                 st = (self.wake.wait_timeout(st, TICK)).unwrap_or_else(|e| e.into_inner()).0;
             };
             drop(st);
             let job = start_job();
+            // (Given up for memory, it is not verified once more: nothing needs it.)
+            crate::mem::spare_job();
             // (A check that fails here is one that a round makes itself if it comes to
             // need it, and fails there as it would have.)
             let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                make(&self.run, &order, Some(&dropped), || ())
+                make(&self.run, &order, Some(&stop), || ())
             }));
             drop(job);
             let mut st = self.lock();
-            st.made_ahead(id, &order, reads, dropped.load(Relaxed), made.ok());
+            st.made_ahead(id, &order, reads, stop.stopped(), made.ok());
+            // (It stopped because memory was short: not made ahead again, see `not_ahead`.)
+            if stop.short() {
+                st.not_ahead.insert(order.job);
+            }
             drop(st);
             self.wake.notify_all();
         }
@@ -1222,7 +1332,7 @@ mod tests {
         {
             let st = ahead.lock();
             let old = st.tasks.iter().find(|t| t.id == id).expect("until its thread ends it");
-            assert!(old.dropped.load(Relaxed) && !seen.wanted.contains(&id));
+            assert!(old.dropped() && !seen.wanted.contains(&id));
             let new = (st.tasks.iter()).find(|t| t.order.job == jobs[3] && t.id != id);
             assert!(new.is_some_and(|t| !t.taken && seen.wanted.contains(&t.id)));
         }
@@ -1271,6 +1381,134 @@ mod tests {
         assert_eq!(ahead.lock().waiting(), 0);
     }
 
+    /// A check made ahead that a thread has, `id`, for the function `f`.
+    fn taken(id: u64, f: u32) -> Task {
+        let (order, reads) = ahead_of((f, None), &round(&[]), 100);
+        let mut task = Task {
+            id,
+            order,
+            reads,
+            stop: Arc::default(),
+            taken: true,
+            adopted: false,
+            spare: None,
+        };
+        task.settle();
+        task
+    }
+
+    /// Never more checks are made at once than `-j` and the memory of the run allow, the
+    /// checks of the round in progress and those made ahead together.  A check that was
+    /// stopped is being made until its thread has ended it: it counts for what may be
+    /// started ahead, and counted for nothing, so that another one was started in its
+    /// place while it went on.  A check of a round does not wait for it.
+    #[test]
+    fn a_check_stopped_ahead_counts_until_its_thread_has_ended_it() {
+        let mut st = State::default();
+        st.tasks.extend([taken(1, 0), taken(2, 1)]);
+        st.inline = 1;
+        assert_eq!((st.active(), st.running()), (2, 2));
+        assert!(st.room(4) && !st.room(3), "one check of the round, two made ahead");
+        st.drop_task(1);
+        assert_eq!(st.tasks.len(), 2, "until its thread ends it");
+        assert_eq!((st.active(), st.running()), (1, 2));
+        assert!(st.room(4) && !st.room(3), "the stopped one is still being made");
+        st.made_ahead(2, &taken(2, 1).order, round(&[]).watched().1, true, None);
+        assert_eq!((st.active(), st.running()), (1, 1));
+        assert!(st.room(3) && !st.room(2));
+        // (Nothing is started while a check of the round waits for a thread.)
+        st.now = Some(Now {
+            index: 0,
+            jobs: vec![(3, None)],
+            found: HashMap::new(),
+            begun: 0,
+        });
+        assert!(!st.room(4));
+    }
+
+    /// The checks of a round go first: a thread of the round that makes a check stops
+    /// checks made ahead, the last one started first, until there are no more than may be
+    /// made at once.  That is `-j`, and less where the memory of the run allows fewer
+    /// functions at once: the place was made for `-j` only, and the checks made ahead went
+    /// on beside a round's where memory allowed one or two.  A check that a round waits
+    /// for is that round's, and stays.
+    #[test]
+    fn a_check_of_the_round_has_the_place_of_checks_made_ahead() {
+        let stopped = |st: &State| -> Vec<u64> { (st.tasks.iter().filter(|t| t.dropped()).map(|t| t.id)).collect() };
+        let mut st = State::default();
+        st.tasks.extend([taken(1, 0), taken(2, 1), taken(3, 2)]);
+        st.tasks[0].adopted = true;
+        st.tasks[0].settle();
+        // Four at once: the check of the round is the fourth.
+        st.inline = 1;
+        st.make_place(4);
+        assert_eq!(stopped(&st), [0u64; 0]);
+        // A second one: the check made ahead that was started last goes.
+        st.inline = 2;
+        st.make_place(4);
+        assert_eq!(stopped(&st), [3]);
+        st.make_place(4);
+        assert_eq!(stopped(&st), [3], "once");
+        // The memory of the run allows two functions at once: the other goes too, and the
+        // one a round waits for stays, whatever is allowed.
+        st.make_place(2);
+        assert_eq!(stopped(&st), [2, 3]);
+        st.make_place(1);
+        assert_eq!(stopped(&st), [2, 3]);
+        assert!(!st.tasks[0].dropped());
+    }
+
+    /// A check that a thread makes ahead is work that nothing may come to need for as long
+    /// as no round waits for it: counted as such for the memory of the run (`mem::spare`),
+    /// and stopped by itself when memory is short (`Stop::needed` is not set).  Once a
+    /// round waits for it, it is that round's check, and neither.
+    #[test]
+    fn a_check_made_ahead_is_work_nothing_needs_until_a_round_waits_for_it() {
+        let needed = |t: &Task| t.stop.needed();
+        let mut task = taken(1, 0);
+        assert!(task.spare.is_some() && !needed(&task));
+        task.adopted = true;
+        task.settle();
+        assert!(task.spare.is_none() && needed(&task));
+        task.settle();
+        assert!(task.spare.is_none() && needed(&task));
+        // (It read what the round gives otherwise: the round waits for it no longer.)
+        task.adopted = false;
+        task.settle();
+        assert!(task.spare.is_some() && !needed(&task));
+        // One that no thread has is no work in progress.
+        task.taken = false;
+        task.settle();
+        assert!(task.spare.is_none() && !needed(&task));
+    }
+
+    /// The run is short of memory: the checks made ahead that no round waits for are asked
+    /// for no longer.  One that a thread was making is not made ahead again in the pass
+    /// (started again once memory is free, it would take what it took); one that no thread
+    /// had is only taken off, and one that a round waits for is that round's check.
+    #[test]
+    fn checks_made_ahead_are_stopped_when_memory_is_short_and_not_made_ahead_again() {
+        let mut st = State::default();
+        st.tasks.extend([taken(1, 0), taken(2, 1), taken(3, 2)]);
+        st.tasks[0].adopted = true;
+        st.tasks[0].settle();
+        st.tasks[2].taken = false;
+        st.tasks[2].settle();
+        st.drop_short();
+        let left: Vec<(u64, bool)> = st.tasks.iter().map(|t| (t.id, t.dropped())).collect();
+        assert_eq!(left, [(1, false), (2, true)], "the second until its thread ends it");
+        assert_eq!(st.not_ahead, [(1, None)].into());
+        // The same for one that saw by itself that memory was short (`Ahead::work`): its
+        // thread ends it as stopped, and says so.
+        let own = taken(4, 3);
+        assert!(!own.stop.short() && !own.dropped());
+        // (And the deadline of the run: stopped, and made ahead again if there is time.)
+        let mut st = State::default();
+        st.tasks.extend([taken(1, 0)]);
+        st.drop_all(false);
+        assert!(st.tasks[0].dropped() && st.not_ahead.is_empty());
+    }
+
     /// What a routine's code keeps (`code_keeps`) is found once for the image and kept in a
     /// table every check of the run reads (`CEnv::keeps`): it has no clock of its own, so
     /// that it says the same whoever asks first.  A check made ahead that is stopped
@@ -1286,7 +1524,8 @@ mod tests {
         assert_eq!(says.keep, 0x1006, "r1, r2 and r12");
         // The table of the run, and a check made ahead that is stopped when it asks.
         let table = KeepsMemo::default();
-        let stopped = Arc::new(AtomicBool::new(true));
+        let stopped = Arc::new(Stop::default());
+        stopped.stop();
         crate::timing::droppable(&stopped, || code_keeps(&image, &table, 0x1000, false));
         // A check of the round itself, on a thread that nothing stopped.
         assert_eq!(code_keeps(&image, &table, 0x1000, false), says);
@@ -1301,7 +1540,8 @@ mod tests {
         let image = image();
         let says = qualify::refuted_division(&image, 0x1001, false);
         assert_eq!(says.as_deref(), Some("it returns 100 for 100 / 7, not 14"));
-        let stopped = Arc::new(AtomicBool::new(true));
+        let stopped = Arc::new(Stop::default());
+        stopped.stop();
         let ahead = crate::timing::droppable(&stopped, || qualify::refuted_division(&image, 0x1001, false));
         assert_eq!(ahead, says);
     }

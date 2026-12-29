@@ -2018,11 +2018,14 @@ fn main() -> ExitCode {
     // milliseconds without looking whether it is asked to give up, as one whose work builds
     // no term and makes no step for that long, see `cverif::mem::pause_function`; from the
     // first look at which it holds `CVERIF_TEST_PAUSE_HELD` bytes, and until
-    // `CVERIF_TEST_PAUSE_UNTIL` more functions have been given up, if that is earlier.)
+    // `CVERIF_TEST_PAUSE_UNTIL` more functions have been given up, if that is earlier.
+    // With `CVERIF_TEST_PAUSE_SPARE`, only in a check of the function made ahead of its
+    // round, see `cverif::mem::pause_spare_only`.)
     if let Ok(v) = std::env::var("CVERIF_TEST_PAUSE")
         && let Some((name, ms)) = v.rsplit_once(':')
     {
         let number = |key: &str| std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        cverif::mem::pause_spare_only(std::env::var_os("CVERIF_TEST_PAUSE_SPARE").is_some());
         cverif::mem::pause_function(
             name,
             ms.parse().unwrap_or(0),

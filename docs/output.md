@@ -187,8 +187,9 @@ said above: a reader that wants the results passes over every line that has a `p
   of the run), and never more than `-j` checks are made at once, those of the round in
   progress included. Its round takes its result if it gives the check what it was
   started with; such a check has no further lines. A check made ahead that the rounds
-  no longer ask for is stopped, and its `done` line says `"status":"dropped"`: it has no
-  result, and nothing of it is in the report.
+  no longer ask for is stopped, and so is one that no round waits for when the run is
+  short of memory or a check of the round needs its place; its `done` line says
+  `"status":"dropped"`: it has no result, and nothing of it is in the report.
 
 Two more fields say where the memory of a run goes; they come before `worker`, which
 stays the last field of a line, and a reader that does not know them can pass over them:

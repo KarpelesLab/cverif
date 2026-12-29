@@ -885,10 +885,33 @@ the rest, with or without `--timeout`, and neither changes a result:
   limit a second time to be cut again.
 
 The checks of a round go first: one that finds every thread busy has the place
-of a check made ahead. Nothing is made ahead with `-j 1`, while the run is short
-of memory under a limit, once the deadline of the run is reached, or in the
-first part of a run under `--timeout`, where the idle workers verify the
-functions of the second queue. The report is the same in every case: the rounds
+of a check made ahead, and so does one that finds as many checks in progress as
+the memory of the run allows functions at once, where that is fewer than `-j`. A
+check made ahead that was stopped counts until its thread has ended it, which
+is where it next looks at its clock: nothing is started ahead in its place
+meanwhile, and the check of the round does not wait for it. Nothing is made
+ahead with `-j 1`, once the deadline of the run is reached, or in the first
+part of a run under `--timeout`, where the idle workers verify the functions of
+the second queue.
+
+A check made ahead is work that nothing may come to need: its round makes the
+check itself if it is not there. So memory goes to what the run needs. While
+the run is short of memory under a limit (above ¾ L, see `--memory-limit`
+below, or once an allocation has failed), nothing is started ahead, and a check
+that is being made ahead stops by itself, unless a round waits for it by then:
+it is then that round's check. That is before any function is asked to give its
+verification up, and no function is asked while such a check has still to stop,
+for a fifth of a second at most (a check stops where it looks at its clock, and
+one that does not look for longer is not waited for). A check that was being
+made ahead when memory ran short is not made ahead again in that pass of
+rounds: its round makes it. One that is given up for memory all the same, as a
+function is, is not verified a second time. (Up to 0.2.9 a check made ahead
+went on while the memory in use rose to ⅞ L and was then asked like any
+function, the one holding the most first, or went on while a check of the round
+was asked; given up, it had a second turn, during which every other function in
+progress was asked before it.)
+
+The report is the same in every case: the rounds
 are the same rounds, and only where the result of a check comes from differs.
 Past the end of the time of the checks, a round takes nothing: a function whose
 check was made ahead of a round that did not get its time is reported as not
@@ -1032,7 +1055,9 @@ third of L):
 - above ¾ L, no function's verification starts while another is in progress:
   fewer are in progress at once than `-j`, down to one, and the run takes longer
   instead of more memory. A warning says so when the sources as read already
-  take that much;
+  take that much. The checks of constant time that are being made ahead of
+  their round stop there (see above, "The checks of a round go first"): nothing
+  needs them yet;
 - above ⅞ L, the verification of the function that holds the most memory is
   given up (if it holds an eighth of the margin or more, and less where more
   than eight functions are in progress: giving up a function that holds next to

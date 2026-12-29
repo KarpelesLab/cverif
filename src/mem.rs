@@ -58,6 +58,12 @@
 //! seldom a whole piece that could go back to the system: where the system has no room
 //! for the first part of the reserve again, it is set aside in the heap (see `Aside`).
 //!
+//! Not every piece of work is one the run needs.  A check of constant time made ahead of
+//! its round (`verify::ct_ahead`) is work that nothing may come to need: its round makes
+//! the check itself if it is not there.  What nothing may come to need goes first: such
+//! work stops by itself as soon as memory is short ([`spare_stops`]), no function is asked
+//! to give up before it has had the time to ([`spare`]), and it has no second turn.
+//!
 //! Nothing here decides a result but the one of the function given up, which says so.
 
 mod heap;
@@ -419,11 +425,13 @@ static PEAK: AtomicIsize = AtomicIsize::new(0);
 const BATCH: isize = 256 << 10;
 /// The states of a thread's job (see [`job`]), as bits of `JOB`: the thread is in one; its
 /// function was given up, and is not tried further; that was asked by the watch of a limit;
-/// the function has its second turn (see [`second_turn`]).
+/// the function has its second turn (see [`second_turn`]); the job is work that nothing may
+/// come to need (see [`spare_job`]).
 const IN_JOB: u8 = 1;
 const JOB_STOPPED: u8 = 2;
 const JOB_ASKED: u8 = 4;
 const JOB_TURN: u8 = 8;
+const JOB_SPARE: u8 = 16;
 
 /// This thread allocated (or, negative, freed) `bytes`.
 #[inline]
@@ -1317,9 +1325,13 @@ static PROTECTED: AtomicUsize = AtomicUsize::new(0);
 /// other functions in progress first: it is given up again only when it is the last one
 /// that can be, which says that the limit is too small for it.  (Not after a failed
 /// allocation: then nothing is known of what a second turn would find.)
+///
+/// Never for work that nothing may come to need ([`spare_job`]): verified once more it
+/// would take the memory again, and as the function asked last it would have every
+/// function the run needs asked before it.
 pub(crate) fn second_turn() -> bool {
     let state = JOB.with(|j| j.get());
-    if state & IN_JOB == 0 || state & JOB_ASKED == 0 || state & JOB_TURN != 0 || LIMIT.load(Relaxed) == 0 {
+    if !turns_again(state) || LIMIT.load(Relaxed) == 0 {
         return false;
     }
     while TURN.compare_exchange(false, true, Relaxed, Relaxed).is_err() {
@@ -1331,6 +1343,83 @@ pub(crate) fn second_turn() -> bool {
     }
     JOB.with(|j| j.set(IN_JOB | JOB_TURN));
     true
+}
+
+/// Whether a job in the state `state` (the bits of `JOB`), whose function was given up, may
+/// have a second turn under a limit: the watch of the limit asked for it, it has not had
+/// one, and it is work of the run, not work that nothing may come to need.
+fn turns_again(state: u8) -> bool {
+    state & IN_JOB != 0 && state & JOB_ASKED != 0 && state & (JOB_TURN | JOB_SPARE) == 0
+}
+
+// ----- work that nothing may come to need -----
+
+/// Pieces of work in progress that nothing may come to need (see [`spare`]).
+static SPARE: AtomicUsize = AtomicUsize::new(0);
+
+/// How long no function is asked to give up while work that nothing may come to need is in
+/// progress, from when it was to stop: what a stop takes (such work looks at its clock at
+/// each step of a path and in the loops of its longest work, and ends there), with room.
+/// No longer: work that does not stop in that time looks at nothing at present, and the
+/// functions in progress are not left to take memory while it is waited for (issue #256).
+const SPARE_MS: u64 = 200;
+
+/// A piece of work that nothing may come to need is in progress until the value returned
+/// is dropped: a check of constant time made ahead of its round, while no round waits for
+/// it (`verify::ct_ahead`).
+///
+/// What nothing may come to need goes first.  Such work stops by itself once memory is
+/// short ([`spare_stops`]), which frees what it holds, and the watch of a limit asks no
+/// function to give up while some is in progress and has had less than [`SPARE_MS`] to
+/// stop (`spare_first`).  Without that, a function the run needs was asked while a check
+/// that nothing needed went on beside it, or that check was itself asked as a function,
+/// ended `out of memory`, and had a second turn before which the others are asked.
+pub(crate) fn spare() -> Spare {
+    Spare::counted(&SPARE)
+}
+
+/// See [`spare`]: counted in `.0` until it is dropped.
+pub(crate) struct Spare(&'static AtomicUsize);
+
+impl Spare {
+    fn counted(count: &'static AtomicUsize) -> Spare {
+        count.fetch_add(1, SeqCst);
+        Spare(count)
+    }
+}
+
+impl Drop for Spare {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
+/// The job of this thread ([`job`]) is work that nothing may come to need (see [`spare`]):
+/// given up for memory, it has no second turn ([`second_turn`]).
+pub(crate) fn spare_job() {
+    JOB.with(|j| {
+        if j.get() & IN_JOB != 0 {
+            j.set(j.get() | JOB_SPARE);
+        }
+    });
+}
+
+/// Whether work that nothing may come to need is to stop, and none to start: the memory in
+/// use is above the first mark of a limit ([`short`]), or an allocation failed and the run
+/// goes on in its reserve or waits for memory (the module's description, steps 1 and 2).
+/// In both cases this is so before any function is asked to give up: the first mark is
+/// below the one at which the watch asks, and the reserve is released before an allocation
+/// waits.  A few loads, for a thread that makes such work to look at with its clock.
+pub(crate) fn spare_stops() -> bool {
+    short_now() || WAITERS.load(Relaxed) != 0 || (MODE.load(Relaxed) != 0 && !FIRST_PART.there())
+}
+
+/// Whether the watch of a limit asks no function to give up yet: work that nothing may come
+/// to need was in progress when the memory in use was seen above the first mark, `since`
+/// (by [`now_ms`]; 0: there is none, or the memory in use is below the mark), is still, and
+/// that is less than [`SPARE_MS`] before `now`.
+fn spare_first(since: u64, now: u64) -> bool {
+    since != 0 && now.saturating_sub(since) < SPARE_MS
 }
 
 /// How many functions were given up for memory in this process so far.
@@ -1544,6 +1633,9 @@ static TEST_PAUSE: Mutex<Option<String>> = Mutex::new(None);
 static TEST_PAUSE_MS: AtomicU64 = AtomicU64::new(0);
 static TEST_PAUSE_HELD: AtomicUsize = AtomicUsize::new(0);
 static TEST_PAUSE_UNTIL: AtomicUsize = AtomicUsize::new(0);
+/// For tests ([`pause_spare_only`]): the function pauses only where its verification is
+/// work that nothing may come to need.
+static TEST_PAUSE_SPARE: AtomicBool = AtomicBool::new(false);
 
 /// For the tests of the executable (`CVERIF_TEST_PAUSE=name:ms`, with
 /// `CVERIF_TEST_PAUSE_HELD` and `CVERIF_TEST_PAUSE_UNTIL`): at its first look (see
@@ -1567,9 +1659,22 @@ pub fn pause_function(name: &str, ms: u64, held: usize, given_up: usize) {
     }
 }
 
-/// [`enter`] under [`pause_function`]: whether `name` is the function to pause.
+/// For the tests of the executable (`CVERIF_TEST_PAUSE_SPARE`): the function of
+/// [`pause_function`] pauses only in a verification of it that is work nothing may come to
+/// need ([`spare_job`]: a check of constant time made ahead of its round), not in the
+/// first one the run makes of it.  Such work looks at its clock while it is paused, and at
+/// nothing else, so the pause ends when it is stopped.
+#[doc(hidden)]
+pub fn pause_spare_only(on: bool) {
+    TEST_PAUSE_SPARE.store(on, SeqCst);
+}
+
+/// [`enter`] under [`pause_function`]: whether `name` is the function to pause, here.
 #[cold]
 fn pauses(name: &str) -> bool {
+    if TEST_PAUSE_SPARE.load(SeqCst) && JOB.with(|j| j.get()) & JOB_SPARE == 0 {
+        return false;
+    }
     TEST_PAUSE.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(name)
 }
 
@@ -1807,6 +1912,9 @@ pub fn times_asked() -> usize {
 fn watch_limit() {
     let (mut trimmed, mut trim_ms, mut asked) = (0u64, 0u64, 0u64);
     let (mut said, mut said_at) = (0usize, 0u64);
+    // (Since when work that nothing may come to need is in progress with the memory in use
+    // above the first mark: see `spare_first`.)
+    let mut spare_since = 0u64;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(WATCH_MS));
         let limit = LIMIT.load(Relaxed);
@@ -1846,6 +1954,12 @@ fn watch_limit() {
         PEAK_USED.fetch_max(used, Relaxed);
         OVER.store(used > gate, Relaxed);
         LOOKED.store(true, Relaxed);
+        // (From here on work that nothing may come to need stops: see `spare_stops`.)
+        if used <= gate || SPARE.load(SeqCst) == 0 {
+            spare_since = 0;
+        } else if spare_since == 0 {
+            spare_since = now.max(1);
+        }
         // (Said where the run has not held the limit, with what holds the memory; and again
         // for each quarter of the limit it goes further, a second apart at least.)
         if used > limit && used > said.saturating_add(limit / 4) && (said_at == 0 || now - said_at >= 1000) {
@@ -1857,6 +1971,11 @@ fn watch_limit() {
             if WATCHED_COUNT.load(SeqCst) != 0 {
                 withdraw();
             }
+            continue;
+        }
+        // What nothing may come to need goes first: it is stopping, and no function is
+        // asked until it has stopped or has had the time to (see `spare`).
+        if spare_first(spare_since, now_ms()) {
             continue;
         }
         // One more function is asked, that far after the last one: what that one frees as
@@ -2602,6 +2721,76 @@ mod tests {
     use super::STOPPED;
     use std::alloc::Layout;
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+
+    /// What nothing may come to need goes first.  The watch of a limit asks no function to
+    /// give up while such work is in progress and was told to stop less than `SPARE_MS`
+    /// ago; where there is none, or it did not stop in that time (it looks at nothing),
+    /// the functions are asked as they always were: none is waited for without a bound.
+    #[test]
+    fn no_function_is_asked_while_work_nothing_needs_has_the_time_to_stop() {
+        use super::{SPARE_MS, spare_first};
+        // (No such work in progress above the mark: nothing to wait for.)
+        assert!(!spare_first(0, 0) && !spare_first(0, 10_000));
+        // Told to stop at 5000: not yet, for as long as a stop may take.
+        assert!(spare_first(5000, 5000) && spare_first(5000, 5000 + SPARE_MS - 1));
+        assert!(!spare_first(5000, 5000 + SPARE_MS) && !spare_first(5000, 60_000));
+        // (A clock read before the mark was taken: not "long ago".)
+        assert!(spare_first(5000, 4999));
+    }
+
+    /// A function given up because the watch of a limit asked it is verified once more,
+    /// once.  Work that nothing may come to need is not: its second turn would take the
+    /// memory again, and would be the function asked last.
+    #[test]
+    fn work_nothing_needs_has_no_second_turn() {
+        use super::{IN_JOB, JOB_ASKED, JOB_SPARE, JOB_STOPPED, JOB_TURN, turns_again};
+        assert!(turns_again(IN_JOB | JOB_ASKED));
+        assert!(turns_again(IN_JOB | JOB_ASKED | JOB_STOPPED));
+        assert!(!turns_again(IN_JOB | JOB_ASKED | JOB_SPARE));
+        assert!(!turns_again(IN_JOB | JOB_ASKED | JOB_STOPPED | JOB_SPARE));
+        // (As before: not in a job, not asked by the watch, a second turn had.)
+        assert!(!turns_again(JOB_ASKED) && !turns_again(IN_JOB) && !turns_again(IN_JOB | JOB_STOPPED));
+        assert!(!turns_again(IN_JOB | JOB_ASKED | JOB_TURN));
+        // The mark is the job's: set in one, gone with it, and not set outside one.
+        let state = || super::JOB.with(|j| j.get());
+        super::spare_job();
+        assert_eq!(state(), 0, "no job on this thread");
+        let job = super::job();
+        assert!(job.outermost());
+        super::spare_job();
+        assert_eq!(state(), IN_JOB | JOB_SPARE);
+        assert!(!super::second_turn());
+        drop(job);
+        assert_eq!(state(), 0);
+    }
+
+    /// Work that nothing may come to need is counted while it is in progress, on whatever
+    /// way it ends.
+    #[test]
+    fn work_nothing_needs_is_counted_until_it_is_over() {
+        use super::Spare;
+        // (A count of the test's own: other tests of this process make such work.)
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (a, b) = (Spare::counted(&COUNT), Spare::counted(&COUNT));
+        assert_eq!(COUNT.load(SeqCst), 2);
+        drop(a);
+        assert_eq!(COUNT.load(SeqCst), 1);
+        let unwound = std::panic::catch_unwind(move || {
+            let _held = b;
+            std::panic::resume_unwind(Box::new(()));
+        });
+        assert!(unwound.is_err());
+        assert_eq!(COUNT.load(SeqCst), 0);
+        // (The run's: counted while held.)
+        let held = super::spare();
+        assert!(super::SPARE.load(SeqCst) >= 1);
+        drop(held);
+        // Without a limit, with the reserve where it is and no allocation waiting, such
+        // work is not to stop.  (The tests run with the system's allocator: no reserve.)
+        if super::limit() == 0 && super::MODE.load(Relaxed) == 0 {
+            assert!(!super::spare_stops());
+        }
+    }
 
     #[test]
     fn worker_budget_leaves_room_for_growth_and_always_admits_one() {

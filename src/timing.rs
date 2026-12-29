@@ -113,41 +113,104 @@ fn fallen() -> bool {
     PATHS_LEFT.with(|c| c.get()) == Some(0)
 }
 
-thread_local! {
-    /// What a thread makes that nothing may come to need (see [`droppable`]): set, the
-    /// result is asked for no longer.
-    static DROPPED: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
-        const { std::cell::RefCell::new(None) };
+/// What stops work that nothing may come to need (see [`droppable`]): shared between the
+/// thread that makes it and whoever is to have its result.
+#[derive(Default)]
+pub(crate) struct Stop {
+    /// The result is asked for no longer.
+    dropped: std::sync::atomic::AtomicBool,
+    /// Something waits for the result: memory running short does not stop the work.
+    needed: std::sync::atomic::AtomicBool,
+    /// The work stopped because memory was short.
+    short: std::sync::atomic::AtomicBool,
 }
 
-/// Run `f`, the verification of a function whose result is used only if `dropped` is not
-/// set by the time it ends (a check of constant time made ahead of its round, see
-/// `verify::ct_ahead`): once it is set, every deadline the function has is reached
+impl Stop {
+    /// The result is asked for no longer: the work ends at its next look at the clock.
+    pub(crate) fn stop(&self) {
+        self.dropped.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the work was stopped, by [`Stop::stop`] or by itself for memory.
+    pub(crate) fn stopped(&self) -> bool {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether something waits for the result (`needed`), from now on.  While nothing
+    /// does, the work is one that goes when memory runs short.
+    pub(crate) fn need(&self, needed: bool) {
+        self.needed.store(needed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the work stopped itself because memory was short.
+    pub(crate) fn short(&self) -> bool {
+        self.short.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn needed(&self) -> bool {
+        self.needed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the work is to end where it looks at its clock now.  `short`: whether
+    /// memory is short (asked only of work that goes then: nothing waits for it).
+    fn stops(&self, short: impl FnOnce() -> bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.dropped.load(Relaxed) {
+            return true;
+        }
+        if !self.needed.load(Relaxed) && short() {
+            // (Said where its maker looks: the result of this work is the result of
+            // nothing, as that of work another thread stopped.)
+            self.short.store(true, Relaxed);
+            self.dropped.store(true, Relaxed);
+            return true;
+        }
+        false
+    }
+}
+
+thread_local! {
+    /// What stops the work of this thread, where it makes work that nothing may come to
+    /// need (see [`droppable`]).
+    static DROPPED: std::cell::RefCell<Option<std::sync::Arc<Stop>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, the verification of a function whose result is used only if `stop` does not
+/// say stopped by the time it ends (a check of constant time made ahead of its round, see
+/// `verify::ct_ahead`): once it is stopped, every deadline the function has is reached
 /// ([`deadline_reached`], [`past`], [`wall_reached`]), so the function ends where it next
 /// looks at its clock, as one whose time is over, and the thread is free for work that is
 /// asked for.  What it returns then is the result of a function the clock cut, which its
 /// maker drops unread: nothing of it is kept.
+///
+/// Such work is stopped by whoever finds that its result is asked for no longer
+/// ([`Stop::stop`]), and it stops by itself, where it looks at its clock, once the run is
+/// short of memory (`mem::spare_stops`), unless something waits for its result by then
+/// ([`Stop::need`]): what nothing may come to need goes first, before any function of the
+/// run is asked to give its memory up (`mem::spare`).
 ///
 /// What the function computes with no deadline runs to its end all the same
 /// ([`deadline_reached`] of none): those are the answers that depend on the image alone and
 /// that every later function of the run reads from a table.  A stop that cut one short
 /// would leave a wrong answer there for the rest of the run.  They are bounded by their own
 /// limits of steps, so the stop waits for little.
-pub(crate) fn droppable<V>(dropped: &std::sync::Arc<std::sync::atomic::AtomicBool>, f: impl FnOnce() -> V) -> V {
+pub(crate) fn droppable<V>(stop: &std::sync::Arc<Stop>, f: impl FnOnce() -> V) -> V {
     /// (Taken back on whatever way out.)
-    struct Outer(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+    struct Outer(Option<std::sync::Arc<Stop>>);
     impl Drop for Outer {
         fn drop(&mut self) {
             DROPPED.with(|d| *d.borrow_mut() = self.0.take());
         }
     }
-    let _outer = Outer(DROPPED.with(|d| d.borrow_mut().replace(dropped.clone())));
+    let _outer = Outer(DROPPED.with(|d| d.borrow_mut().replace(stop.clone())));
     f()
 }
 
-/// Whether what this thread makes is asked for no longer (see [`droppable`]).
+/// Whether what this thread makes is to end now (see [`droppable`]): its result is asked
+/// for no longer, or memory is short and nothing waits for it.
 fn dropped() -> bool {
-    DROPPED.with(|d| (d.borrow().as_ref()).is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)))
+    DROPPED.with(|d| (d.borrow().as_ref()).is_some_and(|stop| stop.stops(crate::mem::spare_stops)))
 }
 
 /// The clock of the function a thread verifies: see [`function_clock`].
@@ -455,6 +518,59 @@ mod tests {
         assert!(!deadline_reached(far));
     }
 
+    /// Work that nothing may come to need is stopped by whoever finds that its result is
+    /// asked for no longer, and stops by itself when memory is short, unless something has
+    /// come to wait for it by then.  Stopped so, it says so where its maker looks: its
+    /// result is the result of nothing, and its maker knows that memory was why.
+    #[test]
+    fn work_nothing_needs_stops_when_memory_is_short_unless_it_is_needed_by_then() {
+        use std::sync::Arc;
+        let unasked = || -> bool { panic!("the memory is not looked at") };
+        // Memory is not short: nothing stops but what was stopped.
+        let work = Stop::default();
+        assert!(!work.stops(|| false) && !work.stopped() && !work.short());
+        work.stop();
+        assert!(work.stops(unasked) && work.stopped() && !work.short());
+        // Memory is short: it stops, is seen stopped, and says why.
+        let work = Stop::default();
+        assert!(work.stops(|| true) && work.stopped() && work.short());
+        assert!(work.stops(unasked), "and stays so when memory is free again");
+        // Not what something waits for.
+        let work = Stop::default();
+        work.need(true);
+        assert!(!work.stops(unasked) && !work.stopped() && !work.short());
+        work.stop();
+        assert!(
+            work.stops(unasked) && !work.short(),
+            "stopped by its maker all the same"
+        );
+        // (No longer waited for, and memory is still short: it goes.)
+        let work = Stop::default();
+        work.need(true);
+        work.need(false);
+        assert!(work.stops(|| true) && work.short());
+
+        // On a thread: the deadlines of the work are reached once it is stopped, and what
+        // the thread does next is not that work any more, on whatever way out.
+        let far = Some(Instant::now() + HOUR);
+        let work = Arc::new(Stop::default());
+        work.need(true);
+        droppable(&work, || {
+            assert!(!deadline_reached(far) && !wall_reached());
+            work.stop();
+            assert!(deadline_reached(far) && wall_reached());
+            assert!(!deadline_reached(None), "what has no deadline is not cut");
+        });
+        assert!(!deadline_reached(far) && !wall_reached());
+        let unwound = std::panic::catch_unwind(|| {
+            let stopped = Arc::new(Stop::default());
+            stopped.stop();
+            droppable(&stopped, || std::panic::resume_unwind(Box::new(())));
+        });
+        assert!(unwound.is_err() && !wall_reached(), "taken back");
+        restore_clock(false);
+    }
+
     /// What a function waited for is not taken from its time limit: its deadline is read as
     /// that much later, and no more.  (No margin of the test depends on the machine: a wait
     /// of an hour is counted without being made, and a sleep only has to last at least as
@@ -637,9 +753,8 @@ mod tests {
     #[test]
     fn work_that_is_dropped_sees_its_deadlines_reached() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         let far = Instant::now() + Duration::from_secs(3600);
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(Stop::default());
         let seen = droppable(&flag, || {
             let before = (
                 past(far),
@@ -647,7 +762,7 @@ mod tests {
                 deadline_reached(None),
                 wall_reached(),
             );
-            flag.store(true, Relaxed);
+            flag.stop();
             // (Another thread makes something else.)
             let other = std::thread::scope(|s| s.spawn(|| past(far) || deadline_reached(None)).join().unwrap());
             let (after, struck) = clocked(|| {
@@ -668,7 +783,7 @@ mod tests {
         assert!(seen.3);
         assert!(!past(far) && !deadline_reached(None) && !wall_reached(), "taken back");
         // (Nested: the outer one is back when the inner one ends.)
-        let inner = Arc::new(AtomicBool::new(false));
+        let inner = Arc::new(Stop::default());
         let nested = droppable(&flag, || (droppable(&inner, || past(far)), past(far)));
         assert_eq!(nested, (false, true));
         restore_clock(false);
