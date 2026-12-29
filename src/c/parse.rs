@@ -401,6 +401,10 @@ pub const VA_LIST: &str = "__va_list";
 
 /// Why a question of type identity (`_Generic`, `__builtin_types_compatible_p`) is not
 /// answered in a program that reads `long` as `int` (`Program::long_not_told`).
+/// Why what depends on the type of a conditional expression of two pointers is not answered
+/// where that type is not known (`Program::untold_pointer`).
+const UNTOLD: &str = "the type of a conditional expression of two pointers is not known here (pointers to two types, or to `int` or `long` where the two are read as one type: --compiler): convert it to the type meant";
+
 const LONG_NOT_TOLD: &str = "`int` and `long` are read as one type where the compiler of a unit is not known, and the answer depends on which of the two a type here is: name the compiler (--compiler)";
 
 /// What `secret_seen` and the parameter marks hold: `cverif_secret`, `cverif_public`, and
@@ -6100,7 +6104,7 @@ impl<'a> Parser<'a> {
         if !self.is("?") {
             return Ok(c);
         }
-        let loc = self.loc();
+        let (loc, asked) = (self.loc(), self.pos);
         self.pos += 1;
         let c = self.rval(c);
         if self.prog.is_vector(c.ty) {
@@ -6153,11 +6157,18 @@ impl<'a> Parser<'a> {
             let a = self.expr()?;
             (c, a)
         };
+        // (The tokens of the second operand, none where it is omitted, and of the third.)
+        let second = (asked + 1, self.pos);
         self.expect(":")?;
+        let third = self.pos;
         let b = self.cond()?;
+        let third = (third, self.pos);
         let (a, b) = (self.rval(a), self.rval(b));
+        let nulls = (self.null_constant(&a, second), self.null_constant(&b, third));
         let ty = if self.prog.is_arith(a.ty) && self.prog.is_arith(b.ty) {
             self.usual(a.ty, b.ty)
+        } else if let Some(ty) = self.cond_of_pointers(&a, &b, nulls) {
+            ty
         } else if self.prog.is_ptr(a.ty) && (!self.prog.is_ptr(b.ty) || self.prog.pointee(a.ty) != Some(VOID)) {
             a.ty
         } else if self.prog.is_ptr(b.ty) {
@@ -6171,6 +6182,66 @@ impl<'a> Parser<'a> {
             ty,
             loc,
         })
+    }
+
+    /// The type of a conditional expression whose second and third operands `a` and `b` are
+    /// two pointers, where it is not known (`Program::untold_pointer`):
+    ///
+    /// - the two point to two types (neither of them `void`), which their compiler either
+    ///   takes for compatible or gives the type `void *`;
+    /// - the two point to one type that may be two, `long` being read as `int`
+    ///   (`Program::long_not_told`);
+    /// - one is a pointer to `void` that is not written as a null pointer constant (`nulls`,
+    ///   of `a` and of `b`: `null_constant`), which leaves the type of the other (C11
+    ///   6.5.15p6): the type is `void *` (`(c ? p : v) + 1` steps by one byte in GNU C)
+    ///   unless its compiler has the operand for such a constant after all.
+    fn cond_of_pointers(&mut self, a: &Expr, b: &Expr, nulls: (bool, bool)) -> Option<TypeId> {
+        let (pa, pb) = (self.prog.pointee(a.ty)?, self.prog.pointee(b.ty)?);
+        let (pa, pb) = (self.prog.without_may_alias(pa), self.prog.without_may_alias(pb));
+        // (An atomic type is another type than the one it is made of, C11 6.2.5p20.)
+        let atomic = self.prog.is_atomic(pa) != self.prog.is_atomic(pb);
+        let (pa, pb) = (self.prog.unqual(pa), self.prog.unqual(pb));
+        let alike = pa == pb && !atomic;
+        let known = match (pa == VOID, pb == VOID) {
+            (true, true) => true,
+            (true, false) => nulls.0,
+            (false, true) => nulls.1,
+            (false, false) => alike && !self.prog.long_not_told(pa),
+        };
+        // (Two pointers to functions that read alike: what a call through the expression
+        // is made with, see `Program::untold_read`.)
+        let read = (alike && matches!(self.prog.ty(pa), Type::Func(_))).then_some(a.ty);
+        (!known).then(|| self.prog.untold_pointer(read))
+    }
+
+    /// Is `e`, read from the tokens `at` (first, one past the last), written as a null
+    /// pointer constant of type `void *`: `(void *)0`, an integer constant zero converted
+    /// to `void *` (C11 6.3.2.3p3), in parentheses or not?  By its spelling, since that is
+    /// what makes it one and the compilers differ on the rest (`(void *)(void *)0` and
+    /// `(const void *)0` are none to GCC, and `const` is no part of a type here): another
+    /// spelling of such a constant is not known to be one.
+    fn null_constant(&self, e: &Expr, at: (usize, usize)) -> bool {
+        let (mut from, mut to) = at;
+        let punct = |i: usize, p: &str| self.toks.get(i).is_some_and(|t| t.is_punct(p));
+        while to > from + 5 && punct(from, "(") && punct(to - 1, ")") {
+            (from, to) = (from + 1, to - 1);
+        }
+        to == from + 5
+            && punct(from, "(")
+            && self.toks[from + 1].ident().is_some_and(|s| &**s == "void")
+            && punct(from + 2, "*")
+            && punct(from + 3, ")")
+            && matches!(&self.toks[from + 4].tok, Tok::Num(n) if matches!(parse_int(n), Some((0, ..))))
+            && self.prog.pointee(e.ty) == Some(VOID)
+            && matches!(&e.kind, EK::Cast(z) if matches!(z.kind, EK::Const(0)) && self.prog.is_integer(z.ty))
+    }
+
+    /// Refuses what depends on the type `t` where that is not known (`Program::untold`).
+    fn told(&self, t: TypeId, what: &str, loc: Loc) -> Res<()> {
+        if self.prog.untold(t) {
+            return err(loc, format!("{what}: {UNTOLD}"));
+        }
+        Ok(())
     }
 
     fn binary(&mut self, min: u8) -> Res<Expr> {
@@ -6211,6 +6282,7 @@ impl<'a> Parser<'a> {
 
     fn pointer_add(&mut self, ptr: Expr, index: Expr, loc: Loc) -> Res<Expr> {
         let ty = ptr.ty;
+        self.told(ty, "pointer arithmetic", loc)?;
         let elem = self.prog.pointee(ty).unwrap();
         let (offset, scale) = if let Some(bytes) = self.row_size(elem, loc) {
             // Compute the byte offset modulo the address width. Preserve
@@ -6279,6 +6351,8 @@ impl<'a> Parser<'a> {
                 return self.pointer_add(r, idx, loc);
             }
             "-" if lp && rp => {
+                self.told(l.ty, "pointer subtraction", loc)?;
+                self.told(r.ty, "pointer subtraction", loc)?;
                 let elem = self.prog.pointee(l.ty).unwrap();
                 let row = self.row_size(elem, loc);
                 let es = match (self.prog.size_of(elem), &row) {
@@ -6532,6 +6606,7 @@ impl<'a> Parser<'a> {
                     let Some(ty) = self.prog.pointee(e.ty) else {
                         return err(loc, "dereference of non-pointer");
                     };
+                    self.told(e.ty, "dereference", loc)?;
                     return Ok(Expr {
                         kind: EK::Deref(bx(e)),
                         ty,
@@ -6671,6 +6746,14 @@ impl<'a> Parser<'a> {
                 };
             } else if self.eat("(") {
                 let callee = self.rval(e);
+                // (A conditional expression of two pointers that read alike and may be of
+                // two types, `long` being read as `int`: no compiler calls through the
+                // `void *` it is where they are, so they are of one type, the one read.)
+                let callee = match self.prog.untold_read(callee.ty) {
+                    Some(read) => self.conv(callee, read),
+                    None => callee,
+                };
+                self.told(callee.ty, "call", loc)?;
                 let fty = match self.prog.pointee(callee.ty).map(|p| self.prog.ty(p).clone()) {
                     Some(Type::Func(f)) => f,
                     _ => return err(loc, "called object is not a function"),
@@ -6706,6 +6789,7 @@ impl<'a> Parser<'a> {
                     let Some(ty) = self.prog.pointee(p.ty) else {
                         return err(loc, "-> on non-pointer");
                     };
+                    self.told(p.ty, "member access", loc)?;
                     Expr {
                         kind: EK::Deref(bx(p)),
                         ty,
@@ -7074,6 +7158,8 @@ impl<'a> Parser<'a> {
                         let b = self.type_name()?;
                         self.expect(")")?;
                         let (a, b) = (self.prog.without_may_alias(a), self.prog.without_may_alias(b));
+                        self.told(a, "__builtin_types_compatible_p", loc)?;
+                        self.told(b, "__builtin_types_compatible_p", loc)?;
                         let same = self.prog.unqual(a) == self.prog.unqual(b);
                         // (Two types read as one because `long` is read as `int` may be two.)
                         if same && self.prog.long_not_told(a) {
@@ -7124,6 +7210,7 @@ impl<'a> Parser<'a> {
                         let ctrl = self.rval(ctrl);
                         let cty = self.prog.without_may_alias(ctrl.ty);
                         let cty = self.prog.unqual(cty);
+                        self.told(cty, "_Generic", loc)?;
                         let (mut chosen, mut fallback) = (None, None);
                         let mut matching = 0;
                         while self.eat(",") {
@@ -7133,6 +7220,7 @@ impl<'a> Parser<'a> {
                             } else {
                                 let t = self.type_name()?;
                                 let t = self.prog.without_may_alias(t);
+                                self.told(t, "_Generic", loc)?;
                                 self.expect(":")?;
                                 let e = self.assign()?;
                                 if self.prog.unqual(t) == cty {

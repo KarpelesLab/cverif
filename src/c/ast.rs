@@ -62,6 +62,9 @@ pub(crate) const RUST_CHAR: TypeId = 14;
 pub(crate) const RUST_NONZERO_START: TypeId = 15;
 pub(crate) const RUST_NONZERO_BASES: [TypeId; 8] = [UINT, INT, UCHAR, SCHAR, USHORT, SHORT, ULLONG, LLONG];
 
+/// The tag of the structure `Program::untold_pointer` points to (a name no C tag can have).
+const UNTOLD_POINTEE: &str = "<the type of a conditional expression of two pointers>";
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Field {
@@ -1224,6 +1227,9 @@ pub struct Program {
     /// type it is a variant of, its alignment), and back.
     aligned_types: HashMap<TypeId, (TypeId, u32)>,
     aligned_variants: HashMap<(TypeId, u32), TypeId>,
+    /// The structures `untold_pointer` made for a type the operands were read with: record
+    /// -> that pointer type (see `untold_read`).
+    untold_read: HashMap<u32, TypeId>,
 }
 
 impl Program {
@@ -2091,6 +2097,87 @@ impl Program {
             }
         }
         false
+    }
+
+    /// The type of a conditional expression whose second and third operands are two
+    /// pointers, where cverif does not know which type its compiler gave it: a pointer to a
+    /// structure of its own that is never completed.  Its value is converted, compared and
+    /// copied as any pointer's is, and nothing is made of what it points to (`untold`).
+    ///
+    /// C gives the expression a type where the two point to compatible types (C11
+    /// 6.5.15p6).  Where they do not, GCC (before 14, or with `-fpermissive`) and clang warn
+    /// and give it the type `void *`: `(c ? p : q) + 1` then steps by one byte, and
+    /// `sizeof *(c ? p : q)` is 1.  Two types cverif reads as one because `long` is read as
+    /// `int` (`long_not_told`) may be two such types: `read` is then the pointer type the
+    /// two are read with (see `untold_read`), and each such type has a structure of its own.
+    pub(crate) fn untold_pointer(&mut self, read: Option<TypeId>) -> TypeId {
+        let made = (0..self.records.len() as u32).find(|r| {
+            self.records[*r as usize].name.as_deref() == Some(UNTOLD_POINTEE)
+                && self.untold_read.get(r).copied() == read
+        });
+        let r = match made {
+            Some(r) => r,
+            None => {
+                self.records.push(Record {
+                    name: Some(UNTOLD_POINTEE.into()),
+                    is_union: false,
+                    vector: false,
+                    fields: Vec::new(),
+                    size: 0,
+                    align: 1,
+                    complete: false,
+                    zero_width: Vec::new(),
+                    bit_runs: Vec::new(),
+                    anon: Vec::new(),
+                });
+                let r = self.records.len() as u32 - 1;
+                self.untold_read.extend(read.map(|t| (r, t)));
+                r
+            }
+        };
+        let t = self.intern(Type::Record(r));
+        self.ptr_to(t)
+    }
+
+    /// The pointer type the operands of a conditional expression of type `t` (an
+    /// `untold_pointer`) were read with, where they read alike.  It is the type of the
+    /// expression wherever the two were one type to their compiler, which a use that no
+    /// compiler accepts of a `void *` says they were: a call through it.
+    pub(crate) fn untold_read(&self, t: TypeId) -> Option<TypeId> {
+        let Type::Record(r) = self.ty(self.unqual(self.pointee(t)?)) else {
+            return None;
+        };
+        self.untold_read.get(r).copied()
+    }
+
+    /// Whether the type `t` is, or is made of (through pointers, arrays and function types),
+    /// what an `untold_pointer` points to: the type its compiler has in its place is not
+    /// known, so nothing that depends on it is answered.
+    pub(crate) fn untold(&self, mut t: TypeId) -> bool {
+        // (The types of a function's result and parameters still to look at: none for most.)
+        let mut rest: Vec<TypeId> = Vec::new();
+        loop {
+            match self.ty(self.unqual(t)) {
+                Type::Record(r) => {
+                    if self.records[*r as usize].name.as_deref() == Some(UNTOLD_POINTEE) {
+                        return true;
+                    }
+                }
+                Type::Ptr(to) | Type::Array(to, _) => {
+                    t = *to;
+                    continue;
+                }
+                Type::Func(f) => {
+                    rest.push(f.ret);
+                    rest.extend(f.params.iter().copied());
+                }
+                _ => {}
+            }
+            match rest.pop() {
+                Some(next) => t = next,
+                None => return false,
+            }
+        }
     }
 
     pub fn is_integer(&self, t: TypeId) -> bool {

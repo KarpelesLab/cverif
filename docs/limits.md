@@ -788,6 +788,23 @@ types, calling conventions, overflow assumptions and source constructs.
   [usage.md](usage.md#the-standard-and-the-predefined-macros-of-each-unit):
   `--compiler` names it); a `_Generic` or `__builtin_types_compatible_p` that
   asks whether a type is `int` or `long` is then not answered (`UNSUPPORTED`).
+- A conditional expression whose second and third operands are pointers to
+  two types (neither of them `void`) has no type in C. GCC before 14 (or with
+  `-fpermissive`) and clang accept it with a warning and give it the type
+  `void *`: `(c ? p : q) + 1` then steps by one byte. With a pointer to
+  `void` the type is `void *` as well, unless that operand is a null pointer
+  constant, which leaves the type of the other; what counts as one beyond
+  `(void *)0` differs between compilers (`(void *)(void *)0` is none to
+  GCC). cverif takes a type for the expression where the two point to one
+  type, and where a pointer to `void` is written as an integer constant zero
+  converted to `void *` (`NULL`). Elsewhere it takes none: the value converts
+  to any pointer type as usual, and what depends on the type (pointer
+  arithmetic, a dereference, `sizeof`, `_Generic`, a call through it) is
+  `UNSUPPORTED`; convert the expression to the type meant. Where `long` is
+  read as `int` (above), two pointers to `int`, or to a type made of it, may
+  be pointers to two types and are read so, except in a call through the
+  expression: no compiler calls through a `void *`, so the two were of one
+  type to it.
 - A GNU statement expression `({ ... })` may contain any statement. One with
   control flow inside is evaluated, statements first, before the rest of the
   expression it is in (after the operands with calls to its left, as GCC and

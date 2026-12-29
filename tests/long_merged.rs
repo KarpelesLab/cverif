@@ -283,3 +283,78 @@ fn type_identity_is_not_answered_between_int_and_long() {
         );
     }
 }
+
+const UNTOLD: &str = "the type of a conditional expression of two pointers is not known";
+
+#[track_caller]
+fn expect_mismatch(r: &Report, names: &[&str], what: &str) {
+    for name in names {
+        let f = func(r, name);
+        assert!(
+            matches!(f.status, Status::Mismatch(_)),
+            "{what}: {name}: {:?}",
+            f.status
+        );
+    }
+}
+
+/// A conditional expression of a pointer to `long` and a pointer to `int`: C gives it no
+/// type, and a compiler that accepts it gives it the type `void *` (one byte to the next,
+/// a size of 1).  cverif took the type of the second operand: the right binary was a
+/// difference, and the binary of a compiler that took the two for one type was proved,
+/// with `long` a type of its own and with `long` read as `int` alike.  What depends on the
+/// type is refused; the value, converted to a type, is what it is under any.  Two pointers
+/// to `int` are of one type where `long` is a type of its own; read as `int`, either may
+/// be a pointer to `long`, but for a call through them: no compiler calls through a `void
+/// *`.  With a pointer to `void` the type is the other operand's only where that pointer
+/// is written as a null pointer constant; else it is `void *` to C, and not taken for the
+/// other's either.
+#[test]
+fn the_type_of_a_conditional_of_two_pointers_is_not_taken_for_granted() {
+    const TYPED: &[&str] = &["size", "step", "which", "plain", "mixed"];
+    const VALUE: &[&str] = &["either", "first", "main"];
+    let keep = [
+        "size", "step", "which", "plain", "call", "mixed", "null", "either", "first", "next",
+    ];
+    for wrong in [false, true] {
+        let mut flags = vec!["-fpermissive", "-w"];
+        if wrong {
+            flags.push("-DWRONG");
+        }
+        // The unit alone: its compiler is identified, and `long` is a type of its own.
+        let mut alone = vec!["-g"];
+        alone.extend(&flags);
+        let Some(elf) = build(&[("cond.c", &alone)], &keep) else {
+            return;
+        };
+        let r = check(&elf, &["cond.c"], &[], None);
+        let what = format!("the unit alone, wrong {wrong}");
+        expect_refused(&r, TYPED, &[UNTOLD], &[], &what);
+        expect_proved(&r, VALUE, &what);
+        expect_proved(&r, &["next", "null"], &what);
+        if wrong {
+            expect_mismatch(&r, &["call"], &what);
+        } else {
+            expect_proved(&r, &["call"], &what);
+        }
+        // No compiler identified: `long` is read as `int`, and two pointers to `int` may be
+        // pointers to two types.
+        let mut bare = vec!["-g0", "-fno-ident"];
+        bare.extend(&flags);
+        let Some(elf) = build(&[("cond.c", &bare)], &keep) else {
+            return;
+        };
+        let r = check(&elf, &["cond.c"], &[], None);
+        let what = format!("no compiler identified, wrong {wrong}");
+        expect_refused(&r, TYPED, &[UNTOLD], &[], &what);
+        expect_refused(&r, &["next"], &[UNTOLD, "--compiler"], &[], &what);
+        expect_proved(&r, VALUE, &what);
+        expect_proved(&r, &["null"], &what);
+        // (A call through two pointers that read alike is one through the type read.)
+        if wrong {
+            expect_mismatch(&r, &["call"], &what);
+        } else {
+            expect_proved(&r, &["call"], &what);
+        }
+    }
+}
