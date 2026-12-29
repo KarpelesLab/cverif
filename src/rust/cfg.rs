@@ -207,6 +207,11 @@ impl Edition {
             None => Self::UNKNOWN,
         }
     }
+
+    /// The same for a rule that goes by the crate.
+    pub(crate) fn untold_crate() -> &'static str {
+        Self::UNKNOWN
+    }
 }
 
 /// The predicates of a condition that the build options leave open. One

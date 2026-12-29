@@ -745,6 +745,17 @@ impl Names {
         self.aliases_by_module.get(module).into_iter().flatten()
     }
 
+    /// Whether an import of the module may bring this item of the library
+    /// into scope, under any name: one that names it, one without a name
+    /// of its own, or one that does not resolve.
+    pub(super) fn imports_standard(&self, module: &str, item: &str) -> bool {
+        self.anonymous_imports.contains(module)
+            || self.module_aliases(module).any(|name| match self.resolve("", name) {
+                Ok(path) => self.standard_item(&path) == Some(item),
+                Err(_) => true,
+            })
+    }
+
     /// Keep the check for possible trait imports except for known items
     /// from the standard library. In particular
     /// a path under core::ptr could itself name a trait (e.g. Pointee).

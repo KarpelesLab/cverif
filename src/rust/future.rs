@@ -829,6 +829,27 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn poll_local(&mut self, id: u32, loc: Loc, c: &mut Cursor<'a>) -> Result<Expr> {
         self.check_memory_method("poll")?;
+        // `Future::poll` takes the pin as it is, and is the method called
+        // where `Future` is in scope: by an import, or by the prelude from
+        // Rust 2024 on. Where it is not, the call is a method `poll` of the
+        // future's own type, which the pin derefs to (rustc 1.101 calls
+        // that one in Rust 2021 and `Future::poll` in Rust 2024).
+        match self.prelude_has(2024, "future::Future") {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(
+                    "`poll` on a pin is a method of the future's own type where `Future` is not in scope: \
+                            no import names it here, and the prelude has it from Rust 2024 on"
+                        .into(),
+                );
+            }
+            Err(untold) => {
+                return Err(format!(
+                    "`poll` on a pin is `Future::poll` from Rust 2024 on, where `Future` is in the prelude, and a \
+                     method of the future's own type before, {untold}"
+                ));
+            }
+        }
         c.expect(".")?;
         if c.eat("as_mut") {
             self.check_builtin_method("as_mut")?;

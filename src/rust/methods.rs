@@ -841,6 +841,76 @@ impl<'a> Parser<'_, 'a> {
         Err(format!("potentially competing Rust trait method '{name}'"))
     }
 
+    /// Whether a trait of the library is in scope here without an import
+    /// that names it: by the prelude of the crate's edition, which has
+    /// the trait from Rust `since` on. `Err` where the edition is needed
+    /// and not known. An import of the trait, under any name, puts it in
+    /// scope in every edition, and so may one that is not followed.
+    pub(super) fn prelude_has(&self, since: u16, item: &str) -> std::result::Result<bool, &'static str> {
+        let imported = |path: &str| self.names.standard_item(path) == Some(item);
+        if self.names.imports_standard(self.module, item) || self.names.block.imports.values().any(|p| imported(p)) {
+            return Ok(true);
+        }
+        match self.names.edition.krate {
+            Some(year) => Ok(year >= since),
+            None => Err(cfg::Edition::untold_crate()),
+        }
+    }
+
+    /// A method call is the first method that the receiver fits as it is
+    /// written, then borrowed, then mutably borrowed; at each of the three,
+    /// one of the type's own before one of a trait in scope. `path` is a
+    /// method of the crate that borrows its receiver, with `params`
+    /// parameters. A trait of the prelude that has a method of the same
+    /// name may be found at an earlier step, where the receiver's type
+    /// implements it, and that is then the method rustc calls (rustc 1.101
+    /// calls `TryInto::try_into` and not the type's own `try_into(&self)`
+    /// in Rust 2021, and `Ord::max` and not the type's own `max(&self, _)`).
+    /// What the type implements is not followed: the name and the number
+    /// of arguments decide, since a call that rustc gives to the other
+    /// method with another number of arguments does not compile.
+    ///
+    /// `borrowed`: the receiver is not a reference, and is borrowed for
+    /// the call.
+    fn earlier_method(&self, path: &str, borrowed: bool, params: usize) -> Result<()> {
+        let name = path.rsplit("::").next().unwrap();
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        // Taken as it is, by a trait every type implements, or one it may.
+        let (interface, since, item) = match (name, params) {
+            ("into", 1) => ("Into", 0, ""),
+            ("try_into", 1) => ("TryInto", 2021, "convert::TryInto"),
+            ("into_future", 1) => ("IntoFuture", 2024, "future::IntoFuture"),
+            ("into_iter", 1) => ("IntoIterator", 0, ""),
+            ("max" | "min", 2) | ("clamp", 3) => ("Ord", 0, ""),
+            // Borrowed, which comes before mutably borrowed.
+            ("eq" | "ne", 2) if borrowed && !self.names.shared_methods.contains(path) => ("PartialEq", 0, ""),
+            ("partial_cmp" | "lt" | "le" | "gt" | "ge", 2) if borrowed && !self.names.shared_methods.contains(path) => {
+                ("PartialOrd", 0, "")
+            }
+            ("cmp", 2) if borrowed && !self.names.shared_methods.contains(path) => ("Ord", 0, ""),
+            ("clone", 1) if borrowed && !self.names.shared_methods.contains(path) => ("Clone", 0, ""),
+            ("as_ref", 1) if borrowed && !self.names.shared_methods.contains(path) => ("AsRef", 0, ""),
+            _ => return Ok(()),
+        };
+        if since == 0 {
+            return Err(format!(
+                "the method '{name}' of the crate borrows its receiver, and `{interface}::{name}` of the prelude \
+                 is found before it where the receiver's type implements `{interface}`"
+            ));
+        }
+        match self.prelude_has(since, item) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(format!(
+                "the method '{name}' of the crate borrows its receiver, and `{interface}::{name}` is found before \
+                 it: `{interface}` is in scope by an import, or by the prelude from Rust {since} on"
+            )),
+            Err(untold) => Err(format!(
+                "the method '{name}' of the crate borrows its receiver, and `{interface}::{name}` is found before \
+                 it from Rust {since} on, where `{interface}` is in the prelude, {untold}"
+            )),
+        }
+    }
+
     pub(super) fn direct_call(
         &mut self,
         loc: Loc,
@@ -929,6 +999,9 @@ impl<'a> Parser<'_, 'a> {
                 return Err(format!("'{path}' is not a Rust method"));
             }
             let ty = ft.params[0];
+            if memory::is_ref(self.prog, ty) {
+                self.earlier_method(path, x.ty != ty, ft.params.len())?;
+            }
             let value = if x.ty != ty && memory::is_ref(self.prog, ty) {
                 self.borrow(x)?
             } else {

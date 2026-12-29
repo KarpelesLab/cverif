@@ -3078,3 +3078,106 @@ fn a_temporary_of_the_last_expression_of_a_block_is_dropped_where_the_edition_sa
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_method_of_the_prelude_that_takes_the_receiver_as_it_is_comes_first() {
+    // `TryInto` is in the prelude from Rust 2021 on: Rust 2018 calls the
+    // method of the crate, which is read there.
+    let what = "`TryInto::try_into` is found before it from Rust 2021 on";
+    edition_rule("edition/convert.rs", &["convert"], "2021", &["2018"], what);
+    edition_change(
+        "edition/convert.rs",
+        "2018",
+        "convert",
+        "wrapping_add(1)",
+        "wrapping_add(2)",
+    );
+    // An import puts the trait in scope in every edition.
+    let text = text_of(corpus("edition/convert.rs"));
+    for import in [
+        "use core::convert::TryInto;",
+        "use core::convert::TryInto as _;",
+        "use core::convert::TryInto as Other;",
+    ] {
+        let dir = scratch("edition-convert-import");
+        let path = dir.join("lib.rs");
+        std::fs::write(&path, text.replace("#![no_std]", &format!("#![no_std]\n{import}"))).unwrap();
+        let mut opts = cverif::c::Options::default();
+        opts.rust.set_edition("2018").unwrap();
+        let program = cverif::c::parse_files(&[path], &opts).unwrap();
+        let f = program.funcs.iter().find(|f| &*f.name == "convert").unwrap();
+        assert!(f.unsupported.is_some(), "{import}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    // `Future` is in the prelude from Rust 2024 on: before, `poll` on a
+    // pin is the future's own method, which is not read.
+    let what = "`poll` on a pin is `Future::poll` from Rust 2024 on";
+    edition_rule("edition/poll.rs", &["run"], "2024", &["2024"], what);
+    edition_change(
+        "edition/poll.rs",
+        "2024",
+        "run",
+        "wrapping_add(100)",
+        "wrapping_add(101)",
+    );
+    // With the trait imported, every edition calls `Future::poll`, and the
+    // text is read without the edition.
+    let text =
+        text_of(corpus("edition/poll.rs")).replace("use core::pin::Pin;", "use core::{future::Future, pin::Pin};");
+    let program = cverif::rust::parse_text("lib.rs", &text).unwrap();
+    let f = program.funcs.iter().find(|f| &*f.name == "run").unwrap();
+    assert_eq!(f.unsupported, None);
+    // The methods of the prelude of every edition, before a method of the
+    // crate that borrows: by the name and the number of arguments.
+    let head = "#[repr(transparent)] #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)] pub struct K(pub u32);";
+    for (methods, call, interface) in [
+        ("fn max(&self, o: K) -> K { K(self.0 ^ o.0) }", "a.max(b).0", "Ord::max"),
+        (
+            "fn clamp(&self, o: K, p: K) -> K { K(self.0 ^ o.0 ^ p.0) }",
+            "a.clamp(b, b).0",
+            "Ord::clamp",
+        ),
+        (
+            "fn into(&self) -> u32 { self.0 }",
+            "{ let r: u32 = a.into(); r }",
+            "Into::into",
+        ),
+        (
+            "fn lt(&mut self, o: &K) -> bool { self.0 = o.0; true }",
+            "{ let mut a = a; a.lt(&b) as u32 }",
+            "PartialOrd::lt",
+        ),
+    ] {
+        let text = format!("{head} impl K {{ {methods} }} pub fn f(a: K, b: K) -> u32 {{ {call} }}");
+        let program = cverif::rust::parse_text("lib.rs", &text).unwrap();
+        let f = program.funcs.iter().find(|f| &*f.name == "lib::f").unwrap();
+        let why = f.unsupported.as_deref().unwrap_or_else(|| panic!("{call} is read"));
+        assert!(
+            why.contains(&format!("`{interface}` of the prelude is found before it")),
+            "{why}"
+        );
+    }
+    let text = "#[repr(transparent)] pub struct U(pub u32); \
+                impl PartialEq for U { fn eq(&self, o: &U) -> bool { self.0 == o.0 } } \
+                impl U { fn ne(&mut self, o: &U) -> bool { self.0 = o.0; false } } \
+                pub fn f(a: u32, b: u32) -> u32 { let mut x = U(a); let y = U(b); x.ne(&y) as u32 }";
+    let program = cverif::rust::parse_text("lib.rs", text).unwrap();
+    let f = program.funcs.iter().find(|f| &*f.name == "lib::f").unwrap();
+    let why = f.unsupported.as_deref().unwrap();
+    assert!(
+        why.contains("`PartialEq::ne` of the prelude is found before it"),
+        "{why}"
+    );
+    // Another number of arguments is not the method of the prelude, and a
+    // method that borrows as the one of the prelude does stands before it.
+    for (methods, call) in [
+        ("fn max(&self) -> u32 { self.0 }", "a.max() ^ b.0"),
+        ("fn clamp(&self, o: K) -> u32 { self.0 ^ o.0 }", "a.clamp(b)"),
+        ("fn lt(&self, o: &K) -> bool { self.0 > o.0 }", "a.lt(&b) as u32"),
+    ] {
+        let text = format!("{head} impl K {{ {methods} }} pub fn f(a: K, b: K) -> u32 {{ {call} }}");
+        let program = cverif::rust::parse_text("lib.rs", &text).unwrap();
+        let f = program.funcs.iter().find(|f| &*f.name == "lib::f").unwrap();
+        assert_eq!(f.unsupported, None, "{call}");
+    }
+}
