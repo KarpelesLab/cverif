@@ -10923,7 +10923,8 @@ impl<'a> CExec<'a> {
             EK::Deref(ptr) => {
                 self.ptr_root = None;
                 // (Under `&` the lvalue is not accessed: `&s.a[n]` is one past the end.)
-                self.subscript = !self.forming;
+                let formed = self.forming;
+                self.subscript = !formed;
                 let (a, bounds) = self.pointer(ctx, ptr)?;
                 let root = self.ptr_root.take();
                 let a = ctx.settle(a)?;
@@ -10963,7 +10964,11 @@ impl<'a> CExec<'a> {
                     self.deref_taken.retain(|d| d.0 != key);
                     self.derefs.push((key, a, holder, bounds.is_none()));
                 }
+                // (Not of an address that is only formed: `&p[n]` is `p + n`, neither the `&`
+                // nor the `*` evaluated (C11 6.5.3.2p3), and may be the address one past the
+                // end of an array, which is that of whatever object follows it (6.5.9p6).)
                 if bounds.is_none()
+                    && !formed
                     && let Some(n) = p.size_of(e.ty).filter(|&s| s > 0)
                     && !self.unknown_derefs.contains(&(a, n, dty, holder))
                     && self.unknown_derefs.len() < 64
