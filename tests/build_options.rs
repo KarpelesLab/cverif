@@ -1573,8 +1573,11 @@ fn the_report_says_where_the_reading_is_from() {
         let line = stdout.lines().find(|l| l.starts_with("source read as:  ")).unwrap();
         let said = line["source read as:  ".len()..].strip_suffix(REMINDER).expect(line);
         let report = std::fs::read_to_string(&json).unwrap();
+        // (As the JSON report writes it: the line may name a file, and a path of Windows
+        // has backslashes.)
+        let quoted = said.replace('\\', "\\\\").replace('"', "\\\"");
         assert!(
-            report.contains(&format!("\"source_read_as\": \"{said}\"")),
+            report.contains(&format!("\"source_read_as\": \"{quoted}\"")),
             "{line}\n{report}"
         );
         said.to_string()
