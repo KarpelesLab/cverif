@@ -30,6 +30,10 @@ pub struct Options {
     /// Those of them that Cargo's messages show to be procedural macro
     /// crates. Known only for a message: nothing is read differently.
     pub(crate) proc_macro_dependencies: BTreeSet<String>,
+    /// The edition rustc compiled the crate with, where the build says:
+    /// Cargo's messages, or `--edition`. Unknown otherwise, and then
+    /// only what reads the same in every edition is read.
+    pub(crate) edition: Option<u16>,
     /// The build links several packages under this crate's name. This is
     /// the name the items of this one go by here, unlike that of any crate.
     pub(crate) instance: Option<String>,
@@ -48,6 +52,12 @@ impl Options {
         let key = key(name, &mut c)?;
         c.done()?;
         self.cfg.insert(key);
+        Ok(())
+    }
+
+    /// The build's `--edition`: 2015, 2018, 2021 or 2024.
+    pub fn set_edition(&mut self, year: &str) -> Result<()> {
+        self.edition = Some(edition(year).ok_or_else(|| format!("unknown Rust edition '{year}'"))?);
         Ok(())
     }
 
@@ -144,6 +154,17 @@ fn predicate(c: &mut Tokens<'_, '_>, opts: &Options, depth: u32) -> Result<Optio
         }
     }
     Ok(ans)
+}
+
+/// An edition by the year rustc and Cargo write it with.
+pub(crate) fn edition(year: &str) -> Option<u16> {
+    match year {
+        "2015" => Some(2015),
+        "2018" => Some(2018),
+        "2021" => Some(2021),
+        "2024" => Some(2024),
+        _ => None,
+    }
 }
 
 /// The predicates of a condition that the build options leave open. One

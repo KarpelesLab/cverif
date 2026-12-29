@@ -158,9 +158,9 @@ cargo build --release --target thumbv7em-none-eabi --message-format=json > build
 cverif target/thumbv7em-none-eabi/release/sensor --cargo-messages build.jsonl
 ```
 
-cverif reads each crate root using its build name, enabled features,
-build-script `cfg` settings and output directory, debug assertions, test
-mode and overflow profile. Use `--cargo-crate sensor` to select the crate and its resolved
+cverif reads each crate root using its build name, its edition, enabled
+features, build-script `cfg` settings and output directory, debug
+assertions, test mode and overflow profile. Use `--cargo-crate sensor` to select the crate and its resolved
 library dependencies. This excludes unrelated targets such as host build
 dependencies. Procedural macro and build-script targets are skipped.
 Supply the original files at the paths recorded by Cargo. The messages
@@ -473,6 +473,34 @@ The standard `core::str` and `std::str` modules can be imported alongside
 the primitive string type. If a local module shares a primitive's name,
 an item path such as `char::MAX` resolves through that module. An import
 that could redefine a primitive type still prevents reading the crate.
+
+The path of a `use` starts at the root of the crate in Rust 2015, and
+from Rust 2018 on in the scope of its module, where `::name` is the
+crate `name`. Each is read by the edition of the crate. Cargo's messages
+give it for every crate of a build, and `--edition 2021` (or 2015, 2018,
+2024) gives it for a file read alone. So `use ::cipher::StreamCipher;`
+beside `mod cipher;` is the dependency in a Rust 2021 crate and the
+module in a Rust 2015 one, and in Rust 2015 `use unit::SIZE;` in a module
+is the `unit` of the root whatever the module itself has.
+
+Without the edition, an import is read only where both say the same:
+`::name` where the root of the crate has no `name` (Rust 2015 compiles
+no crate then), and a path without `::` unless the module and the root
+both have its first name and these are not one item. Otherwise the crate
+is not read:
+
+```text
+'::cipher' is the 'cipher' of the crate root in Rust 2015 and the crate
+'cipher' from Rust 2018 on, and the edition is not known: give
+--edition, or the messages of the Cargo build
+```
+
+`::core`, `::std` and `::alloc` are the library unless an item of the
+crate has that name. `use ::{a, b};` and a rooted import inside a block
+are not read, and a path with a leading `::` in an expression or a type
+leaves its function unsupported. Only import paths are read by the
+edition. A macro of a crate with another edition that writes an import
+is read by the edition of the crate it is expanded in.
 
 `extern crate core;`, `use core;` and `use core::{self, fmt};` give the
 name `core` to the crate it names already, and declare nothing; the same

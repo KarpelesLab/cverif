@@ -83,6 +83,11 @@ impl Globs {
             .or_insert_with(|| visibility.clone());
     }
 
+    /// Whether an item of this name is declared in the module.
+    pub(super) fn declares(&self, module: &str, name: &str) -> bool {
+        (self.members.get(module)).is_some_and(|names| names.contains_key(name))
+    }
+
     // Imports precede type collection. Only collect variant names here, leaving
     // discriminants and payloads to the enum parser. A variant has its enum's
     // visibility, and a variant attribute can change which names exist.

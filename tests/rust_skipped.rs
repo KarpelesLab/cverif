@@ -2610,3 +2610,168 @@ fn a_destructor_of_a_type_that_is_not_modelled_stops_no_other_function() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// An object of a crate compiled in the edition of that year.
+fn compile_edition(src: &Path, out: &Path, year: &str, flags: &[&str]) -> Image {
+    let result = Command::new("rustc")
+        .arg(format!("--edition={year}"))
+        .args([
+            "--crate-type=lib",
+            "--emit=obj",
+            "--target",
+            TARGET,
+            "-C",
+            "opt-level=2",
+        ])
+        .args(flags)
+        .arg(src)
+        .arg("-o")
+        .arg(out)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    Image::from_elf(&std::fs::read(out).unwrap()).unwrap()
+}
+
+#[test]
+fn the_edition_of_a_crate_says_where_the_path_of_an_import_starts() {
+    let unknown = "and the edition is not known: give --edition, or the messages of the Cargo build";
+    // A path without `::`, in a module that has the first name and under
+    // a root that has it too: the two readings differ.
+    let paths = corpus("edition/paths.rs");
+    let text = text_of(&paths);
+    let both = refusal(&text);
+    let what = "the import 'unit' in the module 'inner' starts at the crate root in Rust 2015 and in the module from \
+                Rust 2018 on";
+    assert!(both.ends_with(&format!("{what}, {unknown}")), "{both}");
+    // `::name` where the root has a `name` of its own.
+    let rooted = refusal("mod shape { pub const SIDES: u32 = 3; } use ::shape::SIDES; pub fn f() -> u32 { SIDES }");
+    let what = "'::shape' is the 'shape' of the crate root in Rust 2015 and the crate 'shape' from Rust 2018 on";
+    assert!(rooted.ends_with(&format!("{what}, {unknown}")), "{rooted}");
+    // The same where a glob gives the root the name.
+    for text in [
+        "mod all { pub mod shape { pub const SIDES: u32 = 3; } } use all::*; use ::shape::SIDES; \
+         pub fn f() -> u32 { SIDES }",
+        "mod all { pub mod unit { pub const SIZE: u32 = 2; } } pub use all::*; \
+         pub mod inner { pub mod unit { pub const SIZE: u32 = 3; } use unit::SIZE; pub fn f() -> u32 { SIZE } }",
+    ] {
+        assert!(refusal(text).ends_with(unknown), "{text}");
+    }
+    // Without the edition, what reads the same in each is read: a name
+    // the root does not have, which Rust 2015 compiles no crate with, a
+    // name of the module that is the one of the root, and the library.
+    for text in [
+        "pub mod inner { pub mod unit { pub const SIZE: u32 = 3; } use unit::SIZE; pub fn f() -> u32 { SIZE } }",
+        "pub mod unit { pub const SIZE: u32 = 2; } \
+         pub mod inner { use crate::unit; use unit::SIZE; pub fn f() -> u32 { SIZE } }",
+        "pub mod unit { pub const SIZE: u32 = 2; } \
+         pub mod inner { use super::*; use unit::SIZE; pub fn f() -> u32 { SIZE } }",
+        "pub mod unit { pub const SIZE: u32 = 2; } use unit::SIZE; pub fn f() -> u32 { SIZE }",
+        "use ::core::mem::size_of; pub fn f() -> usize { size_of::<u32>() }",
+        "pub mod inner { use core::mem::size_of; pub fn f() -> usize { size_of::<u32>() } }",
+    ] {
+        let result = cverif::rust::parse_text("lib.rs", text);
+        assert!(result.is_ok(), "{text}: {:?}", result.err());
+    }
+    // A name of the crate before the library, a group at the root, and a
+    // rooted import in a block.
+    assert!(refusal("mod core { pub const N: u32 = 1; } use ::core::N; pub fn f() -> u32 { N }").contains("'::core'"));
+    assert!(refusal("use ::{core::mem::size_of}; pub fn f() {}").contains("unsupported Rust import '::{'"));
+    let block = cverif::rust::parse_text(
+        "lib.rs",
+        "pub fn f() -> usize { use ::core::mem::size_of; size_of::<u32>() }",
+    );
+    assert!(block.unwrap().funcs[0].unsupported.is_some());
+    // Only the editions that exist are a build fact.
+    let mut opts = cverif::c::Options::default();
+    assert!(opts.rust.set_edition("2027").is_err());
+    assert!(opts.rust.set_edition("2021").is_ok());
+    if !target_ready() {
+        return;
+    }
+    let dir = scratch("edition");
+    // Each object agrees with the reading of its own edition and with no
+    // other: in Rust 2015 `size` adds the `SIZE` of the root.
+    let read = |year: &str| {
+        let mut opts = cverif::c::Options::default();
+        opts.rust.set_edition(year).unwrap();
+        cverif::c::parse_files(std::slice::from_ref(&paths), &opts).unwrap()
+    };
+    for (compiled, object) in [("2015", "old.o"), ("2018", "new.o"), ("2024", "newest.o")] {
+        let image = compile_edition(&paths, &dir.join(object), compiled, &[]);
+        for year in ["2015", "2018", "2021", "2024"] {
+            let report = verify(&read(year), &image, &Default::default());
+            let same = (year == "2015") == (compiled == "2015");
+            assert_eq!(
+                status(&report, "size") == &Status::Proved,
+                same,
+                "{year} against {compiled}"
+            );
+            assert!(
+                same || matches!(status(&report, "size"), Status::Mismatch(_)),
+                "{year} against {compiled}"
+            );
+        }
+    }
+    // A build of two crates: `::shape` is the dependency, or the module.
+    let (root, library) = (corpus("edition/main/lib.rs"), corpus("edition/shape.rs"));
+    let rlib = dir.join("libshape.rlib");
+    let built = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-type=rlib",
+            "--target",
+            TARGET,
+            "-C",
+            "opt-level=2",
+        ])
+        .arg(&library)
+        .arg("-o")
+        .arg(&rlib)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"shape","pkg":"shape@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"shape@1","deps":[]}
+    ]}}"#;
+    let messages = |edition: Option<&str>| {
+        let with = |line: String| match edition {
+            Some(year) => line.replace(r#""kind":["lib"]"#, &format!(r#""kind":["lib"],"edition":"{year}""#)),
+            None => line,
+        };
+        [
+            artifact(&library, "shape@1", "shape", "lib"),
+            with(artifact(&root, "firmware", "firmware", "lib")),
+        ]
+        .join("\n")
+    };
+    let read = |edition: Option<&str>| {
+        let mut opts = cverif::c::Options::default();
+        opts.rust_targets =
+            cverif::rust::project::parse_with_metadata(&messages(edition), Some(graph), &opts.rust, Some("firmware"))?;
+        let paths = opts.rust_targets.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+        cverif::c::parse_files(&paths, &opts)
+    };
+    let untold = read(None).err().unwrap();
+    assert!(
+        untold.contains("'::shape' is the 'shape' of the crate root in Rust 2015"),
+        "{untold}"
+    );
+    assert!(read(Some("2027")).is_err());
+    let flag = format!("shape={}", rlib.display());
+    for (compiled, object) in [("2015", "old-main.o"), ("2021", "new-main.o")] {
+        let image = compile_edition(&root, &dir.join(object), compiled, &["--extern", &flag]);
+        for year in ["2015", "2018", "2021", "2024"] {
+            let report = verify(&read(Some(year)).unwrap(), &image, &Default::default());
+            let same = (year == "2015") == (compiled == "2015");
+            for function in ["sides", "inner"] {
+                let proved = status(&report, function) == &Status::Proved;
+                assert_eq!(proved, same, "{function}: {year} against {compiled}");
+                let differs = matches!(status(&report, function), Status::Mismatch(_));
+                assert!(same || differs, "{function}: {year} against {compiled}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

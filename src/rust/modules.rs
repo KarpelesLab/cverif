@@ -4,7 +4,7 @@
 mod globs;
 use super::{Cursor, Result, primitive, primitive_name};
 pub(super) use globs::{Visibility, visibility};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -120,6 +120,56 @@ pub(super) struct Names {
     macro_bindings: globs::MacroMembers,
     dependencies: HashMap<String, Option<Arc<Library>>>,
     local_names: HashSet<String>,
+    // The edition of the crate these are the names of, where the build
+    // gave it, and the imports whose meaning depends on the edition.
+    editions: Option<Editions>,
+}
+
+/// In Rust 2015 the path of a `use` starts at the root of the crate. From
+/// Rust 2018 on it starts in the scope of its module, and `::name` is the
+/// crate of that name. Where the edition is not known, an import is read
+/// only if both say the same.
+#[derive(Clone, Default)]
+struct Editions {
+    known: Option<u16>,
+    // `::name` read as the crate `name`, with the edition not known.
+    rooted: BTreeSet<String>,
+    // `::core`, `::std` and `::alloc` read as the library, which a name
+    // of the root must then not stand before.
+    standard: BTreeSet<String>,
+    // The module and the first segment of each other path, with the
+    // edition not known.
+    bare: BTreeSet<(String, String)>,
+    // Those of them to compare once the glob imports are known, with
+    // whether the module and the root declare the name themselves.
+    compare: Vec<(String, String, bool, bool)>,
+}
+
+/// Where the path of an import starts: in the scope of its module, at the
+/// root of the crate, or at the crate its first segment names.
+enum Start {
+    Here,
+    Root,
+    Crate,
+}
+
+impl Editions {
+    const UNKNOWN: &str = "and the edition is not known: give --edition, or the messages of the Cargo build";
+
+    fn rooted(name: &str) -> String {
+        format!(
+            "'::{name}' is the '{name}' of the crate root in Rust 2015 and the crate '{name}' from Rust 2018 on, {}",
+            Self::UNKNOWN
+        )
+    }
+
+    fn bare(module: &str, name: &str) -> String {
+        format!(
+            "the import '{name}' in the module '{module}' starts at the crate root in Rust 2015 and in the module \
+             from Rust 2018 on, {}",
+            Self::UNKNOWN
+        )
+    }
 }
 
 /// Resolve only the initial crate, self or super segments. A bare first
@@ -308,6 +358,138 @@ impl Names {
             self.dependencies.insert(name.to_owned(), libraries.get(path).cloned());
         }
         self.alloc_shadowed |= opts.opaque_dependencies.contains("alloc");
+        self.editions = Some(Editions {
+            known: opts.edition,
+            ..Editions::default()
+        });
+        Ok(())
+    }
+
+    /// Where the path of an import starts, by its first segment. `rooted`
+    /// says that `::` stands before it.
+    fn first_segment(&mut self, module: &str, name: &str, rooted: bool) -> Result<Start> {
+        if matches!(name, "crate" | "self" | "super") && !rooted {
+            return Ok(Start::Here);
+        }
+        // The names of a block are not those of a crate with an edition:
+        // nothing is rooted there.
+        let Some(editions) = &mut self.editions else {
+            return if rooted {
+                Err("expected a name, found '::'".into())
+            } else {
+                Ok(Start::Here)
+            };
+        };
+        if rooted && matches!(name, "crate" | "self" | "super") {
+            return Err(format!("unsupported Rust import '::{name}'"));
+        }
+        match (editions.known, rooted) {
+            // Every path of a `use` starts at the root.
+            (Some(2015), _) => return Ok(Start::Root),
+            (Some(_), false) => return Ok(Start::Here),
+            (Some(_), true) => {}
+            (None, false) => {
+                if !module.is_empty() {
+                    editions.bare.insert((module.to_owned(), name.to_owned()));
+                }
+                return Ok(Start::Here);
+            }
+            (None, true) => {
+                editions.rooted.insert(name.to_owned());
+            }
+        }
+        // The crate of that name: a dependency of the build, or the
+        // library, whose name is read at the root, where nothing of the
+        // crate may then stand before it.
+        if !self.dependencies.contains_key(name) && matches!(name, "core" | "std" | "alloc") {
+            editions.standard.insert(name.to_owned());
+            Ok(Start::Root)
+        } else {
+            Ok(Start::Crate)
+        }
+    }
+
+    /// Whether the module has this name by a declaration or a named
+    /// import of its own.
+    fn binds_here(&self, module: &str, name: &str) -> bool {
+        let key = join(module, name);
+        self.globs.declares(module, name) || self.modules.contains(&key) || self.aliases.contains_key(&key)
+    }
+
+    /// The imports whose meaning depends on the edition, with every
+    /// declaration and named import of the crate known and before the
+    /// glob imports are followed. What a glob may bring is compared
+    /// after that.
+    pub(super) fn check_editions(&mut self) -> Result<()> {
+        let Some(mut editions) = self.editions.take() else {
+            return Ok(());
+        };
+        for name in &editions.standard {
+            let shadowed = match name.as_str() {
+                "core" => self.core_shadowed,
+                "std" => self.std_shadowed,
+                _ => self.alloc_shadowed,
+            };
+            if shadowed {
+                return Err(format!(
+                    "a name of the crate may stand before the library in '::{name}'"
+                ));
+            }
+        }
+        // In Rust 2015 `::name` is the `name` of the root, which has to
+        // exist. So where the root has none, only the crate is meant.
+        for name in &editions.rooted {
+            if self.binds_here("", name) {
+                return Err(Editions::rooted(name));
+            }
+        }
+        // A path without `::` starts at the root in Rust 2015. Where the
+        // root has no such name, no crate is compiled in that edition.
+        for (module, name) in std::mem::take(&mut editions.bare) {
+            let here = self.globs.declares(&module, &name) || self.modules.contains(&join(&module, &name));
+            let root = self.binds_here("", &name);
+            if here && root {
+                return Err(Editions::bare(&module, &name));
+            }
+            editions.compare.push((module, name, here, root));
+        }
+        self.editions = Some(editions);
+        Ok(())
+    }
+
+    /// The rest of that check, with the glob imports followed.
+    pub(super) fn compare_editions(&self) -> Result<()> {
+        let Some(editions) = &self.editions else {
+            return Ok(());
+        };
+        // What the root takes from the library by a glob is not listed.
+        let unlisted = self.core_globs.contains_key("");
+        for name in &editions.rooted {
+            if self.aliases.contains_key(name) || unlisted {
+                return Err(Editions::rooted(name));
+            }
+        }
+        for (module, name, here, root) in &editions.compare {
+            if !(*root || self.aliases.contains_key(name) || unlisted) {
+                continue;
+            }
+            // The module has a name of its own, or one it imports,
+            // which has to be the one the root has. Without either the
+            // name is a crate from Rust 2018 on: one of the build is
+            // read as that, and is not what the root has unless the
+            // root has it by `extern crate`.
+            let same = if *here {
+                false
+            } else if self.aliases.contains_key(&join(module, name)) {
+                matches!((self.resolve(module, name), self.resolve("", name)), (Ok(here), Ok(root)) if here == root)
+            } else {
+                !self.dependencies.contains_key(name)
+                    || (self.aliases.get(name)).is_some_and(|alias| alias.path == format!("@{name}"))
+            };
+            if !same {
+                return Err(Editions::bare(module, name));
+            }
+        }
         Ok(())
     }
 
@@ -855,27 +1037,35 @@ impl Names {
     /// Parse a use tree including nested groups, self and renaming.
     /// Never ignore a glob that might introduce a shadowing type.
     pub(super) fn import(&mut self, module: &str, visible: &Visibility, c: &mut Cursor<'_>) -> Result<()> {
-        self.use_tree(module, visible, c, "", 0)?;
+        self.use_tree(module, visible, c, "", false, 0)?;
         c.expect(";")
     }
 
+    /// `root` says that the path so far starts at the root of the crate
+    /// and not in this module.
     fn use_tree(
         &mut self,
         module: &str,
         visible: &Visibility,
         c: &mut Cursor<'_>,
         start: &str,
+        mut root: bool,
         depth: usize,
     ) -> Result<()> {
         if depth > 48 {
             return Err("Rust use nesting limit".into());
         }
         let mut path = start.to_owned();
+        // `::name` at the head of the declaration.
+        let rooted = depth == 0 && c.eat("::");
+        if rooted && c.peek() == "{" {
+            return Err("unsupported Rust import '::{'".into());
+        }
         let leaf = loop {
             if c.peek() == "{" {
                 let mut group = c.group("{")?;
                 while !group.t.is_empty() {
-                    self.use_tree(module, visible, &mut group, &path, depth + 1)?;
+                    self.use_tree(module, visible, &mut group, &path, root, depth + 1)?;
                     if !group.eat(",") {
                         group.done()?;
                     }
@@ -886,6 +1076,10 @@ impl Names {
                 if path.is_empty() {
                     return Err("missing Rust glob import path".into());
                 }
+                // The names are bound in this module, wherever the path starts.
+                if root && !module.is_empty() {
+                    path = format!("crate::{path}");
+                }
                 self.globs.pending.push((module.into(), path, visible.clone()));
                 return Ok(());
             }
@@ -893,14 +1087,24 @@ impl Names {
             if next == "self" && !path.is_empty() {
                 break path.rsplit("::").next().unwrap();
             }
-            path = join(&path, next);
+            if path.is_empty() {
+                (path, root) = match self.first_segment(module, next, rooted)? {
+                    Start::Here => (next.to_owned(), false),
+                    Start::Root => (next.to_owned(), true),
+                    Start::Crate => (format!("@{next}"), false),
+                };
+            } else {
+                path = join(&path, next);
+            }
             if !c.eat("::") {
                 break next;
             }
         };
+        // The module the path is resolved from.
+        let base = if root { "" } else { module };
         let local = if c.eat("as") { c.ident()? } else { leaf };
         // A bare first segment is looked up in the scope of this module.
-        if !matches!(path.split("::").next(), Some("crate" | "self" | "super")) {
+        if !root && !matches!(path.split("::").next(), Some("crate" | "self" | "super")) {
             self.globs.populated.insert(module.into());
         }
         if local == "_" {
@@ -928,10 +1132,10 @@ impl Names {
         let key = join(module, local);
         self.globs.named.insert(key.clone(), visible.clone());
         // Check invalid super paths even if the import is never used.
-        absolute(module, &path)?;
+        absolute(base, &path)?;
         let alias = Alias {
             glob: false,
-            module: module.to_owned(),
+            module: base.to_owned(),
             path,
         };
         if self.modules.contains(&key) || Arc::make_mut(&mut self.aliases).insert(key.clone(), alias).is_some() {

@@ -165,6 +165,13 @@ pub fn parse_with_metadata(
                 let mut options = base.clone();
                 options.crate_name = Some(name);
                 options.cargo = true;
+                // Each crate of a build has its own edition. One that
+                // the messages do not give, or give by a year that is
+                // not known here, is not known.
+                options.edition = match target.optional("edition")? {
+                    Some(Json::Str(year)) => super::cfg::edition(year),
+                    _ => None,
+                };
                 for feature in msg.strings("features")? {
                     options.add_cfg(&format!("feature={feature:?}"))?;
                 }

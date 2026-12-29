@@ -233,6 +233,8 @@ OPTIONS:
     --cargo-crate <NAME>   Select this crate and its resolved library dependencies
     --crate-name <NAME>    The crate name used by rustc for a Rust source
     --cfg <FLAG>           Add a known Rust configuration flag, e.g. --cfg 'feature=\"fast\"'
+    --edition <YEAR>       The edition rustc compiled a standalone Rust file with (2015,
+                           2018, 2021 or 2024). Cargo's messages give it for each crate
     --rust-src <LIBRARY>   Matching rust-src library directory (currently only the
                            default core::ops::Drop::pin_drop method)
     --rust-layout <SPEC>   Struct or async constructor layout for one standalone crate, e.g.
@@ -650,6 +652,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--cargo-crate" => cargo_crate = Some(it.next().ok_or("--cargo-crate needs a name")?),
             "--crate-name" => a.copts.rust.crate_name = Some(it.next().ok_or("--crate-name needs a name")?),
             "--cfg" => a.copts.rust.add_cfg(&it.next().ok_or("--cfg needs a flag")?)?,
+            "--edition" => a.copts.rust.set_edition(&it.next().ok_or("--edition needs a year")?)?,
             "--rust-src" => a.copts.rust.set_rust_src(std::path::Path::new(
                 &it.next().ok_or("--rust-src needs a library directory")?,
             ))?,
