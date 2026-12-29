@@ -47,6 +47,74 @@ pub(in crate::rust) fn visibility(src: &mut Cursor<'_>, module: &str) -> Result<
     Ok(Visibility::Local(scope))
 }
 
+/// The names that mean something without a declaration or an import: those
+/// of the standard prelude of any edition, with the names of the crates of
+/// the library. The primitive types and the crates of a build are the
+/// others.
+fn prelude_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Option"
+            | "Some"
+            | "None"
+            | "Result"
+            | "Ok"
+            | "Err"
+            | "Box"
+            | "String"
+            | "Vec"
+            | "Copy"
+            | "Send"
+            | "Sized"
+            | "Sync"
+            | "Unpin"
+            | "Drop"
+            | "Fn"
+            | "FnMut"
+            | "FnOnce"
+            | "AsyncFn"
+            | "AsyncFnMut"
+            | "AsyncFnOnce"
+            | "AsMut"
+            | "AsRef"
+            | "From"
+            | "Into"
+            | "DoubleEndedIterator"
+            | "ExactSizeIterator"
+            | "Extend"
+            | "IntoIterator"
+            | "Iterator"
+            | "Default"
+            | "Eq"
+            | "Ord"
+            | "PartialEq"
+            | "PartialOrd"
+            | "Clone"
+            | "ToOwned"
+            | "ToString"
+            | "TryFrom"
+            | "TryInto"
+            | "FromIterator"
+            | "Future"
+            | "IntoFuture"
+            | "drop"
+            | "size_of"
+            | "size_of_val"
+            | "align_of"
+            | "align_of_val"
+            | "core"
+            | "std"
+            | "alloc"
+            | "cfg"
+    )
+}
+
+/// The two kinds of names that a declaration gives: of a module, a type
+/// or a trait, and of a function, a constant or a static. A name of one
+/// kind stands before an imported name of that kind only.
+const TYPE: u8 = 1;
+const VALUE: u8 = 2;
+
 #[derive(Clone, Default)]
 pub(super) struct Globs {
     // module -> declared name -> visibility. Keep unsupported declarations
@@ -56,7 +124,9 @@ pub(super) struct Globs {
     // A macro-only import must not displace an ordinary item or vice versa.
     pub(super) named: BTreeMap<String, Visibility>,
     pub(super) pending: Vec<(String, String, Visibility)>,
-    traits: HashSet<String>,
+    // path -> the kinds that the declarations of the name are for sure,
+    // and those that they may be. A named import is of no known kind.
+    kinds: HashMap<String, (u8, u8)>,
     enums: HashSet<String>,
     pub(super) opaque: HashSet<String>,
     // Modules with an item whose own text is read in the module's scope:
@@ -83,6 +153,18 @@ impl Globs {
             .or_insert_with(|| visibility.clone());
     }
 
+    fn kind(&mut self, module: &str, name: &str, visibility: &Visibility, sure: u8, may: u8) {
+        if name == "_" {
+            return;
+        }
+        self.declare(module, name, visibility);
+        let kinds = (self.kinds)
+            .entry(join(module, name.strip_prefix("r#").unwrap_or(name)))
+            .or_default();
+        kinds.0 |= sure;
+        kinds.1 |= may;
+    }
+
     /// Whether an item of this name is declared in the module.
     pub(super) fn declares(&self, module: &str, name: &str) -> bool {
         (self.members.get(module)).is_some_and(|names| names.contains_key(name))
@@ -93,14 +175,14 @@ impl Globs {
     // visibility, and a variant attribute can change which names exist.
     fn variants(&mut self, path: &str, visible: &Visibility, mut body: Cursor<'_>) -> Result<()> {
         while !body.t.is_empty() {
-            self.declare(path, body.variant_item()?, visible);
+            self.kind(path, body.variant_item()?, visible, TYPE, TYPE | VALUE);
         }
         Ok(())
     }
 
     pub(super) fn note(&mut self, module: &str, visible: &Visibility, mut head: Cursor<'_>, body: Option<Cursor<'_>>) {
         if head.peek() == "const" && head.t.get(2).is_some_and(|t| t.text == ":") {
-            self.declare(module, head.t[1].text, visible);
+            self.kind(module, head.t[1].text, visible, VALUE, VALUE);
             return;
         }
         head.eat("const");
@@ -109,7 +191,7 @@ impl Globs {
         if head.eat("extern") {
             if head.eat("crate") {
                 if let Some(name) = head.t.last() {
-                    self.declare(module, name.text, visible);
+                    self.kind(module, name.text, visible, TYPE, TYPE);
                 }
                 return;
             }
@@ -134,25 +216,23 @@ impl Globs {
                 return;
             }
         }
-        if head.peek() == "trait"
-            && let Some(name) = head.t.get(1)
-        {
-            self.traits
-                .insert(join(module, name.text.strip_prefix("r#").unwrap_or(name.text)));
-        }
         let is_enum = head.peek() == "enum";
-        if head.eat("static") {
+        let (sure, may) = if head.eat("static") {
             head.eat("mut");
-        } else if matches!(
-            head.peek(),
-            "fn" | "struct" | "mod" | "enum" | "type" | "union" | "trait"
-        ) {
-            let _ = head.next();
+            (VALUE, VALUE)
         } else {
-            return;
-        }
+            let kinds = match head.peek() {
+                "fn" => (VALUE, VALUE),
+                // One that ends without a block has a constructor too.
+                "struct" if body.is_none() => (TYPE | VALUE, TYPE | VALUE),
+                "struct" | "mod" | "enum" | "type" | "union" | "trait" => (TYPE, TYPE),
+                _ => return,
+            };
+            let _ = head.next();
+            kinds
+        };
         if let Some(name) = head.t.first() {
-            self.declare(module, name.text, visible);
+            self.kind(module, name.text, visible, sure, may);
             if is_enum {
                 let path = join(module, name.text);
                 if head.t.len() != 1
@@ -170,7 +250,7 @@ impl Globs {
 /// items may still be exported under other names by a public re-export.
 pub(in crate::rust) struct Exports {
     modules: BTreeMap<String, BTreeSet<String>>,
-    traits: HashSet<String>,
+    kinds: HashMap<String, (u8, u8)>,
 }
 
 impl Exports {
@@ -219,16 +299,19 @@ impl Names {
         for item in exported {
             let target = lib.names.resolve("", &join("crate", &join(&module, item)))?;
             let (owner, target) = lib.names.dependency_item(&target)?.unwrap_or((lib, target));
-            // An imported trait can affect implicit method lookup. Only
-            // admit names with a known non-trait definition, including
-            // public aliases and re-exports through a private module.
+            // Only admit names with a known definition, including public
+            // aliases and re-exports through a private module: one that
+            // is modelled, or one that the crate declares. Each is then
+            // what a named import of it is. A trait among them can affect
+            // implicit method lookup in the module, as one imported by
+            // name does: the module may have a trait in scope.
             if primitive_name(item)
                 || matches!(
                     item.as_str(),
                     "core" | "std" | "cfg" | "Drop" | "Option" | "Some" | "None" | "Result" | "Ok" | "Err"
                 )
-                || owner.exports.traits.contains(&target)
-                || !(owner.functions.contains_key(&target)
+                || !(owner.exports.kinds.contains_key(&target)
+                    || owner.functions.contains_key(&target)
                     || owner.names.modules.contains(&target)
                     || owner.names.constants.contains_key(&target)
                     || owner.names.primitive_names.contains_key(&target)
@@ -246,6 +329,97 @@ impl Names {
             }
         }
         Ok((members, macros))
+    }
+
+    /// The kinds of what a module gives under a name: those of the item
+    /// that the imports lead to, where it is a declared one, and those of
+    /// every item declared under a name on the way, which comes with it.
+    fn glob_kinds(&self, own: &HashMap<String, (u8, u8)>, source: &str, name: &str) -> Result<(Option<(u8, u8)>, u8)> {
+        let (mut names, mut kinds) = (self, own);
+        let mut path = join(source, name);
+        let mut passed = 0;
+        for _ in 0..128 {
+            if let Some(rest) = path.strip_prefix('@') {
+                let Some((krate, item)) = rest.split_once("::") else {
+                    return Ok((None, passed));
+                };
+                let lib = (names.dependencies.get(krate))
+                    .and_then(Option::as_deref)
+                    .ok_or_else(|| format!("unavailable Cargo dependency '{krate}'"))?;
+                (names, kinds) = (&lib.names, &lib.exports.kinds);
+                path = item.to_owned();
+            }
+            let seen = std::cell::Cell::new(0);
+            let target = names.resolve_until("", &join("crate", &path), &|key| {
+                seen.set(seen.get() | kinds.get(key).map_or(0, |k| k.1));
+                false
+            })?;
+            passed |= seen.get();
+            if !target.starts_with('@') {
+                return Ok((kinds.get(&target).copied(), passed));
+            }
+            path = target;
+        }
+        Err("Rust dependency re-export limit".into())
+    }
+
+    /// A name of the module stands before the one that a glob gives where
+    /// the two are of one kind. A function or a constant does not stand
+    /// before a type or a trait of its name: the glob still brings that
+    /// one, and nothing here reads one name as two items. This says
+    /// whether the name of the module is of every kind that the other
+    /// may be, or a named import of the very same item. A named import
+    /// is of the kinds of the item it leads to.
+    fn stands_before(&self, globs: &Globs, module: &str, source: &str, name: &str) -> bool {
+        let key = join(module, name);
+        let given = self.glob_kinds(&globs.kinds, source, name);
+        let (sure, same) = if self.aliases.contains_key(&key) {
+            let same = match (
+                self.resolve("", &join("crate", &key)),
+                self.resolve("", &join("crate", &join(source, name))),
+            ) {
+                (Ok(here), Ok(there)) => self.same_glob_target(&here, &there).unwrap_or(false),
+                _ => false,
+            };
+            let sure = match self.glob_kinds(&globs.kinds, module, name) {
+                Ok((Some(kinds), _)) => kinds.0,
+                _ => 0,
+            };
+            (sure, same && !globs.kinds.contains_key(&key))
+        } else {
+            (globs.kinds.get(&key).map_or(0, |k| k.0), false)
+        };
+        match given {
+            Ok((_, 0)) if same => true,
+            Ok((Some(kinds), passed)) => (kinds.1 | passed) & !sure == 0,
+            _ => false,
+        }
+    }
+
+    /// What a glob gives under a name that the module has too, of another
+    /// kind or of one that is not known: both are then in scope under the
+    /// one name. Read as the item of the module, the name fails wherever
+    /// the other is meant, since a name means nothing without a
+    /// declaration or an import. Two things do not fail that way. A name
+    /// of the standard prelude, a primitive type or a crate means
+    /// something by itself, so one of those is refused. And a trait is in
+    /// scope whatever its name: the module may have one.
+    fn beside(&mut self, module: &str, source: &str, name: &str) -> Result<()> {
+        if !(prelude_name(name) || primitive_name(name) || self.dependencies.contains_key(name)) {
+            self.anonymous_imports.insert(module.into());
+            return Ok(());
+        }
+        let shown = |path: &str| match path.strip_prefix('@') {
+            Some(krate) => krate.to_owned(),
+            None if path.is_empty() => "crate".to_owned(),
+            None => join("crate", path),
+        };
+        Err(format!(
+            "the glob import '{}::*' gives a '{name}' beside the '{name}' of the module '{}', and the two may \
+             be of different kinds",
+            shown(source),
+            shown(module)
+        ))
     }
 
     fn same_glob_target(&self, left: &str, right: &str) -> Result<bool> {
@@ -379,8 +553,13 @@ impl Names {
                 let mut selected = BTreeMap::<String, (String, Visibility)>::new();
                 for (source, visible) in sources {
                     for (name, scope) in globs.members.get(&source).into_iter().flatten() {
-                        if !scope.contains(&module) || globs.members.get(&module).is_some_and(|m| m.contains_key(name))
-                        {
+                        if !scope.contains(&module) {
+                            continue;
+                        }
+                        if globs.members.get(&module).is_some_and(|m| m.contains_key(name)) {
+                            if !self.stands_before(&globs, &module, &source, name) {
+                                self.beside(&module, &source, name)?;
+                            }
                             continue;
                         }
                         if primitive_name(name) {
@@ -443,7 +622,7 @@ impl Names {
         }
         let mut exports = Exports {
             modules: BTreeMap::new(),
-            traits: globs.traits,
+            kinds: globs.kinds,
         };
         for module in self.modules.iter().map(String::as_str).chain([""]) {
             if !globs.opaque.contains(module) {

@@ -602,10 +602,19 @@ fn dependency_globs_follow_the_selected_package_and_public_reexports() {
     for imports in ["use math::inner::*;", "use math_v1::*;", "use absent::*;"] {
         assert!(check("math@1", imports, "x+3").is_err(), "{imports}");
     }
+    // A trait that the glob gives is one imported by name: the module
+    // may have a trait in scope, and a method of the value itself is
+    // still that method.
     for extra in [
         "pub trait Other { fn wrapping_add(&self,x:u32)->u32; }",
         "pub trait Other {} pub fn Other() {}",
         "mod hidden { pub trait Extension {} } pub use hidden::Extension as Extra;",
+    ] {
+        std::fs::write(&old, format!("{library} {extra}")).unwrap();
+        let status = check("math@1", "use math::*;", "x.wrapping_add(3)");
+        assert!(matches!(status, Ok(Status::Proved | Status::Unsupported(_))), "{extra}");
+    }
+    for extra in [
         "mod hidden { pub trait Extension {} } pub use hidden::Extension as _;",
         "pub mod math {}",
         "pub type Option = u32;",

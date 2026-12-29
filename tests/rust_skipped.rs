@@ -2775,3 +2775,136 @@ fn the_edition_of_a_crate_says_where_the_path_of_an_import_starts() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_glob_gives_what_a_dependency_declares_and_no_name_hides_another_kind() {
+    // A name of the module stands before the one a glob gives where the
+    // two are of one kind, or where it is a named import of that item.
+    for text in [
+        "mod a { pub fn pick() -> u32 { 1 } } use a::*; fn pick() -> u32 { 2 } pub fn f() -> u32 { pick() }",
+        "mod a { pub fn pick() -> u32 { 1 } } mod b { pub fn pick() -> u32 { 2 } } use a::*; use b::pick; \
+         pub fn f() -> u32 { pick() }",
+        "mod a { pub fn pick() -> u32 { 1 } } use a::*; use a::pick; pub fn f() -> u32 { pick() }",
+        "mod a { pub trait Size {} } use a::*; struct Size { n: u32 } pub fn f() -> u32 { 1 }",
+        "mod a { pub trait Size {} pub fn Size() -> u32 { 1 } } use a::*; struct Size(u32); pub fn f() -> u32 { 1 }",
+        "mod a { pub const N: u32 = 1; } use a::*; static N: u32 = 2; pub fn f() -> u32 { N }",
+    ] {
+        let result = cverif::rust::parse_text("lib.rs", text);
+        assert!(result.is_ok(), "{text}: {:?}", result.err());
+    }
+    // One of another kind hides nothing of the other: both are in scope
+    // under one name. With a name that means something by itself, the
+    // crate is not read.
+    for text in [
+        "mod a { pub struct Drop {} } use a::*; const Drop: u32 = 1; pub fn f() -> u32 { Drop }",
+        "mod a { pub trait Drop { fn drop(&mut self); } } mod b { pub const Drop: u32 = 1; } use a::*; \
+         use b::Drop; pub fn f() -> u32 { Drop }",
+        "mod a { pub fn Some(x: u32) -> u32 { x } } use a::*; struct Some { n: u32 } pub fn f() -> u32 { 1 }",
+        "mod a { pub use core::mem::drop; } use a::*; struct drop { n: u32 } pub fn f() -> u32 { 1 }",
+    ] {
+        let why = refusal(text);
+        assert!(why.contains("and the two may be of different kinds"), "{text}: {why}");
+    }
+    let why = refusal(
+        "mod names { pub trait Clone {} } pub mod inner { use crate::names::*; const Clone: u32 = 9; \
+         pub fn f() -> u32 { Clone } }",
+    );
+    let what = "the glob import 'crate::names::*' gives a 'Clone' beside the 'Clone' of the module 'crate::inner'";
+    assert!(why.contains(what), "{why}");
+    // With any other name the crate is read, and the name is the item of
+    // the module: a module beside a function of its name, as in
+    // `mod pick; pub use pick::*;`, and a constant beside a trait.
+    for text in [
+        "mod pick { pub fn pick() -> u32 { 1 } pub fn other() -> u32 { 2 } } pub use pick::*; \
+         pub fn f() -> u32 { other() }",
+        "mod a { pub trait Size { fn len(&self) -> usize; } } use a::*; const Size: u32 = 9; pub fn f() -> u32 { Size }",
+        "mod a { pub fn Wrap(x: u32) -> u32 { x } } use a::*; struct Wrap { n: u32 } pub fn f() -> u32 { 1 }",
+        "mod a { pub use core::mem::swap; } use a::*; fn swap() {} pub fn f() -> u32 { 1 }",
+    ] {
+        let result = cverif::rust::parse_text("lib.rs", text);
+        assert!(result.is_ok(), "{text}: {:?}", result.err());
+    }
+    if !target_ready() {
+        return;
+    }
+    let dir = scratch("glob-kinds");
+    let library = corpus("glob_kinds/measures.rs");
+    let rlib = dir.join("libmeasures.rlib");
+    let built = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-type=rlib",
+            "--target",
+            TARGET,
+            "-C",
+            "opt-level=2",
+        ])
+        .arg(&library)
+        .arg("-o")
+        .arg(&rlib)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"measures","pkg":"measures@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"measures@1","deps":[]}
+    ]}}"#;
+    let read = |root: &Path| {
+        let messages = [
+            artifact(&library, "measures@1", "measures", "lib"),
+            artifact(root, "firmware", "firmware", "lib"),
+        ]
+        .join("\n");
+        let mut opts = cverif::c::Options::default();
+        opts.rust_targets =
+            cverif::rust::project::parse_with_metadata(&messages, Some(graph), &opts.rust, Some("firmware"))?;
+        let paths = opts.rust_targets.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+        cverif::c::parse_files(&paths, &opts)
+    };
+    let flag = format!("measures={}", rlib.display());
+    let unsupported = |report: &Report, name: &str, what: &str| match status(report, name) {
+        Status::Unsupported(why) => assert!(why.contains(what), "{name}: {why}"),
+        other => panic!("{name}: {other:?}"),
+    };
+    // The glob over the root of the dependency, which has a trait, a
+    // record and a constant of the record: the crate is read. The trait
+    // gives arrays another `len`, so a call that it could take is not
+    // read in the module of the glob, and is read in another.
+    let root = corpus("glob_kinds/glob.rs");
+    let image = compile_edition(&root, &dir.join("glob.o"), "2021", &["--extern", &flag]);
+    let report = verify(&read(&root).unwrap(), &image, &Default::default());
+    assert_eq!(status(&report, "sides"), &Status::Proved);
+    assert_eq!(status(&report, "plain"), &Status::Proved);
+    unsupported(&report, "count", "possible trait method 'len'");
+    unsupported(&report, "scale", "METRE");
+    // A constant of the dependency that differs is a difference.
+    let changed = dir.join("changed.rs");
+    let text = text_of(&root).replace("wrapping_add(SIDES)", "wrapping_add(SIDES + 1)");
+    std::fs::write(&changed, text).unwrap();
+    let report = verify(&read(&changed).unwrap(), &image, &Default::default());
+    assert!(matches!(status(&report, "sides"), Status::Mismatch(_)));
+    // The prelude of the dependency, taken by one module from another.
+    let root = corpus("glob_kinds/prelude.rs");
+    let image = compile_edition(&root, &dir.join("prelude.o"), "2021", &["--extern", &flag]);
+    let report = verify(&read(&root).unwrap(), &image, &Default::default());
+    unsupported(&report, "count", "possible trait method 'len'");
+    assert_eq!(status(&report, "plain"), &Status::Proved);
+    // The trait under a name that the root has as a constant: rustc
+    // calls its method. The constant is read, and the call is not: the
+    // module may have a trait in scope.
+    let root = corpus("glob_kinds/hidden.rs");
+    let image = compile_edition(&root, &dir.join("hidden.o"), "2021", &["--extern", &flag]);
+    let report = verify(&read(&root).unwrap(), &image, &Default::default());
+    unsupported(&report, "count", "possible trait method 'len'");
+    assert_eq!(status(&report, "nine"), &Status::Proved);
+    // Under the name `Drop` the trait is not the destructor, and the
+    // crate is not read.
+    let named = dir.join("named.rs");
+    let text = text_of(&root).replace("Size", "Drop");
+    std::fs::write(&named, text).unwrap();
+    compile_edition(&named, &dir.join("named.o"), "2021", &["--extern", &flag]);
+    let why = read(&named).err().unwrap();
+    let what = "the glob import 'crate::names::*' gives a 'Drop' beside the 'Drop' of the module 'crate'";
+    assert!(why.contains(what), "{why}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

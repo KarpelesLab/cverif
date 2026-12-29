@@ -217,12 +217,19 @@ has.
 
 `use my_math::*` and `use my_math::prelude::*` can import public names
 from a resolved dependency. A dependency glob requires a known set of
-ordinary functions, primitive type aliases, scalar and array constants, statics,
-declarative macros or modules. Private and `pub(crate)` items stay inside their crate. Multiple
+items that the dependency declares or that are modelled: functions,
+constants, statics, records, enums, type aliases, traits, declarative
+macros or modules. Each is then what a named import of it is. A record
+or a constant of a record that is not modelled leaves the function that
+uses it unsupported, and a trait among them may supply methods in the
+module that takes the glob, as an imported trait does: a call there that
+a trait method could compete for is unsupported ("possible trait method
+'len'"). Private and `pub(crate)` items stay inside their crate. Multiple
 globs can import the same definition through different re-exports, provided
-they reach the same library and item. An unresolved export, a trait, or
-a name that might shadow primitive types or the standard `Option` and
-`Result` constructors blocks the glob.
+they reach the same library and item. An unresolved export, a re-export
+of an item of the standard library, or a name that might shadow
+primitive types or the standard `Option` and `Result` constructors
+blocks the glob.
 
 Without `--cargo-metadata`, a binary can still call its own package's
 library. cverif also reads simple one-line entries in `[dependencies]` such
@@ -516,7 +523,31 @@ variants of a local enum into scope for construction and pattern matching.
 Variant-level `#[cfg]` and `#[cfg_attr]` are evaluated before importing
 names or numbering discriminants. Local declarations and explicit imports
 take precedence. A child module needs its own imports. Public re-exports
-can be followed through other local modules. Ambiguous names, cyclic glob
+can be followed through other local modules.
+
+A name of the module stands before the one a glob gives only where the
+two are of one kind: a function, a constant or a static on one side, a
+module, a type or a trait on the other. In `mod x25519; pub use
+x25519::*;` with a function `x25519` in the module, the root has both
+the module and the function. Only the item of the module itself is read
+under such a name, so a use of the other one leaves its function
+unsupported. A trait that a glob gives is in scope whatever its name:
+`const Size: u32 = 9;` beside a glob that gives a trait `Size` leaves
+the methods of the trait in scope, and the module is then one that may
+have a trait in scope ("possible trait method 'len'"). The same holds
+where the kind of what the glob gives is not known, as for a re-export
+of an item of the standard library.
+
+A name of the standard prelude, of a primitive type or of a crate means
+something without a declaration or an import (`Drop`, `Option`, `Some`,
+`drop`, `u32`, `core`). Where the module has such a name and a glob
+gives another item under it, of a kind that the one of the module does
+not stand before, the crate is not read:
+
+```text
+the glob import 'crate::names::*' gives a 'Drop' beside the 'Drop' of
+the module 'crate', and the two may be of different kinds
+``` Ambiguous names, cyclic glob
 imports and globs from unavailable modules or enums with unresolved
 variant lists prevent reading the crate. Cross-crate globs require a
 resolved Cargo dependency as described above.
