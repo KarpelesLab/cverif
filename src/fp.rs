@@ -1191,10 +1191,150 @@ pub fn math_signature(name: &str) -> Option<(&'static str, usize, u8)> {
             Some((stem, n, 64))
         } else if name.strip_suffix('f') == Some(stem) {
             Some((stem, n, 32))
+        } else if C11_OPEN.contains(&stem) && name.strip_suffix('l') == Some(stem) {
+            // (`long double` has the format of `double` here: AAPCS32, as `c::target` gives
+            // `__SIZEOF_LONG_DOUBLE__` and the front end reads the type.)
+            Some((stem, n, 64))
         } else {
             None
         }
     })
+}
+
+// ----- what C11 fixes of `fabs`, `fmax` and `fmin` ------------------------------------------------
+
+/// The `<math.h>` functions whose result the C standard leaves partly open, by stem: a
+/// call of the library's function of one of these names is given the meaning of
+/// [`c11_math_call`], which says no more than the standard does.
+const C11_OPEN: &[&str] = &["fabs", "fmax", "fmin"];
+
+/// [`math_signature`] of `name` where it is one of `fabs`, `fmax`, `fmin`, their `f` and `l`
+/// forms and `__builtin_` forms: the functions [`c11_math_call`] gives a meaning.
+pub fn c11_signature(name: &str) -> Option<(&'static str, usize, u8)> {
+    math_signature(name).filter(|s| C11_OPEN.contains(&s.0))
+}
+
+/// `x` where it is a quiet NaN, the default NaN otherwise: a quiet NaN, whichever `x` says.
+fn some_quiet_nan(tm: &mut Terms, x: T) -> T {
+    let f = fmt_of(tm, x);
+    let (n, s) = (is_nan(tm, x), is_snan(tm, x));
+    let ns = tm.not(s);
+    let quiet = tm.and(n, ns);
+    let d = tm.konst(f.width(), f.nan());
+    tm.ite(quiet, x, d)
+}
+
+/// What C11 says the library's `fabs(x)` returns, `open` deciding what it leaves open.
+///
+/// * `x` not a NaN: `x` with its sign bit cleared (7.12.7.2p2-3: the absolute value;
+///   F.10.4.2: `fabs(+-0)` is `+0`, `fabs(+-inf)` is `+inf`, and the value is exact).
+/// * `x` a quiet NaN: a NaN (F.10p11: a function with a NaN argument returns a NaN), quiet
+///   (F.2.1: the annex's NaN is a quiet one).  Which one, its sign included, nothing fixes
+///   (clearing the sign of a NaN is IEEE 754-2008's `abs`, which C11's annex F, written
+///   for IEC 60559:1989, does not name): `open` where that is a quiet NaN, the default NaN
+///   otherwise.
+/// * `x` a signalling NaN: `open`, any value (F.2.1: the behaviour of signalling NaNs is
+///   not defined).
+///
+/// So for every `open` the value is one the standard allows, and every value it allows is
+/// the value for some `open`: `c11_fabs(x, r) == r` exactly where `r` is allowed.
+pub fn c11_fabs(tm: &mut Terms, x: T, open: T) -> T {
+    debug_assert_eq!(tm.width(x), tm.width(open));
+    let (s, n) = (is_snan(tm, x), is_nan(tm, x));
+    let a = fabs(tm, x);
+    let nan = some_quiet_nan(tm, open);
+    let r = tm.ite(n, nan, a);
+    tm.ite(s, open, r)
+}
+
+/// What C11 says the library's `fmax(a, b)` (`max`) or `fmin(a, b)` returns, `open`
+/// deciding what it leaves open.
+///
+/// * One argument a quiet NaN, the other a number: the number (7.12.12.2 and its footnote:
+///   a NaN argument is missing data; F.10.9.2p1: "if just one argument is a NaN, the fmax
+///   functions return the other argument"; F.10.9.3 for `fmin`).
+/// * Both quiet NaNs: a NaN (F.10.9.2p1), quiet (F.2.1); which one is not fixed.
+/// * Two numbers that differ: the larger (the smaller), exactly (7.12.12.2p2-3,
+///   7.12.12.3p2-3; F.10.9.2p2: the value is exact).
+/// * Two numbers that compare equal: that number, which either argument is.  They have
+///   the same bits unless they are the two zeros, and of those the standard asks for
+///   neither (F.10.9.2, footnote: an `fmax` sensitive to the sign of zero would be ideal,
+///   and is not required): `a` or `b`, the one `open` equals if it equals one.
+/// * A signalling NaN among the arguments: `open`, any value (F.2.1).
+///
+/// The same function of `{a, b}` whichever comes first (the standard's is: nothing it
+/// fixes depends on the order), and `c11_max_min(a, b, r) == r` exactly where `r` is a
+/// value the standard allows.
+pub fn c11_max_min(tm: &mut Terms, max: bool, a: T, b: T, open: T) -> T {
+    debug_assert!(tm.width(a) == tm.width(b) && tm.width(a) == tm.width(open));
+    let (lo, hi) = if b < a { (b, a) } else { (a, b) };
+    let (na, nb) = (is_nan(tm, a), is_nan(tm, b));
+    let (sa, sb) = (is_snan(tm, a), is_snan(tm, b));
+    let (lt_ab, lt_ba) = (lt(tm, a, b), lt(tm, b, a));
+    let either = {
+        let e = tm.eq(open, lo);
+        tm.ite(e, lo, hi)
+    };
+    let r = tm.ite(lt_ba, if max { a } else { b }, either);
+    let r = tm.ite(lt_ab, if max { b } else { a }, r);
+    let r = tm.ite(nb, a, r);
+    let r = tm.ite(na, b, r);
+    let both = tm.and(na, nb);
+    let nan = some_quiet_nan(tm, open);
+    let r = tm.ite(both, nan, r);
+    let signalling = tm.or(sa, sb);
+    tm.ite(signalling, open, r)
+}
+
+/// Where the standard leaves the result of the call open ([`c11_fabs`], [`c11_max_min`]):
+/// a NaN argument of `fabs`; for `fmax` and `fmin` a signalling NaN, two NaNs, or the two
+/// zeros.  (Two equal numbers of the same bits are no choice: either argument is the value.)
+pub fn c11_open_at(tm: &mut Terms, name: &str, args: &[T]) -> Option<T> {
+    let (stem, n, w) = c11_signature(name)?;
+    if args.len() != n || args.iter().any(|&a| tm.width(a) != w) {
+        return None;
+    }
+    if stem == "fabs" {
+        return Some(is_nan(tm, args[0]));
+    }
+    let (a, b) = (args[0], args[1]);
+    let (na, nb) = (is_nan(tm, a), is_nan(tm, b));
+    let (sa, sb) = (is_snan(tm, a), is_snan(tm, b));
+    let both = tm.and(na, nb);
+    let signalling = tm.or(sa, sb);
+    let zeros = {
+        let (e, same) = (eq(tm, a, b), tm.eq(a, b));
+        let differ = tm.not(same);
+        tm.and(e, differ)
+    };
+    let t = tm.or(both, signalling);
+    Some(tm.or(t, zeros))
+}
+
+/// The value C11 gives a call of the library's `fabs`, `fmax` or `fmin` (any form of
+/// [`c11_signature`]) with `args`, `open` deciding what the standard leaves open; None for
+/// another name or arguments of another type.
+pub fn c11_math_call(tm: &mut Terms, name: &str, args: &[T], open: T) -> Option<T> {
+    let (stem, n, w) = c11_signature(name)?;
+    if args.len() != n || tm.width(open) != w || args.iter().any(|&a| tm.width(a) != w) {
+        return None;
+    }
+    Some(match stem {
+        "fabs" => c11_fabs(tm, args[0], open),
+        "fmax" => c11_max_min(tm, true, args[0], args[1], open),
+        _ => c11_max_min(tm, false, args[0], args[1], open),
+    })
+}
+
+/// The name of the unknown that stands for what the standard leaves open of a call of
+/// `name` with `args` ([`c11_math_call`]): one name for the call and for the call with its
+/// arguments exchanged, of which the standard says the same.
+pub fn c11_open_name(name: &str, args: &[T]) -> Option<String> {
+    let (stem, _, w) = c11_signature(name)?;
+    let mut sorted: Vec<T> = args.to_vec();
+    sorted.sort();
+    let key: Vec<String> = sorted.iter().map(|t| t.to_string()).collect();
+    Some(format!("c11.{stem}{w}.{}", key.join(".")))
 }
 
 /// Convert between the two formats (or not at all).

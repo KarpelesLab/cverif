@@ -8454,6 +8454,131 @@ pub(crate) fn model_math_call(ctx: &mut Ctx, image: &Image, m: &mut Machine, nam
     true
 }
 
+/// A call of a routine named `fabs`, `fmax` or `fmin` (or one of their `f` and `l` forms)
+/// that the source makes no call of: the call is given what C11 says the library's function
+/// returns, and no more (`fp::c11_math_call`), which is what the routine's code is proved
+/// against (`library::SPECS`, `c11_result`).  What the standard leaves open (the zero
+/// `fmax(+0, -0)` returns, which NaN two NaNs give, anything of a signalling NaN) is an
+/// unknown: the routine's choice.
+///
+/// Which unknown.  A routine proved against the contract returns a value that is a
+/// function of its arguments alone (`c11_result` asks it), so one unknown stands for every
+/// call of the code at one address with the same arguments in the same order.  The first
+/// such call of a path is given the unknown the source's call with these arguments has, in
+/// either order (`fp::c11_open_name`, `CExec::c11_call`): the source's choice there is
+/// free, and is taken to be this routine's.  Every other call that would share that name on
+/// the path (the routine at another address, or the arguments exchanged, of which the
+/// routine may choose otherwise) has an unknown of its own.
+///
+/// Soundness.  For every value the unknowns may have, the binary is compared with the
+/// source reading its calls with the same unknowns; the values the routine really returns
+/// are among them (it is proved to return an allowed value, a function of its arguments,
+/// and each of the source's unknowns stands for at most one call of it on a path), and
+/// with those the source's reading is one C11 allows.  The arguments are read where the
+/// image's calling convention puts them, as for `model_math_call`.
+fn model_c11_call(
+    ctx: &mut Ctx,
+    job: &Job,
+    m: &mut Machine,
+    name: &str,
+    called: Option<u32>,
+    count: &mut usize,
+) -> R<bool> {
+    use crate::hardfp::Class;
+    let image = job.image;
+    let Some((stem, n, w)) = crate::fp::c11_signature(name) else {
+        return Ok(false);
+    };
+    let class = if image.hard_float {
+        Class::Vfp { elem: w, count: 1 }
+    } else {
+        Class::Core {
+            words: w as u32 / 32,
+            align8: w == 64,
+        }
+    };
+    let args: Vec<T> = crate::hardfp::arg_words(&vec![class; n], 0)
+        .iter()
+        .map(|words| read_words(ctx, image, m, words))
+        .collect();
+    let Some(shared) = crate::fp::c11_open_name(name, &args) else {
+        return Ok(false);
+    };
+    *count += 1;
+    let key: Vec<String> = args.iter().map(|t| t.to_string()).collect();
+    let open = match call_target(job, called) {
+        Some(at) => {
+            let shared = ctx.named_sym(&shared, w);
+            let own = |ctx: &mut Ctx| ctx.named_sym(&format!("c11.at{at:x}.{stem}{w}.{}", key.join(".")), w);
+            match ctx.c11_bound.get(&shared) {
+                Some((a, xs)) if *a == at && *xs == args => shared,
+                Some(_) => own(ctx),
+                None => {
+                    ctx.c11_bound.insert(shared, (at, args.clone()));
+                    shared
+                }
+            }
+        }
+        // (No address: nothing says two such calls reach the same code.)
+        None => ctx.named_sym(&format!("c11.call{count}.{stem}{w}.{}", key.join(".")), w),
+    };
+    if job.env.c11 == crate::c::exec::C11::Strict
+        && let Some(open_at) = crate::fp::c11_open_at(&mut ctx.tm, name, &args)
+    {
+        let fixed = ctx.tm.not(open_at);
+        ctx.assume(fixed)?;
+    }
+    let Some(v) = crate::fp::c11_math_call(&mut ctx.tm, name, &args, open) else {
+        return Ok(false);
+    };
+    ctx.c11_called = true;
+    if image.hard_float {
+        m.finish_call(ctx, 1000 + *count, None, None);
+        let r = if w == 64 {
+            crate::thumb::vfp::VReg::D(0)
+        } else {
+            crate::thumb::vfp::VReg::S(0)
+        };
+        m.set_vreg(ctx, r, v);
+    } else if w == 64 {
+        let (lo, hi) = (ctx.tm.extract(v, 0, 32), ctx.tm.extract(v, 32, 32));
+        m.finish_call(ctx, 1000 + *count, Some(lo), Some(hi));
+    } else {
+        m.finish_call(ctx, 1000 + *count, Some(v), None);
+    }
+    Ok(true)
+}
+
+/// The value a routine's code returns, held to the contract of `fabs`, `fmax` or `fmin`
+/// (`C11::Contract`): `want` is the contract's value, C11's with an unknown for what the
+/// standard leaves open (`Ctx::c11_open`), and `got` the code's.  Returns the contract's
+/// value with `got` in place of the unknown: `fp::c11_math_call` is made so that this is
+/// `got` exactly where `got` is a value the standard allows, so the comparison of the two,
+/// bit for bit, is the contract.  None where the function is not verified so.
+///
+/// The value must also be a function of the arguments alone (no unknown but the
+/// contract's own, no load of memory the code did not store itself): two calls with the
+/// same arguments then return the same value, which is what lets one unknown stand for both
+/// (`model_c11_call`).  A routine that passes satisfies C11 for every argument, signalling
+/// NaNs included (of which nothing is asked but this).
+fn c11_result(ctx: &mut Ctx, job: &Job, want: T, got: T) -> R<Option<T>> {
+    if job.env.c11 != crate::c::exec::C11::Contract {
+        return Ok(None);
+    }
+    let unsupported = |why: &str| Err(Stop::Unsupported(why.into()));
+    let Some(open) = ctx.c11_open.filter(|&o| ctx.tm.width(o) == ctx.tm.width(got)) else {
+        return unsupported("the contract's call was not evaluated on this path");
+    };
+    let (Some(args), Some(used)) = (ctx.unknowns_of(want), ctx.unknowns_of(got)) else {
+        return unsupported("the value returned depends on memory the routine did not store itself");
+    };
+    if used.iter().any(|s| *s == open || !args.contains(s)) {
+        return unsupported("the value returned is not a function of the arguments alone");
+    }
+    let map: HashMap<T, T> = [(open, got)].into();
+    Ok(Some(ctx.tm.subst(want, &map, &mut HashMap::new())))
+}
+
 /// The address a call reaches, through a linker veneer if present.
 fn call_target(job: &Job, called: Option<u32>) -> Option<u32> {
     let at = called? & !1;
@@ -10843,6 +10968,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
                     && (model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)?
+                        || model_c11_call(ctx, job, &mut m, &name, called, &mut helper_calls)?
                         || model_math_call(ctx, job.image, &mut m, &name, &mut helper_calls)
                         || model_runtime_call(ctx, &mut m, &name, &mut helper_calls)
                         || model_string_call(ctx, job, &mut m, &name, &mut helper_calls)
@@ -11778,7 +11904,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     } else {
                         m.fregs[0]
                     };
-                    prove_eq_as(ctx, v, got, "return value", true)?;
+                    match c11_result(ctx, job, v, got)? {
+                        Some(allowed) => prove_eq_as(ctx, allowed, got, "return value", false)?,
+                        None => prove_eq_as(ctx, v, got, "return value", true)?,
+                    }
                 } else if let Some(v) = ret.filter(|_| !job.result_unused) {
                     let w = ctx.tm.width(v);
                     let float = p.is_float(ret_ty);
@@ -11805,7 +11934,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         prove_eq(ctx, v, got, "Rust narrow return value")?;
                     } else if w == 64 {
                         let got = ctx.tm.concat(m.regs[1], m.regs[0]);
-                        prove_eq_as(ctx, v, got, "return value", float)?;
+                        match c11_result(ctx, job, v, got)?.filter(|_| float) {
+                            Some(allowed) => prove_eq_as(ctx, allowed, got, "return value", false)?,
+                            None => prove_eq_as(ctx, v, got, "return value", float)?,
+                        }
                     } else {
                         let expect = ctx.tm.resize(v, 32, p.is_signed(ret_ty));
                         if let Some((base, off)) = ctx.private_split(expect)
@@ -11828,7 +11960,10 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                             prove_eq(ctx, want, got, "sign of the return value")?;
                         } else if !same_literal(ctx, job, expect, m.regs[0]) {
                             if float {
-                                prove_eq_as(ctx, expect, m.regs[0], "return value", true)?;
+                                match c11_result(ctx, job, expect, m.regs[0])? {
+                                    Some(allowed) => prove_eq_as(ctx, allowed, m.regs[0], "return value", false)?,
+                                    None => prove_eq_as(ctx, expect, m.regs[0], "return value", true)?,
+                                }
                             } else {
                                 eq_at_return(ctx, job, &cx, &mut esc, expect, m.regs[0], "return value")?;
                             }
@@ -16332,6 +16467,62 @@ fn verify_attempt(
     // proved by this reading and by neither of the others.  (Also where the first reading
     // stopped without a difference: the binary's next call was another than the built-in's
     // the source was read to make.)
+    // Not proved, where the binary called a routine for `fabs`, `fmax` or `fmin`: the call was
+    // given what C11 says of the library's function, with an unknown for what the standard
+    // leaves open (`model_c11_call`), while the source's call was read as the IEEE 754-2008
+    // operation, which is what the compiler's own code for it computes (`C11::Exact`).  The
+    // standard asks less of the source's call than that: the function is verified again with
+    // the source's calls read as the library's too, their open part being the routine's
+    // choice (`C11::Library`).  Proved so, the binary is the source under a reading C11
+    // allows of each call, and the result rests on the routines, as it says.
+    //
+    // Not proved either way, a difference either reading found may be one of the choice
+    // alone (the sign of a zero, the payload of a NaN, a signalling NaN the standard says
+    // nothing of): only a difference that is found with every such call excluded
+    // (`C11::Strict`) is one whatever is chosen, and is shown; otherwise nothing is.
+    if retry.is_none()
+        && env.c11 == crate::c::exec::C11::Exact
+        && ctx.c11_called
+        && !matches!(out.report.status, Status::Proved)
+        && !env.unlinked_as_library
+        && !env.unlinked_builtins
+        && !env.allocation_alignment
+    {
+        let read_as = |c11| {
+            let mut other = env.clone();
+            other.c11 = c11;
+            verify_function(prog, image, &other, fid, opts)
+        };
+        let again = read_as(crate::c::exec::C11::Library);
+        let better = match (&again.report.status, &out.report.status) {
+            (Status::Proved, _) => true,
+            (Status::Bounded(_), Status::Bounded(_)) => false,
+            (Status::Bounded(_), _) => true,
+            _ => false,
+        };
+        if better {
+            out.report = again.report;
+            out.cov = again.cov;
+            out.bytes = again.bytes;
+            why_mismatch = None;
+        } else if matches!(out.report.status, Status::Mismatch(_)) || matches!(again.report.status, Status::Mismatch(_))
+        {
+            let strict = read_as(crate::c::exec::C11::Strict);
+            if let Status::Mismatch(_) = &strict.report.status {
+                out.report.status = strict.report.status;
+            } else {
+                let why = match (&out.report.status, &again.report.status) {
+                    (Status::Mismatch(why), _) | (_, Status::Mismatch(why)) => why.clone(),
+                    _ => unreachable!(),
+                };
+                out.report.status = Status::Inconclusive(format!("{why}; {C11_OPEN}"));
+                out.cov.clear();
+                out.bytes.clear();
+                ct_hooks::ct_unsettled(&mut out.report);
+            }
+            why_mismatch = None;
+        }
+    }
     if matches!(out.report.status, Status::Mismatch(_) | Status::Unsupported(_))
         && !ctx.unlinked_builtin.is_empty()
         && !env.unlinked_as_library
@@ -17309,6 +17500,11 @@ const ALLOCATION_CONTRACTS: &str = "the comparison relies on unverified C librar
 
 /// In such a result: the promise is the alignment of what the functions named return.
 const ALIGNMENT_OF: &str = "the alignment of the result of ";
+
+/// What a result says where a difference was found only with a call of `fabs`, `fmax` or
+/// `fmin` whose result C11 leaves open (see `verify_attempt`).
+const C11_OPEN: &str = "found only where C11 leaves open what the fabs, fmax or fmin routine the binary calls returns \
+                        (zeros of opposite signs, two NaNs, a signalling NaN): no difference is shown, and nothing is proved";
 
 /// What a reading made with that promise (`CEnv::allocation_alignment`) names where it gave
 /// a call the promise and found no difference.  It is read by the attempt that asked for
@@ -19461,6 +19657,11 @@ fn library_routine(
             let mut lenv = CEnv::new(lib, image);
             lenv.aliasing = aliasing;
             lenv.follow_code = true;
+            // (`fabs`, `fmax`, `fmin`: the text is C11's function, and the code decides
+            // what the standard leaves open, see `c11_result`.)
+            if crate::fp::c11_signature(name).is_some() {
+                lenv.c11 = crate::c::exec::C11::Contract;
+            }
             lenv.set_func(fid as u32, Some(known.addr & !1));
             lenv.callers = crate::c::callers::callers_except(lib, &vec![true; lib.funcs.len()]);
             verify_function(lib, image, &lenv, fid as u32, &o)

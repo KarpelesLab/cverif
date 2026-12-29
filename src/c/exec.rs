@@ -269,6 +269,8 @@ pub struct CEnv<'a> {
     /// (`verify::library_contract_as`) for the arguments the library's function is defined
     /// for alone: none of its pointers is null (see `CExec::library_arguments`).
     pub(crate) library_inputs: bool,
+    /// How the source's calls of `fabs`, `fmax` and `fmin` are read (see [`C11`]).
+    pub(crate) c11: C11,
     /// How the compiler had the text of `asm` statements assembled.
     pub asm_target: crate::thumb::assembler::Target,
     /// The core the binary runs on (the text of `asm` statements runs on it too).
@@ -347,6 +349,37 @@ pub(crate) type RefutesMemo =
 /// What says whether the program is hosted, if anything does: cverif's command line
 /// (`-fhosted`, `-ffreestanding`), else the image's records, else the build's own command
 /// line given with `--options`.
+/// How a call of `fabs`, `fmax` or `fmin` in the source (the `f`, `l` and `__builtin_` forms
+/// too) is read.
+///
+/// C11 fixes less of these functions than IEEE 754-2008 does of `abs`, `maxNum` and
+/// `minNum` (see `fp::c11_fabs`, `fp::c11_max_min`): the sign of the zero `fmax(+0, -0)`
+/// returns, which NaN two NaNs or `fabs` of a NaN give, anything about a signalling NaN.
+/// A compiler may compute the call itself, with the instruction of the unit or with bit
+/// operations, which do what IEEE 754-2008 says, or leave it to the library's routine, which
+/// does what it does.  Each is the source's meaning, an implementation's choice of what the
+/// standard leaves open; a function is the source's where it is under one of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum C11 {
+    /// The IEEE 754-2008 operation (`fp::fabs`, `fp::max_min`): what the compiler's own
+    /// code for the call computes.
+    #[default]
+    Exact,
+    /// Of a function whose routine the image has code for (`CEnv::lib_code`): what C11
+    /// fixes, and an unknown for what it leaves open, the one a call of that routine with
+    /// the same arguments is given in the binary (`verify::model_c11_call`).  The choice
+    /// the image's library makes is the source's.
+    Library,
+    /// What C11 fixes, with every call (the source's, and the binary's of a routine) taken
+    /// not to be one whose result the standard leaves open.  Never for a proof: a
+    /// difference found so is one whatever is chosen where the standard chooses nothing
+    /// (`verify::verify_attempt`).
+    Strict,
+    /// The text of a routine's contract (`library::SPECS`): what C11 fixes, the value the
+    /// routine's code returns deciding what it leaves open (`verify::c11_result`).
+    Contract,
+}
+
 pub(crate) fn hosted_said(prog: &Program, image: &Image) -> Option<bool> {
     prog.hosted
         .or(crate::c::target::Target::for_image(image).hosted)
@@ -581,6 +614,7 @@ impl CEnv<'_> {
             unlinked_as_library,
             unlinked_builtins,
             library_inputs,
+            c11,
             asm_target,
             profile,
             ghosts,
@@ -631,7 +665,7 @@ impl CEnv<'_> {
         )?;
         write!(
             out,
-            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{hosted_known:?};{hosted_funcs:?};{trial_allocations:?};{trial_calloc:?};{allocation_alignment:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};{unlinked_builtins:?};{library_inputs:?};",
+            "{:?};{library_proved:?};{library_differs:?};{hosted:?};{hosted_known:?};{hosted_funcs:?};{trial_allocations:?};{trial_calloc:?};{allocation_alignment:?};{lib_code:?};{lib_unresolved:?};{rust_zip_copies:?};{unlinked_as_library:?};{unlinked_builtins:?};{library_inputs:?};{c11:?};",
             sorted(veneers)
         )?;
         write!(
@@ -3537,6 +3571,7 @@ impl<'a> CEnv<'a> {
             unlinked_as_library: false,
             unlinked_builtins: false,
             library_inputs: false,
+            c11: C11::Exact,
             trial_allocations: false,
             trial_calloc: None,
             allocation_alignment: false,
@@ -13072,6 +13107,50 @@ impl<'a> CExec<'a> {
             .is_some_and(|fr| self.prog().rust.contains_key(&fr.func))
     }
 
+    /// The value of a call of `fabs`, `fmax` or `fmin` (`name`, any form of
+    /// `fp::c11_signature`) where this reading of the source gives it what C11 says of the
+    /// library's function and no more ([`C11`]); None where it is the IEEE 754-2008
+    /// operation, which the caller computes.
+    ///
+    /// Only of a function whose routine the image has code for (a form of the same function:
+    /// `fabsl` is `fabs` here), which a call of it in the binary reaches, proved against
+    /// the same meaning (`library::SPECS`).  The unknown is named after the function and
+    /// its arguments (`fp::c11_open_name`), so the binary's call of the routine with these
+    /// arguments, in either order, is given the same value (`verify::model_c11_call`).
+    /// Not in Rust code: `f32::abs` is the IEEE operation for every input.
+    fn c11_call(&self, ctx: &mut Ctx, name: &str, args: &[T]) -> R<Option<T>> {
+        let reading = self.env.c11;
+        if reading == C11::Exact || self.rust_body() {
+            return Ok(None);
+        }
+        let Some(sig) = crate::fp::c11_signature(name) else {
+            return Ok(None);
+        };
+        let linked = || (self.env.lib_code.iter()).any(|n| crate::fp::c11_signature(n) == Some(sig));
+        if reading != C11::Contract && !linked() {
+            return Ok(None);
+        }
+        if reading == C11::Strict {
+            if let Some(open) = crate::fp::c11_open_at(&mut ctx.tm, name, args) {
+                let fixed = ctx.tm.not(open);
+                ctx.assume(fixed)?;
+            }
+            return Ok(None);
+        }
+        let Some(open) = crate::fp::c11_open_name(name, args) else {
+            return Ok(None);
+        };
+        let open = ctx.named_sym(&open, sig.2);
+        let Some(v) = crate::fp::c11_math_call(&mut ctx.tm, name, args, open) else {
+            return Ok(None);
+        };
+        ctx.c11_read = true;
+        if reading == C11::Contract {
+            ctx.c11_open = Some(open);
+        }
+        Ok(Some(v))
+    }
+
     /// Whether signed overflow wraps around in the code being evaluated: the options of the
     /// unit that defines the function of the innermost frame (see `Program::unit_wrapv`).
     fn overflow_wraps(&self) -> Option<bool> {
@@ -14405,6 +14484,9 @@ impl<'a> CExec<'a> {
             "__builtin_fabsf" | "__builtin_fabs" | "__builtin_fabsl" | "fabsf" | "fabs" | "fabsl"
                 if vals.len() == 1 && p.is_float(ret_ty) && ctx.tm.width(vals[0].0) == p.bits(ret_ty) =>
             {
+                if let Some(v) = self.c11_call(ctx, &f.name, &[vals[0].0])? {
+                    return Ok(v);
+                }
                 return Ok(crate::fp::fabs(&mut ctx.tm, vals[0].0));
             }
             // The floating-point classification built-ins (newlib's `signbit`, `isinf`, `isnan`,
@@ -14482,6 +14564,9 @@ impl<'a> CExec<'a> {
             // `copysign`, ...).
             name if p.is_float(ret_ty) && crate::fp::math_signature(name).is_some() => {
                 let args: Vec<T> = vals.iter().map(|v| v.0).collect();
+                if let Some(v) = self.c11_call(ctx, name, &args)? {
+                    return Ok(v);
+                }
                 if let Some(v) = crate::fp::math_call(&mut ctx.tm, name, &args) {
                     return Ok(v);
                 }

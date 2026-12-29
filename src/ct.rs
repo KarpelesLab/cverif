@@ -5939,6 +5939,8 @@ pub fn helper_words(name: &str) -> usize {
         "__clzdi2" | "__ctzdi2" | "__popcountdi2" => 2,
         "fabsf" => 1,
         "fabs" | "fabsl" => 2,
+        // (Two doubles; `fmaxf` and `fminf` are two words, like any other of two floats.)
+        "fmax" | "fmaxl" | "fmin" | "fminl" => 4,
         _ => {
             // Soft float.  Conversions: the source type decides.
             if let Some(conv) = name.strip_prefix("__aeabi_")

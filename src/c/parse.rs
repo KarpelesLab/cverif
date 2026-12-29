@@ -525,6 +525,8 @@ const BUILTINS: &[(&str, TypeId, &[TypeId])] = &[
     ("__builtin_fmin", DOUBLE, &[DOUBLE, DOUBLE]),
     ("__builtin_fmaxf", FLOAT, &[FLOAT, FLOAT]),
     ("__builtin_fmax", DOUBLE, &[DOUBLE, DOUBLE]),
+    ("__builtin_fminl", DOUBLE, &[DOUBLE, DOUBLE]),
+    ("__builtin_fmaxl", DOUBLE, &[DOUBLE, DOUBLE]),
     ("__builtin_fmaf", FLOAT, &[FLOAT, FLOAT, FLOAT]),
     ("__builtin_fma", DOUBLE, &[DOUBLE, DOUBLE, DOUBLE]),
     ("__builtin_copysignf", FLOAT, &[FLOAT, FLOAT]),

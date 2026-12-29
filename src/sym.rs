@@ -538,6 +538,20 @@ pub struct Ctx {
     /// library only promises less than the value compilers produce (`isdigit`: non-zero):
     /// the call was given that value.
     pub library_values: std::collections::BTreeSet<&'static str>,
+    /// The source evaluated a call of `fabs`, `fmax` or `fmin` as the library's function of
+    /// the image, with what C11 leaves open of its result left open (`fp::c11_math_call`,
+    /// `CExec::c11_call`).
+    pub(crate) c11_read: bool,
+    /// The binary called a routine that was given that meaning (`verify::model_c11_call`).
+    pub(crate) c11_called: bool,
+    /// On this path: the call of a routine that each unknown standing for what the source
+    /// leaves open (`fp::c11_open_name`) was made the result of: the routine's address and
+    /// its arguments in order.  See `verify::model_c11_call`.
+    pub(crate) c11_bound: FxHashMap<T, (u32, Vec<T>)>,
+    /// Where a routine's code is held to the contract (`C11::Contract`): the unknown of the
+    /// contract's one call, which the value the code returns is put in place of
+    /// (`verify::c11_result`).
+    pub(crate) c11_open: Option<T>,
     /// Functions called through a declaration whose type is not the one they are defined
     /// with: the call was given the meaning the calling convention gives it (see
     /// `CExec::through_abi`), which the language leaves undefined.
@@ -869,6 +883,10 @@ impl Ctx {
             model_unbacked: false,
             library_used: Default::default(),
             library_values: Default::default(),
+            c11_read: false,
+            c11_called: false,
+            c11_bound: FxHashMap::default(),
+            c11_open: None,
             order: 0,
             contract: CONTRACT_NONE,
             contract_seen: 0,
@@ -1178,6 +1196,8 @@ impl Ctx {
         self.contract_trail.clear();
         self.products.clear();
         self.quotients.clear();
+        self.c11_bound.clear();
+        self.c11_open = None;
         self.order_scope = 0;
         self.free.clear();
         self.goals_at = None;
@@ -3059,6 +3079,25 @@ impl Ctx {
             Node::Extract(x, _) => self.is_input(x),
             _ => false,
         }
+    }
+
+    /// The unknowns `t` is made of, or None where it reads memory (a load): what it is a
+    /// function of.
+    pub(crate) fn unknowns_of(&self, t: T) -> Option<FxHashSet<T>> {
+        let (mut seen, mut syms) = (FxHashSet::default(), FxHashSet::default());
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            let n = self.tm.node(x);
+            match n {
+                Node::Load(..) => return None,
+                Node::Sym(_) => drop(syms.insert(x)),
+                _ => Prover::push_children(n, &mut stack),
+            }
+        }
+        Some(syms)
     }
 
     /// Does the term depend on what a call left in a register it may clobber?

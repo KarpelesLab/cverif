@@ -336,6 +336,72 @@ pub const SPECS: &[Spec] = &[
         kind: Kind::Exact,
         text: "int NAME(double a, double b) { return a != a || b != b; }",
     },
+    // `fabs`, `fmax`, `fmin` and their `float` and `long double` forms (C11 7.12.7.2,
+    // 7.12.12.2, 7.12.12.3, with F.10.4.2, F.10.9.2 and F.10.9.3).  The text is the built-in,
+    // read as what C11 says the library's function returns and no more (`fp::c11_fabs`,
+    // `fp::c11_max_min`, `c::exec::C11::Contract`): the absolute value of a number; the
+    // larger (the smaller) of two numbers, either of two that compare equal (the two zeros:
+    // the standard asks for neither); the number where the other argument is a quiet NaN;
+    // a quiet NaN where the standard says "a NaN" (two NaNs, `fabs` of one); anything for a
+    // signalling NaN, whose behaviour the standard does not define (F.2.1).  The value the
+    // code returns decides what is left open, and must be a function of the arguments
+    // alone (`verify::c11_result`); a call of the routine is given the same meaning, with
+    // an unknown for the routine's choice (`verify::model_c11_call`).  (`long double` has
+    // the format of `double`: AAPCS32.)
+    Spec {
+        names: &["fabsf"],
+        what: "fabsf (C11 7.12.7.2)",
+        kind: Kind::Exact,
+        text: "float NAME(float x) { return __builtin_fabsf(x); }",
+    },
+    Spec {
+        names: &["fabs"],
+        what: "fabs (C11 7.12.7.2)",
+        kind: Kind::Exact,
+        text: "double NAME(double x) { return __builtin_fabs(x); }",
+    },
+    Spec {
+        names: &["fabsl"],
+        what: "fabsl (C11 7.12.7.2)",
+        kind: Kind::Exact,
+        text: "long double NAME(long double x) { return __builtin_fabsl(x); }",
+    },
+    Spec {
+        names: &["fmaxf"],
+        what: "fmaxf (C11 7.12.12.2)",
+        kind: Kind::Exact,
+        text: "float NAME(float x, float y) { return __builtin_fmaxf(x, y); }",
+    },
+    Spec {
+        names: &["fmax"],
+        what: "fmax (C11 7.12.12.2)",
+        kind: Kind::Exact,
+        text: "double NAME(double x, double y) { return __builtin_fmax(x, y); }",
+    },
+    Spec {
+        names: &["fmaxl"],
+        what: "fmaxl (C11 7.12.12.2)",
+        kind: Kind::Exact,
+        text: "long double NAME(long double x, long double y) { return __builtin_fmaxl(x, y); }",
+    },
+    Spec {
+        names: &["fminf"],
+        what: "fminf (C11 7.12.12.3)",
+        kind: Kind::Exact,
+        text: "float NAME(float x, float y) { return __builtin_fminf(x, y); }",
+    },
+    Spec {
+        names: &["fmin"],
+        what: "fmin (C11 7.12.12.3)",
+        kind: Kind::Exact,
+        text: "double NAME(double x, double y) { return __builtin_fmin(x, y); }",
+    },
+    Spec {
+        names: &["fminl"],
+        what: "fminl (C11 7.12.12.3)",
+        kind: Kind::Exact,
+        text: "long double NAME(long double x, long double y) { return __builtin_fminl(x, y); }",
+    },
     // `abs`, `labs`, `llabs`, `imaxabs` (C11 7.22.6.1, 7.8.2.1): the absolute value, undefined
     // where it cannot be represented (the most negative value), as here.  A freestanding
     // compiler calls them (#88), where a hosted one computes the value in place of the call.
