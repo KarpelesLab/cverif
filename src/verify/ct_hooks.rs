@@ -455,7 +455,13 @@ pub(super) fn ct_event(
     }
     // A function declared not to return: the run ends in it, and has no time to compare
     // (see `ct::Checker::fatal_condition`); nothing it is given bears on the claim.
-    if job.prog.noreturn.contains(name) {
+    // (The function the source calls here, as the source resolved the call
+    // (`Program::is_noreturn`, which the event carries): not every function of its name.
+    // A static function that returns, named like one of another unit that does not, is
+    // called like any other, and what the run does after the call is checked.  Not a
+    // call the source only read as the library's `abort` or `exit` (`Event::library`):
+    // that function is not declared so, and is given what its policy allows.)
+    if ev.noreturn && !ev.library {
         ct.set_failing();
         return;
     }
@@ -1217,6 +1223,9 @@ fn local_secret_bytes(
 pub(super) fn ct_return(ctx: &mut Ctx, job: &Job, ct: &mut Checker, m: &Machine, ret: Option<T>) {
     let p = job.prog;
     let f = &p.funcs[job.fid as usize];
+    // (A path taken to end in a function that does not return has returned: what it did
+    // was not checked, see `ct::Checker::returned_failing`.)
+    ct.returned_failing();
     // (Before anything about the value: the words a path writes count for every path that
     // returns, see `ct::Checker::return_written`.)
     ct.return_written(ctx);
@@ -2486,6 +2495,72 @@ pub(super) fn ct_bodies(prog: &Program, image: &Image, env: &CEnv) -> HashMap<St
             .all(|s| env.func_addr[fid as usize] == Some(s.addr) || env.copies.get(&s.addr) == Some(&fid));
         if !all_its_own {
             out.remove(&n);
+        }
+    }
+    out
+}
+
+/// The code of the image that does not return to its caller, for
+/// `ct::Spec::set_noreturn`: by address (Thumb bit clear), with the name a claim names.
+///
+/// A branch on a secret is accepted where one arm only leads to a call of such code
+/// (`ct::Checker::fatal_condition`), so which code it is has to be a fact of the function
+/// whose code it is, not of a name.  This was `image.func(name)` for every name declared
+/// `noreturn` anywhere: with a static function `die` that does not return in one unit
+/// (inline in its callers) and a static function `die` that returns in another, the code of
+/// the second was taken not to return, and a function that branched on a secret into a
+/// call of it was reported constant time.
+///
+/// * Code of a function the source defines (`CEnv::addr_to_func`, and its copies): what
+///   that function is declared (`Program::is_noreturn`).  A function that returns is
+///   not made one that does not by another function of its name, nor by the name of the
+///   stack protector's handler.  Where the code may be that of several functions
+///   (`uncertain`: static functions of one name whose bodies the same code fits, of which
+///   `verify::resolve_ambiguous` took any pairing), every one of them has to be declared
+///   so: which of them a caller's source calls there is then not told by the address.
+/// * Code the source defines no function for, under the name of a function of external
+///   linkage the source only declares: what that function is declared.  A function of
+///   external linkage is one function in every unit (C11 6.2.2p2), and the code under its
+///   name that is no function's of the source is all there is to be it; a static function
+///   that is only declared has no code to call.
+/// * The stack protector's handler (`ct::STACK_CHK_FAIL`), defined in the image by no
+///   function of the source or, in a relocatable object, external: unless the source
+///   defines a function of that name that returns (a branch into a call the source makes
+///   itself is then not one into a failure).
+pub(super) fn ct_noreturn(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    uncertain: &HashMap<u32, Vec<u32>>,
+) -> HashMap<u32, String> {
+    use crate::ct::STACK_CHK_FAIL;
+    let mut out: HashMap<u32, String> = HashMap::new();
+    let defined = |a: u32| env.addr_to_func.get(&a).or_else(|| env.copies.get(&a)).copied();
+    let returns = (prog.funcs.iter().enumerate())
+        .any(|(i, f)| *f.name == *STACK_CHK_FAIL && f.body.is_some() && !prog.is_noreturn(i as u32));
+    // (Every function the code at `a` may be, beyond the one it was taken for.)
+    let all_noreturn = |a: u32| {
+        (uncertain.iter())
+            .filter(|(_, at)| at.iter().any(|&x| x & !1 == a & !1))
+            .all(|(&g, _)| prog.is_noreturn(g))
+    };
+    for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
+        let noreturn = match defined(s.addr).or_else(|| defined(s.addr & !1)) {
+            Some(fid) => prog.is_noreturn(fid) && all_noreturn(s.addr),
+            None => {
+                (s.name == STACK_CHK_FAIL && !returns)
+                    || (prog.funcs.iter().enumerate()).any(|(i, f)| {
+                        *f.name == *s.name && f.body.is_none() && !f.is_static && prog.is_noreturn(i as u32)
+                    })
+            }
+        };
+        if noreturn {
+            out.entry(s.addr & !1).or_insert_with(|| s.name.clone());
+        }
+    }
+    if !returns {
+        for (&a, _) in image.externals.iter().filter(|e| e.1 == STACK_CHK_FAIL) {
+            out.insert(a & !1, STACK_CHK_FAIL.to_string());
         }
     }
     out

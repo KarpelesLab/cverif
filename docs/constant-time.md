@@ -185,6 +185,14 @@ says so: `[constant time, for the runs that do not end in __fatal_error (whether
 depend on the secrets)]` (`"unless_ends_in"` in the JSON), and callers whose claims rest on such
 a function say it too.  An arm that does anything observable before failing (logs a value,
 calls another function) and a handler that is not declared noreturn are checked as before.
+That a handler does not return is a fact of the function, not of its name: a static function
+that returns is called like any other function, and what follows its call is checked, though
+a static function of another unit has its name and is declared `noreturn`; a static function
+of a header that is declared so is a handler in every unit that includes it.  Where the same
+code fits two static functions of one name, only one of which is declared `noreturn`, the
+code is no handler (which of the two a call reaches is not told).  A path that was taken to
+end in a handler and comes back to the caller is not a proof: `UNSUPPORTED`, `constant time:
+a path taken to end in a function that does not return comes back to the caller`.
 The stack protector's `__stack_chk_fail`, which code built with `-fstack-protector` calls when
 the canary of its frame was overwritten, is such a handler (the compilers declare it not to
 return, and it takes no arguments, so what the registers hold at the call is given to nobody),

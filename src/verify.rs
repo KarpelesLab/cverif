@@ -21888,7 +21888,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // Functions marked constant time: what is secret, and where it is.
     let with_ct;
     let opts = match crate::ct::Spec::new(prog, image, &env.global_addr, &opts.ct) {
-        Some(spec) => {
+        Some(mut spec) => {
+            // (Which code does not return: by the function whose code it is, never by a name.)
+            spec.set_noreturn(ct_hooks::ct_noreturn(prog, image, &env, &uncertain));
             with_ct = Options {
                 ct_spec: Some(std::sync::Arc::new(spec)),
                 ..opts.clone()

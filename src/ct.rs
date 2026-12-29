@@ -1512,21 +1512,6 @@ impl Spec {
             .filter(|s| !s.writable)
             .map(|s| (s.addr, s.addr.wrapping_add(s.data.len() as u32)))
             .collect();
-        let mut noreturn: HashMap<u32, String> = (prog.noreturn.iter())
-            .filter_map(|n| Some((image.func(n)?.addr & !1, n.to_string())))
-            .collect();
-        // The stack protector's failure handler (see `STACK_CHK_FAIL`), defined in the image
-        // or, in a relocatable object, external; unless the source defines one that returns
-        // (a branch into a call the source makes itself is then not one into a failure).
-        let returns = (prog.funcs.iter()).any(|f| *f.name == *STACK_CHK_FAIL && f.body.is_some())
-            && !prog.noreturn.iter().any(|n| **n == *STACK_CHK_FAIL);
-        let chk = (image.func(STACK_CHK_FAIL).map(|s| s.addr))
-            .into_iter()
-            .chain((image.externals.iter()).filter(|e| e.1 == STACK_CHK_FAIL).map(|e| *e.0))
-            .filter(|_| !returns);
-        for a in chk {
-            noreturn.insert(a & !1, STACK_CHK_FAIL.to_string());
-        }
         Some(Spec {
             timing: Timing::of(&image.profile),
             given: given::Given::new(given::Maps {
@@ -1538,7 +1523,11 @@ impl Spec {
             public,
             image: image_ranges,
             rom,
-            noreturn,
+            // (Which code of the image is a function that does not return is a fact of
+            // the functions, which only the one who knows where each function's code is
+            // can tell: `Spec::set_noreturn`.  Until then no code is taken not to return,
+            // and every branch condition has to be independent of the secrets.)
+            noreturn: HashMap::new(),
             readonly,
             declared: Public::new(prog, global_addr, opts),
         })
@@ -1651,6 +1640,19 @@ impl Spec {
     /// The words `name` writes behind its pointer parameters on every path that returns.
     pub(crate) fn written(&self, name: &str) -> Option<&Writes> {
         self.given.written(name)
+    }
+
+    /// The code of the image that does not return to its caller, by address (Thumb bit
+    /// clear), with the name the claim then names (see [`Checker::fatal_condition`]): the
+    /// code of the functions the source declares `_Noreturn` / `noreturn`, and the stack
+    /// protector's handler ([`STACK_CHK_FAIL`]).
+    ///
+    /// By address, of the function whose code is there: never of every function of a name.
+    /// Two units may each have a static function of one name, one of which returns; a
+    /// branch on a secret into a call of the one that returns is a leak like any other
+    /// (see `verify::ct_hooks::ct_noreturn`, which makes the map).
+    pub(crate) fn set_noreturn(&mut self, at: HashMap<u32, String>) {
+        self.noreturn = at;
     }
 
     /// The functions whose code is in the image, by name with their number of parameters:
@@ -5035,6 +5037,23 @@ impl Checker {
     /// See [`Checker::set_failing`].
     pub fn failing(&self) -> bool {
         self.failing
+    }
+
+    /// The path returns to the function's caller.  One that was taken to end in a function
+    /// that does not return ([`Checker::set_failing`]) was not checked from there on, and
+    /// the condition of the branch that led it there was not either: a run that returns
+    /// took it, so the claim, which is one about the runs that return, is not
+    /// established.  (No path does where the function it was taken to end in is the one
+    /// the source declares not to return, which `Spec::set_noreturn` is given by function;
+    /// this refuses the claim where that went wrong, whatever the reason.)
+    pub(crate) fn returned_failing(&mut self) {
+        if self.failing {
+            self.unsupported.get_or_insert_with(|| {
+                "a path taken to end in a function that does not return comes back to the caller: what it does \
+                 from there was not checked"
+                    .into()
+            });
+        }
     }
 
     /// A path or a segment of one starts.
