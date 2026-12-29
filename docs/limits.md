@@ -197,6 +197,23 @@ types, calling conventions, overflow assumptions and source constructs.
   a pointer is compared, with null or with the pointer it was formed from; an
   integer sum (`(uintptr_t)p + 36`) is not pointer arithmetic and is not
   covered.
+  An access a constant number of bytes from a pointer (`t[116]`, `p->m`)
+  lies in one object with the pointer, so it does not reach an object of 12
+  bytes the program defines unless the pointer points into that object (C11
+  6.5.6p8; see [A pointer and what a constant offset reaches from
+  it](how-it-works.md#a-pointer-and-what-a-constant-offset-reaches-from-it)).
+  That is taken only against an object whose extent the source says. GCC and
+  clang also fold `t[116]` across a store to an object the unit only declares
+  (`extern struct cmd g;`), to a weak definition and to an object placed in a
+  named section, taking the declared type for the object's size; cverif does
+  not (such a name may be a place the linker script gives, another
+  definition, or the first of several objects walked as one), and a function
+  that needs it is a `MISMATCH` that says which read differs. Nothing is
+  taken either of a step that is not a constant (neither compiler uses
+  one) or of a pointer made from an integer; nor, though GCC folds across
+  them, of two steps with the pointer kept in a variable between them
+  (`u = t + 115; u[1]`: the access is measured from `u`), of an access to a
+  bit-field, or of a whole structure (`p[116] = v`).
 - **Addresses the image does not give.** The address of an object or function
   that has no place in the image (a string literal or a constant the compiler
   folded away, an object defined elsewhere) is known not to be null, and so is

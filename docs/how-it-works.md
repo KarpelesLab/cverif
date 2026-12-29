@@ -619,6 +619,92 @@ As for a unit built without the rule, that covers what is taken from types
 on a path after that unit's code has run on it (a function of it followed
 from a function of a unit whose options are known), not only while it runs.
 
+### A pointer and what a constant offset reaches from it
+
+```c
+struct cmd { unsigned char type; const char *msg; const char *sub; };
+struct cmd g;
+const char *const *tab;
+
+int f(const char *x) {
+    const char *const *t = tab;
+    const char *a = t[116];
+    g.msg = x;
+    return a == t[116];
+}
+```
+
+GCC and clang compile `f` to `g.msg = x; return 1;`, with
+`-fno-strict-aliasing` as well: this is no rule about types. `t[116]` is
+`*(t + 116)` (C11 6.5.2.1p2), and `t + 116` is defined only where `t` and the
+result point to elements of one array object or one past its last element; the
+result is dereferenced only where it points to an element (6.5.6p8). So in
+every execution the source defines, `t` points into the object `t[116]` is
+read from, and since an object is a contiguous sequence of bytes (6.2.6.1p2),
+the 468 bytes from `t` to the end of `t[116]` are all in it. `g` is an object
+of 12 bytes that the program defines: it has storage of its own (6.2.4p1-2)
+and is part of no other object, so those 468 bytes are not partly in `g`, and
+they do not fit in it. `t[116]` is not `g.msg`.
+
+What is assumed, as a condition for the source's defined behaviour like any
+other: for an access through an lvalue whose address the source computes from
+a pointer `p` by pointer arithmetic that moves it a constant number of bytes
+`d` (`p[k]`, `*(p + k)`, `p->m`, `p[k].m[j]`, `((char *)p)[k]`, and what
+several such steps add up to, as `(p + 100)[16]`), the bytes from `p` to the
+end of the access where `d > 0`, and from the access up to `p` (with those of
+the access) where `d < 0`, are all inside or all outside every object that
+the path accesses by name and whose extent the source says. For `d < 0` the
+pointer may be the one past the end of the object, so `p` itself is not
+counted in. For each condition, what makes its negation undefined:
+
+| assumed | undefined otherwise by |
+|---|---|
+| `p` and `p + k` point into one array object, or one past its end | 6.5.6p8 (the addition) |
+| the access at `p + k` is inside that object | 6.5.6p8 (the pointer one past the end is not dereferenced), 6.5.3.2p4 |
+| a member of `*p` is in the object `p` points to, at its offset | 6.5.2.3p4, 6.7.2.1p15 |
+| the bytes between the two are in that object | 6.2.6.1p2 (an object is contiguous); the object does not wrap around the address space (see [Limits](limits.md), pointer arithmetic) |
+| an object the program defines shares no byte with another object, and is part of none | 6.2.4p1-2, 6.5.9p6 (two pointers to different objects are equal only one past the end of one) |
+
+Nothing is assumed of where `p` points. `p` may point anywhere into `g`, or
+one past its end, or at an object that lies beside it: `t[1]` above may be
+`g.msg` (for `t == (void *)&g`, the access being four bytes above `t` and
+both in `g`), `t[-2]` may be (for `t` one past the end of `g`), and a binary
+that folds either is a `MISMATCH`. A pointer that walks the bytes of an
+object, or steps back from a member to its structure (`container_of`), stays
+in the object and is not concerned. The rule needs `p` to be a pointer the
+source's arithmetic starts from: a pointer made from an integer has no such
+start and nothing is taken of it.
+
+Only an object whose extent the source says is measured against: one the
+program defines, not `const`, that is not weak (the link may replace it with
+another), has none of the attributes `section`, `alias`, `weakref`, `used`,
+`retain` and `externally_visible` and no assembly name, and is named by none
+(objects put side by side in a section are walked as one, from the first),
+was not split by the compiler, and whose type is complete and does not end in
+an array of no stated length. A declaration alone (`extern struct cmd g;`, `extern T
+a[];`) may name a place the linker script gives, or the first of several
+objects, and tells nothing. A structure with a flexible array member that an
+initializer fills is as long as the initializer makes it: its elements are
+inside it when accessed by name (`g.d[1]`, proved against the initializer's
+extent), and it is not measured against here.
+
+A step that is not a constant gives nothing (`t[i]`, also where the path has
+`116 <= i`: neither compiler uses it), nor does one made in a Rust body. The
+step is the one the lvalue itself makes: after `u = t + 115`, `u[1]` is
+measured from `u`, four bytes, and may be `g.msg`. (The two steps could be
+added only by the values of the pointers, and a pointer of the same value
+made another way, from an integer, is under no such rule.) An access to a
+bit-field or of a whole structure (`p[116] = v`) is not measured either. GCC
+folds across all three, and a function that needs one of them is a
+`MISMATCH`. At most 64 such starts are kept on a path, against at most 64
+objects named. `tests/same_object.rs` has the access at each side of every
+boundary, with the fold made by hand (`-DFOLD`) where no compiler makes it.
+
+`&p[k]` alone is no access: it is `p + k`, neither the `&` nor the `*` being
+evaluated (6.5.3.2p3), and may be the address one past the end of an array,
+which is the address of whatever object follows it (6.5.9p6). Nothing above
+is taken of it until it is dereferenced.
+
 ### Signed overflow and `-fwrapv`
 
 Signed `+`, `-`, `*`, `/`, `%`, negation and `abs` that overflow are
