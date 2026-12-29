@@ -17905,12 +17905,17 @@ fn returned_abort(
 /// - where a function `f` the source follows returned on the path (`CExec::returns`), and
 ///   its last call (`Returned::tail`) is one `f` made itself, not one a function it follows
 ///   made, a call that returned (not one that does not return, nor one that may return
-///   twice), given no object of any frame (no argument points into one, no call it makes is
-///   given one: `Event::escaped`; a callee the source follows not one where the address of
-///   such an object was given away before), with nothing observable done after it until `f`
+///   twice), given no object of `f`'s frame (no argument points into one, no call it makes
+///   is given one: `Event::escaped`; a callee the source follows not one where the address
+///   of such an object was given away before, or is kept in world memory or in an object of
+///   a caller: `CExec::frame_kept`), with nothing observable done after it until `f`
 ///   returned: the same calls, volatile accesses, stores to world memory and to exposed
 ///   objects, and exposed objects, at `f`'s return as just after the call.  So `f` may
-///   release its frame just before that call, and only the callee runs after the check;
+///   release its frame just before that call, and only the callee runs after the check.
+///   The frame is `f`'s own: an object of the frame of a function `f` is followed from
+///   (`CExec::of_a_caller`: a buffer its caller gave a call before `f`, or passed down to
+///   it) lives until that function returns, and the callee reaching it keeps nothing of
+///   `f`'s.  Whatever is not found in a caller's activation counts as of `f`'s frame;
 /// - where the binary has made every call of the source before that one and none after
 ///   (`k`), every volatile access before it and none after, and the memory the handler
 ///   sees (world memory as the source has it just before the call) is the same on both

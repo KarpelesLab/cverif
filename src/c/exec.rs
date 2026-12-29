@@ -6730,7 +6730,10 @@ pub(crate) struct TailCall {
     /// given one: `Event::escaped`), which the frame cannot be released before.
     pub(crate) after: Option<Observed>,
     /// An argument may point into an object of the frame, or a nested call is
-    /// followed where the address of one was given away.
+    /// followed where the address of one was given away.  (The frame of the function that
+    /// made the call: an object of the frame of one of its callers, where the source follows
+    /// it, is none of it, and a callee the source follows must not find the address of one
+    /// of its own in memory either.  See `CExec::of_a_caller` and `CExec::frame_kept`.)
     reach: bool,
     /// Access count on entry when a followed call must be checked for
     /// access to earlier escaped frame objects.
@@ -6766,7 +6769,8 @@ pub(crate) struct Returned {
     pub(crate) volatile: usize,
     /// The last call the function made itself, where nothing observable was done after it
     /// returned until the function returned (`TailCall::after`), the call not reaching an
-    /// object of a frame: what the stack protector's check before a sibling call that ends
+    /// object of the function's own frame (one of the frame of a function it was followed
+    /// from outlives it): what the stack protector's check before a sibling call that ends
     /// the function sees (see `verify::followed_tail_abort`).  None otherwise.
     pub(crate) tail: Option<TailCall>,
 }
@@ -11041,14 +11045,20 @@ impl<'a> CExec<'a> {
             self.inner_seq += 1;
             self.inner_seq
         };
-        // (Any object of any frame: the function's own, and its callers', conservatively.)
-        let exposed = followed && !self.mem.exposed.is_empty();
-        let reach = args.iter().any(|&v| ctx.mentions_private(v))
+        // (An object of the frame of the function that makes the call, which is what the
+        // frame cannot be released before.  One of the frame of a caller of that function,
+        // which the source follows it from, outlives the call whatever the function does
+        // with its own frame: see `of_a_caller`.  A callee the source follows may be given
+        // such an object, or reach one that was given away: it must not find the address of
+        // an object of the function's own frame there, see `frame_kept`.)
+        let exposed = followed && self.mem.exposed.iter().any(|e| !self.of_a_caller(e.base, depth));
+        let reach = args.iter().any(|&v| self.mentions_frame(ctx, v, depth))
             || (exposed
                 && (depth != 1
                     || args
                         .iter()
-                        .any(|&v| self.mem.exposed.iter().any(|e| ctx.may_point_into(v, e)))));
+                        .any(|&v| self.mem.exposed.iter().any(|e| ctx.may_point_into(v, e)))))
+            || (followed && depth != 1 && self.frame_kept(ctx, depth));
         let t = TailCall {
             reach,
             exposed_accesses: exposed.then_some(ctx.exposed_accesses),
@@ -11069,6 +11079,105 @@ impl<'a> CExec<'a> {
             self.inner_tails.resize(depth, None);
             self.inner_tails[depth - 1] = Some(t);
         }
+    }
+
+    /// Is `base` an object of the frame of a caller of the activation at `depth` (the
+    /// outermost one is at depth 1): a local, a block of `alloca` or a variable-length array,
+    /// or the variable-argument area of one of the activations the source followed that one
+    /// from?
+    ///
+    /// Such an object lives until its own function's block ends, which is after the
+    /// activation at `depth` has returned: that activation releasing its frame before its
+    /// last call (a sibling call) takes nothing from it, so a callee that can reach it does
+    /// not keep that frame.  Only what is found in a caller's activation is one: a
+    /// temporary, a string that has no place in the image, an object of an activation that
+    /// has ended, and whatever else is in none of them, are taken to be of the frame.  (The
+    /// objects of two activations alive at the same time are distinct: see `enter`.)  No
+    /// object is one for the outermost activation.
+    fn of_a_caller(&self, base: T, depth: usize) -> bool {
+        let callers = depth.saturating_sub(1).min(self.frames.len());
+        (self.frames[..callers].iter())
+            .any(|f| f.locals.contains(&base) || f.allocas.contains(&base) || f.va == Some(base))
+    }
+
+    /// Does `v` mention the address of a private object other than those of the callers of
+    /// the activation at `depth` (see `of_a_caller`)?  For the outermost activation: of any
+    /// private object (`Ctx::mentions_private`).
+    fn mentions_frame(&self, ctx: &Ctx, v: T, depth: usize) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![v];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if ctx.private_bases.contains(&x) {
+                if !self.of_a_caller(x, depth) {
+                    return true;
+                }
+                continue;
+            }
+            crate::bv::Prover::push_children(ctx.tm.node(x), &mut stack);
+        }
+        false
+    }
+
+    /// Is the address of an object of the frame of the activation at `depth` kept where a
+    /// function it calls may find it without being given it: in world memory, or in an
+    /// object of one of its callers (`of_a_caller`), which that function may be given or may
+    /// reach, as anyone may who the object was given to?
+    ///
+    /// Asked for a callee the source follows, whose body makes no event that would say what
+    /// it can reach.  `escapes` says it for a call compared as a call: the live local
+    /// objects whose address a value in memory the callee reads is computed from
+    /// (`note_escape`, `Ctx::address_bases`) are handed over with it, and so on from inside
+    /// them.  The same is asked here of every value stored in world memory or in a caller's
+    /// object, overwritten since or not.  Unknown contents left by a call hold the address
+    /// of no object that was not exposed then, which `note_tail_call` asks apart.
+    ///
+    /// An object of the frame is here a live local object (`objs`: a local, a block of
+    /// `alloca`, a temporary) that is not found in a caller's activation.  The address of
+    /// one whose life has ended keeps no frame (the callee cannot use it), nor does that of
+    /// an object that is no local at all.  So a chain of pointers from world memory or from
+    /// a caller's object to an object of the frame is found at its first link out of the
+    /// callers' objects: every link before it is a caller's object, whose stores are looked
+    /// at, and a live temporary of a caller counts as of the frame.  (An argument that
+    /// mentions any private object but a caller's is refused before this is asked.)
+    fn frame_kept(&self, ctx: &Ctx, depth: usize) -> bool {
+        let own: Vec<T> = (self.objs.keys().copied())
+            .filter(|&x| !self.of_a_caller(x, depth))
+            .collect();
+        // (A term is made after every term it is built from, and is numbered in that order:
+        // one older than the addresses of all these objects mentions none of them.  That is
+        // most of what is in memory when a small function is followed many times.)
+        let Some(&oldest) = own.iter().min() else {
+            return false;
+        };
+        let callers = (self.mem.private.iter())
+            .filter(|(r, _)| self.of_a_caller(**r, depth))
+            .flat_map(|(_, log)| log.iter());
+        let mut stack: Vec<T> = (self.mem.world.iter().chain(callers))
+            .filter(|w| w.havoc.is_none())
+            .map(|w| w.val)
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some(x) = stack.pop() {
+            if x < oldest || !seen.insert(x) {
+                continue;
+            }
+            if ctx.private_bases.contains(&x) {
+                if own.contains(&x) {
+                    return true;
+                }
+                continue;
+            }
+            let n = ctx.tm.node(x);
+            // (What was loaded from memory is its contents, not computed from the address
+            // it was loaded from.)
+            if !matches!(n, crate::term::Node::Load(..)) {
+                crate::bv::Prover::push_children(n, &mut stack);
+            }
+        }
+        false
     }
 
     /// Two parts of an expression were evaluated one after the other where the language
@@ -12829,7 +12938,10 @@ impl<'a> CExec<'a> {
             && let Some(from) = (self.inner_tails.get(depth - 1).and_then(|t| t.as_ref()))
                 .filter(|t| t.seq > inner_seq && t.nest == self.call_nest + 1 && !t.reach)
                 .map(|t| t.event.max(events).min(self.events.len()))
-            && !(self.events[from..].iter()).any(|ev| ev.returns_twice || !ev.escaped.is_empty())
+            // (An object of the frame of one of this function's callers is none of its
+            // frame: see `of_a_caller`.)
+            && !(self.events[from..].iter())
+                .any(|ev| ev.returns_twice || ev.escaped.iter().any(|x| !self.of_a_caller(x.base, depth)))
         {
             let after = self.observed();
             if let Some(Some(t)) = self.inner_tails.get_mut(depth - 1) {

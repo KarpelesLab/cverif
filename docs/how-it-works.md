@@ -1634,6 +1634,17 @@ source's path then goes on into a call that does not return (Trezor's `storage_w
 `ensure` of a followed function's result calls `__fatal_error` where it failed). The
 program ends there, so what the source does afterwards is done by neither side.
 
+A followed function that ends in a sibling call releases its own frame before it, and no
+other: the frames of the functions it is followed from are live until they return. So the
+objects its last call must not reach are those of its own frame. A local of a caller
+whose address an earlier call was given (a text buffer handed to a drawing routine before
+the display is refreshed, as in Trezor's `fsm_msgRebootToBootloader` and
+`protectPinUiCallback`, which follow `oledRefresh`), or that the caller passed down as an
+argument, does not keep the check from coming before that call. A local of the followed
+function itself that the callee can reach still does: one it is given, one an earlier call
+was given, and for a callee the source follows too, one whose address was stored in memory
+any function can read or in an object of a caller.
+
 The options are read from the unit's records (`DW_AT_producer`: GCC writes them with `-g`,
 clang with `-g -grecord-command-line`) or given to cverif (`--options`). Where neither
 says, whether a protector was asked for is not known: a function whose binary calls
