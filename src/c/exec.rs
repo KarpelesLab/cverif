@@ -5630,6 +5630,23 @@ fn may_reach_object(p: &Program, x: &Access, d: TypeId, gcc: bool) -> bool {
     elems.iter().any(|&e| clang_may_alias(p, x, &named(e, e)))
 }
 
+/// May an object declared with the type `ty` hold more bytes than the type's size says?  One
+/// with a member, at any depth, that is an array of no stated length or of none: a flexible
+/// array member (C11 6.7.2.1p18), which GCC lets an initializer of a static object extend,
+/// or GNU C's array of zero length used as one.  (An incomplete type, or one nested too deep
+/// to follow, counts as one.)
+fn open_ended(p: &Program, ty: TypeId, depth: u32) -> bool {
+    match *p.ty(p.unqual(ty)) {
+        Type::Array(_, None | Some(0)) => true,
+        Type::Array(elem, _) => depth > 16 || open_ended(p, elem, depth + 1),
+        Type::Record(r) => {
+            let rec = &p.records[r as usize];
+            !rec.complete || depth > 16 || rec.fields.iter().any(|f| open_ended(p, f.ty, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 /// The size in bytes of the array `arr` (the operand of the `&` an array decays through),
 /// where it is a member of a structure that some other member follows and `es` is the size
 /// of its elements: an element of it that is accessed (`s.a[i]`, `p->a[i].m`) lies within
@@ -6146,6 +6163,9 @@ fn esc_name(k: usize, name: &str, off: u32, n: u8) -> String {
 
 /// Most steps forward `CExec::forward` remembers.
 const MAX_FORWARD: usize = 16;
+/// How many byte ranges known to lie in one object a path keeps (`CExec::spans`): each costs
+/// a condition per object the path names.
+const MAX_SPANS: usize = 64;
 
 /// Most pieces of world memory `CExec::world_outside` keeps across a copy into the world.
 const MAX_OUTSIDE: usize = 32;
@@ -6543,6 +6563,10 @@ pub struct CExec<'a> {
     /// Accesses through pointers of unknown origin on this path: (address, size).
     /// With the sealed objects the pointer may hold (`CEnv::holders`), if any.
     unknown_derefs: Vec<(T, u32, TypeId, Holder)>,
+    /// Bytes of world memory that lie in one object each, by the pointer arithmetic that led
+    /// from a pointer to an access made on this path (see `same_object`): (first byte,
+    /// length), the first `MAX_SPANS`.
+    spans: Vec<(T, u32)>,
     /// Pointers that the lvalue being evaluated dereferences; the access itself makes a null
     /// pointer among them undefined.
     deref_roots: Vec<T>,
@@ -7428,6 +7452,7 @@ impl<'a> CExec<'a> {
             touched: Vec::new(),
             named: Vec::new(),
             unknown_derefs: Vec::new(),
+            spans: Vec::new(),
             deref_roots: Vec::new(),
             ptr_root: None,
             forming: false,
@@ -9401,6 +9426,7 @@ impl<'a> CExec<'a> {
         self.dyn_bounds(ctx, addr, size)?;
         let root = self.access_root.take().filter(|x| x.0 == addr).map(|x| x.1);
         self.no_wrap(ctx, addr, size, root);
+        self.same_object(ctx, addr, size, root)?;
         let noted = self.noted.take().filter(|x| x.addr == addr && x.size == size);
         self.whole_object_access(ctx, addr, size, (ty, noted.as_ref()), root)?;
         ctx.alias_split(&self.mem.world, addr, size as u8)?;
@@ -9454,6 +9480,7 @@ impl<'a> CExec<'a> {
         }
         let root = self.access_root.take().filter(|x| x.0 == addr).map(|x| x.1);
         self.no_wrap(ctx, addr, size, root);
+        self.same_object(ctx, addr, size, root)?;
         let noted = self.noted.take().filter(|x| x.addr == addr && x.size == size);
         self.whole_object_access(ctx, addr, size, (ty, noted.as_ref()), root)?;
         let float = self.prog().is_float(ty);
@@ -9491,6 +9518,95 @@ impl<'a> CExec<'a> {
     fn rw_store(&mut self, addr: T, size: u32) {
         self.rw_stores.push(self.rw.len());
         self.rw.push((addr, size, true));
+    }
+
+    /// An access of `size` bytes at `addr`, where `addr` was computed from the pointer `root`
+    /// by pointer arithmetic that moved it a known number of bytes (`p[k]`, `*(p + k)`,
+    /// `p->m`, `p[k].m[j]`, `((char *)p + k)`): the bytes from `root` to the end of the
+    /// access lie in one object, and that object is a declared object the path names or
+    /// shares no byte with it.
+    ///
+    /// C11 6.5.6p8: "If both the pointer operand and the result point to elements of the
+    /// same array object, or one past the last element of the array object, the evaluation
+    /// shall not produce an overflow; otherwise, the behavior is undefined", and the result
+    /// one past the end "shall not be used as the operand of a unary * operator that is
+    /// evaluated".  A subscript is that addition (6.5.2.1p2), and a member of `*p` is at its
+    /// offset from `p` in the object `p` points to (6.5.2.3p4, 6.7.2.1p15).  So every pointer
+    /// on the way from `root` to `addr` points into the object the access is made in, or one
+    /// past its end; an object is a contiguous sequence of bytes (6.2.6.1p2) that does not
+    /// wrap around the end of the address space (`no_wrap`), so with the access above `root`
+    /// the bytes `root .. addr + size` are all its own, and with the access below it (`root`
+    /// may then be the address one past the end) the bytes `addr .. root` are, with those of
+    /// the access.  An object the program defines is part of no other object, and two such
+    /// objects share no byte (6.2.4p1-2: each has its own storage for its lifetime): the
+    /// bytes are all inside it or none of them is (`inside_or_apart`).  That is assumed as a
+    /// condition for the source's defined behaviour: it restricts the executions compared,
+    /// never what the binary must do in one.
+    ///
+    /// GCC and clang rely on it at every level, with `-fno-strict-aliasing` too (this is no
+    /// rule about types): after `a = t[116]; g.msg = x;` both take `t[116]` to be `a` still
+    /// where `g` is a structure of 12 bytes, since `t` would have to point 460 bytes before
+    /// `g` for `t[116]` to be `g.msg` (#279).  Nothing is said of where `root` points (a
+    /// pointer read from memory, or made from an integer, may point anywhere, into the
+    /// object named too: `t[1]` may be `g.msg`), nor of a step that is not a constant, nor
+    /// of an object whose extent the source does not say (`extent_known`).
+    fn same_object(&mut self, ctx: &mut Ctx, addr: T, size: u32, root: Option<T>) -> R<()> {
+        let Some(r) = root else { return Ok(()) };
+        if size == 0 || self.rust_body() || ctx.region(addr).is_some() || ctx.region(r).is_some() {
+            return Ok(());
+        }
+        let Some(d) = ctx.tm.const_diff(addr, r).map(|d| d as u32 as i32 as i64) else {
+            return Ok(());
+        };
+        let (start, n) = match d {
+            // (The access itself: `unknown_derefs` has it.)
+            0 => return Ok(()),
+            1.. => (r, d as u64 + size as u64),
+            _ => (addr, d.unsigned_abs().max(size as u64)),
+        };
+        let Some(n) = u32::try_from(n).ok().filter(|&n| n < 1 << 31) else {
+            return Ok(());
+        };
+        // (Bytes from the same start that are known already say this too.)
+        if self.spans.iter().any(|&(a, m)| a == start && m >= n) {
+            return Ok(());
+        }
+        match self.spans.iter().position(|x| x.0 == start) {
+            Some(i) => self.spans[i].1 = n,
+            None if self.spans.len() < MAX_SPANS => self.spans.push((start, n)),
+            None => return Ok(()),
+        }
+        for i in 0..self.named.len() {
+            let (base, whole, _, _, g) = self.named[i];
+            if self.extent_known(g) {
+                inside_or_apart(ctx, start, n, base, whole, false, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Is the global `g` an object all of whose bytes the source says, and that is part of
+    /// no other object?  One the program defines (a declaration alone may be of a symbol of
+    /// the linker script, which marks a place and is no object of that size, or of an object
+    /// of a unit that is not given), that is another name of nothing and that nothing else
+    /// names (`stands_alone`: no `alias`, `section` or asm label, which put objects side by
+    /// side to be walked as one), that the link may not replace (a weak definition gives way
+    /// to another, of which the source says nothing), that the compiler did not break up,
+    /// and whose type does not end in an array of no stated length, which an initializer or
+    /// the storage behind it extends (`open_ended`).  Not one defined `const` either: nothing
+    /// is stored in one (`not_const_object`), and an implementation may let constants share
+    /// their storage (GCC's `-fmerge-all-constants`).
+    fn extent_known(&self, g: u32) -> bool {
+        let p = self.prog();
+        let gl = &p.globals[g as usize];
+        let Some(size) = p.size_of(gl.ty) else { return false };
+        gl.defined
+            && !gl.is_const
+            && self.stands_alone(g)
+            && !p.may_be_weak(&gl.name)
+            && !self.env.split.contains_key(&g)
+            && !open_ended(p, gl.ty, 0)
+            && gl.init.as_ref().is_none_or(|i| i.bytes.len() as u64 <= size as u64)
     }
 
     /// An access of `size` bytes at `addr` through a pointer of unknown target, computed from
@@ -10745,6 +10861,13 @@ impl<'a> CExec<'a> {
                         let (a, n, lty, holder) = self.unknown_derefs[i];
                         let sealed = sealed && !self.holds(holder, *g);
                         self.apart_from_named(ctx, (a, n, lty), (base, size, gty), sealed)?;
+                    }
+                    // (And the bytes that lie in one object with an access made before.)
+                    if !self.spans.is_empty() && self.extent_known(*g) {
+                        for i in 0..self.spans.len() {
+                            let (a, n) = self.spans[i];
+                            inside_or_apart(ctx, a, n, base, size, false, None)?;
+                        }
                     }
                     let stores: Vec<Access> = (self.accesses.iter())
                         .filter(|y| y.store && y.via.at.is_some() && y.guard.is_none())
@@ -18091,6 +18214,7 @@ impl<'a> CExec<'a> {
         // named again is recorded again, with what it implies then).
         self.named.retain(|x| a.named.contains(x));
         self.unknown_derefs.retain(|x| a.unknown_derefs.contains(x));
+        self.spans.retain(|x| a.spans.contains(x));
         // And a step forward taken on one side only: what it implies (`forward_compared`)
         // is a condition of that side's behaviour, not of the other's.
         self.forward.retain(|x| a.forward.contains(x));
