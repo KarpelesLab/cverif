@@ -213,6 +213,7 @@ pub fn summarize(image: &Image, start: u32, end: u32, budget: &Budget) -> (FuncD
     detail.explanation = Some(match failure {
         Failure::Memory(cap) => report::limit_only(&verify::memory_limit(cap)),
         Failure::Exhausted => report::limit_only(&crate::mem::stopped_detail()),
+        Failure::Stack(why) => report::limit_only(&why),
         Failure::Panic(what) => report::Explanation {
             outcome: "inconclusive".into(),
             goal: "other".into(),

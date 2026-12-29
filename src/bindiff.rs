@@ -4168,6 +4168,7 @@ fn compare_placed(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts:
                     verdict: match failure {
                         crate::verify::Failure::Memory(cap) => Verdict::Bounded(crate::verify::memory_limit(cap)),
                         crate::verify::Failure::Exhausted => Verdict::Bounded(crate::mem::stopped_detail()),
+                        crate::verify::Failure::Stack(why) => Verdict::Inconclusive(why),
                         crate::verify::Failure::Panic(what) => {
                             Verdict::Inconclusive(crate::verify::internal_error(&what))
                         }

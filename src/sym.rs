@@ -4028,6 +4028,8 @@ impl Ctx {
         size: u8,
         init: &mut dyn FnMut(&mut Ctx, T, u8) -> T,
     ) -> R<T> {
+        // (One level for each store the read may or may not be of: see `stack`.)
+        crate::stack::check("reading memory back through the stores that the read may be of, one behind the other");
         let mut slow_at = None;
         // (The entry at `slow_at` is a store whose relation to the read is unknown, rather
         // than one that partly overlaps it at a known offset, or a havocked range.)

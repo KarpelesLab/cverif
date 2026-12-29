@@ -3284,7 +3284,12 @@ fn whole_again(
 /// was tried, which the clock is then said to have decided.
 fn cut_by_clock(r: &FuncReport, given_up: bool) -> bool {
     let detail = r.status.detail();
-    crate::timing::of_the_run(detail) && !given_up && !detail.contains(crate::mem::STOPPED)
+    crate::timing::of_the_run(detail)
+        && !given_up
+        && !detail.contains(crate::mem::STOPPED)
+        // (Nor is one given up for the stack: its result names the time limit for the same
+        // reason, see `stack::Exhausted::detail`.)
+        && !detail.contains(crate::stack::LIMIT)
 }
 
 /// The time limit of one check of a round of `ct_pass`, a function's own being `limit`.
@@ -4449,8 +4454,16 @@ mod tests {
         let given_up = Status::Bounded(crate::mem::STOPPED.into());
         assert!(given_up.detail().contains("time limit"), "the words a slow check has");
         assert!(crate::timing::of_the_run(given_up.detail()));
+        // (Nor is a check given up for the stack, which reads so for the same reason.)
+        let stack = crate::stack::Exhausted {
+            size: 32 << 20,
+            walk: "walking in a test",
+        };
+        let stack = Status::Inconclusive(stack.detail());
+        assert!(crate::timing::of_the_run(stack.detail()), "the words a slow check has");
         for other in [
             given_up,
+            stack,
             Status::Bounded("work limit; 3 paths proved".into()),
             Status::Proved,
         ] {

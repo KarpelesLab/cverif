@@ -21,6 +21,11 @@ const EXTRACT_PUSH_HEIGHT: u16 = 32;
 /// Longest chain of exclusive ors that `Terms::xor` puts in order.
 const XOR_CHAIN: usize = 32;
 
+/// What a walk over a term is doing where it recurses as deep as the term is (see
+/// `stack::check`): a value computed by a hundred thousand instructions, each from the
+/// last, is a term that deep.
+const WALKING: &str = "going through a value that the code computes, each operation inside the next";
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 #[non_exhaustive]
 pub enum Node {
@@ -3739,6 +3744,8 @@ impl Terms {
         if let Some(&r) = memo.get(&t) {
             return r;
         }
+        // (One level for each operation of the value that is inside another: see `stack`.)
+        crate::stack::check(WALKING);
         let w = self.width(t);
         let node = self.node(t).clone();
         let mut go = |tm: &mut Terms, x: T| tm.resolve_in(x, cond, value, memo);
@@ -4130,6 +4137,8 @@ impl Terms {
         if let Some(&v) = memo.get(&t) {
             return v;
         }
+        // (One level for each operation of the value that is inside another: see `stack`.)
+        crate::stack::check(WALKING);
         let w = self.width(t);
         let m = mask(w);
         let v = match *self.node(t) {

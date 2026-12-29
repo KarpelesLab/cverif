@@ -4751,6 +4751,9 @@ impl Machine {
         }
     }
 
+    /// What the machine code is doing where it recurses (see `stack::check`).
+    const MERGING: &str = "following the machine code through branches that join again, one inside the other";
+
     /// `merge_branch` with `side` running the side taken where `cond` holds (true) or not
     /// (false), from the state before the branch: how it ended (see `run_arm`).
     fn merge_sides(
@@ -4760,6 +4763,8 @@ impl Machine {
         image: &Image,
         side: &mut dyn FnMut(&mut Self, &mut Ctx, bool) -> Option<bool>,
     ) -> R<Option<bool>> {
+        // (The ways of a jump table are merged one inside the other: `merge_ways`.)
+        crate::stack::check(Self::MERGING);
         ctx.check_deadline()?;
         let narms = ctx.arms.len();
         let base = self.clone();
@@ -5049,6 +5054,8 @@ impl Machine {
         links: Vec<(Vec<T>, usize)>,
         budget: &mut usize,
     ) -> Option<Self> {
+        // (One level for each value tested of those the ways were chosen by: see `stack`.)
+        crate::stack::check(Self::MERGING);
         let first = links.first()?.1;
         if links.iter().all(|l| l.1 == first) {
             return Some(states[first].clone());
@@ -5595,6 +5602,9 @@ impl Machine {
     }
 
     pub fn run(&mut self, ctx: &mut Ctx, image: &Image, lr0: T, classify: &dyn Fn(u32) -> Callee) -> R<Exit> {
+        // (An arm of a branch that joins again is run from inside the run that reached the
+        // branch, and so on for the branches in it: as deep as the code nests them.)
+        crate::stack::check(Self::MERGING);
         if let Some(t) = self.resume_jump.take()
             && let Some(exit) = self.jump(ctx, image, t, lr0, classify, None)?
         {

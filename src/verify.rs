@@ -12778,7 +12778,13 @@ fn ct_strictest(o: &mut FuncOutcome, again: Option<crate::ct::Outcome>, other: &
 fn clock_labelled(run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
     let (mut o, struck) = crate::timing::clocked(run);
     if struck {
-        time_limited(&mut o.report, false);
+        // (What struck is the stack where the function was given up for it in this job,
+        // see `stack::stopped`: an outcome that stands from before says that, and not a
+        // time limit that was never reached.)
+        match crate::stack::stopped() {
+            Some(why) => stack_limited(&mut o.report, &why),
+            None => time_limited(&mut o.report, false),
+        }
         // No path explored says nothing about timing: the claim is not a bounded one.
         let r = &mut o.report;
         if r.paths == 0
@@ -12790,6 +12796,24 @@ fn clock_labelled(run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
         }
     }
     o
+}
+
+/// Make an outcome say that part of its function's verification was given up for the stack
+/// (`why`: what is said of that, `stack::Exhausted::detail`), as `time_limited` does for the
+/// clock: the outcome is what was found another way (before the function was given up, or
+/// with a callee of it given up), and what would have been found with a larger stack may be
+/// more.  Said after the outcome's own reason, which stays the limit that it names; `why`
+/// has the words that make it an outcome of the run (`timing::of_the_run`), and one that
+/// has them already is left as it is.
+fn stack_limited(r: &mut FuncReport, why: &str) {
+    if let Status::Bounded(detail) | Status::Inconclusive(detail) | Status::Unsupported(detail) = &mut r.status
+        && !crate::timing::of_the_run(detail)
+    {
+        *detail = match detail.is_empty() {
+            true => why.to_string(),
+            false => format!("{detail} (part of this function's verification was given up: {why})"),
+        };
+    }
 }
 
 /// Make an outcome that a wall-clock deadline may have decided say `time limit` (see
@@ -13408,7 +13432,9 @@ impl ThreadState {
 /// A worker starts a job (see `mem::job`): if it is one of its own, not part of the job
 /// the thread is in, nothing of the jobs the thread had before is left for it (see
 /// `ThreadState`).
-fn start_job() -> crate::mem::Job {
+///
+/// (The second value is the job for what is given up for the stack: see `stack::job`.)
+fn start_job() -> (crate::mem::Job, crate::stack::Job) {
     let job = crate::mem::job();
     if job.outermost() {
         ThreadState::default().restore();
@@ -13416,7 +13442,7 @@ fn start_job() -> crate::mem::Job {
         COPIES.with(|c| c.borrow_mut().clear());
         crate::explain::report::forget();
     }
-    job
+    (job, crate::stack::job())
 }
 
 /// Every `thread_local!` of the crate, by file and name, and why a verification that ends
@@ -13447,6 +13473,11 @@ const THREAD_LOCALS: &[(&str, &str, &str)] = &[
     // (Which of the heap's locks the thread's blocks are under: given at its first
     // allocation and kept, whatever the thread verifies.)
     ("mem/heap.rs", "SHARD", "fixed"),
+    // (Whether something catches a walk that gives up for the stack: set and put back by
+    // the value of `stack::caught`.)
+    ("stack.rs", "GIVE_UP_UNDER", "scope"),
+    // (The job the thread is in and what was given up in it: `stack::Job`.)
+    ("stack.rs", "JOB", "scope"),
     // (What stack the thread has: said for as long as the value of `stack::known` lives,
     // which is as long as a thread started to verify runs.)
     ("stack.rs", "STACK", "scope"),
@@ -13491,6 +13522,7 @@ pub(crate) fn caught<R>(run: impl FnOnce() -> R) -> Result<R, String> {
     caught_limit(run).map_err(|e| match e {
         Failure::Memory(cap) => memory_limit(cap),
         Failure::Exhausted => crate::mem::stopped_detail(),
+        Failure::Stack(why) => why,
         Failure::Panic(what) => what,
     })
 }
@@ -13503,6 +13535,9 @@ pub(crate) enum Failure {
     /// The process ran out of memory, and this run was given up for it (see `mem`): a fact
     /// about the run, like a time limit that struck.
     Exhausted,
+    /// The stack of the thread was nearly used up, and what recursed on it gave the run up
+    /// (see `stack`): what is said of it (`stack::Exhausted::detail`).
+    Stack(String),
     /// A defect: what `caught` says of it.
     Panic(String),
 }
@@ -13520,9 +13555,11 @@ pub(crate) fn caught_limit<R>(run: impl FnOnce() -> R) -> Result<R, Failure> {
         let usual = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             // (The stop at the cap on terms is no defect: nothing to record or report.)
-            if (info.payload().is::<crate::term::MemoryLimit>() || info.payload().is::<crate::mem::Exhausted>())
-                && GUARDED.with(|g| g.get())
-            {
+            // (Nor is a stack nearly used up, which a walk says only where this catches it.)
+            let limit = info.payload().is::<crate::term::MemoryLimit>()
+                || info.payload().is::<crate::mem::Exhausted>()
+                || info.payload().is::<crate::stack::Exhausted>();
+            if limit && GUARDED.with(|g| g.get()) {
                 return;
             }
             let what = (info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
@@ -13546,7 +13583,11 @@ pub(crate) fn caught_limit<R>(run: impl FnOnce() -> R) -> Result<R, Failure> {
     });
     let before = ThreadState::save();
     let outer = GUARDED.with(|g| g.replace(true));
+    // (What recurses in the run gives it up where the stack of the thread is nearly used
+    // up, see `stack`: that is caught here, and only looked for where it is.)
+    let stack = crate::stack::caught();
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    drop(stack);
     GUARDED.with(|g| g.set(outer));
     if caught.is_err() {
         // (What the run left half done on this thread is not for what the thread does
@@ -13561,6 +13602,15 @@ pub(crate) fn caught_limit<R>(run: impl FnOnce() -> R) -> Result<R, Failure> {
             crate::mem::given_up();
             crate::timing::clock_struck();
             Failure::Exhausted
+        }
+        None if payload.is::<crate::stack::Exhausted>() => {
+            let stack = payload.downcast_ref::<crate::stack::Exhausted>();
+            let why = stack.map_or_else(String::new, |s| s.detail());
+            // (As for memory: the result depends on the run, and whatever watches for
+            // those sees it; and the function is not tried another way in this job.)
+            crate::stack::given_up(&why);
+            crate::timing::clock_struck();
+            Failure::Stack(why)
         }
         None => Failure::Panic(
             LAST_PANIC
@@ -13652,6 +13702,10 @@ fn guarded(
     let mut caught = if crate::mem::stopped() {
         crate::timing::clock_struck();
         Err(Failure::Exhausted)
+    } else if let Some(why) = crate::stack::stopped() {
+        // (Nor is one given up for the stack: see `stack::stopped`.)
+        crate::timing::clock_struck();
+        Err(Failure::Stack(why))
     } else {
         caught_limit(&run)
     };
@@ -13696,6 +13750,9 @@ fn guarded(
                     status: match failure {
                         Failure::Memory(cap) => Status::Bounded(memory_limit(cap)),
                         Failure::Exhausted => Status::Bounded(crate::mem::stopped_detail()),
+                        // The stack nearly used up: nothing was proved or refuted either,
+                        // and what was found before it counts for nothing.
+                        Failure::Stack(why) => Status::Inconclusive(why),
                         Failure::Panic(what) => Status::Inconclusive(internal_error(&what)),
                     },
                     paths: 0,
@@ -20807,12 +20864,20 @@ fn verification_stack(minimum: usize, configured: Option<&str>) -> usize {
     configured.and_then(|s| s.parse().ok()).unwrap_or(0).max(minimum)
 }
 
-/// A thread that verifies, which says as it starts what stack it has, for what recurses on
-/// it and asks how much of it is left (see `stack`).
+/// A thread that verifies, which says as it starts what stack it has: what recurses on it
+/// gives its function up before the stack is used up (see `stack`).
+///
+/// (For tests: `CVERIF_TEST_WORKER_STACK=n` gives each worker a stack of `n` bytes, which
+/// may be less than the minimum.)
 fn verification_thread(name: String, minimum: usize) -> crate::stack::Thread {
     // An explicit stack size overrides the standard library's RUST_MIN_STACK.
     let configured = std::env::var("RUST_MIN_STACK").ok();
-    crate::stack::Thread::new(name, verification_stack(minimum, configured.as_deref()))
+    let test = std::env::var("CVERIF_TEST_WORKER_STACK").ok();
+    let size = match test.and_then(|v| v.parse().ok()) {
+        Some(bytes) if minimum == WORKER_STACK => bytes,
+        _ => verification_stack(minimum, configured.as_deref()),
+    };
+    crate::stack::Thread::new(name, size)
 }
 
 /// Create the main verification thread builder used by the CLI.
@@ -24075,6 +24140,67 @@ mod tests {
         })
         .join()
         .expect("the checks");
+    }
+
+    /// A run that a walk gives up for the stack (issue #273) is one that unwinds like the
+    /// others: the thread is as it was, the result is one of the run (the clock is said to
+    /// have struck, and the detail reads so), and the job is not tried another way, while
+    /// the next job of the thread is.
+    #[test]
+    fn a_run_given_up_for_the_stack_leaves_the_thread_as_it_was() {
+        use super::{Failure, ThreadState};
+        /// A walk that looks at each level, more than 512 bytes a level.
+        #[inline(never)]
+        fn descend(levels: usize, frame: &mut [u8; 512]) -> usize {
+            crate::stack::check("descending in a test");
+            if levels == 0 {
+                return frame[0] as usize;
+            }
+            let mut next = [0u8; 512];
+            descend(levels - 1, std::hint::black_box(&mut next)) + frame[1] as usize
+        }
+        let size = 1 << 20;
+        let ended = std::thread::scope(|s| {
+            let run = || {
+                let clean = ThreadState::save();
+                let job = super::start_job();
+                let (r, struck) = crate::timing::clocked(|| {
+                    super::caught_limit(|| {
+                        let mut t = ThreadState::save();
+                        t.order_seen ^= 1;
+                        t.trial ^= true;
+                        t.parted_at = Some(8);
+                        t.restore();
+                        super::in_trial(|| descend(usize::MAX, &mut [0; 512]))
+                    })
+                });
+                let Err(Failure::Stack(why)) = r else {
+                    panic!("the walk is deeper than the stack");
+                };
+                assert!(
+                    why.starts_with("stack limit: the 1024 KiB stack of the thread "),
+                    "{why}"
+                );
+                assert!(why.contains(" while descending in a test, "), "{why}");
+                assert!(struck && crate::timing::of_the_run(&why), "{why}");
+                assert_eq!(ThreadState::save(), clean);
+                assert_eq!(crate::stack::stopped(), Some(why));
+                // (A job within the job is part of it.)
+                drop(super::start_job());
+                assert!(crate::stack::stopped().is_some());
+                drop(job);
+                assert_eq!(crate::stack::stopped(), None);
+                let next = super::start_job();
+                assert_eq!(crate::stack::stopped(), None);
+                assert!(matches!(super::caught_limit(|| 7), Ok(7)));
+                drop(next);
+            };
+            crate::stack::Thread::new("stack-test".into(), size)
+                .spawn_scoped(s, run)
+                .unwrap()
+                .join()
+        });
+        ended.expect("the checks");
     }
 
     /// What the clock struck in a run that unwinds is not lost, and what it had struck

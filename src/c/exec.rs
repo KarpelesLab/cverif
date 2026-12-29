@@ -11350,6 +11350,10 @@ impl<'a> CExec<'a> {
     }
 
     pub fn eval(&mut self, ctx: &mut Ctx, e: &Expr) -> R<T> {
+        // (An expression is evaluated from inside the one it is an operand of, and the
+        // body of a function that is followed from inside the call: as deep as the source
+        // nests them.)
+        crate::stack::check("evaluating the expressions and following the calls of the source, one inside the other");
         if !crate::workprof::enabled() {
             return self.eval_inner(ctx, e);
         }
@@ -17652,6 +17656,9 @@ impl<'a> CExec<'a> {
         cond: T,
         arm: &mut dyn FnMut(&mut Self, &mut Ctx, bool) -> R<ArmEnd>,
     ) -> R<Option<ArmEnd>> {
+        // (An arm is run from inside the conditional it is an arm of, and the cases of a
+        // `switch` are merged one inside the other: `merge_switch`.)
+        crate::stack::check("following the source through conditionals that join again, one inside the other");
         ctx.check_deadline()?;
         let base = self.clone();
         let outer = ctx.guard();
