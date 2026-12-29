@@ -3190,13 +3190,13 @@ impl Machine {
                     && !self.sampling
                     && let Addr::Base {
                         rn,
-                        offset: Offset::Reg { shift: 2, .. },
+                        offset: Offset::Reg { rm, shift: 2 },
                         index: true,
                         wback: false,
                     } = addr
                     && matches!(ctx.tm.node(v), Node::Load(_, read) if *read == a)
                 {
-                    self.cover_jump_table(ctx, image, rn, a);
+                    self.cover_jump_table(ctx, image, (rn, rm), a);
                 }
                 let v = ctx.tm.resize(v, 32, signed);
                 if let Some((r, nv)) = wb {
@@ -3892,13 +3892,27 @@ impl Machine {
     /// words. `image_init` records a load at a unique address. For an indexed
     /// jump with the address still symbolic, count just those table words
     /// selected by some input of the completed path, like arms of a merge.
-    fn cover_jump_table(&self, ctx: &mut Ctx, image: &Image, rn: Reg, addr: T) {
+    ///
+    /// The words asked about are those the path leaves the index (`rm`) a way to: the table
+    /// has as many entries as the smallest bound the path condition puts on the index, as
+    /// that of a table branch has (`table_groups`).  That is a fact of the path, the same in
+    /// every kind of image: a raw image, which marks no data among its code, was left
+    /// without the entries that share a destination, which the same code in an ELF file was
+    /// credited with (issue #274).  Only where the path puts no bound on the index are the
+    /// words asked about those the image marks as data from the table's base on (a `$d`
+    /// mapping symbol).  Either only chooses the questions: a word is counted when an input
+    /// of the completed path reads it (`Ctx::feasible_arms`), never for being in the range.
+    fn cover_jump_table(&self, ctx: &mut Ctx, image: &Image, (rn, rm): (Reg, Reg), addr: T) {
         let Some(base) = ctx.tm.as_const(self.regs[rn as usize]).map(|v| v as u32) else {
             return;
         };
-        // The same data marker can also cover literals or alignment before the table.
-        let Some(&(_, end)) = image.data_ranges.iter().find(|&&(lo, hi)| lo <= base && base < hi) else {
-            return;
+        let end = match Self::index_bound(ctx, self.regs[rm as usize]) {
+            Some(n) => base.saturating_add(4 * n),
+            // The same data marker can also cover literals or alignment before the table.
+            None => match image.data_ranges.iter().find(|&&(lo, hi)| lo <= base && base < hi) {
+                Some(&(_, end)) => end,
+                None => return,
+            },
         };
         let outer = ctx.guard();
         for at in (base..end).step_by(4).take(MAX_JUMP_TARGETS) {
@@ -3916,6 +3930,40 @@ impl Machine {
                 table_entry: true,
             });
         }
+    }
+
+    /// The smallest bound the path condition puts on `idx`, up to `MAX_JUMP_TARGETS`: the
+    /// number of values it leaves an index that counts from zero.  None when it puts none.
+    ///
+    /// Asked for what a report counts, not for a proof: the questions leave no trace
+    /// (whether a proof relied on the compilers' model is as it was).
+    fn index_bound(ctx: &mut Ctx, idx: T) -> Option<u32> {
+        let model_used = ctx.model_used;
+        let bounded = |ctx: &mut Ctx, n: u32| {
+            let k = ctx.tm.konst(32, n as u64);
+            let c = ctx.tm.ult(idx, k);
+            ctx.implied(c)
+        };
+        let most = MAX_JUMP_TARGETS as u32;
+        let mut hi = 1u32;
+        while hi <= most && !bounded(ctx, hi) {
+            hi *= 2;
+        }
+        let mut found = None;
+        if hi <= most {
+            let mut lo = hi / 2; // not a bound (or zero)
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if bounded(ctx, mid) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            found = Some(hi);
+        }
+        ctx.model_used = model_used;
+        found
     }
 
     /// The entries of the table branch whose table is at `base` (bytes, or halfwords if
