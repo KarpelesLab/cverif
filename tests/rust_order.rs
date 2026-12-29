@@ -149,6 +149,164 @@ fn rustc_ordered_calls() {
     );
 }
 
+/// The object rustc makes of a crate `order` for the cross target.
+fn rustc_object(dir: &Path, src: &str) -> Image {
+    fs::create_dir_all(dir).unwrap();
+    let path = dir.join("order.rs");
+    fs::write(&path, src).unwrap();
+    let obj = dir.join("order.o");
+    let out = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--emit=obj",
+            "--target",
+            "thumbv7em-none-eabi",
+            "-C",
+            "opt-level=2",
+        ])
+        .arg(&path)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    Image::from_elf(&fs::read(&obj).unwrap()).unwrap()
+}
+
+/// Two raw pointers may point to one object, and Rust says in which order
+/// an expression reads and stores through them. Each body is compiled
+/// beside one that does the same wherever the two pointers are apart and
+/// something else where they are one: neither is the object of the other.
+#[test]
+fn two_raw_pointers_may_be_one_object() {
+    let target = "thumbv7em-none-eabi";
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
+        eprintln!("skipping raw pointers to one object: install the {target} target");
+        return;
+    }
+    let cases = [
+        // The value of an assignment stores through the other pointer
+        // before the assignment stores.
+        (
+            "value_stores",
+            "*p = { *q = (*q).wrapping_add(1); 5 }; 0",
+            "*p = 5; *q = (*q).wrapping_add(1); 0",
+        ),
+        // The right side of a compound assignment is evaluated before the
+        // left side is read.
+        (
+            "compound_value_stores",
+            "*p ^= { *q = 7; 1 }; 0",
+            "let old = *p; *q = 7; *p = old ^ 1; 0",
+        ),
+        // Two arguments that each store and read, from the first to the last.
+        (
+            "arguments_store",
+            "pair({ *p = 1; *q }, { *q = 2; *p })",
+            "let a = *q; *p = 1; *q = 2; pair(a, 1)",
+        ),
+        // The place is found, side effect and all, after the value.
+        (
+            "index_stores",
+            "*p.add({ *q = (*q).wrapping_add(x); 0 }) = 5; 0",
+            "*p = 5; *q = (*q).wrapping_add(x); 0",
+        ),
+        (
+            "place_stores_what_the_value_read",
+            "*p.add({ *q = 9; 0 }) = *q; 0",
+            "let v = *q; *p = v; *q = 9; 0",
+        ),
+        (
+            "written_value_stores",
+            "p.write({ *q = (*q).wrapping_sub(x); 5 }); 0",
+            "*p = 5; *q = (*q).wrapping_sub(x); 0",
+        ),
+        (
+            "replaced_value",
+            "*p = q.replace(7); 0",
+            "let v = *q; *p = v; *q = 7; 0",
+        ),
+        (
+            "operands_store",
+            "({ *p = 1; *q }) ^ ({ *q = 2; (*p).wrapping_mul(16) })",
+            "let a = *q; *p = 1; *q = 2; a ^ 16",
+        ),
+        (
+            "compound_place_stores",
+            "*p.add({ *q = 3; 0 }) ^= *q; 0",
+            "let r = *q; let old = *p; *q = 3; *p = old ^ r; 0",
+        ),
+        // A receiver that is taken by value is read before the argument
+        // stores to it, and the address a method writes to is found before
+        // the value it writes.
+        (
+            "receiver_then_argument",
+            "(*p).wrapping_sub({ *p = 5; x })",
+            "let a = { *p = 5; x }; (*p).wrapping_sub(a)",
+        ),
+        (
+            "place_after_value",
+            "*p.add(*q as usize & 1) = { *q = 1; x }; 0",
+            "let place = p.add(*q as usize & 1); let v = { *q = 1; x }; *place = v; 0",
+        ),
+        (
+            "written_place_then_value",
+            "p.add(*q as usize & 1).write({ *q = 1; x }); 0",
+            "let v = { *q = 1; x }; p.add(*q as usize & 1).write(v); 0",
+        ),
+    ];
+    let text = |other: bool| {
+        let mut text = String::from(
+            "#![no_std]\n#![allow(unsafe_op_in_unsafe_fn)]\n\
+             #[inline(never)] fn pair(x:u32,y:u32)->u32 { x.wrapping_mul(10).wrapping_add(y) }\n",
+        );
+        for (name, body, changed) in cases {
+            let body = if other { changed } else { body };
+            text += &format!(
+                "#[unsafe(no_mangle)] pub unsafe fn {name}(p:*mut u32, q:*mut u32, x:u32)->u32 {{ {body} }}\n"
+            );
+        }
+        text
+    };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rustc-order-aliased-{}", std::process::id()));
+    let sources = [text(false), text(true)];
+    let images = [
+        rustc_object(&dir.join("written"), &sources[0]),
+        rustc_object(&dir.join("changed"), &sources[1]),
+    ];
+    for (i, src) in sources.iter().enumerate() {
+        let program = cverif::rust::parse_text("order.rs", src).unwrap();
+        for (j, image) in images.iter().enumerate() {
+            let report = verify(&program, image, &Default::default());
+            for (name, ..) in cases {
+                let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+                let what = format!("{name}: source {i} against object {j}: {:?}", f.status);
+                if i == j {
+                    assert_eq!(f.status, Status::Proved, "{what}");
+                    // Proved for every input: no path is left out as one
+                    // the source does not define, and what the proof rests
+                    // on is the calling convention and nothing of the
+                    // places.
+                    assert_eq!(f.undefined_paths, 0, "{what}");
+                    assert!(
+                        f.assumes.iter().all(|a| a.starts_with("Rust ")),
+                        "{what}: {:?}",
+                        f.assumes
+                    );
+                } else {
+                    assert!(matches!(f.status, Status::Mismatch(_)), "{what}");
+                }
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn out_of_line_comparison_needs_the_actual_helper_code() {
     let helper = "_RNvYNtNtCshGx1OQvg5xJ_4core3cmp8OrderingNtB4_10PartialOrd2ltB6_";

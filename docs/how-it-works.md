@@ -1928,9 +1928,7 @@ known to share bytes with the side effect, or one of them is in a local
 object, the store is not made first.) The side effects all come before the
 store or all after it: no order with the store between two of them is tried,
 though C allows it. The store of a structure, of a bit-field, or to a local
-object is made after the side effects only, and nothing is assumed of it. A
-Rust function evaluates in one order, and is read as before: its two stores
-are taken not to overlap.
+object is made after the side effects only, and nothing is assumed of it.
 
 Made after the assignment's store, a side effect is the latest store to its
 bytes, and under ISO C's effective types the latest store gives allocated
@@ -1962,6 +1960,14 @@ first only where every store made while finding its place is such a side
 effect, a scalar's with no sequence point after it, nothing was called
 meanwhile, and no read made while finding the place may have read one of them;
 elsewhere it is made after them, as before.
+
+None of this is a Rust function's. Rust defines the order in which an
+expression evaluates its operands, with their side effects, and two places that
+raw pointers reach may be one object. A Rust function is run in that one order:
+no other order is tried for it, also in a run that turns the orders of a C
+function of the same program round, and nothing is assumed of two of its
+stores. A binary that makes them in another order differs wherever the two
+places are one.
 
 The order with the assignments' stores first is tried last, after the other
 orders, and only for a function that differs in the usual one. Before that,

@@ -4611,6 +4611,10 @@ type Activity = (usize, u64, u64, usize, u64);
 /// Most pairs of a store and another access that `CExec::parts_meet` looks at one by one.
 const MEET_PAIRS: usize = 1 << 12;
 
+/// The index `CExec::order_point` gives where the order of the two parts is not open (a
+/// Rust function): no point of `Ctx::order_trail`.
+const NO_ORDER_POINT: usize = usize::MAX;
+
 /// One access to world memory through a typed lvalue (or an untyped copy), for the aliasing
 /// rules of the language.
 #[derive(Clone, Debug)]
@@ -8407,7 +8411,9 @@ impl<'a> CExec<'a> {
     /// most differences are ones on inputs where they do not: `sym::ORDER_APART` runs the
     /// function on those inputs only, for the driver to report such a difference early.
     ///
-    /// A Rust function evaluates in one order, and is read as before.
+    /// None of this is a Rust function's.  Rust evaluates the operands of an assignment,
+    /// side effects and all, before the assignment stores, and two of its places may be one
+    /// object (two raw pointers to it): the store is made after them and nothing is assumed.
     fn unsequenced(
         &mut self,
         ctx: &mut Ctx,
@@ -8416,7 +8422,7 @@ impl<'a> CExec<'a> {
         addr: T,
         ty: TypeId,
     ) -> R<Vec<(Access, T)>> {
-        if ctx.region(addr).is_some() {
+        if ctx.region(addr).is_some() || !self.c_orders() {
             return Ok(Vec::new());
         }
         let Some(size) = self.prog().size_of(ty) else {
@@ -8427,10 +8433,9 @@ impl<'a> CExec<'a> {
             .filter(|y| y.store && y.seq > seq0 && y.sp == sp && y.guard.is_none())
             .cloned()
             .collect();
-        let rust = !self.c_orders();
         // The inputs only on which this store shares no byte with any of them (see
         // `sym::ORDER_APART`): a path on which one is known to is none of theirs.
-        if !rust && ctx.order & crate::sym::ORDER_APART != 0 {
+        if ctx.order & crate::sym::ORDER_APART != 0 {
             for y in side {
                 let ok = self.disjoint(ctx, addr, size, y.addr, y.size);
                 // (Not one of them where the source is defined under it already.)
@@ -8448,13 +8453,9 @@ impl<'a> CExec<'a> {
             // `*p = (*p)++`, undefined as it is: it is held to the two orders.)
             if let Some(d) = ctx.tm.const_diff(addr, y.addr) {
                 let d = d as u32;
-                if !rust && (d < y.size || d.wrapping_neg() < size) {
+                if d < y.size || d.wrapping_neg() < size {
                     meet.push(y);
                 }
-                continue;
-            }
-            if rust {
-                self.assume_disjoint(ctx, addr, size, y.addr, y.size)?;
                 continue;
             }
             // The same scalar object: two lvalues of one scalar type at one address (see
@@ -9505,13 +9506,26 @@ impl<'a> CExec<'a> {
     }
 
     /// Whether the function being executed is one of a C source.  The orders of evaluation
-    /// that the executor tries besides those of two operands, of the two sides of an
-    /// assignment and of the arguments of a call are C's: Rust evaluates from left to
-    /// right, and its front end builds the expressions of a Rust function for the orders
-    /// the executor had when it was written (`rust::order`), so nothing more is turned
-    /// round there.
+    /// that the executor tries are C's, and so is what it assumes of two side effects that
+    /// C does not sequence (`unsequenced`, `effects_apart`).  Rust evaluates in one order,
+    /// which its front end builds the expressions of a Rust function for (`rust::order`):
+    /// the usual order of every point here.  Nothing is turned round there (`order_point`)
+    /// and nothing is assumed of two of its stores.
     fn c_orders(&self) -> bool {
         !(self.frames.last()).is_some_and(|f| self.prog().rust.contains_key(&f.func))
+    }
+
+    /// `Ctx::order_point` for the function being executed.  A Rust function has no such
+    /// point: its two parts are evaluated in the usual order whatever order the run is made
+    /// in (one in which a C function of the same program is turned round), no path turns
+    /// them round, and `note_parts` notes nothing of them.  A binary that evaluates them
+    /// the other way round is then a difference, as Rust has it.
+    fn order_point(&self, ctx: &mut Ctx, kind: u8, site: usize) -> (bool, usize) {
+        if self.c_orders() {
+            ctx.order_point(kind, site)
+        } else {
+            (false, NO_ORDER_POINT)
+        }
     }
 
     /// The source stores `size` bytes at `addr` through an lvalue (see `rw`).
@@ -11560,6 +11574,9 @@ impl<'a> CExec<'a> {
         x: (Activity, Activity),
         y: (Activity, Activity),
     ) -> R<()> {
+        if idx == NO_ORDER_POINT {
+            return Ok(());
+        }
         let (x_obs, x_loads) = (x.1.0 != x.0.0, x.1.1 != x.0.1);
         let (y_obs, y_loads) = (y.1.0 != y.0.0, y.1.1 != y.0.1);
         if (x_obs && (y_obs || y_loads)) || (y_obs && x_loads) || self.parts_meet(ctx, x, y) {
@@ -11905,7 +11922,7 @@ impl<'a> CExec<'a> {
                 }
                 let t0 = self.activity();
                 let kind = crate::sym::ORDER_OPERANDS;
-                let (other, at) = ctx.order_point(kind, e as *const Expr as usize);
+                let (other, at) = self.order_point(ctx, kind, e as *const Expr as usize);
                 let first = self.events.len();
                 let split;
                 let mid;
@@ -12178,12 +12195,12 @@ impl<'a> CExec<'a> {
                 };
                 let point = (
                     crate::sym::ORDER_ASSIGN,
-                    ctx.order_point(crate::sym::ORDER_ASSIGN, e as *const Expr as usize),
+                    self.order_point(ctx, crate::sym::ORDER_ASSIGN, e as *const Expr as usize),
                 );
                 // A read through a pointer on the right and a call on the left: the call may
                 // come between finding where to read and reading (see `split_read`).
                 let split = split_read(p, whole, rv).map(|rlv| {
-                    let (other, at) = ctx.order_point(crate::sym::ORDER_SPLIT, e as *const Expr as usize);
+                    let (other, at) = self.order_point(ctx, crate::sym::ORDER_SPLIT, e as *const Expr as usize);
                     (rlv, other, at)
                 });
                 if let Some((rlv, true, at)) = split {
@@ -12321,7 +12338,7 @@ impl<'a> CExec<'a> {
                     // and clang store the count before they read the field.  (Where
                     // finding the field does something itself, it is found first only.)
                     let t0 = self.activity();
-                    let (ahead, at) = ctx.order_point(crate::sym::ORDER_COMPOUND, e as *const Expr as usize);
+                    let (ahead, at) = self.order_point(ctx, crate::sym::ORDER_COMPOUND, e as *const Expr as usize);
                     if ahead {
                         let mut others = Vec::new();
                         if !beside_prev(newv, &mut others) {
@@ -12373,7 +12390,7 @@ impl<'a> CExec<'a> {
                 self.note_rt_write(lv);
                 // In `a op= b` the value of `a` is read and `b` is evaluated in either order.
                 let t0 = self.activity();
-                let (ahead, at) = ctx.order_point(crate::sym::ORDER_COMPOUND, e as *const Expr as usize);
+                let (ahead, at) = self.order_point(ctx, crate::sym::ORDER_COMPOUND, e as *const Expr as usize);
                 if ahead {
                     if !effect && !beside_prev(newv, &mut others) {
                         others.clear();
@@ -13368,10 +13385,10 @@ impl<'a> CExec<'a> {
         // The arguments too: here from the first to the last, or the other way round.
         // (That order is chosen first, so that a path that fails turns the designator's round
         // first, the later point: `Ctx::flip_order`.)
-        let args_order =
-            (args.len() > 1 && scalar).then(|| ctx.order_point(crate::sym::ORDER_ARGS, e as *const Expr as usize));
+        let args_order = (args.len() > 1 && scalar)
+            .then(|| self.order_point(ctx, crate::sym::ORDER_ARGS, e as *const Expr as usize));
         let designator = if indirect {
-            let point = ctx.order_point(crate::sym::ORDER_ARGS, callee as *const Expr as usize);
+            let point = self.order_point(ctx, crate::sym::ORDER_ARGS, callee as *const Expr as usize);
             let before = self.activity();
             if point.0 {
                 self.eval_ahead(ctx, callee)?;
@@ -13403,8 +13420,9 @@ impl<'a> CExec<'a> {
             let did = |i: usize| seen[i + 1].0 != seen[i].0;
             let looked = |i: usize| seen[i + 1].1 != seen[i].1;
             let part = |i: usize| (seen[i], seen[i + 1]);
-            if (0..n).any(|i| did(i) && (0..n).any(|j| j != i && (did(j) || looked(j))))
-                || (0..n).any(|i| (i + 1..n).any(|j| self.parts_meet(ctx, part(i), part(j))))
+            if at != NO_ORDER_POINT
+                && ((0..n).any(|i| did(i) && (0..n).any(|j| j != i && (did(j) || looked(j))))
+                    || (0..n).any(|i| (i + 1..n).any(|j| self.parts_meet(ctx, part(i), part(j)))))
             {
                 ctx.order_noted(crate::sym::ORDER_ARGS, at);
             }

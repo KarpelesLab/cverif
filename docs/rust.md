@@ -2505,7 +2505,13 @@ requirements.
   such as `let words: &[u16] = &[1, 2];`.
   If inference fails, give a suffix or annotation such as `let mut n = 0u32;`.
   Operands and call arguments are evaluated left to right. Built-in
-  assignments evaluate the right side before the destination.
+  assignments evaluate the right side before the destination. That is the
+  only order the verifier runs a Rust function in: the other orders it
+  tries for a C function are C's, where the standard leaves the order
+  open. Nor does it take two stores of one expression to be apart, as it
+  does where C makes them undefined on one object. In
+  `*p = { *q += 1; 5 }` with two raw pointers, the binary must store
+  through `q` first, also where `p == q`.
 - Thin raw pointers support casts, address comparisons, offsets, wrapping
   arithmetic and distances. `map_addr` applies a closure once to the byte
   address, after evaluating the pointer. `align_offset` returns the number
