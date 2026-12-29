@@ -47,7 +47,7 @@ Per function:
 | `PROVED` | Every path through the function was explored on both sides and every effect was proved equal. |
 | `BOUNDED` | No difference exists on the explored paths, but exploration stopped at a limit — typically a loop that could not be proved by induction. The proof covers the explored trip counts only. With `time limit; not started: run deadline reached` the function was never started under `--timeout`: nothing was explored (`"not_started": true` in the JSON, counted under the `functions:` line of the summary); the detail goes on with `while the function waited for memory` where the deadline came while the function waited to be let start under a limit on the run's memory. With `time limit (a share of the time left under --timeout: 18 s of the 1800 s of --time-limit)` the limit that was reached was the function's share of the run, not its own time limit, and the run had no time left to verify it once more (see [usage.md](usage.md#speed-and-limits)). A plain `time limit` is the function's own, used up by its own work, or the deadline of the run. With `out of memory` the process had no more memory and gave this function's verification up to finish the others (also counted under the `functions:` line; see [usage.md](usage.md#speed-and-limits)). |
 | `MISMATCH` | The machine code provably behaves differently. The message gives a concrete input. Where the line ends with `(the difference lies outside the arguments of every call of it in the C sources read (proved for dst != 0 (an object's address), dst_len in {16, 32}); whether anything else calls it is not known)`, the function has external linkage and is proved for the argument values that the calls of it in the C sources pass, as a link-time optimised link compiles it (see [how it works](how-it-works.md#external-functions-compiled-for-their-callers)). It is a `MISMATCH` all the same, in the counts, the verdict and the exit status: nothing establishes that nothing else calls it. In the JSON the function then has `"source_calls": {"proved_for": "dst != 0 (an object's address), dst_len in {16, 32}", "modulo": [{"name": "memcpy", "status": "proved"}], "assumes": [], "note": "the difference lies ..."}` (absent otherwise): the values, what the proof for them rests on (as the function's own `"modulo"` and `"assumes"`), and the sentence of the text report. |
-| `INCONCLUSIVE` | The prover ran out of budget on some obligation. Nothing is claimed either way. |
+| `INCONCLUSIVE` | The prover ran out of budget on some obligation. Nothing is claimed either way. With `stack limit: the 32 MiB stack of the thread was nearly used up while ...` the thread that verified the function had nearly used up its stack, and the function was given up to finish the others: a limit of the run, which the detail says how to raise (`RUST_MIN_STACK`; see [usage.md](usage.md#speed-and-limits)). A result of another status that ends with `(part of this function's verification was given up: stack limit: ...)` is what was found of the function before that. |
 | `UNSUPPORTED` | The function uses something cverif does not model yet. |
 | `CT-VIOLATION` | A function marked constant time whose machine code is not: the message gives the instruction, the source line and two secret inputs that show it (see [constant-time.md](constant-time.md)). |
 
@@ -149,7 +149,8 @@ running.
 The `start` and `done` lines of a function end with one more field,
 `"worker":"cverif-worker-N"`, when a worker thread verifies it: the name of that thread,
 which is the name a failure on it is reported under (`thread 'cverif-worker-8' has
-overflowed its stack`). The function that thread was verifying is the one whose `start`
+overflowed its stack`, where something went deeper on the stack than what gives a function
+up for it looks at: see [usage.md](usage.md#speed-and-limits)). The function that thread was verifying is the one whose `start`
 line names it and has no `done` line (a worker verifies one function at a time, and both
 lines of a function name the same worker); it can be tried again alone with `--only`.
 The field is left out where no worker verifies the function: for a result taken from the
@@ -345,7 +346,8 @@ function in a state, take the function's own `"address"` and `"size"` from
 unproved bytes. Every entry of `"functions"` has the two, whatever its
 result: `"size"` is the size the function's symbol has in the image, also
 for a function whose verification did not come to an end (`INCONCLUSIVE`
-with `internal error`, `BOUNDED` with `memory limit` or `out of memory`, a
+with `internal error` or `stack limit`, `BOUNDED` with `memory limit` or
+`out of memory`, a
 function that was not started), which has no path (`"paths": 0`) and
 proves none of its bytes (they are unproved in the ranges, unless the
 proof of another function covers them: a caller verified with the call

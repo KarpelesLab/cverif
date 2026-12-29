@@ -764,13 +764,82 @@ order before assigning addresses, starting with the functions that have
 the fewest matches. With a shared `--timeout`, these preliminary checks
 run serially.
 
-A stack overflow on a deeply nested path may abort the process before
-it writes a report. The CLI reserves at least 64 MiB for `cverif-main`
-and 32 MiB for each `cverif-worker-N`. To increase either minimum, set
+The CLI reserves at least 64 MiB of stack for `cverif-main` and 32 MiB
+for each `cverif-worker-N`. To increase either minimum, set
 `RUST_MIN_STACK` to a byte count. For example,
 `RUST_MIN_STACK=134217728 cverif -j 2 app.elf app.c` requests at least
 128 MiB per thread and limits the number of verification workers to two.
 Smaller values leave each larger default in place.
+
+Much of the verification goes as deep on the stack as its input is
+nested: a value that a hundred thousand instructions compute, each from
+the last, is gone through one operation inside the other, and so are the
+calls the source makes inside calls and the branches inside branches. A
+function that needs more stack than its thread has is given up, and the
+run goes on. That function is `INCONCLUSIVE` with `stack limit` in its
+detail (`stack limit: the 32 MiB stack of the thread was nearly used up
+while evaluating the expressions and following the calls of the source,
+one inside the other, ...`), which names what went that deep, says that
+the result is a limit of this run (with a larger stack it may end
+otherwise; the cache does not keep it) and gives the remedy:
+`RUST_MIN_STACK` with more bytes than the thread had. Nothing is claimed
+of the function, no path and no byte, and one marked constant time has
+no claim about its timing either. The other functions are verified as
+usual, those the same worker takes afterwards included, a result that
+rests on the function given up names it with its verdict (`modulo f:
+INCONCLUSIVE`), and the report is written. The worker does not try the
+function another way in that run (with or without merging, with another
+reading of the source): each way would be given the same stack. Where a
+way tried before had found something of the function (a bound), that
+result stands, and says after its own reason what was given up: `loop
+bound (40 branches per path); 40 paths proved; ... (part of this
+function's verification was given up: stack limit: the 32 MiB stack
+...)`.
+
+A function is given up when a sixteenth of the stack of its thread is
+left, and at least 1 MiB (2 MiB of the 32 of a worker, 8 of 128): that
+much is kept for the work that does not look at the stack. What looks
+is what was found to go deep, at each of its levels:
+
+- the evaluation of the source's expressions and of the calls it
+  follows, one inside the other;
+- the source's conditionals and `switch` arms that join again, where
+  they are merged, one inside the other;
+- the machine code's branches that join again, one inside the other,
+  and the choice among the ways that meet at a join;
+- a value gone through operation by operation: to compute it on the
+  inputs of a counterexample, and to read it under the condition of one
+  side of a join;
+- a read of memory through the stores it may be of, one behind the
+  other.
+
+Nothing else looks. A part of the verifier that recurses without
+looking, and needs more than what is kept, still ends the process as
+before: `thread 'cverif-worker-3' has overflowed its stack`, an abort
+with no report. The next paragraphs say how to find the function then;
+please report it. So does anything that goes that deep outside the
+verification of a function (the comparison of initialised data, the
+writing of the report).
+
+Source nested deeper than the stack of the thread that reads it holds is
+an error, at the place that is nested too deep: `nested too deeply here
+for the stack of the thread that reads the source` (expressions in
+parentheses, operators applied to operators, blocks, conditionals,
+loops, initializers, declarators and types, each inside the other, and
+the conditions of `#if`). A function whose body is nested so is
+`UNSUPPORTED` with that reason and its line, and the other functions of
+the file are read; nesting outside a function is an error of the file,
+which is skipped like one with any other error. With the 64 MiB of
+`cverif-main` that is some ten thousand parentheses or blocks one inside
+the other, and more of what takes less stack to read. An expression
+that is one chain of operators with no parentheses (`a + a + a + ...`)
+is not nested for the parser, which reads any number of them: its
+function is given up for the stack as above when it is verified (one of
+forty thousand `^` is, with the usual stacks). But what goes through
+the source before any function is verified does not look at the stack,
+and a chain of a hundred thousand operators or more may still end the
+process there, on `cverif-main` (one of a hundred thousand `->` does,
+and one of two hundred thousand `+`).
 
 A stack is address space, which a limit on the memory of the process
 (`ulimit -v`, a control group) may not leave for every thread, and the
@@ -784,7 +853,8 @@ verify with: it says that (`no verification thread could be started`),
 writes no report and ends with status 2, as does one whose main thread has
 no room for its stack.
 
-The message names the thread. The workers that verify the functions are
+The message of a stack that overflowed names the thread. The workers that
+verify the functions are
 `cverif-worker-1` to `cverif-worker-N` for `-j N`, and one thread has a
 given name at a time: with `--progress`, the function a worker was
 verifying is the one whose `start` line names that worker and has no
@@ -793,7 +863,9 @@ it again alone. With more than one worker, the program's own definitions
 of library routines (`memcpy` and the like) are compared with their
 references on threads of their own, `cverif-library-N`, with the same
 32 MiB, while the workers verify the first functions; those comparisons
-have no lines in the progress log.
+have no lines in the progress log. The sources are preprocessed on
+threads `cverif-reader-N`, each with the stack a thread has when none is
+asked for (2 MiB, or what `RUST_MIN_STACK` says).
 
 Under `--timeout`, workers start linked runtime routines first, in order of
 increasing code size. These include helpers checked against a contract, such

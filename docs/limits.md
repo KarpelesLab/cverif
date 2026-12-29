@@ -27,6 +27,16 @@ types, calling conventions, overflow assumptions and source constructs.
   function it verifies needs, up to the cap on terms (see
   [Speed and limits](usage.md#speed-and-limits), which also says what a run out of
   memory does).
+- **The stack of a thread.** What the verification of a function recurses on (a value
+  gone through operation by operation, calls followed inside calls, branches inside
+  branches) goes as deep as the function makes it. The walks that were found to go
+  deep look at the stack of their thread at each level, and a function that nearly uses
+  it up is given up (`INCONCLUSIVE`, `stack limit`), the run going on to its report; a
+  larger stack (`RUST_MIN_STACK`) may verify it. A walk that does not look still ends
+  the process when it overflows the stack (an abort, with no report), and so may a
+  single expression of a hundred thousand operators or more in a row, before any
+  function is verified. The walks that look are listed in
+  [usage.md](usage.md#speed-and-limits).
 - **Memory mappings.** Linux gives a process a number of memory mappings
   (`vm.max_map_count`, 65530 by default on many systems) and refuses memory past
   it. A run holds far fewer than that with either C library (see
