@@ -378,6 +378,22 @@ fn type_identity_is_not_answered_between_int_and_long() {
         );
         expect_proved(&r, REST, &what);
     }
+    // The same in a unit whose own compiler is identified, read with `long` as `int` for
+    // want of another unit's.
+    let Some(elf) = with_spare("generic.c", &[], &keep) else {
+        return;
+    };
+    let r = check(&elf, &["generic.c", "spare.c"], &[], None);
+    expect_refused(
+        &r,
+        ASKED,
+        &["`int` and `long` are read as one type", "--compiler"],
+        &[],
+        "a unit without a record",
+    );
+    expect_proved(&r, REST, "a unit without a record");
+    let r = check(&elf, &["generic.c", "spare.c"], &[], NAMED);
+    expect_proved(&r, ASKED, "a unit without a record, the compiler named");
     // With the compiler identified, the two are two types: the question has its answer.
     let Some(elf) = build(&[("generic.c", &["-g"])], &keep) else {
         return;
@@ -457,6 +473,22 @@ fn the_type_of_a_conditional_of_two_pointers_is_not_taken_for_granted() {
         } else {
             expect_proved(&r, &["call"], &what);
         }
+        // The same in a unit whose own compiler is identified, read with `long` as `int` for
+        // want of another unit's.
+        let Some(elf) = with_spare("cond.c", &flags, &keep) else {
+            return;
+        };
+        let r = check(&elf, &["cond.c", "spare.c"], &[], None);
+        let what = format!("a unit without a record, wrong {wrong}");
+        expect_refused(&r, TYPED, &[UNTOLD], &[], &what);
+        expect_refused(&r, &["next"], &[UNTOLD, "--compiler"], &[], &what);
+        expect_proved(&r, VALUE, &what);
+        expect_proved(&r, &["null"], &what);
+        if wrong {
+            expect_unsettled(&r, &["call"], &what);
+        } else {
+            expect_proved(&r, &["call"], &what);
+        }
     }
 }
 
@@ -498,6 +530,22 @@ fn a_hint_has_the_type_of_its_prototype() {
         expect_refused(&r, &["type"], &["`int` and `long` are read as one type"], &[], &what);
         if wrong {
             expect_mismatch(&r, TYPED, &what);
+        } else {
+            expect_proved(&r, TYPED, &what);
+        }
+        // The same in a unit whose own compiler is identified, read with `long` as `int` for
+        // want of another unit's.
+        let Some(elf) = with_spare("hint.c", flags, &keep) else {
+            return;
+        };
+        let r = check(&elf, &["hint.c", "spare.c"], &[], None);
+        let what = format!("a unit without a record, wrong {wrong}");
+        expect_proved(&r, &["usual", "main"], &what);
+        expect_refused(&r, &["type"], &["`int` and `long` are read as one type"], &[], &what);
+        if wrong {
+            expect_unsettled(&r, TYPED, &what);
+            let r = check(&elf, &["hint.c", "spare.c"], &[], NAMED);
+            expect_mismatch(&r, TYPED, &format!("{what}, the compiler named"));
         } else {
             expect_proved(&r, TYPED, &what);
         }
