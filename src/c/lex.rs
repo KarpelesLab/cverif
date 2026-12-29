@@ -43,9 +43,14 @@ pub enum Tok {
     Eof,
     /// A character constant of one plain `char` (`'a'`, `'\xff'`): the byte, whose value as an
     /// `int` depends on whether plain `char` is signed (GCC and clang: `'\xff'` is 255 or -1).
-    /// `Char` is any other character constant, wide or of several characters, whose value does
-    /// not (`'\xff\xff'` is 65535 either way).
+    /// `Char` is a character constant of several characters, whose value does not
+    /// (`'\xff\xff'` is 65535 either way).
     PlainChar(u8),
+    /// A character constant with a prefix, of one character (`L'a'`, `u'a'`, `U'a'`): its
+    /// value and the prefix (`b'L'`, `b'u'` or `b'U'`).  Its type is `wchar_t`, `char16_t`
+    /// or `char32_t`, unsigned types here, which the unit's compiler and options choose
+    /// (the parser knows them): `L'\xffffffff' > 0`, and `sizeof(u'a')` is 2.
+    WChar(u32, u8),
 }
 
 #[derive(Clone, Debug)]
@@ -220,7 +225,7 @@ impl Token {
                 s
             }
             Tok::WStr(..) => "L\"...\"".into(),
-            Tok::Char(c) => format!("{c}"),
+            Tok::Char(c) | Tok::WChar(c, _) => format!("{c}"),
             Tok::PlainChar(c) => format!("{c}"),
             Tok::Punct(p) => p.to_string(),
             Tok::Other(s) => s.to_string(),
@@ -482,7 +487,13 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
                     .collect();
                 Tok::WStr(enc.into(), unit)
             } else if unit > 1 {
-                Tok::Char(chars.first().copied().unwrap_or(0))
+                match chars[..] {
+                    [c] => Tok::WChar(c, b[start]),
+                    // No character, or several code units (`L'ab'`; `u'\U0001F600'` is two):
+                    // clang refuses the constant and GCC takes its last unit with a warning.
+                    // No C token here.
+                    _ => Tok::Other(src[start..i].into()),
+                }
             } else if let [c] = chars[..] {
                 Tok::PlainChar(c as u8)
             } else {
@@ -3623,9 +3634,16 @@ impl IfEval<'_> {
                 self.uns = false;
                 Ok(*c as i64)
             }
+            // (In `#if` a character constant is unsigned where its type is: plain `char`
+            // where it is unsigned, `wchar_t`, `char16_t` and `char32_t`.  GCC and clang
+            // both have `-'a' < 0` false there on ARM, and true with -fsigned-char.)
             Tok::PlainChar(c) => {
-                self.uns = false;
+                self.uns = !self.signed_char;
                 Ok(if self.signed_char { *c as i8 as i64 } else { *c as i64 })
+            }
+            Tok::WChar(c, _) => {
+                self.uns = true;
+                Ok(*c as i64)
             }
             Tok::Ident(s) => {
                 self.uns = false;
@@ -3759,6 +3777,11 @@ fn hash_token(h: &mut crate::fxhash::FxHasher, t: &Token) {
         }
         Tok::Eof => h.write_u8(6),
         Tok::PlainChar(c) => h.write_u16(0x700 | u16::from(*c)),
+        Tok::WChar(c, prefix) => {
+            h.write_u8(8);
+            h.write_u8(*prefix);
+            h.write_u32(*c);
+        }
     }
     h.write_u32(t.loc.line);
     h.write_u8(u8::from(t.bol) | u8::from(t.space) << 1 | u8::from(t.hide.is_some()) << 2);

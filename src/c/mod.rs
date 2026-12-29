@@ -563,6 +563,8 @@ struct Semantics {
     /// Plain `char` is signed (`-fsigned-char`); where the options are not known, it is the
     /// ABI's, unsigned.
     signed_char: bool,
+    /// `wchar_t` has 2 bytes (`target::Target::short_wchar`).
+    short_wchar: bool,
     /// The stack protector the options ask for (`target::Flags::stack_protector`); None
     /// where they are not known.
     ssp: Option<u8>,
@@ -1040,6 +1042,7 @@ fn semantics(t: &target::Target, recorded: &target::Target, facts: &GccFacts) ->
             strict_aliasing,
             aliasing_known: !strict_aliasing || ((gcc_aliasing || explicit_strict) && !facts.optimize_unread),
             signed_char,
+            short_wchar: t.short_wchar,
             ssp: None,
             gcc_aliasing,
             output_off,
@@ -1047,6 +1050,7 @@ fn semantics(t: &target::Target, recorded: &target::Target, facts: &GccFacts) ->
         Some(f) => Semantics {
             wrapv: Some(f.wrapv || given_wrapv),
             signed_char,
+            short_wchar: t.short_wchar,
             // (The stack protector is what the unit's own records say: what --options says
             // of it is a claim about the build, not taken.)
             ssp: Some(f.stack_protector),
@@ -1205,9 +1209,11 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         opts.set_library_mode(&mut prog);
         prog.int_enums = opts.short_enums == Some(false);
         prog.per_value_enum_consts = per_value_enum_consts(pre.facts.compiler);
+        prog.parsed_by = pre.facts.compiler;
         prog.vector_calls = vector_calls([pre.facts.compiler].into_iter());
         let mut externs = parse::Externs::default();
         prog.signed_char = pre.sem.signed_char;
+        prog.short_wchar = pre.sem.short_wchar;
         prog.pack_struct = pre.pack_struct;
         prog.files = pre.files.iter().map(|f| f.display().to_string()).collect();
         let decls = parse::parse_unit_decls(&mut prog, &mut externs, pre.toks.to_vec(), None)
@@ -1710,6 +1716,8 @@ fn with_readings(
         let mut p = ast::Program::new();
         let mut externs = parse::Externs::default();
         p.signed_char = pre.sem.signed_char;
+        p.short_wchar = pre.sem.short_wchar;
+        p.parsed_by = pre.facts.compiler;
         p.pack_struct = pre.pack_struct;
         let d = parse::parse_unit_decls(&mut p, &mut externs, pre.toks.to_vec(), pre.auto_fill)
             .map_err(|e| fmt_err(&pre.files, &e))?;
@@ -1884,6 +1892,7 @@ impl Pre {
                 strict_aliasing: true,
                 aliasing_known: true,
                 signed_char: false,
+                short_wchar: false,
                 ssp: None,
                 gcc_aliasing: false,
                 output_off: None,
@@ -1998,8 +2007,10 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
                 t
             }));
             prog.signed_char = sem.signed_char;
+            prog.short_wchar = sem.short_wchar;
             prog.pack_struct = pre.pack_struct;
             prog.per_value_enum_consts = per_value_enum_consts(pre.facts.compiler);
+            prog.parsed_by = pre.facts.compiler;
             parse::parse_unit_decls(&mut prog, &mut externs, toks, auto_fill).map_err(|mut e| {
                 // (Back to the unit's own numbering, for its file table.)
                 e.loc.file = ids.iter().position(|i| *i == e.loc.file).unwrap_or(0) as u16;

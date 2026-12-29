@@ -6127,6 +6127,72 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The type of a character with the prefix `L` (`wchar_t`), `u` (`char16_t`) or `U`
+    /// (`char32_t`), in a character constant or a string literal.  GCC and clang agree on
+    /// `unsigned int` for `wchar_t` (`unsigned short` under -fshort-wchar) and on `unsigned
+    /// short` for `char16_t`; `char32_t` is `unsigned long` to GCC and `unsigned int` to
+    /// clang (measured with `_Generic`; their `__CHAR32_TYPE__` say the same).
+    fn wide_type(&mut self, prefix: u8, loc: Loc) -> Res<TypeId> {
+        Ok(match prefix {
+            b'u' => USHORT,
+            b'L' if self.prog.short_wchar => USHORT,
+            b'L' => UINT,
+            // (Read with `long` as `int`, the two compilers' types are one.)
+            _ if !self.prog.distinct_long => UINT,
+            _ => {
+                self.prog.enum_rule_used = true;
+                match self.prog.parsed_by {
+                    super::target::Compiler::Gcc(..) => ULONG,
+                    super::target::Compiler::Clang(..) => UINT,
+                    _ => {
+                        return err(
+                            loc,
+                            "the type of a `U` character (char32_t) is unsigned long to GCC and unsigned int \
+                             to clang, and the compiler that built the unit is not known: name it with \
+                             --compiler",
+                        );
+                    }
+                }
+            }
+        })
+    }
+
+    /// The type of an integer constant of value `v` with the suffix `u` (`unsigned`) and
+    /// `longs` times `l`, decimal or not: the first type of its list that holds the value
+    /// (C11 6.4.4.1p5), `int` and `long` having 32 bits and `long long` 64.  A decimal
+    /// constant no signed type holds has no type in C; GCC gives it the type `long long`
+    /// (the value wraps) and clang `unsigned long long`, each with a warning.
+    fn int_constant_type(&mut self, v: u64, unsigned: bool, longs: u8, decimal: bool, loc: Loc) -> Res<TypeId> {
+        let (long, ulong) = if self.prog.distinct_long { (LONG, ULONG) } else { (INT, UINT) };
+        let (int32, uint32, int64) = (v <= i32::MAX as u64, v <= u32::MAX as u64, v <= i64::MAX as u64);
+        Ok(match (unsigned, longs) {
+            (true, 0) if uint32 => UINT,
+            (true, 1) if uint32 => ulong,
+            (true, _) => ULLONG,
+            (false, 0) if int32 => INT,
+            (false, 1) if int32 => long,
+            (false, 0) if uint32 && !decimal => UINT,
+            (false, 1) if uint32 && !decimal => ulong,
+            (false, _) if int64 => LLONG,
+            (false, _) if !decimal => ULLONG,
+            (false, _) => {
+                self.prog.enum_rule_used = true;
+                match self.prog.parsed_by {
+                    super::target::Compiler::Gcc(..) => LLONG,
+                    super::target::Compiler::Clang(..) => ULLONG,
+                    _ => {
+                        return err(
+                            loc,
+                            "a decimal constant above LLONG_MAX without `u`: GCC gives it the type long long, \
+                             clang unsigned long long, and the compiler that built the unit is not known: \
+                             name it with --compiler",
+                        );
+                    }
+                }
+            }
+        })
+    }
+
     fn konst(&self, v: u64, ty: TypeId, loc: Loc) -> Expr {
         Expr {
             kind: EK::Const(v),
@@ -7064,23 +7130,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 if let Some((v, unsigned, longs)) = parse_int(s) {
                     let decimal = !s.starts_with('0') || s.len() == 1;
-                    let ty = if longs >= 2 {
-                        if unsigned || (v > i64::MAX as u64) {
-                            ULLONG
-                        } else {
-                            LLONG
-                        }
-                    } else if unsigned {
-                        if v <= u32::MAX as u64 { UINT } else { ULLONG }
-                    } else if v <= i32::MAX as u64 {
-                        INT
-                    } else if v <= u32::MAX as u64 && !decimal {
-                        UINT
-                    } else if v <= i64::MAX as u64 {
-                        LLONG
-                    } else {
-                        ULLONG
-                    };
+                    let ty = self.int_constant_type(v, unsigned, longs, decimal, loc)?;
                     return Ok(self.konst(v, ty, loc));
                 }
                 // A floating constant; `f` is a suffix only where it cannot be a hexadecimal digit.
@@ -7123,6 +7173,15 @@ impl<'a> Parser<'a> {
                     *c as u32
                 };
                 Ok(self.konst(v as u64, INT, loc))
+            }
+            Tok::WChar(c, prefix) => {
+                let (c, prefix) = (*c, *prefix);
+                self.pos += 1;
+                let ty = self.wide_type(prefix, loc)?;
+                if self.prog.size_of(ty) == Some(2) && c > 0xffff {
+                    return err(loc, "a character constant whose value its 16-bit type does not hold");
+                }
+                Ok(self.konst(c as u64, ty, loc))
             }
             Tok::WStr(_, unit) => {
                 let unit = *unit;

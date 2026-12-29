@@ -1092,6 +1092,9 @@ pub struct Program {
     /// the ARM ABI's, unsigned.  Plain `char` is then `signed char` (`SCHAR`) or `unsigned
     /// char` (`UCHAR`): the same representation, value and conversions (C11 6.2.5p15).
     pub(crate) signed_char: bool,
+    /// `wchar_t` is `unsigned short` in the unit being parsed (`-fshort-wchar`, see
+    /// `target::Target::short_wchar`); otherwise `unsigned int`.
+    pub(crate) short_wchar: bool,
     /// How `-fpack-struct` makes the compiler of the unit being parsed lay out its
     /// structures (see `parse::PackStruct`).
     pub(crate) pack_struct: super::parse::PackStruct,
@@ -1126,8 +1129,13 @@ pub struct Program {
     /// of the enumeration's type when one doesn't.  None where the unit's compiler is not
     /// known: an enumeration the two rules type differently is then refused.
     pub(crate) per_value_enum_consts: Option<bool>,
+    /// The compiler of the unit being parsed (`Unknown`: not identified), for what GCC and
+    /// clang type differently: a decimal constant above `LLONG_MAX`, `U'x'` and `U"x"`
+    /// (`char32_t`), `__builtin_bswap32` (`uint32_t`), a bit-field in `_Generic`.
+    pub(crate) parsed_by: super::target::Compiler,
     /// An enumeration the two rules of `per_value_enum_consts` type differently was parsed
-    /// (since this was last cleared): the unit's reading rests on which compiler built it.
+    /// (since this was last cleared), or something else GCC and clang type differently
+    /// (see `parsed_by`): the unit's reading rests on which compiler built it.
     pub(crate) enum_rule_used: bool,
     /// The compiler whose convention GNU vectors follow in calls, where every C unit of the
     /// program was built by one family (see [`VectorCalls`]).
