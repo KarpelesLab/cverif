@@ -1536,6 +1536,8 @@ fn aliases(prog: &Program, image: &Image, env: &mut CEnv) {
 /// same thing from the same arguments and memory, in every state: the call of one is the
 /// call of the other (see `same_code_call`).
 fn same_definitions(prog: &Program, callable: &[bool]) -> Vec<u32> {
+    // (`code_key` asks how much of the stack is left: see there.)
+    let _stack = main_stack();
     let mut first: HashMap<String, u32> = HashMap::new();
     (0..prog.funcs.len() as u32)
         .map(|fid| {
@@ -1556,14 +1558,42 @@ fn same_definitions(prog: &Program, callable: &[bool]) -> Vec<u32> {
 /// The definition of function `fid` as text in which what `same_definitions` disregards (where
 /// the code is written, the names of its locals) does not appear, or `None` for a function
 /// that is not plain C (assembly, a body the front end cannot model, a `naked` function).
+///
+/// `None` as well for a body nested deeper than the stack of the thread holds (a chain of a
+/// hundred thousand operators, which the parser reads in a loop and the text is made of
+/// one call inside the other): such a function is its own definition, grouped with none.
 fn code_key(prog: &Program, fid: u32) -> Option<String> {
     use std::fmt::Write;
+    /// The text of a body, which is cut where the stack is low: nothing more is written
+    /// then, whatever what writes it does with the error.
+    struct Text {
+        text: String,
+        cut: bool,
+    }
+    impl Write for Text {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.cut |= crate::stack::low();
+            if self.cut {
+                return Err(std::fmt::Error);
+            }
+            self.text.push_str(s);
+            Ok(())
+        }
+    }
     let f = &prog.funcs[fid as usize];
     let body = f.body.as_ref()?;
     if f.opaque || f.asm.is_some() || f.unsupported.is_some() || f.naked || !f.asm_blocks.is_empty() {
         return None;
     }
-    let raw = format!("{body:?}");
+    let mut raw = Text {
+        text: String::new(),
+        cut: false,
+    };
+    let written = write!(raw, "{body:?}");
+    if raw.cut || written.is_err() {
+        return None;
+    }
+    let raw = raw.text;
     if raw.contains("Asm(") || raw.contains("AsmBlock(") {
         return None;
     }
