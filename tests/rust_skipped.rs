@@ -2994,35 +2994,6 @@ fn edition_change(file: &str, year: &str, function: &str, old: &str, new: &str) 
 }
 
 #[test]
-fn a_c_string_and_a_raw_lifetime_are_the_tokens_of_the_edition() {
-    let what = "a C string literal or a raw lifetime in a macro is one token from Rust 2021 on and several before";
-    edition_rule(
-        "edition/tokens.rs",
-        &["string", "lifetime"],
-        "2021",
-        &["2018", "2021", "2024"],
-        what,
-    );
-    edition_change(
-        "edition/tokens.rs",
-        "2018",
-        "string",
-        "wrapping_add(count!(c\"x\"))",
-        "wrapping_add(1)",
-    );
-    edition_change(
-        "edition/tokens.rs",
-        "2021",
-        "lifetime",
-        "wrapping_add(count!('r#x))",
-        "wrapping_add(3)",
-    );
-    // Outside a macro the pieces are never counted: every edition reads it.
-    let plain = "pub fn f(x: u32) -> u32 { x.rotate_left(3) } pub fn g<'r>(x: &'r u32) -> u32 { *x }";
-    assert!(cverif::rust::parse_text("lib.rs", plain).is_ok());
-}
-
-#[test]
 fn a_temporary_of_the_last_expression_of_a_block_is_dropped_where_the_edition_says() {
     let what = "a temporary of the last expression of a block is dropped before";
     edition_rule(
@@ -3180,4 +3151,211 @@ fn a_method_of_the_prelude_that_takes_the_receiver_as_it_is_comes_first() {
         let f = program.funcs.iter().find(|f| &*f.name == "lib::f").unwrap();
         assert_eq!(f.unsupported, None, "{call}");
     }
+}
+
+#[test]
+fn into_iter_on_an_array_is_read_by_the_edition() {
+    let what = "into_iter() on an array gives the elements from Rust 2021 on and references to them before";
+    edition_rule("edition/array.rs", &["widths"], "2021", &["2021", "2024"], what);
+    edition_change(
+        "edition/array.rs",
+        "2021",
+        "widths",
+        "total += width(item);",
+        "total += width(item) + 1;",
+    );
+    // Before Rust 2021 the array is borrowed, as by `iter()`.
+    edition_change(
+        "edition/array.rs",
+        "2018",
+        "rotated",
+        "rotate_left(1)",
+        "rotate_left(2)",
+    );
+    edition_change(
+        "edition/array.rs",
+        "2021",
+        "rotated",
+        "rotate_left(1)",
+        "rotate_left(2)",
+    );
+}
+
+#[test]
+fn a_c_string_and_a_raw_lifetime_are_the_tokens_of_the_edition() {
+    let what = "a C string literal or a raw lifetime in a macro is one token from Rust 2021 on and several before";
+    edition_rule(
+        "edition/tokens.rs",
+        &["string", "lifetime"],
+        "2021",
+        &["2018", "2021", "2024"],
+        what,
+    );
+    edition_change(
+        "edition/tokens.rs",
+        "2018",
+        "string",
+        "wrapping_add(count!(c\"x\"))",
+        "wrapping_add(1)",
+    );
+    edition_change(
+        "edition/tokens.rs",
+        "2021",
+        "lifetime",
+        "wrapping_add(count!('r#x))",
+        "wrapping_add(3)",
+    );
+    // Outside a macro the pieces are never counted: every edition reads it.
+    let plain = "pub fn f(x: u32) -> u32 { x.rotate_left(3) } pub fn g<'r>(x: &'r u32) -> u32 { *x }";
+    assert!(cverif::rust::parse_text("lib.rs", plain).is_ok());
+}
+
+/// The rlib of `edition/words.rs` in the edition of that year.
+fn words(dir: &Path, year: &str) -> PathBuf {
+    let rlib = dir.join(format!("libwords-{year}.rlib"));
+    let built = Command::new("rustc")
+        .arg(format!("--edition={year}"))
+        .args([
+            "--crate-type=rlib",
+            "--crate-name=words",
+            "--target",
+            TARGET,
+            "-C",
+            "opt-level=2",
+        ])
+        .arg(corpus("edition/words.rs"))
+        .arg("-o")
+        .arg(&rlib)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    rlib
+}
+
+#[test]
+fn what_a_macro_of_another_crate_writes_keeps_the_edition_of_that_crate() {
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"words","pkg":"words@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"words@1","deps":[]}
+    ]}}"#;
+    let library = corpus("edition/words.rs");
+    let read = |root: &Path, theirs: Option<&str>, ours: &str| {
+        let with = |line: String, year: &str| {
+            line.replace(r#""kind":["lib"]"#, &format!(r#""kind":["lib"],"edition":"{year}""#))
+        };
+        let dependency = artifact(&library, "words@1", "words", "lib");
+        let messages = [
+            theirs.map_or(dependency.clone(), |year| with(dependency.clone(), year)),
+            with(artifact(root, "firmware", "firmware", "lib"), ours),
+        ]
+        .join("\n");
+        let mut opts = cverif::c::Options::default();
+        opts.rust_targets =
+            cverif::rust::project::parse_with_metadata(&messages, Some(graph), &opts.rust, Some("firmware"))?;
+        let paths = opts.rust_targets.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+        cverif::c::parse_files(&paths, &opts)
+    };
+    let mixed = "and the crate expands a macro of a crate of another edition, whose tokens keep that edition";
+    // `into_iter` that the macro writes is of the dependency's edition:
+    // with two editions in the crate, none is read by an edition.
+    let root = corpus("edition/mixed/lib.rs");
+    let program = read(&root, Some("2018"), "2021").unwrap();
+    for function in ["widths", "own"] {
+        let f = program.funcs.iter().find(|f| &*f.name == function).unwrap();
+        let why = f.unsupported.as_deref().unwrap_or_else(|| panic!("{function} is read"));
+        assert!(why.contains("into_iter() on an array") && why.contains(mixed), "{why}");
+    }
+    // Without the edition of the dependency, how the tokens of its macro
+    // split is not known.
+    let why = read(&root, None, "2021").err().unwrap();
+    let what = "a C string literal or a raw lifetime in a macro is one token from Rust 2021 on and several before";
+    assert!(why.contains(what) && why.contains("give --edition"), "{why}");
+    // An import the macro writes starts where the dependency's edition
+    // says: the crate is not read where the two starts differ.
+    let rooted = corpus("edition/rooted/lib.rs");
+    let why = read(&rooted, Some("2015"), "2021").err().unwrap();
+    assert!(
+        why.contains("the import 'unit' in the module 'inner' starts at the crate root in Rust 2015")
+            && why.contains(mixed),
+        "{why}"
+    );
+    if !target_ready() {
+        return;
+    }
+    let dir = scratch("edition-mixed");
+    for (theirs, differs) in [("2018", true), ("2021", false)] {
+        let flag = format!("words={}", words(&dir, theirs).display());
+        let object = dir.join(format!("mixed-{theirs}.o"));
+        let image = compile_edition(&root, &object, "2021", &["--extern", &flag]);
+        // Told the editions of the build, the functions are read only
+        // where both crates have one edition.
+        let told = verify(&read(&root, Some(theirs), "2021").unwrap(), &image, &Default::default());
+        // Told one edition for both, the reading is that of the object
+        // only where that is true.
+        let same = verify(&read(&root, Some("2021"), "2021").unwrap(), &image, &Default::default());
+        assert_eq!(status(&same, "own"), &Status::Proved, "{theirs}");
+        // A C string literal is split by the edition of the crate that
+        // wrote it, which the two crates are each read with.
+        for report in [&told, &same] {
+            assert_eq!(status(report, "counted"), &Status::Proved, "{theirs}");
+        }
+        assert_eq!(status(&told, "pieces"), &Status::Proved, "{theirs}");
+        if differs {
+            assert!(matches!(status(&same, "pieces"), Status::Mismatch(_)));
+            assert!(matches!(status(&told, "widths"), Status::Unsupported(_)));
+            assert!(matches!(status(&same, "widths"), Status::Mismatch(_)));
+        } else {
+            assert_eq!(status(&told, "widths"), &Status::Proved);
+        }
+    }
+    for (theirs, differs) in [("2015", true), ("2021", false)] {
+        let flag = format!("words={}", words(&dir, theirs).display());
+        let object = dir.join(format!("rooted-{theirs}.o"));
+        let image = compile_edition(&rooted, &object, "2021", &["--extern", &flag]);
+        let same = verify(
+            &read(&rooted, Some("2021"), "2021").unwrap(),
+            &image,
+            &Default::default(),
+        );
+        if differs {
+            assert!(read(&rooted, Some(theirs), "2021").is_err());
+            assert!(matches!(status(&same, "size"), Status::Mismatch(_)));
+        } else {
+            assert_eq!(status(&same, "size"), &Status::Proved);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_rule_of_an_edition_that_is_not_read_leaves_its_function_unread_in_each() {
+    let path = corpus("edition/unread.rs");
+    let years = ["2018", "2021", "2024"];
+    let functions = ["alternatives", "underscore", "captured", "scrutinee"];
+    let programs = readings(&path, &years);
+    for (year, program) in &programs {
+        for function in functions {
+            let f = program.funcs.iter().find(|f| &*f.name == function).unwrap();
+            assert!(f.unsupported.is_some(), "{function} read as {year:?}");
+        }
+    }
+    if !target_ready() {
+        return;
+    }
+    let dir = scratch("edition-unread");
+    for compiled in years {
+        let object = dir.join(format!("{compiled}.o"));
+        let image = compile_edition(&path, &object, compiled, &[]);
+        for (year, program) in &programs {
+            let report = verify(program, &image, &Default::default());
+            for function in functions {
+                let found = status(&report, function);
+                assert!(
+                    matches!(found, Status::Unsupported(_)),
+                    "{function} read as {year:?} against {compiled}: {found:?}"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

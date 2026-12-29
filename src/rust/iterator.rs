@@ -346,8 +346,25 @@ impl<'a> Parser<'_, 'a> {
                         refs = true;
                     }
                     "iter" | "iter_mut" | "into_iter" if refs => {}
-                    // Array method syntax changed meaning in the 2021 edition.
-                    "into_iter" => return Err("edition-dependent array into_iter()".into()),
+                    // On an array the method is `IntoIterator` of the array
+                    // from Rust 2021 on, which gives its elements. Before,
+                    // the method call does not see that impl and borrows
+                    // the array, as `iter()` does. The edition is that of
+                    // the method's name where it is written.
+                    "into_iter" => match self.names.edition.tokens {
+                        Some(2021..) => {}
+                        Some(_) => {
+                            value = self.borrow(value)?;
+                            refs = true;
+                        }
+                        None => {
+                            return Err(format!(
+                                "into_iter() on an array gives the elements from Rust 2021 on and references to \
+                                 them before, {}",
+                                self.names.edition.untold()
+                            ));
+                        }
+                    },
                     _ => return Err(format!("unsupported iterator source '{name}'")),
                 }
             }
