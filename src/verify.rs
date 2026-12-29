@@ -7782,6 +7782,77 @@ fn skip_pure(job: &Job, events: &[Event], k: usize, name: &str, repeat: bool, ex
     }
 }
 
+/// Where the binary executes the assembly statement `name` and the source's next events,
+/// from `k`, are calls of pure library functions it may leave out (see `skippable`) followed
+/// by that statement: the statement's event.  `k` itself if there is none.
+///
+/// GCC computes `strlen(s) != 0` as `s[0] != 0` and makes no call; where what follows is a
+/// critical section (`mrs primask`, `cpsid i`) and not a call, the source's call was still
+/// the event the statement was compared with, a false difference.  Leaving the call out is
+/// sound here for the reason it is before a call (`skippable`: nothing binds its result,
+/// so what follows must hold for every value the standard allows it), and the statement is
+/// then compared with the source's as any other, the volatile accesses the source makes
+/// before it included.  A call that is not such a one is never passed: the statement is
+/// then a difference, as it is where the source executes another statement or none.
+///
+/// (A barrier is the one statement the binary may also execute where the source asks for
+/// none: see `may_call_after`.)
+fn skip_pure_before_asm(job: &Job, events: &[Event], k: usize, name: &str) -> usize {
+    let full = format!("asm:{name}");
+    let mut j = k;
+    while events.get(j).is_some_and(|ev| skippable(job, ev)) {
+        j += 1;
+    }
+    match events.get(j) {
+        Some(ev)
+            if j > k
+                && ev.asm.is_some()
+                && (svc_regs(&ev.name).0 == full || (name == "dmb" && ev.name == crate::c::exec::FLEXIBLE_FENCE)) =>
+        {
+            j
+        }
+        _ => k,
+    }
+}
+
+/// May the binary, having executed the barrier at `at`, still make one of the calls `left`
+/// (calls of pure library functions the source makes before its next barrier, see
+/// `skip_pure_before_asm`)?
+///
+/// A barrier of the binary's is the source's next one, the calls before it left out, or one
+/// the source does not ask for, which is passed over: the calls and the source's barrier
+/// are then still to come.  The two readings differ only where the binary makes one of
+/// those calls before its next barrier, so the first is taken where it cannot: the barrier
+/// is in the code of the function being verified, and no path from it to the end of that
+/// code calls such a function (`binary_callees`, which gives up where the code jumps out of
+/// that range, calls through a register, or has a tail call).  Anywhere else the barrier is
+/// passed over as it was before calls could be left out here (a barrier of the binary's own,
+/// then the `strlen` the source calls, then the barrier the source asks for, is no
+/// difference).  Either reading is a comparison of what the binary does with what the
+/// source does: the answer only chooses which is made, as in `skip_stale_pure`.
+fn may_call_after(job: &Job, at: u32, left: &[Event]) -> bool {
+    let image = job.image;
+    let Some(sym) = image.func_at(job.entry & !1) else {
+        return true;
+    };
+    let end = sym.addr.wrapping_add(sym.size);
+    let len = (image.read(at, 4).or_else(|| image.read(at, 2)))
+        .and_then(|b| crate::thumb::decode::decode(b, at, false))
+        .map(|i| i.len as u32);
+    let Some(len) = len.filter(|_| at >= sym.addr && at < end) else {
+        return true;
+    };
+    let Some(calls) = binary_callees(image, &job.env.veneers, Code::span(at + len, end)) else {
+        return true;
+    };
+    calls.iter().any(|&a| {
+        image.func_at(a).is_none_or(|s| {
+            let name = base_name(&s.name);
+            (left.iter()).any(|ev| ev.name == name || CallMap::of(name, &ev.name, ev.args.len()).is_some())
+        })
+    })
+}
+
 /// What a result that relies on a `printf` call being a copy (see `printf_copy`) says it
 /// assumes.
 const PRINTF_AS_COPY: &str = "sprintf and snprintf with a format of \"%s\" alone, or without conversions, write what strcpy writes when the string fits";
@@ -10001,17 +10072,27 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         }
         match exit {
             Exit::Asm { name, arg, out } => {
-                // A barrier is matched with the source's next event if that is one and the
-                // binary has made the volatile accesses the source makes before it (before
-                // the write of a compare-and-exchange, also where it has yet to make the
-                // read: see `c::exec::FLEXIBLE_FENCE`).  Any other barrier is one the source
-                // does not ask for: it changes nothing a single thread sees, and is passed
-                // over.
+                // Calls of pure library functions the binary leaves out before the statement
+                // (see `skip_pure_before_asm`): the source's event the statement is compared
+                // with, taken once the statement is known not to be passed over.
+                let k_asm = skip_pure_before_asm(job, &cx.events, k, &name);
+                // (Not before a barrier the binary may be making on its own account, with
+                // one of those calls still to come: see `may_call_after`.)
+                let own = matches!(name.as_str(), "dmb" | "acquire" | "release")
+                    && k_asm > k
+                    && may_call_after(job, m.at, &cx.events[k..k_asm]);
+                let k_asm = if own { k } else { k_asm };
+                // A barrier is matched with the source's next event (after such calls) if that
+                // is one and the binary has made the volatile accesses the source makes before
+                // it (before the write of a compare-and-exchange, also where it has yet to make
+                // the read: see `c::exec::FLEXIBLE_FENCE`).  Any other barrier is one the
+                // source does not ask for: it changes nothing a single thread sees, and is
+                // passed over.
                 let mut early_read = false;
                 if name == "dmb" {
-                    let due = cx.volatile.iter().filter(|a| a.event <= k).count();
+                    let due = cx.volatile.iter().filter(|a| a.event <= k_asm).count();
                     let read_last = due > 0 && cx.volatile.get(due - 1).is_some_and(|a| !a.write && a.half == 0);
-                    let fits = match cx.events.get(k).filter(|ev| ev.asm.is_some()) {
+                    let fits = match cx.events.get(k_asm).filter(|ev| ev.asm.is_some()) {
                         Some(ev) if ev.name == "asm:dmb" => m.vol_pos == due,
                         Some(ev) if ev.name == crate::c::exec::FLEXIBLE_FENCE => {
                             early_read = m.vol_pos + 1 == due && read_last;
@@ -10027,14 +10108,19 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 // (ARMv8-M) likewise: matched with the source's barrier of that kind (an atomic
                 // access's, see `c::exec`), else passed over.  Neither stands for a `dmb`.
                 if name == "acquire" || name == "release" {
-                    let due = cx.volatile.iter().filter(|a| a.event <= k).count();
+                    let due = cx.volatile.iter().filter(|a| a.event <= k_asm).count();
                     let want = format!("asm:{name}");
-                    let fits =
-                        cx.events.get(k).is_some_and(|ev| ev.asm.is_some() && ev.name == want) && m.vol_pos == due;
+                    let fits = cx
+                        .events
+                        .get(k_asm)
+                        .is_some_and(|ev| ev.asm.is_some() && ev.name == want)
+                        && m.vol_pos == due;
                     if !fits {
                         continue;
                     }
                 }
+                k = k_asm;
+                job.trace.borrow_mut().1 = k;
                 m.note_read(0xffff);
                 check_caller_slots(ctx, job, &m)?;
                 let full = format!("asm:{name}");
@@ -10044,10 +10130,25 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                         && (svc_regs(&ev.name).0 == full
                             || (name == "dmb" && ev.name == crate::c::exec::FLEXIBLE_FENCE))
                 }) else {
+                    // (A pure call the binary may leave out is not what differs: what the
+                    // source does after it is, which is not this statement.)
+                    let after = (k..cx.events.len())
+                        .find(|&j| !skippable(job, &cx.events[j]))
+                        .unwrap_or(cx.events.len());
+                    let left_out = match cx.events.get(k) {
+                        Some(ev) if after > k => {
+                            format!(" (after {}, which the binary may leave out)", doing(ev))
+                        }
+                        _ => String::new(),
+                    };
                     return Err(Stop::Mismatch(
-                        match cx.events.get(k) {
-                            Some(ev) => format!("binary executes `{name}` where the source is {}", doing(ev)),
-                            None => format!("binary executes `{name}`, which the source does not do at this point"),
+                        match cx.events.get(after) {
+                            Some(ev) => {
+                                format!("binary executes `{name}` where the source is {}{left_out}", doing(ev))
+                            }
+                            None => format!(
+                                "binary executes `{name}`, which the source does not do at this point{left_out}"
+                            ),
                         },
                         None,
                     ));

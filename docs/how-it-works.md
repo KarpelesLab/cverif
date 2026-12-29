@@ -1094,10 +1094,18 @@ zero exactly when the bytes compared are equal (`memcmp` of up to 32 bytes,
 `strcmp` and `strncmp` with a string literal), and the bounds. A binary that
 makes no call for such a function is accepted when everything it computes is
 what the source computes for every result the facts allow: the call writes
-nothing (as above), so its result is all it contributes. A binary that uses
-the result in any other way (`s[0] != 0` for `strlen(s) > 1`, three bytes
-compared for four, a test of another byte) is a `MISMATCH`; a trailing array
-member is not bounded, as compilers allow it to be used as a flexible one.
+nothing (as above), so its result is all it contributes. What the binary does
+next may be another call, a return, or an instruction of an `asm` statement:
+after `if (!strlen(name)) return false;` the `mrs primask` of a critical
+section is compared with the source's, the call left out before it, and so are
+the barriers of an atomic store. (A barrier is the one instruction the binary
+may also have where the source asks for none. It is taken for the source's
+next one, past such a call, only where the code of the function cannot go on
+from it to make the call; elsewhere it is passed over, the call and the
+source's barrier still to come.) A binary that uses the result in any other
+way (`s[0] != 0` for `strlen(s) > 1`, three bytes compared for four, a test of
+another byte) is a `MISMATCH`; a trailing array member is not bounded, as
+compilers allow it to be used as a flexible one.
 
 Of a string the function builds itself the compiler knows more, from the
 stores before the call: GCC returns 2 for `p[0] = 'f'; p[1] = '0' + v % 10;
