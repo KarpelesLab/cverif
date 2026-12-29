@@ -25,6 +25,13 @@ fn corpus(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The text of a file of the corpus, its lines ended as in the repository. A
+/// checkout on Windows ends them with CR LF, and the tests look for text
+/// that runs over several lines.
+fn text_of(path: impl AsRef<Path>) -> String {
+    std::fs::read_to_string(path).unwrap().replace("\r\n", "\n")
+}
+
 /// A directory of this test alone. Concurrent runs of the suite can share
 /// CARGO_TARGET_TMPDIR, and rustc writes intermediate files beside its output.
 fn scratch(test: &str) -> PathBuf {
@@ -77,7 +84,7 @@ fn proved_and_each_changed(test: &str, file: &str, proved: &[&str], changes: &[(
     }
     let src = corpus(file);
     let dir = scratch(test);
-    let text = std::fs::read_to_string(&src).unwrap();
+    let text = text_of(&src);
     let changed: Vec<_> = changes
         .iter()
         .map(|(_, old, new)| {
@@ -111,7 +118,7 @@ fn proved_and_each_changed(test: &str, file: &str, proved: &[&str], changes: &[(
 #[test]
 fn global_allocator_registers_a_static_and_the_crate_is_read() {
     proved_and_changed("ga", "ga.rs", "checksum", "rotate_left(5)", "rotate_left(6)");
-    let text = std::fs::read_to_string(corpus("ga.rs")).unwrap();
+    let text = text_of(corpus("ga.rs"));
     assert!(cverif::rust::parse_text("ga.rs", &text).is_ok());
     // Only a static can be the allocator. On another item the attribute is
     // not the standard one, and neither is it under an import of that name.
@@ -143,7 +150,7 @@ fn macro_use_alloc_binds_vec_and_format_without_stopping_the_crate() {
     }
     let src = corpus("macro_use_alloc.rs");
     let dir = scratch("alloc");
-    let text = std::fs::read_to_string(&src).unwrap();
+    let text = text_of(&src);
     let program = cverif::c::parse_files(std::slice::from_ref(&src), &Default::default()).unwrap();
     let read = |text: &str| cverif::rust::parse_text("macro_use_alloc.rs", text);
     // The local macro is the one a later `vec!` names. With another body it
@@ -346,7 +353,7 @@ fn a_vis_fragment_is_the_visibility_rustc_takes() {
             ("shapes", "shape!(pub (super::Pair, u8))", "shape!(pub(super) u8)"),
         ],
     );
-    let text = std::fs::read_to_string(corpus("vis.rs")).unwrap();
+    let text = text_of(corpus("vis.rs"));
     let read = |extra: &str| cverif::rust::parse_text("vis.rs", &format!("{text}\n{extra}"));
     assert!(read("define!(pub(crate) fn more(x) { x });").is_ok());
     for extra in [
@@ -397,7 +404,7 @@ fn a_glob_of_core_is_read_where_no_scope_depends_on_what_it_holds() {
     }
     let src = corpus("glob.rs");
     let dir = scratch("glob-shadow");
-    let text = std::fs::read_to_string(&src).unwrap();
+    let text = text_of(&src);
     let image = compile(&src, &dir, "2", &[]);
     let read = |text: &str| cverif::rust::parse_text("glob.rs", text);
     // Without the declarations of the module, the same paths name what the
@@ -527,7 +534,7 @@ fn include_crate(test: &str) -> PathBuf {
 }
 
 fn change(path: &Path, old: &str, new: &str) -> String {
-    let text = std::fs::read_to_string(path).unwrap();
+    let text = text_of(path);
     assert_eq!(text.matches(old).count(), 1, "{old}");
     std::fs::write(path, text.replace(old, new)).unwrap();
     text
@@ -675,7 +682,7 @@ fn an_included_file_is_read_as_items_of_the_including_module() {
         assert!(err.contains(why), "{new}: {err}");
     }
     // The same text without its files cannot be read either.
-    let text = std::fs::read_to_string(&root).unwrap();
+    let text = text_of(&root);
     assert!(cverif::rust::parse_text("lib.rs", &text).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -782,7 +789,7 @@ fn local_inner_macros_names_the_macros_of_the_crate_root() {
             ("captured", "$a.wrapping_add(100)", "$a.wrapping_add(101)"),
         ],
     );
-    let text = std::fs::read_to_string(corpus("local_inner.rs")).unwrap();
+    let text = text_of(corpus("local_inner.rs"));
     let read = |old: &str, new: &str| {
         assert_eq!(text.matches(old).count(), 1, "{old}");
         cverif::rust::parse_text("local_inner.rs", &text.replace(old, new))
@@ -896,7 +903,7 @@ fn diagnostic_attributes_leave_the_item_as_written() {
         "x.wrapping_add(7)",
         "x.wrapping_add(8)",
     );
-    let text = std::fs::read_to_string(corpus("diagnostic.rs")).unwrap();
+    let text = text_of(corpus("diagnostic.rs"));
     let read = |extra: &str| cverif::rust::parse_text("diagnostic.rs", &format!("{text}\n{extra}"));
     assert!(read("").is_ok());
     for extra in [
@@ -916,7 +923,7 @@ fn diagnostic_attributes_leave_the_item_as_written() {
 #[test]
 fn should_panic_and_ignore_say_nothing_about_the_function() {
     proved_and_changed("test-attrs", "test_attrs.rs", "kept", "x ^ 0x3c", "x ^ 0x3d");
-    let text = std::fs::read_to_string(corpus("test_attrs.rs")).unwrap();
+    let text = text_of(corpus("test_attrs.rs"));
     let read = |extra: &str| cverif::rust::parse_text("test_attrs.rs", &format!("{text}\n{extra}"));
     assert!(read("").is_ok());
     // They are attributes of a function, not of a module or a crate.
@@ -949,7 +956,7 @@ fn a_fragment_ends_where_rustc_ends_it() {
             ("shifted", "x << 1 | 1", "x << 1 | 3"),
         ],
     );
-    let text = std::fs::read_to_string(corpus("boundary.rs")).unwrap();
+    let text = text_of(corpus("boundary.rs"));
     let read = |old: &str, new: &str| {
         assert_eq!(text.matches(old).count(), 1, "{old}");
         cverif::rust::parse_text("boundary.rs", &text.replace(old, new))
@@ -983,7 +990,7 @@ fn attributes_of_an_item_macro_invocation_stay_with_the_invocation() {
             ("by_five", "x.wrapping_add($n)", "x.wrapping_sub($n)"),
         ],
     );
-    let text = std::fs::read_to_string(corpus("macro_attrs.rs")).unwrap();
+    let text = text_of(corpus("macro_attrs.rs"));
     let read = |old: &str, new: &str| {
         assert_eq!(text.matches(old).count(), 1, "{old}");
         cverif::rust::parse_text("macro_attrs.rs", &text.replace(old, new))
@@ -1030,7 +1037,7 @@ fn braces_of_a_const_argument_are_no_item_body() {
     }
     let src = corpus("const_braces.rs");
     let dir = scratch("const-braces-impls");
-    let text = std::fs::read_to_string(&src).unwrap();
+    let text = text_of(&src);
     let image = compile(&src, &dir, "2", &[]);
     let read = |old: &str, new: &str| {
         assert_eq!(text.matches(old).count(), 1, "{old}");
@@ -1117,7 +1124,7 @@ fn a_type_or_a_path_is_taken_in_an_arm_that_a_later_arm_could_replace() {
             ("forwarded_others", "kind!($m) << 12", "kind!(u8) << 12"),
         ],
     );
-    let text = std::fs::read_to_string(corpus("arms.rs")).unwrap();
+    let text = text_of(corpus("arms.rs"));
     let read = |old: &str, new: &str| {
         assert_eq!(text.matches(old).count(), 1, "{old}");
         cverif::rust::parse_text("arms.rs", &text.replace(old, new))
@@ -1192,7 +1199,7 @@ fn an_import_from_a_child_that_globs_its_parent_is_no_cycle() {
             ("chained", "$e.wrapping_mul(2)", "$e.wrapping_mul(4)"),
         ],
     );
-    let text = std::fs::read_to_string(corpus("child_glob.rs")).unwrap();
+    let text = text_of(corpus("child_glob.rs"));
     let read = |old: &str, new: &str| {
         assert_eq!(text.matches(old).count(), 1, "{old}");
         cverif::rust::parse_text("child_glob.rs", &text.replace(old, new))
@@ -1248,7 +1255,7 @@ fn naming_core_again_leaves_it_the_standard_library() {
             ),
         ],
     );
-    let text = std::fs::read_to_string(corpus("core_self.rs")).unwrap();
+    let text = text_of(corpus("core_self.rs"));
     let read = |old: &str, new: &str| {
         assert_eq!(text.matches(old).count(), 1, "{old}");
         cverif::rust::parse_text("core_self.rs", &text.replace(old, new))
@@ -1407,7 +1414,7 @@ fn an_import_of_the_standard_drop_is_the_trait() {
             ("guarded", "let _guard = private::Guard(p);", "let _guard = p;"),
         ],
     );
-    let text = std::fs::read_to_string(corpus("drop_import.rs")).unwrap();
+    let text = text_of(corpus("drop_import.rs"));
     let read = |old: &str, new: &str| {
         assert_eq!(text.matches(old).count(), 1, "{old}");
         cverif::rust::parse_text("drop_import.rs", &text.replace(old, new))
@@ -1480,7 +1487,7 @@ fn a_macro_left_in_a_block_stops_the_crate_unless_it_adds_no_item() {
             ),
         ],
     );
-    let text = std::fs::read_to_string(corpus("unread.rs")).unwrap();
+    let text = text_of(corpus("unread.rs"));
     let read = |old: &str, new: &str| {
         assert_eq!(text.matches(old).count(), 1, "{old}");
         cverif::rust::parse_text("unread.rs", &text.replace(old, new))
@@ -1897,7 +1904,7 @@ fn a_module_that_an_unknown_condition_leaves_out_adds_nothing_to_the_crate() {
         "x.wrapping_add(1)",
         "x.wrapping_add(2)",
     );
-    let text = std::fs::read_to_string(corpus("cfg_module.rs")).unwrap();
+    let text = text_of(corpus("cfg_module.rs"));
     let read = |old: &str, new: &str| {
         assert_eq!(text.matches(old).count(), 1, "{old}");
         cverif::rust::parse_text("cfg_module.rs", &text.replace(old, new))
