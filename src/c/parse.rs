@@ -3175,8 +3175,57 @@ impl<'a> Parser<'a> {
         // declarator is that declarator's, and says nothing of the next: in `void stop(void)
         // __attribute__((noreturn)), log(int);` only `stop` does not return.)
         let spec_noreturn = self.noreturn_seen;
+        // (So is every other attribute, and each mark of `cverif.h`.  GCC 16.2 and clang 22
+        // agree, as the binding of the symbols shows: in `void c1(void)
+        // __attribute__((weak)), c2(void);` only `c1` is weak, in `void d1(void),
+        // __attribute__((weak)) d2(void), d3(void);` only `d2`, in `int
+        // *__attribute__((weak)) e1, e2;` only `e1`, and in `__attribute__((weak)) void
+        // a1(void), a2(void);` both; `naked` and objects the same.  Kept from one declarator
+        // to the next, `uint32_t clock PUBLIC, key;` declared `key` public too.)
+        let spec_seen = (
+            (
+                self.gnu_inline_seen,
+                self.weak_seen,
+                self.weak_sym_seen,
+                self.naked_seen,
+            ),
+            (
+                self.returns_twice_seen,
+                self.no_ssp_seen,
+                self.optimize_ssp_seen,
+                self.optimize_untyped_seen,
+            ),
+            (
+                self.pinned_seen,
+                self.alias_seen,
+                self.entered_seen,
+                self.secret_seen,
+                self.ct_seen,
+            ),
+        );
         loop {
             self.noreturn_seen = spec_noreturn;
+            (
+                (
+                    self.gnu_inline_seen,
+                    self.weak_seen,
+                    self.weak_sym_seen,
+                    self.naked_seen,
+                ),
+                (
+                    self.returns_twice_seen,
+                    self.no_ssp_seen,
+                    self.optimize_ssp_seen,
+                    self.optimize_untyped_seen,
+                ),
+                (
+                    self.pinned_seen,
+                    self.alias_seen,
+                    self.entered_seen,
+                    self.secret_seen,
+                    self.ct_seen,
+                ),
+            ) = spec_seen;
             self.aligned = spec_aligned;
             self.may_alias_pending = self.may_alias_pending.max(spec_may_alias);
             self.last_const = spec.is_const;

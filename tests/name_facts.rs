@@ -24,6 +24,9 @@
 //!   No wrong result was found for this one (the tests keep the outcome that was right
 //!   before and after).
 //!
+//! * The attributes of one declarator of a list, which the parser kept for the declarators
+//!   after it: `unsigned s1 SECRET, s2 PUBLIC;` declared `s2` both, which is an error.
+//!
 //! The images are kept as their bytes (GCC 16.2.1, `-mcpu=cortex-m4 -mthumb -Os`, linked at
 //! 0x8000, the listings beside them), so the tests need no compiler; the one test that
 //! needs a call of a function the image does not have builds a relocatable object, and is
@@ -685,4 +688,31 @@ fn the_value_of_an_earlier_call_is_that_of_the_same_function() {
             describe(&r)
         );
     }
+}
+
+// ----- the attributes of the declarators of a list ----------------------------------------------
+
+/// An attribute among the specifiers of a declaration is every declarator's; one after a
+/// declarator, or before a declarator that is not the first, is that declarator's alone.
+/// GCC 16.2 and clang 22 agree (measured by the binding of the symbols with `weak`, for
+/// functions and for objects, and by the code of the functions with `naked` and
+/// `noreturn`).  The parser kept the attributes of a declarator for those after it, the
+/// marks of `cverif.h` included: `unsigned s1 SECRET, s2 PUBLIC, s3;` declared `s2` secret
+/// and public, which is refused as a contradiction, and `unsigned u1, u2 PUBLIC, u3;`
+/// declared `u3` public, which is an assumption nobody made.
+#[test]
+fn an_attribute_after_a_declarator_is_that_declarator_s() {
+    let image = image(PURE_XY, PURE_XY_SYMBOLS);
+    let prog = parse(&image, &["decl_list.c"]);
+    let names = |set: &mut dyn Iterator<Item = &str>| {
+        let mut all: Vec<String> = set.map(str::to_string).collect();
+        all.sort();
+        all.join(" ")
+    };
+    assert_eq!(names(&mut prog.naked.iter().map(|n| &**n)), "m1 m2 n1");
+    assert_eq!(names(&mut prog.returns_twice.iter().map(|n| &**n)), "q1 q2 r2");
+    assert_eq!(names(&mut prog.constant_time.iter().map(|n| &**n)), "c1 c3 c4");
+    assert_eq!(names(&mut prog.secret_globals.iter().map(|n| &**n)), "s1 t1 t2");
+    assert_eq!(names(&mut prog.public_globals.iter().map(|n| &**n)), "s2 u2");
+    assert_eq!(cverif::ct::validate(&prog, &cverif::ct::Options::default()), Ok(()));
 }
