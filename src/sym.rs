@@ -310,6 +310,17 @@ pub const ORDER_ARGS: u8 = 8;
 /// binary operator with a comma operator in an operand (`x + (a, b)`), what the comma
 /// sequences before the operand's value (`a`) is evaluated before both operands.
 pub const ORDER_SPLIT: u8 = 16;
+/// The store of an assignment is made before the stores its operands make as side effects
+/// (`*c = (*i)++` with `c` a byte of `*i`; the default makes the side effects first).  C
+/// sequences the store after the values of the operands only (C11 6.5.16p3).  Tried by
+/// itself, and such a point is turned round on its own (`Ctx::flip_order`) only then.
+pub const ORDER_STORES: u8 = 32;
+/// No order: the source is run only on the inputs where no store of an assignment shares
+/// a byte with a store its operands make as a side effect, as a condition of the path.  On
+/// those the order of `ORDER_STORES` is nothing a binary can show, so what differs there in
+/// every other order differs.  Nothing else is concluded from such a run: it leaves inputs
+/// out that C defines.
+pub const ORDER_APART: u8 = 64;
 
 /// Most order points turned round one by one per function (see `Ctx::flip_order`).
 const ORDER_FLIPS: usize = 4;
@@ -687,6 +698,10 @@ pub struct Ctx {
     /// Where another order could have been observed: the kinds of expression (`ORDER_*`)
     /// both of whose parts did something a callee or the outside world can tell apart.
     pub order_seen: u8,
+    /// Those among `ub` that are no undefined behaviour of the source: the conditions under
+    /// which two stores share no byte, in a run on those inputs only (`ORDER_APART`).  An
+    /// explanation lists them with the path, not with what is assumed.
+    pub(crate) apart: Vec<T>,
     /// The points of the current path where the language leaves the order of evaluation
     /// open, in the order they were evaluated (see `Ctx::order_point`).
     pub(crate) order_trail: Vec<OrderPoint>,
@@ -874,6 +889,7 @@ impl Ctx {
             hosted_guessed: false,
             ram_code: false,
             order_seen: 0,
+            apart: Vec::new(),
             order_trail: Vec::new(),
             abandon: false,
             order_flips: HashSet::new(),
@@ -1145,6 +1161,7 @@ impl Ctx {
         self.pc.clear();
         self.pc.extend_from_slice(pre);
         self.ub.clear();
+        self.apart.clear();
         self.symbolic_rom_read = false;
         self.ub_held.clear();
         self.model.clear();
@@ -2637,6 +2654,9 @@ impl Ctx {
             }
             if model {
                 self.model.insert(c);
+            }
+            if self.apart.contains(&u) {
+                self.apart.push(c);
             }
         }
         self.model_sat = None;

@@ -13044,13 +13044,25 @@ fn verify_orders(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opt
     // that differs from the source run in one order is the source's all the same if it is
     // the source run in another.  The other orders are tried where they could be told apart.
     if matches!(first.report.status, Status::Mismatch(_)) && seen != 0 && opts.order == 0 && opts.dump == 0 {
-        let mut orders: Vec<u8> = (1..32u8).filter(|o| o & !seen == 0).collect();
+        if seen & crate::sym::ORDER_STORES != 0
+            && let Some(apart) = differs_apart(prog, image, env, fid, opts, &mut first)
+        {
+            return apart;
+        }
+        let mut orders: Vec<u8> = (1..crate::sym::ORDER_STORES).filter(|o| o & !seen == 0).collect();
         orders.sort_by_key(|o| (o.count_ones(), *o));
+        orders.truncate(ORDERS_TRIED);
+        // (The assignments' stores before the stores of their operands: by itself, last.
+        // In that run each such store is a point that may be turned back, see
+        // `c::exec::CExec::unsequenced`.)
+        if seen & crate::sym::ORDER_STORES != 0 {
+            orders.push(crate::sym::ORDER_STORES);
+        }
         // A difference is one in every order: an order in which nothing could be decided
         // leaves the question open, and that is then the verdict.
         let mut undecided: Option<FuncOutcome> = None;
         let mut chosen: Option<FuncOutcome> = None;
-        for order in orders.into_iter().take(ORDERS_TRIED) {
+        for order in orders {
             let other = verify_in_order(
                 prog,
                 image,
@@ -13094,7 +13106,72 @@ fn verify_orders(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opt
     first
 }
 
-/// Orders of evaluation tried after the usual one before a difference is reported.
+/// A function that differs from the binary where an assignment's store may share bytes with
+/// a store its operands make as a side effect (`c::exec::CExec::unsequenced`): whether it
+/// differs on the inputs where no two such stores do (`sym::ORDER_APART`), in the usual
+/// order and in each of the other orders tried.  On those inputs the order of the two
+/// stores is nothing the binary can show, so that is a difference in every order, and the
+/// outcome is the one of the usual order there: its counterexample is an input on which no
+/// order matters, and its explanation lists what makes it one with the path.  This is most
+/// differences, and it is found at a fraction of what the orders cost where the two stores
+/// may meet.  None where one of the runs is anything but a difference: nothing is concluded
+/// from it then, and every order is tried on every input.
+///
+/// What the runs spent is added to `first`, and is what the outcome given says was spent.
+fn differs_apart(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+    first: &mut FuncOutcome,
+) -> Option<FuncOutcome> {
+    let outer = ORDER_SEEN.with(|m| m.replace(0));
+    let mut orders: Vec<u8> = vec![0];
+    let mut usual: Option<FuncOutcome> = None;
+    let mut at = 0;
+    while at < orders.len() {
+        let order = orders[at];
+        let other = verify_in_order(
+            prog,
+            image,
+            env,
+            fid,
+            &Options {
+                order: order | crate::sym::ORDER_APART,
+                merge: opts.merge && order == 0,
+                ..opts.clone()
+            },
+        );
+        first.report.millis += other.report.millis;
+        first.report.sat_calls += other.report.sat_calls;
+        first.report.conflicts += other.report.conflicts;
+        first.report.work += other.report.work;
+        if !matches!(other.report.status, Status::Mismatch(_)) {
+            usual = None;
+            break;
+        }
+        if at == 0 {
+            // (The kinds of order the usual one came by, as in `verify_orders`.)
+            let seen = ORDER_SEEN.with(|m| m.get());
+            orders.extend((1..crate::sym::ORDER_STORES).filter(|o| o & !seen == 0));
+            orders[1..].sort_by_key(|o| (o.count_ones(), *o));
+            orders.truncate(1 + ORDERS_TRIED);
+            usual = Some(other);
+        }
+        at += 1;
+    }
+    ORDER_SEEN.with(|m| m.set(outer));
+    let mut usual = usual?;
+    usual.report.millis = first.report.millis;
+    usual.report.sat_calls = first.report.sat_calls;
+    usual.report.conflicts = first.report.conflicts;
+    usual.report.work = first.report.work;
+    Some(usual)
+}
+
+/// Orders of evaluation tried after the usual one before a difference is reported (and
+/// then the one of `sym::ORDER_STORES`).
 const ORDERS_TRIED: usize = 15;
 
 thread_local! {
@@ -14312,8 +14389,34 @@ fn verify_following(
         // (All of them, whichever the first proof relied on: a build may have been made
         // with every one of them so, and the second proof then meets no other guess.)
         let bits = BUILD_GUESSES.iter().fold(0, |b, g| b | g.1);
-        let again =
+        let mut again =
             crate::c::exec::under_strictest(bits, || verify_following_once(prog, image, env, fid, opts, follow));
+        // A difference in the second reading is one in the usual order of evaluation, and
+        // the other orders are tried after a difference only (`verify_orders`), not after
+        // the result of two readings.  Where the second reading leaves open in which order
+        // an assignment's store and the stores of its operands are made (two stores that
+        // the first reading's rule keeps apart), it is read once more with those turned
+        // round: what proves it in one order proves every reading.
+        if matches!(again.report.status, Status::Mismatch(_))
+            && opts.order == 0
+            && opts.dump == 0
+            && ORDER_SEEN.with(|m| m.get()) & crate::sym::ORDER_STORES != 0
+        {
+            let turned = Options {
+                order: crate::sym::ORDER_STORES,
+                merge: false,
+                ..opts.clone()
+            };
+            let mut other =
+                crate::c::exec::under_strictest(bits, || verify_following_once(prog, image, env, fid, &turned, follow));
+            if other.report.status == Status::Proved {
+                std::mem::swap(&mut again, &mut other);
+            }
+            again.report.millis += other.report.millis;
+            again.report.sat_calls += other.report.sat_calls;
+            again.report.conflicts += other.report.conflicts;
+            again.report.work += other.report.work;
+        }
         let first: Vec<&str> = guessed.iter().map(|g| g.2).collect();
         let other: Vec<&str> = guessed.iter().map(|g| g.3).collect();
         let all: Vec<&str> = BUILD_GUESSES.iter().map(|g| g.0).collect();

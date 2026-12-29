@@ -467,3 +467,324 @@ fn emit_changed_differs() {
         assert!(matches!(check_emit(&raw(&code)), Status::Mismatch(_)), "{what}");
     }
 }
+
+// ----- two stores that are not sequenced ----------------------------------------------------
+//
+// The store of an assignment is sequenced after the values of its operands, not after the
+// stores they make as side effects (C11 6.5.16p3, 6.5.2.4p2).  Two such stores to the same
+// scalar object are undefined (6.5p2), and that much is assumed.  Two that only share bytes
+// were taken not to overlap at all, so code that stored something else where they do was
+// proved.  They are now made in either order, and in no other way.
+
+/// A raw image of the function `name` alone, built for a Cortex-M4, from the halfwords of
+/// its code.
+fn raw_fn(name: &str, code: &[u16]) -> Image {
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let symbols = format!("00010000 {:08x} T {name}\n", bytes.len());
+    let mut image = Image::from_raw(&bytes, 0x10000, &symbols).unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m4").unwrap();
+    image
+}
+
+const STORES: &str = "
+union u { int i; char c; short s; };
+struct st { char *dst; const char *src; int n; int m; unsigned char buf[16]; unsigned short w[8]; };
+
+/* A byte of the int incremented, half of the long long, a member of the union, half of the
+   int: two stores that share bytes where the pointers say so. */
+void f1(char *cp, int *ip) { *cp = (*ip)++; }
+void f2(int *ip, long long *lp) { *ip = (*lp)++; }
+void f3(union u *u) { u->c = u->i++; }
+void f4(short *sp, int *ip) { *sp = (*ip)++; }
+/* The same scalar object where the pointers are equal. */
+void f5(int *p, int *q) { *p = (*q)++; }
+
+/* What is sequenced before the store: what a comma operator ends, and a side effect that
+   a value of the assignment may have been read from (the value returned shows which byte
+   was read). */
+void comma(char *cp, int *ip, int *jp) { *cp = ((*ip)++, *jp); }
+int seen(char *cp, int *ip, char *jp) { return *cp = (*ip)++ + *jp; }
+int compound(char *cp, int *ip) { return *cp += (*ip)++; }
+
+/* Two statements whose stores to `s->n` a compiler makes as one. */
+void twice(struct st *s, int v) { s->w[s->n++] = v; s->w[s->n++] = v >> 16; }
+";
+
+use cverif::c::exec::Aliasing;
+
+/// `name` of `STORES` against `code`, the source held to the aliasing rules `aliasing`.
+fn check_stores(name: &str, code: &[u16], aliasing: Aliasing) -> Status {
+    let image = raw_fn(name, code);
+    let mut opts = Options::default();
+    opts.only = vec![name.into()];
+    opts.jobs = 2;
+    opts.aliasing = aliasing;
+    let prog = cverif::c::parse_text("stores.c", STORES, &cverif::c::Options::for_image(&image)).expect("parse C");
+    let r = verify(&prog, &image, &opts);
+    assert_eq!(r.funcs.len(), 1, "{name}\n{}", describe(&r));
+    r.funcs.into_iter().next().unwrap().status
+}
+
+/// A function's name and its code in three versions (see `TWO_STORES`).
+type Orders = (&'static str, &'static [u16], &'static [u16], &'static [u16]);
+
+/// Each function of `STORES` with two stores that may share bytes: (name, the side effect
+/// stored first, the assignment's store first, neither).  The first is what GCC 16 emits at
+/// `-Os`; the two others are the function written out in statements, the last one storing
+/// 0x55 where the two pointers are equal (`f3`: storing 0x55 for the count):
+///
+/// ```text
+/// f1, side effect first        assignment first         neither
+/// ldr  r3, [r1]                ldr  r3, [r1]            ldr  r3, [r1]
+/// adds r2, r3, #1              strb r3, [r0]            adds r2, r3, #1
+/// str  r2, [r1]                adds r3, #1              cmp  r1, r0
+/// strb r3, [r0]                str  r3, [r1]            it   eq
+/// bx   lr                      bx   lr                  moveq r3, #0x55
+///                                                       str  r2, [r1]
+///                                                       strb r3, [r0]
+///                                                       bx   lr
+/// ```
+const TWO_STORES: [Orders; 5] = [
+    (
+        "f1",
+        &[0x680b, 0x1c5a, 0x600a, 0x7003, 0x4770],
+        &[0x680b, 0x7003, 0x3301, 0x600b, 0x4770],
+        &[0x680b, 0x1c5a, 0x4281, 0xbf08, 0x2355, 0x600a, 0x7003, 0x4770],
+    ),
+    (
+        "f2",
+        &[
+            0xe9d1, 0x3200, 0xb510, 0x1c5c, 0xf142, 0x0200, 0xe9c1, 0x4200, 0x6003, 0xbd10,
+        ],
+        &[0xe9d1, 0x3200, 0x6003, 0x3301, 0xf142, 0x0200, 0xe9c1, 0x3200, 0x4770],
+        &[
+            0xe9d1, 0x3200, 0xb510, 0x1c5c, 0xf142, 0x0200, 0x4281, 0xbf08, 0x2355, 0xe9c1, 0x4200, 0x6003, 0xbd10,
+        ],
+    ),
+    (
+        "f3",
+        &[0x6803, 0x1c5a, 0x6002, 0x7003, 0x4770],
+        &[0x6803, 0x3301, 0x6003, 0x4770],
+        &[0x6803, 0x2255, 0x6002, 0x7003, 0x4770],
+    ),
+    (
+        "f4",
+        &[0x680b, 0x1c5a, 0x600a, 0x8003, 0x4770],
+        &[0x680b, 0x8003, 0x3301, 0x600b, 0x4770],
+        &[0x680b, 0x1c5a, 0x4281, 0xbf08, 0x2355, 0x600a, 0x8003, 0x4770],
+    ),
+    (
+        "f5",
+        &[0x680b, 0x1c5a, 0x600a, 0x6003, 0x4770],
+        &[0x680b, 0x6003, 0x3301, 0x600b, 0x4770],
+        &[0x680b, 0x1c5a, 0x4281, 0xbf08, 0x2355, 0x600a, 0x6003, 0x4770],
+    ),
+];
+
+/// Code that makes the two stores in either order is the source, whatever the aliasing
+/// rules: the side effect first (what GCC and clang emit) and the assignment's store first
+/// (which was a `MISMATCH` for the members of a union, whose places are known).
+#[test]
+fn two_stores_are_made_in_either_order() {
+    for aliasing in [Aliasing::Off, Aliasing::Standard, Aliasing::Compiler] {
+        for (name, effect_first, assignment_first, _) in TWO_STORES {
+            assert_eq!(
+                check_stores(name, effect_first, aliasing),
+                Status::Proved,
+                "{name}, the side effect first, {aliasing:?}"
+            );
+            assert_eq!(
+                check_stores(name, assignment_first, aliasing),
+                Status::Proved,
+                "{name}, the assignment's store first, {aliasing:?}"
+            );
+        }
+    }
+}
+
+/// Code that stores something else where the two stores share bytes is neither order.  It
+/// was proved, on the assumption that the two never overlap.  With the compilers' aliasing
+/// rule an `int` and a `long long` or a `short` never meet, which the result then names
+/// (where the rule is not known to be the build's, the function is not proved).
+#[test]
+fn code_that_makes_neither_order_of_two_stores_differs() {
+    for (name, _, _, neither) in TWO_STORES {
+        if name == "f5" {
+            continue;
+        }
+        let status = check_stores(name, neither, Aliasing::Off);
+        assert!(matches!(status, Status::Mismatch(_)), "{name}: {status:?}");
+        // (A `char` may be an access to any object, and the members of a union are at
+        // known places: no rule keeps those apart.)
+        let typed = check_stores(name, neither, Aliasing::Compiler);
+        match name {
+            "f1" | "f3" => assert!(matches!(typed, Status::Mismatch(_)), "{name}: {typed:?}"),
+            _ => assert!(
+                matches!(&typed, Status::Inconclusive(why) if why.starts_with("not_sure: ") && why.contains("MISMATCH")),
+                "{name}: {typed:?}"
+            ),
+        }
+    }
+}
+
+/// A difference that shows where the two stores share no byte is reported there: on such an
+/// input the order of the two is nothing a binary can show, so it is a difference in every
+/// order.  `f1` with the count incremented by two (`adds r2, r3, #2`) differs on every
+/// input, and the one reported has `cp` outside `*ip`.
+#[test]
+fn a_difference_is_shown_where_the_two_stores_are_apart() {
+    let wrong = [0x680b, 0x1c9a, 0x600a, 0x7003, 0x4770];
+    for aliasing in [Aliasing::Off, Aliasing::Compiler] {
+        let status = check_stores("f1", &wrong, aliasing);
+        let Status::Mismatch(why) = &status else {
+            panic!("{aliasing:?}: {status:?}");
+        };
+        let reg = |name: &str| -> u32 {
+            let at = why
+                .find(name)
+                .unwrap_or_else(|| panic!("{aliasing:?}: no {name} in {why}"));
+            let hex: String = why[at + name.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect();
+            u32::from_str_radix(&hex, 16).unwrap()
+        };
+        let (cp, ip) = (reg("r0=0x"), reg("r1=0x"));
+        assert!(cp.wrapping_sub(ip) >= 4, "{aliasing:?}: cp is a byte of *ip in {why}");
+    }
+}
+
+/// Two side effects on the same scalar object that are not sequenced are undefined (C11
+/// 6.5p2): `*p = (*q)++` with `p == q`.  That is what is assumed, and no more: the code that
+/// stores 0x55 there is the source, and code that stores it where `q` is the next `int`
+/// (two objects) is not.
+#[test]
+fn one_scalar_object_stored_twice_is_undefined() {
+    let (name, _, _, neither) = TWO_STORES[4];
+    for aliasing in [Aliasing::Off, Aliasing::Compiler] {
+        assert_eq!(check_stores(name, neither, aliasing), Status::Proved, "{aliasing:?}");
+        // ldr r3, [r1]; add.w ip, r3, #1; adds r2, r0, #4; cmp r1, r2; it eq; moveq r3, #0x55;
+        // str.w ip, [r1]; str r3, [r0]; bx lr
+        let next = [
+            0x680b, 0xf103, 0x0c01, 0x1d02, 0x4291, 0xbf08, 0x2355, 0xf8c1, 0xc000, 0x6003, 0x4770,
+        ];
+        let status = check_stores(name, &next, aliasing);
+        assert!(matches!(status, Status::Mismatch(_)), "{aliasing:?}: {status:?}");
+    }
+}
+
+/// What C sequences before the store of an assignment stays before it.  A side effect that
+/// a comma operator ends (`*cp = ((*ip)++, *jp)`): code that stores `*cp` first differs.
+/// A side effect that a value of the assignment was read after (`*cp = (*ip)++ + *jp` and
+/// `*cp += (*ip)++`, the byte read after the count is stored, which the value returned
+/// shows): code that then stores the count once more after `*cp` is no order of the
+/// source's, while the read, the store of `*cp` and the store of the count in that order
+/// is one.  Both were proved, the two stores taken apart.
+#[test]
+fn a_side_effect_sequenced_before_the_store_stays_before_it() {
+    // ldr r3, [r1]; adds r3, #1; str r3, [r1]; ldr r3, [r2]; strb r3, [r0]; bx lr
+    let comma = [0x680b, 0x3301, 0x600b, 0x6813, 0x7003, 0x4770];
+    // ldr r3, [r1]; cmp r1, r2; add.w r3, r3, #1; ite ne; ldrne r2, [r2]; moveq r2, r3;
+    // strb r2, [r0]; str r3, [r1]; bx lr
+    let comma_store_first = [
+        0x680b, 0x4291, 0xf103, 0x0301, 0xbf14, 0x6812, 0x461a, 0x7002, 0x600b, 0x4770,
+    ];
+    // push {r4, lr}; ldr r3, [r1]; adds r4, r3, #1; str r4, [r1]; ldrb r2, [r2]; add r3, r2;
+    // strb r3, [r0]; uxtb r0, r3; pop {r4, pc}
+    let seen = [0xb510, 0x680b, 0x1c5c, 0x600c, 0x7812, 0x4413, 0x7003, 0xb2d8, 0xbd10];
+    // push {r4, lr}; ldrb r3, [r2]; ldr r4, [r1]; add r3, r4; strb r3, [r0]; adds r4, #1;
+    // str r4, [r1]; uxtb r0, r3; pop {r4, pc}
+    let seen_read_first = [0xb510, 0x7813, 0x680c, 0x4423, 0x7003, 0x3401, 0x600c, 0xb2d8, 0xbd10];
+    // `seen` with `str r4, [r1]` once more after `strb r3, [r0]`.
+    let seen_stored_again = [
+        0xb510, 0x680b, 0x1c5c, 0x600c, 0x7812, 0x4413, 0x7003, 0x600c, 0xb2d8, 0xbd10,
+    ];
+    // ldr r3, [r1]; adds r2, r3, #1; str r2, [r1]; ldrb r2, [r0]; add r3, r2; strb r3, [r0];
+    // uxtb r0, r3; bx lr
+    let compound = [0x680b, 0x1c5a, 0x600a, 0x7802, 0x4413, 0x7003, 0xb2d8, 0x4770];
+    // ldr r2, [r1]; ldrb r3, [r0]; add r3, r2; adds r2, #1; strb r3, [r0]; str r2, [r1];
+    // uxtb r0, r3; bx lr
+    let compound_read_first = [0x680a, 0x7803, 0x4413, 0x3201, 0x7003, 0x600a, 0xb2d8, 0x4770];
+    // push {r4, lr}; ldr r3, [r1]; adds r2, r3, #1; str r2, [r1]; ldrb r4, [r0]; add r3, r4;
+    // strb r3, [r0]; str r2, [r1]; uxtb r0, r3; pop {r4, pc}
+    let compound_stored_again = [
+        0xb510, 0x680b, 0x1c5a, 0x600a, 0x7804, 0x4423, 0x7003, 0x600a, 0xb2d8, 0xbd10,
+    ];
+    for aliasing in [Aliasing::Off, Aliasing::Compiler] {
+        for (name, code, what) in [
+            ("comma", &comma[..], "the comma's side effect first"),
+            ("seen", &seen[..], "the count stored, the byte read, the store"),
+            (
+                "seen",
+                &seen_read_first[..],
+                "the byte read, the store, the count stored",
+            ),
+            ("compound", &compound[..], "the count stored, the byte read, the store"),
+            (
+                "compound",
+                &compound_read_first[..],
+                "the byte read, the store, the count stored",
+            ),
+        ] {
+            assert_eq!(
+                check_stores(name, code, aliasing),
+                Status::Proved,
+                "{name}, {what}, {aliasing:?}"
+            );
+        }
+        for (name, code, what) in [
+            (
+                "comma",
+                &comma_store_first[..],
+                "the store before the comma's side effect",
+            ),
+            (
+                "seen",
+                &seen_stored_again[..],
+                "the count stored once more after the store",
+            ),
+            (
+                "compound",
+                &compound_stored_again[..],
+                "the count stored once more after the store",
+            ),
+        ] {
+            let status = check_stores(name, code, aliasing);
+            assert!(
+                matches!(status, Status::Mismatch(_)),
+                "{name}, {what}, {aliasing:?}: {status:?}"
+            );
+        }
+    }
+}
+
+/// Two statements that each store an element and the count (`s->w[s->n++] = v`), as GCC 16
+/// emits them at `-O1`: it stores the count once, after the first element and before the
+/// second, which is the first statement with its assignment's store first and the second
+/// with the count first.  Proved under each aliasing rule, also where the rule is not known
+/// to be the build's and the function is read once more without it.  A store moved to
+/// another element differs.
+///
+/// ```text
+/// ldr  r3, [r0, #8]            s->n
+/// add.w r2, r0, r3, lsl #1
+/// strh r1, [r2, #32]           s->w[n] = v
+/// adds r3, #2
+/// str  r3, [r0, #8]            s->n = n + 2
+/// asrs r1, r1, #16
+/// strh r1, [r2, #34]           s->w[n + 1] = v >> 16
+/// bx   lr
+/// ```
+#[test]
+fn two_statements_whose_counts_are_stored_once() {
+    let code = [0x6883, 0xeb00, 0x0243, 0x8411, 0x3302, 0x6083, 0x1409, 0x8451, 0x4770];
+    for aliasing in [Aliasing::Off, Aliasing::Standard, Aliasing::Compiler] {
+        assert_eq!(check_stores("twice", &code, aliasing), Status::Proved, "{aliasing:?}");
+        // strh r1, [r2, #34] -> strh r1, [r2, #36]
+        let mut moved = code;
+        assert_eq!(moved[7], 0x8451);
+        moved[7] = 0x8491;
+        let status = check_stores("twice", &moved, aliasing);
+        assert!(matches!(status, Status::Mismatch(_)), "{aliasing:?}: {status:?}");
+    }
+}

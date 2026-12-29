@@ -597,7 +597,19 @@ pub(crate) fn capture(
             }
         }
         e.path = decisions(ctx, &t, prog, &mut e.dag, &mut imp);
-        e.assumptions = ctx.ub.iter().map(|&u| e.dag.import(&mut imp, u)).collect();
+        // (What only chose the inputs of the run is a condition of the path, not undefined
+        // behaviour of the source: see `Ctx::apart`.)
+        let (apart, ub): (Vec<T>, Vec<T>) = ctx.ub.iter().partition(|u| ctx.apart.contains(u));
+        for u in apart {
+            let cond = e.dag.import(&mut imp, u);
+            e.path.push(Decision {
+                cond,
+                side: Side::Source,
+                line: None,
+                addr: None,
+            });
+        }
+        e.assumptions = ub.iter().map(|&u| e.dag.import(&mut imp, u)).collect();
         if let Some(p) = prog {
             e.dag.alias = aliases(p, fid, &e.dag.syms);
         }

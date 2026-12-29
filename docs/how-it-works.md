@@ -1745,11 +1745,52 @@ of one byte of the `int` being stored is an access to "the same scalar object"
 can be argued both ways, and accepting either order and nothing else is right
 under both readings (if it is undefined, anything is allowed, and two outcomes
 are less than anything). Nothing is said in the report for it, because nothing
-is assumed. Two *stores* that are not sequenced are another matter, as before:
-the store of an assignment and a store that one of its operands makes as a side
-effect (`code[n++] = v` with `code[n]` a byte of `n`), both through pointers,
-are taken not to overlap, a condition for defined behaviour that `--explain`
-lists with the others.
+is assumed.
+
+Two *stores* that are not sequenced are read the same way. The store of an
+assignment is sequenced after the values of its operands, not after the stores
+they make as side effects (C11 6.5.16p3, 6.5.2.4p2): in `code[n++] = v` the
+store to `n` and the store to `code[n]` are unsequenced. Two side effects on the
+same scalar object are undefined (6.5p2), and that much is assumed: of two
+lvalues of scalar types of one size, both through pointers, that they are not at
+the same address (`*p = (*q)++` is read with `p != q`, a condition for defined
+behaviour that `--explain` lists with the others, as that inequality). Where the
+two stores only share bytes (`code[n]` a byte of `n`, an `int` that is half of
+the `long long` incremented, two members of a union) nothing is assumed, and the
+binary must do what one of the two orders does: the side effects first, which
+is what GCC and clang emit, or the assignment's store first. Code that stores
+anything else there is a `MISMATCH`. (Under the compilers' aliasing rule an `int`
+and a `short` or a `long long` never meet, which is then the assumption the
+result names, as for any two accesses.)
+
+The assignment's store is made first only where that is an order of the
+source's. A side effect that a comma operator, `&&`, `||`, `?:` or a call ends
+before the value of the right side is known stays before the store. So does one
+that a value of the assignment may have been read from: in `*c = (*i)++ + *j`
+with `*j` read after `*i` was stored, the store to `*i` comes before the store
+to `*c` in every order; with `*j` read before it, the store to `*c` may come
+first. The side effects all come before the store or all after it: no order
+with the store between two of them is tried, though C allows it. The store of a
+structure, of a bit-field, or to a local object is made after the side effects
+only, and nothing is assumed of it. A Rust function evaluates in one order, and
+is read as before: its two stores are taken not to overlap.
+
+The order with the assignments' stores first is tried last, after the other
+orders, and only for a function that differs in the usual one. Before that,
+such a function is compared on the inputs alone where no two of these stores
+share a byte. On those the order of the two is nothing a binary can show, so a
+function that differs there in the usual order and in each other order tried
+differs, whatever the stores' order: that is the `MISMATCH` reported, its
+counterexample is such an input, and `--explain` lists what makes it one (the
+two places apart) among the conditions of the path, not among what is assumed.
+Only a function that does not differ there is compared in the other orders on
+every input. This is for speed alone: most differences are found on those
+inputs, at a fraction of the cost of comparing where two stores may meet.
+
+Where the image does not record whether a unit was built with strict aliasing,
+a function proved with the rule is read once more without it, and two stores
+that the rule kept apart may then share bytes: that second reading is also
+tried with the assignments' stores first before its difference is reported.
 
 Two accesses are taken to have a byte in common unless they are known not to:
 at a known distance from each other (two members of one structure), in two

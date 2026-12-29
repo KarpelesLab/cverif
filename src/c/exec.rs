@@ -4126,7 +4126,13 @@ fn comma_prefix<'e>(mut e: &'e Expr, out: &mut Vec<&'e Expr>) -> Option<&'e Expr
 
 fn beside_prev<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
     fn has_prev(e: &Expr) -> bool {
-        matches!(e.kind, EK::Prev) || e.children().into_iter().any(has_prev)
+        match &e.kind {
+            EK::Prev => true,
+            // (The `Prev` in the new value of another `a op= b` inside, `x += (*i)++`, is
+            // that one's own.)
+            EK::AssignOp(lv, ..) => has_prev(lv),
+            _ => e.children().into_iter().any(has_prev),
+        }
     }
     match &e.kind {
         EK::Prev => true,
@@ -8253,30 +8259,184 @@ impl<'a> CExec<'a> {
     }
 
     /// An assignment is about to store to `addr`.  The stores its operands made as side
-    /// effects (`a[i++] = v`) with no sequence point since are unsequenced relative to it,
-    /// and two unsequenced side effects on one scalar object are undefined (C11 6.5p2):
-    /// compilers order them as they please.
-    fn unsequenced(&mut self, ctx: &mut Ctx, seq0: u64, addr: T, ty: TypeId) -> R<()> {
+    /// effects (`a[i++] = v`) with no sequence point since are unsequenced relative to it:
+    /// its store is sequenced after the values of its operands only (C11 6.5.16p3).
+    ///
+    /// Two unsequenced side effects on one scalar object are undefined (C11 6.5p2), and that
+    /// is all that is assumed: of a side effect of the size of this store, at a place not
+    /// known relative to it, that it is not at the same address.  Two stores that only
+    /// share bytes (a `char` stored in a byte of the `int` the expression increments, an
+    /// `int` in half of a `long long`, two members of a union) are not one scalar object:
+    /// whether that is undefined can be argued both ways, as for a read (`parts_meet`), and
+    /// what holds in both readings is that the two stores are made in one order or in the
+    /// other.  The side effects were made first.  Where the order is turned round at this
+    /// assignment (`sym::ORDER_STORES`) they are made again after its store: what is
+    /// returned is what they left at their places, for `stores_again`.
+    ///
+    /// That other order is one of the source's only where nothing evaluated since the first
+    /// of those side effects read what was stored since: a side effect that a value of the
+    /// assignment was computed from comes before its store in every order.  Where a read
+    /// may have, or what was done since is not all in `rw`, the order is not offered, and
+    /// the binary is held to the one order.  No order with this store between two of the
+    /// side effects is tried.  (`seq0`, `t0`: `access_seq` and `activity` before the
+    /// assignment's operands were evaluated; `site`: the assignment.)
+    ///
+    /// Two stores that may share bytes cost much more to compare than two that do not, and
+    /// most differences are ones on inputs where they do not: `sym::ORDER_APART` runs the
+    /// function on those inputs only, for the driver to report such a difference early.
+    ///
+    /// A Rust function evaluates in one order, and is read as before.
+    fn unsequenced(
+        &mut self,
+        ctx: &mut Ctx,
+        (seq0, t0): (u64, Activity),
+        site: &Expr,
+        addr: T,
+        ty: TypeId,
+    ) -> R<Vec<(Access, T)>> {
         if ctx.region(addr).is_some() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let Some(size) = self.prog().size_of(ty) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let sp = self.seq_points;
-        let side: Vec<(T, u32)> = (self.accesses.iter())
-            .filter(|y| y.store && y.seq > seq0 && y.sp == sp && y.addr != addr && y.guard.is_none())
-            .map(|y| (y.addr, y.size))
+        let side: Vec<Access> = (self.accesses.iter())
+            .filter(|y| y.store && y.seq > seq0 && y.sp == sp && y.guard.is_none())
+            .cloned()
             .collect();
-        for (a, n) in side {
+        let rust = !self.c_orders();
+        // The inputs only on which this store shares no byte with any of them (see
+        // `sym::ORDER_APART`): a path on which one is known to is none of theirs.
+        if !rust && ctx.order & crate::sym::ORDER_APART != 0 {
+            for y in side {
+                let ok = self.disjoint(ctx, addr, size, y.addr, y.size);
+                // (Not one of them where the source is defined under it already.)
+                if !ctx.ub.contains(&ok) && !ctx.tm.is_true(ok) && !ctx.tm.is_false(ok) {
+                    ctx.apart.push(ok);
+                }
+                ctx.assume(ok)?;
+            }
+            return Ok(Vec::new());
+        }
+        let mut meet: Vec<Access> = Vec::new();
+        for y in side {
             // Where the two are known to lie relative to each other (members of one object)
-            // there is nothing to assume.
-            if ctx.tm.const_diff(addr, a).is_some() {
+            // there is nothing to assume.  (Not of one lvalue stored twice either,
+            // `*p = (*p)++`, undefined as it is: it is held to the two orders.)
+            if let Some(d) = ctx.tm.const_diff(addr, y.addr) {
+                let d = d as u32;
+                if !rust && (d < y.size || d.wrapping_neg() < size) {
+                    meet.push(y);
+                }
                 continue;
             }
-            self.assume_disjoint(ctx, addr, size, a, n)?;
+            if rust {
+                self.assume_disjoint(ctx, addr, size, y.addr, y.size)?;
+                continue;
+            }
+            // The same scalar object: two lvalues of scalar types of one size at one address.
+            // (A bit-field is some bits of the bytes its access covers, and a structure is
+            // not a scalar object though its members are: nothing is assumed of those.)
+            let p = self.prog();
+            let whole = |t: TypeId, n: u32| p.is_scalar(t) && p.size_of(t) == Some(n);
+            if y.size == size && whole(ty, size) && whole(y.refty, y.size) && !y.via.bits {
+                let ne = ctx.tm.ne(addr, y.addr);
+                ctx.assume(ne)?;
+            }
+            meet.push(y);
         }
-        Ok(())
+        let mut seen: Vec<(T, u32)> = Vec::new();
+        meet.retain(|y| {
+            let new = !seen.contains(&(y.addr, y.size));
+            seen.push((y.addr, y.size));
+            new
+        });
+        if meet.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Whether the side effects may come after this store.  All that was stored from the
+        // first of them on is then made after it, in the order it was made in: each of
+        // them is a store of `rw`, a scalar's; no load made since may read what one of those
+        // stores stored (its value would be another); and every other store made since
+        // lies apart from this one (it is not made again).
+        let from = t0.3.min(self.rw.len());
+        let mut first = self.rw.len();
+        let mut free = self.events.len() + self.volatile.len() == t0.0;
+        for y in &meet {
+            match (from..self.rw.len()).find(|&k| self.rw[k] == (y.addr, y.size, true)) {
+                Some(k) if (1..=8).contains(&y.size) => first = first.min(k),
+                _ => free = false,
+            }
+        }
+        // (Stores to world memory made otherwise than through an lvalue: more of them than
+        // `rw` has.)
+        let world = (self.rw[from..].iter())
+            .filter(|t| t.2 && ctx.region(t.0).is_none())
+            .count() as u64;
+        free = free && self.mem.stores.saturating_sub(t0.2) <= world;
+        // (Too many pairs to look at: not offered.)
+        let since = self.rw.len() - first.min(self.rw.len());
+        free = free && since.saturating_mul(since) <= MEET_PAIRS;
+        for k in first + 1..self.rw.len() {
+            if !free {
+                break;
+            }
+            let (b, bn, store) = self.rw[k];
+            free = if store {
+                meet.iter().any(|y| (y.addr, y.size) == (b, bn)) || !self.may_share(ctx, (addr, size), (b, bn))
+            } else {
+                !(first..k).any(|j| self.rw[j].2 && self.may_share(ctx, (self.rw[j].0, self.rw[j].1), (b, bn)))
+            };
+        }
+        if !free {
+            return Ok(Vec::new());
+        }
+        // (Its own point of the path: the assignment's node is the site of the orders of
+        // its operands, and no expression lies at an odd address.)
+        let (other, at) = ctx.order_point(crate::sym::ORDER_STORES, site as *const Expr as usize | 1);
+        // The two may share bytes as far as is known here: the orders can be told apart.
+        // The point is turned round by itself only where the function is run with the
+        // stores first, which is done once, after the other orders (`verify_orders`):
+        // compilers make the side effects first, and one such point per assignment turned
+        // round in every run would be most of what is explored before a difference is
+        // reported.
+        if ctx.order & crate::sym::ORDER_STORES != 0 {
+            ctx.order_noted(crate::sym::ORDER_STORES, at);
+        } else {
+            ctx.order_seen |= crate::sym::ORDER_STORES;
+        }
+        if !other {
+            return Ok(Vec::new());
+        }
+        let env = self.env;
+        let epoch = self.mem.epoch;
+        let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+        Ok(meet
+            .into_iter()
+            .map(|y| {
+                let v = ctx.mem_read(&self.mem, y.addr, y.size as u8, &mut init);
+                (y, v)
+            })
+            .collect())
+    }
+
+    /// The other order of an assignment's store and the side effects of its operands
+    /// (`unsequenced`): the store is made, and the side effects come after it.  Each leaves
+    /// at its place what it had left there (`again`), and is the latest store there for the
+    /// rules between two accesses.
+    fn stores_again(&mut self, ctx: &mut Ctx, again: Vec<(Access, T)>) {
+        for (mut y, v) in again {
+            let float = self.prog().is_float(y.refty);
+            self.rw_store(y.addr, y.size);
+            ctx.mem_write_typed(&mut self.mem, y.addr, y.size as u8, v, float);
+            self.access_seq += 1;
+            y.seq = self.access_seq;
+            if self.accesses.len() >= MAX_ACCESSES {
+                self.accesses.remove(0);
+            }
+            self.accesses.push(y);
+        }
     }
 
     /// The access `x` being made does not overlap the earlier access `y`, where `y` was made
@@ -11414,9 +11574,10 @@ impl<'a> CExec<'a> {
                     }
                     self.note_rt_volatile(lv, true);
                     self.note_rt_write(lv);
-                    self.unsequenced(ctx, seq0, addr, lv.ty)?;
+                    let again = self.unsequenced(ctx, (seq0, t0), e, addr, lv.ty)?;
                     self.note_lvalue(ctx, lv, addr, true)?;
                     self.store(ctx, addr, lv.ty, bounds, v)?;
+                    self.stores_again(ctx, again);
                     return Ok(v);
                 }
                 let first = point.1.0.then(|| self.lvalue(ctx, whole)).transpose()?;
@@ -11498,9 +11659,10 @@ impl<'a> CExec<'a> {
                     self.copy_bytes(ctx, addr, v, size);
                     return Ok(addr);
                 }
-                self.unsequenced(ctx, seq0, addr, lv.ty)?;
+                let again = self.unsequenced(ctx, (seq0, t0), e, addr, lv.ty)?;
                 self.note_lvalue(ctx, lv, addr, true)?;
                 self.store(ctx, addr, lv.ty, bounds, v)?;
+                self.stores_again(ctx, again);
                 Ok(v)
             }
             EK::AssignOp(lv, newv, post) => {
@@ -11590,9 +11752,10 @@ impl<'a> CExec<'a> {
                 if vol {
                     self.volatile_write(ctx, lv, addr, nv)?;
                 } else {
-                    self.unsequenced(ctx, seq0, addr, lv.ty)?;
+                    let again = self.unsequenced(ctx, (seq0, f0), e, addr, lv.ty)?;
                     self.note_lvalue(ctx, lv, addr, true)?;
                     self.store(ctx, addr, lv.ty, bounds, nv)?;
+                    self.stores_again(ctx, again);
                 }
                 Ok(if *post { old } else { nv })
             }
