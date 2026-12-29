@@ -406,10 +406,12 @@ impl Names {
             let (owner, target) = lib.names.dependency_item(&target)?.unwrap_or((lib, target));
             // Only admit names with a known definition, including public
             // aliases and re-exports through a private module: one that
-            // is modelled, or one that the crate declares. Each is then
-            // what a named import of it is. A trait among them can affect
-            // implicit method lookup in the module, as one imported by
-            // name does: the module may have a trait in scope.
+            // is modelled, one that the crate declares, or an item of the
+            // standard library by its path there, as `pub use
+            // core::cmp::max;` gives. Each is then what a named import of
+            // it is. A trait among them can affect implicit method lookup
+            // in the module, as one imported by name does: the module may
+            // have a trait in scope.
             if primitive_name(item)
                 || matches!(
                     item.as_str(),
@@ -420,7 +422,8 @@ impl Names {
                     || owner.names.modules.contains(&target)
                     || owner.names.constants.contains_key(&target)
                     || owner.names.primitive_names.contains_key(&target)
-                    || owner.names.statics.contains_key(&target))
+                    || owner.names.statics.contains_key(&target)
+                    || owner.names.library_item(&target).is_some())
             {
                 return Err(format!("unsupported Cargo glob item '{path}::{item}'"));
             }

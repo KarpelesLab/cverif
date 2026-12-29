@@ -235,9 +235,12 @@ trait. So `a.len()` is read beside
 `use core::fmt::Write;` or `use dep::Scale;`, and not beside `use
 dep::Measure;` where `Measure` has a `len`. Private and `pub(crate)` items stay inside their crate. Multiple
 globs can import the same definition through different re-exports, provided
-they reach the same library and item. An unresolved export, a re-export
-of an item of the standard library, or a name that might shadow
-primitive types or the standard `Option` and `Result` constructors
+they reach the same library and item. A re-export of an item of the
+standard library by its path there (`pub use core::cmp::max;`) is among
+the names the glob gives, and is what a named import of it is: of no
+known kind, so a function that uses the name is read only where the
+named import is. An unresolved export, or a name that might shadow
+primitive types or the standard `Option` and `Result` constructors,
 blocks the glob.
 
 Without `--cargo-metadata`, a binary can still call its own package's

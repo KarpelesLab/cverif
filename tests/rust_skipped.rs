@@ -3866,3 +3866,52 @@ fn an_import_without_a_method_of_the_name_takes_no_call_of_an_array() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A glob over a dependency that re-exports an item of the standard
+/// library by name (`pub use core::cmp::max;`). The name is what a named
+/// import of it is: the crate is read, and a function that uses the name
+/// is read or refused as it is with `use helpers::max;`.
+#[test]
+fn a_glob_over_a_dependency_admits_a_re_export_of_the_library() {
+    if !target_ready() {
+        eprintln!("skipping the glob over a re-export of the library: install the {TARGET} target");
+        return;
+    }
+    let dir = scratch("glob-library");
+    let library = "#![no_std]\npub use core::cmp::max;\npub use core::mem;\npub use core::cmp::Ordering;\n\
+                   pub fn double(x: u32) -> u32 { x.wrapping_mul(2) }\n";
+    let text = |import: &str| {
+        format!(
+            "#![no_std]\n{import}\n\
+             #[unsafe(no_mangle)]\npub extern \"C\" fn twice(x: u32) -> u32 {{ double(x).wrapping_add(1) }}\n\
+             #[unsafe(no_mangle)]\npub extern \"C\" fn larger(x: u32, y: u32) -> u32 {{ max(x, y) }}\n"
+        )
+    };
+    let named = text("use helpers::{double, max};");
+    let globbed = text("use helpers::*;");
+    let by_name = with_dependency(&dir, library, &named, &named).unwrap();
+    let by_glob = with_dependency(&dir, library, &globbed, &globbed).unwrap();
+    assert_eq!(status(&by_glob, "twice"), &Status::Proved);
+    assert_eq!(status(&by_glob, "larger"), status(&by_name, "larger"));
+    assert!(!matches!(status(&by_glob, "larger"), Status::Mismatch(_)));
+    // The other function of the crate, and the library's function under
+    // the name, are still told from another.
+    let other = globbed.replace("wrapping_add(1)", "wrapping_add(2)");
+    let report = with_dependency(&dir, library, &other, &globbed).unwrap();
+    assert!(matches!(status(&report, "twice"), Status::Mismatch(_)));
+    let smaller = globbed.replace("{ max(x, y) }", "{ if x < y { x } else { y } }");
+    let report = with_dependency(&dir, library, &globbed, &smaller).unwrap();
+    assert!(!matches!(status(&report, "larger"), Status::Proved));
+    // A name of the prelude that the glob would stand before is refused as
+    // before, whatever it leads to.
+    let shadowing = "#![no_std]\npub use core::cmp::max as Some;\npub fn double(x: u32) -> u32 { x }\n";
+    let why = with_dependency(
+        &dir,
+        shadowing,
+        &globbed,
+        &text("use helpers::double; use core::cmp::max;"),
+    )
+    .unwrap_err();
+    assert!(why.contains("unsupported Cargo glob item 'helpers::Some'"), "{why}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
