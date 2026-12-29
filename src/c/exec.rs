@@ -4606,7 +4606,7 @@ impl Prior {
 }
 
 /// What `CExec::activity` counts.
-type Activity = (usize, u64, u64, usize);
+type Activity = (usize, u64, u64, usize, u64);
 
 /// Most pairs of a store and another access that `CExec::parts_meet` looks at one by one.
 const MEET_PAIRS: usize = 1 << 12;
@@ -4913,7 +4913,7 @@ fn through_may_alias(p: &Program, x: &Access, gcc: bool) -> bool {
 /// Are two lvalues of the scalar types `a` and `b` at one address lvalues for one scalar
 /// object, whatever the unit was built with?  That is what C11 6.5p2 makes two unsequenced
 /// side effects undefined for ("the same scalar object"), and what is assumed not to
-/// happen (`CExec::unsequenced`).
+/// happen (`CExec::unsequenced`, `CExec::effects_apart`).
 ///
 /// An object is a region of storage with an effective type (6.5p6), and 6.5p7 names the
 /// lvalue types through which the stored value of that one object may be accessed: a type
@@ -10825,7 +10825,7 @@ impl<'a> CExec<'a> {
                 let iv = self.eval(ctx, idx)?;
                 if let Some((other, at)) = open {
                     let mid = if other { counted } else { pointed };
-                    self.note_order(ctx, (crate::sym::ORDER_OPERANDS, at), t0, mid);
+                    self.note_order(ctx, (crate::sym::ORDER_OPERANDS, at), t0, mid)?;
                 }
                 // (The count may itself have evaluated pointers.)
                 self.ptr_root = root;
@@ -10989,14 +10989,15 @@ impl<'a> CExec<'a> {
         ctx.tm.zext(b, 32)
     }
 
-    /// Calls and volatile accesses, loads, and stores to world memory so far, and how far
-    /// `rw` goes.
+    /// Calls and volatile accesses, loads, and stores to world memory so far, how far
+    /// `rw` goes, and how far the accesses through lvalues go (`access_seq`).
     fn activity(&self) -> Activity {
         (
             self.events.len() + self.volatile.len(),
             self.loads,
             self.mem.stores,
             self.rw.len(),
+            self.access_seq,
         )
     }
 
@@ -11075,9 +11076,9 @@ impl<'a> CExec<'a> {
     /// execution if one part did something observable and the other observed or did
     /// something too.  Remembered for the driver, which then tries the other orders before
     /// it reports a difference, and for the path (`Ctx::flip_order`).
-    fn note_order(&mut self, ctx: &mut Ctx, point: (u8, usize), before: Activity, mid: Activity) {
+    fn note_order(&mut self, ctx: &mut Ctx, point: (u8, usize), before: Activity, mid: Activity) -> R<()> {
         let now = self.activity();
-        self.note_parts(ctx, point, (before, mid), (mid, now));
+        self.note_parts(ctx, point, (before, mid), (mid, now))
     }
 
     /// `note_order` of two parts not evaluated one right after the other: each from the
@@ -11088,12 +11089,76 @@ impl<'a> CExec<'a> {
         (kind, idx): (u8, usize),
         x: (Activity, Activity),
         y: (Activity, Activity),
-    ) {
+    ) -> R<()> {
         let (x_obs, x_loads) = (x.1.0 != x.0.0, x.1.1 != x.0.1);
         let (y_obs, y_loads) = (y.1.0 != y.0.0, y.1.1 != y.0.1);
         if (x_obs && (y_obs || y_loads)) || (y_obs && x_loads) || self.parts_meet(ctx, x, y) {
             ctx.order_noted(kind, idx);
         }
+        self.effects_apart(ctx, x, y)
+    }
+
+    /// Two parts of an expression that the language does not sequence (each given by the
+    /// `activity` before and after it, as for `parts_meet`) each made a side effect: where
+    /// the two are on the same scalar object the behaviour is undefined (C11 6.5p2), and
+    /// that is assumed not to happen, as `unsequenced` assumes it of an assignment's own
+    /// store.  In `*(*d)++ = *(*s)++` with `d == s`, and in `a[(*i)++] = a[(*j)++]` with
+    /// `i == j`, GCC reads the second pointer (or count) only once it has stored the first,
+    /// and reads the element after both stores: no order of whole operands where the two
+    /// are one object, and nothing a compiler is held to there.
+    ///
+    /// The two stores are ones the operators of the expression made (an assignment, an
+    /// increment), through lvalues of one scalar type (`one_scalar_object`), of that type's
+    /// size and no bit-field, at places not known relative to each other; what is assumed
+    /// is that the two are not at the same address, a condition for defined behaviour like
+    /// any other.  Two that only share bytes are not one scalar object: they are left to
+    /// the orders (`parts_meet`).
+    ///
+    /// Only with no sequence point between the earlier of the two and now, the end of the
+    /// second part (`Access::sp`): a store that a comma operator, `&&`, `||` or `?:` ends,
+    /// and every store a called function makes (a call's body is indeterminately sequenced
+    /// with the rest of the expression, C11 6.5.2.2p10, and a sequence point follows it),
+    /// may be sequenced with the other part, and then nothing is undefined.  That leaves
+    /// out some pairs that are unsequenced too (`((*p)++, x) + (*q)++`), of which nothing
+    /// is assumed.  Nor of a store made on one way of a merged region only (`guard`), nor
+    /// in a Rust function, which evaluates in one order.
+    fn effects_apart(&mut self, ctx: &mut Ctx, x: (Activity, Activity), y: (Activity, Activity)) -> R<()> {
+        let from = x.0.4.min(y.0.4);
+        if x.0.4 == x.1.4 || y.0.4 == y.1.4 || !self.c_orders() {
+            return Ok(());
+        }
+        let sp = self.seq_points;
+        let p = self.prog();
+        let effect = |a: &&Access| {
+            a.store
+                && a.sp == sp
+                && a.guard.is_none()
+                && !a.via.bits
+                && p.is_scalar(a.refty)
+                && p.size_of(a.refty) == Some(a.size)
+        };
+        let within = |a: &Access, (lo, hi): (Activity, Activity)| a.seq > lo.4 && a.seq <= hi.4;
+        let made: Vec<&Access> = (self.accesses.iter().rev())
+            .take_while(|a| a.seq > from)
+            .filter(effect)
+            .collect();
+        let mut apart = Vec::new();
+        for a in made.iter().filter(|a| within(a, x)) {
+            for b in made.iter().filter(|b| within(b, y)) {
+                if one_scalar_object(p, a.refty, b.refty) && !apart.contains(&(a.addr, b.addr)) {
+                    apart.push((a.addr, b.addr));
+                }
+            }
+        }
+        for (a, b) in apart {
+            // (Where the two are known to lie relative to each other, there is nothing to
+            // assume: one lvalue stored twice, `i++ + i++`, is held to the orders.)
+            if ctx.tm.const_diff(a, b).is_none() {
+                let ne = ctx.tm.ne(a, b);
+                ctx.assume(ne)?;
+            }
+        }
+        Ok(())
     }
 
     /// One of two parts of an expression that the language does not sequence (each given by
@@ -11362,14 +11427,14 @@ impl<'a> CExec<'a> {
                     split = self.events.len();
                     mid = self.activity();
                     let va = self.eval_operand(ctx, a)?;
-                    self.note_order(ctx, (kind, at), t0, mid);
+                    self.note_order(ctx, (kind, at), t0, mid)?;
                     (va, vb)
                 } else {
                     let va = self.eval_operand(ctx, a)?;
                     split = self.events.len();
                     mid = self.activity();
                     let vb = self.eval_operand(ctx, b)?;
-                    self.note_order(ctx, (kind, at), t0, mid);
+                    self.note_order(ctx, (kind, at), t0, mid)?;
                     (va, vb)
                 };
                 if let Some((ahead, at)) = early_at {
@@ -11381,7 +11446,7 @@ impl<'a> CExec<'a> {
                     } else {
                         ((t0, mid), (mid, now))
                     };
-                    self.note_parts(ctx, (crate::sym::ORDER_SPLIT, at), x, y);
+                    self.note_parts(ctx, (crate::sym::ORDER_SPLIT, at), x, y)?;
                 }
                 if split == first + 1
                     && self.events.len() == split + 1
@@ -11463,7 +11528,7 @@ impl<'a> CExec<'a> {
                 };
                 let vb = self.eval(ctx, b)?;
                 if let Some((_, at)) = open {
-                    self.note_order(ctx, (crate::sym::ORDER_OPERANDS, at), t0, t1);
+                    self.note_order(ctx, (crate::sym::ORDER_OPERANDS, at), t0, t1)?;
                 }
                 let d = ctx.tm.sub(va, vb);
                 // Both point into one array object or one past its end (C11 6.5.6p9), which
@@ -11640,7 +11705,7 @@ impl<'a> CExec<'a> {
                     let (raddr, rbounds) = self.lvalue(ctx, rlv)?;
                     let t1 = self.activity();
                     let (addr, bounds) = self.lvalue(ctx, whole)?;
-                    self.note_order(ctx, (crate::sym::ORDER_SPLIT, at), t0, t1);
+                    self.note_order(ctx, (crate::sym::ORDER_SPLIT, at), t0, t1)?;
                     let v = if self.observable(ctx, rlv, raddr) {
                         self.volatile_read(ctx, rlv, raddr)?
                     } else {
@@ -11669,9 +11734,9 @@ impl<'a> CExec<'a> {
                         Some(r) => r,
                         None => s.lvalue(ctx, whole)?,
                     };
-                    s.note_order(ctx, (point.0, point.1.1), t0, t1);
+                    s.note_order(ctx, (point.0, point.1.1), t0, t1)?;
                     if let Some((_, _, at)) = split {
-                        s.note_order(ctx, (crate::sym::ORDER_SPLIT, at), t0, t1);
+                        s.note_order(ctx, (crate::sym::ORDER_SPLIT, at), t0, t1)?;
                     }
                     Ok(r)
                 };
@@ -11792,7 +11857,7 @@ impl<'a> CExec<'a> {
                 let (addr, bounds) = self.lvalue(ctx, lv)?;
                 let f2 = self.activity();
                 if let Some((true, at)) = finding {
-                    self.note_parts(ctx, (crate::sym::ORDER_COMPOUND, at), (f0, f1), (f1, f2));
+                    self.note_parts(ctx, (crate::sym::ORDER_COMPOUND, at), (f0, f1), (f1, f2))?;
                 }
                 let vol = self.observable(ctx, lv, addr);
                 if !vol {
@@ -11823,11 +11888,11 @@ impl<'a> CExec<'a> {
                 let nv = self.eval(ctx, newv);
                 self.prev.pop();
                 let nv = nv?;
-                self.note_order(ctx, (crate::sym::ORDER_COMPOUND, at), t0, if ahead { t1 } else { t2 });
+                self.note_order(ctx, (crate::sym::ORDER_COMPOUND, at), t0, if ahead { t1 } else { t2 })?;
                 if let Some((false, at)) = finding {
                     // (`b` was evaluated ahead of the read, or with the new value.)
                     let b = if ahead { (t0, t1) } else { (t2, self.activity()) };
-                    self.note_parts(ctx, (crate::sym::ORDER_COMPOUND, at), (f1, f2), b);
+                    self.note_parts(ctx, (crate::sym::ORDER_COMPOUND, at), (f1, f2), b)?;
                 }
                 if vol {
                     self.volatile_write(ctx, lv, addr, nv)?;
@@ -12834,6 +12899,12 @@ impl<'a> CExec<'a> {
             {
                 ctx.order_noted(crate::sym::ORDER_ARGS, at);
             }
+            // (And any two of them that each made a side effect: not on one scalar object.)
+            for i in 0..n {
+                for j in i + 1..n {
+                    self.effects_apart(ctx, part(i), part(j))?;
+                }
+            }
         } else if indirect {
             for a in args {
                 self.eval_ahead(ctx, a)?;
@@ -12842,12 +12913,12 @@ impl<'a> CExec<'a> {
         if let Some(((first, at), before, mid)) = designator {
             if first {
                 // (the designator, then the arguments)
-                self.note_order(ctx, (crate::sym::ORDER_ARGS, at), before, mid);
+                self.note_order(ctx, (crate::sym::ORDER_ARGS, at), before, mid)?;
             } else {
                 // (the arguments, then the designator)
                 let args_done = self.activity();
                 self.eval_ahead(ctx, callee)?;
-                self.note_order(ctx, (crate::sym::ORDER_ARGS, at), mid, args_done);
+                self.note_order(ctx, (crate::sym::ORDER_ARGS, at), mid, args_done)?;
             }
         }
         let fid = match &callee.kind {

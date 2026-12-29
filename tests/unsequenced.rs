@@ -818,6 +818,22 @@ const GCC_16: Option<&str> = Some("gcc-16.2.1");
 /// (A file, not a text: `long` is a type of its own only in a program read from its units,
 /// each with its compiler.)
 fn check_in(name: &str, code: &[u16], aliasing: Aliasing, compiler: Option<&str>) -> Status {
+    check_file("types.c", name, code, aliasing, compiler)
+}
+
+/// The same for the function `name` of the corpus file `file`.
+fn check_file(file: &str, name: &str, code: &[u16], aliasing: Aliasing, compiler: Option<&str>) -> Status {
+    explain_file(file, name, code, aliasing, compiler).0
+}
+
+/// The same, with what `--explain` prints of the function where it has an explanation.
+fn explain_file(
+    file: &str,
+    name: &str,
+    code: &[u16],
+    aliasing: Aliasing,
+    compiler: Option<&str>,
+) -> (Status, Option<String>) {
     let image = raw_fn(name, code);
     let mut opts = Options::default();
     opts.only = vec![name.into()];
@@ -827,10 +843,14 @@ fn check_in(name: &str, code: &[u16], aliasing: Aliasing, compiler: Option<&str>
     if let Some(c) = compiler {
         copts.compiler = Some(cverif::c::target::Compiler::parse(c).expect("the compiler's name"));
     }
-    let prog = cverif::c::parse_files(&[corpus("types.c")], &copts).expect("parse C");
+    let prog = cverif::c::parse_files(&[corpus(file)], &copts).expect("parse C");
     let r = verify(&prog, &image, &opts);
     assert_eq!(r.funcs.len(), 1, "{name}\n{}", describe(&r));
-    r.funcs.into_iter().next().unwrap().status
+    let names = cverif::explain::Names::new(&image, Some(&prog));
+    let style = cverif::explain::Style::default();
+    let explained = (r.funcs[0].detail.as_ref()).and_then(|d| d.explanation.as_ref());
+    let text = explained.map(|e| e.text(&names, style));
+    (r.funcs.into_iter().next().unwrap().status, text)
 }
 
 /// `*p = (*q)++` for two objects of four bytes, and of one: (the side effect first, the
@@ -929,5 +949,194 @@ fn a_type_that_may_alias_another_is_not_one_object_with_it() {
         }
         let status = check_in("lalias", WORDS[2], aliasing, GCC_16);
         assert!(matches!(status, Status::Mismatch(_)), "{aliasing:?}: {status:?}");
+    }
+}
+
+// ----- two side effects of two operands ------------------------------------------------------
+//
+// The operands of an assignment, of a binary operator and of a call are evaluated in no
+// order (C11 6.5p3, 6.5.16p3, 6.5.2.2p10), and each may make a side effect: in
+// `*(*d)++ = *(*s)++` the stores to `*d` and to `*s`.  Where `d == s` those are two side
+// effects on one scalar object that are not sequenced: undefined (6.5p2).  GCC's code reads
+// `*s`, stores it, reads `*d`, stores it, and only then reads the byte, which with `d == s`
+// is no order of the two operands: it was a MISMATCH on exactly those inputs.  They are
+// excluded now, as `p == q` is in `*p = (*q)++`, and nothing else is: not two places that
+// only share bytes, not two types that are not one, not two side effects with a sequence
+// point between them.
+
+/// The function `name` of `effects.c` against `code`, without the typed rule (so that no
+/// two accesses are kept apart by their types), the image GCC's.
+fn effects(name: &str, code: &[u16]) -> Status {
+    check_file("effects.c", name, code, Aliasing::Off, GCC_16)
+}
+
+/// `cp`, `*(*d)++ = *(*s)++`, as GCC (`-Os`, `-O2`) and clang compile it.
+///
+/// ```text
+/// GCC:    ldr r2, [r1]; adds r3, r2, #1; str r3, [r1]; ldr r3, [r0]; adds r1, r3, #1;
+///         str r1, [r0]; ldrb r2, [r2]; strb r2, [r3]; bx lr
+/// clang:  ldr r2, [r1]; adds r3, r2, #1; str r3, [r1]; ldr r1, [r0]; ldrb r2, [r2];
+///         adds r3, r1, #1; str r3, [r0]; strb r2, [r1]; bx lr
+/// ```
+const CP_GCC: &[u16] = &[0x680a, 0x1c53, 0x600b, 0x6803, 0x1c59, 0x6001, 0x7812, 0x701a, 0x4770];
+const CP_CLANG: &[u16] = &[0x680a, 0x1c53, 0x600b, 0x6801, 0x7812, 0x1c4b, 0x6003, 0x700a, 0x4770];
+
+/// `ar`, `a[(*i)++] = a[(*j)++]`, as GCC compiles it.
+///
+/// ```text
+/// push {r4, lr}; ldr r4, [r2]; adds r3, r4, #1; str r3, [r2]; ldr r3, [r1]; adds r2, r3, #1;
+/// str r2, [r1]; ldr.w r2, [r0, r4, lsl #2]; str.w r2, [r0, r3, lsl #2]; pop {r4, pc}
+/// ```
+const AR_GCC: &[u16] = &[
+    0xb510, 0x6814, 0x1c63, 0x6013, 0x680b, 0x1c5a, 0x600a, 0xf850, 0x2024, 0xf840, 0x2023, 0xbd10,
+];
+
+/// `sum` and `args`, `(*i)++ + (*j)++` and `add((*i)++, (*j)++)`, as GCC compiles both.
+///
+/// ```text
+/// ldr r2, [r0]; adds r3, r2, #1; str r3, [r0]; ldr r3, [r1]; adds r0, r3, #1; str r0, [r1];
+/// adds r0, r2, r3; bx lr
+/// ```
+const SUM_GCC: &[u16] = &[0x6802, 0x1c53, 0x6003, 0x680b, 0x1c58, 0x6008, 0x18d0, 0x4770];
+
+/// The compilers' code is the source: GCC's was a MISMATCH where the two pointers are equal.
+#[test]
+fn two_side_effects_on_one_object_are_undefined() {
+    for (name, code) in [
+        ("cp", CP_GCC),
+        ("cp", CP_CLANG),
+        ("ar", AR_GCC),
+        ("sum", SUM_GCC),
+        ("args", SUM_GCC),
+        // (The last expression of a statement expression is an operand like any other:
+        // GCC compiles `*(*d)++ = ({ *(*s)++; })` to the code of `cp`.)
+        ("cp_braces", CP_GCC),
+    ] {
+        assert_eq!(effects(name, code), Status::Proved, "{name}");
+    }
+}
+
+/// That is what is assumed: code that does something else where the two side effects are
+/// on one object (it stores, or returns, 0x55 there) is the source.
+#[test]
+fn where_the_two_objects_are_one_anything_is_the_source() {
+    // `cp` with `cmp r0, r1` and `it eq; moveq r2, #0x55` before the byte is stored.
+    let cp = [
+        0x680a, 0x4288, 0xf102, 0x0301, 0x600b, 0x6803, 0xf103, 0x0101, 0x6001, 0x7812, 0xbf08, 0x2255, 0x701a, 0x4770,
+    ];
+    // `ar` with `cmp r1, r2` and `it eq; moveq r2, #0x55` before the element is stored.
+    let ar = [
+        0xb510, 0x6814, 0x4291, 0xf104, 0x0301, 0x6013, 0x680b, 0xf103, 0x0201, 0x600a, 0xf850, 0x2024, 0xbf08, 0x2255,
+        0xf840, 0x2023, 0xbd10,
+    ];
+    // `sum` with `cmp r0, r1` and `it eq; moveq r2, #0x55` on the value returned.
+    let sum = [
+        0x6802, 0x1c53, 0x6003, 0x680b, 0xf103, 0x0c01, 0xf8c1, 0xc000, 0x441a, 0x4288, 0xbf08, 0x2255, 0x4610, 0x4770,
+    ];
+    for (name, code) in [("cp", &cp[..]), ("ar", &ar[..]), ("sum", &sum[..]), ("args", &sum[..])] {
+        assert_eq!(effects(name, code), Status::Proved, "{name}");
+    }
+}
+
+/// And no more than that.  Code that does something else where the second pointer is the
+/// next object (two objects) differs, and so does code that moves a pointer by two.
+#[test]
+fn two_side_effects_on_two_objects_are_compared() {
+    // `cp` storing 0x55 where `s == d + 1` (`add.w ip, r0, #4; cmp ip, r1`).
+    let cp_next = [
+        0x680a, 0xf100, 0x0c04, 0x458c, 0xf102, 0x0301, 0x600b, 0x6803, 0xf103, 0x0101, 0x6001, 0x7812, 0xbf08, 0x2255,
+        0x701a, 0x4770,
+    ];
+    // `cp` with `adds r1, r3, #2` for the destination.
+    let cp_two = [0x680a, 0x1c53, 0x600b, 0x6803, 0x1c99, 0x6001, 0x7812, 0x701a, 0x4770];
+    // `ar` storing 0x55 where `j == i + 1` (`add.w ip, r1, #4; cmp ip, r2`).
+    let ar_next = [
+        0xb510, 0x6814, 0xf101, 0x0c04, 0x4594, 0xf104, 0x0301, 0x6013, 0x680b, 0xf103, 0x0201, 0x600a, 0xf850, 0x2024,
+        0xbf08, 0x2255, 0xf840, 0x2023, 0xbd10,
+    ];
+    // `sum` returning 0x55 where `j == i + 1` (`adds r3, r0, #4; cmp r1, r3`).
+    let sum_next = [
+        0x6802, 0x1c53, 0x6003, 0x680b, 0xf103, 0x0c01, 0xf8c1, 0xc000, 0x441a, 0x1d03, 0x4299, 0xbf08, 0x2255, 0x4610,
+        0x4770,
+    ];
+    for (name, code) in [
+        ("cp", &cp_next[..]),
+        ("cp", &cp_two[..]),
+        ("ar", &ar_next[..]),
+        ("sum", &sum_next[..]),
+        ("args", &sum_next[..]),
+    ] {
+        let status = effects(name, code);
+        assert!(matches!(status, Status::Mismatch(_)), "{name}: {status:?}");
+    }
+    // What is assumed is said: the explanation of the difference lists the inequality of
+    // the two pointers with the other conditions for defined behaviour.
+    let (status, text) = explain_file("effects.c", "sum", &sum_next, Aliasing::Off, GCC_16);
+    let text = text.unwrap_or_else(|| panic!("no explanation: {status:?}"));
+    assert!(text.contains("assuming"), "{text}");
+    assert!(text.contains("i != j") || text.contains("j != i"), "{text}");
+}
+
+/// An `int *` and an `int`: two types, of which nothing is assumed (see
+/// `two_scalar_types_of_one_size_are_not_taken_for_one_object`).  The code GCC makes at
+/// `-Os` is one order of the operands; the code it makes at `-O2`, which reads both before
+/// it stores either, is none where the two are the same bytes, and rests on the typed rule.
+///
+/// ```text
+/// -Os:  ldr r2, [r1]; adds r3, r2, #1; str r3, [r1]; ldr r3, [r0]; adds r1, r3, #4;
+///       str r1, [r0]; str r2, [r3]; bx lr
+/// -O2:  ldr r2, [r1]; ldr r3, [r0]; add.w ip, r2, #1; str.w ip, [r1]; adds r1, r3, #4;
+///       str r1, [r0]; str r2, [r3]; bx lr
+/// ```
+#[test]
+fn two_side_effects_through_two_types_are_compared() {
+    let in_order = [0x680a, 0x1c53, 0x600b, 0x6803, 0x1d19, 0x6001, 0x601a, 0x4770];
+    let both_read = [
+        0x680a, 0x6803, 0xf102, 0x0c01, 0xf8c1, 0xc000, 0x1d19, 0x6001, 0x601a, 0x4770,
+    ];
+    assert_eq!(effects("mix", &in_order), Status::Proved);
+    let status = effects("mix", &both_read);
+    assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    let typed = check_file("effects.c", "mix", &both_read, Aliasing::Compiler, GCC_16);
+    assert!(
+        matches!(&typed, Status::Inconclusive(why) if why.starts_with("not_sure: ") && why.contains("MISMATCH")),
+        "{typed:?}"
+    );
+}
+
+/// With a sequence point between the two side effects (a comma operator, a call, `&&`)
+/// nothing is undefined where the pointers are equal: the compiler's code is the source,
+/// and code that does something else there (0x55 again) differs.
+#[test]
+fn two_side_effects_that_are_sequenced_are_compared() {
+    // ldr r3, [r1]; adds r2, r3, #1; str r2, [r1]; ldrb r2, [r3]; ldr r3, [r0]; adds r1, r3, #1;
+    // str r1, [r0]; strb r2, [r3]; bx lr
+    let comma = [0x680b, 0x1c5a, 0x600a, 0x781a, 0x6803, 0x1c59, 0x6001, 0x701a, 0x4770];
+    let comma_same = [
+        0x680b, 0x4288, 0xf103, 0x0201, 0x600a, 0x781a, 0x6803, 0xf103, 0x0101, 0x6001, 0xbf08, 0x2255, 0x701a, 0x4770,
+    ];
+    // ldr r3, [r0]; adds r2, r3, #1; str r2, [r0]; ldr r2, [r1]; adds r0, r2, #1; str r0, [r1];
+    // ldrb r2, [r2]; strb r2, [r3]; bx lr
+    let call = [0x6803, 0x1c5a, 0x6002, 0x680a, 0x1c50, 0x6008, 0x7812, 0x701a, 0x4770];
+    let call_same = [
+        0x6803, 0x4288, 0xf103, 0x0201, 0x6002, 0x680a, 0xf102, 0x0001, 0x6008, 0x7812, 0xbf08, 0x2255, 0x701a, 0x4770,
+    ];
+    // ldr r3, [r0]; adds r2, r3, #1; str r2, [r0]; cbz r3, 1f; ldr r0, [r1]; adds r3, r0, #1;
+    // subs r0, #0; str r3, [r1]; it ne; movne r0, #1; bx lr; 1: mov r0, r3; bx lr
+    let both = [
+        0x6803, 0x1c5a, 0x6002, 0xb133, 0x6808, 0x1c43, 0x3800, 0x600b, 0xbf18, 0x2001, 0x4770, 0x4618, 0x4770,
+    ];
+    let both_same = [
+        0x6803, 0x4288, 0xf103, 0x0201, 0x6002, 0xd009, 0xb133, 0x6808, 0x1c43, 0x3800, 0x600b, 0xbf18, 0x2001, 0x4770,
+        0x4618, 0x4770, 0x2055, 0x4770,
+    ];
+    for (name, code, same) in [
+        ("cp_comma", &comma[..], &comma_same[..]),
+        ("cp_call", &call[..], &call_same[..]),
+        ("both", &both[..], &both_same[..]),
+    ] {
+        assert_eq!(effects(name, code), Status::Proved, "{name}");
+        let status = effects(name, same);
+        assert!(matches!(status, Status::Mismatch(_)), "{name}: {status:?}");
     }
 }

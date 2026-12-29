@@ -542,7 +542,10 @@ types, calling conventions, overflow assumptions and source constructs.
   GCC and clang have not been seen to do either), is a `MISMATCH` on the
   inputs where the read and the store share bytes. The items of an initializer
   list, and the operands of a compound assignment to a bit-field, are
-  evaluated in one order only.
+  evaluated in one order only. Two side effects that two such operands make
+  on one scalar object are undefined, and assumed not to happen, only where no
+  sequence point follows either of them in its operand: `((*p)++, x) + (*q)++`
+  is undefined with `p == q` too, and is compared there.
 - Of the store of an assignment and the stores its operands make as side
   effects (`code[n++] = v`), which C does not sequence either, two orders are
   tried where the two may share bytes: the side effects first, or the

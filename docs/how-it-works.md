@@ -1782,6 +1782,26 @@ the compiler of a unit is not known `long` is read as `int`, so two lvalues of a
 4-byte integer type may be an `int` and a `long` (name the compiler with
 `--compiler` for a raw image).
 
+The same is assumed of two side effects that two operands make, one each: in
+`*(*d)++ = *(*s)++` the stores to `*d` and to `*s`, in `a[(*i)++] = a[(*j)++]`
+the two counts, in `f((*i)++, (*j)++)` those of the two arguments. Where the
+two are one scalar object the behaviour is undefined (6.5p2), and GCC relies on
+it: its code for the first reads `*s`, stores it, reads `*d`, stores it, and
+only then reads the byte, which with `d == s` is no order of the two operands.
+So of two such stores, each through an lvalue of one scalar type as above, made
+by two operands that the language does not sequence, it is assumed that they
+are not at the same address: a condition for defined behaviour that `--explain`
+lists like `p != q`. That and no more. Two that only share bytes, or whose
+types are not one type, are held to the orders of the operands. So are two with
+a sequence point between either of them and the end of the later operand: a
+comma operator, `&&`, `||`, `?:`, or a call, whose body is evaluated before or
+after the other operand and never within it (6.5.2.2p10). With equal pointers
+those are defined, and the binary is compared there. The last expression of a
+GNU statement expression is an operand like any other, in this and in the
+assignment's own store: GCC's manual has it the subexpression whose value
+"serves as the value of the entire construct", and GCC's code for
+`*(*d)++ = ({ *(*s)++; })` is its code without the braces.
+
 The assignment's store is made first only where that is an order of the
 source's. A side effect that a comma operator, `&&`, `||`, `?:` or a call ends
 before the value of the right side is known stays before the store. So does one
