@@ -787,7 +787,10 @@ types, calling conventions, overflow assumptions and source constructs.
   one is not identified (see
   [usage.md](usage.md#the-standard-and-the-predefined-macros-of-each-unit):
   `--compiler` names it); a `_Generic` or `__builtin_types_compatible_p` that
-  asks whether a type is `int` or `long` is then not answered (`UNSUPPORTED`).
+  asks whether a type is `int` or `long` is then not answered (`UNSUPPORTED`),
+  and a difference found in a unit whose own compiler is identified is
+  `INCONCLUSIVE` (not_sure) until the missing one is named: that unit's
+  compiler may have relied on the two being two types.
 - A conditional expression whose second and third operands are pointers to
   two types (neither of them `void`) has no type in C. GCC before 14 (or with
   `-fpermissive`) and clang accept it with a warning and give it the type

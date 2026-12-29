@@ -461,12 +461,29 @@ the link left out entirely (nothing calls it) has no compile unit in the image, 
 the image names two compilers (a library built elsewhere adds its own to `.comment`)
 nothing says which built it. Read with `long` as `int`, a `_Generic` selection or a
 `__builtin_types_compatible_p` whose answer is the difference between the two types is
-not answered (its function is `UNSUPPORTED`). And where the debug information of another
-unit records a type name as a `long`, that unit's own compiler tells the two apart: its
-functions are `UNSUPPORTED` with ``the image's debug information says `DWORD` is a `long`,
-and `long` is read as `int` in every unit, because the compiler of pal.c is not identified
-...: name it with --compiler`` (`--compiler gcc-15.2.1`; this is no misreading of the
-source, and where no unit's compiler is identified the functions are verified).
+not answered, nor is what depends on the type of a conditional expression of two pointers
+to such types (the function is `UNSUPPORTED`).
+
+The other units are verified all the same, and the report's `source read as` line names
+the unit that is the reason (`1 not known (pal.c: no record of its own, and the image names
+no one compiler: --compiler)`). Reading `long` as `int` is no misreading of their source (a
+type name their debug information records as a `long` is not held against it), and it is a
+wider reading than that of a unit whose own compiler is identified, which has the two as
+two types: every execution that compiler's reading defines is defined in it, with the same
+result, and so are those where an `int` and a `long` are one object, which the compiler was
+free to ignore. So:
+
+- a function `PROVED` or `BOUNDED` under it is proved as its compiler read it, with
+  nothing assumed;
+- a difference found under it may be one of those executions only (GCC keeps a `long`
+  across a store through an `int *`). It is `INCONCLUSIVE`: ``not_sure: MISMATCH: ...;
+  but its unit was read with `long` as `int`, which are two types to its compiler (a
+  difference found so may be none with the two apart), because the compiler of pal.c is
+  not identified: name it with --compiler``. Nothing of the function counts as proved,
+  and a function found not to be constant time is reported the same way. `--compiler
+  gcc-15.2.1` settles it: the function is then `PROVED` or a `MISMATCH`;
+- a function of the unit whose compiler is not identified is read with `long` as `int`
+  whatever the other units are, and a difference in it is a `MISMATCH`.
 
 ### Not sure: what only the compiler knows
 
