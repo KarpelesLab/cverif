@@ -699,7 +699,28 @@ crate, and a `#[macro_export]` definition is a macro of the crate root.
 So `dep::attach!(Guard)` in one function could give `Guard` a destructor
 that every other function runs. Such a macro prevents reading the crate
 ("unexpanded Rust macro 'dep::attach!' on line 5 may add items to the
-crate") unless it is known to add no item:
+crate") unless it is known to add no item. The message goes on with what
+is known of the crate the path starts in, once the imports of the module
+are followed:
+
+- its source is not given. A `macro_rules!` macro of a dependency is
+  read, and expanded, with the messages of the Cargo build
+  (`--cargo-messages`, `--cargo-metadata`);
+- the build has a procedural macro crate of that name (Cargo's messages
+  mark its target `proc-macro`). A procedural macro is a program the
+  compiler runs, and what it writes is never read. The same is said of
+  an attribute or a derive under the name of such a crate;
+- the crate was read and has no `macro_rules!` macro under the path,
+  which is what a re-exported procedural macro looks like;
+- the crate could not be read, for the reason its own message gives;
+- the name is `core`, `std` or `alloc`, and the macro is not one of
+  those listed below or the name is not known to be the library's
+  there.
+
+A macro of the crate itself is refused where its definition or its
+arguments could write an item, as described below, and nothing is said
+of a bare name that no import binds. The macros known to add no item
+are:
 
 - a macro of the standard library that makes an expression of its
   arguments, a literal or assembly: `assert!` and its relatives,

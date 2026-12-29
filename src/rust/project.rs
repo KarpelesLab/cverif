@@ -103,6 +103,7 @@ pub fn parse_with_metadata(
     let mut scripts = BTreeMap::new();
     let mut out_dirs = BTreeMap::<String, Option<String>>::new();
     let mut targets = Vec::new();
+    let mut proc_macros = std::collections::BTreeSet::new();
     for (n, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -147,6 +148,9 @@ pub fn parse_with_metadata(
             "compiler-artifact" => {
                 let target = msg.field("target")?;
                 let kinds = target.strings("kind")?;
+                if kinds.iter().any(|k| k == "proc-macro") {
+                    proc_macros.insert(msg.string("package_id")?.to_string());
+                }
                 if kinds
                     .iter()
                     .any(|k| matches!(k.as_str(), "custom-build" | "proc-macro"))
@@ -213,5 +217,5 @@ pub fn parse_with_metadata(
             }
         }
     }
-    graph::resolve(out, metadata, only)
+    graph::resolve(out, metadata, only, &proc_macros)
 }

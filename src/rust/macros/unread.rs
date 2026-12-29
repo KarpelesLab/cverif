@@ -13,6 +13,61 @@ pub(super) fn refusal(name: &str, line: u32) -> String {
     format!("unexpanded Rust macro '{name}!' on line {line} may add items to the crate")
 }
 
+/// That the build has a crate of procedural macros under this name,
+/// where the messages of Cargo say so. Such a macro is a program that
+/// the compiler runs, and what it writes is never read.
+pub(in crate::rust) fn procedural(opts: &Options, root: &str) -> Option<String> {
+    (opts.proc_macro_dependencies.contains(root))
+        .then(|| format!("the build has the procedural macro crate '{root}', and a procedural macro cannot be read"))
+}
+
+/// What is known of a macro that was not found, for a refusal: the crate
+/// its path starts in, and what would let it be read. A `macro_rules!`
+/// macro is read where the source of its crate is given.
+///
+/// `root` is the name the path starts in once the imports are followed,
+/// and `read` says whether the library of a dependency of that name was.
+pub(super) fn origin(opts: &Options, root: Option<&str>, read: bool) -> Option<String> {
+    let root = root?;
+    if let Some(procedural) = procedural(opts, root) {
+        return Some(procedural);
+    }
+    Some(if opts.opaque_dependencies.contains(root) {
+        format!("the messages of the Cargo build name no library of the crate '{root}' to read")
+    } else if opts.dependencies.contains_key(root) {
+        if read {
+            format!(
+                "the crate '{root}' was read and has no macro_rules! macro under this path, and a procedural \
+                 macro that it re-exports there could not be read"
+            )
+        } else {
+            format!("the crate '{root}' could not be read: see the message for it")
+        }
+    } else if matches!(root, "core" | "std" | "alloc") {
+        format!("it is not known to be a macro of the library '{root}' that adds no item")
+    } else if matches!(root, "crate" | "self" | "super" | "") {
+        return None;
+    } else if opts.cargo {
+        format!("the Cargo build has no dependency named '{root}'")
+    } else {
+        format!(
+            "the source of the crate '{root}' is not given: a macro_rules! macro of a dependency is read \
+             with the messages of the Cargo build (--cargo-messages, --cargo-metadata)"
+        )
+    })
+}
+
+/// A refusal with what is known of where the macro comes from.
+pub(in crate::rust) fn refusal_from(names: &Names, opts: &Options, module: &str, path: &str, line: u32) -> String {
+    let refusal = refusal(path, line);
+    let root = names.path_root(module, path);
+    let read = root.as_deref().is_some_and(|root| names.dependency_read(root));
+    match origin(opts, root.as_deref(), read) {
+        Some(origin) => format!("{refusal}: {origin}"),
+        None => refusal,
+    }
+}
+
 fn is_name(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && !KEYWORDS.contains(&text)
 }
@@ -502,12 +557,19 @@ pub(in crate::rust) fn check(
                 };
                 let attr = &item[open + 1..close];
                 if !(record && depth == 1) && !scan.attribute(attr, 0).unwrap_or(false) {
-                    let key = attr.iter().find(|t| t.text != "unsafe" && t.text != "(");
-                    return Err(format!(
-                        "unexpanded Rust attribute '{}' inside an item on line {}",
-                        key.map_or("", |t| t.text),
+                    let at = attr.iter().position(|t| t.text != "unsafe" && t.text != "(");
+                    let key = at.map_or("", |at| attr[at].text);
+                    let refusal = format!(
+                        "unexpanded Rust attribute '{key}' inside an item on line {}",
                         token.line
-                    ));
+                    );
+                    // The crate a path starts in, or an import leads to.
+                    let path = at.and_then(|at| attr.get(at + 1)).is_some_and(|t| t.text == "::");
+                    let root = names.path_root(module, &if path { format!("{key}::_") } else { key.to_owned() });
+                    return Err(match root.and_then(|root| procedural(opts, &root)) {
+                        Some(why) => format!("{refusal}: {why}"),
+                        None => refusal,
+                    });
                 }
                 // The value of an attribute is a literal once expanded.
                 i = close;
@@ -529,7 +591,12 @@ pub(in crate::rust) fn check(
                 let rooted = start > before && item[start - 1 - before].text == "$";
                 let path: Vec<&str> = item[start..i].iter().step_by(2).map(|t| t.text).collect();
                 if rooted || !scan.invocation(&path, absolute) {
-                    return Err(refusal(&path.join("::"), token.line));
+                    let path = path.join("::");
+                    return Err(if rooted || absolute {
+                        refusal(&path, token.line)
+                    } else {
+                        refusal_from(names, opts, module, &path, token.line)
+                    });
                 }
             }
             _ => {}

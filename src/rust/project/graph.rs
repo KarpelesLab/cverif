@@ -177,6 +177,7 @@ pub(super) fn resolve(
     artifacts: BTreeMap<PathBuf, Artifact>,
     text: Option<&str>,
     only: Option<&str>,
+    proc_macros: &BTreeSet<String>,
 ) -> Result<Vec<Target>, String> {
     let (graph, versions) = text.map(metadata).transpose()?.unzip();
     let versions = versions.unwrap_or_default();
@@ -264,6 +265,9 @@ pub(super) fn resolve(
             } else {
                 // No library of this package was read (a procedural macro
                 // crate). Its name still stands for it in the source.
+                if proc_macros.contains(&package) {
+                    target.options.proc_macro_dependencies.insert(name.clone());
+                }
                 target.options.opaque_dependencies.insert(name);
             }
         }

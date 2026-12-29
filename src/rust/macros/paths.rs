@@ -197,6 +197,12 @@ impl<'s> Paths<'s> {
         Ok(())
     }
 
+    /// The name a path starts in, once the imports that are indexed
+    /// are followed: for a message.
+    pub(super) fn root(&self, module: &str, path: &str) -> Option<String> {
+        self.names.path_root(module, path)
+    }
+
     pub(super) fn empty(&self) -> bool {
         self.local.is_empty() && self.private.is_empty() && self.deps.is_empty()
     }

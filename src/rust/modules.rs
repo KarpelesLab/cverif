@@ -742,6 +742,36 @@ impl Names {
         self.aliases.contains_key(path) || self.block.imports.contains_key(path)
     }
 
+    /// The name a path starts in once the named imports of the module are
+    /// followed: a crate, or `crate`, `self` or `super`. None for a bare
+    /// name that no import of the module binds. For a message only, where
+    /// the path did not resolve to something that is read.
+    pub(super) fn path_root(&self, module: &str, path: &str) -> Option<String> {
+        let mut module = module.to_owned();
+        let mut path = path.to_owned();
+        let mut imported = false;
+        for _ in 0..32 {
+            let first = path.split("::").next().unwrap_or_default();
+            let Some(alias) = self.aliases.get(&join(&module, first)) else {
+                break;
+            };
+            imported = true;
+            if alias.path.starts_with('@') {
+                path.clone_from(&alias.path);
+                break;
+            }
+            path = format!("{}{}", alias.path, &path[first.len()..]);
+            module.clone_from(&alias.module);
+        }
+        let (first, rest) = path.split_once("::").unwrap_or((&path, ""));
+        (imported || !rest.is_empty()).then(|| first.trim_start_matches('@').to_owned())
+    }
+
+    /// Whether the library of a dependency of this name was read.
+    pub(super) fn dependency_read(&self, name: &str) -> bool {
+        self.dependencies.get(name).is_some_and(Option::is_some)
+    }
+
     /// Substitute aliases one segment at a time. Re-exports work across
     /// modules without granting a name visibility in every module.
     pub(super) fn resolve(&self, module: &str, path: &str) -> Result<String> {

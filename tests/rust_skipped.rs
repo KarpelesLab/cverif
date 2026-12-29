@@ -2292,3 +2292,140 @@ fn a_refusal_for_an_unknown_condition_names_it_and_what_decides_it() {
     assert_eq!(with(&destructor, &[], true), Ok(()));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_refusal_for_a_macro_says_where_the_macro_is_from() {
+    let guard = "pub struct Guard(pub *mut u32);";
+    let not_given = "the source of the crate 'dep' is not given: a macro_rules! macro of a dependency is read with \
+                     the messages of the Cargo build (--cargo-messages, --cargo-metadata)";
+    // Alone, the crate a path starts in is one whose source is not given.
+    for (text, name) in [
+        ("pub fn f() { dep::attach!(Guard); }", "dep::attach!"),
+        ("use dep::attach; pub fn f() { attach!(Guard); }", "attach!"),
+        ("use dep::attach as fasten; pub fn f() { fasten!(Guard); }", "fasten!"),
+        (
+            "use dep as other; pub fn f() { other::attach!(Guard); }",
+            "other::attach!",
+        ),
+        ("dep::attach!(Guard);", "dep::attach!"),
+        ("pub struct Sized([u8; dep::size!()]);", "dep::size!"),
+    ] {
+        let message = refusal(&format!("{guard} {text}"));
+        let what = format!("unexpanded Rust macro '{name}' on line 1 may add items to the crate: {not_given}");
+        assert!(message.ends_with(&what), "{text}: {message}");
+    }
+    // Of a bare name that nothing imports, nothing is known.
+    let bare = refusal(&format!("{guard} pub fn f() {{ attach!(Guard); }}"));
+    assert!(
+        bare.ends_with("unexpanded Rust macro 'attach!' on line 1 may add items to the crate"),
+        "{bare}"
+    );
+    // A standard macro that is not one of those known, and a macro of the
+    // crate whose definition could write an item.
+    let standard = refusal(&format!("{guard} pub fn f() {{ core::unknown!(Guard); }}"));
+    assert!(
+        standard.ends_with("it is not known to be a macro of the library 'core' that adds no item"),
+        "{standard}"
+    );
+    let local = refusal(&format!(
+        "{guard} macro_rules! kind {{ ($t:ty) => {{ impl Marker for $t {{}} }}; ($($t:tt)*) => {{ 2u32 }}; }} \
+         pub fn f() -> u32 {{ kind!(u32 + Send) }}"
+    ));
+    assert!(
+        local.contains("unexpanded Rust macro 'kind!' on line 1 may add items to the crate: its expansion is not read"),
+        "{local}"
+    );
+    // With the messages of a Cargo build the crate is known: one of
+    // procedural macros, one that was read, or one that could not be.
+    let dir = scratch("macro-origin");
+    let (main, lib, pm, bad) = (
+        dir.join("main.rs"),
+        dir.join("dep.rs"),
+        dir.join("pm.rs"),
+        dir.join("bad.rs"),
+    );
+    let firmware = artifact(&main, "firmware", "firmware", "lib");
+    let stream = [
+        artifact(&pm, "pm@1", "pm", "proc-macro"),
+        artifact(&lib, "dep@1", "dep", "lib"),
+        firmware.clone(),
+    ];
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[
+            {"name":"pm","pkg":"pm@1","dep_kinds":[{"kind":null}]},
+            {"name":"dep","pkg":"dep@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"pm@1","deps":[]},
+        {"id":"dep@1","deps":[]}
+    ]}}"#;
+    let library = "#[macro_export] macro_rules! add { ($v:expr) => { $v.wrapping_add(3) }; }";
+    let check = |source: &str| {
+        let sources = [(&*main, source), (&*lib, library), (&*pm, "")];
+        cargo_status("macro-origin", &stream, graph, &sources)
+    };
+    let function = "#[no_mangle] pub fn f(x: u32) -> u32 { x.wrapping_add(3) }";
+    let procedural = "the build has the procedural macro crate 'pm', and a procedural macro cannot be read";
+    for (text, what) in [
+        (
+            "pub fn g() { pm::make!(Guard); }",
+            "unexpanded Rust macro 'pm::make!' on line 1 may add items to the crate",
+        ),
+        (
+            "use pm::make as build; pub fn g() { build!(Guard); }",
+            "unexpanded Rust macro 'build!' on line 1 may add items to the crate",
+        ),
+        ("pm::make!(Guard);", "unsupported Rust item macro 'pm::make!'"),
+        ("#[pm::attach] pub fn g() {}", "unsupported attribute path 'pm::...'"),
+        ("#[derive(pm::Thing)] pub struct Other;", "unexpanded Rust derive"),
+        (
+            "pub fn g() { #[pm::attach] fn inner() {} }",
+            "unexpanded Rust attribute 'pm' inside an item on line 1",
+        ),
+    ] {
+        let message = check(&format!("{function} {text}")).unwrap_err();
+        assert!(message.ends_with(&format!("{what}: {procedural}")), "{text}: {message}");
+    }
+    let missing = check(&format!("{function} pub fn g() {{ dep::missing!(Guard); }}")).unwrap_err();
+    assert!(
+        missing.ends_with(
+            "the crate 'dep' was read and has no macro_rules! macro under this path, and a procedural macro that it \
+             re-exports there could not be read"
+        ),
+        "{missing}"
+    );
+    // A dependency whose own reading stopped.
+    let unread = "#![feature(never_type)] #[macro_export] macro_rules! add { ($v:expr) => { $v }; }";
+    let with_unread = [artifact(&bad, "bad@1", "bad", "lib"), firmware.clone()];
+    let unread_graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"bad","pkg":"bad@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"bad@1","deps":[]}
+    ]}}"#;
+    let source = format!("{function} pub fn g() {{ bad::add!(1); }}");
+    std::fs::write(&main, &source).unwrap();
+    std::fs::write(&bad, unread).unwrap();
+    let mut opts = cverif::c::Options::default();
+    opts.rust_targets = cverif::rust::project::parse_with_metadata(
+        &with_unread.join("\n"),
+        Some(unread_graph),
+        &opts.rust,
+        Some("firmware"),
+    )
+    .unwrap();
+    let skipped = cverif::c::parse_files(std::slice::from_ref(&main), &opts)
+        .err()
+        .unwrap();
+    assert!(
+        skipped.ends_with("the crate 'bad' could not be read: see the message for it"),
+        "{skipped}"
+    );
+    let absent = check(&format!("{function} pub fn g() {{ other::add!(1); }}")).unwrap_err();
+    assert!(
+        absent.ends_with("the Cargo build has no dependency named 'other'"),
+        "{absent}"
+    );
+    // A macro of a crate that was read is expanded as before.
+    assert_eq!(
+        check("#[no_mangle] pub fn f(x: u32) -> u32 { dep::add!(x) }").unwrap(),
+        Status::Proved
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

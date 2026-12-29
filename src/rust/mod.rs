@@ -883,8 +883,20 @@ impl<'a> Export<'a> {
         if key == "diagnostic" && attr.eat("::") {
             return Ok(());
         }
+        // What a refusal says of a name that the build has a crate of
+        // procedural macros under.
+        let procedural = |refusal: String, root: Option<&str>| match root
+            .zip(opts)
+            .and_then(|(root, opts)| macros::procedural(opts, root))
+        {
+            Some(why) => format!("{refusal}: {why}"),
+            None => refusal,
+        };
         if attr.peek() == "::" {
-            return Err(format!("unsupported attribute path '{key}::...'"));
+            return Err(procedural(
+                format!("unsupported attribute path '{key}::...'"),
+                Some(key),
+            ));
         }
         match key {
             "no_mangle" | "export_name" if !inner => {
@@ -972,7 +984,8 @@ impl<'a> Export<'a> {
                         name,
                         "Copy" | "Clone" | "Debug" | "PartialEq" | "Eq" | "Default" | "Hash" | "PartialOrd" | "Ord"
                     ) {
-                        return Err("unexpanded Rust derive".into());
+                        let root = path.split_once("::").map(|(root, _)| root);
+                        return Err(procedural("unexpanded Rust derive".into(), root));
                     }
                     self.derives.push(path);
                     if !args.eat(",") {
@@ -1313,7 +1326,7 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         } else {
             head.t
         };
-        let macro_call = declaration.iter().enumerate().any(|(i, t)| {
+        let macro_call = declaration.iter().enumerate().position(|(i, t)| {
             t.text == "!"
                 && i > 0
                 && head.t[i - 1]
@@ -1332,7 +1345,22 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
             "extern" if head.t.get(1).is_some_and(|t| t.text == "crate") => head.t.iter().any(|t| shadows_type(t.text)),
             _ => false,
         };
-        if shadows || macro_call {
+        // The macro is named, with what is known of the crate it is from.
+        if let Some(at) = macro_call.filter(|_| !shadows) {
+            let mut start = at - 1;
+            while start >= 2 && head.t[start - 1].text == "::" {
+                start -= 2;
+            }
+            let path: Vec<&str> = head.t[start..at].iter().step_by(2).map(|t| t.text).collect();
+            return Err(macros::unread_macro(
+                &krate.names,
+                krate.opts,
+                module,
+                &path.join("::"),
+                loc.line,
+            ));
+        }
+        if shadows {
             return Err(format!(
                 "a declaration on line {} may shadow a primitive type",
                 loc.line

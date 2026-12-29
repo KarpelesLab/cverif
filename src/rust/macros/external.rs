@@ -102,7 +102,13 @@ impl<'s> Expander<'_, 's> {
     /// an expansion here: what they build needs the allocator.
     fn import_standard(&mut self, name: &str, selected: Option<&[&str]>) -> Result<()> {
         if name != "alloc" || self.opts.opaque_dependencies.contains(name) {
-            return Err(format!("unknown Rust macro dependency '{name}'"));
+            let refusal = format!("unknown Rust macro dependency '{name}'");
+            // What is known of the crate, where it is not the library's.
+            let known = !matches!(name, "core" | "std") || self.opts.opaque_dependencies.contains(name);
+            return Err(match super::unread::origin(self.opts, known.then_some(name), false) {
+                Some(origin) => format!("{refusal}: {origin}"),
+                None => refusal,
+            });
         }
         const EXPORTED: [&str; 2] = ["format", "vec"];
         if selected.is_some_and(|names| names.iter().any(|n| !EXPORTED.contains(n))) {

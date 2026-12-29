@@ -16,6 +16,8 @@ pub(super) use paths::Calls;
 mod rules;
 mod unread;
 pub(super) use unread::check as check_unread;
+pub(super) use unread::procedural;
+pub(super) use unread::refusal_from as unread_macro;
 
 /// Macro expansion distinguishes local variables and labels from
 /// different invocations. Item, field and type names use their ordinary
@@ -492,7 +494,16 @@ impl<'s> Expander<'_, 's> {
                         self.deferred = true;
                         continue;
                     }
-                    return Err(format!("unsupported Rust item macro '{name}!'"));
+                    let refusal = format!("unsupported Rust item macro '{name}!'");
+                    let root = self.sources.paths.root(module, &name);
+                    let read = root.as_ref().is_some_and(|root| {
+                        let path = self.opts.dependencies.get(root);
+                        path.is_some_and(|path| self.sources.libraries.is_some_and(|read| read.contains_key(path)))
+                    });
+                    return Err(match unread::origin(self.opts, root.as_deref(), read) {
+                        Some(origin) => format!("{refusal}: {origin}"),
+                        None => refusal,
+                    });
                 };
                 let generated = cfg::select(generated, self.opts)?;
                 self.generated += 1;
@@ -732,6 +743,13 @@ impl<'s> Expander<'_, 's> {
         }
         match self.definition(home, name) {
             Ok(Some(def)) if !def.opaque && unread::itemless(&def.body, args.t) => Ok(()),
+            // The definition is in hand, and an expansion of it could
+            // still hold an item that is not read.
+            Ok(Some(def)) if !def.opaque => Err(format!(
+                "{}: its expansion is not read, and its definition or its arguments hold `impl`, \
+                 `macro_rules`, an attribute or another macro",
+                unread::refusal(name, line)
+            )),
             _ => Err(unread::refusal(name, line)),
         }
     }
