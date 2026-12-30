@@ -18,6 +18,9 @@ pub(in crate::rust) struct Calls {
     resolved: HashMap<(String, String), String>,
     pub(super) prelude: HashMap<(String, String), Arc<[String]>>,
     pub(in crate::rust) private: HashSet<String>,
+    // A bare pub use of an exported macro in its textual scope. The
+    // path in its module and the root export carry the same definition.
+    textual_exports: HashMap<String, String>,
     pub(in crate::rust) exported: HashSet<String>,
     /// The crate imports the macros of the standard alloc library.
     pub(in crate::rust) standard_alloc: bool,
@@ -42,6 +45,7 @@ impl Calls {
         self.resolved.extend(calls.resolved);
         self.prelude.extend(calls.prelude);
         self.private.extend(calls.private);
+        self.textual_exports.extend(calls.textual_exports);
         self.exported.extend(calls.exported);
         self.standard_alloc |= calls.standard_alloc;
         self.formatting |= calls.formatting;
@@ -50,6 +54,19 @@ impl Calls {
         self.unbuilt |= calls.unbuilt;
         self.error_shadow |= calls.error_shadow;
         self.mixed |= calls.mixed;
+    }
+
+    pub(in crate::rust) fn reexport(&self, macros: &mut Exports) -> Result<()> {
+        for (alias, name) in &self.textual_exports {
+            let body = macros
+                .get(name)
+                .ok_or_else(|| format!("missing Rust macro export '{name}'"))?
+                .clone();
+            if macros.insert(alias.clone(), body).is_some() {
+                return Err(format!("ambiguous Rust macro re-export '{alias}'"));
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::rust) fn validate(&self, names: &Names) -> Result<()> {
@@ -83,6 +100,9 @@ impl Calls {
 // A self:: prefix already requires a path-based binding.
 fn bare_imports<'s>(mut head: Tokens<'_, 's>) -> Result<Vec<(&'s str, &'s str)>> {
     let mut imports = Vec::new();
+    if head.peek() == "::" {
+        return Ok(imports);
+    }
     // Descend through unqualified groups. A group after a path prefix
     // belongs entirely to that path, so skip its balanced tokens.
     while !matches!(head.peek(), "" | ";") {
@@ -173,12 +193,13 @@ impl<'s> Paths<'s> {
             let mut head = Cursor::new(src.t, src.file);
             let visible = modules::visibility(&mut head, module)?;
             if head.eat("use") {
-                if visible != modules::Visibility::Public {
-                    for (name, alias) in bare_imports(head)? {
-                        if let Some(def) = textual.get(name) {
-                            self.private
-                                .insert(modules::join(module, alias), (def.clone(), visible.clone()));
-                        }
+                for (name, alias) in bare_imports(head)? {
+                    if let Some(def) = textual.get(name)
+                        && (visible != modules::Visibility::Public
+                            || self.local.get(name).is_some_and(|d| std::ptr::eq(d.name, def.name)))
+                    {
+                        self.private
+                            .insert(modules::join(module, alias), (def.clone(), visible.clone()));
                     }
                 }
                 self.names.import(module, &visible, &mut head)?;
@@ -242,9 +263,12 @@ impl<'s> Paths<'s> {
         for (name, alias) in bare_imports(head)? {
             let key = modules::join(module, alias);
             let actual = defs.iter().rev().find(|d| d.prelude.is_none() && d.name == name);
-            if let Some((def, _)) = self.private.get(&key) {
+            if let Some((def, visible)) = self.private.get(&key) {
                 if !actual.is_some_and(|d| std::ptr::eq(d.name, def.name)) {
                     return Err(format!("item expansion changed the Rust macro import '{key}'"));
+                }
+                if *visible == modules::Visibility::Public {
+                    calls.textual_exports.insert(key.clone(), name.into());
                 }
                 calls.private.insert(key);
             } else if let Some(actual) = actual

@@ -1392,3 +1392,77 @@ fn dependency_const_calls_resolve_nested_helpers_in_the_defining_crate() {
         Status::Unsupported(_)
     ));
 }
+
+/// A re-export of the macro visible at the use declaration has the same
+/// body under both names. A leading :: goes straight to the dependency,
+/// and the expanded cfg sees the features of the caller (#264).
+#[test]
+fn absolute_macro_reexports_use_the_callers_features() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    let dir = fixture("cargo-exported-trace");
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    let dep = dir.join("dep.rs");
+    let source = r#"
+        pub mod trace {
+            #[macro_export]
+            macro_rules! trace {
+                ($v:ident) => {
+                    #[cfg(feature = "logging")]
+                    { $v = $v.wrapping_add(1); }
+                };
+            }
+            pub use trace;
+        }
+    "#;
+    let app = r#"
+        mod math {}
+        #[unsafe(no_mangle)] pub fn f(mut x:u32) -> u32 {
+            #[cfg(all())] ::math::trace::trace!(x);
+            x
+        }
+    "#;
+    let check = |source: &str, app: &str, enabled: bool, edition: &str| -> Result<Status, String> {
+        std::fs::write(&dep, source).unwrap();
+        std::fs::write(&main, app).unwrap();
+        let artifact = |path, id, name, logged| {
+            let msg =
+                artifact(path, id, name, "lib").replace(r#""kind":"#, &format!(r#""edition":"{edition}","kind":"#));
+            if logged {
+                msg.replace(r#""features":[]"#, r#""features":["logging"]"#)
+            } else {
+                msg
+            }
+        };
+        let messages = [
+            artifact(&dep, "math@1", "math", !enabled),
+            artifact(&main, "firmware", "app", enabled),
+        ]
+        .join("\n");
+        let mut opts = c::Options::default();
+        opts.rust_targets = parse_with_metadata(&messages, Some(GRAPH), &opts.rust, Some("app"))?;
+        let paths = opts.rust_targets.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+        let p = c::parse_files(&paths, &opts)?;
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+        Ok(verify(&p, &image, &Default::default()).funcs.remove(0).status)
+    };
+    for edition in ["2018", "2021", "2024"] {
+        assert_eq!(check(source, app, false, edition).unwrap(), Status::Proved);
+        assert!(matches!(
+            check(source, app, true, edition).unwrap(),
+            Status::Mismatch(_)
+        ));
+    }
+    let alias = source.replace("pub use trace;", "pub use trace as emit;");
+    let renamed = app.replace("trace::trace!", "trace::emit!");
+    assert_eq!(check(&alias, &renamed, false, "2024").unwrap(), Status::Proved);
+    assert!(check(&alias, app, false, "2024").is_err());
+    assert!(check(source, app, false, "2015").is_err());
+    let unavailable = source.replace("$v = $v.wrapping_add(1);", "optional::emit!($v);");
+    assert_eq!(check(&unavailable, app, false, "2024").unwrap(), Status::Proved);
+    assert!(check(&unavailable, app, true, "2024").is_err());
+}

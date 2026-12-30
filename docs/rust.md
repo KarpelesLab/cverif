@@ -710,6 +710,14 @@ expose a private macro with `pub(crate) use add;` or
 at the `use` in the same module. A later definition with the same name
 does not change the imported macro.
 
+A module can re-export its own `#[macro_export]` macro with a bare
+`pub use add;` or `pub use add as inc;`. In Rust 2018 and later a
+statement starting with `::helpers::ops::inc!(x);` looks up `helpers`
+in Cargo's dependencies even if a local module has the same name.
+A conditional block produced by the macro uses the calling crate's
+configuration. For example, a logging call can expand to an empty
+statement in a build without the logging feature.
+
 A macro definition can carry documentation, lint attributes,
 `#[deprecated]` and `#[rustfmt::skip]`. Any other attribute on it
 prevents reading the crate, since it could change what the definition

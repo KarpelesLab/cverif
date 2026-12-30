@@ -654,7 +654,8 @@ impl<'s> Expander<'_, 's> {
                     self.defs.truncate(mark);
                 } else if head.peek() == "enum" || head.t.iter().any(|t| t.text == "fn") {
                     let mark = self.defs.len();
-                    self.expressions(body, out, depth + 1)?;
+                    let statements = head.peek() != "enum" && self.generated == 0;
+                    self.expression_tokens(body, out, depth + 1, statements)?;
                     self.defs.truncate(mark);
                 } else {
                     out.extend_from_slice(body.t);
@@ -834,12 +835,41 @@ impl<'s> Expander<'_, 's> {
         rules::expand(cursor(&def.body), args, line, self.context, &mut self.remaining)
     }
 
-    fn expressions(&mut self, mut src: Tokens<'_, 's>, out: &mut Vec<Token<'s>>, depth: usize) -> Result<()> {
+    fn expressions(&mut self, src: Tokens<'_, 's>, out: &mut Vec<Token<'s>>, depth: usize) -> Result<()> {
+        self.expression_tokens(src, out, depth, false)
+    }
+
+    // Only a leading :: in a source statement is known here to start an
+    // absolute path. In particular it cannot follow a qualified type or
+    // come from another edition's macro. From 2018 it bypasses local names.
+    fn rooted_call(&self, src: &mut Tokens<'_, 's>) -> Option<String> {
+        let mut call = *src;
+        if !call.eat("::") || self.opts.edition? < 2018 || !self.opts.dependencies.contains_key(call.peek()) {
+            return None;
+        }
+        let path = invocation(&mut call)?;
+        if !path.contains("::") {
+            return None;
+        }
+        *src = call;
+        Some(format!("@{path}"))
+    }
+
+    fn expression_tokens(
+        &mut self,
+        mut src: Tokens<'_, 's>,
+        out: &mut Vec<Token<'s>>,
+        depth: usize,
+        statements: bool,
+    ) -> Result<()> {
         if depth > 40 {
             return Err("Rust expression macro expansion limit".into());
         }
         let mut qualified = false;
+        let mut boundary = statements;
         while !src.t.is_empty() {
+            let statement = boundary;
+            boundary = statements && src.peek() == ";";
             let start = src.t;
             let line = src.loc().line;
             if let Some(def) = block_definition(&mut src) {
@@ -849,7 +879,9 @@ impl<'s> Expander<'_, 's> {
                 out.extend_from_slice(&start[..start.len() - src.t.len()]);
                 self.defs.push(def);
                 qualified = false;
-            } else if let Some(name) = invocation(&mut src) {
+            } else if let Some(name) =
+                invocation(&mut src).or_else(|| if statement { self.rooted_call(&mut src) } else { None })
+            {
                 let len = start.len() - src.t.len();
                 let leaf = name.rsplit("::").next().unwrap();
                 src.expect("!")?;
@@ -873,7 +905,17 @@ impl<'s> Expander<'_, 's> {
                         text: "(",
                         line,
                     });
-                    self.expressions(cursor(&generated), out, depth + 1)?;
+                    // A statement macro may produce a conditional block.
+                    // Its cfg belongs to the invoking crate. Only evaluate
+                    // it after matching, before expanding nested calls.
+                    let mut selected = Vec::new();
+                    let body = if statement && src.peek() == ";" && generated.first().is_some_and(|t| t.text == "#") {
+                        cfg::statements(cursor(&generated), self.opts, &mut selected)?;
+                        cursor(&selected)
+                    } else {
+                        cursor(&generated)
+                    };
+                    self.expressions(body, out, depth + 1)?;
                     out.push(Token {
                         fragment: None,
                         local: None,

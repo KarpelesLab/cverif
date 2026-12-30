@@ -527,7 +527,7 @@ fn statement_end<'t, 's>(mut c: Tokens<'t, 's>) -> Option<Tokens<'t, 's>> {
 /// Select statements at the outer level of a function before looking for
 /// macros and impls. A disabled statement can name a crate absent from the
 /// build. Never interpret attributes in arbitrary nested token trees.
-fn statements<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>) -> Result<()> {
+pub(super) fn statements<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>) -> Result<()> {
     let mut boundary = true;
     while !c.t.is_empty() {
         let before = c.t;
