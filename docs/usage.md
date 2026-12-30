@@ -1217,7 +1217,11 @@ third of L):
   verification did not fit in what the limit left beside what the other
   functions in progress went on holding (those that hold too little to be
   asked, and one that did not answer). Such a result is one of the run, as
-  above: the cache does not keep it and the summary counts it;
+  above: the cache does not keep it and the summary counts it. When every
+  interrupted attempt returns a result on retry, the command reports
+  memory pressure in a note. A retry can still reach a time or work limit.
+  If any attempt failed to return a result on retry, the out-of-memory
+  warning includes the count of completed retries.
 - with the GNU C library, and with the allocator of the build for the `musl`
   targets, memory the allocator holds free is given back to the
   system when the memory in use is above ¾ L and well above what is

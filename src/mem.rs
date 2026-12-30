@@ -225,6 +225,8 @@ static UNWINDING: AtomicUsize = AtomicUsize::new(0);
 static OVER_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Functions given up.
 static GIVEN_UP: AtomicUsize = AtomicUsize::new(0);
+/// Interrupted attempts whose second turn returned a result.
+static RETRIED: AtomicUsize = AtomicUsize::new(0);
 /// The emergency line was written.
 static SAID: Mutex<bool> = Mutex::new(false);
 /// Threads that wait in a failed allocation (see `Reserve::failed`).
@@ -1425,6 +1427,18 @@ fn spare_first(since: u64, now: u64) -> bool {
 /// How many functions were given up for memory in this process so far.
 pub fn functions_given_up() -> usize {
     GIVEN_UP.load(Relaxed)
+}
+
+/// Record a completed second turn. Claiming the turn alone is insufficient
+/// because the run deadline can still prevent it from starting.
+pub(crate) fn retry_finished() {
+    RETRIED.fetch_add(1, Relaxed);
+}
+
+/// How many of the attempts counted by [`functions_given_up`] produced a
+/// result on retry. The result may still be bounded by other limits.
+pub fn completed_memory_retries() -> usize {
+    RETRIED.load(Relaxed)
 }
 
 /// Ask for a function's verification to be given up, as an allocation that has no memory

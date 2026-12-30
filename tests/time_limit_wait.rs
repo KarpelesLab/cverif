@@ -155,8 +155,13 @@ impl Run {
 
     /// How many times the run says that it gave a function up for memory.
     fn given_up(&self) -> usize {
-        let key = "the verification of a function was given up ";
-        (self.err.split_once(key)).map_or(0, |(_, rest)| rest.split(' ').next().unwrap().parse().unwrap())
+        [
+            "the verification of a function was given up ",
+            "memory pressure interrupted ",
+        ]
+        .into_iter()
+        .find_map(|key| self.err.split_once(key))
+        .map_or(0, |(_, rest)| rest.split(' ').next().unwrap().parse().unwrap())
     }
 
     /// The JSON report but for the time each function took.
@@ -778,6 +783,8 @@ fn a_second_turn_has_the_time_of_the_turn_given_up_back() {
     assert_eq!(plain.given_up(), 0, "{}", plain.err);
     let turned = run(&image, &source, &args, &long_turn);
     assert_eq!(turned.given_up(), 1, "{}", turned.err);
+    assert!(turned.err.contains("All returned a result on retry"), "{}", turned.err);
+    assert!(!turned.err.contains("out of memory"), "{}", turned.err);
     assert!(
         turned.took >= Duration::from_millis(2500),
         "the turn given up did last: {:?}",
@@ -787,6 +794,8 @@ fn a_second_turn_has_the_time_of_the_turn_given_up_back() {
     // Given up as a failed allocation gives a function up, there is no second turn.
     let once = run(&image, &source, &args, &[("CVERIF_TEST_GIVE_UP", "1")]);
     assert_eq!(once.given_up(), 1, "{}", once.err);
+    assert!(once.err.contains("warning: out of memory"), "{}", once.err);
+    assert!(once.err.contains("0 returned a result on retry"), "{}", once.err);
     assert_eq!(once.out.matches("out of memory: ").count(), 1, "{}", once.out);
     assert_eq!(once.out.lines().filter(|l| l.starts_with("PROVED")).count(), 1);
     let other = d.join("differs.c");

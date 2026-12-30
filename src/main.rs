@@ -1327,11 +1327,19 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
             ),
             _ => String::new(),
         };
-        eprintln!(
-            "cverif: warning: out of memory: the verification of a function was given up {given_up} time(s) to go \
-             on with the others (BOUNDED, out of memory, where the function has no other result){limit}; a lower \
-             -j needs less memory{slow}"
-        );
+        let retried = cverif::mem::completed_memory_retries();
+        if retried == given_up {
+            eprintln!(
+                "cverif: note: memory pressure interrupted {given_up} verification attempt(s). \
+                 All returned a result on retry{limit}{slow}"
+            );
+        } else {
+            eprintln!(
+                "cverif: warning: out of memory: the verification of a function was given up {given_up} time(s) to go \
+                 on with the others (BOUNDED, out of memory, where the function has no other result). \
+                 {retried} returned a result on retry{limit}. A lower -j needs less memory{slow}"
+            );
+        }
     }
     if let Some((count, most)) = cverif::mem::mappings_exhausted() {
         eprintln!(

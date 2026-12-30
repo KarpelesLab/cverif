@@ -14085,6 +14085,9 @@ fn guarded(
         let entered = enter();
         caught = caught_limit(&run);
         drop(entered);
+        if caught.is_ok() && !crate::mem::stopped() {
+            crate::mem::retry_finished();
+        }
     }
     match caught {
         Ok(o) => o,
