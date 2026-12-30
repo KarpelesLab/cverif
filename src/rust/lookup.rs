@@ -450,6 +450,30 @@ fn path(t: &[Token<'_>]) -> Option<(String, usize)> {
 }
 
 impl Facts {
+    /// An unread target argument can still win inference, e.g. a second
+    /// AsRef impl for str alongside one for [u8]. Unless the source names
+    /// the exact trait application, count even impls with unread bodies.
+    pub(super) fn check_conversion(&self, owner: &str, interface: &str) -> Result<()> {
+        let interface = methods::base(interface);
+        if !methods::slice_conversion(interface) {
+            return Ok(());
+        }
+        let index = interface.strip_prefix("core::").and_then(standard).unwrap();
+        let mut possible = self.impls.iter().filter(|i| {
+            (matches!(i.interface, Interface::Unknown) || matches!(i.interface, Interface::Standard(n) if n == index))
+                && self.fits(i, &[], methods::base(owner))
+        });
+        if possible
+            .next()
+            .is_some_and(|i| matches!(i.interface, Interface::Standard(_)))
+            && possible.next().is_none()
+        {
+            Ok(())
+        } else {
+            Err(format!("ambiguous Rust conversion '{interface}' for '{owner}'"))
+        }
+    }
+
     fn interface(&self, names: &Names, module: &str, t: &[Token<'_>]) -> Interface {
         let Some((spelled, end)) = path(t) else {
             return Interface::Unknown;

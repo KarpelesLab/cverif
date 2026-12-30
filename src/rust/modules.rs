@@ -338,6 +338,8 @@ impl Names {
                     "Some"
                         | "From"
                         | "Into"
+                        | "AsRef"
+                        | "AsMut"
                         | "Sized"
                         | "Ord"
                         | "PartialOrd"
@@ -1097,7 +1099,7 @@ impl Names {
     // in a different module does not bring the trait into this scope.
     pub(super) fn visible_trait(&self, module: &str, definition: &str) -> bool {
         let definition = super::methods::base(definition);
-        super::derive::standard(definition) && !self.core_shadowed
+        (super::derive::standard(definition) || super::methods::slice_conversion(definition)) && !self.core_shadowed
             || definition.rsplit_once("::").map_or("", |(m, _)| m) == module
             || self
                 .block

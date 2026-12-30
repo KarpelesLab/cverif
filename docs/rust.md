@@ -1598,6 +1598,13 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   local copy or borrow keeps its own bounds even when two parameters
   specialize to the same type. Unknown traits and predicates on references
   or associated types can prevent method lookup.
+- Concrete structs can implement `AsRef<[u8]>` and `AsMut<[u8]>` or
+  the same traits for other numeric slices. The verifier follows the
+  method body to determine the buffer and length. An inferred call
+  such as `buf.as_ref()` requires a unique implementation, including
+  any alternatives whose bodies the verifier cannot read. An explicit
+  call such as `<Buffer as AsRef<[u8]>>::as_ref(buf)` selects that
+  particular implementation.
 - A generic function can borrow a concrete record through a local trait
   bound, such as `fn read<T: Input>(x: &T) -> T::Word { x.read() }`.
   Direct parameter calls, associated items and qualified calls use the

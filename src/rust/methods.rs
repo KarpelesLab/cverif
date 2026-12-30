@@ -4,9 +4,60 @@ use super::*;
 
 use std::collections::HashSet;
 
+const AS_REF: &str = "core::convert::AsRef";
+const AS_MUT: &str = "core::convert::AsMut";
+
+pub(super) fn slice_conversion(path: &str) -> bool {
+    matches!(path, AS_REF | AS_MUT)
+}
+
+fn conversion_trait(names: &Names, module: &str, first: &str, path: &str) -> Option<&'static str> {
+    if names.core_shadowed {
+        return None;
+    }
+    match names.standard_item(path) {
+        Some("convert::AsRef") => Some(AS_REF),
+        Some("convert::AsMut") => Some(AS_MUT),
+        None if path == modules::join(module, first)
+            && !names.prelude_shadows.contains(path)
+            && !names.is_imported(path) =>
+        {
+            match first {
+                "AsRef" => Some(AS_REF),
+                "AsMut" => Some(AS_MUT),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+// Preserve the argument's Rust spelling. Two slices (e.g. [u32] and
+// [usize]) can share a target representation and have different impls.
+fn slice_interface(c: &mut Tokens<'_, '_>, path: &str, outer: bool) -> Result<String> {
+    c.expect("<")?;
+    let mut slice = c.group("[")?;
+    let elem = slice.ident()?;
+    slice.done()?;
+    if !primitive(elem).is_some_and(|ty| expr::integer(ty) || matches!(ty, FLOAT | DOUBLE)) {
+        return Err("expected a numeric Rust slice element".into());
+    }
+    c.eat(",");
+    if !(outer && c.eat(">>")) {
+        c.expect(">")?;
+        if outer {
+            c.expect(">")?;
+        }
+    }
+    Ok(format!("{path}<[{elem}]>"))
+}
+
 pub(super) fn trait_name(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<String> {
     let first = c.peek();
     let path = qualified(c, names, module)?;
+    if let Some(interface) = conversion_trait(names, module, first, &path) {
+        return Ok(interface.into());
+    }
     if let Some(op) = operators::import(names, &path) {
         return Ok(op.interface.into());
     }
@@ -193,7 +244,9 @@ pub(super) fn application(
     path: String,
     outer: bool,
 ) -> Result<String> {
-    if c.peek() == "<" {
+    if slice_conversion(&path) {
+        slice_interface(c, &path, outer)
+    } else if c.peek() == "<" {
         trait_path(names, module, &path, &impls::arguments(c, outer)?)
     } else {
         if outer {
@@ -230,6 +283,22 @@ pub(super) fn implementations<'d, 'a>(
     let interface = if head.t.iter().any(|t| t.text == "for") {
         let first = head.peek();
         let path = qualified(&mut head, names, &d.module).ok()?;
+        if let Some(interface) = conversion_trait(names, &d.module, first, &path) {
+            let interface = slice_interface(&mut head, interface, false).ok()?;
+            head.expect("for").ok()?;
+            let owner = head.owner_type(names, &d.module).ok()?;
+            if params.is_some() || !head.t.is_empty() || !names.types.is_struct(owner) {
+                return None;
+            }
+            return Some(vec![Implementation {
+                owner,
+                bindings: Vec::new(),
+                interface: Some(interface),
+                declaration: None,
+                trait_bindings: Vec::new(),
+                unresolved: d.export.unsupported.is_some() || declared_members(d).is_err(),
+            }]);
+        }
         if names.derive_trait(&d.module, first, &path) == Some(derive::DEFAULT) {
             head.expect("for").ok()?;
             let owners = impls::owners(head, names, &d.module, params.as_deref()).ok()?;
@@ -836,8 +905,13 @@ impl<'a> Parser<'_, 'a> {
             .into_iter()
             .flatten()
             .filter(|path| self.names.visible_trait(self.module, path))
-            .map(|path| self.names.item_path(Some(owner), Some(path), self.module, name))
-            .filter(|p| self.names.method_candidates.contains(p));
+            .map(|path| {
+                (
+                    base(path),
+                    self.names.item_path(Some(owner), Some(path), self.module, name),
+                )
+            })
+            .filter(|(_, p)| self.names.method_candidates.contains(p));
         // Calls through a generic parameter were handled above. A
         // concrete inherent method wins when all competing receivers
         // use exactly the same shared borrow. Keep generic Self
@@ -845,14 +919,19 @@ impl<'a> Parser<'_, 'a> {
         if !self.array_traits
             && self.names.shared_methods.contains(&inherent)
             && (!on_self || self.names.associated.bounds.is_empty() || candidates.clone().next().is_none())
-            && candidates.clone().all(|path| self.names.shared_methods.contains(&path))
+            && candidates
+                .clone()
+                .all(|(_, path)| self.names.shared_methods.contains(&path))
         {
             return Ok(inherent);
         }
         if !self.names.method_candidates.contains(&inherent)
-            && let Some(path) = candidates.next()
+            && let Some((interface, path)) = candidates.next()
             && candidates.next().is_none()
         {
+            self.names
+                .lookup
+                .check_conversion(&self.names.types.paths[&owner], interface)?;
             return Ok(path);
         }
         Err(format!("potentially competing Rust trait method '{name}'"))
@@ -1003,6 +1082,9 @@ impl<'a> Parser<'_, 'a> {
             if candidates.next().is_some() {
                 return Err(format!("ambiguous Rust trait receiver for '{path}'"));
             }
+            self.names
+                .lookup
+                .check_conversion(&self.names.types.paths[&owner], selected)?;
             let method = self.names.item_path(Some(owner), Some(selected), self.module, name);
             if self.functions.get(&method).and_then(|(_, ft)| ft.params.first()) != Some(&x.ty) {
                 return Err(format!("expected explicit Rust receiver for '{path}'"));

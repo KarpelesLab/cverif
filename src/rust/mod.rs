@@ -1780,6 +1780,7 @@ fn functions<'a>(
             path == drops::TRAIT
                 || derive::standard(path)
                 || methods::base(path) == conversion::FROM
+                || methods::slice_conversion(methods::base(path))
                 || operators::standard(methods::base(path)).is_some()
         }) {
             prog.rust.get_mut(&id).unwrap().core_paths = true;

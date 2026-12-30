@@ -79,6 +79,44 @@ fn opaque_handles_require_known_layout_and_pointer_operations() {
 }
 
 #[test]
+fn rustc_slice_conversions_use_the_implementation_body() {
+    rust_source::check_fixture_with("rust_slice_conversions", 3, |image| {
+        let src = include_str!("corpus/rust_slice_conversions.rs")
+            .replace("&self.first", "&self.last")
+            .replace("&mut self.last", "&mut self.first");
+        let p = cverif::rust::parse_text("buffer.rs", &src).unwrap();
+        let report = verify(&p, image, &Default::default());
+        assert_eq!(report.funcs.len(), 3);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn inferred_slice_conversion_cannot_ignore_an_unread_alternative() {
+    let source = r#"
+        #[repr(C)] struct Buffer { first:[u8;4], last:[u8;4] }
+        impl AsRef<[u8]> for Buffer { fn as_ref(&self)->&[u8] { &self.first } }
+        impl AsRef<[u8;4]> for Buffer { fn as_ref(&self)->&[u8;4] { &self.last } }
+        #[no_mangle] fn f(b:&Buffer)->u8 { let bytes:&[u8;4] = CALL; bytes[0] }
+    "#;
+    let image = Image::from_raw(&[0, 0x78, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |s: &str| {
+        let p = cverif::rust::parse_text("buffer.rs", s).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    for call in ["b.as_ref()", "Buffer::as_ref(b)", "core::convert::AsRef::as_ref(b)"] {
+        let status = check(&source.replace("CALL", call));
+        assert!(matches!(status, Status::Unsupported(_)), "{call}: {status:?}");
+    }
+    let explicit = source
+        .replace("CALL", "<Buffer as AsRef<[u8]>>::as_ref(b)")
+        .replace("bytes:&[u8;4]", "bytes:&[u8]");
+    assert_eq!(check(&explicit), Status::Proved);
+}
+
+#[test]
 fn rustc_fields_of_temporary_values() {
     rust_source::check_fixture("rust_projection", 11);
 }

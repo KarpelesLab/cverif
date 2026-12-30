@@ -149,6 +149,7 @@ impl Names {
         if choices.next().is_some() {
             return Err(format!("ambiguous Rust associated item '{path}'"));
         }
+        self.lookup.check_conversion(base, interface)?;
         Ok(format!("<{base} as {interface}>::{name}"))
     }
 }
