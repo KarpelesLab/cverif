@@ -367,6 +367,29 @@ fn fixed_array_reference_cannot_wrap_but_a_raw_pointer_can() {
 }
 
 #[test]
+fn raw_array_copy_requires_two_complete_objects() {
+    // ldmia r1!, {r2,r3}; stmia r0!, {r2,r3}; movs r0,#1; bx lr
+    let copy = &[0x0c, 0xc9, 0x0c, 0xc0, 1, 0x20, 0x70, 0x47];
+    for pointer in ["src", "dst"] {
+        let src = format!(
+            "#[no_mangle] unsafe fn f(dst:*mut [u32;2], src:*const [u32;2])->bool {{
+                *dst = *src;
+                let a = {pointer}.addr();
+                a.wrapping_add(8) > a
+            }}"
+        );
+        assert_eq!(raw(&src, copy), Status::Proved, "{pointer}");
+        assert!(matches!(
+            raw(&src.replace("add(8)", "add(12)"), copy),
+            Status::Mismatch(_)
+        ));
+        // Merely forming the pointer imposes no such obligation.
+        let no_copy = src.replace("*dst = *src;", "");
+        assert!(matches!(raw(&no_copy, &copy[4..]), Status::Mismatch(_)));
+    }
+}
+
+#[test]
 fn outlined_slice_copy_requires_the_helper_body() {
     let src = "#[no_mangle] fn f(a:&mut [u32;2]) { a.copy_within(0..1, 1); }";
     let status = |image: &Image| {

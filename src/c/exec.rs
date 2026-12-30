@@ -10412,6 +10412,14 @@ impl<'a> CExec<'a> {
     }
 
     fn copy_bytes(&mut self, ctx: &mut Ctx, dst: T, src: T, size: u32) {
+        // The whole value must fit at each address. A record load yields
+        // an address and the chunks below bypass scalar load and store.
+        // Check only actual copies, never the formation of a raw pointer.
+        for addr in [src, dst] {
+            if ctx.tm.width(addr) == 32 {
+                self.no_wrap(ctx, addr, size, None);
+            }
+        }
         let mut off = 0;
         let mut chunks = Vec::new();
         // (From a fixed address to one: in words of eight bytes, see `mem_fill`.)
