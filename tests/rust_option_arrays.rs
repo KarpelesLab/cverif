@@ -17,7 +17,7 @@ fn rustc_optional_arrays() {
         // native return buffer and a copy taken before the input is changed.
         let changed = SOURCE
             .replace("6, 13,", "6, 14,")
-            .replace("x.copied()\n}", "None\n}")
+            .replacen("x.copied()", "None", 2)
             .replace("report[63]", "report[62]")
             .replace("report[5]", "x[5]")
             .replace("return 6", "return 5")
