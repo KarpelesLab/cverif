@@ -549,10 +549,8 @@ impl<'a> Parser<'_, 'a> {
                 // A later replace call can constrain an empty option.
                 if infer::untyped(ty)
                     || ty == expr::INFER_OPTION && matches!(value.kind, EK::Const(0))
-                    || matches!(
-                        ty,
-                        VOID | expr::INFER_ARRAY | expr::INFER_DEFAULT | expr::INFER_NON_NULL
-                    )
+                    || ty == VOID
+                    || infer::deferred_local(ty)
                 {
                     value
                 } else {

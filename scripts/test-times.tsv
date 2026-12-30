@@ -1572,6 +1572,7 @@ rust_from	conversion_selection_is_nominal_and_preserves_effects	0.0
 rust_from	conversions_resolve_types_and_trait_names	0.0
 rust_from	converting_a_residual_preserves_the_tag_and_converts_only_the_error	0.1
 rust_from	non_null_address_inference_requires_a_matching_target	0.0
+rust_from	non_null_as_ptr_requires_a_concrete_raw_pointer_target	0.0
 rust_from	non_null_requires_core_and_matching_pointee	0.2
 rust_from	non_null_slices_are_distinct_from_references_and_thin_pointers	0.1
 rust_from	non_null_word_validity_and_zero_niche	0.1
@@ -1579,6 +1580,7 @@ rust_from	only_an_absent_non_null_slice_has_an_unobservable_length	0.0
 rust_from	rustc_custom_conversions_and_named_errors	0.3
 rust_from	rustc_non_null_addresses	0.2
 rust_from	rustc_non_null_optional_slices	0.6
+rust_from	rustc_non_null_raw_pointer_inference	0.2
 rust_from	rustc_non_null_reference_conversions	0.3
 rust_from	rustc_non_null_slices	0.2
 rust_from	rustc_non_null_words	0.2

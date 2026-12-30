@@ -14,6 +14,14 @@ pub(super) fn tagged(ty: TypeId) -> bool {
     matches!(ty, expr::INFER_OPTION | expr::INFER_POLL | expr::INFER_RESULT)
 }
 
+/// Locals whose initializer can take its concrete type from a later use.
+pub(super) fn deferred_local(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        expr::INFER_ARRAY | expr::INFER_DEFAULT | expr::INFER_NON_NULL | expr::INFER_NON_NULL_PTR
+    )
+}
+
 pub(super) fn reads_local(e: &Expr) -> bool {
     matches!(e.kind, EK::Local(_)) || e.children().into_iter().any(reads_local)
 }
@@ -81,6 +89,7 @@ impl Parser<'_, '_> {
             || (*current == INFER_FLOAT && matches!(ty, FLOAT | DOUBLE))
             || (*current == expr::INFER_NON_NULL
                 && (self.prog.rust_non_null.contains_key(&ty) || non_null::slice_pointer(self.prog, ty).is_some()))
+            || (*current == expr::INFER_NON_NULL_PTR && tagged::raw_pointer(self.prog, ty))
             || (*current == expr::INFER_DEFAULT && self.prog.types.get(ty as usize).is_some())
             || (*current == expr::INFER_ARRAY && memory::fixed(self.prog, ty).is_some())
             || (*current == expr::INFER_OPTION && option::payload(self.prog, ty).is_some())
@@ -139,9 +148,7 @@ impl Parser<'_, '_> {
         }
         // Block expressions hold their local initializers as assignments.
         // Their tail or a later assignment may have fixed the local type.
-        if (untyped(e.ty)
-            || tagged(e.ty)
-            || matches!(e.ty, expr::INFER_ARRAY | expr::INFER_DEFAULT | expr::INFER_NON_NULL))
+        if (untyped(e.ty) || tagged(e.ty) || deferred_local(e.ty))
             && let EK::Assign(lv, rhs) | EK::AssignOp(lv, rhs, _) = &mut e.kind
             && let EK::Local(id) = lv.kind
         {
@@ -247,11 +254,9 @@ impl Parser<'_, '_> {
                 }
             }
             SK::Init { var, items, .. }
-                if items.first().is_some_and(|(_, x)| {
-                    untyped(x.ty)
-                        || tagged(x.ty)
-                        || matches!(x.ty, expr::INFER_ARRAY | expr::INFER_DEFAULT | expr::INFER_NON_NULL)
-                }) =>
+                if items
+                    .first()
+                    .is_some_and(|(_, x)| untyped(x.ty) || tagged(x.ty) || deferred_local(x.ty)) =>
             {
                 let ty = self.local_type_or_default(*var, &items[0].1)?;
                 self.locals[*var as usize].ty = ty;

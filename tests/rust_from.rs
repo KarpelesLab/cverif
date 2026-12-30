@@ -510,3 +510,51 @@ fn check_non_null_mutations(name: &str, source: &str, edits: &[(&str, &str)]) {
         }
     });
 }
+
+#[test]
+fn rustc_non_null_raw_pointer_inference() {
+    check_non_null_mutations(
+        "rust_non_null_raw",
+        include_str!("corpus/rust_non_null_raw.rs"),
+        &[
+            ("len == 0 &&", "len == 1 &&"),
+            ("len != 0", "len == 0"),
+            ("aligned() -> *mut u32", "aligned() -> *mut u16"),
+            ("without_provenance(address)", "dangling()"),
+            ("Option<*mut u64>", "Option<*mut u8>"),
+        ],
+    );
+}
+
+#[test]
+fn non_null_as_ptr_requires_a_concrete_raw_pointer_target() {
+    let source = "use core::ptr::NonNull as P; #[no_mangle] fn f(p:*const u32) -> *const u32 { BODY }";
+    // cmp r0, #0 / bne ret / movs r0, #4 / bx lr
+    let aligned = [0, 0x28, 0, 0xd1, 4, 0x20, 0x70, 0x47];
+    for body in [
+        "if p.is_null() { P::dangling().as_ptr() } else { p }",
+        "let q = P::dangling().as_ptr(); if p.is_null() { q } else { p }",
+        "let q = P::dangling(); if p.is_null() { q.as_ptr() } else { p }",
+    ] {
+        let src = source.replace("BODY", body);
+        assert_eq!(status(&src, &aligned), Status::Proved, "{body}");
+        assert!(matches!(status(&src, &[0x70, 0x47]), Status::Mismatch(_)), "{body}");
+    }
+    let source = "use core::ptr::NonNull as P; #[no_mangle] fn f(p:*mut u8) -> *mut u8 { BODY }";
+    for body in [
+        "P::dangling().as_ptr(p)",
+        "P::dangling().as_ptr().as_ptr()",
+        "let _ = P::dangling().as_ptr(); p",
+        "let _x: usize = P::dangling().as_ptr(); p",
+        "let _x: &u8 = P::dangling().as_ptr(); p",
+        "let _x: P<u8> = P::dangling().as_ptr(); p",
+        "let _x = P::dangling().as_ptr() as usize; p",
+        "if p.is_null() { P::<u32>::dangling().as_ptr() } else { p }",
+        "if p.is_null() { P::dangling() } else { p }",
+        "let x = P::dangling().as_ptr(); let _a: *mut u32 = x; x",
+        "P::slice_from_raw_parts(P::dangling(), 3).as_ptr()",
+    ] {
+        let result = status(&source.replace("BODY", body), &[0x70, 0x47]);
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+    }
+}

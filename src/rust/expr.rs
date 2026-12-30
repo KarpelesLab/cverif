@@ -18,6 +18,7 @@ pub(super) const INFER_POLL: TypeId = TypeId::MAX - 8;
 pub(super) const INFER_INTO: TypeId = TypeId::MAX - 9;
 pub(super) const INFER_DEFAULT: TypeId = TypeId::MAX - 10;
 pub(super) const INFER_NON_NULL: TypeId = TypeId::MAX - 11;
+pub(super) const INFER_NON_NULL_PTR: TypeId = TypeId::MAX - 12;
 
 fn inferred(ty: TypeId) -> bool {
     matches!(
@@ -34,6 +35,7 @@ fn inferred(ty: TypeId) -> bool {
             | INFER_INTO
             | INFER_DEFAULT
             | INFER_NON_NULL
+            | INFER_NON_NULL_PTR
     )
 }
 
@@ -170,7 +172,10 @@ impl<'a> Parser<'_, 'a> {
             };
             return Ok(x);
         }
-        if matches!(x.ty, INFER_TRANSMUTE | INFER_INTO | INFER_DEFAULT | INFER_NON_NULL) {
+        if matches!(
+            x.ty,
+            INFER_TRANSMUTE | INFER_INTO | INFER_DEFAULT | INFER_NON_NULL | INFER_NON_NULL_PTR
+        ) {
             if inferred(ty) {
                 return Err(if x.ty == INFER_DEFAULT {
                     "Default::default needs a concrete type"
@@ -187,7 +192,8 @@ impl<'a> Parser<'_, 'a> {
                 }
                 EK::Const(0) if x.ty == INFER_NON_NULL => self.non_null_address(x.loc, ty, None),
                 EK::Cast(address) if x.ty == INFER_NON_NULL => self.non_null_address(x.loc, ty, Some(*address)),
-                EK::Load(mut place) if matches!(x.ty, INFER_DEFAULT | INFER_NON_NULL) => {
+                EK::Cast(value) if x.ty == INFER_NON_NULL_PTR => self.inferred_non_null_ptr(*value, ty),
+                EK::Load(mut place) if matches!(x.ty, INFER_DEFAULT | INFER_NON_NULL | INFER_NON_NULL_PTR) => {
                     self.constrain(&mut place, ty)?;
                     Ok(expr(x.loc, ty, EK::Load(place)))
                 }
@@ -650,6 +656,13 @@ impl<'a> Parser<'_, 'a> {
         }
         if option::slot_method(name) && (ty == INFER_OPTION || option::payload(self.prog, ty).is_some()) {
             return self.option_slot(a, name, args, depth);
+        }
+        if ty == INFER_NON_NULL && name == "as_ptr" {
+            self.check_builtin_method(name)?;
+            args.done()?;
+            // In `if empty { NonNull::dangling().as_ptr() } else { p }`,
+            // the other arm determines the pointee and its alignment.
+            return Ok(expr(loc, INFER_NON_NULL_PTR, EK::Cast(Box::new(a))));
         }
         if inferred(ty) {
             return Err("method on a number of unknown type".into());

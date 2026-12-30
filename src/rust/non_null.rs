@@ -362,6 +362,16 @@ impl<'a> Parser<'_, 'a> {
         Ok(cast(value, target))
     }
 
+    pub(super) fn inferred_non_null_ptr(&mut self, value: Expr, target: TypeId) -> Result<Expr> {
+        if !tagged::raw_pointer(self.prog, target) {
+            return Err("NonNull::as_ptr requires a raw pointer target".into());
+        }
+        let elem = self.prog.pointee(target).unwrap();
+        let ty = pointer(self.prog, &self.names, elem)?;
+        let value = self.resolve(value, ty)?;
+        self.non_null_method(value, elem, "as_ptr", None)
+    }
+
     pub(super) fn non_null_method(&mut self, value: Expr, elem: TypeId, name: &str, arg: Option<Expr>) -> Result<Expr> {
         self.core_paths = true;
         let ty = value.ty;

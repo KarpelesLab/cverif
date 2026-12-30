@@ -2191,6 +2191,9 @@ requirements.
   storage or grant write access through a shared reference.
 - `NonNull::dangling()` uses the address `align_of::<T>()` in the
   modeled core implementation. The report names this assumption.
+  In `if empty { NonNull::dangling().as_ptr() } else { p }`, a raw
+  pointer `p` supplies the element type and its alignment. The expected
+  raw pointer type of a return value or assignment works too.
   `without_provenance` and `with_exposed_provenance` take a
   `NonZeroUsize`, and `expose_provenance` returns one. A typed
   assignment, function parameter or result can determine the target.
