@@ -230,7 +230,7 @@ const ITEMS: &[&str] = &[
     "ffi::c_ushort", "ffi::c_uchar", "ffi::c_schar", "ffi::c_longlong", "ffi::c_ulonglong", "ffi::c_float",
     "ffi::c_double", "iter::Peekable", "iter::once", "iter::repeat", "iter::empty", "iter::from_fn", "iter::zip",
     "iter::successors", "iter::Rev", "iter::Map", "iter::Enumerate", "array::from_fn", "char::from_u32",
-    "char::from_digit", "str::from_utf8", "str::from_utf8_unchecked", "str::from_utf8_unchecked_mut", "str::Chars", "str::Bytes", "slice::Iter",
+    "char::from_digit", "str::from_utf8", "str::from_utf8_mut", "str::from_utf8_unchecked", "str::from_utf8_unchecked_mut", "str::Chars", "str::Bytes", "slice::Iter",
     "slice::IterMut", "slice::from_ref", "slice::from_mut", "ptr::slice_from_raw_parts",
     "ptr::slice_from_raw_parts_mut", "ptr::drop_in_place", "ptr::dangling", "ptr::dangling_mut", "cmp::Reverse",
     "task::RawWaker", "task::RawWakerVTable", "any::TypeId", "any::type_name", "alloc::Layout", "write", "writeln",

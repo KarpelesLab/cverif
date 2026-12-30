@@ -637,6 +637,20 @@ fn checked_utf8_preserves_views_and_panic_obligations() {
         #[no_mangle] fn f(s: &[u8]) -> usize { from_utf8(s) }
     "#;
     assert_eq!(zero(src), Status::Proved);
+
+    let mutable = r#"
+        use core::str::from_utf8_mut as decode;
+        #[no_mangle] fn f() -> usize {
+            let mut buf = [97u8, 98];
+            decode(&mut buf).unwrap().make_ascii_uppercase();
+            (buf[0] ^ 65) as usize | (buf[1] ^ 66) as usize
+        }
+    "#;
+    assert_eq!(zero(mutable), Status::Proved);
+    assert_eq!(
+        zero(&src.replace("from_utf8", "from_utf8_mut").replace("&[u8]", "&mut [u8]")),
+        Status::Proved
+    );
 }
 
 #[test]
@@ -662,6 +676,7 @@ fn rustc_linked_checked_utf8() {
                 "-Clink-arg=--entry=inspect",
                 "-Clink-arg=--undefined=text",
                 "-Clink-arg=--undefined=short",
+                "-Clink-arg=--undefined=upper",
             ]);
         } else {
             rustc.args(["--crate-type=lib", "--emit=obj"]);
@@ -677,15 +692,30 @@ fn rustc_linked_checked_utf8() {
         let mut image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
         std::fs::remove_file(obj).unwrap();
         let report = run(SOURCE, &image);
-        assert_eq!(report.funcs.len(), 3);
+        assert_eq!(report.funcs.len(), 4);
         for f in report.funcs {
-            if !linked && image.externals.values().any(|n| n.contains("9from_utf8")) {
+            let helper = if f.name == "upper" {
+                "13from_utf8_mut"
+            } else {
+                "9from_utf8"
+            };
+            if !linked && image.externals.values().any(|n| n.contains(helper)) {
                 assert!(
-                    matches!(&f.status, Status::Unsupported(s) if s.contains("9from_utf8")),
+                    matches!(&f.status, Status::Unsupported(s) if s.contains(helper)),
                     "{f:?}"
                 );
             } else {
                 assert_eq!(f.status, Status::Proved, "{f:?}");
+            }
+        }
+        if linked {
+            for wrong in [
+                SOURCE.replace("make_ascii_uppercase", "make_ascii_lowercase"),
+                SOURCE.replace("Err(e) => e.valid_up_to()", "Err(e) => 2"),
+            ] {
+                let report = run(&wrong, &image);
+                let f = report.funcs.iter().find(|f| f.name == "upper").unwrap();
+                assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
             }
         }
         // The linked name only selects the code to execute. Force it

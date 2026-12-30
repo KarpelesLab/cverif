@@ -927,8 +927,11 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
         symbol,
         "__aeabi_uread4" | "__aeabi_uread8" | "__aeabi_uwrite4" | "__aeabi_uwrite8"
     ) || legacy_slice_helper(symbol)
-        || (symbol.contains("4core3str8converts9from_utf8")
-            && decode(symbol).is_some_and(|(name, method)| method != Some(true) && name == "core::str::converts::from_utf8"))
+        || (symbol.contains("4core3str8converts")
+            && decode(symbol).is_some_and(|(name, method)| {
+                method != Some(true)
+                    && matches!(name.as_str(), "core::str::converts::from_utf8" | "core::str::converts::from_utf8_mut")
+            }))
         || deque_helper(symbol)
         || iterator::legacy(symbol)
         // A local Arm memmove wrapper can tail-call this implementation.
@@ -1445,6 +1448,8 @@ mod tests {
         for name in [
             "_RNvNtNtCsa1AXmk2theO_4core3str8converts9from_utf8",
             "_ZN4core3str8converts9from_utf817h48f9885a9f082700E",
+            "_RNvNtNtCsa1AXmk2theO_4core3str8converts13from_utf8_mut",
+            "_ZN4core3str8converts13from_utf8_mut17h48f9885a9f082700E",
         ] {
             assert!(runtime_helper(name), "{name}");
             assert!(!runtime_helper(&name.replace("4core", "4user")));

@@ -25,3 +25,14 @@ pub fn short(bytes: &[u8]) -> bool {
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     loop {}
 }
+
+#[unsafe(no_mangle)]
+pub fn upper(bytes: &mut [u8; 2]) -> usize {
+    match core::str::from_utf8_mut(bytes) {
+        Ok(s) => {
+            s.make_ascii_uppercase();
+            s.len()
+        }
+        Err(e) => e.valid_up_to(),
+    }
+}
