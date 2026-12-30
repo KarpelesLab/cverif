@@ -1205,7 +1205,18 @@ fn a_type_or_a_path_is_taken_in_an_arm_that_a_later_arm_could_replace() {
                 #[unsafe(no_mangle)]\npub extern \"C\" fn exprs(x: u32) -> u32 { x ^ first!(x) }";
     let program = cverif::rust::parse_text("arms.rs", &format!("{text}\n{more}")).unwrap();
     assert!(!unsupported(&program, "exprs"));
-    for call in ["first!(x + 1)", "first!(gen)", "first!(async)", "first!(_)"] {
+    for call in [
+        "first!(x + 1)",
+        "first!(gen)",
+        "first!(async)",
+        "first!(_)",
+        "first!(|a, b| a + b)",
+        "first!(x as u32)",
+        "first!(ops::call(x) as u32)",
+        "first!(async::call(x))",
+        "first!(ops::gen(x))",
+        "first!(ops::call::<u32>(x))",
+    ] {
         let other = more.replace("first!(x)", call);
         let program = cverif::rust::parse_text("arms.rs", &format!("{text}\n{other}")).unwrap();
         assert!(
@@ -4141,10 +4152,11 @@ fn a_macro_arm_can_capture_fields_of_a_forwarded_expression() {
     proved_and_each_changed(
         "expr_fields",
         "expr_fields.rs",
-        &["combined", "second"],
+        &["combined", "second", "through_call"],
         &[
             ("combined", "$pair.lo, $pair.hi", "$pair.hi, $pair.hi"),
             ("second", "pair.lo, pair.hi", "pair.hi, pair.lo"),
+            ("through_call", "limits::upper(x, y)", "limits::upper(x, x)"),
         ],
     );
 }

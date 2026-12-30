@@ -26,3 +26,21 @@ pub extern "C" fn second(x: u32, y: u32) -> u32 {
     let pair = Pair { lo: x, hi: y };
     choose!(pair.lo, pair.hi)
 }
+
+mod limits {
+    pub fn upper(x: u32, y: u32) -> u32 {
+        x.wrapping_add(y)
+    }
+}
+
+macro_rules! select {
+    ($value:ident in $min:literal.. $max:expr => $offset:ident) => {
+        $max.wrapping_add($offset)
+    };
+    ($value:ident => $offset:ident) => { $value };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn through_call(x: u32, y: u32) -> u32 {
+    select!(x in 0..limits::upper(x, y) => x)
+}

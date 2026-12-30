@@ -938,8 +938,11 @@ A forwarded type stays whole. A forwarded path matches `path` and
 `ty`, and can start a list of bounds in a `ty` capture. An expression,
 a literal or a block begins no type. With competing arms, an `expr`
 capture can take a literal, a name whose meaning is independent of
-the edition, or a forwarded expression, literal or block. A chain of
-field accesses can follow the operand. For example, a macro with
+the edition, or a forwarded expression, literal or block. A path of such
+names can end in a call, as in `limits::upper(x, y)`. The comma inside
+the call stays in the expression. Generic arguments, closures and casts
+still make the choice between arms uncertain. A chain of field accesses
+can follow the operand. For example, a macro with
 one-argument and two-argument arms can forward `$pair.lo, $pair.hi`
 from the first arm to the second.
 

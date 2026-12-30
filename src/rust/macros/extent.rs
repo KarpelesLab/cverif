@@ -360,9 +360,10 @@ fn closure_result(input: &mut Tokens<'_, '_>) -> Result<()> {
     Ok(())
 }
 
-/// A complete operand that can decide between competing arms. A bare
-/// name or an expression forwarded by a macro can be followed by a chain
-/// of fields. Anything further could change the boundary of the capture.
+/// A complete operand that can decide between competing arms. A path can
+/// end in a call whose arguments are a single delimited group. A chain
+/// of fields can follow the operand. Leave generic paths to the full
+/// scanner, where there is no competing arm.
 pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
     let name = |s: &str| segment(s) && !BY_EDITION.contains(&s) && !matches!(s, "crate" | "super");
     let Some(first) = input.t.first() else { return false };
@@ -370,7 +371,19 @@ pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
         if fragment.kind != FragmentKind::Other || tree(&mut input).is_err() {
             return false;
         }
-    } else if name(first.text) || literal(first.text) {
+    } else if name(first.text) {
+        input.t = &input.t[1..];
+        while input.eat("::") {
+            let Some(segment) = input.t.first() else { return false };
+            if segment.fragment.is_some() || !name(segment.text) {
+                return false;
+            }
+            input.t = &input.t[1..];
+        }
+        if input.peek() == "(" && (input.t[0].fragment.is_some() || input.group("(").is_err()) {
+            return false;
+        }
+    } else if literal(first.text) {
         input.t = &input.t[1..];
     } else {
         return false;
