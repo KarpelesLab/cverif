@@ -1085,7 +1085,10 @@ impl Solver {
     /// arena was ever compacted.
     #[cold]
     #[inline(never)]
-    fn invalid_watch(&self, w: Watcher, watched: Lit, kept: usize, next: usize, taken: Option<&[Watcher]>) -> ! {
+    fn invalid_watch(&mut self, w: Watcher, watched: Lit, kept: usize, next: usize, taken: Option<&[Watcher]>) -> ! {
+        // The caller catching the panic can outlive the unwind. Keep the
+        // failing call even when Record::drop runs normally afterwards.
+        self.save_record();
         let arena = &self.arena[..];
         let at = (!watched).0 as usize;
         let walked = taken.unwrap_or(&self.watches[at][..]);
@@ -1874,6 +1877,9 @@ impl Solver {
                 if self.arena[c + HDR + k] != l
                     || marks & (MOVED_SEEN << k) != 0
                     || (marks & MOVED_BIN != 0) != (w.cref & BIN != 0)
+                    // Binary propagation uses the blocker as the other
+                    // literal without fetching the clause from the arena.
+                    || (marks & MOVED_BIN != 0 && self.arena[c + HDR + (1 - k)] != w.blocker.0)
                 {
                     bad = Some((i, *w));
                     break 'lists;
@@ -1962,6 +1968,8 @@ impl Solver {
             )
         } else if (words[1] & MOVED_BIN != 0) != (w.cref & BIN != 0) {
             "is marked binary where the clause is not, or the reverse".to_string()
+        } else if words[1] & MOVED_BIN != 0 && (w.blocker == l || !words[HDR..HDR + 2].contains(&w.blocker.0)) {
+            format!("has the wrong blocker for the binary clause {:?}", &words[HDR..HDR + 2])
         } else {
             "is the second watcher of that literal for its clause".to_string()
         };
@@ -4269,6 +4277,10 @@ mod tests {
             what.contains("is marked binary where the clause is not, or the reverse"),
             "{what}"
         );
+        for (lit, blocker) in [(pos(6), pos(6)), (pos(7), neg(6)), (pos(7), pos(0))] {
+            let what = compact(&|s| s.watches[list(lit)][0].blocker = blocker);
+            assert!(what.contains("wrong blocker for the binary clause [12, 14]"), "{what}");
+        }
         let what = compact(&|s| s.watches[list(pos(3))][0].cref = 8);
         assert!(
             what.contains("at clause 8 in 24 words refers to no clause (the words there: [0, 6, 8, 10, 12])"),
@@ -4829,6 +4841,31 @@ mod tests {
     }
 
     /// A panic outside conflict analysis still leaves a replayable sequence of calls.
+    #[test]
+    fn invalid_watch_saves_a_record_even_if_the_solver_outlives_the_panic() {
+        let dir = std::env::temp_dir().join(format!("cverif-sat-watch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut s = Solver::new();
+        s.record = Some(Box::new(Record {
+            dir: Some(dir.clone()),
+            ops: Vec::new(),
+        }));
+        s.add_clause(&[pos(0), pos(1), pos(2)]);
+        let stray = s.watches[neg(0).0 as usize][0];
+        s.watches[neg(2).0 as usize].push(stray);
+        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.solve(&[neg(2)], NO_LIMIT)))
+            .expect_err("extra watcher");
+        assert!(e.downcast_ref::<String>().unwrap().contains("invalid watch"));
+        assert!(s.record.as_ref().unwrap().dir.is_none());
+        let mut files = std::fs::read_dir(&dir).unwrap();
+        // Only the calls replay. The injected damage does not.
+        assert_eq!(replay_file(files.next().unwrap().unwrap().path()), [SatResult::Sat]);
+        drop(s);
+        assert!(files.next().is_none());
+        drop(files);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn record_saved_during_unwind() {
         let dir = std::env::temp_dir().join(format!("cverif-sat-unwind-{}", std::process::id()));

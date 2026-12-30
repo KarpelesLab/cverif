@@ -140,12 +140,13 @@ as well, every solver's record is written when it is dropped.
 `CVERIF_SAT_REPLAY=<file> cargo test --release --lib replay_a_record` replays a record
 with the solver's whole state checked at every step. The solver is deterministic
 given its calls: a failure the replay does not reproduce did not come from the calls.
-The solver also checks, at every compaction of its clause arena, that each clause is
-watched by exactly its first two literals and that every watcher is of a clause that is
-kept, and it refuses to be used again once a call to it has unwound; both are internal
-errors whose message says what was found (as the one of a watcher that propagation finds
-at a clause that does not watch its literal: whether the clause holds the literal, from
-which lists it is watched, and how many compactions there were). With `CVERIF_SAT_CHECK`
+At every compaction of the clause arena the solver checks that each clause is
+watched by exactly its first two literals and that each watcher refers to a
+retained clause. For binary clauses it also checks that the blocker is the
+other literal. If propagation detects an invalid watch, the solver saves the
+record before raising the internal error. The diagnostic identifies the
+clause, the lists watching it and the number of compactions. The solver
+refuses further calls after a panic. With `CVERIF_SAT_CHECK`
 set, every solver checks its whole state before and after each solve and reports the
 first solve around which it is broken: a walk over every clause and watch list each
 time, for finding where a state breaks and not for ordinary runs.
