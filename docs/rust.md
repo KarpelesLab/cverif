@@ -1987,6 +1987,12 @@ requirements.
   Angle-qualified paths also accept concrete primitive type aliases.
   A generic parameter with a same-named trait item needs separate
   resolution and does not acquire the primitive operation by substitution.
+- The numeric aliases in `core::ffi` and `std::ffi` use the Thumb C
+  widths. For example, `c_uchar` is `u8`, `c_long` is `i32` and
+  `c_ulonglong` is `u64`. To use plain `c_char`, supply the target
+  configuration with `--rust-cfg`. With `target_arch="arm"`,
+  `target_os="none"` and `target_abi="eabi"` or `"eabihf"`, it is
+  `u8`. Other or unspecified targets leave `c_char` unsupported.
 - Both `u128` and `i128` values use two 64-bit halves. The verifier checks
   full-width literals, integer casts, comparisons, bitwise operations, shifts,
   rotations, bit counts, bit and byte reversal, and little-endian and

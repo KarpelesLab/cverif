@@ -37,6 +37,7 @@ pub(super) struct Types {
     structs: HashSet<TypeId>,
     pub wide: [TypeId; 2],
     pub ordering: TypeId,
+    pub arm_eabi: bool,
     pub context_ref: TypeId,
 }
 
@@ -385,18 +386,18 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
 
 pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options) -> Result<()> {
     let names = &mut krate.names;
-    // A plain repr(C) data enum uses the target's C enum width. The
-    // supported bare-metal ARM targets use short tags. Require the
-    // target cfg explicitly and never infer it from the code being checked.
+    // A plain repr(C) data enum and core::ffi::c_char both depend on
+    // the target. Require the target cfg explicitly and never infer it
+    // from the code being checked.
     let target = |prefix: &str| {
         let mut values = opts.cfg.iter().filter_map(|arg| arg.strip_prefix(prefix));
         let unique = values.next()?;
         values.next().is_none().then_some(unique)
     };
-    let short_tags = !prog.int_enums
-        && target("target_arch=") == Some("\"arm\"")
+    names.types.arm_eabi = target("target_arch=") == Some("\"arm\"")
         && target("target_os=") == Some("\"none\"")
         && matches!(target("target_abi="), Some("\"eabi\"" | "\"eabihf\""));
+    let short_tags = names.types.arm_eabi && !prog.int_enums;
     names.types.wide = wide::install(prog)?;
     // A polling context can only be passed through as an opaque pointer.
     let pointer = prog.ptr_to(VOID);

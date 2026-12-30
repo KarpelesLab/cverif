@@ -654,7 +654,30 @@ impl Names {
         Ok(self.constants.get(path).cloned())
     }
 
+    // The standard FFI aliases use the 32-bit Thumb target's C widths.
+    // Plain c_char varies by target even on ARM. Its sign comes from
+    // rustc's target specification, independently of any C flags.
+    fn ffi_primitive(&self, path: &str) -> Option<&'static str> {
+        Some(match self.standard_item(path)? {
+            "ffi::c_char" if self.types.arm_eabi => "u8",
+            "ffi::c_schar" => "i8",
+            "ffi::c_uchar" => "u8",
+            "ffi::c_short" => "i16",
+            "ffi::c_ushort" => "u16",
+            "ffi::c_int" | "ffi::c_long" => "i32",
+            "ffi::c_uint" | "ffi::c_ulong" => "u32",
+            "ffi::c_longlong" => "i64",
+            "ffi::c_ulonglong" => "u64",
+            "ffi::c_float" => "f32",
+            "ffi::c_double" => "f64",
+            _ => return None,
+        })
+    }
+
     pub(super) fn scalar_type(&self, path: &str) -> Result<Option<super::TypeId>> {
+        if let Some(name) = self.ffi_primitive(path) {
+            return Ok(primitive(name));
+        }
         if self.standard_item(path) == Some("cmp::Ordering") {
             return Ok(Some(self.types.ordering));
         }
@@ -919,7 +942,8 @@ impl Names {
         if let Some((lib, item)) = self.dependency_item(&path).ok()? {
             return lib.names.primitive_names.get(&item).map(String::as_str);
         }
-        self.primitive_names.get(&path).map(String::as_str)
+        self.ffi_primitive(&path)
+            .or_else(|| self.primitive_names.get(&path).map(String::as_str))
     }
 
     pub(super) fn add_module(&mut self, path: &str) -> Result<()> {

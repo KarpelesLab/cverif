@@ -573,6 +573,56 @@ fn rustc_primitive_modules_and_type_names() {
 }
 
 #[test]
+fn rustc_ffi_aliases() {
+    rust_source::check_fixture_with("rust_ffi", 5, |image| {
+        let src = include_str!("corpus/rust_ffi.rs")
+            .replace("Bytes { ptr, len }", "Bytes { ptr, len: len.wrapping_add(1) }")
+            .replace("*bytes.ptr as c_uint", "*bytes.ptr as c_schar as c_uint")
+            .replace("+ (y as Int)", "- (y as Int)")
+            .replace("<< 32", "<< 31")
+            .replace(">> 31", ">> 30");
+        let p = cverif::rust::parse_text("ffi.rs", &src).unwrap();
+        let report = verify(&p, image, &Default::default());
+        assert_eq!(report.funcs.len(), 5);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn ffi_aliases_require_standard_paths_and_known_char_sign() {
+    let image = Image::from_raw(&[1, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |source: &str, opts: &cverif::c::Options| {
+        let p = cverif::c::parse_text("ffi.rs", source, opts).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    let source = "use core::ffi::c_uchar as Byte;
+        #[no_mangle] fn f()->usize { std::mem::size_of::<Byte>() }";
+    let opts = cverif::c::Options::default();
+    assert_eq!(check(source, &opts), Status::Proved);
+    assert_eq!(check(&source.replace("core::ffi", "std::ffi"), &opts), Status::Proved);
+    let shadowed = format!("mod core {{ pub mod ffi {{ pub type c_uchar = u16; }} }} {source}");
+    assert!(matches!(check(&shadowed, &opts), Status::Mismatch(_)));
+    for bad in [
+        source.replace("core::ffi", "other::ffi"),
+        source.replace("c_uchar", "c_void"),
+    ] {
+        assert!(matches!(check(&bad, &opts), Status::Unsupported(_)), "{bad}");
+    }
+    // An unsigned c_char zero-extends 255. A signed one sign-extends it.
+    let char_src = "#[no_mangle] fn f()->u32 { ((255u8 as core::ffi::c_char) as u32 == 255) as u32 }";
+    assert!(matches!(check(char_src, &opts), Status::Unsupported(_)));
+    let mut arm = opts;
+    for flag in ["target_arch=\"arm\"", "target_os=\"none\"", "target_abi=\"eabi\""] {
+        arm.rust.add_cfg(flag).unwrap();
+    }
+    assert_eq!(check(char_src, &arm), Status::Proved);
+    arm.rust.cfg.remove("target_os=\"none\"");
+    assert!(matches!(check(char_src, &arm), Status::Unsupported(_)));
+}
+
+#[test]
 fn primitive_module_paths_preserve_shadowing() {
     let src = "mod u32 { pub const MAX:u32 = 0; } #[no_mangle] pub fn f(x:u32)->u32 { x ^ u32::MAX }";
     let check = |source: &str| {
