@@ -598,6 +598,91 @@ fn dependency_records_keep_the_defining_crates_layout() {
 }
 
 #[test]
+fn borrowed_layouts_select_one_cargo_target_even_with_skipped_crates() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    let dir = fixture("cargo-borrowed-layouts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    let helper = dir.join("types.rs");
+    let extra = dir.join("extra.rs");
+    let stream = [
+        artifact(&main, "firmware", "sensor", "bin"),
+        artifact(&helper, "math@1", "actual_math", "lib"),
+        artifact(&extra, "build", "unrelated", "lib"),
+    ]
+    .join("\n");
+    let paths = [extra.clone(), main.clone(), helper.clone()];
+    let source = r#"
+        pub struct Header { pub size:u32, pub align:u32 }
+        #[no_mangle] pub fn load(h:&Header) -> u32 { h.align }
+    "#;
+    std::fs::write(&main, source.replace("load", "other")).unwrap();
+    std::fs::write(&helper, source).unwrap();
+    std::fs::write(&extra, "unknown!();").unwrap();
+    let image = Image::from_raw(&[0, 0x68, 0x70, 0x47], 0x1000, "00001000 T load\n").unwrap();
+    let options = |fact: &str, late: bool| {
+        let mut opts = c::Options::default();
+        opts.rust.add_layout(fact).unwrap();
+        let base = if late { Default::default() } else { opts.rust.clone() };
+        opts.rust_targets = parse_with_metadata(&stream, Some(GRAPH), &base, None).unwrap();
+        opts
+    };
+    let fact = "actual_math::Header size=8 align=4 size@4 align@0";
+    for late in [true, false] {
+        let opts = options(fact, late);
+        let (p, skipped) = c::parse_files_lenient(&paths, &opts).unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, extra);
+        assert!(
+            p.funcs
+                .iter()
+                .find(|f| &*f.name == "other")
+                .unwrap()
+                .unsupported
+                .is_some()
+        );
+        let f = verify(&p, &image, &Default::default()).funcs.remove(0);
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+        assert!(f.assumes.iter().any(|a| a == &format!("Rust layout {fact}")));
+    }
+    let swapped = options(&fact.replace("size@4 align@0", "size@0 align@4"), false);
+    let (p, _) = c::parse_files_lenient(&paths, &swapped).unwrap();
+    assert!(matches!(
+        verify(&p, &image, &Default::default()).funcs[0].status,
+        Status::Mismatch(_)
+    ));
+    for invalid in [
+        fact.replace("actual_math", "math"),
+        fact.replace("actual_math", "unrelated"),
+        fact.replace("Header", "Missing"),
+        fact.replace("size@4", "size@0"),
+    ] {
+        assert!(
+            c::parse_files_lenient(&paths, &options(&invalid, true)).is_err(),
+            "{invalid}"
+        );
+    }
+    let mut opts = options(fact, true);
+    assert!(c::parse_files_lenient(&paths[..2], &opts).is_err());
+    let other = artifact(&main, "firmware", "actual_math", "bin");
+    opts.rust_targets = parse(
+        &format!("{other}\n{}", artifact(&helper, "math@1", "actual_math", "lib")),
+        &opts.rust,
+        None,
+    )
+    .unwrap();
+    assert!(c::parse_files_lenient(&paths[1..], &opts).is_err());
+    let future = "sensor::load::<future> size=4 align=4 <state>@0";
+    assert!(c::parse_files_lenient(&paths, &options(future, true)).is_err());
+    opts.rust.add_layout(future).unwrap();
+    assert!(parse(&stream, &opts.rust, None).is_err());
+}
+
+#[test]
 fn dependency_globs_follow_the_selected_package_and_public_reexports() {
     use cverif::{
         c,

@@ -1925,10 +1925,18 @@ pub(crate) fn rust_text(name: &str, src: &str, opts: &Options) -> Result<ast::Pr
 
 /// The program of the units `pres` (preprocessed, in the order of `paths`).
 fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex::TokPool>) -> Assembled {
-    if !opts.rust.layouts.is_empty()
-        && (!opts.rust_targets.is_empty() || pres.iter().filter(|p| p.rust.is_some()).count() != 1)
-    {
-        return Err(vec![(None, "--rust-layout requires one standalone Rust crate".into())]);
+    if !opts.rust.layouts.is_empty() {
+        if opts.rust_targets.is_empty() {
+            if pres.iter().filter(|p| p.rust.is_some()).count() != 1 {
+                return Err(vec![(None, "--rust-layout requires one standalone Rust crate".into())]);
+            }
+        } else {
+            opts.rust
+                .check_cargo_layouts(&opts.rust_targets, |path| {
+                    paths.iter().zip(pres).any(|(p, pre)| p == path && pre.rust.is_some())
+                })
+                .map_err(|why| vec![(None, why)])?;
+        }
     }
     let mut decls = Vec::with_capacity(pres.len());
     let mut prog = ast::Program::new();
@@ -1991,18 +1999,21 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
             if !opts.rust.result_niches.is_empty() && rust.result_niches != opts.rust.result_niches {
                 rust.to_mut().result_niches.clone_from(&opts.rust.result_niches);
             }
+            if !opts.rust.layouts.is_empty() && rust.layouts != opts.rust.layouts {
+                rust.to_mut().layouts.clone_from(&opts.rust.layouts);
+            }
             crate::rust::parse_unit(&mut prog, &mut externs, &ids, src, &rust, &mut libraries)
                 // A requested layout must resolve. Lenient mode cannot skip
                 // the crate and continue as if the option had not been given.
                 .map_err(|e| {
-                    // A Result layout for one Cargo library must not
+                    // A layout for one Cargo library must not
                     // prevent skipping unrelated, unsupported crates.
                     let name = rust.instance.as_ref().or(rust.crate_name.as_ref());
-                    let required = rust.result_niches.keys().any(|full| {
+                    let required = rust.result_niches.keys().chain(rust.layouts.keys()).any(|full| {
                         name.is_none_or(|name| full.split_once("::").is_some_and(|(root, _)| root == name))
                     });
                     vec![(
-                        at.filter(|_| opts.rust.layouts.is_empty() && rust.enum_empty.is_empty() && !required),
+                        at.filter(|_| rust.enum_empty.is_empty() && !required),
                         format!("{}: {e}", path.display()),
                     )]
                 })?;

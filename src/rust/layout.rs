@@ -45,9 +45,9 @@ impl Options {
         Ok(())
     }
 
-    /// Record a Result layout for a standalone or Cargo build, e.g.
-    /// `Result<u8,app::Error> ok=0x110002`, or a standalone build's
-    /// borrowed struct or async constructor layout. For structs and futures,
+    /// Record a Result or borrowed struct layout for a standalone or Cargo
+    /// build, e.g. `Result<u8,app::Error> ok=0x110002`, or a standalone
+    /// build's async constructor layout. For structs and futures,
     /// supply the full Rust path, size, alignment and each field offset in bytes, e.g.
     /// `app::buf::Guard size=8 align=4 target@0 len@4` or
     /// `app::task::<future> size=8 align=4 x@0 <state>@4`.
@@ -69,8 +69,8 @@ impl Options {
             self.result_niches.insert(error.into(), tag);
             return Ok(());
         }
-        if self.cargo {
-            return Err("--rust-layout requires a standalone Rust crate".into());
+        if self.cargo && path.ends_with(future::SUFFIX) {
+            return Err("async constructor layouts require a standalone Rust crate".into());
         }
         let item = path.strip_suffix(future::SUFFIX).unwrap_or(path);
         let item = if path.ends_with(future::SUFFIX)
@@ -123,6 +123,33 @@ impl Options {
             return Err(format!("duplicate Rust layout for '{path}'"));
         }
         self.layouts.insert(path.to_owned(), Layout { size, align, fields });
+        Ok(())
+    }
+
+    pub(crate) fn has_future_layout(&self) -> bool {
+        self.layouts.keys().any(|path| path.ends_with(future::SUFFIX))
+    }
+
+    /// A skipped Cargo target cannot silently discard a build fact. Resolve
+    /// against the selected targets (including any skipped ones) first,
+    /// then require its root in the units still being assembled.
+    pub(crate) fn check_cargo_layouts(
+        &self,
+        targets: &[project::Target],
+        mut present: impl FnMut(&std::path::Path) -> bool,
+    ) -> Result<()> {
+        if self.has_future_layout() {
+            return Err("async constructor layouts require a standalone Rust crate".into());
+        }
+        for full in self.layouts.keys() {
+            let (root, _) = full.split_once("::").unwrap();
+            let mut matching = targets
+                .iter()
+                .filter(|t| !t.options.reexport_only && t.instance().or(t.options.crate_name.as_deref()) == Some(root));
+            if !matching.next().is_some_and(|t| present(&t.path)) || matching.next().is_some() {
+                return Err(format!("Rust layout '{full}' needs one matching Cargo target"));
+            }
+        }
         Ok(())
     }
 }
@@ -236,6 +263,9 @@ pub(super) fn apply(prog: &mut Program, krate: &Crate<'_>, opts: &Options) -> Re
             continue;
         }
         let (root, path) = full.split_once("::").unwrap();
+        if opts.cargo && (root != krate.name || opts.reexport_only) {
+            continue;
+        }
         let (module, name) = path.rsplit_once("::").unwrap_or(("", path));
         let mut matching = krate.decls.iter().filter(|d| {
             d.module == module

@@ -1116,8 +1116,8 @@ panic path remain unsupported.
 ## Borrowed struct layouts
 
 Rust can reorder fields of a struct with the default representation.
-For references to such a struct in a standalone crate, supply the layout
-from the exact build with `--rust-layout`. Repeat the option for each
+For references to such a struct in a standalone crate or a Cargo build,
+supply the layout from the exact build with `--rust-layout`. Repeat the option for each
 struct. For example, this command uses the layout of a guard in
 `arrayvec` 0.7.9 for a particular Thumb build.
 
@@ -1132,6 +1132,12 @@ and each `field@offset` are decimal byte counts. Include every field
 once. A field named `size` can be written as `size@0`. The verifier
 checks each field's type, alignment, bounds and separation from other
 fields. It reports the supplied layout as a build assumption.
+
+For Cargo, use the name of the defining target, even if a dependent
+crate imports it under a different name. When several library versions
+are present, use the instance name shown by cverif. Exactly one selected
+target must match. The defining crate must be readable even in lenient
+mode. Unrelated crates can still be skipped.
 
 Obtain these facts independently of the instructions under verification.
 For example, the following compile-time checks in the defining module
@@ -1151,7 +1157,7 @@ const _: () = {
 This option accepts plain structs with named scalar fields, including
 thin references. Lifetime parameters are allowed. Type and const
 parameters, tuple structs, explicit representations, raw pointers to
-the struct, passing or returning it by value and Cargo inputs remain
+the struct and passing or returning it by value remain
 unsupported by this option. Without a layout, borrowing a struct with
 unspecified field order stays unsupported.
 
@@ -2020,7 +2026,7 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   floating-point arrays remain unsupported.
 - A named or tuple struct accessed through a reference needs a known
   representation such as `#[repr(C)]` or a single-field `#[repr(transparent)]`.
-  For named fields in a standalone crate, see [borrowed struct layouts](#borrowed-struct-layouts).
+  For named fields, see [borrowed struct layouts](#borrowed-struct-layouts).
   A transparent wrapper with one field of type `bool`, `f32`, `f64` or
   an 8- to 64-bit integer uses that field's calling convention. Narrow
   integers follow the extension rules of the selected ABI, while `bool`

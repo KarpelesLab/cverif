@@ -97,8 +97,8 @@ pub fn parse_with_metadata(
     base: &Options,
     only: Option<&str>,
 ) -> Result<Vec<Target>, String> {
-    if !base.layouts.is_empty() {
-        return Err("--rust-layout requires a standalone Rust crate".into());
+    if base.has_future_layout() {
+        return Err("async constructor layouts require a standalone Rust crate".into());
     }
     let mut scripts = BTreeMap::new();
     let mut out_dirs = BTreeMap::<String, Option<String>>::new();
