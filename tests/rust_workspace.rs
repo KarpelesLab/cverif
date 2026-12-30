@@ -486,6 +486,83 @@ fn cross_crate_paths_preserve_source_names_and_lexical_scope() {
 }
 
 #[test]
+fn dependency_records_keep_the_defining_crates_layout() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    let dir = fixture("cargo-ffi-records");
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    let helper = dir.join("types.rs");
+    let stream = [
+        artifact(&main, "firmware", "sensor", "bin"),
+        artifact(&helper, "math@1", "actual_math", "lib"),
+    ]
+    .join("\n");
+    let mut opts = c::Options::default();
+    opts.rust_targets = parse_with_metadata(&stream, Some(GRAPH), &opts.rust, Some("sensor")).unwrap();
+    let library = r#"
+        pub mod bytes {
+            use core::ffi::c_uchar;
+            #[repr(C)] pub struct Bytes { pub buf:*const c_uchar, pub len:usize }
+        }
+        pub use crate::bytes::Bytes as Buffer;
+    "#;
+    let check = |lib: &str, source: &str, op: [u8; 2]| {
+        std::fs::write(&helper, lib).unwrap();
+        std::fs::write(&main, source).unwrap();
+        let p = c::parse_files(&[main.clone(), helper.clone()], &opts).unwrap();
+        let image = Image::from_raw(&[op[0], op[1], 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+        let report = verify(&p, &image, &Default::default());
+        report.funcs.iter().find(|f| f.name == "f").unwrap().status.clone()
+    };
+    let source = r#"
+        use math::bytes::Bytes as Input;
+        mod bytes { #[repr(C)] pub struct Bytes { pub len:usize, pub other:u32 } }
+        #[no_mangle] pub extern "C" fn f(data:Input) -> usize { data.len }
+    "#;
+    let mov = [0x08, 0x46]; // mov r0,r1
+    let load = [0x40, 0x68]; // ldr r0,[r0,#4]
+    assert_eq!(check(library, source, mov), Status::Proved);
+    assert_eq!(
+        check(library, &source.replace("bytes::Bytes", "Buffer"), mov),
+        Status::Proved
+    );
+    // The native ABI has no scalar-pair rule for a raw pointer field.
+    let native = source.replace("extern \"C\" ", "");
+    assert!(matches!(check(library, &native, mov), Status::Unsupported(_)));
+    let offset = source.replace("data.len", "core::mem::offset_of!(Input, len)");
+    assert_eq!(check(library, &offset, [4, 0x20]), Status::Proved);
+    let borrow = source.replace("data:Input", "data:&Input");
+    assert_eq!(check(library, &borrow, load), Status::Proved);
+    let raw = source
+        .replace("data:Input", "data:*const Input")
+        .replace("data.len", "unsafe { (*data).len }");
+    assert_eq!(check(library, &raw, load), Status::Proved);
+    let swapped = library.replace("buf:*const c_uchar, pub len:usize", "len:usize, pub buf:*const c_uchar");
+    assert!(matches!(check(&swapped, source, mov), Status::Mismatch(_)));
+    assert!(matches!(check(&swapped, &borrow, load), Status::Mismatch(_)));
+    for other in [
+        library.replace("#[repr(C)]", ""),
+        library.replace("repr(C)", "repr(C, packed)"),
+        library.replace("repr(C)", "repr(C, align(8))"),
+        library.replace("*const c_uchar", "&'static c_uchar"),
+        library.replace("*const c_uchar", "[u8; 4]"),
+        "pub mod bytes { #[repr(transparent)] pub struct Bytes { pub len:usize } }".into(),
+        format!("{library} impl Drop for Buffer {{ fn drop(&mut self) {{ self.len = 0; }} }}"),
+    ] {
+        let status = check(&other, source, mov);
+        assert!(matches!(status, Status::Unsupported(_)), "{other}: {status:?}");
+    }
+    // Do not fall back to an operation on a pointer for a dependency's method.
+    let lib = format!("{library} impl Buffer {{ pub fn is_null(&self)->usize {{ self.len }} }}");
+    let method = borrow.replace("data.len", "data.is_null()");
+    assert!(matches!(check(&lib, &method, load), Status::Unsupported(_)));
+}
+
+#[test]
 fn dependency_globs_follow_the_selected_package_and_public_reexports() {
     use cverif::{
         c,

@@ -246,6 +246,15 @@ named import is. An unresolved export, or a name that might shadow
 primitive types or the standard `Option` and `Result` constructors,
 blocks the glob.
 
+A direct Cargo dependency can supply a plain `#[repr(C)]` struct with
+integer or floating-point fields up to 64 bits, or raw pointers to
+those scalars. For example, a buffer descriptor can contain a
+`*const core::ffi::c_uchar` and a `usize`. Field access and
+`offset_of!` use the defining crate's layout, including through a
+renamed import. The usual calling convention restrictions still apply.
+This support excludes generic records, custom alignment, packing, Drop
+and method lookup on the imported struct.
+
 Without `--cargo-metadata`, a binary can still call its own package's
 library. cverif also reads simple one-line entries in `[dependencies]` such
 as `math = { path = "../math" }` and

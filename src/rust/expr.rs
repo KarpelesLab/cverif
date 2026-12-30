@@ -659,6 +659,11 @@ impl<'a> Parser<'_, 'a> {
         } else {
             ty
         };
+        if self.names.types.imported.contains(&owner) {
+            return Err(format!(
+                "unsupported method '{name}' on a record from a Cargo dependency"
+            ));
+        }
         if self.prog.is_atomic(owner) {
             let receiver = if owner == ty { self.borrow(a)? } else { a };
             return self.atomic_method(receiver, owner, name, args, depth);

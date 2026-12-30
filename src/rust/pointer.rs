@@ -39,7 +39,7 @@ impl Parser<'_, '_> {
         self.prog.is_arith(ty)
             || wide::is_wide(self.prog, ty)
             || memory::numeric_array(self.prog, ty)
-            || self.names.types.is_struct(ty) && self.names.types.require_layout(ty).is_ok()
+            || self.names.types.has_struct_fields(ty) && self.names.types.require_layout(ty).is_ok()
     }
 
     pub(super) fn cast_pointee(&mut self, x: Expr, to: TypeId) -> Result<Expr> {

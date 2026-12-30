@@ -674,6 +674,14 @@ impl Names {
         })
     }
 
+    pub(super) fn record_imports(&self, prog: &super::Program) -> HashSet<super::TypeId> {
+        self.dependencies
+            .values()
+            .flatten()
+            .flat_map(|lib| super::types::ffi_records(prog, &lib.names))
+            .collect()
+    }
+
     pub(super) fn scalar_type(&self, path: &str) -> Result<Option<super::TypeId>> {
         if let Some(name) = self.ffi_primitive(path) {
             return Ok(primitive(name));
@@ -685,8 +693,11 @@ impl Names {
             return Ok(Some(ty));
         }
         if let Some((lib, item)) = self.dependency_item(path)? {
-            // Only aliases to primitive types are portable here. User
-            // records need their defining crate's layout and ABI checks.
+            if let Some(&ty) = lib.names.types.named.get(&item)
+                && self.types.imported.contains(&ty)
+            {
+                return Ok(Some(ty));
+            }
             return Ok(lib.names.primitive_names.get(&item).and_then(|name| primitive(name)));
         }
         Ok(self.types.named.get(path).copied())

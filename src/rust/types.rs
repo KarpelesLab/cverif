@@ -35,6 +35,9 @@ pub(super) struct Types {
     // ABI rules need not apply, including when nested in another record.
     pub modified_layout: HashSet<TypeId>,
     structs: HashSet<TypeId>,
+    // A dependency shares the program's record ids but owns its own
+    // methods and traits. Only import the layout for ordinary FFI records.
+    pub imported: Arc<HashSet<TypeId>>,
     pub wide: [TypeId; 2],
     pub ordering: TypeId,
     pub arm_eabi: bool,
@@ -60,6 +63,10 @@ impl Types {
 
     pub fn is_struct(&self, ty: TypeId) -> bool {
         self.structs.contains(&ty)
+    }
+
+    pub fn has_struct_fields(&self, ty: TypeId) -> bool {
+        self.is_struct(ty) || self.imported.contains(&ty)
     }
 
     pub fn wide_type(&self, name: &str) -> Option<TypeId> {
@@ -384,8 +391,29 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
     Ok(ty)
 }
 
+/// Only plain repr(C) records whose fields need no crate-specific
+/// validity or ownership information. Raw pointers are not references.
+pub(super) fn ffi_records<'a>(prog: &'a Program, names: &'a Names) -> impl Iterator<Item = TypeId> + 'a {
+    let numeric = |ty| expr::integer(ty) || matches!(ty, FLOAT | DOUBLE);
+    names.types.structs.iter().copied().filter(move |&ty| {
+        if names.types.local_only.contains(&ty)
+            || names.types.modified_layout.contains(&ty)
+            || names.types.generic_fields.contains_key(&ty)
+            || prog.rust_transparent.contains_key(&ty)
+            || names.destructors.contains_key(&ty)
+        {
+            return false;
+        }
+        let Type::Record(id) = *prog.ty(ty) else { return false };
+        prog.records[id as usize].fields.iter().all(|field| {
+            numeric(field.ty) || !memory::is_ref(prog, field.ty) && prog.pointee(field.ty).is_some_and(numeric)
+        })
+    })
+}
+
 pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options) -> Result<()> {
     let names = &mut krate.names;
+    names.types.imported = Arc::new(names.record_imports(prog));
     // A plain repr(C) data enum and core::ffi::c_char both depend on
     // the target. Require the target cfg explicitly and never infer it
     // from the code being checked.
@@ -834,7 +862,7 @@ impl<'a> Parser<'_, 'a> {
     }
 
     fn record_field(&self, ty: TypeId, name: &str) -> Result<&Field> {
-        if !self.names.types.is_struct(ty) && !is_tuple(self.prog, ty) {
+        if !self.names.types.has_struct_fields(ty) && !is_tuple(self.prog, ty) {
             return Err("expected a struct".into());
         }
         let Type::Record(id) = *self.prog.ty(ty) else {
@@ -862,7 +890,7 @@ impl<'a> Parser<'_, 'a> {
             // one numeric token, but here each index selects a field.
             for name in args.next()?.split('.') {
                 self.names.types.require_layout(ty)?;
-                if !self.names.types.is_struct(ty) {
+                if !self.names.types.has_struct_fields(ty) {
                     return Err("offset_of! requires a Rust struct with known layout".into());
                 }
                 let field = self.record_field(ty, name)?;
@@ -883,7 +911,9 @@ impl<'a> Parser<'_, 'a> {
         // A value expression such as make_pair(x) or a conditional
         // creates a temporary before field projection. Keep its own
         // storage so a borrow of the field cannot mutate a copied input.
-        let x = if !matches!(x.kind, EK::Load(_)) && (self.names.types.is_struct(x.ty) || is_tuple(self.prog, x.ty)) {
+        let x = if !matches!(x.kind, EK::Load(_))
+            && (self.names.types.has_struct_fields(x.ty) || is_tuple(self.prog, x.ty))
+        {
             self.aggregate(loc, x.ty, vec![(0, x)])
         } else {
             x

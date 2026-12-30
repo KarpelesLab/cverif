@@ -383,7 +383,7 @@ impl<'s> Tokens<'_, 's> {
         } else if ptr
             && ty != BOOL
             && (prog.is_scalar(ty)
-                || names.types.is_struct(ty)
+                || names.types.has_struct_fields(ty)
                 || wide::is_wide(prog, ty)
                 || memory::numeric_array(prog, ty))
         {
@@ -741,7 +741,7 @@ fn signature(
             continue;
         }
         if !c_abi
-            && names.types.is_struct(ty)
+            && names.types.has_struct_fields(ty)
             && tagged::scalar_pair(prog, ty).is_none()
             && !tagged::copy_record(prog, ty)
         {
