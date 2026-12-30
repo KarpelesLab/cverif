@@ -221,7 +221,6 @@ const ITEMS: &[&str] = &[
     "sync::atomic::AtomicU8", "sync::atomic::AtomicU16", "sync::atomic::AtomicU32", "sync::atomic::AtomicUsize",
     "sync::atomic::AtomicI8", "sync::atomic::AtomicI16", "sync::atomic::AtomicI32", "sync::atomic::AtomicIsize",
     "sync::atomic::AtomicPtr", "sync::atomic::Ordering", "sync::atomic::fence", "sync::atomic::compiler_fence",
-    "hint::black_box", "hint::unreachable_unchecked", "hint::spin_loop", "hint::assert_unchecked",
     "panic::PanicInfo", "panic::Location", "fmt::Formatter", "fmt::Result", "fmt::Error", "fmt::Arguments",
     "result::Result", "result::Result::Ok", "result::Result::Err", "option::Option::Some", "option::Option::None",
     "num::Wrapping", "num::Saturating", "num::ParseIntError", "num::TryFromIntError", "ops::Range",

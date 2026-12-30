@@ -623,6 +623,58 @@ fn ffi_aliases_require_standard_paths_and_known_char_sign() {
 }
 
 #[test]
+fn rustc_hint_globs_and_local_spin_loops() {
+    rust_source::check_fixture_with("rust_hint_imports", 6, |image| {
+        let changed = include_str!("corpus/rust_hint_imports.rs")
+            .replace("core::sync::atomic::spin_loop_hint();", "();")
+            .replace(" spin_loop();", "")
+            .replace("wait();", "")
+            .replace("41", "42")
+            .replace("25", "26");
+        let program = cverif::rust::parse_text("hints.rs", &changed).unwrap();
+        let report = verify(&program, image, &Default::default());
+        assert_eq!(report.funcs.len(), 6);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn hint_globs_require_a_known_root_and_unambiguous_names() {
+    for root in ["core", "std"] {
+        for src in [
+            format!("mod {root} {{}} use {root}::hint::*;"),
+            format!("use {root}::hint::*; mod m {{ pub mod {root} {{}} }} use m::*;"),
+            format!("use {root}::hint::*; mod m {{ pub fn spin_loop() {{}} }} use m::*;"),
+            format!("use {root}::hint::*; mod m {{ pub fn cold_path() {{}} }} use m::*;"),
+            format!("use {root}::hint::*; mod m {{ pub enum Locality {{}} }} use m::*;"),
+        ] {
+            assert!(cverif::rust::parse_text("hints.rs", &src).is_err(), "{src}");
+        }
+        // A local library root names the local module. Its function has
+        // no YIELD event and contributes to the return value instead.
+        let src = format!(
+            "mod {root} {{ pub mod hint {{ pub fn spin_loop()->u32 {{ 3 }} }} }}
+             use {root}::hint::*; #[no_mangle] pub fn f()->u32 {{ spin_loop() }}"
+        );
+        let image = Image::from_raw(&[3, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+        let check = |src: &str| {
+            let program = cverif::rust::parse_text("hints.rs", src).unwrap();
+            verify(&program, &image, &Default::default()).funcs.remove(0).status
+        };
+        assert_eq!(check(&src), Status::Proved);
+        assert!(matches!(check(&src.replace("{ 3 }", "{ 4 }")), Status::Mismatch(_)));
+        let source = |call: &str| format!("use {root}::hint::*; #[no_mangle] pub fn f()->u32 {{ {call}; 3 }}");
+        assert!(matches!(check(&source("spin_loop()")), Status::Mismatch(_)));
+        for call in ["spin_loop(1)", "assert_unchecked(true)", "missing()"] {
+            let status = check(&source(call));
+            assert!(matches!(status, Status::Unsupported(_)), "{root}: {call}: {status:?}");
+        }
+    }
+}
+
+#[test]
 fn rustc_primitive_module_imports() {
     rust_source::check_fixture_with("rust_primitive_imports", 10, |image| {
         let changed = include_str!("corpus/rust_primitive_imports.rs")

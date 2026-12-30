@@ -653,6 +653,32 @@ impl Names {
         self.core_globs = Arc::new(found);
     }
 
+    // Only expand standard library globs with a known set of names.
+    // The kind of each name decides which local items can shadow it.
+    fn standard_glob(&self, globs: &mut Globs, source: &str) -> bool {
+        match self.standard_item(source) {
+            Some("hint") => {
+                for name in HINT_FUNCTIONS {
+                    globs.kind(source, name, &Visibility::Public, VALUE, VALUE);
+                }
+                globs.kind(source, "Locality", &Visibility::Public, TYPE, TYPE);
+            }
+            Some("cmp::Ordering") => {
+                for variant in ["Less", "Equal", "Greater"] {
+                    globs.declare(source, variant, &Visibility::Public);
+                }
+            }
+            // Legacy integer modules publicly export just their bounds.
+            Some(_) if self.integer_module(source).is_some() => {
+                for item in ["MIN", "MAX"] {
+                    globs.kind(source, item, &Visibility::Public, VALUE, VALUE);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub(in crate::rust) fn finish_imports(
         &mut self,
         exported: &HashSet<String>,
@@ -662,7 +688,7 @@ impl Names {
         self.core_reexports(&mut globs);
         let mut deferred = self.classify_imports(&mut globs, exported, private)?;
         let mut imports = BTreeMap::<String, Vec<(String, Visibility)>>::new();
-        let mut integer_globs = BTreeSet::new();
+        let mut standard_globs = BTreeSet::new();
         for module in deferred.keys() {
             imports.entry(module.clone()).or_default();
         }
@@ -680,20 +706,8 @@ impl Names {
                     "unsupported Rust glob import '{path}::*' of a module that re-exports core"
                 ));
             }
-            if self.integer_module(&source).is_some() {
-                // The legacy integer modules publicly export just their
-                // two bounds. Other primitive modules have different APIs.
-                for item in ["MIN", "MAX"] {
-                    globs.kind(&source, item, &Visibility::Public, VALUE, VALUE);
-                }
-                integer_globs.insert(source.clone());
-                imports.entry(module).or_default().push((source, visible));
-                continue;
-            }
-            if self.standard_item(&source) == Some("cmp::Ordering") {
-                for variant in ["Less", "Equal", "Greater"] {
-                    globs.declare(&source, variant, &Visibility::Public);
-                }
+            if self.standard_glob(&mut globs, &source) {
+                standard_globs.insert(source.clone());
                 imports.entry(module).or_default().push((source, visible));
                 continue;
             }
@@ -833,8 +847,8 @@ impl Names {
         }
         // Only now are all the aliases and glob imports known, including
         // those which could change what core or std names in any module.
-        if integer_globs.iter().any(|path| self.integer_module(path).is_none()) {
-            return Err("ambiguous Rust integer module glob import".into());
+        if let Some(path) = standard_globs.iter().find(|path| self.standard_item(path).is_none()) {
+            return Err(format!("ambiguous Rust standard library glob import '{path}::*'"));
         }
         for key in self.aliases.keys() {
             let name = key.rsplit("::").next().unwrap();

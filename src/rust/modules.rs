@@ -70,6 +70,26 @@ pub(super) fn shadows_root(head: Cursor<'_>, root: &str) -> bool {
     })
 }
 
+// Functions exported by core::hint, also re-exported by std::hint.
+// Include unstable names in glob lookup too. A competing declaration
+// can change what a name means even when the call is unsupported.
+const HINT_FUNCTIONS: &[&str] = &[
+    "assert_unchecked",
+    "black_box",
+    "cold_path",
+    "likely",
+    "must_use",
+    "prefetch_read",
+    "prefetch_read_instruction",
+    "prefetch_read_non_temporal",
+    "prefetch_write",
+    "prefetch_write_non_temporal",
+    "select_unpredictable",
+    "spin_loop",
+    "unlikely",
+    "unreachable_unchecked",
+];
+
 #[derive(Clone, Default)]
 pub(super) struct Names {
     pub constants: HashMap<String, super::constant::Item>,
@@ -869,6 +889,16 @@ impl Names {
         Ok(())
     }
 
+    pub(super) fn spin_loop(&self, path: &str) -> bool {
+        if let Ok(Some((lib, item))) = self.dependency_item(path) {
+            return lib.names.spin_loop(&item);
+        }
+        matches!(
+            self.standard_item(path),
+            Some("hint::spin_loop" | "sync::atomic::spin_loop_hint")
+        )
+    }
+
     pub(super) fn known_import(&self, path: &str) -> bool {
         if self.primitive_module(path).is_some()
             || self.integer_limit(path).is_some()
@@ -879,12 +909,19 @@ impl Names {
             })
             || self.types.aliases.contains_key(path)
             || self.standard_trait(path)
+            || self
+                .standard_item(path)
+                .and_then(|s| s.strip_prefix("hint::"))
+                .is_some_and(|name| HINT_FUNCTIONS.contains(&name))
             || super::operators::import(self, path).is_some()
             || self.standard_item(path).and_then(super::nonzero::path).is_some()
             || matches!(
                 self.standard_item(path),
                 Some(
-                    "cmp"
+                    "hint"
+                        | "hint::Locality"
+                        | "sync::atomic::spin_loop_hint"
+                        | "cmp"
                         | "cmp::min"
                         | "cmp::max"
                         | "cmp::Ord"

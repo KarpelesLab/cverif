@@ -164,6 +164,21 @@ impl<'a> Parser<'_, 'a> {
         Ok(arg)
     }
 
+    // On Cortex-M, both spin_loop and the old spin_loop_hint emit
+    // YIELD. Require that event just as for explicit inline assembly.
+    pub(super) fn spin_loop(&mut self, loc: Loc, args: Cursor<'a>) -> Result<Expr> {
+        args.done()?;
+        self.core_paths = true;
+        let options = Options {
+            nomem: true,
+            preserves_flags: true,
+            nostack: true,
+            ..Options::default()
+        };
+        let (asm, _) = instantiate("yield", vec![], options, false)?;
+        Ok(expr(loc, VOID, EK::Asm(Arc::new(asm))))
+    }
+
     pub(super) fn inline_asm(&mut self, loc: Loc, c: Cursor<'a>, depth: usize) -> Result<Expr> {
         self.assembly(loc, c, depth, false)
     }

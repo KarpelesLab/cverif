@@ -709,7 +709,14 @@ or import would be read in a scope where the glob can hide a prelude
 name, and prevents reading the crate. So do a second glob in the module,
 a glob import of the module itself (also from a dependent crate), a
 binding of the name `core` anywhere in the crate, and the same glob at
-the crate root. Globs of `std` and of the modules of core stay unread.
+the crate root. The root glob `use std::*;` stays unsupported.
+
+The standard hint modules can also be imported with `use core::hint::*;`
+or `use std::hint::*;`. A local function or explicit import named
+`spin_loop` takes precedence. A call to the standard `hint::spin_loop()`
+or the older `sync::atomic::spin_loop_hint()` requires a matching Thumb
+`yield` instruction. Other hint functions participate in name resolution
+but calls to them remain unsupported.
 
 The front end expands lexical `macro_rules!` definitions in modules,
 including definitions inherited by child files. `#[macro_use] mod helpers;`

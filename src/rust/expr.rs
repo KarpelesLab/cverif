@@ -1608,6 +1608,9 @@ impl<'a> Parser<'_, 'a> {
                 {
                     return self.array_conversion_call(c, "try_from", target, None, depth);
                 }
+                if c.peek() == "(" && !self.functions.contains_key(&path) && self.names.spin_loop(&path) {
+                    return self.spin_loop(loc, c.group("(")?);
+                }
                 if c.peek() == "("
                     && !self.functions.contains_key(&path)
                     && let Some(item @ ("sync::atomic::fence" | "sync::atomic::compiler_fence")) =

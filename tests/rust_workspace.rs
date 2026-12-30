@@ -679,6 +679,25 @@ fn dependency_globs_follow_the_selected_package_and_public_reexports() {
     for imports in ["use math::inner::*;", "use math_v1::*;", "use absent::*;"] {
         assert!(check("math@1", imports, "x+3").is_err(), "{imports}");
     }
+    // A module in a dependency can glob the standard hints while
+    // providing a function of its own with a name among them.
+    for (declaration, call, expected) in [
+        ("", "spin_loop(); x.wrapping_add(3)", false),
+        ("pub fn spin_loop()->u32 { 3 }", "x.wrapping_add(spin_loop())", true),
+        ("pub fn spin_loop()->u32 { 4 }", "x.wrapping_add(spin_loop())", false),
+    ] {
+        std::fs::write(
+            &old,
+            format!("{library} pub mod hint {{ pub use core::hint::*; {declaration} }}"),
+        )
+        .unwrap();
+        let status = check("math@1", "use math::hint::*;", call).unwrap();
+        if expected {
+            assert_eq!(status, Status::Proved, "{declaration}");
+        } else {
+            assert!(matches!(status, Status::Mismatch(_)), "{declaration}: {status:?}");
+        }
+    }
     // Standard primitive modules retain their meaning across a Cargo
     // re-export. A dependency's own module can have different constants.
     std::fs::write(
