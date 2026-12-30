@@ -4846,6 +4846,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cverif-sat-watch-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let mut s = Solver::new();
+        // Exercise propagation even under CVERIF_SAT_CHECK. The optional
+        // preflight check would catch the injected watch before the call.
+        s.check = false;
         s.record = Some(Box::new(Record {
             dir: Some(dir.clone()),
             ops: Vec::new(),
