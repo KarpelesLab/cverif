@@ -1389,6 +1389,13 @@ const BUILTIN_HEADERS: &[(&str, &str)] = &[
          char *strcat(char *, const char *); void *memchr(const void *, int, size_t);\n",
     ),
     (
+        "strings.h",
+        "typedef __SIZE_TYPE__ size_t;\n\
+         void bzero(void *, size_t); void explicit_bzero(void *, size_t);\n\
+         int bcmp(const void *, const void *, size_t); void bcopy(const void *, void *, size_t);\n\
+         int ffs(int); int strcasecmp(const char *, const char *); int strncasecmp(const char *, const char *, size_t);\n",
+    ),
+    (
         "math.h",
         "float fabsf(float); double fabs(double); float sqrtf(float); double sqrt(double); float floorf(float); double floor(double);\n\
          float ceilf(float); double ceil(double); float fmodf(float, float); double fmod(double, double); float roundf(float);\n\

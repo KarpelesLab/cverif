@@ -340,8 +340,13 @@ the directories it was given (`-I`, a compilation database's, the file's own dir
 it is one of the headers every C implementation has (`stdint.h`, `stddef.h`, `limits.h`,
 `stdbool.h`, `stdarg.h`, `float.h`...): it is there. One not found is not_sure, never
 absent: the compiler may have had directories cverif was not given (its own, a `-I` of the
-build). Give the directory that holds the header with `-I` to have it read. (`#include` of
-a header not found is an error, as before; `--include-paths-complete` is ignored.)
+build). Give the directory that holds the header with `-I` to have it read.
+For a direct `#include`, cverif has small substitutes for common headers.
+These include `<strings.h>` with declarations for `bzero`, `explicit_bzero`,
+`bcmp`, `bcopy`, `ffs`, `strcasecmp` and `strncasecmp`. Supplied headers take
+precedence. A substitute for an optional header leaves `__has_include`
+undecided. An include without a file or substitute is an error.
+`--include-paths-complete` is ignored.
 One fact about a feature query is taken from the build's own records: a sanitizer is on
 only with `-fsanitize=`. Where every unit's recorded options (GCC's `-g`, clang's
 `-grecord-command-line`) name no option of the `-fsanitize` family,

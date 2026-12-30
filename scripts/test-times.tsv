@@ -530,6 +530,7 @@ has	readings_the_command_line_refutes	0.6
 has	readings_the_image_refutes	0.3
 has	sanitizer_queries_follow_the_recorded_options	0.2
 has	single_precision_constants_follow_the_recorded_options	4.2
+has	strings_header_falls_back_only_without_a_target_header	0.0
 hww	armcc_switch_helpers	96.8
 hww	array_broken_up	6.2
 hww	array_of_run_time_size_after_a_loop	10.9

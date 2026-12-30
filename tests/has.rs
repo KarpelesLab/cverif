@@ -118,6 +118,42 @@ fn constant(value: u8) -> Image {
     Image::from_raw(&[value, 0x20, 0x70, 0x47], 0x8000, "00008000 T f\n").unwrap()
 }
 
+/// A direct include can use the stand-in. It says nothing about whether
+/// the build actually had this nonstandard header (#281).
+#[test]
+fn strings_header_falls_back_only_without_a_target_header() {
+    let dir = unique("dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("a.c");
+    let srcs = std::slice::from_ref(&src);
+    std::fs::write(&src, "#include <strings.h>\nint f(void) { return 7; }\n").unwrap();
+    let mut opts = cverif::c::Options::default();
+    let prog = cverif::c::parse_files(srcs, &opts).unwrap();
+    for name in ["bzero", "explicit_bzero"] {
+        let f = prog.funcs.iter().find(|f| &*f.name == name).unwrap();
+        assert!(f.ty.proto && f.ty.params.len() == 2);
+    }
+    let r = verify(&prog, &constant(7), &Options::default());
+    assert_eq!(r.funcs[0].status, Status::Proved, "{}", describe(&r));
+
+    std::fs::write(
+        &src,
+        "#include <strings.h>\nint f(void) {\n#if __has_include(<strings.h>)\nreturn 7;\n#else\nreturn 8;\n#endif\n}\n",
+    )
+    .unwrap();
+    let r = check(&constant(7), &src);
+    assert!(matches!(r.funcs[0].status, Status::Inconclusive(_)), "{}", describe(&r));
+
+    std::fs::write(dir.join("strings.h"), "#define TARGET_VALUE 9\n").unwrap();
+    std::fs::write(&src, "#include <strings.h>\nint f(void) { return TARGET_VALUE; }\n").unwrap();
+    opts.include_dirs.push(dir.clone());
+    let prog = cverif::c::parse_files(srcs, &opts).unwrap();
+    assert!(!prog.funcs.iter().any(|f| &*f.name == "bzero"));
+    let r = verify(&prog, &constant(9), &Options::default());
+    assert_eq!(r.funcs[0].status, Status::Proved, "{}", describe(&r));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// LVGL checks the operator before asking about a header (#207). The fallback
 /// path to the header need not exist in a build that took the first path.
 #[test]
