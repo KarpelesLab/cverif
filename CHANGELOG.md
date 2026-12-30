@@ -7,6 +7,278 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.10](https://github.com/KarpelesLab/cverif/compare/v0.2.9...v0.2.10) - 2026-12-30
+
+### Added
+
+- *(rust)* select an expanded Cargo library or binary by original crate root ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* check mutable UTF-8 views and writes to the original input ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* check immediate aborts and preserve inlined slice lengths ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* capture and forward ordinary item fragments in declarative macros ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(inputs)* check raw callback pointers without assigning function extents
+- *(rust)* verify Result<u8, E> with a character and index error
+- *(library)* contracts for fabs, fmax, fmin and their float and long double forms, as C11 gives them ([#275](https://github.com/KarpelesLab/cverif/pull/275))
+- *(rust)* compile_error! under a condition that is not decided is left out ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a feature gate of rustdoc at the head of a crate is read ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* into_iter() on an array is read by the edition ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* the edition of a crate says where the path of an import starts ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a destructor of a type that is not modelled stops no other function ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a macro that stays may write built-in attributes ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a cfg_attr under an unknown condition is read where nothing is read from its attributes ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a refusal for a macro says where the macro is from ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a module file under an unknown condition is read where it adds nothing ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* an import of the standard Drop is the trait, and Drop as a bound makes no destructor ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* naming core again leaves it the standard library ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a type or a path is captured in a macro arm that a later arm could replace ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* inert attributes on an item macro invocation no longer stop the crate ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(verify)* a function that differs says when the difference lies outside the calls of the C sources ([#259](https://github.com/KarpelesLab/cverif/pull/259))
+- *(progress)* each check of constant time has its two lines in the log ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(rust)* should_panic and ignore no longer stop the crate ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* diagnostic:: attributes leave the item as it is written ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* local_inner_macros and rustfmt::skip on a macro definition are read ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* include! in item position reads the file it names ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a module that re-exports core with a glob is read ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a macro can capture a visibility with $v:vis ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* #[macro_use] extern crate alloc is read, anywhere at the crate root ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a static marked #[global_allocator] no longer stops its crate ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(c)* the cleanup attribute of a variable is modelled ([#263](https://github.com/KarpelesLab/cverif/pull/263))
+
+### Documentation
+
+- what is assumed of an access a constant offset from a pointer, and from which paragraphs ([#279](https://github.com/KarpelesLab/cverif/pull/279))
+- what a run does when a thread nearly uses up its stack ([#273](https://github.com/KarpelesLab/cverif/pull/273))
+- how the words of a table of addresses are counted, and what a symbol file's mapping symbols do ([#274](https://github.com/KarpelesLab/cverif/pull/274))
+- *(ct)* why a marked function fitted to its callers keeps its claim open ([#270](https://github.com/KarpelesLab/cverif/pull/270))
+- *(rust)* what else the edition changes ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- a unit read with `long` as `int` is verified, and a difference in it is not sure ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(sym)* Event::keeps_world is also set for a function of the program
+- *(ct)* internal functions the compiler fitted to their callers ([#270](https://github.com/KarpelesLab/cverif/pull/270))
+- external functions compiled for their callers ([#259](https://github.com/KarpelesLab/cverif/pull/259))
+- *(c)* the orders tried for a side effect and a read that are not sequenced ([#269](https://github.com/KarpelesLab/cverif/pull/269))
+- *(ct)* the rounds of checks, what the progress log says of them, and how to size --timeout ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+
+### Fixed
+
+- *(sat)* verify the level of each marked literal before resolution ([#287](https://github.com/KarpelesLab/cverif/pull/287))
+- *(verify)* run later jobs outside the result lock ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(rust)* validate crate_name before assigning a Cargo instance label ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(exec)* account for pointer offsets in bit-fields and structure copies
+- *(sat)* save invalid watch replays before unwinding and check binary blockers ([#254](https://github.com/KarpelesLab/cverif/pull/254))
+- *(sat)* stop at an inconsistent trail cut or conflict level ([#287](https://github.com/KarpelesLab/cverif/pull/287))
+- *(verify)* retain divisions from both sides of merged branches
+- *(rust)* check integer TryFrom and TryInto before unwrap and expect ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* preserve method lookup across block-local projection helpers
+- *(rust)* recapture forwarded literal expressions in competing macro arms ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* distinguish local enum glob imports from block macro imports ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* read a public const or static through its terminating semicolon ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* recognize a second import of the same standard allocation macro ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* walk expression groups independently of macro recursion ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* distinguish optional bounds from duplicate macro captures ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* reserve associated types hidden in anonymous constants
+- *(rust)* expand recursive item macros on an explicit stack
+- *(rust)* read impls grouped by an anonymous constant and local marker assertions
+- *(memory)* watch running proofs against an 8 GiB process limit by default
+- *(rust)* select and expand associated items in unsafe traits and impls ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* match bound lists and joined generic closings in macro arms ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* call, bind and pass closures captured by macro expressions ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(fp)* the evaluator of a contract's check needs no mutable binding ([#275](https://github.com/KarpelesLab/cverif/pull/275))
+- *(c)* a statement expression that ends in a bit-field has the type its compiler gives it ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(c)* a type that is asked is compared as declared, a bit-field has the type of its width ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(c)* a built-in has the result type of its prototype ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(c)* a constant has the type its suffix, form and prefix give it ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(rust)* a glob over a dependency admits a name that leads to an item of the standard library ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* an import takes a call of an array's method only where it may have a method of the name ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a macro of the library by its path is known in a module that an attribute leaves out ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* the import of a dependency's variant under a name of the prelude is read where the variant is a value ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* an import that leads out of the crate may bring a trait that is found before the type's own method ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a method of a trait that is found before the type's own is not read as the type's own ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a Rust function is run in Rust's order only, and nothing is assumed of two of its stores ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(exec)* the address of an element is no access to the element
+- *(exec)* an element of a flexible array member that an initializer gives is inside its object
+- *(exec)* a pointer and what a constant offset reaches from it are in one object ([#279](https://github.com/KarpelesLab/cverif/pull/279))
+- *(bindiff)* a call of an external function is not one of the static function of its name that does not return
+- *(c)* an attribute after a declarator is that declarator's alone
+- *(c)* the value of an earlier call is taken for a call of the same function only
+- *(ct)* the constant-time marks are the marked function's, not its name's
+- *(ct)* Spec::new names the code that does not return where no function of the name returns
+- *(ct)* a branch into a call is a stop only where the function called does not return
+- *(verify)* a body too deep to be written out is grouped with no other ([#273](https://github.com/KarpelesLab/cverif/pull/273))
+- *(verify)* a worker that nearly uses up its stack gives its function up ([#273](https://github.com/KarpelesLab/cverif/pull/273))
+- *(c)* source nested deeper than the stack of its reader is an error ([#273](https://github.com/KarpelesLab/cverif/pull/273))
+- *(cache)* a result stored before the words of a table were counted from the path is not reused ([#274](https://github.com/KarpelesLab/cverif/pull/274))
+- *(thumb)* the entries of a table of addresses are counted from what the path says of the index ([#274](https://github.com/KarpelesLab/cverif/pull/274))
+- *(verify)* the frame a followed function releases before its last call is its own ([#272](https://github.com/KarpelesLab/cverif/pull/272))
+- *(image)* an absolute symbol typed as an object is kept ([#272](https://github.com/KarpelesLab/cverif/pull/272))
+- *(ct)* no round waits for a check made ahead whose thread failed ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(ct)* a check made ahead goes first when memory runs short ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(ct)* a function marked constant time never ends without a result and a claim ([#270](https://github.com/KarpelesLab/cverif/pull/270))
+- *(c)* a bit-field is read before or after the other operand of its compound assignment
+- *(c)* two side effects of two operands on one scalar object are undefined
+- *(c)* two lvalues of scalar types of one size are one object only where their types are one
+- *(c)* that a function does not return is a fact of that function, not of its name
+- *(rust)* an import does not bring what its module hides under the same name ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a method of the prelude that takes the receiver as it is comes first ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a temporary of a block's last expression is dropped where the edition says ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a macro's tokens keep the edition of the crate that wrote them ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(c)* two stores of an assignment that only share bytes are made in either order
+- *(c)* two pointers subtracted are less than PTRDIFF_MAX bytes apart
+- *(c)* a fact read through a callee is one of the function its call is read as
+- *(rust)* a name that a glob gives beside one of another kind is not lost ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(verify)* a unit read with `long` as `int` for want of another unit's compiler is verified ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(c)* __builtin_expect and __builtin_assume_aligned have the type of their prototype ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(c)* the type of a conditional expression of two pointers is not taken for granted ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(verify)* a pure library call the binary leaves out is passed before an assembly statement too ([#265](https://github.com/KarpelesLab/cverif/pull/265))
+- *(c)* _Generic and __builtin_types_compatible_p do not tell `int` from `long` where `long` is read as `int` ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(c)* a unit without a record does not make the others' types a misreading ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(rust)* a module under an unknown condition stops the crate unless it adds no item ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a macro re-exported through a dependency of a dependency is known ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a macro left in a block stops the crate unless it adds no item ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a destructor written r#drop is not left out ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* an impl inside a block stops the crate ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* an import from a child module that globs its parent is no cycle ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* braces of a const argument in an item header are no item body ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(c)* a null pointer passed to the built-in memset, memcpy or memmove leaves the path undefined
+- *(c)* a function GCC builds without strict aliasing is held to no type-based rule
+- *(verify)* the walks over a function's code go on past an instruction of an IT block
+- *(c)* a callee that calls the program's own memset is not known to store nothing
+- *(ct)* a function the compiler fitted to its callers is checked with them, not alone ([#270](https://github.com/KarpelesLab/cverif/pull/270))
+- *(ct)* a check stopped ahead of its round leaves the tables of the run as the code says ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(c)* the orders added for C are not tried in a Rust function ([#269](https://github.com/KarpelesLab/cverif/pull/269))
+- *(c)* with a comma operator in an operand, the other operand may come between its two parts ([#269](https://github.com/KarpelesLab/cverif/pull/269))
+- *(c)* a side effect and a read that C leaves unsequenced are compared in either order ([#269](https://github.com/KarpelesLab/cverif/pull/269))
+- *(c)* a difference that only the alignment of malloc's result explains is inconclusive, not a mismatch ([#261](https://github.com/KarpelesLab/cverif/pull/261))
+- *(rust)* a keyword before ! and a group is no macro invocation ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a type, a path and an expression given to a macro end where rustc ends them ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(verify)* a pointer to an object that was not located is compared with no address ([#260](https://github.com/KarpelesLab/cverif/pull/260))
+- *(c)* the statics of -flto units are placed by what the image says of them ([#260](https://github.com/KarpelesLab/cverif/pull/260))
+- *(alias)* code of a unit with unknown options counts after it has run, not only while it runs
+- *(options)* saving and restoring the options gives no function options of its own ([#262](https://github.com/KarpelesLab/cverif/pull/262))
+- *(callers)* a static function that assembly names, or that has another name, is not fitted to its callers
+- *(callers)* a function that was not read takes the fitting from the statics it names, not from its whole unit ([#262](https://github.com/KarpelesLab/cverif/pull/262))
+- *(alias)* a unit built with strict aliasing keeps its rule beside Rust code and units built without ([#258](https://github.com/KarpelesLab/cverif/pull/258))
+- *(c)* a call that stores only in locals of its caller leaves the rest of memory as it was ([#266](https://github.com/KarpelesLab/cverif/pull/266))
+
+### Other
+
+- Keep linked routine checks when a library call folds away ([#275](https://github.com/KarpelesLab/cverif/pull/275))
+- Preserve every linked math dependency from C11 retries
+- Keep opaque handle mutation checks effective on CRLF checkouts
+- Defer quadratic comparisons between memory reads on long paths
+- Validate bounded Rust byte slices for core::str::from_utf8
+- Check saved rustc expansions for individual Cargo crates ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Respect cfg on forwarded Rust macro statements in nested blocks
+- Distinguish completed retries from out-of-memory failures in CLI reports
+- Keep definitely overlapping freestanding memcpy calls in the event stream
+- Check cached explanations with recorded and unknown overflow settings ([#278](https://github.com/KarpelesLab/cverif/pull/278))
+- Exercise deferred C macro rescanning against GCC and Clang
+- Track re-exported derive names without executing procedural macros ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Resolve local Rust modules named like Cargo dependencies and bool ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Preserve literal spellings through C macro substitution and stringizing
+- Check CMSIS PSP writes under explicit privileged MSP entry ([#288](https://github.com/KarpelesLab/cverif/pull/288))
+- Report conditional coverage separately when following a callee leaves a bounded retry
+- Borrow single elements as Rust slices and preserve unchecked UTF-8 views
+- Bound UTF-8 character boundary scans on borrowed Rust strings ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Check Rust word copies by source and destination alignment ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Follow and check outlined Rust VecDeque methods in linked code ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Keep whole record and array copies within the address space ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Keep optional array fixture changes independent of checkout line endings
+- Check copied Rust Option byte arrays and explicit native layouts ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Match closures and generic calls in competing Rust macro arms ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Call direct Rust functions and methods lazily in Option::and_then ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Verify borrowed VecDeque access, mutation and pops with explicit buffer offsets ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Cover nullable queue handles through checked length conversion ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Borrow Rust records through immediate opaque handle casts with a supplied layout ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Track local TryFrom and TryInto names when resolving conversion traits ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Check borrowed VecDeque lengths and clearing with explicit compiler offsets ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Infer Rust NonNull::as_ptr pointees from raw pointer context ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Follow concrete AsRef and AsMut slice conversions and reject unresolved alternatives ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Find Rust macros through public crate and module re-exports ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Validate borrowed Rust struct layouts against their defining Cargo targets ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Carry opaque repr(C) handles across Cargo imports for raw pointers ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Read absolute standard derives and name unexpanded Rust derives in diagnostics ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Explain why an inlined Rust callee could not be read ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Resolve Rust macro calls via block imports and re-exported crates in BitBox02 ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Scope Rust block imports to each associated item during macro checks ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Distinguish local Rust type aliases from derive macros in glob imports ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Resolve original Rust imports by their crate edition in mixed builds ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Read qualified expression paths in competing Rust macro arms and locate item errors ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Document Rust module and value imports, anonymous preludes and test builds
+- Match Rust path calls in competing expression macro arms
+- Keep built-in Rust derives visible beside an imported local trait ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Read expect lint attributes on Rust enum variants and their globs
+- Carry anonymous trait imports through Rust globs with their visibility
+- Match Rust macro argument doc comments as attributes
+- Match Rust expression operands and forwarded fields in competing macro arms ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Keep test-only rejection coverage with a nested external Rust macro ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Leave Rust test functions out of known non-test builds before expanding their bodies
+- Expand Rust function-local macros and check their nested calls ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Resolve a Rust module beside an imported function of the same name
+- Resolve Rust globs of macro-generated modules after expansion ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- End a repeated macro expression before the type following a literal
+- Resolve Rust hint globs and check Cortex-M spin hints against YIELD ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Document item captures and schedule their compiler regressions ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Resolve standard Rust primitive modules through named and glob imports ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Schedule callback initializer regressions with the ambiguous symbol tests
+- Check that passing an optional unit guard stays unsupported ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Exclude unresolved callback words from read-only constant coverage
+- Keep unit guards with Drop out of the inert unit representation ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Carry plain repr(C) record layouts across direct Cargo dependencies
+- Follow Rust macro re-exports from absolute Cargo paths ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Document Rust macro fragment boundaries and closure calls
+- Schedule the new Rust Result layout regressions in CI
+- Resolve standard Rust FFI scalar aliases on Thumb
+- Distinguish method-local Drop guards from the enclosing trait impl ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Select Rust function statements before expanding disabled macros ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Model Rust repr(C) opaque queue handles as zero-sized pointer targets
+- Record the macro closure tests for CI sharding
+- Keep compiler enum rules in every preprocessor reading
+- Provide a fallback for direct includes of strings.h
+- keep guard_absolute's corpus as on master until its tests follow ([#272](https://github.com/KarpelesLab/cverif/pull/272))
+- *(docs)* the same-object rule for subscripts, unfinished ([#279](https://github.com/KarpelesLab/cverif/pull/279))
+- *(test)* guard_absolute independent of the compiler's version, unfinished ([#272](https://github.com/KarpelesLab/cverif/pull/272))
+- *(explain)* a MISMATCH carries its explanation, unfinished and not gated ([#278](https://github.com/KarpelesLab/cverif/pull/278))
+- *(c)* macro rescanning as C11 6.10.3.4 gives it, unfinished and not gated ([#276](https://github.com/KarpelesLab/cverif/pull/276))
+- *(fp)* contracts for fabs/fmax/fmin, unfinished and not gated ([#275](https://github.com/KarpelesLab/cverif/pull/275))
+- *(c)* offer the other order of unsequenced stores where no load since meets them, not gated ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+
+### Performance
+
+- *(rust)* share imported macro tokens across expansions in a file ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(c)* share the reading plan and type index across program rewrites
+- *(verify)* bound write logs copied while sampling joins
+- *(verify)* skip rebuilding alternative programs past the run deadline
+- *(c)* reuse frequent numeric and identifier spellings within large source files
+- *(c)* index assembly references and defined functions for firmware images
+- *(c)* share alternative declarations across all names they define
+- *(c)* borrow shared tokens when comparing alternative source readings
+- *(verify)* try merging long chains of conditional updates before splitting
+- *(c)* index local statics and symbol components for large firmware images
+- *(verify)* share immutable image bytes and their index across proof workers
+- *(verify)* skip unrelated symbol trials for selected independent leaves
+- *(ct)* a check made ahead is not made a second time where the clock cut it or the run had it ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(ct)* a check of constant time is not made twice, and is made ahead of its round ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+
+### Testing
+
+- *(sat)* exercise invalid watch replay with optional state checks enabled ([#254](https://github.com/KarpelesLab/cverif/pull/254))
+- *(e2e)* a function computing with a bit-field of 33 to 63 bits is refused on GCC's units ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- the unfinished tests of #275, #276 and #278 are ignored until their work is done
+- *(c)* the type of a constant, a built-in, a qualified type, a bit-field and a string ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(rust)* a function of an imported trait that takes no receiver takes no call of the library's ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(exec)* each side of every boundary of an object, for an access a constant offset from a pointer ([#279](https://github.com/KarpelesLab/cverif/pull/279))
+- *(rust)* a marked naked function has a claim that establishes nothing ([#270](https://github.com/KarpelesLab/cverif/pull/270))
+- *(verify)* functions and sources too deep for the stack of their thread ([#273](https://github.com/KarpelesLab/cverif/pull/273))
+- *(thumb)* a raw image's table of addresses has the bytes proved that the ELF file has ([#274](https://github.com/KarpelesLab/cverif/pull/274))
+- *(c)* a path in the report's reading line is looked for in the JSON report as that writes it ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(rust)* what an import from a dependency does not bring ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(c)* what `long` read as `int` does not answer is refused in a verified unit too ([#268](https://github.com/KarpelesLab/cverif/pull/268))
+- *(rust)* the fixtures of the skipped crates are read with the repository's line ends
+- *(rust)* a glob in a block is not trusted for the names only std has ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* a macro exported from a block is the macro of the crate root ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(ct)* constant time under a calling interface the compiler changed ([#270](https://github.com/KarpelesLab/cverif/pull/270))
+- *(lto)* an external function compiled for its callers stays a MISMATCH and says where the difference lies ([#259](https://github.com/KarpelesLab/cverif/pull/259))
+- *(c)* the unsequenced read and store of the issue in a loop ([#269](https://github.com/KarpelesLab/cverif/pull/269))
+
 ## [0.2.9](https://github.com/KarpelesLab/cverif/compare/v0.2.8...v0.2.9) - 2026-12-28
 
 ### Added
