@@ -217,6 +217,46 @@ fn beginning_of_str_assumption_is_local_to_slicing() {
 }
 
 #[test]
+fn borrowed_byte_and_single_element_views() {
+    const SOURCE: &str = include_str!("corpus/rust_borrowed_views.rs");
+    rust_source::check_fixture_with("rust_borrowed_views", 6, |image| {
+        let wrong = SOURCE
+            .replace("text(bytes)", "text(&bytes[..0])")
+            .replace("unchecked(bytes)", "unchecked(&bytes[..3])")
+            .replace("make_ascii_uppercase", "make_ascii_lowercase")
+            .replace("core::slice::from_ref(word)", "&core::slice::from_ref(word)[..0]")
+            .replace("^= 37", "^= 38")
+            .replace("*count += 1", "*count += 2");
+        let report = run(&wrong, image);
+        assert_eq!(report.funcs.len(), 6);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn borrowed_views_check_argument_types_and_name_resolution() {
+    for body in [
+        "unsafe { core::str::from_utf8_unchecked(words) }.len()",
+        "core::slice::from_ref(p).len()",
+        "core::slice::from_ref::<u8>(word).len()",
+        "core::str::from_utf8(bytes).unwrap().len()",
+    ] {
+        let src =
+            format!("#[no_mangle] fn f(words: &[u16], p: *const u8, word: &u16, bytes: &[u8]) -> usize {{ {body} }}");
+        let result = zero(&src);
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+    }
+    let src = r#"
+        mod local { pub fn from_utf8_unchecked(_: &[u8]) -> &str { "" } }
+        use local::from_utf8_unchecked;
+        #[no_mangle] fn f(s: &[u8]) -> usize { from_utf8_unchecked(s).len() }
+    "#;
+    assert_eq!(zero(src), Status::Proved);
+}
+
+#[test]
 fn utf8_scans_in_both_directions() {
     const SOURCE: &str = include_str!("corpus/rust_utf8_scan.rs");
     rust_source::check_fixture_with("rust_utf8_scan", 2, |image| {

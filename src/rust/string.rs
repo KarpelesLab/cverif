@@ -134,7 +134,7 @@ impl<'a> Parser<'_, 'a> {
                     vec![data, len, index],
                 ))
             }
-            "as_bytes" => {
+            "as_bytes" | "as_bytes_mut" => {
                 self.check_memory_method(name)?;
                 args.done()?;
                 self.as_slice_value(x)

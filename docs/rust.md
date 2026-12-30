@@ -2299,6 +2299,13 @@ requirements.
   to the end of the input for `trim_ascii` and `trim_ascii_start`, and
   to the beginning for `trim_ascii_end`. Induction can check both scans
   for arbitrary input lengths, including loops unrolled by rustc.
+  `core::slice::from_ref` and `from_mut` borrow a single scalar element
+  as a slice of length one. `core::str::from_utf8_unchecked` and
+  `from_utf8_unchecked_mut` reuse the address and length of a borrowed
+  byte slice or byte array. `as_bytes` and `as_bytes_mut` expose the
+  bytes of a string in place. Unsafe callers must supply valid UTF-8
+  and restore validity after mutable byte access before using the
+  string again. Checked `core::str::from_utf8` remains unsupported.
   The methods `make_ascii_uppercase` and `make_ascii_lowercase` modify
   a mutable string, byte slice, byte array, `u8` or `char` in place.
   They leave non-ASCII values unchanged. For example, uppercasing

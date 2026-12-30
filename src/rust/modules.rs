@@ -822,7 +822,9 @@ impl Names {
     /// it has no competing local declaration, import or dependency.
     pub(super) fn memory_item<'a>(&self, path: &'a str) -> Option<&'a str> {
         let item = self.standard_item(path)?;
-        matches!(item.split("::").next()?, "mem" | "ptr" | "slice").then_some(item)
+        (matches!(item.split("::").next()?, "mem" | "ptr" | "slice")
+            || matches!(item, "str::from_utf8_unchecked" | "str::from_utf8_unchecked_mut"))
+        .then_some(item)
     }
 
     pub(super) fn cmp_path<'a>(&self, path: &'a str) -> Option<&'a str> {
@@ -989,6 +991,10 @@ impl Names {
             Some(
                 "ptr"
                     | "str::Utf8Error"
+                    | "str::from_utf8_unchecked"
+                    | "str::from_utf8_unchecked_mut"
+                    | "slice::from_ref"
+                    | "slice::from_mut"
                     | "slice"
                     | "mem"
                     | "arch"

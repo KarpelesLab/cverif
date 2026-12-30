@@ -441,6 +441,23 @@ impl<'a> Parser<'_, 'a> {
         if matches!(path, "mem::transmute" | "mem::transmute_copy") {
             return self.transmute_call(c, path == "mem::transmute_copy", depth);
         }
+        if matches!(path, "str::from_utf8_unchecked" | "str::from_utf8_unchecked_mut") {
+            let mut args = c.group("(")?;
+            let bytes = self.parse_expr(&mut args, 1, depth + 1)?;
+            args.eat(",");
+            args.done()?;
+            if memory::is_str(self.prog, bytes.ty) || !string::byte_view(self.prog, bytes.ty) {
+                return Err("expected a borrowed byte slice for an unchecked string conversion".into());
+            }
+            // The caller guarantees valid UTF-8. Preserve the view exactly,
+            // including the address of an empty slice and any effects of
+            // producing it. No validation or copy takes place.
+            let loc = bytes.loc;
+            let (data, len) = self.array_parts(bytes)?;
+            let ty = memory::str_type(self.prog);
+            self.prog.strict_aliasing_off = true;
+            return Ok(self.aggregate(loc, ty, vec![(0, data), (4, len)]));
+        }
         let layout = matches!(path, "mem::size_of" | "mem::align_of");
         let of_value = matches!(path, "mem::size_of_val" | "mem::align_of_val");
         let expected = if path == "ptr::NonNull"
@@ -519,6 +536,16 @@ impl<'a> Parser<'_, 'a> {
         };
         if expected.is_some_and(|t| t != elem) {
             return Err("explicit type differs from the pointer element type".into());
+        }
+        if matches!(path, "slice::from_ref" | "slice::from_mut") {
+            args.eat(",");
+            args.done()?;
+            if !memory::is_ref(self.prog, ptr.ty) {
+                return Err("expected a Rust reference for a one-element slice".into());
+            }
+            let one = expr(ptr.loc, UINT, EK::Const(1));
+            let data = cast(ptr, self.prog.ptr_to(elem));
+            return Ok(self.slice_value(data, one));
         }
         let ptr = cast(ptr, self.prog.ptr_to(elem));
         if matches!(
