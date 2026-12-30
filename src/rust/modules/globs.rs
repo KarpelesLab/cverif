@@ -707,6 +707,19 @@ impl Names {
     ) -> Result<Exports> {
         let mut globs = std::mem::take(&mut self.globs);
         self.core_reexports(&mut globs);
+        // Preserve every dependency lookup made while forming the
+        // import graph, including through named aliases. A rooted use
+        // names the external crate directly in Rust 2018 and later.
+        let lookups: HashSet<_> = self
+            .aliases
+            .values()
+            .map(|a| (&a.module, &a.path))
+            .chain(globs.pending.iter().map(|(module, path, _)| (module, path)))
+            .filter_map(|(module, path)| {
+                let first = path.split("::").next()?;
+                self.dependencies.contains_key(first).then(|| join(module, first))
+            })
+            .collect();
         let mut deferred = self.classify_imports(&mut globs, exported, private)?;
         let mut imports = BTreeMap::<String, Vec<(String, Visibility)>>::new();
         let mut standard_globs = BTreeSet::new();
@@ -851,7 +864,14 @@ impl Names {
                         // Glob sources were resolved before importing any names.
                         // A newly imported crate name could change that choice.
                         if self.dependencies.contains_key(name) {
-                            return Err(format!("glob import may shadow Cargo dependency '{name}'"));
+                            let path = join(&source, name);
+                            if !self.modules.contains(&path)
+                                || globs.kinds.get(&path) != Some(&(TYPE, TYPE))
+                                || self.aliases.contains_key(&path)
+                                || lookups.contains(&join(&module, name))
+                            {
+                                return Err(format!("glob import may shadow Cargo dependency '{name}'"));
+                            }
                         }
                         // Keep the source path, including grouped `self`
                         // imports and the visibility at each re-export. A
@@ -900,7 +920,17 @@ impl Names {
         for key in self.aliases.keys() {
             let name = key.rsplit("::").next().unwrap();
             if primitive_name(name) {
-                self.check_primitive_import(name, &self.resolve("", &join("crate", key))?)?;
+                let path = self.resolve("", &join("crate", key))?;
+                // A local bool module can coexist with the primitive type.
+                // An associated path then starts in that module.
+                // An item macro can still supply it in the first pass.
+                if name == "bool"
+                    && path.rsplit("::").next() == Some(name)
+                    && (pass == ImportPass::MacroIndex || self.modules.contains(&path))
+                {
+                    continue;
+                }
+                self.check_primitive_import(name, &path)?;
             }
         }
         let aliases = Arc::make_mut(&mut self.aliases_by_module);

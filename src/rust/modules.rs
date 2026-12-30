@@ -1092,6 +1092,10 @@ impl Names {
 
     pub(super) fn is_module(&self, module: &str, name: &str) -> bool {
         self.modules.contains(&join(module, name))
+            || name == "bool"
+                && self
+                    .resolve_module(module, name)
+                    .is_ok_and(|path| self.modules.contains(&path))
     }
 
     // A binding in a refutable pattern may instead designate a constant.

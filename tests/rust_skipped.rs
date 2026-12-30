@@ -4498,3 +4498,55 @@ fn a_dependency_trait_and_a_builtin_derive_can_share_a_name() {
     assert!(why.contains("unresolved Rust derive import"), "{why}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn glob_imports_can_bring_local_modules_named_like_a_dependency_or_bool() {
+    let dir = scratch("local-modules");
+    let main = dir.join("lib.rs");
+    let dep = dir.join("bytes.rs");
+    let stream = [
+        artifact(&dep, "bytes", "bytes", "lib"),
+        artifact(&main, "firmware", "firmware", "lib").replace("\"kind\"", "\"edition\":\"2024\",\"kind\""),
+    ];
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"bytes","pkg":"bytes","dep_kinds":[{"kind":null}]}]},
+        {"id":"bytes","deps":[]}
+    ]}}"#;
+    let library = "pub fn add(x:u32)->u32 { x.wrapping_add(1) }";
+    let source = r#"
+        mod wire {
+            macro_rules! codec {
+                ($name:ident) => { pub mod $name { pub fn from(x:u32)->u32 { x.wrapping_add(2) } } };
+            }
+            codec!(bool);
+            pub mod bytes { pub fn add(x:u32)->u32 { x.wrapping_add(2) } }
+        }
+        mod nested {
+            use ::bytes::add as first;
+            use crate::wire::*;
+            #[unsafe(no_mangle)] pub fn f(x:u32) -> u32 {
+                let flag:bool = x != 0;
+                if flag { bool::from(first(x)) } else { bytes::add(first(x)) }
+            }
+        }
+        mod named { use crate::wire::bool; }
+    "#;
+    let check = |src: &str| cargo_status("local-modules", &stream, graph, &[(&main, src), (&dep, library)]);
+    assert_eq!(check(source).unwrap(), Status::Proved);
+    for changed in [
+        source.replace("bool::from(first(x))", "bool::from(x)"),
+        source.replace("bytes::add(first(x))", "bytes::add(x)"),
+        source.replace("first(x)", "bytes::add(x)"),
+    ] {
+        assert!(matches!(check(&changed).unwrap(), Status::Mismatch(_)), "{changed}");
+    }
+    for changed in [
+        source.replace("::bytes::add as first", "bytes::add as first"),
+        source.replace("use crate::wire::*;", "use crate::wire::*; use bytes::*;"),
+        source.replace("codec!(bool);", ""),
+        source.replace("codec!(bool);", "pub type bool = u32;"),
+    ] {
+        assert!(check(&changed).is_err(), "{changed}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

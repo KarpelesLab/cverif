@@ -544,8 +544,10 @@ holds when a glob brings in these modules through a local or Cargo
 re-export. An integer module glob such as `use core::usize::*;` gives
 the constants `MIN` and `MAX`. A glob of `core::str` itself remains
 unsupported. If a local module shares a primitive's name, an item path
-such as `char::MAX` resolves through that module. An import that could
-redefine a primitive type still prevents reading the crate.
+such as `char::MAX` resolves through that module. A named or glob import
+of a local `bool` module also leaves `bool` available as a type while
+`bool::encode` calls the module's function. An import that could redefine
+a primitive type still prevents reading the crate.
 
 The path of a `use` starts at the root of the crate in Rust 2015, and
 from Rust 2018 on in the scope of its module, where `::name` is the
@@ -650,7 +652,11 @@ variants of a local enum into scope for construction and pattern matching.
 Variant-level `#[cfg]` and `#[cfg_attr]` are evaluated before importing
 names or numbering discriminants. Local declarations and explicit imports
 take precedence. A child module needs its own imports. Public re-exports
-can be followed through other local modules.
+can be followed through other local modules. A glob can bring a local
+module named like a Cargo dependency if the importing module has no
+import paths that could change meaning. In Rust 2018 and later,
+`use ::bytes::Buf;` refers to the dependency even when a glob brings
+a local `bytes` module into scope.
 
 A name of the module stands before the one a glob gives only where the
 two are of one kind: a function, a constant or a static on one side, a
