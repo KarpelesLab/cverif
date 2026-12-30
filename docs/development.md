@@ -237,7 +237,7 @@ packages or run Cargo or build scripts.
 ```sh
 python3 scripts/rust-crates.py --cverif target/release/cverif \
     "$sources/arrayvec-0.7.9" "$sources/byteorder-1.5.0" \
-    "$sources/byteorder-lite-0.1.0"
+    "$sources/byteorder-lite-0.1.0" "$sources/memchr-2.8.4"
 ```
 
 The script enables `-C link-dead-code=yes` to retain unused inline

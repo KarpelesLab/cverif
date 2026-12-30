@@ -38,6 +38,12 @@ CASES = {
         "(16 - ((n | 1).leading_zeros() >> 3)) as usize",
         "(16 - ((n | 1).leading_zeros() >> 2)) as usize",
     ),
+    "memchr-2.8.4": (
+        "arch::all::memchr::splat",
+        "arch/all/memchr.rs",
+        "(b as usize) * (usize::MAX / 255)",
+        "(b as usize) * (usize::MAX / 254)",
+    ),
 }
 
 

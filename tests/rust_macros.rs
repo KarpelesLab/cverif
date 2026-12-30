@@ -1191,3 +1191,35 @@ fn unsafe_associated_items_expand_after_cfg() {
         assert!(cverif::rust::parse_text("missing.rs", &enabled).is_err());
     }
 }
+
+/// A wrapper can pass an entire statement through a second macro, as
+/// memchr's trace! does when it gates an optional dependency (#264).
+#[test]
+fn forwarded_statement_cfg_uses_the_callers_features() {
+    let src = include_str!("corpus/rust_macro_forwarded_cfg.rs");
+    let mut off = c::Options::default();
+    off.rust.complete = true;
+    let mut on = off.clone();
+    on.rust.add_cfg(r#"feature="logging""#).unwrap();
+    for (options, opposite, flags) in [
+        (&off, &on, &[][..]),
+        (&on, &off, &["--cfg", r#"feature="logging""#][..]),
+    ] {
+        let changed = c::parse_text("app.rs", src, opposite).unwrap();
+        rust_source::check_fixture_with_flags("rust_macro_forwarded_cfg", 1, options, flags, |image| {
+            let report = verify(&changed, image, &Default::default());
+            assert!(matches!(report.funcs[0].status, Status::Mismatch(_)));
+        });
+    }
+    let missing = src.replace("$v = $v.wrapping_add(3)", "optional::emit!($v)");
+    c::parse_text("app.rs", &missing, &off).unwrap();
+    for opts in [&on, &c::Options::default()] {
+        assert!(c::parse_text("app.rs", &missing, opts).is_err_and(|e| e.contains("optional::emit!")));
+    }
+    // The semicolon of a let or a repeat expression does not
+    // terminate its initializer as a standalone macro statement.
+    for expression in ["let _ = trace!(x);", "let _ = [trace!(x); 1];"] {
+        let operand = missing.replacen("trace!(x);", expression, 1);
+        assert!(c::parse_text("app.rs", &operand, &off).is_err_and(|e| e.contains("optional::emit!")));
+    }
+}
