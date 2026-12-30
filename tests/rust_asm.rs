@@ -189,7 +189,9 @@ fn naked_identity_and_timing_are_separate() {
     opts.ct.funcs.push(("f".into(), vec!["x".into()]));
     let r = verify(&p, &image, &opts);
     assert!(matches!(&r.funcs[0].status, Status::Inconclusive(s) if s.contains("constant time")));
-    assert!(r.funcs[0].constant_time.is_none());
+    // (Its timing is not checked, and the claim says so: none is established.)
+    let claim = r.funcs[0].constant_time.as_ref().map(|c| c.claim);
+    assert!(matches!(claim, None | Some("inconclusive" | "unsupported")), "{claim:?}");
     for altered in [
         source.replace("adds", "subs"),
         source.replace("const 7", "const 8"),
