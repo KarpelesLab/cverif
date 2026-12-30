@@ -17183,6 +17183,35 @@ fn verify_attempt(
     (out, retry)
 }
 
+/// A result from just one possible reading cannot establish a proof,
+/// partial coverage or a difference. Keep the reason for an already
+/// open result and the distinction between started and unstarted jobs.
+fn missed_reading(o: &mut FuncOutcome, what: &str) {
+    if o.report.not_started() {
+        return;
+    }
+    o.cov.clear();
+    o.bytes.clear();
+    o.report.widen_non_snan = false;
+    if matches!(
+        o.report.status,
+        Status::Proved | Status::Bounded(_) | Status::Mismatch(_)
+    ) {
+        let status = &o.report.status;
+        let mut why = format!(
+            "not_sure: time limit reached before checking {what} (first reading {})",
+            status.label()
+        );
+        if !status.detail().is_empty() {
+            why.push_str(": ");
+            why.push_str(status.detail());
+        }
+        o.report.status = Status::Inconclusive(why);
+        shows(&mut o.report, Some(crate::explain::report::limit_only("time limit")));
+    }
+    ct_hooks::ct_unsettled(&mut o.report);
+}
+
 /// The other readings of the program (`Program::readings`): what only the compiler knows
 /// (a feature query, `defined(__has_builtin)`, a predefined macro of its own tables) is
 /// not_sure, and the units whose source depends on it were read under each answer (see
@@ -17529,6 +17558,27 @@ fn readings(
                 );
             }
             any = true;
+            // Reassembling a reading can allocate another copy of a
+            // large program. After the run deadline no proof could
+            // start in it. Still visit affected callers in later rounds.
+            if run_deadline_reached(opts) {
+                if data {
+                    let why = format!("not_sure: time limit reached before checking {}", r.what);
+                    unread.extend(r.data.iter().map(|&i| (i, why.clone())));
+                }
+                let mut pending = HashMap::new();
+                for (name, unit, what, _) in which {
+                    pending.entry((name, unit)).or_insert(what);
+                }
+                for (o, fid) in outs.iter_mut().zip(fids) {
+                    if let Some(unit) = unit_of(*fid)
+                        && let Some(what) = pending.get(&(o.report.name.as_str(), unit))
+                    {
+                        missed_reading(o, what);
+                    }
+                }
+                continue;
+            }
             match (r.prog)() {
                 Ok(other) => merge(&other, &r.changed, &which, data.then_some(r.what.as_str()), outs),
                 Err(e) => {
@@ -17672,6 +17722,12 @@ fn hosted_reading(env: &CEnv, image: &Image, opts: &Options, preset: &Preset, ou
         }
     }
     if due.is_empty() {
+        return;
+    }
+    if run_deadline_reached(opts) {
+        for i in due {
+            missed_reading(&mut outs[i], FREESTANDING_READ);
+        }
         return;
     }
     let mut other = prog.clone();
@@ -24739,6 +24795,80 @@ mod tests {
         opts.deadline = None;
         opts.time_limit = Duration::ZERO;
         assert!(!run(&opts));
+    }
+
+    #[test]
+    fn expired_run_skips_reassembly_and_withdraws_conditional_results() {
+        use super::{CEnv, Image, Instant, Options, Report, Status, assembly_report};
+        let src = r#"
+            #if __has_builtin(__builtin_test_widget)
+            #define VALUE 2
+            #else
+            #define VALUE 1
+            #endif
+            int width = VALUE;
+            int get(void) { return VALUE; }
+            int caller(void) { return get(); }
+            int independent(void) { return 3; }
+        "#;
+        let mut prog = crate::c::parse_text("screen.c", src, &Default::default()).unwrap();
+        assert!(!prog.readings.is_empty());
+        for reading in &mut prog.readings {
+            reading.prog = std::sync::Arc::new(|| panic!("rebuilt the program after the run deadline"));
+        }
+        let image = Image::from_raw(
+            &[0; 16],
+            0x1000,
+            "1000 4 T get\n1004 4 T caller\n1008 4 T independent\n100c 4 D width\n",
+        )
+        .unwrap();
+        let env = CEnv::new(&prog, &image);
+        let opts = Options {
+            deadline: Some(Instant::now()),
+            ..Default::default()
+        };
+        let names = ["get", "caller", "independent"];
+        let ids = names.map(|n| prog.funcs.iter().position(|f| &*f.name == n).unwrap() as u32);
+        let width = prog.globals.iter().position(|g| &*g.name == "width").unwrap();
+        for status in [
+            Status::Proved,
+            Status::Bounded("work limit".into()),
+            Status::Mismatch("return".into()),
+        ] {
+            let mut outs = names.map(|n| {
+                let a = image.func(n).unwrap().addr;
+                let mut o = assembly_report(&image, n, a, Status::Proved, &[(a, a + 4)]);
+                o.cov.insert(1);
+                o
+            });
+            outs[0].report.status = status;
+            let mut report = Report::default();
+            report.data_issue_objects.push(width);
+            report.data_issues.push("width differs".into());
+            let uncertain = super::readings(
+                &env,
+                &image,
+                &opts,
+                &Default::default(),
+                &Default::default(),
+                &mut outs,
+                &ids,
+                &mut report,
+            );
+            assert!(uncertain.contains(&width));
+            assert!(report.data_issues.is_empty());
+            assert!(report.data_unverified.iter().any(|s| s.contains("time limit")));
+            for o in &outs[..2] {
+                assert!(matches!(&o.report.status, Status::Inconclusive(s) if s.contains("time limit")));
+                assert!(o.bytes.is_empty() && o.cov.is_empty());
+            }
+            assert_eq!(outs[2].report.status, Status::Proved);
+            assert_eq!(outs[2].bytes.len(), 4);
+            outs[2].report.assumes.push(super::HOSTED_GUESS.into());
+            super::hosted_reading(&env, &image, &opts, &Default::default(), &mut outs);
+            assert!(matches!(&outs[2].report.status, Status::Inconclusive(s) if s.contains("time limit")));
+            assert!(outs[2].bytes.is_empty());
+        }
     }
 
     #[test]

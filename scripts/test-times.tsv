@@ -913,6 +913,7 @@ lib	verify::tests::clone_trials_run_on_the_worker_threads	0.0
 lib	verify::tests::conditional_byte_loads_need_every_store_to_miss	0.0
 lib	verify::tests::division_depends_on_one_read	0.0
 lib	verify::tests::every_thread_local_is_accounted_for	0.0
+lib	verify::tests::expired_run_skips_reassembly_and_withdraws_conditional_results	0.0
 lib	verify::tests::focused_runtime_queue_follows_calls_and_tail_jumps	0.0
 lib	verify::tests::ill_formed_term_names_its_caller	0.0
 lib	verify::tests::leaf_registers_independent_of_incoming_stack_words	0.0

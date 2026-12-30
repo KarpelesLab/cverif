@@ -757,6 +757,12 @@ proved so far (default 500000). `--time-limit` (per function, default 300 s) and
 nets on top. Retries within a function share its time limit, including checks
 under different build options and attempts to follow callees.
 
+After `--timeout` the verifier skips building further copies of the program
+for alternative compiler settings. A proof, partial coverage or difference
+that still needs another reading becomes `INCONCLUSIVE` and contributes no
+coverage. Affected initializers are listed as unverified. Work in progress
+can take time to stop, and writing the report can take additional time.
+
 The time limit counts a function's own work. What a worker waits for while it
 has the function is not taken from it: the wait before the function is let
 start while memory is short under a limit on the run's memory (see below), the
