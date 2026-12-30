@@ -509,7 +509,8 @@ fn generic_async_layouts_match_only_instances_reached_from_source() {
 fn opaque_handles_can_borrow_a_struct_with_a_supplied_layout() {
     const HEADER: &str = "rust_layout_cast::Header size=4 align=4 len@0";
     let opts = options(HEADER);
-    let source = include_str!("corpus/rust_layout_cast.rs");
+    let source = include_str!("corpus/rust_layout_cast.rs").replace("\r\n", "\n");
+    let source = source.as_str();
     rust_source::check_fixture_configured("rust_layout_cast", 2, &opts, |image| {
         let check = |src: &str, options: &SourceOptions| {
             let prog = parse_text("rust_layout_cast.rs", src, options).unwrap();
@@ -530,6 +531,7 @@ fn opaque_handles_can_borrow_a_struct_with_a_supplied_layout() {
             ("clear_len", "h.len = 0", "h.len = 1"),
         ] {
             let src = source.replace(from, to);
+            assert_ne!(src, source, "missing mutation target {from:?} in {name}");
             let report = check(&src, &opts);
             let f = report.iter().find(|f| f.name == name).unwrap();
             assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
