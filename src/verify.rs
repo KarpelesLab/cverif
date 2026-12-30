@@ -13119,6 +13119,10 @@ fn verify_orders(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opt
         // leaves the question open, and that is then the verdict.
         let mut undecided: Option<FuncOutcome> = None;
         let mut chosen: Option<FuncOutcome> = None;
+        // (What differs with the assignments' stores first too: the last order tried, whose
+        // difference is the one reported.  The usual order's may be one that this order
+        // is the answer to.)
+        let mut last: Option<FuncOutcome> = None;
         for order in orders {
             let other = verify_in_order(
                 prog,
@@ -13139,11 +13143,13 @@ fn verify_orders(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Opt
                 chosen = Some(other);
                 break;
             }
-            if !matches!(other.report.status, Status::Mismatch(_)) && undecided.is_none() {
-                undecided = Some(other);
+            if !matches!(other.report.status, Status::Mismatch(_)) {
+                undecided.get_or_insert(other);
+            } else if order == crate::sym::ORDER_STORES {
+                last = Some(other);
             }
         }
-        if let Some(other) = chosen.or(undecided) {
+        if let Some(other) = chosen.or(undecided).or(last) {
             let spent = (
                 first.report.millis,
                 first.report.sat_calls,
@@ -14489,7 +14495,14 @@ fn verify_following(
         // the result of two readings.  Where the second reading leaves open in which order
         // an assignment's store and the stores of its operands are made (two stores that
         // the first reading's rule keeps apart), it is read once more with those turned
-        // round: what proves it in one order proves every reading.
+        // round: what proves it in one order proves every reading.  And as in
+        // `verify_orders`, a difference is one in every order: where the order turned round
+        // shows none and proves nothing either (a loop it could not bound), the difference
+        // of the usual order is none of the reading's, and what that run left open is its
+        // verdict.  (clang's `pop_into` of `tests/corpus/loops13.c` stores `ps->top` after
+        // its loop: the usual order differs with `&pn->nodes[0] == &ps->top`, the other
+        // does not, and is bounded.)  Where it differs too, its difference is the one
+        // reported: one that remains with the stores made first, the last order tried.
         if matches!(again.report.status, Status::Mismatch(_))
             && opts.order == 0
             && opts.dump == 0
@@ -14502,9 +14515,7 @@ fn verify_following(
             };
             let mut other =
                 crate::c::exec::under_strictest(bits, || verify_following_once(prog, image, env, fid, &turned, follow));
-            if other.report.status == Status::Proved {
-                std::mem::swap(&mut again, &mut other);
-            }
+            std::mem::swap(&mut again, &mut other);
             again.report.millis += other.report.millis;
             again.report.sat_calls += other.report.sat_calls;
             again.report.conflicts += other.report.conflicts;

@@ -1830,14 +1830,52 @@ assignment's own store: GCC's manual has it the subexpression whose value
 The assignment's store is made first only where that is an order of the
 source's. A side effect that a comma operator, `&&`, `||`, `?:` or a call ends
 before the value of the right side is known stays before the store. So does one
-that a value of the assignment may have been read from: in `*c = (*i)++ + *j`
-with `*j` read after `*i` was stored, the store to `*i` comes before the store
-to `*c` in every order; with `*j` read before it, the store to `*c` may come
-first. The side effects all come before the store or all after it: no order
-with the store between two of them is tried, though C allows it. The store of a
-structure, of a bit-field, or to a local object is made after the side effects
-only, and nothing is assumed of it. A Rust function evaluates in one order, and
-is read as before: its two stores are taken not to overlap.
+that a value of the assignment was read from: in `*c = (*i)++ + *j` with `*j`
+read after `*i` was stored, the store to `*i` comes before the store to `*c`
+on the inputs where `*j` read what was stored there; where it did not, and
+with `*j` read before it, the store to `*c` may come first. Which of the two an
+input is, where the places of the read and of the side effect are not known
+relative to each other, is decided on the path like a branch of the source's,
+in the run with the stores made first: nothing is assumed, both sides are
+explored, and each is run in an order of the source's. (Where the read is
+known to share bytes with the side effect, or one of them is in a local
+object, the store is not made first.) The side effects all come before the
+store or all after it: no order with the store between two of them is tried,
+though C allows it. The store of a structure, of a bit-field, or to a local
+object is made after the side effects only, and nothing is assumed of it. A
+Rust function evaluates in one order, and is read as before: its two stores
+are taken not to overlap.
+
+Made after the assignment's store, a side effect is the latest store to its
+bytes, and under ISO C's effective types the latest store gives allocated
+storage its type. It is no later than the assignment's store all the same: the
+two are unsequenced, and with the side effect first the bytes have the type of
+the assignment's lvalue. So a later read of bytes the assignment stored,
+through an lvalue of a type that may not alias its own, is undefined in one of
+the two orders whatever the side effect's type, and what is undefined in one
+order the language allows is undefined: the compiler may have made that one.
+The run with the stores first leaves those inputs out as the usual one does
+(the same condition, `p != q` in `--explain`), instead of taking the side
+effect to have given the bytes a new type. (In `pop_into` above, an input with
+`&pn->nodes[1] == &ps->top` has the next round read `ps->top`, a `size_t`,
+where a pointer was stored.)
+
+A read whose own place is found with a side effect is made before or after
+it: of `s->items[--s->top]` the element is read after the count is stored, or
+before. Nothing sequences the two (the store of a decrement is sequenced after
+the value it yields only, and the read after that value, not after the store),
+so both are orders of the source's, and nothing is assumed of them. The read
+made first is one more point of the run with the stores made first, since both
+are the side effects of the operands made late, and a compiler that keeps a
+count in a register through a loop and stores it after does both: clang, of
+`pn->nodes[i - 1] = ps->stack[--ps->top]`, reads the element, stores it, and
+stores `ps->top` after the loop. Its aliasing rule keeps the three apart. Read
+without the rule, the assignment's store or the element may be the count's
+bytes, and the code is the source with the count stored last. The read is made
+first only where every store made while finding its place is such a side
+effect, a scalar's with no sequence point after it, nothing was called
+meanwhile, and no read made while finding the place may have read one of them;
+elsewhere it is made after them, as before.
 
 The order with the assignments' stores first is tried last, after the other
 orders, and only for a function that differs in the usual one. Before that,
@@ -1855,6 +1893,8 @@ Where the image does not record whether a unit was built with strict aliasing,
 a function proved with the rule is read once more without it, and two stores
 that the rule kept apart may then share bytes: that second reading is also
 tried with the assignments' stores first before its difference is reported.
+Where that run shows no difference, its verdict is the reading's, a proof or
+what it left open: a difference is one in every order.
 
 Two accesses are taken to have a byte in common unless they are known not to:
 at a known distance from each other (two members of one structure), in two
@@ -1872,11 +1912,11 @@ then the two operands in either order. The comma's own order is kept: a binary
 that evaluates `b` before `a` is a `MISMATCH`.
 
 No other order in which the evaluations of two operands interleave is tried,
-though C allows them: the store of `i++` made after a read in an enclosing
-expression (`a[i++]` with the element read before `i` is stored), or
-`f(n++) + *q` with `*q` read after `n` is stored and before the call. GCC and
-clang have been seen to store where the increment is evaluated, and to make
-neither. The counterexample of a `MISMATCH` is the one of the last order tried.
+though C allows them: the element of `a[i++] += v`, of a bit-field or of a
+structure `t[i++]` read before `i` is stored, or `f(n++) + *q` with `*q` read
+after `n` is stored and before the call. GCC and clang have been seen to store
+where the increment is evaluated, but for a count they keep in a register
+(above). The counterexample of a `MISMATCH` is the one of the last order tried.
 
 ### Loops the compiler makes library calls of
 

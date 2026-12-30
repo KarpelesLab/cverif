@@ -4632,6 +4632,10 @@ struct Access {
     store: bool,
     /// Number of sequence points passed when the access was made.
     sp: u64,
+    /// A store made again after the store of an assignment (`CExec::stores_again`): the
+    /// number (`seq`) it was first made with.  It is unsequenced with every store made
+    /// since then, and comes before or after each of them.
+    again: Option<u64>,
     /// The access was made in an arm of a merged region: only where this condition holds.
     guard: Option<T>,
     /// Made in code of a unit whose options are not recorded (see `CExec::in_guessed_unit`).
@@ -6602,6 +6606,14 @@ pub struct CExec<'a> {
     rw: Vec<(T, u32, bool)>,
     /// Where the stores are in `rw`.
     rw_stores: Vec<usize>,
+    /// The loads of `rw` made before stores that precede them there (`load_first`): (the
+    /// load, the first store it was made before).
+    rw_early: Vec<(usize, usize)>,
+    /// Lvalues of loads being found, in a run where a load may be made before the side
+    /// effects of finding it (`sym::ORDER_STORES`, see `read_first`); and memory as it was
+    /// before each store made to world memory meanwhile: (the store in `rw`, memory).
+    finding: u32,
+    before: Vec<(usize, crate::sym::Mem)>,
     /// Values of expressions evaluated ahead of their turn (see `Ctx::order`): the next
     /// evaluation of the expression is that value.
     pre: Vec<(*const Expr, T)>,
@@ -7439,6 +7451,9 @@ impl<'a> CExec<'a> {
             loads: 0,
             rw: Vec::new(),
             rw_stores: Vec::new(),
+            rw_early: Vec::new(),
+            finding: 0,
+            before: Vec::new(),
             pre: Vec::new(),
             seq_points: 0,
             restricts: Vec::new(),
@@ -8350,11 +8365,18 @@ impl<'a> CExec<'a> {
     ///
     /// That other order is one of the source's only where nothing evaluated since the first
     /// of those side effects read what was stored since: a side effect that a value of the
-    /// assignment was computed from comes before its store in every order.  Where a read
-    /// may have, or what was done since is not all in `rw`, the order is not offered, and
-    /// the binary is held to the one order.  No order with this store between two of the
-    /// side effects is tried.  (`seq0`, `t0`: `access_seq` and `activity` before the
-    /// assignment's operands were evaluated; `site`: the assignment.)
+    /// assignment was computed from comes before its store in every order.  Whether a load
+    /// made since read it is decided on the path where the order is turned round, for a
+    /// load whose place is not known relative to the stores made before it: the stores come
+    /// after this one on the inputs where it did not, and stay before it on the others.
+    /// (`pn->nodes[i] = ps->stack[--ps->top]`: clang keeps `ps->top` in a register and
+    /// stores it after the loop.  With `&pn->nodes[i] == &ps->top` and the element read
+    /// elsewhere, that is the store made first.)  Where a load is known to have read it,
+    /// or what was done since is not all in `rw`, the order is not offered, and the binary
+    /// is held to the one order.  No order with this store between two of the side effects
+    /// is tried.  (A load made before the side effects of finding its place, `read_first`,
+    /// read none of them: it is no concern of theirs.)  (`seq0`, `t0`: `access_seq` and
+    /// `activity` before the assignment's operands were evaluated; `site`: the assignment.)
     ///
     /// Two stores that may share bytes cost much more to compare than two that do not, and
     /// most differences are ones on inputs where they do not: `sym::ORDER_APART` runs the
@@ -8441,7 +8463,7 @@ impl<'a> CExec<'a> {
         }
         // Whether the side effects may come after this store.  All that was stored from the
         // first of them on is then made after it, in the order it was made in: each of
-        // them is a store of `rw`, a scalar's; no load made since may read what one of those
+        // them is a store of `rw`, a scalar's; no load made since read what one of those
         // stores stored (its value would be another); and every other store made since
         // lies apart from this one (it is not made again).
         let from = t0.3.min(self.rw.len());
@@ -8462,19 +8484,64 @@ impl<'a> CExec<'a> {
         // (Too many pairs to look at: not offered.)
         let since = self.rw.len() - first.min(self.rw.len());
         free = free && since.saturating_mul(since) <= MEET_PAIRS;
+        // A load made since, at a place not known relative to a store made before it: whether
+        // it read what that store stored depends on the input.  `reads`: for each such pair,
+        // that the two share no byte, which is decided in the run with the stores first
+        // (below).  A load known to share with such a store, or one of them in a local
+        // object, as before: the order is not offered.
+        let mut reads: Vec<T> = Vec::new();
         for k in first + 1..self.rw.len() {
             if !free {
                 break;
             }
             let (b, bn, store) = self.rw[k];
-            free = if store {
-                meet.iter().any(|y| (y.addr, y.size) == (b, bn)) || !self.may_share(ctx, (addr, size), (b, bn))
-            } else {
-                !(first..k).any(|j| self.rw[j].2 && self.may_share(ctx, (self.rw[j].0, self.rw[j].1), (b, bn)))
-            };
+            if store {
+                free = meet.iter().any(|y| (y.addr, y.size) == (b, bn)) || !self.may_share(ctx, (addr, size), (b, bn));
+                continue;
+            }
+            // (A load made before the stores that precede it here, `load_first`, read
+            // none of them.)
+            let made = (self.rw_early.iter().find(|x| x.0 == k)).map_or(k, |x| x.1.min(k));
+            for j in first..made {
+                let (a, an, stored) = self.rw[j];
+                if !stored || !self.may_share(ctx, (a, an), (b, bn)) {
+                    continue;
+                }
+                if ctx.tm.const_diff(a, b).is_some() || ctx.region(a).is_some() || ctx.region(b).is_some() {
+                    free = false;
+                    break;
+                }
+                let apart = self.disjoint(ctx, b, bn, a, an);
+                if !reads.contains(&apart) {
+                    reads.push(apart);
+                }
+            }
         }
         if !free {
             return Ok(Vec::new());
+        }
+        // Turned round only where no load made since the first side effect read what was
+        // stored since: a decision of the path, like a branch of the source's, made in the
+        // run with the stores first.  Nothing is assumed.  Where every such load lies apart
+        // from the stores made before it, its value is what it would have been had those
+        // stores not been made yet, so making them after this store is an order of the
+        // source's; where one does not, the path keeps the order it was evaluated in,
+        // which is one too, and has no point to turn round here (as before, when a load
+        // that may have read one of them was reason enough).  Every input takes one of the
+        // two sides and both are explored.  The decision comes before the point, so the
+        // choice made at the point is a function of the branch decisions before it, as
+        // `Ctx::order_point` requires.  (What the source is defined under already has two
+        // of them apart: an access through an lvalue whose type the unit's rules keep
+        // from the bytes just stored.  Not what holds in the compilers' model only: that
+        // is the prover's to use, and to report.)
+        let turned = ctx.order & crate::sym::ORDER_STORES != 0;
+        reads.retain(|apart| !ctx.ub.contains(apart) || ctx.model.contains(apart));
+        if turned {
+            for apart in reads.drain(..) {
+                if !ctx.branch(apart)? {
+                    return Ok(Vec::new());
+                }
+            }
         }
         // (Its own point of the path: the assignment's node is the site of the orders of
         // its operands, and no expression lies at an odd address.)
@@ -8490,7 +8557,9 @@ impl<'a> CExec<'a> {
         } else {
             ctx.order_seen |= crate::sym::ORDER_STORES;
         }
-        if !other {
+        // (In a run with the side effects first, a load whose place is not known is not
+        // decided, and the order is the one it was evaluated in.)
+        if !other || !reads.is_empty() {
             return Ok(Vec::new());
         }
         let env = self.env;
@@ -8515,12 +8584,144 @@ impl<'a> CExec<'a> {
             self.rw_store(y.addr, y.size);
             ctx.mem_write_typed(&mut self.mem, y.addr, y.size as u8, v, float);
             self.access_seq += 1;
+            y.again.get_or_insert(y.seq);
             y.seq = self.access_seq;
             if self.accesses.len() >= MAX_ACCESSES {
                 self.accesses.remove(0);
             }
             self.accesses.push(y);
         }
+    }
+
+    /// A load is about to read `addr`, and finding that place made stores as side effects
+    /// (`a[i++]`, `s->items[--s->top]`).  Nothing sequences such a store before the read:
+    /// the side effect of an increment or of an assignment is sequenced after the values
+    /// of its operands only, and the read after the value of its operand, not after that
+    /// operand's side effects (C11 6.5p1-2, 6.5.2.4p2, 6.5.16p3).  So the read is made
+    /// before those stores or after them, and both are orders of the source's.  They were
+    /// made first.  Whether the read is to be made before them instead (`load_first`): at
+    /// its own point of the path, of the kind of the assignment's store made before the
+    /// side effects of its operands (`sym::ORDER_STORES`, see `unsequenced`), since both
+    /// are the stores of the operands made late, and a compiler that keeps a count in a
+    /// register and stores it after a loop does both.  (clang, of `ps->stack[--ps->top]`
+    /// in `tests/corpus/loops13.c`: its aliasing rule keeps the element from the count.
+    /// Read without the rule, the element may be the count's bytes, and is read first.)
+    ///
+    /// Only where the two orders can be told apart and the other one is what memory held
+    /// before the lvalue was evaluated: the read may share bytes with one of those stores,
+    /// as far as is known; every store made to world memory since is such a side effect, a
+    /// scalar's of `rw` with no sequence point after it; no store made since to a local
+    /// object is one the read may see; nothing was called and no volatile object accessed;
+    /// and no load made while finding the place may have read one of them (the place then
+    /// depends on the side effect, which comes first).  Elsewhere the read is made after
+    /// them as before, which is an order of the source's too.  Nothing is assumed: where
+    /// the read and a store are one scalar object the behaviour is undefined (6.5p2), and
+    /// both orders are compared there all the same.  On the inputs of `sym::ORDER_APART`
+    /// the read shares no byte with them.  (`seq0`, `t0`: `access_seq` and `activity`
+    /// before the lvalue was evaluated; `site`: the load.)
+    fn read_first(&mut self, ctx: &mut Ctx, (seq0, t0): (u64, Activity), site: &Expr, addr: T) -> R<bool> {
+        let Some(size) = self.prog().size_of(site.ty).filter(|n| (1..=8).contains(n)) else {
+            return Ok(false);
+        };
+        if ctx.region(addr).is_some() || !self.c_orders() || self.events.len() + self.volatile.len() != t0.0 {
+            return Ok(false);
+        }
+        let sp = self.seq_points;
+        let side: Vec<(T, u32)> = (self.accesses.iter().rev())
+            .take_while(|y| y.seq > seq0)
+            .filter(|y| y.store && y.sp == sp && y.guard.is_none() && ctx.region(y.addr).is_none())
+            .map(|y| (y.addr, y.size))
+            .collect();
+        let from = t0.3.min(self.rw.len());
+        let since = self.rw.len() - from;
+        if since.saturating_mul(since) > MEET_PAIRS {
+            return Ok(false);
+        }
+        let mut world = 0;
+        let mut shared: Vec<T> = Vec::new();
+        for k in from..self.rw.len() {
+            let (a, an, stored) = self.rw[k];
+            if !stored {
+                let read = (from..k).any(|j| {
+                    let (b, bn, stored) = self.rw[j];
+                    stored && ctx.region(b).is_none() && self.may_share(ctx, (b, bn), (a, an))
+                });
+                if read {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if ctx.region(a).is_some() {
+                if self.may_share(ctx, (a, an), (addr, size)) {
+                    return Ok(false);
+                }
+                continue;
+            }
+            world += 1;
+            if !side.contains(&(a, an)) {
+                return Ok(false);
+            }
+            if !self.may_share(ctx, (a, an), (addr, size)) {
+                continue;
+            }
+            // (Not one that the source is defined under already: an lvalue whose type the
+            // unit's rules keep from the bytes just stored.)
+            let apart = self.disjoint(ctx, addr, size, a, an);
+            let known = ctx.ub.contains(&apart) && !ctx.model.contains(&apart);
+            if !known && !shared.contains(&apart) {
+                shared.push(apart);
+            }
+        }
+        // (Each of those stores one of the side effects, and nothing else stored: a store
+        // at the place of one, with a sequence point after it, comes before the read.)
+        if shared.is_empty() || self.mem.stores.saturating_sub(t0.2) != world || side.len() as u64 != world {
+            return Ok(false);
+        }
+        if ctx.order & crate::sym::ORDER_APART != 0 {
+            for ok in shared {
+                if !ctx.ub.contains(&ok) && !ctx.tm.is_true(ok) && !ctx.tm.is_false(ok) {
+                    ctx.apart.push(ok);
+                }
+                ctx.assume(ok)?;
+            }
+            return Ok(false);
+        }
+        // (Its own point: no expression lies at an odd address, and the load is no
+        // assignment, whose node is the site of `unsequenced`.)
+        let (other, at) = ctx.order_point(crate::sym::ORDER_STORES, site as *const Expr as usize | 1);
+        if ctx.order & crate::sym::ORDER_STORES != 0 {
+            ctx.order_noted(crate::sym::ORDER_STORES, at);
+        } else {
+            ctx.order_seen |= crate::sym::ORDER_STORES;
+        }
+        Ok(other)
+    }
+
+    /// The other order of a load and the side effects of finding its place (`read_first`):
+    /// the load reads what memory held before them, which is memory as it was before the
+    /// first of them was made (`before`: every store made to world memory since is one of
+    /// them, and no store made since to a local object is one the load may see).  The load
+    /// is then known to `unsequenced` as one made before those stores (`rw_early`).  Where
+    /// that memory was not kept (no run of `sym::ORDER_STORES`, or a store not made by
+    /// `store`), the load is made after them: the order they were evaluated in.
+    fn load_first(&mut self, ctx: &mut Ctx, t0: Activity, addr: T, ty: TypeId, bounds: Bounds) -> R<T> {
+        let from = t0.3.min(self.rw.len());
+        let first = (from..self.rw.len()).find(|&k| self.rw[k].2 && ctx.region(self.rw[k].0).is_none());
+        let kept = first.and_then(|k| Some((k, self.before.iter().position(|b| b.0 == k)?)));
+        let Some((first, at)) = kept else {
+            return self.load(ctx, addr, ty, bounds);
+        };
+        // (The logs only, and put back: a load stores nothing.)
+        let mut then = std::mem::take(&mut self.before[at].1);
+        std::mem::swap(&mut self.mem.world, &mut then.world);
+        std::mem::swap(&mut self.mem.private, &mut then.private);
+        let k0 = self.rw.len();
+        let v = self.load(ctx, addr, ty, bounds);
+        std::mem::swap(&mut self.mem.world, &mut then.world);
+        std::mem::swap(&mut self.mem.private, &mut then.private);
+        self.before[at].1 = then;
+        self.rw_early.extend((k0..self.rw.len()).map(|k| (k, first)));
+        v
     }
 
     /// The access `x` being made does not overlap the earlier access `y`, where `y` was made
@@ -8811,6 +9012,7 @@ impl<'a> CExec<'a> {
             via,
             store,
             sp: self.seq_points,
+            again: None,
             guard: None,
             guessed: self.in_guessed_unit(),
             untyped: self.in_untyped_unit(),
@@ -8868,8 +9070,18 @@ impl<'a> CExec<'a> {
                     Ok(Some(d)) => (d as u32) < b.size || (d as u32).wrapping_neg() < a.size,
                     _ => true,
                 };
+                // (Not a store made again after `y`, `stores_again`: the two are
+                // unsequenced, and where `y` is the later of them this load reads what
+                // `y` stored, which is undefined.  What is undefined in one of the orders
+                // the language allows is undefined: the compiler may have made that one.
+                // The run with the side effects first leaves the same inputs out, by this
+                // rule as it was: there `y` is the latest store.)
                 let superseded = earlier[i + 1..].iter().any(|z| {
-                    z.store && may_overlap(&x, z) && may_overlap(y, z) && lvalues_may_alias(p, &x, z, x.gcc && z.gcc)
+                    z.store
+                        && z.again.is_none_or(|first| first > y.seq)
+                        && may_overlap(&x, z)
+                        && may_overlap(y, z)
+                        && lvalues_may_alias(p, &x, z, x.gcc && z.gcc)
                 });
                 if !superseded {
                     self.pair_rule(ctx, &x, y);
@@ -9245,6 +9457,9 @@ impl<'a> CExec<'a> {
         let noted = self.noted.take().filter(|x| x.addr == addr && x.size == size);
         self.whole_object_access(ctx, addr, size, (ty, noted.as_ref()), root)?;
         let float = self.prog().is_float(ty);
+        if self.finding > 0 && ctx.region(addr).is_none() {
+            self.before.push((self.rw.len(), self.mem.clone()));
+        }
         self.rw_store(addr, size);
         ctx.mem_write_typed(&mut self.mem, addr, size as u8, v, float);
         Ok(())
@@ -9258,6 +9473,7 @@ impl<'a> CExec<'a> {
         if self.frames.len() == 1 {
             self.rw.clear();
             self.rw_stores.clear();
+            self.rw_early.clear();
         }
     }
 
@@ -11438,7 +11654,17 @@ impl<'a> CExec<'a> {
                     self.note_bits(ctx, lv, addr, *bit, *bw, false)?;
                     return self.bf_read(ctx, addr, bounds, *bit, *bw, e.ty);
                 }
-                let (addr, bounds) = self.lvalue(ctx, lv)?;
+                // Finding where to read may store as a side effect (`a[i++]`), which
+                // nothing sequences before the read: see `read_first`.
+                let (seq0, t0, stores0) = (self.access_seq, self.activity(), self.rw_stores.len());
+                let watch = ctx.order & crate::sym::ORDER_STORES != 0 && self.c_orders();
+                if self.finding == 0 {
+                    self.before.clear();
+                }
+                self.finding += watch as u32;
+                let found = self.lvalue(ctx, lv);
+                self.finding -= watch as u32;
+                let (addr, bounds) = found?;
                 if self.observable(ctx, lv, addr) {
                     return self.volatile_read(ctx, lv, addr);
                 }
@@ -11447,6 +11673,9 @@ impl<'a> CExec<'a> {
                     Type::Record(_) => Ok(addr),
                     _ => {
                         self.note_lvalue(ctx, lv, addr, false)?;
+                        if self.rw_stores.len() > stores0 && self.read_first(ctx, (seq0, t0), e, addr)? {
+                            return self.load_first(ctx, t0, addr, e.ty, bounds);
+                        }
                         self.load(ctx, addr, e.ty, bounds)
                     }
                 }

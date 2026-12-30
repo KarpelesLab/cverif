@@ -547,10 +547,14 @@ types, calling conventions, overflow assumptions and source constructs.
   are tried (see [how it works](how-it-works.md#orders-of-evaluation-the-language-leaves-open)),
   and the order GCC makes of a comma operator in an operand of a binary
   operator, not the other orders in which their evaluations interleave: a
-  binary that stores the `i` of `a[i++]` after it has read the element, or
-  reads `*q` of `f(n++) + *q` between the store and the call (C allows both;
-  GCC and clang have not been seen to do either), is a `MISMATCH` on the
-  inputs where the read and the store share bytes. The items of an initializer
+  binary that reads `*q` of `f(n++) + *q` between the store and the call (C
+  allows it; GCC and clang have not been seen to), is a `MISMATCH` on the
+  inputs where the read and the store share bytes. The read of `a[i++]` is
+  made before or after `i` is stored, but the read of a compound assignment
+  (`a[i++] += v`), of a structure or of a bit-field after it only, and so is
+  any read where finding its place called a function or stored otherwise than
+  as such a side effect: a binary that reads first there is a `MISMATCH` on
+  the same inputs. The items of an initializer
   list are evaluated in one order only. Of a compound assignment to a
   bit-field (`d->f += (*n)++`) the field is read before or after the other
   operand is evaluated, but where finding the field does something itself

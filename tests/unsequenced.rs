@@ -1191,3 +1191,89 @@ fn a_bit_field_read_in_neither_order_differs() {
         assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
     }
 }
+
+// --- An index stored as a side effect, the element read through it, and the assignment ---
+//
+// `*d = s->items[--s->top]` makes three accesses that may be of the same bytes: the store of
+// the count, the read of the element, the assignment's store.  The source was run with the
+// count stored first only.  clang keeps such a count in a register through a loop and stores
+// it after (`pop_into` of `tests/corpus/loops13.c`): the element read and the assignment's
+// store made come before the count's.  Its aliasing rule keeps the three apart; read under
+// ISO C's effective types alone, the assignment's store may be at the count, and the store
+// made first was not offered because the element's read, at a place not known relative to
+// the count, "may" have read it: a `MISMATCH` for an order C allows.  Whether it did is now
+// decided on the path, and the read itself is made before or after the count is stored.
+
+/// `pop` of the corpus file `index.c` against `code`.
+fn pop(code: &[u16], aliasing: Aliasing) -> Status {
+    check_file("index.c", "pop", code, aliasing, GCC_16)
+}
+
+/// `r3` = the element's address and `r2` = the count less one, nothing stored:
+/// ldr r3, [r0, #4]; mov ip, r3; ldr r2, [r0]; subs r2, #1; lsls r3, r2, #2; add r3, ip
+const POP_FIND: [u16; 6] = [0x6843, 0x469c, 0x6802, 0x3a01, 0x0093, 0x4463];
+
+fn pop_code(rest: &[u16]) -> Vec<u16> {
+    [&POP_FIND[..], rest].concat()
+}
+
+/// The count stored first (GCC's code), between the read and the assignment's store, and
+/// last (clang's order in a loop): each is the source, whatever the unit was built with.
+#[test]
+fn an_index_is_stored_before_or_after_its_element_is_read_and_stored() {
+    // str r2, [r0]; ldr r3, [r3]; str r3, [r1]; bx lr
+    let first = pop_code(&[0x6002, 0x681b, 0x600b, 0x4770]);
+    // ldr r3, [r3]; str r2, [r0]; str r3, [r1]; bx lr
+    let between = pop_code(&[0x681b, 0x6002, 0x600b, 0x4770]);
+    // ldr r3, [r3]; str r3, [r1]; str r2, [r0]; bx lr
+    let last = pop_code(&[0x681b, 0x600b, 0x6002, 0x4770]);
+    for (code, what) in [(&first, "first"), (&between, "between"), (&last, "last")] {
+        for aliasing in [Aliasing::Off, Aliasing::Standard, Aliasing::Compiler] {
+            assert_eq!(
+                pop(code, aliasing),
+                Status::Proved,
+                "the count stored {what}, {aliasing:?}"
+            );
+        }
+    }
+}
+
+/// No other order.  Code that reads the count again after the assignment's store and stores
+/// that less one is the source where the two stores are apart, and neither order where they
+/// are one place (the element less one is left there): it differs, and under the compilers'
+/// rule, which keeps the two apart, the result says what it rests on.
+#[test]
+fn code_that_stores_an_index_in_no_order_differs() {
+    // ldr r3, [r3]; str r3, [r1]; ldr r2, [r0]; subs r2, #1; str r2, [r0]; bx lr
+    let again = pop_code(&[0x681b, 0x600b, 0x6802, 0x3a01, 0x6002, 0x4770]);
+    for aliasing in [Aliasing::Off, Aliasing::Standard] {
+        let status = pop(&again, aliasing);
+        assert!(matches!(status, Status::Mismatch(_)), "{aliasing:?}: {status:?}");
+    }
+    let typed = pop(&again, Aliasing::Compiler);
+    assert!(
+        matches!(&typed, Status::Inconclusive(why) if why.starts_with("not_sure: ") && why.contains("MISMATCH")),
+        "{typed:?}"
+    );
+}
+
+/// Nor is the element read in another way.  Code that yields 0x55 where the element is the
+/// count itself (neither the count before nor after it is stored) differs in a unit built
+/// with `-fno-strict-aliasing`.  Under ISO C's effective types a pointer read of the bytes
+/// an `unsigned` was just stored in is undefined, and that code is the source: proved with
+/// the rule, different without it, and the image does not say which the unit was built
+/// with.
+#[test]
+fn code_that_reads_an_element_in_no_order_differs() {
+    // str r2, [r0]; cmp r3, r0; ldr r3, [r3]; it eq; moveq r3, #0x55; str r3, [r1]; bx lr
+    let other = pop_code(&[0x6002, 0x4283, 0x681b, 0xbf08, 0x2355, 0x600b, 0x4770]);
+    let status = pop(&other, Aliasing::Off);
+    assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    for aliasing in [Aliasing::Standard, Aliasing::Compiler] {
+        let typed = pop(&other, aliasing);
+        assert!(
+            matches!(&typed, Status::Inconclusive(why) if why.starts_with("not_sure: proved where ") && why.contains("MISMATCH")),
+            "{aliasing:?}: {typed:?}"
+        );
+    }
+}
