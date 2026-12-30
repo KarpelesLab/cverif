@@ -450,6 +450,25 @@ fn macro_globs_obey_visibility_precedence_and_definition_identity() {
 }
 
 #[test]
+fn public_constant_blocks_expand_their_macros_before_the_next_item() {
+    let src = r#"
+        macro_rules! value { () => { 7u32 } }
+        pub const N: u32 = { value!() } + 1;
+        #[no_mangle] pub fn f() -> u32 { N }
+    "#;
+    let code = &[8, 0x20, 0x70, 0x47];
+    for vis in ["pub", "pub(crate)", ""] {
+        let src = src.replace("pub const", &format!("{vis} const"));
+        assert_eq!(status(&src, code), Status::Proved);
+        assert!(matches!(
+            status(&src.replace("7u32", "6u32"), code),
+            Status::Mismatch(_)
+        ));
+        assert!(cverif::rust::parse_text("app.rs", &src.replace("value!()", "unknown!()")).is_err());
+    }
+}
+
+#[test]
 fn expression_groups_do_not_consume_macro_recursion() {
     let source = |n| {
         format!(

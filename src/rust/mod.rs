@@ -531,8 +531,13 @@ impl Tokens<'_, '_> {
         let before = *self;
         // A block in an initializer or a type alias's const argument
         // belongs to the expression. Only a semicolon ends the item.
-        let initializer = matches!(self.peek(), "static" | "type")
-            || self.peek() == "const" && self.t.get(2).is_some_and(|t| t.text == ":");
+        // During macro expansion the visibility is still part of the item.
+        let mut head = before;
+        if head.eat("pub") && head.peek() == "(" {
+            head.group("(")?;
+        }
+        let initializer = matches!(head.peek(), "static" | "type")
+            || head.peek() == "const" && head.t.get(2).is_some_and(|t| t.text == ":");
         // Skip an entire balanced item, including unsupported impls, macro
         // definitions and modules. Never look for exports inside their tokens.
         let body = loop {
