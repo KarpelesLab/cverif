@@ -1,7 +1,10 @@
 /* The two functions `oled_refresh` calls last, as a library has them: a store to a register
  * of the port.  Linked in, and in one run given as a source too (the callers then follow
  * them instead of comparing their calls). */
-#include <stdint.h>
+/* (No header: the types are the same on every machine that reads this file.) */
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
 
 void gpio_set(uint32_t port, uint16_t pins)
 {
