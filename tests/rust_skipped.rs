@@ -4148,3 +4148,22 @@ fn a_macro_arm_can_capture_fields_of_a_forwarded_expression() {
         ],
     );
 }
+
+#[test]
+fn an_imported_local_trait_leaves_the_builtin_derive_in_scope() {
+    let file = "trait_derive.rs";
+    proved_and_changed("trait_derive", file, "shifted", "wrapping_add(7)", "wrapping_add(8)");
+    let src = text_of(corpus(file));
+    for change in [
+        src.replace("use crate::Hash;", "use unknown::Hash;"),
+        src.replace("Eq, Hash", "Eq, crate::Hash"),
+        src.replace(
+            "pub trait Hash",
+            "#[macro_export] macro_rules! Hash { () => {} } pub trait Hash",
+        ),
+        src.replace("pub trait Hash", "#[cfg(maybe)] pub trait Hash"),
+    ] {
+        let why = cverif::rust::parse_text(file, &change).err().unwrap();
+        assert!(why.contains("unresolved Rust derive import"), "{why}");
+    }
+}

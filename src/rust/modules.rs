@@ -115,6 +115,9 @@ pub(super) struct Names {
     // concrete primitive has an inherent item with the same name.
     pub primitive_params: HashSet<String>,
     pub trait_methods: HashSet<String>,
+    // A local trait can share the name of a built-in derive. A use of
+    // that trait alone leaves the derive in the macro prelude.
+    pub local_traits: Arc<HashSet<String>>,
     /// What decides which method a call with a receiver names.
     pub lookup: Arc<super::lookup::Facts>,
     // A local declaration can override an auto-borrowed standard method.

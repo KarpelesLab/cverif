@@ -491,6 +491,11 @@ pub(super) fn record_trait_names(krate: &mut Crate<'_>) {
             continue;
         }
         let Some(body) = d.body else { continue };
+        if d.export.left_out(krate.opts).is_none()
+            && let Some(name) = head.t.first()
+        {
+            Arc::make_mut(&mut krate.names.local_traits).insert(modules::join(&d.module, name.text));
+        }
         for name in method_names(body) {
             krate
                 .names
