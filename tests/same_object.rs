@@ -523,6 +523,50 @@ fn the_address_of_an_element_is_no_access() {
     );
 }
 
+/// The folded reads from fields.c, as emitted by GCC 16.2.1 for
+/// Cortex-M33, with .bss at 0x20000000. A declaration alone does not
+/// guarantee that the declared array is a standalone object.
+#[test]
+fn bit_fields_and_record_loads_need_a_known_object() {
+    let image = image(
+        &[
+            // read_before: update flags[1].high and return one.
+            0x4601, 0x4b03, 0x2001, 0x88da, 0xf361, 0x024f, 0x80da, 0x4770, 0x0000, 0x2000,
+            // from_before: store x into pairs[1].right and return one.
+            0x4b01, 0x6258, 0x2001, 0x4770, 0x0000, 0x2000,
+        ],
+        "00010000 00000014 T read_before
+00010014 0000000c T from_before
+20000000 00000010 B flags
+20000010 00000004 B bits
+20000014 00000004 B rows
+20000018 00000020 B pairs
+",
+    );
+    let src = include_str!("corpus/same_object/fields.c");
+    let names = ["read_before", "from_before"];
+    let proved = verify_text(&image, src, &names);
+    for name in names {
+        let f = func(&proved, name);
+        assert_eq!(f.status, Status::Proved, "{name}\n{}", describe(&proved));
+        assert!(f.paths > 0);
+    }
+    for changed in [
+        with(src, "_before, 2", "_before, 1"),
+        src.replace("struct bits flags", "extern struct bits flags")
+            .replace("struct pair pairs", "extern struct pair pairs"),
+    ] {
+        let r = verify_text(&image, &changed, &names);
+        for name in names {
+            assert!(
+                matches!(func(&r, name).status, Status::Mismatch(_)),
+                "{name}\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 // ----- compiled ---------------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -570,7 +614,7 @@ const CONFIGS: &[Config] = &[
 ];
 
 impl Config {
-    fn compile(&self, fold: bool) -> Option<PathBuf> {
+    fn compile(&self, source: &Path, fold: bool) -> Option<PathBuf> {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("same_object");
         std::fs::create_dir_all(&dir).unwrap();
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -581,14 +625,15 @@ impl Config {
         if fold {
             cmd.arg("-DFOLD");
         }
-        toolchain::compile_or_skip(cmd.arg(src()).arg("-o").arg(&obj), self.name)?;
+        toolchain::compile_or_skip(cmd.arg(source).arg("-o").arg(&obj), self.name)?;
         Some(obj)
     }
 }
 
-fn check(obj: &Path) -> Report {
+fn check(obj: &Path, source: &Path) -> Report {
     let image = Image::from_elf(&minilib::read(obj)).expect("load ELF");
-    let prog = cverif::c::parse_files(&[src()], &cverif::c::Options::for_image(&image)).expect("parse C");
+    let prog =
+        cverif::c::parse_files(&[source.to_path_buf()], &cverif::c::Options::for_image(&image)).expect("parse C");
     let mut opts = Options::default();
     opts.work_limit = 30_000;
     opts.jobs = 1;
@@ -632,8 +677,10 @@ fn for_each<I: Send + Sync>(items: &[I], job: impl Fn(&I) -> Vec<String> + Sync)
 #[test]
 fn the_corpus_is_proved() {
     for_each(CONFIGS, |c| {
-        let Some(obj) = c.compile(false) else { return Vec::new() };
-        let r = check(&obj);
+        let Some(obj) = c.compile(&src(), false) else {
+            return Vec::new();
+        };
+        let r = check(&obj, &src());
         let mut bad = Vec::new();
         for name in APART.iter().chain(MAY).chain(OPEN).chain(OTHER) {
             if !r.funcs.iter().any(|f| f.name == *name) {
@@ -660,7 +707,116 @@ fn the_corpus_is_proved() {
 #[test]
 fn folds_made_by_hand_are_proved_only_where_right() {
     for_each(CONFIGS, |c| {
-        let Some(obj) = c.compile(true) else { return Vec::new() };
-        folded_wrongly(&check(&obj), c.name)
+        let Some(obj) = c.compile(&src(), true) else {
+            return Vec::new();
+        };
+        folded_wrongly(&check(&obj, &src()), c.name)
     });
+}
+
+/// A bit-field and a whole-record assignment both bypass ordinary scalar
+/// loads and stores. Exercise reads and writes, and the bytes on both sides
+/// of the array, with and without a compiler folding the second read.
+#[test]
+fn bit_fields_and_structure_assignments_respect_object_boundaries() {
+    let src = src().with_file_name("fields.c");
+    let apart = [
+        "read_far",
+        "read_before",
+        "read_beyond",
+        "write_far",
+        "add_before",
+        "copy_far",
+        "copy_beyond",
+        "from_before",
+    ];
+    let may = [
+        "read_first",
+        "read_past",
+        "write_first",
+        "add_first",
+        "copy_first",
+        "copy_past",
+        "from_first",
+    ];
+    for_each(CONFIGS, |c| {
+        let mut bad = Vec::new();
+        for fold in [false, true] {
+            let Some(obj) = c.compile(&src, fold) else { break };
+            let r = check(&obj, &src);
+            for name in apart.iter().chain(&may) {
+                let f = func(&r, name);
+                let ok = if fold && may.contains(name) {
+                    matches!(f.status, Status::Mismatch(_))
+                } else {
+                    f.status == Status::Proved && f.paths > 0
+                };
+                if !ok {
+                    bad.push(format!(
+                        "{} fold={fold}: {name} is {} {}",
+                        c.name,
+                        f.status.label(),
+                        f.status.detail()
+                    ));
+                }
+            }
+        }
+        bad
+    });
+}
+
+/// Keycard's call site in #279. The second load moved past the first
+/// store, and the two stores are visible to the callee. Use the same
+/// instruction order with indices 0 and 1, where the table may be g.slots.
+#[test]
+fn a_table_read_moved_past_a_store_before_a_call() {
+    let src = r#"
+        union command {
+            struct { unsigned type; const char *msg, *sub; } info;
+            const char *slots[6];
+        } g;
+        const char *const (*strings)[];
+        extern void sink(void);
+        static inline void info(const char *msg, const char *sub) {
+            g.info.msg = msg;
+            g.info.sub = sub;
+            sink();
+        }
+        void ui(void) { info((*strings)[A], (*strings)[B]); }
+    "#;
+    for (a, b) in [(115, 116), (0, 1)] {
+        let image = image(
+            &[
+                0x4b04,
+                0x4a05,
+                0x6812, // g, &strings, strings
+                0xf8d2,
+                0x1000 + 4 * a,
+                0x6059, // g.info.msg = (*strings)[a]
+                0xf8d2,
+                0x1000 + 4 * b,
+                0x6099, // g.info.sub = (*strings)[b]
+                0xe003,
+                0x01f0,
+                0x2000,
+                0x01a8,
+                0x2000,
+                0x4770, // branch to sink
+            ],
+            "00010000 0000001c T ui
+0001001c 00000002 T sink
+200001f0 00000018 B g
+200001a8 00000004 B strings
+",
+        );
+        let source = src.replace("[A]", &format!("[{a}]")).replace("[B]", &format!("[{b}]"));
+        let r = verify_text(&image, &source, &["ui"]);
+        let f = func(&r, "ui");
+        if b == 116 {
+            assert_eq!(f.status, Status::Proved, "{}", describe(&r));
+            assert!(f.paths > 0);
+        } else {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{}", describe(&r));
+        }
+    }
 }

@@ -207,12 +207,11 @@ types, calling conventions, overflow assumptions and source constructs.
   named section, taking the declared type for the object's size; cverif does
   not (such a name may be a place the linker script gives, another
   definition, or the first of several objects walked as one), and a function
-  that needs it is a `MISMATCH` that says which read differs. Nothing is
-  taken either of a step that is not a constant (neither compiler uses
-  one) or of a pointer made from an integer; nor, though GCC folds across
-  them, of two steps with the pointer kept in a variable between them
-  (`u = t + 115; u[1]`: the access is measured from `u`), of an access to a
-  bit-field, or of a whole structure (`p[116] = v`).
+  that needs it is a `MISMATCH` that says which read differs. The rule
+  covers ordinary bit-fields and direct structure assignments. It gives
+  nothing for a variable step or arithmetic on an integer address.
+  With `u = t + 115; u[1]` the access is measured from `u`. GCC can fold
+  the read using the sum of the two steps, which can leave a `MISMATCH` here.
 - **Addresses the image does not give.** The address of an object or function
   that has no place in the image (a string literal or a constant the compiler
   folded away, an object defined elsewhere) is known not to be null, and so is

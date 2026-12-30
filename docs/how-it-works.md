@@ -702,15 +702,21 @@ initializer fills is as long as the initializer makes it: its elements are
 inside it when accessed by name (`g.d[1]`, proved against the initializer's
 extent), and it is not measured against here.
 
+For an ordinary bit-field access such as `p[116].high`, the access covers
+the bytes containing the field, including any byte it shares with another
+field. A structure assignment copies the whole value. Both the source
+of `v = p[116]` and the destination of `p[116] = v` therefore use the size
+of the structure. The pointer on each side belongs to that side even when
+the compiler evaluates the destination first.
+
 A step that is not a constant gives nothing (`t[i]`, also where the path has
 `116 <= i`: neither compiler uses it), nor does one made in a Rust body. The
 step is the one the lvalue itself makes: after `u = t + 115`, `u[1]` is
 measured from `u`, four bytes, and may be `g.msg`. (The two steps could be
 added only by the values of the pointers, and a pointer of the same value
-made another way, from an integer, is under no such rule.) An access to a
-bit-field or of a whole structure (`p[116] = v`) is not measured either. GCC
-folds across all three, and a function that needs one of them is a
-`MISMATCH`. At most 64 such starts are kept on a path, against at most 64
+made another way, from an integer, is under no such rule.) GCC can fold
+across these two steps, leaving a `MISMATCH` where proof needs their sum.
+At most 64 such starts are kept on a path, against at most 64
 objects named. `tests/same_object.rs` has the access at each side of every
 boundary, with the fold made by hand (`-DFOLD`) where no compiler makes it.
 

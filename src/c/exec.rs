@@ -9423,10 +9423,18 @@ impl<'a> CExec<'a> {
     /// A bit-field access: the bytes holding the field, as a member of its structure.  No
     /// pointer can point to a bit-field, so it is recorded as a character member (another
     /// scalar access overlaps it only if the structure has an addressable member of that type).
-    fn note_bits(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, bit: u8, width: u8, store: bool) -> R<()> {
+    fn note_bits(&mut self, ctx: &mut Ctx, lv: &Expr, record: T, store: bool) -> R<T> {
+        let EK::BitField(_, off, bit, width) = lv.kind else {
+            unreachable!()
+        };
         // A private volatile bit-field is not a separately modelled slot.
         self.note_rt_volatile(lv, store);
+        let addr = ctx.tm.add_const(record, off as u64);
         let size = (bit as u32 + width as u32).div_ceil(8);
+        // The lvalue gave us its record's address. The actual access
+        // extends only through the last byte containing the field.
+        let root = self.take_access_root(record);
+        self.same_object(ctx, addr, size, root)?;
         let union = access_union(self.prog(), lv);
         let via = Via {
             bits: true,
@@ -9439,7 +9447,7 @@ impl<'a> CExec<'a> {
             UCHAR,
             (store, via),
         )?;
-        Ok(())
+        Ok(addr)
     }
 
     fn note_lvalue(&mut self, ctx: &mut Ctx, lv: &Expr, addr: T, store: bool) -> R<()> {
@@ -9551,12 +9559,16 @@ impl<'a> CExec<'a> {
         Ok(())
     }
 
+    fn take_access_root(&mut self, addr: T) -> Option<T> {
+        self.access_root.take().filter(|x| x.0 == addr).map(|x| x.1)
+    }
+
     fn load(&mut self, ctx: &mut Ctx, addr: T, ty: TypeId, bounds: Bounds) -> R<T> {
         let size = self.prog().size_of(ty).unwrap_or(4);
         self.deref_nonnull(ctx)?;
         self.check_bounds(ctx, addr, size, bounds)?;
         self.dyn_bounds(ctx, addr, size)?;
-        let root = self.access_root.take().filter(|x| x.0 == addr).map(|x| x.1);
+        let root = self.take_access_root(addr);
         self.no_wrap(ctx, addr, size, root);
         self.same_object(ctx, addr, size, root)?;
         let noted = self.noted.take().filter(|x| x.addr == addr && x.size == size);
@@ -9610,7 +9622,7 @@ impl<'a> CExec<'a> {
         if self.not_const_object(ctx, addr, size) {
             return Err(Stop::Undefined);
         }
-        let root = self.access_root.take().filter(|x| x.0 == addr).map(|x| x.1);
+        let root = self.take_access_root(addr);
         self.no_wrap(ctx, addr, size, root);
         self.same_object(ctx, addr, size, root)?;
         let noted = self.noted.take().filter(|x| x.addr == addr && x.size == size);
@@ -10959,6 +10971,7 @@ impl<'a> CExec<'a> {
     }
 
     fn lvalue(&mut self, ctx: &mut Ctx, e: &Expr) -> R<(T, Bounds)> {
+        self.access_root = None;
         self.place_address(ctx, e, false)
     }
 
@@ -11943,15 +11956,14 @@ impl<'a> CExec<'a> {
             }
             EK::Load(lv) => {
                 self.not_atomic(lv)?;
-                if let EK::BitField(b, off, bit, bw) = &lv.kind {
+                if let EK::BitField(b, _, bit, bw) = &lv.kind {
                     let (addr, bounds) = self.lvalue(ctx, b)?;
                     if p.is_volatile(lv.ty)
                         && let Some(c) = self.vbf_container(ctx, lv, b, addr)?
                     {
                         return Ok(self.vbf_read(ctx, c, *bw, e.ty));
                     }
-                    let addr = ctx.tm.add_const(addr, *off as u64);
-                    self.note_bits(ctx, lv, addr, *bit, *bw, false)?;
+                    let addr = self.note_bits(ctx, lv, addr, false)?;
                     return self.bf_read(ctx, addr, bounds, *bit, *bw, e.ty);
                 }
                 // Finding where to read may store as a side effect (`a[i++]`), which
@@ -12367,13 +12379,29 @@ impl<'a> CExec<'a> {
                     self.stores_again(ctx, again);
                     return Ok(v);
                 }
-                let first = point.1.0.then(|| self.lvalue(ctx, whole)).transpose()?;
+                // Keep the destination's pointer arithmetic with its
+                // address even if evaluating the source walks another pointer.
+                let first = if point.1.0 {
+                    Some((self.lvalue(ctx, whole)?, self.access_root.take()))
+                } else {
+                    None
+                };
                 let t1 = self.activity();
                 let v = self.eval(ctx, rv)?;
+                // A direct record load evaluates to its address. The copy
+                // below is the access and bypasses scalar load and store.
+                let read_root = if matches!(rv.kind, EK::Load(_)) && matches!(p.ty(rv.ty), Type::Record(_)) {
+                    self.take_access_root(v)
+                } else {
+                    None
+                };
                 let t1 = if first.is_some() { t1 } else { self.activity() };
                 let place = |s: &mut Self, ctx: &mut Ctx| -> R<(T, Bounds)> {
                     let r = match first {
-                        Some(r) => r,
+                        Some((r, root)) => {
+                            s.access_root = root;
+                            r
+                        }
                         None => s.lvalue(ctx, whole)?,
                     };
                     s.note_order(ctx, (point.0, point.1.1), t0, t1)?;
@@ -12382,15 +12410,14 @@ impl<'a> CExec<'a> {
                     }
                     Ok(r)
                 };
-                if let EK::BitField(b, off, bit, bw) = &lv.kind {
+                if let EK::BitField(b, _, bit, bw) = &lv.kind {
                     let (addr, bounds) = place(self, ctx)?;
                     if p.is_volatile(lv.ty)
                         && let Some(c) = self.vbf_container(ctx, lv, b, addr)?
                     {
                         return Ok(self.vbf_write(ctx, c, *bw, e.ty, v));
                     }
-                    let addr = ctx.tm.add_const(addr, *off as u64);
-                    self.note_bits(ctx, lv, addr, *bit, *bw, true)?;
+                    let addr = self.note_bits(ctx, lv, addr, true)?;
                     return self.bf_write(ctx, addr, bounds, *bit, *bw, e.ty, v);
                 }
                 let (addr, bounds) = place(self, ctx)?;
@@ -12405,7 +12432,10 @@ impl<'a> CExec<'a> {
                     // Rust evaluates the entire RHS value before writing.
                     // `copy_bytes` takes that snapshot, including where
                     // the source and destination overlap by only a limb.
+                    let write_root = self.take_access_root(addr);
                     if !self.rust_body() {
+                        self.same_object(ctx, v, size, read_root)?;
+                        self.same_object(ctx, addr, size, write_root)?;
                         no_partial_overlap(ctx, addr, v, size);
                     }
                     self.deref_nonnull(ctx)?;
@@ -12454,7 +12484,7 @@ impl<'a> CExec<'a> {
             }
             EK::AssignOp(lv, newv, post) => {
                 self.not_atomic(lv)?;
-                if let EK::BitField(b, off, bit, bw) = &lv.kind {
+                if let EK::BitField(b, _, bit, bw) = &lv.kind {
                     let (addr, bounds) = self.lvalue(ctx, b)?;
                     if p.is_volatile(lv.ty)
                         && let Some(c) = self.vbf_container(ctx, lv, b, addr)?
@@ -12468,9 +12498,8 @@ impl<'a> CExec<'a> {
                         let nv = self.vbf_write(ctx, c, *bw, e.ty, nv?);
                         return Ok(if *post { old } else { nv });
                     }
-                    let addr = ctx.tm.add_const(addr, *off as u64);
                     self.note_rt_volatile(lv, false);
-                    self.note_bits(ctx, lv, addr, *bit, *bw, true)?;
+                    let addr = self.note_bits(ctx, lv, addr, true)?;
                     // The value of the bit-field is read and `b` is evaluated in either
                     // order, as for any other `a op= b` (below): in `d->f += (*n)++` GCC
                     // and clang store the count before they read the field.  (Where
