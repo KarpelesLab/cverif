@@ -739,12 +739,14 @@ The setting leaves C preprocessor macros unchanged.
 ## Speed and limits
 
 Functions are verified independently and in parallel (`-j N`, by default up to
-one worker per CPU). The command targets 8 GiB for scheduling parallel proofs,
-even on a machine with a much higher memory limit. Before starting a job, the
-pool allows for another 384 MiB of growth per active worker, including the new
-one. One worker can always proceed. Running jobs can exceed the target, and
-reaching it never stops a proof. `--memory-limit 0` disables this scheduling
-target along with the process limit.
+one worker per CPU). The command uses a best-effort **8 GiB memory limit**
+by default, lowered if Linux reports a smaller process or control group
+limit. It watches memory during proofs as well as when scheduling them.
+Before starting a job, the pool allows for another 384 MiB of growth per
+active worker, including the new one, against an 8 GiB scheduling target.
+One worker can always proceed. Raising `--memory-limit` lets active proofs
+grow further while keeping that scheduling target. `--memory-limit 0`
+disables both.
 
 Each function has an effort budget, `--work-limit`, counted in work units
 (terms built plus thousands of solver propagations) rather than seconds, so
@@ -1144,15 +1146,14 @@ blocks at most and one for each larger block (78 at 2.4 GB in the same run), and
 runs about as fast as the other build. A version up to 0.2.6 built for
 `musl` needs the higher limit for a large image.
 
-`--memory-limit <size>` (bytes, or a number with `K`, `M`, `G` or `T`: `96G`)
-makes the run back off before that happens. The `cverif` command then looks at
-its memory every few milliseconds: at the bytes it has allocated and, on Linux,
-at its anonymous memory, resident and swapped out (`RssAnon` and `VmSwap` in
-`/proc/self/status`), whichever is more. Without the option, on Linux, the
-limit is the smallest of what the
-system sets for the process: `memory.max` and `memory.high` of its control group
-and of the groups above it (cgroup v2), and the limits on its address space and
-its data (`ulimit -v`, `ulimit -d`). `--memory-limit 0` runs without any. Under
+`--memory-limit <size>` (bytes, or a number with `K`, `M`, `G` or `T`, for
+example `8G`) overrides the default. On Linux the default is the smallest
+of 8 GiB, `memory.max` and `memory.high` of the process's control group
+and its ancestors (cgroup v2), and the limits on address space and data
+(`ulimit -v`, `ulimit -d`). Elsewhere the default is 8 GiB. The command
+samples allocated bytes every few milliseconds. On Linux it also measures
+anonymous memory, resident and swapped out (`RssAnon` and `VmSwap` in
+`/proc/self/status`), and uses the larger measurement. Under
 a limit of L (the margin, an eighth of L here, is at least 32 MB and at most a
 third of L):
 

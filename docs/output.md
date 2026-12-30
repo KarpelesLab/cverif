@@ -203,8 +203,8 @@ stays the last field of a line, and a reader that does not know them can pass ov
   largest values are those a run under a memory limit gives up first;
 - `"memory":{"limit":L,"in_use":U,"allocated":A,"in_progress":[{"name":...,"held":N},...]}`
   on the `start` and `done` lines written while the run is short of memory under a
-  limit (`--memory-limit`, or the one the system sets): `U`, the memory in use that is
-  compared with the limit `L`, is above the mark where nothing new starts (see
+  limit (the default or `--memory-limit`). The memory in use `U` compared
+  with limit `L` is above the mark where nothing new starts (see
   [usage.md](usage.md#speed-and-limits)); `A` is the bytes allocated; `in_progress`
   has each function being verified at that moment with the bytes it holds, the largest
   first. `A` less the sum of those is what no function holds (the program as read, the

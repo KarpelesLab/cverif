@@ -131,9 +131,9 @@ OPTIONS:
     --memory-limit <SIZE>  Keep the memory of the run under SIZE (bytes, or with K, M, G, T),
                            as far as it can: fewer functions verified at once as memory
                            runs short, and a function that needs more than is left given up
-                           (BOUNDED, out of memory). Default on Linux: the limit of the
-                           control group or of ulimit -v / -d, if any. Parallel proofs
-                           target 8 GiB. Set 0 to disable both limits.
+                           (BOUNDED, out of memory). Default 8 GiB, or a lower Linux
+                           cgroup or ulimit -v / -d limit. Parallel proofs target 8 GiB
+                           even with a higher limit. Set 0 to disable both limits.
     --no-modular           Follow every callee on both sides instead of comparing calls to
                            functions that are verified on their own as calls
     --no-merge             Never explore with small conditional regions merged into
@@ -2049,6 +2049,35 @@ static ALLOCATOR: cverif::mem::Reserve = cverif::mem::Reserve;
 /// Where the limit on the run's memory is from, if there is one.
 static MEMORY_LIMIT_FROM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// Allow for growth when starting proofs, and by default watch the same
+/// budget while they run. A large host limit is shared with other processes.
+const MEMORY_BUDGET: usize = (8usize).saturating_mul(1 << 30);
+
+fn run_memory_limit(requested: Option<usize>, system: Option<(usize, String)>) -> (usize, String) {
+    match requested {
+        Some(bytes) => (bytes, "--memory-limit".into()),
+        None => system
+            .filter(|&(bytes, _)| bytes <= MEMORY_BUDGET)
+            .unwrap_or_else(|| (MEMORY_BUDGET, "default memory limit".into())),
+    }
+}
+
+#[test]
+fn run_memory_limit_respects_smaller_hosts_and_explicit_overrides() {
+    let small = (512 << 20, "memory.high".to_string());
+    let large = (usize::MAX, "memory.max".to_string());
+    let default = run_memory_limit(None, None);
+    assert_eq!(default.0 as u64, (8u64 << 30).min(usize::MAX as u64));
+    assert_eq!(run_memory_limit(None, Some(large)), default);
+    assert_eq!(run_memory_limit(None, Some(small.clone())), small);
+    for bytes in [0, 128 << 20, usize::MAX] {
+        assert_eq!(
+            run_memory_limit(Some(bytes), Some(small.clone())),
+            (bytes, "--memory-limit".into())
+        );
+    }
+}
+
 fn main() -> ExitCode {
     // (For the tests of what a failed allocation does.)
     if let Some(bytes) = std::env::var("CVERIF_TEST_ALLOC_FAIL")
@@ -2126,18 +2155,12 @@ fn main() -> ExitCode {
         cverif::mem::pretend_mapping_limit(most);
     }
 
-    // The memory the run keeps under: what is asked for, or else what the system allows
-    // this process (see `cverif::mem::set_limit`).
-    let limit = match args.memory_limit {
-        Some(bytes) => Some((bytes, "--memory-limit".to_string())),
-        None => cverif::mem::system_limit(),
-    };
-    if let Some((bytes, from)) = limit.filter(|l| l.0 != 0) {
+    let system = args.memory_limit.is_none().then(cverif::mem::system_limit).flatten();
+    let (bytes, from) = run_memory_limit(args.memory_limit, system);
+    if bytes != 0 {
         cverif::mem::set_limit(bytes);
         let _ = MEMORY_LIMIT_FROM.set(from);
-    }
-    if args.memory_limit != Some(0) {
-        cverif::mem::set_parallel_budget(usize::try_from(8u64 << 30).unwrap_or(usize::MAX));
+        cverif::mem::set_parallel_budget(MEMORY_BUDGET);
     }
     // (For the tests of a run that cannot start its threads: `0` refuses this one, as the
     // system does; a number from 1 the workers from that one on, see `verify.rs`.)

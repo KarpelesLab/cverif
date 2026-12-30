@@ -101,6 +101,7 @@ asm_src	routines_made_by_macros	0.2
 asm_src	the_location_counter	0.6
 asm_src	thumb_alignment_accepts_only_complete_nops	0.0
 asm_src	what_the_front_end_does_not_know_is_unsupported	0.0
+bin:cverif	run_memory_limit_respects_smaller_hosts_and_explicit_overrides	0.0
 bindiff	binary_patch	0.2
 bindiff	command_line	0.4
 bindiff	command_line_checks_the_number_of_comparison_inputs	0.0

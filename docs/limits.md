@@ -21,9 +21,8 @@ types, calling conventions, overflow assumptions and source constructs.
   eight threads, each with one unit's tokens (a hundred megabytes or more for such
   headers) while it works. When planning checks under alternative compiler
   settings, callers share the text of the declarations they depend on.
-  The 8 GiB scheduling target affects how many proofs start together. It
-  cannot bound the size of the sources, a single proof or the growth of jobs
-  already running. During verification each thread (`-j`) holds what the
+  The 8 GiB scheduling target affects how many proofs start together.
+  The process memory limit described below also applies to running proofs. During verification each thread (`-j`) holds what the
   function it verifies needs, up to the cap on terms (see
   [Speed and limits](usage.md#speed-and-limits), which also says what a run out of
   memory does).
@@ -73,17 +72,17 @@ types, calling conventions, overflow assumptions and source constructs.
   allocation past that fails as if memory had run out). A block larger than
   8 MiB is the C library's, and a mapping of its own. On a system whose pages
   are larger than 64 KiB freed memory goes back only with the piece it is in.
-- **The limit on memory** (`--memory-limit`, or the one the system sets: see
-  [Speed and limits](usage.md#speed-and-limits)) is something the run steers by, not
-  a guarantee:
+- **The limit on memory** defaults to 8 GiB or a lower detected Linux limit.
+  It can be overridden with `--memory-limit`. This is a best-effort limit
+  (see [Speed and limits](usage.md#speed-and-limits)).
   - What is counted is this process: the bytes it has allocated and, on Linux, its
     anonymous memory, resident and swapped out. A control group's limit also
     counts the other processes
     of the group, the page cache and the kernel's memory for them; none of that is
     seen, so a group shared with other work needs a `--memory-limit` below what the
-    group leaves. cgroup v1 limits are not read. On other systems than Linux only
-    `--memory-limit` sets a limit, and only allocated bytes are counted: what the
-    allocator keeps for itself and the stacks of the threads come on top.
+    group leaves. cgroup v1 limits are not read. Outside Linux only allocated
+    bytes are counted. Memory the allocator keeps for itself and thread stacks
+    come on top.
   - With the GNU C library, memory that the functions of a thread freed can stay
     resident, and so in use, though no function holds it. The allocator is asked
     to give back what it holds free when memory is short, and gives back the free
