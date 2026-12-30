@@ -7,7 +7,7 @@
 
 use super::{KEYWORDS, Result, Token, cfg, cursor, opening};
 use crate::rust::{Options, modules, modules::Names};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn refusal(name: &str, line: u32) -> String {
     format!("unexpanded Rust macro '{name}!' on line {line} may add items to the crate")
@@ -262,7 +262,20 @@ fn inert(key: &str) -> bool {
 
 /// What a `use` declaration binds: each name with the path it stands for.
 /// `tokens` are those between `use` and its `;`. A glob binds `*`.
-fn use_bindings<'a>(tokens: &[Token<'a>], out: &mut Bindings<'a>) {
+fn use_bindings<'a>(tokens: &[Token<'a>], original: bool, out: &mut Bindings<'a>) {
+    // Remember the source of a simple glob. A rooted path, a group or
+    // two different globs keep the source unknown.
+    if original
+        && let [name, sep, star] = tokens
+        && sep.text == "::"
+        && star.text == "*"
+        && is_ident(name.text)
+        && name.fragment.is_none()
+        && name.local.is_none()
+    {
+        bind(out, "*", Some(plain(name.text).to_owned()));
+        return;
+    }
     let mut stack: Vec<Vec<&'a str>> = Vec::new();
     let mut path: Vec<&'a str> = Vec::new();
     let mut alias = None;
@@ -350,11 +363,12 @@ pub(super) fn block_bindings<'a>(tokens: &[Token<'a>], outside: usize) -> Bindin
             _ if depth < outside => {}
             // `use<'a, T>` in a bound captures parameters and declares nothing.
             "use" if next != "<" => {
+                let original = tokens[i].local.is_none() && tokens[i].fragment.is_none();
                 let start = i + 1;
                 while tokens.get(i + 1).is_some_and(|t| t.text != ";") {
                     i += 1;
                 }
-                use_bindings(&tokens[start..=i.max(start - 1)], &mut names);
+                use_bindings(&tokens[start..=i.max(start - 1)], original, &mut names);
             }
             "extern" if next == "crate" => {
                 i += 1;
@@ -383,6 +397,7 @@ pub(super) fn block_bindings<'a>(tokens: &[Token<'a>], outside: usize) -> Bindin
 struct Scan<'n, 'a> {
     names: &'n Names,
     opts: &'n Options,
+    enums: &'n HashSet<(&'n str, &'n str)>,
     module: &'n str,
     item: &'a [Token<'a>],
     // The depth of grouping from which the text is that of a block.
@@ -488,8 +503,25 @@ impl<'a> Scan<'_, 'a> {
         // `alloc` and their macros are not, in a crate without std: there
         // the glob could be what gives the name.
         let always = library == "core" || library == "prelude" && core_macro(&item);
-        if !always && !absolute && self.declared("*").is_some() {
-            return false;
+        if !always
+            && !absolute
+            && let Some(glob) = self.declared("*")
+        {
+            // A local enum gives the block no macros. In 2015 a bare
+            // use starts at the root, and in a nested module the same
+            // spelling can refer to another declaration. Only an
+            // original use and name reach here, so their edition is
+            // that of the crate even in a mixed expansion.
+            let Some(name) = glob else { return false };
+            if self.outside == 0
+                || !self.module.is_empty() && self.names.edition.krate.is_none_or(|year| year < 2018)
+                || !self.enums.contains(&(self.module, name.as_str()))
+                || self.names.is_imported(&modules::join(self.module, &name))
+                || self.declared(&name).is_some()
+                || self.item.iter().any(|t| t.text == "mod")
+            {
+                return false;
+            }
         }
         match library {
             "alloc" => alloc_macro(&item),
@@ -582,6 +614,7 @@ impl<'a> Scan<'_, 'a> {
 pub(in crate::rust) fn check(
     names: &Names,
     opts: &Options,
+    enums: &HashSet<(&str, &str)>,
     module: &str,
     item: &[Token<'_>],
     outside: usize,
@@ -598,7 +631,7 @@ pub(in crate::rust) fn check(
         && matches!(start.peek(), "impl" | "trait")
         && let (head, Some(mut members)) = cursor(item).item()?
     {
-        check_scope(names, opts, module, head.t, outside)?;
+        check_scope(names, opts, enums, module, head.t, outside)?;
         while !members.t.is_empty() {
             let before = members.t;
             while members.eat("#") {
@@ -609,17 +642,32 @@ pub(in crate::rust) fn check(
                 members.group("(")?;
             }
             members.item()?;
-            check_scope(names, opts, module, &before[..before.len() - members.t.len()], outside)?;
+            check_scope(
+                names,
+                opts,
+                enums,
+                module,
+                &before[..before.len() - members.t.len()],
+                outside,
+            )?;
         }
         return Ok(());
     }
-    check_scope(names, opts, module, item, outside)
+    check_scope(names, opts, enums, module, item, outside)
 }
 
-fn check_scope(names: &Names, opts: &Options, module: &str, item: &[Token<'_>], outside: usize) -> Result<()> {
+fn check_scope(
+    names: &Names,
+    opts: &Options,
+    enums: &HashSet<(&str, &str)>,
+    module: &str,
+    item: &[Token<'_>],
+    outside: usize,
+) -> Result<()> {
     let mut scan = Scan {
         names,
         opts,
+        enums,
         module,
         item,
         outside,

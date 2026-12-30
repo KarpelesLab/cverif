@@ -2529,6 +2529,7 @@ cleanup_attr	other_cleanups_are_differences	0.6
 cleanup_attr	the_attribute_outside_a_block_is_refused	0.0
 cleanup_attr	the_reported_function_is_proved	0.3
 cleanup_attr	unmodelled_forms_are_unsupported	0.0
+rust_skipped	a_block_glob_of_a_local_enum_cannot_import_a_macro	0.0
 rust_skipped	a_dependency_named_alloc_is_not_the_standard_library	0.0
 rust_skipped	a_dependency_trait_and_a_builtin_derive_can_share_a_name	0.3
 rust_skipped	a_dependency_with_a_glob_of_core_is_read	0.0

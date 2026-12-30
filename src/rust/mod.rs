@@ -2119,12 +2119,26 @@ pub(crate) fn parse_unit(
     macro_calls.validate(&krate.names)?;
     // A macro that is left in an item was not read. With the imports
     // known, each one has to be a macro that adds no item to the crate.
+    // A block glob of an enum imports only variants, even when its
+    // payloads or generic parameters prevent modelling the enum itself.
+    let enums = krate
+        .decls
+        .iter()
+        .filter_map(|d| {
+            let mut head = d.head;
+            if !head.eat("enum") || d.body.is_none() || d.export.left_out(opts).is_some() {
+                return None;
+            }
+            Some((d.module.as_str(), head.ident().ok()?))
+        })
+        .collect();
     for (module, item, outside, left_out) in std::mem::take(&mut krate.expanded) {
-        macros::check_unread(&krate.names, opts, &module, item, outside).map_err(|e| match left_out {
+        macros::check_unread(&krate.names, opts, &enums, &module, item, outside).map_err(|e| match left_out {
             Some(why) => format!("{e} in the module '{module}' that an attribute leaves out: {why}"),
             None => e,
         })?;
     }
+    drop(enums);
     // A module, a crate or an import with the name of a tool comes before
     // the tool: an attribute under it would be a macro of the crate.
     for tool in ["rustfmt", "diagnostic"] {

@@ -1643,6 +1643,52 @@ fn an_import_of_the_standard_drop_is_the_trait() {
 }
 
 #[test]
+fn a_block_glob_of_a_local_enum_cannot_import_a_macro() {
+    let src = r#"
+        #![no_std]
+        #[macro_use] extern crate alloc;
+        pub enum Choice<T> { Something(T), Nothing }
+        pub fn other() { use Choice::*; let _v = vec![Something(1u32), Nothing]; }
+        #[unsafe(no_mangle)] pub fn f(x: u32) -> u32 { x.wrapping_add(3) }
+    "#;
+    let read = |text: &str, edition| {
+        let mut opts = cverif::c::Options::default();
+        if let Some(year) = edition {
+            opts.rust.set_edition(year).unwrap();
+        }
+        cverif::c::parse_text("lib.rs", text, &opts)
+    };
+    let image = Image::from_raw(&[3, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |text: &str| {
+        let program = read(text, None).unwrap();
+        verify(&program, &image, &Default::default())
+    };
+    assert_eq!(status(&check(src), "f"), &Status::Proved);
+    assert!(matches!(
+        status(&check(&src.replace("add(3)", "add(4)")), "f"),
+        Status::Mismatch(_)
+    ));
+    let nested = src
+        .replace("pub enum", "mod child { pub enum")
+        .replace("#[unsafe", "} #[unsafe");
+    assert!(read(&nested, Some("2021")).is_ok());
+    assert!(read(&nested, Some("2015")).is_err());
+    assert!(read(&nested, None).is_err());
+    for change in [
+        src.replace("use Choice", "mod Choice {} use Choice"),
+        src.replace("use Choice", "use dep as Choice; use Choice"),
+        src.replace("use Choice", "use dep::*; use Choice"),
+        src.replace("use Choice", "use ::Choice"),
+        src.replace("pub enum", "#[cfg(unknown)] pub enum"),
+        src.replace("use Choice", "use Unknown"),
+        src.replace("use Choice", "use Choice::*; use dep::vec; use Choice"),
+    ] {
+        let why = read(&change, Some("2021")).err().unwrap();
+        assert!(why.contains("may add items"), "{change}: {why}");
+    }
+}
+
+#[test]
 fn a_macro_left_in_a_block_stops_the_crate_unless_it_adds_no_item() {
     proved_and_each_changed(
         "unread",

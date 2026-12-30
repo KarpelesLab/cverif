@@ -1038,7 +1038,10 @@ are:
   name has to be the library's: a bare name that no import and no macro
   of the crate takes, a path through `core`, `std` or `alloc` where that
   name is known to be the library, or an import of one of those, also
-  inside the block. In a module that an attribute leaves out, `core`,
+  inside the block. A block import such as `use Choice::*` brings
+  only variants when `Choice` is an unshadowed enum declared in the
+  same module. In a nested module this requires Rust 2018 or later.
+  In a module that an attribute leaves out, `core`,
   `std` and `alloc` are the libraries where nothing in the text of the
   module declares or imports such a name, so `core::assert!(..)` in a
   `#[cfg(feature = "std")] mod imp;` is passed over as `assert!(..)` is.
