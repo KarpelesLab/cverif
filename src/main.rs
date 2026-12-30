@@ -54,6 +54,8 @@ OPTIONS:
                            `ct` / `ct=p,*q` (as --constant-time NAME[:p,*q]), `secret` (as
                            --secret NAME), `public` (as --public NAME), `caller-frame=N` (as
                            --caller-frame NAME:N); a marked name must be the image's
+                           For non-ELF images, `00010001 A visit callback` supplies only
+                           a Thumb function pointer for checking initializers
     --base <HEX>           Load address of a raw binary (default 0)
     --discover             The image has no symbol table, or an incomplete or wrong one: find its
                            functions from the vector table (and the symbols given, which are

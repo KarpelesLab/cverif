@@ -848,3 +848,150 @@ fn external_callback_needs_a_unique_address_for_constant_credit() {
         }
     }
 }
+
+/// A partial image can describe the value of a callback pointer without
+/// naming any of the bytes at that address as a function (#286).
+#[test]
+fn callback_address_checks_the_table_without_assigning_code() {
+    use cverif::c::exec::CEnv;
+    use cverif::image::Image;
+    let src = "extern unsigned visit(unsigned);
+               unsigned (*const table[1])(unsigned) = { visit };
+               unsigned increment(unsigned x) { return x + 7; }";
+    let p = cverif::c::parse_text("check.c", src, &Default::default()).unwrap();
+    let visit = p.funcs.iter().position(|f| &*f.name == "visit").unwrap();
+    let table = p.globals.iter().position(|g| &*g.name == "table").unwrap();
+    let mut code = vec![1, 0x30, 0x70, 0x47, 2, 0x30, 0x70, 0x47, 7, 0x30, 0x70, 0x47];
+    code.extend(0x10001_u32.to_le_bytes());
+    for (entry, expected) in [
+        ("00010001 A visit", None),
+        ("00010001 A visit # callback", None),
+        ("00010001 A visit callback", Some(true)),
+        ("visit A 10001 callback", Some(true)),
+        ("visit |00010001|A|NOTYPE|||*ABS*|callback", Some(true)),
+        ("00010005 A visit callback", Some(false)),
+    ] {
+        let symbols = format!("{entry}\n00010008 00000004 T increment\n0001000c 00000004 R table\n");
+        let image = Image::from_raw(&code, 0x10000, &symbols).unwrap();
+        assert!(image.func("visit").is_none());
+        assert!(image.externals.is_empty());
+        if expected.is_some() {
+            assert!(image.object("visit").is_none());
+        }
+        let env = CEnv::new(&p, &image);
+        assert_eq!(env.func_addr[visit], None);
+        assert!(env.ext_funcs.is_empty());
+        assert!(env.init_bytes(table as u32).is_none());
+        assert!(env.rom.is_empty());
+        let r = verify(&p, &image, &Default::default());
+        assert_eq!(r.funcs.len(), 1);
+        assert_eq!(func(&r, "increment").status, Status::Proved);
+        assert_eq!(r.data_checked, usize::from(expected.is_some()), "{entry}");
+        assert!(r.data_unverified.is_empty());
+        if expected == Some(false) {
+            assert_eq!(r.data_issues.len(), 1);
+            assert!(r.data_issues[0].contains("table: initial value differs at offset 0"));
+        } else {
+            assert!(r.data_issues.is_empty());
+        }
+        let credit = if expected == Some(true) { 4 } else { 0 };
+        assert_eq!(r.bin_constants, credit, "{entry}");
+        assert_eq!(r.bin, (4 + credit, 16), "{entry}");
+    }
+}
+
+#[test]
+fn callback_address_is_only_for_external_function_declarations() {
+    use cverif::image::Image;
+    let symbols = "00010001 A visit callback\n00010000 4 R table\n";
+    let image = Image::from_raw(&0x10001_u32.to_le_bytes(), 0x10000, symbols).unwrap();
+    for source in [
+        "static unsigned visit(unsigned); unsigned (*const table)(unsigned) = visit;",
+        "unsigned visit(unsigned x){return x;} unsigned (*const table)(unsigned) = visit;",
+        "extern unsigned visit; unsigned *const table = &visit;",
+    ] {
+        let p = cverif::c::parse_text("check.c", source, &Default::default()).unwrap();
+        let r = verify(&p, &image, &Default::default());
+        assert_eq!(r.data_checked, 0, "{source}");
+        assert_eq!(r.bin_constants, 0, "{source}");
+    }
+    // A BL from 0x10008 targets 0x10000. It must not promote a
+    // callback mark to a callable untyped assembly entry.
+    let mut code = vec![0; 8];
+    code.extend([0xff, 0xf7, 0xfa, 0xff]);
+    let symbols = "00010001 A visit callback\n00010008 4 T caller\n";
+    let image = Image::from_raw(&code, 0x10000, symbols).unwrap();
+    assert!(image.with_untyped_entries(&["visit"]).is_none());
+    let symbols = "00010000 T before\n00010005 A visit callback\n00010008 4 T caller\n";
+    let image = Image::from_raw(&code, 0x10000, symbols).unwrap();
+    assert_eq!(image.func("before").unwrap().size, 8);
+}
+
+#[test]
+fn callback_address_checks_the_full_thumb_pointer_and_addend() {
+    use cverif::image::Image;
+    let src = "extern void f(void); const char *const table[] = { (char *)f, (char *)f + 6 };";
+    let p = cverif::c::parse_text("check.c", src, &Default::default()).unwrap();
+    let symbols = "08000001 A f callback\n00010000 8 R table\n";
+    for (a, b, offset) in [
+        (0x08000001_u32, 0x08000007_u32, None),
+        (0x08000000, 0x08000007, Some(0)),
+        (0x08000001, 0x08000001, Some(4)),
+        (0x08000001, 0x09000007, Some(7)),
+    ] {
+        let mut code = a.to_le_bytes().to_vec();
+        code.extend(b.to_le_bytes());
+        let image = Image::from_raw(&code, 0x10000, symbols).unwrap();
+        let r = verify(&p, &image, &Default::default());
+        assert_eq!(r.data_checked, 1);
+        assert_eq!(r.bin_constants, if offset.is_none() { 8 } else { 0 });
+        if let Some(off) = offset {
+            assert!(
+                r.data_issues[0].contains(&format!("offset {off}:")),
+                "{:?}",
+                r.data_issues
+            );
+        } else {
+            assert!(r.data_issues.is_empty());
+        }
+    }
+}
+
+#[test]
+fn callback_mark_rejects_invalid_or_conflicting_symbols() {
+    use cverif::inputs::{load, parse_symbols};
+    for line in [
+        "00010000 A visit callback",
+        "100010001 A visit callback",
+        "00010001 a visit callback",
+        "00010001 0 A visit callback",
+        "00010001 4 A visit callback",
+        "visit A 10001 0 callback",
+        "00010001 T visit callback",
+        "00010001 R visit callback",
+        "U visit callback",
+        "00010001 A $t callback",
+        "00010001 A visit callback ct",
+        "00010001 A visit callback callback",
+    ] {
+        let error = parse_symbols(line).unwrap_err();
+        assert!(error.contains("line 1"), "{line}: {error}");
+    }
+    let mark = "00010001 A visit callback".to_owned();
+    for other in [
+        "00010005 A visit callback",
+        "00010001 A visit",
+        "00010000 4 T visit",
+        "00010010 4 r visit",
+    ] {
+        let mut tables = [mark.clone(), other.to_owned()];
+        for _ in 0..2 {
+            let err = load(&[0; 20], 0x10000, &[], &tables, None).unwrap_err();
+            assert!(err.contains("callback") && err.contains("visit"), "{err}");
+            tables.reverse();
+        }
+    }
+    assert!(load(&[0; 20], 0x10000, &[], &[mark.clone(), mark.clone()], None).is_ok());
+    let err = load(b"\x7fELF", 0, &[], &[mark], None).unwrap_err();
+    assert!(err.contains("callback") && err.contains("ELF"), "{err}");
+}

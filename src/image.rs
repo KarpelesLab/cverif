@@ -47,6 +47,9 @@ pub struct Image {
     /// assigned to undefined symbols, and the addresses absolute function symbols of a linked
     /// image give to functions of another image (an import library's secure gateways).
     pub externals: HashMap<u32, String>,
+    /// Thumb pointers for comparing initializers in a partial image.
+    /// Never symbols or call targets, even if the address is in the file.
+    pub(crate) callback_addresses: HashMap<String, u32>,
     /// Data-in-code ranges inside executable segments (literal pools), from `$d` mapping symbols.
     pub data_ranges: Vec<(u32, u32)>,
     /// Contents of `.comment` (compiler identification).

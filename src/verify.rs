@@ -18835,13 +18835,15 @@ fn check_data(prog: &Program, image: &Image, env: &CEnv, uncertain: &HashMap<u32
             report.data_issues.push(message);
         };
         let mut pointers = Vec::new();
-        let Some((expect, labels)) = env.init_bytes_except(i as u32, |off, fid, add| {
-            let Some(addresses) = uncertain.get(&fid) else {
-                return false;
-            };
-            pointers.push((off, fid, add, addresses));
-            true
-        }) else {
+        let Some((expect, labels)) =
+            env.init_bytes_except(i as u32, Some(&image.callback_addresses), |off, fid, add| {
+                let Some(addresses) = uncertain.get(&fid) else {
+                    return false;
+                };
+                pointers.push((off, fid, add, addresses));
+                true
+            })
+        else {
             continue;
         };
         let Some(got) = initial_data(image, addr, expect.len()) else {
@@ -23431,7 +23433,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             continue;
         };
         let mut words: Vec<u32> = Vec::new();
-        let expect = env.init_bytes_except(i as u32, |off, fid, _| {
+        let expect = env.init_bytes_except(i as u32, Some(&image.callback_addresses), |off, fid, _| {
             let unsettled = uncertain.contains_key(&fid);
             if unsettled {
                 words.push(off);

@@ -193,6 +193,9 @@ pub struct SymInfo {
     pub contributions: Vec<Contribution>,
     /// Constant-time marks of the lines of an `nm` table.
     pub tags: Vec<SymTag>,
+    /// Absolute Thumb addresses supplied for initializer comparison.
+    /// Keep them out of symbols so they cannot imply a code boundary.
+    pub(crate) callbacks: Vec<(String, u32)>,
     /// Addresses of the objects an `nm` table places in a writable section (types `d`, `b`,
     /// `c`, `g`, `s`; see [`Image::changing`]).
     pub(crate) writable_objects: Vec<u32>,
@@ -219,6 +222,7 @@ impl SymInfo {
         self.sections.extend(other.sections);
         self.contributions.extend(other.contributions);
         self.tags.extend(other.tags);
+        self.callbacks.extend(other.callbacks);
         self.writable_objects.extend(other.writable_objects);
     }
 }
@@ -273,12 +277,19 @@ pub struct SymTag {
 
 impl Tag {
     /// The words of a line that follow the name (and, in the POSIX format, the value and
-    /// size), up to the provenance column.
-    fn parse_words(words: &[&str], ln: usize) -> Result<Vec<Tag>, String> {
+    /// size), up to the provenance column. The callback mark is separate
+    /// because its line supplies a pointer and never creates a symbol.
+    fn parse_words(words: &[&str], ln: usize) -> Result<(Vec<Tag>, bool), String> {
         let bad = |why: String| format!("symbol table line {ln}: {why}");
         let mut out = Vec::new();
+        let mut callback = false;
         for w in words.iter().take_while(|w| !w.starts_with('#')) {
-            if *w == "ct" {
+            if *w == "callback" {
+                if callback {
+                    return Err(bad("duplicate callback mark".into()));
+                }
+                callback = true;
+            } else if *w == "ct" {
                 out.push(Tag::ConstantTime(Vec::new()));
             } else if *w == "secret" {
                 out.push(Tag::Secret);
@@ -307,11 +318,14 @@ impl Tag {
                 && k.bytes().all(|c| c.is_ascii_lowercase() || c == b'_' || c == b'-')
             {
                 return Err(bad(format!(
-                    "unknown mark `{w}` (the marks are ct, ct=PARAMS, secret, public and caller-frame=N)"
+                    "unknown mark `{w}` (the marks are ct, ct=PARAMS, secret, public, caller-frame=N and callback)"
                 )));
             }
         }
-        Ok(out)
+        if callback && !out.is_empty() {
+            return Err(bad("callback cannot be combined with another mark".into()));
+        }
+        Ok((out, callback))
     }
 
     /// The mark as it is written after a name.
@@ -413,11 +427,15 @@ pub fn tag_options(tags: &[SymTag]) -> crate::ct::Options {
 }
 
 fn hex(s: &str) -> Option<u32> {
+    hex64(s).map(|v| v as u32)
+}
+
+fn hex64(s: &str) -> Option<u64> {
     let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     if s.is_empty() || s.len() > 16 {
         return None;
     }
-    u64::from_str_radix(s, 16).ok().map(|v| v as u32)
+    u64::from_str_radix(s, 16).ok()
 }
 
 fn nm_kind(c: char) -> Option<SymKind> {
@@ -450,15 +468,20 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
             if f.len() < 5 || f[0] == "Name" {
                 continue;
             }
-            let Some(a) = hex(f[1]) else { continue }; // undefined
-            (name, class, addr) = (f[0], f[2].chars().next().unwrap_or('?'), a);
-            size = hex(f[4]).unwrap_or(0);
             marks = f
                 .get(7..)
                 .unwrap_or(&[])
                 .iter()
                 .flat_map(|x| x.split_whitespace())
                 .collect();
+            let Some(a) = hex64(f[1]) else {
+                if Tag::parse_words(&marks, ln + 1)?.1 {
+                    return Err(format!("symbol table line {}: callback needs an address", ln + 1));
+                }
+                continue;
+            };
+            (name, class, addr) = (f[0], f[2].chars().next().unwrap_or('?'), a);
+            size = (!f[4].is_empty()).then(|| hex(f[4]).unwrap_or(0));
         } else {
             // `nm -A` puts the file before the address in BSD format and before the
             // name in POSIX format, separated by a colon.
@@ -478,8 +501,8 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
             let one = |s: &str| s.len() == 1 && s.chars().all(|c| c.is_ascii_alphabetic() || c == '?' || c == '-');
             // POSIX prints unpadded values. A short hex-looking name such as `a` can
             // otherwise look like the address of a BSD entry.
-            let posix_addr = f.get(2).and_then(|s| hex(s)).filter(|_| one(f[1]));
-            if let Some(a) = hex(f[0])
+            let posix_addr = f.get(2).and_then(|s| hex64(s)).filter(|_| one(f[1]));
+            if let Some(a) = hex64(f[0])
                 && f.len() >= 3
                 && (one(f[1]) || (hex(f[1]).is_some() && f.len() >= 4 && one(f[2])))
                 && (posix_addr.is_none() || f[0].len() >= 8)
@@ -493,22 +516,24 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
                     || (hex(f[1]).is_some()
                         && one(f[2])
                         && f.get(3).is_some_and(|w| {
-                            !w.starts_with('#') && !w.contains([':', '=']) && !matches!(*w, "ct" | "secret" | "public")
+                            !w.starts_with('#')
+                                && !w.contains([':', '='])
+                                && !matches!(*w, "ct" | "secret" | "public" | "callback")
                         }));
                 addr = a;
-                size = if sized { hex(f[1]).unwrap() } else { 0 };
+                size = sized.then(|| hex(f[1]).unwrap());
                 class = f[1 + sized as usize].chars().next().unwrap();
                 name = f[2 + sized as usize];
                 marks = f[3 + sized as usize..].to_vec();
             } else if let Some(a) = posix_addr {
                 // POSIX: name type value [size]
                 (name, class, addr) = (f[0], f[1].chars().next().unwrap(), a);
-                let sized = f.get(3).and_then(|v| hex(v));
-                size = sized.unwrap_or(0);
-                marks = f[3 + sized.is_some() as usize..].to_vec();
+                size = f.get(3).and_then(|v| hex(v));
+                marks = f[3 + size.is_some() as usize..].to_vec();
             } else if one(f[0]) || one(f[1]) {
                 // An undefined symbol: "U name" (BSD) or "name U" (POSIX).
-                if !Tag::parse_words(&f[2..], ln + 1)?.is_empty() {
+                let (tags, callback) = Tag::parse_words(&f[2..], ln + 1)?;
+                if callback || !tags.is_empty() {
                     return Err(format!("symbol table line {}: a mark on an undefined symbol", ln + 1));
                 }
                 continue;
@@ -518,20 +543,31 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
         }
         // System V `nm -A` prefixes the symbol's name.
         let name = name.rsplit(':').next().unwrap_or(name);
-        let tags = Tag::parse_words(&marks, ln + 1)?;
+        let (tags, callback) = Tag::parse_words(&marks, ln + 1)?;
         if name.is_empty() || name.starts_with('$') {
-            if !tags.is_empty() {
+            if callback || !tags.is_empty() {
                 return Err(format!("symbol table line {}: a mark on a mapping symbol", ln + 1));
             }
             continue;
         }
+        if callback {
+            if class != 'A' || size.is_some() || addr > u64::from(u32::MAX) || addr & 1 == 0 {
+                return Err(format!(
+                    "symbol table line {}: callback needs an unsized A symbol with an odd 32-bit Thumb pointer",
+                    ln + 1
+                ));
+            }
+            info.callbacks.push((name.to_string(), addr as u32));
+            continue;
+        }
+        let size = size.unwrap_or(0);
         let kind = match nm_kind(class) {
             Some(_) if class.eq_ignore_ascii_case(&'a') => SymKind::Other,
             Some(k) => k,
             None if tags.is_empty() => continue,
             None => return Err(format!("symbol table line {}: a mark on an undefined symbol", ln + 1)),
         };
-        let addr = addr & !((kind == SymKind::Func) as u32);
+        let addr = addr as u32 & !((kind == SymKind::Func) as u32);
         for tag in tags {
             let fits = match tag {
                 Tag::ConstantTime(_) | Tag::CallerFrame(_) => kind == SymKind::Func,
@@ -823,6 +859,28 @@ pub fn build_image(mut regions: Vec<(u32, Vec<u8>)>, info: &SymInfo) -> Result<I
         }
     }
     let mut img = Image::default();
+    // Check all tables together, regardless of --symbols order. No
+    // ordinary symbol may also bind the name of an address-only callback.
+    for (name, addr) in &info.callbacks {
+        if img
+            .callback_addresses
+            .insert(name.clone(), *addr)
+            .is_some_and(|old| old != *addr)
+        {
+            return Err(format!("conflicting callback addresses for '{name}'"));
+        }
+    }
+    if !img.callback_addresses.is_empty()
+        && let Some(s) = info
+            .symbols
+            .iter()
+            .find(|s| img.callback_addresses.contains_key(&s.name))
+    {
+        return Err(format!(
+            "callback '{}' conflicts with a symbol of the same name",
+            s.name
+        ));
+    }
     let sym = |name: &str| info.symbols.iter().find(|s| s.name == name).map(|s| s.addr);
     // Ranges of the input files that are accounted for by a segment.
     let mut used: Vec<(u32, u32)> = Vec::new();
@@ -1045,6 +1103,9 @@ pub fn load(
         info.merge(parse_symbols(t)?);
     }
     let mut image = if sniff(binary) == Format::Elf {
+        if !info.callbacks.is_empty() {
+            return Err("callback addresses cannot be supplied for an ELF file".into());
+        }
         if !extra.is_empty() {
             return Err("--load cannot be combined with an ELF file".into());
         }

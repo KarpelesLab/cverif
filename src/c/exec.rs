@@ -3867,16 +3867,18 @@ impl<'a> CEnv<'a> {
     /// (left 0): those are listed as (offset, function, label).
     #[allow(clippy::type_complexity)]
     pub fn init_bytes_but_labels(&self, g: u32) -> Option<(Vec<u8>, Vec<(u32, u32, std::sync::Arc<str>)>)> {
-        self.init_bytes_except(g, |_, _, _| false)
+        self.init_bytes_except(g, None, |_, _, _| false)
     }
 
     /// The data comparison can check a function relocation separately
     /// when the symbol table doesn't establish its address. Never use
-    /// these partial contents as the source's initial memory.
+    /// these partial contents or address-only callback facts as the
+    /// source's initial memory.
     #[allow(clippy::type_complexity)]
     pub(crate) fn init_bytes_except(
         &self,
         g: u32,
+        callbacks: Option<&HashMap<String, u32>>,
         mut skip_func: impl FnMut(u32, u32, i64) -> bool,
     ) -> Option<(Vec<u8>, Vec<(u32, u32, std::sync::Arc<str>)>)> {
         let gl = &self.prog.globals[g as usize];
@@ -3904,7 +3906,20 @@ impl<'a> CEnv<'a> {
                     bytes.get(*off as usize..*off as usize + 4)?;
                     continue;
                 }
-                SymRef::Func(i) => self.func_addr[*i as usize].or_else(|| self.ghost_funcs.get(i).copied())? | 1,
+                SymRef::Func(i) => {
+                    let fid = *i as usize;
+                    if let Some(addr) = self.func_addr[fid].or_else(|| self.ghost_funcs.get(i).copied()) {
+                        addr | 1
+                    } else {
+                        // Only an unresolved external declaration. A missing
+                        // definition or a local of this name stays unplaced.
+                        let f = &self.prog.funcs[fid];
+                        if f.body.is_some() || f.is_static || f.builtin || f.opaque || f.unsupported.is_some() {
+                            return None;
+                        }
+                        *callbacks?.get(&*f.name)?
+                    }
+                }
                 SymRef::Str(i) => self.str_addr[*i as usize]?,
             };
             let v = base.wrapping_add(*add as u32);

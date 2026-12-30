@@ -44,6 +44,31 @@ carry constant-time marks after its names, for an ELF file as well (see
 [Marks in the symbol table](constant-time.md#marks-in-the-symbol-table)), and the
 mark `caller-frame=N` (see [Functions that run in their caller's
 frame](#functions-that-run-in-their-callers-frame---caller-frame)).
+
+For a raw, HEX or S-record image, use the `callback` mark when you know
+an external function's Thumb pointer but have no size for its code.
+For example, a partial `--symbols` file can contain
+
+```text
+00010001 A visit callback
+00010008 00000004 T increment
+0001000c 00000004 R table
+```
+
+For `extern void visit(void);` and `void (*const table[])(void) = {visit};`,
+the verifier checks the full four-byte pointer at `0x1000c` against
+`0x10001`. The pointer may refer outside the image. The mark provides
+no code extent, creates no call target and makes no assumption about
+memory read during execution. It applies only to initializer checks for
+functions declared with external linkage and without a source definition.
+An ordinary `A` entry alone does not supply a callback pointer.
+
+Use an uppercase `A`, omit the size and supply an odd 32-bit value
+including the Thumb bit. The name cannot also appear as an ordinary
+symbol or have conflicting callback addresses, even across multiple
+symbol files. The mark cannot be combined with other marks or used with
+an ELF image.
+
 The mapping symbols of an `nm --special-syms` table (`$t`, `$d`, `$a`) are
 read past: a symbol table marks no data among the code of a raw image, and
 the result is the same with or without them. What is a table or a literal

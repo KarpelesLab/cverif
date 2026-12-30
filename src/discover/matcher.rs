@@ -500,6 +500,7 @@ fn image_key(image: &Image) -> String {
         segments,
         symbols,
         externals,
+        callback_addresses: _, // Initializer-only facts never affect a body trial.
         data_ranges: _,
         comment,
         producer,
