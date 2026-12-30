@@ -130,7 +130,11 @@ fn assert_unproved(r: &Report, caller: &str, routine: &str, what: &str) {
         "{what}: {caller} must be left unproved by {routine}:\n{d}"
     );
     assert!(!f.unconditional, "{what}: {caller}:\n{d}");
-    assert_ne!(rests_on(r, caller, routine), "PROVED", "{what}: {caller} on {routine}:\n{d}");
+    assert_ne!(
+        rests_on(r, caller, routine),
+        "PROVED",
+        "{what}: {caller} on {routine}:\n{d}"
+    );
 }
 
 // ----- the images kept as bytes -------------------------------------------------------------
@@ -219,7 +223,12 @@ fn kept_images_are_well_formed() {
         let end = k.base + k.code.len() as u32;
         for s in &image.symbols {
             if s.kind == cverif::image::SymKind::Func {
-                assert!(s.addr >= k.base && (s.addr & !1) + s.size <= end, "{}: {}", k.tag, s.name);
+                assert!(
+                    s.addr >= k.base && (s.addr & !1) + s.size <= end,
+                    "{}: {}",
+                    k.tag,
+                    s.name
+                );
             }
         }
     }
@@ -611,7 +620,12 @@ fn build(tag: &str, t: &Target, lib: &[&str], file: &str, callers: &[&str]) -> O
     let mut options = vec!["-ffreestanding", "-fno-builtin"];
     options.extend(lib);
     let routines = compile(&format!("{tag}-fm"), t, "fm.c", &options)?;
-    let program = compile(&format!("{tag}-use"), t, file, &["-O2", "-fno-builtin", "-g", "-DBINARY"])?;
+    let program = compile(
+        &format!("{tag}-use"),
+        t,
+        file,
+        &["-O2", "-fno-builtin", "-g", "-DBINARY"],
+    )?;
     link(tag, t, &[program, routines], &[], callers)
 }
 
@@ -698,7 +712,10 @@ fn compiled_wrong_routines_are_never_proved() {
         ("28", &[("fminl", "lclamp")]),
     ];
     let names: Vec<&str> = CALLERS.iter().map(|c| c.0).collect();
-    for t in TARGETS.iter().filter(|t| ["gcc-m3", "gcc-m4f", "clang-m33"].contains(&t.tag)) {
+    for t in TARGETS
+        .iter()
+        .filter(|t| ["gcc-m3", "gcc-m4f", "clang-m33"].contains(&t.tag))
+    {
         for (bad, routines) in wrong {
             let define = format!("-DBAD={bad}");
             let Some(elf) = build(&format!("bad{bad}"), t, &["-Os", &define], "use.c", &names) else {
@@ -748,7 +765,10 @@ fn compiled_callers_that_differ_are_never_proved() {
         "bitsabs",
         "notmax",
     ];
-    for t in TARGETS.iter().filter(|t| ["gcc-m0plus", "gcc-m4f", "clang-m7"].contains(&t.tag)) {
+    for t in TARGETS
+        .iter()
+        .filter(|t| ["gcc-m0plus", "gcc-m4f", "clang-m7"].contains(&t.tag))
+    {
         for shape in ["0", "2"] {
             let define = format!("-DSHAPE={shape}");
             let Some(elf) = build(&format!("adv{shape}"), t, &["-Os", &define], "adv.c", &names) else {
@@ -789,7 +809,10 @@ fn consistent(r: &Report, callers: &[(&str, &[&str])], what: &str) -> Vec<String
         assert!(!matches!(f.status, Status::Mismatch(_)), "{what}: {caller}:\n{d}");
         let all = f.modulo.iter().all(|m| m.1 == "PROVED");
         if f.status == Status::Proved {
-            assert!(all && f.unconditional, "{what}: {caller} is proved on an unproved routine:\n{d}");
+            assert!(
+                all && f.unconditional,
+                "{what}: {caller} is proved on an unproved routine:\n{d}"
+            );
         } else {
             // (Unproved only by a routine that is: what it says names one.)
             assert!(
@@ -808,9 +831,7 @@ fn consistent(r: &Report, callers: &[(&str, &[&str])], what: &str) -> Vec<String
 
 /// The callers of `use.c` that a library with the `float` and `double` forms serves.
 fn plain_callers() -> Vec<(&'static str, &'static [&'static str])> {
-    (CALLERS.iter().copied())
-        .filter(|c| !c.0.starts_with('l'))
-        .collect()
+    (CALLERS.iter().copied()).filter(|c| !c.0.starts_with('l')).collect()
 }
 
 /// The C library's own routines (newlib's `libm.a`, as the compiler names it for each
@@ -820,11 +841,7 @@ fn plain_callers() -> Vec<(&'static str, &'static [&'static str])> {
 fn a_c_library_s_routines() {
     for t in TARGETS.iter().filter(|t| t.cc == GCC) {
         // (The library the compiler itself names for these options; none: nothing to link.)
-        let Ok(out) = Command::new(GCC)
-            .args(t.flags)
-            .arg("-print-file-name=libm.a")
-            .output()
-        else {
+        let Ok(out) = Command::new(GCC).args(t.flags).arg("-print-file-name=libm.a").output() else {
             eprintln!("skipping the C library's routines: {GCC} is not installed");
             return;
         };
@@ -839,8 +856,12 @@ fn a_c_library_s_routines() {
         let names: Vec<&str> = callers.iter().map(|c| c.0).collect();
         // (A section a function, so that the callers of the `long double` forms, which
         // the library need not have, are not linked.)
-        let Some(program) = compile("libm-use", t, "use.c", &["-O2", "-fno-builtin", "-g", "-ffunction-sections"])
-        else {
+        let Some(program) = compile(
+            "libm-use",
+            t,
+            "use.c",
+            &["-O2", "-fno-builtin", "-g", "-ffunction-sections"],
+        ) else {
             continue;
         };
         let Some(elf) = link("libm", t, &[program], &[libm.to_str().unwrap()], &names) else {
@@ -896,8 +917,21 @@ fn rust_s_routines() {
         let names: Vec<&str> = callers.iter().map(|c| c.0).collect();
         // (Built as a hosted program is: the compiler has `fabs` in line, and calls
         // `fmaxf` and `fminf` where the unit has no instruction for them.)
-        let elf = compile(&format!("rust-{target}"), t, "use.c", &["-O2", "-g", "-ffunction-sections"])
-            .and_then(|program| link(&format!("rust-{target}"), t, &[program], &[lib.to_str().unwrap()], &names));
+        let elf = compile(
+            &format!("rust-{target}"),
+            t,
+            "use.c",
+            &["-O2", "-g", "-ffunction-sections"],
+        )
+        .and_then(|program| {
+            link(
+                &format!("rust-{target}"),
+                t,
+                &[program],
+                &[lib.to_str().unwrap()],
+                &names,
+            )
+        });
         // (The archive is some megabytes: not kept.)
         let _ = std::fs::remove_file(&lib);
         let Some(elf) = elf else {
