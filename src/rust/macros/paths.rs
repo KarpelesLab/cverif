@@ -138,7 +138,7 @@ impl<'s> Paths<'s> {
         let mut paths = Self::default();
         for (alias, root) in &opts.dependencies {
             if let Some(lib) = libraries.get(root)
-                && !lib.macros.is_empty()
+                && lib.has_macro_exports()
             {
                 paths.deps.insert(alias.clone(), lib);
             }

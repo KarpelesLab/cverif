@@ -357,6 +357,9 @@ impl Globs {
 /// items may still be exported under other names by a public re-export.
 pub(in crate::rust) struct Exports {
     modules: BTreeMap<String, BTreeSet<String>>,
+    // A public module or crate alias can expose a dependency's macros
+    // without introducing any of them in this crate's own namespace.
+    forwards_macros: bool,
     kinds: HashMap<String, (u8, u8)>,
     // The names of two kinds of which one is not exported.
     narrow: HashMap<String, (Visibility, u8)>,
@@ -377,32 +380,40 @@ pub(super) use macros::MacroMembers;
 
 type ExportedMembers = (BTreeMap<String, Visibility>, BTreeMap<String, MacroBinding>, bool);
 
+impl Library {
+    /// Each segment named by another crate must be public. Resolving
+    /// one such segment can lead through private implementation modules
+    /// or to a re-export of an entire dependency.
+    fn exported_module(&self, path: &str) -> Option<(&Library, String)> {
+        let mut lib = self;
+        let mut module = String::new();
+        for segment in path.split("::").filter(|s| !s.is_empty()) {
+            if !lib.exports.modules.get(&module)?.contains(segment) {
+                return None;
+            }
+            module = lib
+                .names
+                .resolve_module("", &join("crate", &join(&module, segment)))
+                .ok()?;
+            if module.starts_with('@') {
+                (lib, module) = lib.names.dependency_module(&module)?;
+            }
+        }
+        Some((lib, module))
+    }
+}
+
 impl Names {
     fn dependency_glob(&self, path: &str) -> Result<ExportedMembers> {
         let (name, rest) = path.split_once("::").unwrap_or((path, ""));
-        let mut lib = self
+        let lib = self
             .dependencies
             .get(name)
             .and_then(Option::as_deref)
             .ok_or_else(|| format!("unavailable Cargo dependency '{name}'"))?;
-        let mut module = String::new();
-        for segment in rest.split("::").filter(|s| !s.is_empty()) {
-            if !lib
-                .exports
-                .modules
-                .get(&module)
-                .is_some_and(|exports| exports.contains(segment))
-            {
-                return Err(format!("unresolved or private Cargo glob import '{path}::*'"));
-            }
-            module = lib.names.resolve_module("", &join("crate", &join(&module, segment)))?;
-            if module.starts_with('@') {
-                (lib, module) = lib
-                    .names
-                    .dependency_module(&module)
-                    .ok_or_else(|| format!("unresolved Cargo glob import '{path}::*'"))?;
-            }
-        }
+        let (lib, module) = lib
+            .exported_module(rest)
+            .ok_or_else(|| format!("unresolved or private Cargo glob import '{path}::*'"))?;
         let exported = lib
             .exports
             .modules
@@ -915,6 +926,7 @@ impl Names {
             .collect();
         let mut exports = Exports {
             modules: BTreeMap::new(),
+            forwards_macros: false,
             kinds: globs.kinds,
             narrow: globs.narrow,
             open,
@@ -931,6 +943,13 @@ impl Names {
                 exports.modules.insert(module.into(), names);
             }
         }
+        // Keep this bit with the exports so callers need not traverse
+        // the dependency graph to decide whether to index macro paths.
+        exports.forwards_macros = self.dependencies.values().flatten().any(|lib| lib.has_macro_exports())
+            && self.aliases.keys().any(|key| {
+                let (module, name) = key.rsplit_once("::").unwrap_or(("", key));
+                exports.modules.get(module).is_some_and(|names| names.contains(name))
+            });
         Ok(exports)
     }
 }

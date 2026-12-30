@@ -74,6 +74,10 @@ impl Globs {
 }
 
 impl Library {
+    pub(in crate::rust) fn has_macro_exports(&self) -> bool {
+        !self.macros.is_empty() || self.exports.forwards_macros
+    }
+
     /// An exported macro can invoke another dependency through a
     /// public module or crate re-export, as in `$crate::helpers::m!`.
     /// Keep the defining library for its edition and further $crate paths.
@@ -82,11 +86,7 @@ impl Library {
             return Some((self, name, body));
         }
         let (module, name) = item.rsplit_once("::")?;
-        if !self.exports.modules.get("")?.contains(module.split("::").next()?) {
-            return None;
-        }
-        let target = self.names.resolve_module("", &join("crate", module)).ok()?;
-        let (lib, prefix) = self.names.dependency_module(&target)?;
+        let (lib, prefix) = self.exported_module(module)?;
         let (key, body) = lib.macros.get_key_value(&join(&prefix, name))?;
         Some((lib, key, body))
     }
@@ -148,15 +148,8 @@ impl Names {
     fn external_macro(&self, path: &str) -> Option<MacroBinding> {
         let (name, item) = path.strip_prefix('@')?.split_once("::")?;
         let lib = self.dependencies.get(name)?.as_deref()?;
-        if let Some(body) = lib.macros.get(item) {
-            return Some(MacroBinding::external(lib, item, body));
-        }
-        // The module on the way can be one that the dependency re-exports
-        // from a crate of its own, or that crate itself.
-        let (module, name) = path.rsplit_once("::")?;
-        let (lib, module) = self.dependency_module(module)?;
-        let item = join(&module, name);
-        Some(MacroBinding::external(lib, &item, lib.macros.get(&item)?))
+        let (lib, item, body) = lib.exported_macro(item)?;
+        Some(MacroBinding::external(lib, item, body))
     }
 
     /// The library that a path into a dependency ends in, and the module
