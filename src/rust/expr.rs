@@ -677,6 +677,9 @@ impl<'a> Parser<'_, 'a> {
                 "unsupported method '{name}' on a record from a Cargo dependency"
             ));
         }
+        if deque::is(self.prog, ty) {
+            return self.deque_method(a, name, args);
+        }
         if self.prog.is_atomic(owner) {
             let receiver = if owner == ty { self.borrow(a)? } else { a };
             return self.atomic_method(receiver, owner, name, args, depth);

@@ -118,11 +118,11 @@ pub(super) fn align(n: u32, a: u32) -> Result<u32> {
 fn register_struct(
     prog: &mut Program,
     names: &mut Names,
-    scope: Option<&Names>,
+    specialized: Option<(&Names, &[generic::Param<'_>])>,
     decl: &Decl<'_>,
     path: &str,
     head: Cursor<'_>,
-    params: &[generic::Param<'_>],
+    layout: Option<&layout::Layout>,
 ) -> Result<TypeId> {
     if head.t.is_empty() && decl.body.is_none() && decl.export.repr.is_none() {
         // A unit struct has one value and no storage. Give each concrete
@@ -133,7 +133,18 @@ fn register_struct(
         names.const_names.insert(path.into());
         return Ok(ty);
     }
-    let (ty, fields) = record(prog, scope.unwrap_or(names), decl, path, head, params)?;
+    let (scope, params) = specialized.unwrap_or((names, &[]));
+    let (ty, fields) = record(prog, scope, decl, path, head, params, layout)?;
+    // Keep the normal ownership checks for records with collection
+    // fields. These fields can be borrowed, but their drop is unsupported.
+    if layout.is_some_and(|l| !l.deques.is_empty()) {
+        let Type::Record(id) = *prog.ty(ty) else { unreachable!() };
+        for f in &prog.records[id as usize].fields {
+            if deque::is(prog, f.ty) {
+                names.destructors.insert(f.ty, None);
+            }
+        }
+    }
     if !params.is_empty() {
         names.types.generic_fields.insert(ty, fields);
     }
@@ -148,6 +159,7 @@ fn record(
     path: &str,
     mut head: Cursor<'_>,
     params: &[generic::Param<'_>],
+    layout: Option<&layout::Layout>,
 ) -> Result<(TypeId, HashMap<u32, usize>)> {
     let mut formal_fields = Vec::new();
     if !matches!(decl.export.repr, None | Some("C" | "transparent"))
@@ -175,6 +187,14 @@ fn record(
             n.to_owned()
         };
         let start = src;
+        if let Some(offsets) = layout.and_then(|l| l.deques.get(&name)) {
+            let ty = deque::read_type(prog, names, &decl.module, &mut src, offsets)?;
+            fields.push((name, ty));
+            if !src.eat(",") {
+                src.done()?;
+            }
+            continue;
+        }
         let ty = src.ty(prog, names, &decl.module)?;
         if start.t.len() == src.t.len() + 1
             && let Some(i) = params
@@ -520,6 +540,14 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
             unresolved.push((d, kind, path, head));
         }
     }
+    let layouts: HashMap<_, _> = opts
+        .layouts
+        .iter()
+        .filter_map(|(full, layout)| {
+            let (root, path) = full.split_once("::")?;
+            (root == krate.name && !layout.deques.is_empty()).then_some((path, layout))
+        })
+        .collect();
     let mut pending = impls::requests(&krate.decls, names)?;
     let mut associated = Vec::new();
     let mut seen = HashSet::new();
@@ -539,11 +567,11 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
             let Ok(ty) = register_struct(
                 prog,
                 names,
-                Some(&scoped),
+                Some((&scoped, &request.params)),
                 request.decl,
                 &path,
                 request.head,
-                &request.params,
+                None,
             ) else {
                 return true;
             };
@@ -604,7 +632,8 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
                 }
                 ty
             } else {
-                let Ok(ty) = register_struct(prog, names, None, d, path, head, &[]) else {
+                let Ok(ty) = register_struct(prog, names, None, d, path, head, layouts.get(path.as_str()).copied())
+                else {
                     return true;
                 };
                 ty
@@ -764,7 +793,7 @@ impl<'a> Parser<'_, 'a> {
         }
         let names = self.names.to_mut();
         let traits = derive::traits(names, decl)?;
-        let (ty, _) = record(self.prog, names, decl, path, tail, &[])?;
+        let (ty, _) = record(self.prog, names, decl, path, tail, &[], None)?;
         names.types.register_record(self.prog, ty, &decl.export);
         names.types.paths.insert(ty, path.clone());
         names.types.named.insert(path.clone(), ty);

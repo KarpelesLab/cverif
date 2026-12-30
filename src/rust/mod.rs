@@ -18,6 +18,7 @@ mod cmp;
 mod combinator;
 mod constant;
 mod conversion;
+mod deque;
 mod derive;
 mod destructure;
 mod drops;

@@ -587,6 +587,9 @@ impl Parser<'_, '_> {
                 kind: SK::Block(calls),
             });
         }
+        if deque::is(self.prog, ty) {
+            return Err("dropping an owned Rust VecDeque".into());
+        }
         if let Some(path) = &self.names.destructors[&ty] {
             let (id, ft) = self.functions.get(path).ok_or("missing Rust destructor")?.clone();
             let receiver = self.borrow(expr(loc, ty, EK::Load(Box::new(place.clone()))))?;

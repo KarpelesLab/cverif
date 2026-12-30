@@ -9,6 +9,7 @@ pub(crate) struct Layout {
     pub(super) size: u32,
     align: u32,
     fields: BTreeMap<String, u32>,
+    pub(super) deques: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
 fn identifier(s: &str) -> bool {
@@ -107,8 +108,24 @@ impl Options {
             return Err(format!("invalid Rust layout size or alignment for '{path}'"));
         }
         let mut fields = BTreeMap::new();
+        let mut deques = BTreeMap::<String, BTreeMap<String, u32>>::new();
         for word in words {
             let (field, off) = word.split_once('@').ok_or("expected field@offset")?;
+            if let Some((outer, inner)) = field.split_once('.')
+                && !path.ends_with(future::SUFFIX)
+                && identifier(outer)
+                && matches!(inner, "buf" | "head" | "len")
+            {
+                if deques
+                    .entry(outer.into())
+                    .or_default()
+                    .insert(inner.into(), bytes(off)?)
+                    .is_some()
+                {
+                    return Err(format!("duplicate field '{field}' in Rust layout for '{path}'"));
+                }
+                continue;
+            }
             let state = path.ends_with(future::SUFFIX) && field == future::STATE;
             if !(identifier(field) || state) || fields.insert(field.to_owned(), bytes(off)?).is_some() {
                 return Err(format!(
@@ -122,7 +139,20 @@ impl Options {
         if self.layouts.contains_key(path) {
             return Err(format!("duplicate Rust layout for '{path}'"));
         }
-        self.layouts.insert(path.to_owned(), Layout { size, align, fields });
+        for (name, offsets) in &deques {
+            if !fields.contains_key(name) || !deque::valid(offsets) {
+                return Err(format!("invalid VecDeque field offsets for '{path}.{name}'"));
+            }
+        }
+        self.layouts.insert(
+            path.to_owned(),
+            Layout {
+                size,
+                align,
+                fields,
+                deques,
+            },
+        );
         Ok(())
     }
 
@@ -164,8 +194,13 @@ impl Layout {
         let mut spans = Vec::new();
         for f in &record.fields {
             let name = f.name.as_ref();
-            if !fields.insert(name) || !prog.is_scalar(f.ty) {
-                return Err(format!("duplicate or non-scalar field '{name}'"));
+            let supported = if self.deques.contains_key(name) {
+                deque::is(prog, f.ty)
+            } else {
+                prog.is_scalar(f.ty)
+            };
+            if !fields.insert(name) || !supported {
+                return Err(format!("duplicate or unsupported field '{name}'"));
             }
             let &start = self.fields.get(name).ok_or_else(|| format!("missing field '{name}'"))?;
             let size = prog.size_of(f.ty).filter(|&n| n > 0).ok_or("unknown field size")?;
@@ -193,6 +228,14 @@ impl Layout {
         for f in &mut record.fields {
             f.offset = self.fields[f.name.as_ref()];
             write!(fact, " {}@{}", f.name, f.offset).unwrap();
+            if let Some(offsets) = self.deques.get(f.name.as_ref()) {
+                for (member, offset) in offsets {
+                    write!(fact, " {}.{member}@{offset}", f.name).unwrap();
+                }
+            }
+        }
+        if !self.deques.is_empty() {
+            fact.push_str(" (VecDeque size=16 align=4 buf size=8, clear resets head and len)");
         }
         prog.rust_layouts.insert(ty, fact);
         Ok(())

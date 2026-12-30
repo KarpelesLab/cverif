@@ -236,7 +236,7 @@ const ITEMS: &[&str] = &[
     "task::RawWaker", "task::RawWakerVTable", "any::TypeId", "any::type_name", "alloc::Layout", "write", "writeln",
     "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "matches", "panic",
     "unreachable", "unimplemented", "todo", "vec::Vec", "boxed::Box", "string::String", "rc::Rc", "sync::Arc",
-    "borrow::Cow", "format", "vec",
+    "borrow::Cow", "collections::VecDeque", "format", "vec",
 ];
 
 fn standard(item: &str) -> Option<usize> {

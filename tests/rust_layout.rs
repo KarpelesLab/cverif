@@ -51,6 +51,79 @@ fn supplied_offsets_control_proof_and_cache() {
 }
 
 #[test]
+fn borrowed_vecdeque_uses_relative_offsets_and_preserves_the_buffer() {
+    const QUEUE: &str = r#"
+        extern crate alloc;
+        use alloc::collections::VecDeque;
+        struct Queue { limit: usize, items: VecDeque<u8> }
+        #[no_mangle] pub fn load(q:&Queue) -> usize { q.items.len() }
+    "#;
+    const LAYOUT: &str = "app::Queue size=20 align=4 limit@0 items@4 items.buf@0 items.head@8 items.len@12";
+    // ldr r0,[r0,#16] ; bx lr
+    const LEN: &[u8] = &[0, 0x69, 0x70, 0x47];
+    // movs r1,#0 ; str r1,[r0,#16] ; str r1,[r0,#12] ; bx lr
+    const CLEAR: &[u8] = &[0, 0x21, 1, 0x61, 0xc1, 0x60, 0x70, 0x47];
+    let check = |source: &str, opts: &SourceOptions, bytes: &[u8]| {
+        let p = parse_text("app.rs", source, opts).unwrap();
+        let i = Image::from_raw(bytes, 0x1000, SYMBOL).unwrap();
+        verify(&p, &i, &Options::default()).funcs.remove(0)
+    };
+    assert!(matches!(
+        check(QUEUE, &Default::default(), LEN).status,
+        Status::Unsupported(_)
+    ));
+    let opts = options(LAYOUT);
+    let count = check(QUEUE, &opts, LEN);
+    assert_eq!(count.status, Status::Proved, "{count:?}");
+    assert!(count.assumes.iter().any(|s| s.contains(LAYOUT)));
+    let other = options(&LAYOUT.replace("head@8 items.len@12", "head@12 items.len@8"));
+    assert!(matches!(check(QUEUE, &other, LEN).status, Status::Mismatch(_)));
+    let empty = QUEUE.replace("q.items.len()", "if q.items.is_empty() { 0 } else { q.items.len() }");
+    assert_eq!(check(&empty, &opts, LEN).status, Status::Proved);
+    assert!(matches!(
+        check(&empty.replace("is_empty()", "is_empty() == false"), &opts, LEN).status,
+        Status::Mismatch(_)
+    ));
+    let clear = QUEUE
+        .replace("q:&Queue) -> usize", "q:&mut Queue)")
+        .replace("len()", "clear()");
+    for elem in ["u8", "[u8;64]", "u32"] {
+        let status = check(&clear.replace("<u8>", &format!("<{elem}>")), &opts, CLEAR).status;
+        assert_eq!(status, Status::Proved, "{elem}");
+    }
+    let mut clobber = CLEAR.to_vec();
+    clobber[4] = 0x41; // str r1,[r0,#4] overwrites the buffer
+    assert!(matches!(check(&clear, &opts, &clobber).status, Status::Mismatch(_)));
+    for invalid in [
+        LAYOUT.replace("items.buf@0", ""),
+        LAYOUT.replace("items.head@8", "items.head@0"),
+        LAYOUT.replace("items.len@12", "items.len@10"),
+        LAYOUT.replace("items@4", ""),
+        format!("{LAYOUT} items.len@12"),
+    ] {
+        assert!(SourceOptions::default().rust.add_layout(&invalid).is_err(), "{invalid}");
+    }
+    for invalid in [
+        QUEUE.replace("<u8>", "<String>"),
+        QUEUE.replace("<u8>", "<[u8;0]>"),
+        QUEUE.replace("alloc::collections", "other::collections"),
+        QUEUE.replace("items: VecDeque<u8>", "items: u32"),
+    ] {
+        assert!(parse_text("app.rs", &invalid, &opts).is_err(), "{invalid}");
+    }
+    for invalid in [
+        QUEUE.replace("q:&Queue", "q:Queue"),
+        QUEUE.replace("len()", "capacity()"),
+        QUEUE.replace("q.items.len()", "q.items.head"),
+    ] {
+        assert!(
+            matches!(check(&invalid, &opts, LEN).status, Status::Unsupported(_)),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn layouts_require_exact_paths_and_valid_field_ranges() {
     for fact in [
         "Header size=8 align=4 size@4 align@0",

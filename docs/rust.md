@@ -1154,6 +1154,24 @@ const _: () = {
 };
 ```
 
+A borrowed struct can also contain a standard `VecDeque` of numbers
+or fixed nonempty numeric arrays. Supply the offset of the collection
+in the struct, then the offsets of `buf`, `head` and `len` **relative
+to the collection**. For example, this input places the length at
+byte 16 of the enclosing record.
+
+```sh
+--rust-layout 'app::Queue size=20 align=4 limit@0 items@4 items.buf@0 items.head@8 items.len@12'
+```
+
+Check both types against the same compiler build, for example with
+rustc's `-Zprint-type-sizes`. This accepts a 16-byte deque aligned to
+four bytes with an eight-byte buffer descriptor and two four-byte
+indices. The verifier models `len()`, `is_empty()` and `clear()`. It
+assumes that clearing the deque zeroes the length and head and leaves
+the buffer unchanged. Allocation, element access and dropping an owned
+deque remain unsupported.
+
 This option accepts plain structs with named scalar fields, including
 thin references. Lifetime parameters are allowed. Type and const
 parameters, tuple structs, explicit representations, raw pointers to
