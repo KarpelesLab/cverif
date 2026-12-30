@@ -1308,11 +1308,7 @@ fn impl_in_block(item: &[Token<'_>]) -> Option<u32> {
     None
 }
 
-/// An anonymous unit constant can group several impls under one cfg.
-/// Only if the entire block consists of impls can we read them in the
-/// enclosing module: a local declaration or import could change the
-/// meaning of names even in an impl that comes before it.
-fn grouped_impls(mut head: Cursor<'_>) -> Option<Cursor<'_>> {
+fn anonymous_unit(mut head: Cursor<'_>) -> Option<Cursor<'_>> {
     for token in ["const", "_", ":", "(", ")", "="] {
         if !head.eat(token) {
             return None;
@@ -1320,15 +1316,72 @@ fn grouped_impls(mut head: Cursor<'_>) -> Option<Cursor<'_>> {
     }
     let body = head.group("{").ok()?;
     head.done().ok()?;
-    let mut scan = body;
+    Some(body)
+}
+
+/// An anonymous unit constant can group several impls under one cfg.
+/// Only if the entire block consists of impls can we read them in the
+/// enclosing module: a local declaration or import could change the
+/// meaning of names even in an impl that comes before it.
+fn grouped_impls(mut scan: Cursor<'_>) -> bool {
     while !scan.t.is_empty() {
-        scan.skip_lints().ok()?;
+        if scan.skip_lints().is_err() {
+            return false;
+        }
         scan.eat("unsafe");
-        if scan.peek() != "impl" || scan.item().ok()?.1.is_none() {
-            return None;
+        if scan.peek() != "impl" || !matches!(scan.item(), Ok((_, Some(_)))) {
+            return false;
         }
     }
-    (!body.t.is_empty()).then_some(body)
+    true
+}
+
+/// A constant can hide a unit struct, giving the outside world access
+/// only through an associated type. Reserve each such impl but leave its
+/// projection unresolved: another constant or the module can have an
+/// entirely different type of the same name.
+fn hidden_projections(mut scan: Cursor<'_>) -> Option<Vec<Cursor<'_>>> {
+    scan.eat("pub");
+    if !scan.eat("struct") {
+        return None;
+    }
+    let local = scan.ident().ok()?;
+    let is_local = |name: &str| name.trim_start_matches("r#") == local.trim_start_matches("r#");
+    scan.expect(";").ok()?;
+    let mut projections = Vec::new();
+    while !scan.t.is_empty() {
+        let mut item = scan;
+        let (mut head, body) = scan.item().ok()?;
+        item.t = &item.t[..item.t.len() - scan.t.len()];
+        head.expect("impl").ok()?;
+        let mut body = body?;
+        // Methods on the local type stay in the block. Check that
+        // no generic parameter redeclares its name, and that no method
+        // body in turn adds an impl for a type outside the block.
+        if let [prefix @ .., keyword, owner] = head.t
+            && keyword.text == "for"
+            && is_local(owner.text)
+        {
+            if prefix.iter().any(|t| is_local(t.text)) || impl_in_block(item.t).is_some() {
+                return None;
+            }
+            continue;
+        }
+        if is_local(head.ident().ok()?) {
+            return None;
+        }
+        head.expect("for").ok()?;
+        head.ident().ok()?;
+        head.done().ok()?;
+        body.expect("type").ok()?;
+        body.ident().ok()?;
+        body.expect("=").ok()?;
+        body.expect(local).ok()?;
+        body.expect(";").ok()?;
+        body.done().ok()?;
+        projections.push(item);
+    }
+    (!projections.is_empty()).then_some(projections)
 }
 
 fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: usize) -> Result<()> {
@@ -1355,11 +1408,25 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         }
         let whole = src.t;
         let (mut head, body) = src.item()?;
-        if let Some(impls) = grouped_impls(head)
+        if let Some(block) = anonymous_unit(head)
+            && !block.t.is_empty()
             && export.left_out(krate.opts).is_none()
         {
-            items(krate, module, impls, depth + 1)?;
-            continue;
+            if grouped_impls(block) {
+                items(krate, module, block, depth + 1)?;
+                continue;
+            }
+            if let Some(projections) = hidden_projections(block) {
+                krate.expanded.push((module.to_owned(), head.t, 1, None));
+                let start = krate.decls.len();
+                for projection in projections {
+                    items(krate, module, projection, depth + 1)?;
+                }
+                for decl in &mut krate.decls[start..] {
+                    decl.export.unsupported = Some("Rust associated type local to a block".into());
+                }
+                continue;
+            }
         }
         // rustc drops an ordinary #[test] function outside a test build.
         // Its body cannot introduce an impl or a macro into this crate.

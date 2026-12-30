@@ -1333,6 +1333,10 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   impls under one `cfg`. The verifier reads them in the enclosing module
   when the condition is decided and the block contains only impls.
   A local import or type alias could change which type an impl applies to.
+  A block can also declare a unit struct, implement traits for it and
+  expose it through an associated type such as `type Output = Marker;`.
+  The verifier reserves that implementation and leaves the associated
+  type unresolved. A module item also named `Marker` remains distinct.
 - An impl for a type declared in the same block stays local. The same
   holds for a marker assertion at the start of a block such as
   `trait Check: Sync {} impl Check for Word {}`. The trait and the impl

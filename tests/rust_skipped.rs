@@ -1386,6 +1386,40 @@ fn an_anonymous_constant_can_group_impls_without_changing_their_scope() {
 }
 
 #[test]
+fn a_hidden_associated_type_never_names_the_module_type() {
+    let file = "hidden_types.rs";
+    proved_and_changed("hidden-types", file, "outer_size", "Marker(pub u32)", "Marker(pub u16)");
+    let text = text_of(corpus(file));
+    let program = cverif::rust::parse_text(file, &text).unwrap();
+    // A call returning the size of the module's Marker would agree
+    // with this object. The actual associated type has size zero.
+    let image = Image::from_raw(&[4, 0x20, 0x70, 0x47], 0x1000, "00001000 T hidden_size\n").unwrap();
+    let report = verify(&program, &image, &Default::default());
+    assert!(matches!(status(&report, "hidden_size"), Status::Unsupported(_)));
+    let projection = "impl Start for Word";
+    // Removing the first block's local declaration and its Add impl
+    // really does select the module type, even with the second block.
+    let start = text.find("const _: () = {").unwrap();
+    let end = text.find(projection).unwrap();
+    let exposed = text.replacen(&text[start..end], "const _: () = { ", 1);
+    let program = cverif::rust::parse_text(file, &exposed).unwrap();
+    let report = verify(&program, &image, &Default::default());
+    assert_eq!(status(&report, "hidden_size"), &Status::Proved);
+
+    for extra in [
+        "use core::ops::Add;",
+        "impl<Marker> Trait for Marker {}",
+        "impl Trait for Marker { fn f() { impl Word { fn get() {} } } }",
+        "impl Other for Word { fn get() {} }",
+        "#[cfg(feature = \"other\")]",
+    ] {
+        let changed = text.replace(projection, &format!("{extra} {projection}"));
+        let why = cverif::rust::parse_text(file, &changed).err().unwrap();
+        assert!(why.contains("impl inside a block"), "{extra}: {why}");
+    }
+}
+
+#[test]
 fn an_assertion_of_a_bound_uses_a_trait_local_to_its_block() {
     proved_and_changed(
         "marker",
