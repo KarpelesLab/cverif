@@ -531,6 +531,66 @@ fn supplied_division_source_does_not_replace_the_contract() {
     assert_eq!(func(&r, "weekday").status, Status::Proved, "{}", describe(&r));
 }
 
+/// #289. The source only takes the remainder in the true arm. A merged
+/// region must retain that operation when the binary calls its helper.
+#[test]
+fn merged_guard_retains_the_remainder_with_a_supplied_divmod() {
+    // GCC -Og Cortex-M0 caller, with BL retargeted to a short Cortex-M3
+    // divmod implementation so the test needs neither a toolchain nor libgcc.
+    let code = [
+        0xb510u16, 0x000c, 0x2807, 0xd908, // push {r4,lr}; movs r4,r1; cmp r0,#7; bls done
+        0x2103, 0xf000, 0xf808, 0x2900, 0xd101, // movs r1,#3; bl divmod; cmp r1,#0; bne clear
+        0x2302, 0x431c, 0x2304, 0x439c, // movs r3,#2; orrs r4,r3; clear: movs r3,#4; bics r4,r3
+        0x0020, 0xbd10, // done: movs r0,r4; pop {r4,pc}
+        0xfbb0, 0xf2f1, 0xfb02, 0x0111, 0x4610, 0x4770, // udiv; mls; mov r0,r2; bx lr
+    ];
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    let names = "1000 T tick\n101e T __aeabi_uidivmod\n";
+    let mut image = cverif::image::Image::from_raw(&bytes, 0x1000, names).unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
+    let source = "
+        unsigned tick(unsigned n, unsigned v) {
+            if (n >= 8) {
+                if (n % 3 == 0) v |= 2u;
+                v &= ~4u;
+            }
+            return v;
+        }
+        unsigned long long __aeabi_uidivmod(unsigned n, unsigned d) {
+            return ((unsigned long long)(n % d) << 32) | (n / d);
+        }";
+    let check = |src: &str, image: &cverif::image::Image, joins: bool| {
+        let p = cverif::c::parse_text("ticks.c", src, &Default::default()).unwrap();
+        let mut opts = Options::default();
+        opts.merge_only = true;
+        opts.joins = joins;
+        verify(&p, image, &opts)
+    };
+    for joins in [false, true] {
+        let r = check(source, &image, joins);
+        for name in ["tick", "__aeabi_uidivmod"] {
+            assert_eq!(func(&r, name).status, Status::Proved, "{}", describe(&r));
+        }
+        assert!(func(&r, "tick").unconditional);
+        assert_eq!(func(&r, "tick").paths, 2);
+        let r = check(&source.replace("n % 3", "n % 5"), &image, joins);
+        assert!(
+            matches!(func(&r, "tick").status, Status::Mismatch(_)),
+            "{}",
+            describe(&r)
+        );
+    }
+    // A source remainder on one arm cannot justify the contract when
+    // the binary passes zero on its call path (movs r1,#0).
+    image.segments[0].data[8] = 0;
+    let r = check(source, &image, true);
+    assert!(
+        matches!(&func(&r, "tick").status, Status::Inconclusive(reason) if reason.contains("divisor")),
+        "{}",
+        describe(&r)
+    );
+}
+
 #[test]
 fn implicit_division_checks_timing_of_both_operands() {
     let src = "unsigned long long __aeabi_idivmod(int x) { return 0; }

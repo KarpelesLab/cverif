@@ -18441,6 +18441,10 @@ impl<'a> CExec<'a> {
         self.accesses = accesses;
         self.access_seq += shift;
         self.seq_points = self.seq_points.max(a.seq_points) + 1;
+        // Either arm can lower / or % to a helper call (#289). These bits
+        // only select contracts to try. The target code and the divisor on
+        // the actual call path still have to satisfy the contract.
+        self.divides |= a.divides;
         // Facts that hold on one side only are dropped; they are found again when needed.
         self.claims.retain(|c| a.claims.contains(c));
         self.read_structs.retain(|c| a.read_structs.contains(c));
