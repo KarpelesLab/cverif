@@ -43,6 +43,14 @@ fn word(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '"' | '\'')) || text.starts_with("@$")
 }
 
+/// A literal token, including a character but not a lifetime.
+pub(super) fn literal(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_digit())
+        || matches!(text, "true" | "false")
+        || text.contains('"')
+        || text.matches('\'').count() >= 2
+}
+
 /// A word that can be a segment of a path. `@$` begins the root of
 /// another crate, which only an expansion writes.
 fn segment(text: &str) -> bool {
@@ -349,8 +357,9 @@ fn closure_result(input: &mut Tokens<'_, '_>) -> Result<()> {
     Ok(())
 }
 
-/// The extent of an expression: up to the first `,`, `;` or `=>` that no
-/// group, no generic argument list and no closure parameter list holds.
+/// An expression usually ends at the first `,`, `;` or `=>` outside a
+/// group, generic argument list or closure parameter list. A repetition
+/// can also place the next argument right after the expression.
 ///
 /// `<` and `|` have two readings each. Where an operand is expected, `<`
 /// opens a qualified path and `|` the parameters of a closure, and both
@@ -471,6 +480,12 @@ pub(super) fn expression(input: &mut Tokens<'_, '_>) -> Result<bool> {
             }
             _ if word(text) && (matches!(text, "true" | "false") || !RESERVED.contains(&text)) => {
                 input.next()?;
+                // In `$($t:ty, $msg:expr)*`, a path immediately after a
+                // literal starts the next type. A cast, operator or
+                // postfix expression can still continue this one.
+                if literal(text) && (segment(input.peek()) || literal(input.peek())) {
+                    break;
+                }
                 operand = false;
             }
             _ => {
@@ -683,6 +698,11 @@ mod tests {
     #[test]
     fn an_expression_ends_where_rustc_ends_it() {
         for (text, extent) in [
+            (r#""msg" core::num::NonZeroU8, "next""#, r#""msg""#),
+            ("1 + 2 u32, 3", "1+2"),
+            ("true false", "true"),
+            ("1 as u32, 2", "1asu32"),
+            ("1u32.wrapping_add(2), 3", "1u32.wrapping_add(2)"),
             ("a < b, c", "a<b"),
             ("a << 2, c", "a<<2"),
             ("a >= b, c", "a>=b"),

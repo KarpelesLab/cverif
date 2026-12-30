@@ -512,12 +512,7 @@ fn capture<'s>(
         }
         "literal" => {
             input.eat("-");
-            let word = input.peek();
-            if !word.starts_with(|c: char| c.is_ascii_digit())
-                && !matches!(word, "true" | "false")
-                && !word.contains('"')
-                && word.matches('\'').count() < 2
-            {
+            if !extent::literal(input.peek()) {
                 return Ok(None);
             }
             input.next()?;
