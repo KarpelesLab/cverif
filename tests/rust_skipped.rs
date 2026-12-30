@@ -2728,7 +2728,18 @@ fn a_refusal_for_a_macro_says_where_the_macro_is_from() {
         ),
         ("pm::make!(Guard);", "unsupported Rust item macro 'pm::make!'"),
         ("#[pm::attach] pub fn g() {}", "unsupported attribute path 'pm::...'"),
-        ("#[derive(pm::Thing)] pub struct Other;", "unexpanded Rust derive"),
+        (
+            "#[derive(pm::Thing)] pub struct Other;",
+            "unexpanded Rust derive 'pm::Thing'",
+        ),
+        (
+            "#[derive(Clone, ::pm::Thing)] pub struct Other;",
+            "unexpanded Rust derive '::pm::Thing'",
+        ),
+        (
+            "#[derive(::pm::Clone)] pub struct Other;",
+            "unexpanded Rust derive '::pm::Clone'",
+        ),
         (
             "pub fn g() { #[pm::attach] fn inner() {} }",
             "unexpanded Rust attribute 'pm' inside an item on line 1",
@@ -4320,6 +4331,12 @@ fn an_imported_local_trait_leaves_the_builtin_derive_in_scope() {
     let file = "trait_derive.rs";
     proved_and_changed("trait_derive", file, "shifted", "wrapping_add(7)", "wrapping_add(8)");
     let src = text_of(corpus(file));
+    let shadowed = src.replace("#![no_std]", "#![no_std]\nmod core {}");
+    let why = cverif::rust::parse_text(file, &shadowed).err().unwrap();
+    assert!(
+        why.contains("unresolved Rust derive import '::core::clone::Clone'"),
+        "{why}"
+    );
     for change in [
         src.replace("use crate::Hash;", "use unknown::Hash;"),
         src.replace("use crate::aliases::*;", "use unknown::Eq;"),

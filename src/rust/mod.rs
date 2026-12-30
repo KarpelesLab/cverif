@@ -992,18 +992,21 @@ impl<'a> Export<'a> {
                 let mut args = attr.group("(")?;
                 attr.done()?;
                 while !args.t.is_empty() {
+                    let absolute = args.eat("::");
                     let mut name = args.ident()?;
-                    let mut path = name.to_owned();
+                    let mut path = if absolute { format!("::{name}") } else { name.to_owned() };
                     while args.eat("::") {
                         name = args.ident()?;
                         path = modules::join(&path, name);
                     }
-                    if !matches!(
-                        name,
-                        "Copy" | "Clone" | "Debug" | "PartialEq" | "Eq" | "Default" | "Hash" | "PartialOrd" | "Ord"
-                    ) {
-                        let root = path.split_once("::").map(|(root, _)| root);
-                        return Err(procedural("unexpanded Rust derive".into(), root));
+                    let root = path.trim_start_matches("::").split_once("::").map(|(root, _)| root);
+                    if absolute && !matches!(root, Some("core" | "std"))
+                        || !matches!(
+                            name,
+                            "Copy" | "Clone" | "Debug" | "PartialEq" | "Eq" | "Default" | "Hash" | "PartialOrd" | "Ord"
+                        )
+                    {
+                        return Err(procedural(format!("unexpanded Rust derive '{path}'"), root));
                     }
                     self.derives.push(path);
                     if !args.eat(",") {

@@ -13,7 +13,7 @@ mod inner {
     use crate::Hash;
 
     #[repr(transparent)]
-    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, ::core::clone::Clone, PartialEq, Eq, Hash)]
     struct Id(Eq);
 
     impl Hash for Id {

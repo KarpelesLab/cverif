@@ -173,7 +173,12 @@ pub(super) fn traits<'a>(names: &Names, d: &'a Decl<'_>) -> Result<Vec<&'a str>>
             || names.is_imported(&modules::join(&d.module, name))
             || names.imported_macro(&d.module, name)?
         {
-            let path = names.resolve(&d.module, spelling)?;
+            // Absolute standard paths bypass module aliases. The same
+            // shadow checks on the library root still apply below.
+            let path = match spelling.strip_prefix("::") {
+                Some(path) => path.to_owned(),
+                None => names.resolve(&d.module, spelling)?,
+            };
             // A bare derive is looked up in the macro namespace. An
             // imported trait or type alias (e.g. Hash) can also name a
             // macro, but only the latter changes this lookup.
