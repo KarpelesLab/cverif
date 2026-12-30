@@ -161,6 +161,7 @@ impl<'s> Paths<'s> {
         }
         if !paths.empty() {
             paths.names.finish_imports(
+                modules::ImportPass::MacroIndex,
                 &paths.local.keys().cloned().collect(),
                 &paths.private.keys().cloned().collect(),
             )?;

@@ -3928,3 +3928,49 @@ fn a_glob_over_a_dependency_admits_a_re_export_of_the_library() {
     assert!(why.contains("unsupported Cargo glob item 'helpers::Some'"), "{why}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_glob_can_name_a_module_an_item_macro_declares() {
+    let file = "generated_glob.rs";
+    proved_and_each_changed(
+        "generated_glob",
+        file,
+        &["lookup"],
+        &[
+            ("lookup", "FIRST => 3", "FIRST => 4"),
+            ("lookup", "SECOND => 8", "SECOND => 9"),
+        ],
+    );
+    let text = text_of(corpus(file));
+    for changed in [
+        text.replace("pub mod all", "mod all"),
+        text.replace("pub mod all", "pub mod other"),
+        text.replace("pub mod all", "#[cfg(any())] pub mod all"),
+    ] {
+        let err = cverif::rust::parse_text(file, &changed).err().unwrap();
+        assert!(err.contains("unresolved or private Rust glob import"), "{err}");
+    }
+}
+
+#[test]
+fn a_generated_glob_cannot_silently_change_a_macro_call() {
+    let text = r#"
+        mod original {
+            macro_rules! pick { () => { 1u32 } }
+            pub(crate) use pick;
+        }
+        mod other {
+            macro_rules! pick { () => { 2u32 } }
+            pub(crate) use pick;
+        }
+        macro_rules! declare {
+            () => { mod generated { pub(crate) use crate::other::pick; } }
+        }
+        use original::*;
+        use generated::*;
+        declare!();
+        pub fn f() -> u32 { pick!() }
+    "#;
+    let err = cverif::rust::parse_text("changed.rs", text).err().unwrap();
+    assert!(err.contains("ambiguous Rust glob import of macro"), "{err}");
+}

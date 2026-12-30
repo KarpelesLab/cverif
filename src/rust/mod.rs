@@ -1965,9 +1965,11 @@ pub(crate) fn parse_unit(
         ));
     }
     krate.names.check_editions()?;
-    let exports = krate
-        .names
-        .finish_imports(&macro_calls.exported, &macro_calls.private)?;
+    let exports = krate.names.finish_imports(
+        modules::ImportPass::Expanded,
+        &macro_calls.exported,
+        &macro_calls.private,
+    )?;
     krate.names.compare_editions()?;
     macro_calls.validate(&krate.names)?;
     // A macro that is left in an item was not read. With the imports

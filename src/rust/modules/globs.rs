@@ -5,6 +5,12 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::rust) enum ImportPass {
+    MacroIndex,
+    Expanded,
+}
+
 fn inside(module: &str, ancestor: &str) -> bool {
     ancestor.is_empty() || module == ancestor || module.strip_prefix(ancestor).is_some_and(|s| s.starts_with("::"))
 }
@@ -681,6 +687,7 @@ impl Names {
 
     pub(in crate::rust) fn finish_imports(
         &mut self,
+        pass: ImportPass,
         exported: &HashSet<String>,
         private: &HashSet<String>,
     ) -> Result<Exports> {
@@ -718,6 +725,17 @@ impl Names {
                     globs.members.insert(source.clone(), items);
                 }
                 imports.entry(module).or_default().push((source, visible));
+                continue;
+            }
+            // An item macro can declare the module or enum this glob
+            // imports. Leave an absent source out of the preliminary
+            // macro index. After expansion the entire import tree is
+            // rebuilt, and every macro path used is checked against it.
+            if pass == ImportPass::MacroIndex
+                && !source.is_empty()
+                && !self.modules.contains(&source)
+                && !globs.enums.contains(&source)
+            {
                 continue;
             }
             let mut parent = String::new();

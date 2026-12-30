@@ -3,7 +3,7 @@
 
 mod globs;
 use super::{Cursor, Result, primitive, primitive_name};
-pub(super) use globs::{Visibility, visibility};
+pub(super) use globs::{ImportPass, Visibility, visibility};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;

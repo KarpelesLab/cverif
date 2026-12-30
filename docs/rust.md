@@ -787,6 +787,12 @@ precedence over a glob or a `#[macro_use]` crate import. A glob can
 repeat the same export as `#[macro_use]`. Competing definitions from
 globs and cyclic glob dependencies remain unsupported.
 
+An item macro can declare the module or enum that a glob imports,
+even when the glob comes first. The initial macro index leaves out
+globs with an as yet undeclared source. After expansion every glob
+must resolve with the required visibility, and every macro expanded
+by path must still resolve to the same definition.
+
 A re-export is followed through the dependencies of a dependency. With
 `pub use deep::prelude;` in one crate, `pub use middle::prelude::add;`
 or `pub use middle::prelude::*;` in the next brings the macro that
