@@ -12880,6 +12880,7 @@ fn both_ways(o: &mut FuncOutcome, mut again: FuncOutcome, assumptions: &[&str], 
             a.label(),
             a.detail()
         ));
+        shows(&mut o.report, again.report.detail.take().and_then(|d| d.explanation));
         o.cov.clear();
         o.bytes.clear();
         ct_hooks::ct_unsettled(&mut o.report);
@@ -12890,6 +12891,34 @@ fn both_ways(o: &mut FuncOutcome, mut again: FuncOutcome, assumptions: &[&str], 
     o.report.conflicts += again.report.conflicts;
     o.report.work += again.report.work;
     o.report.cert.add(&again.report.cert);
+}
+
+/// The result `r` now names what another reading of its function found (`not_sure`: proved
+/// under one reading of the build or of the source, a difference or an open question under
+/// the other).  What there is to show of it is then that reading's, `theirs`: the path and
+/// the counterexample of its difference, or the goal it left open (issue #278: such a
+/// result kept what the proved reading had to show, nothing, and `--explain` said of it
+/// that nothing was compared).  The paths of a dump stay the first reading's.
+fn shows(r: &mut FuncReport, theirs: Option<crate::explain::Explanation>) {
+    match &mut r.detail {
+        Some(d) => d.explanation = theirs,
+        None => {
+            r.detail = theirs.map(|e| {
+                Box::new(crate::explain::FuncDetail {
+                    explanation: Some(e),
+                    ..Default::default()
+                })
+            });
+        }
+    }
+}
+
+/// Whether what there is to show of a result that names two readings of its function is
+/// the second's (`shows`): the first reading (`mine`) proved the function or found no
+/// difference within its bounds, or left open what the second (`theirs`) finds different.
+fn shown_is_theirs(mine: &Status, theirs: &Status) -> bool {
+    matches!(mine, Status::Proved | Status::Bounded(_))
+        || (!matches!(mine, Status::Mismatch(_)) && matches!(theirs, Status::Mismatch(_)))
 }
 
 /// Whether two constant-time results say the same to every caller: the claim, and all that
@@ -16584,11 +16613,14 @@ fn verify_attempt(
         let relied = again.report.assumes.iter().any(|a| a == ALIGNMENT_RELIED);
         let guessed = again.report.assumes.iter().any(|a| a == HOSTED_GUESS);
         match &again.report.status {
+            // (The report of that reading is taken whole, with what it shows of its
+            // difference.)
             Status::Mismatch(_) => {
                 differs_aligned = true;
                 out.report = again.report;
                 out.cov = again.cov;
                 out.bytes = again.bytes;
+                why_mismatch = None;
             }
             // (Proved by a reading in which no call was given the promise: a result like
             // any other.)
@@ -16596,6 +16628,7 @@ fn verify_attempt(
                 out.report = again.report;
                 out.cov = again.cov;
                 out.bytes = again.bytes;
+                why_mismatch = None;
             }
             status => {
                 out.report.status = match status {
@@ -16611,7 +16644,6 @@ fn verify_attempt(
                 }
             }
         }
-        why_mismatch = None;
     }
     if let Status::Mismatch(why) = &out.report.status
         && (!ctx.unlinked_library.is_empty() || !ctx.allocators.is_empty())
@@ -16632,6 +16664,12 @@ fn verify_attempt(
         let relied = again.report.assumes.iter().any(|a| a == HYPOTHETICAL);
         if let Status::Mismatch(_) = &again.report.status {
             out.report.status = again.report.status;
+            // The difference that stands is the one this reading found, and what is shown
+            // of it is this reading's: its path and its counterexample (issue #278: the
+            // status was taken and the explanation left behind, so that `--explain` said
+            // of a MISMATCH that nothing was compared).  The first reading's, where this
+            // one kept none.
+            why_mismatch = again.report.detail.and_then(|d| d.explanation).or(why_mismatch);
         } else if as_library.trial_allocations {
             let names: Vec<_> = ctx.allocators.iter().copied().collect();
             // (Within a reading made with the promise of an alignment: that too.)
@@ -16650,6 +16688,7 @@ fn verify_attempt(
             out.report = again.report;
             out.cov = again.cov;
             out.bytes = again.bytes;
+            why_mismatch = None;
         } else {
             // (A freestanding program's call of the compiler's built-in is given the
             // library's meaning, like a hosted program's call: what is missing for it is
@@ -16682,7 +16721,6 @@ fn verify_attempt(
                 of.join(", and of ")
             ));
         }
-        why_mismatch = None;
     }
     if matches!(out.report.status, Status::Mismatch(_) | Status::Unsupported(_)) {
         // Nothing about this function counts as verified.
@@ -16691,7 +16729,10 @@ fn verify_attempt(
     }
     let explanation = match &out.report.status {
         Status::Mismatch(_) => why_mismatch,
-        Status::Inconclusive(_) => why_inconclusive,
+        // (Left open by what came with a difference found on a path, above: a routine not
+        // proved to divide, what the C library promises.  The result names that difference,
+        // and its path and counterexample are what there is to show of it.)
+        Status::Inconclusive(_) => why_mismatch.or(why_inconclusive),
         Status::Bounded(why) => {
             let limit = why.split(';').next().unwrap_or(why);
             let mut e = why_bounded.unwrap_or_else(|| crate::explain::report::limit_only(limit));
@@ -16707,6 +16748,9 @@ fn verify_attempt(
     };
     let (paths, skipped_paths) = crate::explain::report::take_paths();
     if explanation.is_some() || !paths.is_empty() {
+        // (A report taken whole from another reading of the function, above, came with
+        // what is shown of its result: that is kept.)
+        let explanation = explanation.or_else(|| out.report.detail.take().and_then(|d| d.explanation));
         out.report.detail = Some(Box::new(crate::explain::FuncDetail {
             explanation,
             paths,
@@ -17294,6 +17338,12 @@ fn readings(
                     _ => None,
                 },
             };
+            if status.is_some()
+                && let Some(a) = alt
+                && shown_is_theirs(&o.report.status, &a.status)
+            {
+                shows(&mut o.report, a.detail.as_ref().and_then(|d| d.explanation.clone()));
+            }
             if let Some(a) = alt {
                 o.report.widen_non_snan = safe_widening_calls(&o.report) && safe_widening_calls(a);
                 for m in &a.modulo {
@@ -17689,6 +17739,12 @@ fn weaker_hosted_reading(o: &mut FuncOutcome, a: Option<&FuncReport>) {
             _ => None,
         },
     };
+    if status.is_some()
+        && let Some(a) = a
+        && shown_is_theirs(&o.report.status, &a.status)
+    {
+        shows(&mut o.report, a.detail.as_ref().and_then(|d| d.explanation.clone()));
+    }
     if let Some(a) = a {
         o.report.widen_non_snan = safe_widening_calls(&o.report) && safe_widening_calls(a);
         for m in &a.modulo {
@@ -19829,7 +19885,12 @@ fn library_routine(
     }
     r.cov.clear();
     r.report.library = Some(spec.what);
-    r.report.detail = None;
+    // (What is shown of a routine: where its code differs from the text of its name, the
+    // path and the inputs of that difference; of any other result nothing, the text being
+    // one the reader does not have.)
+    if !matches!(r.report.status, Status::Mismatch(_)) {
+        r.report.detail = None;
+    }
     r.report.millis = start.elapsed().as_millis();
     if spec.kind == crate::library::Kind::Sign
         && let Status::Mismatch(why) = &r.report.status

@@ -1859,6 +1859,82 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
     }
 }
 
+/// What `--explain` says of a result that carries no explanation of a path: what else there
+/// is to show of it, or why there is no path to show.  Never that the function was not
+/// verified: every function with a result was looked at, and a difference in particular was
+/// found by comparing (issue #278: a MISMATCH and every CT-VIOLATION were said to be of a
+/// function that "was not verified").
+///
+/// * A function that is not constant time: each instruction found, where it is in the source
+///   and in the binary, and the two runs that tell it apart (the same public inputs, two
+///   values of the secrets); then the callees it gives secrets to that are not constant
+///   time, each with its own violation.
+/// * A routine written in assembly, or a naked function: its bytes are compared with the
+///   text of the source instruction by instruction, so a difference has no path and no input.
+/// * Anything else says what kind of result it is, and that the line above is all of it.
+fn unexplained(f: &cverif::verify::FuncReport, names: &cverif::explain::Names) -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let ct = f
+        .constant_time
+        .as_ref()
+        .filter(|_| matches!(f.status, Status::CtViolation(_)));
+    if let Some(ct) = ct.filter(|ct| !ct.violations.is_empty() || !ct.callee_violations.is_empty()) {
+        for (i, (v, source)) in ct.violations.iter().enumerate() {
+            let label = if i == 0 { "violated:" } else { "also:" };
+            let _ = writeln!(o, "  {label:<10} constant time: {}", v.reason);
+            let mut at = Vec::new();
+            if let Some((file, line)) = source {
+                at.push(format!("source {file}:{line}"));
+            }
+            at.push(match names.locate(v.addr) {
+                Some(s) => format!("binary {:#x} <{s}>", v.addr),
+                None => format!("binary {:#x}", v.addr),
+            });
+            let _ = writeln!(o, "  at:        {}", at.join(", "));
+            if !v.witness.is_empty() {
+                let _ = writeln!(o, "  two runs:  {}", v.witness);
+            }
+        }
+        for (name, why) in &ct.callee_violations {
+            let _ = writeln!(
+                o,
+                "  in callee: {name}, which is given secrets here and is not constant time: {why}"
+            );
+        }
+        for more in &ct.after_indirect {
+            let _ = writeln!(o, "  conditional: {more}");
+        }
+        if let Some(cut) = &ct.cut_short {
+            let _ = writeln!(o, "  also:      {cut}");
+        }
+        return o;
+    }
+    let by_text = "its bytes are compared with the text of its source instruction by instruction: \
+                   there is no path and no input to show, the line above is the first difference";
+    let why = match &f.status {
+        _ if f.assembly => format!("a routine written in assembly: {by_text}"),
+        Status::Mismatch(why) if why.starts_with("naked function: ") => format!("a naked function: {by_text}"),
+        Status::Mismatch(_) => "the difference is the one the line above names: no path or counterexample was \
+                                recorded with it"
+            .to_string(),
+        Status::CtViolation(_) => {
+            "the violation is the one the line above names: no instruction or pair of runs was recorded with it"
+                .to_string()
+        }
+        Status::Bounded(_) => {
+            "no path to show: the verification stopped at the limit the line above names, with no difference found"
+                .to_string()
+        }
+        Status::Unsupported(_) => "no path to show: the comparison stopped at what the line above says is not \
+                                   supported, and no difference is claimed"
+            .to_string(),
+        _ => "no path to show: the line above says what is not settled, and no difference is claimed".to_string(),
+    };
+    let _ = writeln!(o, "  ({why})");
+    o
+}
+
 /// `--dump`, `--explain` and the detailed part of `-v`.
 fn print_details(r: &Report, image: &Image, prog: &cverif::c::ast::Program, a: &Args, style: cverif::explain::Style) {
     if a.opts.dump == 0 && a.explain.is_none() && !a.verbose {
@@ -1884,7 +1960,7 @@ fn print_details(r: &Report, image: &Image, prog: &cverif::c::ast::Program, a: &
             println!("== {} {}: {} ==", f.status.label(), f.name, f.status.detail());
             match f.detail.as_ref().and_then(|d| d.explanation.as_ref()) {
                 Some(e) => print!("{}", e.text(&names, style)),
-                None => println!("  (nothing was compared: the function was not verified)"),
+                None => print!("{}", unexplained(f, &names)),
             }
         }
         for n in only {

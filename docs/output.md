@@ -394,9 +394,47 @@ counterexample with the value of each side:
     b = 1  (r1)
 ```
 
-For INCONCLUSIVE and BOUNDED results the same block names the goal that was left
+A MISMATCH has that block whichever run of the function found the difference: with its
+callees compared as calls or followed, in the order of evaluation and under the
+contraction of products that the difference stands in, and where the function was read
+a second time (a call given the meaning the C library promises of it, in a freestanding
+program or where the routine's code is not in the input), the path and the counterexample
+of the reading the result reports. A difference of calls (`binary calls g where the source
+is calling f`) has the path that leads to the two calls and an input that takes it. A
+library routine that differs from the text of its name is explained against that text
+(`source <library>:3`).
+
+A result that is INCONCLUSIVE because of a difference shows that difference: one found
+under one reading only of what the image does not record (`not_sure: proved where ...,
+but where ...: MISMATCH: ...`), or one the C library's meaning of a call takes away (`...;
+the binary may rely on what the C library promises of memcpy`). The block is then the
+one of the reading that differs.
+
+For other INCONCLUSIVE results and for BOUNDED ones the same block names the goal that was left
 undecided, both terms, and the limit that stopped the proof (and whether a proof by
-induction over the loop was attempted, with the obstacle it met). `--explain` and `-v` also print the text of
+induction over the loop was attempted, with the obstacle it met).
+
+A CT-VIOLATION is not a difference of values, and its block lists what was found instead:
+each instruction that is not constant time (`violated:`, then `also:` for the further
+ones), where it is in the source and in the binary (`at:`), and the two runs that tell it
+apart, with the same public inputs and two values of the secrets (`two runs:`); then each
+callee the function gives secrets to that is not constant time for them (`in callee:`),
+with that callee's own violation:
+
+```
+== CT-VIOLATION leak: the condition of the branch `bpl 0x1000e` depends on secrets at 0x10006 <leak+0x6> (source ct.c:8): false with secret key = 0x1; true with secret key = 0x0 ==
+  violated:  constant time: the condition of the branch `bpl 0x1000e` depends on secrets
+  at:        source ct.c:8, binary 0x10006 <leak+0x6>
+  two runs:  false with secret key = 0x1; true with secret key = 0x0
+```
+
+Where a result has no path to show, the block is one line in parentheses that says why:
+a routine written in assembly or a naked function is compared with the text of its source
+instruction by instruction, so its difference is the instruction the result names and has
+no input; an UNSUPPORTED function stopped at what is not supported, and no difference is
+claimed of it.
+
+`--explain` and `-v` also print the text of
 every unproved source line and a disassembly of every unproved range of machine code.
 The heading of a range (`unproved machine code 0x10000-0x10034 <m_add> (52 bytes)`) names
 the function of its first byte, as `<name>` or `<name+0x12>`, and the range may run on
@@ -459,11 +497,13 @@ second external call, `x{after call #2 to f}` memory as that call left it,
 
 The JSON report carries the same explanation for every function that is not proved, as
 an `"explanation"` member of its entry in `"functions"` (absent for proved and
-unsupported functions; the report's `"version"` is unchanged since nothing else moved):
+unsupported functions, for a routine compared with its assembly text, and for a
+CT-VIOLATION, whose record is the `"constant_time"` member; the report's `"version"` is
+unchanged since nothing else moved):
 
 | Member | Contents |
 |---|---|
-| `outcome` | `mismatch`, `inconclusive` or `bounded` |
+| `outcome` | `mismatch`, `inconclusive` or `bounded`; `mismatch` also in an INCONCLUSIVE function whose result names a difference (one reading of two, or one that the C library's meaning of a call takes away): the explanation is that difference's |
 | `goal` | what kind of thing was compared: `return_value`, `memory`, `argument`, `call_target`, `register`, `volatile`, `call_sequence`, `limit` (bounded), `other` |
 | `what`, `reason` | the goal and the result in words (`reason` is the limit's name when bounded) |
 | `induction_attempted` | bounded only: whether a proof by induction was tried |
