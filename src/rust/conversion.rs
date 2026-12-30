@@ -1,4 +1,4 @@
-//! Standard conversions, including slice conversions to fixed-size arrays.
+//! Standard conversions, including fallible integer and fixed-size array conversions.
 
 use super::block_expr::sequence;
 use super::expr::{cast, expr};
@@ -38,10 +38,10 @@ impl<'a> Parser<'_, 'a> {
         };
         c.expect("::")?;
         c.expect(method)?;
-        self.array_conversion_call(c, method, target, input, depth)
+        self.try_conversion_call(c, method, target, input, depth)
     }
 
-    pub(super) fn array_conversion_call(
+    pub(super) fn try_conversion_call(
         &mut self,
         c: &mut Cursor<'a>,
         method: &str,
@@ -54,7 +54,7 @@ impl<'a> Parser<'_, 'a> {
         let source = self.value_at(&mut args, input, depth + 1)?;
         args.eat(",");
         args.done()?;
-        let result = self.array_conversion_result(source, c, target, depth + 1)?;
+        let result = self.try_conversion_result(source, c, target, depth + 1)?;
         // An owned temporary can itself be indexed or borrowed.
         if memory::fixed(self.prog, result.ty).is_some() {
             return Ok(self.aggregate(result.loc, result.ty, vec![(0, result)]));
@@ -62,7 +62,49 @@ impl<'a> Parser<'_, 'a> {
         Ok(result)
     }
 
-    pub(super) fn array_try_into(
+    pub(super) fn integer_type(&self, ty: TypeId) -> bool {
+        expr::integer(ty) || self.names.types.is_wide(ty)
+    }
+
+    fn integer_cast(&mut self, value: Expr, to: TypeId) -> Result<Expr> {
+        if value.ty == to {
+            Ok(value)
+        } else if self.names.types.is_wide(value.ty) || self.names.types.is_wide(to) {
+            self.wide_cast(value, to)
+        } else {
+            Ok(cast(value, to))
+        }
+    }
+
+    /// Check the range before casting. Each bound that can exclude a
+    /// source value is itself representable in the source type. This
+    /// also covers usize/isize using the target's pointer width.
+    fn checked_integer(&mut self, input: Expr, target: TypeId) -> Result<(Expr, Expr)> {
+        let range = |ty| {
+            if self.names.types.is_wide(ty) {
+                (128, ty == self.names.types.wide[1])
+            } else {
+                (self.prog.bits(ty), self.prog.is_signed(ty))
+            }
+        };
+        let (from_bits, from_signed) = range(input.ty);
+        let (to_bits, to_signed) = range(target);
+        let mut valid = expr(input.loc, BOOL, EK::Const(1));
+        if from_signed && (!to_signed || from_bits > to_bits) {
+            let min = self.integer_item(input.loc, target, "MIN")?;
+            let min = self.integer_cast(min, input.ty)?;
+            valid = self.binary(">=", input.clone(), min)?;
+        }
+        if from_bits - u8::from(from_signed) > to_bits - u8::from(to_signed) {
+            let max = self.integer_item(input.loc, target, "MAX")?;
+            let max = self.integer_cast(max, input.ty)?;
+            let upper = self.binary("<=", input.clone(), max)?;
+            valid = self.binary("&&", valid, upper)?;
+        }
+        Ok((valid, self.integer_cast(input, target)?))
+    }
+
+    pub(super) fn inferred_try_into(
         &mut self,
         source: Expr,
         c: &mut Cursor<'a>,
@@ -71,16 +113,16 @@ impl<'a> Parser<'_, 'a> {
     ) -> Result<Expr> {
         self.check_memory_method("try_into")?;
         c.group("(")?.done()?;
-        let result = self.array_conversion_result(source, c, target, depth)?;
+        let result = self.try_conversion_result(source, c, target, depth)?;
         if expr::precedence(c.peek()) != 0 {
-            return Err("unknown target of Rust array conversion".into());
+            return Err("unknown target of Rust conversion".into());
         }
         Ok(result)
     }
 
-    /// Keep the Result private to this chain. The successful array or
-    /// reference is never stored in the scalar Result representation.
-    fn array_conversion_result(
+    /// Keep the Result private to this chain. A successful integer,
+    /// array or reference need not fit the scalar Result representation.
+    fn try_conversion_result(
         &mut self,
         source: Expr,
         c: &mut Cursor<'a>,
@@ -91,8 +133,34 @@ impl<'a> Parser<'_, 'a> {
         let method = c.next()?;
         self.check_memory_method(method)?;
         let mut args = c.group("(")?;
-        let propagate = method == "ok" && c.eat("?");
+        if self.integer_type(target) {
+            let source = if source.ty == expr::INFER && !infer::reads_local(&source) {
+                self.resolve(source, INT)?
+            } else {
+                source
+            };
+            if !self.integer_type(source.ty) {
+                return Err("expected a Rust integer conversion source".into());
+            }
+            self.core_paths = true;
+            // Snapshot the operand before evaluating even a successful
+            // expect's message. An unused result still has to fit.
+            let (save, input) = self.save("<conversion source>", source);
+            let (valid, value) = self.checked_integer(input, target)?;
+            let message = match method {
+                "unwrap" => None,
+                "expect" => {
+                    let msg = self.parse_expr(&mut args, 1, depth + 1)?;
+                    args.eat(",");
+                    Some(msg)
+                }
+                _ => return Err("unsupported Rust integer conversion method".into()),
+            };
+            args.done()?;
+            return Ok(sequence(save, self.require_variant(value, valid, message)?));
+        }
 
+        let propagate = method == "ok" && c.eat("?");
         let borrowed = memory::is_ref(self.prog, target);
         let array = if borrowed {
             self.prog.pointee(target).unwrap()
@@ -183,8 +251,12 @@ impl Names {
         match self.standard_item(path) {
             Some("convert::From") => Some("from"),
             Some("convert::Into") => Some("into"),
+            Some("convert::TryFrom") => Some("try_from"),
+            Some("convert::TryInto") => Some("try_into"),
             _ if prelude && spelling == "From" => Some("from"),
             _ if prelude && spelling == "Into" => Some("into"),
+            _ if prelude && spelling == "TryFrom" => Some("try_from"),
+            _ if prelude && spelling == "TryInto" => Some("try_into"),
             _ => None,
         }
     }
@@ -215,7 +287,7 @@ impl<'a> Parser<'_, 'a> {
     }
 
     // Leave qualified calls to unrelated local traits to ordinary dispatch.
-    pub(super) fn qualified_conversion(&self, c: &mut Cursor<'a>) -> Result<Option<(TypeId, TypeId)>> {
+    pub(super) fn qualified_conversion(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Option<Expr>> {
         let mut scan = *c;
         scan.expect("<")?;
         let Ok(owner) = scan.scalar_type(&self.names, self.module) else {
@@ -239,11 +311,35 @@ impl<'a> Parser<'_, 'a> {
         scan.expect("::")?;
         scan.expect(method)?;
         *c = scan;
-        Ok(Some(if method == "from" {
+        let (input, output) = if matches!(method, "from" | "try_from") {
             (param, owner)
         } else {
             (owner, param)
-        }))
+        };
+        self.trait_conversion_call(c, method, Some(input), Some(output), None, depth)
+            .map(Some)
+    }
+
+    /// An inferred destination belongs to the entire expression. A
+    /// further operator or method could have a different result type.
+    pub(super) fn trait_conversion_call(
+        &mut self,
+        c: &mut Cursor<'a>,
+        method: &str,
+        input: Option<TypeId>,
+        output: Option<TypeId>,
+        want: Option<TypeId>,
+        depth: usize,
+    ) -> Result<Expr> {
+        if matches!(method, "from" | "into") {
+            return self.convert_call(c, input, output, depth);
+        }
+        let target = output.or(want).ok_or("unknown target of Rust conversion")?;
+        let result = self.try_conversion_call(c, method, target, input, depth)?;
+        if output.is_none() && expr::precedence(c.peek()) != 0 {
+            return Err("unknown target of Rust conversion".into());
+        }
+        Ok(result)
     }
 
     pub(super) fn convert_call(

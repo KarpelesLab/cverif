@@ -1139,7 +1139,14 @@ impl<'a> Parser<'_, 'a> {
     /// Ordinary and angle-qualified paths share the same inherent
     /// primitive items. A type-qualified call supplies the receiver
     /// explicitly, unlike dot syntax with automatic dereferencing.
-    fn primitive_item(&mut self, loc: Loc, ty: TypeId, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+    fn primitive_item(
+        &mut self,
+        loc: Loc,
+        ty: TypeId,
+        c: &mut Cursor<'a>,
+        depth: usize,
+        want: Option<TypeId>,
+    ) -> Result<Expr> {
         if matches!(c.peek(), "cmp" | "partial_cmp") || cmp::comparison_op(c.peek()).is_some() {
             let method = c.next()?;
             self.check_memory_method(method)?;
@@ -1150,15 +1157,17 @@ impl<'a> Parser<'_, 'a> {
             self.check_memory_method("default")?;
             return self.default_value(loc, ty);
         }
-        if matches!(c.peek(), "from" | "into") {
+        if matches!(c.peek(), "from" | "into") || matches!(c.peek(), "try_from" | "try_into") && self.integer_type(ty) {
             let method = c.next()?;
-            self.check_memory_method(method)?;
-            let (input, output) = if method == "from" {
+            if matches!(method, "from" | "into") {
+                self.check_memory_method(method)?;
+            }
+            let (input, output) = if matches!(method, "from" | "try_from") {
                 (None, Some(ty))
             } else {
                 (Some(ty), None)
             };
-            return self.convert_call(c, input, output, depth);
+            return self.trait_conversion_call(c, method, input, output, want, depth);
         }
         if self.byte_number(ty)
             && let Some(value) = self.byte_item(ty, c, depth)?
@@ -1222,8 +1231,8 @@ impl<'a> Parser<'_, 'a> {
             "<" if c.t.get(1).is_some_and(|t| t.text == "dyn") => self.qualified_dynamic_call(c, depth),
             "<" if c.t.get(1).is_some_and(|t| matches!(t.text, "[" | "&")) => self.qualified_array_conversion(c, depth),
             "<" => {
-                if let Some((input, output)) = self.qualified_conversion(c)? {
-                    return self.convert_call(c, Some(input), Some(output), depth);
+                if let Some(value) = self.qualified_conversion(c, depth)? {
+                    return Ok(value);
                 }
                 if let Some(value) = self.qualified_cmp(c, depth)? {
                     return Ok(value);
@@ -1242,7 +1251,7 @@ impl<'a> Parser<'_, 'a> {
                     && scan.eat("::")
                 {
                     *c = scan;
-                    return self.primitive_item(loc, ty, c, depth);
+                    return self.primitive_item(loc, ty, c, depth, want);
                 }
                 self.trait_call(c, depth, want)
             }
@@ -1377,7 +1386,7 @@ impl<'a> Parser<'_, 'a> {
                     && !self.names.is_module(self.module, name)
                     && c.eat("::")
                 {
-                    return self.primitive_item(loc, ty, c, depth);
+                    return self.primitive_item(loc, ty, c, depth, want);
                 }
                 // A block alias names the same primitive or logical
                 // aggregate. Record methods use the owner's ordinary
@@ -1391,7 +1400,7 @@ impl<'a> Parser<'_, 'a> {
                         || c.t.get(1).is_some_and(|t| t.text == "default"))
                 {
                     c.next()?;
-                    return self.primitive_item(loc, ty, c, depth);
+                    return self.primitive_item(loc, ty, c, depth, want);
                 }
                 if !matches!(c.peek(), "::" | "!")
                     && let Some(value) = self.names.block.constants.get(name)
@@ -1474,8 +1483,12 @@ impl<'a> Parser<'_, 'a> {
                             c.expect(">")?;
                             c.expect("::")?;
                             c.expect(method)?;
-                            let (input, output) = if method == "from" { (param, None) } else { (None, param) };
-                            return self.convert_call(c, input, output, depth);
+                            let (input, output) = if matches!(method, "from" | "try_from") {
+                                (param, None)
+                            } else {
+                                (None, param)
+                            };
+                            return self.trait_conversion_call(c, method, input, output, want, depth);
                         }
                         if self.names.standard_item(&path) == Some("task::Poll") {
                             let ty = self.poll_annotation(c)?;
@@ -1511,7 +1524,7 @@ impl<'a> Parser<'_, 'a> {
                                 let ty = aliases::instantiate(c, self.prog, &self.names, self.module, &path)?;
                                 let Some(owner) = self.names.types.paths.get(&ty) else {
                                     c.expect("::")?;
-                                    return self.primitive_item(loc, ty, c, depth);
+                                    return self.primitive_item(loc, ty, c, depth, want);
                                 };
                                 owner.clone()
                             } else {
@@ -1597,11 +1610,12 @@ impl<'a> Parser<'_, 'a> {
                     return Ok(value);
                 }
                 if c.peek() == "("
-                    && let Some((interface, method @ ("from" | "into"))) = path.rsplit_once("::")
+                    && let Some((interface, method @ ("from" | "into" | "try_from" | "try_into"))) =
+                        path.rsplit_once("::")
                     && let Some((spelling, _)) = name.rsplit_once("::")
                     && self.names.conversion_trait(self.module, spelling, interface) == Some(method)
                 {
-                    return self.convert_call(c, None, None, depth);
+                    return self.trait_conversion_call(c, method, None, None, want, depth);
                 }
                 if c.peek() == "("
                     && let Some(spelling) = name.strip_suffix("::from")
@@ -1617,9 +1631,10 @@ impl<'a> Parser<'_, 'a> {
                     && !self.functions.contains_key(&path)
                     && let Some(owner) = path.strip_suffix("::try_from")
                     && let Some(&target) = self.names.types.named.get(owner)
-                    && self.is_array(target)
+                    && (self.is_array(target)
+                        || self.integer_type(target) && !self.names.primitive_params.contains(owner))
                 {
-                    return self.array_conversion_call(c, "try_from", target, None, depth);
+                    return self.try_conversion_call(c, "try_from", target, None, depth);
                 }
                 if c.peek() == "(" && !self.functions.contains_key(&path) && self.names.spin_loop(&path) {
                     return self.spin_loop(loc, c.group("(")?);
@@ -1863,10 +1878,10 @@ impl<'a> Parser<'_, 'a> {
                         }
                     }
                     if name == "try_into"
-                        && self.is_array(x.ty)
+                        && (self.is_array(x.ty) || self.integer_type(x.ty) || x.ty == INFER)
                         && let Some(target) = want
                     {
-                        self.array_try_into(x, c, target, nesting)?
+                        self.inferred_try_into(x, c, target, nesting)?
                     } else if self.is_array(x.ty)
                         && matches!(
                             name,
