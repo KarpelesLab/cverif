@@ -598,7 +598,9 @@ fn items<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>, de
         if !head.eat(lex::EMPTY_VIS) && head.eat("pub") && head.peek() == "(" {
             head.group("(")?;
         }
-        let module = matches!(head.peek(), "mod" | "impl" | "trait");
+        let mut associated = head;
+        associated.eat("unsafe");
+        let module = head.peek() == "mod" || matches!(associated.peek(), "impl" | "trait");
         let mut signature = head;
         signature.eat("const");
         signature.eat("async");

@@ -1052,3 +1052,28 @@ fn explicit_panics_are_obligations_in_diverging_arms() {
     let local = "macro_rules! panic { () => { 7u32 } } #[no_mangle] fn f(x:u32)->u32 { panic!() }";
     assert!(matches!(status(local, identity), Status::Mismatch(_)));
 }
+
+#[test]
+fn unsafe_associated_items_expand_after_cfg() {
+    let src = include_str!("corpus/rust_macro_associated.rs");
+    let changed = src.replace("wrapping_add(7)", "wrapping_add(9)");
+    let p = cverif::rust::parse_text("changed.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_macro_associated", 1, |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 1);
+        assert!(
+            matches!(r.funcs[0].status, Status::Mismatch(_)),
+            "{:?}",
+            r.funcs[0].status
+        );
+    });
+    // An enabled invocation without a definition must still prevent
+    // expansion, whether in the trait or its implementation.
+    for which in 0..2 {
+        let mut cases = src.match_indices("#[cfg(any())]");
+        let (at, attr) = cases.nth(which).unwrap();
+        let mut enabled = src.to_owned();
+        enabled.replace_range(at..at + attr.len(), "");
+        assert!(cverif::rust::parse_text("missing.rs", &enabled).is_err());
+    }
+}

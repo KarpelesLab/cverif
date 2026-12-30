@@ -649,6 +649,9 @@ impl<'s> Expander<'_, 's> {
                 }
             } else if let Some(body) = body {
                 out.extend_from_slice(&whole[..whole.len() - body.t.len() - 1]);
+                // Unsafe traits and impls contain associated items too.
+                // Keep the original header in the expanded source.
+                head.eat("unsafe");
                 if matches!(head.peek(), "impl" | "trait") {
                     let mark = self.defs.len();
                     self.items(body, out, module, depth + 1)?;

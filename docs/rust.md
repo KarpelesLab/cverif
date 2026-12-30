@@ -856,7 +856,11 @@ or recursive module files prevent reading the crate. Reading a source
 string with `rust::parse_text` still requires all modules to be inline.
 
 Expansion handles item and expression invocations, common captures and
-nested repetitions. An `item` capture takes an ordinary declaration or
+nested repetitions. Associated items in traits and implementations,
+including `unsafe trait` and `unsafe impl`, are filtered by `cfg` before
+their macros expand.
+
+An `item` capture takes an ordinary declaration or
 definition with its outer attributes and visibility. In `$($i:item)*`,
 each item includes its own semicolon when required, as in `struct Unit;`,
 `const N: u32 = { 3 };` or `make!();`. A braced function body or a
