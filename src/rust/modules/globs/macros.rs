@@ -72,6 +72,25 @@ impl Globs {
     }
 }
 
+impl Library {
+    /// An exported macro can invoke another dependency through a
+    /// public module or crate re-export, as in `$crate::helpers::m!`.
+    /// Keep the defining library for its edition and further $crate paths.
+    pub(in crate::rust) fn exported_macro(&self, item: &str) -> Option<(&Library, &str, &Arc<[String]>)> {
+        if let Some((name, body)) = self.macros.get_key_value(item) {
+            return Some((self, name, body));
+        }
+        let (module, name) = item.rsplit_once("::")?;
+        if !self.exports.modules.get("")?.contains(module.split("::").next()?) {
+            return None;
+        }
+        let target = self.names.resolve_module("", &join("crate", module)).ok()?;
+        let (lib, prefix) = self.names.dependency_module(&target)?;
+        let (key, body) = lib.macros.get_key_value(&join(&prefix, name))?;
+        Some((lib, key, body))
+    }
+}
+
 impl Names {
     pub(in crate::rust::modules) fn macro_binding(&self, key: &str) -> Option<&MacroBinding> {
         let (module, name) = split(key);

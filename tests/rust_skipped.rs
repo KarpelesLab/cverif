@@ -2032,6 +2032,28 @@ fn a_macro_reexported_through_a_dependency_of_a_dependency_is_known() {
             }
         }
     }
+    // An exported macro can use the same re-export in a direct call
+    // through its own crate, without a use statement in the caller.
+    let forward = r#"
+        pub extern crate middle;
+        #[macro_export] macro_rules! forward {
+            ($v:ident) => { $crate::middle::deep::write!($v) };
+        }
+    "#;
+    let indirect = |definition: &str, body: &str| {
+        let caller = body.replace("write!", "near::forward!");
+        let sources = [
+            (&*main, caller.as_str()),
+            (&*near, forward),
+            (&*middle, "pub extern crate deep;"),
+            (&*deep, definition),
+        ];
+        cargo_status("transitive-macro", &stream, graph, &sources)
+    };
+    assert_eq!(indirect(adds, value).unwrap(), Status::Proved);
+    let other = adds.replace("wrapping_add(3)", "wrapping_add(6)");
+    assert!(matches!(indirect(&other, value), Ok(Status::Mismatch(_))));
+    assert!(indirect(implements, guard).is_err_and(|e| e.contains("impl inside a block")));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -4244,4 +4266,64 @@ fn item_macro_errors_identify_the_invocation() {
         error.contains("no matching Rust macro arm while expanding 'entry!' on line 3 in crate::table"),
         "{error}"
     );
+}
+
+#[test]
+fn a_leading_block_import_can_qualify_a_macro() {
+    let file = "block_paths.rs";
+    proved_and_each_changed(
+        "block_paths",
+        file,
+        &["add", "other"],
+        &[
+            ("add", "second as source", "first as source"),
+            ("other", "wrapping_add(1)", "wrapping_add(2)"),
+        ],
+    );
+    let src = text_of(corpus(file));
+    let later = src.replace("use crate::{second as source};", "").replace(
+        "wrapping_add(source::inc!(x))",
+        "wrapping_add({ use crate::second as source; source::inc!(x) })",
+    );
+    assert!(cverif::rust::parse_text(file, &later).is_err());
+    for nested in ["use crate::first as source;", "mod source {}"] {
+        let changed = src.replace(
+            "wrapping_add(source::inc!(x))",
+            &format!("wrapping_add({{ {nested} source::inc!(x) }})"),
+        );
+        let refusal = cverif::rust::parse_text(file, &changed).err().unwrap();
+        assert!(refusal.contains("ambiguous Rust block macro path"), "{refusal}");
+    }
+}
+
+#[test]
+fn a_dependency_trait_and_a_builtin_derive_can_share_a_name() {
+    if !target_ready() {
+        return;
+    }
+    let dir = scratch("dependency-derive");
+    let lib = "#![no_std] pub trait Hash {}";
+    let src = r#"
+        #![no_std]
+        use helpers::Hash;
+        #[derive(Hash, Copy, Clone)]
+        #[repr(transparent)]
+        struct Id(u32);
+        impl Hash for Id {}
+        #[no_mangle] pub extern "C" fn f(x: u32) -> u32 { Id(x).0.wrapping_add(2) }
+    "#;
+    assert_eq!(
+        status(&with_dependency(&dir, lib, src, src).unwrap(), "f"),
+        &Status::Proved
+    );
+    let changed = src.replace("wrapping_add(2)", "wrapping_add(4)");
+    assert!(matches!(
+        status(&with_dependency(&dir, lib, &changed, src).unwrap(), "f"),
+        Status::Mismatch(_)
+    ));
+    let shadow = "#![no_std] pub trait Hash {} #[macro_export] macro_rules! Hash { () => {} }";
+    let built = "#![no_std] #[no_mangle] pub fn f(x: u32) -> u32 { x.wrapping_add(2) }";
+    let why = with_dependency(&dir, shadow, src, built).err().unwrap();
+    assert!(why.contains("unresolved Rust derive import"), "{why}");
+    std::fs::remove_dir_all(dir).unwrap();
 }

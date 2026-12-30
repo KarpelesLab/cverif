@@ -174,20 +174,29 @@ pub(super) fn traits<'a>(names: &Names, d: &'a Decl<'_>) -> Result<Vec<&'a str>>
             || names.imported_macro(&d.module, name)?
         {
             let path = names.resolve(&d.module, spelling)?;
-            // A bare derive is looked up in the macro namespace. A
-            // local trait or type alias (e.g. Hash) imported here can
-            // also name a macro, but only the latter changes this lookup.
-            if !spelling.contains("::")
-                && names.local_traits_and_aliases.contains(&path)
-                && !names.imported_macro(&d.module, name)?
-            {
-                continue;
+            // A bare derive is looked up in the macro namespace. An
+            // imported trait or type alias (e.g. Hash) can also name a
+            // macro, but only the latter changes this lookup.
+            if !spelling.contains("::") && !names.imported_macro(&d.module, name)? {
+                let ordinary = names.local_traits_and_aliases.contains(&path)
+                    || names.dependency_item(&path).is_ok_and(|entry| {
+                        entry.is_some_and(|(lib, item)| {
+                            lib.names.local_traits_and_aliases.contains(&item) && !lib.macros.contains_key(&item)
+                        })
+                    });
+                if ordinary {
+                    continue;
+                }
             }
             if !names.standard_item(&path).is_some_and(|item| {
                 item.rsplit("::").next() == Some(name)
                     && (canonical(item).is_some() || matches!(item, "hash::Hash" | "fmt::Debug"))
             }) {
-                return Err(format!("unresolved Rust derive import '{spelling}'"));
+                let module = modules::join("crate", &d.module);
+                return Err(format!(
+                    "unresolved Rust derive import '{spelling}' on line {} in {module}",
+                    d.loc.line
+                ));
             }
         }
     }

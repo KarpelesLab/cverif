@@ -804,6 +804,14 @@ precedence over a glob or a `#[macro_use]` crate import. A glob can
 repeat the same export as `#[macro_use]`. Competing definitions from
 globs and cyclic glob dependencies remain unsupported.
 
+A function can start with a crate-rooted module import such as
+`use crate::{tools as ops};` and invoke `ops::step!(x)` in its body.
+The path is checked again after expansion. If another block might
+change the meaning of `ops`, the crate stays unread. Imports in
+sibling methods belong to those methods alone. An exported macro
+can also call a macro through a crate it re-exports, for example
+`$crate::tools::step!(x)` after `pub extern crate tools;`.
+
 An item macro can declare the module or enum that a glob imports,
 even when the glob comes first. The initial macro index leaves out
 globs with an as yet undeclared source. After expansion every glob
@@ -1427,8 +1435,8 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   to 128 components including the enclosing record. A field with a
   user-defined implementation can prevent expansion. A derive imported
   from an unknown module prevents reading the crate. An imported
-  trait or type alias declared in this crate can share a name with a
-  derive. For example, `#[derive(Hash)]` still names the standard
+  trait or type alias declared in this crate or a resolved Cargo
+  dependency can share a name with a derive. For example, `#[derive(Hash)]` still names the standard
   macro when `use crate::Hash;` brings only a trait into scope.
 - `#[derive(Default)]` initializes each field in declaration order. A
   nested field can use its own derive or a supported handwritten

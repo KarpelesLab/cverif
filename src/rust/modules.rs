@@ -255,6 +255,11 @@ impl super::Parser<'_, '_> {
     /// Never modify module aliases, which also serve qualified paths and
     /// code defined outside this block.
     pub(super) fn enter_imports(&mut self, mut scan: Cursor<'_>) -> Result<HashSet<String>> {
+        let leading = if scan.peek() == "use" {
+            Names::leading_imports(scan).unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
         let mut items = Names::default();
         let visible = Visibility::Local(self.module.into());
         while !scan.t.is_empty() {
@@ -292,6 +297,7 @@ impl super::Parser<'_, '_> {
             };
             self.names.check_primitive_import(name, &path)?;
             if !self.names.known_import(&path)
+                && !(self.names.modules.contains(&path) && leading.get(name) == Some(&alias.path))
                 && !self.functions.contains_key(&path)
                 && !self.names.constants.contains_key(&path)
                 && self.names.const_function(&path)?.is_none()
@@ -1266,6 +1272,22 @@ impl Names {
         if visible < scope {
             scope.clone_from(visible);
         }
+    }
+
+    /// Leading, unconditional imports of a function body. Only a
+    /// crate-rooted import has a target independent of the other names
+    /// in the block. Resolve a qualified macro through that module path
+    /// before expansion, then validate it against the final crate.
+    pub(super) fn leading_imports(mut body: Cursor<'_>) -> Result<HashMap<String, String>> {
+        let mut names = Self::default();
+        while body.eat("use") {
+            names.import("", &Visibility::Local(String::new()), &mut body)?;
+        }
+        Ok(Arc::unwrap_or_clone(names.aliases)
+            .into_iter()
+            .filter(|(_, alias)| alias.path.starts_with("crate::"))
+            .map(|(name, alias)| (name, alias.path))
+            .collect())
     }
 
     /// Parse a use tree including nested groups, self and renaming.

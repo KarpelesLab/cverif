@@ -303,7 +303,7 @@ impl<'s> Paths<'s> {
             let Some(lib) = self.deps.get(dep) else {
                 return Ok(None);
             };
-            let Some((name, body)) = lib.macros.get_key_value(item) else {
+            let Some((lib, name, body)) = lib.exported_macro(item) else {
                 return Ok(None);
             };
             *remaining = remaining.checked_sub(body.len()).ok_or("Rust macro import limit")?;
