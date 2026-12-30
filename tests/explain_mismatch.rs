@@ -321,23 +321,35 @@ fn a_followed_callee_s_difference_is_shown_in_its_caller() {
 /// A run with a cache keeps the results that are proofs; a difference is found again, and
 /// explained, by the run that asks for it.
 #[test]
-#[ignore = "unfinished (#278): fails on the work in progress it tests"]
 fn a_cache_does_not_take_the_explanation() {
-    let Some((dir, obj)) = compile("cached", "ways.c", &M3) else {
-        return;
-    };
     let src = corpus("ways.c");
-    let (obj, src) = (obj.to_str().unwrap(), src.to_str().unwrap());
-    let first = cverif(&dir, &["--cache", "cache", obj, src]);
-    let again = cverif(&dir, &["--cache", "cache", obj, src]);
-    assert!(again.contains("(cached)"), "nothing was kept:\n{again}");
-    assert_eq!(verdict(&first, "take").0, "MISMATCH", "{first}");
-    assert_eq!(verdict(&again, "take").0, "MISMATCH", "{again}");
-    let r = cverif(&dir, &["--cache", "cache", "--explain", obj, src]);
-    for name in [
-        "plain", "take", "follows", "leaf", "sequence", "orders", "relies", "wraps",
+    for (name, flags) in [
+        ("cached", &M3[..]),
+        ("cached_readings", &["-mcpu=cortex-m3", "-ffreestanding", "-g0"][..]),
     ] {
-        shows_difference(&r, name);
+        let Some((dir, obj)) = compile(name, "ways.c", flags) else {
+            return;
+        };
+        let (obj, src) = (obj.to_str().unwrap(), src.to_str().unwrap());
+        let first = cverif(&dir, &["--cache", "cache", obj, src]);
+        let again = cverif(&dir, &["--cache", "cache", obj, src]);
+        assert!(again.contains("(cached)"), "nothing was kept:\n{again}");
+        assert_eq!(verdict(&first, "take").0, "MISMATCH", "{first}");
+        assert_eq!(verdict(&again, "take").0, "MISMATCH", "{again}");
+        let r = cverif(&dir, &["--cache", "cache", "--explain", obj, src]);
+        for f in ["plain", "take", "follows", "leaf", "sequence", "orders", "relies"] {
+            shows_difference(&r, f);
+        }
+        // With the compiler options recorded, signed overflow is
+        // undefined. Only the extra wrapping reading needs an explanation.
+        if flags.contains(&"-g0") {
+            assert_eq!(verdict(&r, "wraps").0, "INCONCLUSIVE", "{r}");
+            shows_difference(&r, "wraps");
+            assert!(block(&r, "wraps").join("\n").contains("0x7fffffff"), "{r}");
+        } else {
+            assert_eq!(verdict(&r, "wraps").0, "PROVED", "{r}");
+            assert!(!r.contains("PROVED wraps:"), "{r}");
+        }
     }
 }
 
