@@ -10895,8 +10895,7 @@ impl<'a> CExec<'a> {
                     }
                     // (And the bytes that lie in one object with an access made before.)
                     if !self.spans.is_empty() && self.extent_known(*g) {
-                        for i in 0..self.spans.len() {
-                            let (a, n) = self.spans[i];
+                        for &(a, n) in &self.spans {
                             inside_or_apart(ctx, a, n, base, size, false, None)?;
                         }
                     }
