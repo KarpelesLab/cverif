@@ -182,7 +182,12 @@ fn macro_use_alloc_binds_vec_and_format_without_stopping_the_crate() {
         assert!(matches!(status(&report, "local"), Status::Unsupported(_)));
     }
     std::fs::remove_dir_all(dir).unwrap();
+    let explicit = "use alloc::{vec, vec::Vec};";
+    assert!(read(&text.replace(explicit, "use alloc::vec::Vec;")).is_ok());
+    assert!(read(&text.replace("extern crate alloc;", "extern crate alloc; use alloc::format;")).is_ok());
     for (old, new) in [
+        (explicit, "use dep::vec; use alloc::vec::Vec;"),
+        (explicit, "use alloc::format as vec; use alloc::vec::Vec;"),
         // A block glob in this method can be the source of format!.
         ("format!(\"value={x}\")", "use dep::*; format!(\"value={x}\")"),
         ("format!(\"value={x}\")", "use dep::format; format!(\"value={x}\")"),

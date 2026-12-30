@@ -1,10 +1,12 @@
 #![no_std]
 
 pub mod early {
+    use alloc::{vec, vec::Vec};
+
     // The import below is in scope in the whole crate, also before it.
     #[unsafe(no_mangle)]
     pub extern "C" fn count(x: u32) -> usize {
-        let v: alloc::vec::Vec<u32> = vec![x, 2];
+        let v: Vec<u32> = vec![x, 2];
         v.len()
     }
 }

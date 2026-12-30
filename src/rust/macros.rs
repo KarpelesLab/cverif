@@ -52,14 +52,18 @@ enum Site {
 }
 
 #[derive(Clone)]
+pub(super) enum Prelude {
+    // The original export identifies the same macro across re-exports.
+    Library(Arc<[String]>),
+    // The standard alloc library exports vec! and format!.
+    StandardAlloc,
+}
+
+#[derive(Clone)]
 pub(super) struct Definition<'s> {
     name: &'s str,
     body: Arc<[Token<'s>]>,
-    // The original export identifies the same macro across re-exports.
-    prelude: Option<Arc<[String]>>,
-    // A macro of the standard alloc library. Its name is bound, and no
-    // expansion of it is modelled: an invocation stays as it is written.
-    opaque: bool,
+    prelude: Option<Prelude>,
     // `#[macro_export(local_inner_macros)]`: the root of the macro's crate,
     // as `$crate` is written in its expansions. A name the macro writes
     // itself is looked up there when it names a macro.
@@ -69,6 +73,12 @@ pub(super) struct Definition<'s> {
     // crate, where they have one (see `cfg::Edition`). What the macro
     // writes keeps it, whatever the edition of the crate that invokes it.
     foreign: Option<Option<u16>>,
+}
+
+impl Definition<'_> {
+    fn opaque(&self) -> bool {
+        matches!(self.prelude, Some(Prelude::StandardAlloc))
+    }
 }
 
 pub(super) type Scope<'s> = Vec<Definition<'s>>;
@@ -240,7 +250,6 @@ fn block_definition<'s>(src: &mut Tokens<'_, 's>, statement: bool) -> Option<Def
         name,
         body: group.t.into(),
         prelude: None,
-        opaque: false,
         home: None,
         site: if statement && !group.t.iter().any(|t| t.local.is_some() || t.fragment.is_some()) {
             Site::Block
@@ -516,7 +525,6 @@ impl<'s> Expander<'_, 's> {
                 self.defs.push(Definition {
                     name,
                     prelude: None,
-                    opaque: false,
                     home: local_inner.then_some("crate"),
                     site: Site::Module,
                     foreign: None,
@@ -859,7 +867,7 @@ impl<'s> Expander<'_, 's> {
                 }]
             }));
         }
-        let Some(def) = self.definition(home, name)?.filter(|def| !def.opaque) else {
+        let Some(def) = self.definition(home, name)?.filter(|def| !def.opaque()) else {
             return Ok(None);
         };
         if matches!(def.site, Site::UnresolvedBlock)
@@ -919,10 +927,10 @@ impl<'s> Expander<'_, 's> {
             return Ok(());
         }
         match self.definition(home, name) {
-            Ok(Some(def)) if !def.opaque && unread::itemless(&def.body, args.t) => Ok(()),
+            Ok(Some(def)) if !def.opaque() && unread::itemless(&def.body, args.t) => Ok(()),
             // The definition is in hand, and an expansion of it could
             // still hold an item that is not read.
-            Ok(Some(def)) if !def.opaque => Err(format!(
+            Ok(Some(def)) if !def.opaque() => Err(format!(
                 "{}: its expansion is not read, and its definition or its arguments hold `impl`, \
                  `macro_rules`, an attribute or another macro",
                 unread::refusal(name, line)

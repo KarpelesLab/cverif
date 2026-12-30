@@ -16,7 +16,7 @@ pub(super) struct Paths<'s> {
 #[derive(Default)]
 pub(in crate::rust) struct Calls {
     resolved: HashMap<(String, String), String>,
-    pub(super) prelude: HashMap<(String, String), Arc<[String]>>,
+    pub(super) prelude: HashMap<(String, String), Prelude>,
     pub(in crate::rust) private: HashSet<String>,
     // A bare pub use of an exported macro in its textual scope. The
     // path in its module and the root export carry the same definition.
@@ -222,7 +222,6 @@ impl<'s> Paths<'s> {
                 let def = Definition {
                     name,
                     prelude: None,
-                    opaque: false,
                     home: local_inner.then_some("crate"),
                     site: Site::Module,
                     foreign: None,
@@ -311,7 +310,6 @@ impl<'s> Paths<'s> {
             Definition {
                 name,
                 prelude: None,
-                opaque: false,
                 home,
                 site: Site::Module,
                 foreign: Some(lib.edition().tokens),

@@ -58,8 +58,7 @@ impl<'s> Expander<'_, 's> {
             self.defs.push(Definition {
                 name: "<pending import>",
                 body: Arc::from([]),
-                prelude: Some(Arc::from([])),
-                opaque: false,
+                prelude: Some(Prelude::Library(Arc::from([]))),
                 home: None,
                 site: Site::Module,
                 foreign: None,
@@ -83,8 +82,7 @@ impl<'s> Expander<'_, 's> {
             self.defs.push(Definition {
                 name,
                 body: arms,
-                prelude: Some(body.clone()),
-                opaque: false,
+                prelude: Some(Prelude::Library(body.clone())),
                 home,
                 site: Site::Module,
                 foreign: Some(lib.edition().tokens),
@@ -122,9 +120,7 @@ impl<'s> Expander<'_, 's> {
             self.defs.push(Definition {
                 name: exported,
                 body: Arc::from([]),
-                // One origin for each import: no other binding is this one.
-                prelude: Some(Arc::from([format!("<{name}>::{exported}")])),
-                opaque: true,
+                prelude: Some(Prelude::StandardAlloc),
                 home: None,
                 site: Site::Module,
                 foreign: None,

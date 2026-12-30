@@ -3,6 +3,7 @@
 //! but a named import need not introduce anything in the other namespace.
 
 use super::*;
+use crate::rust::macros::Prelude;
 
 pub(in crate::rust::modules) type MacroMembers = BTreeMap<String, BTreeMap<String, MacroBinding>>;
 
@@ -108,14 +109,24 @@ impl Names {
         &self,
         module: &str,
         name: &str,
-        origin: &Arc<[String]>,
+        origin: &Prelude,
         resolved: bool,
     ) -> bool {
         let key = join(module, name);
         if let Some(binding) = self.macro_binding(&key) {
-            return resolved && !binding.glob || binding.body.as_ref().is_some_and(|body| Arc::ptr_eq(body, origin));
+            return resolved && !binding.glob
+                || matches!((origin, &binding.body), (Prelude::Library(a), Some(b)) if Arc::ptr_eq(a, b));
         }
-        self.aliases.get(&key).is_none_or(|alias| alias.glob)
+        // An explicit `use alloc::vec` brings both a module and the
+        // very same macro as `#[macro_use] extern crate alloc`. Resolve
+        // the path first, including any crate or module shadowing alloc.
+        self.aliases.get(&key).is_none_or(|alias| {
+            alias.glob
+                || matches!(origin, Prelude::StandardAlloc)
+                    && self
+                        .resolve(module, name)
+                        .is_ok_and(|path| self.alloc_path(&path) == Some(name))
+        })
     }
 
     pub(in crate::rust) fn resolve_macro(&self, module: &str, path: &str) -> Result<String> {
