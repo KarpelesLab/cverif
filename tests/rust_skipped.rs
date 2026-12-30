@@ -921,6 +921,45 @@ fn diagnostic_attributes_leave_the_item_as_written() {
 }
 
 #[test]
+fn a_test_function_leaves_no_items_in_a_non_test_build() {
+    let dir = scratch("test-build");
+    let main = dir.join("main.rs");
+    let graph = r#"{"resolve":{"nodes":[{"id":"firmware","deps":[]}]}}"#;
+    let artifact = artifact(&main, "firmware", "firmware", "lib");
+    let test_build = artifact.replace(r#""test":false"#, r#""test":true"#);
+    let check = |msg: &str, text: &str| cargo_status("test-build", &[msg.to_owned()], graph, &[(&main, text)]);
+    let source = r#"
+        #![no_std]
+        mod implementation { pub fn step(x: u32) -> u32 { x.wrapping_add(3) } }
+        use implementation::*;
+        #[test]
+        fn step() {
+            macro_rules! widths {
+                ($($t:ty)+) => {
+                    $(assert_eq!(<$t>::MIN, 0);)+
+                };
+            }
+            widths!(u8 u16 u32);
+        }
+        #[no_mangle] pub fn f(x: u32) -> u32 { step(x) }
+    "#;
+    assert_eq!(check(&artifact, source).unwrap(), Status::Proved);
+    let changed = source.replace("wrapping_add(3)", "wrapping_add(4)");
+    assert!(matches!(check(&artifact, &changed), Ok(Status::Mismatch(_))));
+    // In a test or unknown build the unexpanded macro is still checked.
+    for refusal in [
+        cverif::rust::parse_text("main.rs", source).err(),
+        check(&test_build, source).err(),
+        check(&artifact, &source.replace("#[test]", "#[ignore]")).err(),
+    ] {
+        assert!(refusal.as_deref().is_some_and(|s| s.contains("widths!")), "{refusal:?}");
+    }
+    let shadowed = source.replace("#[test]", "use crate::implementation::step as test; #[test]");
+    assert!(check(&artifact, &shadowed).is_err_and(|e| e.contains("shadow the Rust attribute 'test'")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn should_panic_and_ignore_say_nothing_about_the_function() {
     proved_and_changed("test-attrs", "test_attrs.rs", "kept", "x ^ 0x3c", "x ^ 0x3d");
     let text = text_of(corpus("test_attrs.rs"));

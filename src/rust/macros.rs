@@ -353,10 +353,12 @@ impl<'s> Expander<'_, 's> {
             let mut exported = false;
             let mut local_inner = false;
             let mut formatting = false;
+            let mut test = false;
             while src.eat("#") {
                 let offset = start.len() - src.t.len() - 1;
                 let mut attr = src.group("[")?;
                 exported |= attr.peek() == "macro_export";
+                test |= attr.peek() == "test" && attr.t.len() == 1;
                 if attr.eat("macro_use") {
                     if macro_use.is_some() {
                         return Err("unsupported Rust #[macro_use] attribute".into());
@@ -602,7 +604,11 @@ impl<'s> Expander<'_, 's> {
             } else {
                 out.extend_from_slice(attrs);
             }
-            if head.eat("mod") {
+            if test && head.peek() == "fn" && self.opts.check("test") == Some(false) {
+                // Keep the attributes for the shadowing check. The item
+                // reader leaves this function out, body and all.
+                out.extend_from_slice(whole);
+            } else if head.eat("mod") {
                 let child = modules::join(module, head.ident()?);
                 if let Some(body) = body {
                     // With #[macro_use] the attributes were looked at above.

@@ -779,6 +779,7 @@ struct Export<'a> {
     derived_body: Option<derive::GeneratedBody>,
     naked: bool,
     track_caller: bool,
+    test: bool,
     // The item is the program's allocator. Only a static can be one.
     allocator: bool,
     repr: Option<&'a str>,
@@ -1019,6 +1020,7 @@ impl<'a> Export<'a> {
                 if key == "cfg" && self.condition.is_none() {
                     self.condition = attr.group("(").ok();
                 }
+                self.test |= key == "test" && !inner && attr.t.is_empty();
                 self.skip_native |= matches!(key, "cfg" | "test" | "panic_handler");
                 self.unsupported = Some(format!("unsupported attribute '{key}'"));
             }
@@ -1357,6 +1359,12 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
             && export.left_out(krate.opts).is_none()
         {
             items(krate, module, impls, depth + 1)?;
+            continue;
+        }
+        // rustc drops an ordinary #[test] function outside a test build.
+        // Its body cannot introduce an impl or a macro into this crate.
+        // An import shadowing the attribute is checked after resolution.
+        if export.test && head.peek() == "fn" && krate.opts.check("test") == Some(false) {
             continue;
         }
         // The items of a module are read one by one, each with this check.
