@@ -1137,20 +1137,44 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
     drop(functions);
     drop(func_defs);
     let mut static_defs: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut local_defs: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, g) in prog.globals.iter().enumerate() {
-        if g.is_static && !g.is_local_static {
+        if g.is_local_static {
+            local_defs.entry(&g.name).or_default().push(i);
+        } else if g.is_static {
             let unit = prog.global_unit.get(i).copied().unwrap_or(0) as usize;
             static_defs.entry(&g.name).or_default().push(unit);
         }
     }
-    // The function a local static is declared in: the last one starting before it in its file.
-    let enclosing = |g: &Global| -> Option<&Func> {
-        prog.funcs
-            .iter()
-            .filter(|f| f.body.is_some() && f.loc.file == g.loc.file && f.loc.line <= g.loc.line)
-            .max_by_key(|f| f.loc.line)
+    // A local static needs at most two lookups: function.name[.N]
+    // (clang) and name.N (GCC). Keep the original symbol order under
+    // each key, removing the LTO suffix before testing the final number.
+    let mut locals: HashMap<&str, Vec<(&crate::image::Symbol, bool)>> = HashMap::new();
+    let mut starts = Vec::new();
+    if !local_defs.is_empty() {
+        for s in image.symbols.iter().filter(|s| s.kind != SymKind::Func) {
+            let name = strip_unique(&s.name, false);
+            if let Some((base, n)) = name.rsplit_once('.') {
+                locals.entry(name).or_default().push((s, false));
+                if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) {
+                    locals.entry(base).or_default().push((s, true));
+                }
+            }
+        }
+        for (i, f) in prog.funcs.iter().enumerate() {
+            if f.body.is_some() {
+                starts.push((f.loc.file, f.loc.line, i));
+            }
+        }
+        starts.sort_unstable();
+    }
+    // Last definition starting before the local in this file. For
+    // ties on a line, take the last function in program order.
+    let enclosing = |g: &Global| -> Option<usize> {
+        let i = starts.partition_point(|&(file, line, _)| (file, line) <= (g.loc.file, g.loc.line));
+        let &(file, _, fid) = starts.get(i.checked_sub(1)?)?;
+        (file == g.loc.file).then_some(fid)
     };
-    let digits = |r: &str| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit());
     let rust_objects = crate::rust::symbols::objects(prog, image);
     // The statics at file scope left unbound among several symbols, with those symbols'
     // addresses (see `bind_referred`).
@@ -1161,53 +1185,34 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
             continue;
         }
         let unit = prog.global_unit.get(i).copied().unwrap_or(0) as usize;
-        let objects = || image.symbols.iter().filter(|s| s.kind != SymKind::Func);
         let a = if g.is_local_static {
-            // The units that have a local static of that name, and whether a symbol's file
-            // allows this unit.
-            let local_defs: Vec<usize> = (0..prog.globals.len())
-                .filter(|&j| prog.globals[j].is_local_static && prog.globals[j].name == g.name)
-                .map(|j| prog.global_unit.get(j).copied().unwrap_or(0) as usize)
-                .collect();
-            let allowed = |s: &crate::image::Symbol| owners_of(s).is_none_or(|v| v.contains(&unit));
-            // clang: `function.name`, `function.name.N` for a second one of that name.
-            let clang: Vec<&crate::image::Symbol> = enclosing(g)
-                .map(|f| {
-                    let prefix = format!("{}.{}", f.name, g.name);
-                    objects()
-                        .filter(|s| {
-                            let n = strip_unique(&s.name, false);
-                            n == prefix
-                                || n.strip_prefix(&prefix)
-                                    .and_then(|r| r.strip_prefix('.'))
-                                    .is_some_and(digits)
-                        })
-                        .filter(|s| allowed(s))
-                        .collect()
-                })
+            let defs = &local_defs[&*g.name];
+            let candidates = |key: &str, numbered: bool| -> Vec<_> {
+                locals
+                    .get(key)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, has_number)| !numbered || *has_number)
+                    .map(|&(s, _)| s)
+                    .filter(|s| owners_of(s).is_none_or(|v| v.contains(&unit)))
+                    .collect()
+            };
+            let me = enclosing(g);
+            let clang = me
+                .map(|fid| candidates(&format!("{}.{}", prog.funcs[fid].name, g.name), false))
                 .unwrap_or_default();
-            // GCC: `name.N`.
-            let prefix = format!("{}.", g.name);
-            let gcc: Vec<&crate::image::Symbol> = objects()
-                .filter(|s| strip_unique(&s.name, false).strip_prefix(&prefix).is_some_and(digits))
-                .filter(|s| allowed(s))
-                .collect();
-            // The local statics of that name this may be: within the function for clang's
-            // names, within the translation unit for GCC's.
             let same_name = |same_fn: bool| -> Vec<usize> {
-                let me = enclosing(g).map(|f| &*f.name as *const str);
-                (0..prog.globals.len())
+                let owner = |i: Option<usize>| i.map(|fid| &*prog.funcs[fid].name as *const str);
+                defs.iter()
+                    .copied()
                     .filter(|&j| {
-                        let h = &prog.globals[j];
-                        h.is_local_static
-                            && h.name == g.name
-                            && prog.global_unit.get(j).copied().unwrap_or(0) as usize == unit
-                            && (!same_fn || enclosing(h).map(|f| &*f.name as *const str) == me)
+                        prog.global_unit.get(j).copied().unwrap_or(0) as usize == unit
+                            && (!same_fn || owner(enclosing(&prog.globals[j])) == owner(me))
                     })
                     .collect()
             };
             let (named, peers) = if clang.is_empty() {
-                (gcc, same_name(false))
+                (candidates(&g.name, true), same_name(false))
             } else {
                 (clang, same_name(true))
             };
@@ -1230,7 +1235,11 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                 let alike = (peers.iter())
                     .filter(|&&j| prog.size_of(prog.globals[j].ty) == size)
                     .count();
-                let sure = classify(&named, unit, &local_defs, true).1.is_empty() || prog.units.len() == 1;
+                let units: Vec<_> = defs
+                    .iter()
+                    .map(|&j| prog.global_unit.get(j).copied().unwrap_or(0) as usize)
+                    .collect();
+                let sure = classify(&named, unit, &units, true).1.is_empty() || prog.units.len() == 1;
                 if sure && named.len() == peers.len() && alike == 1 && sized.len() == 1 {
                     Some(sized[0])
                 } else {
@@ -1255,7 +1264,6 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
                     // function's code, compared like any, and two of the source's that come
                     // to one object are both undone below.  (More candidates than statics
                     // still binds nothing: the image is not what these sources build.)
-                    let me = enclosing(g).and_then(|f| prog.funcs.iter().position(|h| std::ptr::eq(h, f)));
                     let in_fn = (same_name(true).iter())
                         .filter(|&&j| prog.size_of(prog.globals[j].ty) == size)
                         .count();
@@ -1367,6 +1375,9 @@ pub fn bind_symbols(prog: &Program, image: &Image) -> Binding {
     }
     drop(objects_by_name);
     drop(static_defs);
+    drop(locals);
+    drop(local_defs);
+    drop(starts);
     bind_referred(prog, image, &mut out.globals, undecided);
     bind_literals(prog, image, &mut out.globals, &unit_of);
     // No object of the binary is two of the source's: a static (at file scope or in a
@@ -3384,10 +3395,18 @@ impl<'a> CEnv<'a> {
                 g.is_static && g.defined && !g.is_volatile && !touched.contains(&(i as u32))
             })
             .collect();
+        // Match Image::object without scanning the symbol table for
+        // every unplaced constant, including those from shared headers.
+        let objects: HashSet<&str> = image
+            .symbols
+            .iter()
+            .filter(|s| s.kind != SymKind::Func)
+            .map(|s| s.name.as_str())
+            .collect();
         // A frozen object without a symbol gets an address of its own: nothing but its contents matters.
         let mut next = FROZEN_BASE;
         for &i in &frozen_ids {
-            if global_addr[i].is_none() && image.object(&prog.globals[i].name).is_none() {
+            if global_addr[i].is_none() && !objects.contains(&*prog.globals[i].name) {
                 global_addr[i] = Some(next);
                 next += prog.size_of(prog.globals[i].ty).unwrap_or(4).next_multiple_of(16) + 16;
             }
@@ -3397,8 +3416,7 @@ impl<'a> CEnv<'a> {
         // change, and a pointer to it that reaches a comparison is reported as unsupported.
         let mut frozen_ids = frozen_ids;
         for (i, g) in prog.globals.iter().enumerate() {
-            if g.is_const && g.defined && !g.is_volatile && global_addr[i].is_none() && image.object(&g.name).is_none()
-            {
+            if g.is_const && g.defined && !g.is_volatile && global_addr[i].is_none() && !objects.contains(&*g.name) {
                 global_addr[i] = Some(next);
                 next += prog.size_of(g.ty).unwrap_or(4).next_multiple_of(16) + 16;
                 if !frozen_ids.contains(&i) {
@@ -3406,13 +3424,26 @@ impl<'a> CEnv<'a> {
                 }
             }
         }
-        // A symbol that may be this object, under its own name or a compiler-made variant of it
-        // (`name.N`, `function.name`).
-        let may_name = |sym: &str, name: &str| {
-            sym == name
-                || sym.strip_prefix(name).is_some_and(|r| r.starts_with('.'))
-                || sym.strip_suffix(name).is_some_and(|r| r.ends_with('.'))
-                || sym.contains(&format!(".{name}."))
+        drop(objects);
+        // A symbol can name the object directly or with a compiler-made
+        // prefix or suffix (`name.N`, `function.name`).
+        // For ordinary C identifiers these are exactly the components
+        // between dots. A source name containing dots can span several
+        // components, so retain the full boundary check for it.
+        let parts = std::cell::OnceCell::<HashSet<&str>>::new();
+        let may_name = |name: &str| {
+            if !name.contains('.') {
+                return parts
+                    .get_or_init(|| image.symbols.iter().flat_map(|s| s.name.split('.')).collect())
+                    .contains(name);
+            }
+            let middle = format!(".{name}.");
+            image.symbols.iter().any(|s| {
+                s.name == name
+                    || s.name.strip_prefix(name).is_some_and(|r| r.starts_with('.'))
+                    || s.name.strip_suffix(name).is_some_and(|r| r.ends_with('.'))
+                    || s.name.contains(&middle)
+            })
         };
         // In a linked image, only the statics nothing can observe (see `write_only_statics`):
         // other units' code is there too, and a static of the unit may be missing from the
@@ -3437,10 +3468,11 @@ impl<'a> CEnv<'a> {
                     && !g.is_const
                     && global_addr[i].is_none()
                     && prog.size_of(g.ty).is_some_and(|s| s > 0 && s <= 4096)
-                    && !image.symbols.iter().any(|s| may_name(&s.name, &g.name))
+                    && !may_name(&g.name)
             })
             .map(|i| i as u32)
             .collect();
+        drop(parts);
         // (In the order of the addresses, not of a hash map: each range becomes terms and a
         // precondition of every function, built in this order.)
         let mut ranges: Vec<(u32, u8, bool, i128, i128)> = static_ranges(prog, &escaping, &holders)
@@ -19303,6 +19335,7 @@ fn split_globals(
     let named_alike = files_named_alike(image, &unit_stems);
     let mut slots = None;
     for (i, g) in prog.globals.iter().enumerate() {
+        let Some(syms) = parts.get(&*g.name) else { continue };
         if global_addr[i].is_some() || !g.defined || g.is_volatile || image.object(&g.name).is_some() {
             continue;
         }
@@ -19310,7 +19343,6 @@ fn split_globals(
         if prog.globals.iter().filter(|o| o.defined && o.name == g.name).count() != 1 {
             continue;
         }
-        let Some(syms) = parts.get(&*g.name) else { continue };
         let unit = prog.global_unit.get(i).copied().unwrap_or(0) as usize;
         let mut syms: Vec<(u32, &crate::image::Symbol)> = (syms.iter().copied())
             .filter(|s| symbol_units(&unit_stems, named_alike, recorded_file(s.1)).is_none_or(|v| v.contains(&unit)))
@@ -19453,6 +19485,40 @@ fn split_globals(
 mod tests {
     use super::exclude_read_only;
     use crate::sym::{Ctx, Limits};
+
+    #[test]
+    fn local_static_symbol_index_preserves_suffixes_and_owners() {
+        let prog = crate::c::parse_text(
+            "screen.c",
+            "int first(void) { static int page; return page; }
+             int second(void) { static int page; return page; }
+             int third(void) { static int count; return count; }
+             int fourth(void) { static int missing; return missing; }",
+            &Default::default(),
+        )
+        .unwrap();
+        let image = crate::image::Image::from_raw(
+            &[0; 32],
+            0x1000,
+            "00001000 4 d second.page.2.llvm.41
+             00001004 4 d first.page
+             00001008 4 d first.page.menu
+             0000100c 4 d count.8.lto_priv.7
+             00001010 4 d count
+             00001014 4 d missing.llvm.7
+             00001018 4 d another.missing.1
+             0000101c 4 d missing.2.3",
+        )
+        .unwrap();
+        let bound = super::bind_symbols(&prog, &image);
+        let locals: Vec<_> = prog
+            .globals
+            .iter()
+            .zip(bound.globals)
+            .filter_map(|(g, addr)| g.is_local_static.then_some(addr))
+            .collect();
+        assert_eq!(locals, [Some(0x1004), Some(0x1000), Some(0x100c), None]);
+    }
 
     #[test]
     fn symbol_index_keeps_exact_names_and_lto_candidates_in_order() {
