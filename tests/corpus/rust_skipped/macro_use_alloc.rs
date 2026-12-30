@@ -34,3 +34,17 @@ macro_rules! vec {
 pub extern "C" fn local(x: u32) -> u32 {
     vec![x, 7]
 }
+
+// A glob in one method has no effect on a macro of another method.
+pub struct Label;
+
+impl Label {
+    pub fn value() -> usize {
+        use core::usize::*;
+        MAX
+    }
+
+    pub fn formatted_length(x: u32) -> usize {
+        format!("value={x}").len()
+    }
+}

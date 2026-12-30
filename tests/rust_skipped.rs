@@ -183,6 +183,9 @@ fn macro_use_alloc_binds_vec_and_format_without_stopping_the_crate() {
     }
     std::fs::remove_dir_all(dir).unwrap();
     for (old, new) in [
+        // A block glob in this method can be the source of format!.
+        ("format!(\"value={x}\")", "use dep::*; format!(\"value={x}\")"),
+        ("format!(\"value={x}\")", "use dep::format; format!(\"value={x}\")"),
         // Only `vec!` and `format!` come from the library.
         ("#[macro_use]", "#[macro_use(vec, write)]"),
         // The declaration loads macros at the crate root only.

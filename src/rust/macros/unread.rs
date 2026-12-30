@@ -589,6 +589,34 @@ pub(in crate::rust) fn check(
     if !item.iter().any(|t| matches!(t.text, "!" | "#")) {
         return Ok(());
     }
+    // Each associated item has its own blocks. A use or a local
+    // definition in one method cannot bind a macro in another. Check
+    // the header separately so its const arguments are still covered.
+    let mut start = cursor(item);
+    start.eat("unsafe");
+    if outside == 1
+        && matches!(start.peek(), "impl" | "trait")
+        && let (head, Some(mut members)) = cursor(item).item()?
+    {
+        check_scope(names, opts, module, head.t, outside)?;
+        while !members.t.is_empty() {
+            let before = members.t;
+            while members.eat("#") {
+                members.eat("!");
+                members.group("[")?;
+            }
+            if members.eat("pub") && members.peek() == "(" {
+                members.group("(")?;
+            }
+            members.item()?;
+            check_scope(names, opts, module, &before[..before.len() - members.t.len()], outside)?;
+        }
+        return Ok(());
+    }
+    check_scope(names, opts, module, item, outside)
+}
+
+fn check_scope(names: &Names, opts: &Options, module: &str, item: &[Token<'_>], outside: usize) -> Result<()> {
     let mut scan = Scan {
         names,
         opts,
