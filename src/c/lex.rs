@@ -68,11 +68,131 @@ pub struct Token {
     pub bol: bool,
     /// Preceded by whitespace.
     pub space: bool,
-    /// Macros that must not be expanded again in this token.
-    hide: Option<Rc<Vec<Rc<str>>>>,
+    /// What macro replacement left on this token (see [`Mark`]); None: nothing.
+    hide: Option<Mark>,
     /// The not_sure answers whose other value could change this token, or whether it is
     /// there at all (see [`Dep`]).
     dep: Dep,
+}
+
+/// What macro replacement left on a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mark {
+    /// It names a macro, and was found while that macro was being replaced (in the rescan of
+    /// its replacement list, or in a replacement nested in it): it is not replaced, there or
+    /// anywhere it is scanned again later (C11 6.10.3.4p2).
+    painted: bool,
+    /// What decides the white space before it (see [`Lead`]).
+    lead: Lead,
+}
+
+/// What decides whether white space precedes a token: itself (as it was written), or the
+/// name of a macro or the parameter whose replacement it begins, which had none (`No`) or
+/// some (`Yes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ws {
+    Own,
+    No,
+    Yes,
+}
+
+/// The white space before a token that macro replacement produced or moved, which `#` turns
+/// into one space of its string (C11 6.10.3.2p2 says "white space between the argument's
+/// preprocessing tokens" and no more: what follows is what `arm-none-eabi-gcc -E` was
+/// observed to give, and `tests/prepro_rescan.rs` compares with it).
+///
+/// Between two tokens of a scan lie the starts and the ends of replacements:
+/// - where the replacement of a macro starts, the white space of the macro's name;
+/// - where an argument starts that replaces a parameter (not the first token of the
+///   replacement list, not the right operand of `##`), the white space of the parameter (of
+///   the `#` for a stringized one);
+/// - where either ends.
+///
+/// Going through them in order, the first start decides: white space if its name had some.
+/// A start without white space decides that there is none, unless an end comes right after
+/// it or after the starts that follow it (what it started gave no token): then the next
+/// start decides, and with no start left the token's own white space.  A `Lead` is what a
+/// run of them does: `own` is what decides after it when nothing did before it, `no` when a
+/// start without white space did.
+///
+/// clang gives the same except, in places, where something that gave no token lies before
+/// the token: an argument, a macro whose replacement list is not empty, a macro at the end
+/// of an argument, or any after a start without white space (clang lets that start decide).
+/// `own_doubt` and `no_doubt` say whether the run has one of these (`EMPTY`), for the same
+/// two cases: a `#` that needs such white space is done as GCC does it for a unit GCC
+/// built, and refused for any other (see `Preprocessor::stringize`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Lead {
+    own: Ws,
+    no: Ws,
+    own_doubt: u8,
+    no_doubt: u8,
+}
+
+impl Lead {
+    const NONE: Lead = Lead {
+        own: Ws::Own,
+        no: Ws::No,
+        own_doubt: 0,
+        no_doubt: 0,
+    };
+    /// The end of a replacement or of an argument.
+    const END: Lead = Lead {
+        own: Ws::Own,
+        no: Ws::Own,
+        own_doubt: 0,
+        no_doubt: Lead::EMPTY,
+    };
+    /// Something that gave no token is in the run, where GCC and clang may differ.
+    const EMPTY: u8 = 1;
+    /// Something whose white space is not modelled is in the run.
+    const UNSURE: u8 = 2;
+
+    /// The start of the replacement of a name, or of the argument of a parameter, that had
+    /// white space before it or not.
+    fn begin(white: bool) -> Lead {
+        Lead {
+            own: if white { Ws::Yes } else { Ws::No },
+            no: Ws::No,
+            own_doubt: 0,
+            no_doubt: 0,
+        }
+    }
+
+    /// A macro with an empty replacement list, replaced: its start and its end.
+    fn gone(white: bool) -> Lead {
+        Lead {
+            own: if white { Ws::Yes } else { Ws::Own },
+            no: Ws::Own,
+            own_doubt: 0,
+            no_doubt: Lead::EMPTY,
+        }
+    }
+
+    /// This run, then `next`.
+    fn then(self, next: Lead) -> Lead {
+        let go = |s: Ws, doubt: u8| match s {
+            Ws::Own => (next.own, doubt | next.own_doubt),
+            Ws::No => (next.no, doubt | next.no_doubt),
+            Ws::Yes => (Ws::Yes, doubt),
+        };
+        let (own, own_doubt) = go(self.own, self.own_doubt);
+        let (no, no_doubt) = go(self.no, self.no_doubt);
+        Lead {
+            own,
+            no,
+            own_doubt,
+            no_doubt,
+        }
+    }
+
+    fn doubted(self, doubt: u8) -> Lead {
+        Lead {
+            own_doubt: self.own_doubt | doubt,
+            no_doubt: self.no_doubt | doubt,
+            ..self
+        }
+    }
 }
 
 /// A set of the not_sure answers of a unit: bit `i` for its atom `i` (see [`Atoms`]), and
@@ -198,8 +318,33 @@ impl Token {
         self.dep
     }
 
-    fn hidden(&self, name: &str) -> bool {
-        self.hide.as_ref().is_some_and(|h| h.iter().any(|n| &**n == name))
+    /// Whether it is a macro's name that is never to be replaced (see [`Mark`]).
+    fn painted(&self) -> bool {
+        self.hide.is_some_and(|m| m.painted)
+    }
+
+    fn paint(&mut self) {
+        let lead = self.lead();
+        self.hide = Some(Mark { painted: true, lead });
+    }
+
+    fn lead(&self) -> Lead {
+        self.hide.map_or(Lead::NONE, |m| m.lead)
+    }
+
+    fn set_lead(&mut self, lead: Lead) {
+        let painted = self.painted();
+        self.hide = (painted || lead != Lead::NONE).then_some(Mark { painted, lead });
+    }
+
+    /// Whether white space precedes it, as `#` sees it (a new line among the arguments of a
+    /// macro is white space).
+    fn white(&self) -> bool {
+        match self.lead().own {
+            Ws::Own => self.space || self.bol,
+            Ws::No => false,
+            Ws::Yes => true,
+        }
     }
 
     pub fn is_punct(&self, p: &str) -> bool {
@@ -570,6 +715,28 @@ struct Macro {
     body: Vec<Token>,
 }
 
+/// The arguments of one invocation of a function-like macro.
+struct Call {
+    /// As written (C11 6.10.3p11): what `#` and `##` take.
+    args: Vec<Vec<Token>>,
+    /// Completely macro-replaced (6.10.3.1), once, when a parameter first needs it; with
+    /// what lies after its last token (see [`Lead`]).
+    expanded: Vec<Option<(Vec<Token>, Lead)>>,
+    /// The variable arguments were left out altogether (`F(a)` for `F(x, ...)`), which is
+    /// not the same to GNU's `, ## __VA_ARGS__` as giving them empty (`F(a,)`).
+    omitted: bool,
+}
+
+/// A piece of a replacement list after its parameters are replaced, before its `##` are
+/// applied (C11 6.10.3.3).
+enum Piece {
+    Tok(Token),
+    /// A `##` of the replacement list itself (one that comes from an argument is a token).
+    Paste,
+    /// A placemarker: an operand of `##` that has no token.
+    Empty,
+}
+
 pub struct Preprocessor {
     pub files: Vec<PathBuf>,
     macros: HashMap<Rc<str>, Rc<Macro>>,
@@ -710,6 +877,20 @@ pub struct Preprocessor {
     /// the file it is in.
     opaques: Option<Vec<Opaque>>,
     eval_cur: Option<PathBuf>,
+    /// The macros being replaced, innermost last (C11 6.10.3.4p2): each with the number of
+    /// tokens of the scan's input that lie after what its replacement gave.  Its replacement
+    /// is over when the input is no longer than that, and it is taken off when the next token
+    /// is asked for after that, not before (see `next`).
+    replacing: Vec<(Rc<str>, usize)>,
+    /// The first of `replacing` that the scan in progress put there: those before it belong
+    /// to the scans around it (an argument is replaced while the macros around its
+    /// invocation are being replaced).
+    scan_base: usize,
+    /// What lies after the last token the scan in progress has left to read (see [`Lead`]).
+    trail: Lead,
+    /// The scan in progress replaces an argument: its tokens are scanned again, and keep
+    /// their marks (see [`Mark`]).
+    arg_scan: bool,
 }
 
 /// What `Preprocessor::name_values` says a name may stand for: (its values, the one here,
@@ -1388,6 +1569,10 @@ impl Preprocessor {
             weak_names: Default::default(),
             opaques: None,
             eval_cur: None,
+            replacing: Vec::new(),
+            scan_base: 0,
+            trail: Lead::NONE,
+            arg_scan: false,
         };
         pp.files.push(PathBuf::from("<predefined>"));
         let mut text = String::from(PREDEFINED);
@@ -1869,6 +2054,15 @@ impl Preprocessor {
     /// `directives`, the text of a file; otherwise an expansion's, emitted again later) and
     /// on the definitions of the macro it names.
     fn emit(&mut self, out: &mut Vec<Token>, mut t: Token, conds: &[Cond], directives: bool) {
+        // (Nothing scans these again: the white space is what the marks say, see `Lead`.)
+        if !self.arg_scan && t.hide.is_some() {
+            t.space = match t.lead().own {
+                Ws::Own => t.space,
+                Ws::No => false,
+                Ws::Yes => true,
+            };
+            t.hide = None;
+        }
         if directives {
             self.end_skip();
             t.dep |= self.ctx(conds) | std::mem::take(&mut self.pending);
@@ -1989,12 +2183,78 @@ impl Preprocessor {
     }
 
     /// Expand macros in `input`; with `directives`, also process preprocessor directives.
-    fn run(&mut self, mut input: VecDeque<Token>, directives: bool, cur: Option<PathBuf>) -> Res<Vec<Token>> {
+    fn run(&mut self, input: VecDeque<Token>, directives: bool, cur: Option<PathBuf>) -> Res<Vec<Token>> {
+        Ok(self.scan(input, directives, cur, false)?.0)
+    }
+
+    /// One scan of `input` for macros to replace (C11 6.10.3.4), with what lies after its
+    /// last token.  `arg`: the input is an argument of a macro, replaced before it is
+    /// substituted (6.10.3.1): "as if [its tokens] formed the rest of the preprocessing
+    /// file; no other preprocessing tokens are available", while the macros being replaced
+    /// around the invocation still are.
+    fn scan(
+        &mut self,
+        input: VecDeque<Token>,
+        directives: bool,
+        cur: Option<PathBuf>,
+        arg: bool,
+    ) -> Res<(Vec<Token>, Lead)> {
+        let base = std::mem::replace(&mut self.scan_base, self.replacing.len());
+        let trail = std::mem::replace(&mut self.trail, Lead::NONE);
+        let was_arg = std::mem::replace(&mut self.arg_scan, arg);
+        let out = self.scan_tokens(input, directives, cur);
+        self.replacing.truncate(self.scan_base);
+        self.scan_base = base;
+        self.arg_scan = was_arg;
+        let trail = std::mem::replace(&mut self.trail, trail);
+        Ok((out?, trail))
+    }
+
+    /// The replacements of this scan that are over (`input` holds no more of their tokens)
+    /// end: their macros may be replaced again.
+    fn ended(&mut self, input: &VecDeque<Token>) {
+        while self.replacing.len() > self.scan_base && self.replacing.last().is_some_and(|r| input.len() <= r.1) {
+            self.replacing.pop();
+        }
+    }
+
+    /// The next token of `input`.
+    ///
+    /// A replacement ends only here, when a token is asked for after its last one: a macro
+    /// invoked by the last tokens of a replacement list is replaced while that list's macro
+    /// still is (`#define f(a) a*g` / `#define g(a) f(a)`: `f(2)(9)` is `2*9*g`, which C11
+    /// 6.10.3.4p4 leaves unspecified and GCC and clang both give).
+    ///
+    /// A token that names a macro being replaced is marked: it is not replaced, now or
+    /// later (6.10.3.4p2), whether it is read to be scanned or as part of an argument.
+    fn next(&mut self, input: &mut VecDeque<Token>) -> Option<Token> {
+        self.ended(input);
+        let mut t = input.pop_front()?;
+        if let Tok::Ident(name) = &t.tok
+            && self.replacing.iter().any(|r| r.0 == *name)
+        {
+            t.paint();
+        }
+        Some(t)
+    }
+
+    /// `lead` lies before the next token of `input` (see [`Lead`]).  `gone`: it is of a
+    /// replacement that gave no token, which clang forgets at the end of an argument.
+    fn pad_front(&mut self, input: &mut VecDeque<Token>, lead: Lead, gone: bool) {
+        match input.front_mut() {
+            Some(n) => n.set_lead(lead.then(n.lead())),
+            None if gone => self.trail = lead.doubted(Lead::EMPTY).then(self.trail),
+            None => self.trail = lead.then(self.trail),
+        }
+    }
+
+    fn scan_tokens(&mut self, mut input: VecDeque<Token>, directives: bool, cur: Option<PathBuf>) -> Res<Vec<Token>> {
         let mut out = Vec::new();
         let mut conds: Vec<Cond> = Vec::new();
-        while let Some(t) = input.pop_front() {
+        while let Some(t) = self.next(&mut input) {
             let active = conds.last().is_none_or(|c| c.active);
-            if directives && t.bol && t.is_punct("#") && t.hide.is_none() {
+            // (No token of a replacement begins a line: see `expand_macro`.)
+            if directives && t.bol && t.is_punct("#") {
                 let mut line = Vec::new();
                 while input.front().is_some_and(|n| !n.bol) {
                     line.push(input.pop_front().unwrap());
@@ -2119,14 +2379,14 @@ impl Preprocessor {
                 // In an `#if`: a name whose definition differs between the readings but that
                 // stands for a value in each is that value (see `opaque`).
                 if self.opaques.is_some()
-                    && !t.hidden(name)
+                    && !t.painted()
                     && self.mdep.get(name).is_some_and(|d| *d != 0)
                     && let Some(m) = self.opaque(&t, &mut input)
                 {
                     out.push(m);
                     continue;
                 }
-                if !t.hidden(name)
+                if !t.painted()
                     && let Some(m) = self.macros.get(name).cloned()
                     && self.expand_macro(
                         &t,
@@ -2148,9 +2408,15 @@ impl Preprocessor {
         Ok(out)
     }
 
-    /// Returns false if `t` names a function-like macro not followed by `(`.  `conds`: the
-    /// conditional directives open where the call is (None where directives are not
-    /// processed), which those between its arguments continue.
+    /// Replace the invocation of macro `m` that its name `t` begins (C11 6.10.3): the
+    /// replacement list, with its parameters replaced by the arguments (6.10.3.1) and its `#`
+    /// and `##` applied (6.10.3.2, 6.10.3.3), is put at the front of `input`, where it is
+    /// scanned again along with the tokens after the invocation (6.10.3.4p1).
+    ///
+    /// Returns false if `t` names a function-like macro not followed by `(`: that is no
+    /// invocation, and the name may still be replaced where it is scanned again with a `(`
+    /// after it.  `conds`: the conditional directives open where the call is (None where
+    /// directives are not processed), which those between its arguments continue.
     fn expand_macro(
         &mut self,
         t: &Token,
@@ -2160,16 +2426,16 @@ impl Preprocessor {
         conds: Option<&mut Vec<Cond>>,
         cur: Option<&Path>,
     ) -> Res<bool> {
-        let mut hide: Vec<Rc<str>> = t.hide.as_ref().map(|h| (**h).clone()).unwrap_or_default();
-        hide.push(name.clone());
-        let mut body: Vec<Token>;
-        if !m.func {
-            body = m.body.clone();
-        } else {
+        let mut call = Call {
+            args: Vec::new(),
+            expanded: Vec::new(),
+            omitted: false,
+        };
+        if m.func {
             if !input.front().is_some_and(|n| n.is_punct("(")) {
                 return Ok(false);
             }
-            input.pop_front();
+            self.next(input);
             let mut args: Vec<Vec<Token>> = vec![Vec::new()];
             let mut depth = 0;
             // Conditional directives between the arguments of a call spanning several lines
@@ -2185,10 +2451,10 @@ impl Preprocessor {
             };
             let mut sink = Vec::new();
             loop {
-                let Some(a) = input.pop_front() else {
+                let Some(a) = self.next(input) else {
                     return err(t.loc, format!("unterminated call to macro {name}"));
                 };
-                if a.bol && a.is_punct("#") && a.hide.is_none() {
+                if a.bol && a.is_punct("#") {
                     let mut line = Vec::new();
                     while input.front().is_some_and(|n| !n.bol) {
                         line.push(input.pop_front().unwrap());
@@ -2216,196 +2482,448 @@ impl Preprocessor {
                 }
                 args.last_mut().unwrap().push(a);
             }
-            if m.params.is_empty() && !m.variadic && args.len() == 1 && args[0].is_empty() {
+            // The number of arguments (6.10.3p4): as many as parameters, the variable ones
+            // being one more that may be left out.  No token at all is one empty argument,
+            // or none for a macro without parameters.
+            let named = m.params.len();
+            let given = args.len();
+            let none = given == 1 && args[0].is_empty();
+            if m.variadic && given == named && named > 0 {
+                args.push(Vec::new());
+                call.omitted = true;
+            } else if named == 0 && !m.variadic && none {
                 args.clear();
-            }
-            let nparams = m.params.len() + m.variadic as usize;
-            if args.len() < nparams {
-                args.resize(nparams, Vec::new());
-            }
-            if args.len() != nparams {
+            } else if given != named + m.variadic as usize {
                 return err(
                     t.loc,
-                    format!("macro {name} expects {nparams} arguments, got {}", args.len()),
+                    format!(
+                        "macro {name} expects {}{named} arguments, got {}",
+                        if m.variadic { "at least " } else { "" },
+                        if none { 0 } else { given }
+                    ),
                 );
             }
-            let param_index = |tk: &Token| -> Option<usize> {
-                let id = tk.ident()?;
-                if m.variadic && (&**id == "__VA_ARGS__" || m.va_name.as_ref() == Some(id)) {
-                    return Some(m.params.len());
-                }
-                m.params.iter().position(|p| p == id)
-            };
-            // `__VA_OPT__(tokens)` stands for its tokens when variable arguments are present.
-            let mut mb = std::borrow::Cow::Borrowed(&m.body);
-            if m.variadic && m.body.iter().any(|b| b.ident().is_some_and(|i| &**i == "__VA_OPT__")) {
-                let present = !args[m.params.len()].is_empty();
-                let mut nb = Vec::new();
-                let mut k = 0;
-                while k < m.body.len() {
-                    let b = &m.body[k];
-                    if b.ident().is_some_and(|i| &**i == "__VA_OPT__")
-                        && m.body.get(k + 1).is_some_and(|n| n.is_punct("("))
-                    {
-                        let mut depth = 0;
-                        let mut j = k + 2;
-                        let n0 = nb.len();
-                        while j < m.body.len() {
-                            let c = &m.body[j];
-                            if c.is_punct("(") {
-                                depth += 1;
-                            } else if c.is_punct(")") {
-                                if depth == 0 {
-                                    break;
-                                }
-                                depth -= 1;
-                            }
-                            if present {
-                                nb.push(c.clone());
-                            }
-                            j += 1;
-                        }
-                        if nb.len() == n0 {
-                            nb.push(Token {
-                                tok: Tok::Ident("".into()),
-                                loc: t.loc,
-                                bol: false,
-                                space: false,
-                                hide: None,
-                                dep: 0,
-                            });
-                        }
-                        k = j + 1;
-                    } else {
-                        nb.push(b.clone());
-                        k += 1;
-                    }
-                }
-                mb = std::borrow::Cow::Owned(nb);
-            }
-            let mbody: &[Token] = &mb;
-            body = Vec::new();
-            let mut i = 0;
-            while i < mbody.len() {
-                let bt = &mbody[i];
-                // GNU `, ## __VA_ARGS__`: the comma disappears along with empty variable arguments.
-                if m.variadic
-                    && bt.is_punct(",")
-                    && mbody.get(i + 1).is_some_and(|n| n.is_punct("##"))
-                    && mbody.get(i + 2).and_then(param_index) == Some(m.params.len())
-                {
-                    if !args[m.params.len()].is_empty() {
-                        body.push(bt.clone());
-                        body.extend(self.run(args[m.params.len()].clone().into(), false, None)?);
-                    }
-                    i += 3;
-                    continue;
-                }
-                if bt.is_punct("#")
-                    && let Some(pi) = mbody.get(i + 1).and_then(param_index)
-                {
-                    let mut s = String::new();
-                    for (k, a) in args[pi].iter().enumerate() {
-                        if k > 0 && a.space {
-                            s.push(' ');
-                        }
-                        s.push_str(&a.text());
-                    }
-                    body.push(Token {
-                        tok: Tok::Str(s.as_bytes().into()),
-                        loc: t.loc,
-                        bol: false,
-                        space: bt.space,
-                        hide: None,
-                        dep: args[pi].iter().fold(0, |d, a| d | a.dep),
-                    });
-                    i += 2;
-                    continue;
-                }
-                let pasting =
-                    mbody.get(i + 1).is_some_and(|n| n.is_punct("##")) || (i > 0 && mbody[i - 1].is_punct("##"));
-                if let Some(pi) = param_index(bt) {
-                    let mut arg = if pasting {
-                        args[pi].clone()
-                    } else {
-                        self.run(args[pi].clone().into(), false, None)?
-                    };
-                    if let Some(f) = arg.first_mut() {
-                        f.space = bt.space;
-                        f.bol = false;
-                    } else if pasting {
-                        // Empty argument next to ##: use a placemarker (empty identifier).
-                        arg.push(Token {
-                            tok: Tok::Ident("".into()),
-                            loc: t.loc,
-                            bol: false,
-                            space: false,
-                            hide: None,
-                            dep: 0,
-                        });
-                    }
-                    body.extend(arg);
-                } else {
-                    body.push(bt.clone());
-                }
-                i += 1;
-            }
+            call.expanded = vec![None; args.len()];
+            call.args = args;
         }
-        // Token pasting.
-        if body.iter().any(|b| b.is_punct("##")) {
-            let mut pasted: Vec<Token> = Vec::new();
-            let mut i = 0;
-            while i < body.len() {
-                if body[i].is_punct("##") && !pasted.is_empty() && i + 1 < body.len() {
-                    let l = pasted.pop().unwrap();
-                    let r = &body[i + 1];
-                    let text = format!("{}{}", l.text(), r.text());
-                    if text.is_empty() {
-                        pasted.push(l);
-                    } else {
-                        let mut toks = tokenize(&text, t.loc.file)?;
-                        for (k, tk) in toks.iter_mut().enumerate() {
-                            tk.loc = t.loc;
-                            tk.bol = false;
-                            tk.space = k == 0 && l.space;
-                            tk.dep = l.dep | r.dep;
-                        }
-                        pasted.extend(toks);
-                    }
-                    i += 2;
-                } else {
-                    pasted.push(body[i].clone());
-                    i += 1;
-                }
-            }
-            body = pasted;
-        }
-        body.retain(|b| !matches!(&b.tok, Tok::Ident(s) if s.is_empty()));
-        let hide = Rc::new(hide);
+        let (pieces, pend) = self.substitute(t, &name, m, &mut call, &m.body, 0)?;
+        let mut body = Self::tokens(Self::paste(t, &name, pieces)?);
         // (What the expansion gives depends on what the call's own token does and on the
         // macro's definition.)
         let dep = t.dep | self.mdep.get(&name).copied().unwrap_or(0);
-        for (k, b) in body.iter_mut().enumerate().rev() {
+        for b in body.iter_mut() {
             b.dep |= dep;
-            let mut h = (*hide).clone();
-            if let Some(old) = &b.hide {
-                for o in old.iter() {
-                    if !h.contains(o) {
-                        h.push(o.clone());
-                    }
-                }
-            }
-            b.hide = Some(Rc::new(h));
             b.loc = t.loc;
+            // (A new line among the arguments was white space; no token of a replacement
+            // begins a line, so none is taken for a directive.)
+            b.space |= b.bol;
             b.bol = false;
-            if k == 0 {
-                b.space = t.space;
-            }
         }
+        // The white space around the replacement (see `Lead`).
+        let white = t.space || t.bol;
+        let before = t.lead().then(Lead::begin(white));
+        let after = pend.then(Lead::END);
+        match body.first_mut() {
+            Some(f) => {
+                f.set_lead(before.then(f.lead()));
+                self.pad_front(input, after, false);
+            }
+            None if m.body.is_empty() => self.pad_front(input, t.lead().then(Lead::gone(white)), true),
+            None => self.pad_front(input, before.then(after).doubted(Lead::EMPTY), true),
+        }
+        // The macro is being replaced until the tokens of its replacement are all read: its
+        // name found among them, or in what they are replaced by, is not replaced.
+        self.replacing.push((name, input.len()));
         for b in body.into_iter().rev() {
             input.push_front(b);
         }
         Ok(true)
+    }
+
+    /// Argument `pi` of `call`, completely macro-replaced (C11 6.10.3.1): once, however
+    /// often its parameter is used (`__COUNTER__` in it counts once), and not at all where
+    /// only `#` and `##` use it.
+    fn expanded<'c>(&mut self, call: &'c mut Call, pi: usize) -> Res<&'c (Vec<Token>, Lead)> {
+        if call.expanded[pi].is_none() {
+            let mut raw = call.args[pi].clone();
+            if let Some(f) = raw.first_mut() {
+                f.set_lead(Lead::NONE);
+            }
+            call.expanded[pi] = Some(self.scan(raw.into(), false, None, true)?);
+        }
+        Ok(call.expanded[pi].as_ref().expect("replaced above"))
+    }
+
+    /// The part `body` of the replacement list of macro `m` (the token `at` of the list and
+    /// those after it), its parameters replaced by the arguments of `call` (C11 6.10.3.1),
+    /// its `#` applied (6.10.3.2) and its `##` left to apply (`paste`); with what lies after
+    /// its last token (see [`Lead`]).
+    fn substitute(
+        &mut self,
+        t: &Token,
+        name: &Rc<str>,
+        m: &Macro,
+        call: &mut Call,
+        body: &[Token],
+        at: usize,
+    ) -> Res<(Vec<Piece>, Lead)> {
+        fn put(out: &mut Vec<Piece>, pend: &mut Lead, mut tk: Token) {
+            tk.set_lead(pend.then(tk.lead()));
+            *pend = Lead::NONE;
+            out.push(Piece::Tok(tk));
+        }
+        let va = m.params.len();
+        let param_index = |tk: &Token| -> Option<usize> {
+            let id = tk.ident()?;
+            if m.variadic && (&**id == "__VA_ARGS__" || m.va_name.as_ref() == Some(id)) {
+                return Some(va);
+            }
+            m.params.iter().position(|p| p == id)
+        };
+        let is_paste = |k: usize| body.get(k).is_some_and(|n| n.is_punct("##"));
+        // `__VA_OPT__(` at `k`: the index of its `)`.
+        let opt_end = |k: usize| -> Res<Option<usize>> {
+            if !(m.variadic
+                && body
+                    .get(k)
+                    .and_then(|b| b.ident())
+                    .is_some_and(|i| &**i == "__VA_OPT__"))
+                || !body.get(k + 1).is_some_and(|n| n.is_punct("("))
+            {
+                return Ok(None);
+            }
+            let mut depth = 0;
+            for (j, c) in body.iter().enumerate().skip(k + 2) {
+                if c.is_punct("(") {
+                    depth += 1;
+                } else if c.is_punct(")") {
+                    if depth == 0 {
+                        return Ok(Some(j));
+                    }
+                    depth -= 1;
+                } else if c.ident().is_some_and(|i| &**i == "__VA_OPT__") {
+                    return err(t.loc, format!("__VA_OPT__ within __VA_OPT__ in macro {name}"));
+                }
+            }
+            err(t.loc, format!("unterminated __VA_OPT__ in macro {name}"))
+        };
+        let mut out = Vec::new();
+        let mut pend = Lead::NONE;
+        let mut i = 0;
+        while i < body.len() {
+            let bt = &body[i];
+            // (Every `##` of a replacement list is the operator, in an object-like macro too.)
+            if bt.is_punct("##") {
+                out.push(Piece::Paste);
+                i += 1;
+                continue;
+            }
+            let first = at + i == 0;
+            let after_paste = i > 0 && is_paste(i - 1);
+            // GNU `, ## __VA_ARGS__`: the comma goes where the variable arguments are left
+            // out; given, even empty, they follow it as they were written (an operand of
+            // `##` is not replaced first), and nothing is pasted.
+            if m.variadic && bt.is_punct(",") && is_paste(i + 1) && body.get(i + 2).and_then(param_index) == Some(va) {
+                if is_paste(i + 3) {
+                    return err(
+                        t.loc,
+                        format!(
+                            "`, ## {}` followed by `##` in macro {name}: not supported",
+                            body[i + 2].text()
+                        ),
+                    );
+                }
+                let dropped =
+                    call.omitted || (va == 0 && call.args[va].is_empty() && self.gnu_comma_dropped(t.loc, name)?);
+                if !dropped {
+                    put(&mut out, &mut pend, bt.clone());
+                    let mut raw = call.args[va].clone();
+                    if let Some(f) = raw.first_mut() {
+                        f.set_lead(Lead::NONE);
+                    }
+                    for a in raw {
+                        put(&mut out, &mut pend, a);
+                    }
+                    pend = pend.then(Lead::END);
+                }
+                i += 3;
+                continue;
+            }
+            // `# parameter`, `# __VA_OPT__(...)`: the spelling of the argument as written.
+            if m.func && bt.is_punct("#") {
+                let operand = match body.get(i + 1).and_then(param_index) {
+                    Some(pi) => Some((call.args[pi].clone(), i + 2)),
+                    None => match opt_end(i + 1)? {
+                        Some(close) => Some((
+                            Self::tokens(self.va_opt(t, name, m, call, &body[i + 3..close], at + i + 3)?.0),
+                            close + 1,
+                        )),
+                        None => None,
+                    },
+                };
+                if let Some((toks, after)) = operand {
+                    let s = self.stringize(t, name, bt, &toks)?;
+                    if !first && !after_paste {
+                        pend = pend.then(Lead::begin(bt.space));
+                    }
+                    put(&mut out, &mut pend, s);
+                    if !is_paste(after) {
+                        pend = pend.then(Lead::END);
+                    }
+                    i = after;
+                    continue;
+                }
+                // (6.10.3.2p1: both compilers refuse the definition.)
+                return err(t.loc, format!("`#` is not followed by a parameter in macro {name}"));
+            }
+            // `__VA_OPT__(content)`: like a parameter whose argument is the content, replaced
+            // as a replacement list of its own, where there are variable arguments.
+            if let Some(close) = opt_end(i)? {
+                let (pieces, inner) = self.va_opt(t, name, m, call, &body[i + 2..close], at + i + 2)?;
+                if !first && !after_paste {
+                    pend = pend.then(Lead::begin(bt.space));
+                }
+                if !pieces.iter().any(|p| matches!(p, Piece::Tok(_))) {
+                    // No token: a placemarker.  Where the content is more than one empty
+                    // argument, GCC keeps a placemarker for each (`x ## __VA_OPT__(a b) ## y`
+                    // is `x y`) and clang one for all (`xy`).
+                    if pieces.len() > 1 && after_paste && is_paste(close + 1) {
+                        return err(
+                            t.loc,
+                            format!(
+                                "__VA_OPT__ between two `##` in macro {name} holds empty arguments only: GCC and \
+                                 clang do not join the same tokens around it: not supported"
+                            ),
+                        );
+                    }
+                    if pieces.is_empty() {
+                        out.push(Piece::Empty);
+                    }
+                    pend = pend.doubted(Lead::EMPTY);
+                }
+                // (Its placemarkers stay: a `##` next to it joins what is at its end.)
+                for p in pieces {
+                    match p {
+                        Piece::Tok(a) => put(&mut out, &mut pend, a),
+                        p => out.push(p),
+                    }
+                }
+                pend = pend.then(inner);
+                if !is_paste(close + 1) {
+                    pend = pend.then(Lead::END);
+                }
+                i = close + 1;
+                continue;
+            }
+            let Some(pi) = param_index(bt) else {
+                put(&mut out, &mut pend, bt.clone());
+                i += 1;
+                continue;
+            };
+            let before_paste = is_paste(i + 1);
+            if !first && !after_paste {
+                pend = pend.then(Lead::begin(bt.space));
+            }
+            if after_paste || before_paste {
+                // An operand of `##`: the argument as written, or a placemarker (6.10.3.3p2).
+                let mut raw = call.args[pi].clone();
+                if let Some(f) = raw.first_mut() {
+                    f.set_lead(Lead::NONE);
+                }
+                if raw.is_empty() {
+                    out.push(Piece::Empty);
+                    pend = pend.doubted(Lead::EMPTY);
+                }
+                for a in raw {
+                    put(&mut out, &mut pend, a);
+                }
+            } else {
+                let (toks, trail) = self.expanded(call, pi)?.clone();
+                if toks.is_empty() {
+                    // (A placemarker where it ends the content of a `__VA_OPT__` that is an
+                    // operand of `##`; nothing anywhere else.)
+                    out.push(Piece::Empty);
+                    pend = pend.doubted(Lead::EMPTY);
+                }
+                for a in toks {
+                    put(&mut out, &mut pend, a);
+                }
+                pend = pend.then(trail);
+            }
+            if !before_paste {
+                pend = pend.then(Lead::END);
+            }
+            i += 1;
+        }
+        Ok((out, pend))
+    }
+
+    /// What `__VA_OPT__(content)` stands for in macro `m` (C23 6.10.4.1): nothing where the
+    /// variable arguments have no token once macro-replaced, otherwise `content` with the
+    /// parameters replaced and its own `#` and `##` applied, "before removal of placemarker
+    /// tokens".
+    fn va_opt(
+        &mut self,
+        t: &Token,
+        name: &Rc<str>,
+        m: &Macro,
+        call: &mut Call,
+        content: &[Token],
+        at: usize,
+    ) -> Res<(Vec<Piece>, Lead)> {
+        use super::target::Compiler;
+        // (As GCC 16 and clang 22 were observed to read it; GCC and clang took the rules of
+        // the published standard in their versions 12.)
+        if let Compiler::Gcc(major, ..) | Compiler::Clang(major, ..) = self.queries.compiler
+            && major < 12
+        {
+            return err(
+                t.loc,
+                format!(
+                    "__VA_OPT__ in macro {name}: how compilers before GCC 12 and clang 12 read it is not supported"
+                ),
+            );
+        }
+        if self.expanded(call, m.params.len())?.0.is_empty() {
+            return Ok((Vec::new(), Lead::NONE));
+        }
+        let (pieces, pend) = self.substitute(t, name, m, call, content, at)?;
+        Ok((Self::paste(t, name, pieces)?, pend))
+    }
+
+    /// Whether GNU's `, ## __VA_ARGS__` drops its comma where the macro `name` has variable
+    /// arguments only and is given no token at all (an empty argument, or none?): GCC and
+    /// clang drop it, except under a strict `-std=c..`, where they keep it.
+    fn gnu_comma_dropped(&self, loc: Loc, name: &Rc<str>) -> Res<bool> {
+        if !self.queries.strict_ansi_known {
+            return err(
+                loc,
+                format!(
+                    "macro {name} is given no argument: whether the comma before its `## __VA_ARGS__` stays depends on \
+                     the unit's -std= (c.. keeps it, gnu.. drops it), which is not known"
+                ),
+            );
+        }
+        Ok(!self.queries.strict_ansi)
+    }
+
+    /// `# operand` (C11 6.10.3.2): the spelling of the tokens `toks`, one space where white
+    /// space lies between two of them.
+    fn stringize(&self, t: &Token, name: &Rc<str>, hash: &Token, toks: &[Token]) -> Res<Token> {
+        let gcc = matches!(self.queries.compiler, super::target::Compiler::Gcc(..));
+        let mut s = String::new();
+        for (k, a) in toks.iter().enumerate() {
+            // The spelling of the source is what `#` gives; of these tokens it is not kept.
+            let kept = match &a.tok {
+                Tok::Char(_) | Tok::PlainChar(_) | Tok::WStr(..) => false,
+                Tok::Str(b) => b.iter().all(|c| matches!(c, 0x20..=0x7e | b'\n')),
+                Tok::Other(o) => !o.contains(['\\', '"', '\'']),
+                _ => true,
+            };
+            if !kept {
+                return err(
+                    t.loc,
+                    format!(
+                        "`#` in macro {name}: the argument holds a character constant, a wide string, a string with \
+                         an escape sequence or a stray `\\`, whose spelling is not kept: not supported"
+                    ),
+                );
+            }
+            if k > 0 {
+                let doubt = a.lead().own_doubt;
+                if doubt & Lead::UNSURE != 0 || (doubt & Lead::EMPTY != 0 && !gcc) {
+                    return err(
+                        t.loc,
+                        format!(
+                            "`#` in macro {name}: whether white space lies before `{}` is not the same in GCC and clang \
+                             after a macro or an argument that gives no token, and GCC's is what is modelled: not \
+                             supported for a unit that GCC is not known to have built",
+                            a.text()
+                        ),
+                    );
+                }
+                if a.white() {
+                    s.push(' ');
+                }
+            }
+            s.push_str(&a.text());
+        }
+        Ok(Token {
+            tok: Tok::Str(s.as_bytes().into()),
+            loc: t.loc,
+            bol: false,
+            space: hash.space,
+            hide: None,
+            dep: toks.iter().fold(0, |d, a| d | a.dep),
+        })
+    }
+
+    /// Apply the `##` of `pieces` (C11 6.10.3.3p3), from left to right: each joins the token
+    /// before it with the one after it into one token, which is a new token (it may be
+    /// replaced, whatever its operands were); a placemarker joined with a token is that
+    /// token.
+    fn paste(t: &Token, name: &Rc<str>, pieces: Vec<Piece>) -> Res<Vec<Piece>> {
+        if !pieces.iter().any(|p| matches!(p, Piece::Paste)) {
+            return Ok(pieces);
+        }
+        let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
+        let mut it = pieces.into_iter();
+        while let Some(p) = it.next() {
+            if !matches!(p, Piece::Paste) {
+                out.push(p);
+                continue;
+            }
+            let joined = match (out.pop(), it.next()) {
+                (Some(Piece::Empty), Some(r @ (Piece::Tok(_) | Piece::Empty))) => r,
+                (Some(l @ Piece::Tok(_)), Some(Piece::Empty)) => l,
+                (Some(Piece::Tok(l)), Some(Piece::Tok(r))) => Piece::Tok(Self::pasted(t, name, &l, &r)?),
+                _ => return err(t.loc, format!("`##` without an operand in macro {name}")),
+            };
+            out.push(joined);
+        }
+        Ok(out)
+    }
+
+    /// The tokens of `pieces`, whose `##` are applied: the placemarkers left are dropped.
+    fn tokens(pieces: Vec<Piece>) -> Vec<Token> {
+        (pieces.into_iter())
+            .filter_map(|p| match p {
+                Piece::Tok(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The token `l ## r` gives.
+    fn pasted(t: &Token, name: &Rc<str>, l: &Token, r: &Token) -> Res<Token> {
+        // (Tokens whose spelling is not kept: their text here is not what the source had.)
+        let unspelled = |x: &Token| matches!(x.tok, Tok::Char(_) | Tok::PlainChar(_) | Tok::WStr(..));
+        if unspelled(l) || unspelled(r) {
+            return err(
+                t.loc,
+                format!("`##` of a character constant or a wide string in macro {name}: not supported"),
+            );
+        }
+        let text = format!("{}{}", l.text(), r.text());
+        // (A digraph is tokenized as the token it stands for, and `#` would spell it so.)
+        let mut toks = tokenize(&text, t.loc.file).unwrap_or_default();
+        if toks.len() != 1 || DIGRAPHS.iter().any(|(d, _)| *d == text) {
+            return err(
+                t.loc,
+                format!(
+                    "pasting `{}` and `{}` does not give one preprocessing token (macro {name})",
+                    l.text(),
+                    r.text()
+                ),
+            );
+        }
+        let mut tk = toks.pop().expect("one token");
+        tk.loc = t.loc;
+        tk.bol = false;
+        tk.space = l.space || l.bol;
+        tk.dep = l.dep | r.dep;
+        tk.set_lead(l.lead());
+        Ok(tk)
     }
 
     /// The macro a `#define` line (`rest`, after the directive's name) defines.
@@ -3955,7 +4473,7 @@ mod tests {
         let base = stream([0, 1]);
         let last = base.len() - 2;
         let changes: [&dyn Fn(&mut Token); 5] = [
-            &|t| t.hide = Some(Rc::new(vec!["X".into()])),
+            &|t| t.paint(),
             &|t| t.dep = 2,
             &|t| t.space = !t.space,
             &|t| t.bol = !t.bol,
