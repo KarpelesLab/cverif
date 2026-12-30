@@ -57,6 +57,8 @@ fn enum_globs_respect_explicit_imports_and_variant_identity() {
         verify(&p, &image, &Default::default()).funcs.remove(0).status
     };
     assert_eq!(check(src), Status::Proved);
+    let expected = src.replace("Done =", "#[expect(missing_docs)] Done =");
+    assert_eq!(check(&expected), Status::Proved);
     assert!(matches!(
         check(&src.replace("Done = 4", "Done = 5")),
         Status::Mismatch(_)
@@ -73,6 +75,7 @@ fn enum_globs_reject_private_ambiguous_and_unknown_variants() {
         "mod m { enum Kind { A } } use m::Kind::*;",
         "enum A { Value } enum B { Value } use A::*; use B::*;",
         "enum A { #[cfg(maybe)] Value, Known } use A::*;",
+        "enum A { #[expect::attribute] Value, Known } use A::*;",
         "enum A { u32 } use A::*;",
     ] {
         assert!(cverif::rust::parse_text("variants.rs", src).is_err(), "{src}");

@@ -232,7 +232,7 @@ impl<'s> Tokens<'_, 's> {
                 default = true;
                 continue;
             }
-            if !matches!(attr.next()?, "allow" | "deny" | "warn" | "forbid" | "doc") || attr.peek() == "::" {
+            if !matches!(attr.next()?, "allow" | "deny" | "warn" | "forbid" | "expect" | "doc") || attr.peek() == "::" {
                 return Err("unsupported Rust variant attribute".into());
             }
         }
