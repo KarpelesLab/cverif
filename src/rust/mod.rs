@@ -733,7 +733,7 @@ fn signature(
         if names.types.variant_count.contains_key(&ty) && !prog.rust_data_enums.contains_key(&ty) {
             return Err("unsupported Rust data enum calling convention".into());
         }
-        if names.types.is_struct(ty) && prog.size_of(ty) == Some(0) {
+        if names.types.has_struct_fields(ty) && prog.size_of(ty) == Some(0) {
             return Err("passing a zero-sized Rust struct by value".into());
         }
         if names.types.modified_layout.contains(&ty) {

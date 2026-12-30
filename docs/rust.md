@@ -256,7 +256,11 @@ integer or floating-point fields up to 64 bits, or raw pointers to
 those scalars. For example, a buffer descriptor can contain a
 `*const core::ffi::c_uchar` and a `usize`. Field access and
 `offset_of!` use the defining crate's layout, including through a
-renamed import. The usual calling convention restrictions still apply.
+renamed import. A dependency can also supply an opaque handle with a
+single zero-length array of these numeric types, such as
+`#[repr(C)] pub struct Queue { private: [u8; 0] }`. Only raw pointers
+to the handle can cross the function boundary. The usual calling
+convention restrictions still apply.
 This support excludes generic records, custom alignment, packing, Drop
 and method lookup on the imported struct.
 

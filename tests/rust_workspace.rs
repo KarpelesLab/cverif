@@ -560,6 +560,41 @@ fn dependency_records_keep_the_defining_crates_layout() {
     let lib = format!("{library} impl Buffer {{ pub fn is_null(&self)->usize {{ self.len }} }}");
     let method = borrow.replace("data.len", "data.is_null()");
     assert!(matches!(check(&lib, &method, load), Status::Unsupported(_)));
+
+    let handle = r#"
+        #[repr(C)] pub struct Handle { private: [u32; 0] }
+        pub use crate::Handle as Queue;
+    "#;
+    let alignment = r#"
+        use math::Queue as Handle;
+        #[no_mangle] pub extern "C" fn f(data:*const Handle) -> usize {
+            core::mem::align_of::<Handle>()
+        }
+    "#;
+    let four = [4, 0x20]; // movs r0,#4
+    assert_eq!(check(handle, alignment, four), Status::Proved);
+    assert!(matches!(
+        check(&handle.replace("u32", "u8"), alignment, four),
+        Status::Mismatch(_)
+    ));
+    let advance = alignment.replace("-> usize", "-> *const Handle").replace(
+        "core::mem::align_of::<Handle>()",
+        "data.wrapping_add(5).wrapping_byte_add(3)",
+    );
+    assert_eq!(check(handle, &advance, [3, 0x30]), Status::Proved);
+    for arg in ["&Handle", "&mut Handle", "Handle"] {
+        let status = check(handle, &alignment.replace("*const Handle", arg), four);
+        assert!(matches!(status, Status::Unsupported(_)), "{arg}: {status:?}");
+    }
+    for other in [
+        handle.replace("#[repr(C)]", ""),
+        handle.replace("repr(C)", "repr(C, align(8))"),
+        handle.replace("[u32; 0]", "[u32; 1]"),
+        format!("{handle} impl Drop for Handle {{ fn drop(&mut self) {{}} }}"),
+    ] {
+        let status = check(&other, alignment, four);
+        assert!(matches!(status, Status::Unsupported(_)), "{other}: {status:?}");
+    }
 }
 
 #[test]

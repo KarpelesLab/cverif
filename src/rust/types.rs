@@ -84,7 +84,7 @@ impl Types {
     pub fn require_borrow(&self, prog: &Program, ty: TypeId) -> Result<()> {
         // No typed access establishes a zero-sized referent's required
         // alignment and non-nullness. Only support raw handles for now.
-        if self.is_struct(ty) && prog.size_of(ty) == Some(0) {
+        if self.has_struct_fields(ty) && prog.size_of(ty) == Some(0) {
             return Err("borrow of a zero-sized Rust struct".into());
         }
         if private_layout(prog, ty) {
@@ -405,7 +405,15 @@ pub(super) fn ffi_records<'a>(prog: &'a Program, names: &'a Names) -> impl Itera
             return false;
         }
         let Type::Record(id) = *prog.ty(ty) else { return false };
-        prog.records[id as usize].fields.iter().all(|field| {
+        let fields = &prog.records[id as usize].fields;
+        // An opaque handle has no array contents to pass across crates.
+        // Retain the defining element's alignment for raw pointer operations.
+        if let [field] = fields.as_slice()
+            && let Some((elem, 0)) = memory::fixed(prog, field.ty)
+        {
+            return numeric(elem);
+        }
+        fields.iter().all(|field| {
             numeric(field.ty) || !memory::is_ref(prog, field.ty) && prog.pointee(field.ty).is_some_and(numeric)
         })
     })
