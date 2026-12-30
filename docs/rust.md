@@ -1174,10 +1174,15 @@ deque remain unsupported.
 
 This option accepts plain structs with named scalar fields, including
 thin references. Lifetime parameters are allowed. Type and const
-parameters, tuple structs, explicit representations, raw pointers to
-the struct and passing or returning it by value remain
-unsupported by this option. Without a layout, borrowing a struct with
-unspecified field order stays unsupported.
+parameters, tuple structs and explicit representations remain unsupported.
+Without a layout, borrowing a struct with unspecified field order stays
+unsupported.
+
+In the defining crate, an opaque handle `p` can be borrowed as
+`&*p.cast::<Header>()` or `&mut *(p.cast::<Header>())` when the build
+supplies the layout of `Header`. The cast must be dereferenced and
+borrowed immediately. The layout does not enable raw pointer arithmetic
+or passing or returning `Header` or a raw pointer to it.
 
 ## Standard-library sources
 

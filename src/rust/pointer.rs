@@ -258,6 +258,49 @@ impl Parser<'_, '_> {
 }
 
 impl<'a> Parser<'_, 'a> {
+    /// A supplied layout permits borrowing a record through a raw handle.
+    /// Recognize only `&*p.cast::<T>()` and its mutable counterpart so the
+    /// intermediate pointer is never available for other operations.
+    pub(super) fn borrow_layout_cast(&mut self, c: &mut Cursor<'a>, depth: usize) -> Result<Option<Expr>> {
+        let mut rest = *c;
+        if self.prog.rust_layouts.is_empty() || !rest.eat("*") {
+            return Ok(None);
+        }
+        let grouped = rest.peek() == "(";
+        let mut operand = if grouped { rest.group("(")? } else { rest };
+        let mut receiver = operand;
+        if operand.ident().is_err() || ![".", "cast", "::", "<"].into_iter().all(|token| operand.eat(token)) {
+            return Ok(None);
+        }
+        let Ok(ty) = operand.scalar_type(&self.names, self.module) else {
+            return Ok(None);
+        };
+        if !self.names.types.is_struct(ty) || !self.prog.rust_layouts.contains_key(&ty) {
+            return Ok(None);
+        }
+        operand.eat(",");
+        operand.expect(">")?;
+        operand.group("(")?.done()?;
+        if grouped {
+            operand.done()?;
+        } else {
+            rest = operand;
+        }
+        // Postfix operators bind to the cast, inside the dereference.
+        if expr::precedence(rest.peek()) >= 11 {
+            return Ok(None);
+        }
+        receiver.t = &receiver.t[..1];
+        let ptr = self.parse_expr(&mut receiver, 1, depth + 1)?;
+        if !tagged::raw_pointer(self.prog, ptr.ty) {
+            return Err("expected a raw pointer to borrow through a cast".into());
+        }
+        let ptr = cast(ptr, self.prog.ptr_to(ty));
+        let value = self.load_pointee(c.loc(), ty, ptr);
+        *c = rest;
+        self.borrow(value).map(Some)
+    }
+
     /// A raw borrow and the addr_of macros evaluate the place, including
     /// any pointer or index expressions, without loading the referent.
     pub(super) fn raw_address(&mut self, c: &mut Cursor<'a>, min: u8, depth: usize) -> Result<Expr> {

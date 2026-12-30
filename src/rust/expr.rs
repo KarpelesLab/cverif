@@ -1333,6 +1333,9 @@ impl<'a> Parser<'_, 'a> {
                     return self.raw_address(c, 11, depth + 1);
                 }
                 c.eat("mut");
+                if let Some(borrow) = self.borrow_layout_cast(c, depth + 1)? {
+                    return Ok(borrow);
+                }
                 self.expression(c, 11, depth + 1, true, None)
             }
             "-" | "!" | "*" => {

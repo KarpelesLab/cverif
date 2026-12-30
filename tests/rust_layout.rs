@@ -1,5 +1,8 @@
 //! Layout is an independent build input. No choice of offsets is tried
 //! against the machine code to decide which representation to use.
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 use cverif::c::{Options as SourceOptions, parse_text};
 use cverif::image::Image;
 use cverif::verify::{Options, Status, verify};
@@ -442,4 +445,61 @@ fn generic_async_layouts_match_only_instances_reached_from_source() {
         assert!(parse_text("app.rs", src, &options(&bad)).is_err(), "{bad}");
     }
     assert!(parse_text("app.rs", &src.replace("_,true", "_,false"), &opts).is_err());
+}
+
+#[test]
+fn opaque_handles_can_borrow_a_struct_with_a_supplied_layout() {
+    const HEADER: &str = "rust_layout_cast::Header size=4 align=4 len@0";
+    let opts = options(HEADER);
+    let source = include_str!("corpus/rust_layout_cast.rs");
+    rust_source::check_fixture_configured("rust_layout_cast", 2, &opts, |image| {
+        let check = |src: &str, options: &SourceOptions| {
+            let prog = parse_text("rust_layout_cast.rs", src, options).unwrap();
+            verify(&prog, image, &Options::default()).funcs
+        };
+        for f in check(source, &opts) {
+            assert!(f.assumes.iter().any(|a| a == &format!("Rust layout {HEADER}")), "{f:?}");
+        }
+        for f in check(source, &SourceOptions::default()) {
+            assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+        }
+        for f in check(source, &options("rust_layout_cast::Header size=8 align=4 len@4")) {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+        for (name, from, to) in [
+            ("read_len", "h.len\n", "h.len.wrapping_add(1)\n"),
+            ("read_len", "return 0", "return 1"),
+            ("clear_len", "h.len = 0", "h.len = 1"),
+        ] {
+            let src = source.replace(from, to);
+            let report = check(&src, &opts);
+            let f = report.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn a_supplied_borrow_layout_does_not_expose_a_cast_pointer() {
+    let image = Image::from_raw(LOAD, 0x1000, SYMBOL).unwrap();
+    for body in [
+        "let raw = p.cast::<Header>(); (*raw).len",
+        "let value = *p.cast::<Header>(); value.len",
+        "let raw = &raw const *p.cast::<Header>(); (*raw).len",
+        "let h = &*p.cast::<Header>().add(0); h.len",
+        "let h = &*(p.cast::<Header>()).add(0); h.len",
+        "let h = &*p.cast::<Header>(); let raw = h as *const Header; (*raw).len",
+    ] {
+        let src = format!(
+            "struct Header {{ len: usize }}
+             #[unsafe(no_mangle)]
+             pub unsafe fn load(p: *const u8) -> usize {{ unsafe {{ {body} }} }}"
+        );
+        let prog = parse_text("app.rs", &src, &options("app::Header size=4 align=4 len@0")).unwrap();
+        let report = verify(&prog, &image, &Options::default());
+        assert!(
+            matches!(report.funcs[0].status, Status::Unsupported(_)),
+            "{src}: {report:?}"
+        );
+    }
 }
