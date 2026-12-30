@@ -30,7 +30,7 @@ void set_saved_lr(uint32_t v)
     __asm volatile("mov lr, %0" : : "r"(v) : "lr");
 }
 
-/* The stack would change under the running function. */
+/* With no privileged MSP entry guarantee, PSP could be the active stack. */
 void set_psp(uint32_t top)
 {
     __asm volatile("msr psp, %0" : : "r"(top));

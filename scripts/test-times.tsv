@@ -56,10 +56,12 @@ asm	assertion_records_pc_and_return_address	1.1
 asm	cmsis_core_header_is_proved	1.1
 asm	cmsis_core_mutants_are_rejected	6.4
 asm	cmsis_core_needs_the_toolchain_headers	0.2
+asm	cmsis_set_psp_on_privileged_msp	0.2
 asm	corpus_is_proved_with_clang	34.4
 asm	corpus_is_proved_with_gcc	41.5
 asm	file_scope_register_inputs_are_not_linker_symbols	0.4
 asm	immediate_expressions	0.4
+asm	inactive_psp_requires_privileged_msp	0.0
 asm	json_has_lints_and_notes	3.0
 asm	mutants_are_rejected	118.9
 asm	pc_reads_use_the_executed_instruction_address	0.0
@@ -105,6 +107,7 @@ bin:cverif	run_memory_limit_respects_smaller_hosts_and_explicit_overrides	0.0
 bindiff	binary_patch	0.2
 bindiff	command_line	0.4
 bindiff	command_line_checks_the_number_of_comparison_inputs	0.0
+bindiff	comparing_inactive_psp_writes_requires_privileged_msp	0.0
 bindiff	compilers_and_cpus_with_source	189.8
 bindiff	data_layout	2.4
 bindiff	folded_functions_and_aliases	4.3

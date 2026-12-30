@@ -388,6 +388,7 @@ must execute in the same order, with the same operands:
 | `svc #n` | name and number; the registers the statement sets for the handler (local register variables, registers its text writes) must hold the same values, and those it declares as outputs or clobbers come back as unknowns, the same on both sides |
 | `mrs rX, PRIMASK \| BASEPRI \| BASEPRI_MAX \| FAULTMASK \| CONTROL \| IPSR \| MSP \| PSP \| MSPLIM \| PSPLIM` | name; the value read is unknown, the same on both sides |
 | `msr PRIMASK \| BASEPRI \| BASEPRI_MAX \| FAULTMASK \| MSPLIM \| PSPLIM, rX` | name; the value written must be equal |
+| `msr PSP, rX` | compare the destination and operand under [privileged MSP entry](#initializing-an-inactive-process-stack) |
 
 `nop` is no event (and nothing is said about timing), and an `asm` without instructions (a
 compiler barrier) has no effect. Without a `memory` clobber an event is ordered like an access
@@ -421,6 +422,33 @@ uses the pointer. A local that an earlier call or statement was given
 is already matched with its slot; the statement is then compared as
 declared, as it is for a pointer to a static object: the binary may
 keep the object's value in a register across it.
+
+### Initializing an inactive process stack
+
+Startup code running with privilege on the main stack can call CMSIS
+`__set_PSP(top)` without changing its current frame. If the calling
+environment guarantees this entry state, select the affected functions
+and supply `--assume privileged-msp`. This example checks only the
+startup routine.
+
+```sh
+cverif --cpu cortex-m3 --strict-stack --only init_process_stack \
+  --assume privileged-msp init.o expanded.c
+```
+
+The option applies to each function entry in the run. The text and JSON
+reports list the precondition, and each function that uses it names it
+in `assumes`. The write is an ordered event. The binary must write the
+same register with the same 32-bit operand. The active stack pointer
+(r13) still refers to MSP, so the usual stack checks apply. A later
+`mrs` remains a separate read of an unknown value.
+
+By default, or after `--no-assume privileged-msp`, the active stack is
+unknown and a PSP write stays `UNSUPPORTED`. The verifier also stops at
+a PSP write when it has lost track of the entry state, for example after
+an opaque call, `svc`, `bkpt`, an assembly block compared by identity,
+or a proof resumed at a loop cut. Writes to MSP and CONTROL remain
+`UNSUPPORTED` under either setting.
 
 ## Functions written in assembly
 
@@ -459,8 +487,8 @@ The summary line counts them and the JSON report lists them under `"asm_lints"` 
 Not modelled (`UNSUPPORTED`, with the text of the statement and the reason): an
 instruction that reads or writes sp, lr or pc other than `mov Rd, pc`, a branch inside the text or a
 write of LR by a statement that names `lr` among its clobbers (below) (in a
-function that is not naked), an `msr` to `MSP`, `PSP` or `CONTROL` (which change the stack
-under the running function) or to the flags, an `mrs` of `APSR` or `xPSR` (CMSIS
+function that is not naked), an `msr` to `MSP`, `CONTROL`, `PSP` without
+[privileged MSP entry](#initializing-an-inactive-process-stack), or the flags, an `mrs` of `APSR` or `xPSR` (CMSIS
 `__get_APSR`: the flags the compiler's code left, which the source does not say), special
 registers other than those listed, a
 reference to a symbol, an access to a peripheral register from the text, exclusive accesses

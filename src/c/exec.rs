@@ -6825,6 +6825,9 @@ pub struct CExec<'a> {
     want: Option<bool>,
     /// The conditional branch that led directly into the current block: (block, taken).
     pub last_br: Option<(usize, bool)>,
+    /// Number of events through which the inline assembler has tracked
+    /// privileged MSP execution, or None if the stack is unknown.
+    pub(crate) msp_events: Option<usize>,
     /// `asm` statements executed on this path.
     asm_runs: u32,
     /// A function whose calls give the value the binary's code for it computes on the
@@ -7631,6 +7634,7 @@ impl<'a> CExec<'a> {
             steer: None,
             want: None,
             last_br: None,
+            msp_events: None,
             asm_runs: 0,
             machine_model: None,
             last_br_depth: 0,

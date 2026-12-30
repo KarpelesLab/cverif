@@ -152,6 +152,9 @@ source does; the default is `40000000-5fffffff` and `e0000000-ffffffff`.
 `--assume no-snan` takes signalling-NaN inputs to be outside the contract (see
 [floating-point.md](floating-point.md); off by default, and printed on the `assumptions:` line and in the
 JSON `assumptions` member when on).
+`--assume privileged-msp` declares privileged entry on the main stack
+so cverif can check [writes to the inactive process stack pointer](assembly.md#initializing-an-inactive-process-stack).
+It is off by default.
 Every option is listed in the [option index](#option-index) below and in `cverif --help`.
 
 ## Per-file options: `--compile-commands`
@@ -1395,7 +1398,7 @@ unknown mark rather than ignored.
 | `--lcov`, `--drcov`, `--json` | [output.md: Coverage output](output.md#coverage-output) |
 | `--progress` | [output.md: Progress log](output.md#progress-log) |
 | `--explain`, `--dump`, `--dump-all`, `--dump-binary`, `--full` | [output.md: symbolic representation](output.md#looking-at-the-symbolic-representation) |
-| `--assume`, `--no-assume` | [compare.md](compare.md) (all names), [floating-point.md](floating-point.md) (`no-snan`) |
+| `--assume`, `--no-assume` | [compare.md](compare.md) (all names), [floating-point.md](floating-point.md) (`no-snan`), [assembly.md](assembly.md#initializing-an-inactive-process-stack) (`privileged-msp`) |
 | `--compare`, `--old-*`, `--new-*`, `--old-root`, `--new-root`, `--old-source`, `--new-source` | [compare.md](compare.md) |
 | `--discover`, `--vectors`, `--no-vectors`, `--emit-symbols` | [discovery.md](discovery.md) |
 | `--constant-time`, `--secret`, `--no-ct-callees` | [constant-time.md](constant-time.md) |

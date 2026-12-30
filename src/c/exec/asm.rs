@@ -258,8 +258,9 @@ fn check_inline(i: &Insn, base: u32, end: u32, lr_clobbered: bool) -> Result<Kin
 /// Is an instruction of an asm text one cverif can execute for the source?  `base..end` is the
 /// text: branches must stay inside it.
 pub fn check_insn(op: &Op, base: u32, end: u32) -> Result<Kind, String> {
-    if let Op::Sys(SysOp::Msr { sysm: 8 | 9 | 20, .. }) = op {
-        // MSP, PSP, CONTROL: the stack would change under the running function.
+    if let Op::Sys(SysOp::Msr { sysm: 8 | 20, .. }) = op {
+        // MSP and CONTROL can change the active stack even on privileged
+        // MSP entry. The executor checks the precondition for PSP itself.
         return Err("switching stacks is not modelled".into());
     }
     if matches!(op, Op::Sys(_) | Op::Svc(_) | Op::Bkpt(_)) || is_nop(op) {
@@ -576,6 +577,10 @@ impl<'a> CExec<'a> {
             }
         }
         m.asm_text = true;
+        // The previous statement must have preserved the entry state.
+        // An event between statements (e.g. a call into opaque code)
+        // can change privilege or stack selection.
+        m.privileged_msp = self.msp_events == Some(self.events.len());
         // Give each PC read an event result. Its value comes from where
         // the binary executes the instruction, never from ASM_BASE.
         m.match_pc = true;
@@ -614,6 +619,7 @@ impl<'a> CExec<'a> {
         };
         self.mem = std::mem::take(&mut m.mem);
         r?;
+        self.msp_events = m.privileged_msp.then_some(self.events.len());
         // --- outputs ---
         for &(k, addr, bounds) in &outs {
             let o = &a.outputs[k];

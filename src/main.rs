@@ -269,10 +269,11 @@ OPTIONS:
     --old-<OPT>, --new-<OPT>
                            In --compare mode, --symbols, --map, --base, --load, --static-base,
                            --cpu and --fpu for one of the two binaries only (unprefixed: for both)
-    --assume <NAME>        Rely on an assumption: no-snan (off by default: floating-point inputs
-    --no-assume <NAME>     are not signalling NaNs), and in --compare mode also sp-aligned, ret32,
-                           caller-stack (on by default), ext-arity, void-r0 (off by default); the
-                           report lists them.
+    --assume <NAME>        Set or clear an assumption. Both modes accept no-snan (no signalling
+    --no-assume <NAME>     NaN inputs) and privileged-msp (privileged entry on MSP for writes
+                           to inactive PSP), both off by default. --compare also accepts
+                           sp-aligned, ret32, caller-stack (on), ext-arity and void-r0 (off).
+                           The report lists the assumptions.
                            --explain adds, for each difference, both values as expressions
                            and the code of both versions
     -h, --help             Show this help
@@ -727,13 +728,15 @@ fn parse_args() -> Result<Option<Args>, String> {
             _ => pos.push(arg.into()),
         }
     }
-    // Outside --compare only `no-snan` means something; it also sets the verifier's option.
+    // Exclude assumptions shared with the source verifier.
     let mut compare_only = a.assume.clone();
     compare_only.no_snan = false;
+    compare_only.privileged_msp = false;
     if !a.compare && compare_only.list() != cverif::bindiff::Assumptions::default().list() {
-        return Err("--assume / --no-assume: only no-snan applies outside --compare".into());
+        return Err("--assume / --no-assume: only no-snan and privileged-msp apply outside --compare".into());
     }
     a.opts.no_snan = a.assume.no_snan;
+    a.opts.privileged_msp = a.assume.privileged_msp;
     if a.compare && !a.compile_commands.is_empty() {
         return Err("--compile-commands is not supported with --compare".into());
     }
@@ -1120,7 +1123,7 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         .map(|(f, e)| (f.display().to_string(), e.clone()))
         .collect();
     if !rust_only {
-        report.source_assumptions = a.copts.assumptions(&image);
+        report.source_assumptions.extend(a.copts.assumptions(&image));
     }
     if a.unalign_trp_clear {
         report

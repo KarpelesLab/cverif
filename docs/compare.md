@@ -115,7 +115,8 @@ prints the set in force:
 | `caller-stack` | on | the stack at and above the entry stack pointer belongs to the caller: machine code does not say how many stack arguments a function owns, so a store there is a difference unless both versions leave the same value (off: such stores are not compared) |
 | `void-r0` | off | a function whose r0 alone differs returns nothing, unless a caller in the images reads r0 (on: `EQUIVALENT` with the condition printed) |
 | `ext-arity` | off | an argument word passed with different values to a function outside the images is not one of its arguments (on: `EQUIVALENT` with the condition printed) |
-| `no-snan` | off | floating-point values that enter from outside are not signalling NaNs (see [floating-point.md](floating-point.md)); applies to both images and to their source checks, and is the one assumption that also works outside `--compare` |
+| `no-snan` | off | floating-point inputs exclude [signalling NaNs](floating-point.md). Applies to both images and to source checks, including outside `--compare` |
+| `privileged-msp` | off | both images enter each function with privilege and MSP active, permitting [writes to the inactive PSP](assembly.md#initializing-an-inactive-process-stack). Also applies to source checks, including outside `--compare` |
 
 The model itself assumes, always: results in r0/r1 (or s0-s7) and nothing observable in r2,
 r3, r12, s8-s15 and the flags; floating-point code runs with the default FPSCR (see [floating-point.md](floating-point.md)); pointers received from the caller do not point into the callee's own frame;

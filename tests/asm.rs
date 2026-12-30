@@ -595,6 +595,150 @@ fn unmodellable_asm_is_unsupported() {
     }
 }
 
+/// #288. The event is a write to the inactive stack register. No
+/// inference about the active stack follows from the machine code.
+#[test]
+fn inactive_psp_requires_privileged_msp() {
+    let check = |body: &str, code: &[u16], assume: bool| {
+        let bytes: Vec<_> = code.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut image = Image::from_raw(&bytes, 0x8000, "00008000 T f\n").unwrap();
+        image.profile = image.profile.declared(Some("cortex-m3"), None).unwrap();
+        let source = format!("void f(unsigned top) {{ {body} }}");
+        let p = cverif::c::parse_text("f.c", &source, &cverif::c::Options::for_image(&image)).unwrap();
+        let mut opts = Options::default();
+        opts.limits.strict_stack = true;
+        opts.privileged_msp = assume;
+        let mut r = verify(&p, &image, &opts);
+        assert_eq!(r.funcs.len(), 1, "{source}\n{}", describe(&r));
+        r.funcs.remove(0)
+    };
+    let set = r#"__asm volatile ("msr psp, %0" :: "r"(top));"#;
+    let code = [0xf380, 0x8809, 0x4770]; // msr psp, r0; bx lr
+    let unknown = check(set, &code, false);
+    assert!(matches!(unknown.status, Status::Unsupported(_)));
+    assert!(unknown.assumes.is_empty());
+    // The same restriction applies if only the binary writes PSP.
+    assert!(matches!(check("", &code, false).status, Status::Unsupported(_)));
+    let established = check(set, &code, true);
+    assert_eq!(established.status, Status::Proved);
+    assert!(established.assumes.iter().any(|a| a.contains("MSP active")));
+    // A real frame is still on MSP. Save r4 and LR, write PSP, restore the frame.
+    let framed = [0xb510, 0xf380, 0x8809, 0xbd10];
+    assert_eq!(check(set, &framed, true).status, Status::Proved);
+    let plain = check("", &[0x4770], true);
+    assert_eq!(plain.status, Status::Proved);
+    assert!(plain.assumes.is_empty());
+
+    for wrong in [
+        &[0x3004, 0xf380, 0x8809, 0x4770][..],     // top + 4
+        &[0xf380, 0x8810, 0x4770],                 // PRIMASK
+        &[0x4770],                                 // omitted
+        &[0xf380, 0x8809, 0xf380, 0x8809, 0x4770], // repeated
+    ] {
+        let f = check(set, wrong, true);
+        assert!(matches!(f.status, Status::Mismatch(_)), "{wrong:x?}: {:?}", f.status);
+        assert!(f.assumes.iter().any(|a| a.contains("MSP active")));
+    }
+    let ordered = format!(r#"{set} __asm volatile("isb"); {set}"#);
+    let two = [0xf380, 0x8809, 0xf3bf, 0x8f6f, 0xf380, 0x8809, 0x4770];
+    assert_eq!(check(&ordered, &two, true).status, Status::Proved);
+    let moved = [0xf3bf, 0x8f6f, 0xf380, 0x8809, 0xf380, 0x8809, 0x4770];
+    assert!(matches!(check(&ordered, &moved, true).status, Status::Mismatch(_)));
+    for (reg, dest) in [("msp", 0x8808), ("control", 0x8814)] {
+        let write = [0xf380, dest, 0x4770];
+        assert!(matches!(check(set, &write, true).status, Status::Unsupported(_)));
+        assert!(matches!(
+            check(&set.replace("psp", reg), &code, true).status,
+            Status::Unsupported(_)
+        ));
+    }
+    for (insn, encoding) in [("svc 0", 0xdf00), ("bkpt 0", 0xbe00)] {
+        let first = format!(r#"__asm volatile("{insn}");"#);
+        let later = [encoding, 0xf380, 0x8809, 0x4770];
+        // The source and the binary each lose the entry guarantee.
+        for body in [format!("{first} {set}"), first] {
+            let f = check(&body, &later, true);
+            assert!(matches!(f.status, Status::Unsupported(_)), "{body}: {:?}", f.status);
+        }
+    }
+}
+
+/// Compile and preprocess the CMSIS startup example from #288.
+#[test]
+fn cmsis_set_psp_on_privileged_msp() {
+    if !have(GCC) {
+        return;
+    }
+    let dir = tmp(&format!("cmsis-psp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(corpus("asm_cmsis.h"), dir.join("asm_cmsis.h")).unwrap();
+    std::fs::write(
+        dir.join("init.c"),
+        r#"#include "asm_cmsis.h"
+void init_process_stack(uint32_t top) { __set_PSP(top); }
+extern void opaque(void);
+void after_call(uint32_t top) { opaque(); __set_PSP(top); }
+"#,
+    )
+    .unwrap();
+    for args in [vec!["-c", "-o", "init.o"], vec!["-E", "-P", "-o", "expanded.c"]] {
+        let out = Command::new(GCC)
+            .current_dir(&dir)
+            .args([
+                "-std=gnu11",
+                "-mcpu=cortex-m3",
+                "-mthumb",
+                "-ffreestanding",
+                "-Os",
+                "init.c",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    for (on, flags) in [
+        (false, vec![]),
+        (true, vec!["--assume", "privileged-msp"]),
+        (
+            false,
+            vec!["--assume", "privileged-msp", "--no-assume", "privileged-msp"],
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .current_dir(&dir)
+            .args([
+                "-std=gnu11",
+                "-ffreestanding",
+                "--compiler",
+                "gcc-16.2.1",
+                "--cpu",
+                "cortex-m3",
+                "--strict-stack",
+                "-j",
+                "1",
+            ])
+            .args(flags)
+            .args(["--json", "report.json", "init.o", "expanded.c"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8(out.stdout).unwrap();
+        let json = std::fs::read_to_string(dir.join("report.json")).unwrap();
+        let entry = text.lines().find(|s| s.contains("init_process_stack")).unwrap();
+        assert!(entry.starts_with(if on { "PROVED " } else { "UNSUPPORTED " }), "{text}");
+        assert_eq!(entry.contains("assuming privileged execution"), on, "{text}");
+        assert_eq!(json.contains(r#""name":"privileged-msp""#), on, "{text}");
+        assert_eq!(json.contains(r#""assumes":["privileged execution"#), on, "{text}");
+        let after = text.lines().find(|s| s.contains("after_call")).unwrap();
+        assert!(after.starts_with("UNSUPPORTED "), "{text}");
+        if on {
+            assert!(after.contains("privilege or active stack is no longer known"), "{text}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The JSON report carries the lint and the identity note.
 #[test]
 fn json_has_lints_and_notes() {

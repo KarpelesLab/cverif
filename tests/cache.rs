@@ -249,6 +249,11 @@ fn a_changed_option_invalidates_everything() {
         },
         {
             let mut built = opts.clone();
+            built.privileged_msp = true;
+            built
+        },
+        {
+            let mut built = opts.clone();
             built.modular = false;
             built
         },

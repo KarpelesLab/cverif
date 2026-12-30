@@ -108,6 +108,9 @@ pub struct Options {
     /// memory, results of external calls, volatile reads) are not signalling NaNs; quiet NaNs
     /// remain possible.  Off by default.
     pub no_snan: bool,
+    /// Assume privileged execution on the main stack at function entry.
+    /// This permits comparison of writes to the inactive PSP.
+    pub privileged_msp: bool,
     /// Compare Rust panic paths through a core panic import or a linked spin loop.
     /// Assumes panic=abort and unobservable diagnostic arguments.
     pub rust_panic_abort: bool,
@@ -439,6 +442,9 @@ pub fn certify_by_default() -> bool {
     std::env::var_os("CVERIF_CERTIFY").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+/// Entry precondition for comparing writes to the inactive process stack pointer.
+pub(crate) const PRIVILEGED_MSP: &str = "privileged execution with MSP active at function entry (PSP inactive)";
+
 /// Peripheral address ranges of the ARMv6-M / ARMv7-M / ARMv8-M memory map: device peripherals
 /// and the private peripheral bus with the vendor region above it.
 pub const DEFAULT_MMIO: [(u32, u32); 2] = [(0x4000_0000, 0x5fff_ffff), (0xe000_0000, 0xffff_ffff)];
@@ -471,6 +477,7 @@ impl Default for Options {
             progress: None,
             mmio: DEFAULT_MMIO.to_vec(),
             no_snan: false,
+            privileged_msp: false,
             rust_panic_abort: false,
             ct: Default::default(),
             ct_spec: None,
@@ -783,8 +790,8 @@ pub struct Report {
     pub asm_lints: Vec<AsmLint>,
     /// The `no-snan` assumption was in force.
     pub no_snan: bool,
-    /// What the reading of the source assumes of the build, as (name, meaning): see
-    /// `c::Options::assumptions` (filled in by the caller that parsed the sources).
+    /// Entry and build assumptions as (name, meaning). The caller that parsed the
+    /// sources adds the build assumptions from `c::Options::assumptions`.
     pub source_assumptions: Vec<(String, String)>,
     /// What the source was read as (`c::target::Target::describe`), where the caller knows
     /// (filled in by the caller that parsed the sources).
@@ -9776,6 +9783,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     let m_stop = if ctl.m_stop == 0 { usize::MAX } else { ctl.m_stop };
     // --- source side ---
     let mut cx = CExec::new(job.env);
+    cx.msp_events = (ctl.init.is_none() && ctx.privileged_msp).then_some(0);
     cx.return_address = Some(job.lr0);
     // (What the function's run reads of the file-scope register variables: its own reads, and
     // those of the functions it calls where the variables hold their entry values throughout.)
@@ -10068,6 +10076,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
     let mut m = match ctl.init {
         None => {
             let mut m = Machine::new(ctx, job.entry, job.regs);
+            // A loop proof resumed at a cut has no such entry guarantee.
+            m.privileged_msp = ctx.privileged_msp;
             m.blocks = job.blocks.clone();
             for &(off, v) in &job.stack_args {
                 let a = ctx.tm.add_const(job.regs[13], off as u64);
@@ -15478,6 +15488,7 @@ fn verify_attempt(
     };
     let mut ctx = Ctx::new(opts.limits);
     ctx.no_snan = opts.no_snan;
+    ctx.privileged_msp = opts.privileged_msp;
     ctx.stack_guard = stack_guard(image);
     ctx.merge = opts.merge;
     // Diagnostic arguments and unresolved panic handlers are outside the abort
@@ -17004,6 +17015,9 @@ fn verify_attempt(
     let has_progress = coverage.is_some() || matches!(out.report.status, Status::Proved | Status::Bounded(_));
     if ctx.narrow_bitfield && has_progress {
         out.report.assumes.push(NARROW_BITFIELD.into());
+    }
+    if ctx.used_privileged_msp {
+        out.report.assumes.push(PRIVILEGED_MSP.into());
     }
     if ctx.exclusive_kept && has_progress {
         out.report
@@ -22669,6 +22683,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             .flatten(),
         ..Default::default()
     };
+    if opts.privileged_msp {
+        report
+            .source_assumptions
+            .push(("privileged-msp".into(), PRIVILEGED_MSP.into()));
+    }
     let mut cov: BTreeSet<u32> = BTreeSet::new();
     let mut bytes: BTreeSet<u32> = BTreeSet::new();
     let mut selection = Selection::new(&opts.only);

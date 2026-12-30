@@ -219,6 +219,10 @@ pub struct Machine {
     /// Stack pointer at entry and the size of the incoming stack arguments above it: the
     /// function owns the stack below `sp0 + stack_top` and nothing above.
     pub sp0: T,
+    /// The entry privilege and use of MSP are still known on this path.
+    /// Set only at a verified entry. Calls into opaque code, exceptions
+    /// and blocks compared by identity invalidate that knowledge.
+    pub(crate) privileged_msp: bool,
     pub clobbers: u32,
     pub stack_top: u32,
     /// Address ranges (first, last) of memory-mapped peripherals, where every access is observable.
@@ -1190,6 +1194,7 @@ impl Machine {
             remap: None,
             io: Vec::new(),
             sp0: regs[13],
+            privileged_msp: false,
             clobbers: 0,
             stack_top: 0,
             mmio: Vec::new(),
@@ -3773,6 +3778,7 @@ impl Machine {
             // let one in, may well be): its frame goes below the stack pointer, and what the
             // code kept there is gone, as after a call.
             Op::Bkpt(n) => {
+                self.privileged_msp = false;
                 self.forget_below_sp(ctx);
                 Flow::Exit(Exit::Asm {
                     name: format!("bkpt {n}"),
@@ -3781,6 +3787,7 @@ impl Machine {
                 })
             }
             Op::Svc(n) => {
+                self.privileged_msp = false;
                 self.forget_below_sp(ctx);
                 Flow::Exit(Exit::Asm {
                     name: format!("svc {n}"),
@@ -3793,6 +3800,7 @@ impl Machine {
             // its own name, with the target as for a call through a pointer, which the driver
             // finishes as any call (see `qualify`, which proves libgcc's routine making it).
             Op::Sys(SysOp::Blxns { rm }) => {
+                self.privileged_msp = false;
                 self.entered = true;
                 self.indirect = Some(self.reg(ctx, rm));
                 self.call_addr = None;
@@ -3844,9 +3852,25 @@ impl Machine {
                 };
                 let (arg, out) = match op {
                     SysOp::Mrs { rd, .. } => (None, Some(rd)),
-                    // A write to a stack pointer or to CONTROL (which selects the stack) changes
-                    // the stack under the running function.
-                    SysOp::Msr { sysm: 8 | 9 | 20, .. } => {
+                    // A privileged write to the inactive PSP is observable
+                    // but leaves r13 (MSP) and the current frame unchanged.
+                    SysOp::Msr { sysm: 9, rn } if self.privileged_msp => {
+                        ctx.used_privileged_msp = true;
+                        (Some(self.reg(ctx, rn)), None)
+                    }
+                    SysOp::Msr { sysm: 9, .. } => {
+                        let why = if ctx.privileged_msp {
+                            "privilege or active stack is no longer known"
+                        } else {
+                            "switching stacks is not modelled (inactive PSP requires --assume privileged-msp)"
+                        };
+                        return Err(Stop::Unsupported(if self.asm_text {
+                            format!("inline asm `{insn}`: {why}")
+                        } else {
+                            format!("instruction `{insn}` at {:#x}: {why}", self.pc)
+                        }));
+                    }
+                    SysOp::Msr { sysm: 8 | 20, .. } => {
                         return Err(Stop::Unsupported(format!(
                             "instruction `{insn}` at {:#x}: switching stacks is not modelled",
                             self.pc
@@ -4421,6 +4445,7 @@ impl Machine {
                     Some(v) => v,
                     None => {
                         // A pointer to unknown code: the call is an observable event.
+                        self.privileged_msp = false;
                         self.indirect = Some(target);
                         self.call_addr = None;
                         match ret_to {
@@ -4517,6 +4542,7 @@ impl Machine {
                 Ok(None)
             }
             Callee::External(name) | Callee::OnCall(name) => {
+                self.privileged_msp = false;
                 match ret_to {
                     Some(next) => {
                         self.pc = next;
@@ -5654,6 +5680,7 @@ impl Machine {
                         "inline assembly {name}: its instructions are in an IT block of the binary at {pc:#x}"
                     )));
                 }
+                self.privileged_msp = false;
                 let arg = r.map(|r| self.regs[r as usize]);
                 self.pc = next;
                 return Ok(Exit::Asm { name, arg, out: None });

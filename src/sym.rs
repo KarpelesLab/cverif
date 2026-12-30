@@ -488,6 +488,10 @@ pub struct Ctx {
     pub no_snan: bool,
     /// The `no-snan` precondition was recorded for some value of this function.
     pub snan_assumed: bool,
+    /// Entry condition supplied by the verifier, common to the source and binary.
+    pub(crate) privileged_msp: bool,
+    /// At least one MSR PSP required the entry condition.
+    pub(crate) used_privileged_msp: bool,
     /// Those among `ub` that hold in the compiler's model of the language rather than by the
     /// letter of the standard (type-based aliasing as GCC and clang implement it).  They are
     /// the last resort of a proof, and a proof that needed one says so.
@@ -896,6 +900,8 @@ impl Ctx {
             layout_open: Vec::new(),
             no_snan: false,
             snan_assumed: false,
+            privileged_msp: false,
+            used_privileged_msp: false,
             model: HashSet::new(),
             model_used: false,
             model_unbacked: false,

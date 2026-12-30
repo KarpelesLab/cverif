@@ -1662,3 +1662,39 @@ fn a_constant_equal_to_an_address_in_one_placement() {
         assert!(c.func("f").is_some_and(|f| f.is_equivalent()), "{}", describe(&c));
     }
 }
+
+#[test]
+fn comparing_inactive_psp_writes_requires_privileged_msp() {
+    let image = |words: &[u16]| {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut image = Image::from_raw(&bytes, 0x8000, "00008000 T f\n").unwrap();
+        image.profile = image.profile.declared(Some("cortex-m3"), None).unwrap();
+        image
+    };
+    let direct = image(&[0xf380, 0x8809, 0x4770]); // msr psp, r0; bx lr
+    let copied = image(&[0x4602, 0xf382, 0x8809, 0x4770]); // mov r2, r0; msr psp, r2; bx lr
+    let mut opts = options(Assumptions::default());
+    let verdict = |c: Comparison| c.func("f").unwrap().verdict.clone();
+    assert!(matches!(
+        verdict(compare(&direct, &copied, None, &opts)),
+        Verdict::Unsupported(_)
+    ));
+    opts.assume.set("privileged-msp", true).unwrap();
+    let same = compare(&direct, &copied, None, &opts);
+    assert!(same.json("a", "b").contains(r#""privileged-msp": true"#));
+    assert!(matches!(verdict(same), Verdict::Equivalent));
+    for other in [
+        image(&[0xf381, 0x8809, 0x4770]), // msr psp, r1
+        image(&[0xf380, 0x8810, 0x4770]), // msr primask, r0
+    ] {
+        assert!(matches!(
+            verdict(compare(&direct, &other, None, &opts)),
+            Verdict::Different(_)
+        ));
+    }
+    let msp = image(&[0xf380, 0x8808, 0x4770]);
+    assert!(matches!(
+        verdict(compare(&direct, &msp, None, &opts)),
+        Verdict::Unsupported(_)
+    ));
+}

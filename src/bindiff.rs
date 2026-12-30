@@ -63,6 +63,8 @@ pub struct Assumptions {
     /// Floating-point values that enter from outside are not signalling NaNs (see
     /// `verify::Options::no_snan`); applies to both images and to the source checks.
     pub no_snan: bool,
+    /// Both versions enter with privilege and the main stack active.
+    pub privileged_msp: bool,
 }
 
 impl Default for Assumptions {
@@ -74,6 +76,7 @@ impl Default for Assumptions {
             void_r0: false,
             caller_stack: true,
             no_snan: false,
+            privileged_msp: false,
         }
     }
 }
@@ -107,6 +110,7 @@ impl Assumptions {
                 self.caller_stack,
                 "the stack at and above the entry stack pointer belongs to the caller (the number of stack arguments is unknown): a store there is a difference unless both versions leave the same value",
             ),
+            ("privileged-msp", self.privileged_msp, crate::verify::PRIVILEGED_MSP),
             (
                 "no-snan",
                 self.no_snan,
@@ -123,9 +127,10 @@ impl Assumptions {
             "void-r0" => self.void_r0 = on,
             "caller-stack" => self.caller_stack = on,
             "no-snan" => self.no_snan = on,
+            "privileged-msp" => self.privileged_msp = on,
             _ => {
                 return Err(format!(
-                    "unknown assumption `{name}` (known: sp-aligned, ext-arity, ret32, void-r0, caller-stack, no-snan)"
+                    "unknown assumption `{name}` (known: sp-aligned, ext-arity, ret32, void-r0, caller-stack, no-snan, privileged-msp)"
                 ));
             }
         }
@@ -2748,7 +2753,11 @@ fn run_seg(ctx: &mut Ctx, job: &Job, facts: &mut Facts, ctl: &SegCtl) -> R<SegEn
     let sp = job.sp;
     let mk = |ctx: &mut Ctx, side: usize| {
         let mut m = match ctl.init {
-            None => Machine::new(ctx, job.entry[side], job.regs[side]),
+            None => {
+                let mut m = Machine::new(ctx, job.entry[side], job.regs[side]);
+                m.privileged_msp = ctx.privileged_msp;
+                m
+            }
             Some(init) => {
                 let mut m = Machine::new(ctx, init.pc[side], init.regs[side]);
                 m.fregs = init.fregs[side];
@@ -3555,6 +3564,7 @@ fn analyse(sp: &Space, entry: [u32; 2], inline: bool, follow: &HashSet<String>, 
     let start = Instant::now();
     MODELS.with(|m| m.borrow_mut().clear());
     let mut ctx = Ctx::new(v.limits);
+    ctx.privileged_msp = opts.assume.privileged_msp || v.privileged_msp;
     if v.check_solver || v.certify {
         ctx.prover = crate::bv::Prover::configured(v.check_solver, v.certify);
     }
@@ -3993,6 +4003,7 @@ fn compare_placed(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts:
         ..Default::default()
     };
     let cert = std::sync::Mutex::new(crate::bv::CertStats::default());
+    out.assume.privileged_msp |= opts.verify.privileged_msp;
     compare_data(&sp, &mut out);
     let wanted = |n: &str| opts.verify.only.is_empty() || opts.verify.only.iter().any(|o| o == n);
 
@@ -4028,6 +4039,7 @@ fn compare_placed(a: &Image, b: &Image, src: Option<(&Program, &Program)>, opts:
         let mut vopts = opts.verify.clone();
         // The source checks of both images take the same assumptions.
         vopts.no_snan = opts.verify.no_snan || opts.assume.no_snan;
+        vopts.privileged_msp = out.assume.privileged_msp;
         let mut none = false;
         if lazy && vopts.only.is_empty() {
             let (mut rest, mut left_out) = (BTreeSet::new(), 0);
