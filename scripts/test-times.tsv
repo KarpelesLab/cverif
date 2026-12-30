@@ -519,6 +519,7 @@ gaps	sign_masks_and_complements_in_sums	151.4
 give_up	a_function_given_up_leaves_the_others_as_they_are	40.0
 has	a_built_in_cverif_models_with_a_macro_is_answered	0.8
 has	a_query_is_read_both_ways	0.5
+has	alternate_readings_keep_the_enum_rule	0.0
 has	answered_built_ins_are_not_given_a_meaning	2.9
 has	built_in_or_fallback	16.6
 has	cmsis_fpscr	2.9

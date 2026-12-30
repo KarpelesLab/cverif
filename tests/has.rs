@@ -154,6 +154,33 @@ fn strings_header_falls_back_only_without_a_target_header() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The second reading must use the same GCC enum typing rule as the first
+/// even when __NEWLIB__ is unknown because stddef.h is a stand-in (#283).
+#[test]
+fn alternate_readings_keep_the_enum_rule() {
+    let src = unique("c");
+    let body = "#include <stddef.h>
+enum step { one = 1, large = 0x80000000u };
+unsigned add_one(unsigned x) {
+#ifdef __NEWLIB__
+    return x + one;
+#else
+    return one + x;
+#endif
+}
+";
+    let image = Image::from_raw(&[1, 0x30, 0x70, 0x47], 0x8000, "00008000 T add_one\n").unwrap();
+    let check = |body: &str| {
+        std::fs::write(&src, body).unwrap();
+        check_told(&image, std::slice::from_ref(&src), Some(Compiler::Gcc(16, 2, 1)))
+    };
+    let r = check(body);
+    assert_eq!(r.funcs[0].status, Status::Proved, "{}", describe(&r));
+    let r = check(&body.replace("x + one", "x + 2"));
+    assert!(matches!(r.funcs[0].status, Status::Inconclusive(_)), "{}", describe(&r));
+    let _ = std::fs::remove_file(src);
+}
+
 /// LVGL checks the operator before asking about a header (#207). The fallback
 /// path to the header need not exist in a build that took the first path.
 #[test]

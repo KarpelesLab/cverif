@@ -3929,7 +3929,7 @@ impl Preprocessor {
                     "cverif read its own <{}> in place of the toolchain's, not found in the \
                      include directories given: which names reserved for the implementation \
                      the real one defines is not known; give the toolchain's include \
-                     directories (-isystem)",
+                     directories with -I (or -isystem in the compilation database)",
                     self.stand_ins.first().copied().unwrap_or("?")
                 )
             } else {

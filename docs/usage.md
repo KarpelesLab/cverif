@@ -528,7 +528,8 @@ function is `PROVED` only if it is proved under every reading of its source.
 - Where a fact cverif may be given would decide an answer, the result says which, after
   the reason: the build's options (`--options`) for a macro they decide, the compiler
   (`--compiler`) for one only the compiler defines, and the toolchain's include directories
-  (`-isystem`) where cverif read its own stand-in for a standard header (`<stdint.h>`...)
+  (`-I` on the command line, or `-isystem` in a compilation database) where cverif read
+  its own stand-in for a standard header such as `<stdint.h>`
   and the answer is whether the real one defines a name reserved for the implementation
   (an include guard such as CMSIS's `__CORE_CMINSTR_H`). A unit whose first reading
   cannot be read at all is skipped with the same words.

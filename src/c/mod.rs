@@ -1209,13 +1209,9 @@ pub fn parse_text(name: &str, src: &str, opts: &Options) -> Result<ast::Program,
         let mut prog = ast::Program::new();
         opts.set_library_mode(&mut prog);
         prog.int_enums = opts.short_enums == Some(false);
-        prog.per_value_enum_consts = per_value_enum_consts(pre.facts.compiler);
-        prog.parsed_by = pre.facts.compiler;
+        pre.set_decl_options(&mut prog);
         prog.vector_calls = vector_calls([pre.facts.compiler].into_iter());
         let mut externs = parse::Externs::default();
-        prog.signed_char = pre.sem.signed_char;
-        prog.short_wchar = pre.sem.short_wchar;
-        prog.pack_struct = pre.pack_struct;
         prog.files = pre.files.iter().map(|f| f.display().to_string()).collect();
         let decls = parse::parse_unit_decls(&mut prog, &mut externs, pre.toks.to_vec(), None)
             .map_err(|e| vec![(Some(0), fmt_err(&pre.files, &e))])?;
@@ -1713,13 +1709,13 @@ fn with_readings(
         return Ok(prog);
     }
     // The readings each unit's functions and objects need, all units at once.
-    let parse = |_: usize, pre: &Pre| -> Result<(parse::UnitDecls, ast::Program), String> {
+    let parse = move |_: usize, pre: &Pre| -> Result<(parse::UnitDecls, ast::Program), String> {
         let mut p = ast::Program::new();
         let mut externs = parse::Externs::default();
-        p.signed_char = pre.sem.signed_char;
-        p.short_wchar = pre.sem.short_wchar;
-        p.parsed_by = pre.facts.compiler;
-        p.pack_struct = pre.pack_struct;
+        p.int_enums = prog.int_enums;
+        p.distinct_long = prog.distinct_long;
+        p.vector_calls = prog.vector_calls;
+        pre.set_decl_options(&mut p);
         let d = parse::parse_unit_decls(&mut p, &mut externs, pre.toks.to_vec(), pre.auto_fill)
             .map_err(|e| fmt_err(&pre.files, &e))?;
         pre.weak_names.iter().for_each(|n| p.weak_pragma(n));
@@ -1879,6 +1875,16 @@ struct Pre {
 }
 
 impl Pre {
+    /// Declaration parsing needs the same unit-specific rules in every
+    /// reading, including the separate programs used to explore alternatives.
+    fn set_decl_options(&self, prog: &mut ast::Program) {
+        prog.signed_char = self.sem.signed_char;
+        prog.short_wchar = self.sem.short_wchar;
+        prog.pack_struct = self.pack_struct;
+        prog.per_value_enum_consts = per_value_enum_consts(self.facts.compiler);
+        prog.parsed_by = self.facts.compiler;
+    }
+
     fn rust(src: std::sync::Arc<crate::rust::files::CrateFiles>) -> Self {
         Self {
             // Rust paths belong to the complete module set at assembly.
@@ -2007,11 +2013,7 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
                 t.loc.file = ids[t.loc.file as usize];
                 t
             }));
-            prog.signed_char = sem.signed_char;
-            prog.short_wchar = sem.short_wchar;
-            prog.pack_struct = pre.pack_struct;
-            prog.per_value_enum_consts = per_value_enum_consts(pre.facts.compiler);
-            prog.parsed_by = pre.facts.compiler;
+            pre.set_decl_options(&mut prog);
             parse::parse_unit_decls(&mut prog, &mut externs, toks, auto_fill).map_err(|mut e| {
                 // (Back to the unit's own numbering, for its file table.)
                 e.loc.file = ids.iter().position(|i| *i == e.loc.file).unwrap_or(0) as u16;

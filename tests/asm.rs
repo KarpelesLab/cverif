@@ -1210,7 +1210,7 @@ fn cmsis_core_needs_the_toolchain_headers() {
             copts.include_dirs.extend(searched_for(&obj));
             "name it with --compiler"
         } else {
-            "give the toolchain's include directories (-isystem)"
+            "give the toolchain's include directories with -I (or -isystem in the compilation database)"
         };
         let (_, skipped) = cverif::c::parse_files_lenient(std::slice::from_ref(&src), &copts).unwrap();
         assert_eq!(skipped.len(), 1, "unknown compiler {unknown}: {skipped:?}");
