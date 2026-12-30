@@ -491,14 +491,11 @@ pub(super) fn record_trait_names(krate: &mut Crate<'_>) {
             continue;
         }
         let Some(body) = d.body else { continue };
-        for pair in body.t.windows(2) {
-            if pair[0].text == "fn" {
-                let name = pair[1].text;
-                krate
-                    .names
-                    .builtin_shadows
-                    .insert(name.strip_prefix("r#").unwrap_or(name).into());
-            }
+        for name in method_names(body) {
+            krate
+                .names
+                .builtin_shadows
+                .insert(name.strip_prefix("r#").unwrap_or(name).into());
         }
     }
 }
@@ -528,6 +525,22 @@ fn names_drop(head: Cursor<'_>) -> bool {
     false
 }
 
+/// Methods of a trait or impl, excluding functions inside a method. A
+/// method may declare a local guard with its own Drop impl (#264). The
+/// crate-wide check in impl_in_block still rejects impls for outer types.
+fn method_names(body: Cursor<'_>) -> impl Iterator<Item = &str> + Clone {
+    let mut depth = 0usize;
+    body.t.windows(2).filter_map(move |pair| {
+        match pair[0].text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "fn" if depth == 0 => return Some(pair[1].text),
+            _ => {}
+        }
+        None
+    })
+}
+
 /// Count all trait declarations and record the modules where supertraits,
 /// attributes or unexpanded macros can introduce additional methods.
 pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, HashSet<String>)> {
@@ -552,36 +565,34 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
         if !is_trait && !(head.eat("impl") && head.t.iter().any(|t| t.text == "for")) {
             continue;
         }
-        if !is_trait && names_drop(head) && !body.t.windows(2).any(|t| t[0].text == "fn" && t[1].text == "drop") {
+        let names = method_names(body);
+        if !is_trait && names_drop(head) && !names.clone().any(|name| name == "drop") {
             return Err("unresolved Rust destructor body".into());
         }
-        for pair in body.t.windows(2) {
-            if pair[0].text == "fn" {
-                let name = pair[1].text;
-                // `r#drop` is the same name. The trait may be written
-                // with any path, so the method is what tells its impl.
-                if name == "r#drop" && !is_trait {
-                    return Err("unresolved Rust destructor body".into());
-                }
-                if name == "drop" && !is_trait {
-                    for (owner, bindings) in drops::owners(krate, d)? {
-                        let mut items = members(d, owner, Some(drops::TRAIT), &mut krate.name)?;
-                        if items.len() != 1 || items[0].0 != "drop" || items[0].1.body.is_none() {
-                            return Err("unsupported Rust Drop body".into());
-                        }
-                        let path = krate
-                            .names
-                            .item_path(Some(owner), Some(drops::TRAIT), &d.module, "drop");
-                        if krate.names.destructors.insert(owner, Some(path)).is_some() {
-                            return Err("duplicate Rust Drop implementation".into());
-                        }
-                        let mut item = items.pop().unwrap().1;
-                        specialize(&mut item, &bindings, &krate.names)?;
-                        methods.push(item);
-                    }
-                }
-                krate.names.trait_methods.insert(name.into());
+        for name in names {
+            // `r#drop` is the same name. The trait may be written
+            // with any path, so the method is what tells its impl.
+            if name == "r#drop" && !is_trait {
+                return Err("unresolved Rust destructor body".into());
             }
+            if name == "drop" && !is_trait {
+                for (owner, bindings) in drops::owners(krate, d)? {
+                    let mut items = members(d, owner, Some(drops::TRAIT), &mut krate.name)?;
+                    if items.len() != 1 || items[0].0 != "drop" || items[0].1.body.is_none() {
+                        return Err("unsupported Rust Drop body".into());
+                    }
+                    let path = krate
+                        .names
+                        .item_path(Some(owner), Some(drops::TRAIT), &d.module, "drop");
+                    if krate.names.destructors.insert(owner, Some(path)).is_some() {
+                        return Err("duplicate Rust Drop implementation".into());
+                    }
+                    let mut item = items.pop().unwrap().1;
+                    specialize(&mut item, &bindings, &krate.names)?;
+                    methods.push(item);
+                }
+            }
+            krate.names.trait_methods.insert(name.into());
         }
     }
     drops::nested_owners(prog, &mut krate.names)?;

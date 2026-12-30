@@ -1336,6 +1336,7 @@ fn an_impl_inside_a_block_stops_the_crate() {
         format!("pub struct Sized([u8; {{ {method} 3 }}]);"),
         format!("impl Guard {{ pub fn one(&self) -> u32 {{ {destructor} 1 }} }}"),
         format!("pub trait One {{ fn one(&self) -> u32 {{ {destructor} 1 }} }}"),
+        format!("trait Timer {{ fn wait(); }} impl Timer for Guard {{ fn wait() {{ {destructor} }} }}"),
         // A macro used for a statement leaves its items in the block.
         format!("macro_rules! add {{ () => {{ {destructor} }}; }}\npub fn other() {{ add!(); }}"),
         format!("macro_rules! add {{ () => {{ {method} {destructor} }}; }}\npub fn other() {{ add! {{}} }}"),
@@ -1361,6 +1362,7 @@ fn an_impl_inside_a_block_stops_the_crate() {
     for item in [
         format!("pub mod m {{ use crate::Guard; {method} }}"),
         "pub fn other() { struct Local(u32); impl Drop for Local { fn drop(&mut self) {} } }".to_owned(),
+        "trait Timer { fn wait(); } impl Timer for Guard { fn wait() { struct Local(u32); impl Drop for Local { fn drop(&mut self) {} } } }".to_owned(),
         "pub fn other() { impl Local { fn get(&self) -> u32 { self.0 } } struct Local(u32); }".to_owned(),
         "pub fn other() { struct Guard(u32); impl Drop for Guard { fn drop(&mut self) {} } }".to_owned(),
         "pub fn other() { enum Kind<T> { A(T) } impl<T: Copy> Clone for Kind<T> where T: Copy { fn clone(&self) -> Self { loop {} } } }"
