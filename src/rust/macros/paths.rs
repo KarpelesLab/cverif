@@ -293,6 +293,7 @@ impl<'s> Paths<'s> {
         calls: &mut Calls,
         module: &str,
         path: &str,
+        imports: &mut external::Imports<'s>,
         remaining: &mut usize,
     ) -> Result<Option<Definition<'s>>> {
         if self.empty() {
@@ -306,8 +307,7 @@ impl<'s> Paths<'s> {
             let Some((lib, name, body)) = lib.exported_macro(item) else {
                 return Ok(None);
             };
-            *remaining = remaining.checked_sub(body.len()).ok_or("Rust macro import limit")?;
-            let (home, body) = external::imported(body);
+            let (home, body) = imports.get(body, remaining)?;
             Definition {
                 name,
                 prelude: None,

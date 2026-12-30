@@ -900,6 +900,8 @@ their macros expand. Item macros can nest up to 128 invocations deep,
 rustc's default recursion limit. A recursive call can define macros
 visible to subsequent items in its caller. Expansion also has separate
 limits on total work, expression nesting and module depth.
+Repeated uses of an imported macro share its definition within a file.
+Each invocation still resolves the name and matches the arguments anew.
 
 A doc comment in a macro argument becomes a `doc` attribute before
 matching. For example, `/// text` supplies `#[doc = r" text"]` to a

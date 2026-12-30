@@ -117,6 +117,7 @@ struct Expander<'o, 's> {
     module: String,
     children: HashMap<String, Scope<'s>>,
     remaining: usize,
+    imports: external::Imports<'s>,
     block_imports: HashMap<String, String>,
     used_imports: HashSet<String>,
     context: u32,
@@ -292,6 +293,7 @@ pub(super) fn expand<'s>(
         module: String::new(),
         children: HashMap::new(),
         remaining: 200_000,
+        imports: external::Imports::default(),
         block_imports: HashMap::new(),
         used_imports: HashSet::new(),
         context: 0,
@@ -876,10 +878,13 @@ impl<'s> Expander<'_, 's> {
     fn definition(&mut self, home: Option<&'s str>, name: &str) -> Result<Option<Definition<'s>>> {
         if let Some(home) = home {
             let path = format!("{home}::{name}");
-            return self
-                .sources
-                .paths
-                .definition(&mut self.calls, &self.module, &path, &mut self.remaining);
+            return self.sources.paths.definition(
+                &mut self.calls,
+                &self.module,
+                &path,
+                &mut self.imports,
+                &mut self.remaining,
+            );
         }
         let lexical = self.defs.iter().rev().find(|d| d.name == name);
         if let Some(origin) = lexical.and_then(|d| d.prelude.as_ref()) {
@@ -891,10 +896,13 @@ impl<'s> Expander<'_, 's> {
             return Ok(Some(def.clone()));
         }
         let lexical = lexical.cloned();
-        let found = self
-            .sources
-            .paths
-            .definition(&mut self.calls, &self.module, name, &mut self.remaining)?;
+        let found = self.sources.paths.definition(
+            &mut self.calls,
+            &self.module,
+            name,
+            &mut self.imports,
+            &mut self.remaining,
+        )?;
         Ok(found.or(lexical))
     }
 

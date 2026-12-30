@@ -235,6 +235,36 @@ fn cargo_status(test: &str, stream: &[String], graph: &str, sources: &[(&Path, &
 }
 
 #[test]
+fn repeated_macro_calls_share_the_imported_definition() {
+    let dir = scratch("repeated-import");
+    let (main, lib) = (dir.join("main.rs"), dir.join("helpers.rs"));
+    let stream = [
+        artifact(&lib, "helpers@1", "helpers", "lib"),
+        artifact(&main, "firmware", "firmware", "lib"),
+    ];
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"helpers","pkg":"helpers@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"helpers@1","deps":[]}
+    ]}}"#;
+    // Importing the whole definition on every call would use up the
+    // token budget even though the large arm is never transcribed.
+    let library = r#"#[macro_export] macro_rules! emit {
+        (skip) => {};
+        ($name:ident) => { #[no_mangle] pub fn $name(x: u32) -> u32 { x.wrapping_add(3) } };
+        (unused, $name:ident) => { const $name: &[u32] = &[VALUES]; };
+    }"#
+    .replace("VALUES", &"1,".repeat(1000));
+    let source = format!("{}helpers::emit!(f);", "helpers::emit!(skip);".repeat(110));
+    let check = |library: &str| cargo_status("repeated-import", &stream, graph, &[(&main, &source), (&lib, library)]);
+    assert_eq!(check(&library).unwrap(), Status::Proved);
+    assert!(matches!(
+        check(&library.replace("wrapping_add(3)", "wrapping_add(4)")),
+        Ok(Status::Mismatch(_))
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn macro_use_crates_are_in_scope_whatever_their_place_at_the_root() {
     let dir = scratch("macro-use-place");
     let (main, lib) = (dir.join("main.rs"), dir.join("helpers.rs"));

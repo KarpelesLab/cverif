@@ -79,11 +79,7 @@ impl<'s> Expander<'_, 's> {
             if name == "cfg" || builtin::standard(name) || self.defs.iter().any(|d| d.name == name) {
                 return Err(format!("ambiguous Rust macro import '{name}'"));
             }
-            self.remaining = self
-                .remaining
-                .checked_sub(body.len())
-                .ok_or("Rust macro import limit")?;
-            let (home, arms) = imported(body);
+            let (home, arms) = self.imports.get(body, &mut self.remaining)?;
             self.defs.push(Definition {
                 name,
                 body: arms,
@@ -177,12 +173,34 @@ impl<'s> Expander<'_, 's> {
     }
 }
 
-/// The arms of a macro as a library exports it. Before them, one with
-/// `local_inner_macros` names the root of its crate.
-pub(super) fn imported(body: &[String]) -> (Option<&str>, Arc<[Token<'_>]>) {
-    match body.split_first() {
-        Some((home, arms)) if home.starts_with("@$") => (Some(home), tokens(arms)),
-        _ => (None, tokens(body)),
+/// Libraries keep their immutable exports alive for the entire expansion.
+/// A re-export shares the same allocation, even under a different name.
+/// Cache only the tokens. Scope, edition and hygiene are still resolved
+/// for each invocation, and matching and transcription keep their budgets.
+#[derive(Default)]
+pub(super) struct Imports<'s> {
+    bodies: HashMap<*const [String], Arc<[Token<'s>]>>,
+}
+
+impl<'s> Imports<'s> {
+    pub(super) fn get(
+        &mut self,
+        body: &'s [String],
+        remaining: &mut usize,
+    ) -> Result<(Option<&'s str>, Arc<[Token<'s>]>)> {
+        // With `local_inner_macros` the root of the crate precedes the arms.
+        let (home, arms) = match body.split_first() {
+            Some((home, arms)) if home.starts_with("@$") => (Some(home.as_str()), arms),
+            _ => (None, body),
+        };
+        let entry = self.bodies.entry(std::ptr::from_ref(body));
+        let cost = if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
+            body.len()
+        } else {
+            1
+        };
+        *remaining = remaining.checked_sub(cost).ok_or("Rust macro import limit")?;
+        Ok((home, entry.or_insert_with(|| tokens(arms)).clone()))
     }
 }
 
