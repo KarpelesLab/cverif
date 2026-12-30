@@ -1945,9 +1945,33 @@ fn expanded_roots_select_exactly_one_cargo_instance() {
     let expanded = printed.canonicalize().unwrap();
     for paths in [
         vec![expanded.clone(), first],
-        vec![expanded.clone(), expanded],
-        vec![second],
+        vec![expanded.clone(), expanded.clone()],
+        vec![second.clone()],
     ] {
         assert!(cverif::c::parse_files_lenient(&paths, &opts).is_err());
+    }
+
+    // The instance label selects which expansion to read. rustc still
+    // compiles both libraries with --crate-name widget.
+    fs::write(&second, "pub fn step() -> u32 { 2 }").unwrap();
+    let paths = [expanded, second];
+    let source = |name: &str| {
+        let attr = format!(r#"#![crate_name = "{name}"]"#);
+        format!(
+            "{}pub fn step() -> u32 {{ 1 }}",
+            PRELUDE.replace("#![deny(unused_imports)]", &attr)
+        )
+    };
+    fs::write(&printed, source("widget")).unwrap();
+    let p = cverif::c::parse_files(&paths, &opts).unwrap();
+    assert!(p.funcs.iter().any(|f| &*f.name == "widget_p1::step"));
+    assert!(p.funcs.iter().any(|f| &*f.name == "widget_p2::step"));
+    for wrong in ["widget_p1", "other"] {
+        fs::write(&printed, source(wrong)).unwrap();
+        assert!(
+            cverif::c::parse_files_lenient(&paths, &opts)
+                .is_err_and(|why| why.contains("configured crate name differs from #![crate_name]")),
+            "{wrong}"
+        );
     }
 }

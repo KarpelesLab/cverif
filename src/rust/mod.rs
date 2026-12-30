@@ -944,8 +944,13 @@ impl<'a> Export<'a> {
                     .and_then(|s| s.strip_suffix('"'))
                     .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
                     .ok_or("unsupported Rust crate name")?;
-                *krate = name.to_string();
                 attr.done()?;
+                // An instance label distinguishes packages in reports.
+                // Only the crate name passed to rustc can match this attribute.
+                if opts.and_then(|o| o.crate_name.as_deref()).is_some_and(|n| n != name) {
+                    return Err("configured crate name differs from #![crate_name]".into());
+                }
+                *krate = name.to_string();
             }
             "no_std" | "no_main" if inner => {}
             // A gate of rustdoc changes nothing that is compiled.
@@ -2256,10 +2261,6 @@ pub(crate) fn parse_unit(
             return Err(format!("ambiguous Rust module '{}'", source.module));
         }
     }
-    let declared = krate.name.clone();
-    if let Some(instance) = &opts.instance {
-        krate.name.clone_from(instance);
-    }
     items(&mut krate, "", Cursor::new(&tokens[0], ids[0]), 0)?;
     // The standard prelude supplies this attribute, so an import of the
     // name comes first. Only an attribute of another crate can be imported.
@@ -2267,11 +2268,7 @@ pub(crate) fn parse_unit(
         return Err("an import may shadow the Rust attribute 'global_allocator'".into());
     }
     if let Some(instance) = &opts.instance {
-        // Only #![crate_name] changes the name, to the one the build gave.
-        if krate.name != *instance && krate.name != declared {
-            return Err("configured crate name differs from #![crate_name]".into());
-        }
-        krate.name.clone_from(instance);
+        let declared = std::mem::replace(&mut krate.name, instance.clone());
         prog.rust_instances.insert(instance.clone(), declared);
     }
     if opts.reexport_only
@@ -2350,9 +2347,6 @@ pub(crate) fn parse_unit(
     }
     macro_calls.reexport(&mut macros)?;
     krate.names.reexport_macros(&mut macros)?;
-    if opts.instance.is_none() && opts.crate_name.as_ref().is_some_and(|n| n != &krate.name) {
-        return Err("configured crate name differs from #![crate_name]".into());
-    }
     let anonymous = bounds::anonymous_names(&krate.decls);
     let signatures = krate
         .decls
