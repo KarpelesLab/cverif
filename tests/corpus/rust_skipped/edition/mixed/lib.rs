@@ -32,3 +32,22 @@ pub fn pieces(x: u32) -> u32 {
 pub fn counted(x: u32) -> u32 {
     x.wrapping_add(words::count!(c"x"))
 }
+
+pub mod unit {
+    pub const SIZE: u32 = 2;
+}
+
+pub mod inner {
+    pub mod unit {
+        pub const SIZE: u32 = 3;
+    }
+
+    // This use is written here, even if an expression comes from a
+    // macro of a crate that gives use trees a different starting point.
+    use unit::SIZE;
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn own_import(x: u32) -> u32 {
+        x.wrapping_add(SIZE).wrapping_add(words::count!(x))
+    }
+}

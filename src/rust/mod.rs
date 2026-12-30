@@ -1974,7 +1974,7 @@ pub(crate) fn parse_unit(
     opts: &Options,
     libraries: &mut Libraries,
 ) -> Result<()> {
-    let (tokens, mut macros, macro_calls) = files::tokens(sources, opts, libraries)?;
+    let (tokens, mut macros, mut macro_calls) = files::tokens(sources, opts, libraries)?;
     let name = opts.crate_id(&prog.files[ids[0] as usize])?;
     let core = opts.rust_src.as_ref().map(|s| lex::lex(&s.drop_text)).transpose()?;
     let mut krate = Crate {
@@ -1996,7 +1996,13 @@ pub(crate) fn parse_unit(
             .collect(),
     };
     let edition = cfg::Edition::new(opts.edition, macro_calls.mixed);
-    krate.names.attach(opts, edition, libraries, &tokens)?;
+    krate.names.attach(
+        opts,
+        edition,
+        libraries,
+        &tokens,
+        std::mem::take(&mut macro_calls.generated_imports),
+    )?;
     for ((source, tokens), &id) in sources.iter().zip(&tokens).zip(ids).skip(1) {
         if krate.external.insert(&source.module, Cursor::new(tokens, id)).is_some() {
             return Err(format!("ambiguous Rust module '{}'", source.module));

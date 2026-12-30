@@ -3462,6 +3462,19 @@ fn what_a_macro_of_another_crate_writes_keeps_the_edition_of_that_crate() {
             assert_eq!(status(&told, "widths"), &Status::Proved);
         }
     }
+    // The 2015 dependency writes a call operand, but no use statement.
+    // The import in inner still names inner::unit in the 2021 caller.
+    let flag = format!("words={}", words(&dir, "2015").display());
+    let image = compile_edition(&root, &dir.join("source-import.o"), "2021", &["--extern", &flag]);
+    let compare = |path| verify(&read(path, Some("2015"), "2021").unwrap(), &image, &Default::default());
+    assert_eq!(status(&compare(&root), "own_import"), &Status::Proved);
+    let changed = dir.join("changed.rs");
+    std::fs::write(
+        &changed,
+        text_of(&root).replace("use unit::SIZE;", "use crate::unit::SIZE;"),
+    )
+    .unwrap();
+    assert!(matches!(status(&compare(&changed), "own_import"), Status::Mismatch(_)));
     for (theirs, differs) in [("2015", true), ("2021", false)] {
         let flag = format!("words={}", words(&dir, theirs).display());
         let object = dir.join(format!("rooted-{theirs}.o"));

@@ -615,6 +615,9 @@ impl<'s> Expander<'_, 's> {
                 head.group("(")?;
             }
             if head.peek() == "use" {
+                if self.generated != 0 || self.included != 0 {
+                    self.calls.generated_imports.insert(module.into());
+                }
                 if self.sources.libraries.is_some() {
                     let mut import = head;
                     import.next()?;

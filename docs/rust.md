@@ -608,11 +608,13 @@ the macro: `use unit::SIZE;` written by a macro of a Rust 2015 crate
 starts at the root of the crate that invokes it, and `x.into_iter()`
 written by a macro of a Rust 2018 crate borrows the array, whatever the
 edition of the invoking crate. Each crate's macros and arguments are
-split into tokens by the edition of the crate that wrote them. Which
-token of an expansion came from which crate is not followed further: a
-crate that expands a macro of a crate of another edition (or of one whose
-edition is not known) is read like a crate without an edition for the
-rules that follow the tokens, with a refusal that says so:
+split into tokens by the edition of the crate that wrote them. In
+modules whose `use` trees are all original source, each import starts
+where the crate's own edition says, even when it expands a macro of
+another edition. In modules with generated imports, and for other rules
+that depend on the origin of individual tokens, a crate that expands a
+macro of another or unknown edition is read like a crate without an
+edition. The refusal identifies the affected rule.
 
 ```text
 into_iter() on an array gives the elements from Rust 2021 on and

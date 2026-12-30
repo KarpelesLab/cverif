@@ -38,6 +38,8 @@ pub(in crate::rust) struct Calls {
     /// A macro of a crate of another edition was expanded in the crate,
     /// or one of a crate whose edition is not known.
     pub(in crate::rust) mixed: bool,
+    /// Modules with a use tree that came from an expansion.
+    pub(in crate::rust) generated_imports: HashSet<String>,
 }
 
 impl Calls {
@@ -54,6 +56,7 @@ impl Calls {
         self.unbuilt |= calls.unbuilt;
         self.error_shadow |= calls.error_shadow;
         self.mixed |= calls.mixed;
+        self.generated_imports.extend(calls.generated_imports);
     }
 
     pub(in crate::rust) fn reexport(&self, macros: &mut Exports) -> Result<()> {
@@ -144,9 +147,13 @@ impl<'s> Paths<'s> {
             return Ok(paths);
         }
         // Nothing is expanded yet: every token is of the crate's own text.
-        paths
-            .names
-            .attach(opts, super::cfg::Edition::new(opts.edition, false), libraries, tokens)?;
+        paths.names.attach(
+            opts,
+            super::cfg::Edition::new(opts.edition, false),
+            libraries,
+            tokens,
+            HashSet::new(),
+        )?;
         // A macro forwarded by a dependency can refer to a macro of
         // its own crate. Only the exporter can generate this prefix.
         for lib in libraries.values().filter(|lib| !lib.macros.is_empty()) {

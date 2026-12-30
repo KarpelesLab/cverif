@@ -174,8 +174,8 @@ pub(super) struct Names {
 /// only if both say the same.
 #[derive(Clone, Default)]
 struct Editions {
-    // The one edition of the tokens of the crate, where they have one.
-    known: Option<u16>,
+    // In every other module all use trees are original source.
+    generated_imports: HashSet<String>,
     // Why they have none, for a refusal.
     untold: &'static str,
     // `::name` read as the crate `name`, with the edition not known.
@@ -383,6 +383,7 @@ impl Names {
         edition: super::cfg::Edition,
         libraries: &Libraries,
         tokens: &[Vec<super::Token<'_>>],
+        generated_imports: HashSet<String>,
     ) -> Result<()> {
         // A macro re-export may refer to a transitive dependency via
         // $crate. Only give its generated root a binding, never the
@@ -413,7 +414,7 @@ impl Names {
         // the crate it is expanded in, whatever the edition of that crate.
         self.edition = edition;
         self.editions = Some(Editions {
-            known: edition.tokens,
+            generated_imports,
             untold: edition.untold(),
             ..Editions::default()
         });
@@ -438,7 +439,15 @@ impl Names {
         if rooted && matches!(name, "crate" | "self" | "super") {
             return Err(format!("unsupported Rust import '::{name}'"));
         }
-        match (editions.known, rooted) {
+        // An unrelated invocation of a foreign macro cannot change
+        // where a use written in this crate starts. In a module with
+        // generated use trees keep checking both possible readings.
+        let known = if editions.generated_imports.contains(module) {
+            self.edition.tokens
+        } else {
+            self.edition.krate
+        };
+        match (known, rooted) {
             // Every path of a `use` starts at the root.
             (Some(2015), _) => return Ok(Start::Root),
             (Some(_), false) => return Ok(Start::Here),
