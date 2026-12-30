@@ -257,6 +257,28 @@ pub fn coverage_tables(r: &Report, image: &Image) -> (Vec<ObjectCoverage>, Vec<(
     (objects, totals)
 }
 
+fn assumes_json(o: &mut String, assumes: &[String]) {
+    let _ = write!(o, ",\"assumes\":[");
+    for (j, a) in assumes.iter().enumerate() {
+        let _ = write!(o, "{}{}", if j > 0 { "," } else { "" }, json_str(a));
+    }
+    let _ = write!(o, "]");
+}
+
+fn modulo_json(o: &mut String, modulo: &[(String, String)]) {
+    let _ = write!(o, ",\"modulo\":[");
+    for (j, m) in modulo.iter().enumerate() {
+        let _ = write!(
+            o,
+            "{}{{\"name\":{},\"status\":{}}}",
+            if j > 0 { "," } else { "" },
+            json_str(&m.0),
+            json_str(&m.1.to_lowercase())
+        );
+    }
+    o.push(']');
+}
+
 fn locate(image: &Image, addr: u32) -> Option<(&str, u32)> {
     image
         .symbols
@@ -395,11 +417,7 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         if f.not_started() {
             let _ = write!(o, ",\"not_started\":true");
         }
-        let _ = write!(o, ",\"assumes\":[");
-        for (j, a) in f.assumes.iter().enumerate() {
-            let _ = write!(o, "{}{}", if j > 0 { "," } else { "" }, json_str(a));
-        }
-        let _ = write!(o, "]");
+        assumes_json(&mut o, &f.assumes);
         if let Some(g) = &f.given {
             let _ = write!(o, ",\"given\":{}", json_str(g));
         }
@@ -409,17 +427,25 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         if let Some(what) = f.library {
             let _ = write!(o, ",\"library\":{}", json_str(what));
         }
-        let _ = write!(o, ",\"unconditional\":{},\"modulo\":[", f.unconditional);
-        for (j, m) in f.modulo.iter().enumerate() {
+        let _ = write!(o, ",\"unconditional\":{}", f.unconditional);
+        modulo_json(&mut o, &f.modulo);
+        if let Some(a) = &f.modular_attempt {
             let _ = write!(
                 o,
-                "{}{{\"name\":{},\"status\":{}}}",
-                if j > 0 { "," } else { "" },
-                json_str(&m.0),
-                json_str(&m.1.to_lowercase())
+                ",\"modular_attempt\":{{\"followed\":{},\"paths\":{},\"undefined_paths\":{},\"source_points\":{},\"binary_bytes\":{}",
+                json_str(&a.followed),
+                a.paths,
+                a.undefined_paths,
+                a.source_points,
+                a.binary_bytes
             );
+            modulo_json(&mut o, &a.modulo);
+            assumes_json(&mut o, &a.assumes);
+            if let Some(given) = &a.given {
+                let _ = write!(o, ",\"given\":{}", json_str(given));
+            }
+            o.push('}');
         }
-        o.push(']');
         if let Some(n) = &f.note {
             let _ = write!(o, ",\"note\":{}", json_str(n));
         }
@@ -427,27 +453,10 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         if matches!(f.status, Status::Mismatch(_))
             && let Some(calls) = &f.source_calls
         {
-            let _ = write!(
-                o,
-                ",\"source_calls\":{{\"proved_for\":{},\"modulo\":[",
-                json_str(&calls.proved_for)
-            );
-            for (j, m) in calls.modulo.iter().enumerate() {
-                let _ = write!(
-                    o,
-                    "{}{{\"name\":{},\"status\":{}}}",
-                    if j > 0 { "," } else { "" },
-                    json_str(&m.0),
-                    json_str(&m.1.to_lowercase())
-                );
-            }
-            let assumes: Vec<String> = calls.assumes.iter().map(|a| json_str(a)).collect();
-            let _ = write!(
-                o,
-                "],\"assumes\":[{}],\"note\":{}}}",
-                assumes.join(","),
-                json_str(&calls.text())
-            );
+            let _ = write!(o, ",\"source_calls\":{{\"proved_for\":{}", json_str(&calls.proved_for));
+            modulo_json(&mut o, &calls.modulo);
+            assumes_json(&mut o, &calls.assumes);
+            let _ = write!(o, ",\"note\":{}}}", json_str(&calls.text()));
         }
         if let Some(ct) = &f.constant_time {
             let _ = write!(

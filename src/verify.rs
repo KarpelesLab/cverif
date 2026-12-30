@@ -626,6 +626,33 @@ pub struct FuncReport {
     /// function is proved (see [`SourceCalls`]).  The verdict is the function's for every
     /// input and stays what it is; None where nothing of the kind was established.
     pub source_calls: Option<SourceCalls>,
+    /// Conditional progress before following a callee left this function
+    /// bounded. Excluded from this result and from all coverage totals.
+    pub modular_attempt: Option<Box<ModularAttempt>>,
+}
+
+/// Completed paths of the first interrupted modular attempt with progress.
+/// The call boundary and assumptions belong to this attempt alone. No
+/// verdict on the whole function or on its timing follows from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ModularAttempt {
+    /// Callee whose body the next attempt followed.
+    pub followed: String,
+    /// Paths proved equivalent under this attempt's assumptions.
+    pub paths: usize,
+    /// Paths excluded for undefined behaviour.
+    pub undefined_paths: usize,
+    /// Distinct source coverage points on completed equivalent paths.
+    pub source_points: usize,
+    /// Distinct instruction and data bytes on those paths.
+    pub binary_bytes: usize,
+    /// Calls compared as events, with their own verdicts as in [`FuncReport::modulo`].
+    pub modulo: Vec<(String, String)>,
+    /// Additional assumptions for this attempt, as in [`FuncReport::assumes`].
+    pub assumes: Vec<String>,
+    /// Restrictions on the caller's inputs, as in [`FuncReport::given`].
+    pub given: Option<String>,
 }
 
 /// What was established of a function that differs from its source, for the argument values
@@ -12189,6 +12216,7 @@ fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges:
             given_no_snan: false,
             widen_non_snan: false,
             source_calls: None,
+            modular_attempt: None,
             note: None,
             no_snan: false,
             constant_time: None,
@@ -14098,6 +14126,7 @@ fn guarded(
                     given_no_snan: false,
                     widen_non_snan: false,
                     source_calls: None,
+                    modular_attempt: None,
                     note: None,
                     no_snan: false,
                     constant_time: (opts.ct_spec.as_ref())
@@ -14712,7 +14741,7 @@ fn verify_reading(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Op
                 o2.report.status
             );
         }
-        let Some(c) = culprit else {
+        let Some(Retry { callee: c, .. }) = culprit else {
             if o2.report.status == Status::Proved {
                 return add(with_spent(o2, spent, (0, 0, 0, 0)));
             }
@@ -14943,7 +14972,10 @@ fn verify_following_once(
     // verdict either (the callee may be one the model cannot follow here), that attempt is
     // the result: it names what was not settled.
     let mut unsettled: Option<Vec<bool>> = None;
-    let settle = |o: FuncOutcome, unsettled: Option<Vec<bool>>, spent: &mut (u64, u64, u64)| match unsettled {
+    let settle = |mut o: FuncOutcome,
+                  unsettled: Option<Vec<bool>>,
+                  spent: &mut (u64, u64, u64),
+                  earlier: Option<Box<ModularAttempt>>| match unsettled {
         Some(opaque) if matches!(o.report.status, Status::Unsupported(_) | Status::Inconclusive(_)) => {
             *spent = (
                 spent.0 + o.report.sat_calls,
@@ -14961,10 +14993,16 @@ fn verify_following_once(
             )
             .0
         }
-        _ => o,
+        _ => {
+            if matches!(o.report.status, Status::Bounded(_)) && earlier.is_some() {
+                o.report.modular_attempt = earlier;
+            }
+            o
+        }
     };
     // (why the first attempt that named a callee to follow failed)
     let mut first_why: Option<String> = None;
+    let mut modular_attempt = None;
     // Where the binary was at each attempt's failure, while every one failed at a call the
     // binary made where the source was doing something else: `Some(None)` once one did not.
     let mut parted: Option<Option<u32>> = None;
@@ -14983,8 +15021,8 @@ fn verify_following_once(
             (std::sync::Arc::new(opaque.clone()), CallMode::Retry, None),
             false,
         );
-        let Some(c) = culprit else {
-            let o = settle(o, unsettled, &mut spent);
+        let Some(Retry { callee: c, coverage }) = culprit else {
+            let o = settle(o, unsettled, &mut spent, modular_attempt);
             return finish(with_culprit(prog, fid, o, &first_why), spent);
         };
         let why_now = CULPRIT_WHY.with(|w| w.borrow_mut().take());
@@ -15031,8 +15069,35 @@ fn verify_following_once(
                 false,
             )
             .0;
-            let o = settle(o, unsettled, &mut spent);
+            let o = settle(o, unsettled, &mut spent, modular_attempt);
             return finish(with_culprit(prog, fid, o, &first_why), spent);
+        }
+        // Keep only counts and the conditions of the first interrupted
+        // attempt with progress. Never union its coverage into the retry.
+        if modular_attempt.is_none()
+            && let Some((source_points, binary_bytes)) = coverage
+        {
+            let mut r = o.report;
+            if r.no_snan {
+                r.assumes.push("floating-point inputs are not signalling NaNs".into());
+            }
+            // These calls were treated as library routines. Their contracts
+            // may be settled later for the main result only.
+            if let Some((_, used)) = r.library_pending
+                && let Some(what) = library_assumption(env, &used)
+            {
+                r.assumes.push(what);
+            }
+            modular_attempt = Some(Box::new(ModularAttempt {
+                followed: prog.funcs[c as usize].name.to_string(),
+                paths: r.paths,
+                undefined_paths: r.undefined_paths,
+                source_points,
+                binary_bytes,
+                modulo: r.modulo,
+                assumes: r.assumes,
+                given: r.given,
+            }));
         }
         // GCC can expand the call whose argument is known on this
         // branch while keeping the earlier one. Following both calls
@@ -15104,7 +15169,7 @@ fn verify_following_once(
             first_why.as_deref().map(|w| w.chars().take(80).collect::<String>())
         );
     }
-    let o = settle(o, unsettled, &mut spent);
+    let o = settle(o, unsettled, &mut spent, modular_attempt);
     finish(with_culprit(prog, fid, o, &first_why), spent)
 }
 
@@ -15309,6 +15374,13 @@ enum CallMode {
     Follow,
 }
 
+#[derive(Debug)]
+struct Retry {
+    callee: u32,
+    /// Distinct source points and binary bytes from completed paths.
+    coverage: Option<(usize, usize)>,
+}
+
 /// One attempt with the given set of opaque callees.  Also returns the callee to follow
 /// instead when the attempt failed in a way that treating it as an event could explain.
 fn verify_attempt(
@@ -15319,7 +15391,7 @@ fn verify_attempt(
     opts: &Options,
     (opaque, calls, inline_at): (std::sync::Arc<Vec<bool>>, CallMode, Option<CallSite>),
     self_model: bool,
-) -> (FuncOutcome, Option<u32>) {
+) -> (FuncOutcome, Option<Retry>) {
     let f = &prog.funcs[fid as usize];
     // (`CVERIF_WORKPROF`: this function's profile, apart from that of a caller under way.)
     let _prof = crate::workprof::begin();
@@ -15368,6 +15440,7 @@ fn verify_attempt(
             given_no_snan: false,
             widen_non_snan: false,
             source_calls: None,
+            modular_attempt: None,
         },
         cov: BTreeSet::new(),
         bytes: BTreeSet::new(),
@@ -16491,10 +16564,19 @@ fn verify_attempt(
     // call different functions (or where the induction met one), before the paths it had not
     // explored: the status it started with says nothing of those.  It is no proof, whoever
     // reads it (a caller that took it for one reported a binary calling `h` where the source
-    // calls `g` PROVED with 0 paths).  The callers that retry read only the callee named.
+    // calls `g` PROVED with 0 paths). Keep only counts for a separate
+    // diagnostic, subject to the same checks as a bounded path proof.
+    let mut coverage = None;
     if let Some(c) = retry
         && matches!(out.report.status, Status::Proved | Status::Bounded(_))
     {
+        if out.report.paths > 0
+            && ctx.prover.cert.failure.is_none()
+            && rt_conflict(&job.rt.borrow()).is_none()
+            && !rt_volatile_stale(&job.rt_volatile.borrow())
+        {
+            coverage = Some((out.cov.len(), out.bytes.len()));
+        }
         out.report.status = Status::Inconclusive(format!(
             "attempt stopped to follow {} before exploring every path",
             prog.funcs[c as usize].name
@@ -16919,10 +17001,11 @@ fn verify_attempt(
     // (What `ctx.library_values` records of the library's routines is no assumption: the
     // binary's call that relied on it reaches the routine's code, which the result rests on
     // (`modulo`), or the program's own definition, which `library_assumption` covers.)
-    if ctx.narrow_bitfield && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+    let has_progress = coverage.is_some() || matches!(out.report.status, Status::Proved | Status::Bounded(_));
+    if ctx.narrow_bitfield && has_progress {
         out.report.assumes.push(NARROW_BITFIELD.into());
     }
-    if ctx.exclusive_kept && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+    if ctx.exclusive_kept && has_progress {
         out.report
             .assumes
             .push("no exception between a load-exclusive and its store-exclusive".into());
@@ -17157,7 +17240,7 @@ fn verify_attempt(
             .assumes
             .push("Rust word arguments and results use AAPCS".into());
     }
-    if ctx.overflow_guessed && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+    if ctx.overflow_guessed && has_progress {
         out.report.assumes.push(OVERFLOW_ASSUMPTION.into());
     }
     if ctx.hang_dropped {
@@ -17170,35 +17253,29 @@ fn verify_attempt(
     MERGED.with(|m| m.set((m.get().0 + joinable, m.get().1 + ctx.forks.iter().sum::<u32>())));
     ORDER_SEEN.with(|m| m.set(m.get() | ctx.order_seen));
     CONTRACT_SEEN.with(|m| m.set(m.get() | ctx.contract_seen));
-    if ctx.contract_guessed && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+    if ctx.contract_guessed && has_progress {
         out.report.assumes.push(CONTRACTION_GUESS.into());
     }
-    if ctx.aliasing_guessed && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+    if ctx.aliasing_guessed && has_progress {
         out.report.assumes.push(ALIASING_GUESS.into());
     }
     // (A difference found under the assumption rests on it as a proof does: a unit another
     // compiler built may have been read otherwise.)
     if let Some(c) = ctx.compiler_assumed
-        && matches!(
-            out.report.status,
-            Status::Proved | Status::Bounded(_) | Status::Mismatch(_)
-        )
+        && (has_progress || matches!(out.report.status, Status::Mismatch(_)))
     {
         out.report.assumes.push(assumed_compiler(c));
     }
-    if ctx.ram_code && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+    if ctx.ram_code && has_progress {
         out.report.assumes.push(RAM_CODE.into());
     }
     // (A reading with the alignment the library promises of a new block, in which a call was
     // given it: marked for the attempt that asked for the reading, which reports no proof of
     // it.  See `CExec::allocation_alignment`.)
-    if ctx.alignment_assumed
-        && matches!(out.report.status, Status::Proved | Status::Bounded(_))
-        && !out.report.assumes.iter().any(|a| a == ALIGNMENT_RELIED)
-    {
+    if ctx.alignment_assumed && has_progress && !out.report.assumes.iter().any(|a| a == ALIGNMENT_RELIED) {
         out.report.assumes.push(ALIGNMENT_RELIED.into());
     }
-    if ctx.output_rewritten && matches!(out.report.status, Status::Proved | Status::Bounded(_)) {
+    if ctx.output_rewritten && has_progress {
         out.report.assumes.push(OUTPUT_AS_LIBRARY.into());
         if ctx.output_guessed {
             out.report.assumes.push(OUTPUT_GUESS.into());
@@ -17262,7 +17339,7 @@ fn verify_attempt(
             env.one_name[name]
         ));
     }
-    (out, retry)
+    (out, retry.map(|callee| Retry { callee, coverage }))
 }
 
 /// A result from just one possible reading cannot establish a proof,
@@ -22014,6 +22091,7 @@ fn unplaced(mut r: Report, why: &str) -> Report {
         if badness(&f.status) < 2 {
             f.status = Status::Inconclusive(format!("relocatable object: {why}"));
             f.unconditional = false;
+            f.modular_attempt = None;
         }
     }
     for p in &mut r.src_points {
@@ -22068,6 +22146,9 @@ fn both_placements(mut first: Report, second: Report, moved: &crate::image::Move
         if other.map(|o| &o.source_calls) != Some(&f.source_calls) {
             f.source_calls = None;
         }
+        if other.map(|o| &o.modular_attempt) != Some(&f.modular_attempt) {
+            f.modular_attempt = None;
+        }
         let limited = of_the_run(&f.status) || other.is_some_and(|o| of_the_run(&o.status));
         let worse = match other {
             // (Of two results that a limit left open, the one of the run: it says that
@@ -22115,7 +22196,8 @@ fn both_placements(mut first: Report, second: Report, moved: &crate::image::Move
             .collect();
         for f in &mut first.funcs {
             let of_calls = f.source_calls.iter_mut().flat_map(|c| &mut c.modulo);
-            for m in f.modulo.iter_mut().chain(of_calls) {
+            let earlier = f.modular_attempt.iter_mut().flat_map(|a| &mut a.modulo);
+            for m in f.modulo.iter_mut().chain(of_calls).chain(earlier) {
                 if let Some(v) = verdict.get(&m.0) {
                     m.1 = v.clone();
                 }
@@ -23401,7 +23483,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         .map(|f| (f.name.clone(), f.status.label().to_string()))
         .collect();
     for f in &mut report.funcs {
-        for m in &mut f.modulo {
+        if !matches!(f.status, Status::Bounded(_)) {
+            f.modular_attempt = None;
+        }
+        let earlier = f.modular_attempt.iter_mut().flat_map(|a| &mut a.modulo);
+        for m in f.modulo.iter_mut().chain(earlier) {
             m.1 = verdict.get(&m.0).cloned().unwrap_or_else(|| "NOT VERIFIED".to_string());
         }
     }
@@ -25561,6 +25647,7 @@ mod tests {
                 given_no_snan: false,
                 widen_non_snan: false,
                 source_calls: None,
+                modular_attempt: None,
                 note: None,
                 no_snan: false,
                 constant_time: None,

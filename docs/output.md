@@ -51,6 +51,33 @@ Per function:
 | `UNSUPPORTED` | The function uses something cverif does not model yet. |
 | `CT-VIOLATION` | A function marked constant time whose machine code is not: the message gives the instruction, the source line and two secret inputs that show it (see [constant-time.md](constant-time.md)). |
 
+When a call comparison is unresolved, cverif can retry by following the
+callee. That exposes the callee's branches and may exhaust the depth
+budget even after the original comparison proved several paths. For a
+`BOUNDED` retry, an extra line reports the first interrupted modular
+attempt with proved paths. In this example, the caller's JSON records
+three paths from the attempt that compared calls to `mark_bits`.
+
+```json
+{
+  "modular_attempt": {
+    "followed": "mark_bits",
+    "paths": 3,
+    "undefined_paths": 0,
+    "source_points": 5,
+    "binary_bytes": 32,
+    "modulo": [{"name": "mark_bits", "status": "not verified"}],
+    "assumes": []
+  }
+}
+```
+
+The paths depend on this attempt's own `modulo`, `assumes` and, when
+present, `given` conditions. The counts describe distinct source points
+and instruction or data bytes on those paths. They can overlap the
+retry's coverage. Only the final result contributes to the verdict,
+coverage totals, score, LCOV and drcov.
+
 A function marked constant time always has a line, also where it has no code of its own
 in the image (inlined into its callers, built only as a copy that fits no calling
 interface, left out by the link, declared and not defined): `INCONCLUSIVE`, 0 bytes, with

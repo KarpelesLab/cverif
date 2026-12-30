@@ -31,7 +31,7 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 916;
+const FORMAT: u32 = 917;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -1026,6 +1026,26 @@ fn render(e: &Entry) -> String {
     for a in &r.assumes {
         let _ = writeln!(o, "assumes\t{}", esc(a));
     }
+    if let Some(a) = &r.modular_attempt {
+        let _ = writeln!(
+            o,
+            "modular\t{}\t{}\t{}\t{}\t{}",
+            esc(&a.followed),
+            a.paths,
+            a.undefined_paths,
+            a.source_points,
+            a.binary_bytes
+        );
+        for (name, _) in &a.modulo {
+            let _ = writeln!(o, "modular_modulo\t{}", esc(name));
+        }
+        for assumption in &a.assumes {
+            let _ = writeln!(o, "modular_assumes\t{}", esc(assumption));
+        }
+        if let Some(given) = &a.given {
+            let _ = writeln!(o, "modular_given\t{}", esc(given));
+        }
+    }
     // (What the result asks of the alignment of library calls, see `verify::unproved_library`.)
     if r.given_align != 1 {
         let _ = writeln!(o, "given_align\t{}", r.given_align);
@@ -1089,6 +1109,7 @@ fn parse(text: &str) -> Option<Entry> {
         given_no_snan: false,
         widen_non_snan: false,
         source_calls: None,
+        modular_attempt: None,
         note: None,
         no_snan: false,
         constant_time: None,
@@ -1142,6 +1163,25 @@ fn parse(text: &str) -> Option<Entry> {
                 r.work = f.next()?.parse().ok()?;
             }
             "modulo" => r.modulo.push((unesc(f.next()?), String::new())),
+            "modular" => {
+                r.modular_attempt = Some(Box::new(crate::verify::ModularAttempt {
+                    followed: unesc(f.next()?),
+                    paths: f.next()?.parse().ok()?,
+                    undefined_paths: f.next()?.parse().ok()?,
+                    source_points: f.next()?.parse().ok()?,
+                    binary_bytes: f.next()?.parse().ok()?,
+                    modulo: Vec::new(),
+                    assumes: Vec::new(),
+                    given: None,
+                }))
+            }
+            "modular_modulo" => r
+                .modular_attempt
+                .as_mut()?
+                .modulo
+                .push((unesc(f.next()?), String::new())),
+            "modular_assumes" => r.modular_attempt.as_mut()?.assumes.push(unesc(f.next()?)),
+            "modular_given" => r.modular_attempt.as_mut()?.given = Some(unesc(f.next()?)),
             "given_align" => r.given_align = f.next()?.parse().ok()?,
             "given_no_snan" => r.given_no_snan = true,
             "widen_non_snan" => r.widen_non_snan = true,

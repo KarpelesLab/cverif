@@ -1463,6 +1463,31 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
             line.push_str(&format!("  (hazard: {kind} below the stack pointer)"));
         }
         println!("{line}");
+        if let Some(a) = &f.modular_attempt {
+            let mut line = format!(
+                "  Earlier modular attempt before following {} proved {} path{} conditionally ({} source points, {} binary bytes, excluded from totals)",
+                a.followed,
+                a.paths,
+                if a.paths == 1 { "" } else { "s" },
+                a.source_points,
+                a.binary_bytes
+            );
+            if !a.modulo.is_empty() {
+                let deps: Vec<_> = a
+                    .modulo
+                    .iter()
+                    .map(|(name, status)| format!("{name}: {status}"))
+                    .collect();
+                line.push_str(&format!("  (modulo {})", deps.join(", ")));
+            }
+            if let Some(g) = &a.given {
+                line.push_str(&format!("  ({g})"));
+            }
+            if !a.assumes.is_empty() {
+                line.push_str(&format!("  (assuming {})", a.assumes.join(", ")));
+            }
+            println!("{line}");
+        }
         // The further violations of a constant-time claim, one line each: those of the
         // function's own code past the first, then each callee given secrets that is not
         // constant time (the first of these is the verdict's when the code has none).
