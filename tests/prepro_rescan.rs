@@ -345,14 +345,64 @@ fn gives(got: Result<Vec<Token>, (String, u32)>, want: &str) {
     assert!(same(&got, &tokens(want)), "gives {}, not {want}", spelled(&got));
 }
 
+#[test]
+fn stringizing_literals_preserves_their_source_spelling() {
+    // Original character constants and strings can decode to identical
+    // values while their stringized text differs.
+    let src = r#"
+#define S(x) #x
+#define XS(x) S(x)
+#define PREFIX(x) L ## x
+#define LETTER '\x41'
+S(*fmt == '%' || !"unsupported fmt char")
+S('0' <= c && c <= '9')
+S('A' '\101' '\x41' 'ab' '\'' '\\')
+S("\xff\xff" "\x41" "\101" "A" "a\\b\"c")
+S(L'a' u'\x41' U'b' u8"\x21" L"ab" u"ab" U"ab")
+XS(LETTER)
+XS(PREFIX('\x41'))
+XS(PREFIX("\x41"))
+XS(S('\x41'))
+"#;
+    let expected = [
+        r#"*fmt == '%' || !"unsupported fmt char""#,
+        "'0' <= c && c <= '9'",
+        r#"'A' '\101' '\x41' 'ab' '\'' '\\'"#,
+        r#""\xff\xff" "\x41" "\101" "A" "a\\b\"c""#,
+        r#"L'a' u'\x41' U'b' u8"\x21" L"ab" u"ab" U"ab""#,
+        r#"'\x41'"#,
+        r#"L'\x41'"#,
+        r#"L"\x41""#,
+        r#""'\\x41'""#,
+    ];
+    for compiler_name in ["gcc", "clang", "unknown"] {
+        let result = preprocessed(src, &target(compiler_name, false)).unwrap();
+        assert_eq!(result.len(), expected.len());
+        for (token, text) in result.iter().zip(expected) {
+            assert_eq!(token.tok, Tok::Str(text.as_bytes().into()), "{compiler_name}: {text}");
+        }
+        let (cc, flags): (_, &[_]) = match compiler_name {
+            "gcc" => ("arm-none-eabi-gcc", &[]),
+            "clang" => ("clang", &["--target=arm-none-eabi"]),
+            _ => continue,
+        };
+        if compiler(cc, flags).is_some() {
+            let text = run(cc, flags, false, src).unwrap();
+            assert!(same(&result, &tokens(&text)), "{cc}: {text}");
+        }
+    }
+    #[cfg(target_pointer_width = "64")]
+    assert!(std::mem::size_of::<Token>() <= 64, "{}", std::mem::size_of::<Token>());
+}
+
 /// A refusal names the macro and the line of its invocation, and says what is not modelled.
 #[test]
 fn refusals_name_the_macro_and_the_line() {
     let gcc = target("gcc", false);
     for (src, line, words) in [
-        // The spelling of a character constant is not kept: `#` cannot give it.
+        // A stray backslash is not a literal.
         (
-            "#define STR(x) #x\n\nconst char *s = STR('a');\n",
+            "#define STR(x) #x\n\nconst char *s = STR(\\ );\n",
             3,
             vec!["`#` in macro STR", "spelling"],
         ),

@@ -70,6 +70,10 @@ pub struct Token {
     pub space: bool,
     /// What macro replacement left on this token (see [`Mark`]); None: nothing.
     hide: Option<Mark>,
+    /// Exact spelling for literals whose decoded value loses information.
+    /// A thin pointer fits the padding of a token on 64-bit hosts. It is
+    /// shared by expansions, then released before parsing the translation unit.
+    literal: Option<Rc<String>>,
     /// The not_sure answers whose other value could change this token, or whether it is
     /// there at all (see [`Dep`]).
     dep: Dep,
@@ -358,6 +362,16 @@ impl Token {
         }
     }
 
+    /// Before preprocessing has finished, a literal's source spelling
+    /// takes precedence over the diagnostic rendering of its value.
+    fn push_spelling(&self, out: &mut String) {
+        if let Some(raw) = &self.literal {
+            out.push_str(raw);
+        } else {
+            out.push_str(&self.text());
+        }
+    }
+
     pub fn text(&self) -> String {
         match &self.tok {
             Tok::Ident(s) => s.to_string(),
@@ -576,6 +590,7 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
                     bol,
                     space,
                     hide: None,
+                    literal: None,
                     dep: 0,
                 });
                 bol = false;
@@ -709,12 +724,21 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
             i += ch.len_utf8().max(1);
             Tok::Other(ch.to_string().into())
         };
+        // Splicing has already happened. Keep the source of every
+        // character and wide literal, plus byte strings where re-quoting
+        // decoded bytes could change the spelling, such as "\x41" vs "A".
+        let literal = match &tok {
+            Tok::PlainChar(_) | Tok::Char(_) | Tok::WChar(..) | Tok::WStr(..) | Tok::UStr(_) => true,
+            Tok::Str(_) | Tok::U8Str(_) => b[start..i].iter().any(|c| !matches!(c, 0x20..=0x7e) || *c == b'\\'),
+            _ => false,
+        };
         out.push(Token {
             tok,
             loc,
             bol,
             space,
             hide: None,
+            literal: literal.then(|| Rc::new(src[start..i].to_owned())),
             dep: 0,
         });
         bol = false;
@@ -1877,6 +1901,7 @@ impl Preprocessor {
             bol: true,
             space: false,
             hide: None,
+            literal: None,
             dep: 0,
         });
         Ok(out)
@@ -1896,6 +1921,7 @@ impl Preprocessor {
             bol: true,
             space: false,
             hide: None,
+            literal: None,
             dep: 0,
         });
         Ok(out)
@@ -2089,6 +2115,7 @@ impl Preprocessor {
             t.hide = None;
         }
         if directives {
+            t.literal = None;
             self.end_skip();
             t.dep |= self.ctx(conds) | std::mem::take(&mut self.pending);
             match &t.tok {
@@ -2838,20 +2865,17 @@ impl Preprocessor {
         let gcc = matches!(self.queries.compiler, super::target::Compiler::Gcc(..));
         let mut s = String::new();
         for (k, a) in toks.iter().enumerate() {
-            // The spelling of the source is what `#` gives; of these tokens it is not kept.
-            let kept = match &a.tok {
-                Tok::Char(_) | Tok::PlainChar(_) | Tok::WStr(..) => false,
-                Tok::Str(b) => b.iter().all(|c| matches!(c, 0x20..=0x7e | b'\n')),
-                Tok::Other(o) => !o.contains(['\\', '"', '\'']),
-                _ => true,
-            };
+            let kept = a.literal.is_some()
+                || match &a.tok {
+                    Tok::Char(_) | Tok::PlainChar(_) | Tok::WChar(..) | Tok::WStr(..) | Tok::UStr(_) => false,
+                    Tok::Str(b) => b.iter().all(|c| matches!(c, 0x20..=0x7e | b'\n')),
+                    Tok::Other(o) => !o.contains(['\\', '"', '\'']),
+                    _ => true,
+                };
             if !kept {
                 return err(
                     t.loc,
-                    format!(
-                        "`#` in macro {name}: the argument holds a character constant, a wide string, a string with \
-                         an escape sequence or a stray `\\`, whose spelling is not kept: not supported"
-                    ),
+                    format!("`#` in macro {name}: the spelling of an argument token is not available"),
                 );
             }
             if k > 0 {
@@ -2871,7 +2895,7 @@ impl Preprocessor {
                     s.push(' ');
                 }
             }
-            s.push_str(&a.text());
+            a.push_spelling(&mut s);
         }
         Ok(Token {
             tok: Tok::Str(s.as_bytes().into()),
@@ -2879,6 +2903,7 @@ impl Preprocessor {
             bol: false,
             space: hash.space,
             hide: None,
+            literal: None,
             dep: toks.iter().fold(0, |d, a| d | a.dep),
         })
     }
@@ -2921,15 +2946,9 @@ impl Preprocessor {
 
     /// The token `l ## r` gives.
     fn pasted(t: &Token, name: &Rc<str>, l: &Token, r: &Token) -> Res<Token> {
-        // (Tokens whose spelling is not kept: their text here is not what the source had.)
-        let unspelled = |x: &Token| matches!(x.tok, Tok::Char(_) | Tok::PlainChar(_) | Tok::WStr(..));
-        if unspelled(l) || unspelled(r) {
-            return err(
-                t.loc,
-                format!("`##` of a character constant or a wide string in macro {name}: not supported"),
-            );
-        }
-        let text = format!("{}{}", l.text(), r.text());
+        let mut text = String::new();
+        l.push_spelling(&mut text);
+        r.push_spelling(&mut text);
         // (A digraph is tokenized as the token it stands for, and `#` would spell it so.)
         let mut toks = tokenize(&text, t.loc.file).unwrap_or_default();
         if toks.len() != 1 || DIGRAPHS.iter().any(|(d, _)| *d == text) {
@@ -3694,6 +3713,7 @@ impl Preprocessor {
         Token {
             tok: Tok::Ident(format!("{MARK}{}", ops.len() - 1).into()),
             hide: None,
+            literal: None,
             dep: 0,
             ..t.clone()
         }
@@ -4307,9 +4327,16 @@ fn same_token(a: &Token, b: &Token) -> bool {
         bol,
         space,
         hide,
+        literal,
         dep,
     } = a;
-    *tok == b.tok && loc.line == b.loc.line && *bol == b.bol && *space == b.space && *hide == b.hide && *dep == b.dep
+    *tok == b.tok
+        && loc.line == b.loc.line
+        && *bol == b.bol
+        && *space == b.space
+        && *hide == b.hide
+        && *literal == b.literal
+        && *dep == b.dep
 }
 
 fn hash_token(h: &mut crate::fxhash::FxHasher, t: &Token) {
@@ -4355,6 +4382,9 @@ fn hash_token(h: &mut crate::fxhash::FxHasher, t: &Token) {
             h.write_u8(10);
             h.write(b);
         }
+    }
+    if let Some(raw) = &t.literal {
+        h.write(raw.as_bytes());
     }
     h.write_u32(t.loc.line);
     h.write_u8(u8::from(t.bol) | u8::from(t.space) << 1 | u8::from(t.hide.is_some()) << 2);
