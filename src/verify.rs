@@ -1745,9 +1745,12 @@ pub(crate) const RAM_CODE: &str = "code in writable memory, with the constants o
 /// instruction with every register unknown, it reaches, without a choice, a jump to one
 /// constant address outside itself, with every register but `ip` (which the procedure call
 /// standard gives to exactly this use between a call and its target), the stack pointer,
-/// the link register and the flags as they were, and having stored nothing but below the
-/// stack pointer (a scratch slot it has released again).  Whatever the target then does,
-/// it does as if called directly.
+/// the link register and the flags as they were, the floating-point registers and flags
+/// too, and having stored nothing but below the stack pointer (a scratch slot it has
+/// released again).  Whatever the target then does, it does as if called directly.
+/// (`vmov.f32 s0, s1` and a jump to a function is no stub: it calls the function with
+/// another argument.  Nor is `vcmp.f32 s1, s0` and a jump to a piece of code that reads
+/// the comparison: an `fmaxf` whose tail the compiler shares with `fminf`.)
 pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
     let mut out = HashMap::new();
     for sym in &image.symbols {
@@ -1777,6 +1780,10 @@ pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
         regs[15] = ctx.tm.konst(32, 0);
         let mut m = Machine::new(&mut ctx, lo, regs);
         let flags = m.flags_id();
+        // (The floating-point registers, which carry arguments where the image passes
+        // them there, and the floating-point flags, which a piece of code the compiler
+        // factored out of a function reads as that function left them.)
+        let (fregs, fpflags) = (m.fregs, m.fpflags_id());
         let target = std::cell::Cell::new(None);
         let classify = |a: u32| {
             if (lo..hi).contains(&a) {
@@ -1789,7 +1796,7 @@ pub(crate) fn veneers(image: &Image) -> HashMap<u32, u32> {
         let Ok(Exit::Call { .. }) = m.run(&mut ctx, image, regs[14], &classify) else {
             continue;
         };
-        let kept = (0..15).all(|i| i == 12 || m.regs[i] == regs[i]);
+        let kept = (0..15).all(|i| i == 12 || m.regs[i] == regs[i]) && m.fregs == fregs && m.fpflags_id() == fpflags;
         // (A slot the stub pushed and popped again is, once the stack pointer has risen past
         // it, a range of unknown contents (`Machine::release_stack`): it too must lie wholly
         // below the entry stack pointer, which it does where it starts below it and is no
@@ -8459,34 +8466,30 @@ pub(crate) fn model_math_call(ctx: &mut Ctx, image: &Image, m: &mut Machine, nam
 /// returns, and no more (`fp::c11_math_call`), which is what the routine's code is proved
 /// against (`library::SPECS`, `c11_result`).  What the standard leaves open (the zero
 /// `fmax(+0, -0)` returns, which NaN two NaNs give, anything of a signalling NaN) is an
-/// unknown: the routine's choice.
+/// unknown: the routine's choice at this call.
 ///
-/// Which unknown.  A routine proved against the contract returns a value that is a
-/// function of its arguments alone (`c11_result` asks it), so one unknown stands for every
-/// call of the code at one address with the same arguments in the same order.  The first
-/// such call of a path is given the unknown the source's call with these arguments has, in
-/// either order (`fp::c11_open_name`, `CExec::c11_call`): the source's choice there is
-/// free, and is taken to be this routine's.  Every other call that would share that name on
-/// the path (the routine at another address, or the arguments exchanged, of which the
-/// routine may choose otherwise) has an unknown of its own.
+/// Which unknown.  One of its own for each call the binary makes: the standard does not
+/// ask the function to choose the same way twice, and nothing here assumes the routine
+/// does.  But the first call of a path made with the arguments of a call the source
+/// evaluated as the library's (`CExec::c11_call`, `Ctx::c11_source`), in either order (the
+/// same terms, or terms proved equal under the path's conditions: a double that went
+/// through two registers is another term for the same value), is given that call's
+/// unknown, and its value: the source's choice there is free, and is taken to be the
+/// one the routine makes at this call.  Where the source has made no such call yet, the
+/// unknown is the one its call with these arguments will have (`fp::c11_open_name`).  No
+/// unknown of the source stands for two calls of the binary on one path (`Ctx::c11_bound`).
 ///
-/// Soundness.  For every value the unknowns may have, the binary is compared with the
-/// source reading its calls with the same unknowns; the values the routine really returns
-/// are among them (it is proved to return an allowed value, a function of its arguments,
-/// and each of the source's unknowns stands for at most one call of it on a path), and
-/// with those the source's reading is one C11 allows.  The arguments are read where the
-/// image's calling convention puts them, as for `model_math_call`.
-fn model_c11_call(
-    ctx: &mut Ctx,
-    job: &Job,
-    m: &mut Machine,
-    name: &str,
-    called: Option<u32>,
-    count: &mut usize,
-) -> R<bool> {
+/// Soundness.  For every value of the unknowns, the binary is compared with the source
+/// reading its calls with the same unknowns.  The values the routine really returns are
+/// among them: it is proved to return a value C11 allows for every argument, each call of
+/// it has an unknown of its own, and each unknown of the source is tied to at most one of
+/// them.  With those values the source is read in a way C11 allows (every call of the
+/// function with given arguments choosing the same, which it may).  The arguments are
+/// read where the image's calling convention puts them, as for `model_math_call`.
+fn model_c11_call(ctx: &mut Ctx, job: &Job, m: &mut Machine, name: &str, count: &mut usize) -> R<bool> {
     use crate::hardfp::Class;
     let image = job.image;
-    let Some((stem, n, w)) = crate::fp::c11_signature(name) else {
+    let Some(sig @ (stem, n, w)) = crate::fp::c11_signature(name) else {
         return Ok(false);
     };
     let class = if image.hard_float {
@@ -8505,31 +8508,52 @@ fn model_c11_call(
         return Ok(false);
     };
     *count += 1;
-    let key: Vec<String> = args.iter().map(|t| t.to_string()).collect();
-    let open = match call_target(job, called) {
-        Some(at) => {
-            let shared = ctx.named_sym(&shared, w);
-            let own = |ctx: &mut Ctx| ctx.named_sym(&format!("c11.at{at:x}.{stem}{w}.{}", key.join(".")), w);
-            match ctx.c11_bound.get(&shared) {
-                Some((a, xs)) if *a == at && *xs == args => shared,
-                Some(_) => own(ctx),
-                None => {
-                    ctx.c11_bound.insert(shared, (at, args.clone()));
-                    shared
-                }
-            }
+    // A call the source made with these arguments, in either order, whose unknown stands
+    // for no call of the binary yet.
+    let equal = |ctx: &mut Ctx, xs: &[T]| {
+        let mut all = ctx.tm.tru();
+        for (&x, &y) in xs.iter().zip(&args) {
+            let e = ctx.tm.eq(x, y);
+            all = ctx.tm.and(all, e);
         }
-        // (No address: nothing says two such calls reach the same code.)
-        None => ctx.named_sym(&format!("c11.call{count}.{stem}{w}.{}", key.join(".")), w),
+        ctx.implied(all)
     };
+    let made: Vec<crate::sym::C11Call> = (ctx.c11_source.iter())
+        .filter(|c| c.sig == sig && !ctx.c11_bound.contains(&c.open))
+        .cloned()
+        .collect();
+    let mut same = None;
+    for c in made {
+        let exchanged: Vec<T> = c.args.iter().rev().copied().collect();
+        if c.args == args || exchanged == args || equal(ctx, &c.args) || (n == 2 && equal(ctx, &exchanged)) {
+            same = Some((c.open, Some(c.value)));
+            break;
+        }
+    }
+    let (open, value) = same.unwrap_or_else(|| {
+        // (Or the one the source's call with these arguments will have; else its own.)
+        let shared = ctx.named_sym(&shared, w);
+        if ctx.c11_bound.contains(&shared) {
+            let key: Vec<String> = args.iter().map(|t| t.to_string()).collect();
+            let own = format!("c11.call{count}.{stem}{w}.{}", key.join("."));
+            (ctx.named_sym(&own, w), None)
+        } else {
+            (shared, None)
+        }
+    });
+    ctx.c11_bound.insert(open);
     if job.env.c11 == crate::c::exec::C11::Strict
         && let Some(open_at) = crate::fp::c11_open_at(&mut ctx.tm, name, &args)
     {
         let fixed = ctx.tm.not(open_at);
         ctx.assume(fixed)?;
     }
-    let Some(v) = crate::fp::c11_math_call(&mut ctx.tm, name, &args, open) else {
-        return Ok(false);
+    let v = match value {
+        Some(v) => v,
+        None => match crate::fp::c11_math_call(&mut ctx.tm, name, &args, open) {
+            Some(v) => v,
+            None => return Ok(false),
+        },
     };
     ctx.c11_called = true;
     if image.hard_float {
@@ -8554,27 +8578,18 @@ fn model_c11_call(
 /// standard leaves open (`Ctx::c11_open`), and `got` the code's.  Returns the contract's
 /// value with `got` in place of the unknown: `fp::c11_math_call` is made so that this is
 /// `got` exactly where `got` is a value the standard allows, so the comparison of the two,
-/// bit for bit, is the contract.  None where the function is not verified so.
-///
-/// The value must also be a function of the arguments alone (no unknown but the
-/// contract's own, no load of memory the code did not store itself): two calls with the
-/// same arguments then return the same value, which is what lets one unknown stand for both
-/// (`model_c11_call`).  A routine that passes satisfies C11 for every argument, signalling
-/// NaNs included (of which nothing is asked but this).
+/// bit for bit, is the contract, for every argument and whatever else the value depends
+/// on (the standard does not ask the function to be one of its arguments alone, and a
+/// call is given no more: `model_c11_call`).  None where the function is not verified so.
 fn c11_result(ctx: &mut Ctx, job: &Job, want: T, got: T) -> R<Option<T>> {
     if job.env.c11 != crate::c::exec::C11::Contract {
         return Ok(None);
     }
-    let unsupported = |why: &str| Err(Stop::Unsupported(why.into()));
     let Some(open) = ctx.c11_open.filter(|&o| ctx.tm.width(o) == ctx.tm.width(got)) else {
-        return unsupported("the contract's call was not evaluated on this path");
+        return Err(Stop::Unsupported(
+            "the contract's call was not evaluated on this path".into(),
+        ));
     };
-    let (Some(args), Some(used)) = (ctx.unknowns_of(want), ctx.unknowns_of(got)) else {
-        return unsupported("the value returned depends on memory the routine did not store itself");
-    };
-    if used.iter().any(|s| *s == open || !args.contains(s)) {
-        return unsupported("the value returned is not a function of the arguments alone");
-    }
     let map: HashMap<T, T> = [(open, got)].into();
     Ok(Some(ctx.tm.subst(want, &map, &mut HashMap::new())))
 }
@@ -10968,7 +10983,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 }
                 if cx.events.get(k).is_none_or(|ev| ev.name != name)
                     && (model_mem_call(ctx, job, &mut m, &name, &mut helper_calls)?
-                        || model_c11_call(ctx, job, &mut m, &name, called, &mut helper_calls)?
+                        || model_c11_call(ctx, job, &mut m, &name, &mut helper_calls)?
                         || model_math_call(ctx, job.image, &mut m, &name, &mut helper_calls)
                         || model_runtime_call(ctx, &mut m, &name, &mut helper_calls)
                         || model_string_call(ctx, job, &mut m, &name, &mut helper_calls)

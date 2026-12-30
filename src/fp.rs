@@ -2360,6 +2360,124 @@ mod tests {
         }
     }
 
+    /// What C11 fixes of `fabs`, `fmax` and `fmin`, stated apart from the formulas:
+    /// `c11_fabs` and `c11_max_min` give, whatever the unknown, a value the standard
+    /// allows; they give the unknown's value exactly where that is an allowed one (so
+    /// every allowed value is given for some unknown, and a routine's result put in place
+    /// of the unknown is returned exactly where the routine is right); the two orders of
+    /// the arguments give the same; and `c11_open_at` is where more than one value is
+    /// allowed.
+    #[test]
+    fn c11_formulas() {
+        let mut tm = Terms::new();
+        let mut r = Rng(0x0275_0275_0275_0275);
+        for f in [F32, F64] {
+            let w = f.width();
+            let (a, b, o) = (tm.sym("a", w), tm.sym("b", w), tm.sym("o", w));
+            let id = |tm: &Terms, t: T| match *tm.node(t) {
+                Node::Sym(i) => i,
+                _ => unreachable!(),
+            };
+            let (ia, ib, io) = (id(&tm, a), id(&tm, b), id(&tm, o));
+            let quiet = |x: u64| f.is_nan(x) && x & f.quiet() != 0;
+            let signalling = |x: u64| f.is_nan(x) && x & f.quiet() == 0;
+            // (The host's order of two numbers.)
+            let less = |x: u64, y: u64| {
+                if f == F32 {
+                    f32::from_bits(x as u32) < f32::from_bits(y as u32)
+                } else {
+                    f64::from_bits(x) < f64::from_bits(y)
+                }
+            };
+            // 7.12.7.2, F.10.4.2; F.10p11 for a NaN; F.2.1 for a signalling one.
+            let abs_allows = |x: u64, v: u64| {
+                if signalling(x) {
+                    true
+                } else if f.is_nan(x) {
+                    quiet(v)
+                } else {
+                    v == x & !f.sign_bit()
+                }
+            };
+            // 7.12.12.2, 7.12.12.3, F.10.9.2, F.10.9.3; F.2.1 for a signalling NaN.
+            let allows = |max: bool, x: u64, y: u64, v: u64| {
+                if signalling(x) || signalling(y) {
+                    true
+                } else if f.is_nan(x) && f.is_nan(y) {
+                    quiet(v)
+                } else if f.is_nan(x) {
+                    v == y
+                } else if f.is_nan(y) {
+                    v == x
+                } else if less(x, y) {
+                    v == if max { y } else { x }
+                } else if less(y, x) {
+                    v == if max { x } else { y }
+                } else {
+                    v == x || v == y
+                }
+            };
+            let fabs_term = c11_fabs(&mut tm, a, o);
+            let fabs_open = c11_open_at(&mut tm, if f == F32 { "fabsf" } else { "fabsl" }, &[a]).unwrap();
+            let both = [(true, "fmax"), (false, "fmin")].map(|(max, stem)| {
+                let name = if f == F32 { format!("{stem}f") } else { stem.to_string() };
+                (
+                    max,
+                    c11_max_min(&mut tm, max, a, b, o),
+                    c11_max_min(&mut tm, max, b, a, o),
+                    c11_open_at(&mut tm, &name, &[a, b]).unwrap(),
+                )
+            });
+            for _ in 0..100_000 {
+                let (x, y) = (r.float(f), r.float(f));
+                // (The unknown: often an argument, or one that differs from it in the sign.)
+                let v = match r.next() % 8 {
+                    0 => x,
+                    1 => y,
+                    2 => x ^ f.sign_bit(),
+                    3 => y ^ f.sign_bit(),
+                    4 => x & !f.sign_bit(),
+                    _ => r.float(f),
+                };
+                let mut env = crate::term::Env::default();
+                env.syms.insert(ia, x);
+                env.syms.insert(ib, y);
+                env.syms.insert(io, v);
+                let mut eval = |t: T| tm.eval(t, &env, &mut Default::default());
+                let got = eval(fabs_term);
+                assert!(abs_allows(x, got), "fabs {x:#x}: {got:#x}");
+                assert_eq!(got == v, abs_allows(x, v), "fabs {x:#x}: {v:#x}");
+                assert_eq!(eval(fabs_open) != 0, f.is_nan(x), "fabs {x:#x}");
+                for &(max, t, exchanged, open) in &both {
+                    let got = eval(t);
+                    assert!(allows(max, x, y, got), "max={max} {x:#x} {y:#x}: {got:#x}");
+                    assert_eq!(got == v, allows(max, x, y, v), "max={max} {x:#x} {y:#x}: {v:#x}");
+                    assert_eq!(got, eval(exchanged), "max={max} {x:#x} {y:#x} {v:#x}");
+                    let zeros = !f.is_nan(x) && !f.is_nan(y) && x != y && !less(x, y) && !less(y, x);
+                    let free = signalling(x) || signalling(y) || (f.is_nan(x) && f.is_nan(y)) || zeros;
+                    assert_eq!(eval(open) != 0, free, "max={max} {x:#x} {y:#x}");
+                }
+            }
+        }
+        // The functions the meaning is for, and the format of each form.
+        for (name, sig) in [
+            ("fabsf", ("fabs", 1, 32)),
+            ("fabs", ("fabs", 1, 64)),
+            ("fabsl", ("fabs", 1, 64)),
+            ("fmaxf", ("fmax", 2, 32)),
+            ("fmax", ("fmax", 2, 64)),
+            ("fmaxl", ("fmax", 2, 64)),
+            ("fminf", ("fmin", 2, 32)),
+            ("fmin", ("fmin", 2, 64)),
+            ("fminl", ("fmin", 2, 64)),
+        ] {
+            assert_eq!(c11_signature(name), Some(sig), "{name}");
+        }
+        for name in ["sqrtf", "copysign", "fma", "floorl", "abs", "fmaxmag"] {
+            assert_eq!(c11_signature(name), None, "{name}");
+        }
+    }
+
     #[test]
     fn fma_constructor() {
         let mut tm = Terms::new();

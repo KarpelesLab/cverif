@@ -13148,6 +13148,14 @@ impl<'a> CExec<'a> {
         if reading == C11::Contract {
             ctx.c11_open = Some(open);
         }
+        if !ctx.c11_source.iter().any(|c| c.open == open) {
+            ctx.c11_source.push(crate::sym::C11Call {
+                sig,
+                args: args.to_vec(),
+                open,
+                value: v,
+            });
+        }
         Ok(Some(v))
     }
 

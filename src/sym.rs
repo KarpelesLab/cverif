@@ -7,6 +7,18 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::term::{Env, Node, T, Terms};
 use std::collections::{HashMap, HashSet};
 
+/// A call of `fabs`, `fmax` or `fmin` the source evaluated with what C11 leaves open of
+/// its result left open (see `Ctx::c11_source`).
+#[derive(Clone, Debug)]
+pub(crate) struct C11Call {
+    /// `fp::c11_signature` of the function: stem, number of arguments, width.
+    pub(crate) sig: (&'static str, usize, u8),
+    pub(crate) args: Vec<T>,
+    /// The unknown that decides what the standard leaves open.
+    pub(crate) open: T,
+    pub(crate) value: T,
+}
+
 /// Why a path stopped before producing a comparable result.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -544,10 +556,13 @@ pub struct Ctx {
     pub(crate) c11_read: bool,
     /// The binary called a routine that was given that meaning (`verify::model_c11_call`).
     pub(crate) c11_called: bool,
-    /// On this path: the call of a routine that each unknown standing for what the source
-    /// leaves open (`fp::c11_open_name`) was made the result of: the routine's address and
-    /// its arguments in order.  See `verify::model_c11_call`.
-    pub(crate) c11_bound: FxHashMap<T, (u32, Vec<T>)>,
+    /// On this path: the unknowns (`fp::c11_open_name`) that stand for what a call of a
+    /// routine the binary made leaves open.  Each stands for one call.  See
+    /// `verify::model_c11_call`.
+    pub(crate) c11_bound: FxHashSet<T>,
+    /// On this path: the calls the source evaluated so (`c11_read`): the function
+    /// (`fp::c11_signature`), the arguments, the unknown and the value.
+    pub(crate) c11_source: Vec<C11Call>,
     /// Where a routine's code is held to the contract (`C11::Contract`): the unknown of the
     /// contract's one call, which the value the code returns is put in place of
     /// (`verify::c11_result`).
@@ -885,7 +900,8 @@ impl Ctx {
             library_values: Default::default(),
             c11_read: false,
             c11_called: false,
-            c11_bound: FxHashMap::default(),
+            c11_bound: FxHashSet::default(),
+            c11_source: Vec::new(),
             c11_open: None,
             order: 0,
             contract: CONTRACT_NONE,
@@ -1197,6 +1213,7 @@ impl Ctx {
         self.products.clear();
         self.quotients.clear();
         self.c11_bound.clear();
+        self.c11_source.clear();
         self.c11_open = None;
         self.order_scope = 0;
         self.free.clear();
@@ -3079,25 +3096,6 @@ impl Ctx {
             Node::Extract(x, _) => self.is_input(x),
             _ => false,
         }
-    }
-
-    /// The unknowns `t` is made of, or None where it reads memory (a load): what it is a
-    /// function of.
-    pub(crate) fn unknowns_of(&self, t: T) -> Option<FxHashSet<T>> {
-        let (mut seen, mut syms) = (FxHashSet::default(), FxHashSet::default());
-        let mut stack = vec![t];
-        while let Some(x) = stack.pop() {
-            if !seen.insert(x) {
-                continue;
-            }
-            let n = self.tm.node(x);
-            match n {
-                Node::Load(..) => return None,
-                Node::Sym(_) => drop(syms.insert(x)),
-                _ => Prover::push_children(n, &mut stack),
-            }
-        }
-        Some(syms)
     }
 
     /// Does the term depend on what a call left in a register it may clobber?

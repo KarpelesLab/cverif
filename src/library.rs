@@ -344,10 +344,9 @@ pub const SPECS: &[Spec] = &[
     // the standard asks for neither); the number where the other argument is a quiet NaN;
     // a quiet NaN where the standard says "a NaN" (two NaNs, `fabs` of one); anything for a
     // signalling NaN, whose behaviour the standard does not define (F.2.1).  The value the
-    // code returns decides what is left open, and must be a function of the arguments
-    // alone (`verify::c11_result`); a call of the routine is given the same meaning, with
-    // an unknown for the routine's choice (`verify::model_c11_call`).  (`long double` has
-    // the format of `double`: AAPCS32.)
+    // code returns decides what is left open (`verify::c11_result`); a call of the routine
+    // is given the same meaning, with an unknown for the routine's choice at that call
+    // (`verify::model_c11_call`).  (`long double` has the format of `double`: AAPCS32.)
     Spec {
         names: &["fabsf"],
         what: "fabsf (C11 7.12.7.2)",
