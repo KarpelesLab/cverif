@@ -528,7 +528,12 @@ fn capture<'s>(
     if let Some(fragment) = before[0].fragment
         && !matches!(kind, "expr" | "expr_2021" | "tt" | "pat" | "pat_param" | "item")
     {
-        if kind == "lifetime" {
+        // A forwarded literal is opaque even when it spells an
+        // identifier (true or false). Only an actual literal or an
+        // expression of that kind can be recaptured as a literal.
+        if matches!(kind, "ident" | "lifetime")
+            || kind == "literal" && !matches!(fragment.kind, FragmentKind::Literal { .. })
+        {
             return Ok(None);
         }
         if !last {
@@ -538,10 +543,14 @@ fn capture<'s>(
             // is a path. An expression, a literal, a block, a pattern and
             // a meta item begin no type: the arm does not match.
             match (kind, fragment.kind) {
-                ("meta", FragmentKind::Meta)
+                ("literal", FragmentKind::Literal { .. })
+                | ("meta", FragmentKind::Meta)
                 | ("ty", FragmentKind::Type | FragmentKind::Path)
                 | ("path", FragmentKind::Path | FragmentKind::Type) => {}
-                ("ty", FragmentKind::Other | FragmentKind::Pattern | FragmentKind::Meta) => return Ok(None),
+                (
+                    "ty",
+                    FragmentKind::Other | FragmentKind::Literal { .. } | FragmentKind::Pattern | FragmentKind::Meta,
+                ) => return Ok(None),
                 _ => return Err("opaque Rust macro fragment".into()),
             }
         }
@@ -578,10 +587,18 @@ fn capture<'s>(
         }
         "literal" => {
             input.eat("-");
-            if !extent::literal(input.peek()) {
+            if let Some(fragment) = input.t.first().and_then(|t| t.fragment) {
+                // The minus can precede a forwarded literal, but rustc
+                // rejects a second minus or a nonliteral fragment here.
+                if !matches!(fragment.kind, FragmentKind::Literal { negative: false }) {
+                    return Err("expected a literal after '-' in a Rust macro".into());
+                }
+                tree(input)?;
+            } else if extent::literal(input.peek()) {
+                input.next()?;
+            } else {
                 return Ok(None);
             }
-            input.next()?;
         }
         "block" if first == "{" => tree(input)?,
         "block" => return Ok(None),
@@ -637,9 +654,20 @@ fn capture<'s>(
         let last = captured.last_mut().ok_or("missing Rust macro fragment")?;
         last.text = last.text.strip_suffix(rest).ok_or("split Rust macro fragment")?;
     }
-    if matches!(kind, "expr" | "expr_2021") {
-        // An expression fragment is an opaque operand even when transcribed
-        // next to an operator with higher precedence.
+    let fragment = match kind {
+        "tt" | "ident" | "lifetime" => return Ok(Some(captured)),
+        "item" => FragmentKind::Item,
+        "meta" => FragmentKind::Meta,
+        "pat" | "pat_param" => FragmentKind::Pattern,
+        "ty" => FragmentKind::Type,
+        "path" => FragmentKind::Path,
+        "literal" => FragmentKind::Literal { negative: first == "-" },
+        "expr" | "expr_2021" => extent::expression_kind(crate::rust::cfg::cursor(&captured))?,
+        _ => FragmentKind::Other,
+    };
+    if matches!(kind, "expr" | "expr_2021") || kind == "literal" && first == "-" {
+        // A negative literal, like any expression, is one operand even
+        // when transcribed before a method call or another postfix.
         captured.insert(
             0,
             Token {
@@ -656,19 +684,10 @@ fn capture<'s>(
             line: before[0].line,
         });
     }
-    if !matches!(kind, "tt" | "ident" | "lifetime") {
-        captured[0].fragment = Some(Fragment {
-            len: captured.len().try_into().map_err(|_| "Rust macro fragment limit")?,
-            kind: match kind {
-                "item" => FragmentKind::Item,
-                "meta" => FragmentKind::Meta,
-                "pat" | "pat_param" => FragmentKind::Pattern,
-                "ty" => FragmentKind::Type,
-                "path" => FragmentKind::Path,
-                _ => FragmentKind::Other,
-            },
-        });
-    }
+    captured[0].fragment = Some(Fragment {
+        len: captured.len().try_into().map_err(|_| "Rust macro fragment limit")?,
+        kind: fragment,
+    });
     Ok(Some(captured))
 }
 

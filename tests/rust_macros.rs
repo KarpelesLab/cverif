@@ -156,6 +156,36 @@ fn lint_attributes_preserve_evaluation_and_reject_custom_paths() {
 }
 
 #[test]
+fn forwarded_literal_arms_follow_rustc() {
+    let changed = include_str!("corpus/rust_macro_literals.rs")
+        .replace("11u32", "12u32")
+        .replace("23u32", "24u32")
+        .replace("send!(lit 1)", "select!(1)")
+        .replace("send!(value (1))", "send!(value 1)")
+        .replace("negative!(4i32)", "negative!(5i32)");
+    let p = cverif::rust::parse_text("changed.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_macro_literals", 5, |image| {
+        let report = verify(&p, image, &Default::default());
+        assert_eq!(report.funcs.len(), 5);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{}: {:?}", f.name, f.status);
+        }
+    });
+
+    // rustc commits to reading a literal after the minus. It rejects
+    // a second minus or an opaque nonliteral instead of trying the tt arm.
+    let src = r#"
+        macro_rules! choose { ($x:literal) => { 1 }; ($($t:tt)*) => { 2 }; }
+        macro_rules! negate { ($x:expr) => { choose!(-$x) } }
+        #[no_mangle] fn f() -> u32 { negate!(ARG) }
+    "#;
+    for expr in ["-1", "(1)", "1 + 2"] {
+        let s = status(&src.replace("ARG", expr), &[2, 0x20, 0x70, 0x47]);
+        assert!(matches!(s, Status::Unsupported(_)), "{expr} gave {s:?}");
+    }
+}
+
+#[test]
 fn fragment_forwarding_and_rule_order() {
     let src = r#"
         macro_rules! inner { (1) => { 12 }; ($x:expr) => { 4 }; }

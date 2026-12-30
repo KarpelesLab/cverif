@@ -368,7 +368,7 @@ pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
     let name = |s: &str| segment(s) && !BY_EDITION.contains(&s) && !matches!(s, "crate" | "super");
     let Some(first) = input.t.first() else { return false };
     if let Some(fragment) = first.fragment {
-        if fragment.kind != FragmentKind::Other || tree(&mut input).is_err() {
+        if !matches!(fragment.kind, FragmentKind::Other | FragmentKind::Literal { .. }) || tree(&mut input).is_err() {
             return false;
         }
     } else if name(first.text) || matches!(first.text, "<" | "<<") {
@@ -410,6 +410,38 @@ pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
         input.t = &input.t[1..];
     }
     matches!(input.peek(), "" | "," | ";" | "=>")
+}
+
+/// A forwarded `expr` can match `literal` if rustc parsed a literal
+/// or the negation of a literal. Outer attributes leave the expression
+/// kind intact. Parentheses written in the source do not.
+pub(super) fn expression_kind(mut expr: Tokens<'_, '_>) -> Result<FragmentKind> {
+    let mut negative = false;
+    while expr.t.first().is_some_and(|t| t.fragment.is_none()) {
+        if expr.eat("#") {
+            expr.group("[")?;
+        } else if !negative && expr.eat("-") {
+            negative = true;
+        } else {
+            break;
+        }
+    }
+    let Some(first) = expr.t.first() else {
+        return Ok(FragmentKind::Other);
+    };
+    if let Some(fragment) = first.fragment {
+        if let FragmentKind::Literal { negative: inner } = fragment.kind
+            && fragment.len as usize == expr.t.len()
+            && !(negative && inner)
+        {
+            return Ok(FragmentKind::Literal {
+                negative: negative || inner,
+            });
+        }
+    } else if expr.t.len() == 1 && literal(first.text) {
+        return Ok(FragmentKind::Literal { negative });
+    }
+    Ok(FragmentKind::Other)
 }
 
 /// An expression usually ends at the first `,`, `;` or `=>` outside a

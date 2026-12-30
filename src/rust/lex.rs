@@ -11,7 +11,11 @@ pub(super) enum FragmentKind {
     Vis,
     Type,
     Path,
-    /// An expression, a literal or a block.
+    /// A literal or a literal expression, possibly with one leading minus.
+    Literal {
+        negative: bool,
+    },
+    /// Any other expression or a block.
     Other,
 }
 
