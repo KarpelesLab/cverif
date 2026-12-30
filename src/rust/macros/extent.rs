@@ -357,6 +357,31 @@ fn closure_result(input: &mut Tokens<'_, '_>) -> Result<()> {
     Ok(())
 }
 
+/// A complete operand that can decide between competing arms. A bare
+/// name or an expression forwarded by a macro can be followed by a chain
+/// of fields. Anything further could change the boundary of the capture.
+pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
+    let name = |s: &str| segment(s) && !BY_EDITION.contains(&s) && !matches!(s, "crate" | "super");
+    let Some(first) = input.t.first() else { return false };
+    if let Some(fragment) = first.fragment {
+        if fragment.kind != FragmentKind::Other || tree(&mut input).is_err() {
+            return false;
+        }
+    } else if name(first.text) || literal(first.text) {
+        input.t = &input.t[1..];
+    } else {
+        return false;
+    }
+    while input.eat(".") {
+        let Some(field) = input.t.first() else { return false };
+        if field.fragment.is_some() || !(name(field.text) || field.text.bytes().all(|b| b.is_ascii_digit())) {
+            return false;
+        }
+        input.t = &input.t[1..];
+    }
+    matches!(input.peek(), "" | "," | ";" | "=>")
+}
+
 /// An expression usually ends at the first `,`, `;` or `=>` outside a
 /// group, generic argument list or closure parameter list. A repetition
 /// can also place the next argument right after the expression.

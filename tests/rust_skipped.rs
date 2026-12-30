@@ -952,7 +952,10 @@ fn a_test_function_leaves_no_items_in_a_non_test_build() {
         check(&test_build, source).err(),
         check(&artifact, &source.replace("#[test]", "#[ignore]")).err(),
     ] {
-        assert!(refusal.as_deref().is_some_and(|s| s.contains("check_width!")), "{refusal:?}");
+        assert!(
+            refusal.as_deref().is_some_and(|s| s.contains("check_width!")),
+            "{refusal:?}"
+        );
     }
     let shadowed = source.replace("#[test]", "use crate::implementation::step as test; #[test]");
     assert!(check(&artifact, &shadowed).is_err_and(|e| e.contains("shadow the Rust attribute 'test'")));
@@ -1196,11 +1199,20 @@ fn a_type_or_a_path_is_taken_in_an_arm_that_a_later_arm_could_replace() {
     // item to the crate.
     let refused = read("kind!($p<u8>) << 6", "kind!($p!()) << 6").err().unwrap();
     assert!(refused.contains("may add items to the crate"), "{refused}");
-    // An expression is still taken only where no later arm could match.
+    // A bare name is a complete expression. A longer expression or a
+    // name that depends on the edition can still leave the arm uncertain.
     let more = "macro_rules! first { ($e:expr) => { 1u32 }; ($e:expr, $f:expr) => { 2u32 }; }\n\
                 #[unsafe(no_mangle)]\npub extern \"C\" fn exprs(x: u32) -> u32 { x ^ first!(x) }";
     let program = cverif::rust::parse_text("arms.rs", &format!("{text}\n{more}")).unwrap();
-    assert!(unsupported(&program, "exprs") && !unsupported(&program, "types"));
+    assert!(!unsupported(&program, "exprs"));
+    for call in ["first!(x + 1)", "first!(gen)", "first!(async)", "first!(_)"] {
+        let other = more.replace("first!(x)", call);
+        let program = cverif::rust::parse_text("arms.rs", &format!("{text}\n{other}")).unwrap();
+        assert!(
+            unsupported(&program, "exprs") && !unsupported(&program, "types"),
+            "{call}"
+        );
+    }
     // An uncertain type in an item macro still leaves the crate unread.
     assert!(read("adder!(by_six: u32, 6);", "adder!(by_six: async, 6);").is_err());
 }
@@ -4113,4 +4125,17 @@ fn a_module_and_a_reexported_function_can_share_a_name() {
     let report = with_dependency(&dir, library, src, &other).unwrap();
     assert!(!matches!(status(&report, "f"), Status::Proved));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_macro_arm_can_capture_fields_of_a_forwarded_expression() {
+    proved_and_each_changed(
+        "expr_fields",
+        "expr_fields.rs",
+        &["combined", "second"],
+        &[
+            ("combined", "$pair.lo, $pair.hi", "$pair.hi, $pair.hi"),
+            ("second", "pair.lo, pair.hi", "pair.hi, pair.lo"),
+        ],
+    );
 }

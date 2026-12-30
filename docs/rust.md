@@ -925,8 +925,12 @@ edition-dependent names such as `async`, `await`, `try` or `gen`.
 
 A forwarded type stays whole. A forwarded path matches `path` and
 `ty`, and can start a list of bounds in a `ty` capture. An expression,
-a literal or a block begins no type. With competing arms, cverif only
-accepts `expr` captures of a single numeric or boolean literal.
+a literal or a block begins no type. With competing arms, an `expr`
+capture can take a literal, a name whose meaning is independent of
+the edition, or a forwarded expression, literal or block. A chain of
+field accesses can follow the operand. For example, a macro with
+one-argument and two-argument arms can forward `$pair.lo, $pair.hi`
+from the first arm to the second.
 
 Lint attributes on statements,
 expressions and match arms leave evaluation unchanged. A `meta` capture

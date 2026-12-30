@@ -577,12 +577,7 @@ fn capture<'s>(
             // matches. An expression is only followed up to the `,`, `;`
             // or `=>` that has to come after it in the arm that matches.
             // Only take an uncertain one when no later arm could match.
-            // A single number or boolean before a legal follower is
-            // unambiguously a whole expression in every edition.
-            let simple = before[0].fragment.is_none()
-                && (first.starts_with(|c: char| c.is_ascii_digit()) || matches!(first, "true" | "false"))
-                && before.get(1).is_none_or(|t| matches!(t.text, "," | ";" | "=>"));
-            if !last && !matches!(kind, "ty" | "path") && !simple {
+            if !last && !matches!(kind, "ty" | "path") && !extent::simple_expression(*input) {
                 return Err("ambiguous Rust macro fragment".into());
             }
             let end = match kind {
