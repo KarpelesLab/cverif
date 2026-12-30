@@ -562,3 +562,152 @@ fn in_place_ascii_preserves_non_letters_and_evaluates_the_place_once() {
         assert!(matches!(zero(src), Status::Unsupported(_)), "{src}");
     }
 }
+
+#[test]
+fn checked_utf8_validates_scalars_and_reports_the_first_error() {
+    for bytes in [
+        b"".as_slice(),
+        b"\x00\x7f\xc2\x80\xdf\xbf",
+        b"\xe0\xa0\x80\xed\x9f\xbf\xee\x80\x80",
+        b"\xf0\x90\x80\x80\xf4\x8f\xbf\xbf",
+        b"\x80",
+        b"\xc0\x80",
+        b"\xc1\xbf",
+        b"\xe0\x9f\xbf",
+        b"\xed\xa0\x80",
+        b"\xf0\x8f\x80\x80",
+        b"\xf4\x90\x80\x80",
+        b"\xf5\x80\x80\x80",
+        b"ok\xff\x80",
+        b"\xc2\x80\xe2\x82!",
+        b"abc\xf1\x80\x80!",
+        b"abc\xf1\x80!",
+        b"abc\xf1!",
+        b"\xc2",
+        b"\xe0\xa0",
+        b"\xf0\x90\x80",
+    ] {
+        let input: String = bytes.iter().map(|b| format!("\\x{b:02x}")).collect();
+        let expected = match std::str::from_utf8(bytes) {
+            Ok(s) => format!("Ok(s) => s.len() ^ {}, Err(_) => 1", s.len()),
+            Err(e) => format!(
+                "Ok(_) => 1, Err(e) => (e.valid_up_to() ^ {}) | (e.error_len().unwrap_or(42) ^ {})",
+                e.valid_up_to(),
+                e.error_len().unwrap_or(42)
+            ),
+        };
+        let src = format!(
+            r#"use core::str::from_utf8 as read;
+            #[no_mangle] fn f() -> usize {{ match read(b"{input}") {{ {expected} }} }}"#
+        );
+        assert_eq!(zero(&src), Status::Proved, "{src}");
+    }
+}
+
+#[test]
+fn checked_utf8_preserves_views_and_panic_obligations() {
+    for body in [
+        r#"core::str::from_utf8(b"ab").unwrap().as_bytes()[1] as usize ^ 98"#,
+        r#"core::str::from_utf8(b"\xff").unwrap_or("fallback").len() ^ 8"#,
+        r#"core::str::from_utf8(b"a\xff").err().unwrap().valid_up_to() ^ 1"#,
+        r#"core::str::from_utf8(b"\xe2").unwrap_err().error_len().is_some() as usize"#,
+        r#"core::str::from_utf8(b"a").or(core::str::from_utf8(b"")).unwrap().len() ^ 1"#,
+        r#"core::str::from_utf8(b"x\xff").and(core::str::from_utf8(b"")).unwrap_err().valid_up_to() ^ 1"#,
+        r#"let mut i = 0; let r = core::str::from_utf8({i += 1; b"a"}); r.unwrap_or({i += 1; ""}).len() + i - 3"#,
+        "if s.len() > 1 { 0 } else { (core::str::from_utf8(s).is_ok() != s.is_ascii()) as usize }",
+    ] {
+        let src = format!("#[no_mangle] fn f(s: &[u8]) -> usize {{ {body} }}");
+        assert_eq!(zero(&src), Status::Proved, "{src}");
+    }
+    for body in [
+        "core::str::from_utf8(s).is_ok() as usize",
+        "core::str::from_utf8(words).is_ok() as usize",
+        r#"core::str::from_utf8("hello").is_ok() as usize"#,
+        r#"core::str::from_utf8(b"\xff").unwrap().len()"#,
+        r#"core::str::from_utf8(b"a").unwrap_err().valid_up_to()"#,
+        r#"core::mem::size_of_val(&core::str::from_utf8(b"\xff").unwrap_err())"#,
+    ] {
+        let src = format!("#[no_mangle] fn f(s: &[u8], words: &[u16]) -> usize {{ {body} }}");
+        let result = zero(&src);
+        assert!(matches!(result, Status::Unsupported(_)), "{src}: {result:?}");
+    }
+    let src = r#"
+        mod local {pub fn from_utf8(_: &[u8]) -> usize {0}}
+        use local::from_utf8;
+        #[no_mangle] fn f(s: &[u8]) -> usize { from_utf8(s) }
+    "#;
+    assert_eq!(zero(src), Status::Proved);
+}
+
+#[test]
+fn rustc_linked_checked_utf8() {
+    use std::{path::Path, process::Command};
+    const SOURCE: &str = include_str!("corpus/rust_checked_utf8.rs");
+    let target = "thumbv7em-none-eabi";
+    let lib = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&lib.stdout).trim()).is_dir() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("checked-utf8-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for linked in [false, true] {
+        let mut rustc = Command::new("rustc");
+        let obj = dir.join(if linked { "utf8.elf" } else { "utf8.o" });
+        if linked {
+            rustc.args([
+                "--crate-type=bin",
+                "-Clink-arg=--entry=inspect",
+                "-Clink-arg=--undefined=text",
+                "-Clink-arg=--undefined=short",
+            ]);
+        } else {
+            rustc.args(["--crate-type=lib", "--emit=obj"]);
+        }
+        let result = rustc
+            .args(["--edition=2024", "--target", target, "-O", "-Cpanic=abort"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/rust_checked_utf8.rs"))
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let mut image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+        std::fs::remove_file(obj).unwrap();
+        let report = run(SOURCE, &image);
+        assert_eq!(report.funcs.len(), 3);
+        for f in report.funcs {
+            if !linked && image.externals.values().any(|n| n.contains("9from_utf8")) {
+                assert!(
+                    matches!(&f.status, Status::Unsupported(s) if s.contains("9from_utf8")),
+                    "{f:?}"
+                );
+            } else {
+                assert_eq!(f.status, Status::Proved, "{f:?}");
+            }
+        }
+        // The linked name only selects the code to execute. Force it
+        // to return success without checking the input.
+        if let Some(helper) = image
+            .symbols
+            .iter()
+            .find(|s| s.size != 0 && s.name.contains("9from_utf8"))
+        {
+            let addr = helper.addr;
+            let seg = image
+                .segments
+                .iter_mut()
+                .find(|s| s.addr <= addr && addr - s.addr < s.data.len() as u32)
+                .unwrap();
+            let i = (addr - seg.addr) as usize;
+            // movs r3, #0; str r3, [r0]; bx lr
+            seg.data[i..i + 6].copy_from_slice(&[0, 0x23, 3, 0x60, 0x70, 0x47]);
+            let report = run(SOURCE, &image);
+            let f = report.funcs.iter().find(|f| f.name == "short").unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    }
+    std::fs::remove_dir(dir).unwrap();
+}

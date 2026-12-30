@@ -698,7 +698,10 @@ impl Parser<'_, '_> {
     /// A mixed Result holds integer bits in its logical slot. Recover
     /// the selected value without rounding a float or quieting a NaN.
     pub(super) fn project_result(&mut self, slot: Expr, ty: TypeId) -> Expr {
-        if slot.ty != ty && char_result::ok_tag(self.prog, slot.ty).is_some() {
+        if slot.ty != ty && string::utf8_result(self.prog, slot.ty) {
+            let EK::Load(place) = &slot.kind else { unreachable!() };
+            variant::member(place, ty, if string::utf8_error(self.prog, ty) { 8 } else { 0 })
+        } else if slot.ty != ty && char_result::ok_tag(self.prog, slot.ty).is_some() {
             self.project_char_result(slot, ty)
         } else if unit(self.prog, ty) {
             expr(slot.loc, ty, EK::Const(0))
@@ -782,6 +785,15 @@ impl Parser<'_, '_> {
         let &(ok, err) = self.prog.rust_results.get(&ty).ok_or("expected a Result type")?;
         let loc = x.loc;
         let value = self.resolve(x, if error { err } else { ok })?;
+        if string::utf8_result(self.prog, ty) {
+            let (view, status) = if error {
+                (self.absent_payload(loc, ok), value)
+            } else {
+                let success = expr(loc, UINT, EK::Const(u32::MAX.into()));
+                (value, self.aggregate(loc, err, vec![(0, success)]))
+            };
+            return Ok(self.aggregate(loc, ty, vec![(0, view), (8, status)]));
+        }
         if let Some(tag) = char_result::ok_tag(self.prog, ty) {
             return Ok(self.make_char_result(ty, tag, value));
         }

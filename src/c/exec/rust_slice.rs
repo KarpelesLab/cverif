@@ -577,6 +577,78 @@ impl CExec<'_> {
         ctx.tm.eq(top, continuation)
     }
 
+    // A leading byte can further restrict the first continuation. These
+    // four cases exclude overlong forms, surrogates and values past U+10FFFF.
+    fn utf8_second(ctx: &mut Ctx, lead: T, byte: T) -> T {
+        let mut valid = Self::utf8_continuation(ctx, byte);
+        for (prefix, split, below) in [
+            (0xe0, 0xa0, true),
+            (0xed, 0xa0, false),
+            (0xf0, 0x90, true),
+            (0xf4, 0x90, false),
+        ] {
+            let prefix = ctx.tm.konst(8, prefix);
+            let split = ctx.tm.konst(8, split);
+            let hit = ctx.tm.eq(lead, prefix);
+            let low = ctx.tm.ult(byte, split);
+            let excluded = if below { low } else { ctx.tm.not(low) };
+            let invalid = ctx.tm.and(hit, excluded);
+            let allowed = ctx.tm.not(invalid);
+            valid = ctx.tm.and(valid, allowed);
+        }
+        valid
+    }
+
+    /// Compute the first error of each suffix from right to left. An
+    /// accepted scalar forwards the next suffix's result. No paths split
+    /// on byte values, and an invalid earlier byte overrides truncation.
+    fn rust_from_utf8(&mut self, ctx: &mut Ctx, base: T, len: T) -> R<T> {
+        let count = byte_count(ctx, len, 1)?;
+        self.range_in_object(ctx, base, len)?;
+        const { assert!(MAX_MEM_INLINE < (1 << 30)) }
+        let mut suffix = [ctx.tm.konst(32, u32::MAX.into()); 4];
+        let mut window = [None; 3];
+        for i in (0..u64::from(count)).rev() {
+            let addr = ctx.tm.add_const(base, i);
+            let lead = self.read(ctx, addr, 1);
+            let error = |ctx: &mut Ctx, n| ctx.tm.konst(32, (i << 2) | n);
+            let mut status = suffix[3];
+            for n in (1..=3).rev() {
+                status = if let Some(byte) = window[n - 1] {
+                    let valid = if n == 1 {
+                        Self::utf8_second(ctx, lead, byte)
+                    } else {
+                        Self::utf8_continuation(ctx, byte)
+                    };
+                    let bad = error(ctx, n as u64);
+                    ctx.tm.ite(valid, status, bad)
+                } else {
+                    error(ctx, 0)
+                };
+                if n > 1 {
+                    let threshold = ctx.tm.konst(8, if n == 3 { 0xf0 } else { 0xe0 });
+                    let shorter = ctx.tm.ult(lead, threshold);
+                    status = ctx.tm.ite(shorter, suffix[n - 1], status);
+                }
+            }
+            let start = ctx.tm.konst(8, 0xc2);
+            let end = ctx.tm.konst(8, 0xf4);
+            let above = ctx.tm.ule(start, lead);
+            let below = ctx.tm.ule(lead, end);
+            let multibyte = ctx.tm.and(above, below);
+            let bad = error(ctx, 1);
+            let status = ctx.tm.ite(multibyte, status, bad);
+            let ascii = ctx.tm.konst(8, 0x80);
+            let single = ctx.tm.ult(lead, ascii);
+            let status = ctx.tm.ite(single, suffix[0], status);
+            suffix.rotate_right(1);
+            suffix[0] = status;
+            window.rotate_right(1);
+            window[0] = Some(lead);
+        }
+        Ok(suffix[0])
+    }
+
     /// Rust strings and byte slices compare their contents. Branch on the
     /// lengths first: neither a short prefix match nor an unequal-length
     /// equality test may read past the end of the shorter view.
@@ -615,6 +687,7 @@ impl CExec<'_> {
                 }
                 return Ok(ctx.tm.add(base, lo));
             }
+            ("from_utf8", []) => return self.rust_from_utf8(ctx, base, len),
             ("is_ascii", []) => (None, len),
             ("eq" | "ne" | "eq_ignore_ascii_case" | "starts_with" | "ends_with", &[(other, _), (n, _)]) => {
                 let fits = if matches!(method, "starts_with" | "ends_with") {

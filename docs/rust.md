@@ -2375,7 +2375,16 @@ requirements.
   byte slice or byte array. `as_bytes` and `as_bytes_mut` expose the
   bytes of a string in place. Unsafe callers must supply valid UTF-8
   and restore validity after mutable byte access before using the
-  string again. Checked `core::str::from_utf8` remains unsupported.
+  string again. Checked `core::str::from_utf8` validates borrowed byte
+  arrays and slices up to 1,024 bytes when the length is known, or
+  16 bytes when it varies along a path. The local `Result` preserves
+  the original view on success. On failure, `valid_up_to()` counts the
+  valid prefix and `error_len()` returns the malformed sequence length
+  or `None` for a truncated final character. For example,
+  `from_utf8(b"a\xe2\x82")` reports a valid prefix of one byte and an
+  incomplete sequence. If rustc emits a separate validator, the checker
+  needs its linked code. Passing the validation result itself across
+  a native ABI boundary remains unsupported.
   The methods `make_ascii_uppercase` and `make_ascii_lowercase` modify
   a mutable string, byte slice, byte array, `u8` or `char` in place.
   They leave non-ASCII values unchanged. For example, uppercasing

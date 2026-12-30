@@ -6,6 +6,18 @@
 use super::expr::expr;
 use super::*;
 
+const UTF8_ERROR: &str = "<Rust Utf8Error>";
+
+pub(super) fn utf8_error(prog: &Program, ty: TypeId) -> bool {
+    matches!(prog.types.get(ty as usize), Some(Type::Record(id)) if prog.records[*id as usize].name.as_deref() == Some(UTF8_ERROR))
+}
+
+pub(super) fn utf8_result(prog: &Program, ty: TypeId) -> bool {
+    prog.rust_results
+        .get(&ty)
+        .is_some_and(|&(ok, err)| memory::is_str(prog, ok) && utf8_error(prog, err))
+}
+
 pub(super) fn is_literal(token: &str) -> bool {
     if lex::doc(token).is_some() {
         return true;
@@ -116,6 +128,57 @@ impl<'a> Parser<'_, 'a> {
         let count = expr(loc, UINT, EK::Const(n.into()));
         let ty = memory::str_type(self.prog);
         Ok(self.aggregate(loc, ty, vec![(0, data), (4, count)]))
+    }
+
+    /// The local Result keeps the input view and a validation status.
+    /// The latter is u32::MAX on success and (valid_up_to << 2) | len
+    /// otherwise, with len zero for an incomplete final character. This
+    /// is private storage, never an assumption about rustc's layout.
+    pub(super) fn checked_utf8(&mut self, loc: Loc, data: Expr, len: Expr) -> Result<Expr> {
+        let ok = memory::str_type(self.prog);
+        let (ty, err) =
+            if let Some((&ty, &(_, err))) = self.prog.rust_results.iter().find(|(t, _)| utf8_result(self.prog, **t)) {
+                (ty, err)
+            } else {
+                let err = types::layout(self.prog, UTF8_ERROR.into(), vec![("<status>".into(), UINT)])?;
+                let ty = types::layout(
+                    self.prog,
+                    "<Rust Result>".into(),
+                    vec![("<view>".into(), ok), ("<error>".into(), err)],
+                )?;
+                self.prog.rust_results.insert(ty, (ok, err));
+                (ty, err)
+            };
+        let (save_data, data) = self.save("<bytes>", data);
+        let (save_len, len) = self.save("<length>", len);
+        let check = self.builtin(
+            "__builtin_rust.bytes.from_utf8".into(),
+            UINT,
+            vec![data.clone(), len.clone()],
+        );
+        let error = self.aggregate(loc, err, vec![(0, check)]);
+        let view = self.aggregate(loc, ok, vec![(0, data), (4, len)]);
+        let result = self.aggregate(loc, ty, vec![(0, view), (8, error)]);
+        Ok(block_expr::sequence(save_data, block_expr::sequence(save_len, result)))
+    }
+
+    pub(super) fn utf8_error_method(&mut self, x: Expr, name: &str) -> Result<Expr> {
+        self.check_memory_method(name)?;
+        let loc = x.loc;
+        let (save, error) = self.save("<utf8 error>", x);
+        let EK::Load(place) = &error.kind else { unreachable!() };
+        let code = variant::member(place, UINT, 0);
+        let word = |n| expr(loc, UINT, EK::Const(n));
+        let value = match name {
+            "valid_up_to" => self.binary(">>", code, word(2))?,
+            "error_len" => {
+                let len = self.binary("&", code, word(3))?;
+                let present = self.binary("!=", len.clone(), word(0))?;
+                self.wrap_option(len, present)?
+            }
+            _ => return Err(format!("unsupported Rust Utf8Error method '{name}'")),
+        };
+        Ok(block_expr::sequence(save, value))
     }
 
     pub(super) fn str_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {

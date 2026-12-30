@@ -927,6 +927,8 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
         symbol,
         "__aeabi_uread4" | "__aeabi_uread8" | "__aeabi_uwrite4" | "__aeabi_uwrite8"
     ) || legacy_slice_helper(symbol)
+        || (symbol.contains("4core3str8converts9from_utf8")
+            && decode(symbol).is_some_and(|(name, method)| method != Some(true) && name == "core::str::converts::from_utf8"))
         || deque_helper(symbol)
         || iterator::legacy(symbol)
         // A local Arm memmove wrapper can tail-call this implementation.
@@ -1436,6 +1438,19 @@ mod tests {
         assert!(runtime_helper(equal));
         assert!(!runtime_helper(&equal.replace("Eqh", "Eqm")));
         assert!(!runtime_helper(&equal.replace("4core", "4user")));
+    }
+
+    #[test]
+    fn outlined_utf8_validation_requires_the_complete_core_path() {
+        for name in [
+            "_RNvNtNtCsa1AXmk2theO_4core3str8converts9from_utf8",
+            "_ZN4core3str8converts9from_utf817h48f9885a9f082700E",
+        ] {
+            assert!(runtime_helper(name), "{name}");
+            assert!(!runtime_helper(&name.replace("4core", "4user")));
+            assert!(!runtime_helper(&name.replace("converts", "convertx")));
+            assert!(!runtime_helper(&format!("{name}.llvm")));
+        }
     }
 
     #[test]

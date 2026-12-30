@@ -23,6 +23,9 @@ pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
 // These local payloads have private layouts. Scalars and borrowed
 // slices in a tuple cannot hide an owned guard.
 fn local_payload(prog: &Program, ty: TypeId) -> bool {
+    if string::utf8_error(prog, ty) {
+        return true;
+    }
     if let Some(inner) = payload(prog, ty) {
         return payload(prog, inner).is_none() && (prog.is_scalar(inner) || tagged::unit(prog, inner));
     }
@@ -353,6 +356,12 @@ impl<'a> Parser<'_, 'a> {
             })
             .ok_or("expected Option, Poll or Result")?;
         let (save, local) = self.save("<receiver>", x);
+        if string::utf8_result(self.prog, local.ty) {
+            let EK::Load(place) = &local.kind else { unreachable!() };
+            let status = variant::member(place, UINT, 8);
+            let failed = self.binary("!=", status, expr(loc, UINT, EK::Const(u32::MAX.into())))?;
+            return Ok((save, local, failed));
+        }
         if let Some(ok) = char_result::ok_tag(self.prog, local.ty) {
             let EK::Load(place) = &local.kind else { unreachable!() };
             let flag = self.binary("!=", variant::member(place, UINT, 0), expr(loc, UINT, EK::Const(ok)))?;
