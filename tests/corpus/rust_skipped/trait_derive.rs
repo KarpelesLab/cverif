@@ -4,12 +4,17 @@ pub trait Hash {
     fn value(&self) -> u32;
 }
 
+mod aliases {
+    pub type Eq = u32;
+}
+
 mod inner {
+    use crate::aliases::*;
     use crate::Hash;
 
     #[repr(transparent)]
     #[derive(Copy, Clone, PartialEq, Eq, Hash)]
-    struct Id(u32);
+    struct Id(Eq);
 
     impl Hash for Id {
         fn value(&self) -> u32 {

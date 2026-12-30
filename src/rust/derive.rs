@@ -174,11 +174,11 @@ pub(super) fn traits<'a>(names: &Names, d: &'a Decl<'_>) -> Result<Vec<&'a str>>
             || names.imported_macro(&d.module, name)?
         {
             let path = names.resolve(&d.module, spelling)?;
-            // A bare derive is looked up in the macro namespace. An
-            // import of a trait declared in this crate (e.g. Hash) can
+            // A bare derive is looked up in the macro namespace. A
+            // local trait or type alias (e.g. Hash) imported here can
             // also name a macro, but only the latter changes this lookup.
             if !spelling.contains("::")
-                && names.local_traits.contains(&path)
+                && names.local_traits_and_aliases.contains(&path)
                 && !names.imported_macro(&d.module, name)?
             {
                 continue;

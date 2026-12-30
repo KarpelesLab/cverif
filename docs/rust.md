@@ -1426,10 +1426,10 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   with the corresponding derive. The verifier limits recursive expansion
   to 128 components including the enclosing record. A field with a
   user-defined implementation can prevent expansion. A derive imported
-  from an unknown module prevents reading the crate. A trait declared
-  in this crate, such as `trait Hash`, can be imported alongside a bare
-  `#[derive(Hash)]`. The derive still names the standard macro when
-  the import brings only the trait into scope.
+  from an unknown module prevents reading the crate. An imported
+  trait or type alias declared in this crate can share a name with a
+  derive. For example, `#[derive(Hash)]` still names the standard
+  macro when `use crate::Hash;` brings only a trait into scope.
 - `#[derive(Default)]` initializes each field in declaration order. A
   nested field can use its own derive or a supported handwritten
   `impl Default`. This includes calls such as `Header::default()`,

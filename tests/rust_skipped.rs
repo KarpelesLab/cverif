@@ -4216,6 +4216,8 @@ fn an_imported_local_trait_leaves_the_builtin_derive_in_scope() {
     let src = text_of(corpus(file));
     for change in [
         src.replace("use crate::Hash;", "use unknown::Hash;"),
+        src.replace("use crate::aliases::*;", "use unknown::Eq;"),
+        src.replace("Eq, Hash", "crate::aliases::Eq, Hash"),
         src.replace("Eq, Hash", "Eq, crate::Hash"),
         src.replace(
             "pub trait Hash",
