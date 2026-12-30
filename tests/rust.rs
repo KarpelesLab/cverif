@@ -62,6 +62,28 @@ fn line_numbers_and_build_assumptions() {
 }
 
 #[test]
+fn an_unsupported_inlined_callee_reports_its_reason() {
+    let src = "fn helper() -> u32 { absent() }\n#[no_mangle] pub fn f() -> u32 { helper() }";
+    let reason = |src: &str| {
+        let status = raw(src, &[0x70, 0x47]).funcs.remove(0).status;
+        let Status::Unsupported(why) = status else {
+            panic!("{status:?}")
+        };
+        why
+    };
+    let why = reason(src);
+    assert!(why.contains("unsupported Rust callee 'helper'"), "{why}");
+    assert!(why.contains("absent") && why.contains("input.rs:1"), "{why}");
+    let mut many = "fn g0() -> u32 { absent() }\n".to_owned();
+    for i in 1..64 {
+        many.push_str(&format!("fn g{i}() -> u32 {{ g{}() }}\n", i - 1));
+    }
+    many.push_str("#[no_mangle] pub fn f() -> u32 { g63() }");
+    let why = reason(&many);
+    assert!(why.len() < 640 && why.contains("..."), "{why}");
+}
+
+#[test]
 fn unsupported_constructs_are_local_and_never_proved() {
     let code = &[0x70, 0x47];
     for body in [

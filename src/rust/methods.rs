@@ -1016,7 +1016,15 @@ impl<'a> Parser<'_, 'a> {
         }
         .ok_or_else(|| format!("unknown Rust name '{path}'"))?;
         let f = &self.prog.funcs[id as usize];
-        if f.unsupported.is_some() || f.name.starts_with("__builtin_") {
+        if let Some(why) = &f.unsupported {
+            // The callee can be inlined and have no report row of its own.
+            // Bound the detail copied up a chain of unsupported wrappers.
+            let why = why.strip_prefix("Rust: ").unwrap_or(why);
+            let end = why.floor_char_boundary(512);
+            let suffix = if end == why.len() { "" } else { "..." };
+            return Err(format!("unsupported Rust callee '{path}': {}{suffix}", &why[..end]));
+        }
+        if f.name.starts_with("__builtin_") {
             return Err(format!("unsupported Rust callee '{path}'"));
         }
         let mut values = Vec::new();
