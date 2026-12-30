@@ -32,6 +32,10 @@ const FP_ROUNDS: usize = 48;
 /// Candidate inputs evaluated per round in search of a real counterexample.
 const FP_TRIES: usize = 96;
 
+/// Eagerly compare the first few bytes in each snapshot. Building the
+/// address comparison for every later pair can dominate a loop's memory.
+const EAGER_BYTES: usize = 64;
+
 struct LoadByte {
     addr: T,
     addr_bits: Vec<Lit>,
@@ -245,6 +249,8 @@ pub struct Prover {
     /// By memory snapshot; ordered, so that refinements are added in the same order on every run.
     loads: BTreeMap<u32, Vec<LoadByte>>,
     load_index: FxHashMap<(u32, T), usize>,
+    /// Some load pairs need checking against a model (see `refine_loads`).
+    deferred_loads: bool,
     fps: Vec<FpApp>,
     rng: u64,
     cache: FxHashMap<(Vec<T>, T), Verdict>,
@@ -526,6 +532,7 @@ impl Prover {
             syms: Vec::new(),
             loads: BTreeMap::new(),
             load_index: FxHashMap::default(),
+            deferred_loads: false,
             fps: Vec::new(),
             rng: 0x9e37_79b9_7f4a_7c15,
             cache: FxHashMap::default(),
@@ -1297,55 +1304,93 @@ impl Prover {
         }
         let addr_bits = self.blast(tm, addr);
         let val: Vec<Lit> = (0..8).map(|_| self.fresh()).collect();
-        // Functional consistency with every earlier byte of this snapshot that may alias.
-        // (The list is taken out while it is walked, so that its bits are read in place: the
-        // gates below do not look at it.)
+        let byte = LoadByte {
+            addr,
+            addr_bits,
+            val: val.clone(),
+        };
         let mut list = self.loads.remove(&mem).unwrap_or_default();
-        for o in &list {
-            if self.sat.num_clauses() > 2 * CIRCUIT_CAP {
-                self.overflow = true;
-                break;
-            }
-            // Addresses are numbers: terms of different widths are compared zero-extended.
-            //
-            // The constraint is `addresses equal -> bytes equal`, through a literal `same`
-            // that equal addresses force true (`eq_implies`) and that forces the bytes equal,
-            // bit by bit.  Nothing forces `same` false when the addresses differ: it is free
-            // there, and the solver can always leave the bytes apart by making it false.  So
-            // the assignments of the address and byte bits these clauses allow are exactly
-            // those where equal addresses read equal bytes, as with `same` defined as the
-            // equality itself, with about a third of the clauses and variables (the
-            // comparisons are quadratic in the number of loads).  Addresses that can never be
-            // equal (a bit of one is the negation of the same bit of the other) need none.
-            let same = if addr_bits.len() == o.addr_bits.len() {
-                if tm.const_diff(addr, o.addr).is_some_and(|d| d != 0) {
+        if list.len() >= EAGER_BYTES {
+            // Omitting these implications relaxes the question. An UNSAT
+            // answer still proves it. Check SAT answers before using them.
+            self.deferred_loads = true;
+        } else {
+            for other in &list {
+                if byte.addr_bits.len() == other.addr_bits.len()
+                    && tm.const_diff(addr, other.addr).is_some_and(|d| d != 0)
+                {
                     continue;
                 }
-                self.eq_implies(&addr_bits, &o.addr_bits)
-            } else {
-                let n = addr_bits.len().max(o.addr_bits.len());
-                let (mut x, mut y) = (addr_bits.clone(), o.addr_bits.clone());
-                x.resize(n, !self.tt);
-                y.resize(n, !self.tt);
-                self.eq_implies(&x, &y)
-            };
-            let Some(same) = same else { continue };
-            for k in 0..8 {
-                let (a, b) = (val[k], o.val[k]);
-                self.sat.add_clause(&[!same, !a, b]);
-                self.sat.add_clause(&[!same, a, !b]);
+                self.consistent_bytes(&byte, other);
+                if self.overflow {
+                    break;
+                }
             }
         }
         self.own(&val, OWN_LOAD, self.load_refs.len());
         self.load_refs.push((mem, list.len() as u32));
-        list.push(LoadByte {
-            addr,
-            addr_bits,
-            val: val.clone(),
-        });
+        list.push(byte);
         self.load_index.insert((mem, addr), list.len() - 1);
         self.loads.insert(mem, list);
         val
+    }
+
+    /// Two loads in the same snapshot must agree whenever their
+    /// addresses agree. The model that suggested this pair contributes
+    /// no assumptions. Emit the implication for every possible address.
+    fn consistent_bytes(&mut self, a: &LoadByte, b: &LoadByte) {
+        if self.sat.num_vars() as usize > CIRCUIT_CAP || self.sat.num_clauses() > 2 * CIRCUIT_CAP {
+            self.overflow = true;
+            return;
+        }
+        // Addresses of different widths compare zero-extended. Equal
+        // addresses force `same` true. Where they differ it can be false,
+        // letting the bytes take independent values.
+        let same = if a.addr_bits.len() == b.addr_bits.len() {
+            self.eq_implies(&a.addr_bits, &b.addr_bits)
+        } else {
+            let n = a.addr_bits.len().max(b.addr_bits.len());
+            let (mut x, mut y) = (a.addr_bits.clone(), b.addr_bits.clone());
+            x.resize(n, !self.tt);
+            y.resize(n, !self.tt);
+            self.eq_implies(&x, &y)
+        };
+        let Some(same) = same else { return };
+        for (&x, &y) in a.val.iter().zip(&b.val) {
+            self.sat.add_clause(&[!same, !x, y]);
+            self.sat.add_clause(&[!same, x, !y]);
+        }
+    }
+
+    /// Group loads by the actual (snapshot, address) of this model. Each
+    /// byte differing from its group's first byte identifies a missing
+    /// implication. Gather pairs before adding clauses to the solver.
+    fn refine_loads(&mut self, cone: Option<&Cone>) -> usize {
+        let mut seen = FxHashMap::default();
+        let mut pairs = Vec::new();
+        for (mem, b) in self.cone_loads(cone) {
+            if self.loads[&mem].len() <= EAGER_BYTES
+                || !b.addr_bits.iter().chain(&b.val).all(|l| self.sat.model_has(l.var()))
+            {
+                continue;
+            }
+            let key = (mem, self.model_bits(&b.addr_bits));
+            let val = self.model_bits(&b.val);
+            let (first, byte) = *seen.entry(key).or_insert((b.addr, val));
+            if byte != val {
+                pairs.push((mem, first, b.addr));
+            }
+        }
+        let loads = std::mem::take(&mut self.loads);
+        for &(mem, a, b) in &pairs {
+            let list = &loads[&mem];
+            self.consistent_bytes(&list[self.load_index[&(mem, a)]], &list[self.load_index[&(mem, b)]]);
+            if self.overflow {
+                break;
+            }
+        }
+        self.loads = loads;
+        pairs.len()
     }
 
     /// A floating-point application: fresh result bits, equal to those of every earlier
@@ -1575,11 +1620,6 @@ impl Prover {
     /// operation really gives for the model's operands.  Returns the number of lemmas added.
     /// With `cone`, on its applications alone (see `cone`).
     fn refine_fp(&mut self, cone: Option<&Cone>) -> usize {
-        let val = |sat: &Solver, bits: &[Lit]| -> u64 {
-            bits.iter().enumerate().fold(0u64, |v, (i, l)| {
-                v | ((sat.model_value(l.var()) != l.is_neg()) as u64) << i
-            })
-        };
         let mut lemmas = Vec::new();
         for i in self.cone_fps(cone) {
             let f = &self.fps[i];
@@ -1593,13 +1633,13 @@ impl Prover {
             {
                 continue;
             }
-            let (a, b, c) = (val(&self.sat, &f.a), val(&self.sat, &f.b), val(&self.sat, &f.c));
+            let (a, b, c) = (self.model_bits(&f.a), self.model_bits(&f.b), self.model_bits(&f.c));
             let want = if f.op == FpOp::Fma {
                 crate::fp::apply3(f.val.len() as u8, a, b, c)
             } else {
                 crate::fp::apply(f.op, f.val.len() as u8, f.a.len() as u8, a, b)
             };
-            if val(&self.sat, &f.val) != want {
+            if self.model_bits(&f.val) != want {
                 lemmas.push((i, a, b, c, want));
             }
         }
@@ -1856,33 +1896,31 @@ impl Prover {
 
     // ----- queries ------------------------------------------------------------
 
+    fn model_bits(&self, bits: &[Lit]) -> u64 {
+        bits.iter().enumerate().fold(0u64, |v, (i, l)| {
+            v | ((self.sat.model_value(l.var()) != l.is_neg()) as u64) << i
+        })
+    }
+
     fn model(&self, tm: &Terms) -> Env {
         self.model_on(tm, None)
     }
 
     /// `model`, on the inputs of `cone` alone when given (see `cone`).
     fn model_on(&self, tm: &Terms, cone: Option<&Cone>) -> Env {
-        let val = |bits: &[Lit]| -> u64 {
-            let mut v = 0u64;
-            for (i, l) in bits.iter().enumerate() {
-                if self.sat.model_value(l.var()) != l.is_neg() {
-                    v |= 1 << i;
-                }
-            }
-            v
-        };
         // (A model of a focused solve leaves the variables of other queries open: their
         // symbols and bytes are left out.)
         let has = |bits: &[Lit]| bits.iter().all(|l| self.sat.model_has(l.var()));
         let mut env = Env::default();
         for (id, bits) in self.cone_syms(cone) {
             if has(bits) {
-                env.syms.insert(*id, val(bits));
+                env.syms.insert(*id, self.model_bits(bits));
             }
         }
         for (mem, b) in self.cone_loads(cone) {
             if has(&b.addr_bits) && has(&b.val) {
-                env.mem.insert((mem, val(&b.addr_bits)), val(&b.val) as u8);
+                env.mem
+                    .insert((mem, self.model_bits(&b.addr_bits)), self.model_bits(&b.val) as u8);
             }
         }
         let _ = tm;
@@ -1967,11 +2005,6 @@ impl Prover {
         if self.rom_empty() {
             return 0;
         }
-        let val = |sat: &Solver, bits: &[Lit]| -> u64 {
-            bits.iter().enumerate().fold(0u64, |v, (i, l)| {
-                v | ((sat.model_value(l.var()) != l.is_neg()) as u64) << i
-            })
-        };
         let mut lemmas: Vec<(Vec<Lit>, u64, Vec<Lit>, u8)> = Vec::new();
         for (mem, b) in self.cone_loads(cone) {
             if mem >= crate::sym::UNINIT_EPOCH {
@@ -1980,9 +2013,9 @@ impl Prover {
             if !b.addr_bits.iter().chain(&b.val).all(|l| self.sat.model_has(l.var())) {
                 continue;
             }
-            let a = val(&self.sat, &b.addr_bits);
+            let a = self.model_bits(&b.addr_bits);
             if let Some(actual) = self.rom_byte(a)
-                && val(&self.sat, &b.val) as u8 != actual
+                && self.model_bits(&b.val) as u8 != actual
             {
                 lemmas.push((b.addr_bits.clone(), a, b.val.clone(), actual));
             }
@@ -2003,11 +2036,6 @@ impl Prover {
     /// exercise the arithmetic and evaluate the query with the real operations.  A hit is a
     /// genuine counterexample (the evaluation is exact); a miss proves nothing.
     fn fp_search(&mut self, tm: &Terms, assumptions: &[T], goal: T) -> Option<Env> {
-        let val = |sat: &Solver, bits: &[Lit]| -> u64 {
-            bits.iter().enumerate().fold(0u64, |v, (i, l)| {
-                v | ((sat.model_value(l.var()) != l.is_neg()) as u64) << i
-            })
-        };
         let base = self.model(tm);
         // Loads must keep their addresses, so that the memory of the model still describes them.
         let addrs: Vec<(T, u64)> = self
@@ -2015,7 +2043,7 @@ impl Prover {
             .values()
             .flatten()
             .filter(|b| b.addr_bits.iter().all(|l| self.sat.model_has(l.var())))
-            .map(|b| (b.addr, val(&self.sat, &b.addr_bits)))
+            .map(|b| (b.addr, self.model_bits(&b.addr_bits)))
             .collect();
         let mut syms: Vec<(u32, u8)> = self.syms.iter().map(|(id, bits)| (*id, bits.len() as u8)).collect();
         syms.sort_unstable();
@@ -2304,11 +2332,33 @@ impl Prover {
                         cone = Some(self.cone(vars));
                     }
                     let on = if focus.is_some() { cone.as_ref() } else { None };
+                    if self.deferred_loads {
+                        // An Env has only one value per (snapshot, address).
+                        // Evaluate it first: conflicts in earlier, unrelated
+                        // queries need no clauses if this already refutes us.
+                        let env = self.model_on(tm, on);
+                        if self.genuine(tm, &key, goal, &env) {
+                            self.remember(env.clone());
+                            break Verdict::Refuted(Box::new(env));
+                        }
+                    }
                     // A counterexample that misrepresents read-only memory is spurious:
                     // pin the offending bytes to their real contents and try again.
                     let rom = self.refine_rom(on);
                     let fp = self.refine_fp(on);
-                    if rom + fp == 0 {
+                    let loads = if self.deferred_loads { self.refine_loads(on) } else { 0 };
+                    if self.overflow {
+                        break Verdict::Unknown;
+                    }
+                    if rom + fp + loads == 0 {
+                        if self.deferred_loads {
+                            // The exact evaluation failed. Retry a partial
+                            // assignment in full. Never report a spurious one.
+                            if focus.take().is_some() {
+                                continue;
+                            }
+                            break Verdict::Unknown;
+                        }
                         let env = self.model_on(tm, on);
                         if focus.is_some() && !self.genuine(tm, &key, goal, &env) {
                             if trace {
@@ -2322,7 +2372,7 @@ impl Prover {
                     }
                     if fp > 0
                         && let Some(env) = self.fp_search(tm, &key, goal)
-                        && (focus.is_none() || self.genuine(tm, &key, goal, &env))
+                        && (focus.is_none() && !self.deferred_loads || self.genuine(tm, &key, goal, &env))
                     {
                         break Verdict::Refuted(Box::new(env));
                     }
@@ -3985,6 +4035,76 @@ mod tests {
         let r = tm.and(x, m);
         let g = tm.eq(l, r);
         assert!(matches!(p.prove(&mut tm, &[inr], g), Verdict::Proved));
+    }
+
+    /// Loading many unknown addresses must not allocate every pair of
+    /// address comparisons before the prover has even received a query.
+    #[test]
+    fn many_loads_defer_quadratic_address_comparisons() {
+        let mut tm = Terms::new();
+        let mut p = Prover::new();
+        let mut loads = Vec::new();
+        for i in 0..512 {
+            let a = tm.sym(&format!("address{i}"), 32);
+            let byte = tm.load(0, a, 1);
+            p.blast(&mut tm, byte);
+            loads.push((a, byte));
+        }
+        assert!(!p.overflow && p.sat.num_vars() < 150_000);
+        assert!(p.sat.num_clauses() < 300_000);
+        // One of the earliest bytes, two from the deferred region.
+        p.no_candidates = true;
+        for (a, b) in [(0, 511), (510, 511)] {
+            let same = tm.eq(loads[a].0, loads[b].0);
+            let equal = tm.eq(loads[a].1, loads[b].1);
+            assert!(matches!(p.prove(&mut tm, &[same], equal), Verdict::Proved));
+            let Verdict::Refuted(env) = p.prove(&mut tm, &[], equal) else {
+                panic!("unrelated bytes")
+            };
+            assert!(p.genuine(&tm, &[], equal, &env));
+        }
+    }
+
+    #[test]
+    fn deferred_loads_compare_overlaps_and_keep_snapshots_apart() {
+        for certify in [false, true] {
+            let mut tm = Terms::new();
+            let mut p = Prover::configured(true, certify);
+            p.no_candidates = true;
+            for i in 0..EAGER_BYTES {
+                let a = tm.konst(32, i as u64);
+                let l = tm.load(0, a, 1);
+                p.blast(&mut tm, l);
+            }
+            let a = tm.sym("base", 32);
+            let b = tm.sym("index", 16);
+            let narrow = tm.load(0, b, 1);
+            let other = tm.load(1, b, 1);
+            let word = tm.load(0, a, 4);
+            let high = tm.extract(word, 24, 8);
+            let a3 = tm.add_const(a, 3);
+            let wide = tm.zext(b, 32);
+            let same = tm.eq(a3, wide);
+            let goal = tm.eq(high, narrow);
+            assert!(matches!(p.prove(&mut tm, &[same], goal), Verdict::Proved));
+            if certify {
+                assert!(p.cert.checked > 0 && p.cert.failure.is_none());
+            }
+            let changed = tm.eq(high, other);
+            let Verdict::Refuted(env) = p.prove(&mut tm, &[same], changed) else {
+                panic!("separate snapshots")
+            };
+            assert!(p.genuine(&tm, &[same], changed, &env));
+            // The implication learned for the first question must allow
+            // different byte values at different addresses.
+            let Verdict::Refuted(env) = p.prove(&mut tm, &[], goal) else {
+                panic!("unrelated bytes")
+            };
+            assert!(p.genuine(&tm, &[], goal, &env));
+            p.renew();
+            assert!(!p.deferred_loads);
+            assert!(matches!(p.prove(&mut tm, &[same], goal), Verdict::Proved));
+        }
     }
 
     #[test]

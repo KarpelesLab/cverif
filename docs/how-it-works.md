@@ -200,6 +200,16 @@ the bytes read, on the others it landed at each place it can land. Each path
 then reads the bytes without a choice, and every input takes exactly one of
 them.
 
+Two reads of the same byte in one memory snapshot must agree. Comparing
+every pair of unknown addresses up front can take quadratic space. After
+the first 64 distinct byte reads in a snapshot, cverif defers further
+comparisons until a candidate needs them. It evaluates the candidate with
+one byte per address in each snapshot. If that fails and two reads at the
+same address disagree, it adds the rule that those reads must agree
+whenever their addresses coincide and tries again. A proof with fewer
+rules still holds when the remaining rules are added. A candidate that
+fails evaluation cannot establish a difference.
+
 A proof never rests on sampled inputs or on running the code. A reported
 counterexample is a concrete input on which the two sides evaluate differently;
 for floating-point code the search for one also tries inputs near the solver's

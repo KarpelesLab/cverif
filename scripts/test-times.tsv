@@ -680,6 +680,7 @@ keeps	callers_that_rely_on_registers_a_callee_keeps_are_proved	0.2
 lib	bv::tests::arithmetic_identities	0.0
 lib	bv::tests::certified_answers	0.0
 lib	bv::tests::certify_division_by_a_table_entry	0.0
+lib	bv::tests::deferred_loads_compare_overlaps_and_keep_snapshots_apart	0.1
 lib	bv::tests::division_and_shifts	0.0
 lib	bv::tests::division_circuits_exhaustively	0.1
 lib	bv::tests::evaluator_agrees_with_solver	0.0
@@ -687,6 +688,7 @@ lib	bv::tests::floating_point_identities_modulo_nan	0.0
 lib	bv::tests::focused_models_read_on_the_query_inputs	0.2
 lib	bv::tests::full_solver_is_renewed_for_the_next_question	0.0
 lib	bv::tests::leading_zero_tree_matches_highest_set_bit_for_every_width	0.2
+lib	bv::tests::many_loads_defer_quadratic_address_comparisons	0.1
 lib	bv::tests::memory_consistency	0.0
 lib	bv::tests::memory_consistency_forms	0.0
 lib	bv::tests::models_of_facts_about_products	1.9
