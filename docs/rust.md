@@ -1033,11 +1033,15 @@ the crate: an attribute under a path, a derive of another crate,
 a block. The attributes on the fields of a struct and the variants of
 an enum are no macros and are not concerned.
 
-A `macro_rules!` definition inside a block is not expanded. From there
-to the end of the block its name is that macro: no macro of the same
-name from the module, an import or a dependency is expanded in its
-place. Its uses stay in the function, which is unsupported, and are
-held against the definition as above.
+A `macro_rules!` definition at a statement boundary in a function can
+be used from there to the end of the block, ahead of a same-named
+macro from the module, an import or a dependency. A macro such as
+`macro_rules! add { ($x:expr) => { $x.wrapping_add(3) } }` takes its
+operand from the call. When an arm could capture a local or label in
+scope at the definition, the function stays unsupported. The expansion
+is still checked for items that could affect other functions. A
+definition under an unresolved attribute or in a nested token tree
+keeps the previous restrictions on unexpanded invocations.
 
 An import that takes the name `derive` or `test` is the attribute from
 there on, as both are names of the standard prelude. A crate that has

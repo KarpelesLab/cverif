@@ -217,7 +217,7 @@ impl<'s> Paths<'s> {
                     prelude: None,
                     opaque: false,
                     home: local_inner.then_some("crate"),
-                    block: false,
+                    site: Site::Module,
                     foreign: None,
                     body: group.t.into(),
                 };
@@ -306,7 +306,7 @@ impl<'s> Paths<'s> {
                 prelude: None,
                 opaque: false,
                 home,
-                block: false,
+                site: Site::Module,
                 foreign: Some(lib.edition().tokens),
                 body,
             }

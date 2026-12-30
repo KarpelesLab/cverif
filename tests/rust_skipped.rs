@@ -1513,8 +1513,9 @@ fn a_macro_left_in_a_block_stops_the_crate_unless_it_adds_no_item() {
     proved_and_each_changed(
         "unread",
         "unread.rs",
-        &["held", "standard"],
+        &["held", "standard", "defined_in_block"],
         &[
+            ("defined_in_block", "wrapping_add(9)", "wrapping_add(10)"),
             ("held", "x.wrapping_add(1)", "x.wrapping_add(2)"),
             ("standard", "core::matches!(x, 3 | 5)", "core::matches!(x, 3 | 6)"),
             ("standard", "at!(Pair, high)", "at!(Pair, low)"),
@@ -1537,7 +1538,7 @@ fn a_macro_left_in_a_block_stops_the_crate_unless_it_adds_no_item() {
     // The crate is read. A macro that stays leaves out the function it is
     // in and no other.
     let program = cverif::rust::parse_text("unread.rs", &text).unwrap();
-    for name in ["decorated", "undecided", "defined_in_block", "described"] {
+    for name in ["decorated", "undecided", "captures_local", "described"] {
         assert!(unsupported(&program, name), "{name}");
     }
     let empty = "pub fn other() {}";
@@ -1677,6 +1678,8 @@ fn a_macro_left_in_a_block_stops_the_crate_unless_it_adds_no_item() {
         ("        1u32", &*held, invoke),
         ("kind!(gen)", "kind!(gen, dep::attach_drop!(Guard))", invoke),
         ("$v.wrapping_add(9)", "dep::attach_drop!($v)", invoke),
+        ("stringify!($n)", "dep::attach_drop!($n)", invoke),
+        ("log!(x);", "log!(x); dep::attach_drop!(Guard);", invoke),
         // An import under the name of `derive` or of `test` is the
         // attribute from there on.
         (
@@ -1801,7 +1804,11 @@ fn a_macro_exported_from_a_block_is_the_macro_of_the_crate_root() {
         "#[macro_use] extern crate helpers; {}",
         function.replace("add!", &format!("{local} add!"))
     );
-    assert!(matches!(check(&inside), Ok(Status::Unsupported(_))));
+    assert!(matches!(check(&inside), Ok(Status::Mismatch(_))));
+    assert_eq!(
+        check(&inside.replace("wrapping_add(4)", "wrapping_add(3)")).unwrap(),
+        Status::Proved
+    );
     if target_ready() {
         // rustc's own answer: with the macro exported from the block, `f`
         // adds 4. The crate read without it, where `f` uses the macro of

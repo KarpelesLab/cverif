@@ -153,6 +153,33 @@ impl<'a, 's> Repeat<'a, 's> {
     }
 }
 
+/// Can every arm be read without the locals and labels in scope at
+/// the definition? Captures keep their own scope, and a field or method
+/// after a dot cannot name a local. Reject any other written identifier.
+pub(super) fn independent(mut arms: Tokens<'_, '_>) -> bool {
+    while !arms.t.is_empty() {
+        if !opening(arms.peek()) || arms.group(arms.peek()).is_err() || !arms.eat("=>") || !opening(arms.peek()) {
+            return false;
+        }
+        let Ok(body) = arms.group(arms.peek()) else {
+            return false;
+        };
+        let mut before = "";
+        for token in body.t {
+            let text = token.text;
+            if text.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '\''))
+                && !matches!(before, "$" | ".")
+                && !extent::literal(text)
+            {
+                return false;
+            }
+            before = text;
+        }
+        arms.eat(";");
+    }
+    true
+}
+
 pub(super) fn expand<'s>(
     mut arms: Tokens<'_, 's>,
     args: Tokens<'_, 's>,

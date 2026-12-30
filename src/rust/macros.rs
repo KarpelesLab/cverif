@@ -42,6 +42,15 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone, Copy)]
+enum Site {
+    Module,
+    Block,
+    // An attribute could remove this definition, or its tokens came
+    // from another expansion whose hygiene we cannot reconstruct.
+    UnresolvedBlock,
+}
+
 #[derive(Clone)]
 pub(super) struct Definition<'s> {
     name: &'s str,
@@ -55,9 +64,7 @@ pub(super) struct Definition<'s> {
     // as `$crate` is written in its expansions. A name the macro writes
     // itself is looked up there when it names a macro.
     home: Option<&'s str>,
-    // A definition inside a block. Its uses are not expanded: within its
-    // scope the name is this macro and no other of that name.
-    block: bool,
+    site: Site,
     // A macro of another crate: the one edition of the tokens of that
     // crate, where they have one (see `cfg::Edition`). What the macro
     // writes keeps it, whatever the edition of the crate that invokes it.
@@ -208,8 +215,8 @@ fn invocation(src: &mut Tokens<'_, '_>) -> Option<String> {
 }
 
 /// A `macro_rules!` definition written where a statement stands. Its
-/// scope is the rest of the block, which the expander does not follow.
-fn block_definition<'s>(src: &mut Tokens<'_, 's>) -> Option<Definition<'s>> {
+/// scope runs from this point to the end of the enclosing group.
+fn block_definition<'s>(src: &mut Tokens<'_, 's>, statement: bool) -> Option<Definition<'s>> {
     let mut c = *src;
     if !c.eat("macro_rules") || !c.eat("!") {
         return None;
@@ -230,7 +237,11 @@ fn block_definition<'s>(src: &mut Tokens<'_, 's>) -> Option<Definition<'s>> {
         prelude: None,
         opaque: false,
         home: None,
-        block: true,
+        site: if statement && !group.t.iter().any(|t| t.local.is_some() || t.fragment.is_some()) {
+            Site::Block
+        } else {
+            Site::UnresolvedBlock
+        },
         foreign: None,
     })
 }
@@ -460,7 +471,7 @@ impl<'s> Expander<'_, 's> {
                     prelude: None,
                     opaque: false,
                     home: local_inner.then_some("crate"),
-                    block: false,
+                    site: Site::Module,
                     foreign: None,
                     body: group.t.into(),
                 });
@@ -761,7 +772,14 @@ impl<'s> Expander<'_, 's> {
         let Some(def) = self.definition(home, name)?.filter(|def| !def.opaque) else {
             return Ok(None);
         };
-        if def.block {
+        if matches!(def.site, Site::UnresolvedBlock)
+            || matches!(def.site, Site::Block)
+                && def
+                    .body
+                    .iter()
+                    .chain(args.t)
+                    .any(|t| matches!(t.text, "impl" | "macro_rules" | "#" | "mod"))
+        {
             return Err(format!("the Rust macro '{name}!' is defined in a block"));
         }
         self.transcribe(&def, args, line).map(Some)
@@ -876,12 +894,19 @@ impl<'s> Expander<'_, 's> {
             boundary = statements && src.peek() == ";";
             let start = src.t;
             let line = src.loc().line;
-            if let Some(def) = block_definition(&mut src) {
-                // The definition stays where it is written, which leaves
-                // its function unread. Until the end of the block the name
-                // is this macro: no other of that name is expanded for it.
-                out.extend_from_slice(&start[..start.len() - src.t.len()]);
+            if let Some(def) = block_definition(&mut src, statement) {
+                if def.name == "cfg" {
+                    return Err("a macro definition shadows cfg!".into());
+                }
+                // A local from the definition site could have been
+                // shadowed at the call. Keep the definition in that case:
+                // its function remains unread, while its expansions are
+                // still checked for items reaching outside the block.
+                if !matches!(def.site, Site::Block) || !rules::independent(cursor(&def.body)) {
+                    out.extend_from_slice(&start[..start.len() - src.t.len()]);
+                }
                 self.defs.push(def);
+                boundary = statement;
                 qualified = false;
             } else if let Some(name) =
                 invocation(&mut src).or_else(|| if statement { self.rooted_call(&mut src) } else { None })

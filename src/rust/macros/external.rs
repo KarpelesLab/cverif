@@ -61,7 +61,7 @@ impl<'s> Expander<'_, 's> {
                 prelude: Some(Arc::from([])),
                 opaque: false,
                 home: None,
-                block: false,
+                site: Site::Module,
                 foreign: None,
             });
             return Ok(());
@@ -90,7 +90,7 @@ impl<'s> Expander<'_, 's> {
                 prelude: Some(body.clone()),
                 opaque: false,
                 home,
-                block: false,
+                site: Site::Module,
                 foreign: Some(lib.edition().tokens),
             });
         }
@@ -130,7 +130,7 @@ impl<'s> Expander<'_, 's> {
                 prelude: Some(Arc::from([format!("<{name}>::{exported}")])),
                 opaque: true,
                 home: None,
-                block: false,
+                site: Site::Module,
                 foreign: None,
             });
         }

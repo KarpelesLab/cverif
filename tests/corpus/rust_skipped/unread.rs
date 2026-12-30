@@ -70,8 +70,8 @@ pub extern "C" fn undecided(x: u32) -> u32 {
     x ^ kind!(gen)
 }
 
-// A macro defined in a block is not expanded. Its uses stay, held against
-// the definition in the same way.
+// This definition takes its operand from the call and captures no local
+// from the definition site. Its invocation can be verified directly.
 #[unsafe(no_mangle)]
 pub extern "C" fn defined_in_block(x: u32) -> u32 {
     macro_rules! plus {
@@ -87,4 +87,29 @@ pub extern "C" fn defined_in_block(x: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn described(x: u32) -> u32 {
     x.wrapping_add(stringify!(a b c).len() as u32)
+}
+
+// This macro does capture an outer local. A fresh lookup at the call
+// would wrongly add 11. The function stays unsupported.
+#[unsafe(no_mangle)]
+pub extern "C" fn captures_local(x: u32) -> u32 {
+    let n = 5u32;
+    macro_rules! plus {
+        ($v:expr) => { $v.wrapping_add(n) };
+    }
+    let n = 11u32;
+    plus!(x) ^ n
+}
+
+// An invocation in the expansion is checked even when its containing
+// function cannot be verified. It calls a standard macro here.
+pub fn log_if(x: u32) {
+    macro_rules! log {
+        ($n:ident) => {
+            if $n != 0 {
+                assert!($n > 0, "{}", stringify!($n));
+            }
+        };
+    }
+    log!(x);
 }
