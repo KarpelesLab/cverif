@@ -4386,8 +4386,6 @@ fn popcount(ctx: &mut Ctx, v: T) -> T {
     ctx.tm.mk_sum(32, terms, 0)
 }
 
-/// Assigning an object to one that partly overlaps it is undefined (C11 6.5.16.1p3), as is
-/// memcpy between overlapping objects: record that the two are identical or disjoint.
 /// Whether an object of type `outer` may hold an object of type `inner`: the same type, an
 /// array or structure with such a member, or a large enough character array or a union,
 /// which are routinely reused as storage for anything.
@@ -4512,9 +4510,12 @@ fn typed_alignment(ctx: &mut Ctx, a: T, align: u32) {
     }
 }
 
-fn no_partial_overlap(ctx: &mut Ctx, dst: T, src: T, size: u32) {
+/// A C assignment (C11 6.5.16.1p3) or memcpy requires no partial overlap.
+/// Record that the two blocks are identical or disjoint when this depends
+/// on the input. Return false if they definitely overlap in part.
+fn no_partial_overlap(ctx: &mut Ctx, dst: T, src: T, size: u32) -> bool {
     if dst == src || size == 0 {
-        return;
+        return true;
     }
     let n = ctx.tm.konst(32, size as u64);
     let d1 = ctx.tm.sub(dst, src);
@@ -4528,6 +4529,7 @@ fn no_partial_overlap(ctx: &mut Ctx, dst: T, src: T, size: u32) {
     if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
         ctx.ub.push(ok);
     }
+    !ctx.tm.is_false(ok)
 }
 
 /// Largest `alloca` block or variable-length array, in bytes: a program that allocates more
@@ -14399,7 +14401,7 @@ impl<'a> CExec<'a> {
                 let nz = ctx.tm.nonzero(v);
                 return Ok(ctx.tm.ite(nz, c1, z));
             }
-            "memset" | "memcpy" | "memmove" if vals.len() == 3 => {
+            "memset" | "memcpy" | "memmove" if vals.len() == 3 => 'inline: {
                 if &*f.name == "memset" && self.pending_malloc.is_some() && self.fold_zero_fill(ctx, f, &vals)? {
                     return Ok(vals[0].0);
                 }
@@ -14415,6 +14417,17 @@ impl<'a> CExec<'a> {
                             && (&*f.name == "memset" || ctx.unique_value(vals[1].0).is_some())))
                 {
                     let dst = vals[0].0;
+                    // A known partial overlap (e.g. 55 bytes from p+9 to p)
+                    // cannot be expanded as a snapshot of the source bytes.
+                    // The built-in leaves this path undefined (C11 7.24.2.1).
+                    // For an ordinary freestanding call keep the event so its
+                    // arguments are checked against the actual call (#278).
+                    if &*f.name == "memcpy" && !no_partial_overlap(ctx, dst, vals[1].0, n as u32) {
+                        if self.memory_builtin_on(ctx, f) {
+                            return Err(Stop::Undefined);
+                        }
+                        break 'inline;
+                    }
                     if n > 0 {
                         // A null pointer is no argument of the library's function: "if an
                         // argument to a function has an invalid value (such as [...] a null
@@ -14476,9 +14489,6 @@ impl<'a> CExec<'a> {
                         let byte = ctx.tm.trunc(vals[1].0, 8);
                         mem_fill(ctx, &mut self.mem, dst, byte, n as u32);
                     } else {
-                        if &*f.name == "memcpy" {
-                            no_partial_overlap(ctx, dst, vals[1].0, n as u32);
-                        }
                         self.copy(ctx, dst, vals[1].0, n as u32);
                     }
                     return Ok(dst);

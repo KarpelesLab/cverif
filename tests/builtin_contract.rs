@@ -606,6 +606,56 @@ fn an_ordinary_call_of_the_programs_memcpy_is_its_body() {
     }
 }
 
+/// OneKey Pro (#278) copies a packet over its header. With a known
+/// overlap, expanding the source call as a memmove put the binary's
+/// memcpy opposite the next source event. An ordinary freestanding call
+/// still has to match, even on the branch the built-in leaves undefined.
+#[test]
+fn an_overlapping_copy_before_another_call() {
+    let dir = Dir::of("packet");
+    let text = "
+        void *memcpy(void *, const void *, __SIZE_TYPE__);
+        void start(unsigned char *);
+        void finish(unsigned char *, unsigned);
+        void packet(unsigned char *p, unsigned n) {
+            start(p);
+            if (n == 55)
+                memcpy(p, p + 9, 55);
+            else
+                memcpy(p, p + 9, 9);
+            finish(p, n);
+        }";
+    let user = dir.write("packet.c", text);
+    let copy = dir.write("forward.c", FORWARD);
+    let b = Build {
+        cc: GCC,
+        level: "-Os",
+        hosted: false,
+    };
+    let Some((obj, _)) = link(b, "packet", &[&user, &copy]) else {
+        return;
+    };
+    let run = |src: &Path| check(&obj, &[src], false);
+    let r = run(&user);
+    proved(&r, "packet", "ordinary call");
+    assert_eq!(func(&r, "packet").paths, 2, "{}", describe(&r));
+
+    let short = dir.write("short.c", &text.replace("+ 9, 9", "+ 9, 8"));
+    mismatch(&run(&short), "packet", "last byte of adjacent copy");
+    let overlap = dir.write("overlap.c", &text.replace("+ 9, 55", "+ 9, 54"));
+    let r = run(&overlap);
+    not_proved(&r, "packet", "length of overlapping copy");
+    assert!(status(&r, "packet").detail().contains("argument 3"), "{}", describe(&r));
+
+    let builtin = text.replace("memcpy(p,", "__builtin_memcpy(p,");
+    let r = run(&dir.write("builtin.c", &builtin));
+    proved(&r, "packet", "built-in");
+    assert_eq!(func(&r, "packet").paths, 1, "{}", describe(&r));
+    assert_eq!(func(&r, "packet").undefined_paths, 1, "{}", describe(&r));
+    let prefix = dir.write("prefix.c", &builtin.replace("start(p);", "start(p + (n == 55));"));
+    mismatch(&run(&prefix), "packet", "call before the undefined copy");
+}
+
 /// One built-in and a function of its name that the program defines: the use, the name, a
 /// definition that is the library's function and one that is not.  The right one is proved
 /// to be the library's function at every level: its source against a reference routine,
