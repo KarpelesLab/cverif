@@ -20,6 +20,43 @@ fn first_callback<'a>(args: &mut Cursor<'a>) -> Result<Cursor<'a>> {
 }
 
 impl<'a> Parser<'_, 'a> {
+    /// `Option::and_then(Queue::peek)` supplies the payload directly as
+    /// the one argument. Do not look up a method by name on the payload or
+    /// coerce the function item to a pointer with a separate calling ABI.
+    pub(super) fn and_then_item(&self, mut arg: Cursor<'a>) -> Result<closure::Callback<'a>> {
+        let loc = arg.loc();
+        let local = arg.local_name();
+        let mut name = arg.ident()?.to_owned();
+        while arg.eat("::") {
+            name.push_str("::");
+            name.push_str(arg.ident()?);
+        }
+        arg.done()?;
+        if !name.contains("::")
+            && (self.names.block.constants.contains_key(&name)
+                || self.scope.iter().any(|&i| &*self.locals[i as usize].name == local))
+        {
+            return Err(format!("Rust callback '{name}' names a local value"));
+        }
+        let path = self.names.resolve(self.module, &name)?;
+        if self.names.static_id(&path)?.is_some() || self.generics.as_ref().is_some_and(|g| g.templates.contains(&path))
+        {
+            return Err(format!("expected a non-generic Rust function item '{name}'"));
+        }
+        let path = self.names.derive_path(self.module, &name, path);
+        let path = self
+            .names
+            .associated_path(self.module, &name, path, associated::Kind::Value)?;
+        let (id, ft) = self.direct_function(&path)?;
+        if ft.variadic
+            || self.prog.funcs[id as usize].body.is_none()
+            || self.prog.rust.get(&id).is_none_or(|r| r.track_caller)
+        {
+            return Err(format!("unsupported Rust callback '{path}'"));
+        }
+        Ok(closure::Callback::Function(loc, id, ft))
+    }
+
     /// Both operands are evaluated, including when the first variant
     /// determines the answer. Only read payloads inside their active arms.
     pub(super) fn option_eager(&mut self, x: Expr, name: &str, y: Expr) -> Result<Expr> {

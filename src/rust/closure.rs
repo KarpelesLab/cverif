@@ -73,6 +73,7 @@ pub(super) struct Closure<'a> {
 pub(super) enum Callback<'a> {
     Local(Closure<'a>),
     // Function items passed directly as callbacks have no captures.
+    Function(Loc, u32, Arc<FuncType>),
     NonZero(nonzero::Item<'a>),
     From(TypeId),
 }
@@ -340,6 +341,12 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn invoke(&mut self, call: Callback<'a>, args: Vec<Expr>, depth: usize) -> Result<Expr> {
         let call = match call {
+            Callback::Function(loc, id, ft) => {
+                if !ft.params.iter().copied().eq(args.iter().map(|arg| arg.ty)) {
+                    return Err("incompatible Rust callback signature".into());
+                }
+                return Ok(self.call(loc, id, ft, args));
+            }
             Callback::NonZero(item) => {
                 let [arg] = args.try_into().map_err(|_| "expected one NonZero callback argument")?;
                 return self.convert_nonzero(item, arg);
@@ -526,7 +533,11 @@ impl<'a> Parser<'_, 'a> {
     /// whether to run its body. A move closure passed by value receives
     /// its own copy of captured scalar state. Ordinary captures still
     /// refer to the original locals.
-    pub(super) fn callback(&mut self, mut args: Cursor<'a>, setup: &mut Vec<Stmt>) -> Result<Callback<'a>> {
+    pub(super) fn callback(&mut self, args: Cursor<'a>, setup: &mut Vec<Stmt>) -> Result<Callback<'a>> {
+        self.callback_arg(args, setup, false)
+    }
+
+    fn callback_arg(&mut self, mut args: Cursor<'a>, setup: &mut Vec<Stmt>, allow_item: bool) -> Result<Callback<'a>> {
         let loc = args.loc();
         if args.t.last().is_some_and(|t| t.text == ",") {
             args.t = &args.t[..args.t.len() - 1];
@@ -545,10 +556,13 @@ impl<'a> Parser<'_, 'a> {
         {
             self.check_memory_method("from")?;
             return Ok(Callback::From(target));
-        } else {
-            let call = self.named_closure(args).ok_or("expected a local Rust closure")?;
+        } else if let Some(call) = self.named_closure(args) {
             let moved = call.moved;
             (call, moved)
+        } else if allow_item {
+            return self.and_then_item(args);
+        } else {
+            return Err("expected a local Rust closure".into());
         };
         setup.extend(self.capture(&mut call, moved, loc)?);
         Ok(Callback::Local(call))
@@ -559,7 +573,7 @@ impl<'a> Parser<'_, 'a> {
         let (save, value, flag) = self.unpack(x)?;
         let loc = value.loc;
         let mut captures = vec![];
-        let call = self.callback(args, &mut captures)?;
+        let call = self.callback_arg(args, &mut captures, name == "and_then")?;
         let condition = |a: Expr, b: Expr| expr(loc, a.ty, EK::Cond(Box::new(flag.clone()), Box::new(a), Box::new(b)));
         let result = match name {
             "or_else" => {

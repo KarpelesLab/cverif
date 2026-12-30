@@ -2818,6 +2818,11 @@ requirements.
   insufficient, use an annotation such as `|| -> Option<u32> { Some(input?) }`.
   The verifier models lazy callbacks for `Option::map`,
   `and_then`, `or_else`, `unwrap_or_else`, `is_some_and` and `is_none_or`.
+  `Option::and_then` also accepts a direct path to a non-generic function
+  or method. The callback must accept the payload as its sole argument
+  and return an `Option`. For example, if `q` has type `Option<&Queue>`,
+  `q.and_then(Queue::peek)` calls `peek(&self)` once on `Some` and skips
+  it on `None`.
   For `Result`, it handles `map`, `map_err`, `and_then`, `or_else`,
   `unwrap_or_else`, `is_ok_and` and `is_err_and`. Both types support
   `map_or` and `map_or_else`. The former evaluates its default before

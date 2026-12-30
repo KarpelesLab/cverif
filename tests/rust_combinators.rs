@@ -9,7 +9,11 @@ fn rustc_option_and_result_callbacks() {
 }
 
 fn check(body: &str) -> Status {
-    let src = format!("#[no_mangle] pub fn f(mut x:u32)->u32 {{ {body} }}");
+    check_with_items("", body)
+}
+
+fn check_with_items(items: &str, body: &str) -> Status {
+    let src = format!("{items} #[no_mangle] pub fn f(mut x:u32)->u32 {{ {body} }}");
     let p = cverif::rust::parse_text("callbacks.rs", &src).unwrap();
     let i = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
     verify(&p, &i, &Default::default()).funcs.remove(0).status
@@ -338,5 +342,88 @@ fn option_slot_effects_and_local_identity() {
         "let mut a=Some(x); a.insert(3u8); x",
     ] {
         assert!(matches!(check(body), Status::Unsupported(_)), "{body}");
+    }
+}
+
+#[test]
+fn rustc_and_then_function_items() {
+    rust_source::check_fixture_with("rust_and_then_items", 3, |image| {
+        let source = include_str!("corpus/rust_and_then_items.rs");
+        check_mutations(
+            image,
+            source,
+            &[
+                ("peek", "self.byte ^ 3", "self.byte ^ 2"),
+                ("peek", "self.byte == 0", "self.byte == 1"),
+                ("pull", "wrapping_add(1)", "wrapping_add(2)"),
+                ("pull", "unwrap_or(17)", "unwrap_or(18)"),
+                ("read", "q.byte ^ 7", "q.byte ^ 6"),
+            ],
+        );
+    });
+}
+
+#[test]
+fn and_then_item_resolution_and_laziness() {
+    let callback = "fn keep(n:u32)->Option<u32>{Some(n)}";
+    let body = "Some(x).and_then(keep).unwrap_or(0)";
+    assert_eq!(check_with_items(callback, body), Status::Proved);
+    let shadow = format!("let keep = |v:u32| Some(v ^ 1); {body}");
+    assert!(matches!(check_with_items(callback, &shadow), Status::Mismatch(_)));
+    assert_eq!(
+        check_with_items(callback, &shadow.replace("(keep)", "(crate::keep)")),
+        Status::Proved
+    );
+    let alias = "mod nested { pub fn keep(n:u32)->Option<u32>{Some(n)} } use nested::keep as selected;";
+    assert_eq!(
+        check_with_items(alias, &body.replace("(keep)", "((selected),)")),
+        Status::Proved
+    );
+    let divide = "fn divide(n:u32)->Option<u32>{Some(1/n)}";
+    let skipped = "let a:Option<u32>=None; a.and_then(divide).unwrap_or(x)";
+    assert_eq!(check_with_items(divide, skipped), Status::Proved);
+    assert!(matches!(
+        check_with_items(divide, &skipped.replace("None", "Some(x)")),
+        Status::Unsupported(_)
+    ));
+    for prefix in ["let keep=x;", "const keep:u32=0;"] {
+        assert!(
+            matches!(
+                check_with_items(callback, &format!("{prefix} {body}")),
+                Status::Unsupported(_)
+            ),
+            "{prefix}"
+        );
+    }
+    for item in [
+        "fn keep(n:u8)->Option<u32>{Some(n as u32)}",
+        "fn keep(n:u32, m:u32)->Option<u32>{Some(n)}",
+        "fn keep(n:u32)->u32{n}",
+        "fn keep<T>(n:T)->Option<T>{Some(n)}",
+        "fn keep(n:u32)->Option<u32>{Some(unknown(n))}",
+        "#[track_caller] fn keep(n:u32)->Option<u32>{Some(n)}",
+    ] {
+        assert!(matches!(check_with_items(item, body), Status::Unsupported(_)), "{item}");
+    }
+}
+
+#[test]
+fn and_then_does_not_fall_back_to_another_method() {
+    let items = "#[repr(C)] struct Queue { value:u32 }
+        trait Read { fn peek(&self)->Option<u32>; }
+        impl Read for Queue { fn peek(&self)->Option<u32>{Some(self.value ^ 1)} }
+        impl Queue { fn peek(&self)->Option<u32>{Some(self.value)} }";
+    let body = "let q=Queue{value:x}; Some(&q).and_then(Queue::peek).unwrap_or(0)";
+    assert_eq!(check_with_items(items, body), Status::Proved);
+    for method in [
+        "fn peek<T>(&self)->Option<u32>{Some(self.value)}",
+        "fn peek(&self)->Option<u32>{Some(missing(self.value))}",
+        "fn peek(&self,n:u32)->Option<u32>{Some(n)}",
+    ] {
+        let items = items.replace("fn peek(&self)->Option<u32>{Some(self.value)}", method);
+        assert!(
+            matches!(check_with_items(&items, body), Status::Unsupported(_)),
+            "{method}"
+        );
     }
 }

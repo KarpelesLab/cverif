@@ -1002,6 +1002,28 @@ impl<'a> Parser<'_, 'a> {
         }
     }
 
+    pub(super) fn direct_function(&self, path: &str) -> Result<(u32, Arc<FuncType>)> {
+        let (id, ft) = if path.starts_with('@') {
+            self.names.dependency_function(path)?
+        } else {
+            self.functions.get(path).cloned()
+        }
+        .ok_or_else(|| format!("unknown Rust name '{path}'"))?;
+        let f = &self.prog.funcs[id as usize];
+        if let Some(why) = &f.unsupported {
+            // The callee can be inlined and have no report row of its own.
+            // Bound the detail copied up a chain of unsupported wrappers.
+            let why = why.strip_prefix("Rust: ").unwrap_or(why);
+            let end = why.floor_char_boundary(512);
+            let suffix = if end == why.len() { "" } else { "..." };
+            return Err(format!("unsupported Rust callee '{path}': {}{suffix}", &why[..end]));
+        }
+        if f.name.starts_with("__builtin_") {
+            return Err(format!("unsupported Rust callee '{path}'"));
+        }
+        Ok((id, ft))
+    }
+
     pub(super) fn direct_call(
         &mut self,
         loc: Loc,
@@ -1091,24 +1113,8 @@ impl<'a> Parser<'_, 'a> {
             }
             return self.direct_call(loc, &method, Some(x), args, depth);
         }
-        let (id, ft) = if path.starts_with('@') {
-            self.names.dependency_function(path)?
-        } else {
-            self.functions.get(path).cloned()
-        }
-        .ok_or_else(|| format!("unknown Rust name '{path}'"))?;
+        let (id, ft) = self.direct_function(path)?;
         let f = &self.prog.funcs[id as usize];
-        if let Some(why) = &f.unsupported {
-            // The callee can be inlined and have no report row of its own.
-            // Bound the detail copied up a chain of unsupported wrappers.
-            let why = why.strip_prefix("Rust: ").unwrap_or(why);
-            let end = why.floor_char_boundary(512);
-            let suffix = if end == why.len() { "" } else { "..." };
-            return Err(format!("unsupported Rust callee '{path}': {}{suffix}", &why[..end]));
-        }
-        if f.name.starts_with("__builtin_") {
-            return Err(format!("unsupported Rust callee '{path}'"));
-        }
         let mut values = Vec::new();
         if let Some(x) = receiver {
             if f.locals.first().is_none_or(|l| macros::spelling(&l.name) != "self") {
