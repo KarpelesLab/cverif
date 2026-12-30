@@ -233,6 +233,9 @@ OPTIONS:
     --cargo-metadata <FILE> Resolve library dependencies and renames from a matching
                            cargo metadata --format-version=1 file
     --cargo-crate <NAME>   Select this crate and its resolved library dependencies
+    --rust-expanded <CRATE=FILE>
+                           Check a matching rustc -Zunpretty=expanded .rs file as the
+                           source for this Cargo crate (repeatable, see docs/rust.md)
     --crate-name <NAME>    The crate name used by rustc for a Rust source
     --cfg <FLAG>           Add a known Rust configuration flag, e.g. --cfg 'feature=\"fast\"'
     --edition <YEAR>       The edition rustc compiled a standalone Rust file with (2015,
@@ -420,6 +423,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut messages = None;
     let mut metadata: Option<String> = None;
     let mut cargo_crate = None;
+    let mut expanded = Vec::new();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -655,6 +659,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 metadata = Some(it.next().ok_or("--cargo-metadata needs a file")?);
             }
             "--cargo-crate" => cargo_crate = Some(it.next().ok_or("--cargo-crate needs a name")?),
+            "--rust-expanded" => expanded.push(it.next().ok_or("--rust-expanded needs CRATE=FILE")?),
             "--crate-name" => a.copts.rust.crate_name = Some(it.next().ok_or("--crate-name needs a name")?),
             "--cfg" => a.copts.rust.add_cfg(&it.next().ok_or("--cfg needs a flag")?)?,
             "--edition" => a.copts.rust.set_edition(&it.next().ok_or("--edition needs a year")?)?,
@@ -740,6 +745,9 @@ fn parse_args() -> Result<Option<Args>, String> {
     if a.compare && !a.compile_commands.is_empty() {
         return Err("--compile-commands is not supported with --compare".into());
     }
+    if !expanded.is_empty() && a.compare {
+        return Err("--rust-expanded is not supported with --compare".into());
+    }
     if a.opts.rust_panic_abort {
         if a.copts
             .rust
@@ -766,6 +774,11 @@ fn parse_args() -> Result<Option<Args>, String> {
         a.copts.rust_targets =
             cverif::rust::project::parse_with_metadata(&text, graph.as_deref(), &a.copts.rust, cargo_crate.as_deref())
                 .map_err(|e| format!("{path}: {e}"))?;
+        for spec in expanded {
+            let (name, file) = spec.split_once('=').ok_or("--rust-expanded needs CRATE=FILE")?;
+            cverif::rust::project::use_expanded(&mut a.copts.rust_targets, name, file.as_ref())
+                .map_err(|e| format!("--rust-expanded: {e}"))?;
+        }
         for target in &a.copts.rust_targets {
             if !pos.contains(&target.path) {
                 pos.push(target.path.clone());
@@ -775,6 +788,8 @@ fn parse_args() -> Result<Option<Args>, String> {
         return Err("--cargo-metadata requires --cargo-messages".into());
     } else if cargo_crate.is_some() {
         return Err("--cargo-crate requires --cargo-messages".into());
+    } else if !expanded.is_empty() {
+        return Err("--rust-expanded requires --cargo-messages".into());
     }
     if a.compare {
         if pos.len() < 2 {

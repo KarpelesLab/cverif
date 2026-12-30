@@ -703,6 +703,9 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
     // Which crate's symbols the functions of a crate that shares its name are looked for
     // among: the names alone do not say.
     d.debug(&prog.rust_instances);
+    if !prog.rust_expansions.is_empty() {
+        d.debug(&prog.rust_expansions);
+    }
     d.debug(&prog.rust_input_borrows);
     if !prog.rust_layouts.is_empty() {
         d.debug(&prog.rust_layouts);

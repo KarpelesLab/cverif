@@ -45,7 +45,9 @@ impl Source {
             .map_err(|e| format!("{}: {e}", path.display()))?
             .into();
         let mut includes = macros::Included::new();
-        macros::freeze(&text, path.parent().unwrap_or(Path::new("")), opts, &mut includes);
+        if opts.expanded_from.is_none() {
+            macros::freeze(&text, path.parent().unwrap_or(Path::new("")), opts, &mut includes);
+        }
         Ok(Self {
             path: path.into(),
             module: module.to_owned(),
@@ -86,15 +88,73 @@ impl Source {
         self.includes.keys().filter_map(|path| path.canonicalize().ok())
     }
 
+    fn selected(&self, opts: &Options) -> Result<Vec<Token<'_>>> {
+        let mut tokens = lex::lex_as(&self.text, opts.edition)?;
+        if opts.expanded_from.is_some() {
+            compiler_prelude(&mut tokens, opts).map_err(|e| format!("invalid rustc expansion header: {e}"))?;
+        }
+        cfg::select(tokens, opts)
+    }
+
     fn expand<'s>(
         &'s self,
         options: &Options,
         scope: macros::Scope<'s>,
         files: &macros::Sources<'s>,
     ) -> Result<macros::Expansion<'s>> {
-        let tokens = cfg::select(lex::lex_as(&self.text, options.edition)?, options)?;
+        let tokens = self.selected(options)?;
         macros::expand(tokens, options, &self.module, scope, files)
     }
+}
+
+/// The standard prelude is already implicit. Recognize only rustc's
+/// injected prefix, leaving the crate's own attributes and line numbers
+/// intact. In particular an arbitrary glob cannot be a prelude here.
+fn compiler_prelude(tokens: &mut Vec<Token<'_>>, opts: &Options) -> Result<()> {
+    let mut c = cfg::cursor(tokens);
+    for token in ["#", "!", "[", "feature", "(", "prelude_import", ")", "]"] {
+        c.expect(token)?;
+    }
+    let first = tokens.len() - c.t.len();
+    let mut library = "std";
+    while c.eat("#") {
+        c.expect("!")?;
+        let mut attr = c.group("[")?;
+        if attr.eat("no_std") {
+            attr.done()?;
+            library = "core";
+        }
+    }
+    if opts.dependencies.contains_key(library) || opts.opaque_dependencies.contains(library) {
+        return Err(format!("a dependency may shadow '{library}'"));
+    }
+    let start = tokens.len() - c.t.len();
+    let edition = format!("rust_{}", opts.edition.ok_or("unknown Cargo edition")?);
+    for token in [
+        "extern",
+        "crate",
+        library,
+        ";",
+        "#",
+        "[",
+        "prelude_import",
+        "]",
+        "use",
+        library,
+        "::",
+        "prelude",
+        "::",
+        &edition,
+        "::",
+        "*",
+        ";",
+    ] {
+        c.expect(token)?;
+    }
+    let end = tokens.len() - c.t.len();
+    tokens.drain(start..end);
+    tokens.drain(..first);
+    Ok(())
 }
 
 fn texts<'s>(
@@ -124,7 +184,7 @@ fn expand<'s>(
     files.discovering = discovering;
     let raw = sources
         .iter()
-        .map(|source| cfg::select(lex::lex_as(&source.text, opts.edition)?, opts))
+        .map(|source| source.selected(opts))
         .collect::<Result<Vec<_>>>()?;
     files.index(sources, &raw, opts)?;
     let mut calls = macros::Calls::default();
@@ -503,6 +563,9 @@ fn scan(
             let dir = custom.unwrap_or(default);
             scan(body, &module, &dir, &dir, depth + 1, opts, found)?;
             continue;
+        }
+        if opts.expanded_from.is_some() {
+            return Err(format!("external module '{module}' in a rustc expansion"));
         }
         let (path, dir) = if let Some(path) = custom {
             // With the condition true rustc reads this file or stops.

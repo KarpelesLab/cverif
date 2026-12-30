@@ -1024,6 +1024,8 @@ pub struct Program {
     pub(crate) rust_result_niches: std::collections::BTreeMap<TypeId, (u32, String)>,
     /// Explicit build facts and inferred layout assumptions by Rust type.
     pub(crate) rust_layouts: std::collections::BTreeMap<TypeId, String>,
+    /// Rust crate expansions supplied as source, for the verification report.
+    pub(crate) rust_expansions: Vec<(String, String)>,
     /// Fixed-size Rust array values by element layout.
     pub(crate) rust_arrays: HashMap<TypeId, TypeId>,
     /// Logical tuples for Rust local values, indexed by component types.

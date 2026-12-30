@@ -6,7 +6,7 @@ mod procedural;
 use super::Options;
 use crate::json::Json;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One compiled crate. The path identifies its root source file.
 #[derive(Debug, Clone)]
@@ -31,6 +31,75 @@ impl Target {
     pub fn instance(&self) -> Option<&str> {
         self.options.instance.as_deref()
     }
+}
+
+/// Check a saved `rustc -Zunpretty=expanded` file as the source of one
+/// selected crate. Apply after graph resolution and before collecting paths.
+/// This assumes the printed expansion preserves the build's name resolution.
+pub fn use_expanded(targets: &mut [Target], name: &str, file: &Path) -> Result<(), String> {
+    let mut matches = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.instance() == Some(name) || t.options.crate_name.as_deref() == Some(name));
+    let Some((index, target)) = matches.next() else {
+        return Err(format!("no selected Cargo crate '{name}'"));
+    };
+    if matches.next().is_some() {
+        return Err(format!("ambiguous Cargo crate '{name}', specify an instance name"));
+    }
+    if target.options.expanded_from.is_some() {
+        return Err(format!("duplicate expansion for Cargo crate '{name}'"));
+    }
+    if !matches!(target.options.edition, Some(2018 | 2021 | 2024)) {
+        return Err(format!("expected Cargo edition 2018, 2021 or 2024 for '{name}'"));
+    }
+    let path = file.canonicalize().map_err(|e| format!("{}: {e}", file.display()))?;
+    if !path.is_file() || !path.extension().is_some_and(|ext| ext == "rs") {
+        return Err(format!("expected a .rs file for '{name}'"));
+    }
+    for t in targets.iter() {
+        for root in std::iter::once(&t.path).chain(&t.options.expanded_from) {
+            if root == &path || root.canonicalize().is_ok_and(|p| p == path) {
+                return Err(format!("{} already names a Cargo source", path.display()));
+            }
+        }
+    }
+    // Edges are keyed by source path, including Cargo aliases. Preserve
+    // the resolved graph and its dependency order.
+    let original = std::mem::replace(&mut targets[index].path, path.clone());
+    for t in targets.iter_mut() {
+        for dep in t.options.dependencies.values_mut() {
+            if *dep == original {
+                dep.clone_from(&path);
+            }
+        }
+    }
+    targets[index].options.expanded_from = Some(original);
+    Ok(())
+}
+
+pub(crate) fn check_expanded_inputs(targets: &[Target], paths: &[PathBuf]) -> Result<(), String> {
+    for target in targets {
+        let Some(original) = &target.options.expanded_from else {
+            continue;
+        };
+        let original = original.canonicalize().unwrap_or_else(|_| original.clone());
+        let mut seen = false;
+        for file in paths.iter().filter(|p| p.extension().is_some_and(|ext| ext == "rs")) {
+            if file == &target.path && !seen {
+                seen = true;
+                continue;
+            }
+            let path = file.canonicalize().unwrap_or_else(|_| file.clone());
+            if path == original || path == target.path {
+                return Err(format!("{} also given separately with --rust-expanded", file.display()));
+            }
+        }
+        if !seen {
+            return Err(format!("missing expanded source {}", target.path.display()));
+        }
+    }
+    Ok(())
 }
 
 impl Json {

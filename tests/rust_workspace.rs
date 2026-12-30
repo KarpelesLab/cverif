@@ -1701,3 +1701,191 @@ fn absolute_macro_reexports_use_the_callers_features() {
     assert_eq!(check(&unavailable, app, false, "2024").unwrap(), Status::Proved);
     assert!(check(&unavailable, app, true, "2024").is_err());
 }
+
+const PRELUDE: &str = "#![feature(prelude_import)]
+#![deny(unused_imports)]
+#![no_std]
+extern crate core;
+#[prelude_import]
+use core::prelude::rust_2024::*;
+";
+
+#[test]
+fn expanded_dependency_keeps_generated_code_and_renames() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    use std::{fs, process::Command};
+    let dir = fixture("rust-expanded-dependency");
+    fs::create_dir_all(&dir).unwrap();
+    let helper = dir.join("helper.rs");
+    let app = dir.join("app.rs");
+    let printed = dir.join("expanded.rs");
+    let messages = [
+        artifact(&app, "firmware", "sensor", "bin"),
+        artifact(&helper, "math@1", "actual_math", "lib"),
+    ]
+    .join("\n")
+    .replace(r#""kind":["#, r#""edition":"2024","kind":["#);
+    fs::write(
+        &app,
+        r#"#![no_std]
+        #[unsafe(no_mangle)] pub fn f(x:u32)->u32 { math::adjust(x) }"#,
+    )
+    .unwrap();
+    fs::write(&helper, "#![no_std]\n#[derive(Adjust)] struct Step;").unwrap();
+    let source = format!(
+        "{PRELUDE}{}",
+        r#"
+        #[repr(C)] struct Step { n:u32 }
+        #[automatically_derived]
+        impl Step {
+            #[coverage(off)]
+            fn next(&self) -> u32 { self.n.wrapping_add(1) }
+        }
+        pub fn adjust(x:u32)->u32 { Step { n:x }.next() }
+        #[repr(C)] struct Guard { p:*mut u32 }
+        #[automatically_derived]
+        impl Drop for Guard { fn drop(&mut self) { unsafe { *self.p = 7; } } }
+        #[unsafe(no_mangle)] pub fn release(x:&mut u32){let _g=Guard{p:x as *mut u32};}
+    "#
+    );
+    fs::write(&printed, &source).unwrap();
+    let mut opts = c::Options::default();
+    opts.rust_targets = parse_with_metadata(&messages, Some(GRAPH), &opts.rust, Some("sensor")).unwrap();
+    assert!(c::parse_files(&[helper.clone(), app.clone()], &opts).is_err());
+    cverif::rust::project::use_expanded(&mut opts.rust_targets, "actual_math", &printed).unwrap();
+    let paths = opts.rust_targets.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+    let image = dir.join("image.bin");
+    let names = dir.join("image.sym");
+    let code = [1, 0x30, 0x70, 0x47, 7, 0x21, 1, 0x60, 0x70, 0x47];
+    let syms = "00001000 T f\n00001004 T release\n";
+    let i = Image::from_raw(&code, 0x1000, syms).unwrap();
+    let check = |text: &str| {
+        fs::write(&printed, text).unwrap();
+        let p = c::parse_files(&paths, &opts).unwrap();
+        let mut report = verify(&p, &i, &Default::default());
+        report.funcs.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(report.source_assumptions[0].0, "Rust expansion actual_math");
+        assert_eq!(report.funcs.len(), 2);
+        report.funcs.into_iter().map(|f| f.status).collect::<Vec<_>>()
+    };
+    assert!(matches!(
+        check(&source.replace("add(1)", "add(2)")).as_slice(),
+        [Status::Mismatch(_), Status::Proved]
+    ));
+    assert!(matches!(
+        check(&source.replace("= 7;", "= 9;")).as_slice(),
+        [Status::Proved, Status::Mismatch(_)]
+    ));
+    assert_eq!(check(&source), [Status::Proved, Status::Proved]);
+    fs::write(&image, code).unwrap();
+    fs::write(&names, syms).unwrap();
+    fs::write(dir.join("messages"), messages).unwrap();
+    fs::write(dir.join("metadata"), GRAPH).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .current_dir(&dir)
+            .args([
+                "image.bin",
+                "--base",
+                "1000",
+                "--symbols",
+                "image.sym",
+                "--cargo-messages",
+                "messages",
+                "--cargo-metadata",
+                "metadata",
+                "--cargo-crate",
+                "sensor",
+                "--rust-expanded",
+                "actual_math=expanded.rs",
+                "--json",
+                "report.json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = fs::read_to_string(dir.join("report.json")).unwrap();
+    for needle in [
+        "Rust expansion actual_math",
+        "expanded.rs",
+        "helper.rs",
+        "macro hygiene",
+    ] {
+        assert!(text.contains(needle) && json.contains(needle), "{text}\n{json}");
+    }
+    for bad in [
+        source.replace("rust_2024", "rust_2018"),
+        source.replace("core::prelude", "other::prelude"),
+        source.replace("#![no_std]", ""),
+        source.replace("automatically_derived", "another_macro"),
+        source.replace("coverage(off)", "coverage(something)"),
+        format!("{source} mod helper;"),
+        format!(r#"{source} include!("app.rs");"#),
+        source.replace(PRELUDE, ""),
+    ] {
+        fs::write(&printed, &bad).unwrap();
+        let out = run();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("cannot read requested expanded source"),
+            "{err}\n{bad}"
+        );
+    }
+}
+
+#[test]
+fn expanded_roots_select_exactly_one_cargo_instance() {
+    use cverif::rust::project::use_expanded;
+    use std::fs;
+    let dir = fixture("rust-expanded-instances");
+    fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("first.rs");
+    let second = dir.join("second.rs");
+    let printed = dir.join("expanded.rs");
+    let messages = [
+        artifact(&first, "one", "widget", "lib"),
+        artifact(&second, "two", "widget", "lib"),
+    ]
+    .join("\n");
+    for path in [&first, &second, &printed] {
+        fs::write(path, PRELUDE).unwrap();
+    }
+    let mut opts = cverif::c::Options::default();
+    opts.rust_targets = parse(
+        &messages.replace(r#""kind":["#, r#""edition":"2024","kind":["#),
+        &opts.rust,
+        None,
+    )
+    .unwrap();
+    let targets = &mut opts.rust_targets;
+    assert!(use_expanded(targets, "missing", &printed).is_err());
+    assert!(
+        use_expanded(targets, "widget", &printed)
+            .unwrap_err()
+            .contains("ambiguous")
+    );
+    assert!(use_expanded(targets, "widget_p1", &second).is_err());
+    assert!(use_expanded(targets, "widget_p1", &dir.join("absent.rs")).is_err());
+    use_expanded(targets, "widget_p1", &printed).unwrap();
+    assert!(use_expanded(targets, "widget_p1", &printed).is_err());
+    assert!(use_expanded(targets, "widget_p2", &printed).is_err());
+    let expanded = printed.canonicalize().unwrap();
+    for paths in [
+        vec![expanded.clone(), first],
+        vec![expanded.clone(), expanded],
+        vec![second],
+    ] {
+        assert!(cverif::c::parse_files_lenient(&paths, &opts).is_err());
+    }
+}

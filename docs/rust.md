@@ -272,6 +272,41 @@ match a compiled library's path. Supply metadata for optional,
 target-specific, registry and other dependencies. Calls through unresolved
 paths stay unsupported.
 
+### Checking a saved Rust expansion
+
+If a crate uses procedural derives, you can supply its complete expanded
+Rust text as the source to check. Capture the expansion separately, in
+the trusted build environment. For example, for a workspace library
+`sensor-types` built with a compiler that supports `-Zunpretty=expanded`,
+use the same compiler, target, features, profile, build flags and inputs
+that produced the firmware.
+
+```sh
+cargo rustc --offline --release --target thumbv7em-none-eabi \
+    -p sensor-types --lib -- -Zunpretty=expanded > sensor_types.expanded.rs
+cverif firmware.elf --cargo-messages build.jsonl --cargo-metadata metadata.json \
+    --cargo-crate sensor --rust-expanded sensor_types=sensor_types.expanded.rs
+```
+
+The first command can run build scripts and procedural macros. cverif
+only reads files. Check that the dependency features match those of the
+firmware build, since selecting a package on its own can change them.
+Use the crate name from the report, or its instance name when several
+versions are linked. Repeat `--rust-expanded` for other crates.
+
+The proof concerns the supplied text. The report records the assumption
+that this text faithfully represents the original crate. In particular,
+rustc's pretty printer can lose macro hygiene and source spans. Review
+name resolution and generated code before relying on the result. cverif
+reads generated methods and destructors under the usual Rust restrictions.
+Reported locations are in the supplied file.
+
+Use a self-contained `.rs` file with rustc's injected `std` or `core`
+prelude for the recorded Cargo edition (2018, 2021 or 2024). Keep the
+original Cargo records unchanged and omit both the original crate and
+the expansion from positional sources. An unreadable expansion stops
+the run. This option is unavailable with `--compare`.
+
 ## Attributes for tools and tests
 
 `#[rustfmt::skip]` informs a formatter, and the attributes of the
@@ -1018,8 +1053,9 @@ Cargo build identifies the exporting crate and its source declares
 only explicit, nonstandard derive names starting with a capital letter.
 For example, `prost` re-exports the `Message` derive alongside a trait
 of the same name. cverif tracks the macro name separately through globs
-and renames. Using `#[derive(::prost::Message)]` still prevents reading
-the consuming crate. Unreadable declarations, root item macros,
+and renames. Using `#[derive(::prost::Message)]` prevents reading
+the consuming crate directly. You can [check its saved expansion](#checking-a-saved-rust-expansion).
+Unreadable declarations, root item macros,
 conditional exports and attributes that could change the exports
 keep the macro crate opaque.
 

@@ -342,6 +342,7 @@ fn prepare_files(paths: &[PathBuf], opts: &Options) -> (Vec<PathBuf>, crate::rus
 
 /// Parse C translation units and Rust source files (.rs) into one program.
 pub fn parse_files(paths: &[PathBuf], opts: &Options) -> Result<ast::Program, String> {
+    crate::rust::project::check_expanded_inputs(&opts.rust_targets, paths)?;
     let (paths, rust) = prepare_files(paths, opts);
     parse_units_collect(&paths, opts, false, &rust).map_err(|mut v| v.swap_remove(0).1)
 }
@@ -354,7 +355,9 @@ pub fn parse_files_lenient(
     paths: &[PathBuf],
     opts: &Options,
 ) -> Result<(ast::Program, Vec<(PathBuf, String)>), String> {
+    crate::rust::project::check_expanded_inputs(&opts.rust_targets, paths)?;
     let (mut paths, rust) = prepare_files(paths, opts);
+    let rust_options = opts.rust_options();
     let mut skipped = Vec::new();
     loop {
         match parse_units_collect(&paths, opts, true, &rust) {
@@ -364,6 +367,12 @@ pub fn parse_files_lenient(
                 let mut gone = Vec::new();
                 for (i, e) in fails {
                     let Some(i) = i else { return Err(e) };
+                    if rust_options(&paths[i]).expanded_from.is_some() {
+                        return Err(format!(
+                            "cannot read requested expanded source {}: {e}",
+                            paths[i].display()
+                        ));
+                    }
                     gone.push((i, e));
                 }
                 gone.sort_by_key(|g| g.0);

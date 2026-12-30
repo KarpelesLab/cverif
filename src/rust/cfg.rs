@@ -23,6 +23,8 @@ pub struct Options {
     pub(crate) returns: std::collections::BTreeMap<String, tagged::ReturnVariant>,
     pub(crate) rust_src: Option<standard::Sources>,
     pub(crate) cargo: bool,
+    /// Original Cargo root when the checked text is a supplied rustc expansion.
+    pub(crate) expanded_from: Option<std::path::PathBuf>,
     /// A same-named Cargo dependency supplies all runtime definitions.
     pub(crate) reexport_only: bool,
     pub(crate) dependencies: std::collections::BTreeMap<String, std::path::PathBuf>,

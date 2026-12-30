@@ -15,7 +15,7 @@ pub(super) fn refusal(name: &str, line: u32) -> String {
 
 /// That the build has a crate of procedural macros under this name,
 /// where the messages of Cargo say so. Such a macro is a program that
-/// the compiler runs, and what it writes is never read.
+/// the compiler runs. Its output requires a separately supplied expansion.
 pub(in crate::rust) fn procedural(opts: &Options, root: &str) -> Option<String> {
     (opts.proc_macro_dependencies.contains_key(root))
         .then(|| format!("the build has the procedural macro crate '{root}', and a procedural macro cannot be read"))
@@ -603,6 +603,8 @@ impl<'a> Scan<'_, 'a> {
             // block is the same. An import of the crate under that name
             // is refused wherever the attribute is used.
             "test" => Ok(c.t.is_empty() && self.declared("test").is_none()),
+            // Emitted by rustc on derived methods such as Eq's assertion.
+            "coverage" => Ok(c.eat("(") && c.eat("off") && c.eat(")") && c.t.is_empty()),
             _ => Ok(inert(key)),
         }
     }

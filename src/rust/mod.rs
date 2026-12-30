@@ -982,7 +982,13 @@ impl<'a> Export<'a> {
                     return Err("duplicate Rust naked attribute".into());
                 }
             }
-            "non_exhaustive" => attr.done()?,
+            "non_exhaustive" | "automatically_derived" => attr.done()?,
+            "coverage" => {
+                let mut mode = attr.group("(")?;
+                mode.expect("off")?;
+                mode.done()?;
+                attr.done()?;
+            }
             "repr" => {
                 let args = attr.group("(")?;
                 attr.done()?;
@@ -2553,6 +2559,15 @@ pub(crate) fn parse_unit(
         ));
     }
     if opts.cargo {
+        if let Some(root) = &opts.expanded_from {
+            prog.rust_expansions.push((
+                format!("Rust expansion {}", krate.name),
+                format!(
+                    "checked {} assuming it faithfully represents the build of {} including macro hygiene and name resolution",
+                    sources[0].path.display(), root.display()
+                ),
+            ));
+        }
         krate.names.current_impl = None;
         krate.names.associated.context = None;
         libraries.insert(

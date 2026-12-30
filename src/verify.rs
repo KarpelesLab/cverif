@@ -22675,6 +22675,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         _ => opts,
     };
     let mut report = Report {
+        source_assumptions: prog.rust_expansions.clone(),
         no_snan: opts.no_snan,
         aliasing: match opts.aliasing {
             crate::c::exec::Aliasing::Compiler => "compiler",
