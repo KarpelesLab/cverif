@@ -4344,6 +4344,12 @@ fn hash_token(h: &mut crate::fxhash::FxHasher, t: &Token) {
 }
 
 impl TokPool {
+    /// After the last reading, each surviving stream owns its runs.
+    /// Free the lookup table and the runs of discarded readings.
+    pub(super) fn clear(&self) {
+        *self.runs.lock().unwrap_or_else(|e| e.into_inner()) = HashMap::new();
+    }
+
     /// `toks`, in runs shared with the streams stored before that have the same ones.
     pub(crate) fn store(&self, mut toks: Vec<Token>) -> Toks {
         use std::hash::Hasher;
@@ -4389,6 +4395,12 @@ impl TokPool {
 impl Toks {
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    /// Borrow the tokens in order where only their contents matter. The
+    /// file number is stored on the run, so these tokens have file zero.
+    pub(super) fn without_file_ids(&self) -> impl Iterator<Item = &Token> {
+        self.runs.iter().flat_map(|(_, run)| run.iter())
     }
 
     /// The tokens, as they were stored.

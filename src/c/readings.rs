@@ -111,7 +111,10 @@ fn global_asm(text: &str) -> bool {
         .any(|w| matches!(w, "asm" | "__asm__" | "__asm"))
 }
 
-pub(super) fn view(pre: &Pre, decls: &UnitDecls) -> View {
+/// The parser records consecutive spans in token order. The first
+/// reading can therefore borrow the shared runs directly, without
+/// rebuilding a whole unit's token buffer for each reader.
+fn view<'a>(pre: &Pre, decls: &UnitDecls, len: usize, mut tokens: impl Iterator<Item = &'a super::lex::Token>) -> View {
     let n = decls.spans.len();
     let mut v = View {
         texts: Vec::with_capacity(n),
@@ -125,8 +128,11 @@ pub(super) fn view(pre: &Pre, decls: &UnitDecls) -> View {
         anon_dep: 0,
     };
     let packed: HashMap<usize, u32> = decls.packed.iter().copied().collect();
+    let mut consumed = 0;
     for (k, &(a, b)) in decls.spans.iter().enumerate() {
-        let b = b.min(decls.toks.len());
+        let b = b.min(len);
+        assert_eq!(a.min(b), consumed, "nonconsecutive declaration spans");
+        consumed = b;
         let body = decls.bodies.get(k).copied().flatten().unwrap_or(b).clamp(a.min(b), b);
         let mut texts = [String::new(), String::new()];
         let mut own = [0, 0];
@@ -146,7 +152,7 @@ pub(super) fn view(pre: &Pre, decls: &UnitDecls) -> View {
         }
         for (part, range) in [(0, a.min(b)..body), (1, body..b)] {
             let mut seen: HashSet<&Rc<str>> = HashSet::new();
-            for (i, t) in decls.toks[range.clone()].iter().enumerate() {
+            for (i, t) in tokens.by_ref().take(range.len()).enumerate() {
                 own[part] |= t.dep();
                 let text = &mut texts[part];
                 text.push(' ');
@@ -392,7 +398,7 @@ pub(super) fn explore(
     unit: usize,
     base: &Pre,
     base_flips: Dep,
-    base_decls: &UnitDecls,
+    base_decls: super::Decls,
     funcs: &[Rc<str>],
     objects: &[Rc<str>],
     statics: &[Rc<str>],
@@ -402,7 +408,8 @@ pub(super) fn explore(
     shared: &Refutations,
     group: Option<&String>,
 ) -> Explored {
-    let bv = view(base, base_decls);
+    let bv = view(base, &base_decls.0, base_decls.1.len(), base_decls.1.without_file_ids());
+    drop(base_decls);
     let bd = name_deps(&bv);
     let mut atoms = base.atoms.clone();
     let mut hints = base.hints.clone();
@@ -448,6 +455,7 @@ pub(super) fn explore(
         explored.insert(name.clone(), d);
         add(name, d, &atoms, &mut pending, &done, &mut unsupported);
     }
+    drop(bd);
     let debug = std::env::var_os("CVERIF_DEBUG_READINGS").is_some();
     let mut others: Vec<Other> = Vec::new();
     let mut failures: Vec<(Dep, String, Native)> = Vec::new();
@@ -508,7 +516,8 @@ pub(super) fn explore(
                 continue;
             }
         };
-        let v = view(&pre, &decls);
+        let v = view(&pre, &decls, decls.toks.len(), decls.toks.iter());
+        drop(decls);
         let deps = name_deps(&v);
         // A reading the image's bytes refute: no build of it was linked into the image.
         if let Some(names_of_image) = names_of_image
@@ -532,6 +541,7 @@ pub(super) fn explore(
             refuted.push((p, why));
             continue;
         }
+        drop(rprog);
         for name in funcs.iter().chain(objects) {
             // (A name the reading does not declare, that the first reading did: it is gone
             // because of the answers it depended on there, and those the text that names it
@@ -554,6 +564,7 @@ pub(super) fn explore(
                 add(name, e | d, &atoms, &mut pending, &done, &mut unsupported);
             }
         }
+        drop(deps);
         let (changed, all) = affected(&bv, &v);
         if !all && changed.is_empty() {
             continue;

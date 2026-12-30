@@ -1737,15 +1737,16 @@ fn with_readings(
         (funcs.collect(), objects.collect(), statics)
     };
     let refutations = readings::Refutations::default();
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    // Each reader takes ownership of the declarations for its unit.
+    // Once compared, they need not live until the last unit finishes.
+    let units = std::sync::Mutex::new(decls.into_iter().enumerate());
     let explored: Vec<std::sync::Mutex<Option<readings::Explored>>> =
         (0..n).map(|_| std::sync::Mutex::new(None)).collect();
     on_readers(workers, || {
         loop {
-            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if i >= n {
+            let Some((i, decls)) = units.lock().unwrap().next() else {
                 break;
-            }
+            };
             let _reading = crate::mem::admit_reading();
             let (pre, base) = &firsts[i];
             let e = if pre.atoms.keys.is_empty() {
@@ -1761,16 +1762,11 @@ fn with_readings(
                 }
             } else {
                 let (funcs, objects, statics) = names(i);
-                // (One unit's tokens at a time as a vector.)
-                let base_decls = parse::UnitDecls {
-                    toks: decls[i].1.to_vec(),
-                    ..decls[i].0.clone()
-                };
                 readings::explore(
                     i,
                     pre,
                     *base,
-                    &base_decls,
+                    decls,
                     &funcs,
                     &objects,
                     &statics,
@@ -1784,7 +1780,8 @@ fn with_readings(
             *explored[i].lock().unwrap() = Some(e);
         }
     });
-    drop(decls);
+    drop(units);
+    pool.clear();
     crate::timing::mark("explore source readings");
     let mut explored: Vec<readings::Explored> = (explored.into_iter())
         .map(|e| e.into_inner().unwrap().expect("every unit was explored"))
