@@ -335,6 +335,42 @@ impl<'s> Expander<'_, 's> {
         if root {
             self.prelude_imports(src)?;
         }
+        // Resume the caller after all items of its expansion, including
+        // any definitions that later calls in the caller will see. Keep
+        // these token buffers and offsets off the call stack. The depth
+        // of modules, impls and included files is a separate limit.
+        let mut pending: Vec<(Vec<Token<'s>>, usize)> = Vec::new();
+        loop {
+            let next = if let Some((tokens, offset)) = pending.last_mut() {
+                let mut expansion = cursor(&tokens[*offset..]);
+                let next = self.item_run(&mut expansion, out, module, depth, false)?;
+                *offset = tokens.len() - expansion.t.len();
+                next
+            } else {
+                self.item_run(&mut src, out, module, depth, root)?
+            };
+            if let Some(tokens) = next {
+                self.generated += 1;
+                pending.push((tokens, 0));
+            } else if pending.pop().is_some() {
+                self.generated -= 1;
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Read up to and including the next item macro and leave `src`
+    /// at the first item after it. Only the original crate root can
+    /// introduce a prelude import with `#[macro_use] extern crate`.
+    fn item_run(
+        &mut self,
+        src: &mut Tokens<'_, 's>,
+        out: &mut Vec<Token<'s>>,
+        module: &str,
+        depth: usize,
+        root: bool,
+    ) -> Result<Option<Vec<Token<'s>>>> {
         while !src.t.is_empty() && self.missing.is_none() {
             self.module.clear();
             self.module.push_str(module);
@@ -482,7 +518,7 @@ impl<'s> Expander<'_, 's> {
             let attrs = &start[..start.len() - src.t.len()];
             let line = src.loc().line;
             let first = src.t.first();
-            if let Some(name) = invocation(&mut src) {
+            if let Some(name) = invocation(src) {
                 src.expect("!")?;
                 let open = src.peek();
                 let args = src.group(open)?;
@@ -514,6 +550,11 @@ impl<'s> Expander<'_, 's> {
                         "unsupported attributes on item macro '{name}!'{}",
                         self.undecided(attributes, module)
                     ));
+                }
+                // rustc's default recursion limit. Matching and
+                // transcription still share the per-file work budget.
+                if self.generated >= 128 {
+                    return Err("Rust item macro expansion limit (128 nested invocations)".into());
                 }
                 self.calls.formatting |= formatting;
                 let home = first.and_then(|t| self.home_of(t, &name));
@@ -552,11 +593,7 @@ impl<'s> Expander<'_, 's> {
                         None => refusal,
                     });
                 };
-                let generated = cfg::select(generated, self.opts)?;
-                self.generated += 1;
-                self.items(cursor(&generated), out, module, depth + 1)?;
-                self.generated -= 1;
-                continue;
+                return cfg::select(generated, self.opts).map(Some);
             }
             let before = src.t;
             let (mut head, body) = src.item()?;
@@ -695,7 +732,7 @@ impl<'s> Expander<'_, 's> {
                 out.extend_from_slice(whole);
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Whether the attributes of an item are conditions, of which one at

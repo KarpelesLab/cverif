@@ -871,7 +871,10 @@ string with `rust::parse_text` still requires all modules to be inline.
 Expansion handles item and expression invocations, common captures and
 nested repetitions. Associated items in traits and implementations,
 including `unsafe trait` and `unsafe impl`, are filtered by `cfg` before
-their macros expand.
+their macros expand. Item macros can nest up to 128 invocations deep,
+rustc's default recursion limit. A recursive call can define macros
+visible to subsequent items in its caller. Expansion also has separate
+limits on total work, expression nesting and module depth.
 
 A doc comment in a macro argument becomes a `doc` attribute before
 matching. For example, `/// text` supplies `#[doc = r" text"]` to a
@@ -1301,14 +1304,21 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Only complete paths in Rust v0 or legacy mangling match. A nested item
   with the same final name does not count. Ambiguous paths are left unbound.
   Use `--crate-name` for a custom build name.
-- An `impl` written inside a block, such as the body of a function or
-  `const _: () = { impl Drop for Guard { ... } };`, has the reach of an
-  impl of the module: it can give a type of the crate a destructor, or a
-  method that comes before a trait's. It is not read, and it prevents
-  reading the crate ("unsupported Rust impl inside a block"), also when a
-  macro used as a statement produces it. A macro inside a function that
-  is not expanded could produce one as well: unless it is known to add
-  no item, it prevents reading the crate too (see "Modules and macros").
+- An `impl` inside a block can give a type of the crate a destructor or
+  a method that takes precedence over a trait method throughout the crate.
+  An anonymous unit constant such as
+  `const _: () = { impl Drop for Guard { ... } };` can group several
+  impls under one `cfg`. The verifier reads them in the enclosing module
+  when the condition is decided and the block contains only impls.
+  A local import or type alias could change which type an impl applies to.
+- An impl for a type declared in the same block stays local. The same
+  holds for a marker assertion at the start of a block such as
+  `trait Check: Sync {} impl Check for Word {}`. The trait and the impl
+  must both be empty. These cases let the verifier read the rest of the
+  crate even if the enclosing function remains unsupported. Other impls
+  in blocks can prevent reading the crate ("unsupported Rust impl inside
+  a block"), including those a macro produces. See "Modules and macros"
+  for the checks on macros that remain unexpanded.
 - Block-local `use` declarations can name known `core` and `std` items
   or functions and constants reached through `crate`, `self` and `super`.
   Groups and aliases such as `use core::task::{Poll, ready as require};`

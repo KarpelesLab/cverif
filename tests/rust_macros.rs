@@ -450,6 +450,32 @@ fn macro_globs_obey_visibility_precedence_and_definition_identity() {
 }
 
 #[test]
+fn recursive_item_macros_resume_in_order_up_to_the_default_limit() {
+    let src = include_str!("corpus/rust_macro_recursion.rs");
+    // Exercise the ordinary test thread stack even without a Thumb
+    // target installed. Both the last impl and the resumed callers
+    // contribute to the result.
+    let code = &[8, 0x30, 0x70, 0x47];
+    assert_eq!(status(src, code), Status::Proved);
+    for changed in [
+        src.replace("7u32", "6u32"),
+        src.replace("wrapping_add(1)", "wrapping_add(2)"),
+    ] {
+        assert!(matches!(status(&changed, code), Status::Mismatch(_)));
+    }
+    rust_source::check_fixture("rust_macro_recursion", 1);
+
+    let more = src.replace("N125 N126", "N125 N126 N127");
+    // Entering the terminal impl must not reset the invocation count.
+    let nested = src.replace("impl Word {", "impl Word { descend!();");
+    let cycle = "macro_rules! again { () => { again!(); }; } again!();";
+    for source in [more.as_str(), nested.as_str(), cycle] {
+        let why = cverif::rust::parse_text("app.rs", source).err().unwrap();
+        assert!(why.contains("Rust item macro expansion limit"), "{why}");
+    }
+}
+
+#[test]
 fn recursive_item_macros_preserve_opaque_meta_captures() {
     let src = r#"
         #[macro_export] macro_rules! select {
