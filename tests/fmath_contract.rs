@@ -487,6 +487,60 @@ fn c11_retries_keep_the_routines_of_every_branch() {
     }
 }
 
+/// An object may still refer to strlen even though this call was folded.
+/// The first attempt stops at strlen before reaching the linked fabsf.
+#[test]
+fn a_folded_strlen_preserves_the_math_contract_on_the_other_branch() {
+    // choose: cbnz r0, three; vmov.f32 s0, #-2; b fabsf
+    // three: vmov.f32 s0, #3; bx lr
+    // fabsf: vabs.f32 s0, s0 (or vmov.f32 s0, s0); bx lr
+    let nm = "8000 e T choose\n800e 6 T fabsf\n";
+    for abs in [true, false] {
+        let insns = [
+            0xb910u16,
+            0xeeb8,
+            0x0a00,
+            0xe002,
+            0xeeb0,
+            0x0a08,
+            0x4770,
+            0xeeb0,
+            if abs { 0x0ac0 } else { 0x0a40 },
+            0x4770,
+        ];
+        let code: Vec<u8> = insns.into_iter().flat_map(u16::to_le_bytes).collect();
+        let mut image = cverif::image::Image::from_raw(&code, 0x8000, nm).unwrap();
+        image.profile = image.profile.declared(Some("cortex-m33"), Some("fpv5-sp-d16")).unwrap();
+        image.hard_float = true;
+        image.relocatable = true;
+        image.externals.insert(0x9000, "strlen".into());
+        let mut opts = cverif::c::Options::for_image(&image);
+        opts.hosted = Some(true);
+        for name in ["__builtin_strlen", "strlen"] {
+            let source = format!(
+                r#"unsigned strlen(const char *);
+                float fabsf(float);
+                float choose(int n) {{
+                    if (n) return (float){name}("abc");
+                    return fabsf(-2.0f);
+                }}"#
+            );
+            let prog = cverif::c::parse_text("choose.c", &source, &opts).unwrap();
+            let r = verify(&prog, &image, &options());
+            if abs {
+                assert_caller(&r, "choose", &["fabsf"], name);
+            } else {
+                assert_unproved(&r, "choose", "fabsf", name);
+                assert!(
+                    matches!(func(&r, "fabsf").status, Status::Mismatch(_)),
+                    "{name}: {}",
+                    describe(&r)
+                );
+            }
+        }
+    }
+}
+
 /// A piece of code that changes a floating-point register before it jumps to a function is
 /// not a linker stub: `vmov.f32 s0, s1` and a jump to `g` calls `g` with the second
 /// argument, and a caller whose source calls `g` with the first is not proved.  (A jump

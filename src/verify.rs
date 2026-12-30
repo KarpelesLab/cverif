@@ -16706,6 +16706,20 @@ fn verify_attempt(
             prog.globals[g as usize].name
         ));
     }
+    // An accepted retry is a complete verification. The first attempt
+    // may have stopped before a second branch called a different routine.
+    // Keep the retry's dependencies, assumptions and explanation (#275).
+    let finish_retry = |outcome, earlier: Option<&FuncReport>| {
+        let (_, calls, conflicts, props) = ctx.prover.counters();
+        let spent = (0, calls, conflicts, props / 1000 + ctx.tm.len() as u64);
+        let other = earlier
+            .map(|r| (0, r.sat_calls, r.conflicts, r.work))
+            .unwrap_or_default();
+        let mut result = with_spent(outcome, spent, other);
+        result.report.millis = start.elapsed().as_millis();
+        LOG_SCANS.with(|c| c.set(c.get() + ctx.log_scans));
+        (result, None)
+    };
     // A difference found where the source called a function of the C library whose code the
     // input lacks (an object file not linked with it): read as a call of an unknown function,
     // which is all the input says of it, while the compiler may have relied on what the
@@ -16761,21 +16775,6 @@ fn verify_attempt(
             other.c11 = c11;
             verify_function(prog, image, &other, fid, opts)
         };
-        // A retry is a complete verification. The first attempt may have
-        // stopped before a second branch called a different routine. Do
-        // not rebuild the retry's dependencies, assumptions or explanation
-        // from this attempt's job and path state (#275).
-        let (_, calls, conflicts, props) = ctx.prover.counters();
-        let spent = (
-            start.elapsed().as_millis(),
-            calls,
-            conflicts,
-            props / 1000 + ctx.tm.len() as u64,
-        );
-        let finish = |outcome, other| {
-            LOG_SCANS.with(|c| c.set(c.get() + ctx.log_scans));
-            (with_spent(outcome, spent, other), None)
-        };
         let again = read_as(crate::c::exec::C11::Library);
         let better = match (&again.report.status, &out.report.status) {
             (Status::Proved, _) => true,
@@ -16784,13 +16783,12 @@ fn verify_attempt(
             _ => false,
         };
         if better {
-            return finish(again, Effort::default());
+            return finish_retry(again, None);
         }
         if matches!(out.report.status, Status::Mismatch(_)) || matches!(again.report.status, Status::Mismatch(_)) {
             let strict = read_as(crate::c::exec::C11::Strict);
             if matches!(strict.report.status, Status::Mismatch(_)) {
-                let r = &again.report;
-                return finish(strict, (r.millis, r.sat_calls, r.conflicts, r.work));
+                return finish_retry(strict, Some(&again.report));
             }
             let why = match (&out.report.status, &again.report.status) {
                 (Status::Mismatch(why), _) => why,
@@ -16828,10 +16826,7 @@ fn verify_attempt(
         let again = verify_function(prog, image, &as_builtins, fid, opts);
         let relied = again.report.assumes.iter().any(|a| a == HYPOTHETICAL);
         if matches!(again.report.status, Status::Proved | Status::Bounded(_)) && !relied {
-            out.report = again.report;
-            out.cov = again.cov;
-            out.bytes = again.bytes;
-            why_mismatch = None;
+            return finish_retry(again, None);
         }
     }
     // A difference found where the source called an allocation function of the C library in
@@ -16876,10 +16871,7 @@ fn verify_attempt(
             // (Proved by a reading in which no call was given the promise: a result like
             // any other.)
             Status::Proved | Status::Bounded(_) if !relied => {
-                out.report = again.report;
-                out.cov = again.cov;
-                out.bytes = again.bytes;
-                why_mismatch = None;
+                return finish_retry(again, None);
             }
             status => {
                 out.report.status = match status {
@@ -16936,10 +16928,7 @@ fn verify_attempt(
             // The source's calls read as the library's (what the standard says they mean),
             // and no binary call relied on code that is not here (the binary made none of
             // them: it did the work itself): a result like any other.
-            out.report = again.report;
-            out.cov = again.cov;
-            out.bytes = again.bytes;
-            why_mismatch = None;
+            return finish_retry(again, None);
         } else {
             // (A freestanding program's call of the compiler's built-in is given the
             // library's meaning, like a hosted program's call: what is missing for it is
