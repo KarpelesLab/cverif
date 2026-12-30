@@ -5,6 +5,7 @@
 /// kinds can also be recaptured when competing macro arms are present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FragmentKind {
+    Item,
     Meta,
     Pattern,
     Vis,

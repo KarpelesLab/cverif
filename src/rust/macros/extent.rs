@@ -61,7 +61,7 @@ pub(super) enum End {
 }
 
 impl End {
-    fn whole(self) -> Result<()> {
+    pub(super) fn whole(self) -> Result<()> {
         match self {
             Self::Whole => Ok(()),
             Self::Joint(_) => doubt(),
@@ -72,7 +72,7 @@ impl End {
 /// Follow the nesting of generic arguments. A joined operator at the
 /// end leaves its suffix as a single token, e.g. `>>=` leaves `>=` when
 /// only one closing angle was needed.
-fn angles(input: &mut Tokens<'_, '_>) -> Result<End> {
+pub(super) fn angles(input: &mut Tokens<'_, '_>) -> Result<End> {
     if !matches!(input.peek(), "<" | "<<") || input.t[0].fragment.is_some() {
         return doubt();
     }

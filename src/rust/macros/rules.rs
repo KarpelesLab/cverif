@@ -34,7 +34,13 @@ impl<'a, 's> Input<'a, 's> {
             self.suffix = None;
             return true;
         }
-        self.tokens.eat(text)
+        // A repetition separator cannot take the first token of a
+        // forwarded item (or of any other opaque fragment).
+        self.tokens
+            .t
+            .first()
+            .is_some_and(|t| t.fragment.is_none() && t.text != EMPTY_VIS)
+            && self.tokens.eat(text)
     }
 }
 
@@ -279,9 +285,7 @@ fn matches<'s>(
 }
 
 pub(super) fn tree(input: &mut Tokens<'_, '_>) -> Result<()> {
-    if input.peek() == EMPTY_VIS {
-        input.next()?;
-    } else if let Some(fragment) = input.t.first().and_then(|t| t.fragment) {
+    if let Some(fragment) = input.t.first().and_then(|t| t.fragment) {
         input.t = input
             .t
             .get(fragment.len as usize..)
@@ -366,7 +370,14 @@ fn pattern(kind: &str, input: &mut Tokens<'_, '_>, unique: bool) -> Result<()> {
 /// A token that begins a forwarded visibility. The empty one is known by
 /// its spelling, which nothing else has.
 pub(super) fn is_visibility(token: &Token<'_>) -> bool {
-    token.text == EMPTY_VIS || token.fragment.is_some_and(|f| f.kind == FragmentKind::Vis)
+    // A whole item can start with an empty visibility it inherited.
+    token
+        .fragment
+        .map_or(token.text == EMPTY_VIS, |f| f.kind == FragmentKind::Vis)
+}
+
+pub(super) fn opaque_in_definition(token: &Token<'_>) -> bool {
+    is_visibility(token) || token.fragment.is_some_and(|f| f.kind == FragmentKind::Item)
 }
 
 /// A visibility is `pub`, `pub(crate)`, `pub(self)`, `pub(super)`,
@@ -432,16 +443,24 @@ fn capture<'s>(
     if kind == "vis" {
         return visibility(input).map(Some);
     }
-    if is_visibility(&before[0]) && kind != "tt" {
-        // Only a visibility or a token tree takes a visibility. These
-        // other fragments are told by their first token, which this is not.
+    if is_visibility(&before[0]) && !matches!(kind, "tt" | "item") {
+        // An item can begin with a forwarded visibility. The other
+        // kinds here are told by their first token, which this is not.
         if matches!(kind, "ident" | "literal" | "lifetime" | "block") {
             return Ok(None);
         }
         return Err("opaque Rust macro fragment".into());
     }
+    if before[0].fragment.is_some_and(|f| f.kind == FragmentKind::Item) {
+        match kind {
+            "tt" | "item" => {}
+            "expr" | "expr_2021" | "ident" | "literal" | "lifetime" | "ty" | "path" | "block" | "pat" | "pat_param"
+            | "meta" => return Ok(None),
+            _ => return Err(format!("unsupported Rust macro fragment '{kind}'")),
+        }
+    }
     if let Some(fragment) = before[0].fragment
-        && !matches!(kind, "expr" | "expr_2021" | "tt" | "pat" | "pat_param")
+        && !matches!(kind, "expr" | "expr_2021" | "tt" | "pat" | "pat_param" | "item")
     {
         if kind == "lifetime" {
             return Ok(None);
@@ -469,6 +488,7 @@ fn capture<'s>(
     }
     match kind {
         "tt" => tree(input)?,
+        "item" => super::item::capture(input)?,
         "lifetime" => {
             // The lexer keeps character literals and their suffixes
             // together. A lifetime contains only the initial quote.
@@ -584,6 +604,7 @@ fn capture<'s>(
         captured[0].fragment = Some(Fragment {
             len: captured.len().try_into().map_err(|_| "Rust macro fragment limit")?,
             kind: match kind {
+                "item" => FragmentKind::Item,
                 "meta" => FragmentKind::Meta,
                 "pat" | "pat_param" => FragmentKind::Pattern,
                 "ty" => FragmentKind::Type,

@@ -11,6 +11,7 @@ mod extent;
 mod external;
 mod include;
 pub(super) use include::{Included, freeze};
+mod item;
 mod paths;
 pub(super) use paths::Calls;
 mod rules;
@@ -432,9 +433,9 @@ impl<'s> Expander<'_, 's> {
                         self.undecided(attributes, module)
                     ));
                 }
-                // A visibility a macro captured stays one opaque fragment in
-                // the macro it helps to define. A body is read as plain text.
-                if group.t.iter().any(rules::is_visibility) {
+                // Captured items and visibilities stay opaque in a macro
+                // they help to define. A body is read as plain text.
+                if group.t.iter().any(rules::opaque_in_definition) {
                     return Err(format!("opaque Rust macro fragment in macro '{name}'"));
                 }
                 // A name written by a macro with `local_inner_macros` keeps
