@@ -936,7 +936,7 @@ fn a_test_function_leaves_no_items_in_a_non_test_build() {
         fn step() {
             macro_rules! widths {
                 ($($t:ty)+) => {
-                    $(assert_eq!(<$t>::MIN, 0);)+
+                    $(test_helpers::check_width!(<$t>::MIN);)+
                 };
             }
             widths!(u8 u16 u32);
@@ -952,7 +952,7 @@ fn a_test_function_leaves_no_items_in_a_non_test_build() {
         check(&test_build, source).err(),
         check(&artifact, &source.replace("#[test]", "#[ignore]")).err(),
     ] {
-        assert!(refusal.as_deref().is_some_and(|s| s.contains("widths!")), "{refusal:?}");
+        assert!(refusal.as_deref().is_some_and(|s| s.contains("check_width!")), "{refusal:?}");
     }
     let shadowed = source.replace("#[test]", "use crate::implementation::step as test; #[test]");
     assert!(check(&artifact, &shadowed).is_err_and(|e| e.contains("shadow the Rust attribute 'test'")));
