@@ -2354,6 +2354,12 @@ requirements.
   fixes the element type of `let mut a = [0; 4];` as `u16`.
   An earlier read of an element can still require an annotation such
   as `[0u8; 4]`.
+- Integer conversions such as `u16::try_from(count).expect("too large")`
+  and `let n: u32 = count.try_into().unwrap();` check the source range
+  before narrowing or changing signedness. The target may be explicit
+  or supplied by the enclosing expression. The verifier evaluates the
+  argument once and checks the effects of an `expect` message even on
+  success. A possible panic keeps the call unsupported.
 - A slice of scalar elements, including `i128` and `u128`, can supply an
   array or an array reference when the expected type fixes the length. For example,
   `u32::from_be_bytes(buf[..4].try_into().unwrap())` requires a proof

@@ -338,6 +338,8 @@ impl Names {
                     "Some"
                         | "From"
                         | "Into"
+                        | "TryFrom"
+                        | "TryInto"
                         | "AsRef"
                         | "AsMut"
                         | "Sized"
