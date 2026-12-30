@@ -254,6 +254,17 @@ fn a_changed_option_invalidates_everything() {
         },
         {
             let mut built = opts.clone();
+            built.rust_panic_abort = true;
+            built
+        },
+        {
+            let mut built = opts.clone();
+            built.rust_panic_abort = true;
+            built.rust_panic_immediate_abort = true;
+            built
+        },
+        {
+            let mut built = opts.clone();
             built.modular = false;
             built
         },

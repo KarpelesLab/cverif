@@ -253,8 +253,8 @@ OPTIONS:
     --rust-return <SPEC>   Local Rust symbol returning only a payload in r0, e.g.
                            'app::read=Some' (Ready, Some, Ok or Err, repeatable)
     --rust-overflow-checks Require overflow checks for standalone Rust files
-    --rust-panic-abort     Check panic paths to core imports or linked spin loops,
-                           ignoring diagnostics (requires a panic=abort build)
+    --rust-panic-abort     Check panic paths, ignoring diagnostics (requires panic=abort).
+                           For immediate aborts also supply --cfg 'panic=\"immediate-abort\"'
     --rust-cfg <FILE>      Complete list of enabled Rust predicates, one per line
                            (rustc --print cfg with the build's target and options)
     --compile-commands <FILE>
@@ -749,14 +749,12 @@ fn parse_args() -> Result<Option<Args>, String> {
         return Err("--rust-expanded is not supported with --compare".into());
     }
     if a.opts.rust_panic_abort {
-        if a.copts
-            .rust
-            .cfg
-            .iter()
-            .any(|s| s.starts_with("panic=") && s != r#"panic="abort""#)
-        {
+        if a.copts.rust.cfg.iter().any(|s| {
+            s.starts_with("panic=") && !matches!(s.as_str(), r#"panic="abort""# | r#"panic="immediate-abort""#)
+        }) {
             return Err("--rust-panic-abort conflicts with the Rust panic configuration".into());
         }
+        a.opts.rust_panic_immediate_abort = a.copts.rust.cfg.contains(r#"panic="immediate-abort""#);
         a.copts.rust.add_cfg(r#"panic="abort""#)?;
     }
     if let Some(path) = messages {
@@ -1148,7 +1146,11 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
     if rust_units > 0 && a.opts.rust_panic_abort {
         report.source_assumptions.push((
             "Rust".into(),
-            "panic=abort with unobserved diagnostics and terminal unresolved core panic imports".into(),
+            if a.opts.rust_panic_immediate_abort {
+                "panic=immediate-abort with unobserved diagnostics and terminal Thumb UDF #254".into()
+            } else {
+                "panic=abort with unobserved diagnostics and terminal unresolved core panic imports".into()
+            },
         ));
     }
     if rust_units > 0 && copts.rust.overflow_checks {

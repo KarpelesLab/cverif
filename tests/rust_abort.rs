@@ -109,12 +109,74 @@ fn panic_paths_match_external_core_imports_only_when_requested() {
     let r = check(&image, SRC, &opts);
     assert!(!matches!(r.funcs[0].status, Status::Proved), "{r:?}");
     opts.ct.funcs.clear();
+    // An unresolved core import cannot establish an immediate trap.
+    opts.rust_panic_immediate_abort = true;
+    let r = check(&image, SRC, &opts);
+    assert!(matches!(r.funcs[0].status, Status::Unsupported(_)), "{:?}", r.funcs);
+    opts.rust_panic_immediate_abort = false;
     // The same name in another crate cannot be a core contract.
     for name in image.externals.values_mut() {
         *name = name.replace("4core", "4user");
     }
     let r = check(&image, SRC, &opts);
     assert!(matches!(r.funcs[0].status, Status::Unsupported(_)), "{:?}", r.funcs);
+}
+
+#[test]
+fn immediate_abort_requires_the_build_flag_and_exact_trap() {
+    let source = r#"#[no_mangle] fn checked(x:u32, out:&mut u32) {
+        if x == 0 { *out = 7; panic!("bad"); }
+    }"#;
+    // cmp r0,#0; bne return; movs r0,#7; str r0,[r1]; udf #254; bx lr
+    let code = [0, 0x28, 2, 0xd1, 7, 0x20, 8, 0x60, 0xfe, 0xde, 0x70, 0x47];
+    let symbols = "00001000 T checked\n";
+    let status = |bytes: &[u8], opts: &Options| {
+        let image = Image::from_raw(bytes, 0x1000, symbols).unwrap();
+        let mut r = check(&image, source, opts);
+        assert_eq!(r.funcs.len(), 1, "{r:?}");
+        r.funcs.remove(0).status
+    };
+    let mut opts = Options::default();
+    opts.rust_panic_abort = true;
+    assert!(matches!(status(&code, &opts), Status::Mismatch(_)));
+    opts.rust_panic_immediate_abort = true;
+    for merge in [false, true] {
+        opts.merge = merge;
+        opts.merge_only = merge;
+        assert_eq!(status(&code, &opts), Status::Proved);
+        // A different condition, prior write, UDF operand or return instead of a trap.
+        for (offset, value) in [(0, 0x2801u16), (4, 0x2008), (8, 0xde00), (8, 0x4770)] {
+            let mut changed = code;
+            changed[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            assert!(matches!(status(&changed, &opts), Status::Mismatch(_)), "{changed:?}");
+        }
+    }
+    opts.rust_panic_abort = false;
+    assert!(matches!(status(&code, &opts), Status::Unsupported(_)));
+
+    // rustc --print cfg emits both predicates for panic=immediate-abort.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-panic-immediate");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("probe.bin"), code).unwrap();
+    std::fs::write(dir.join("probe.rs"), source).unwrap();
+    std::fs::write(dir.join("probe.sym"), symbols).unwrap();
+    std::fs::write(dir.join("probe.cfg"), "panic=\"abort\"\npanic=\"immediate-abort\"\n").unwrap();
+    let cli = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cverif"))
+            .current_dir(&dir)
+            .args(["probe.bin", "probe.rs", "--base", "1000", "--symbols", "probe.sym"])
+            .args(["--rust-cfg", "probe.cfg", "--rust-panic-abort"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let out = cli(&[]);
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.status.success() && report.contains("PROVED") && report.contains("UDF #254"),
+        "{report}"
+    );
+    assert_eq!(cli(&["--cfg", "panic=\"unwind\""]).status.code(), Some(2));
 }
 
 #[test]
@@ -345,6 +407,9 @@ fn linked_panic_must_reach_a_terminal_spin() {
     assert!(matches!(status(&image, SRC, &opts), Status::Unsupported(_)));
     opts.rust_panic_abort = true;
     assert_eq!(status(&image, SRC, &opts), Status::Proved);
+    opts.rust_panic_immediate_abort = true;
+    assert_ne!(status(&image, SRC, &opts), Status::Proved);
+    opts.rust_panic_immediate_abort = false;
     for changed in [
         SRC.replace("y != 42", "y != 41"),
         SRC.replace("*x = 7;", "*x = if y == 42 {8} else {7};"),

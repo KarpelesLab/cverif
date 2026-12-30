@@ -3432,6 +3432,28 @@ fn slice_returns_check_both_registers_even_for_empty_views() {
 }
 
 #[test]
+fn inlined_raw_slice_lengths_stay_unconstrained() {
+    let src = r#"
+        unsafe fn view(p:*mut u8,n:usize) -> &'static mut [u8] {
+            unsafe { core::slice::from_raw_parts_mut(p,n) }
+        }
+        #[no_mangle] unsafe fn f(p:*mut u8,n:usize) -> usize {
+            unsafe { view(p,n) }.len()
+        }
+    "#;
+    // mov r0,r1; bx lr. The inlined helper carries the caller's entire
+    // length, just like constructing a local slice in f.
+    let good = &[0x08, 0x46, 0x70, 0x47];
+    assert_eq!(raw(src, good), Status::Proved);
+    // lsls r0,r1,#1; lsrs r0,r0,#1; bx lr. Dropping bit 31 would
+    // incorrectly pass if the internal view narrowed the input range.
+    let truncated = &[0x48, 0x00, 0x40, 0x08, 0x70, 0x47];
+    assert!(matches!(raw(src, truncated), Status::Mismatch(_)));
+    let escaped = src.replace("-> usize", "-> &'static mut [u8]").replace(".len()", "");
+    assert!(matches!(raw(&escaped, &[0x70, 0x47]), Status::Unsupported(ref why) if why.contains("isize::MAX")));
+}
+
+#[test]
 fn slice_returns_reject_expired_storage_and_invalid_byte_lengths() {
     let one = &[1, 0x20, 0x70, 0x47];
     let f = r#"

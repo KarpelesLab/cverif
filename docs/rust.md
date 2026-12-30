@@ -1316,6 +1316,16 @@ code and checks that it ends in an unconditional branch to itself or
 a short spin loop using `yield` hints. The linked code must have named,
 sized panic routines and leave external memory unchanged.
 
+For `-C panic=immediate-abort`, pass the build's `rustc --print cfg`
+output with `--rust-cfg` alongside `--rust-panic-abort`. Rustc reports
+both `panic="abort"` and `panic="immediate-abort"` for this mode.
+The latter predicate can also be given with `--cfg 'panic="immediate-abort"'`.
+In this mode the verifier requires the Thumb `udf #254` instruction
+on a failing path. It checks the same prior effects and assumes the
+fault terminates execution. Other traps and unresolved panic imports
+cannot establish an immediate abort. Ordinary `panic=abort` checks
+still require a recognized panic routine.
+
 The proof records the abort assumption and ignores diagnostic arguments.
 A different message, location or panic kind can therefore give the same
 result. Use the default check if the handler logs, recovers, unwinds or
@@ -2105,7 +2115,10 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
 - Native Rust `&[T]`, `&mut [T]`, `&str` and `&mut str` results use `r0` for the
   data pointer and `r1` for the element count or string byte length,
   under both base AAPCS and AAPCS-VFP. Even an empty subslice keeps its
-  original address. A returned view must fit in `isize::MAX` bytes.
+  original address. A view returned from the verified function must fit
+  in `isize::MAX` bytes. Within the function, a view from an inlined
+  helper keeps its full length, just like a locally constructed view.
+  The verifier assumes no extra length bound at that internal return.
   A returned substring also requires valid UTF-8 boundaries. A guard
   like `if s.is_char_boundary(i) { &s[..i] } else { s }` can prove this.
   The verifier rejects views into the returning function's local storage.

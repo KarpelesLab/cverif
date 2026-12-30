@@ -114,6 +114,8 @@ pub struct Options {
     /// Compare Rust panic paths through a core panic import or a linked spin loop.
     /// Assumes panic=abort and unobservable diagnostic arguments.
     pub rust_panic_abort: bool,
+    /// With rust_panic_abort, require the Thumb trap emitted for panic=immediate-abort.
+    pub rust_panic_immediate_abort: bool,
     /// Constant-time verification: what the command line marks (see `crate::ct`).
     pub ct: crate::ct::Options,
     /// What the program and the command line mark, located in the image (set by `verify_with`).
@@ -479,6 +481,7 @@ impl Default for Options {
             no_snan: false,
             privileged_msp: false,
             rust_panic_abort: false,
+            rust_panic_immediate_abort: false,
             ct: Default::default(),
             ct_spec: None,
             caller_frames: Vec::new(),
@@ -983,6 +986,8 @@ struct Job<'a> {
     entered_past: std::sync::Arc<Vec<bool>>,
     inline_at: Option<CallSite>,
     calls: CallMode,
+    /// The build uses panic=immediate-abort, with no panic handler.
+    rust_panic_immediate_abort: bool,
     /// The solver's answers are certified (`Options::certify`).
     certify: bool,
     /// Functions may be cut where their paths join (`Options::joins`, without merging).
@@ -11137,13 +11142,17 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     // rustc sometimes emits a local formatting shim
                     // before the call into core (e.g. assert_eq!).
                     if let Some(at) = called.filter(|&a| code_at(job.image, a)) {
-                        if job.image.relocatable || !crate::rust::symbols::panic_import(&name) {
+                        if job.rust_panic_immediate_abort
+                            || job.image.relocatable
+                            || !crate::rust::symbols::panic_import(&name)
+                        {
                             m.follow_call(at);
                             continue;
                         }
                         check_rust_panic(ctx, job, &cx, &m, k)?;
                         linked_rust_panic(ctx, job, &mut m, at)?;
-                    } else if called.and_then(|a| job.image.externals.get(&a)) != Some(&name)
+                    } else if job.rust_panic_immediate_abort
+                        || called.and_then(|a| job.image.externals.get(&a)) != Some(&name)
                         || !job.env.lib_unresolved.contains(&name)
                         || !crate::rust::symbols::panic_import(&name)
                     {
@@ -11728,13 +11737,31 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 if ctl.finish > 0
                     && let Some(b) = c_cut
                 {
-                    c_cut = c_resume_held(ctx, job, &mut cx, b, stopped_at + ctl.finish + 1, k, m.vol_pos)?.2;
+                    (_, halted, c_cut) =
+                        c_resume_held(ctx, job, &mut cx, b, stopped_at + ctl.finish + 1, k, m.vol_pos)?;
                 }
                 if c_cut.is_some() {
                     job.cut_miss.set((c_cut, None));
                     return Err(cut_error(&format!(
                         "the binary {does} where the source reaches a loop head"
                     )));
+                }
+                // With panic=immediate-abort rustc emits llvm.trap, encoded
+                // on Thumb as UDF #254. Require that exact instruction and
+                // a failing source check at the same observable boundary.
+                if job.rust_panic_immediate_abort
+                    && matches!(e, Exit::Trap)
+                    && m.trap_why.is_none()
+                    && job.image.read(m.at, 2) == Some(&[0xfe, 0xde])
+                    && cx.rust_panicked
+                    && k + 1 == cx.events.len()
+                    && halted
+                    && job.ct.is_none()
+                {
+                    check_rust_panic(ctx, job, &cx, &m, k)?;
+                    ctx.rust.panic_abort = true;
+                    k += 1;
+                    break;
                 }
                 // A UDF, or an instruction the core does not have.
                 let does: String = match (e, &m.trap_why) {
@@ -16078,6 +16105,7 @@ fn verify_attempt(
         entered_past: std::sync::Arc::new(entered_past(prog, image, env, fid, sym.addr, &opaque)),
         opaque,
         calls,
+        rust_panic_immediate_abort: opts.rust_panic_immediate_abort,
         certify: opts.certify,
         joins: opts.joins && !opts.merge,
         trace: Default::default(),
@@ -17034,10 +17062,12 @@ fn verify_attempt(
         }
     }
     if ctx.rust.panic_abort {
-        out.report.assumes.push(
+        out.report.assumes.push(if opts.rust_panic_immediate_abort {
+            "Rust panic=immediate-abort, treating Thumb UDF #254 as terminal and ignoring diagnostics".into()
+        } else {
             "Rust panic=abort, ignoring diagnostic arguments and assuming unresolved core panic imports terminate"
-                .into(),
-        );
+                .into()
+        });
     }
     if ctx.rust.unchecked {
         out.report.assumes.push("Rust -C overflow-checks=off".into());

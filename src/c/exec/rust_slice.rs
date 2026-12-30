@@ -172,6 +172,13 @@ impl CExec<'_> {
     pub(super) fn check_slice_return(&mut self, ctx: &mut Ctx, e: &Expr, view: T, ty: TypeId, max: u32) -> R<()> {
         let (data, len, active) = self.slice_result_words(ctx, view, ty);
         self.check_borrow_return(ctx, e, data, active)?;
+        // A view passed back to the caller of an inlined helper is
+        // still local. Carry the full length through the caller, without
+        // assuming any bound, just as for a view it constructed itself.
+        // Only a result leaving the verified function crosses the ABI.
+        if self.frames.len() > 1 {
+            return Ok(());
+        }
         let limit = ctx.tm.konst(32, u64::from(max));
         let mut fits = ctx.tm.ule(len, limit);
         if let Some(live) = active {
