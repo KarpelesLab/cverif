@@ -44,3 +44,13 @@ macro_rules! select {
 pub extern "C" fn through_call(x: u32, y: u32) -> u32 {
     select!(x in 0..limits::upper(x, y) => x)
 }
+
+macro_rules! arity {
+    ($a:expr, $b:expr) => { 2u32 };
+    ($a:expr) => { 1u32 };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn qualified(x: u32) -> u32 {
+    x ^ arity!(<Pair as Metric<u8, u16>>::SIZE, <Pair as Metric<u8, u16>>::ALIGN)
+}

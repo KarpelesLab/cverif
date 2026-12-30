@@ -558,7 +558,20 @@ impl<'s> Expander<'_, 's> {
                 }
                 self.calls.formatting |= formatting;
                 let home = first.and_then(|t| self.home_of(t, &name));
-                let Some(generated) = self.invoke(home, &name, args, line)? else {
+                let invocation = self.invoke(home, &name, args, line).map_err(|why| {
+                    let scope = if module.is_empty() {
+                        "crate".into()
+                    } else {
+                        format!("crate::{module}")
+                    };
+                    // A $crate path carries a numeric library index internally.
+                    let name = match name.split_once("::") {
+                        Some((root, path)) if root.starts_with("@$") => format!("$crate::{path}"),
+                        _ => name.clone(),
+                    };
+                    format!("{why} while expanding '{name}!' on line {line} in {scope}")
+                })?;
+                let Some(generated) = invocation else {
                     if name == "include" && home.is_none() {
                         // Where the file is looked for is only known of an
                         // invocation that is written bare.

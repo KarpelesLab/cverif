@@ -371,8 +371,22 @@ pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
         if fragment.kind != FragmentKind::Other || tree(&mut input).is_err() {
             return false;
         }
-    } else if name(first.text) {
-        input.t = &input.t[1..];
+    } else if name(first.text) || matches!(first.text, "<" | "<<") {
+        // A leading angle in operand position starts a qualified path.
+        // Commas inside the qualifier belong to its generic arguments.
+        if matches!(first.text, "<" | "<<") {
+            let before = input.t;
+            if !matches!(angles(&mut input), Ok(End::Whole))
+                || input.peek() != "::"
+                || before[..before.len() - input.t.len()]
+                    .iter()
+                    .any(|t| BY_EDITION.contains(&t.text))
+            {
+                return false;
+            }
+        } else {
+            input.t = &input.t[1..];
+        }
         while input.eat("::") {
             let Some(segment) = input.t.first() else { return false };
             if segment.fragment.is_some() || !name(segment.text) {

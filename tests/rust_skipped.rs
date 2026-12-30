@@ -4152,11 +4152,12 @@ fn a_macro_arm_can_capture_fields_of_a_forwarded_expression() {
     proved_and_each_changed(
         "expr_fields",
         "expr_fields.rs",
-        &["combined", "second", "through_call"],
+        &["combined", "second", "through_call", "qualified"],
         &[
             ("combined", "$pair.lo, $pair.hi", "$pair.hi, $pair.hi"),
             ("second", "pair.lo, pair.hi", "pair.hi, pair.lo"),
             ("through_call", "limits::upper(x, y)", "limits::upper(x, x)"),
+            ("qualified", ", <Pair as Metric<u8, u16>>::ALIGN", ""),
         ],
     );
 }
@@ -4178,4 +4179,17 @@ fn an_imported_local_trait_leaves_the_builtin_derive_in_scope() {
         let why = cverif::rust::parse_text(file, &change).err().unwrap();
         assert!(why.contains("unresolved Rust derive import"), "{why}");
     }
+}
+
+#[test]
+fn item_macro_errors_identify_the_invocation() {
+    let source = "mod table {
+ macro_rules! entry { (one) => {} }
+ entry!(two);
+}";
+    let error = cverif::rust::parse_text("table.rs", source).err().unwrap();
+    assert!(
+        error.contains("no matching Rust macro arm while expanding 'entry!' on line 3 in crate::table"),
+        "{error}"
+    );
 }
