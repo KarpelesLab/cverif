@@ -129,9 +129,11 @@ given up and the ones after it must still be verified).
 independent reference evaluator. `tests/certify.rs` verifies part of the corpus
 with `--certify`; `CVERIF_CERTIFY=1 cargo test --release` certifies every proof
 of the whole suite.
-The SAT solver checks, in release builds too, that conflict analysis only meets states
-CDCL can reach; a failure is that function's internal error (INCONCLUSIVE, never a
-verdict) and its message describes the broken state. With `CVERIF_SAT_RECORD=<dir>` every
+The SAT solver checks both sides of the trail cut before backtracking. Conflict
+analysis stops if a clause uses a level above the current one or if it would
+resolve past the start of that level. These checks run in release builds too.
+The function becomes INCONCLUSIVE with a description of the broken state.
+With `CVERIF_SAT_RECORD=<dir>` every
 solver records the calls made to it and writes them to `<dir>` when that check fails
 or when the solver is dropped during panic unwinding. With `CVERIF_SAT_RECORD_ALL`
 as well, every solver's record is written when it is dropped.

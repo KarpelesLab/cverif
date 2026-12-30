@@ -1378,6 +1378,16 @@ impl Solver {
             return;
         }
         let lim = self.trail_lim[level as usize];
+        // The cut must separate all retained levels from all removed ones.
+        // Assumptions already true can leave intervening levels empty.
+        // Check both neighbours before dropping the evidence (#287).
+        let level_at = |i: usize| self.vardata[self.trail[i].var() as usize].level;
+        if lim > self.trail.len()
+            || (lim > 0 && level_at(lim - 1) > level)
+            || (lim < self.trail.len() && level_at(lim) <= level)
+        {
+            self.bad_trail_cut(level, lim);
+        }
         for i in (lim..self.trail.len()).rev() {
             let l = self.trail[i];
             let v = l.var();
@@ -1395,6 +1405,21 @@ impl Solver {
         self.trail.truncate(lim);
         self.trail_lim.truncate(level as usize);
         self.qhead = lim;
+    }
+
+    #[cold]
+    fn bad_trail_cut(&mut self, level: u32, lim: usize) -> ! {
+        self.save_record();
+        panic!(
+            "sat: invalid trail cut at {lim} of {} when backtracking from level {} to {level} \
+             ({} conflicts, focused {}): {}",
+            self.trail.len(),
+            self.decision_level(),
+            self.conflicts,
+            self.focused,
+            self.state_error(false)
+                .unwrap_or_else(|| "inconsistent level boundary".into())
+        )
     }
 
     fn bump_var(&mut self, v: usize) {
@@ -1485,6 +1510,7 @@ impl Solver {
         learnt.clear();
         learnt.push(Lit(0));
         let dl = self.decision_level();
+        let start = self.trail_lim[dl as usize - 1];
         let mut path_c = 0u32;
         let mut p: Option<Lit> = None;
         let mut index = self.trail.len();
@@ -1521,10 +1547,20 @@ impl Solver {
                 if self.seen[v] == 0 && self.vardata[v].level > 0 {
                     self.bump_var(v);
                     self.seen[v] = 1;
-                    if self.vardata[v].level >= dl {
+                    let level = self.vardata[v].level;
+                    if level == dl {
                         path_c += 1;
-                    } else {
+                    } else if level < dl {
                         learnt.push(q);
+                    } else {
+                        self.save_record();
+                        panic!(
+                            "sat: clause {c} uses {q:?} at level {level} above the current level {dl} \
+                             ({} conflicts, focused {}); {}",
+                            self.conflicts,
+                            self.focused,
+                            self.broken_analysis(dl, index)
+                        );
                     }
                 }
             }
@@ -1540,6 +1576,16 @@ impl Solver {
                 );
             }
             loop {
+                // Only current-level assignments may be resolved here. If
+                // their count disagrees with the trail, a lower-level mark
+                // must never be accepted as the asserting literal.
+                if index <= start {
+                    self.save_record();
+                    panic!(
+                        "sat: conflict analysis exhausted level {dl} with {path_c} literal(s) left; {}",
+                        self.broken_analysis(dl, index)
+                    );
+                }
                 index -= 1;
                 if self.seen[self.trail[index].var() as usize] != 0 {
                     break;
@@ -3992,6 +4038,69 @@ mod tests {
         let what = what.downcast_ref::<String>().expect("a message");
         assert!(what.contains("no reason before the first UIP"), "{what}");
         assert!(what.contains("left: [variable 0 value 0 level 1"), "{what}");
+    }
+
+    #[test]
+    fn trail_levels_guard_learning_and_backtracking() {
+        let fail = |f: &mut dyn FnMut()| {
+            let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                .expect_err("a bad level must stop the search");
+            *e.downcast::<String>().expect("a message")
+        };
+        for logged in [false, true] {
+            // One propagated literal is enough for a spurious first UIP if
+            // a level above the current one is counted as current (#287).
+            let conflict = || {
+                let mut s = Solver::new();
+                if logged {
+                    s.enable_proof();
+                }
+                s.add_clause(&[neg(0), neg(1), pos(2)]);
+                s.add_clause(&[neg(0), neg(1), neg(2)]);
+                for i in 0..2 {
+                    s.trail_lim.push(s.trail.len());
+                    s.enqueue(pos(i), NO_REF);
+                }
+                let cr = s.propagate();
+                assert_ne!(cr, NO_REF);
+                assert_eq!(s.state_error(true), None);
+                (s, cr)
+            };
+            let (mut s, cr) = conflict();
+            s.vardata[2].level = 3;
+            let msg = fail(&mut || {
+                s.analyze(cr);
+            });
+            assert!(msg.contains("level 3 above the current level 2"), "{msg}");
+            assert!(msg.contains("at 2 has level 3 where its position says 2"), "{msg}");
+
+            // The level starts too late. Do not find the next marked
+            // variable on the other side of that boundary.
+            let (mut s, cr) = conflict();
+            s.trail_lim[1] = 2;
+            let msg = fail(&mut || {
+                s.analyze(cr);
+            });
+            assert!(msg.contains("exhausted level 2"), "{msg}");
+
+            for cut in [0, 2, 4] {
+                let (mut s, _) = conflict();
+                s.trail_lim[1] = cut;
+                let msg = fail(&mut || s.cancel_until(1));
+                assert!(msg.contains("invalid trail cut"), "{msg}");
+                assert_eq!(s.trail.len(), 3);
+            }
+            let (mut s, _) = conflict();
+            s.cancel_until(1);
+            // An already-satisfied assumption introduces an empty level.
+            s.trail_lim.push(1);
+            s.trail_lim.push(1);
+            s.enqueue(neg(1), NO_REF);
+            s.cancel_until(2);
+            s.cancel_until(1);
+            s.cancel_until(0);
+            assert_eq!(s.state_error(true), None);
+        }
     }
 
     #[test]

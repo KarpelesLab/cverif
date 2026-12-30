@@ -821,6 +821,7 @@ lib	sat::tests::adder_associativity_16bit	0.1
 lib	sat::tests::adder_equivalence_32bit	0.1
 lib	sat::tests::assumptions_basic	0.0
 lib	sat::tests::broken_state_is_described	0.0
+lib	sat::tests::trail_levels_guard_learning_and_backtracking	0.0
 lib	sat::tests::budget_unknown_then_answer	0.2
 lib	sat::tests::clause_normalisation	0.0
 lib	sat::tests::empty_clause	0.0
