@@ -3910,7 +3910,10 @@ fn an_import_without_a_method_of_the_name_takes_no_call_of_an_array() {
         impl Wide for [u32; 4] { fn wide(&self) -> u32 { 3 } }\n\
         pub trait Make { fn from(x: u8) -> Self; }\n\
         impl Make for u16 { fn from(_: u8) -> u16 { 77 } }\n\
-        pub struct Unit(pub u32);\n";
+        pub struct Unit(pub u32);\n\
+        pub mod prelude { pub use crate::{Measure as _, Scale as _}; }\n\
+        pub mod nested { pub use crate::prelude::*; }\n\
+        pub mod hidden { pub(crate) use crate::Measure as _; }\n";
     let text = |import: &str| {
         format!(
             "#![no_std]\n#![allow(unused_imports)]\n{import}\n#[unsafe(no_mangle)]\n\
@@ -3932,6 +3935,9 @@ fn an_import_without_a_method_of_the_name_takes_no_call_of_an_array() {
     // With `Measure` in scope rustc calls its `len`, which gives 7.
     let measured = text("use helpers::Measure;");
     for import in [
+        // A glob can only bring anonymous traits visible at its site.
+        "use helpers::hidden::*;",
+        "mod private { use helpers::prelude::*; } use private::*;",
         "use helpers::Scale;",
         "use helpers::{Scale, Unit};",
         "use helpers::Scale as Other;",
@@ -3951,6 +3957,9 @@ fn an_import_without_a_method_of_the_name_takes_no_call_of_an_array() {
         "use helpers::Measure;",
         "use helpers::Measure as Other;",
         "use helpers::Measure as _;",
+        "use helpers::prelude::*;",
+        "use helpers::nested::*;",
+        "mod local { pub(crate) use helpers::nested::*; } use local::*;",
         "use helpers::{Scale, Measure};",
         "use helpers::*;",
         // `ExactSizeIterator` has a `len`, and an item of the library that

@@ -375,7 +375,7 @@ mod macros;
 use macros::MacroBinding;
 pub(super) use macros::MacroMembers;
 
-type ExportedMembers = (BTreeMap<String, Visibility>, BTreeMap<String, MacroBinding>);
+type ExportedMembers = (BTreeMap<String, Visibility>, BTreeMap<String, MacroBinding>, bool);
 
 impl Names {
     fn dependency_glob(&self, path: &str) -> Result<ExportedMembers> {
@@ -444,7 +444,8 @@ impl Names {
                 macros.insert(name.to_owned(), MacroBinding::external(lib, item, body));
             }
         }
-        Ok((members, macros))
+        let anonymous = lib.names.anonymous_imports.get(&module) == Some(&Visibility::Public);
+        Ok((members, macros, anonymous))
     }
 
     /// The kinds of what a module gives under a name: those of the item
@@ -524,7 +525,7 @@ impl Names {
     /// scope whatever its name: the module may have one.
     fn beside(&mut self, module: &str, source: &str, name: &str) -> Result<()> {
         if !(prelude_name(name) || primitive_name(name) || self.dependencies.contains_key(name)) {
-            self.anonymous_imports.insert(module.into());
+            self.import_anonymous(module, &Visibility::Local(module.into()));
             return Ok(());
         }
         let shown = |path: &str| match path.strip_prefix('@') {
@@ -722,7 +723,10 @@ impl Names {
             }
             if let Some(dependency) = source.strip_prefix('@') {
                 if !globs.members.contains_key(&source) {
-                    let (items, macros) = self.dependency_glob(dependency)?;
+                    let (items, macros, anonymous) = self.dependency_glob(dependency)?;
+                    if anonymous {
+                        self.import_anonymous(&source, &Visibility::Public);
+                    }
                     self.macro_bindings.insert(source.clone(), macros);
                     globs.members.insert(source.clone(), items);
                 }
@@ -789,6 +793,12 @@ impl Names {
                 }
                 let mut selected = BTreeMap::<String, (String, Visibility)>::new();
                 for (source, visible) in sources {
+                    if let Some(scope) = self.anonymous_imports.get(&source)
+                        && scope.contains(&module)
+                    {
+                        let restriction = scope.max(&visible).clone();
+                        self.import_anonymous(&module, &restriction);
+                    }
                     for (name, scope) in globs.members.get(&source).into_iter().flatten() {
                         if !scope.contains(&module) {
                             continue;

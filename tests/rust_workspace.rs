@@ -724,13 +724,13 @@ fn dependency_globs_follow_the_selected_package_and_public_reexports() {
         "pub trait Other { fn wrapping_add(&self,x:u32)->u32; }",
         "pub trait Other {} pub fn Other() {}",
         "mod hidden { pub trait Extension {} } pub use hidden::Extension as Extra;",
+        "mod hidden { pub trait Extension {} } pub use hidden::Extension as _;",
     ] {
         std::fs::write(&old, format!("{library} {extra}")).unwrap();
         let status = check("math@1", "use math::*;", "x.wrapping_add(3)");
         assert!(matches!(status, Ok(Status::Proved | Status::Unsupported(_))), "{extra}");
     }
     for extra in [
-        "mod hidden { pub trait Extension {} } pub use hidden::Extension as _;",
         "pub mod math {}",
         "pub type Option = u32;",
         "pub fn Some(x:u32)->u32 { x }",

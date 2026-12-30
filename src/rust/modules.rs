@@ -134,7 +134,9 @@ pub(super) struct Names {
     // The name `alloc` may be something else than the standard library:
     // a dependency, or any item or import of that name in the crate.
     pub alloc_shadowed: bool,
-    anonymous_imports: HashSet<String>,
+    // An import as _ binds no name, but its trait can affect method
+    // lookup. Globs propagate it up to its widest visibility.
+    anonymous_imports: HashMap<String, Visibility>,
     pub objects: super::dynamic::Objects,
     // A struct can need field cleanup without having a Drop impl
     // of its own. Only an explicit impl contributes a method path.
@@ -818,7 +820,7 @@ impl Names {
     /// into scope, under any name: one that names it, one without a name
     /// of its own, or one that does not resolve.
     pub(super) fn imports_standard(&self, module: &str, item: &str) -> bool {
-        self.anonymous_imports.contains(module)
+        self.anonymous_imports.contains_key(module)
             || self.module_aliases(module).any(|name| match self.resolve("", name) {
                 Ok(path) => self.standard_item(&path) == Some(item),
                 Err(_) => true,
@@ -834,7 +836,7 @@ impl Names {
             .map(|name| self.resolve("", name).ok())
             .chain(self.block.imports.values().cloned().map(Some))
             .collect();
-        (paths, self.anonymous_imports.contains(module))
+        (paths, self.anonymous_imports.contains_key(module))
     }
 
     /// Keep the check for possible trait imports except for known items
@@ -845,7 +847,7 @@ impl Names {
     }
 
     pub(super) fn may_import_trait_except(&self, module: &str, known: impl Fn(&str) -> bool) -> bool {
-        self.anonymous_imports.contains(module)
+        self.anonymous_imports.contains_key(module)
             || self.module_aliases(module).any(|name| {
                 let Ok(path) = self.resolve("", name) else { return true };
                 !self.known_import(&path) && !known(&path)
@@ -1244,6 +1246,16 @@ impl Names {
             .then_some(name)
     }
 
+    fn import_anonymous(&mut self, module: &str, visible: &Visibility) {
+        let scope = self
+            .anonymous_imports
+            .entry(module.into())
+            .or_insert_with(|| visible.clone());
+        if visible < scope {
+            scope.clone_from(visible);
+        }
+    }
+
     /// Parse a use tree including nested groups, self and renaming.
     /// Never ignore a glob that might introduce a shadowing type.
     pub(super) fn import(&mut self, module: &str, visible: &Visibility, c: &mut Cursor<'_>) -> Result<()> {
@@ -1320,10 +1332,7 @@ impl Names {
             self.globs.populated.insert(module.into());
         }
         if local == "_" {
-            if *visible == Visibility::Public {
-                self.globs.opaque.insert(module.into());
-            }
-            self.anonymous_imports.insert(module.into());
+            self.import_anonymous(module, visible);
             return Ok(());
         }
         // `use core;` and `use core::{self, fmt};` give the name to the
