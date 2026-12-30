@@ -757,6 +757,7 @@ lib	rust::lex::tests::invalid_input	0.0
 lib	rust::lex::tests::numbers_and_operators	0.0
 lib	rust::lex::tests::opaque_literals	0.0
 lib	rust::lex::tests::source_lines	0.0
+lib	rust::macros::item::tests::one_item_leaves_the_matchers_separator	0.0
 lib	rust::macros::paths::tests::preserve_unresolved_expression_macro_paths_and_arguments	0.0
 lib	rust::macros::rules::tests::joint_angles_only_split_inside_the_matching_type_or_path	0.0
 lib	rust::macros::rules::tests::macro_bindings_keep_their_context_after_substitution	0.0
@@ -1661,6 +1662,9 @@ rust_loops	rustc_loop_values_and_control	0.8
 rust_loops	unit_bindings_preserve_effects_and_scope	0.1
 rust_macro_fragments	grouped_closure_operands_are_whole_and_lexically_scoped	0.0
 rust_macro_fragments	rustc_macro_fragment_calls	0.2
+rust_macro_items	an_item_cannot_be_split_by_a_repetition_or_reparsed_as_a_definition	0.0
+rust_macro_items	rustc_repeated_and_forwarded_item_fragments	0.1
+rust_macro_items	uncertain_items_cannot_select_a_fallback_arm	0.0
 rust_macros	a_macro_cannot_capture_a_same_named_outer_closure	0.0
 rust_macros	assertions_must_hold_on_every_reaching_path	0.1
 rust_macros	captured_expressions_keep_their_scope_across_patterns_and_forwarding	0.1

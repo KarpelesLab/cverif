@@ -856,7 +856,16 @@ or recursive module files prevent reading the crate. Reading a source
 string with `rust::parse_text` still requires all modules to be inline.
 
 Expansion handles item and expression invocations, common captures and
-nested repetitions. A `pat` capture can include alternatives such as
+nested repetitions. An `item` capture takes an ordinary declaration or
+definition with its outer attributes and visibility. In `$($i:item)*`,
+each item includes its own semicolon when required, as in `struct Unit;`,
+`const N: u32 = { 3 };` or `make!();`. A braced function body or a
+`make! {}` invocation leaves any following separator to the matcher.
+A forwarded item stays opaque through a `tt` capture. A braced macro in
+a signature where the item body could start, or an item used inside
+the definition of another macro, can prevent expansion.
+
+A `pat` capture can include alternatives such as
 `5..=9 | 17` and stops before a guard or initializer. Use
 `$($p:pat_param)|+` to capture separate alternatives. Combining `pat`
 and a literal `|` in a matcher is edition-dependent and unsupported.
@@ -909,9 +918,9 @@ pair. A `vis` capture takes `pub`, a restriction such as `pub(crate)`,
 `pub(super)`, `pub(self)` or `pub(in path)`, or nothing. Another
 parenthesis after `pub` stays with what follows, such as the fields of
 `pub (u32)`. At the end of the input it matches nothing, not even the
-empty visibility. A forwarded visibility stays opaque, also when it is
-empty: only a `vis` or `tt` capture of another macro takes it, and a
-literal `pub` does not match it. One that reaches the definition of
+empty visibility. A forwarded visibility stays opaque even when empty.
+It can be captured again by `vis` or `tt`, or begin an `item` capture.
+A literal `pub` cannot match it. One that reaches the definition of
 another macro, or a capture that needs its syntax read such as `ty`,
 prevents reading the crate. Generated items use the same `cfg`
 selection as ordinary source items. Local variables and labels introduced
