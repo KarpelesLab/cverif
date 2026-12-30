@@ -3450,8 +3450,7 @@ fn prove_enum_result(
         let actual = ctx.tm.ite(parent, got, tag);
         prove_eq(ctx, tag, actual, "Rust return discriminant")?;
         for (k, fields) in &layout.variants {
-            let v = ctx.tm.konst(bits, *k);
-            let selected = ctx.tm.eq(tag, v);
+            let selected = k.matches(&mut ctx.tm, tag);
             let active = ctx.tm.and(parent, selected);
             if ctx.tm.as_const(active) == Some(0) {
                 continue;

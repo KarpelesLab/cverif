@@ -1991,12 +1991,21 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
             if !opts.rust.enum_empty.is_empty() && rust.enum_empty != opts.rust.enum_empty {
                 rust.to_mut().enum_empty.clone_from(&opts.rust.enum_empty);
             }
+            if !opts.rust.result_niches.is_empty() && rust.result_niches != opts.rust.result_niches {
+                rust.to_mut().result_niches.clone_from(&opts.rust.result_niches);
+            }
             crate::rust::parse_unit(&mut prog, &mut externs, &ids, src, &rust, &mut libraries)
                 // A requested layout must resolve. Lenient mode cannot skip
                 // the crate and continue as if the option had not been given.
                 .map_err(|e| {
+                    // A Result layout for one Cargo library must not
+                    // prevent skipping unrelated, unsupported crates.
+                    let name = rust.instance.as_ref().or(rust.crate_name.as_ref());
+                    let required = rust.result_niches.keys().any(|full| {
+                        name.is_none_or(|name| full.split_once("::").is_some_and(|(root, _)| root == name))
+                    });
                     vec![(
-                        at.filter(|_| opts.rust.layouts.is_empty() && rust.enum_empty.is_empty()),
+                        at.filter(|_| opts.rust.layouts.is_empty() && rust.enum_empty.is_empty() && !required),
                         format!("{}: {e}", path.display()),
                     )]
                 })?;
@@ -2072,6 +2081,11 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
             if pre.rust.is_some() {
                 prog.unit_untyped[unit] = Some(ast::Untyped::Rust);
             }
+        }
+    }
+    for full in opts.rust.result_niches.keys() {
+        if !prog.rust_result_niches.values().any(|(_, name)| name == full) {
+            return Err(vec![(None, format!("unknown Rust Result layout for '{full}'"))]);
         }
     }
     for full in opts.rust.enum_empty.keys() {

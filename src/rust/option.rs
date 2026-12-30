@@ -336,6 +336,12 @@ impl<'a> Parser<'_, 'a> {
             })
             .ok_or("expected Option, Poll or Result")?;
         let (save, local) = self.save("<receiver>", x);
+        if let Some(ok) = char_result::ok_tag(self.prog, local.ty) {
+            let EK::Load(place) = &local.kind else { unreachable!() };
+            let flag = self.binary("!=", variant::member(place, UINT, 0), expr(loc, UINT, EK::Const(ok)))?;
+            // Defer reading the payload until the active arm is known.
+            return Ok((save, local, flag));
+        }
         if let Some((raw, empty)) = tagged::niche(self.prog, local.ty) {
             // The flag is positive for Some, Ready and Err. Only
             // Result<T, ()> sets it for the empty encoding.

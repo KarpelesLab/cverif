@@ -11,6 +11,7 @@ mod bounds;
 mod bytes;
 mod callback;
 mod cfg;
+mod char_result;
 pub(crate) mod character;
 mod closure;
 mod cmp;
@@ -1713,6 +1714,10 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             enum_float_abi |= !c_abi && layout.pair.as_ref().is_some_and(|pair| prog.is_float(pair[1].ty));
             let mut pending = vec![layout];
             while let Some(layout) = pending.pop() {
+                char_values |= layout
+                    .variants
+                    .iter()
+                    .any(|(tag, _)| *tag == variant::Selector::Character);
                 for f in layout.variants.iter().flat_map(|(_, fields)| fields) {
                     if let Some(inner) = prog.rust_data_enums.get(&f.ty) {
                         pending.push(inner);

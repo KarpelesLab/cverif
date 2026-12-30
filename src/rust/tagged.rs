@@ -140,7 +140,7 @@ fn explicit_tag_layout(prog: &mut Program, name: &str, arms: [TypeId; 2]) -> Res
             record.align = record.align.max(alt.align);
             alt.fields
         };
-        variants.push((k as u64, fields));
+        variants.push((variant::Selector::Exact(k as u64), fields));
     }
     let pair = variant::scalar_pair(
         prog,
@@ -250,6 +250,7 @@ fn explicit_tag_arms(prog: &Program, a: TypeId, b: TypeId) -> bool {
 
 pub(super) fn native_tagged(prog: &Program, ty: TypeId) -> bool {
     prog.rust_data_enums.contains_key(&ty)
+        && char_result::ok_tag(prog, ty).is_none()
         && (prog.rust_options.contains_key(&ty)
             || prog.rust_polls.contains_key(&ty)
             || prog.rust_results.contains_key(&ty))
@@ -543,6 +544,7 @@ pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Fi
 pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
     if [ok, err].iter().any(|&t| prog.types.get(t as usize).is_none())
         || ok != err
+            && !char_result::supported(prog, ok, err)
             && !explicit_tag_arms(prog, ok, err)
             && niche_arms(prog, ok, err).is_none()
             && borrowed_result(prog, ok, err).is_none()
@@ -552,7 +554,11 @@ pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result
     if let Some((&ty, _)) = prog.rust_results.iter().find(|(_, pair)| **pair == (ok, err)) {
         return Ok(ty);
     }
-    let ty = layout(prog, "<Rust Result>", [ok, err], "error")?;
+    let ty = if char_result::supported(prog, ok, err) {
+        char_result::layout(prog, err)?
+    } else {
+        layout(prog, "<Rust Result>", [ok, err], "error")?
+    };
     prog.rust_results.insert(ty, (ok, err));
     Ok(ty)
 }
@@ -617,7 +623,8 @@ pub(super) fn signature_type(
         if name == "Result" {
             c.expect(",")?;
             let err = last_payload(c, prog, names, module)?;
-            if !explicit_tag_arms(prog, inner, err)
+            if !char_result::supported(prog, inner, err)
+                && !explicit_tag_arms(prog, inner, err)
                 && niche_arms(prog, inner, err).is_none()
                 && borrowed_result(prog, inner, err).is_none()
             {
@@ -645,7 +652,9 @@ impl Parser<'_, '_> {
     /// A mixed Result holds integer bits in its logical slot. Recover
     /// the selected value without rounding a float or quieting a NaN.
     pub(super) fn project_result(&mut self, slot: Expr, ty: TypeId) -> Expr {
-        if unit(self.prog, ty) {
+        if slot.ty != ty && char_result::ok_tag(self.prog, slot.ty).is_some() {
+            self.project_char_result(slot, ty)
+        } else if unit(self.prog, ty) {
             expr(slot.loc, ty, EK::Const(0))
         } else if self.prog.is_float(ty) && slot.ty != ty {
             let bits = cast(slot, expr::float_bits(ty));
@@ -727,6 +736,9 @@ impl Parser<'_, '_> {
         let &(ok, err) = self.prog.rust_results.get(&ty).ok_or("expected a Result type")?;
         let loc = x.loc;
         let value = self.resolve(x, if error { err } else { ok })?;
+        if let Some(tag) = char_result::ok_tag(self.prog, ty) {
+            return Ok(self.make_char_result(ty, tag, value));
+        }
         if let Some((_, empty)) = niche(self.prog, ty) {
             return Ok(if !unit(self.prog, value.ty) {
                 cast(value, ty)

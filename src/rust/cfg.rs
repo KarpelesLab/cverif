@@ -17,6 +17,7 @@ pub struct Options {
     pub overflow_checks: bool,
     pub(crate) char_empty: Option<u32>,
     pub(crate) enum_empty: std::collections::BTreeMap<String, u64>,
+    pub(crate) result_niches: std::collections::BTreeMap<String, u32>,
     pub(crate) layouts: std::collections::BTreeMap<String, layout::Layout>,
     pub(crate) returns: std::collections::BTreeMap<String, tagged::ReturnVariant>,
     pub(crate) rust_src: Option<standard::Sources>,

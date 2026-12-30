@@ -18,7 +18,27 @@ pub(crate) struct Layout {
     pub pair: Option<[Field; 2]>,
 }
 
-type Alternative = (u64, Vec<Field>);
+type Alternative = (Selector, Vec<Field>);
+
+/// The result of a niche-encoded variant can use an entire value
+/// domain as its tag. Input validity and output selection must agree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Selector {
+    Exact(u64),
+    Character,
+}
+
+impl Selector {
+    pub(crate) fn matches(self, tm: &mut Terms, tag: T) -> T {
+        match self {
+            Self::Character => character::valid(tm, tag),
+            Self::Exact(n) => {
+                let value = tm.konst(tm.width(tag), n);
+                tm.eq(tag, value)
+            }
+        }
+    }
+}
 
 /// The source keeps the aggregate for patterns and constructors. For
 /// entry validity, return comparison and assignment through a reference,
@@ -159,8 +179,7 @@ fn valid_input(p: &Program, layout: &Layout, tm: &mut Terms, words: &[T], base: 
     let tag = read(tm, layout.tag_ty, 0);
     let mut valid = tm.fals();
     for (k, fields) in &layout.variants {
-        let value = tm.konst(p.bits(layout.tag_ty), *k);
-        let mut arm = tm.eq(tag, value);
+        let mut arm = k.matches(tm, tag);
         for f in fields {
             let field = |tm: &mut Terms| read(tm, f.ty, f.offset);
             let ok = if let Some(inner) = p.rust_data_enums.get(&f.ty) {
@@ -273,7 +292,23 @@ impl Variant {
     }
 }
 
-fn member(place: &Expr, ty: TypeId, offset: u32) -> Expr {
+/// Only the first variant carries fields. The private source record
+/// has an explicit tag even though the native Result has no room for it.
+pub(super) fn char_index_error(types: &types::Types, ty: TypeId) -> bool {
+    let mut variants: Vec<_> = types.variants.values().filter(|v| v.ty == ty).collect();
+    variants.sort_unstable_by_key(|v| v.tag);
+    let [data, a, b] = variants.as_slice() else {
+        return false;
+    };
+    types.variant_count.get(&ty) == Some(&3)
+        && data.tag_ty == UINT
+        && (data.tag, a.tag, b.tag) == (0, 1, 2)
+        && a.style.is_empty()
+        && b.style.is_empty()
+        && matches!(&data.fields[..], [c, i] if (c.ty, c.offset, i.ty, i.offset) == (RUST_CHAR, 4, UINT, 8))
+}
+
+pub(super) fn member(place: &Expr, ty: TypeId, offset: u32) -> Expr {
     let item = expr(place.loc, ty, EK::Member(Box::new(place.clone()), offset));
     expr(place.loc, ty, EK::Load(Box::new(item)))
 }
@@ -379,7 +414,7 @@ pub(super) fn collect(
             field.offset += offset;
             payload_fields(prog, &names.types, field, &mut leaves, &mut remaining, 0)?;
         }
-        alternatives.push((*tag, leaves));
+        alternatives.push((Selector::Exact(*tag), leaves));
     }
     let mut requires_short_tags = short_tag;
     for (_, fields) in &alternatives {
@@ -615,7 +650,15 @@ impl<'a> Parser<'_, 'a> {
         let (save, tag) = self.save("<nested enum tag>", member(base, layout.tag_ty, offset));
         let mut result = None;
         for (k, fields) in layout.variants.into_iter().rev() {
-            let key = expr(loc, layout.tag_ty, EK::Const(k));
+            let key = match k {
+                Selector::Exact(n) => expr(loc, layout.tag_ty, EK::Const(n)),
+                // A character selector is the final fallback after the
+                // finite tags. Keep the character itself in the copy.
+                Selector::Character => {
+                    debug_assert!(result.is_none());
+                    tag.clone()
+                }
+            };
             let mut items = vec![(0, key.clone())];
             for f in fields {
                 items.push((f.offset, self.active_field(base, f.ty, offset + f.offset)));
@@ -698,7 +741,12 @@ impl<'a> Parser<'_, 'a> {
                 .prog
                 .rust_data_enums
                 .get(&ty)
-                .and_then(|layout| layout.variants.iter().find(|(tag, _)| *tag == variant.tag))
+                .and_then(|layout| {
+                    layout
+                        .variants
+                        .iter()
+                        .find(|(tag, _)| *tag == Selector::Exact(variant.tag))
+                })
                 .map_or(&variant.fields, |(_, leaves)| leaves)
                 .clone();
             for f in fields {

@@ -1760,6 +1760,24 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   All other valid inputs must be Unicode scalar values. Without this
   option these signatures stay unsupported. Local character conversions
   such as `char::from_u32(n).unwrap_or('?')` need no layout setting.
+- For a native `Result<u8, E>`, the error can have a first variant with
+  `char` and `usize` (or `u32`) fields, followed by two unit variants.
+  Use the defining path of the enum, including its crate and module.
+  For example, for `hex` 0.4.3 on Thumb with rustc 1.96, supply
+  `--rust-layout 'Result<u8,hex::error::FromHexError> ok=0x110002'`.
+  This works with both Cargo and standalone sources. The enum must
+  have no explicit representation. The setting only describes this
+  Result, so it does not enable passing `E` itself by value.
+  The build must use eight-byte private buffers aligned to four bytes.
+  The first word is the character, `0x110000` or `0x110001` for the
+  respective unit errors, or the specified `Ok` word. At offset four
+  the checker compares a full index for the character error and one
+  byte for `Ok`. Neither unit error has an observable second word.
+  Confirm these assumptions independently for the exact build, e.g.
+  by emitting LLVM IR for separate functions constructing each arm.
+  A function returning `Ok(byte)` stores `i32 1114114` for the tag
+  above, or `i32 -1` for `ok=0xffffffff` (observed with rustc 1.101).
+  Without this layout input the signature stays unsupported.
 - A fieldless enum with an explicit integer representation can also
   have a spare bit pattern for an empty arm. If the build uses this
   representation, supply the fully qualified defining path and the

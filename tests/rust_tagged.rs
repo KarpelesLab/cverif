@@ -940,6 +940,10 @@ fn char_variant_input_domains_have_distinct_cache_entries() {
 }
 
 fn probe_empty_variant(tag: &str, ty: &str) -> Option<String> {
+    probe_variant(tag, &format!("#[no_mangle] pub fn missing()->Option<{ty}>{{ None }}"))
+}
+
+fn probe_variant(tag: &str, src: &str) -> Option<String> {
     use std::{path::Path, process::Command};
     let target = "thumbv7em-none-eabi";
     let libs = Command::new("rustc")
@@ -952,11 +956,7 @@ fn probe_empty_variant(tag: &str, ty: &str) -> Option<String> {
     // Obtain the build fact from a separate crate compiled with the same
     // toolchain. The object being verified never determines its own ABI.
     let probe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("empty_{tag}_{}.rs", std::process::id()));
-    std::fs::write(
-        &probe,
-        format!("#![no_std]\n#[no_mangle] pub fn missing()->Option<{ty}>{{ None }}"),
-    )
-    .unwrap();
+    std::fs::write(&probe, format!("#![no_std]\n{src}")).unwrap();
     let out = Command::new("rustc")
         .args([
             "--target",
@@ -1144,4 +1144,185 @@ fn ordering_storage_preserves_inputs_and_separates_cached_proofs() {
             assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
         }
     }
+}
+
+#[test]
+fn rustc_result_with_character_error() {
+    let Some(ir) = probe_variant(
+        "char_result",
+        "pub enum E{Bad{c:char,i:usize},Empty,Long}
+         #[no_mangle] pub fn success(c:u8)->Result<u8,E>{Ok(c)}",
+    ) else {
+        return;
+    };
+    let word = if ir.contains("store i32 1114114,") {
+        "0x110002"
+    } else {
+        assert!(ir.contains("store i32 -1,"), "{ir}");
+        "0xffffffff"
+    };
+    let mut opts = cverif::c::Options::default();
+    opts.rust
+        .add_layout(&format!("Result<u8,rust_char_result::errors::Error> ok={word}"))
+        .unwrap();
+    let changed = include_str!("corpus/rust_char_result.rs")
+        .replace("b'a' + 10", "b'a' + 11")
+        .replace("Err(Error::Empty)", "Ok(1)")
+        .replace("Err(Error::TooLong)", "Err(Error::Empty)")
+        .replace("Invalid { c, index })", "Invalid { c, index: index ^ 1 })")
+        .replace("=> 42,", "=> 43,")
+        .replace("x? ^ 7", "x? ^ 8")
+        .replace("x.is_err()", "x.is_ok()");
+    let p = cverif::c::parse_text("rust_char_result.rs", &changed, &opts).unwrap();
+    rust_source::check_fixture_configured("rust_char_result", 7, &opts, |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 7);
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+            assert!(f.assumes.iter().any(|s| s.contains(word)), "{f:?}");
+        }
+    });
+}
+
+const INDEX_ERROR: &str = "enum E{Bad(char,usize),Empty,Long}";
+
+fn char_result_options() -> cverif::c::Options {
+    let mut options = cverif::c::Options::default();
+    options.rust.add_layout("Result<u8,app::E> ok=0x110002").unwrap();
+    options
+}
+
+fn char_result_status(src: &str, code: &[u8]) -> Status {
+    let src = format!("{INDEX_ERROR} #[no_mangle] fn f{src}");
+    let p = cverif::c::parse_text("app.rs", &src, &char_result_options()).unwrap();
+    let mut image = Image::from_raw(code, 0x1000, "00001000 T f\n").unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m4").unwrap();
+    verify(&p, &image, &Default::default()).funcs.remove(0).status
+}
+
+#[test]
+fn result_layout_checks_only_live_fields() {
+    // Store the entire r1 at offset 4. Its upper 24 bits are unspecified.
+    // Set the tag to 0x110002, change it to each unit error, then damage
+    // only the success payload.
+    let success = "(x:u8)->Result<u8,E>{Ok(x)}";
+    let mut code = [2, 0x22, 0x41, 0x60, 0xc0, 0xf2, 0x11, 2, 2, 0x60, 0x70, 0x47];
+    assert_eq!(char_result_status(success, &code), Status::Proved);
+    for (tag, err) in [(0, "Empty"), (1, "Long")] {
+        code[0] = tag;
+        assert!(matches!(char_result_status(success, &code), Status::Mismatch(_)));
+        assert_eq!(
+            char_result_status(&format!("(x:u8)->Result<u8,E>{{Err(E::{err})}}"), &code),
+            Status::Proved
+        );
+    }
+    code[0] = 2;
+    code[2] = 0x42; // str r2,[r0,#4]
+    assert!(matches!(char_result_status(success, &code), Status::Mismatch(_)));
+    // str r1,[r0]; str r2,[r0,#4]. Both error fields are observable.
+    let data = "(c:char,i:usize)->Result<u8,E>{Err(E::Bad(c,i))}";
+    let mut code = [1, 0x60, 0x42, 0x60, 0x70, 0x47];
+    assert_eq!(char_result_status(data, &code), Status::Proved);
+    code[2] = 0x41;
+    assert!(matches!(char_result_status(data, &code), Status::Mismatch(_)));
+    code[2] = 0x42;
+    code[0] = 2;
+    assert!(matches!(char_result_status(data, &code), Status::Mismatch(_)));
+}
+
+#[test]
+fn result_inputs_exclude_surrogates_and_undeclared_tags() {
+    // Return one if and only if the first word equals the literal.
+    let mut code = vec![
+        1, 0x68, 3, 0x4a, 0, 0x20, 0x91, 0x42, 8, 0xbf, 1, 0x20, 0x70, 0x47, 0, 0,
+    ];
+    for (word, valid) in [
+        (0xd7ff_u32, true),
+        (0xd800, false),
+        (0xdfff, false),
+        (0xe000, true),
+        (0x10ffff, true),
+        (0x110000, true),
+        (0x110001, true),
+        (0x110002, true),
+        (0x110003, false),
+        (u32::MAX, false),
+    ] {
+        code.truncate(16);
+        code.extend(word.to_le_bytes());
+        let status = char_result_status("(x:Result<u8,E>)->u32{0}", &code);
+        if valid {
+            assert!(matches!(status, Status::Mismatch(_)), "{word:#x}: {status:?}");
+        } else {
+            assert_eq!(status, Status::Proved, "{word:#x}");
+        }
+    }
+}
+
+#[test]
+fn result_layout_needs_the_exact_unrepresented_error() {
+    let mut opts = char_result_options();
+    for invalid in [
+        "Result<u8,app::E> ok=0xffffffff",
+        "Result<u8,E> ok=0x110002",
+        "Result<u8,app::Other> ok=0x110001",
+        "Result<u8,app::Other> ok=0x110002 extra",
+        "Result<u16,app::Other> ok=0x110002",
+    ] {
+        assert!(opts.rust.add_layout(invalid).is_err(), "{invalid}");
+    }
+    for source in [
+        "enum E{Bad(u32,usize),Empty,Long}",
+        "enum E{Bad(char,usize),Empty}",
+        "enum E{Bad(char,usize),Empty,Long(u8)}",
+        "enum E{Empty,Bad(char,usize),Long}",
+        "#[repr(u8)] enum E{Bad(char,usize),Empty,Long}",
+        "#[repr(C)] enum E{Bad(char,usize),Empty,Long}",
+        "enum Other{Bad(char,usize),Empty,Long} type E=Other;",
+        "mod m {enum E{Bad(char,usize),Empty,Long}}",
+    ] {
+        assert!(cverif::c::parse_text("app.rs", source, &opts).is_err(), "{source}");
+    }
+    let src = format!("{INDEX_ERROR} #[no_mangle] fn f()->Result<u8,E>{{Ok(7)}}");
+    assert!(matches!(status(&src, &[0x70, 0x47]), Status::Unsupported(_)));
+    for sig in [
+        "fn f(x:E)->E{x}",
+        "fn f()->Result<u16,E>{Ok(0)}",
+        "fn f(x:&Result<u8,E>)->u8{1}",
+    ] {
+        let p = cverif::c::parse_text("app.rs", &format!("{INDEX_ERROR} #[no_mangle] {sig}"), &opts).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{sig}");
+    }
+}
+
+#[test]
+fn result_layout_applies_to_one_cargo_crate() {
+    use std::{fs, path::Path};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("result-layout-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("app.rs");
+    let extra = dir.join("extra.rs");
+    fs::write(
+        &app,
+        format!("{INDEX_ERROR} #[no_mangle] fn f()->Result<u8,E>{{Ok(7)}}"),
+    )
+    .unwrap();
+    fs::write(&extra, "unknown!();").unwrap();
+    let mut messages = String::new();
+    for (name, src) in [("app", &app), ("extra", &extra)] {
+        let path = src.display().to_string().replace('\\', "\\\\");
+        messages.push_str(&format!(r#"{{"reason":"compiler-artifact","package_id":"{name}","target":{{"kind":["lib"],"name":"{name}","src_path":"{path}"}},"features":[],"profile":{{"test":false,"debug_assertions":false,"overflow_checks":false}}}}
+"#));
+    }
+    let mut opts = char_result_options();
+    let paths = [extra.clone(), app];
+    for late in [true, false] {
+        let base = if late { Default::default() } else { opts.rust.clone() };
+        opts.rust_targets = cverif::rust::project::parse(&messages, &base, None).unwrap();
+        let (p, skipped) = cverif::c::parse_files_lenient(&paths, &opts).unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, extra);
+        assert!(p.funcs[0].unsupported.is_none());
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

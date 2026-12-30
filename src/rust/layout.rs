@@ -1,4 +1,4 @@
-//! Explicit build facts for Rust records, fieldless enums and unresumed
+//! Explicit build facts for Rust records, variants and unresumed
 //! futures. The binary being checked never supplies its own layout.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,16 +45,33 @@ impl Options {
         Ok(())
     }
 
-    /// Record a standalone build's borrowed struct or async constructor layout. Supply its
-    /// full Rust path, size, alignment and every field offset in bytes, e.g.
+    /// Record a Result layout for a standalone or Cargo build, e.g.
+    /// `Result<u8,app::Error> ok=0x110002`, or a standalone build's
+    /// borrowed struct or async constructor layout. For structs and futures,
+    /// supply the full Rust path, size, alignment and each field offset in bytes, e.g.
     /// `app::buf::Guard size=8 align=4 target@0 len@4` or
     /// `app::task::<future> size=8 align=4 x@0 <state>@4`.
     pub fn add_layout(&mut self, fact: &str) -> Result<()> {
+        let mut words = fact.split_ascii_whitespace();
+        let path = words.next().ok_or("expected Rust layout path")?;
+        if let Some(error) = path.strip_prefix("Result<u8,").and_then(|s| s.strip_suffix('>')) {
+            if !error.contains("::") || !error.split("::").all(identifier) {
+                return Err(format!("expected a crate-qualified Rust enum path, found '{error}'"));
+            }
+            let tag = match (words.next(), words.next()) {
+                (Some("ok=0x110002"), None) => 0x110002,
+                (Some("ok=0xffffffff"), None) => u32::MAX,
+                _ => return Err("expected ok=0x110002 or ok=0xffffffff for a Rust Result layout".into()),
+            };
+            if self.result_niches.contains_key(error) {
+                return Err(format!("duplicate Rust layout for '{path}'"));
+            }
+            self.result_niches.insert(error.into(), tag);
+            return Ok(());
+        }
         if self.cargo {
             return Err("--rust-layout requires a standalone Rust crate".into());
         }
-        let mut words = fact.split_ascii_whitespace();
-        let path = words.next().ok_or("expected Rust layout path")?;
         let item = path.strip_suffix(future::SUFFIX).unwrap_or(path);
         let item = if path.ends_with(future::SUFFIX)
             && let Some((base, args)) = item.split_once("::<")
@@ -159,6 +176,32 @@ impl Layout {
 /// A struct layout only permits borrowing the record. An empty discriminant
 /// enables native scalar variant arguments and results.
 pub(super) fn apply(prog: &mut Program, krate: &Crate<'_>, opts: &Options) -> Result<()> {
+    for (full, &tag) in &opts.result_niches {
+        let (root, path) = full.split_once("::").unwrap();
+        let types = &krate.names.types;
+        if root != krate.name || !types.named.contains_key(path) {
+            continue;
+        }
+        if prog.rust_result_niches.values().any(|(_, name)| name == full) {
+            return Err(format!("ambiguous Rust enum definition '{full}'"));
+        }
+        let ty = types.named[path];
+        let (module, name) = path.rsplit_once("::").unwrap_or(("", path));
+        let plain = krate.decls.iter().any(|d| {
+            d.module == module
+                && d.head.peek() == "enum"
+                && d.head.t.get(1).is_some_and(|t| t.text == name)
+                && d.export.repr.is_none()
+                && d.export.repr_align.is_none()
+                && d.export.unsupported.is_none()
+        });
+        if !plain || types.paths.get(&ty).is_none_or(|s| s != path) || !variant::char_index_error(types, ty) {
+            return Err(format!(
+                "expected a Rust enum with (char, u32) fields then two unit variants at '{full}'"
+            ));
+        }
+        prog.rust_result_niches.insert(ty, (tag, full.clone()));
+    }
     for (full, &bits) in &opts.enum_empty {
         let types = &krate.names.types;
         let ty = if full == "core::cmp::Ordering" {
