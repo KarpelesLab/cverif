@@ -235,7 +235,8 @@ OPTIONS:
     --cargo-crate <NAME>   Select this crate and its resolved library dependencies
     --rust-expanded <CRATE=FILE>
                            Check a matching rustc -Zunpretty=expanded .rs file as the
-                           source for this Cargo crate (repeatable, see docs/rust.md)
+                           source for a Cargo crate by name, instance or original .rs
+                           path (repeatable, see docs/rust.md)
     --crate-name <NAME>    The crate name used by rustc for a Rust source
     --cfg <FLAG>           Add a known Rust configuration flag, e.g. --cfg 'feature=\"fast\"'
     --edition <YEAR>       The edition rustc compiled a standalone Rust file with (2015,

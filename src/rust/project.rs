@@ -35,17 +35,33 @@ impl Target {
 
 /// Check a saved `rustc -Zunpretty=expanded` file as the source of one
 /// selected crate. Apply after graph resolution and before collecting paths.
+/// Select by crate name, instance name or the original Cargo root's .rs path.
 /// This assumes the printed expansion preserves the build's name resolution.
 pub fn use_expanded(targets: &mut [Target], name: &str, file: &Path) -> Result<(), String> {
-    let mut matches = targets
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.instance() == Some(name) || t.options.crate_name.as_deref() == Some(name));
+    // A package can have a library and a binary with the same crate name.
+    // Neither has an instance suffix. A path unambiguously selects the
+    // original root even after another expansion has changed an edge.
+    let source = Path::new(name);
+    let by_path = source.extension().is_some_and(|ext| ext == "rs");
+    let canonical = by_path.then(|| source.canonicalize().ok()).flatten();
+    let mut matches = targets.iter().enumerate().filter(|(_, t)| {
+        if by_path {
+            let root = t.options.expanded_from.as_ref().unwrap_or(&t.path);
+            root == source
+                || canonical
+                    .as_ref()
+                    .is_some_and(|p| root.canonicalize().is_ok_and(|r| r == *p))
+        } else {
+            t.instance() == Some(name) || t.options.crate_name.as_deref() == Some(name)
+        }
+    });
     let Some((index, target)) = matches.next() else {
         return Err(format!("no selected Cargo crate '{name}'"));
     };
     if matches.next().is_some() {
-        return Err(format!("ambiguous Cargo crate '{name}', specify an instance name"));
+        return Err(format!(
+            "ambiguous Cargo crate '{name}', specify an instance name or original .rs path"
+        ));
     }
     if target.options.expanded_from.is_some() {
         return Err(format!("duplicate expansion for Cargo crate '{name}'"));

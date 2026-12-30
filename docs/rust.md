@@ -292,7 +292,10 @@ The first command can run build scripts and procedural macros. cverif
 only reads files. Check that the dependency features match those of the
 firmware build, since selecting a package on its own can change them.
 Use the crate name from the report, or its instance name when several
-versions are linked. Repeat `--rust-expanded` for other crates.
+versions are linked. If the library and binary share a name, select
+each by the original crate root, for example
+`--rust-expanded src/lib.rs=library.expanded.rs`. Repeat
+`--rust-expanded` for other crates.
 
 The proof concerns the supplied text. The report records the assumption
 that this text faithfully represents the original crate. In particular,

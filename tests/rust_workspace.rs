@@ -1711,6 +1711,68 @@ use core::prelude::rust_2024::*;
 ";
 
 #[test]
+fn expanded_package_binary_and_library_can_share_a_crate_name() {
+    use cverif::rust::project::use_expanded;
+    use std::fs;
+    let dir = fixture("rust-expanded-same-name");
+    fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    let lib = dir.join("lib.rs");
+    let app = dir.join("bin.expanded.rs");
+    let dep = dir.join("lib.expanded.rs");
+    let messages = [
+        artifact(&main, "sensor", "sensor", "bin"),
+        artifact(&lib, "sensor", "sensor", "lib"),
+    ]
+    .join("\n")
+    .replace(r#""kind":["#, r#""edition":"2024","kind":["#);
+    for p in [&main, &lib] {
+        fs::write(p, "#![no_std]\n#[derive(Generated)] struct X;").unwrap();
+    }
+    fs::write(
+        &app,
+        format!("{PRELUDE}#[unsafe(no_mangle)] pub fn f()->u32 {{ sensor::value() }}"),
+    )
+    .unwrap();
+    fs::write(&dep, format!("{PRELUDE}pub fn value()->u32 {{ 7 }}")).unwrap();
+    for binary_first in [false, true] {
+        let mut opts = cverif::c::Options::default();
+        opts.rust_targets = parse(&messages, &opts.rust, Some("sensor")).unwrap();
+        let targets = &mut opts.rust_targets;
+        assert!(use_expanded(targets, "sensor", &app).unwrap_err().contains("ambiguous"));
+        assert!(use_expanded(targets, "other.rs", &app).is_err());
+        let mut roots = [(&lib, &dep), (&main, &app)];
+        if binary_first {
+            roots.reverse();
+        }
+        for (root, expansion) in roots {
+            use_expanded(targets, root.to_str().unwrap(), expansion).unwrap();
+            assert!(
+                use_expanded(targets, root.to_str().unwrap(), expansion)
+                    .unwrap_err()
+                    .contains("duplicate")
+            );
+        }
+        let paths: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
+        assert_eq!(paths, [dep.canonicalize().unwrap(), app.canonicalize().unwrap()]);
+        assert_eq!(
+            targets[1].dependencies().collect::<Vec<_>>(),
+            [("sensor", paths[0].as_path())]
+        );
+        let prog = cverif::c::parse_files(&paths, &opts).unwrap();
+        let img = cverif::image::Image::from_raw(&[7, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+        let report = cverif::verify::verify(&prog, &img, &Default::default());
+        assert_eq!(report.funcs.len(), 1, "{report:?}");
+        let f = &report.funcs[0];
+        assert_eq!(f.name, "f");
+        assert_eq!(f.status, cverif::verify::Status::Proved, "{f:?}");
+        let wrong = cverif::image::Image::from_raw(&[8, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+        let report = cverif::verify::verify(&prog, &wrong, &Default::default());
+        assert!(matches!(report.funcs[0].status, cverif::verify::Status::Mismatch(_)));
+    }
+}
+
+#[test]
 fn expanded_dependency_keeps_generated_code_and_renames() {
     use cverif::{
         c,
