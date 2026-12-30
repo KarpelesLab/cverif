@@ -102,6 +102,18 @@ fn on_unproved_routine(f: &cverif::verify::FuncReport) -> bool {
     matches!(&f.status, Status::Inconclusive(m) if m.starts_with("rests on what the run-time routine"))
 }
 
+/// The functions of cfeatures.c that compute with a bit-field of 33 to 63 bits.  GCC
+/// computes with one in a type of its width, which is not modelled (#268): a unit GCC
+/// built is refused, and says so.  clang computes in the declared type: PROVED.
+const WIDE_FIELDS: &[&str] = &["bf_wide", "bf_const", "lay2_get"];
+
+fn on_wide_field_of_gcc(f: &cverif::verify::FuncReport) -> bool {
+    WIDE_FIELDS.contains(&f.name.as_str())
+        && matches!(&f.status, Status::Unsupported(m)
+            if m.starts_with("arithmetic on a bit-field of ")
+                && m.contains("GCC computes in a type of that width (not modelled)"))
+}
+
 fn describe(r: &Report) -> String {
     let mut s = String::new();
     for f in &r.funcs {
@@ -131,6 +143,7 @@ fn expect_equivalent(file: &str, bounded: &[&str]) {
                 Status::Proved => true,
                 Status::Inconclusive(_) => on_unproved_routine(f),
                 Status::Bounded(_) => bounded.contains(&f.name.as_str()),
+                Status::Unsupported(_) => on_wide_field_of_gcc(f),
                 _ => false,
             };
             assert!(ok, "{file} {level}: unexpected results\n{}", describe(&r));
@@ -629,6 +642,7 @@ impl Toolchain {
                     Status::Proved => true,
                     Status::Inconclusive(_) => on_unproved_routine(f),
                     Status::Bounded(_) => bounded.contains(&f.name.as_str()),
+                    Status::Unsupported(_) => on_wide_field_of_gcc(f),
                     _ => false,
                 };
                 assert!(ok, "{ctx}: unexpected results\n{}", describe(&r));
