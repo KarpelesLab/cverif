@@ -678,7 +678,7 @@ impl<'a> Parser<'_, 'a> {
             ));
         }
         if deque::is(self.prog, ty) {
-            return self.deque_method(a, name, args);
+            return self.deque_method(a, name, args, depth);
         }
         if self.prog.is_atomic(owner) {
             let receiver = if owner == ty { self.borrow(a)? } else { a };

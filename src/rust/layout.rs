@@ -114,7 +114,7 @@ impl Options {
             if let Some((outer, inner)) = field.split_once('.')
                 && !path.ends_with(future::SUFFIX)
                 && identifier(outer)
-                && matches!(inner, "buf" | "head" | "len")
+                && matches!(inner, "buf" | "head" | "len" | "buf.cap" | "buf.ptr")
             {
                 if deques
                     .entry(outer.into())

@@ -1169,8 +1169,23 @@ rustc's `-Zprint-type-sizes`. This accepts a 16-byte deque aligned to
 four bytes with an eight-byte buffer descriptor and two four-byte
 indices. The verifier models `len()`, `is_empty()` and `clear()`. It
 assumes that clearing the deque zeroes the length and head and leaves
-the buffer unchanged. Allocation, element access and dropping an owned
-deque remain unsupported.
+the buffer unchanged.
+
+For `capacity()`, `front()`, `back()`, `get(i)`, their mutable accessors
+and `pop_front()` or `pop_back()`, also supply both four-byte word
+offsets **relative to the buffer descriptor**. Check the `RawVec` and
+`RawVecInner` fields for the same build.
+
+```sh
+--rust-layout 'app::Queue size=20 align=4 limit@0 items@4 items.buf@0 items.buf.cap@0 items.buf.ptr@4 items.head@8 items.len@12'
+```
+
+The verifier checks the index against the length before accessing
+storage. A successful pop decrements the length, and a front pop also
+advances the head with wraparound at capacity. An empty pop leaves the
+deque unchanged. Element access supports fixed arrays up to 16,384
+numeric elements. Allocation, growth and dropping an owned deque remain
+unsupported.
 
 This option accepts plain structs with named scalar fields, including
 thin references. Lifetime parameters are allowed. Type and const

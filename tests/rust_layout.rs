@@ -97,12 +97,33 @@ fn borrowed_vecdeque_uses_relative_offsets_and_preserves_the_buffer() {
     let mut clobber = CLEAR.to_vec();
     clobber[4] = 0x41; // str r1,[r0,#4] overwrites the buffer
     assert!(matches!(check(&clear, &opts, &clobber).status, Status::Mismatch(_)));
+    // The buffer can itself follow the indices. Here the capacity
+    // is at queue offset 4 + buffer offset 8 + word offset 4.
+    let raw = options(
+        "app::Queue size=20 align=4 limit@0 items@4 items.buf@8 items.buf.cap@4 items.buf.ptr@0 items.head@0 items.len@4",
+    );
+    let capacity = QUEUE.replace("len()", "capacity()");
+    let result = check(&capacity, &raw, LEN);
+    assert_eq!(result.status, Status::Proved, "{result:?}");
+    assert!(
+        result
+            .assumes
+            .iter()
+            .any(|s| s.contains("items.buf.cap@4 items.buf.ptr@0"))
+    );
+    let owned = capacity.replace("q:&Queue", "q:Queue");
+    assert!(matches!(check(&owned, &raw, LEN).status, Status::Unsupported(_)));
     for invalid in [
         LAYOUT.replace("items.buf@0", ""),
         LAYOUT.replace("items.head@8", "items.head@0"),
         LAYOUT.replace("items.len@12", "items.len@10"),
         LAYOUT.replace("items@4", ""),
         format!("{LAYOUT} items.len@12"),
+        format!("{LAYOUT} items.buf.cap@0"),
+        format!("{LAYOUT} items.buf.ptr@4"),
+        format!("{LAYOUT} items.buf.cap@0 items.buf.ptr@0"),
+        format!("{LAYOUT} items.buf.cap@0 items.buf.ptr@8"),
+        format!("{LAYOUT} items.buf.cap@0 items.buf.ptr@4 items.buf.cap@0"),
     ] {
         assert!(SourceOptions::default().rust.add_layout(&invalid).is_err(), "{invalid}");
     }
