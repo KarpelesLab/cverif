@@ -24813,7 +24813,7 @@ mod tests {
         "#;
         let mut prog = crate::c::parse_text("screen.c", src, &Default::default()).unwrap();
         assert!(!prog.readings.is_empty());
-        for reading in &mut prog.readings {
+        for reading in std::sync::Arc::make_mut(&mut prog.readings) {
             reading.prog = std::sync::Arc::new(|| panic!("rebuilt the program after the run deadline"));
         }
         let image = Image::from_raw(

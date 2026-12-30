@@ -1798,7 +1798,7 @@ fn with_readings(
             .map_err(|e| e.into_iter().map(|f| f.1).collect::<Vec<_>>().join("; "))
     };
     let (readings, not_sure) = readings::plan(&prog, &explored, std::sync::Arc::new(assemble_with));
-    prog.readings = readings;
+    prog.readings = readings.into();
     prog.not_sure = not_sure;
     for (i, g) in prog.globals.iter().enumerate() {
         if g.defined

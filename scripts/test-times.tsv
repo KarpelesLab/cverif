@@ -686,6 +686,7 @@ lib	bv::tests::renewed_solver_keeps_answers	0.0
 lib	bv::tests::rom_index_reads_as_the_list	0.0
 lib	bv::tests::shared_rom_survives_solver_changes	0.0
 lib	bv::tests::wide_products_share_the_narrow_one	0.2
+lib	c::ast::tests::a_rewrite_shares_the_reading_plan_and_existing_type_index	0.0
 lib	c::ast::tests::rust_char_keeps_c_builtin_ids_and_canonical_unsigned_int	0.0
 lib	c::callers::tests::alignment_requires_a_local_at_every_call	0.0
 lib	c::callers::tests::quotients_of_constants	0.0

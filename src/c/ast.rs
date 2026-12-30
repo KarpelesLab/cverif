@@ -962,7 +962,9 @@ pub(crate) struct CtMarks {
 #[derive(Clone, Default)]
 pub struct Program {
     pub types: Vec<Type>,
-    type_map: HashMap<Type, TypeId>,
+    // A worker rewriting a loop usually finds every type it needs
+    // already interned. Only a new type needs an independent index.
+    type_map: Rc<HashMap<Type, TypeId>>,
     pub records: Vec<Record>,
     pub globals: Vec<Global>,
     pub funcs: Vec<Func>,
@@ -1062,7 +1064,9 @@ pub struct Program {
     /// The other readings of the program: for units whose source depends on what only the
     /// compiler knows (not_sure answers), the program read with each other answer that
     /// changes something (see [`Reading`]).  Empty in those programs.
-    pub(crate) readings: Vec<Reading>,
+    /// A local rewrite of a function shares this immutable plan, including
+    /// each reading's lists of callers and their dependencies.
+    pub(crate) readings: Rc<[Reading]>,
     /// Functions whose source depends on more not_sure answers than cverif reads it under,
     /// or that a reading cverif could not read changes: (function, why).  UNSUPPORTED.
     pub(crate) not_sure: Vec<(u32, String)>,
@@ -1674,7 +1678,7 @@ impl Program {
         }
         let id = self.types.len() as TypeId;
         self.types.push(t.clone());
-        self.type_map.insert(t, id);
+        Rc::make_mut(&mut self.type_map).insert(t, id);
         id
     }
 
@@ -2523,6 +2527,26 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rewrite_shares_the_reading_plan_and_existing_type_index() {
+        let src = "int f(int x) {\n#if __has_builtin(__builtin_widget)\nreturn x;\n#else\nreturn -x;\n#endif\n}";
+        let mut p = crate::c::parse_text("widget.c", src, &Default::default()).unwrap();
+        assert!(!p.readings.is_empty());
+        let byte_ptr = p.ptr_to(UCHAR);
+        let mut rewrite = p.clone();
+        assert!(Rc::ptr_eq(&p.readings, &rewrite.readings));
+        assert_eq!(rewrite.intern(Type::Ptr(UCHAR)), byte_ptr);
+        assert!(Rc::ptr_eq(&p.type_map, &rewrite.type_map));
+
+        // Different additions on the two sides can have the same id.
+        let next = p.types.len() as TypeId;
+        let t = Type::Array(UINT, Some(1973));
+        assert_eq!(rewrite.intern(t.clone()), next);
+        assert_eq!(p.intern(Type::Array(UINT, Some(1776))), next);
+        assert_ne!(p.ty(next), rewrite.ty(next));
+        assert_eq!(p.intern(t), next + 1);
+    }
 
     #[test]
     fn rust_char_keeps_c_builtin_ids_and_canonical_unsigned_int() {
