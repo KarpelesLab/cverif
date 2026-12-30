@@ -53,3 +53,71 @@ pub fn repeated(mut x: u32) -> u32 {
     apply!(step);
     apply!(step)
 }
+
+macro_rules! kind {
+    ($t:ty) => { 1u32 };
+    ($t:ty = $n:expr) => { $n };
+    ($t:ty > $n:expr) => { $n + 1u32 };
+    ($($other:tt)*) => { 3u32 };
+}
+macro_rules! path {
+    ($p:path = $n:literal) => { $n };
+    ($p:path > $n:literal) => { $n + 1u32 };
+    ($($other:tt)*) => { 3u32 };
+}
+macro_rules! by_path {
+    ($p:path) => { kind!($p + Send) };
+}
+macro_rules! by_type {
+    ($t:ty) => { kind!($t + Send) };
+}
+
+#[unsafe(no_mangle)]
+pub fn bounds(x: u32) -> u32 {
+    x ^ (kind!(A + B)
+        | kind!(for<'a> Fn(&'a u8) + 'static) << 2
+        | kind!('a + Sync) << 4
+        | kind!(?Sized + Send) << 6
+        | kind!((A) + B) << 8
+        | kind!(dyn A +) << 10
+        | by_path!(Vec<u8>) << 12
+        | by_type!(Vec<u8>) << 14)
+}
+
+#[unsafe(no_mangle)]
+pub fn joint_type(x: u32) -> u32 {
+    x ^ (kind!(Vec<u8>=5u32)
+        | kind!(Vec<Vec<u8>>=6u32) << 3
+        | kind!(&Vec<u8>=7u32) << 6
+        | kind!(Vec<u8>> 4u32) << 9
+        | kind!(Vec<u8>>=8u32) << 12
+        | kind!(A + Fn() -> Vec<u8>=2u32) << 15)
+}
+
+#[unsafe(no_mangle)]
+pub fn joint_path(x: u32) -> u32 {
+    x ^ (path!(Vec<u8>=4u32)
+        | path!(Vec<Vec<u8>>=6u32) << 3
+        | path!(Vec<u8>> 1u32) << 6
+        | path!(Vec<u8>>=8u32) << 9
+        | path!(A + B) << 12)
+}
+
+macro_rules! distinct {
+    ($t:ty > = $n:literal) => { 1u32 };
+    (Vec < u8 >>= $n:literal) => { $n };
+    ($($other:tt)*) => { 3u32 };
+}
+macro_rules! pairs {
+    ($($t:ty = $n:literal),+) => { 0u32 $(+ $n)+ };
+}
+macro_rules! chain {
+    ($($t:ty)=+) => { 0u32 $(+ kind!($t))+ };
+}
+
+#[unsafe(no_mangle)]
+pub fn joint_repetition(x: u32) -> u32 {
+    x ^ (pairs!(Vec<u8>=10u32, Vec<Vec<u8>>=11u32)
+        | chain!(Vec<u8>=Vec<Vec<u8>>=u8) << 5
+        | distinct!(Vec<u8>>=4u32) << 9)
+}

@@ -62,12 +62,12 @@ macro_rules! kind {
     };
 }
 
-// Which arm rustc takes here is not decided, and the invocation stays.
+// The meaning of `gen` depends on the edition, so the invocation stays.
 // Its definition is in hand: nothing in it, and nothing in the arguments,
 // is what an item that reaches outside the block is written with.
 #[unsafe(no_mangle)]
 pub extern "C" fn undecided(x: u32) -> u32 {
-    x ^ kind!(u32 + Send)
+    x ^ kind!(gen)
 }
 
 // A macro defined in a block is not expanded. Its uses stay, held against

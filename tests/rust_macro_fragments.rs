@@ -6,17 +6,21 @@ mod rust_source;
 
 #[test]
 fn rustc_macro_fragment_calls() {
-    rust_source::check_fixture_with("rust_macro_fragments", 5, |image| {
+    rust_source::check_fixture_with("rust_macro_fragments", 9, |image| {
         let original = include_str!("corpus/rust_macro_fragments.rs");
         let changed = original
             .replace("rotate_left(3)", "rotate_left(4)")
             .replace("wrapping_sub", "wrapping_add")
             .replace("v ^ y", "v.wrapping_add(y)")
             .replace("x.wrapping_add(z)", "x.wrapping_sub(z)")
-            .replace("wrapping_add(9)", "wrapping_add(8)");
+            .replace("wrapping_add(9)", "wrapping_add(8)")
+            .replace("kind!(A + B)", "kind!(A B)")
+            .replace("kind!(Vec<u8>=5u32)", "kind!(Vec<u8>=6u32)")
+            .replace("path!(Vec<u8>> 1u32)", "path!(Vec<u8>> 2u32)")
+            .replace("distinct!(Vec<u8>>=4u32)", "distinct!(Vec<u8>>=5u32)");
         let p = cverif::rust::parse_text("changed.rs", &changed).unwrap();
         let r = verify(&p, image, &Default::default());
-        assert_eq!(r.funcs.len(), 5);
+        assert_eq!(r.funcs.len(), 9);
         for f in r.funcs {
             assert!(matches!(f.status, Status::Mismatch(_)), "{}: {:?}", f.name, f.status);
         }

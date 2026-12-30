@@ -961,15 +961,15 @@ fn a_fragment_ends_where_rustc_ends_it() {
         assert_eq!(text.matches(old).count(), 1, "{old}");
         cverif::rust::parse_text("boundary.rs", &text.replace(old, new))
     };
-    // Where the end of a type is not certain, the item macro stays
-    // unexpanded and the crate unread.
-    for (old, new) in [
-        ("constant!(SUM: u32 = 5, 2);", "constant!(SUM: Send + Sync = 5, 2);"),
-        ("constant!(SUM: u32 = 5, 2);", "constant!(SUM: Vec<u32>= 5, 2);"),
-        ("constant!(SUM: u32 = 5, 2);", "constant!(SUM: Vec<u32 = 5, 2);"),
-    ] {
-        assert!(read(old, new).is_err(), "{new}");
+    // A bound list or a joined closing angle leaves the optional
+    // initializer for the matcher. A missing angle still stops the crate.
+    let old = "constant!(SUM: u32 = 5, 2);";
+    for new in ["constant!(SUM: Send + Sync = 5, 2);", "constant!(SUM: Vec<u32>= 5, 2);"] {
+        let program = read(old, new).unwrap();
+        let summed = program.funcs.iter().find(|f| &*f.name == "summed").unwrap();
+        assert!(summed.unsupported.is_none(), "{new}");
     }
+    assert!(read(old, "constant!(SUM: Vec<u32 = 5, 2);").is_err());
     // In an expression the function is left out, alone.
     let program = read("pick!(x < y, x | y, x << 2)", "pick!(x @ y < y, x | y, x << 2)").unwrap();
     let function = |name: &str| program.funcs.iter().find(|f| &*f.name == name).unwrap();
@@ -1133,24 +1133,26 @@ fn a_type_or_a_path_is_taken_in_an_arm_that_a_later_arm_could_replace() {
         let function = program.funcs.iter().find(|f| &*f.name == name).unwrap();
         function.unsupported.is_some()
     };
-    // Whether rustc tries a type at these depends on the edition, or the
-    // type is a list of bounds that is not followed: the function that
-    // makes the invocation is left out, alone.
+    // A bound list is a type fragment even where it would not be a
+    // usable type in the expansion. The selected arm can discard it.
     for new in [
         "kind!('a + Send)",
         "kind!(?Sized)",
-        "kind!(async)",
-        "kind!(gen)",
         "kind!(u32 + Send)",
         "kind!(Option<u32>= x)",
     ] {
+        let program = read("kind!(Option<u32>)", new).unwrap();
+        assert!(!unsupported(&program, "types"), "{new}");
+    }
+    // Whether rustc tries a type here still depends on the edition.
+    for new in ["kind!(async)", "kind!(gen)"] {
         let program = read("kind!(Option<u32>)", new).unwrap();
         assert!(unsupported(&program, "types"), "{new}");
         assert!(!unsupported(&program, "paths"), "{new}");
     }
     // A forwarded path goes on as a type before `+`.
     let program = read("kind!($p<u8>) << 6", "kind!($p + Send) << 6").unwrap();
-    assert!(unsupported(&program, "forwarded_paths"));
+    assert!(!unsupported(&program, "forwarded_paths"));
     // Before `!` it names a macro, and one that is not read could add an
     // item to the crate.
     let refused = read("kind!($p<u8>) << 6", "kind!($p!()) << 6").err().unwrap();
@@ -1160,9 +1162,8 @@ fn a_type_or_a_path_is_taken_in_an_arm_that_a_later_arm_could_replace() {
                 #[unsafe(no_mangle)]\npub extern \"C\" fn exprs(x: u32) -> u32 { x ^ first!(x) }";
     let program = cverif::rust::parse_text("arms.rs", &format!("{text}\n{more}")).unwrap();
     assert!(unsupported(&program, "exprs") && !unsupported(&program, "types"));
-    // In an item macro the crate stays unread.
-    assert!(read("adder!(by_six: u32, 6);", "adder!(by_six: 'a + Send, 6);").is_err());
-    assert!(read("adder!(by_six: u32, 6);", "adder!(by_six: u32 + Send, 6);").is_err());
+    // An uncertain type in an item macro still leaves the crate unread.
+    assert!(read("adder!(by_six: u32, 6);", "adder!(by_six: async, 6);").is_err());
 }
 
 #[test]
@@ -1639,11 +1640,7 @@ fn a_macro_left_in_a_block_stops_the_crate_unless_it_adds_no_item() {
         // and a macro in hand that holds an impl and is not expanded.
         (empty, &*pasted, invoke),
         ("        1u32", &*held, invoke),
-        (
-            "kind!(u32 + Send)",
-            "kind!(u32 + Send, dep::attach_drop!(Guard))",
-            invoke,
-        ),
+        ("kind!(gen)", "kind!(gen, dep::attach_drop!(Guard))", invoke),
         ("$v.wrapping_add(9)", "dep::attach_drop!($v)", invoke),
         // An import under the name of `derive` or of `test` is the
         // attribute from there on.
@@ -2441,7 +2438,7 @@ fn a_refusal_for_a_macro_says_where_the_macro_is_from() {
     );
     let local = refusal(&format!(
         "{guard} macro_rules! kind {{ ($t:ty) => {{ impl Marker for $t {{}} }}; ($($t:tt)*) => {{ 2u32 }}; }} \
-         pub fn f() -> u32 {{ kind!(u32 + Send) }}"
+         pub fn f() -> u32 {{ kind!(gen) }}"
     ));
     assert!(
         local.contains("unexpanded Rust macro 'kind!' on line 1 may add items to the crate: its expansion is not read"),
@@ -2578,8 +2575,8 @@ fn a_macro_that_stays_may_write_built_in_attributes() {
         ("#[cold]", "$(#)* [cold]"),
         ("#[cold]", "# $t"),
         ("#[must_use]", "#[must_use] #"),
-        ("kind!(u32 + Send)", "kind!(u32 + Send, #[inline])"),
-        ("kind!(u32 + Send)", "kind!(u32 + Send, #)"),
+        ("kind!(gen)", "kind!(gen, #[inline])"),
+        ("kind!(gen)", "kind!(gen, #)"),
     ] {
         let refused = read(old, new).err().unwrap_or_else(|| panic!("{new} is read"));
         assert!(

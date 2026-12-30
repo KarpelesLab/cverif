@@ -8,6 +8,36 @@ use std::collections::HashMap;
 
 type Bindings<'s> = HashMap<&'s str, Value<'s>>;
 
+// A type or path can consume the first part of a joined token. Keep
+// the rest private to this attempt, including repetition lookahead.
+// The next arm sees the caller's original token trees.
+#[derive(Clone, Copy)]
+struct Input<'a, 's> {
+    tokens: Tokens<'a, 's>,
+    suffix: Option<&'static str>,
+}
+
+impl<'a, 's> Input<'a, 's> {
+    fn new(tokens: Tokens<'a, 's>) -> Self {
+        Self { tokens, suffix: None }
+    }
+
+    fn len(&self) -> usize {
+        self.tokens.t.len() + usize::from(self.suffix.is_some())
+    }
+
+    fn eat(&mut self, text: &str) -> bool {
+        if let Some(suffix) = self.suffix {
+            if suffix != text {
+                return false;
+            }
+            self.suffix = None;
+            return true;
+        }
+        self.tokens.eat(text)
+    }
+}
+
 /// Each repetition axis carries its own length. In a nested matcher the
 /// number of inner arguments may be different for each outer iteration.
 enum Value<'s> {
@@ -70,7 +100,7 @@ impl<'a, 's> Repeat<'a, 's> {
 
     fn collect(
         &self,
-        input: &mut Tokens<'_, 's>,
+        input: &mut Input<'_, 's>,
         vars: &mut Bindings<'s>,
         last: bool,
         depth: usize,
@@ -93,12 +123,12 @@ impl<'a, 's> Repeat<'a, 's> {
             if !first && self.sep.is_some_and(|sep| !next.eat(sep)) {
                 break;
             }
-            let start = next.t.len();
+            let start = next.len();
             let mut group = Bindings::new();
             if !matches(self.body, &mut next, &mut group, last, depth + 1, remaining)? {
                 break;
             }
-            if start == next.t.len() {
+            if start == next.len() {
                 return Err("empty Rust macro repetition".into());
             }
             for (name, value) in group {
@@ -138,7 +168,7 @@ pub(super) fn expand<'s>(
             arms.expect(";")?;
         }
         let mut vars = Bindings::new();
-        let mut input = args;
+        let mut input = Input::new(args);
         let unique = !alternative(arms, args)?;
         // An older edition can interpret a bar after pat as a matcher
         // separator. Without the definition's edition, do not guess how
@@ -151,7 +181,7 @@ pub(super) fn expand<'s>(
         {
             return Err("edition-dependent Rust macro pattern separator".into());
         }
-        if matches(pattern, &mut input, &mut vars, unique, 0, remaining)? && input.t.is_empty() {
+        if matches(pattern, &mut input, &mut vars, unique, 0, remaining)? && input.len() == 0 {
             let mut out = Vec::new();
             transcribe(body, &vars, &mut out, line, context, remaining, &mut Vec::new())?;
             return Ok(out);
@@ -186,7 +216,7 @@ fn alternative(mut arms: Tokens<'_, '_>, input: Tokens<'_, '_>) -> Result<bool> 
 
 fn matches<'s>(
     mut pattern: Tokens<'_, 's>,
-    input: &mut Tokens<'_, 's>,
+    input: &mut Input<'_, 's>,
     vars: &mut Bindings<'s>,
     last: bool,
     depth: usize,
@@ -208,7 +238,12 @@ fn matches<'s>(
             let name = pattern.ident()?;
             pattern.expect(":")?;
             let kind = pattern.next()?;
-            let Some(value) = capture(kind, input, last)? else {
+            // Only a literal (including a repetition separator) can
+            // match a suffix after a type or path in a legal matcher.
+            if input.suffix.is_some() {
+                return Ok(false);
+            }
+            let Some(value) = capture(kind, &mut input.tokens, last, &mut input.suffix)? else {
                 return Ok(false);
             };
             if vars.insert(name, Value::One(value)).is_some() {
@@ -217,18 +252,20 @@ fn matches<'s>(
         } else if token == EMPTY_VIS {
             // A matcher that a macro wrote with a visibility of its own.
             return Err("opaque Rust macro fragment".into());
-        } else if input
-            .t
-            .first()
-            .is_some_and(|t| t.fragment.is_some() || t.text == EMPTY_VIS)
+        } else if input.suffix.is_none()
+            && input
+                .tokens
+                .t
+                .first()
+                .is_some_and(|t| t.fragment.is_some() || t.text == EMPTY_VIS)
         {
             return Ok(false);
         } else if opening(token) {
-            if input.peek() != token {
+            if input.suffix.is_some() || input.tokens.peek() != token {
                 return Ok(false);
             }
-            let mut inner = input.group(token)?;
-            if !matches(pattern.group(token)?, &mut inner, vars, last, depth + 1, remaining)? || !inner.t.is_empty() {
+            let mut inner = Input::new(input.tokens.group(token)?);
+            if !matches(pattern.group(token)?, &mut inner, vars, last, depth + 1, remaining)? || inner.len() != 0 {
                 return Ok(false);
             }
         } else {
@@ -380,7 +417,12 @@ fn visibility<'s>(input: &mut Tokens<'_, 's>) -> Result<Vec<Token<'s>>> {
     }])
 }
 
-fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Option<Vec<Token<'s>>>> {
+fn capture<'s>(
+    kind: &str,
+    input: &mut Tokens<'_, 's>,
+    last: bool,
+    suffix: &mut Option<&'static str>,
+) -> Result<Option<Vec<Token<'s>>>> {
     let before = input.t;
     // Even a visibility, which can be empty, needs a token to stand before.
     if before.is_empty() {
@@ -418,13 +460,12 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
                 _ => return Err("opaque Rust macro fragment".into()),
             }
         }
-        tree(input)?;
-        // A path goes on as a type before `+` and `!`: a list of bounds
-        // in some editions, and the arguments of a macro.
-        if !last && kind == "ty" && fragment.kind == FragmentKind::Path && matches!(input.peek(), "+" | "!") {
-            return Err("ambiguous Rust macro fragment boundary".into());
+        // Recapturing a path as a type (or vice versa) changes what
+        // the next matcher can do with it, including adding bounds.
+        if !matches!(kind, "ty" | "path") || !matches!(fragment.kind, FragmentKind::Type | FragmentKind::Path) {
+            tree(input)?;
+            return Ok(Some(before[..before.len() - input.t.len()].to_vec()));
         }
-        return Ok(Some(before[..before.len() - input.t.len()].to_vec()));
     }
     match kind {
         "tt" => tree(input)?,
@@ -479,7 +520,7 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
             }
             if opening(input.peek()) {
                 tree(input)?;
-            } else if input.eat("=") && (input.peek() == "-" || capture("literal", input, true)?.is_none()) {
+            } else if input.eat("=") && (input.peek() == "-" || capture("literal", input, true, suffix)?.is_none()) {
                 return Err("expected a literal in a Rust meta fragment".into());
             }
             if !last && !matches!(input.peek(), "" | ",") {
@@ -492,23 +533,34 @@ fn capture<'s>(kind: &str, input: &mut Tokens<'_, 's>, last: bool) -> Result<Opt
             // type or a path is taken in any arm: its extent is followed
             // token by token, and what follows it decides whether the arm
             // matches. An expression is only followed up to the `,`, `;`
-            // or `=>` that has to come after it in the arm that matches:
-            // it is taken only when no later arm could be that one.
-            if !last && !matches!(kind, "ty" | "path") {
+            // or `=>` that has to come after it in the arm that matches.
+            // Only take an uncertain one when no later arm could match.
+            // A single number or boolean before a legal follower is
+            // unambiguously a whole expression in every edition.
+            let simple = before[0].fragment.is_none()
+                && (first.starts_with(|c: char| c.is_ascii_digit()) || matches!(first, "true" | "false"))
+                && before.get(1).is_none_or(|t| matches!(t.text, "," | ";" | "=>"));
+            if !last && !matches!(kind, "ty" | "path") && !simple {
                 return Err("ambiguous Rust macro fragment".into());
             }
-            let found = match kind {
+            let end = match kind {
                 "ty" => extent::type_fragment(input, last)?,
                 "path" => extent::path_fragment(input)?,
-                _ => extent::expression(input)?,
+                _ => extent::expression(input)?.then_some(extent::End::Whole),
             };
-            if !found {
-                return Ok(None);
+            match end {
+                None => return Ok(None),
+                Some(extent::End::Joint(rest)) => *suffix = Some(rest),
+                Some(extent::End::Whole) => {}
             }
         }
         _ => return Err(format!("unsupported Rust macro fragment '{kind}'")),
     }
     let mut captured = before[..before.len() - input.t.len()].to_vec();
+    if let Some(rest) = *suffix {
+        let last = captured.last_mut().ok_or("missing Rust macro fragment")?;
+        last.text = last.text.strip_suffix(rest).ok_or("split Rust macro fragment")?;
+    }
     if matches!(kind, "expr" | "expr_2021") {
         // An expression fragment is an opaque operand even when transcribed
         // next to an operator with higher precedence.
@@ -621,6 +673,46 @@ fn transcribe<'s>(
 mod tests {
     use super::expand;
     use crate::rust::{cfg::cursor, lex::lex};
+
+    #[test]
+    fn joint_angles_only_split_inside_the_matching_type_or_path() {
+        for (matcher, args, result) in [
+            ("($t:ty = $x:tt) => { $t ; $x }", "Vec<u8>=x", "Vec<u8>;x"),
+            ("(($t:path > $x:tt)) => { $t ; $x }", "(Vec<u8>>x)", "Vec<u8>;x"),
+            (
+                "($t:ty = $x:tt) => { $t ; $x }",
+                "A + Vec<Vec<u8>>=x",
+                "A+Vec<Vec<u8>>;x",
+            ),
+            (
+                "($($t:ty)=+) => { $($t);+ }",
+                "Vec<u8>=Vec<Vec<u8>>=T",
+                "Vec<u8>;Vec<Vec<u8>>;T",
+            ),
+        ] {
+            let def = lex(matcher).unwrap();
+            let args = lex(args).unwrap();
+            let out = expand(cursor(&def), cursor(&args), 1, 1, &mut 100).unwrap();
+            assert_eq!(out.iter().map(|t| t.text).collect::<String>(), result);
+            let end = out.iter().position(|t| t.text == ";").unwrap();
+            assert_eq!(out[0].fragment.unwrap().len as usize, end);
+        }
+        // A leftover suffix prevents a match even at end of input.
+        // A later tt arm sees exactly the caller's original tokens.
+        let def = lex("($t:ty) => { no }; ($($x:tt)*) => { $($x)* }").unwrap();
+        for text in [
+            "Vec<u8>=",
+            "Vec<Vec<u8>>=",
+            "Vec<u8>>",
+            "Vec<u8>>=x",
+            "a >= b",
+            "a >>= 2",
+        ] {
+            let args = lex(text).unwrap();
+            let out = expand(cursor(&def), cursor(&args), 1, 1, &mut 100).unwrap();
+            assert!(out.iter().map(|t| t.text).eq(args.iter().map(|t| t.text)), "{text}");
+        }
+    }
 
     #[test]
     fn macro_bindings_keep_their_context_after_substitution() {

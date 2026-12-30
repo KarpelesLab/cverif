@@ -38,8 +38,8 @@ pub unsafe extern "C" fn held(p: *mut u32, x: u32) -> u32 {
     x.wrapping_add(1)
 }
 
-// Which arm rustc takes here is not decided, and the invocation stays.
+// The meaning of `gen` depends on the edition, so the invocation stays.
 #[unsafe(no_mangle)]
 pub extern "C" fn undecided(x: u32) -> u32 {
-    x ^ kind!(u32 + Send)
+    x ^ kind!(gen)
 }
