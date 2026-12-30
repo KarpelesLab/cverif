@@ -655,7 +655,11 @@ end of the access where `d > 0`, and from the access up to `p` (with those of
 the access) where `d < 0`, are all inside or all outside every object that
 the path accesses by name and whose extent the source says. For `d < 0` the
 pointer may be the one past the end of the object, so `p` itself is not
-counted in. For each condition, what makes its negation undefined:
+counted in. (`d` is read with a sign, as the compilers compile it and as the
+condition that the object does not wrap around the address space reads it
+already: a step of 2^31 bytes or more one way is a step the other way, and
+nothing is taken of one of exactly 2^31.) For each condition, what makes its
+negation undefined:
 
 | assumed | undefined otherwise by |
 |---|---|
