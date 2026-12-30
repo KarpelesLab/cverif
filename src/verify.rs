@@ -16761,6 +16761,21 @@ fn verify_attempt(
             other.c11 = c11;
             verify_function(prog, image, &other, fid, opts)
         };
+        // A retry is a complete verification. The first attempt may have
+        // stopped before a second branch called a different routine. Do
+        // not rebuild the retry's dependencies, assumptions or explanation
+        // from this attempt's job and path state (#275).
+        let (_, calls, conflicts, props) = ctx.prover.counters();
+        let spent = (
+            start.elapsed().as_millis(),
+            calls,
+            conflicts,
+            props / 1000 + ctx.tm.len() as u64,
+        );
+        let finish = |outcome, other| {
+            LOG_SCANS.with(|c| c.set(c.get() + ctx.log_scans));
+            (with_spent(outcome, spent, other), None)
+        };
         let again = read_as(crate::c::exec::C11::Library);
         let better = match (&again.report.status, &out.report.status) {
             (Status::Proved, _) => true,
@@ -16769,26 +16784,38 @@ fn verify_attempt(
             _ => false,
         };
         if better {
-            out.report = again.report;
-            out.cov = again.cov;
-            out.bytes = again.bytes;
-            why_mismatch = None;
-        } else if matches!(out.report.status, Status::Mismatch(_)) || matches!(again.report.status, Status::Mismatch(_))
-        {
+            return finish(again, Effort::default());
+        }
+        if matches!(out.report.status, Status::Mismatch(_)) || matches!(again.report.status, Status::Mismatch(_)) {
             let strict = read_as(crate::c::exec::C11::Strict);
-            if let Status::Mismatch(_) = &strict.report.status {
-                out.report.status = strict.report.status;
-            } else {
-                let why = match (&out.report.status, &again.report.status) {
-                    (Status::Mismatch(why), _) | (_, Status::Mismatch(why)) => why.clone(),
-                    _ => unreachable!(),
-                };
-                out.report.status = Status::Inconclusive(format!("{why}; {C11_OPEN}"));
-                out.cov.clear();
-                out.bytes.clear();
-                ct_hooks::ct_unsettled(&mut out.report);
+            if matches!(strict.report.status, Status::Mismatch(_)) {
+                let r = &again.report;
+                return finish(strict, (r.millis, r.sat_calls, r.conflicts, r.work));
             }
-            why_mismatch = None;
+            let why = match (&out.report.status, &again.report.status) {
+                (Status::Mismatch(why), _) => why,
+                (_, Status::Mismatch(why)) => {
+                    why_mismatch = again.report.detail.and_then(|d| d.explanation);
+                    why
+                }
+                _ => unreachable!(),
+            };
+            let reason = match &strict.report.status {
+                Status::Proved => format!("{why}; {C11_OPEN}"),
+                status => format!(
+                    "{why}; excluding calls whose results C11 leaves open gave {} ({})",
+                    status.label(),
+                    status.detail()
+                ),
+            };
+            if let Some(e) = &mut why_mismatch {
+                e.outcome = "inconclusive".into();
+                e.reason.clone_from(&reason);
+            }
+            out.report.status = Status::Inconclusive(reason);
+            out.cov.clear();
+            out.bytes.clear();
+            ct_hooks::ct_unsettled(&mut out.report);
         }
     }
     if matches!(out.report.status, Status::Mismatch(_) | Status::Unsupported(_))
@@ -17847,8 +17874,8 @@ const ALIGNMENT_OF: &str = "the alignment of the result of ";
 
 /// What a result says where a difference was found only with a call of `fabs`, `fmax` or
 /// `fmin` whose result C11 leaves open (see `verify_attempt`).
-const C11_OPEN: &str = "found only where C11 leaves open what the fabs, fmax or fmin routine the binary calls returns \
-                        (zeros of opposite signs, two NaNs, a signalling NaN): no difference is shown, and nothing is proved";
+const C11_OPEN: &str = "found only where C11 leaves open the result of fabs, fmax or fmin \
+                        (a NaN argument of fabs, two NaNs, a signalling NaN or zeros of opposite signs)";
 
 /// What a reading made with that promise (`CEnv::allocation_alignment`) names where it gave
 /// a call the promise and found no difference.  It is read by the attempt that asked for

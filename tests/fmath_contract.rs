@@ -364,6 +364,25 @@ fn a_routine_is_proved_through_an_outlined_piece() {
     }
     assert_caller(&r, "set_soc", &["fmaxf", "fminf"], "m33-outlined");
     assert_caller(&r, "mag", &["fabsf"], "m33-outlined");
+
+    // Exchange the comparison operands only in fmaxf. The shared
+    // tail is still correct for fminf, which must stay proved.
+    let mut image = image;
+    let start = image.symbols.iter().find(|s| s.name == "fmaxf").unwrap().addr;
+    let code = &mut image.segments[0];
+    let offset = (start - code.addr) as usize;
+    let cmp = &mut code.data[offset..offset + 4];
+    assert_eq!(cmp, [0xf4, 0xee, 0x40, 0x0a]);
+    cmp.copy_from_slice(&[0xb4, 0xee, 0x60, 0x0a]);
+    let prog = cverif::c::parse_text("use.c", &text("use.c"), &cverif::c::Options::for_image(&image)).unwrap();
+    let changed = verify(&prog, &image, &options());
+    assert_routine(&changed, "fminf", "unchanged comparison");
+    assert!(
+        matches!(func(&changed, "fmaxf").status, Status::Mismatch(_)),
+        "{}",
+        describe(&changed)
+    );
+    assert_unproved(&changed, "set_soc", "fmaxf", "changed comparison");
 }
 
 /// What a call of a right routine may be taken for, by callers whose binary is not their
@@ -391,6 +410,13 @@ fn a_call_is_what_the_routine_returns_and_no_more() {
                 matches!(&func(&r, name).status, Status::Inconclusive(why) if why.contains(OPEN)),
                 "{tag}: {name}:\n{d}"
             );
+            let e = func(&r, name)
+                .detail
+                .as_ref()
+                .and_then(|d| d.explanation.as_ref())
+                .expect("open C11 choice");
+            assert_eq!(e.outcome, "inconclusive");
+            assert!(e.reason.contains(OPEN), "{tag}: {name}: {e:?}");
         }
         // Another function, another constant, another argument: differences, found where
         // the standard fixes the result.
@@ -400,6 +426,16 @@ fn a_call_is_what_the_routine_returns_and_no_more() {
                 "{tag}: {name}:\n{d}"
             );
         }
+        // The strict retry supplies the real counterexample. The
+        // first reading's witness can be a free NaN or signed-zero choice.
+        let wrong = func(&r, "wrongop");
+        let w = wrong
+            .detail
+            .as_ref()
+            .and_then(|d| d.explanation.as_ref())
+            .expect("strict C11 mismatch");
+        assert_eq!(w.outcome, "mismatch");
+        assert!(w.has_model && !w.inputs.is_empty(), "{tag}: {w:?}");
         // A comparison in the source is no call of `fmax`: it differs for a NaN.
         if has(&r, "notmax") {
             assert!(
@@ -410,12 +446,52 @@ fn a_call_is_what_the_routine_returns_and_no_more() {
     }
 }
 
+/// The IEEE comparison can stop on the first branch, e.g. on a signalling
+/// NaN. The successful C11 retry must carry both routine dependencies.
+#[test]
+fn c11_retries_keep_the_routines_of_every_branch() {
+    let source = "float fminf(float,float); float fmaxf(float,float);
+                  float choose(float x, float y, int lower) {
+                      if (lower) return fminf(x,y);
+                      return fmaxf(x,y);
+                  }";
+    // choose: cbz r0, max; b min; max: b max_impl
+    // min: vminnm.f32 s0,s0,s1; bx lr
+    // max_impl: vmaxnm.f32 s0,s0,s1; bx lr
+    let good = [
+        0xb100u16, 0xe000, 0xe002, 0xfe80, 0x0a60, 0x4770, 0xfe80, 0x0a20, 0x4770,
+    ];
+    let nm = "8000 6 T choose\n8006 6 T fminf\n800c 6 T fmaxf\n";
+    for wrong in [None, Some(("fminf", 3)), Some(("fmaxf", 6))] {
+        let mut insns = good;
+        if let Some((_, start)) = wrong {
+            // Reverse just one operation.
+            insns[start + 1] ^= 0x40;
+        }
+        let code: Vec<u8> = insns.into_iter().flat_map(u16::to_le_bytes).collect();
+        let mut image = cverif::image::Image::from_raw(&code, 0x8000, nm).unwrap();
+        image.profile = image.profile.declared(Some("cortex-m33"), Some("fpv5-sp-d16")).unwrap();
+        image.hard_float = true;
+        let prog = cverif::c::parse_text("choose.c", source, &cverif::c::Options::for_image(&image)).unwrap();
+        let report = verify(&prog, &image, &options());
+        if let Some((routine, _)) = wrong {
+            assert!(
+                matches!(func(&report, routine).status, Status::Mismatch(_)),
+                "{}",
+                describe(&report)
+            );
+            assert_unproved(&report, "choose", routine, "changed selector");
+        } else {
+            assert_caller(&report, "choose", &["fminf", "fmaxf"], "both branches");
+        }
+    }
+}
+
 /// A piece of code that changes a floating-point register before it jumps to a function is
 /// not a linker stub: `vmov.f32 s0, s1` and a jump to `g` calls `g` with the second
 /// argument, and a caller whose source calls `g` with the first is not proved.  (A jump
 /// alone is a stub, and a call of it a call of `g`.)
 #[test]
-#[ignore = "unfinished (#275): fails on the work in progress it tests"]
 fn a_jump_that_moves_a_float_argument_is_no_stub() {
     // g:      vmov.f32 s15, #1.0; vadd.f32 s0, s0, s15; bx lr; nop
     // caller: b.w stub
@@ -438,8 +514,9 @@ fn a_jump_that_moves_a_float_argument_is_no_stub() {
         let r = verify(&prog, &image, &options());
         let d = describe(&r);
         assert_eq!(func(&r, "g").status, Status::Proved, "{d}");
-        // (`caller`, a jump alone, is a stub in both: one more where `stub` is.)
-        assert_eq!(r.veneers, 1 + stub as usize, "{d}");
+        // Source-defined functions like caller retain their own entry
+        // even if the entire body is a jump. Only stub lacks a body.
+        assert_eq!(r.veneers, usize::from(stub), "{d}");
         if stub {
             assert_eq!(func(&r, "caller").status, Status::Proved, "{d}");
         } else {
@@ -887,6 +964,8 @@ fn rust_s_routines() {
         ("thumbv6m-none-eabi", "gcc-m0plus"),
         ("thumbv7em-none-eabi", "gcc-m3"),
         ("thumbv7em-none-eabihf", "gcc-m4f"),
+        // The M33 also runs these hard-float Armv7E-M routines.
+        ("thumbv7em-none-eabihf", "gcc-m33"),
     ] {
         let t = TARGETS.iter().find(|t| t.tag == tag).unwrap();
         let libdir = Command::new("rustc")
@@ -916,15 +995,14 @@ fn rust_s_routines() {
             .filter(|c| !(t.soft && c.0 == "interpolate"))
             .collect();
         let names: Vec<&str> = callers.iter().map(|c| c.0).collect();
-        // (Built as a hosted program is: the compiler has `fabs` in line, and calls
-        // `fmaxf` and `fminf` where the unit has no instruction for them.)
-        let elf = compile(
-            &format!("rust-{target}"),
-            t,
-            "use.c",
-            &["-O2", "-g", "-ffunction-sections"],
-        )
-        .and_then(|program| {
+        // Keep all three calls in the M33 image, including fabsf which
+        // GCC normally replaces with a VABS instruction (#275).
+        let flags: &[&str] = if tag == "gcc-m33" {
+            &["-Os", "-g", "-ffunction-sections", "-fno-builtin"]
+        } else {
+            &["-O2", "-g", "-ffunction-sections"]
+        };
+        let elf = compile(&format!("rust-{target}"), t, "use.c", flags).and_then(|program| {
             link(
                 &format!("rust-{target}"),
                 t,
@@ -938,8 +1016,16 @@ fn rust_s_routines() {
         let Some(elf) = elf else {
             continue;
         };
-        let what = format!("{target} with Rust's compiler_builtins");
+        let what = format!("{tag} with Rust's {target} compiler_builtins");
         let r = check(&elf, "use.c");
         consistent(&r, &callers, &what);
+        if tag == "gcc-m33" {
+            for name in ["fabsf", "fmaxf", "fminf"] {
+                assert_routine(&r, name, &what);
+            }
+            assert_caller(&r, "set_soc", &["fminf", "fmaxf"], &what);
+            assert_caller(&r, "interpolate", &["fabsf"], &what);
+            assert_caller(&r, "mag", &["fabsf"], &what);
+        }
     }
 }

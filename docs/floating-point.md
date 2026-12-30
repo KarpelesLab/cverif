@@ -3,8 +3,8 @@
 Floating point is supported for code built for software floating point (the
 default for Cortex-M0/M3, `-msoft-float` elsewhere) and for the floating-point
 units of the Cortex-M4F (FPv4-SP), M7 (FPv5 with double precision) and M33
-(FPv5-SP). Values are IEEE bit patterns. Comparisons, negation, `fabs`,
-`fmin`/`fmax` (maxNum/minNum), conversions from signed or unsigned
+(FPv5-SP). Values are IEEE bit patterns. Comparisons, negation, IEEE
+`abs`, `minNum` and `maxNum`, conversions from signed or unsigned
 32-bit and 64-bit integers to either format and widening from single to double
 precision use exact bit-level formulas. The prover
 models addition, multiplication, division, square root, fused multiply-add,
@@ -86,9 +86,28 @@ function did not compute itself, the result of an external call, a volatile
 read — is assumed not to be a signalling NaN, a precondition recorded with the
 conditions for defined behaviour. Quiet NaNs remain possible inputs, so code
 that differs for a quiet NaN is still a mismatch. The report prints the
-assumption and the functions it was applied in. `fmin`/`fmax` and VMAXNM/VMINNM
-are exact bit-level formulas (a quiet NaN loses against a number, a signalling
-NaN gives a NaN, +0 > -0), so such code is proved, not merely left unrefuted.
+assumption and the functions it was applied in. The `VMAXNM` and `VMINNM`
+instructions use exact bit-level formulas. A quiet NaN loses against a
+number, a signalling NaN gives a NaN and +0 ranks above -0.
+
+For linked calls of `fabs`, `fmin` and `fmax`, including the `f` and `l`
+forms, cverif checks the routine's code against its C11 contract. This
+includes weak symbols from Rust's `compiler_builtins` and code that LLVM
+moves into shared routines. A caller's proof depends on the checks for
+every routine it uses, including routines reached on different branches.
+
+* `fabs` returns the absolute value, mapping -0 to +0 and -∞ to +∞.
+  A quiet NaN gives a quiet NaN.
+* `fmin` and `fmax` return the smaller and larger number respectively.
+  Either zero is allowed for opposite signed zeros. With one quiet NaN
+  and one number they return the number. Two quiet NaNs give a quiet NaN.
+* C11 leaves the sign and payload of a quiet NaN result open. A signalling
+  NaN argument places no restriction on the return value.
+
+If the IEEE comparison fails, cverif retries the source calls with the
+choices allowed to the linked routines. If a difference remains, cverif
+looks for a counterexample on inputs where C11 fixes the result of each
+call. A difference confined to choices left open is `INCONCLUSIVE`.
 
 A fused multiply-add (`VFMA`, `fma()`) rounds once and is a function of its own,
 never a multiplication followed by an addition; the non-fused `VMLA`/`VMLS`/
@@ -146,8 +165,7 @@ It is proved only if proved both ways and otherwise INCONCLUSIVE (`not_sure`). A
 needs nothing. `#pragma STDC FP_CONTRACT OFF`
 anywhere in a unit turns it off for the whole unit. With contraction off a
 fused multiply-add is a mismatch (with an input whose result differs).
-`sqrt`, `fma`, `fmin`, `fmax`,
-`trunc`, `floor`, `ceil`, `round`, `rint`, `nearbyint` (and their `float`
+`sqrt`, `fma`, `trunc`, `floor`, `ceil`, `round`, `rint`, `nearbyint` (and their `float`
 versions and `__builtin_` forms) are the correctly rounded IEEE operations on
 both sides, whether the binary computes them with an instruction or calls the
 library; the `errno` they may set with `-fmath-errno` is not modelled.
