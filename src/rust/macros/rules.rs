@@ -144,8 +144,11 @@ impl<'a, 's> Repeat<'a, 's> {
         remaining: &mut usize,
     ) -> Result<bool> {
         // Bind empty sequences even if the pattern matches zero times.
+        // A nested repetition can itself start with a colon, as in
+        // `$(: $bound:path)?`. Only `$name:` introduces a binding.
         for triple in self.body.t.windows(3) {
             if triple[0].text == "$"
+                && triple[1].text != "("
                 && triple[2].text == ":"
                 && vars.insert(triple[1].text, Value::Many(Vec::new())).is_some()
             {

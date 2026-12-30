@@ -526,11 +526,26 @@ fn nested_repetitions_preserve_order_lengths_and_precedence() {
         #[no_mangle] pub extern "C" fn f() -> u32 { order!(1,2 + 3,4) }
     "#;
     assert_eq!(status(src, &[10, 0x20, 0x70, 0x47]), Status::Proved);
+
+    // A nested optional bound starts with `$(:`. The opening delimiter
+    // isn't a capture name shared by the two optional repetitions.
+    let src = r#"
+        macro_rules! pairs {
+            ($($a:literal $(: $b:literal)? ; $c:literal $(: $d:literal)?),*) => {
+                0 $( + $a $( + $b )? + $c $( + $d * 2 )? )*
+            }
+        }
+        #[no_mangle] fn f() -> u32 { pairs!(1:2;3,4;5:6) }
+    "#;
+    let code = &[27, 0x20, 0x70, 0x47];
+    assert_eq!(status(src, code), Status::Proved);
+    assert!(matches!(status(&src.replace("5:6", "5:7"), code), Status::Mismatch(_)));
 }
 
 #[test]
 fn invalid_repetitions_are_rejected() {
     for (def, arg) in [
+        ("($($x:ident : $x:ident),*) => { 42 }", "x:x"),
         ("($($x:ident),+; $($y:ident),+) => { 0 $( + $x + $y )+ }", "x,x;x"),
         ("($($x:ident),*) => { $x }", "x"),
         ("($($x:ident),*) => { 1 $( + $x )+ }", ""),
