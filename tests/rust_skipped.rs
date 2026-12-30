@@ -4550,3 +4550,84 @@ fn glob_imports_can_bring_local_modules_named_like_a_dependency_or_bool() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn opaque_derive_reexports_keep_the_macro_namespace() {
+    let dir = scratch("derive-index");
+    let (main, facade, derives) = (dir.join("app.rs"), dir.join("facade.rs"), dir.join("derives.rs"));
+    let stream = [
+        artifact(&derives, "generator@1", "generator", "proc-macro"),
+        artifact(&facade, "facade", "facade", "lib"),
+        artifact(&main, "firmware", "firmware", "lib"),
+    ];
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"facade","pkg":"facade","dep_kinds":[{"kind":null}]}]},
+        {"id":"facade","deps":[{"name":"derive_api","pkg":"generator@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"generator@1","deps":[]}
+    ]}}"#;
+    let origin = r#"
+        extern crate proc_macro;
+        #[proc_macro_derive(Message, attributes(field))]
+        pub fn make(_: proc_macro::TokenStream) -> proc_macro::TokenStream { panic!() }
+    "#;
+    let lib = r#"
+        pub trait Message {}
+        #[derive(Clone, Copy)]
+        struct Record(u32);
+        pub fn add(x:u32)->u32 { x.wrapping_add(3) }
+        #[macro_use] extern crate derive_api;
+        pub use derive_api::*;
+    "#;
+    let function = "#[no_mangle] pub fn f(x:u32)->u32 { facade::add(x) }";
+    let check = |macros: &str, library: &str, app: &str| {
+        let src = format!("{function} {app}");
+        cargo_status(
+            "derive-index",
+            &stream,
+            graph,
+            &[(&main, &src), (&facade, library), (&derives, macros)],
+        )
+    };
+    assert_eq!(check(origin, lib, "use facade::Message;").unwrap(), Status::Proved);
+    let changed = lib.replace("add(3)", "add(4)");
+    assert!(matches!(check(origin, &changed, "").unwrap(), Status::Mismatch(_)));
+    for src in [
+        "#[derive(::facade::Message)] struct A;",
+        "use facade::Message as Clone; #[derive(Clone)] struct A;",
+        "use facade::*; #[derive(Message)] struct A;",
+        "use facade::Message as Copy; fn g() { #[derive(Copy)] struct A; }",
+        "use facade::Message as assert; fn g() { assert!(true); }",
+    ] {
+        assert!(check(origin, lib, src).is_err(), "{src}");
+    }
+    for extra in [
+        "#[proc_macro] pub fn make_extra() {}",
+        "#[proc_macro_attribute] pub fn attr() {}",
+        "#[proc_macro_derive(Clone)] pub fn other() {}",
+        "#[proc_macro_derive(derive)] pub fn other() {}",
+        "#[cfg_attr(all(), proc_macro_derive(Hidden))] pub fn conditional() {}",
+        "#[inject] fn extra() {}",
+        "fn extra() { #![inject] }",
+        "mod extra { #![inject] }",
+        "#[cfg(feature=\"v2\")] #[proc_macro_derive(Other)] pub fn optional() {}",
+        "include!(\"other.rs\");",
+        "generate!{}",
+    ] {
+        let origin = format!("{origin} {extra}");
+        assert!(check(&origin, lib, "").is_err(), "{extra}");
+    }
+    let child = dir.join("child.rs");
+    let with_child = format!("{origin} mod child;");
+    assert!(check(&with_child, lib, "").is_err());
+    std::fs::write(&child, "#![inject]").unwrap();
+    assert!(check(&with_child, lib, "").is_err());
+    std::fs::write(&child, "fn helper() {}").unwrap();
+    assert_eq!(check(&with_child, lib, "").unwrap(), Status::Proved);
+    for extra in [
+        "#[derive(Message)] struct A;",
+        "use self::Message as Clone; #[derive(Clone)] struct A;",
+    ] {
+        assert!(check(origin, &format!("{lib} {extra}"), "").is_err(), "{extra}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

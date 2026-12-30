@@ -2,6 +2,7 @@
 //! enabled features, build-script cfgs and the profile actually used.
 //! Reading an existing build record never runs a build script.
 mod graph;
+mod procedural;
 use super::Options;
 use crate::json::Json;
 use std::collections::BTreeMap;
@@ -103,7 +104,7 @@ pub fn parse_with_metadata(
     let mut scripts = BTreeMap::new();
     let mut out_dirs = BTreeMap::<String, Option<String>>::new();
     let mut targets = Vec::new();
-    let mut proc_macros = std::collections::BTreeSet::new();
+    let mut proc_macros = BTreeMap::new();
     for (n, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -149,7 +150,13 @@ pub fn parse_with_metadata(
                 let target = msg.field("target")?;
                 let kinds = target.strings("kind")?;
                 if kinds.iter().any(|k| k == "proc-macro") {
-                    proc_macros.insert(msg.string("package_id")?.to_string());
+                    let root = target.string("src_path").ok().map(PathBuf::from);
+                    let roots = proc_macros
+                        .entry(msg.string("package_id")?.to_string())
+                        .or_insert(root.clone());
+                    if *roots != root {
+                        *roots = None;
+                    }
                 }
                 if kinds
                     .iter()

@@ -355,6 +355,7 @@ impl Globs {
 
 /// A library exposes only unrestricted public items. A private module's
 /// items may still be exported under other names by a public re-export.
+#[derive(Default)]
 pub(in crate::rust) struct Exports {
     modules: BTreeMap<String, BTreeSet<String>>,
     // A public module or crate alias can expose a dependency's macros
@@ -381,6 +382,24 @@ pub(super) use macros::MacroMembers;
 type ExportedMembers = (BTreeMap<String, Visibility>, BTreeMap<String, MacroBinding>, bool);
 
 impl Library {
+    /// A procedural macro crate has no ordinary item exports. Carry
+    /// all derive names through globs and renames so a re-export as
+    /// Clone cannot be mistaken for the standard derive.
+    pub(super) fn derive_exports(name: &str, derives: &BTreeSet<String>) -> Self {
+        let mut exports = Exports::default();
+        exports.modules.insert(String::new(), BTreeSet::new());
+        Self {
+            macro_root: format!("<derive {name}>"),
+            exports,
+            macros: derives
+                .iter()
+                .map(|n| (n.clone(), Arc::from([crate::rust::macros::DERIVE.to_owned()])))
+                .collect(),
+            names: Names::default(),
+            functions: HashMap::new(),
+        }
+    }
+
     /// Each segment named by another crate must be public. Resolving
     /// one such segment can lead through private implementation modules
     /// or to a re-export of an entire dependency.

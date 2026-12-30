@@ -162,6 +162,13 @@ fn supported(
             .all(|field| supported(prog, candidates, field.ty, name, budget, depth + 1))
 }
 
+pub(super) fn builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "Copy" | "Clone" | "Debug" | "PartialEq" | "Eq" | "Default" | "Hash" | "PartialOrd" | "Ord"
+    )
+}
+
 pub(super) fn traits<'a>(names: &Names, d: &'a Decl<'_>) -> Result<Vec<&'a str>> {
     let mut traits = Vec::new();
     for spelling in &d.export.derives {

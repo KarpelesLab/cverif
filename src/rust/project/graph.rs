@@ -177,7 +177,7 @@ pub(super) fn resolve(
     artifacts: BTreeMap<PathBuf, Artifact>,
     text: Option<&str>,
     only: Option<&str>,
-    proc_macros: &BTreeSet<String>,
+    proc_macros: &BTreeMap<String, Option<PathBuf>>,
 ) -> Result<Vec<Target>, String> {
     let (graph, versions) = text.map(metadata).transpose()?.unzip();
     let versions = versions.unwrap_or_default();
@@ -225,6 +225,8 @@ pub(super) fn resolve(
     }
     let mut selected = BTreeMap::new();
     let mut instances = BTreeMap::new();
+    // Inspect a selected host crate only once across all its consumers.
+    let mut derives = BTreeMap::new();
     while let Some(item) = pending.pop() {
         if selected.contains_key(&item.target.path) {
             continue;
@@ -265,8 +267,16 @@ pub(super) fn resolve(
             } else {
                 // No library of this package was read (a procedural macro
                 // crate). Its name still stands for it in the source.
-                if proc_macros.contains(&package) {
-                    target.options.proc_macro_dependencies.insert(name.clone());
+                if let Some(root) = proc_macros.get(&package) {
+                    let exports = derives.entry(package).or_insert_with(|| {
+                        root.as_deref()
+                            .and_then(super::procedural::exports)
+                            .map(std::sync::Arc::new)
+                    });
+                    target
+                        .options
+                        .proc_macro_dependencies
+                        .insert(name.clone(), exports.clone());
                 }
                 target.options.opaque_dependencies.insert(name);
             }

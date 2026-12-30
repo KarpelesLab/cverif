@@ -9,6 +9,7 @@
 mod builtin;
 mod extent;
 mod external;
+pub(super) use external::DERIVE;
 mod include;
 pub(super) use include::{Included, freeze};
 mod item;

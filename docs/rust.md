@@ -1006,7 +1006,18 @@ tokens keep the caller's scope, including when forwarded to another
 macro. Fragment matching and hygiene remain partial. Unsupported
 expansions can leave an expression unreadable or prevent reading the
 module. The `cfg!` macro uses the same
-build predicates as `#[cfg]`. Procedural macros are outside this model.
+build predicates as `#[cfg]`.
+
+cverif never runs procedural macros. A library can re-export custom
+derive names through `#[macro_use] extern crate` and `pub use` when the
+Cargo build identifies the exporting crate and its source declares
+only explicit, nonstandard derive names starting with a capital letter.
+For example, `prost` re-exports the `Message` derive alongside a trait
+of the same name. cverif tracks the macro name separately through globs
+and renames. Using `#[derive(::prost::Message)]` still prevents reading
+the consuming crate. Unreadable declarations, root item macros,
+conditional exports and attributes that could change the exports
+keep the macro crate opaque.
 
 A macro that is still in the text of an item once expansion is over is
 not read, and neither is what it makes. An item written in a block

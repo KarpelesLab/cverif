@@ -17,7 +17,7 @@ pub(super) fn refusal(name: &str, line: u32) -> String {
 /// where the messages of Cargo say so. Such a macro is a program that
 /// the compiler runs, and what it writes is never read.
 pub(in crate::rust) fn procedural(opts: &Options, root: &str) -> Option<String> {
-    (opts.proc_macro_dependencies.contains(root))
+    (opts.proc_macro_dependencies.contains_key(root))
         .then(|| format!("the build has the procedural macro crate '{root}', and a procedural macro cannot be read"))
 }
 

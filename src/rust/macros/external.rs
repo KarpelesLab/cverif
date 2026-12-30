@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// A binding for namespace resolution only. This token cannot occur in
+/// a macro_rules! definition, even one containing no rules.
+pub(in crate::rust) const DERIVE: &str = "<procedural derive>";
+
 impl<'s> Expander<'_, 's> {
     pub(super) fn export(
         &mut self,
@@ -49,6 +53,14 @@ impl<'s> Expander<'_, 's> {
             head.ident()?;
         }
         head.done()?;
+        if let Some(Some(derives)) = self.opts.proc_macro_dependencies.get(name) {
+            // Every imported name is a derive outside the supported
+            // standard set. Using one still stops the entire crate.
+            if selected.is_some_and(|names| names.iter().any(|n| !derives.contains(*n))) {
+                return Err(format!("unknown macro in Rust dependency '{name}'"));
+            }
+            return Ok(());
+        }
         let Some(path) = self.opts.dependencies.get(name) else {
             return self.import_standard(name, selected);
         };
@@ -184,6 +196,9 @@ impl<'s> Imports<'s> {
         body: &'s [String],
         remaining: &mut usize,
     ) -> Result<(Option<&'s str>, Arc<[Token<'s>]>)> {
+        if matches!(body, [name] if name == DERIVE) {
+            return Err("a procedural macro cannot be read".into());
+        }
         // With `local_inner_macros` the root of the crate precedes the arms.
         let (home, arms) = match body.split_first() {
             Some((home, arms)) if home.starts_with("@$") => (Some(home.as_str()), arms),

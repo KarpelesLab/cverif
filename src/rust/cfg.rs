@@ -30,8 +30,9 @@ pub struct Options {
     /// procedural macro crate). Such a name is taken: it is no standard crate.
     pub(crate) opaque_dependencies: BTreeSet<String>,
     /// Those of them that Cargo's messages show to be procedural macro
-    /// crates. Known only for a message: nothing is read differently.
-    pub(crate) proc_macro_dependencies: BTreeSet<String>,
+    /// crates. Some roots declare only explicit derive names. No body
+    /// of a procedural macro is ever executed or translated.
+    pub(crate) proc_macro_dependencies: std::collections::BTreeMap<String, Option<Arc<BTreeSet<String>>>>,
     /// The edition rustc compiled the crate with, where the build says:
     /// Cargo's messages, or `--edition`. Unknown otherwise, and then
     /// only what reads the same in every edition is read.

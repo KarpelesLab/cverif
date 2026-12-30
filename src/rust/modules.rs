@@ -418,6 +418,15 @@ impl Names {
             self.alloc_shadowed |= name == "alloc";
             self.dependencies.insert(name.to_owned(), libraries.get(path).cloned());
         }
+        for (name, exports) in &opts.proc_macro_dependencies {
+            if let Some(exports) = exports {
+                if primitive_name(name) || matches!(name.as_str(), "core" | "std" | "alloc") {
+                    return Err(format!("ambiguous Rust procedural macro crate '{name}'"));
+                }
+                self.dependencies
+                    .insert(name.clone(), Some(Arc::new(Library::derive_exports(name, exports))));
+            }
+        }
         self.alloc_shadowed |= opts.opaque_dependencies.contains("alloc");
         // The path of an import goes by the edition of its tokens: a macro
         // of a Rust 2015 crate writes an import that starts at the root of

@@ -1002,12 +1002,7 @@ impl<'a> Export<'a> {
                         path = modules::join(&path, name);
                     }
                     let root = path.trim_start_matches("::").split_once("::").map(|(root, _)| root);
-                    if absolute && !matches!(root, Some("core" | "std"))
-                        || !matches!(
-                            name,
-                            "Copy" | "Clone" | "Debug" | "PartialEq" | "Eq" | "Default" | "Hash" | "PartialOrd" | "Ord"
-                        )
-                    {
+                    if absolute && !matches!(root, Some("core" | "std")) || !derive::builtin(name) {
                         return Err(procedural(format!("unexpanded Rust derive '{path}'"), root));
                     }
                     self.derives.push(path);
