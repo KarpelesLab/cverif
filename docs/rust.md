@@ -2853,6 +2853,10 @@ requirements.
   its own name and without parameters: an alias, an import or a name
   under a condition could stand for a type that is modelled, and the
   crate is then not read.
+  A unit guard such as `struct Active;` with a destructor also stays
+  unsupported. Its value occupies no storage, but a call to its destructor
+  can still change program state. A guard declared inside a method with
+  its own local `Drop` impl adds no method to the enclosing trait.
 - A whole guard can move to another local binding, including on just
   one branch. A moved guard can be reinitialized. In `g = replacement;`,
   the replacement is evaluated before the old value is dropped. The

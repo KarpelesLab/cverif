@@ -437,6 +437,27 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
     let mut functions = constant::Functions::collect(names, &krate.decls)?;
     let mut unresolved = Vec::new();
     let mut claimed = HashSet::new();
+    // Plain unit structs use a storage-free placeholder, which would lose
+    // a guard's destructor. Keep such guards out of the type table from
+    // the start, before aliases, signatures or generic instances can use
+    // them. drops::owners still validates the impl and its owner.
+    let guards: HashSet<_> = krate
+        .decls
+        .iter()
+        .filter_map(|d| {
+            let mut head = d.head;
+            head.expect("impl").ok()?;
+            if head.eat("core") {
+                head.expect("::").ok()?;
+                head.expect("ops").ok()?;
+                head.expect("::").ok()?;
+            }
+            head.expect("Drop").ok()?;
+            head.expect("for").ok()?;
+            let path = methods::qualified(&mut head, names, &d.module).ok()?;
+            head.t.is_empty().then_some(path)
+        })
+        .collect();
     for d in &krate.decls {
         let mut head = d.head;
         if head.peek() == "const" && head.t.get(2).is_some_and(|t| t.text == ":") {
@@ -468,6 +489,10 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
         // A record generic over lifetimes alone has a single nominal
         // type and symbol. Its field layout still needs the usual repr.
         if kind == "struct" {
+            if head.t.is_empty() && d.body.is_none() && guards.contains(&path) {
+                names.const_names.insert(path);
+                continue;
+            }
             generic::erase_lifetimes(&mut head);
         }
         if kind == "type" && head.peek() == "<" && d.body.is_none() {

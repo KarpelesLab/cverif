@@ -1086,3 +1086,41 @@ fn block_results_move_before_the_remaining_locals_drop() {
         assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
     }
 }
+
+/// A unit guard is storage-free, but dropping it is observable. The
+/// unsupported guard should not prevent reading another function (#264).
+#[test]
+fn unit_guards_are_never_treated_as_inert_units() {
+    let src = r#"
+        mod timer {
+            static mut TICKS: u32 = 0;
+            pub struct Active;
+            impl Drop for Active { fn drop(&mut self) { unsafe { TICKS = 42; } } }
+        }
+        use timer::Active as Guard;
+        type Alias = Guard;
+        #[no_mangle] pub fn direct(x: u32) -> u32 { let _g = timer::Active; x }
+        #[no_mangle] pub fn indirect(x: u32) -> u32 { let _g: Alias = Guard; x }
+        #[no_mangle] pub fn other(x: u32) -> u32 { x }
+    "#;
+    for source in [src.to_string(), src.replace("impl Drop", "impl core::ops::Drop")] {
+        let p = cverif::rust::parse_text("guard.rs", &source).unwrap();
+        let image = Image::from_raw(
+            &[0x70, 0x47, 0x70, 0x47, 0x70, 0x47],
+            0x1000,
+            "00001000 T direct\n00001002 T indirect\n00001004 T other\n",
+        )
+        .unwrap();
+        let r = verify(&p, &image, &Default::default());
+        assert_eq!(r.funcs.len(), 3);
+        for f in r.funcs {
+            match f.name.as_str() {
+                "other" => assert_eq!(f.status, Status::Proved),
+                "direct" | "indirect" => {
+                    assert!(matches!(f.status, Status::Unsupported(_)), "{} {:?}", f.name, f.status)
+                }
+                _ => panic!("unexpected function {}", f.name),
+            }
+        }
+    }
+}
