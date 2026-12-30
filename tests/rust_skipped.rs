@@ -1309,9 +1309,34 @@ fn naming_core_again_leaves_it_the_dependency_of_that_name() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// An impl that stands in a block has the reach of one in the module. It
-/// is not read with the block, and what it adds cannot be left out: a
-/// function that holds a `Guard` would be read without its destructor.
+#[test]
+fn an_anonymous_constant_can_group_impls_without_changing_their_scope() {
+    proved_and_each_changed(
+        "grouped-impls",
+        "grouped_impls.rs",
+        &["inherent", "via_trait", "guarded"],
+        &[
+            ("inherent", "wrapping_add(5)", "wrapping_add(6)"),
+            ("via_trait", "rotate_left(3)", "rotate_left(4)"),
+            ("guarded", "*self.0 = 7", "*self.0 = 8"),
+        ],
+    );
+}
+
+#[test]
+fn an_assertion_of_a_bound_uses_a_trait_local_to_its_block() {
+    proved_and_changed(
+        "marker",
+        "local_marker.rs",
+        "adjusted",
+        "wrapping_add(1)",
+        "wrapping_add(2)",
+    );
+}
+
+/// An impl that stands in a block has the reach of one in the module.
+/// When it cannot be read, what it adds cannot be left out: a function
+/// that holds a `Guard` would be read without its destructor.
 #[test]
 fn an_impl_inside_a_block_stops_the_crate() {
     let read = |item: &str| {
@@ -1325,7 +1350,15 @@ fn an_impl_inside_a_block_stops_the_crate() {
     let destructor = "impl Drop for Guard { fn drop(&mut self) { unsafe { *self.0 = 7 } } }";
     let method = "impl Guard { pub fn get(&self) -> u32 { 2 } }";
     for item in [
-        format!("const _: () = {{ {destructor} }};"),
+        format!("const _: () = {{ {destructor} use core::ops::Drop; }};"),
+        format!("const _: () = {{ {destructor} type Alias = Guard; }};"),
+        format!("const _: () = {{ impl Guard {{ fn inner() {{ {destructor} }} }} }};"),
+        format!("const _: () = {{ #[cfg(feature = \"std\")] {destructor} }};"),
+        "trait Check {} pub fn other() { trait Check {} impl self::Check for Guard {} }".to_owned(),
+        "trait Other {} pub fn other() { trait Check {} impl Other for Guard {} }".to_owned(),
+        "pub fn other() { trait Check { fn get(); } impl Check for Guard { fn get() {} } }".to_owned(),
+        "pub fn other() { trait Check { fn get() {} } impl Check for Guard {} }".to_owned(),
+        "trait Check {} pub fn other() { #[cfg(feature = \"std\")] trait Check {} impl Check for Guard {} }".to_owned(),
         format!("pub static WORD: u32 = {{ {destructor} 3 }};"),
         format!("pub fn other() {{ {destructor} }}"),
         format!("pub fn other() {{ let _x = 1; {method} }}"),
@@ -1362,6 +1395,8 @@ fn an_impl_inside_a_block_stops_the_crate() {
     // nothing outside the block, also when the name is one of the crate.
     for item in [
         format!("pub mod m {{ use crate::Guard; {method} }}"),
+        format!("const _: () = {{ {destructor} }};"),
+        "pub fn other() { trait Check {} impl Check for Guard {} }".to_owned(),
         "pub fn other() { struct Local(u32); impl Drop for Local { fn drop(&mut self) {} } }".to_owned(),
         "trait Timer { fn wait(); } impl Timer for Guard { fn wait() { struct Local(u32); impl Drop for Local { fn drop(&mut self) {} } } }".to_owned(),
         "pub fn other() { impl Local { fn get(&self) -> u32 { self.0 } } struct Local(u32); }".to_owned(),

@@ -1244,12 +1244,42 @@ fn owner_in_block(item: &[Token<'_>], open: usize, at: usize) -> bool {
             .is_some_and(|t| matches!(t.text, "{" | "<" | "where"))
 }
 
+/// A compile-time bound assertion at the start of a block, e.g.
+/// `trait Check: Sync {} impl Check for Waker {}`. The trait belongs to
+/// this block, even if the type does not. Neither item adds any methods.
+/// Require the declaration to be unconditional and the impl to name it
+/// directly, so a cfg or a qualified path cannot select another trait.
+fn local_marker(item: &[Token<'_>], open: usize, at: usize) -> bool {
+    let mut decl = Cursor::new(&item[open..at], 0);
+    if !decl.eat("{") || decl.skip_lints().is_err() || !decl.eat("trait") {
+        return false;
+    }
+    let Ok(name) = decl.ident() else { return false };
+    if decl.eat(":") {
+        loop {
+            if decl.ident().is_err() {
+                return false;
+            }
+            if !decl.eat("+") {
+                break;
+            }
+        }
+    }
+    let mut implementation = Cursor::new(&item[at + 1..], 0);
+    decl.t.iter().map(|t| t.text).eq(["{", "}"])
+        && implementation.eat(name)
+        && implementation.eat("for")
+        && implementation.ident().is_ok()
+        && implementation.eat("{")
+        && implementation.eat("}")
+}
+
 /// The line of an impl that stands in a block: the body of a function,
 /// the initializer of a constant, the length of an array. rustc gives it
 /// the reach of an impl of the module, so it can add a destructor to a
 /// type of the crate or a method that comes before a trait's. It is read
 /// with the block or not at all, and nothing can stand for it. An impl
-/// for a type that the same block declares is left to the block.
+/// for a type or marker trait that the same block declares is local.
 fn impl_in_block(item: &[Token<'_>]) -> Option<u32> {
     let mut open = Vec::new();
     for (i, token) in item.iter().enumerate() {
@@ -1266,7 +1296,7 @@ fn impl_in_block(item: &[Token<'_>]) -> Option<u32> {
                     "(" => impl_item(&item[i + 1..]),
                     _ => false,
                 };
-                if found && !owner_in_block(item, group, i) {
+                if found && !local_marker(item, group, i) && !owner_in_block(item, group, i) {
                     return Some(token.line);
                 }
             }
@@ -1274,6 +1304,29 @@ fn impl_in_block(item: &[Token<'_>]) -> Option<u32> {
         }
     }
     None
+}
+
+/// An anonymous unit constant can group several impls under one cfg.
+/// Only if the entire block consists of impls can we read them in the
+/// enclosing module: a local declaration or import could change the
+/// meaning of names even in an impl that comes before it.
+fn grouped_impls(mut head: Cursor<'_>) -> Option<Cursor<'_>> {
+    for token in ["const", "_", ":", "(", ")", "="] {
+        if !head.eat(token) {
+            return None;
+        }
+    }
+    let body = head.group("{").ok()?;
+    head.done().ok()?;
+    let mut scan = body;
+    while !scan.t.is_empty() {
+        scan.skip_lints().ok()?;
+        scan.eat("unsafe");
+        if scan.peek() != "impl" || scan.item().ok()?.1.is_none() {
+            return None;
+        }
+    }
+    (!body.t.is_empty()).then_some(body)
 }
 
 fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: usize) -> Result<()> {
@@ -1300,6 +1353,12 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         }
         let whole = src.t;
         let (mut head, body) = src.item()?;
+        if let Some(impls) = grouped_impls(head)
+            && export.left_out(krate.opts).is_none()
+        {
+            items(krate, module, impls, depth + 1)?;
+            continue;
+        }
         // The items of a module are read one by one, each with this check.
         if head.peek() != "mod" {
             let item = &whole[..whole.len() - src.t.len()];
