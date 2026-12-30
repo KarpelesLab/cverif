@@ -21817,6 +21817,13 @@ fn run_scheduled<R: Send>(
     )
 }
 
+/// Publish a result of the later queue. Taking the lock before calling
+/// `verify` would serialize the whole queue, even once every worker is free.
+fn run_late<R>(found: &std::sync::Mutex<Vec<(u32, R)>>, i: u32, verify: impl FnOnce() -> R) {
+    let outcome = verify();
+    found.lock().unwrap().push((i, outcome));
+}
+
 /// Size in bytes of the code the function `fid` is bound to (0 if none).
 fn code_size(image: &Image, env: &CEnv, fid: u32) -> u32 {
     (env.func_addr[fid as usize])
@@ -23207,7 +23214,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             }
             let fid = todo[i as usize];
             logged[i as usize].store(true, Relaxed);
-            found.lock().unwrap().push((i, late(fid)));
+            run_late(&found, i, || late(fid));
         };
         // (The checks of callees that got the time to end, for where they are made again
         // below: see `resume`.)
@@ -25301,6 +25308,20 @@ mod tests {
         assert_eq!(taken(&one), 0);
         one.release();
         assert_eq!(taken(&one), 1);
+    }
+
+    #[test]
+    fn later_queue_keeps_the_result_lock_free_during_verification() {
+        let found = std::sync::Mutex::new(Vec::new());
+        super::run_late(&found, 3, || {
+            // Another worker can publish a result while this function runs.
+            found
+                .try_lock()
+                .expect("result lock held during verification")
+                .push((1, 2));
+            4
+        });
+        assert_eq!(found.into_inner().unwrap(), [(1, 2), (3, 4)]);
     }
 
     /// One pool of workers makes the checks of the first part and verifies the other
