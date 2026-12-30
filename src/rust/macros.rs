@@ -127,6 +127,8 @@ struct Expander<'o, 's> {
     generated: usize,
     // Nesting of the items an `include!` brought.
     included: usize,
+    // Plain delimiters surrounding an expression, across macro calls.
+    groups: usize,
     // The modules around the item that an attribute leaves out of the
     // crate that is read: what leaves each of them out.
     left_out: Vec<String>,
@@ -305,6 +307,7 @@ pub(super) fn expand<'s>(
             .to_owned(),
         generated: 0,
         included: 0,
+        groups: 0,
         left_out: sources
             .left_out
             .get(module)
@@ -982,9 +985,25 @@ impl<'s> Expander<'_, 's> {
         }
         let mut qualified = false;
         let mut boundary = statements;
-        while !src.t.is_empty() {
+        // Walk delimiter groups iteratively. Parentheses and blocks in
+        // a transcribed expression cost no macro recursion, and leaving
+        // each group must restore the definitions visible on entry.
+        let mut pending = Vec::new();
+        loop {
+            if src.t.is_empty() {
+                let Some((rest, close, mark)) = pending.pop() else {
+                    return Ok(());
+                };
+                self.groups -= 1;
+                self.defs.truncate(mark);
+                out.push(close);
+                src = rest;
+                qualified = false;
+                boundary = false;
+                continue;
+            }
             let statement = boundary;
-            boundary = statements && src.peek() == ";";
+            boundary = statements && pending.is_empty() && src.peek() == ";";
             let start = src.t;
             let line = src.loc().line;
             if let Some(def) = block_definition(&mut src, statement) {
@@ -1078,12 +1097,14 @@ impl<'s> Expander<'_, 's> {
                 }
                 qualified = false;
             } else if opening(src.peek()) {
+                if self.groups >= 64 {
+                    return Err("Rust expression group nesting limit".into());
+                }
                 let body = src.group(src.peek())?;
                 out.push(start[0].clone());
-                let mark = self.defs.len();
-                self.expressions(body, out, depth + 1)?;
-                self.defs.truncate(mark);
-                out.push(start[body.t.len() + 1].clone());
+                pending.push((src, start[body.t.len() + 1].clone(), self.defs.len()));
+                self.groups += 1;
+                src = body;
                 qualified = false;
             } else {
                 qualified = src.peek() == "::";
@@ -1091,6 +1112,5 @@ impl<'s> Expander<'_, 's> {
                 src.next()?;
             }
         }
-        Ok(())
     }
 }

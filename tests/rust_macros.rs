@@ -450,6 +450,30 @@ fn macro_globs_obey_visibility_precedence_and_definition_identity() {
 }
 
 #[test]
+fn expression_groups_do_not_consume_macro_recursion() {
+    let source = |n| {
+        format!(
+            "macro_rules! value {{ () => {{ 7u32 }} }}
+             #[no_mangle] pub fn f() -> u32 {{ {}value!(){} }}",
+            "(".repeat(n),
+            ")".repeat(n),
+        )
+    };
+    let code = &[7, 0x20, 0x70, 0x47];
+    let src = source(44);
+    assert_eq!(status(&src, code), Status::Proved);
+    assert!(matches!(
+        status(&src.replace("7u32", "8u32"), code),
+        Status::Mismatch(_)
+    ));
+    let err = cverif::rust::parse_text("app.rs", &source(65)).err().unwrap();
+    assert!(err.contains("group nesting limit"), "{err}");
+    let cycle = src.replace("7u32", "value!()");
+    let err = cverif::rust::parse_text("app.rs", &cycle).err().unwrap();
+    assert!(err.contains("expression macro expansion limit"), "{err}");
+}
+
+#[test]
 fn recursive_item_macros_resume_in_order_up_to_the_default_limit() {
     let src = include_str!("corpus/rust_macro_recursion.rs");
     // Exercise the ordinary test thread stack even without a Thumb
