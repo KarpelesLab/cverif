@@ -174,7 +174,9 @@ fn named_units_preserve_type_and_effects() {
     ));
     let source = "struct A; impl Drop for A { fn drop(&mut self){panic!()} }
         #[no_mangle] fn f(x:Option<A>)->bool { x.is_some() }";
-    assert!(cverif::rust::parse_text("tagged.rs", source).is_err());
+    // A unit guard's destructor still makes the function unsupported,
+    // including when the guard is passed inside an Option (#264).
+    assert!(matches!(status(source, identity), Status::Unsupported(_)));
 }
 
 #[test]
