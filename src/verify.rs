@@ -3627,6 +3627,80 @@ fn same_unaliased_loads(ctx: &mut Ctx, c: T, b: T) -> bool {
     ctx.implied_briefly(required)
 }
 
+/// A short Rust memory move can build each word from two loads and
+/// shifts chosen by the low two bits of the source and destination.
+/// Rebuild both sides for each alignment. A case counts only where the
+/// resulting terms agree on every byte. The path must imply the union
+/// of these cases, otherwise the ordinary comparison still runs.
+fn same_copy_bytes(ctx: &mut Ctx, c: T, b: T) -> bool {
+    use crate::fxhash::{FxHashMap, FxHashSet};
+    use crate::term::Node;
+    let tm = &mut ctx.tm;
+    let w = tm.width(c);
+    let assembled = |x| matches!(tm.node(x), Node::Concat(..) | Node::Or(..) | Node::Ite(..));
+    if !ctx.rust_seen
+        || !matches!(w, 8 | 16 | 32)
+        || w != tm.width(b)
+        || !(assembled(c) && (assembled(b) || matches!(tm.node(b), Node::Load(..)))
+            || assembled(b) && matches!(tm.node(c), Node::Load(..)))
+    {
+        return false;
+    }
+    // Bound both the walk and the number of substitutions. A third
+    // independent alignment would turn 16 cases into 64.
+    let mut pending = vec![c, b];
+    let mut seen = FxHashSet::default();
+    let mut inputs = Vec::new();
+    while let Some(x) = pending.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        if seen.len() > 400 || matches!(tm.node(x), Node::Sum(ts, _) if ts.len() > 32) {
+            return false;
+        }
+        if let Node::Extract(v, 0) = *tm.node(x)
+            && tm.width(x) == 2
+            && tm.width(v) == 32
+            && matches!(tm.node(v), Node::Sym(_) | Node::Load(..))
+        {
+            if inputs.len() == 2 {
+                return false;
+            }
+            // Keeping the original high bits makes the replacement
+            // equal to v under the case predicate, even for a load.
+            let hi = tm.lshr_c(v, 2);
+            inputs.push((v, x, tm.shl_c(hi, 2)));
+        }
+        crate::bv::Prover::push_children(tm.node(x), &mut pending);
+    }
+    if inputs.is_empty() {
+        return false;
+    }
+    let mut map = FxHashMap::default();
+    let mut memo = FxHashMap::default();
+    let mut good = tm.fals();
+    let mut all = true;
+    for bits in 0..1u64 << (2 * inputs.len()) {
+        let mut case = tm.tru();
+        for (i, &(v, low, aligned)) in inputs.iter().enumerate() {
+            let k = (bits >> (2 * i)) & 3;
+            map.insert(v, tm.add_const(aligned, k));
+            let byte = tm.konst(2, k);
+            let matches = tm.eq(low, byte);
+            case = tm.and(case, matches);
+        }
+        memo.clear();
+        let x = tm.subst_deep_with(c, &map, &mut memo);
+        let y = tm.subst_deep_with(b, &map, &mut memo);
+        if x == y || (0..w).step_by(8).all(|i| tm.extract(x, i, 8) == tm.extract(y, i, 8)) {
+            good = tm.or(good, case);
+        } else {
+            all = false;
+        }
+    }
+    all || !tm.is_false(good) && ctx.implied_briefly(good)
+}
+
 const ROUNDED_RECIPROCAL: &str = "the binary multiplies by a rounded reciprocal";
 
 /// The strict comparison found a difference. Does the binary compute the
@@ -3698,7 +3772,10 @@ fn prove_eq_as(ctx: &mut Ctx, c: T, b: T, what: &str, float: bool) -> R<()> {
         return Ok(());
     }
     if !float
-        && (same_nonnegative_quotient(ctx, c, b) || same_quotient_inputs(ctx, c, b) || same_unaliased_loads(ctx, c, b))
+        && (same_nonnegative_quotient(ctx, c, b)
+            || same_quotient_inputs(ctx, c, b)
+            || same_unaliased_loads(ctx, c, b)
+            || same_copy_bytes(ctx, c, b))
     {
         return Ok(());
     }
@@ -25320,6 +25397,56 @@ mod tests {
         let same = ctx.tm.eq(x, y);
         ctx.assume(same).unwrap();
         assert!(same_nonnegative_quotient(&mut ctx, source, other));
+    }
+
+    #[test]
+    fn shifted_copy_checks_every_alignment_and_memory_version() {
+        use super::{Ctx, Limits, Stop, prove_eq, same_copy_bytes};
+
+        let mut ctx = Ctx::new(Limits::default());
+        ctx.rust_seen = true;
+        let tm = &mut ctx.tm;
+        let src = tm.sym("src", 32);
+        let dst = tm.sym("dst", 32);
+        let low = tm.trunc(src, 2);
+        let off = tm.zext(low, 32);
+        let base = tm.sub(src, off);
+        let next = tm.add_const(base, 4);
+        let lo = tm.load(0, base, 4);
+        let hi = tm.load(0, next, 4);
+        let shift = tm.shl_c(off, 3);
+        let word = tm.konst(32, 32);
+        let complement = tm.sub(word, shift);
+        let a = tm.lshr(lo, shift);
+        let b = tm.shl(hi, complement);
+        let assembled = tm.or(a, b);
+        let expected = tm.load(0, src, 4);
+        let stale = tm.load(1, src, 4);
+
+        // Corrupt exactly one of the sixteen alignment combinations.
+        let two = tm.konst(2, 2);
+        let three = tm.konst(2, 3);
+        let dst_low = tm.trunc(dst, 2);
+        let at_two = tm.eq(low, two);
+        let at_three = tm.eq(dst_low, three);
+        let hit = tm.and(at_two, at_three);
+        let altered = tm.add_const(assembled, 1);
+        let changed = tm.ite(hit, altered, assembled);
+        let selected = tm.ite(at_three, expected, assembled);
+
+        assert!(same_copy_bytes(&mut ctx, expected, assembled));
+        assert!(same_copy_bytes(&mut ctx, assembled, expected));
+        assert!(same_copy_bytes(&mut ctx, assembled, selected));
+        assert!(!same_copy_bytes(&mut ctx, selected, changed));
+        assert!(!same_copy_bytes(&mut ctx, stale, assembled));
+        assert!(!same_copy_bytes(&mut ctx, expected, changed));
+        assert!(matches!(
+            prove_eq(&mut ctx, expected, changed, "word"),
+            Err(Stop::Mismatch(..))
+        ));
+        let miss = ctx.tm.not(hit);
+        ctx.assume(miss).unwrap();
+        assert!(same_copy_bytes(&mut ctx, expected, changed));
     }
 
     #[test]
