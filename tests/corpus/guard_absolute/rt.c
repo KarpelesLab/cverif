@@ -1,9 +1,6 @@
 /* What the firmware piece calls and no source is given for, and a second word for the
  * binary that checks something else than the guard. */
-/* (No header: the types are the same on every machine that reads this file.) */
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
+#include <stdint.h>
 
 volatile uint32_t sink;
 uint32_t other_guard;

@@ -6,13 +6,14 @@
  * before `oled_refresh` was given, as `fsm_msgRebootToBootloader` and `protectPinUiCallback`
  * have.  The functions declared and not defined here have no source under proof: they may
  * change the guard. */
-/* (No header: the types are the same on every machine that reads this file.) */
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-#define NULL ((void *)0)
+#include <stddef.h>
+#include <stdint.h>
 
+#ifdef GUARD_ELSEWHERE
+extern uint32_t __stack_chk_guard;
+#else
 uint32_t __stack_chk_guard;
+#endif
 
 void __attribute__((noreturn)) __stack_chk_fail(void)
 {
