@@ -18505,7 +18505,7 @@ impl<'a> CExec<'a> {
         self.cut_snaps.push(CutSnap {
             block: at,
             from: self.came_from,
-            mem: self.mem.clone(),
+            mem: ctx.cut_memory(&self.mem)?,
             last_br,
             nev: self.events.len() as u32,
             dyns,

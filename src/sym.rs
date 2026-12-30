@@ -623,6 +623,9 @@ pub struct Ctx {
     /// of whose ways the path condition allows is not told apart from one it decides.  Only
     /// for sampling: nothing a sample shows is concluded from it.
     pub sample_model: Option<(Box<Env>, usize)>,
+    /// Write log entries still available for snapshots while sampling joins.
+    /// Both executors draw from this budget. Proof segments always use None.
+    pub(crate) sample_writes_left: Option<usize>,
     /// The solver of the samples of the function (see `verify::loops::joins`), kept from one
     /// sample to the next: they ask the same questions again along the paths they share.
     pub(crate) sample_prover: Option<Box<Prover>>,
@@ -960,6 +963,7 @@ impl Ctx {
             steer: None,
             steer_from: usize::MAX,
             sample_model: None,
+            sample_writes_left: None,
             sample_prover: None,
             ub_held: Vec::new(),
             ub_delayed: false,
@@ -1495,6 +1499,20 @@ impl Ctx {
             }
         }
         false
+    }
+
+    /// Charge the entire log before copying it. A cut must have the complete
+    /// state of this arrival, even if it shares a long prefix with the last.
+    pub(crate) fn cut_memory(&mut self, mem: &Mem) -> R<Mem> {
+        if let Some(left) = &mut self.sample_writes_left {
+            let writes = mem.world.len() + mem.private.values().map(Vec::len).sum::<usize>();
+            if writes > *left {
+                *left = 0;
+                return Err(Stop::Truncated("join sample write limit".into()));
+            }
+            *left -= writes;
+        }
+        Ok(mem.clone())
     }
 
     pub fn step(&mut self) -> R<()> {

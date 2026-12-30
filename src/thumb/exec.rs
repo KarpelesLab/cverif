@@ -4507,7 +4507,7 @@ impl Machine {
                             pc: addr,
                             regs: self.regs,
                             fregs: self.fregs,
-                            mem: self.mem.clone(),
+                            mem: ctx.cut_memory(&self.mem)?,
                             nev: self.nev,
                             lits: self.branch_lits.len(),
                         });
@@ -5665,7 +5665,7 @@ impl Machine {
                         pc,
                         regs: self.regs,
                         fregs: self.fregs,
-                        mem: self.mem.clone(),
+                        mem: ctx.cut_memory(&self.mem)?,
                         nev: self.nev,
                         lits: self.branch_lits.len(),
                     });
@@ -5688,7 +5688,7 @@ impl Machine {
                     pc,
                     regs: self.regs,
                     fregs: self.fregs,
-                    mem: self.mem.clone(),
+                    mem: ctx.cut_memory(&self.mem)?,
                     nev: self.nev,
                     lits: self.branch_lits.len(),
                 });

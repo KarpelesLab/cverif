@@ -1137,6 +1137,7 @@ memory2	memory_model_gcc_m0plus	120.5
 memory2	memory_model_gcc_m3	168.8
 memory2	ordered_stores_can_overlap	0.0
 memory_budget	a_run_under_a_memory_limit_backs_off_and_writes_its_report	67.9
+memory_budget	sampling_a_display_clear_fits_before_the_step_limit	0.1
 memory_budget	the_sizes_of_a_limit	0.0
 memory_limit	a_function_past_the_cap_on_terms_is_bounded	0.8
 memory_limit	max_steps_bounds_each_path_independently_of_work_and_time	7.2

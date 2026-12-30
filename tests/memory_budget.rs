@@ -225,6 +225,59 @@ fn a_run_under_a_memory_limit_backs_off_and_writes_its_report() {
     let _ = std::fs::remove_dir_all(object.parent().unwrap());
 }
 
+/// A long display clear as in OneKey Pro. With 6,000 steps the samples
+/// alone used over 200 MiB. The proof should reach its ordinary step limit
+/// with room left, even with the memory watch active.
+#[test]
+fn sampling_a_display_clear_fits_before_the_step_limit() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("display_clear-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("clear.c"),
+        "void clear(void) {
+            unsigned short *pixels = (unsigned short *)0xd0400000;
+            for (unsigned i = 0; i < 480 * 800; i++) pixels[i] = 0;
+        }",
+    )
+    .unwrap();
+    let code: [u16; 12] = [
+        0x4b03, 0x2100, 0x4a03, // load start, zero and end
+        0xf823, 0x1b02, // strh.w r1, [r3], #2
+        0x4293, 0xd1fb, 0x4770, // cmp r3, r2; bne back; bx lr
+        0, 0xd040, 0xb800, 0xd04b,
+    ];
+    std::fs::write(
+        dir.join("clear.bin"),
+        code.into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("clear.nm"), "00008001 00000018 T clear\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .current_dir(&dir)
+        .args([
+            "clear.bin",
+            "--base",
+            "0x8000",
+            "--cpu",
+            "cortex-m7",
+            "--symbols",
+            "clear.nm",
+            "clear.c",
+        ])
+        .args(["--memory-limit", "160M", "--max-steps", "6000", "--work-limit", "30000"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&result.stdout);
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{out}\n{err}");
+    assert_eq!(results(&out), [("clear".into(), "BOUNDED".into(), false)], "{out}");
+    assert!(
+        out.contains("step limit") && !err.contains("out of memory"),
+        "{out}\n{err}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The sizes `--memory-limit` takes, and what it says of one it cannot read.
 #[test]
 fn the_sizes_of_a_limit() {

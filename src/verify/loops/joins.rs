@@ -67,6 +67,14 @@ pub(super) const SAMPLE_CONFLICTS: u64 = 1_000;
 /// all, at most about half of this.)
 const SAMPLE_STEP_PATHS: u64 = 3;
 
+/// Total write log entries copied into cut snapshots across the samples
+/// (about 40 MiB). A loop clearing a display adds one store per iteration,
+/// but recording every arrival copies all preceding stores at each step.
+/// The step limit alone allowed 2.5 GiB for one such path. Stop looking for
+/// more examples when that copying gets expensive. The proof still checks
+/// every segment from the entry and from each chosen cut as usual.
+const SAMPLE_WRITES: usize = 1 << 20;
+
 /// Directed paths tried for one point.
 const DIRECTED_TRIES: usize = 8;
 
@@ -944,7 +952,8 @@ fn sample(
         steps: 0,
         max_steps: ctx.limits.max_steps.saturating_mul(SAMPLE_STEP_PATHS),
     };
-    let steps_left = |st: &Sampling| st.steps < st.max_steps;
+    let saved_writes = ctx.sample_writes_left.replace(SAMPLE_WRITES);
+    let budget_left = |st: &Sampling, ctx: &Ctx| st.steps < st.max_steps && ctx.sample_writes_left != Some(0);
     // At most half of what is left of the budget; one path at most a tenth of that, or a
     // quarter for a directed one (it goes where the random ones did not get to).
     let w0 = ctx.work();
@@ -953,6 +962,9 @@ fn sample(
     // Replay a path already found through the loop and vary its later choices.
     // This gives the sampler paths through parts of the body that are hard to reach.
     'seeds: for (decisions, seed) in seeds {
+        if !budget_left(&st, ctx) {
+            break;
+        }
         let _ = st.run(
             ctx,
             job,
@@ -964,7 +976,7 @@ fn sample(
             share / 4,
         );
         for at in (decisions.len() / 2..decisions.len()).step_by(2).take(16) {
-            if used(ctx) >= share / 3 || !steps_left(&st) {
+            if used(ctx) >= share / 3 || !budget_left(&st, ctx) {
                 break 'seeds;
             }
             let mut other = decisions[..at].to_vec();
@@ -976,7 +988,7 @@ fn sample(
     while i < MAX_SAMPLES
         && st.out.len() < SAMPLES * 8
         && used(ctx) < share / 3
-        && steps_left(&st)
+        && budget_left(&st, ctx)
         && ctx.check_deadline().is_ok()
     {
         st.random(ctx, job, pre, i, share / 4);
@@ -1053,7 +1065,7 @@ fn sample(
             if runs >= DIRECTED_TRIES || done(&st) {
                 break;
             }
-            if used(ctx) >= share || !steps_left(&st) || ctx.check_deadline().is_err() {
+            if used(ctx) >= share || !budget_left(&st, ctx) || ctx.check_deadline().is_err() {
                 break;
             }
             runs += 1;
@@ -1090,6 +1102,7 @@ fn sample(
         );
     }
     ctx.decisions.clear();
+    ctx.sample_writes_left = saved_writes;
     st.out
 }
 

@@ -3186,7 +3186,16 @@ tried again from its last branch where either side led there, taken the other
 way, with the decisions before it replayed. A sampled path decides its
 branches by an input that takes it where it can and asks a solver of its own
 only for the other side, so that sampling a large function does not cost what
-its proof does. A count the binary keeps as the distance between two pointers
+its proof does.
+
+Each sampled arrival saves the writes made so far. In a loop clearing a
+display, the first iteration can save one store, the second two, and so on.
+To bound this growth, one search for joins copies at most 1,048,576 write
+log entries across all its samples, counting the source and binary together.
+The search can miss a useful cut when it stops early. The proof still checks
+each chosen segment with its complete memory state.
+
+A count the binary keeps as the distance between two pointers
 (`end - p` for a loop the source counts down) is related to it together with
 the guess that the count times the element size does not wrap round, checked
 like the rest. Which statement pairs with which address is a guess too (the
