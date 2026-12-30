@@ -395,10 +395,12 @@ impl Names {
             {
                 return Err(format!("unresolved or private Cargo glob import '{path}::*'"));
             }
-            module = lib.names.resolve("", &join("crate", &join(&module, segment)))?;
-            if let Some((owner, path)) = lib.names.dependency_item(&module)? {
-                lib = owner;
-                module = path;
+            module = lib.names.resolve_module("", &join("crate", &join(&module, segment)))?;
+            if module.starts_with('@') {
+                (lib, module) = lib
+                    .names
+                    .dependency_module(&module)
+                    .ok_or_else(|| format!("unresolved Cargo glob import '{path}::*'"))?;
             }
         }
         let exported = lib
@@ -706,7 +708,7 @@ impl Names {
             // Even a single segment can designate a crate in a use path.
             let mut source = self.qualify(&module, &path, Some("*"))?;
             if !source.starts_with('@') {
-                source = self.resolve(&module, &path)?;
+                source = self.resolve_module(&module, &path)?;
             }
             if self.core_globs.contains_key(&source) {
                 return Err(format!(
@@ -830,17 +832,22 @@ impl Names {
                         if self.dependencies.contains_key(name) {
                             return Err(format!("glob import may shadow Cargo dependency '{name}'"));
                         }
-                        let target = self.resolve("", &join("crate", &join(&source, name)))?;
+                        // Keep the source path, including grouped `self`
+                        // imports and the visibility at each re-export. A
+                        // module can also import a value of its name.
+                        let path = join(&source, name);
+                        let target = self.resolve_module("", &join("crate", &path))?;
                         let restriction = scope.max(&visible);
                         if let Some((prior, old_scope)) = selected.get_mut(name) {
-                            if !self.same_glob_target(prior, &target)? {
+                            let previous = self.resolve_module("", &join("crate", prior))?;
+                            if !self.same_glob_target(&previous, &target)? {
                                 return Err(format!("ambiguous Rust glob import '{}'", join(&module, name)));
                             }
                             if restriction < old_scope {
                                 *old_scope = restriction.clone();
                             }
                         } else {
-                            selected.insert(name.clone(), (target, restriction.clone()));
+                            selected.insert(name.clone(), (path, restriction.clone()));
                         }
                     }
                 }
@@ -855,6 +862,7 @@ impl Names {
                     };
                     let alias = Alias {
                         glob: true,
+                        type_only: false,
                         module: String::new(),
                         path,
                     };

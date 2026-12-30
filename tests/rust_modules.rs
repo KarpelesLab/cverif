@@ -1096,3 +1096,44 @@ fn defaulted_alias_impl_with_unknown_owner_blocks_inherent_fallback() {
         Status::Unsupported(_)
     ));
 }
+
+#[test]
+fn shared_module_names_keep_their_value_and_type_namespaces() {
+    let src = r#"
+        mod api {
+            pub mod cast {
+                pub fn cast(x:u32)->u32 { x.wrapping_add(1) }
+                pub fn other(x:u32)->u32 { x.wrapping_add(2) }
+            }
+            pub use self::cast::cast;
+        }
+        use crate::api::*;
+        use crate::api::cast as both;
+        use crate::api::cast::{self as path};
+        use crate::api::cast::other;
+        #[no_mangle] pub extern "C" fn f(x:u32)->u32 {
+            cast(both(path::other(both::other(cast::other(other(x))))))
+        }
+    "#;
+    let image = Image::from_raw(&[10, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let check = |source: &str| {
+        let p = cverif::rust::parse_text("app.rs", source).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    assert_eq!(check(src), Status::Proved);
+    assert!(matches!(
+        check(&src.replace("both::other", "both::cast")),
+        Status::Mismatch(_)
+    ));
+    // A grouped self import gives the module only.
+    assert!(matches!(
+        check(&src.replace("cast(both(", "path(both(")),
+        Status::Unsupported(_)
+    ));
+    for target in ["pub type cast = u32;", "pub struct cast(u32);", "pub mod cast {}", ""] {
+        for order in ["use crate::api::cast; mod cast {}", "mod cast {} use crate::api::cast;"] {
+            let source = format!("mod api {{ {target} }} {order}");
+            assert!(cverif::rust::parse_text("app.rs", &source).is_err(), "{source}");
+        }
+    }
+}

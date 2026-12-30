@@ -4009,3 +4009,62 @@ fn a_generated_glob_cannot_silently_change_a_macro_call() {
     let err = cverif::rust::parse_text("changed.rs", text).err().unwrap();
     assert!(err.contains("ambiguous Rust glob import of macro"), "{err}");
 }
+
+#[test]
+fn a_module_and_a_reexported_function_can_share_a_name() {
+    if !target_ready() {
+        eprintln!("skipping Rust value and module imports: install the {TARGET} target");
+        return;
+    }
+    let dir = scratch("module-value");
+    let library = r#"
+        #![no_std]
+        pub use crate::cast::{cast, other};
+        pub mod cast {
+            #[inline] pub fn cast(x: u32) -> u32 { x.wrapping_add(1) }
+            #[inline] pub fn other(x: u32) -> u32 { x.wrapping_add(2) }
+        }
+        pub mod local {
+            pub mod lex {
+                pub fn lex(x: u32) -> u32 { x.wrapping_add(4) }
+                pub fn tail(x: u32) -> u32 { x.wrapping_add(8) }
+            }
+            use self::lex::{lex, tail};
+            #[inline] pub fn run(x: u32) -> u32 { lex(lex::tail(tail(x))) }
+        }
+    "#;
+    for imports in [
+        "use helpers::cast; use helpers::cast::*;",
+        "use helpers::*;",
+        "mod prelude { pub use helpers::cast; } use prelude::*; use cast::other;",
+    ] {
+        let src = format!(
+            r#"
+            #![no_std]
+            {imports}
+            use helpers::cast as both;
+            #[unsafe(no_mangle)] pub extern "C" fn f(x: u32) -> u32 {{
+                helpers::local::run(both(both::other(cast(cast::other(other(x))))))
+            }}
+        "#
+        );
+        let report = with_dependency(&dir, library, &src, &src).unwrap();
+        assert_eq!(status(&report, "f"), &Status::Proved, "{imports}");
+        let changed = src.replace("cast::other(other(x))", "cast::cast(other(x))");
+        let report = with_dependency(&dir, library, &changed, &src).unwrap();
+        assert!(matches!(status(&report, "f"), Status::Mismatch(_)), "{imports}");
+    }
+    // A grouped self import gives the module only, so the local
+    // function supplies the call. Never use helpers::cast for both.
+    let src = r#"
+        #![no_std]
+        use helpers::cast::{self};
+        mod values { pub fn cast(x: u32) -> u32 { x.wrapping_add(8) } }
+        use values::*;
+        #[unsafe(no_mangle)] pub extern "C" fn f(x: u32) -> u32 { cast(cast::other(x)) }
+    "#;
+    let other = src.replace("wrapping_add(8)", "wrapping_add(1)");
+    let report = with_dependency(&dir, library, src, &other).unwrap();
+    assert!(!matches!(status(&report, "f"), Status::Proved));
+    std::fs::remove_dir_all(dir).unwrap();
+}

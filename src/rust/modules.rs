@@ -31,6 +31,8 @@ impl Library {
 #[derive(Clone)]
 struct Alias {
     glob: bool,
+    // A use tree ending in `self` imports only the type namespace.
+    type_only: bool,
     module: String,
     path: String,
 }
@@ -278,7 +280,11 @@ impl super::Parser<'_, '_> {
             {
                 return Err(format!("ambiguous or unsupported Rust block import '{name}'"));
             }
-            let path = self.names.resolve(self.module, &alias.path)?;
+            let path = if alias.type_only {
+                self.names.resolve_module(self.module, &alias.path)?
+            } else {
+                self.names.resolve(self.module, &alias.path)?
+            };
             self.names.check_primitive_import(name, &path)?;
             if !self.names.known_import(&path)
                 && !self.functions.contains_key(&path)
@@ -573,6 +579,7 @@ impl Names {
                 if self.dependencies.contains_key(name) {
                     let alias = Alias {
                         glob: false,
+                        type_only: false,
                         module: String::new(),
                         path: format!("@{name}"),
                     };
@@ -1043,7 +1050,11 @@ impl Names {
     }
 
     pub(super) fn add_module(&mut self, path: &str) -> Result<()> {
-        if self.aliases.contains_key(path) || !Arc::make_mut(&mut self.modules).insert(path.into()) {
+        // A named import may be a value. Check that once the target
+        // declarations have been read, in either source order.
+        if self.aliases.contains_key(path) && !self.globs.named.contains_key(path)
+            || !Arc::make_mut(&mut self.modules).insert(path.into())
+        {
             return Err(format!("ambiguous Rust module '{path}'"));
         }
         Ok(())
@@ -1121,10 +1132,26 @@ impl Names {
         self.resolve_until(module, path, &|_| false)
     }
 
+    /// A glob takes its names from the module, even where the same
+    /// spelling also names a function.
+    fn resolve_module(&self, module: &str, path: &str) -> Result<String> {
+        self.resolve_path(module, path, true, &|_| false)
+    }
+
     /// A use of a textual macro introduces a path in the macro namespace.
     /// Its last segment names that definition, even when the use looks
     /// like a self-reference in the ordinary item namespace.
     pub(super) fn resolve_until(&self, module: &str, path: &str, terminal: &dyn Fn(&str) -> bool) -> Result<String> {
+        self.resolve_path(module, path, false, terminal)
+    }
+
+    fn resolve_path(
+        &self,
+        module: &str,
+        path: &str,
+        module_only: bool,
+        terminal: &dyn Fn(&str) -> bool,
+    ) -> Result<String> {
         // A block import applies only to a bare first segment. A path
         // through crate, self or super still names the module item.
         let first = path.split("::").next().unwrap();
@@ -1140,6 +1167,7 @@ impl Names {
             self.qualify(module, path, None)?
         };
         let mut followed = HashSet::new();
+        let mut type_only = module_only;
         loop {
             let mut prefix = String::new();
             let mut next = None;
@@ -1149,8 +1177,17 @@ impl Names {
                 }
                 prefix.push_str(segment);
                 if let Some(alias) = self.aliases.get(&prefix) {
-                    if prefix == full && terminal(&prefix) {
-                        return Ok(full);
+                    // A module and an imported value can share a name.
+                    // Only the last segment can refer to the value.
+                    if prefix != full {
+                        if self.modules.contains(&prefix) {
+                            continue;
+                        }
+                    } else {
+                        if terminal(&prefix) || type_only && self.modules.contains(&prefix) {
+                            return Ok(full);
+                        }
+                        type_only |= alias.type_only;
                     }
                     if !followed.insert(prefix.clone()) {
                         return Err(format!("cyclic Rust import of '{prefix}'"));
@@ -1170,6 +1207,18 @@ impl Names {
             match next {
                 Some(name) => full = name,
                 None => {
+                    // A dependency path is looked up again by the caller.
+                    // Do not let that lookup recover a function excluded
+                    // by a grouped `self` import.
+                    if type_only
+                        && !module_only
+                        && full.starts_with('@')
+                        && let Some((lib, item)) = self.dependency_module(&full)
+                        && lib.names.modules.contains(&item)
+                        && lib.names.aliases.contains_key(&item)
+                    {
+                        return Err(format!("Rust import of '{path}' binds only a module"));
+                    }
                     if let Some((base, name)) = full.rsplit_once("::")
                         && let Some(ty) = self.types.named.get(base).or_else(|| self.types.markers.get(base))
                         && let Some(original) = self.types.paths.get(ty)
@@ -1222,6 +1271,7 @@ impl Names {
         if rooted && c.peek() == "{" {
             return Err("unsupported Rust import '::{'".into());
         }
+        let mut type_only = false;
         let leaf = loop {
             if c.peek() == "{" {
                 let mut group = c.group("{")?;
@@ -1246,6 +1296,7 @@ impl Names {
             }
             let next = c.ident()?;
             if next == "self" && !path.is_empty() {
+                type_only = true;
                 break path.rsplit("::").next().unwrap();
             }
             if path.is_empty() {
@@ -1291,10 +1342,11 @@ impl Names {
         absolute(base, &path)?;
         let alias = Alias {
             glob: false,
+            type_only,
             module: base.to_owned(),
             path,
         };
-        if self.modules.contains(&key) || Arc::make_mut(&mut self.aliases).insert(key.clone(), alias).is_some() {
+        if Arc::make_mut(&mut self.aliases).insert(key.clone(), alias).is_some() {
             return Err(format!("ambiguous Rust import '{key}'"));
         }
         Ok(())

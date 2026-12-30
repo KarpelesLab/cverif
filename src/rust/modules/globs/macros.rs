@@ -43,11 +43,32 @@ fn split(path: &str) -> (&str, &str) {
 }
 
 impl Globs {
-    fn declare_named(&mut self) {
+    fn declare_named(&mut self, names: &Names) -> Result<()> {
         for (key, visible) in std::mem::take(&mut self.named) {
-            let (module, name) = split(&key);
-            self.declare(module, name, &visible);
+            self.declare_alias(names, &key, &visible)?;
         }
+        Ok(())
+    }
+
+    fn declare_alias(&mut self, names: &Names, key: &str, visible: &Visibility) -> Result<()> {
+        let (module, name) = split(key);
+        if names.modules.contains(key) {
+            // Accept a direct import of a known value beside a module.
+            // An unknown target, another import, or a constructor may
+            // also bind a type and would displace the module.
+            let alias = &names.aliases[key];
+            let target = names.qualify(&alias.module, &alias.path, Some(key))?;
+            if alias.type_only
+                || names.aliases.contains_key(&target)
+                || self.kinds.get(&target) != Some(&(VALUE, VALUE))
+            {
+                return Err(format!("ambiguous Rust import '{key}'"));
+            }
+            self.kind(module, name, visible, VALUE, VALUE);
+        } else {
+            self.declare(module, name, visible);
+        }
+        Ok(())
     }
 }
 
@@ -110,7 +131,7 @@ impl Names {
 
     /// The library that a path into a dependency ends in, and the module
     /// of it that the path names, through the re-exports on the way.
-    fn dependency_module(&self, path: &str) -> Option<(&Library, String)> {
+    pub(in crate::rust::modules) fn dependency_module(&self, path: &str) -> Option<(&Library, String)> {
         let mut names = self;
         let mut path = path.to_owned();
         for _ in 0..128 {
@@ -121,7 +142,7 @@ impl Names {
                 return Some((lib, String::new()));
             }
             names = &lib.names;
-            path = names.resolve("", &join("crate", module)).ok()?;
+            path = names.resolve_module("", &join("crate", module)).ok()?;
             if !path.starts_with('@') {
                 return Some((lib, path));
             }
@@ -216,7 +237,7 @@ impl Names {
             .flat_map(|lib| lib.macros.keys().map(|path| split(path).1.to_owned()))
             .collect();
         if private.is_empty() && exported.is_empty() && reachable.is_empty() {
-            globs.declare_named();
+            globs.declare_named(self)?;
             return Ok(deferred);
         }
         let mut macro_only = Vec::new();
@@ -319,7 +340,7 @@ impl Names {
         for alias in deferred.values().flatten() {
             globs.named.remove(&alias.key);
         }
-        globs.declare_named();
+        globs.declare_named(self)?;
         Ok(deferred)
     }
 
@@ -346,7 +367,7 @@ impl Names {
                 if !target.starts_with('@') {
                     return Err(format!("unsupported Rust import '{}' through a glob", alias.key));
                 }
-                globs.declare(module, name, &alias.visible);
+                globs.declare_alias(self, &alias.key, &alias.visible)?;
                 return Ok(());
             };
             if !binding.visible.contains(module) {
@@ -359,7 +380,7 @@ impl Names {
                 .or_default()
                 .insert(name.into(), binding);
             if self.ordinary_target(globs, &alias.key) {
-                globs.declare(module, name, &alias.visible);
+                globs.declare_alias(self, &alias.key, &alias.visible)?;
             } else {
                 Arc::make_mut(&mut self.aliases).remove(&alias.key);
             }
@@ -394,7 +415,7 @@ impl Names {
                 return Ok(());
             }
         }
-        globs.declare(module, name, &alias.visible);
+        globs.declare_alias(self, &alias.key, &alias.visible)?;
         Ok(())
     }
 
