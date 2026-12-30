@@ -356,7 +356,7 @@ impl<'s> Tokens<'_, 's> {
                 return Ok(memory::slice_type(prog, elem));
             }
             if !scalar {
-                if !names.types.is_struct(elem) || array.peek() != ";" {
+                if !names.types.is_struct(elem) || prog.size_of(elem) == Some(0) || array.peek() != ";" {
                     return Err("expected scalar or fixed-layout struct array elements".into());
                 }
                 names.types.require_layout(elem)?;
@@ -726,6 +726,9 @@ fn signature(
         names.types.require_layout(ty)?;
         if names.types.variant_count.contains_key(&ty) && !prog.rust_data_enums.contains_key(&ty) {
             return Err("unsupported Rust data enum calling convention".into());
+        }
+        if names.types.is_struct(ty) && prog.size_of(ty) == Some(0) {
+            return Err("passing a zero-sized Rust struct by value".into());
         }
         if names.types.modified_layout.contains(&ty) {
             return Err("passing a packed or explicitly aligned Rust record by value".into());

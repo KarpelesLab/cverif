@@ -33,6 +33,15 @@ impl Parser<'_, '_> {
             || (integer(to) && ptr(from) && !memory::is_ref(self.prog, from))
     }
 
+    // Address operations need a known thin target, but need not read
+    // or construct an instance. Keep memory access checks separate.
+    fn address_target(&self, ty: TypeId) -> bool {
+        self.prog.is_arith(ty)
+            || wide::is_wide(self.prog, ty)
+            || memory::numeric_array(self.prog, ty)
+            || self.names.types.is_struct(ty) && self.names.types.require_layout(ty).is_ok()
+    }
+
     pub(super) fn cast_pointee(&mut self, x: Expr, to: TypeId) -> Result<Expr> {
         if self.prog.rust_non_null.contains_key(&x.ty) || non_null::slice_pointer(self.prog, x.ty).is_some() {
             return self.non_null_cast(x, to);
@@ -42,12 +51,12 @@ impl Parser<'_, '_> {
         } else {
             x
         };
-        if !(self.prog.is_arith(to) || wide::is_wide(self.prog, to) || memory::numeric_array(self.prog, to))
+        if !self.address_target(to)
             || to == BOOL
             || !matches!(self.prog.types.get(x.ty as usize), Some(Type::Ptr(_)))
             || memory::is_ref(self.prog, x.ty)
         {
-            return Err("expected a raw pointer cast to a scalar or numeric array".into());
+            return Err("expected a raw pointer cast to a known target".into());
         }
         Ok(cast(x, self.prog.ptr_to(to)))
     }
@@ -56,24 +65,27 @@ impl Parser<'_, '_> {
     /// or usize::MAX if no multiple of the stride can do so.
     fn align_offset(&mut self, ptr: Expr, elem: TypeId, align: Expr) -> Result<Expr> {
         let loc = ptr.loc;
-        let stride = self
-            .prog
-            .size_of(elem)
-            .filter(|&s| s > 0)
-            .ok_or("unknown or empty pointer element")?;
+        let stride = self.prog.size_of(elem).ok_or("unknown pointer element size")?;
         let align = self.resolve(align, UINT)?;
         let (base, addr) = self.save("<address>", cast(ptr, UINT));
         let (arg, align) = self.save("<alignment>", align);
         let valid = self.builtin("__builtin_rust.is_power_of_two".into(), BOOL, vec![align.clone()]);
         let check = self.builtin("__builtin_rust.assert".into(), VOID, vec![valid]);
 
+        let word = |n: u32| expr(loc, UINT, EK::Const(n.into()));
+        let op = |op, a, b| expr(loc, UINT, EK::Bin(op, Box::new(a), Box::new(b)));
+        let mask = op(BinOp::Sub, align, word(1));
+        if stride == 0 {
+            // No element offset changes the address.
+            let aligned = self.binary("==", op(BinOp::And, addr, mask), word(0))?;
+            let result = self.branch(loc, aligned, word(0), word(u32::MAX))?;
+            return Ok(sequence([base, arg, check], result));
+        }
+
         // stride = 2^k * odd. The lowest min(k, log2(a)) bits of
         // the address cannot change modulo a, so they must be zero.
         let k = stride.trailing_zeros();
         let odd = stride >> k;
-        let word = |n: u32| expr(loc, UINT, EK::Const(n.into()));
-        let op = |op, a, b| expr(loc, UINT, EK::Bin(op, Box::new(a), Box::new(b)));
-        let mask = op(BinOp::Sub, align, word(1));
         let fixed = op(BinOp::And, mask.clone(), word((1 << k) - 1));
         let low = op(BinOp::And, addr.clone(), fixed);
         let possible = self.binary("==", low, word(0))?;
@@ -117,6 +129,10 @@ impl Parser<'_, '_> {
                     self.prog.size_of(elem).ok_or("unknown pointer element size")?
                 };
                 let i = self.resolve(i, if name.ends_with("offset") { INT } else { UINT })?;
+                if size == 0 {
+                    // Even when the address stays put, both operands run in order.
+                    return Ok(self.ordered(ptr, i, |base, index| sequence([index], base)));
+                }
                 if name.starts_with("wrapping_") {
                     // Wrapping arithmetic may leave an allocation and even
                     // wrap through zero. PtrAdd assumes in-bounds formation.
@@ -425,8 +441,8 @@ impl<'a> Parser<'_, 'a> {
         if matches!(path, "ptr::null" | "ptr::null_mut") {
             args.done()?;
             let ty = expected
-                .filter(|&t| self.prog.is_arith(t) || wide::is_wide(self.prog, t))
-                .ok_or("expected a scalar pointer target")?;
+                .filter(|&t| self.address_target(t))
+                .ok_or("expected a known pointer target")?;
             return Ok(expr(args.loc(), self.prog.ptr_to(ty), EK::Const(0)));
         }
         let ptr = self.parse_expr(&mut args, 1, depth + 1)?;
@@ -440,8 +456,8 @@ impl<'a> Parser<'_, 'a> {
             args.eat(",");
             args.done()?;
             let ty = expected
-                .filter(|&t| self.prog.is_arith(t) || wide::is_wide(self.prog, t))
-                .ok_or("expected a scalar pointer target")?;
+                .filter(|&t| self.address_target(t))
+                .ok_or("expected a known pointer target")?;
             return Ok(cast(self.resolve(ptr, UINT)?, self.prog.ptr_to(ty)));
         }
         let elem = self
@@ -453,10 +469,8 @@ impl<'a> Parser<'_, 'a> {
             self.prog.is_arith(ty)
                 || wide::is_wide(self.prog, ty)
                 || memory::numeric_array(self.prog, ty)
-                    && matches!(
-                        path,
-                        "ptr::read" | "ptr::write" | "ptr::from_ref" | "ptr::from_mut" | "ptr::eq" | "ptr::addr_eq"
-                    )
+                    && matches!(path, "ptr::read" | "ptr::write" | "ptr::from_ref" | "ptr::from_mut")
+                || self.address_target(ty) && matches!(path, "ptr::eq" | "ptr::addr_eq")
         }) else {
             return Err("unsupported Rust pointer target".into());
         };

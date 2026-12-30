@@ -74,6 +74,11 @@ impl Types {
     }
 
     pub fn require_borrow(&self, prog: &Program, ty: TypeId) -> Result<()> {
+        // No typed access establishes a zero-sized referent's required
+        // alignment and non-nullness. Only support raw handles for now.
+        if self.is_struct(ty) && prog.size_of(ty) == Some(0) {
+            return Err("borrow of a zero-sized Rust struct".into());
+        }
         if private_layout(prog, ty) {
             return Err("unspecified Rust aggregate layout".into());
         }
@@ -175,7 +180,7 @@ fn record(
         }
         if !prog.is_scalar(ty)
             && !names.types.is_struct(ty)
-            && !memory::fixed(prog, ty).is_some_and(|(_, n)| n > 0 && n <= memory::MAX_ELEMENTS)
+            && !memory::fixed(prog, ty).is_some_and(|(_, n)| n <= memory::MAX_ELEMENTS)
         {
             return Err("unsupported Rust struct field".into());
         }
@@ -189,6 +194,15 @@ fn record(
         return Err("unsupported Rust record layout".into());
     }
     let first = fields[0].1;
+    // FFI handles commonly use a single [T; 0] field. Keep T's
+    // alignment, but don't give it storage. Other zero-sized fields
+    // could share an offset with another member, which is also the
+    // identity of a field in record construction and generic lookup.
+    if fields.iter().any(|&(_, ty)| prog.size_of(ty) == Some(0))
+        && !(decl.export.repr == Some("C") && fields.len() == 1 && matches!(memory::fixed(prog, first), Some((_, 0))))
+    {
+        return Err("unsupported zero-sized Rust struct field".into());
+    }
     let ty = layout_with_alignment(prog, format!("Rust::{path}"), fields, decl.export.repr_align)?;
     if decl.export.repr == Some("transparent") {
         // Field types have already been laid out. Follow only transparent

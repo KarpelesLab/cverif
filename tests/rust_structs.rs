@@ -27,6 +27,58 @@ fn rustc_record_layout_and_values() {
 }
 
 #[test]
+fn rustc_opaque_handles() {
+    rust_source::check_fixture_with("rust_opaque_handles", 9, |image| {
+        // One independent change per function. In particular, raw inputs
+        // may be null or unaligned even when the element is aligned.
+        let src = include_str!("corpus/rust_opaque_handles.rs")
+            .replace("!queue.is_null()", "queue.is_null()")
+            .replace("p.cast::<Handle>()", "p.wrapping_add(1).cast::<Handle>()")
+            .replace("core::ptr::eq(", "!core::ptr::eq(")
+            .replace("null_mut::<Handle>()", "null_mut::<Handle>().wrapping_byte_add(1)")
+            .replace("::<Aligned>(n)", "::<Aligned>(n & !1)")
+            .replace("size_of::<Handle>()", "size_of::<usize>()")
+            .replace("n.wrapping_add(1)", "n.wrapping_add(2)")
+            .replace("align_offset(16)", "align_offset(8)")
+            .replace("wrapping_byte_add(3)", "wrapping_byte_add(4)");
+        let p = cverif::rust::parse_text("handles.rs", &src).unwrap();
+        let report = verify(&p, image, &Default::default());
+        assert_eq!(report.funcs.len(), 9);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn opaque_handles_require_known_layout_and_pointer_operations() {
+    let code = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let handle = "#[repr(C)] struct Handle { private: [u8; 0] }";
+    for decl in [
+        "fn f(h:Handle, x:usize) -> usize { x }",
+        "fn f(h:&Handle) -> *const Handle { h as *const Handle }",
+        "fn f(p:*const Handle) -> Handle { unsafe { *p } }",
+        "fn f(p:*const Handle) -> usize { unsafe { p.offset_from(p) as usize } }",
+        "fn f(p:*const Handle) -> usize { unsafe { let _ = p.read(); } p.addr() }",
+        "fn f(p:*const Handle) -> usize { p.align_offset(3) }",
+        "fn f(p:*const u8) -> usize { p.cast::<Plain>().addr() }",
+        "fn f(p:*const Mixed) -> usize { p.addr() }",
+        "fn f(p:*const Nested) -> usize { p.addr() }",
+    ] {
+        let src = format!(
+            "{handle}
+            struct Plain {{ n: u32 }}
+            #[repr(C)] struct Mixed {{ z: [u8; 0], n: u32 }}
+            #[repr(C)] struct Nested {{ h: Handle, n: u32 }}
+            #[no_mangle] extern \"C\" {decl}"
+        );
+        let p = cverif::rust::parse_text("handles.rs", &src).unwrap();
+        let status = verify(&p, &code, &Default::default()).funcs.remove(0).status;
+        assert!(matches!(status, Status::Unsupported(_)), "{decl}: {status:?}");
+    }
+}
+
+#[test]
 fn rustc_fields_of_temporary_values() {
     rust_source::check_fixture("rust_projection", 11);
 }

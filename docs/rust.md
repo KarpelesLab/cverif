@@ -1879,6 +1879,13 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   `Ticks` uses `r0` and `r1`. Every wrapper in the chain must be
   `repr(transparent)`. Opaque calls with these wrappers and other
   transparent field types remain unsupported by value.
+- An opaque FFI handle such as
+  `#[repr(C)] struct Handle { _private: [u8; 0] }` can be passed and
+  returned through raw pointers. The single zero-length array sets
+  the field alignment and contributes no bytes. Element offsets leave
+  the address unchanged, while byte offsets still move it. Raw pointers
+  may be null or unaligned. Passing the handle by value or reference
+  and combining zero-sized fields with other fields remain unsupported.
 - For `repr(C)` structs behind references, `packed` caps field alignment
   at one byte and `packed(N)` caps it at N bytes. For example, a `u32`
   following a `u8` starts at offset 2 with `#[repr(C, packed(2))]`.
