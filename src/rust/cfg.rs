@@ -489,6 +489,82 @@ fn variants<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>)
     Ok(())
 }
 
+// Recognize a whole statement before removing any of it. In particular, a
+// brace group inside a let initializer, a macro's input or a call argument
+// does not end the statement. Leave more complex forms for the parser.
+fn statement_end<'t, 's>(mut c: Tokens<'t, 's>) -> Option<Tokens<'t, 's>> {
+    if c.peek() == "{" {
+        c.group("{").ok()?;
+        if matches!(c.peek(), "." | "?") {
+            return None;
+        }
+        c.eat(";");
+    } else if c.eat("let") {
+        while !c.eat(";") {
+            match c.peek() {
+                g @ ("(" | "[" | "{") => {
+                    c.group(g).ok()?;
+                }
+                _ => {
+                    c.next().ok()?;
+                }
+            }
+        }
+    } else {
+        c.eat("::");
+        c.ident().ok()?;
+        while c.eat("::") {
+            c.ident().ok()?;
+        }
+        c.eat("!");
+        c.group("(").ok()?;
+        c.expect(";").ok()?;
+    }
+    Some(c)
+}
+
+/// Select statements at the outer level of a function before looking for
+/// macros and impls. A disabled statement can name a crate absent from the
+/// build. Never interpret attributes in arbitrary nested token trees.
+fn statements<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>) -> Result<()> {
+    let mut boundary = true;
+    while !c.t.is_empty() {
+        let before = c.t;
+        if boundary && c.peek() == "#" && c.t.get(1).is_some_and(|t| t.text == "[") {
+            let start = out.len();
+            let mut after = c;
+            let mut enabled = true;
+            while after.peek() == "#" && after.t.get(1).is_some_and(|t| t.text == "[") {
+                let outer = after.t;
+                after.next()?;
+                let attr = after.group("[")?;
+                enabled &= attribute(attr, &outer[..2], opts, out, 0)?;
+            }
+            if let Some(end) = statement_end(after) {
+                if enabled {
+                    out.extend_from_slice(&after.t[..after.t.len() - end.t.len()]);
+                } else {
+                    out.truncate(start);
+                }
+                c = end;
+                continue;
+            }
+            out.truncate(start);
+        }
+        boundary = c.peek() == ";";
+        match c.peek() {
+            g @ ("(" | "[" | "{") => {
+                c.group(g)?;
+            }
+            _ => {
+                c.next()?;
+            }
+        }
+        out.extend_from_slice(&before[..before.len() - c.t.len()]);
+    }
+    Ok(())
+}
+
 fn items<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>, depth: u32) -> Result<()> {
     if depth > 64 {
         return Err("Rust module nesting limit".into());
@@ -522,6 +598,14 @@ fn items<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>, de
             head.group("(")?;
         }
         let module = matches!(head.peek(), "mod" | "impl" | "trait");
+        let mut signature = head;
+        signature.eat("const");
+        signature.eat("async");
+        signature.eat("unsafe");
+        if signature.eat("extern") && signature.peek().starts_with('"') {
+            signature.next()?;
+        }
+        let function = signature.peek() == "fn";
         let until_semi = matches!(head.peek(), "static" | "type" | "use")
             || (head.peek() == "const" && head.t.get(2).is_some_and(|t| t.text == ":"));
         let block = loop {
@@ -546,12 +630,14 @@ fn items<'a>(mut c: Tokens<'_, 'a>, opts: &Options, out: &mut Vec<Token<'a>>, de
             continue;
         }
         let tokens = &tokens[..tokens.len() - c.t.len()];
-        if (module || head.peek() == "enum")
+        if (module || head.peek() == "enum" || function)
             && let Some(b) = block
         {
             out.extend_from_slice(&tokens[..tokens.len() - b.t.len() - 1]);
             if module {
                 items(b, opts, out, depth + 1)?;
+            } else if function {
+                statements(b, opts, out)?;
             } else {
                 // A variant list we cannot split must stay intact. Its parser
                 // can reject the enum without losing unrelated definitions.

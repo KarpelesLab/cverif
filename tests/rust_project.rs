@@ -120,3 +120,52 @@ fn cargo_messages_use_per_crate_features_and_profiles() {
         r.funcs[0]
     );
 }
+
+#[test]
+fn statement_cfg_selects_whole_statements_before_macro_expansion() {
+    let src = r#"
+        #[no_mangle] pub extern "C" fn f(x: u32) -> u32 {
+            #[cfg(feature="trace")]
+            {
+                let _y = missing::init! { inner: { value: 2 } };
+            }
+            #[cfg(feature="trace")]
+            missing::write(x);
+            let n = x.wrapping_add(1);
+            #[cfg_attr(all(), cfg(feature="trace"))]
+            let n = { missing::other!(); x };
+            #[cfg(feature="slow")]
+            { n.wrapping_add(1) }
+            #[cfg(not(feature="slow"))]
+            { n }
+        }
+    "#;
+    let image = Image::from_raw(&[1, 0x30, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let mut opts = Options::default();
+    // Both undecided and enabled blocks can introduce crate-wide items.
+    assert!(parse_text("lib.rs", src, &opts).is_err());
+    opts.rust.complete = true;
+    let check = |opts: &Options| {
+        let p = parse_text("lib.rs", src, opts).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    assert_eq!(check(&opts), Status::Proved);
+    opts.rust.add_cfg("feature=\"slow\"").unwrap();
+    assert!(matches!(check(&opts), Status::Mismatch(_)));
+    opts.rust.add_cfg("feature=\"trace\"").unwrap();
+    assert!(parse_text("lib.rs", src, &opts).is_err());
+}
+
+#[test]
+fn cfg_in_macro_input_is_matched_as_written() {
+    let src = r#"
+        macro_rules! choose {
+            (#[cfg(any())] { $x:expr }) => { $x };
+            () => { 0 };
+        }
+        #[no_mangle] pub fn f(x: u32) -> u32 { choose!(#[cfg(any())] { x }) }
+    "#;
+    let p = parse_text("lib.rs", src, &Options::default()).unwrap();
+    let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    assert_eq!(verify(&p, &image, &Default::default()).funcs[0].status, Status::Proved);
+}

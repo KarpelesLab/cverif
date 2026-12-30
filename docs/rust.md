@@ -290,6 +290,13 @@ Thumb architecture, pointer width and byte order. Unknown conditions can
 leave a function unsupported or a file unreadable. The report records the
 supplied settings.
 
+At the outer level of a function body, cverif also selects conditional
+blocks, `let` statements and direct calls ending in a semicolon. It does
+this before expanding macros, so a disabled block can refer to an optional
+dependency that Cargo left out. Tokens passed to a macro stay intact
+until the macro has matched them. A condition that cannot be decided
+stays on its statement and can prevent verification.
+
 A module under a condition that is not known is left out, and whether
 rustc compiled it is not known either. An `impl` in it would hold for the
 whole crate, so the crate is read only where the module adds nothing to
