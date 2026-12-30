@@ -1941,6 +1941,12 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
     let mut decls = Vec::with_capacity(pres.len());
     let mut prog = ast::Program::new();
     prog.rust_char_empty = opts.rust.char_empty;
+    // Option<[u8; N]> is a standard type shared across all Cargo crates.
+    // Install facts once, including those added after the targets were read.
+    prog.rust_option_arrays.clone_from(&opts.rust.option_arrays);
+    for target in &opts.rust_targets {
+        prog.rust_option_arrays.extend(&target.options.option_arrays);
+    }
     prog.int_enums = opts.short_enums == Some(false);
     // What holds of the program as a whole only where it holds of every C unit: `long` is a
     // type of its own for GCC and for clang (types are shared between the units), and the
@@ -2101,6 +2107,7 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
             return Err(vec![(None, format!("unknown Rust enum layout '{full}'"))]);
         }
     }
+    crate::rust::Options::check_option_arrays(&prog).map_err(|why| vec![(None, why)])?;
     opts.rust.apply_returns(&mut prog).map_err(|why| vec![(None, why)])?;
     Ok((prog, decls))
 }

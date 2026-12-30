@@ -36,6 +36,14 @@ fn local_payload(prog: &Program, ty: TypeId) -> bool {
             .all(|f| prog.is_scalar(f.ty) || memory::slice_elem(prog, f.ty).is_some())
 }
 
+/// These arrays have no padding, invalid bit patterns or destructors.
+pub(super) fn byte_array(prog: &Program, ty: TypeId) -> Option<u32> {
+    match memory::fixed(prog, ty) {
+        Some((UCHAR, n @ 1..=memory::MAX_ELEMENTS)) => Some(n),
+        _ => None,
+    }
+}
+
 pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     if prog.types.get(inner as usize).is_none() {
         return Err("expected a typed Rust Option payload".into());
@@ -52,6 +60,7 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
         && !wide::is_wide(prog, inner)
         && !prog.rust_results.contains_key(&inner)
         && !local_payload(prog, inner)
+        && byte_array(prog, inner).is_none()
         // A local Option can use a logical payload and flag. The ABI
         // check independently rejects an unknown niche representation.
         && !prog.rust_enums.contains_key(&inner)
@@ -61,7 +70,11 @@ pub(super) fn option_type(prog: &mut Program, inner: TypeId) -> Result<TypeId> {
     if let Some((&ty, _)) = prog.rust_options.iter().find(|(_, t)| **t == inner) {
         return Ok(ty);
     }
-    let ty = if prog.rust_non_null.contains_key(&inner) {
+    let ty = if let Some(n) = byte_array(prog, inner)
+        && prog.rust_option_arrays.contains(&n)
+    {
+        tagged::byte_array_layout(prog, OPTION, n)?
+    } else if prog.rust_non_null.contains_key(&inner) {
         let ty = prog.distinct_copy(UINT);
         prog.rust_layouts.insert(
             ty,
@@ -143,7 +156,9 @@ impl<'a> Parser<'_, 'a> {
             // its validity, even before the inactive arm is discarded.
             return expr(loc, inner, EK::Const(tags[0]));
         }
-        if (self.prog.rust_results.contains_key(&inner) || local_payload(self.prog, inner))
+        if (self.prog.rust_results.contains_key(&inner)
+            || local_payload(self.prog, inner)
+            || byte_array(self.prog, inner).is_some())
             && !self.prog.is_scalar(inner)
         {
             return self.inactive_record(loc, inner);
@@ -215,6 +230,7 @@ impl<'a> Parser<'_, 'a> {
                 | INFER_FLOAT
                 | INFER_OPTION
                 | expr::INFER_TUPLE
+                | expr::INFER_ARRAY
                 | expr::INFER_RESULT
                 | expr::INFER_DEFAULT
                 | expr::INFER_NON_NULL
@@ -372,6 +388,12 @@ impl<'a> Parser<'_, 'a> {
         }
         if let Some(layout) = self.prog.rust_data_enums.get(&local.ty) {
             let flag = expr::cast(read(layout.tag_ty, 0), BOOL);
+            if byte_array(self.prog, inner).is_some() {
+                // Only the Some arm owns the bytes following the tag.
+                let inactive = self.inactive_record(loc, inner);
+                let value = self.branch(loc, flag.clone(), read(inner, 1), inactive)?;
+                return Ok((save, value, flag));
+            }
             // Keep each load in its own branch. For mixed types the
             // common slot holds the raw bits of the active field.
             let field = |k: usize| layout.variants[k].1.first().map(|f| read(f.ty, f.offset));
@@ -442,7 +464,12 @@ impl<'a> Parser<'_, 'a> {
         let loc = value.loc;
         let width = self.prog.size_of(value.ty).ok_or("unsized Rust variant payload")?;
         let items = if let Some(layout) = self.prog.rust_data_enums.get(&ty) {
-            vec![(width, value), (0, expr::cast(flag, layout.tag_ty))]
+            let offset = if byte_array(self.prog, value.ty).is_some() {
+                1
+            } else {
+                width
+            };
+            vec![(offset, value), (0, expr::cast(flag, layout.tag_ty))]
         } else {
             vec![(0, value), (width, flag)]
         };
@@ -464,15 +491,15 @@ impl<'a> Parser<'_, 'a> {
     }
 
     /// A None never dereferences the private placeholder for the absent
-    /// reference. Only built-in scalar Clone implementations copy by value.
+    /// reference. Only scalars and fixed byte arrays can be copied here.
     fn copied_payload(&mut self, value: Expr, present: Expr) -> Result<Expr> {
         let loc = value.loc;
         if !memory::is_ref(self.prog, value.ty) {
             return Err("expected an Option of a reference".into());
         }
         let ty = self.prog.pointee(value.ty).unwrap();
-        if !self.prog.is_arith(ty) {
-            return Err("expected scalar Option payload".into());
+        if !self.prog.is_arith(ty) && byte_array(self.prog, ty).is_none() {
+            return Err("expected scalar or byte array Option payload".into());
         }
         self.prog.strict_aliasing_off = true;
         let place = expr(loc, ty, EK::Deref(Box::new(value)));

@@ -46,15 +46,28 @@ impl Options {
         Ok(())
     }
 
-    /// Record a Result or borrowed struct layout for a standalone or Cargo
-    /// build, e.g. `Result<u8,app::Error> ok=0x110002`, or a standalone
-    /// build's async constructor layout. For structs and futures,
+    /// Record an Option, Result or borrowed struct layout for a standalone
+    /// or Cargo build, e.g. `Option<[u8;64]> size=65 align=1 tag@0 some@1`
+    /// or `Result<u8,app::Error> ok=0x110002`. Standalone builds can also
+    /// provide async constructor layouts. For structs and futures,
     /// supply the full Rust path, size, alignment and each field offset in bytes, e.g.
     /// `app::buf::Guard size=8 align=4 target@0 len@4` or
     /// `app::task::<future> size=8 align=4 x@0 <state>@4`.
     pub fn add_layout(&mut self, fact: &str) -> Result<()> {
         let mut words = fact.split_ascii_whitespace();
         let path = words.next().ok_or("expected Rust layout path")?;
+        if let Some(count) = path.strip_prefix("Option<[u8;").and_then(|s| s.strip_suffix("]>")) {
+            let n = bytes(count)?;
+            if !(1..=memory::MAX_ELEMENTS).contains(&n)
+                || !words.eq([format!("size={}", n + 1).as_str(), "align=1", "tag@0", "some@1"])
+            {
+                return Err(format!("unsupported Rust byte array option layout '{fact}'"));
+            }
+            if !self.option_arrays.insert(n) {
+                return Err(format!("duplicate Rust layout for '{path}'"));
+            }
+            return Ok(());
+        }
         if let Some(error) = path.strip_prefix("Result<u8,").and_then(|s| s.strip_suffix('>')) {
             if !error.contains("::") || !error.split("::").all(identifier) {
                 return Err(format!("expected a crate-qualified Rust enum path, found '{error}'"));
@@ -153,6 +166,30 @@ impl Options {
                 deques,
             },
         );
+        Ok(())
+    }
+
+    /// A native array layout must match a selected signature. A local
+    /// Option or an unrelated Cargo crate cannot consume a stale fact.
+    pub(crate) fn check_option_arrays(prog: &Program) -> Result<()> {
+        if prog.rust_option_arrays.is_empty() {
+            return Ok(());
+        }
+        let mut unused = prog.rust_option_arrays.clone();
+        for (&id, abi) in &prog.rust {
+            if !abi.native_abi {
+                continue;
+            }
+            let f = &prog.funcs[id as usize];
+            for &ty in f.ty.params.iter().chain([&f.ty.ret]) {
+                if let Some(n) = option::payload(prog, ty).and_then(|inner| option::byte_array(prog, inner)) {
+                    unused.remove(&n);
+                }
+            }
+        }
+        if let Some(n) = unused.first() {
+            return Err(format!("no native Rust signature uses Option<[u8;{n}]>"));
+        }
         Ok(())
     }
 

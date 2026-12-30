@@ -2130,11 +2130,12 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
                         .any(|&t| tagged::enum_fields(prog, t).next().is_some()),
             native_enum_abi: enum_abi && !c_abi,
             native_tagged_abi: !c_abi
-                && ty
-                    .params
-                    .iter()
-                    .chain([&ty.ret])
-                    .any(|&t| tagged::native_tagged(prog, t)),
+                && ty.params.iter().chain([&ty.ret]).any(|&t| {
+                    tagged::native_tagged(prog, t)
+                        && option::payload(prog, t)
+                            .and_then(|inner| option::byte_array(prog, inner))
+                            .is_none()
+                }),
             c_enum_abi: enum_abi && c_abi,
             char_values,
             str_boundary: false,

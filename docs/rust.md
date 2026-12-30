@@ -1948,6 +1948,18 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   All other valid inputs must be Unicode scalar values. Without this
   option these signatures stay unsupported. Local character conversions
   such as `char::from_u32(n).unwrap_or('?')` need no layout setting.
+- For a local `Option<[u8; N]>`, `match` and `let Some(bytes) = … else`
+  can use a copy made by calling `.copied()` on `Option<&[u8; N]>`.
+  A copy reads the array at the time of the call, only for `Some`.
+  Native Rust signatures taking or returning the array option by value
+  require a layout for each length. For example, for 64-byte reports use
+  `--rust-layout 'Option<[u8;64]> size=65 align=1 tag@0 some@1'`.
+  Confirm the layout with the same rustc and target using independent
+  functions that construct each arm. The first byte is zero for `None`
+  and one for `Some`. The remaining `N` bytes are observable only for
+  `Some`. On Thumb, the full value travels in one word up to four bytes
+  and in a private buffer for larger sizes. Supported lengths range
+  from 1 to 16,384. Local use alone requires no layout.
 - For a native `Result<u8, E>`, the error can have a first variant with
   `char` and `usize` (or `u32`) fields, followed by two unit variants.
   Use the defining path of the enum, including its crate and module.

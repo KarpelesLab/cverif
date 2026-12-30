@@ -160,6 +160,42 @@ fn explicit_tag_layout(prog: &mut Program, name: &str, arms: [TypeId; 2]) -> Res
     Ok(ty)
 }
 
+/// The declared byte-array layout has a leading byte tag. Keep the
+/// array as one source value, but compare each active byte separately
+/// at a native boundary. Even a one-byte array uses the aggregate ABI.
+pub(super) fn byte_array_layout(prog: &mut Program, name: &str, n: u32) -> Result<TypeId> {
+    let tag_ty = prog.distinct_copy(UCHAR);
+    prog.rust_enums.insert(tag_ty, vec![0, 1]);
+    let mut record = types::fields_layout(prog, vec![("<variant>".into(), tag_ty)], 0, None)?;
+    record.size = n + 1;
+    let fields = (0..n)
+        .map(|i| Field {
+            name: format!("value[{i}]").into(),
+            ty: UCHAR,
+            offset: i + 1,
+            ..record.fields[0].clone()
+        })
+        .collect();
+    let ty = types::install_record(prog, name.into(), record);
+    prog.rust_data_enums.insert(
+        ty,
+        variant::Layout {
+            tag_ty,
+            variants: vec![
+                (variant::Selector::Exact(0), vec![]),
+                (variant::Selector::Exact(1), fields),
+            ],
+            pair: None,
+            core_paths: false,
+        },
+    );
+    prog.rust_layouts.insert(
+        ty,
+        format!("Rust layout Option<[u8;{n}]> size={} align=1 tag@0 some@1", n + 1),
+    );
+    Ok(ty)
+}
+
 /// A boolean and a unit alternative fit in one byte. Only the low
 /// byte travels across the native ABI, with 2 for the empty arm.
 pub(crate) const EMPTY_BOOL: u64 = 2;
@@ -385,6 +421,8 @@ fn payload_type(c: &mut Cursor<'_>, prog: &mut Program, names: &Names, module: &
     if c.peek() == "(" {
         c.group("(")?.done()?;
         Ok(VOID)
+    } else if c.peek() == "[" {
+        c.ty(prog, names, module)
     } else if matches!(c.peek(), "&" | "*") {
         let ty = c.ty(prog, names, module)?;
         if !borrowed(prog, ty) && !raw_pointer(prog, ty) {
@@ -634,6 +672,14 @@ pub(super) fn signature_type(
         }
         c.eat(",");
         c.expect(">")?;
+        if let Some(n) = option::byte_array(prog, inner)
+            && !prog.rust_option_arrays.contains(&n)
+        {
+            return Err(format!(
+                "native Rust Option<[u8;{n}]> requires --rust-layout 'Option<[u8;{n}]> size={} align=1 tag@0 some@1'",
+                n + 1
+            ));
+        }
         let ty = option::option_type(prog, inner)?;
         if !pair(prog, ty)
             && niche(prog, ty).is_none()

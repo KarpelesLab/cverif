@@ -1018,6 +1018,8 @@ pub struct Program {
     pub(crate) rust_char_empty: Option<u32>,
     /// Empty bit pattern and defining path for a fieldless enum payload.
     pub(crate) rust_enum_empty: std::collections::BTreeMap<TypeId, (u64, String)>,
+    /// Byte counts with an explicit native Option<[u8; N]> layout.
+    pub(crate) rust_option_arrays: std::collections::BTreeSet<u32>,
     /// Build-specific Ok tag and defining path of the error enum in Result<u8, E>.
     pub(crate) rust_result_niches: std::collections::BTreeMap<TypeId, (u32, String)>,
     /// Explicit build facts and inferred layout assumptions by Rust type.
