@@ -970,14 +970,17 @@ A forwarded type stays whole. A forwarded path matches `path` and
 a literal or a block begins no type. With competing arms, an `expr`
 capture can take a literal, a name whose meaning is independent of
 the edition, or a forwarded expression, literal or block. A path of such
-names can end in a call, as in `limits::upper(x, y)`. The comma inside
-the call stays in the expression. A qualified path such as
-`<T as Metric<A, B>>::SIZE` keeps its whole qualifier. Explicit generic
-arguments on a call, closures and casts still make the choice between
-arms uncertain. A chain of field accesses
-can follow the operand. For example, a macro with
+names can end in a call, as in `limits::upper(x, y)` or
+`first::<u32, u8>(x, 0)`. Commas inside the call, its type arguments or a
+qualified path such as `<T as Metric<A, B>>::SIZE` stay in the expression.
+Fields and method calls can follow an operand. For example, a macro with
 one-argument and two-argument arms can forward `$pair.lo, $pair.hi`
 from the first arm to the second.
+
+A closure such as `|x, y| x ^ y` or `move || x.rotate_left(3)` counts
+as one argument in competing arms. Its body can be a block or a simple
+expression. Simple operands can be joined by `+`, `-`, `*`, `/`, `%`,
+`&`, `|` or `^`. A cast can still leave the choice of arm uncertain.
 
 Lint attributes on statements,
 expressions and match arms leave evaluation unchanged. A `meta` capture

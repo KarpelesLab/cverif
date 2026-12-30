@@ -1237,23 +1237,39 @@ fn a_type_or_a_path_is_taken_in_an_arm_that_a_later_arm_could_replace() {
     // item to the crate.
     let refused = read("kind!($p<u8>) << 6", "kind!($p!()) << 6").err().unwrap();
     assert!(refused.contains("may add items to the crate"), "{refused}");
-    // A bare name is a complete expression. A longer expression or a
-    // name that depends on the edition can still leave the arm uncertain.
+    // An inner comma in a closure or type argument list is part of
+    // the first expression. It cannot on its own select the second arm.
     let more = "macro_rules! first { ($e:expr) => { 1u32 }; ($e:expr, $f:expr) => { 2u32 }; }\n\
                 #[unsafe(no_mangle)]\npub extern \"C\" fn exprs(x: u32) -> u32 { x ^ first!(x) }";
-    let program = cverif::rust::parse_text("arms.rs", &format!("{text}\n{more}")).unwrap();
-    assert!(!unsupported(&program, "exprs"));
     for call in [
+        "first!(x)",
         "first!(x + 1)",
+        "first!(|a, b| a + b)",
+        "first!(ops::call::<u32>(x))",
+        "first!(|a: Pair<u8, u16>| a.lo, ops::call::<u8, u16>(x))",
+    ] {
+        let other = more.replace("first!(x)", call);
+        let program = cverif::rust::parse_text("arms.rs", &format!("{text}\n{other}")).unwrap();
+        assert!(!unsupported(&program, "exprs"), "{call}");
+    }
+    // An edition-dependent name, an incomplete expression or a cast can
+    // still leave the arm uncertain.
+    for call in [
+        "first!(x + gen)",
+        "first!(x +)",
         "first!(gen)",
         "first!(async)",
         "first!(_)",
-        "first!(|a, b| a + b)",
+        "first!(|a, b| a + b c)",
+        "first!(|a, b| a as u32)",
+        "first!(|a, b)",
+        "first!(move ||)",
         "first!(x as u32)",
         "first!(ops::call(x) as u32)",
         "first!(async::call(x))",
         "first!(ops::gen(x))",
-        "first!(ops::call::<u32>(x))",
+        "first!(ops::call::<gen>(x))",
+        "first!(ops::call::<u32>>(x))",
     ] {
         let other = more.replace("first!(x)", call);
         let program = cverif::rust::parse_text("arms.rs", &format!("{text}\n{other}")).unwrap();

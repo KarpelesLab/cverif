@@ -46,3 +46,28 @@ fn grouped_closure_operands_are_whole_and_lexically_scoped() {
         Status::Unsupported(_)
     ));
 }
+
+#[test]
+fn competing_macro_arms_take_one_closure_or_generic_call() {
+    let src = include_str!("corpus/rust_macro_competing.rs");
+    let mut changed = src.to_owned();
+    for (from, to) in [
+        ("a ^ b, x, y", "a | b, x, y"),
+        ("rotate_left(3)", "rotate_left(4)"),
+        ("wrapping_add(7)", "wrapping_add(8)"),
+        ("(x, 0), 17", "(x, 0), 18"),
+        ("NonZero<u32>", "NonZero<u16>"),
+        ("arity!(|a, b| a + b)", "arity!(|a, b| a + b, x)"),
+    ] {
+        assert_eq!(changed.matches(from).count(), 1);
+        changed = changed.replace(from, to);
+    }
+    let p = cverif::rust::parse_text("changed.rs", &changed).unwrap();
+    rust_source::check_fixture_with("rust_macro_competing", 6, |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 6);
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{}: {:?}", f.name, f.status);
+        }
+    });
+}

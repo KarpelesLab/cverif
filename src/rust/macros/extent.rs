@@ -349,8 +349,21 @@ pub(super) fn path_fragment(input: &mut Tokens<'_, '_>) -> Result<Option<End>> {
     path(input, 0, false).map(Some)
 }
 
-/// After the parameters of a closure: its result type, which a block follows.
-fn closure_result(input: &mut Tokens<'_, '_>) -> Result<()> {
+/// Skip a closure's parameter list, including any commas in patterns and
+/// types. A result type following the parameters requires a block body.
+fn closure_head(input: &mut Tokens<'_, '_>) -> Result<()> {
+    if !input.eat("||") {
+        input.expect("|")?;
+        while let Some(token) = input.t.first() {
+            if token.fragment.is_none() && matches!(token.text, "|" | "||" | ";" | "=>") {
+                break;
+            }
+            tree(input)?;
+        }
+        if !input.eat("|") {
+            return doubt();
+        }
+    }
     if input.eat("->") {
         inner(input, 0)?.whole()?;
         if input.peek() != "{" {
@@ -360,56 +373,87 @@ fn closure_result(input: &mut Tokens<'_, '_>) -> Result<()> {
     Ok(())
 }
 
-/// A complete operand that can decide between competing arms. A path can
-/// end in a call whose arguments are a single delimited group. A chain
-/// of fields can follow the operand. Leave generic paths to the full
-/// scanner, where there is no competing arm.
-pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
+/// Neither a qualified path nor explicit type arguments after `::` can
+/// end at a comma inside the angles. Refuse a split token or a keyword
+/// whose parsing could depend on the edition.
+fn simple_angles(input: &mut Tokens<'_, '_>) -> bool {
+    let before = input.t;
+    matches!(angles(input), Ok(End::Whole))
+        && !before[..before.len() - input.t.len()]
+            .iter()
+            .any(|t| BY_EDITION.contains(&t.text))
+}
+
+/// One operand of a known extent, possibly followed by fields and calls.
+fn simple_operand(input: &mut Tokens<'_, '_>) -> bool {
     let name = |s: &str| segment(s) && !BY_EDITION.contains(&s) && !matches!(s, "crate" | "super");
     let Some(first) = input.t.first() else { return false };
     if let Some(fragment) = first.fragment {
-        if !matches!(fragment.kind, FragmentKind::Other | FragmentKind::Literal { .. }) || tree(&mut input).is_err() {
+        if !matches!(fragment.kind, FragmentKind::Other | FragmentKind::Literal { .. }) || tree(input).is_err() {
             return false;
         }
     } else if name(first.text) || matches!(first.text, "<" | "<<") {
-        // A leading angle in operand position starts a qualified path.
-        // Commas inside the qualifier belong to its generic arguments.
         if matches!(first.text, "<" | "<<") {
-            let before = input.t;
-            if !matches!(angles(&mut input), Ok(End::Whole))
-                || input.peek() != "::"
-                || before[..before.len() - input.t.len()]
-                    .iter()
-                    .any(|t| BY_EDITION.contains(&t.text))
-            {
+            if !simple_angles(input) || input.peek() != "::" {
                 return false;
             }
         } else {
             input.t = &input.t[1..];
         }
         while input.eat("::") {
+            if matches!(input.peek(), "<" | "<<") {
+                if !simple_angles(input) || input.peek() != "(" {
+                    return false;
+                }
+                break;
+            }
             let Some(segment) = input.t.first() else { return false };
             if segment.fragment.is_some() || !name(segment.text) {
                 return false;
             }
             input.t = &input.t[1..];
         }
-        if input.peek() == "(" && (input.t[0].fragment.is_some() || input.group("(").is_err()) {
-            return false;
-        }
     } else if literal(first.text) {
         input.t = &input.t[1..];
     } else {
         return false;
     }
-    while input.eat(".") {
+    loop {
+        if input.peek() == "(" && (input.t[0].fragment.is_some() || input.group("(").is_err()) {
+            return false;
+        }
+        if !input.eat(".") {
+            return true;
+        }
         let Some(field) = input.t.first() else { return false };
         if field.fragment.is_some() || !(name(field.text) || field.text.bytes().all(|b| b.is_ascii_digit())) {
             return false;
         }
         input.t = &input.t[1..];
     }
-    matches!(input.peek(), "" | "," | ";" | "=>")
+}
+
+/// In a competing arm, merely finding a comma is insufficient. A stray
+/// operand before it could select another arm. Require a whole expression
+/// of known operands and operators, also for a closure's expression body.
+pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
+    if input.t.first().is_some_and(|t| t.fragment.is_none()) && matches!(input.peek(), "move" | "|" | "||") {
+        input.eat("move");
+        if input.t.first().is_none_or(|t| t.fragment.is_some()) || closure_head(&mut input).is_err() {
+            return false;
+        }
+        if input.peek() == "{" {
+            return tree(&mut input).is_ok() && matches!(input.peek(), "" | "," | ";" | "=>");
+        }
+    }
+    while simple_operand(&mut input) {
+        match input.peek() {
+            "" | "," | ";" | "=>" => return true,
+            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => input.t = &input.t[1..],
+            _ => break,
+        }
+    }
+    false
 }
 
 /// A forwarded `expr` can match `literal` if rustc parsed a literal
@@ -496,21 +540,7 @@ pub(super) fn expression(input: &mut Tokens<'_, '_>) -> Result<bool> {
                     return doubt();
                 }
             }
-            "|" if operand => {
-                input.next()?;
-                while input.peek() != "|" {
-                    if matches!(input.peek(), "" | "||" | ";" | "=>") {
-                        return doubt();
-                    }
-                    tree(input)?;
-                }
-                input.next()?;
-                closure_result(input)?;
-            }
-            "||" if operand => {
-                input.next()?;
-                closure_result(input)?;
-            }
+            "|" | "||" if operand => closure_head(input)?,
             "as" if !operand => {
                 input.next()?;
                 let after = input.t;
