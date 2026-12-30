@@ -524,6 +524,23 @@ free to ignore. So:
 - a function of the unit whose compiler is not identified is read with `long` as `int`
   whatever the other units are, and a difference in it is a `MISMATCH`.
 
+### C macro expansion
+
+cverif rescans a macro replacement together with the tokens that follow
+it. This supports deferred expansion with `EMPTY`, `DEFER` and nested
+`EVAL` macros, including repeated expressions and inline assembly.
+The `#` operator keeps the spelling of literal arguments. For example,
+`STR('A')` and `STR('\x41')` yield different strings when `STR(x)`
+expands to `#x`.
+
+For a variadic macro with only an ellipsis parameter, a call with no
+arguments can keep or remove a comma before `## __VA_ARGS__`. Supply
+the unit's actual dialect, such as `-std=c11` or `-std=gnu11`, if the
+build records leave that choice open. When GCC and Clang can give
+different whitespace after an empty replacement, cverif checks the GCC
+behavior only for a known GCC build and reports an unsupported case
+otherwise.
+
 ### Not sure: what only the compiler knows
 
 cverif verifies bytes: it does not guess what only the compiler that built the image

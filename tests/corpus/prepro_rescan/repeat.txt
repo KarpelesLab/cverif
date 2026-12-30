@@ -1,0 +1,127 @@
+#define CONCATX(a, ...) a ## __VA_ARGS__
+#define CONCAT(a, ...) CONCATX(a, __VA_ARGS__)
+#define EVAL(...)  EVAL1(EVAL1(EVAL1(EVAL1(__VA_ARGS__))))
+#define EVAL1(...) EVAL2(EVAL2(EVAL2(EVAL2(__VA_ARGS__))))
+#define EVAL2(...) __VA_ARGS__
+#define DEC_1 0
+#define DEC_2 1
+#define DEC_3 2
+#define DEC_4 3
+#define DEC_5 4
+#define DEC_6 5
+#define DEC_7 6
+#define DEC_8 7
+#define DEC(N) CONCAT(DEC_, N)
+#define SECOND_ARG(_, val, ...) val
+#define SOME_CHECK_0 ~, 0
+#define GET_SECOND_ARG(...) SECOND_ARG(__VA_ARGS__, SOME,)
+#define SOME_OR_0(N) GET_SECOND_ARG(CONCAT(SOME_CHECK_, N))
+#define EMPTY(...)
+#define DEFER(...) __VA_ARGS__ EMPTY()
+#define REPEAT_NAME_0() REPEAT_0
+#define REPEAT_NAME_SOME() REPEAT_SOME
+#define REPEAT_0(...)
+#define REPEAT_SOME(N, stuff) DEFER(CONCAT(REPEAT_NAME_, SOME_OR_0(DEC(N))))()(DEC(N), stuff) stuff
+#define REPEAT(N, stuff) EVAL(REPEAT_SOME(N, stuff))
+
+=== decrement
+DEC(8)
+--- expect
+7
+
+=== decrement_twice
+DEC(DEC(4))
+--- expect
+2
+
+=== zero
+SOME_OR_0(0)
+--- expect
+0
+
+=== nonzero
+SOME_OR_0(5)
+--- expect
+SOME
+
+=== one
+REPEAT(1, A)
+--- expect
+A
+
+=== two
+REPEAT(2, +1)
+--- expect
++1 +1
+
+=== three
+REPEAT(3, k +) 0
+--- expect
+k + k + k + 0
+
+=== four
+REPEAT(4, "word\n")
+--- expect
+"word\n" "word\n" "word\n" "word\n"
+
+=== five
+REPEAT(5, *p++ = 3;)
+--- expect
+*p++ = 3; *p++ = 3; *p++ = 3; *p++ = 3; *p++ = 3;
+
+=== six
+REPEAT(6, (u,v))
+--- expect
+(u,v) (u,v) (u,v) (u,v) (u,v) (u,v)
+
+=== seven
+REPEAT(7, int x;)
+--- expect
+int x; int x; int x; int x; int x; int x; int x;
+
+=== eight
+REPEAT(8, x +) y
+--- expect
+x + x + x + x + x + x + x + x + y
+
+=== count_via_macro
+#define LIMIT 5
+REPEAT(DEC(LIMIT), (1))
+--- expect
+(1) (1) (1) (1)
+
+=== repeat_empty
+before REPEAT(4, ) after
+--- expect
+before after
+
+=== expression_count
+REPEAT(DEC(8), (x * y) +) 1
+--- expect
+(x * y) + (x * y) + (x * y) + (x * y) + (x * y) + (x * y) + (x * y) + 1
+
+=== separate_repeats
+REPEAT(2, a) REPEAT(3, b)
+--- expect
+a a b b b
+
+=== body_is_call
+REPEAT(3, DEC(4))
+--- expect
+3 3 3
+
+=== body_is_macro
+#define BODY (x - 1)
+REPEAT(3,BODY)
+--- expect
+(x - 1) (x - 1) (x - 1)
+
+=== body_is_literal
+REPEAT(DEC(4), "one\n" "two\n")
+--- expect
+"one\n" "two\n" "one\n" "two\n" "one\n" "two\n"
+
+=== nested_call
+EVAL(DEFER(DEC)(3))
+--- expect
+2

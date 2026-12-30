@@ -1,0 +1,127 @@
+#define CAT(a,b) a ## b
+#define EXP(a,b) CAT(a,b)
+#define TRIPLE(a,b,c) a ## b ## c
+#define AB 42
+#define A X
+#define B Y
+#define XY 11
+#define EMPTY
+#define FUN1(x) ((x) + 1)
+
+=== raw_operands
+CAT(A,B)
+--- expect
+42
+
+=== expanded_operands
+EXP(A,B)
+--- expect
+11
+
+=== empty_lhs
+CAT(,A)
+--- expect
+X
+
+=== empty_rhs
+CAT(B,)
+--- expect
+Y
+
+=== both_empty
+x CAT(,) y
+--- expect
+x y
+
+=== empty_middle
+TRIPLE(A,,B)
+--- expect
+42
+
+=== empty_ends
+TRIPLE(,AB,)
+--- expect
+42
+
+=== all_empty
+before TRIPLE(,,) after
+--- expect
+before after
+
+=== empty_macro
+EXP(A, EMPTY)
+--- expect
+X
+
+=== join_number
+CAT(0x, 4f)
+--- expect
+0x4f
+
+=== join_float
+CAT(1., 25f)
+--- expect
+1.25f
+
+=== join_operator
+CAT(>,=)
+--- expect
+>=
+
+=== join_arrow
+CAT(-,>)
+--- expect
+->
+
+=== join_shift
+TRIPLE(>,>,=)
+--- expect
+>>=
+
+=== make_identifier
+CAT(abc,123)
+--- expect
+abc123
+
+=== make_keyword
+CAT(re,turn)
+--- expect
+return
+
+=== make_call
+CAT(FUN,1)(A)
+--- expect
+((X) + 1)
+
+=== multi_token
+CAT(foo A,B bar)
+--- expect
+foo 42 bar
+
+=== character
+CAT(L, 'a')
+--- expect
+L'a'
+
+=== wide_string
+CAT(u, "a")
+--- expect
+u"a"
+
+=== invalid_operator
+CAT(+, -)
+--- error
+
+=== invalid_identifier
+CAT(name, +)
+--- error
+
+=== invalid_left
+#define LEAD(x) ## x
+LEAD(1)
+--- error
+
+=== invalid_right
+#define TAIL(x) x ##
+TAIL(1)
+--- error

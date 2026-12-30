@@ -1,0 +1,128 @@
+#define S(x) #x
+#define XS(x) S(x)
+#define NUM 123
+#define NAME(x) x
+#define EMPTY()
+#define QUOTE '\x41'
+
+=== literal_name
+S(NUM)
+--- expect
+"NUM"
+
+=== expand_name
+XS(NUM)
+--- expect
+"123"
+
+=== empty
+S()
+--- expect
+""
+
+=== comments
+S(a/**/b)
+--- expect
+"a b"
+
+=== tabs
+S(a			b)
+--- expect
+"a b"
+
+=== newlines
+S(x
+ +
+y)
+--- expect
+"x + y"
+
+=== whitespace
+S(    x   +  y  )
+--- expect
+"x + y"
+
+=== no_spaces
+S(a+b*c)
+--- expect
+"a+b*c"
+
+=== quoted
+S("text")
+--- expect
+"\"text\""
+
+=== escaped
+S("a\nb\tc")
+--- expect
+"\"a\\nb\\tc\""
+
+=== backslash
+S("\\")
+--- expect
+"\"\\\\\""
+
+=== character
+S('a')
+--- expect
+"'a'"
+
+=== char_escape
+S('\x61')
+--- expect
+"'\\x61'"
+
+=== octal
+S('\141')
+--- expect
+"'\\141'"
+
+=== wide
+S(L"one" U"two")
+--- expect
+"L\"one\" U\"two\""
+
+=== unexpanded
+S(NAME(NUM))
+--- expect
+"NAME(NUM)"
+
+=== expanded
+XS(NAME(NUM))
+--- expect
+"123"
+
+=== expanded_character
+XS(QUOTE)
+--- expect
+"'\\x41'"
+
+=== twice
+XS(S("a"))
+--- expect
+"\"\\\"a\\\"\""
+
+=== counter
+S(__COUNTER__) __COUNTER__
+--- expect
+"__COUNTER__" 0
+
+=== nested
+S((a,b) + c)
+--- expect
+"(a,b) + c"
+
+=== condition
+S('0' <= c && c <= '9')
+--- expect
+"'0' <= c && c <= '9'"
+
+=== same_value
+S("A" "\101" "\x41")
+--- expect
+"\"A\" \"\\101\" \"\\x41\""
+
+=== invalid_operand
+#define BAD(x) #other
+BAD(1)
+--- error

@@ -1,0 +1,184 @@
+#define ID(x) x
+#define PAIR(a,b) a b
+#define A B
+#define B 17
+#define CALL ID
+#define INVOKE(f,x) f(x)
+#define WRAP(x) [x]
+#define LP (
+#define RP )
+#define OPEN WRAP(
+#define SELF SELF
+#define LEFT RIGHT
+#define RIGHT LEFT
+#define F(x) x F
+#define ARGS 1,2
+#define EMPTY()
+#define DEFER(x) x EMPTY()
+
+=== nested
+ID(ID(ID(A)))
+--- expect
+17
+
+=== identity_after_expansion
+ID(CALL)(A)
+--- expect
+ID(17)
+
+=== object_before_argument
+CALL(A)
+--- expect
+17
+
+=== call_argument
+INVOKE(WRAP, A)
+--- expect
+[17]
+
+=== callee_from_argument
+ID(WRAP)(A)
+--- expect
+[17]
+
+=== object_inside_argument
+ID(OPEN A))
+--- error
+
+=== object_spanning_input
+OPEN A)
+--- expect
+[17]
+
+=== left_parenthesis_late
+WRAP LP A RP
+--- expect
+WRAP ( 17 )
+
+=== left_parenthesis_after_pass
+ID(WRAP LP A RP)
+--- expect
+[17]
+
+=== self
+SELF SELF
+--- expect
+SELF SELF
+
+=== cycle
+LEFT RIGHT
+--- expect
+LEFT RIGHT
+
+=== cycle_as_argument
+ID(LEFT)
+--- expect
+LEFT
+
+=== returning_self
+F(1)(2)(3)
+--- expect
+1 F(2)(3)
+
+=== rescan_disabled
+ID(F(1)(2))
+--- expect
+1 F(2)
+
+=== expansion_inside_itself
+F(F(A))
+--- expect
+17 F F
+
+=== repeated_argument
+#define TWICE(x) x x
+TWICE(ID(A))
+--- expect
+17 17
+
+=== comma_in_parens
+ID((3, A))
+--- expect
+(3, 17)
+
+=== expanded_comma
+ID(ARGS)
+--- expect
+1,2
+
+=== reparse_comma
+#define VIA(x) PAIR(x)
+VIA(ARGS)
+--- expect
+1 2
+
+=== expand_counter_once
+#define TWICE(x) x x
+TWICE(__COUNTER__) __COUNTER__
+--- expect
+0 0 1
+
+=== unused_argument
+#define DISCARD(x) A
+DISCARD(__COUNTER__) __COUNTER__
+--- expect
+17 0
+
+=== empty_argument
+PAIR(,A)
+--- expect
+17
+
+=== empty_parentheses
+ID()
+--- expect
+
+
+=== two_statements
+ID(A); ID(WRAP)(ID(3));
+--- expect
+17; [3];
+
+=== deferred
+DEFER(WRAP)(3)
+--- expect
+WRAP (3)
+
+=== after_deferral
+ID(DEFER(WRAP)(3))
+--- expect
+[3]
+
+=== defer_at_end
+PAIR(DEFER(WRAP),(4))
+--- expect
+[4]
+
+=== empty_after_call
+WRAP EMPTY()(3)
+--- expect
+WRAP (3)
+
+=== multi_line
+WRAP
+(A)
+--- expect
+[17]
+
+=== no_parameters
+#define ZERO() 0
+ZERO()
+--- expect
+0
+
+=== extra_parameter
+ID(A, B)
+--- error
+
+=== missing_parameter
+PAIR(A)
+--- error
+
+=== no_matching_close
+WRAP(A
+--- error

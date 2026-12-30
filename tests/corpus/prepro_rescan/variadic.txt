@@ -1,0 +1,141 @@
+/* An unknown target also has no known C dialect. ONLY() needs
+   a choice between the GNU comma removal and strict C. */
+#define PASS(...) __VA_ARGS__
+#define HEAD(a,...) a
+#define LOG(x,...) call(x, ## __VA_ARGS__)
+#define ONLY(...) call(0, ## __VA_ARGS__)
+#define STRING(...) #__VA_ARGS__
+#define OPT(...) __VA_OPT__(yes)
+#define COMMA(x,...) x __VA_OPT__(,) __VA_ARGS__
+#define VANISH()
+#define TIMES(x) (2*(x))
+
+=== no_arguments
+PASS()
+--- expect
+
+
+=== one
+PASS(7)
+--- expect
+7
+
+=== three
+PASS(1, 2, 3)
+--- expect
+1, 2, 3
+
+=== empty_fields
+PASS(,2,)
+--- expect
+,2,
+
+=== nested
+PASS((a,b), TIMES(3))
+--- expect
+(a,b), (2*(3))
+
+=== omit_rest
+HEAD(x)
+--- expect
+x
+
+=== empty_rest
+HEAD(x,)
+--- expect
+x
+
+=== ignore_rest
+HEAD(x, y, z)
+--- expect
+x
+
+=== gnu_missing
+LOG(x)
+--- expect
+call(x)
+
+=== gnu_empty
+LOG(x,)
+--- expect
+call(x,)
+
+=== gnu_nonempty
+LOG(x, 1, 2)
+--- expect
+call(x, 1, 2)
+
+=== gnu_macro
+LOG(x, TIMES(3))
+--- expect
+call(x, (2*(3)))
+
+=== ellipsis_only refuse=unknown
+ONLY()
+--- expect
+call(0)
+
+=== ellipsis_strict std=c11 refuse=unknown
+ONLY()
+--- expect
+call(0,)
+
+=== ellipsis_only_one
+ONLY(TIMES(2))
+--- expect
+call(0,(2*(2)))
+
+=== variadic_string
+STRING(x,y, z)
+--- expect
+"x,y, z"
+
+=== string_empty
+STRING()
+--- expect
+""
+
+=== opt_missing since=12
+OPT()
+--- expect
+
+
+=== opt_token since=12
+OPT(x)
+--- expect
+yes
+
+=== opt_two since=12
+OPT(x,y)
+--- expect
+yes
+
+=== opt_expands_empty since=12
+OPT(VANISH())
+--- expect
+
+
+=== opt_comma since=12
+OPT(,)
+--- expect
+yes
+
+=== with_comma since=12
+COMMA(x, y, z)
+--- expect
+x , y, z
+
+=== without_comma since=12
+COMMA(x)
+--- expect
+x
+
+=== empty_comma since=12
+COMMA(x,)
+--- expect
+x
+
+=== vanishing_comma since=12
+COMMA(x,VANISH())
+--- expect
+x
