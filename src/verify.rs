@@ -20933,6 +20933,11 @@ fn verify_clone_trials(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts
 /// Return the remaining possible addresses for initialised pointers. The
 /// pairing used to verify bodies need not establish pointer identity.
 fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Options) -> HashMap<u32, Vec<u32>> {
+    // Leave the candidates unbound. Source coverage still needs to know
+    // that these definitions may have code in the image (#282).
+    if !env.ambiguous.is_empty() && only_independent_leaves(prog, image, env, opts) {
+        return HashMap::new();
+    }
     let pending = std::mem::take(&mut env.ambiguous);
     if pending.is_empty() {
         return HashMap::new();
@@ -21059,6 +21064,62 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
         }
     }
     unresolved
+}
+
+/// Can the requested comparisons proceed without trying any of the
+/// ambiguous definitions? Check both sides: an apparent source leaf
+/// may call an outlined helper in the binary. An unrecognised transfer
+/// or a selection through an alias keeps the usual trials.
+fn only_independent_leaves(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> bool {
+    use crate::c::ast::{EK, SymRef};
+    if opts.only.is_empty()
+        || opts.ct_spec.is_some()
+        || !opts.ct.funcs.is_empty()
+        || !prog.ct_marks.constant_time.is_empty()
+        || !opts.asm_sources.is_empty()
+    {
+        return false;
+    }
+    // Initializers and library definitions are checked even under --only.
+    if prog.globals.iter().filter_map(|g| g.init.as_ref()).any(|init| {
+        init.relocs
+            .iter()
+            .any(|(_, target, _)| matches!(target, SymRef::Func(_) | SymRef::Label(..)))
+    }) || prog.funcs.iter().any(|f| env.is_library(f) || f.builtin)
+    {
+        return false;
+    }
+    for name in &opts.only {
+        let mut named = prog.funcs.iter().enumerate().filter(|(_, f)| *f.name == **name);
+        let Some((fid, f)) = named.next() else { return false };
+        let (Some(body), Some(addr)) = (&f.body, env.func_addr[fid]) else {
+            return false;
+        };
+        if named.next().is_some() || f.asm.is_some() || env.addr_to_func.get(&addr) != Some(&(fid as u32)) {
+            return false;
+        }
+        let mut symbols = image
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymKind::Func && (s.addr == addr || s.name == *name));
+        let Some(sym) = symbols.next() else { return false };
+        if sym.addr != addr
+            || sym.name != *name
+            || symbols.next().is_some()
+            || env.ambiguous.iter().any(|(_, candidates)| candidates.contains(&addr))
+            || !binary_callees(image, &env.veneers, Code::of(image, sym)).is_some_and(|calls| calls.is_empty())
+        {
+            return false;
+        }
+        let mut exprs: Vec<_> = body.exprs().collect();
+        while let Some(e) = exprs.pop() {
+            if matches!(e.kind, EK::Call(..) | EK::Func(_) | EK::Asm(_) | EK::AsmBlock(_)) {
+                return false;
+            }
+            exprs.extend(e.children());
+        }
+    }
+    true
 }
 
 /// Do the `size` bytes at `a` and at `b` hold the same instructions: equal bytes, except that
@@ -23272,6 +23333,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let proved_points: HashSet<u32> = cov.iter().map(|&c| point_rep(c)).collect();
     // Which functions have code: their own, or (found to a fixed point) inside a caller that has.
     let mut has_code: Vec<bool> = (0..nf).map(|f| env.func_addr[f].is_some()).collect();
+    for (fid, candidates) in &env.ambiguous {
+        has_code[*fid as usize] |= !candidates.is_empty();
+    }
     for &c in &cov {
         has_code[prog.cov_info[c as usize].0 as usize] = true;
     }
@@ -24654,6 +24718,49 @@ mod tests {
             assert_eq!(first.deadline_for(retry), Some(expected));
             assert_eq!(first.for_function(retry).deadline_for(expected), Some(expected));
         }
+    }
+
+    #[test]
+    fn only_leaves_leave_unrelated_candidates_untried() {
+        use super::{CEnv, Image, Options, Status, resolve_ambiguous, verify};
+        // Two identical helpers. The caller branches to the second copy.
+        let code = [0x3001u16, 0x4770, 0x3002, 0x4770, 0x3002, 0x4770, 0xe7fc];
+        let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+        let names = "00001000 4 T increment\n00001004 4 T helper\n00001008 4 T helper\n0000100c 2 T caller\n";
+        let image = Image::from_raw(&bytes, 0x1000, names).unwrap();
+        let src = "unsigned increment(unsigned x) { return x+1; }
+                   unsigned helper(unsigned x) { return x+2; }
+                   unsigned caller(unsigned x) { return helper(x); }";
+        let prog = crate::c::parse_text("select.c", src, &Default::default()).unwrap();
+        let mut opts = Options {
+            only: vec!["increment".into()],
+            jobs: 1,
+            ..Options::default()
+        };
+        let mut env = CEnv::new(&prog, &image);
+        let pending = env.ambiguous.clone();
+        assert_eq!(pending.len(), 1);
+        assert!(resolve_ambiguous(&prog, &image, &mut env, &opts).is_empty());
+        assert_eq!(env.ambiguous, pending);
+        assert_eq!(env.func_addr[pending[0].0 as usize], None);
+        let result = verify(&prog, &image, &opts);
+        assert_eq!(result.funcs.len(), 1);
+        assert_eq!(result.funcs[0].status, Status::Proved);
+        assert!(result.src_no_code.is_empty());
+
+        opts.only = vec!["caller".into()];
+        resolve_ambiguous(&prog, &image, &mut env, &opts);
+        assert!(env.ambiguous.is_empty());
+        assert_eq!(env.copies.get(&0x1008), Some(&pending[0].0));
+        let result = verify(&prog, &image, &opts);
+        assert_eq!(result.funcs.len(), 1);
+        let caller = &result.funcs[0];
+        assert_eq!(caller.status, Status::Proved);
+        assert!(
+            caller.modulo.iter().any(|m| m.0.starts_with("helper")),
+            "{:?}",
+            caller.modulo
+        );
     }
 
     #[test]
