@@ -1,6 +1,7 @@
 //! Borrowed UTF-8 strings and byte string literals. For bytewise operations,
 //! prove the result on every input byte sequence. This includes invalid
-//! UTF-8, so no validity precondition is needed for external &str values.
+//! UTF-8. Character boundary checks can rely on specific properties of
+//! valid strings, which are recorded in the report.
 
 use super::expr::expr;
 use super::*;

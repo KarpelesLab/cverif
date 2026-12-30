@@ -2308,9 +2308,14 @@ requirements.
   If rustc introduces a `memcmp` call, the verifier
   needs the corresponding library contract. Slicing a string requires
   proof that both endpoints are UTF-8 character boundaries. The checker
-  considers arbitrary input bytes except where it records the assumption
-  that a nonempty string cannot start with a continuation byte. The
-  `get` method can return `None` for an invalid range. A `split_at` call
+  considers arbitrary input bytes. For a Rust `str`, it reports when a
+  proof relies on either of two UTF-8 properties. A nonempty string
+  starts with a leading byte, and a scalar has at most three continuation
+  bytes. This lets a loop scanning forward or backward with
+  `is_char_boundary` find a boundary within three steps. The checker
+  uses this bound only for adjacent bytes of the same string in the
+  same memory state. Byte slices have no such restriction.
+  The `get` method can return `None` for an invalid range. A `split_at` call
   requires a valid character boundary even when one half goes unused.
 - **Standalone files default to `-C overflow-checks=off`.** Use
   `--rust-overflow-checks` for a checked build, or supply Cargo messages

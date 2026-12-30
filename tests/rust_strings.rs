@@ -217,6 +217,50 @@ fn beginning_of_str_assumption_is_local_to_slicing() {
 }
 
 #[test]
+fn utf8_scans_in_both_directions() {
+    const SOURCE: &str = include_str!("corpus/rust_utf8_scan.rs");
+    rust_source::check_fixture_with("rust_utf8_scan", 2, |image| {
+        let changed = SOURCE
+            .replace("\r\n", "\n")
+            .replace("&s[..len]", "&s[len..]")
+            .replace("    i\n}", "    i + 1\n}");
+        let report = run(&changed, image);
+        assert_eq!(report.funcs.len(), 2);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn continuation_limit_is_for_four_adjacent_bytes_of_one_string() {
+    let image = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for indices in [[1, 2, 3, 4], [4, 3, 2, 1]] {
+        let tests = indices.map(|i| format!("!s.is_char_boundary({i})"));
+        let all = tests.join(" && ");
+        let src = format!("#[no_mangle] pub fn f(s: &str) -> bool {{ s.len() >= 6 && {all} }}");
+        let f = run(&src, &image).funcs.remove(0);
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+        assert!(f.assumes.iter().any(|s| s.contains("three consecutive")), "{f:?}");
+
+        // Three continuation bytes are possible, as are three followed
+        // by another one separated from them by a leading byte.
+        for different in [
+            src.replace(&all, &tests[..3].join(" && ")),
+            src.replace("boundary(4)", "boundary(5)"),
+            src.replace("&str", "&[u8]")
+                .replace(&all, &indices.map(|i| format!("(s[{i}] & 0xc0) == 0x80")).join(" && ")),
+            src.replace("s: &str", "s: &str, t: &str")
+                .replace("!s.is_char_boundary(4)", "t.len() >= 5 && !t.is_char_boundary(4)"),
+        ] {
+            let f = run(&different, &image).funcs.remove(0);
+            assert!(matches!(f.status, Status::Mismatch(_)), "{different}: {f:?}");
+            assert!(!f.assumes.iter().any(|s| s.contains("three consecutive")));
+        }
+    }
+}
+
+#[test]
 fn rustc_optional_str_views() {
     rust_source::check_fixture("rust_str_get", 15);
 }

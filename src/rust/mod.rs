@@ -103,6 +103,7 @@ pub(crate) struct Assumptions {
     pub nonzero_values: bool,
     pub nonzero_option: bool,
     pub str_boundary: bool,
+    pub str_continuations: bool,
     pub native_abi: bool,
     pub track_caller: bool,
     pub slice_abi: bool,
@@ -2139,6 +2140,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             c_enum_abi: enum_abi && c_abi,
             char_values,
             str_boundary: false,
+            str_continuations: false,
             native_abi: !c_abi,
             track_caller: abi == Abi::TrackCaller,
             narrow_abi: !c_abi

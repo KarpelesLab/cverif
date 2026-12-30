@@ -502,14 +502,72 @@ impl CExec<'_> {
             return Ok(ctx.tm.fals());
         }
         let address = ctx.tm.add(base, index);
-        Ok(self.utf8_boundary_byte(ctx, address))
+        let boundary = self.utf8_boundary_byte(ctx, address);
+        self.utf8_scan(ctx, address, index, len, boundary)?;
+        Ok(boundary)
+    }
+
+    /// A UTF-8 scalar occupies at most four bytes, including its leading
+    /// byte. If a boundary scan has already passed three continuation
+    /// bytes in this view, the next byte must be a boundary. Only reuse
+    /// facts about the current memory and keep the whole window in bounds.
+    fn utf8_scan(&self, ctx: &mut Ctx, address: T, index: T, len: T, boundary: T) -> R<()> {
+        if ctx.tm.is_true(boundary) || ctx.region(address).is_some() || !self.mem.exposed.is_empty() {
+            return Ok(());
+        }
+        let epoch = self.mem.epoch;
+        'window: for step in [1i32, -1] {
+            let adjacent = [1, 2, 3].map(|i| ctx.tm.add_const(address, (step * i) as u32 as u64));
+            let mut known = ctx.tm.tru();
+            for addr in adjacent {
+                let byte = ctx.tm.load(epoch, addr, 1);
+                let cont = Self::utf8_continuation(ctx, byte);
+                if !ctx.pc.contains(&cont) {
+                    continue 'window;
+                }
+                known = ctx.tm.and(known, cont);
+            }
+            let three = ctx.tm.konst(32, 3);
+            let room = if step > 0 {
+                let remaining = ctx.tm.sub(len, index);
+                ctx.tm.ult(three, remaining)
+            } else {
+                ctx.tm.ule(three, index)
+            };
+            if !ctx.implied_briefly(room) {
+                continue;
+            }
+            // A store or an image constant may make a byte differ from
+            // the symbolic load in the path facts. Check the snapshot
+            // without recording any extra accesses by the source.
+            let mut init = |ctx: &mut Ctx, a: T, s: u8| self.env.initial(ctx, a, s, epoch);
+            for addr in adjacent {
+                if ctx.mem_read(&self.mem, addr, 1, &mut init) != ctx.tm.load(epoch, addr, 1) {
+                    continue 'window;
+                }
+            }
+            let guard = ctx.tm.and(known, room);
+            let skip = ctx.tm.not(guard);
+            let valid = ctx.tm.or(skip, boundary);
+            if !ctx.implied_briefly(valid) {
+                ctx.rust.str_continuations = true;
+                ctx.assume(valid)?;
+            }
+            break;
+        }
+        Ok(())
     }
 
     fn utf8_boundary_byte(&mut self, ctx: &mut Ctx, address: T) -> T {
         let byte = self.read(ctx, address, 1);
+        let cont = Self::utf8_continuation(ctx, byte);
+        ctx.tm.not(cont)
+    }
+
+    fn utf8_continuation(ctx: &mut Ctx, byte: T) -> T {
         let top = ctx.tm.extract(byte, 6, 2);
         let continuation = ctx.tm.konst(2, 2);
-        ctx.tm.ne(top, continuation)
+        ctx.tm.eq(top, continuation)
     }
 
     /// Rust strings and byte slices compare their contents. Branch on the
