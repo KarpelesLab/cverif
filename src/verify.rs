@@ -23403,7 +23403,10 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             }
         }
     }
-    constants.retain(|a| !bytes.contains(a));
+    // A read-only table can appear in env.rom as well as in the source
+    // initializers. Matching the image there does not resolve a callback
+    // with several possible addresses (#285).
+    constants.retain(|a| !bytes.contains(a) && !unsettled_words.contains(a));
     // What is looked at: the executable segments, and every loaded byte where the image does
     // not say what is code.  Also what `Image::set_unknown` took out of an executable segment:
     // it is code no more, and no less a byte of the image's code that the report owes an

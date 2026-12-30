@@ -22,6 +22,7 @@ ambiguous	call_to_another_function_is_a_difference	15.0
 ambiguous	compiler_clones	385.6
 ambiguous	data_pointers_do_not_depend_on_the_order_of_identical_local_functions	0.1
 ambiguous	each_call_site_reaches_its_own_copy	12.4
+ambiguous	external_callback_needs_a_unique_address_for_constant_credit	0.0
 ambiguous	name_without_source	12.1
 ambiguous	parallel_trials_preserve_bindings_verdicts_and_coverage	0.1
 ambiguous	pointer_to_another_copy	11.8

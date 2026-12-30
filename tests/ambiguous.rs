@@ -794,3 +794,57 @@ fn a_function_nothing_reached_is_listed_beside_its_namesakes() {
         }
     }
 }
+
+/// A declaration can have several candidate addresses even when no
+/// source definition is available for a trial (#285). An exact copy in
+/// the image's read-only map does not settle which pointer was intended.
+#[test]
+fn external_callback_needs_a_unique_address_for_constant_credit() {
+    use cverif::image::Image;
+    use cverif::verify::ByteState;
+    let src = "extern unsigned visit(unsigned);
+               unsigned (*const table[1])(unsigned) = { visit };
+               unsigned increment(unsigned x) { return x + 7; }";
+    let p = cverif::c::parse_text("callbacks.c", src, &Default::default()).unwrap();
+    for pointer in [0x10001u32, 0x10005] {
+        let mut code = vec![1, 0x30, 0x70, 0x47, 2, 0x30, 0x70, 0x47, 7, 0x30, 0x70, 0x47];
+        code.extend(pointer.to_le_bytes());
+        for ambiguous in [true, false] {
+            let first = if ambiguous || pointer == 0x10001 {
+                "visit"
+            } else {
+                "first"
+            };
+            let second = if ambiguous || pointer == 0x10005 {
+                "visit"
+            } else {
+                "second"
+            };
+            let symbols = format!(
+                "00010000 00000004 T {first}\n00010004 00000004 T {second}\n00010008 00000004 T increment\n0001000c 00000004 R table\n"
+            );
+            let image = Image::from_raw(&code, 0x10000, &symbols).unwrap();
+            for only in [vec![], vec!["increment".into()]] {
+                let mut opts = Options::default();
+                opts.only = only;
+                let r = verify(&p, &image, &opts);
+                assert_eq!(r.funcs[0].status, Status::Proved);
+                assert_eq!(r.data_checked, 1);
+                assert!(r.data_issues.is_empty());
+                assert_eq!(r.data_unverified.len(), usize::from(ambiguous));
+                let (constants, state) = if ambiguous {
+                    (0, ByteState::Unproved)
+                } else {
+                    (4, ByteState::Proved)
+                };
+                assert_eq!(r.bin_constants, constants, "{symbols} {pointer:#x}");
+                assert_eq!(r.bin, (4 + constants, 16));
+                assert!(
+                    r.bin_ranges
+                        .iter()
+                        .any(|b| b.start <= 0x1000c && b.end >= 0x10010 && b.state == state)
+                );
+            }
+        }
+    }
+}
