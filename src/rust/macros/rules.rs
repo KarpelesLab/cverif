@@ -3,10 +3,38 @@
 //! change the meaning of a valid invocation.
 
 use super::{Result, Token, Tokens, extent, opening};
-use crate::rust::lex::{EMPTY_VIS, Fragment, FragmentKind};
+use crate::rust::lex::{self, EMPTY_VIS, Fragment, FragmentKind};
 use std::collections::HashMap;
 
 type Bindings<'s> = HashMap<&'s str, Value<'s>>;
+
+/// When a literal competes with another arm, rustc matches a doc
+/// comment as a raw string with the smallest possible delimiter.
+fn same(argument: &str, expected: &str) -> bool {
+    if argument == expected {
+        return true;
+    }
+    let equal = |a: &str, b: &str| {
+        a == b || (a.contains('\r') || b.contains('\r')) && a.replace("\r\n", "\n") == b.replace("\r\n", "\n")
+    };
+    let Some(body) = lex::doc(argument) else {
+        return false;
+    };
+    let Some((marks, rest)) = expected.strip_prefix('r').and_then(|s| s.split_once('"')) else {
+        return false;
+    };
+    let hashes = body
+        .split('"')
+        .skip(1)
+        .map(|s| 1 + s.bytes().take_while(|&b| b == b'#').count())
+        .max()
+        .unwrap_or(0);
+    marks.len() == hashes
+        && rest
+            .strip_suffix(marks)
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(|s| equal(body, s))
+}
 
 // A type or path can consume the first part of a joined token. Keep
 // the rest private to this attempt, including repetition lookahead.
@@ -36,11 +64,14 @@ impl<'a, 's> Input<'a, 's> {
         }
         // A repetition separator cannot take the first token of a
         // forwarded item (or of any other opaque fragment).
-        self.tokens
-            .t
-            .first()
-            .is_some_and(|t| t.fragment.is_none() && t.text != EMPTY_VIS)
-            && self.tokens.eat(text)
+        let Some((first, rest)) = self.tokens.t.split_first() else {
+            return false;
+        };
+        if first.fragment.is_some() || first.text == EMPTY_VIS || !same(first.text, text) {
+            return false;
+        }
+        self.tokens.t = rest;
+        true
     }
 }
 
@@ -192,6 +223,11 @@ pub(super) fn expand<'s>(
             return Err("expected macro matcher".into());
         }
         let pattern = arms.group(arms.peek())?;
+        // A definition assembled by a macro may contain a doc comment
+        // whose original context was lost during transcription.
+        if pattern.t.iter().any(|t| lex::doc(t.text).is_some()) {
+            return Err("doc comment in a generated Rust macro matcher".into());
+        }
         arms.expect("=>")?;
         if !opening(arms.peek()) {
             return Err("expected macro transcriber".into());
@@ -232,7 +268,7 @@ fn alternative(mut arms: Tokens<'_, '_>, input: Tokens<'_, '_>) -> Result<bool> 
             return Err("expected macro matcher".into());
         }
         let head = arms.group(arms.peek())?;
-        if head.peek() == "$" || head.peek() == input.peek() {
+        if head.peek() == "$" || same(input.peek(), head.peek()) {
             return Ok(true);
         }
         arms.expect("=>")?;

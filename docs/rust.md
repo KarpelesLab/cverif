@@ -873,6 +873,12 @@ nested repetitions. Associated items in traits and implementations,
 including `unsafe trait` and `unsafe impl`, are filtered by `cfg` before
 their macros expand.
 
+A doc comment in a macro argument becomes a `doc` attribute before
+matching. For example, `/// text` supplies `#[doc = r" text"]` to a
+`#[$m:meta]` matcher. Both line and block comments work, including
+inner documentation such as `//! text`. An ordinary comment supplies
+no tokens. A doc comment in the matcher itself is ignored.
+
 An `item` capture takes an ordinary declaration or
 definition with its outer attributes and visibility. In `$($i:item)*`,
 each item includes its own semicolon when required, as in `struct Unit;`,
@@ -909,6 +915,8 @@ rustc ends it:
   opens a qualified path and `|` the parameters of a closure, and the
   commas in either do not end the expression. The type after `as` takes
   its generic arguments, and so does the result type of a closure.
+  A repetition such as `$($t:ty, $msg:expr)*` can start the next type
+  with a name immediately after a literal, as in `u8, "a" u16, "b"`.
 
 If cverif cannot determine the extent, it reports "ambiguous Rust macro
 fragment boundary". This can happen with a `<` or `|` after an

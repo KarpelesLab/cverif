@@ -6,6 +6,9 @@ use super::expr::expr;
 use super::*;
 
 pub(super) fn is_literal(token: &str) -> bool {
+    if lex::doc(token).is_some() {
+        return true;
+    }
     let token = token.strip_prefix('b').unwrap_or(token);
     token.starts_with('"')
         || token
@@ -18,7 +21,9 @@ pub(super) fn is_literal(token: &str) -> bool {
 pub(super) fn literal(spelling: &str) -> Result<(Vec<u8>, bool)> {
     let bytes = spelling.starts_with('b');
     let token = spelling.strip_prefix('b').unwrap_or(spelling);
-    let (raw, inner) = if let Some(raw) = token.strip_prefix('r') {
+    let (raw, inner) = if let Some(doc) = lex::doc(token) {
+        (true, doc)
+    } else if let Some(raw) = token.strip_prefix('r') {
         let (hashes, body) = raw.split_once('"').ok_or("expected a raw string")?;
         let body = body.strip_suffix(hashes).ok_or("unmatched raw string delimiter")?;
         (true, body.strip_suffix('"').ok_or("invalid raw string")?)

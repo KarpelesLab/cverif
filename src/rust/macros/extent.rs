@@ -9,7 +9,7 @@
 
 use super::rules::tree;
 use super::{Result, Tokens, opening};
-use crate::rust::lex::FragmentKind;
+use crate::rust::lex::{self, FragmentKind};
 
 const DOUBT: &str = "ambiguous Rust macro fragment boundary";
 
@@ -40,7 +40,9 @@ fn lifetime(word: &str) -> bool {
 
 /// A name, a number or a literal: one operand, or the end of one.
 fn word(text: &str) -> bool {
-    text.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '"' | '\'')) || text.starts_with("@$")
+    text.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '"' | '\''))
+        || text.starts_with("@$")
+        || lex::doc(text).is_some()
 }
 
 /// A literal token, including a character but not a lifetime.
@@ -49,6 +51,7 @@ pub(super) fn literal(text: &str) -> bool {
         || matches!(text, "true" | "false")
         || text.contains('"')
         || text.matches('\'').count() >= 2
+        || lex::doc(text).is_some()
 }
 
 /// A word that can be a segment of a path. `@$` begins the root of

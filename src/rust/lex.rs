@@ -200,6 +200,46 @@ fn token(src: &str, joined: bool) -> Length {
     }
 }
 
+/// A doc comment in the arguments of a macro stands for a `doc`
+/// attribute. Keep its raw string literal borrowed from the file by
+/// its original spelling, a token no other literal can have.
+pub(super) fn doc(text: &str) -> Option<&str> {
+    match text.as_bytes() {
+        [b'/', b'/', b'/', b'/', ..] | [b'/', b'*', b'*', b'*' | b'/', ..] => None,
+        [b'/', b'/', b'/' | b'!', ..] => Some(text[3..].strip_suffix('\r').unwrap_or(&text[3..])),
+        [b'/', b'*', b'*' | b'!', ..] => text[3..].strip_suffix("*/"),
+        _ => None,
+    }
+}
+
+/// A macro reads doc comments in its arguments as attributes. In a
+/// definition rustc discards them from matchers, but keeps them in
+/// transcribers, which can make more invocations or definitions.
+#[derive(Clone, Copy)]
+enum Group {
+    Source,
+    Invocation,
+    Definition,
+    Matcher,
+    Transcriber,
+}
+
+impl Group {
+    fn open(self, before: &[Token<'_>]) -> Self {
+        let previous = before.last().map(|t| t.text);
+        match self {
+            Self::Matcher | Self::Invocation => self,
+            Self::Definition if previous == Some("=>") => Self::Transcriber,
+            Self::Definition => Self::Matcher,
+            _ if previous == Some("!") => Self::Invocation,
+            _ if matches!(before, [.., kw, bang, _] if kw.text == "macro_rules" && bang.text == "!") => {
+                Self::Definition
+            }
+            _ => self,
+        }
+    }
+}
+
 /// The tokens of a text that is no part of a crate with an edition of its
 /// own: an option, a text made here, the library's source.
 pub(super) fn lex(src: &str) -> Result<Vec<Token<'_>>, String> {
@@ -218,6 +258,7 @@ pub(super) fn lex_as(src: &str, edition: Option<u16>) -> Result<Vec<Token<'_>>, 
     }
     let mut out = Vec::new();
     let mut line = 1usize;
+    let mut groups = Vec::new();
     while !src.is_empty() {
         let (len, keep) = match src.as_bytes() {
             [b'/', b'/', ..] => (Ok(src.find('\n').unwrap_or(src.len())), false),
@@ -226,13 +267,29 @@ pub(super) fn lex_as(src: &str, edition: Option<u16>) -> Result<Vec<Token<'_>>, 
             _ => (token(src, joined), true),
         };
         let (text, rest) = src.split_at(len.map_err(|why| format!("line {line}: {why}"))?);
+        let number = line.try_into().map_err(|_| "too many lines")?;
+        let make = |text| Token {
+            fragment: None,
+            local: None,
+            text,
+            line: number,
+        };
+        let group = groups.last().copied().unwrap_or(Group::Source);
         if keep {
-            out.push(Token {
-                fragment: None,
-                local: None,
-                text,
-                line: line.try_into().map_err(|_| "too many lines")?,
-            });
+            match text {
+                "(" | "[" | "{" => groups.push(group.open(&out)),
+                ")" | "]" | "}" => {
+                    groups.pop();
+                }
+                _ => {}
+            }
+            out.push(make(text));
+        } else if matches!(group, Group::Invocation | Group::Transcriber) && doc(text).is_some() {
+            out.push(make("#"));
+            if text.as_bytes()[2] == b'!' {
+                out.push(make("!"));
+            }
+            out.extend(["[", "doc", "=", text, "]"].map(make));
         }
         line += text.bytes().filter(|&b| b == b'\n').count();
         src = rest;
@@ -264,6 +321,43 @@ mod tests {
                 ("}", 6)
             ]
         );
+    }
+
+    #[test]
+    fn macro_doc_comments() {
+        let tokens = lex("call! { /// text\r\n (/*! a\n/* */ b */) }\n/// hidden\nfn f() {}").unwrap();
+        assert_eq!(
+            tokens.iter().map(|t| (t.text, t.line)).collect::<Vec<_>>(),
+            [
+                ("call", 1),
+                ("!", 1),
+                ("{", 1),
+                ("#", 1),
+                ("[", 1),
+                ("doc", 1),
+                ("=", 1),
+                ("/// text\r", 1),
+                ("]", 1),
+                ("(", 2),
+                ("#", 2),
+                ("!", 2),
+                ("[", 2),
+                ("doc", 2),
+                ("=", 2),
+                ("/*! a\n/* */ b */", 2),
+                ("]", 2),
+                (")", 3),
+                ("}", 3),
+                ("fn", 5),
+                ("f", 5),
+                ("(", 5),
+                (")", 5),
+                ("{", 5),
+                ("}", 5)
+            ]
+        );
+        assert_eq!(doc(tokens[7].text), Some(" text"));
+        assert_eq!(doc(tokens[15].text), Some(" a\n/* */ b "));
     }
 
     #[test]

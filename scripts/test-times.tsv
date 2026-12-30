@@ -758,6 +758,7 @@ lib	report::drcov_includes_proved_data_before_the_code	0.0
 lib	rust::character::tests::whitespace_and_encoding_boundaries	0.0
 lib	rust::files::tests::repeated_assembly_reuses_generated_module_sources	0.0
 lib	rust::lex::tests::invalid_input	0.0
+lib	rust::lex::tests::macro_doc_comments	0.0
 lib	rust::lex::tests::numbers_and_operators	0.0
 lib	rust::lex::tests::opaque_literals	0.0
 lib	rust::lex::tests::source_lines	0.0
@@ -1668,6 +1669,7 @@ rust_loops	labelled_break_and_continue_choose_the_lexical_target	0.1
 rust_loops	rustc_loop_values_and_control	0.8
 rust_loops	unit_bindings_preserve_effects_and_scope	0.1
 rust_macro_adjacent	rustc_unseparated_macro_entries	0.1
+rust_macro_docs	rustc_doc_comments_in_macro_arguments	0.1
 rust_macro_fragments	grouped_closure_operands_are_whole_and_lexically_scoped	0.0
 rust_macro_fragments	rustc_macro_fragment_calls	0.2
 rust_macro_items	an_item_cannot_be_split_by_a_repetition_or_reparsed_as_a_definition	0.0
