@@ -1,0 +1,44 @@
+use cverif::image::Image;
+use cverif::verify::{Status, verify};
+
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
+#[test]
+fn rustc_macro_fragment_calls() {
+    rust_source::check_fixture_with("rust_macro_fragments", 5, |image| {
+        let original = include_str!("corpus/rust_macro_fragments.rs");
+        let changed = original
+            .replace("rotate_left(3)", "rotate_left(4)")
+            .replace("wrapping_sub", "wrapping_add")
+            .replace("v ^ y", "v.wrapping_add(y)")
+            .replace("x.wrapping_add(z)", "x.wrapping_sub(z)")
+            .replace("wrapping_add(9)", "wrapping_add(8)");
+        let p = cverif::rust::parse_text("changed.rs", &changed).unwrap();
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 5);
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{}: {:?}", f.name, f.status);
+        }
+    });
+}
+
+#[test]
+fn grouped_closure_operands_are_whole_and_lexically_scoped() {
+    let check = |body: &str| {
+        let src = format!("#[no_mangle] pub fn f(mut x:u32)->u32 {{ {body} }}");
+        let p = cverif::rust::parse_text("grouped.rs", &src).unwrap();
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    assert_eq!(check("let f = ((move || x)); x = 9; (f)()"), Status::Proved);
+    assert_eq!(check("let f = || 3; let f = || x; ((f))()"), Status::Proved);
+    assert!(matches!(
+        check("let f = || x; let f = || 3; ((f))()"),
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(
+        check("let _t = (|| x, { x = 3; }); x"),
+        Status::Unsupported(_)
+    ));
+}

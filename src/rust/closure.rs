@@ -93,8 +93,35 @@ impl Callback<'_> {
     }
 }
 
-pub(super) fn starts(c: Cursor<'_>) -> bool {
+fn literal(c: Cursor<'_>) -> bool {
     matches!(c.peek(), "|" | "||" | "move")
+}
+
+// Forwarding an expr fragment through another macro can add several
+// pairs of parentheses. Strip only ones around the whole operand.
+fn ungroup(mut c: Cursor<'_>) -> Result<Cursor<'_>> {
+    for _ in 0..64 {
+        if c.peek() != "(" {
+            return Ok(c);
+        }
+        let mut rest = c;
+        let inner = rest.group("(")?;
+        if !rest.t.is_empty() {
+            return Ok(c);
+        }
+        c = inner;
+    }
+    Err("Rust closure nesting limit".into())
+}
+
+pub(super) fn starts(mut c: Cursor<'_>) -> bool {
+    // In `let value = (|x| x)(arg);` the initializer is a call.
+    if c.peek() == "("
+        && let Ok(inner) = c.group("(")
+    {
+        return c.peek() == ";" && ungroup(inner).is_ok_and(literal);
+    }
+    literal(c)
 }
 
 pub(super) struct Exit {
@@ -201,7 +228,6 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn bind_closure(&mut self, name: &str, c: &mut Cursor<'a>) -> Result<SK> {
         let loc = c.loc();
-        let moved = c.eat("move");
         let mut source = *c;
         while c.peek() != ";" {
             if matches!(c.peek(), "(" | "[" | "{") {
@@ -212,7 +238,26 @@ impl<'a> Parser<'_, 'a> {
         }
         source.t = &source.t[..source.t.len() - c.t.len()];
         c.expect(";")?;
+        let grouped = source.peek() == "(";
+        let mut source = ungroup(source)?;
+        let moved = source.eat("move");
         let mut closure = self.closure(source)?;
+        if grouped {
+            // A tuple such as (|| x, effect()) must execute its other
+            // fields even when the binding is never used.
+            let mut body = closure.body;
+            while !body.t.is_empty() {
+                match body.peek() {
+                    "," => return Err("tuple containing a Rust closure".into()),
+                    "(" | "[" | "{" => {
+                        body.group(body.peek())?;
+                    }
+                    _ => {
+                        body.next()?;
+                    }
+                }
+            }
+        }
         let captures = self.capture(&mut closure, moved, loc)?;
         // The scope entry identifies code only. It is never read as a value.
         let id = self.locals.len() as u32;
@@ -428,8 +473,45 @@ impl<'a> Parser<'_, 'a> {
         Ok(result)
     }
 
-    pub(super) fn call_closure(&mut self, id: u32, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
-        let call = self.closures[&id].clone();
+    pub(super) fn grouped_closure_call(
+        &mut self,
+        inner: Cursor<'a>,
+        c: &mut Cursor<'a>,
+        depth: usize,
+    ) -> Result<Option<Expr>> {
+        let mut inner = ungroup(inner)?;
+        if literal(inner) {
+            let loc = inner.loc();
+            let moved = inner.eat("move");
+            let mut call = self.closure(inner)?;
+            // Evaluate the callee, including move captures, before any
+            // argument can change the caller's locals.
+            let setup = self.capture(&mut call, moved, loc)?;
+            let value = self.call_closure(call, c.group("(")?, depth)?;
+            return Self::capture_prefix(setup, value).map(Some);
+        }
+        // Calling a named closure in place preserves its mutable state.
+        // Passing it to a combinator by value can copy it instead.
+        if let Some(call) = self.named_closure(inner) {
+            return self.call_closure(call, c.group("(")?, depth).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn named_closure(&self, mut c: Cursor<'a>) -> Option<Closure<'a>> {
+        if c.t.len() != 1 || self.names.block.constants.contains_key(c.peek()) {
+            return None;
+        }
+        let name = c.binding_name().ok()?;
+        let id = self
+            .scope
+            .iter()
+            .rev()
+            .find(|&&id| &*self.locals[id as usize].name == name)?;
+        self.closures.get(id).cloned()
+    }
+
+    pub(super) fn call_closure(&mut self, call: Closure<'a>, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         let mut values = Vec::new();
         while !args.t.is_empty() {
             values.push(self.parse_expr(&mut args, 1, depth + 1)?);
@@ -449,7 +531,8 @@ impl<'a> Parser<'_, 'a> {
         if args.t.last().is_some_and(|t| t.text == ",") {
             args.t = &args.t[..args.t.len() - 1];
         }
-        let (mut call, moved) = if starts(args) {
+        let mut args = ungroup(args)?;
+        let (mut call, moved) = if literal(args) {
             let moved = args.eat("move");
             (self.closure(args)?, moved)
         } else if let Some(item) = self.nonzero_member(&mut args) {
@@ -463,16 +546,9 @@ impl<'a> Parser<'_, 'a> {
             self.check_memory_method("from")?;
             return Ok(Callback::From(target));
         } else {
-            let name = args.binding_name()?;
-            args.done()?;
-            let call = self
-                .scope
-                .iter()
-                .rev()
-                .find(|&&id| &*self.locals[id as usize].name == name)
-                .and_then(|id| self.closures.get(id))
-                .ok_or("expected a local Rust closure")?;
-            (call.clone(), call.moved)
+            let call = self.named_closure(args).ok_or("expected a local Rust closure")?;
+            let moved = call.moved;
+            (call, moved)
         };
         setup.extend(self.capture(&mut call, moved, loc)?);
         Ok(Callback::Local(call))

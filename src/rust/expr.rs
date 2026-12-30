@@ -1250,6 +1250,11 @@ impl<'a> Parser<'_, 'a> {
                 if inner.t.is_empty() {
                     return Ok(expr(loc, VOID, EK::Const(0)));
                 }
+                if c.peek() == "("
+                    && let Some(value) = self.grouped_closure_call(inner, c, depth)?
+                {
+                    return Ok(value);
+                }
                 if let Some(value) = self.range_terminal(inner, c, depth)? {
                     return Ok(value);
                 }
@@ -1385,8 +1390,8 @@ impl<'a> Parser<'_, 'a> {
                     if self.futures.marker(id) {
                         return self.poll_local(id, loc, c);
                     }
-                    if self.closures.contains_key(&id) {
-                        return self.call_closure(id, c.group("(")?, depth);
+                    if let Some(call) = self.closures.get(&id) {
+                        return self.call_closure(call.clone(), c.group("(")?, depth);
                     }
                     let ty = self.locals[id as usize].ty;
                     if tagged::unit(self.prog, ty) {
