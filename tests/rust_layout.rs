@@ -127,6 +127,43 @@ fn borrowed_vecdeque_uses_relative_offsets_and_preserves_the_buffer() {
 }
 
 #[test]
+fn nullable_handle_borrows_a_queue_and_checks_its_length() {
+    let source = r#"
+        extern crate alloc;
+        use alloc::collections::VecDeque;
+        #[repr(C)] struct Handle { private: [u8; 0] }
+        struct Queue { items: VecDeque<u8>, limit: usize }
+        impl Queue {
+            fn count(&self) -> u32 { u32::try_from(self.items.len()).unwrap() }
+        }
+        unsafe fn get<'a>(p: *const Handle) -> Option<&'a Queue> {
+            if p.is_null() { return None; }
+            Some(unsafe { &*(p.cast::<Queue>()) })
+        }
+        #[no_mangle] pub unsafe extern "C" fn load(p: *const Handle) -> u32 {
+            let Some(q) = (unsafe { get(p) }) else { return 0; };
+            q.count()
+        }
+    "#;
+    // cmp r0,#0 ; beq return ; ldr r0,[r0,#12] ; return: bx lr
+    let image = Image::from_raw(&[0, 0x28, 0, 0xd0, 0xc0, 0x68, 0x70, 0x47], 0x1000, SYMBOL).unwrap();
+    let layout = "app::Queue size=20 align=4 items@0 items.buf@0 items.head@8 items.len@12 limit@16";
+    let check = |source: &str, fact: &str| {
+        let p = parse_text("app.rs", source, &options(fact)).unwrap();
+        verify(&p, &image, &Options::default()).funcs.remove(0)
+    };
+    let count = check(source, layout);
+    assert_eq!(count.status, Status::Proved, "{count:?}");
+    assert!(count.assumes.iter().any(|s| s.contains(layout)));
+    let swapped = layout.replace("head@8 items.len@12", "head@12 items.len@8");
+    assert!(matches!(check(source, &swapped).status, Status::Mismatch(_)));
+    assert!(matches!(
+        check(&source.replace("return 0", "return 1"), layout).status,
+        Status::Mismatch(_)
+    ));
+}
+
+#[test]
 fn layouts_require_exact_paths_and_valid_field_ranges() {
     for fact in [
         "Header size=8 align=4 size@4 align@0",
