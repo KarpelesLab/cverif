@@ -1846,6 +1846,14 @@ fn touched_globals(prog: &Program) -> HashSet<u32> {
     globals_used(prog, true)
 }
 
+fn asm_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
+}
+
+fn asm_names(text: &str) -> impl Iterator<Item = &str> {
+    asm_words(text).flat_map(|w| std::iter::once(w).chain(w.split_once('.').map(|(base, _)| base)))
+}
+
 /// Objects of static storage duration that nothing can observe: the program only ever stores
 /// to them, by name.  Each one:
 /// - has internal linkage (a file-scope or block-scope `static`), is defined, and is neither
@@ -1905,16 +1913,8 @@ fn write_only_statics(prog: &Program) -> HashSet<u32> {
             _ => false,
         }
     }
-    /// The globals named by the text of an `asm`.
-    fn asm_words(p: &Program, text: &str, used: &mut HashSet<u32>) {
-        let words: HashSet<&str> = text
-            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
-            .flat_map(|w| [w, w.split('.').next().unwrap_or(w)])
-            .collect();
-        used.extend((0..p.globals.len() as u32).filter(|&g| words.contains(&*p.globals[g as usize].name)));
-    }
     /// Every global `e` uses other than as the object a store goes to.
-    fn walk(p: &Program, e: &Expr, used: &mut HashSet<u32>) {
+    fn walk<'a>(p: &Program, e: &'a Expr, used: &mut HashSet<u32>, names: &mut HashSet<&'a str>) {
         match &e.kind {
             EK::Global(g) => {
                 used.insert(*g);
@@ -1922,19 +1922,19 @@ fn write_only_statics(prog: &Program) -> HashSet<u32> {
             EK::Assign(a, b) => {
                 let mut idx = Vec::new();
                 if target(p, a, &mut idx) {
-                    idx.into_iter().for_each(|i| walk(p, i, used));
+                    idx.into_iter().for_each(|i| walk(p, i, used, names));
                 } else {
-                    walk(p, a, used);
+                    walk(p, a, used, names);
                 }
-                walk(p, b, used);
+                walk(p, b, used, names);
                 return;
             }
-            EK::Asm(a) => asm_words(p, &a.template, used),
-            EK::AsmBlock(a) => asm_words(p, &a.name, used),
+            EK::Asm(a) => names.extend(asm_names(&a.template)),
+            EK::AsmBlock(a) => names.extend(asm_names(&a.name)),
             _ => {}
         }
         for x in e.children() {
-            walk(p, x, used);
+            walk(p, x, used, names);
         }
     }
     // Units that define a function in assembly the front end read.  (A body it could not read
@@ -1952,13 +1952,16 @@ fn write_only_statics(prog: &Program) -> HashSet<u32> {
             }
         }
     }
+    // A device header may repeat an inline assembly template in every
+    // unit. Match the union of its names against the globals once.
+    let mut names = HashSet::new();
     let mut used: HashSet<u32> = HashSet::new();
     for f in &prog.funcs {
         if let Some(body) = &f.body {
-            body.exprs().for_each(|e| walk(prog, e, &mut used));
+            body.exprs().for_each(|e| walk(prog, e, &mut used, &mut names));
         }
         if let Some(text) = &f.asm {
-            asm_words(prog, text, &mut used);
+            names.extend(asm_names(text));
         }
     }
     for g in &prog.globals {
@@ -1969,7 +1972,7 @@ fn write_only_statics(prog: &Program) -> HashSet<u32> {
         }
     }
     for (_, text) in &prog.file_asm {
-        asm_words(prog, text, &mut used);
+        names.extend(asm_names(text));
     }
     used.extend((0..prog.globals.len() as u32).filter(|&g| prog.unread_names.contains(&prog.globals[g as usize].name)));
     (0..prog.globals.len() as u32)
@@ -1981,6 +1984,7 @@ fn write_only_statics(prog: &Program) -> HashSet<u32> {
                 && !g.is_const
                 && !g.literal
                 && !used.contains(&i)
+                && !names.contains(&*g.name)
                 && !prog.pinned.contains(&i)
                 && !prog.attr_names.contains(&g.name)
                 && prog.global_unit.get(i as usize).is_some_and(|u| !partial.contains(u))
@@ -1997,28 +2001,57 @@ fn write_only_statics(prog: &Program) -> HashSet<u32> {
 /// `p[i]`, `p->m`, never `&p` nor `&*p`) is read from, but its value goes nowhere: it is not
 /// in the result, while the objects its initialiser points to are.
 fn readable_globals(prog: &Program, present: &[bool]) -> HashSet<u32> {
+    enum Item {
+        Func(u32),
+        Global(u32),
+    }
+    // The first reachable template builds the index. Each named item
+    // needs to enter the reachability walk only once, even if thousands
+    // of templates mention it. Keep all definitions of a given name.
+    struct References<'a> {
+        prog: &'a Program,
+        remaining: Option<HashMap<&'a str, Vec<Item>>>,
+    }
+    impl References<'_> {
+        fn mention<'w>(&mut self, words: impl Iterator<Item = &'w str>, full: &mut Vec<u32>, fs: &mut Vec<u32>) {
+            let names = self.remaining.get_or_insert_with(|| {
+                let mut names: HashMap<&str, Vec<Item>> = HashMap::new();
+                for (i, g) in self.prog.globals.iter().enumerate() {
+                    names.entry(&g.name).or_default().push(Item::Global(i as u32));
+                }
+                for (i, f) in self.prog.funcs.iter().enumerate() {
+                    names.entry(&f.name).or_default().push(Item::Func(i as u32));
+                }
+                names
+            });
+            for word in words {
+                if let Some(items) = names.remove(word) {
+                    for item in items {
+                        match item {
+                            Item::Global(g) => full.push(g),
+                            Item::Func(f) => fs.push(f),
+                        }
+                    }
+                }
+            }
+        }
+    }
     /// `e`, under an `&` when `addr`: the globals read (`full`), the static globals only
     /// dereferenced (`deref`), the functions referred to.
-    fn walk(p: &Program, e: &Expr, addr: bool, full: &mut Vec<u32>, deref: &mut Vec<u32>, fs: &mut Vec<u32>) {
+    fn walk(
+        p: &mut References<'_>,
+        e: &Expr,
+        addr: bool,
+        full: &mut Vec<u32>,
+        deref: &mut Vec<u32>,
+        fs: &mut Vec<u32>,
+    ) {
         match &e.kind {
             EK::Global(g) => full.push(*g),
             EK::Func(f) => fs.push(*f),
-            EK::Asm(a) => {
-                let words: HashSet<&str> = a
-                    .template
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
-                    .flat_map(|w| [w, w.split('.').next().unwrap_or(w)])
-                    .collect();
-                full.extend((0..p.globals.len() as u32).filter(|&g| words.contains(&*p.globals[g as usize].name)));
-                fs.extend((0..p.funcs.len() as u32).filter(|&f| words.contains(&*p.funcs[f as usize].name)));
-            }
+            EK::Asm(a) => p.mention(asm_names(&a.template), full, fs),
             EK::AsmBlock(a) => {
-                let words: HashSet<&str> = a
-                    .name
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
-                    .collect();
-                full.extend((0..p.globals.len() as u32).filter(|&g| words.contains(&*p.globals[g as usize].name)));
-                fs.extend((0..p.funcs.len() as u32).filter(|&f| words.contains(&*p.funcs[f as usize].name)));
+                p.mention(asm_words(&a.name), full, fs);
                 if let Some(x) = &a.input {
                     walk(p, x, false, full, deref, fs);
                 }
@@ -2037,7 +2070,7 @@ fn readable_globals(prog: &Program, present: &[bool]) -> HashSet<u32> {
                 }
                 if let EK::Load(l) = &q.kind
                     && let EK::Global(g) = l.kind
-                    && p.globals[g as usize].is_static
+                    && p.prog.globals[g as usize].is_static
                 {
                     deref.push(g);
                     return;
@@ -2055,10 +2088,7 @@ fn readable_globals(prog: &Program, present: &[bool]) -> HashSet<u32> {
             walk(p, x, addr, full, deref, fs);
         }
     }
-    enum Item {
-        Func(u32),
-        Global(u32),
-    }
+    let mut references = References { prog, remaining: None };
     let mut work: Vec<Item> = Vec::new();
     let mut funcs: HashSet<u32> = HashSet::new();
     // Globals read from (their initialiser's targets are read from too), and of these, those
@@ -2085,7 +2115,7 @@ fn readable_globals(prog: &Program, present: &[bool]) -> HashSet<u32> {
                 let Some(body) = &prog.funcs[f as usize].body else {
                     continue;
                 };
-                let mut w = |e: &Expr| walk(prog, e, false, &mut full, &mut deref, &mut fs);
+                let mut w = |e: &Expr| walk(&mut references, e, false, &mut full, &mut deref, &mut fs);
                 for b in &body.blocks {
                     for op in &b.ops {
                         match &op.kind {
@@ -3518,6 +3548,12 @@ impl<'a> CEnv<'a> {
                     })
             })
             .map(|s| s.addr);
+        let definitions: HashSet<&str> = prog
+            .funcs
+            .iter()
+            .filter(|f| f.body.is_some())
+            .map(|f| &*f.name)
+            .collect();
         let mut env = CEnv {
             prog,
             guard_word,
@@ -3593,7 +3629,7 @@ impl<'a> CEnv<'a> {
                     s.kind == crate::image::SymKind::Func
                         && !image.externals.contains_key(&s.addr)
                         && image.segment_at(s.addr & !1).is_some_and(|g| g.exec)
-                        && !prog.funcs.iter().any(|f| *f.name == *s.name && f.body.is_some())
+                        && !definitions.contains(s.name.as_str())
                 })
                 .map(|s| s.name.clone())
                 .collect(),
@@ -3620,6 +3656,7 @@ impl<'a> CEnv<'a> {
             asm_target: asm::asm_target(image),
             profile: image.profile,
         };
+        drop(definitions);
         // An object cverif placed itself whose contents cannot be built (it points to something
         // without an address) is not located after all: its contents would otherwise be
         // arbitrary memory that nothing flags.
@@ -19485,6 +19522,32 @@ fn split_globals(
 mod tests {
     use super::exclude_read_only;
     use crate::sym::{Ctx, Limits};
+
+    #[test]
+    fn assembly_names_reach_statics_and_functions_once() {
+        let prog = crate::c::parse_text(
+            "panel.c",
+            r#"static int screen, width, unused, discarded;
+               static int measure(void) { return width; }
+               static int dead(void) { return unused; }
+               void draw(void) {
+                   __asm__ volatile ("@ screen.1 measure.part.0");
+                   __asm__ volatile ("@ screen.1 measure.part.0");
+               }"#,
+            &Default::default(),
+        )
+        .unwrap();
+        let present = vec![false; prog.funcs.len()];
+        let read = super::readable_globals(&prog, &present);
+        let only_written = super::write_only_statics(&prog);
+        for (i, g) in prog.globals.iter().enumerate() {
+            let i = i as u32;
+            assert_eq!(read.contains(&i), matches!(&*g.name, "screen" | "width"), "{}", g.name);
+            // Even an unreachable function can read a static. Only the
+            // one with no reference anywhere qualifies here.
+            assert_eq!(only_written.contains(&i), &*g.name == "discarded", "{}", g.name);
+        }
+    }
 
     #[test]
     fn local_static_symbol_index_preserves_suffixes_and_owners() {
