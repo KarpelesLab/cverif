@@ -1181,6 +1181,7 @@ pack	forms_the_compilers_read_otherwise_are_refused	0.0
 pack	layouts_are_the_compilers	0.3
 pack	members_are_where_the_pragma_puts_them	0.4
 pack	structures_packed_by_an_option	1.0
+paths	conditional_updates_try_merging_before_splitting	0.2
 paths	merged_regions_are_proved	297.9
 paths	merging_does_not_hide_differences_clang_m0plus_ropi	904.3
 paths	merging_does_not_hide_differences_gcc_m0plus	1021.0

@@ -269,3 +269,43 @@ fn merging_does_not_hide_differences_gcc_m4() {
 fn merging_does_not_hide_differences_clang_m0plus_ropi() {
     merging_does_not_hide_differences(&CLANG_M0PLUS_ROPI);
 }
+
+/// #284. Compare work to a merged run directly so the test needs no
+/// wall-clock limit or particular compiler version.
+#[test]
+fn conditional_updates_try_merging_before_splitting() {
+    let mut code = vec![0x2300u16]; // movs r3,#0
+    let mut src = String::from("unsigned bands(const unsigned char *p) { unsigned n = 0;");
+    for i in 0..12 {
+        // ldrb r2,[r0,#i]; cbz r2,next; adds r3,#(i+1)
+        code.extend([0x7802 + (i << 6), 0xb102, 0x3301 + i]);
+        src.push_str(&format!("if (p[{i}]) n += {};", i + 1));
+    }
+    code.extend([0x4618, 0x4770]); // mov r0,r3; bx lr
+    src.push_str("return n; }");
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    let mut image = cverif::image::Image::from_raw(&bytes, 0x10000, "00010000 T bands\n").unwrap();
+    image.profile = image.profile.declared(Some("cortex-m4"), None).unwrap();
+    let run = |source: &str, opts: &Options| {
+        let p = cverif::c::parse_text("totals.c", source, &Default::default()).unwrap();
+        verify(&p, &image, opts).funcs.remove(0)
+    };
+    let mut opts = Options::default();
+    opts.jobs = 1;
+    opts.work_limit = 45_000;
+    opts.limits.max_paths = 64;
+    let default = run(&src, &opts);
+    assert_eq!(default.status, Status::Proved);
+    assert_eq!(default.paths, 1);
+    let changed = src.replace("n = 0", "n = 1");
+    opts.limits.max_paths = 4096;
+    let changed = run(&changed, &opts);
+    opts.limits.max_paths = 64;
+    assert!(matches!(changed.status, Status::Mismatch(_)), "{:?}", changed.status);
+    opts.merge_only = true;
+    let merged = run(&src, &opts);
+    assert_eq!(default.work, merged.work);
+    opts.merge_only = false;
+    opts.merge = false;
+    assert!(matches!(run(&src, &opts).status, Status::Bounded(_)));
+}

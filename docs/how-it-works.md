@@ -3106,22 +3106,27 @@ merged path was proved *and* some defined execution of that path takes the
 side (a side nothing can take is reported as not covered, as before).
 
 Merging trades paths for larger terms, and one large question can be harder
-for the prover than many small ones; some things are also only recognised on a
-path that pins a value down. So every function is first explored path by path
-with its whole budget, and that verdict stands whenever it is one. Only where
-that exploration runs out of budget, and at least two thirds of the paths it
-opened were opened at conditionals of the kinds above (an instruction of an IT
-block that does not branch counts as one: GCC computes `x[i] < y[i]` as a
-value with predicated moves, two paths each, where the source has none), is
-the function explored once more with those merged, with a quarter of the
-budget on top. That second
-result counts if it is a proof, or if neither is complete and it covers more; a
-difference is only ever reported from the exploration path by path, whose
-counterexample names one way through the function. (Trying the merged
-exploration first, or on every function left open, cost a fifth of the run
-time on MicroPython for the same proofs.) `--no-merge` turns merging off, and
-so does `--dump`, which shows what each path computes; `--merge-only` explores
-with merging alone, for measurements. A length or a fill value that a merged
+for the prover than many small ones. Some facts only become apparent on a
+path that pins a value down. Usually the verifier starts path by path with
+the full work budget. If this leaves the function open and at least two
+thirds of the forks were at regions that merging can join, the verifier
+tries merging with a quarter of the work budget. A predicated instruction
+can count as a fork even where the source has none.
+
+The same quarter-budget attempt goes first for a loop-free function that
+starts with at least twelve successive conditionals, each updating a local
+on one arm and immediately rejoining the other. Twelve independent tests
+can open 4,096 paths. Merging also goes first for certain unrolled Rust
+loops with repeated short conditionals. These exceptions apply outside
+constant-time verification. If the early attempt falls short, the ordinary
+search still has its full work budget within the same time limit.
+
+The merged result counts if it proves the function or if both searches are
+bounded and it covers more. Only the path-by-path search can report a
+difference, with a counterexample for one way through the function.
+`--no-merge` and `--dump` disable merging. `--merge-only` tries merging
+alone, with a path-by-path check for a possible difference.
+A length or a fill value that a merged
 region chose is settled by a branch where `memcpy`, `memset` or `memmove` is
 modelled, which copies one length at a time.
 

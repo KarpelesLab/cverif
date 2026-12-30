@@ -76,8 +76,8 @@ pub struct Options {
     /// back to following the callee on both sides.
     pub modular: bool,
     /// Allow merging small conditional regions into if-then-else terms on both sides.
-    /// Usually tried after path-by-path exploration runs out of budget. For Rust loops
-    /// with repeated short conditionals, try merging first (see `verify_in_order`).
+    /// Usually tried after path-by-path exploration runs out of budget.
+    /// See `verify_in_order` for cases where merging is tried first.
     pub merge: bool,
     /// Explore with merged regions only, with the whole budget (`--merge-only`): what the
     /// merged exploration says by itself, for measurements and for the tests of merging.
@@ -13462,6 +13462,37 @@ fn predicated_loop(image: &Image, s: &crate::image::Symbol) -> bool {
     false
 }
 
+/// Twelve independent conditional updates can already open 4096 paths
+/// (#284). Only change the order for a straight sequence of short
+/// branches updating locals. Stores through pointers may alias each
+/// other, and a loop may need separate paths for induction.
+fn conditional_updates(body: &crate::c::ast::Body) -> bool {
+    use crate::c::ast::{EK, OpKind, Term};
+    let mut at = 0;
+    for _ in 0..12 {
+        let Some(Term::Br(_, yes, no)) = body.blocks.get(at).map(|b| &b.term) else {
+            return false;
+        };
+        let (a, b) = (&body.blocks[*yes], &body.blocks[*no]);
+        let (Term::Jump(left), Term::Jump(right)) = (&a.term, &b.term) else {
+            return false;
+        };
+        if left != right || *left <= at {
+            return false;
+        }
+        let (([op], []) | ([], [op])) = (a.ops.as_slice(), b.ops.as_slice()) else {
+            return false;
+        };
+        if !matches!(&op.kind, OpKind::Eval(e)
+            if matches!(&e.kind, EK::Assign(dst, _) | EK::AssignOp(dst, ..) if matches!(dst.kind, EK::Local(_))))
+        {
+            return false;
+        }
+        at = *left;
+    }
+    !loops::has_loop(body)
+}
+
 fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     let run = |opts: &Options| {
         guarded(prog, image, env, fid, opts, || {
@@ -13494,10 +13525,10 @@ fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
             ..opts.clone()
         });
     }
-    // Rustc unrolls byte transformations with short conditionals. Try
-    // the merged proof first there, with the same share it would get as
-    // a retry. A failure still leaves the full path-by-path budget and
-    // only that exploration can report a difference.
+    // Try merging first for long chains of conditional updates and
+    // for byte transformations rustc unrolls with short conditionals.
+    // Use the retry share once. A failed attempt leaves the full path
+    // budget and only that exploration can report a difference.
     let try_merged = || {
         run(&Options {
             work_limit: opts.work_limit / MERGE_SHARE,
@@ -13505,16 +13536,16 @@ fn verify_in_order(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &O
         })
     };
     let prefer_merge = opts.ct_spec.is_none()
-        && prog.rust.contains_key(&fid)
-        && prog.funcs[fid as usize]
-            .body
-            .as_ref()
-            .is_some_and(|b| b.blocks.len() > 1)
-        && opts
-            .at
-            .or(env.func_addr[fid as usize])
-            .and_then(|a| image.func_at(a))
-            .is_some_and(|s| predicated_loop(image, s));
+        && prog.funcs[fid as usize].body.as_ref().is_some_and(|body| {
+            conditional_updates(body)
+                || (prog.rust.contains_key(&fid)
+                    && body.blocks.len() > 1
+                    && opts
+                        .at
+                        .or(env.func_addr[fid as usize])
+                        .and_then(|a| image.func_at(a))
+                        .is_some_and(|s| predicated_loop(image, s)))
+        });
     let mut early = prefer_merge.then(try_merged);
     if let Some(proved) = early.take_if(|o| o.report.status == Status::Proved) {
         return proved;
