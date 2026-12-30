@@ -752,6 +752,7 @@ lib	rust::lex::tests::numbers_and_operators	0.0
 lib	rust::lex::tests::opaque_literals	0.0
 lib	rust::lex::tests::source_lines	0.0
 lib	rust::macros::paths::tests::preserve_unresolved_expression_macro_paths_and_arguments	0.0
+lib	rust::macros::rules::tests::joint_angles_only_split_inside_the_matching_type_or_path	0.0
 lib	rust::macros::rules::tests::macro_bindings_keep_their_context_after_substitution	0.0
 lib	rust::number::tests::carry_bits_match_full_width_arithmetic	0.0
 lib	rust::number::tests::rounded_division_and_midpoint_boundaries	0.0

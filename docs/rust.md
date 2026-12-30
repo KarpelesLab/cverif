@@ -847,31 +847,39 @@ rustc ends it:
   `Option<Vec<u8>>`, and before a token that is no part of it, such as
   the `=`, `|`, `>` or `{` a matcher asks for next. A function pointer,
   a reference, `dyn` and `impl` with their bounds, a qualified path such
-  as `<T as Trait>::Out` and a macro in type position are followed;
-- in an expression, `<`, `<<`, `|` and `||` after an operand are
+  as `<T as Trait>::Out` and a macro in type position are followed.
+  A `ty` capture also accepts lists of bounds such as `A + B`,
+  `?Sized + Send`, `'a + Send` and `for<'a> Fn(&'a T) + 'static`.
+  Matching the fragment does not require modelling the type when the
+  expansion discards it.
+- A `ty` or `path` capture can end inside a joined token.
+  Both `Vec<u8>= x` and `Vec<Vec<u8>>= x` leave `=` for the matcher.
+  In `Vec<u8>>= x` the remaining token is `>=`. Each arm starts with
+  the original tokens, so a later `tt` arm still sees `>>=` whole.
+- In an expression, `<`, `<<`, `|` and `||` after an operand are
   operators, as in `a < b` and `x | 1`. Where an operand is expected, `<`
   opens a qualified path and `|` the parameters of a closure, and the
   commas in either do not end the expression. The type after `as` takes
   its generic arguments, and so does the result type of a closure.
 
-Where cverif cannot tell, the capture fails with "ambiguous Rust macro
-fragment boundary": a type followed by `+` without `dyn` or `impl`, a
-`>` that the source joins with the next token as in `Vec<u8>= x`, and a
-`<` or `|` in an expression after a token it has no rule for.
+If cverif cannot determine the extent, it reports "ambiguous Rust macro
+fragment boundary". This can happen with a `<` or `|` after an
+unrecognized token in an expression.
 
-rustc tries the arms of a macro in order, and a fragment that it starts
-on and cannot parse is an error of the build, not a reason to try the
-next arm. So a `ty` or `path` capture is taken in any arm, as in
-`($t:ty) => ...; ($t:ty, $($l:lifetime)?) => ...`: the type ends where
-rustc ends it, and the arm does not match when the rest of its matcher
-does not fit what follows. A `path` begins with a name or `::`, never
-with the `<` of a qualified path. In an arm that a later arm could
-replace, a type that begins with a lifetime or `?` (a list of bounds), or
-with `async`, `await`, `try` or `gen` (names in some editions only),
-fails with the same message. A fragment that an outer macro captured is
-whole for the inner one: a type matches `ty`, a path matches `path` and
-`ty`, and an expression, a literal or a block begins no type. An `expr`
-capture is still taken only in an arm that no later arm could replace.
+rustc tries the arms of a macro in order. A fragment that it starts
+on and cannot parse is an error of the build. A `ty` or `path` capture
+can appear in any arm, as in
+`($t:ty) => ...; ($t:ty, $($l:lifetime)?) => ...`. The matcher checks
+what follows the parsed type to decide whether the arm matches.
+A `path` begins with a name or `::`, never with the `<` of a qualified
+path. If several arms could match, cverif refuses types beginning with
+edition-dependent names such as `async`, `await`, `try` or `gen`.
+
+A forwarded type stays whole. A forwarded path matches `path` and
+`ty`, and can start a list of bounds in a `ty` capture. An expression,
+a literal or a block begins no type. With competing arms, cverif only
+accepts `expr` captures of a single numeric or boolean literal.
+
 Lint attributes on statements,
 expressions and match arms leave evaluation unchanged. A `meta` capture
 can carry an attribute path, delimited arguments or a literal name-value
@@ -2608,6 +2616,10 @@ requirements.
   wrapper never reaches.
 - Local closures can use their definition scope or capture scalar values
   with `move`. Mutations of captured state persist across direct calls.
+  A closure passed through a macro's `expr` capture can be called
+  directly, bound to a local or passed to a supported combinator.
+  In `(move |v| x + v)(arg)`, the closure saves `x` before evaluating
+  `arg`.
   An assignment can be the final expression of a block or closure.
   For example, `|n| total += n` updates `total` and returns `()`.
   Passing a named `move` closure by value to an iterator or `Option`
