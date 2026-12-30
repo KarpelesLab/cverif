@@ -2443,7 +2443,7 @@ mod tests {
                 env.syms.insert(ia, x);
                 env.syms.insert(ib, y);
                 env.syms.insert(io, v);
-                let mut eval = |t: T| tm.eval(t, &env, &mut Default::default());
+                let eval = |t: T| tm.eval(t, &env, &mut Default::default());
                 let got = eval(fabs_term);
                 assert!(abs_allows(x, got), "fabs {x:#x}: {got:#x}");
                 assert_eq!(got == v, abs_allows(x, v), "fabs {x:#x}: {v:#x}");
