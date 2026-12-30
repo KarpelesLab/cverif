@@ -246,6 +246,11 @@ named import is. An unresolved export, or a name that might shadow
 primitive types or the standard `Option` and `Result` constructors,
 blocks the glob.
 
+A prelude can re-export a trait anonymously with `pub use crate::Scale as _;`.
+A glob of that prelude brings the trait into scope without binding the
+name `Scale`. Further globs carry the import only where its visibility
+allows. Calls that an anonymous trait could affect stay unsupported.
+
 A direct Cargo dependency can supply a plain `#[repr(C)]` struct with
 integer or floating-point fields up to 64 bits, or raw pointers to
 those scalars. For example, a buffer descriptor can contain a
@@ -276,9 +281,13 @@ anywhere else is not read. Attributes of other tools, such as `clippy::`,
 still prevent reading the crate.
 
 `#[should_panic]` and `#[ignore]`, with or without arguments, say how the
-test harness runs a test. A function with `#[test]` is no part of the
-firmware and stays unsupported. On any other function the two attributes
-change nothing, and the function is verified as it is written.
+test harness runs a test. When Cargo or a complete set of build predicates
+rules out `cfg(test)`, cverif skips ordinary `#[test]` functions before
+expanding macros in their bodies. An import that could shadow the
+attribute still stops the crate. In a test build or when the build is
+unknown, these functions stay unsupported and their bodies are checked
+for items that could affect the crate. On other functions the two
+harness attributes change nothing.
 
 ## Conditional compilation
 
@@ -622,6 +631,12 @@ holds for `use std;`. Any other item, import or extern crate alias named
 the library are then unsupported, and an import of `core::str` prevents
 reading the crate. A Cargo dependency of that name is the crate meant,
 with or without such a declaration.
+
+A module and an explicitly imported value can share a name. With
+`mod cast;` and `pub use crate::cast::cast;`, the call `cast(x)` uses
+the imported function and `cast::other(x)` uses the module. The import
+must directly name a known value in this crate. A grouped `self` import
+such as `use crate::cast::{self as path};` gives only the module.
 
 Module-level globs such as `use crate::ops::*` and `use super::*` can
 import visible items from known local modules. `use Kind::*` brings the
