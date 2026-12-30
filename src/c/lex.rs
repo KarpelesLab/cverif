@@ -442,6 +442,24 @@ fn read_escape(b: &[u8], i: &mut usize) -> u32 {
 }
 
 pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
+    // Generated tables repeat a small alphabet of numbers. Share their
+    // spellings, and repeated identifiers in large headers, while lexing
+    // this file. Bound the table for files containing all distinct names.
+    // Only the spelling is shared. Locations and macro state stay local.
+    let mut spellings = std::collections::HashSet::<Rc<str>>::new();
+    let mut spelling = |s: &str| -> Rc<str> {
+        if src.len() < 4096 || s.len() > 64 {
+            return Rc::from(s);
+        }
+        if let Some(found) = spellings.get(s) {
+            return found.clone();
+        }
+        let word: Rc<str> = Rc::from(s);
+        if spellings.len() < 4096 {
+            spellings.insert(word.clone());
+        }
+        word
+    };
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -516,7 +534,7 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
                     break;
                 }
             }
-            Tok::Num(src[start..i].into())
+            Tok::Num(spelling(&src[start..i]))
         } else if (c == b'"' || c == b'\'')
             || ((c == b'L' || c == b'u' || c == b'U') && matches!(b.get(i + 1), Some(b'"') | Some(b'\'')))
             || (c == b'u' && b.get(i + 1) == Some(&b'8') && b.get(i + 2) == Some(&b'"'))
@@ -672,7 +690,7 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
                 i += 1;
             }
-            Tok::Ident(src[start..i].into())
+            Tok::Ident(spelling(&src[start..i]))
         } else if let Some((d, p)) = DIGRAPHS
             .iter()
             .find(|(d, _)| d.as_bytes()[0] == c && b[i..].starts_with(d.as_bytes()))
@@ -4449,6 +4467,31 @@ mod tests {
             && a.iter()
                 .zip(b)
                 .all(|(x, y)| same_token(x, y) && x.loc.file == y.loc.file)
+    }
+
+    #[test]
+    fn repeated_spellings_preserve_token_locations_and_exact_text() {
+        let tokens = tokenize(&"pixel 0xff 0XFF 255\n".repeat(512), 7).unwrap();
+        assert_eq!(tokens.len(), 4 * 512);
+        for (line, row) in tokens.chunks(4).enumerate() {
+            assert_eq!(
+                row.iter().map(Token::text).collect::<Vec<_>>(),
+                ["pixel", "0xff", "0XFF", "255"]
+            );
+            for (first, token) in tokens.iter().zip(row) {
+                assert_eq!(
+                    token.loc,
+                    Loc {
+                        file: 7,
+                        line: line as u32 + 1
+                    }
+                );
+                match (&first.tok, &token.tok) {
+                    (Tok::Ident(a), Tok::Ident(b)) | (Tok::Num(a), Tok::Num(b)) => assert!(Rc::ptr_eq(a, b)),
+                    _ => panic!("unexpected token"),
+                }
+            }
+        }
     }
 
     /// A stored stream reads back as it was, files included, and two streams share the

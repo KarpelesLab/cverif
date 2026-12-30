@@ -2484,6 +2484,7 @@ build_options	freestanding_options_prove_calls_to_the_programs_memset	0.1
 build_options	hosted_library_precedence	0.0
 lib	c::callers::tests::an_unread_body_reaches_what_it_names	0.0
 lib	c::lex::tests::a_run_with_any_difference_is_not_shared	0.0
+lib	c::lex::tests::repeated_spellings_preserve_token_locations_and_exact_text	0.0
 lib	c::lex::tests::stored_tokens_read_back_and_equal_runs_are_shared	0.0
 lto_units	a_change_in_one_unit_is_that_units_difference	0.1
 lto_units	a_changed_initial_value_is_not_the_other_units_object	0.1
