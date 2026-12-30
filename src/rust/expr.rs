@@ -1161,20 +1161,24 @@ impl<'a> Parser<'_, 'a> {
             }
             return self.method(value, method, args, depth);
         }
-        if self.names.types.is_wide(ty) {
-            return self.wide_item(loc, ty, c.next()?);
-        }
         if ty == RUST_CHAR {
             return self.char_item(loc, c, depth);
         }
         if float(ty) {
             return self.float_item(loc, ty, c, depth);
         }
+        self.integer_item(loc, ty, c.next()?)
+    }
+
+    pub(super) fn integer_item(&mut self, loc: Loc, ty: TypeId, name: &str) -> Result<Expr> {
+        if self.names.types.is_wide(ty) {
+            return self.wide_item(loc, ty, name);
+        }
         if !integer(ty) {
             return Err("unknown Rust path".into());
         }
         let w = self.prog.bits(ty);
-        let n = match c.next()? {
+        let n = match name {
             "MAX" => u64::MAX >> (64 - w + u8::from(self.prog.is_signed(ty))),
             "MIN" if self.prog.is_signed(ty) => 1 << (w - 1),
             "MIN" => 0,

@@ -412,7 +412,7 @@ impl Names {
             // it is. A trait among them can affect implicit method lookup
             // in the module, as one imported by name does: the module may
             // have a trait in scope.
-            if primitive_name(item)
+            if primitive_name(item) && owner.names.primitive_module(&target) != Some(item)
                 || matches!(
                     item.as_str(),
                     "core" | "std" | "cfg" | "Drop" | "Option" | "Some" | "None" | "Result" | "Ok" | "Err"
@@ -464,7 +464,9 @@ impl Names {
             })?;
             passed |= seen.get();
             if !target.starts_with('@') {
-                return Ok((kinds.get(&target).copied(), passed));
+                let declared = kinds.get(&target).copied();
+                let module = names.primitive_module(&target).map(|_| (TYPE, TYPE));
+                return Ok((declared.or(module), passed));
             }
             path = target;
         }
@@ -660,6 +662,7 @@ impl Names {
         self.core_reexports(&mut globs);
         let mut deferred = self.classify_imports(&mut globs, exported, private)?;
         let mut imports = BTreeMap::<String, Vec<(String, Visibility)>>::new();
+        let mut integer_globs = BTreeSet::new();
         for module in deferred.keys() {
             imports.entry(module.clone()).or_default();
         }
@@ -676,6 +679,16 @@ impl Names {
                 return Err(format!(
                     "unsupported Rust glob import '{path}::*' of a module that re-exports core"
                 ));
+            }
+            if self.integer_module(&source).is_some() {
+                // The legacy integer modules publicly export just their
+                // two bounds. Other primitive modules have different APIs.
+                for item in ["MIN", "MAX"] {
+                    globs.kind(&source, item, &Visibility::Public, VALUE, VALUE);
+                }
+                integer_globs.insert(source.clone());
+                imports.entry(module).or_default().push((source, visible));
+                continue;
             }
             if self.standard_item(&source) == Some("cmp::Ordering") {
                 for variant in ["Less", "Equal", "Greater"] {
@@ -780,9 +793,6 @@ impl Names {
                             }
                             continue;
                         }
-                        if primitive_name(name) {
-                            return Err(format!("glob import may shadow primitive type '{name}'"));
-                        }
                         // Glob sources were resolved before importing any names.
                         // A newly imported crate name could change that choice.
                         if self.dependencies.contains_key(name) {
@@ -821,18 +831,23 @@ impl Names {
                 }
             }
         }
+        // Only now are all the aliases and glob imports known, including
+        // those which could change what core or std names in any module.
+        if integer_globs.iter().any(|path| self.integer_module(path).is_none()) {
+            return Err("ambiguous Rust integer module glob import".into());
+        }
+        for key in self.aliases.keys() {
+            let name = key.rsplit("::").next().unwrap();
+            if primitive_name(name) {
+                self.check_primitive_import(name, &self.resolve("", &join("crate", key))?)?;
+            }
+        }
         let aliases = Arc::make_mut(&mut self.aliases_by_module);
-        for (key, alias) in self.aliases.iter() {
+        for key in self.aliases.keys() {
             // For a glob, alias.module is the base for resolving its
             // target. Only the key identifies the importing scope.
-            let (module, name) = key.rsplit_once("::").unwrap_or(("", key));
+            let module = key.rsplit_once("::").map_or("", |(m, _)| m);
             aliases.entry(module.into()).or_default().push(key.clone());
-            if name == "str"
-                && ((alias.path == "core::str" && self.core_shadowed)
-                    || (alias.path == "std::str" && self.std_shadowed))
-            {
-                return Err(format!("ambiguous Rust string module '{}'", alias.path));
-            }
         }
         // A glob elsewhere can have brought in another `core` since.
         if self.core_shadowed && !self.core_globs.is_empty() {

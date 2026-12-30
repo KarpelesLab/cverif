@@ -679,6 +679,25 @@ fn dependency_globs_follow_the_selected_package_and_public_reexports() {
     for imports in ["use math::inner::*;", "use math_v1::*;", "use absent::*;"] {
         assert!(check("math@1", imports, "x+3").is_err(), "{imports}");
     }
+    // Standard primitive modules retain their meaning across a Cargo
+    // re-export. A dependency's own module can have different constants.
+    std::fs::write(
+        &old,
+        format!("{library} pub use core::{{str, usize, usize::MAX as LAST}};"),
+    )
+    .unwrap();
+    for imports in ["use math::*;", "use math::{str, usize};"] {
+        let body = "x.wrapping_sub(usize::MAX as u32).wrapping_add(2)";
+        assert_eq!(check("math@1", imports, body).unwrap(), Status::Proved, "{imports}");
+    }
+    assert_eq!(
+        check("math@1", "use math::*;", "x.wrapping_sub(LAST as u32).wrapping_add(2)").unwrap(),
+        Status::Proved
+    );
+    std::fs::write(&old, format!("{library} pub mod usize {{ pub const MAX:u32=5; }}")).unwrap();
+    for imports in ["use math::*;", "use math::usize;"] {
+        assert!(check("math@1", imports, "x ^ usize::MAX").is_err(), "{imports}");
+    }
     // A trait that the glob gives is one imported by name: the module
     // may have a trait in scope, and a method of the value itself is
     // still that method.

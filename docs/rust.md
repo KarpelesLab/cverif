@@ -524,10 +524,15 @@ Use the crate root when a Rust file declares external modules. For example,
 `cverif image.elf src/lib.rs` follows `mod packet;` into `src/packet.rs`
 or `src/packet/mod.rs`. A literal `#[path]` can select another file.
 Each file retains its own source locations in the coverage report.
-The standard `core::str` and `std::str` modules can be imported alongside
-the primitive string type. If a local module shares a primitive's name,
-an item path such as `char::MAX` resolves through that module. An import
-that could redefine a primitive type still prevents reading the crate.
+The standard string, character and numeric modules can share names
+with primitive types. For example, `use core::{str, usize};` and
+`use std::usize;` leave `&str` and `usize` available as types. The same
+holds when a glob brings in these modules through a local or Cargo
+re-export. An integer module glob such as `use core::usize::*;` gives
+the constants `MIN` and `MAX`. A glob of `core::str` itself remains
+unsupported. If a local module shares a primitive's name, an item path
+such as `char::MAX` resolves through that module. An import that could
+redefine a primitive type still prevents reading the crate.
 
 The path of a `use` starts at the root of the crate in Rust 2015, and
 from Rust 2018 on in the scope of its module, where `::name` is the

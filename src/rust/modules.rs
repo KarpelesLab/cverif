@@ -53,8 +53,13 @@ pub(super) fn join(module: &str, name: &str) -> String {
 // the library with or without it, and is recorded with the dependencies.
 pub(super) fn shadows_root(head: Cursor<'_>, root: &str) -> bool {
     let extern_crate = head.peek() == "extern" && head.t.get(1).is_some_and(|t| t.text == "crate");
-    if extern_crate && head.t.iter().skip(2).map(|t| t.text).eq(["core"]) {
-        return false;
+    if extern_crate && root == "core" {
+        // Aliasing core as std in a no_std crate leaves core available
+        // under its original name too. A Cargo dependency still shadows it.
+        let tail = head.t.iter().skip(2).map(|t| t.text);
+        if tail.clone().eq(["core"]) || tail.eq(["core", "as", "std"]) {
+            return false;
+        }
     }
     head.t.windows(2).any(|pair| {
         let keyword = pair[0].text;
@@ -254,6 +259,7 @@ impl super::Parser<'_, '_> {
                 return Err(format!("ambiguous or unsupported Rust block import '{name}'"));
             }
             let path = self.names.resolve(self.module, &alias.path)?;
+            self.names.check_primitive_import(name, &path)?;
             if !self.names.known_import(&path)
                 && !self.functions.contains_key(&path)
                 && !self.names.constants.contains_key(&path)
@@ -814,16 +820,59 @@ impl Names {
     pub(super) fn may_import_trait_except(&self, module: &str, known: impl Fn(&str) -> bool) -> bool {
         self.anonymous_imports.contains(module)
             || self.module_aliases(module).any(|name| {
-                if !self.std_shadowed && self.aliases[name].path == "std::str" {
-                    return false;
-                }
                 let Ok(path) = self.resolve("", name) else { return true };
                 !self.known_import(&path) && !known(&path)
             })
     }
 
+    // The public modules of core and std named after primitive types
+    // coexist with those types. Only the matching name is safe: a
+    // renamed module might give usize::MAX a different meaning.
+    fn primitive_module<'a>(&self, path: &'a str) -> Option<&'a str> {
+        self.standard_item(path)
+            .filter(|&name| name != "bool" && primitive_name(name))
+    }
+
+    fn integer_module<'a>(&self, path: &'a str) -> Option<&'a str> {
+        self.primitive_module(path)
+            .filter(|&name| !matches!(name, "str" | "char" | "f32" | "f64"))
+    }
+
+    pub(super) fn integer_limit(&self, path: &str) -> Option<(super::TypeId, &'static str)> {
+        // A re-export can also rename the bound. Check the standard
+        // library root in the crate that named it.
+        if let Some((lib, item)) = self.dependency_item(path).ok()? {
+            return lib.names.integer_limit(&item);
+        }
+        let (base, item) = path.rsplit_once("::")?;
+        let limit = match item {
+            "MIN" => "MIN",
+            "MAX" => "MAX",
+            _ => return None,
+        };
+        let name = self.integer_module(base)?;
+        let ty = primitive(name).or_else(|| self.types.wide_type(name))?;
+        Some((ty, limit))
+    }
+
+    fn check_primitive_import(&self, name: &str, path: &str) -> Result<()> {
+        if !primitive_name(name) {
+            return Ok(());
+        }
+        let same = match self.dependency_item(path)? {
+            Some((lib, item)) => lib.names.primitive_module(&item) == Some(name),
+            None => self.primitive_module(path) == Some(name),
+        };
+        if !same {
+            return Err(format!("import may shadow the primitive type '{name}'"));
+        }
+        Ok(())
+    }
+
     pub(super) fn known_import(&self, path: &str) -> bool {
-        if self.types.named.contains_key(path)
+        if self.primitive_module(path).is_some()
+            || self.integer_limit(path).is_some()
+            || self.types.named.contains_key(path)
             || self.constants.get(path).is_some_and(|c| {
                 path.rsplit_once("::")
                     .is_some_and(|(owner, _)| self.types.named.get(owner) == Some(&c.ty))
@@ -871,7 +920,6 @@ impl Names {
             self.core_path(path).or_else(|| self.memory_item(path)),
             Some(
                 "ptr"
-                    | "str"
                     | "str::Utf8Error"
                     | "slice"
                     | "mem"
@@ -1189,11 +1237,6 @@ impl Names {
             }
             self.anonymous_imports.insert(module.into());
             return Ok(());
-        }
-        // The str module and primitive coexist. Check the root after
-        // collecting all declarations, including later aliases and globs.
-        if primitive_name(local) && !(local == "str" && matches!(path.as_str(), "core::str" | "std::str")) {
-            return Err(format!("import may shadow the primitive type '{local}'"));
         }
         // `use core;` and `use core::{self, fmt};` give the name to the
         // crate it names already, here and where a glob takes it: nothing

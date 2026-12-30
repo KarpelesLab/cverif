@@ -522,6 +522,10 @@ pub(super) fn block_item<'a>(c: &mut Cursor<'a>) -> Result<Option<(&'a str, Curs
 
 impl<'a> Parser<'_, 'a> {
     pub(super) fn named_constant(&mut self, loc: Loc, path: &str) -> Result<Option<Expr>> {
+        if let Some((ty, name)) = self.names.integer_limit(path) {
+            self.core_paths = true;
+            return self.integer_item(loc, ty, name).map(Some);
+        }
         self.names
             .constant(path)?
             .map(|value| self.constant_expr(loc, value))

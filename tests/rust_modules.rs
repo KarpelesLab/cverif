@@ -623,6 +623,55 @@ fn ffi_aliases_require_standard_paths_and_known_char_sign() {
 }
 
 #[test]
+fn rustc_primitive_module_imports() {
+    rust_source::check_fixture_with("rust_primitive_imports", 10, |image| {
+        let changed = include_str!("corpus/rust_primitive_imports.rs")
+            .replace("usize::MAX ^ x.wrapping_add", "usize::MIN ^ x.wrapping_add")
+            .replace("rotate_right(3)", "rotate_right(4)")
+            .replace("i16::MIN", "i16::MAX")
+            .replace("usize::BITS as usize", "usize::MIN")
+            .replace("usize = 17", "usize = 19")
+            .replace("x.wrapping_sub(usize::MAX)", "x.wrapping_sub(usize::MIN)")
+            .replace("x.wrapping_add(usize::MAX)", "x.wrapping_add(usize::MIN)")
+            .replace("MAX ^ (LOW as usize)", "MIN ^ (LOW as usize)")
+            .replace("HIGH.wrapping_sub(x)", "LOW.wrapping_sub(x)")
+            .replace("Word::MAX", "Word::MIN");
+        let p = cverif::rust::parse_text("names.rs", &changed).unwrap();
+        let report = verify(&p, image, &Default::default());
+        assert_eq!(report.funcs.len(), 10);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn primitive_imports_must_resolve_to_the_matching_standard_module() {
+    for prefix in [
+        "use other::usize;",
+        "use core::u8 as usize;",
+        "use std::str as usize;",
+        "use core::bool;",
+        "use core::usize; mod core { pub mod usize {} }",
+        "use std::usize; use custom as std;",
+        "mod m { pub mod usize { pub const MAX:usize = 2; } } use m::*;",
+        "mod m { pub mod str {} } use m::*;",
+        "mod m { pub type Word=u16; } use m::Word as usize;",
+        "use core::usize::*; mod names { pub mod core {} } use names::*;",
+        "use core::str::*;",
+        "use core::usize::*; use core::u16::*;",
+    ] {
+        let src = format!("{prefix} #[no_mangle] fn f(x:usize)->usize {{ x ^ usize::MAX }}");
+        assert!(cverif::rust::parse_text("names.rs", &src).is_err(), "{prefix}");
+    }
+    for item in ["use core::u8 as usize;", "use crate::Word as usize;"] {
+        let src = format!("type Word=u16; #[no_mangle] fn f(x:usize)->usize {{ {item} x ^ usize::MAX }}");
+        let p = cverif::rust::parse_text("names.rs", &src).unwrap();
+        assert!(p.funcs[0].unsupported.is_some(), "{item}");
+    }
+}
+
+#[test]
 fn primitive_module_paths_preserve_shadowing() {
     let src = "mod u32 { pub const MAX:u32 = 0; } #[no_mangle] pub fn f(x:u32)->u32 { x ^ u32::MAX }";
     let check = |source: &str| {
