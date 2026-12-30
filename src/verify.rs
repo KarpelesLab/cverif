@@ -15328,14 +15328,7 @@ fn verify_attempt(
         ctx.prover = crate::bv::Prover::configured(opts.check_solver, opts.certify);
     }
     ctx.set_budget(opts.work_limit, opts.max_terms, opts.deadline_for(start));
-    ctx.prover.rom = image
-        .segments
-        .iter()
-        .filter(|s| !s.writable)
-        .map(|s| (s.addr, s.data.clone()))
-        .collect();
-    // Objects nothing can modify hold their initial contents on the binary side as well.
-    ctx.prover.rom.extend(env.frozen.iter().cloned());
+    ctx.prover.shared_rom = Some(env.proof_rom.clone().unwrap_or_else(|| proof_rom(image, env)));
     // Signature check.
     let scalar = |t| prog.is_scalar(t);
     let record = |t| matches!(prog.ty(t), Type::Record(_)) && prog.size_of(t).is_some_and(|s| s > 0);
@@ -22101,6 +22094,19 @@ fn recount(r: &mut Report) {
     r.bin = (proved, proved + count(ByteState::Unproved));
 }
 
+/// Keep image segments first: where they overlap a frozen object the
+/// prover reads the first region. Rebuild for each different placement.
+fn proof_rom(image: &Image, env: &CEnv) -> std::sync::Arc<crate::bv::SharedRom> {
+    let regions = image
+        .segments
+        .iter()
+        .filter(|s| !s.writable)
+        .map(|s| (s.addr, s.data.clone()))
+        .chain(env.frozen.iter().cloned())
+        .collect();
+    std::sync::Arc::new(crate::bv::SharedRom::new(regions))
+}
+
 fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
     // A program whose units were all built without strict aliasing is held to no
     // type-based rule, whatever cverif was told (see `exec::effective_aliasing`).
@@ -22154,6 +22160,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             env.set_func(f, Some(a));
         }
     }
+    env.proof_rom = Some(proof_rom(image, &env));
     // (A function of the source that only jumps to another one is a function, with an
     // address of its own that the program may compare and store; a stub is code the source
     // does not have.)

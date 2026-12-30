@@ -123,6 +123,9 @@ pub struct CEnv<'a> {
     /// takes: (address, initial bytes).  Nothing can change them, so both sides may rely on
     /// their initial contents although they are not `const`.
     pub frozen: Vec<(u32, Vec<u8>)>,
+    /// The binary's immutable segments and frozen objects, shared once
+    /// the verification driver has applied all placement overrides.
+    pub(crate) proof_rom: Option<std::sync::Arc<crate::bv::SharedRom>>,
     /// Functions whose calls may be compared as events (filled in by the verifier; empty
     /// means none).
     pub callable: Vec<bool>,
@@ -577,6 +580,7 @@ impl CEnv<'_> {
             data_notes,
             data_note_objects: _,
             frozen,
+            proof_rom: _,
             callable,
             library,
             callers,
@@ -3507,6 +3511,7 @@ impl<'a> CEnv<'a> {
             ext_funcs,
             targets,
             frozen: Vec::new(),
+            proof_rom: None,
             ambiguous: binding.ambiguous,
             ghost_funcs,
             null_funcs: (prog.funcs.iter().enumerate())
@@ -3774,6 +3779,7 @@ impl<'a> CEnv<'a> {
     /// initialiser points to are then where the image's copy of the object points, as for an
     /// object placed by its symbol.
     pub fn set_global(&mut self, image: &Image, gid: u32, addr: u32) {
+        self.proof_rom = None;
         let g = &self.prog.globals[gid as usize];
         let old = self.global_addr[gid as usize].replace(addr);
         let mut was_frozen = false;

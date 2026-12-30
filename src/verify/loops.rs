@@ -373,7 +373,7 @@ fn sample_prover(ctx: &mut Ctx) -> crate::bv::Prover {
         Some(p) => *p,
         None => crate::bv::Prover::configured(false, false),
     };
-    own.rom = std::mem::take(&mut ctx.prover.rom);
+    own.take_rom(&mut ctx.prover);
     own.budget = joins::SAMPLE_CONFLICTS;
     own
 }
@@ -382,7 +382,7 @@ fn sample_prover(ctx: &mut Ctx) -> crate::bv::Prover {
 /// past its cap (and could only answer "unknown" from then on), and its effort since its
 /// counters read `since` counts as the function's.
 fn keep_sample_prover(ctx: &mut Ctx, mut own: crate::bv::Prover, since: (u64, u64, u64, u64)) {
-    ctx.prover.rom = std::mem::take(&mut own.rom);
+    ctx.prover.take_rom(&mut own);
     ctx.prover.absorb_since(&own, since);
     if !own.overflowed() {
         ctx.sample_prover = Some(Box::new(own));

@@ -85,6 +85,21 @@ struct RomIndex {
 }
 
 impl RomIndex {
+    /// Recheck the public, mutable list before using its local index.
+    /// The shared index is immutable.
+    fn select<'a>(
+        &'a mut self,
+        local: &'a [(u32, Vec<u8>)],
+        shared: Option<&'a SharedRom>,
+    ) -> (&'a [(u32, Vec<u8>)], &'a RomIndex) {
+        if let Some(r) = shared {
+            (&r.regions, &r.index)
+        } else {
+            self.refresh(local);
+            (local, self)
+        }
+    }
+
     /// Make the index describe `rom` (unless it already does).
     fn refresh(&mut self, rom: &[(u32, Vec<u8>)]) {
         if self.sig.len() == rom.len() && self.sig.iter().zip(rom).all(|(s, r)| s.0 == r.0 && s.1 == r.1.len()) {
@@ -133,6 +148,22 @@ impl RomIndex {
         }
         let (base, d) = &rom[at as usize];
         Some(d[(addr - *base as u64) as usize])
+    }
+}
+
+/// A placement's immutable bytes and their lookup index. Every function
+/// and every retry sees the same segments in the same order. The public
+/// Prover::rom list remains available for independently constructed solvers.
+pub(crate) struct SharedRom {
+    regions: Vec<(u32, Vec<u8>)>,
+    index: RomIndex,
+}
+
+impl SharedRom {
+    pub(crate) fn new(regions: Vec<(u32, Vec<u8>)>) -> Self {
+        let mut index = RomIndex::default();
+        index.refresh(&regions);
+        Self { regions, index }
     }
 }
 
@@ -246,6 +277,7 @@ pub struct Prover {
     /// Read-only memory of the image: (address, bytes).  Loads from these addresses are
     /// constrained to the actual contents by counterexample-guided refinement.
     pub rom: Vec<(u32, Vec<u8>)>,
+    pub(crate) shared_rom: Option<std::sync::Arc<SharedRom>>,
     /// Conflict budget per query.
     pub budget: u64,
     /// Whether `budget` bounds the conflicts of all the solver calls of one question
@@ -502,6 +534,7 @@ impl Prover {
             ranges: Default::default(),
             range_hits: 0,
             rom: Vec::new(),
+            shared_rom: None,
             budget: 100_000,
             whole_budget: false,
             queries: 0,
@@ -1904,7 +1937,22 @@ impl Prover {
         self.genuine(tm, assumptions, goal, env)
     }
 
+    /// Transfer the ROM when a temporary solver takes over or is renewed.
+    pub(crate) fn take_rom(&mut self, other: &mut Prover) {
+        self.rom = std::mem::take(&mut other.rom);
+        self.shared_rom = other.shared_rom.take();
+    }
+
+    fn rom_empty(&self) -> bool {
+        self.shared_rom
+            .as_ref()
+            .map_or(self.rom.is_empty(), |r| r.regions.is_empty())
+    }
+
     fn rom_byte(&self, addr: u64) -> Option<u8> {
+        if let Some(r) = &self.shared_rom {
+            return r.index.byte(&r.regions, addr);
+        }
         let addr = u32::try_from(addr).ok()?;
         self.rom
             .iter()
@@ -1916,7 +1964,7 @@ impl Prover {
     ///
     /// With `cone`, on its load bytes alone (see `cone`).
     fn refine_rom(&mut self, cone: Option<&Cone>) -> usize {
-        if self.rom.is_empty() {
+        if self.rom_empty() {
             return 0;
         }
         let val = |sat: &Solver, bits: &[Lit]| -> u64 {
@@ -2331,7 +2379,7 @@ impl Prover {
     /// condition on the snapshot.  So the new query holds exactly where the old one does.
     /// Only its proof is used (a model of it leaves the replaced loads out).
     fn fixed_by_facts(&mut self, tm: &mut Terms, key: &[T], goal: T) -> Option<(Vec<T>, T)> {
-        if self.fixing || self.pinning || self.rom.is_empty() {
+        if self.fixing || self.pinning || self.rom_empty() {
             return None;
         }
         let mut map: FxHashMap<T, T> = FxHashMap::default();
@@ -2379,8 +2427,7 @@ impl Prover {
         let mut g2 = tm.subst_deep_with(goal, &map, &mut memo);
         // The loads of read-only memory at constant addresses.
         {
-            let rom = std::mem::take(&mut self.rom);
-            self.rom_index.refresh(&rom);
+            let (rom, index) = self.rom_index.select(&self.rom, self.shared_rom.as_deref());
             let mut bytes: FxHashMap<T, T> = FxHashMap::default();
             let mut seen: crate::fxhash::FxHashSet<T> = Default::default();
             let mut stack: Vec<T> = k2.clone();
@@ -2398,7 +2445,7 @@ impl Prover {
                         let mut all = true;
                         for i in 0..n {
                             let addr = base.wrapping_add(i) & mask(tm.width(a));
-                            match self.rom_index.byte(&rom, addr) {
+                            match index.byte(rom, addr) {
                                 Some(b) => v |= (b as u64) << (8 * i),
                                 None => {
                                     all = false;
@@ -2415,7 +2462,6 @@ impl Prover {
                 }
                 Self::push_children(tm.node(t), &mut stack);
             }
-            self.rom = rom;
             if !bytes.is_empty() {
                 let mut memo: FxHashMap<T, T> = FxHashMap::default();
                 for a in &mut k2 {
@@ -2716,7 +2762,7 @@ impl Prover {
         if !key.iter().all(|&a| tm.eval_in(a, env, &mut memo) & 1 == 1) || tm.eval_in(goal, env, &mut memo) & 1 != 0 {
             return false;
         }
-        if self.rom.is_empty() {
+        if self.rom_empty() {
             return true;
         }
         let mut seen: crate::fxhash::FxHashSet<T> = Default::default();
@@ -2852,10 +2898,9 @@ impl Prover {
                 return None;
             }
         }
-        let rom = std::mem::take(&mut self.rom);
-        self.rom_index.refresh(&rom);
-        let index = &self.rom_index;
-        let rom_byte = |addr: u64| -> Option<u8> { index.byte(&rom, addr) };
+        let probe_now = self.probe_now();
+        let (rom, index) = self.rom_index.select(&self.rom, self.shared_rom.as_deref());
+        let rom_byte = |addr: u64| -> Option<u8> { index.byte(rom, addr) };
         // (One table for the evaluations of each assignment tried below, emptied for each.)
         let mut memo: FxHashMap<T, u64> = FxHashMap::default();
         let mut found = None;
@@ -2942,7 +2987,6 @@ impl Prover {
                     if assumptions.iter().all(|&a| tm.eval_in(a, &env, &mut memo) & 1 == 1)
                         && tm.eval_in(goal, &env, &mut memo) & 1 == 0
                     {
-                        self.rom = rom;
                         self.remember_with(env.clone(), std::mem::take(&mut memo));
                         return Some(env);
                     }
@@ -2995,7 +3039,6 @@ impl Prover {
                         if tm.eval_in(goal, &env, &mut memo) & 1 == 0
                             && assumptions.iter().all(|&a| tm.eval_in(a, &env, &mut memo) & 1 == 1)
                         {
-                            self.rom = rom;
                             self.remember_with(env.clone(), std::mem::take(&mut memo));
                             return Some(env);
                         }
@@ -3004,7 +3047,7 @@ impl Prover {
             }
         }
         // Nothing known fits: probe a few more pseudo-random assignments, sized by the cone.
-        if found.is_none() && !syms.is_empty() && hard > 0 && self.probe_now() {
+        if found.is_none() && !syms.is_empty() && hard > 0 && probe_now {
             // Multiplications and divisions are where the solver struggles to find models and
             // where evaluating is cheapest by comparison; elsewhere the solver is as quick.
             let probes = (200_000 / seen.max(1)).min(256) as u32;
@@ -3065,7 +3108,6 @@ impl Prover {
                     }
                 }
                 if tm.eval_in(goal, &env, &mut memo) & 1 == 0 {
-                    self.rom = rom;
                     // Keep it: later queries on this path are likely to accept it too.  The
                     // symbols it does not mention read as zero from now on, consistently.
                     self.probe_hits += 1;
@@ -3074,7 +3116,6 @@ impl Prover {
                 }
             }
         }
-        self.rom = rom;
         let (ci, env) = found?;
         // Most recently useful first.
         let c = self.cands.remove(ci);
@@ -3245,7 +3286,7 @@ impl Prover {
     /// what was kept).  The answers are those of any solver.
     pub fn renew(&mut self) {
         let mut fresh = Prover::build(self.checked, self.checker.is_some());
-        fresh.rom = std::mem::take(&mut self.rom);
+        fresh.take_rom(self);
         fresh.budget = self.budget;
         fresh.no_candidates = self.no_candidates;
         fresh.cert = std::mem::take(&mut self.cert);
@@ -3345,6 +3386,42 @@ mod tests {
                 matches!(Prover::new().prove(&mut tm, &[], goal), Verdict::Proved),
                 "width {width}"
             );
+        }
+    }
+
+    #[test]
+    fn shared_rom_survives_solver_changes() {
+        let mut p = Prover::new();
+        let shared = std::sync::Arc::new(SharedRom::new(vec![(0x100, vec![3, 4]), (0x101, vec![9, 8])]));
+        p.shared_rom = Some(shared.clone());
+        let mut other = Prover::new();
+        other.take_rom(&mut p);
+        assert!(p.rom_empty());
+        other.renew();
+        p.take_rom(&mut other);
+        assert!(other.rom_empty());
+        assert!(p.rom.is_empty());
+        assert!(std::sync::Arc::ptr_eq(p.shared_rom.as_ref().unwrap(), &shared));
+        assert_eq!(p.rom_value(0x101), Some(4));
+        assert_eq!(p.rom_value(0x102), Some(8));
+        assert_eq!(p.rom_value(0x103), None);
+
+        let mut tm = Terms::new();
+        let a = tm.sym("a", 32);
+        let addr = tm.konst(32, 0x101);
+        let at = tm.eq(a, addr);
+        let l = tm.load(0, a, 1);
+        for (byte, expected) in [(4, true), (9, false)] {
+            let k = tm.konst(8, byte);
+            let goal = tm.eq(l, k);
+            match p.prove(&mut tm, &[at], goal) {
+                Verdict::Proved => assert!(expected),
+                Verdict::Refuted(env) => {
+                    assert!(!expected);
+                    assert_eq!(env.mem.get(&(0, 0x101)), Some(&4));
+                }
+                Verdict::Unknown => panic!("expected a definite result"),
+            }
         }
     }
 

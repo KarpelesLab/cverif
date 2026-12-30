@@ -3907,13 +3907,13 @@ impl Checker {
                 p
             }
         };
-        own.rom = std::mem::take(&mut ctx.prover.rom);
+        own.take_rom(&mut ctx.prover);
         own.budget = PAST_CONFLICTS;
         let since = own.counters();
         let main = std::mem::replace(&mut ctx.prover, own);
         let r = ctx.check(goal);
         let mut own = std::mem::replace(&mut ctx.prover, main);
-        ctx.prover.rom = std::mem::take(&mut own.rom);
+        ctx.prover.take_rom(&mut own);
         ctx.prover.absorb_since(&own, since);
         if !own.overflowed() {
             self.past_prover = Some(Box::new(own));
