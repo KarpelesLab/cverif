@@ -250,6 +250,19 @@ fn functions_share_changed_initializers() {
     check_alternative("initializer", &text);
 }
 
+/// An enum is one declaration with many names. Repeating the full text
+/// under each name would consume over 180 MiB for this one reading.
+#[test]
+fn enumerators_share_the_changed_declaration() {
+    let mut text =
+        String::from("enum code {\n#if __has_builtin(__builtin_test_widget)\nstart = 1,\n#else\nstart = 0,\n#endif\n");
+    for i in 0..4096 {
+        writeln!(text, "value_{i},").unwrap();
+    }
+    text.push_str("};\nunsigned paint1(unsigned x) { return x + value_0; }\n");
+    check_alternative("enumerators", &text);
+}
+
 fn check_alternative(case: &str, text: &str) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("reading-{case}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

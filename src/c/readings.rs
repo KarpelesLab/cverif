@@ -284,11 +284,17 @@ fn affected(a: &View, b: &View) -> (BTreeSet<Rc<str>>, bool) {
     }
     let all = a.anonymous() != b.anonymous();
     let mut work: Vec<Rc<str>> = decl.iter().cloned().collect();
+    // A declaration may mention every name it declares (all the
+    // enumerators of an enum). Propagate through each part only once.
+    let mut visited = [vec![[false; 2]; a.declares.len()], vec![[false; 2]; b.declares.len()]];
     while let Some(n) = work.pop() {
-        for v in [a, b] {
+        for (v, seen) in [a, b].into_iter().zip(&mut visited) {
             // (What mentions it in what it declares declares otherwise; a body that
             // mentions it means otherwise.)
             for &k in v.mentioned_by[0].get(&n).into_iter().flatten() {
+                if std::mem::replace(&mut seen[k as usize][0], true) {
+                    continue;
+                }
                 for m in &v.declares[k as usize] {
                     if decl.insert(m.clone()) {
                         work.push(m.clone());
@@ -296,7 +302,9 @@ fn affected(a: &View, b: &View) -> (BTreeSet<Rc<str>>, bool) {
                 }
             }
             for &k in v.mentioned_by[1].get(&n).into_iter().flatten() {
-                changed.extend(v.declares[k as usize].iter().cloned());
+                if !std::mem::replace(&mut seen[k as usize][1], true) {
+                    changed.extend(v.declares[k as usize].iter().cloned());
+                }
             }
         }
     }
@@ -572,16 +580,26 @@ pub(super) fn explore(
         // Even without file-scope asm, the unit text starts with a
         // newline before the first declaration.
         let mut parts = vec![Rc::from(if all { v.anonymous().join("\n") } else { String::new() })];
+        // All names declared together have the same text after the
+        // "#name" line. Keep it once per list of declaration indices.
+        // In particular a changed enum used to take its full length
+        // once per enumerator, quadratic in generated headers.
+        let mut texts = HashMap::<&[u32], Rc<str>>::new();
         let mut declarations = HashMap::new();
         for n in &changed {
-            let text: Rc<str> = Rc::from(format!(
-                "#{n}\n{}\n{}",
-                v.texts_of(n, 0).join("\n"),
-                v.texts_of(n, 1).join("\n")
-            ));
-            declarations.insert(n, text.clone());
-            parts.push(text);
+            let indices = v.decls_of.get(n).map_or(&[][..], Vec::as_slice);
+            let text = texts.entry(indices).or_insert_with(|| {
+                Rc::from(format!(
+                    "{}\n{}",
+                    v.texts_of(n, 0).join("\n"),
+                    v.texts_of(n, 1).join("\n")
+                ))
+            });
+            declarations.insert(n, parts.len());
+            parts.push(Rc::from(format!("#{n}")));
+            parts.push(text.clone());
         }
+        drop(texts);
         let diff = Text::new(parts);
         // (A reading that reads as another does stands for it.)
         let nat = native_view(&atoms, &pre, flips);
@@ -619,8 +637,12 @@ pub(super) fn explore(
         for n in funcs.iter().filter(|n| !all && changed.contains(*n)) {
             let mut seen: BTreeSet<&Rc<str>> = BTreeSet::from([n]);
             let mut work = vec![n];
+            let mut visited = HashSet::new();
             while let Some(m) = work.pop() {
                 for &k in v.decls_of.get(m).into_iter().flatten() {
+                    if !visited.insert(k) {
+                        continue;
+                    }
                     for x in v.mentions[k as usize].iter().flatten() {
                         if changed.contains(x) && seen.insert(x) {
                             work.push(x);
@@ -628,7 +650,13 @@ pub(super) fn explore(
                     }
                 }
             }
-            let parts = seen.into_iter().map(|m| declarations[m].clone()).collect();
+            let parts = seen
+                .into_iter()
+                .flat_map(|m| {
+                    let at = declarations[m];
+                    diff.parts[at..at + 2].iter().cloned()
+                })
+                .collect();
             sigs.insert(n.clone(), Text::new(parts));
         }
         others.push(Other {
