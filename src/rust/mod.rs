@@ -1392,6 +1392,153 @@ fn hidden_projections(mut scan: Cursor<'_>) -> Option<Vec<Cursor<'_>>> {
     (!projections.is_empty()).then_some(projections)
 }
 
+/// The expression expander puts parentheses around a macro's output,
+/// including a macro that emitted items in a constant initializer.
+/// Read only complete, braced items. Never descend into a nested block
+/// as though its items belonged to this scope.
+fn scoped_items(mut src: Cursor<'_>) -> Option<Vec<Cursor<'_>>> {
+    let mut groups = Vec::new();
+    let mut items = Vec::new();
+    loop {
+        if src.t.is_empty() {
+            let Some(outer) = groups.pop() else { return Some(items) };
+            src = outer;
+            continue;
+        }
+        if src.peek() == "(" {
+            if groups.len() >= 40 {
+                return None;
+            }
+            let group = src.group("(").ok()?;
+            groups.push(src);
+            src = group;
+            continue;
+        }
+        loop {
+            src.skip_lints().ok()?;
+            if !src.eat("#") {
+                break;
+            }
+            let attr = src.group("[").ok()?;
+            if attr.t.iter().map(|t| t.text).ne(["doc", "(", "hidden", ")"])
+                && attr.t.iter().map(|t| t.text).ne(["inline"])
+            {
+                return None;
+            }
+        }
+        if src.eat("pub") && src.peek() == "(" {
+            src.group("(").ok()?;
+        }
+        let mut item = src;
+        src.item().ok()?.1?;
+        item.t = &item.t[..item.t.len() - src.t.len()];
+        // A method or helper can itself add an impl to the crate, and
+        // a const argument in a header can do so too.
+        if item.t.iter().skip(1).any(|t| t.text == "impl") {
+            return None;
+        }
+        items.push(item);
+    }
+}
+
+/// Some projection macros introduce helper structs, functions and
+/// compile-time assertions alongside impls on the enclosing type. Their
+/// names stay local. An inherent method, on the other hand, can hide a
+/// trait method anywhere in the crate. Record its signature for lookup
+/// but never interpret the body outside the scope of the helpers.
+fn scoped_impls(block: Cursor<'_>) -> Option<Vec<(Cursor<'_>, Cursor<'_>)>> {
+    let mut local = std::collections::HashSet::new();
+    let mut markers = std::collections::HashSet::new();
+    let mut impls = Vec::new();
+    for mut item in scoped_items(block)? {
+        let (mut head, body) = item.item().ok()?;
+        let body = body?;
+        if head.peek() == "impl" {
+            impls.push((head, body));
+        } else if head.eat("trait") {
+            let name = head.ident().ok()?;
+            head.done().ok()?;
+            body.done().ok()?;
+            markers.insert(name);
+            local.insert(name);
+        } else if head.eat("struct") || head.eat("fn") {
+            local.insert(head.ident().ok()?);
+        } else {
+            return None;
+        }
+    }
+    if local.is_empty() {
+        return None;
+    }
+    let mut reserved = Vec::new();
+    for (head, body) in impls {
+        let mut sig = head;
+        sig.expect("impl").ok()?;
+        let parameters = if sig.peek() == "<" {
+            impls::parameters(&mut sig).ok()?
+        } else {
+            Vec::new()
+        };
+        let name = sig.ident().ok()?;
+        if markers.contains(name) && sig.eat("for") {
+            body.done().ok()?;
+            continue;
+        }
+        // The owner and trait must be spelled independently of all
+        // block-local names. A where clause may use a helper type, so
+        // this impl is never assumed to apply.
+        if head
+            .t
+            .iter()
+            .take_while(|t| t.text != "where")
+            .any(|t| local.contains(t.text.trim_start_matches("r#")))
+        {
+            return None;
+        }
+        while sig.eat("::") {
+            sig.ident().ok()?;
+        }
+        let trait_impl = sig.eat("for");
+        if trait_impl {
+            sig.ident().ok()?;
+            while sig.eat("::") {
+                sig.ident().ok()?;
+            }
+        }
+        // Only a direct owner or a generic one with exactly its own
+        // parameters. A specialization we cannot match could hide a
+        // competing trait method without leaving any candidate behind.
+        let args = if sig.peek() == "<" {
+            impls::arguments(&mut sig, false).ok()?
+        } else {
+            Vec::new()
+        };
+        if !matches!(sig.peek(), "" | "where") || parameters.iter().map(|p| p.name).ne(args.iter().map(String::as_str))
+        {
+            return None;
+        }
+        if trait_impl {
+            // An empty impl can still supply default methods. Leave
+            // their selection to the usual incomplete-impl checks.
+            body.done().ok()?;
+            reserved.push((head, body));
+            continue;
+        }
+        if head.t.iter().any(|t| t.text == "for") {
+            return None;
+        }
+        for method in scoped_items(body)? {
+            let mut signature = method;
+            signature.expect("fn").ok()?;
+            if signature.ident().ok()? == "drop" {
+                return None;
+            }
+            reserved.push((head, method));
+        }
+    }
+    (!reserved.is_empty()).then_some(reserved)
+}
+
 fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: usize) -> Result<()> {
     if depth > 48 {
         return Err("Rust module nesting limit".into());
@@ -1422,6 +1569,26 @@ fn items<'a>(krate: &mut Crate<'a>, module: &str, mut src: Cursor<'a>, depth: us
         {
             if grouped_impls(block) {
                 items(krate, module, block, depth + 1)?;
+                continue;
+            }
+            if let Some(reserved) = scoped_impls(block) {
+                krate.expanded.push((module.to_owned(), head.t, 1, None));
+                for (head, body) in reserved {
+                    krate.decls.push(Decl {
+                        bindings: vec![],
+                        trait_default: false,
+                        owner: None,
+                        interface: None,
+                        module: module.into(),
+                        head,
+                        body: Some(body),
+                        loc: head.loc(),
+                        export: Export {
+                            unsupported: Some("Rust impl with block-local helper items".into()),
+                            ..Export::default()
+                        },
+                    });
+                }
                 continue;
             }
             if let Some(projections) = hidden_projections(block) {

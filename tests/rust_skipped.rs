@@ -1424,6 +1424,63 @@ fn an_anonymous_constant_can_group_impls_without_changing_their_scope() {
 }
 
 #[test]
+fn projection_impls_reserve_methods_without_exposing_their_helpers() {
+    let file = "projection_impls.rs";
+    proved_and_changed("projections", file, "adjusted", "wrapping_add(1)", "wrapping_add(2)");
+    let text = text_of(corpus(file));
+    // The object agrees with the trait method. The inherent method
+    // instead adds seven and depends on the private Projection type.
+    let image = Image::from_raw(&[3, 0x30, 0x70, 0x47], 0x1000, "00001000 T projected\n").unwrap();
+    let check = |source: &str| {
+        let program = cverif::rust::parse_text(file, source).unwrap();
+        let report = verify(&program, &image, &Default::default());
+        status(&report, "projected").clone()
+    };
+    assert!(matches!(check(&text), Status::Unsupported(_)));
+    let without = text.replace("method! {}", "");
+    assert_eq!(check(&without), Status::Proved);
+    let method = "pub fn project(&self) -> u32 { self.0.wrapping_add(7) }";
+    assert!(matches!(
+        check(&text.replace("method! {}", method)),
+        Status::Unsupported(_)
+    ));
+
+    let generic = r#"
+        #[repr(transparent)] pub struct Word<T>(pub T);
+        trait Read { fn project(&self) -> u32; }
+        impl Read for Word<u32> { fn project(&self) -> u32 { self.0.wrapping_add(3) } }
+        const _: () = {
+            struct Projection<T> { value: T }
+            impl<T> Word<T> { fn project(&self) -> u32 { 7 } }
+        };
+        #[no_mangle] pub fn projected(x: u32) -> u32 {
+            let word: Word<u32> = Word(x);
+            word.project()
+        }
+    "#;
+    assert!(matches!(check(generic), Status::Unsupported(_)));
+    let other = generic.replace("fn project(&self) -> u32 { 7 }", "fn other(&self) -> u32 { 7 }");
+    assert_eq!(check(&other), Status::Proved);
+    let specialized = generic.replace("impl<T> Word<T>", "impl<T> Word<Option<T>>");
+    assert!(cverif::rust::parse_text(file, &specialized).is_err());
+
+    let drop = "impl Drop for Word { fn drop(&mut self) {} }";
+    for extra in [
+        drop.to_owned(),
+        format!("fn helper() {{ {drop} }}"),
+        format!("impl Word {{ fn helper() {{ {drop} }} }}"),
+        format!("macro_rules! add {{ () => {{ {drop} }}; }} add! {{}}"),
+        "use crate::Word as Alias;".to_owned(),
+        "type Alias = Word;".to_owned(),
+        "trait Other { fn shadow(&self); }".to_owned(),
+        "#[cfg(feature = \"project\")]".to_owned(),
+    ] {
+        let changed = text.replace("impl Word {", &format!("{extra} impl Word {{"));
+        assert!(cverif::rust::parse_text(file, &changed).is_err(), "{extra}");
+    }
+}
+
+#[test]
 fn a_hidden_associated_type_never_names_the_module_type() {
     let file = "hidden_types.rs";
     proved_and_changed("hidden-types", file, "outer_size", "Marker(pub u32)", "Marker(pub u16)");

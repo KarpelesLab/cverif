@@ -1360,6 +1360,12 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   expose it through an associated type such as `type Output = Marker;`.
   The verifier reserves that implementation and leaves the associated
   type unresolved. A module item also named `Marker` remains distinct.
+  A projection macro can group helper structs, empty marker traits and
+  checking functions with methods of an outer type. The helper names
+  stay local. The verifier reserves those methods, including methods
+  emitted by nested macros, so an unsupported projection cannot be
+  mistaken for a trait method with the same name. A destructor in
+  such a block still prevents reading the crate.
 - An impl for a type declared in the same block stays local. The same
   holds for a marker assertion at the start of a block such as
   `trait Check: Sync {} impl Check for Word {}`. The trait and the impl
