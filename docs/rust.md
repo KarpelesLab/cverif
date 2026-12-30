@@ -1174,8 +1174,8 @@ indices. The verifier models `len()`, `is_empty()` and `clear()`. It
 assumes that clearing the deque zeroes the length and head and leaves
 the buffer unchanged.
 
-For `capacity()`, `front()`, `back()`, `get(i)`, their mutable accessors
-and `pop_front()` or `pop_back()`, also supply both four-byte word
+For `capacity()`, `front()`, `back()`, `get(i)`, `front_mut()`,
+`back_mut()`, `get_mut(i)`, `pop_front()` or `pop_back()`, also supply both four-byte word
 offsets **relative to the buffer descriptor**. Check the `RawVec` and
 `RawVecInner` fields for the same build.
 
@@ -1186,9 +1186,12 @@ offsets **relative to the buffer descriptor**. Check the `RawVec` and
 The verifier checks the index against the length before accessing
 storage. A successful pop decrements the length, and a front pop also
 advances the head with wraparound at capacity. An empty pop leaves the
-deque unchanged. Element access supports fixed arrays up to 16,384
-numeric elements. Allocation, growth and dropping an owned deque remain
-unsupported.
+deque unchanged. Borrowed array elements can contain up to 16,384
+numbers. Popping an array by value requires a byte array. For a helper
+that returns the resulting `Option<[u8; N]>`, supply its native layout
+too. When the compiler leaves a deque method or memory copy out of
+line, include the linked code so the verifier can check the helper.
+Allocation, growth and dropping an owned deque remain unsupported.
 
 This option accepts plain structs with named scalar fields, including
 thin references. Lifetime parameters are allowed. Type and const

@@ -381,6 +381,32 @@ impl<'s> V0<'s> {
         self.end_of_core_helper()
     }
 
+    // Size optimization can leave the allocation library's method
+    // out of line, particularly when it copies a fixed-size array.
+    fn deque_helper(mut self) -> Option<()> {
+        if !self.eat("NvM") {
+            return None;
+        }
+        if self.eat("s") {
+            self.number()?;
+        }
+        if self.namespace()? != "alloc::collections::vec_deque"
+            || !self.eat("I")
+            || self.namespace()? != "alloc::collections::vec_deque::VecDeque"
+        {
+            return None;
+        }
+        let array = self.eat("A");
+        self.scalar(false)?;
+        if array {
+            self.scalar(true)?.strip_suffix("usize")?;
+        }
+        if !self.eat("E") || !deque_method(self.ident()?) {
+            return None;
+        }
+        self.end_of_helper()
+    }
+
     // An outlined copy_within can itself call core::slice::index::range.
     // Both take a single range argument over usize, referring back to core.
     fn slice_helper(mut self) -> Option<()> {
@@ -857,6 +883,36 @@ fn legacy_slice_helper(symbol: &str) -> bool {
     ) && legacy_hash(suffix)
 }
 
+fn deque_method(name: &str) -> bool {
+    matches!(
+        name,
+        "len"
+            | "is_empty"
+            | "clear"
+            | "capacity"
+            | "front"
+            | "front_mut"
+            | "back"
+            | "back_mut"
+            | "get"
+            | "get_mut"
+            | "pop_front"
+            | "pop_back"
+    )
+}
+
+fn deque_helper(symbol: &str) -> bool {
+    if !symbol.contains("5alloc11collections9vec_deque") {
+        return false;
+    }
+    if let Some(rest) = symbol.strip_prefix("_ZN5alloc11collections9vec_deque21VecDeque$LT$T$C$A$GT$") {
+        return ident(rest, false).is_some_and(|(name, suffix)| deque_method(name) && legacy_hash(suffix));
+    }
+    symbol
+        .strip_prefix("_R")
+        .is_some_and(|s| V0::new(s).deque_helper().is_some())
+}
+
 /// The target of a local Arm memcpy wrapper. Only follow this code
 /// directly when the source has no copy event to match at the wrapper.
 pub(crate) fn compiler_memcpy(symbol: &str) -> bool {
@@ -871,6 +927,7 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
         symbol,
         "__aeabi_uread4" | "__aeabi_uread8" | "__aeabi_uwrite4" | "__aeabi_uwrite8"
     ) || legacy_slice_helper(symbol)
+        || deque_helper(symbol)
         || iterator::legacy(symbol)
         // A local Arm memmove wrapper can tail-call this implementation.
         // Execute its bytes for short copies with concrete lengths.
@@ -1288,6 +1345,27 @@ mod tests {
         assert!(!follow_code(&array.replace("Amj", "Amm")));
         assert!(!follow_code(&ptr.replace("Ph", "Oh")));
         assert!(!follow_code(&local.replace("B2_", "B4_")));
+    }
+
+    #[test]
+    fn follow_only_known_deque_methods() {
+        let v0 = "_RNvMs4_NtNtCs8PWcLXHa5DW_5alloc11collections9vec_dequeINtB5_8VecDequeAhj40_E9pop_frontCs8EMwWiZzwbl_13queue_wrapper";
+        let legacy = "_ZN5alloc11collections9vec_deque21VecDeque$LT$T$C$A$GT$9pop_front17he760f72816c8502cE";
+        for name in [v0, legacy] {
+            assert!(runtime_helper(name));
+            assert!(runtime_helper(&name.replace("9pop_front", "8pop_back")));
+            for bad in [
+                name.replace("5alloc", "5other"),
+                name.replace("VecDeque", "MyBuffer"),
+                name.replace("9pop_front", "9push_back"),
+                format!("{name}.extra"),
+            ] {
+                assert!(!runtime_helper(&bad), "{bad}");
+            }
+        }
+        assert!(runtime_helper(&v0.replace("Ahj40_", "m")));
+        assert!(!runtime_helper(&v0.replace("Ahj40_", "Ahm40_")));
+        assert!(!runtime_helper(&v0.replace("B5_", "B7_")));
     }
 
     #[test]
