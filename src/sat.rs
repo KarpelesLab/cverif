@@ -1596,6 +1596,15 @@ impl Solver {
             }
             let pl = self.trail[index];
             let v = pl.var() as usize;
+            // Lower-level literals are marked too, but belong in the
+            // learnt clause. Resolving one would omit a premise.
+            if self.vardata[v].level != dl {
+                self.save_record();
+                panic!(
+                    "sat: marked literal outside level {dl} in its trail segment; {}",
+                    self.broken_analysis(dl, index)
+                );
+            }
             p = Some(pl);
             confl = self.vardata[v].reason;
             self.seen[v] = 0;
@@ -4081,6 +4090,16 @@ mod tests {
             });
             assert!(msg.contains("level 3 above the current level 2"), "{msg}");
             assert!(msg.contains("at 2 has level 3 where its position says 2"), "{msg}");
+
+            // In the reverse direction, variable 2 is counted as a
+            // premise but would be selected as the asserting literal.
+            let (mut s, cr) = conflict();
+            s.vardata[2].level = 1;
+            let msg = fail(&mut || {
+                s.analyze(cr);
+            });
+            assert!(msg.contains("marked literal outside level 2"), "{msg}");
+            assert!(msg.contains("at 2 has level 1 where its position says 2"), "{msg}");
 
             // The level starts too late. Do not find the next marked
             // variable on the other side of that boundary.
