@@ -4221,14 +4221,16 @@ impl Ctx {
                     // without excluding the whole word. Keep the same byte choices as
                     // the word store. Proving individual bytes apart can leave
                     // very different address expressions for the prover to compare.
-                    // Require the same byte value. A copy loop stores distinct bytes
-                    // and benefits from proving its reads apart from the writes.
+                    // Require a repeated constant. A copy loop can write even the
+                    // same symbolic byte twice (e.g. escaping a character). Its
+                    // next input byte can depend on ruling out those writes.
                     let follows = |a: &Write, b: &Write| {
                         a.havoc.is_none()
                             && b.havoc.is_none()
                             && a.size == 1
                             && b.size == 1
                             && a.val == b.val
+                            && self.tm.as_const(a.val).is_some()
                             && self.tm.const_diff_by_forms(a.addr, b.addr) == Ok(Some(1))
                     };
                     let consecutive =
@@ -5326,6 +5328,11 @@ mod tests {
     /// and read addresses can alias in any alignment, including across zero.
     #[test]
     fn consecutive_byte_stores() {
+        check_consecutive_byte_stores(false);
+        check_consecutive_byte_stores(true);
+    }
+
+    fn check_consecutive_byte_stores(conditional: bool) {
         let mut ctx = Ctx::new(Limits::default());
         let mut mem = Mem::default();
         let p = ctx.tm.sym("p", 32);
@@ -5338,10 +5345,11 @@ mod tests {
             let at = ctx.tm.add_const(p, i);
             let mut byte = ctx.tm.konst(8, 0xa0 + i);
             if i == 2 || i == 3 {
-                // Equal conditional bytes, with a different byte on each side.
+                // Equal bytes, with a different byte on each side. Exercise
+                // both the packed constant and the symbolic copy cases.
                 let old = ctx.tm.extract(word, 8 * i as u8, 8);
                 let new = ctx.tm.konst(8, 0xaa);
-                byte = ctx.tm.ite(cond, new, old);
+                byte = if conditional { ctx.tm.ite(cond, new, old) } else { new };
             }
             ctx.mem_write(&mut mem, at, 1, byte);
         }
@@ -5352,7 +5360,7 @@ mod tests {
             for base in [0x1000_u32, 0xffff_fffe] {
                 for enabled in [false, true] {
                     for last in [1, 3, 5] {
-                        let byte = if enabled { 0xaa } else { 0x33 };
+                        let byte = if !conditional || enabled { 0xaa } else { 0x33 };
                         let mut bytes = [0x11u8, 0xa1, byte, byte, 0xa4, 0, 0];
                         bytes[last..last + 2].copy_from_slice(&[0xee, 0xff]);
                         for off in -3..=7 {
