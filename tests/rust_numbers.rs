@@ -221,6 +221,47 @@ fn rustc_floating_point() {
     }
 }
 
+// Keep rustc 1.95 -O Cortex-M7 output so newer compilers test it too.
+// VMINNM and VMAXNM quiet a signalling NaN. Rust min/max choose the
+// numeric operand. Using 1.0 rules out zero ties and pairs of NaNs.
+// For a signalling NaN cast, VMAXNM quiets it and VMINNM then chooses
+// 65535.0. Rust specifies zero for a NaN cast to an integer.
+#[test]
+fn rust_vfp_min_max_and_cast_detect_signalling_nan_differences() {
+    let code = [
+        0xb580, 0x466f, // cast prologue
+        0xed9f, 0x1a06, 0xfe80, 0x0a01, // vmaxnm.f32 with 0.0
+        0xed9f, 0x1a05, 0xfe80, 0x0a41, // vminnm.f32 with 65535.0
+        0xeebc, 0x0ac0, 0xee10, 0x0a10, // vcvt.u32.f32 s0, s0 and vmov r0, s0
+        0xbd80, 0xbf00, 0x0000, 0x0000, 0xff00, 0x477f, // return, padding and literals
+        0xb580, 0x466f, 0xeeb7, 0x1a00, 0xfe80, 0x0a41, 0xbd80, // min via vminnm.f32 s0, s0, s2
+        0xb580, 0x466f, 0xeeb7, 0x1b00, 0xfe80, 0x0b01, 0xbd80, // max via vmaxnm.f64 d0, d0, d1
+    ];
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    let mut image = Image::from_raw(&bytes, 0x1000, "1000 28 T cast\n1028 e T min\n1036 e T max\n").unwrap();
+    image.profile = image.profile.declared(Some("cortex-m7"), Some("fpv5-d16")).unwrap();
+    image.hard_float = true;
+    let src = r#"
+        #[no_mangle] pub fn cast(x:f32)->u16 {x as u16}
+        #[no_mangle] pub fn min(x:f32)->f32 {x.min(1.0)}
+        #[no_mangle] pub fn max(x:f64)->f64 {x.max(1.0)}
+    "#;
+    let prog = cverif::rust::parse_text("snan.rs", src).unwrap();
+    let mut opts = Options::default();
+    let report = verify(&prog, &image, &opts);
+    assert_eq!(report.funcs.len(), 3);
+    for f in report.funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+    // All other inputs, including quiet NaNs, must agree.
+    opts.no_snan = true;
+    let report = verify(&prog, &image, &opts);
+    for f in &report.funcs {
+        assert!(f.no_snan, "{f:?}");
+    }
+    proved(report, src);
+}
+
 #[test]
 fn float_casts_are_defined_for_nan_and_out_of_range_inputs() {
     let zero = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
