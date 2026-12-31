@@ -847,7 +847,8 @@ impl Names {
         (matches!(item.split("::").next()?, "mem" | "ptr" | "slice")
             || matches!(
                 item,
-                "ffi::CStr::from_bytes_until_nul"
+                "ffi::CStr::from_ptr"
+                    | "ffi::CStr::from_bytes_until_nul"
                     | "ffi::CStr::from_bytes_with_nul"
                     | "str::from_utf8"
                     | "str::from_utf8_mut"

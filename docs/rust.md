@@ -2567,6 +2567,12 @@ requirements.
   An interior zero is rejected, including one written with an escape.
   The method `as_ptr()` requires the bare-metal ARM EABI target cfg
   that establishes the signedness of `core::ffi::c_char`.
+- With that same target configuration, `unsafe { CStr::from_ptr(p) }`
+  takes a raw pointer to `c_char` and borrows the bytes through the
+  first zero. The caller must supply a readable, NUL-terminated string
+  in one allocation and keep its bytes unchanged for the borrow.
+  A literal can supply the length directly. When the binary calls
+  `strlen`, include its linked code so the verifier can check the scan.
 - `core::ffi::CStr::from_bytes_until_nul` scans a borrowed byte array or
   slice up to its first zero byte. Empty inputs and inputs without a
   terminator give `Err`. The constructor `CStr::from_bytes_with_nul`
@@ -2586,7 +2592,7 @@ requirements.
   `b"x\0\xff"` gives the string `"x"` because `to_str()` validates
   only the prefix. Include the linked code for any conversion that
   rustc leaves out of line. Passing `&CStr` across a function boundary
-  and scanning an unbounded pointer with `CStr::from_ptr` remain unsupported.
+  remains unsupported.
 - The methods `make_ascii_uppercase` and `make_ascii_lowercase` modify
   a mutable string, byte slice, byte array, `u8` or `char` in place.
   They leave non-ASCII values unchanged. For example, uppercasing

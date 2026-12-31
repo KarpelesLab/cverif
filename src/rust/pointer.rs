@@ -438,6 +438,13 @@ impl<'a> Parser<'_, 'a> {
     /// source definitions. Keep the standard-library assumption explicit.
     pub(super) fn core_memory_call(&mut self, path: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         self.core_paths = true;
+        if path == "ffi::CStr::from_ptr" {
+            let mut args = c.group("(")?;
+            let ptr = self.parse_expr(&mut args, 1, depth + 1)?;
+            args.eat(",");
+            args.done()?;
+            return self.cstr_from_ptr(ptr);
+        }
         if matches!(path, "mem::transmute" | "mem::transmute_copy") {
             return self.transmute_call(c, path == "mem::transmute_copy", depth);
         }

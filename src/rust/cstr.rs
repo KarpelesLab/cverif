@@ -107,6 +107,46 @@ impl Parser<'_, '_> {
         Ok(self.aggregate(loc, view, vec![(0, ptr), (4, len)]))
     }
 
+    /// The caller of this unsafe constructor promises a readable,
+    /// NUL-terminated array. Its length is the C library operation,
+    /// independent of what the program defines under the name strlen.
+    /// A binary call still needs the routine's code checked against that
+    /// contract, just like a C call to __builtin_strlen.
+    pub(super) fn cstr_from_ptr(&mut self, ptr: Expr) -> Result<Expr> {
+        if !self.names.types.arm_eabi
+            || !tagged::raw_pointer(self.prog, ptr.ty)
+            || self.prog.pointee(ptr.ty) != Some(UCHAR)
+        {
+            return Err("CStr::from_ptr needs an ARM EABI pointer to c_char".into());
+        }
+        let loc = ptr.loc;
+        self.prog.strict_aliasing_off = true;
+        let ft = Arc::new(FuncType {
+            ret: UINT,
+            params: vec![ptr.ty],
+            variadic: false,
+            proto: true,
+            nonsecure: false,
+        });
+        // Use a distinct built-in declaration, never a user definition.
+        let id = self
+            .prog
+            .funcs
+            .iter()
+            .position(|f| f.builtin && &*f.name == "strlen" && f.ty == ft)
+            .unwrap_or_else(|| {
+                let id = self.prog.funcs.len();
+                let mut f = Func::declaration("strlen".into(), ft.clone(), false, false, loc);
+                f.builtin = true;
+                self.prog.funcs.push(f);
+                id
+            });
+        let (init, data) = self.save("<CStr pointer>", ptr);
+        let len = self.call(loc, id as u32, ft, vec![data.clone()]);
+        let view = view_type(self.prog)?;
+        Ok(sequence(init, self.aggregate(loc, view, vec![(0, data), (4, len)])))
+    }
+
     // inspect lends &&CStr. Keep the shared view in a private wrapper
     // so callbacks can copy it without observing a fictitious address
     // or the internal representation of &CStr.

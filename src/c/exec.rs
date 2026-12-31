@@ -14099,8 +14099,11 @@ impl<'a> CExec<'a> {
         if library {
             ctx.library_used.insert(fid);
         }
-        // (A name of the C library has its meaning only where its code is here.)
-        let here = self.env.library_here(f, library);
+        // CStr::from_ptr means a scan to the first zero even in an
+        // unlinked object. Allow literal folding below, then reject an
+        // unresolved scan instead of matching two opaque calls.
+        let rust_strlen = f.builtin && &*f.name == "strlen" && self.rust_body();
+        let here = rust_strlen || self.env.library_here(f, library);
         // (A call not given the library's meaning: one whose code is not here, hosted or not,
         // or a freestanding program's, which is given none.  See `verify::verify_attempt`,
         // where a difference found next to such a call is shown only if it stands with what
@@ -14791,6 +14794,9 @@ impl<'a> CExec<'a> {
                     let v = ctx.tm.konst(32, s.len() as u64);
                     self.folded.push(("strlen", v));
                     return Ok(v);
+                }
+                if rust_strlen && self.env.lib_unresolved.contains("strlen") {
+                    return self.unsupported("Rust CStr::from_ptr needs the linked code of strlen", e);
                 }
             }
             "strcmp" if vals.len() == 2 && self.library_call(ctx, f) => {

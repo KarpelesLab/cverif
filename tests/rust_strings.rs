@@ -1267,3 +1267,84 @@ fn c_strings_reject_interior_nuls_and_unknown_char_sign() {
         Status::Proved
     );
 }
+
+#[test]
+fn cstr_pointer_requires_the_target_char_type() {
+    let src = r#"#[no_mangle] unsafe fn f(p: *const u8) -> usize {
+        unsafe { core::ffi::CStr::from_ptr(p) }.count_bytes()
+    }"#;
+    assert!(matches!(zero(src), Status::Unsupported(s) if s.contains("c_char")));
+    let mut opts = cverif::c::Options::default();
+    for flag in ["target_arch=\"arm\"", "target_os=\"none\"", "target_abi=\"eabihf\""] {
+        opts.rust.add_cfg(flag).unwrap();
+    }
+    let image = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for ty in ["*const i8", "*const u16", "usize"] {
+        let src = src.replace("*const u8", ty);
+        let p = cverif::c::parse_text("ptr.rs", &src, &opts).unwrap();
+        let report = verify(&p, &image, &Default::default());
+        assert!(
+            matches!(&report.funcs[0].status, Status::Unsupported(s) if s.contains("c_char")),
+            "{ty}"
+        );
+    }
+}
+
+#[test]
+fn rustc_cstr_pointer_checks_the_linked_scan() {
+    const SOURCE: &str = include_str!("corpus/rust_cstr_pointer.rs");
+    let names = ["chars", "size", "twice", "literal"];
+    let mut opts = cverif::c::Options::default();
+    for flag in ["target_arch=\"arm\"", "target_os=\"none\"", "target_abi=\"eabi\""] {
+        opts.rust.add_cfg(flag).unwrap();
+    }
+    let compare = |src: &str, image: &Image| {
+        let p = cverif::c::parse_text("ptr.rs", src, &opts).unwrap();
+        verify(&p, image, &Default::default())
+    };
+    linked_fixture("rust_cstr_pointer", &names, "-Copt-level=s", |linked, mut image| {
+        let report = compare(SOURCE, &image);
+        for name in names {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            if !linked && name != "literal" && image.externals.values().any(|n| n == "strlen") {
+                assert!(
+                    matches!(&f.status, Status::Unsupported(s) if s.contains("strlen")),
+                    "{f:?}"
+                );
+            } else {
+                assert_eq!(f.status, Status::Proved, "{f:?}");
+            }
+        }
+        if !linked {
+            return;
+        }
+        let changed = SOURCE
+            .replace("}.count_bytes()", "}.count_bytes() + 1")
+            .replace("name.to_bytes_with_nul()", "name.to_bytes()")
+            .replace("n * 2", "n * 3")
+            .replace("c\"hi\"", "c\"hey\"");
+        let wrong = compare(&changed, &image);
+        for name in names {
+            let f = wrong.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+        if let Some(helper) = image.func("strlen") {
+            let at = helper.addr & !1;
+            let seg = image
+                .segments
+                .iter_mut()
+                .find(|s| s.addr <= at && at - s.addr < s.data.len() as u32)
+                .unwrap();
+            let offset = (at - seg.addr) as usize;
+            // movs r0, #0; bx lr
+            seg.data[offset..offset + 4].copy_from_slice(&[0, 0x20, 0x70, 0x47]);
+            let bad = compare(SOURCE, &image);
+            let f = bad.funcs.iter().find(|f| f.name == "strlen").unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+            for name in ["chars", "size", "twice"] {
+                let caller = bad.funcs.iter().find(|f| f.name == name).unwrap();
+                assert_ne!(caller.status, Status::Proved, "{caller:?}");
+            }
+        }
+    });
+}
