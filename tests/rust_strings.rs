@@ -1309,7 +1309,7 @@ fn cstr_pointer_requires_the_target_char_type() {
 #[test]
 fn rustc_cstr_pointer_checks_the_linked_scan() {
     const SOURCE: &str = include_str!("corpus/rust_cstr_pointer.rs");
-    let names = ["chars", "size", "twice", "literal"];
+    let names = ["chars", "size", "twice", "literal", "optional"];
     let mut opts = cverif::c::Options::default();
     for flag in ["target_arch=\"arm\"", "target_os=\"none\"", "target_abi=\"eabi\""] {
         opts.rust.add_cfg(flag).unwrap();
@@ -1329,6 +1329,9 @@ fn rustc_cstr_pointer_checks_the_linked_scan() {
                 );
             } else {
                 assert_eq!(f.status, Status::Proved, "{f:?}");
+                if name != "literal" {
+                    assert!(f.assumes.iter().any(|a| a.contains("CStr::from_ptr")), "{f:?}");
+                }
             }
         }
         if !linked {
@@ -1338,6 +1341,9 @@ fn rustc_cstr_pointer_checks_the_linked_scan() {
             .replace("}.count_bytes()", "}.count_bytes() + 1")
             .replace("name.to_bytes_with_nul()", "name.to_bytes()")
             .replace("n * 2", "n * 3")
+            // Null is a valid argument to optional. Only the other
+            // branch borrows the pointer as a CStr.
+            .replace("return 19;", "return 20;")
             .replace("c\"hi\"", "c\"hey\"");
         let wrong = compare(&changed, &image);
         for name in names {
@@ -1357,7 +1363,7 @@ fn rustc_cstr_pointer_checks_the_linked_scan() {
             let bad = compare(SOURCE, &image);
             let f = bad.funcs.iter().find(|f| f.name == "strlen").unwrap();
             assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
-            for name in ["chars", "size", "twice"] {
+            for name in ["chars", "size", "twice", "optional"] {
                 let caller = bad.funcs.iter().find(|f| f.name == name).unwrap();
                 assert_ne!(caller.status, Status::Proved, "{caller:?}");
             }

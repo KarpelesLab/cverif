@@ -14813,8 +14813,15 @@ impl<'a> CExec<'a> {
                     self.folded.push(("strlen", v));
                     return Ok(v);
                 }
-                if rust_strlen && self.env.lib_unresolved.contains("strlen") {
-                    return self.unsupported("Rust CStr::from_ptr needs the linked code of strlen", e);
+                if rust_strlen {
+                    if self.env.lib_unresolved.contains("strlen") {
+                        return self.unsupported("Rust CStr::from_ptr needs the linked code of strlen", e);
+                    }
+                    // Even an empty CStr borrows its terminator. Restrict
+                    // only paths that reach the unsafe constructor.
+                    ctx.rust.cstr_ptr = true;
+                    let valid = ctx.tm.nonzero(vals[0].0);
+                    ctx.assume(valid)?;
                 }
             }
             "strcmp" if vals.len() == 2 && self.library_call(ctx, f) => {

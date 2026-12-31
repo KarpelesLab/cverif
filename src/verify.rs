@@ -17121,6 +17121,11 @@ fn verify_attempt(
     if ctx.rust.unchecked {
         out.report.assumes.push("Rust -C overflow-checks=off".into());
     }
+    if ctx.rust.cstr_ptr {
+        out.report
+            .assumes
+            .push("Rust CStr::from_ptr borrows a non-null, readable, NUL-terminated string".into());
+    }
     if ctx.rust.str_scalars {
         out.report
             .assumes

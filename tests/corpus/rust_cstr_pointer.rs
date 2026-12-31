@@ -26,6 +26,14 @@ pub unsafe fn literal() -> usize {
     let p = c"hi".as_ptr();
     unsafe { CStr::from_ptr(p) }.to_bytes().len()
 }
+#[unsafe(no_mangle)]
+pub unsafe fn optional(input: *const c_char) -> usize {
+    if input.is_null() {
+        return 19;
+    }
+    let name = unsafe { CStr::from_ptr(input) };
+    name.count_bytes()
+}
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     loop {}
