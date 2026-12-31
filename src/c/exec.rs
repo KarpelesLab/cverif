@@ -4607,6 +4607,9 @@ pub fn mem_fill(ctx: &mut Ctx, mem: &mut Mem, dst: T, byte: T, n: u32) {
 #[derive(Clone, PartialEq)]
 struct Frame {
     func: u32,
+    // Original shared byte-array parameters, protected for this call.
+    // Reassigning a parameter local does not transfer this protection.
+    borrowed_bytes: Box<[(T, u32)]>,
     locals: Vec<T>,
     /// Objects allocated with `alloca` or for variable-length arrays; they die with the frame.
     allocas: Vec<T>,
@@ -8897,12 +8900,12 @@ impl<'a> CExec<'a> {
         }
     }
 
-    fn assume_disjoint(&mut self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> R<()> {
+    fn assume_disjoint(&self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> R<()> {
         let ok = self.disjoint(ctx, a, an, b, bn);
         ctx.assume(ok)
     }
 
-    fn disjoint(&mut self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> T {
+    fn disjoint(&self, ctx: &mut Ctx, a: T, an: u32, b: T, bn: u32) -> T {
         let d1 = ctx.tm.sub(a, b);
         let d2 = ctx.tm.sub(b, a);
         let (kb, ka) = (ctx.tm.konst(32, bn as u64), ctx.tm.konst(32, an as u64));
@@ -14125,6 +14128,40 @@ impl<'a> CExec<'a> {
                 if let Some(op) = method.strip_prefix("bytes.") {
                     return self.rust_bytes_test(ctx, e, op, &vals);
                 }
+                if method == "deque_room"
+                    && let &[(len, _), (cap, _)] = vals.as_slice()
+                {
+                    // A full queue can reallocate and move elements. Keep
+                    // this path open even with Rust panic=abort, and
+                    // continue checking other paths for differences.
+                    // VecDeque::is_full tests equality, including cap == 0.
+                    let spare = ctx.tm.ne(len, cap);
+                    if !ctx.branch(spare)? {
+                        return Err(Stop::Truncated("Rust VecDeque growth (no spare capacity)".into()));
+                    }
+                    return Ok(void);
+                }
+                if method == "deque_slot"
+                    && let &[(queue, _), (dst, _), ref updated @ ..] = vals.as_slice()
+                {
+                    let size = |i: usize| p.pointee(args[i].ty).and_then(|ty| p.size_of(ty));
+                    let (Some(header), Some(width)) = (size(0), size(1)) else {
+                        return self.unsupported("unknown VecDeque element or descriptor size", e);
+                    };
+                    // Only the successful push writes this slot. Its storage
+                    // belongs to the deque, outside the descriptor. Shared
+                    // array parameters cannot be overwritten during the call.
+                    ctx.rust.deque_slot = true;
+                    self.assume_disjoint(ctx, queue, header, dst, width)?;
+                    for &(src, n) in &self.frames.last().unwrap().borrowed_bytes {
+                        ctx.rust.deque_borrow = true;
+                        for &(field, _) in updated {
+                            self.assume_disjoint(ctx, src, n, field, 4)?;
+                        }
+                        self.assume_disjoint(ctx, src, n, dst, width)?;
+                    }
+                    return Ok(void);
+                }
                 if method == "zip_bound" && vals.len() == 1 {
                     // An unproved iterator bound leaves the model
                     // unsupported even with --rust-panic-abort.
@@ -18128,8 +18165,28 @@ impl<'a> CExec<'a> {
                 .or_else(|| p.func_unit.get(fid as usize).copied());
             ctx.compiler_assumed = unit.and_then(|u| p.assumed_compiler(u as usize));
         }
+        let borrowed_bytes = p
+            .rust_input_borrows
+            .get(&fid)
+            .filter(|borrows| {
+                borrows.iter().any(|&(i, mutable)| {
+                    mutable && f.ty.params.get(i).is_some_and(|&t| crate::rust::deque_borrow(p, t))
+                })
+            })
+            .into_iter()
+            .flatten()
+            .filter_map(|&(i, mutable)| {
+                if mutable {
+                    return None;
+                }
+                let address = *args?.get(i)?;
+                let n = crate::rust::byte_array_borrow(p, *f.ty.params.get(i)?)?;
+                Some((address, n))
+            })
+            .collect();
         self.frames.push(Frame {
             func: fid,
+            borrowed_bytes,
             locals,
             va,
             allocas: Vec::new(),

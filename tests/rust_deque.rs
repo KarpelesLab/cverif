@@ -2,6 +2,7 @@
 mod rust_source;
 
 use cverif::c::{Options, parse_text};
+use cverif::image::Image;
 use cverif::verify::{Status, verify};
 
 const SOURCE: &str = include_str!("corpus/rust_deque.rs");
@@ -97,4 +98,138 @@ fn rustc_deque_array_helpers() {
         let take = report.funcs.iter().find(|f| f.name == "take_frame").unwrap();
         assert_ne!(take.status, Status::Proved);
     });
+}
+
+fn push_layouts(buf: &str, types: &[&str]) -> Options {
+    let mut opts = Options::default();
+    for ty in types {
+        opts.rust
+            .add_layout(&format!(
+                "rust_deque_push::{ty} size=16 align=4 items@0 items.buf@0 {buf} items.head@8 items.len@12"
+            ))
+            .unwrap();
+    }
+    opts
+}
+
+#[test]
+fn rustc_deque_push_with_spare_capacity() {
+    const SRC: &str = include_str!("corpus/rust_deque_push.rs");
+    let types = &["Bytes", "Words", "Frames"];
+    let opts = push_layouts(RAW, types);
+    rust_source::check_fixture_configured("rust_deque_push", 4, &opts, |image| {
+        let check = |src: &str, layouts: &Options| {
+            let program = parse_text("rust_deque_push.rs", src, layouts).unwrap();
+            let mut settings = cverif::verify::Options::default();
+            settings.rust_panic_abort = true;
+            let report = verify(&program, image, &settings);
+            assert_eq!(report.funcs.len(), 4);
+            report.funcs
+        };
+        // Let an exactly full queue reach the push. Even with
+        // panic=abort growth is not an unreachable or divergent path.
+        let full = SRC.replace(" >= ", " > ").replace(" < ", " <= ");
+        for f in check(&full, &opts) {
+            assert!(
+                matches!(&f.status, Status::Bounded(why) if why.contains("VecDeque growth")),
+                "{f:?}"
+            );
+            assert!(f.paths > 0 && f.undefined_paths == 0, "{f:?}");
+        }
+        // Growth must not mask a difference on a spare-capacity path.
+        // For the raw handle case change only the null return.
+        let changed = full
+            .replacen("return false;", "return true;", 1)
+            .replace("push_front(v)", "push_back(v)")
+            .replace("(*v)", "([0u8; 3])");
+        for f in check(&changed, &opts) {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+        for f in check(SRC, &push_layouts("", types)) {
+            assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+        }
+    });
+}
+
+fn thumb_push(code: &[u16]) -> Image {
+    let code: Vec<_> = code.iter().copied().flat_map(u16::to_le_bytes).collect();
+    let mut image = Image::from_raw(&code, 0x1000, "00001000 T f\n").unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m4").unwrap();
+    image.profile.unaligned = true;
+    image
+}
+
+#[test]
+fn deque_push_respects_the_lifetime_of_a_shared_argument() {
+    // Thumb code for try_frame at -O2. The final byte is loaded after
+    // the first two stores and the head/length update. An overlapping
+    // raw source can observe those writes.
+    let code = [
+        0xb5d0, 0xaf02, 0x6803, 0xf8d0, 0xe00c, 0x459e, 0xbf28, 0xbdd0, 0xe9d0, 0xc201, 0x3a01, 0x189b, 0xbf38, 0x4613,
+        0xeb03, 0x0243, 0x880c, 0xf82c, 0x4002, 0xf10e, 0x0401, 0xe9c0, 0x3402, 0xeb0c, 0x0002, 0x7889, 0x7081, 0xbdd0,
+    ];
+    let image = thumb_push(&code);
+    let check = |src: &str| {
+        let program = parse_text("rust_deque_push.rs", src, &push_layouts(RAW, &["Frames"])).unwrap();
+        verify(&program, &image, &Default::default()).funcs.remove(0)
+    };
+    let src = r#"extern crate alloc;
+        use alloc::collections::VecDeque;
+        pub struct Frames { items: VecDeque<[u8; 3]> }
+        #[no_mangle] unsafe fn f(q:&mut Frames,v:&[u8;3]) {
+            if q.items.len() < q.items.capacity() {
+                q.items.push_front(*v);
+            }
+        }"#;
+    let valid = check(src);
+    assert_eq!(valid.status, Status::Proved, "{valid:?}");
+    assert!(valid.assumes.iter().any(|a| a.contains("shared byte-array")));
+    let raw = src.replace("v:&[", "v:*const [");
+    // A helper can borrow the array temporarily. Returning ends its
+    // protection before the raw pointer supplies the value for push.
+    let expired = raw
+        .replace("#[no_mangle]", "fn look(q:&mut Frames,v:&[u8;3]) {} #[no_mangle]")
+        .replace("q.items.push_front", "look(q,&*v); q.items.push_front");
+    for alias in [raw, expired] {
+        let f = check(&alias);
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        assert!(!f.assumes.iter().any(|a| a.contains("shared byte-array")));
+    }
+}
+
+#[test]
+fn deque_push_copies_the_entire_report() {
+    let src = r#"extern crate alloc;
+        use alloc::collections::VecDeque;
+        pub struct Reports { items: VecDeque<[u8; 64]> }
+        #[no_mangle] fn f(q:&mut Reports,v:&[u8;64]) {
+            if q.items.len() < q.items.capacity() {
+                q.items.push_back(*v);
+            }
+        }"#;
+    let program = parse_text("rust_deque_push.rs", src, &push_layouts(RAW, &["Reports"])).unwrap();
+    let check = |image: &Image| verify(&program, image, &Default::default()).funcs.remove(0);
+    // Thumb output for the capacity check, length update and wrapped
+    // slot address. A missing tail call cannot discharge the copy.
+    let mut code = vec![
+        0xb580, 0x466f, 0xf8d0, 0xc000, 0x68c3, 0x4563, 0xbf28, 0xbd80, 0x1c5a, 0x60c2, 0xe9d0, 0x0201, 0x441a, 0xebb2,
+        0x030c, 0xbf38, 0x4613, 0xeb00, 0x1083, 0x2240, 0xe8bd, 0x4080,
+    ];
+    let mut missing = thumb_push(&[&code[..], &[0xe000, 0xbf00]].concat());
+    missing.externals.insert(0x1030, "__aeabi_memcpy".into());
+    let f = check(&missing);
+    assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+
+    // Inline the copy with ldr/str pairs. Skip just the final word
+    // on the second run.
+    for word in 0..16 {
+        code.extend([0x680b | (word << 6), 0x6003 | (word << 6)]);
+    }
+    code.push(0x4770);
+    let f = check(&thumb_push(&code));
+    assert_eq!(f.status, Status::Proved, "{f:?}");
+    code.truncate(code.len() - 3);
+    code.push(0x4770);
+    let f = check(&thumb_push(&code));
+    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
 }

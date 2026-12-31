@@ -9,6 +9,10 @@ pub(super) fn is(prog: &Program, ty: TypeId) -> bool {
     matches!(prog.types.get(ty as usize), Some(Type::Record(id)) if prog.records[*id as usize].name.as_deref() == Some(DEQUE))
 }
 
+pub(super) fn holder(prog: &Program, ty: TypeId) -> bool {
+    matches!(prog.types.get(ty as usize), Some(Type::Record(id)) if prog.records[*id as usize].fields.iter().any(|f| is(prog, f.ty)))
+}
+
 /// Support the four-word implementation with a two-word RawVec. Only
 /// the defining build supplies the relative order of buf, head and len.
 pub(super) fn valid(offsets: &BTreeMap<String, u32>) -> bool {
@@ -88,8 +92,12 @@ fn wrap_add(head: Expr, delta: Expr, capacity: Expr) -> Expr {
     expr(loc, UINT, EK::Cond(Box::new(wraps), Box::new(wrapped), Box::new(sum)))
 }
 
+fn field(queue: &Expr, offset: u32) -> Expr {
+    expr(queue.loc, UINT, EK::Member(Box::new(queue.clone()), offset))
+}
+
 fn store(queue: &Expr, offset: u32, value: Expr) -> Expr {
-    let field = expr(queue.loc, UINT, EK::Member(Box::new(queue.clone()), offset));
+    let field = field(queue, offset);
     expr(queue.loc, UINT, EK::Assign(Box::new(field), Box::new(value)))
 }
 
@@ -102,14 +110,6 @@ impl<'a> Parser<'_, 'a> {
         depth: usize,
     ) -> Result<Expr> {
         self.check_memory_method(name)?;
-        let index = if matches!(name, "get" | "get_mut") {
-            let i = self.value_at(&mut args, Some(UINT), depth + 1)?;
-            args.eat(",");
-            Some(self.save("<VecDeque index>", i))
-        } else {
-            None
-        };
-        args.done()?;
         let (ty, loc) = (receiver.ty, receiver.loc);
         let Type::Record(id) = *self.prog.ty(ty) else {
             unreachable!()
@@ -117,9 +117,26 @@ impl<'a> Parser<'_, 'a> {
         let fields = &self.prog.records[id as usize].fields;
         let (head, len) = (fields[0].offset, fields[1].offset);
         let (cap, data, ptr_ty) = (fields[2].offset, fields[3].offset, fields[3].ty);
+        let arg = match name {
+            "get" | "get_mut" => Some(UINT),
+            "push_front" | "push_back" => Some(
+                self.prog
+                    .pointee(ptr_ty)
+                    .ok_or("VecDeque push requires buf.cap and buf.ptr offsets")?,
+            ),
+            _ => None,
+        };
+        let arg = if let Some(ty) = arg {
+            let value = self.value_at(&mut args, Some(ty), depth + 1)?;
+            args.eat(",");
+            Some(self.save("<VecDeque argument>", value))
+        } else {
+            None
+        };
+        args.done()?;
         self.core_paths = true;
         let zero = expr(loc, UINT, EK::Const(0));
-        // Borrow the place before the index expression, then read the
+        // Borrow the place before evaluating the argument, then read the
         // descriptor. No operation consumes or duplicates its allocation.
         let ptr = self.borrow(receiver)?;
         let (save, ptr) = self.save("<VecDeque address>", ptr);
@@ -136,7 +153,8 @@ impl<'a> Parser<'_, 'a> {
                     sequence(store(&queue, head, zero), done),
                 )
             }
-            "capacity" | "front" | "front_mut" | "back" | "back_mut" | "get" | "get_mut" | "pop_front" | "pop_back" => {
+            "capacity" | "front" | "front_mut" | "back" | "back_mut" | "get" | "get_mut" | "pop_front" | "pop_back"
+            | "push_front" | "push_back" => {
                 let buffer = Buffer {
                     base: variant::member(&queue, ptr_ty, data),
                     capacity: variant::member(&queue, UINT, cap),
@@ -146,15 +164,19 @@ impl<'a> Parser<'_, 'a> {
                 if self.prog.pointee(ptr_ty).is_none() {
                     return Err("VecDeque access requires buf.cap and buf.ptr offsets".into());
                 }
+                let argument = arg.as_ref().map(|(_, value)| value.clone());
                 match name {
                     "capacity" => buffer.capacity,
                     "pop_front" | "pop_back" => self.deque_pop(buffer, &queue, head, len, name == "pop_front")?,
-                    _ => self.deque_get(buffer, name, index.as_ref().map(|(_, i)| i.clone()))?,
+                    "push_front" | "push_back" => {
+                        self.deque_push(buffer, &queue, (head, len), name == "push_front", argument.unwrap())?
+                    }
+                    _ => self.deque_get(buffer, name, argument)?,
                 }
             }
             _ => return Err(format!("unsupported VecDeque method '{name}'")),
         };
-        let result = if let Some((init, _)) = index {
+        let result = if let Some((init, _)) = arg {
             sequence(init, result)
         } else {
             result
@@ -198,6 +220,52 @@ impl<'a> Parser<'_, 'a> {
         let (elem, address) = self.deque_address(buf.base, position)?;
         let item = self.load_pointee(loc, elem, address);
         self.optional_view(sequence(update, item), present)
+    }
+
+    fn deque_push(
+        &mut self,
+        buf: Buffer,
+        queue: &Expr,
+        (head, len): (u32, u32),
+        front: bool,
+        value: Expr,
+    ) -> Result<Expr> {
+        let loc = queue.loc;
+        let one = expr(loc, UINT, EK::Const(1));
+        let room = self.builtin(
+            "__builtin_rust.deque_room".into(),
+            VOID,
+            vec![buf.len.clone(), buf.capacity.clone()],
+        );
+        let next_len = store(queue, len, word(BinOp::Add, buf.len.clone(), one.clone()));
+        let (update, position) = if front {
+            // VecDeque::wrap_sub(head, 1) wraps a machine word before
+            // reducing the result modulo the capacity.
+            let previous = word(BinOp::Sub, buf.head.clone(), one);
+            let next_head = wrap_add(previous, buf.capacity.clone(), buf.capacity);
+            (sequence(store(queue, head, next_head), next_len), buf.head)
+        } else {
+            let (snapshot, old) = self.save("<VecDeque old length>", buf.len);
+            (sequence(snapshot, next_len), wrap_add(buf.head, old, buf.capacity))
+        };
+        let (elem, address) = self.deque_address(buf.base, position)?;
+        let (destination, address) = self.save("<VecDeque slot>", address);
+        let owner = expr(loc, self.prog.ptr_to(queue.ty), EK::Addr(Box::new(queue.clone())));
+        let mut written = vec![owner, address.clone()];
+        let ptr = self.prog.ptr_to(UINT);
+        let address_of = |offset| expr(loc, ptr, EK::Addr(Box::new(field(queue, offset))));
+        written.push(address_of(len));
+        if front {
+            written.push(address_of(head));
+        }
+        let slot = self.builtin("__builtin_rust.deque_slot".into(), VOID, written);
+        let place = expr(loc, elem, EK::Deref(Box::new(address)));
+        let write = expr(loc, elem, EK::Assign(Box::new(place), Box::new(value)));
+        let done = expr(loc, VOID, EK::Const(0));
+        Ok([room, update, destination, slot, write]
+            .into_iter()
+            .rev()
+            .fold(done, |tail, effect| sequence(effect, tail)))
     }
 
     fn deque_address(&mut self, base: Expr, position: Expr) -> Result<(TypeId, Expr)> {

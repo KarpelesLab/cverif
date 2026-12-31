@@ -114,6 +114,8 @@ pub(crate) struct Assumptions {
     pub fixed_borrow_extent: bool,
     pub slice_disjoint: bool,
     pub record_disjoint: bool,
+    pub deque_slot: bool,
+    pub deque_borrow: bool,
     pub array_abi: bool,
     pub native_array_abi: bool,
     pub native_record_abi: bool,
@@ -155,6 +157,17 @@ pub(crate) fn borrow_size(prog: &Program, ty: TypeId) -> Option<u32> {
 pub(crate) fn fixed_borrow_size(prog: &Program, ty: TypeId) -> Option<u32> {
     memory::fixed(prog, prog.pointee(ty)?)?;
     borrow_size(prog, ty)
+}
+
+/// A borrow of a record containing a VecDeque.
+pub(crate) fn deque_borrow(prog: &Program, ty: TypeId) -> bool {
+    memory::is_ref(prog, ty) && prog.pointee(ty).is_some_and(|t| deque::holder(prog, t))
+}
+
+/// Only a fixed array of bytes, without interior mutability.
+pub(crate) fn byte_array_borrow(prog: &Program, ty: TypeId) -> Option<u32> {
+    let (elem, n) = memory::fixed(prog, prog.pointee(ty)?)?;
+    (n != 0 && matches!(elem, UCHAR | SCHAR) && memory::is_ref(prog, ty)).then_some(n)
 }
 
 /// Native slice and str results pass both words in core registers.
@@ -649,12 +662,15 @@ fn signature(
         if borrow && args.peek().starts_with('\'') {
             args.next()?;
         }
-        args.eat("mut");
+        let mutable = args.eat("mut");
         let name = args.binding_name()?;
         let ty = if macros::spelling(name) == "self" && params.is_empty() && args.peek() != ":" {
             let owner = names.current_impl.ok_or("self outside an impl")?;
             if borrow {
                 names.types.require_borrow(prog, owner)?;
+                if mutable && deque::holder(prog, owner) {
+                    borrows.push((0, true));
+                }
                 memory::reference(prog, owner)
             } else {
                 owner
@@ -2171,6 +2187,8 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             fixed_borrow_extent: false,
             slice_disjoint: false,
             record_disjoint: false,
+            deque_slot: false,
+            deque_borrow: false,
             slice_variant_abi: !c_abi
                 && ty
                     .params

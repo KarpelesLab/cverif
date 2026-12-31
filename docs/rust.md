@@ -1247,9 +1247,10 @@ assumes that clearing the deque zeroes the length and head and leaves
 the buffer unchanged.
 
 For `capacity()`, `front()`, `back()`, `get(i)`, `front_mut()`,
-`back_mut()`, `get_mut(i)`, `pop_front()` or `pop_back()`, also supply both four-byte word
-offsets **relative to the buffer descriptor**. Check the `RawVec` and
-`RawVecInner` fields for the same build.
+`back_mut()`, `get_mut(i)`, `pop_front()`, `pop_back()`, `push_front(x)`
+or `push_back(x)`, also supply both four-byte word offsets **relative
+to the buffer descriptor**. Check the `RawVec` and `RawVecInner` fields
+for the same build.
 
 ```sh
 --rust-layout 'app::Queue size=20 align=4 limit@0 items@4 items.buf@0 items.buf.cap@0 items.buf.ptr@4 items.head@8 items.len@12'
@@ -1263,7 +1264,23 @@ numbers. Popping an array by value requires a byte array. For a helper
 that returns the resulting `Option<[u8; N]>`, supply its native layout
 too. When the compiler leaves a deque method or memory copy out of
 line, include the linked code so the verifier can check the helper.
-Allocation, growth and dropping an owned deque remain unsupported.
+
+A push evaluates the value once, then checks whether the length equals
+the buffer capacity. With space available, it writes the element into
+the wrapped slot and increments the length. A front push also moves
+the head back one slot. The verifier reports the assumption that the
+destination slot lies outside the deque descriptor. In a function
+taking the deque holder by mutable reference, it also assumes that
+shared byte-array parameters stay disjoint from the slot and the
+updated descriptor fields during that call. Raw pointer parameters
+receive no such protection.
+
+If the deque can be full, including at zero capacity, the growth path
+remains open and the verifier reports `BOUNDED` when the other paths
+agree. A difference on another path can still produce `MISMATCH`.
+A guard such as `q.len() < q.capacity()` rules out growth. A separate
+application limit alone does not establish spare capacity. Allocation,
+growth and dropping an owned deque remain unsupported.
 
 This option accepts plain structs with named scalar fields, including
 thin references. Lifetime parameters are allowed. Type and const

@@ -17288,6 +17288,14 @@ fn verify_attempt(
     if ctx.rust.record_disjoint {
         out.report.assumes.push("Explicit Rust references to the same nonempty aggregate or 128-bit integer type have disjoint byte ranges on entry when either is mutable".into());
     }
+    if ctx.rust.deque_slot {
+        out.report
+            .assumes
+            .push("A Rust VecDeque owns storage disjoint from its descriptor".into());
+    }
+    if ctx.rust.deque_borrow {
+        out.report.assumes.push("Rust shared byte-array parameters of the function pushing into a VecDeque are disjoint from the updated fields and destination slot during the call".into());
+    }
     if ctx.rust.fixed_borrow_extent {
         out.report
             .assumes

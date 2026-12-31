@@ -898,6 +898,10 @@ fn deque_method(name: &str) -> bool {
             | "get_mut"
             | "pop_front"
             | "pop_back"
+            | "push_front"
+            | "push_back"
+            | "push_front_mut"
+            | "push_back_mut"
     )
 }
 
@@ -1358,11 +1362,19 @@ mod tests {
         let legacy = "_ZN5alloc11collections9vec_deque21VecDeque$LT$T$C$A$GT$9pop_front17he760f72816c8502cE";
         for name in [v0, legacy] {
             assert!(runtime_helper(name));
-            assert!(runtime_helper(&name.replace("9pop_front", "8pop_back")));
+            for method in [
+                "8pop_back",
+                "9push_back",
+                "10push_front",
+                "13push_back_mut",
+                "14push_front_mut",
+            ] {
+                assert!(runtime_helper(&name.replace("9pop_front", method)));
+            }
             for bad in [
                 name.replace("5alloc", "5other"),
                 name.replace("VecDeque", "MyBuffer"),
-                name.replace("9pop_front", "9push_back"),
+                name.replace("9pop_front", "4grow"),
                 format!("{name}.extra"),
             ] {
                 assert!(!runtime_helper(&bad), "{bad}");
