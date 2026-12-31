@@ -46,21 +46,54 @@ pub(super) struct Argument {
     pub value: Option<u64>,
 }
 
-struct Instance {
-    path: String,
-    id: u32,
-    args: Vec<Argument>,
+/// A compiled Cargo dependency supplies expanded source, never a
+/// guessed signature from a call site or a name in the binary.
+pub(super) type Saved = HashMap<String, Definition>;
+
+pub(super) struct Definition {
+    source: lex::Saved,
+    split: usize,
+    loc: Loc,
+    module: String,
+    abi: Abi,
+    pub array_traits: bool,
+    pub imports_alone: bool,
+}
+
+impl Definition {
+    pub fn tokens(&self) -> Vec<Token<'_>> {
+        self.source.tokens()
+    }
+
+    pub fn read<'a>(&self, tokens: &'a [Token<'a>]) -> Result<Template<'a>> {
+        let (sig, body) = tokens.split_at(self.split);
+        Template::parse(
+            &self.module,
+            Cursor::new(sig, self.loc.file),
+            Cursor::new(body, self.loc.file),
+            self.loc,
+            self.abi,
+        )
+    }
+}
+
+pub(super) struct Instance {
+    pub library: Option<Arc<modules::Library>>,
+    pub path: String,
+    pub id: u32,
+    pub args: Vec<Argument>,
 }
 
 #[derive(Default)]
-pub(super) struct Instances {
-    pub constructors: std::collections::BTreeMap<String, (Loc, Vec<Local>)>,
-    known: HashMap<String, u32>,
-    pending: Vec<Instance>,
+pub(crate) struct Instances {
+    pub(super) constructors: std::collections::BTreeMap<String, (Loc, Vec<Local>)>,
+    known: HashMap<(Loc, String), u32>,
+    pub(super) pending: Vec<Instance>,
 }
 
 pub(super) struct Calls<'p, 'a> {
     pub templates: &'p Templates<'a>,
+    pub library: Option<&'p Arc<modules::Library>>,
     pub instances: &'p mut Instances,
     pub names: &'p Names,
     pub krate: &'p str,
@@ -69,6 +102,7 @@ pub(super) struct Calls<'p, 'a> {
     // parameter a simple copy or borrow came from, even if several
     // parameters have the same concrete type.
     pub receivers: HashMap<u32, String>,
+    pub slices: HashMap<u32, Cursor<'a>>,
 }
 
 pub(super) fn parameters<'a>(head: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
@@ -268,20 +302,39 @@ impl<'a> Templates<'a> {
         );
     }
 
-    pub fn next(
-        &mut self,
-        instances: &mut Instances,
-        root: &Names,
-    ) -> Result<Option<(String, u32, Cursor<'a>, Names)>> {
-        let Some(instance) = instances.pending.pop() else {
-            return Ok(None);
-        };
+    pub fn save(&self, scope: impl Fn(&str) -> (bool, bool)) -> Saved {
+        self.by_path
+            .iter()
+            .map(|(path, t)| {
+                let (array_traits, imports_alone) = scope(&t.module);
+                (
+                    path.clone(),
+                    Definition {
+                        source: lex::Saved::new(t.original.t.iter().chain(t.body.t)),
+                        split: t.original.t.len(),
+                        loc: t.loc,
+                        module: t.module.clone(),
+                        abi: t.abi,
+                        array_traits,
+                        imports_alone,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    pub fn local(&mut self, instance: &Instance, root: &Names) -> Result<(String, Cursor<'a>, Names)> {
         let def = &self.by_path[&instance.path];
         let names = def.bind(root, &instance.args)?;
-        let result = (def.module.clone(), instance.id, def.body, names);
+        let result = (def.module.clone(), def.body, names);
         self.record_signature(instance.id, def.signature, None);
-        Ok(Some(result))
+        Ok(result)
     }
+}
+
+pub(super) enum Target {
+    Local,
+    Library(Arc<modules::Library>, String),
 }
 
 enum ScalarMethod {
@@ -340,8 +393,12 @@ impl Template<'_> {
             if param.constant.is_some() {
                 continue;
             }
-            if root.types.is_struct(arg.ty) || scalar_calls {
+            let array = bounds::slice_element(&arg.text).is_some();
+            if root.types.is_struct(arg.ty) || scalar_calls || array && has_calls {
                 let traits = bounds::interfaces(self.original, &names, &self.module, param.name, arg.ty)?;
+                if array && !traits.iter().any(|path| path == methods::AS_REF) {
+                    return Err("missing Rust AsRef slice bound".into());
+                }
                 names.associated.bounds.insert(param.name.into(), traits);
             } else if has_calls {
                 // A trait on a generic parameter may shadow an inherent
@@ -839,26 +896,57 @@ impl Inference<'_, '_> {
 }
 
 impl<'a> Calls<'_, 'a> {
-    fn spelling(&self, value: &Expr) -> Option<Cursor<'a>> {
-        let EK::Load(lv) = &value.kind else { return None };
-        let EK::Local(id) = lv.kind else { return None };
-        self.templates.parameter(self.caller, id)
+    pub fn spelling(&self, value: &Expr) -> Option<Cursor<'a>> {
+        if let EK::Load(lv) = &value.kind
+            && let EK::Local(id) = lv.kind
+        {
+            return self
+                .templates
+                .parameter(self.caller, id)
+                .or_else(|| self.slices.get(&id).copied());
+        }
+        // A method returning a slice supplies its mutability even after
+        // `let bytes = buf.as_ref()`. Never look up an alias from the
+        // result signature in the caller's module.
+        let EK::Call(callee, _) = &value.kind else { return None };
+        let EK::Addr(place) = &callee.kind else { return None };
+        let EK::Func(id) = place.kind else { return None };
+        let result = self.templates.signatures.get(&id)?.result?;
+        let mut check = result;
+        borrow(&mut check).ok()?;
+        let mut element = check.group("[").ok()?;
+        primitive(element.ident().ok()?)?;
+        element.done().ok()?;
+        check.done().ok()?;
+        Some(result)
     }
 
     pub fn instance_name(&self, path: &str, args: &[Argument]) -> String {
-        let display = args.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(",");
-        format!("{}::{path}::<{display}>", self.krate)
+        Self::symbol(self.krate, path, args)
     }
 
-    fn specialize(&mut self, prog: &mut Program, path: &str, args: Vec<Argument>) -> Result<u32> {
-        let name = self.instance_name(path, &args);
-        if let Some(&id) = self.instances.known.get(&name) {
+    fn symbol(krate: &str, path: &str, args: &[Argument]) -> String {
+        let display = args.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(",");
+        format!("{krate}::{path}::<{display}>")
+    }
+
+    fn specialize(
+        &mut self,
+        prog: &mut Program,
+        library: Option<&Arc<modules::Library>>,
+        path: &str,
+        def: &Template<'_>,
+        args: Vec<Argument>,
+    ) -> Result<u32> {
+        let (krate, root) = library.map_or((self.krate, self.names), |lib| (lib.krate.as_str(), &lib.names));
+        let name = Self::symbol(krate, path, &args);
+        let key = (def.loc, name.clone());
+        if let Some(&id) = self.instances.known.get(&key) {
             return Ok(id);
         }
         if self.instances.known.len() >= 4096 {
             return Err("Rust generic instantiation limit".into());
         }
-        let def = &self.templates.by_path[path];
         if def.abi == Abi::C
             && args.iter().any(|a| {
                 types::is_tuple(prog, a.ty)
@@ -869,7 +957,7 @@ impl<'a> Calls<'_, 'a> {
         {
             return Err("passing a Rust tuple or variant through the C ABI".into());
         }
-        let names = def.bind(self.names, &args)?;
+        let names = def.bind(root, &args)?;
         let mut head = def.signature;
         let mut f = declaration(Arc::from(name.as_str()), def.loc);
         let signature = signature(prog, &mut f, &mut head, def.abi == Abi::C, &names, &def.module)?;
@@ -878,8 +966,9 @@ impl<'a> Calls<'_, 'a> {
         let id = prog.funcs.len() as u32;
         prog.funcs.push(f);
         register_function(prog, id, def.abi, true, false, signature);
-        self.instances.known.insert(name, id);
+        self.instances.known.insert(key, id);
         self.instances.pending.push(Instance {
+            library: library.cloned(),
             path: path.to_owned(),
             id,
             args,
@@ -894,12 +983,10 @@ impl Parser<'_, '_> {
     // two parameters specialize to the same primitive.
     pub(super) fn check_generic_comparison(&self, value: &Expr, name: &str) -> Result<()> {
         if matches!(name, "len" | "is_empty")
-            || !self
-                .names
-                .associated
-                .bounds
-                .keys()
-                .any(|p| self.names.primitive_params.contains(&modules::join(self.module, p)))
+            || !self.names.associated.bounds.iter().any(|(p, bounds)| {
+                self.names.primitive_params.contains(&modules::join(self.module, p))
+                    && !bounds.iter().any(|bound| bound == methods::AS_REF)
+            })
         {
             return Ok(());
         }
@@ -1004,6 +1091,7 @@ impl<'a> Parser<'_, 'a> {
         c: &mut Cursor<'a>,
         depth: usize,
         expected: Option<Expected<'_>>,
+        defining: Option<&Names>,
     ) -> Result<(Vec<Argument>, Vec<Expr>)> {
         let mut args = vec![None; def.params.len()];
         if c.eat("<") {
@@ -1074,7 +1162,7 @@ impl<'a> Parser<'_, 'a> {
                 prog: self.prog,
                 caller: &self.names,
                 module: self.module,
-                root: calls.map_or(&self.names, |calls| calls.names),
+                root: defining.unwrap_or_else(|| calls.map_or(&self.names, |calls| calls.names)),
                 def,
                 args: &mut args,
             };
@@ -1105,7 +1193,7 @@ impl<'a> Parser<'_, 'a> {
                 // A free function's parameter belongs to its defining module.
                 // Neither a caller's local imports nor generic bindings apply.
                 if let Origin::Parameter(module) = origin {
-                    inference.caller = inference.root;
+                    inference.caller = calls.map_or(&self.names, |calls| calls.names);
                     inference.module = module;
                 }
                 inference.infer(signature, Actual { ty, spelling })?;
@@ -1119,16 +1207,44 @@ impl<'a> Parser<'_, 'a> {
         Ok((args, values))
     }
 
+    pub(super) fn generic_target(&self, path: &str) -> Result<Option<Target>> {
+        let Some(calls) = &self.generics else { return Ok(None) };
+        if calls.templates.contains(path) {
+            return Ok(Some(Target::Local));
+        }
+        let (lib, item) = if let Some(found) = self.names.dependency_library(path)? {
+            found
+        } else if let Some(lib) = calls.library {
+            (lib, path.to_owned())
+        } else {
+            return Ok(None);
+        };
+        Ok(lib
+            .templates
+            .contains_key(&item)
+            .then(|| Target::Library(lib.clone(), item)))
+    }
+
     pub(super) fn generic_call(
         &mut self,
         loc: Loc,
         path: &str,
+        target: Target,
         c: &mut Cursor<'a>,
         depth: usize,
         expected: Option<Expected<'_>>,
     ) -> Result<Expr> {
         let calls = self.generics.as_ref().ok_or("generic call in a const expression")?;
-        let def = &calls.templates.by_path[path];
+        let (tokens, saved);
+        let (library, path, def) = match &target {
+            Target::Local => (None, path, &calls.templates.by_path[path]),
+            Target::Library(lib, item) => {
+                let source = &lib.templates[item];
+                tokens = source.tokens();
+                saved = source.read(&tokens)?;
+                (Some(lib), item.as_str(), &saved)
+            }
+        };
         let private = def.private_name.is_some()
             && calls
                 .templates
@@ -1137,8 +1253,12 @@ impl<'a> Parser<'_, 'a> {
                 .is_some_and(|s| s.free_path.is_some())
             && self.control.closure.is_none();
         let expected = expected.filter(|e| e.spelling.is_some());
-        let (args, values) = self.generic_arguments(def, c, depth, expected)?;
-        let id = self.generics.as_mut().unwrap().specialize(self.prog, path, args)?;
+        let (args, values) = self.generic_arguments(def, c, depth, expected, library.map(|lib| &lib.names))?;
+        let id = self
+            .generics
+            .as_mut()
+            .unwrap()
+            .specialize(self.prog, library, path, def, args)?;
         let ft = self.prog.funcs[id as usize].ty.clone();
         if ft.params.len() != values.len() {
             return Err("generic argument count mismatch".into());

@@ -1970,6 +1970,7 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
     opts.set_library_mode(&mut prog);
     let mut externs = parse::Externs::default();
     let mut libraries = crate::rust::Libraries::default();
+    let mut instances = crate::rust::Instances::default();
     let rust_options = opts.rust_options();
     let mut file_ids: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
     for (index, path) in paths.iter().enumerate() {
@@ -2017,21 +2018,30 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
             if !opts.rust.layouts.is_empty() && rust.layouts != opts.rust.layouts {
                 rust.to_mut().layouts.clone_from(&opts.rust.layouts);
             }
-            crate::rust::parse_unit(&mut prog, &mut externs, &ids, src, &rust, &mut libraries)
-                // A requested layout must resolve. Lenient mode cannot skip
-                // the crate and continue as if the option had not been given.
-                .map_err(|e| {
-                    // A layout for one Cargo library must not
-                    // prevent skipping unrelated, unsupported crates.
-                    let name = rust.instance.as_ref().or(rust.crate_name.as_ref());
-                    let required = rust.result_niches.keys().chain(rust.layouts.keys()).any(|full| {
+            crate::rust::parse_unit(
+                &mut prog,
+                &mut externs,
+                &ids,
+                src,
+                &rust,
+                &mut libraries,
+                &mut instances,
+            )
+            // A requested layout must resolve. Lenient mode cannot skip
+            // the crate and continue as if the option had not been given.
+            .map_err(|e| {
+                // A layout for one Cargo library must not
+                // prevent skipping unrelated, unsupported crates.
+                let name = rust.instance.as_ref().or(rust.crate_name.as_ref());
+                let required =
+                    rust.result_niches.keys().chain(rust.layouts.keys()).any(|full| {
                         name.is_none_or(|name| full.split_once("::").is_some_and(|(root, _)| root == name))
                     });
-                    vec![(
-                        at.filter(|_| rust.enum_empty.is_empty() && !required),
-                        format!("{}: {e}", path.display()),
-                    )]
-                })?;
+                vec![(
+                    at.filter(|_| rust.enum_empty.is_empty() && !required),
+                    format!("{}: {e}", path.display()),
+                )]
+            })?;
             // A Rust unit has no pragma, and no declaration this front end reads makes a
             // symbol weak: it stops at an attribute it does not know (`#[linkage]` is
             // one), in an `extern` block and on an item.  The address of a static or of a

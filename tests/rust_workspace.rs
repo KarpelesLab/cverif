@@ -2050,3 +2050,194 @@ fn expanded_roots_select_exactly_one_cargo_instance() {
         );
     }
 }
+
+#[test]
+fn rustc_dependency_generics_use_the_defining_module() {
+    use cverif::verify::{Status, verify};
+    use std::{fs, process::Command};
+    let target = "thumbv7em-none-eabi";
+    let libdir = Command::new("rustc")
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .unwrap();
+    if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
+        eprintln!("skipping generic dependency: install the {target} target");
+        return;
+    }
+    let dir = fixture(&format!("cargo-generic-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let root = dir.join("app.rs");
+    let helper = dir.join("helper.rs");
+    let source = r#"#![no_std]
+        mod ops {
+            const BASE: u32 = 9;
+            #[inline(always)]
+            fn adjust(x:u32) -> u32 { x.wrapping_add(BASE) }
+            #[inline(always)]
+            fn bias<const N:u32>(x:u32)->u32 { adjust(x).wrapping_add(N) }
+            #[inline(always)]
+            pub fn offset<const N:u32>(x:u32)->u32 { bias::<N>(x) }
+            #[inline(always)]
+            pub fn peek<T:AsRef<[u8]>>(input:T) -> u8 {
+                let view = input.as_ref();
+                if view.is_empty() { 0 } else { view[0] }
+            }
+            #[inline(always)]
+            pub fn count<T>(input:T)->usize where T:core::convert::AsRef<[u8]> {
+                input.as_ref().len().wrapping_add(1)
+            }
+        }
+        pub use ops::{offset, peek, count};
+    "#;
+    fs::write(&helper, source).unwrap();
+    let app = r#"#![no_std]
+        use math::offset as shift;
+        const BASE:u32=5;
+        fn adjust(x:u32)->u32 { x.wrapping_add(3) }
+        #[repr(C)] pub struct Buffer { data:[u8;4] }
+        impl AsRef<[u8]> for Buffer {
+            #[inline(always)]
+            fn as_ref(&self)->&[u8] { &self.data }
+        }
+        #[unsafe(no_mangle)] pub fn constant(x:u32)->u32 { shift::<BASE>(x) }
+        #[unsafe(no_mangle)] pub fn lookup(x:&[u8])->u8 { math::peek(x) }
+        #[unsafe(no_mangle)] pub fn through_method(x:&Buffer)->u8 {
+            let bytes=x.as_ref();
+            math::peek(bytes)
+        }
+        #[unsafe(no_mangle)] pub fn length(x:&mut [u8])->usize { math::count(x) }
+    "#;
+    fs::write(&root, app).unwrap();
+    let archive = dir.join("libactual_math.rlib");
+    let object = dir.join("app.o");
+    for (path, output, name) in [(&helper, &archive, "actual_math"), (&root, &object, "sensor")] {
+        let mut rustc = Command::new("rustc");
+        rustc.args([
+            "--target",
+            target,
+            "--edition=2024",
+            "--crate-name",
+            name,
+            "--crate-type=lib",
+            "-O",
+            "-Cpanic=abort",
+        ]);
+        if path == &root {
+            rustc
+                .args(["--emit=obj", "--extern"])
+                .arg(format!("math={}", archive.display()));
+        }
+        let out = rustc.arg(path).arg("-o").arg(output).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let image = cverif::image::Image::from_elf(&fs::read(object).unwrap()).unwrap();
+    let messages = [
+        artifact(&root, "firmware", "sensor", "lib"),
+        artifact(&helper, "math@1", "actual_math", "lib"),
+    ]
+    .join("\n")
+    .replace(r#""kind":["#, r#""edition":"2024","kind":["#);
+    let mut opts = cverif::c::Options::default();
+    opts.rust_targets = parse_with_metadata(&messages, Some(GRAPH), &opts.rust, Some("sensor")).unwrap();
+    let paths: Vec<_> = opts.rust_targets.iter().map(|t| t.path.clone()).collect();
+    let check = |lib: &str, changed: bool| {
+        fs::write(&helper, lib).unwrap();
+        let p = cverif::c::parse_files(&paths, &opts).unwrap();
+        let problems: Vec<_> = p
+            .funcs
+            .iter()
+            .filter_map(|f| f.unsupported.as_ref().map(|s| (&f.name, s)))
+            .collect();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            p.funcs
+                .iter()
+                .filter(|f| &*f.name == "actual_math::ops::peek::<&[u8]>")
+                .count(),
+            1
+        );
+        let report = verify(&p, &image, &Default::default());
+        assert_eq!(report.funcs.len(), 4, "{report:?}");
+        for f in report.funcs {
+            if changed {
+                assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+            } else {
+                assert_eq!(f.status, Status::Proved, "{f:?}");
+            }
+        }
+    };
+    check(source, false);
+    check(
+        &source
+            .replace("= 9", "= 11")
+            .replace("view[0]", "view[0] ^ 1")
+            .replace("wrapping_add(1)", "wrapping_add(2)"),
+        true,
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dependency_generics_follow_reexports_and_check_bounds() {
+    use cverif::verify::{Status, verify};
+    use std::fs;
+    let dir = fixture("cargo-generic-reexport");
+    fs::create_dir_all(&dir).unwrap();
+    let root = dir.join("app.rs");
+    let library = dir.join("lib.rs");
+    let facade = dir.join("facade.rs");
+    let messages = [
+        artifact(&root, "firmware", "sensor", "lib"),
+        artifact(&library, "math@1", "actual_math", "lib"),
+        artifact(&facade, "shim", "shim", "lib"),
+    ]
+    .join("\n")
+    .replace(r#""kind":["#, r#""edition":"2024","kind":["#);
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"api","pkg":"shim","dep_kinds":[{"kind":null}]}]},
+        {"id":"shim","deps":[{"name":"math","pkg":"math@1","dep_kinds":[{"kind":null}]}]},
+        {"id":"math@1","deps":[]}
+    ]}}"#;
+    fs::write(
+        &facade,
+        "pub use math::size as length; pub fn again(x:&[u8])->usize { length(x) }",
+    )
+    .unwrap();
+    fs::write(
+        &root,
+        "#[unsafe(no_mangle)] pub fn test(x:&[u8])->usize { api::length::<&[u8]>(x) }",
+    )
+    .unwrap();
+    let mut opts = cverif::c::Options::default();
+    opts.rust_targets = parse_with_metadata(&messages, Some(graph), &opts.rust, Some("sensor")).unwrap();
+    let paths: Vec<_> = opts.rust_targets.iter().map(|t| t.path.clone()).collect();
+    let image = cverif::image::Image::from_raw(&[8, 0x46, 0x70, 0x47], 0x1000, "00001000 T test\n").unwrap();
+    let check = |source: &str| {
+        fs::write(&library, source).unwrap();
+        let p = cverif::c::parse_files(&paths, &opts).unwrap();
+        let mut report = verify(&p, &image, &Default::default());
+        let status = report.funcs.remove(0).status;
+        if status == Status::Proved {
+            assert_eq!(
+                p.funcs
+                    .iter()
+                    .filter(|f| &*f.name == "actual_math::size::<&[u8]>")
+                    .count(),
+                1
+            );
+        }
+        status
+    };
+    let source = "pub fn size<T:AsRef<[u8]>>(input:T)->usize { input.as_ref().len() }";
+    assert_eq!(check(source), Status::Proved);
+    for bad in [
+        source.replace("[u8]", "[u16]"),
+        source.replace(":AsRef<[u8]>", ""),
+        format!("pub trait AsRef<T:?Sized> {{fn as_ref(&self)->&T;}} {source}"),
+        source.replace("AsRef", "AsMut"),
+    ] {
+        let status = check(&bad);
+        assert!(matches!(status, Status::Unsupported(_)), "{bad}: {status:?}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

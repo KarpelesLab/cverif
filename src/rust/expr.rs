@@ -1575,7 +1575,7 @@ impl<'a> Parser<'_, 'a> {
                         if let Some(def) = self.const_target(&name, &path)? {
                             return self.generic_const_call(loc, &path, &def, c, depth, want);
                         }
-                        if !self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
+                        let Some(target) = self.generic_target(&path)? else {
                             if !self.functions.contains_key(&path)
                                 && let Some(item) = self.names.cmp_path(&path)
                             {
@@ -1587,8 +1587,8 @@ impl<'a> Parser<'_, 'a> {
                                 return self.core_memory_call(item, c, depth);
                             }
                             return Err(format!("unknown generic function '{name}'"));
-                        }
-                        return self.generic_call(loc, &path, c, depth, expected);
+                        };
+                        return self.generic_call(loc, &path, target, c, depth, expected);
                     }
                     name.push_str("::");
                     name.push_str(c.ident()?);
@@ -1694,8 +1694,10 @@ impl<'a> Parser<'_, 'a> {
                     c.next()?;
                     return self.inline_asm(loc, c.group("(")?, depth);
                 }
-                if c.peek() == "(" && self.generics.as_ref().is_some_and(|g| g.templates.contains(&path)) {
-                    return self.generic_call(loc, &path, c, depth, expected);
+                if c.peek() == "("
+                    && let Some(target) = self.generic_target(&path)?
+                {
+                    return self.generic_call(loc, &path, target, c, depth, expected);
                 }
                 if let Some(id) = self.names.static_id(&path)? {
                     let ty = self.prog.globals[id as usize].ty;

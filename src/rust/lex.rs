@@ -48,6 +48,58 @@ impl Token<'_> {
     }
 }
 
+/// Full token metadata matters when a generic body is read after its
+/// crate's source buffers have gone away. Pack all spellings into one
+/// buffer instead of allocating separately for every punctuation token.
+#[derive(Clone)]
+pub(super) struct Saved {
+    text: String,
+    tokens: Vec<SavedToken>,
+}
+
+#[derive(Clone)]
+struct SavedToken {
+    end: usize,
+    line: u32,
+    fragment: Option<Fragment>,
+    local: Option<std::sync::Arc<str>>,
+}
+
+impl Saved {
+    pub fn new<'s>(source: impl Iterator<Item = &'s Token<'s>>) -> Self {
+        let mut text = String::new();
+        let tokens = source
+            .map(|t| {
+                text.push_str(t.text);
+                SavedToken {
+                    end: text.len(),
+                    line: t.line,
+                    fragment: t.fragment,
+                    local: t.local.clone(),
+                }
+            })
+            .collect();
+        Self { text, tokens }
+    }
+
+    pub fn tokens(&self) -> Vec<Token<'_>> {
+        let mut start = 0;
+        self.tokens
+            .iter()
+            .map(|t| {
+                let text = &self.text[start..t.end];
+                start = t.end;
+                Token {
+                    text,
+                    line: t.line,
+                    fragment: t.fragment,
+                    local: t.local.clone(),
+                }
+            })
+            .collect()
+    }
+}
+
 type Length = Result<usize, &'static str>;
 
 fn block_comment(s: &[u8]) -> Length {

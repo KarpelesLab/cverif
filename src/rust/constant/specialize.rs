@@ -2,15 +2,6 @@
 //! calls separate from runtime monomorphizations and linker symbols.
 use super::*;
 
-// Cargo libraries outlive their input buffers. Retain expanded tokens,
-// including the hygienic names of macro-generated parameters and locals.
-struct SavedToken {
-    text: String,
-    line: u32,
-    fragment: Option<lex::Fragment>,
-    local: Option<Arc<str>>,
-}
-
 #[derive(Clone)]
 pub(in crate::rust) struct Template {
     pub(super) scope: Scope,
@@ -19,23 +10,13 @@ pub(in crate::rust) struct Template {
     module: String,
     loc: Loc,
     c_abi: bool,
-    tokens: Arc<[SavedToken]>,
+    tokens: Arc<lex::Saved>,
     split: usize,
 }
 
 impl Template {
     pub(super) fn new(module: &str, head: Cursor<'_>, body: Cursor<'_>, loc: Loc, c_abi: bool) -> Self {
-        let tokens = head
-            .t
-            .iter()
-            .chain(body.t)
-            .map(|t| SavedToken {
-                text: t.text.into(),
-                line: t.line,
-                fragment: t.fragment,
-                local: t.local.clone(),
-            })
-            .collect();
+        let tokens = Arc::new(lex::Saved::new(head.t.iter().chain(body.t)));
         Self {
             scope: Scope::default(),
             owner: None,
@@ -46,18 +27,6 @@ impl Template {
             tokens,
             split: head.t.len(),
         }
-    }
-
-    fn tokens(&self) -> Vec<Token<'_>> {
-        self.tokens
-            .iter()
-            .map(|t| Token {
-                text: &t.text,
-                line: t.line,
-                fragment: t.fragment,
-                local: t.local.clone(),
-            })
-            .collect()
     }
 }
 
@@ -106,7 +75,7 @@ impl<'a> Parser<'_, 'a> {
         depth: usize,
         want: Option<TypeId>,
     ) -> Result<Expr> {
-        let tokens = source.tokens();
+        let tokens = source.tokens.tokens();
         let (head, body) = tokens.split_at(source.split);
         let abi = if source.c_abi { Abi::C } else { Abi::Native };
         let def = generic::Template::parse(
@@ -116,7 +85,7 @@ impl<'a> Parser<'_, 'a> {
             source.loc,
             abi,
         )?;
-        let (args, values) = self.generic_arguments(&def, c, depth, want.map(generic::Expected::plain))?;
+        let (args, values) = self.generic_arguments(&def, c, depth, want.map(generic::Expected::plain), None)?;
         if args
             .iter()
             .any(|arg| !self.prog.is_arith(arg.ty) || arg.value.is_some() && self.prog.is_float(arg.ty))

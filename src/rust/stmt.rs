@@ -561,6 +561,12 @@ impl<'a> Parser<'_, 'a> {
             if name == "_" {
                 return Ok(SK::Expr(value));
             }
+            if memory::slice_elem(self.prog, value.ty).is_some()
+                && let Some(calls) = &mut self.generics
+                && let Some(source) = spelling.or_else(|| calls.spelling(&value))
+            {
+                calls.slices.insert(self.locals.len() as u32, source);
+            }
             return Ok(self.binding(name, value));
         }
         if labels::starts(*c) && c.t.get(2).is_some_and(|t| matches!(t.text, "for" | "while")) {

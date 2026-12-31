@@ -19,6 +19,10 @@ pub(crate) struct Library {
     pub(super) macros: super::macros::Exports,
     pub(super) names: Names,
     pub(super) functions: HashMap<String, Function>,
+    pub(super) templates: super::generic::Saved,
+    pub(super) krate: String,
+    pub(super) overflow_checks: bool,
+    pub(super) standard_alloc: bool,
 }
 
 impl Library {
@@ -647,6 +651,10 @@ impl Names {
     }
 
     pub(super) fn dependency_item(&self, path: &str) -> Result<Option<(&Library, String)>> {
+        Ok(self.dependency_library(path)?.map(|(lib, item)| (lib.as_ref(), item)))
+    }
+
+    pub(super) fn dependency_library(&self, path: &str) -> Result<Option<(&Arc<Library>, String)>> {
         if !path.starts_with('@') {
             return Ok(None);
         }
@@ -659,7 +667,7 @@ impl Names {
             let lib = names
                 .dependencies
                 .get(name)
-                .and_then(Option::as_deref)
+                .and_then(Option::as_ref)
                 .ok_or_else(|| format!("unavailable Cargo dependency '{name}'"))?;
             names = &lib.names;
             path = names.resolve("", &format!("crate::{item}"))?;

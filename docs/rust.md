@@ -181,8 +181,11 @@ cverif target/thumbv7em-none-eabi/release/sensor --cargo-messages build.jsonl \
 cverif reads these files without running Cargo. It matches normal
 dependencies by package ID and uses Cargo's resolved names, including
 renames and inherited workspace dependencies. Calls can use direct paths,
-`use` aliases and re-exports of ordinary functions. The report lists the
-source root chosen for each dependency.
+`use` aliases and re-exports of ordinary and generic free functions.
+Each generic call supplies its concrete types and const arguments. Its
+expanded body uses the defining crate’s imports, helpers and overflow
+settings. Multiple callers of the same instance share one definition.
+The report lists the source root chosen for each dependency.
 
 A build can link several packages under one crate name: two versions of a
 library (`hex_conservative` 0.1 and 0.2 under the `bitcoin` crates), or two
@@ -1734,6 +1737,12 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   any alternatives whose bodies the verifier cannot read. An explicit
   call such as `<Buffer as AsRef<[u8]>>::as_ref(buf)` selects that
   particular implementation.
+- A parameter such as `T: AsRef<[u8]>` can receive a numeric array or
+  a borrowed slice. A call to `input.as_ref()` uses the original buffer
+  and length when the standard bound matches its element type. The same
+  applies to a `where` clause. A method returning a slice can supply its
+  mutability through a local such as `let bytes = buf.as_ref();`.
+  Unknown mutability and competing trait definitions can prevent this check.
 - A generic function can borrow a concrete record through a local trait
   bound, such as `fn read<T: Input>(x: &T) -> T::Word { x.read() }`.
   Direct parameter calls, associated items and qualified calls use the

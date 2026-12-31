@@ -1290,6 +1290,17 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn array_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         self.check_memory_method(name)?;
+        if name == "as_ref"
+            && self.generic_receiver(&x).is_some_and(|param| {
+                self.names.associated.bounds[param]
+                    .iter()
+                    .any(|path| path == methods::AS_REF)
+            })
+        {
+            args.done()?;
+            self.core_paths = true;
+            return self.as_slice_value(x);
+        }
         if self.generics.is_none()
             && matches!(name, "len" | "is_empty")
             && let Some((_, n)) = fixed(self.prog, x.ty)

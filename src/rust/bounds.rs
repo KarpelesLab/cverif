@@ -42,6 +42,19 @@ pub(super) fn type_tokens<'a>(c: &mut Cursor<'a>, outer: bool) -> Result<(Cursor
     Ok((Cursor::new(&start[..start.len() - c.t.len()], c.file), joint))
 }
 
+/// The element spelling of a concrete numeric slice or array, including
+/// the reference forwarding impls. The current target gives u32 and usize
+/// the same type ID, so check the spelling as well as the representation.
+pub(super) fn slice_element(arg: &str) -> Option<&str> {
+    let arg = arg
+        .strip_prefix("&mut ")
+        .or_else(|| arg.strip_prefix('&'))
+        .unwrap_or(arg);
+    let inner = arg.strip_prefix('[')?.strip_suffix(']')?;
+    let element = inner.split_once(';').map_or(inner, |(element, _)| element);
+    primitive(element).map(|_| element)
+}
+
 // A scalar specialization can use standard comparison traits. An
 // unknown bound may provide a method at an earlier auto-borrow step,
 // even when the same parameter also has a genuine Ord bound.
@@ -125,7 +138,12 @@ pub(super) fn visit_interfaces(
     let mut head = Cursor::new(&tokens, signature.file);
     let mut traits = Vec::new();
     let scalar = !names.types.is_struct(owner);
+    let slice = names
+        .primitive_names
+        .get(&modules::join(module, parameter))
+        .and_then(|name| slice_element(name));
     if scalar
+        && slice.is_none()
         && !(expr::integer(owner)
             || expr::float(owner)
             || matches!(owner, BOOL | RUST_CHAR)
@@ -140,6 +158,14 @@ pub(super) fn visit_interfaces(
         loop {
             if c.peek().starts_with('\'') {
                 c.next()?;
+            } else if let Some(element) = slice {
+                let path = methods::trait_name(c, names, module)?;
+                if path != methods::AS_REF
+                    || methods::slice_interface(c, &path, false)? != format!("{path}<[{element}]>")
+                {
+                    return Err(format!("unsupported Rust slice bound '{path}'"));
+                }
+                traits.push(path);
             } else if scalar {
                 for &interface in scalar_bound(c, names, module, parameter, owner)? {
                     if !traits.iter().any(|s| s == interface) {

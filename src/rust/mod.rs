@@ -61,6 +61,7 @@ pub(crate) mod variant;
 mod wide;
 
 use crate::c::{ast::*, lex::Loc, lower, parse::Externs};
+pub(crate) use generic::Instances;
 use lex::Token;
 pub(crate) use modules::Libraries;
 use modules::Names;
@@ -2226,6 +2227,7 @@ pub(crate) fn parse_unit(
     sources: &[files::Source],
     opts: &Options,
     libraries: &mut Libraries,
+    instances: &mut Instances,
 ) -> Result<()> {
     let (tokens, mut macros, mut macro_calls) = files::tokens(sources, opts, libraries)?;
     let name = opts.crate_id(&prog.files[ids[0] as usize])?;
@@ -2410,10 +2412,17 @@ pub(crate) fn parse_unit(
             return Err(format!("ambiguous Rust definition of {}", i.name));
         }
     }
-    let mut instances = generic::Instances::default();
+    let method_scope = |module: &str| {
+        (
+            declared != trait_count || incomplete.contains(module),
+            declared == trait_count && !unfinished.contains(module),
+        )
+    };
     let mut items = krate.items.into_iter();
     loop {
         let scoped;
+        let (instance, tokens, mut signatures);
+        let mut external = None;
         let (module, id, body, names) = if let Some(Item {
             bindings,
             interface,
@@ -2434,12 +2443,31 @@ pub(crate) fn parse_unit(
                 scoped = impls::bind(&krate.names, &module, &bindings)?;
                 (module, id, body, &scoped)
             }
-        } else if let Some((module, id, body, bindings)) = krate.templates.next(&mut instances, &krate.names)? {
-            scoped = bindings;
-            (module, id, body, &scoped)
         } else {
-            break;
+            let Some(next) = instances.pending.pop() else { break };
+            instance = next;
+            if let Some(lib) = &instance.library {
+                // A specialization requested from another crate sees only
+                // the declaring module's imports, functions and build flags.
+                let source = &lib.templates[&instance.path];
+                tokens = source.tokens();
+                let def = source.read(&tokens)?;
+                scoped = def.bind(&lib.names, &instance.args)?;
+                signatures = generic::Templates::default();
+                signatures.record_signature(instance.id, def.signature, None);
+                external = Some((lib, source, &signatures));
+                (def.module, instance.id, def.body, &scoped)
+            } else {
+                let (module, body, bindings) = krate.templates.local(&instance, &krate.names)?;
+                scoped = bindings;
+                (module, instance.id, body, &scoped)
+            }
         };
+        let (array_traits, imports_alone) = external.map_or_else(
+            || method_scope(&module),
+            |(_, source, _)| (source.array_traits, source.imports_alone),
+        );
+        let library = external.map(|(lib, _, _)| lib);
         let f = &prog.funcs[id as usize];
         let parsed = if let Some(why) = &f.unsupported {
             Err(why.clone())
@@ -2454,21 +2482,23 @@ pub(crate) fn parse_unit(
                     ..Default::default()
                 },
                 futures: future::State::new(&f.locals, names),
-                async_fns: Some(&krate.async_fns),
-                poll_methods: Some(&krate.poll_methods),
+                async_fns: library.is_none().then_some(&krate.async_fns),
+                poll_methods: library.is_none().then_some(&krate.poll_methods),
                 closures: HashMap::new(),
                 inferred_arrays: HashMap::new(),
                 module: &module,
                 names: std::borrow::Cow::Borrowed(names),
                 generics: Some(generic::Calls {
-                    templates: &krate.templates,
-                    names: &krate.names,
-                    instances: &mut instances,
-                    krate: &krate.name,
+                    templates: external.map_or(&krate.templates, |(_, _, templates)| templates),
+                    library,
+                    names: library.map_or(&krate.names, |lib| &lib.names),
+                    instances,
+                    krate: library.map_or(&krate.name, |lib| &lib.krate),
                     caller: id,
                     receivers: HashMap::new(),
+                    slices: HashMap::new(),
                 }),
-                functions: &functions,
+                functions: library.map_or(&functions, |lib| &lib.functions),
                 locals: f.locals.clone(),
                 scope: (0..f.nparams as u32).collect(),
                 ret: f.ty.ret,
@@ -2479,9 +2509,9 @@ pub(crate) fn parse_unit(
                             || prog.pointee(ty) == Some(names.types.ordering)
                             || tagged::enum_fields(prog, ty).any(|f| f.ty == names.types.ordering)
                     }),
-                overflow_checks: opts.overflow_checks,
-                array_traits: declared != trait_count || incomplete.contains(&module),
-                imports_alone: declared == trait_count && !unfinished.contains(&module),
+                overflow_checks: library.map_or(opts.overflow_checks, |lib| lib.overflow_checks),
+                array_traits,
+                imports_alone,
                 prog,
             };
             if parser.prog.rust[&id].pin_poll {
@@ -2503,7 +2533,7 @@ pub(crate) fn parse_unit(
                 if parser.core_paths {
                     parser.prog.rust.get_mut(&id).unwrap().core_paths = true;
                 }
-                if macro_calls.standard_alloc {
+                if library.map_or(macro_calls.standard_alloc, |lib| lib.standard_alloc) {
                     parser.prog.rust.get_mut(&id).unwrap().standard_alloc = true;
                 }
                 if parser.unchecked {
@@ -2538,7 +2568,7 @@ pub(crate) fn parse_unit(
     }
     // Generic constructors become known as the callers are lowered.
     // A supplied layout must match an exact source instance.
-    for (symbol, (loc, params)) in instances.constructors {
+    for (symbol, (loc, params)) in std::mem::take(&mut instances.constructors) {
         let full = format!("{symbol}{}", future::SUFFIX);
         let mut f = declaration(symbol.into(), loc);
         let tree = layouts
@@ -2572,6 +2602,10 @@ pub(crate) fn parse_unit(
                 macros,
                 names: krate.names,
                 functions,
+                templates: krate.templates.save(method_scope),
+                krate: krate.name,
+                overflow_checks: opts.overflow_checks,
+                standard_alloc: macro_calls.standard_alloc,
             }),
         );
     }

@@ -4,7 +4,7 @@ use super::*;
 
 use std::collections::HashSet;
 
-const AS_REF: &str = "core::convert::AsRef";
+pub(super) const AS_REF: &str = "core::convert::AsRef";
 const AS_MUT: &str = "core::convert::AsMut";
 
 pub(super) fn slice_conversion(path: &str) -> bool {
@@ -34,7 +34,7 @@ fn conversion_trait(names: &Names, module: &str, first: &str, path: &str) -> Opt
 
 // Preserve the argument's Rust spelling. Two slices (e.g. [u32] and
 // [usize]) can share a target representation and have different impls.
-fn slice_interface(c: &mut Tokens<'_, '_>, path: &str, outer: bool) -> Result<String> {
+pub(super) fn slice_interface(c: &mut Tokens<'_, '_>, path: &str, outer: bool) -> Result<String> {
     c.expect("<")?;
     let mut slice = c.group("[")?;
     let elem = slice.ident()?;

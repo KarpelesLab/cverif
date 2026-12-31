@@ -397,6 +397,10 @@ impl Library {
                 .collect(),
             names: Names::default(),
             functions: HashMap::new(),
+            templates: HashMap::new(),
+            krate: name.into(),
+            overflow_checks: false,
+            standard_alloc: false,
         }
     }
 
