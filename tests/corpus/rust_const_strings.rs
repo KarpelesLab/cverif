@@ -3,11 +3,10 @@
 mod table {
     pub const LOWER: &[u8; 16] = b"0123456789abcdef";
 }
-use table::LOWER;
 
 #[unsafe(no_mangle)]
 pub fn digit(x: u8) -> u8 {
-    LOWER[(x & 15) as usize]
+    table::LOWER[(x & 15) as usize]
 }
 
 #[unsafe(no_mangle)]
@@ -24,4 +23,12 @@ impl Label {
 #[unsafe(no_mangle)]
 pub fn label(x: usize) -> u8 {
     Label::TEXT.as_bytes()[x & 1]
+}
+
+#[unsafe(no_mangle)]
+pub fn folded() -> u8 {
+    const TABLE: &[u8] = b"A\0\xFF\n";
+    const LETTER: u8 = table::LOWER[table::LOWER.len() - 1];
+    const BYTE: u8 = TABLE[Label::TEXT.len() - 1];
+    LETTER ^ BYTE
 }

@@ -160,6 +160,11 @@ impl EvalContext<'_> {
         self.step(depth)?;
         let p = self.prog;
         p.types.get(e.ty as usize).ok_or(Invalid)?;
+        if f.control.is_some()
+            && let Some(bytes) = string::literal_data(p, e)
+        {
+            return Ok(Data::Literal(bytes.clone()));
+        }
         if !p.is_integer(e.ty) && !(f.control.is_some() && (e.ty == VOID || supported(p, e.ty))) {
             return Err(Invalid);
         }

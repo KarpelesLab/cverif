@@ -676,13 +676,17 @@ impl<'a> Parser<'_, 'a> {
         Ok((self.slice_value(data, count), true))
     }
 
+    fn const_array(&self, x: &Expr) -> Option<(TypeId, u32)> {
+        fixed(self.prog, x.ty).or_else(|| string::literal_data(self.prog, x).map(|data| (UCHAR, data.len() as u32)))
+    }
+
     pub(super) fn index(&mut self, x: Expr, index: Expr) -> Result<Expr> {
         let loc = x.loc;
         if !self.is_array(x.ty) {
             return Err("expected an array or slice".into());
         }
         if self.generics.is_none()
-            && let Some((elem, _)) = fixed(self.prog, x.ty)
+            && let Some((elem, _)) = self.const_array(&x)
         {
             // The isolated evaluator works on array values. Keep the
             // subscript as a place, without forming a machine address.
@@ -1303,7 +1307,7 @@ impl<'a> Parser<'_, 'a> {
         }
         if self.generics.is_none()
             && matches!(name, "len" | "is_empty")
-            && let Some((_, n)) = fixed(self.prog, x.ty)
+            && let Some((_, n)) = self.const_array(&x)
         {
             args.done()?;
             let loc = x.loc;

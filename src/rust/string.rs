@@ -99,6 +99,34 @@ pub(super) fn borrowed_literal(prog: &Program, ty: TypeId, token: &str) -> Resul
     Ok(data.into())
 }
 
+/// Recognize just the immediate address or view created by string_data
+/// and slice coercion. Neither field may hide an unevaluated expression.
+pub(super) fn literal_data<'p>(prog: &'p Program, value: &Expr) -> Option<&'p Arc<[u8]>> {
+    let (ptr, len) = if memory::slice_elem(prog, value.ty) == Some(UCHAR) {
+        let EK::Load(place) = &value.kind else { return None };
+        let EK::Compound { zero: false, items, .. } = &place.kind else {
+            return None;
+        };
+        let [(0, data), (4, count)] = items.as_slice() else {
+            return None;
+        };
+        let EK::Cast(ptr) = &data.kind else { return None };
+        let EK::Const(len) = count.kind else { return None };
+        (ptr.as_ref(), Some(len))
+    } else {
+        (value, None)
+    };
+    let EK::Addr(target) = &ptr.kind else { return None };
+    let EK::Str(id) = target.kind else { return None };
+    let bytes = prog.strings.get(id as usize)?;
+    let n = u32::try_from(bytes.len()).ok()?;
+    (memory::is_ref(prog, ptr.ty)
+        && prog.pointee(ptr.ty) == Some(target.ty)
+        && memory::fixed(prog, target.ty) == Some((UCHAR, n))
+        && len.is_none_or(|len| len == u64::from(n)))
+    .then_some(bytes)
+}
+
 pub(super) fn byte_view(prog: &Program, ty: TypeId) -> bool {
     memory::slice_elem(prog, ty) == Some(UCHAR)
         || memory::is_ref(prog, ty)

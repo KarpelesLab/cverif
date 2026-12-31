@@ -25,8 +25,12 @@ impl Place {
 
 impl Data {
     pub(super) fn element(&self, i: usize) -> Eval<Data> {
-        let Self::Array(values) = self else { return Err(Invalid) };
-        values.get(i).copied().map(Self::Scalar).ok_or(Invalid)
+        let value = match self {
+            Self::Array(values) => values.get(i).copied(),
+            Self::Literal(bytes) => bytes.get(i).copied().map(u64::from),
+            Self::Scalar(_) => None,
+        };
+        value.map(Self::Scalar).ok_or(Invalid)
     }
 }
 
@@ -82,11 +86,7 @@ impl EvalContext<'_> {
             // Only a direct copy of a byte literal. General pointer
             // reads are outside the constant evaluator's memory model.
             EK::Deref(ptr) if elem == UCHAR => {
-                let EK::Addr(target) = &ptr.kind else {
-                    return Err(Invalid);
-                };
-                let EK::Str(id) = target.kind else { return Err(Invalid) };
-                let bytes = self.prog.strings.get(id as usize).ok_or(Invalid)?;
+                let bytes = string::literal_data(self.prog, ptr).ok_or(Invalid)?;
                 if bytes.len() != n as usize {
                     return Err(Invalid);
                 }

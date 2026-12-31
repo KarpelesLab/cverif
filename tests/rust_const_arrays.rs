@@ -56,6 +56,13 @@ fn const_array_uses_have_independent_storage() {
             10,
         ),
         ("const A:[u8;0]=[];", "if A.is_empty() { 7 } else { 3 }", 7),
+        (r#"const A:&[u8;0]=b"";"#, "if A.is_empty() { 7 } else { 3 }", 7),
+        (r#"const A:&[u8]=b"abc";"#, "A[A.len()-1] as i32", 99),
+        (
+            r#"const A:&[u8;3]=b"abc";"#,
+            "{let mut i=0; A[{i+=1;i}] as i32 + i as i32}",
+            99,
+        ),
         ("", "[7,8].len() as i32", 2),
         ("", "{let mut n=0i32;let a=[{n+=1;n};0];if a.is_empty(){n}else{7}}", 1),
         (
@@ -118,6 +125,11 @@ fn invalid_array_initializers_and_accesses_fail_closed() {
         "const A:[u8;2]=[7,missing()];const V:u8=A[0];",
         "const A:[u8;2]=B;const B:[u8;2]=A;const V:u8=A[0];",
         "const A:[u8;2]=[7;2];const V:u8=A[2];",
+        r#"const A:&[u8;1]=b"7";const V:u8=A[1];"#,
+        r#"const A:&[u8]=b"7";const V:u8=A[{let i = 1usize;i}];"#,
+        r#"const A:&[u8]=b"7";const V:u8=A[1/0];"#,
+        r#"const A:&str="7";const V:u8=A[0];"#,
+        r#"const A:&[u8;1]=b"7";const V:u8={A[0]=7;A[0]};"#,
         "const A:[u8;2]=[7;2];const V:u8={let i=2usize; A[i]};",
         "const V:u8={let mut a=[7u8;2];a[2]=8;a[0]};",
         "const V:u8={let mut a=[7u8;2];a[2]+=8;a[0]};",
@@ -327,14 +339,14 @@ fn cli_checks_data_only_crates_and_rejects_empty_comparisons() {
 
 #[test]
 fn rustc_reads_borrowed_literal_constants() {
-    rust_source::check_fixture_with("rust_const_strings", 3, |image| {
+    rust_source::check_fixture_with("rust_const_strings", 4, |image| {
         let changed = include_str!("corpus/rust_const_strings.rs")
             .replace("9abcdef", "9abcdeF")
             .replace(r"\xFF", r"\x00")
             .replace("μs", "βs");
         let p = cverif::rust::parse_text("rust_const_strings.rs", &changed).unwrap();
         let report = verify(&p, image, &Default::default());
-        for name in ["digit", "escaped", "label"] {
+        for name in ["digit", "escaped", "label", "folded"] {
             let f = report.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
         }
@@ -355,7 +367,9 @@ fn borrowed_literals_keep_their_type_and_bounds() {
         let src = format!("{declaration} #[no_mangle] fn f()->usize {{ A.len() }}");
         assert!(matches!(result(&src, 1), Status::Unsupported(_)), "{src}");
     }
-    let src = r#"const A:&[u8;2]=br"aa"; #[no_mangle] fn f(i:usize)->u32 { A[i & 1] as u32 }"#;
+    let src = r#"mod data { pub const A:&[u8;2]=br"aa"; }
+                 use data::A;
+                 #[no_mangle] fn f(i:usize)->u32 { A[i & 1] as u32 }"#;
     assert_eq!(result(src, b'a'), Status::Proved);
     assert!(matches!(
         result(&src.replace("i & 1", "i"), b'a'),

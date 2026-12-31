@@ -530,9 +530,10 @@ A constant can borrow a byte string literal as `&[u8; N]` or `&[u8]`,
 or a UTF-8 string literal as `&str`. For example, given
 `const DIGITS: &[u8; 16] = b"0123456789abcdef";`, a function can read
 `DIGITS[(x & 15) as usize]`. The array length must match the decoded byte
-count. The initializer must be a literal. When the compiler folds away
-two literals, a comparison that depends on whether they share storage
-stays unsupported.
+count. The initializer must be a literal. Another constant can use
+`DIGITS[DIGITS.len() - 1]` with the same bounds checks as an array.
+When the compiler folds away two literals, a comparison that depends
+on whether they share storage stays unsupported.
 
 During constant evaluation, `.len()` and `.is_empty()` on arrays require
 complete local trait declarations, no competing trait method and no
