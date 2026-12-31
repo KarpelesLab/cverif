@@ -4766,12 +4766,18 @@ pub fn mem_fill(ctx: &mut Ctx, mem: &mut Mem, dst: T, byte: T, n: u32) {
     }
 }
 
+// Original shared byte inputs protected for this call. Reassigning
+// a parameter local does not transfer this protection.
+#[derive(Clone, Copy, PartialEq)]
+enum BorrowedBytes {
+    Array(T, u32),
+    Slice(T, T),
+}
+
 #[derive(Clone, PartialEq)]
 struct Frame {
     func: u32,
-    // Original shared byte-array parameters, protected for this call.
-    // Reassigning a parameter local does not transfer this protection.
-    borrowed_bytes: Box<[(T, u32)]>,
+    borrowed_bytes: Box<[BorrowedBytes]>,
     locals: Vec<T>,
     /// Objects allocated with `alloca` or for variable-length arrays; they die with the frame.
     allocas: Vec<T>,
@@ -14372,6 +14378,10 @@ impl<'a> CExec<'a> {
                     }
                     return Ok(void);
                 }
+                if method == "deque_extend" {
+                    self.rust_deque_extend(ctx, args, &vals)?;
+                    return Ok(void);
+                }
                 if method == "deque_slot"
                     && let &[(queue, _), (dst, _), ref updated @ ..] = vals.as_slice()
                 {
@@ -14384,7 +14394,10 @@ impl<'a> CExec<'a> {
                     // array parameters cannot be overwritten during the call.
                     ctx.rust.deque_slot = true;
                     self.assume_disjoint(ctx, queue, header, dst, width)?;
-                    for &(src, n) in &self.frames.last().unwrap().borrowed_bytes {
+                    for &borrow in &self.frames.last().unwrap().borrowed_bytes {
+                        let BorrowedBytes::Array(src, n) = borrow else {
+                            continue;
+                        };
                         ctx.rust.deque_borrow = true;
                         for &(field, _) in updated {
                             self.assume_disjoint(ctx, src, n, field, 4)?;
@@ -18432,8 +18445,16 @@ impl<'a> CExec<'a> {
                     return None;
                 }
                 let address = *args?.get(i)?;
-                let n = crate::rust::byte_array_borrow(p, *f.ty.params.get(i)?)?;
-                Some((address, n))
+                let ty = *f.ty.params.get(i)?;
+                if crate::rust::byte_slice(p, ty) {
+                    let ptr = self.read(ctx, locals[i], 4);
+                    let at = ctx.tm.add_const(locals[i], 4);
+                    let len = self.read(ctx, at, 4);
+                    Some(BorrowedBytes::Slice(ptr, len))
+                } else {
+                    let n = crate::rust::byte_array_borrow(p, ty)?;
+                    Some(BorrowedBytes::Array(address, n))
+                }
             })
             .collect();
         self.frames.push(Frame {

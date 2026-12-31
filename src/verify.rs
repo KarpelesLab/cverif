@@ -17367,6 +17367,9 @@ fn verify_attempt(
             .assumes
             .push("A Rust VecDeque length does not exceed its capacity when a push begins".into());
     }
+    if ctx.rust.deque_extend {
+        out.report.assumes.push("Rust VecDeque extension starts with a valid head and length. Its destination bytes and length field do not overlap the source slice".into());
+    }
     if ctx.rust.deque_slot {
         out.report
             .assumes

@@ -131,7 +131,13 @@ impl<'a> Parser<'_, 'a> {
             ),
             _ => None,
         };
-        let arg = if let Some(ty) = arg {
+        let arg = if name == "extend" {
+            if self.prog.pointee(ptr_ty) != Some(UCHAR) {
+                return Err("VecDeque extension requires a known byte buffer".into());
+            }
+            let src = self.deque_source(&mut args, depth)?;
+            Some(self.save("<VecDeque input slice>", src))
+        } else if let Some(ty) = arg {
             let value = self.value_at(&mut args, Some(ty), depth + 1)?;
             args.eat(",");
             Some(self.save("<VecDeque argument>", value))
@@ -168,7 +174,7 @@ impl<'a> Parser<'_, 'a> {
                 )
             }
             "capacity" | "front" | "front_mut" | "back" | "back_mut" | "get" | "get_mut" | "pop_front" | "pop_back"
-            | "push_front" | "push_back" => {
+            | "push_front" | "push_back" | "extend" => {
                 if self.prog.pointee(ptr_ty).is_none() {
                     return Err("VecDeque access requires buf.cap and buf.ptr offsets".into());
                 }
@@ -181,6 +187,25 @@ impl<'a> Parser<'_, 'a> {
                 };
                 match name {
                     "capacity" => buffer.capacity,
+                    "extend" => {
+                        let (source, n) = self.array_parts(argument.unwrap())?;
+                        let owner = expr(loc, self.prog.ptr_to(ty), EK::Addr(Box::new(queue.clone())));
+                        let addr = expr(loc, self.prog.ptr_to(UINT), EK::Addr(Box::new(field(&queue, len))));
+                        self.builtin(
+                            "__builtin_rust.deque_extend".into(),
+                            VOID,
+                            vec![
+                                source,
+                                n,
+                                owner,
+                                addr,
+                                buffer.capacity,
+                                buffer.head,
+                                buffer.base,
+                                buffer.len,
+                            ],
+                        )
+                    }
                     "pop_front" | "pop_back" => self.deque_pop(buffer, &queue, head, len, name == "pop_front")?,
                     "push_front" | "push_back" => self.deque_push(
                         buffer,
@@ -201,6 +226,27 @@ impl<'a> Parser<'_, 'a> {
             result
         };
         Ok(sequence(save, result))
+    }
+
+    /// A named byte slice copied in order. No general Iterator or
+    /// Extend implementation is inferred from the method spelling.
+    fn deque_source(&mut self, args: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        let mut input = *args;
+        args.ident()?;
+        input.t = &input.t[..1];
+        let source = self.value_at(&mut input, None, depth + 1)?;
+        input.done()?;
+        if !byte_slice(self.prog, source.ty) {
+            return Err("expected a byte slice for VecDeque extension".into());
+        }
+        for step in ["iter", "copied"] {
+            self.check_memory_method(step)?;
+            args.expect(".")?;
+            args.expect(step)?;
+            args.group("(")?.done()?;
+        }
+        args.eat(",");
+        Ok(source)
     }
 
     fn deque_get(&mut self, buf: Buffer, name: &str, index: Option<Expr>) -> Result<Expr> {

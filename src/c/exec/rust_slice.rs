@@ -3,9 +3,28 @@
 
 use super::*;
 
+// Maximum number of elements to enumerate for a dynamic slice length.
+const MAX_DYNAMIC_ELEMENTS: u64 = 16;
+
 fn byte_count(ctx: &mut Ctx, count: T, stride: u32) -> R<u32> {
     inline_bytes(ctx, count, stride)?
         .ok_or_else(|| Stop::Unsupported("Rust slice operation requires a small bounded length".into()))
+}
+
+// For a copied slice iterator, keep examining short extensions even
+// if another path may append more than we can enumerate.
+fn deque_bytes(ctx: &mut Ctx, n: T) -> R<u32> {
+    if let Some(count) = inline_bytes(ctx, n, 1)? {
+        return Ok(count);
+    }
+    let limit = ctx.tm.konst(32, MAX_DYNAMIC_ELEMENTS);
+    let short = ctx.tm.ule(n, limit);
+    if !ctx.branch(short)? {
+        return Err(Stop::Truncated(format!(
+            "Rust VecDeque extension beyond the {MAX_DYNAMIC_ELEMENTS}-byte enumeration limit"
+        )));
+    }
+    byte_count(ctx, n, 1)
 }
 
 fn inline_bytes(ctx: &mut Ctx, count: T, stride: u32) -> R<Option<u32>> {
@@ -17,7 +36,7 @@ fn inline_bytes(ctx: &mut Ctx, count: T, stride: u32) -> R<Option<u32>> {
 
     // For a short dynamic range, explore each feasible size. Prove the
     // outer limit before splitting paths, so no length is silently lost.
-    let (mut lo, mut hi) = (0u64, limit.min(16));
+    let (mut lo, mut hi) = (0u64, limit.min(MAX_DYNAMIC_ELEMENTS));
     let upper = ctx.tm.konst(32, hi);
     let bounded = ctx.tm.ule(count, upper);
     if !ctx.implied(bounded) {
@@ -199,6 +218,89 @@ impl CExec<'_> {
             return self.unsupported("returned Rust slice may exceed isize::MAX bytes", e);
         }
         Ok(())
+    }
+
+    pub(super) fn rust_deque_extend(&mut self, ctx: &mut Ctx, args: &[Expr], vals: &[(T, bool)]) -> R<()> {
+        let &[
+            (src, _),
+            (n, _),
+            (header, _),
+            (len_addr, _),
+            (cap, _),
+            (head, _),
+            (base, _),
+            (len, _),
+        ] = vals
+        else {
+            return Err(Stop::Unsupported("invalid VecDeque extension".into()));
+        };
+        let p = self.prog();
+        let Some(header_size) = p.pointee(args[2].ty).and_then(|ty| p.size_of(ty)) else {
+            return Err(Stop::Unsupported("unknown VecDeque descriptor size".into()));
+        };
+        // A shared input stays readable throughout this call. A local
+        // slice made from raw memory need not carry that obligation.
+        let input = BorrowedBytes::Slice(src, n);
+        if !self.frames.last().is_some_and(|f| f.borrowed_bytes.contains(&input)) {
+            return Err(Stop::Unsupported(
+                "Rust VecDeque extension requires a shared byte slice parameter".into(),
+            ));
+        }
+        ctx.rust.deque_extend = true;
+        let fits = ctx.tm.ule(len, cap);
+        ctx.assume(fits)?;
+        let zero = ctx.tm.konst(32, 0);
+        let empty = ctx.tm.eq(cap, zero);
+        let head_zero = ctx.tm.eq(head, zero);
+        let no_storage = ctx.tm.and(empty, head_zero);
+        let inside = ctx.tm.ult(head, cap);
+        let valid = ctx.tm.or(no_storage, inside);
+        ctx.assume(valid)?;
+        let spare = ctx.tm.sub(cap, len);
+        let room = ctx.tm.ule(n, spare);
+        if !ctx.branch(room)? {
+            return Err(Stop::Truncated(
+                "Rust VecDeque growth (insufficient spare capacity)".into(),
+            ));
+        }
+        let count = deque_bytes(ctx, n)?;
+        if count == 0 {
+            return Ok(());
+        }
+        self.range_in_object(ctx, src, n)?;
+        self.assume_disjoint(ctx, src, count, len_addr, 4)?;
+        ctx.rust.deque_slot = true;
+        // The spare slots are contiguous, or split once at the end
+        // of the allocation. Keep offsets relative to each run.
+        let index = ctx.tm.add(head, len);
+        let inside = ctx.tm.ult(index, cap);
+        let reduced = ctx.tm.sub(index, cap);
+        let tail = if ctx.branch(inside)? { index } else { reduced };
+        let available = ctx.tm.sub(cap, tail);
+        let wraps = ctx.tm.ult(available, n);
+        let first = if count > 1 && ctx.branch(wraps)? {
+            deque_bytes(ctx, available)?
+        } else {
+            count
+        };
+        let Some(rest) = count.checked_sub(first) else {
+            return Err(Stop::Unsupported("inconsistent Rust VecDeque copy length".into()));
+        };
+        let start = ctx.tm.add(base, tail);
+        for (dst, offset, bytes) in [(start, 0, first), (base, first, rest)] {
+            if bytes == 0 {
+                continue;
+            }
+            self.assume_disjoint(ctx, header, header_size, dst, bytes)?;
+            self.assume_disjoint(ctx, src, count, dst, bytes)?;
+            let width = ctx.tm.konst(32, u64::from(bytes));
+            self.range_in_object(ctx, dst, width)?;
+            let from = ctx.tm.add_const(src, u64::from(offset));
+            self.inline_mem.push((self.events.len(), "memcpy", u64::from(bytes)));
+            self.copy(ctx, dst, from, bytes);
+        }
+        let new_len = ctx.tm.add(len, n);
+        self.store(ctx, len_addr, UINT, None, new_len)
     }
 
     fn swap_elements(&mut self, ctx: &mut Ctx, a: T, b: T, size: u8) {

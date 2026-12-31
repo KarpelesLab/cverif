@@ -1360,6 +1360,34 @@ A guard such as `q.len() < q.capacity()` rules out growth. A separate
 application limit alone does not establish spare capacity. Allocation,
 growth and dropping an owned deque remain unsupported.
 
+A byte deque can append a named shared `&[u8]` parameter with
+`q.items.extend(data.iter().copied())`. Supply the same buffer offsets
+as for a push. The verifier checks how much space is available, copies
+the bytes in order across the end of the buffer if necessary, and
+updates the length. The head stays in place. The following example
+also rules out growth.
+
+```rust
+fn put(q: &mut Queue, data: &[u8]) -> bool {
+    if data.len() > 3 || data.len() > q.items.capacity() - q.items.len() {
+        return false;
+    }
+    q.items.extend(data.iter().copied());
+    true
+}
+```
+
+The verifier assumes the deque begins with a valid head and length
+and its storage lies outside the descriptor. The input slice remains
+readable throughout the call, so its bytes cannot overlap the length
+field or the destination bytes. A reassigned slice must still match
+the pointer and length of a shared input. A raw pointer or mutable
+slice alone does not establish this. Variable copy lengths up to
+16 bytes can be checked by enumerating the lengths. Longer variable
+copies and possible growth keep the result `BOUNDED` when the checked
+paths agree. A known constant length can also use the ordinary inline
+copy limit, provided each part of a wrapped copy can be checked.
+
 For a tuple struct, use each field's zero-based declaration index.
 For example, in this build of
 `struct Reports(usize, VecDeque<[u8; 64]>);`, the deque in field

@@ -124,6 +124,7 @@ pub(crate) struct Assumptions {
     pub deque_capacity: bool,
     pub deque_push_len: bool,
     pub deque_slot: bool,
+    pub deque_extend: bool,
     pub deque_borrow: bool,
     pub array_abi: bool,
     pub native_array_abi: bool,
@@ -180,6 +181,11 @@ pub(crate) fn numeric_array_borrow(prog: &Program, ty: TypeId) -> bool {
 /// A borrow of a record containing a VecDeque.
 pub(crate) fn deque_borrow(prog: &Program, ty: TypeId) -> bool {
     memory::is_ref(prog, ty) && prog.pointee(ty).is_some_and(|t| deque::holder(prog, t))
+}
+
+/// A byte slice, excluding strings with the same ABI.
+pub(crate) fn byte_slice(prog: &Program, ty: TypeId) -> bool {
+    memory::slice_elem(prog, ty) == Some(UCHAR) && !memory::is_str(prog, ty)
 }
 
 /// Only a fixed array of bytes, without interior mutability.
@@ -2270,6 +2276,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             deque_capacity: false,
             deque_push_len: false,
             deque_slot: false,
+            deque_extend: false,
             deque_borrow: false,
             slice_variant_abi: !c_abi
                 && ty

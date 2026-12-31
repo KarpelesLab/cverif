@@ -368,3 +368,56 @@ fn deque_push_copies_the_entire_report() {
     let f = check(&thumb(&code));
     assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
 }
+
+#[test]
+fn rustc_deque_extend_wraps_a_short_slice() {
+    const SRC: &str = include_str!("corpus/rust_deque_extend.rs");
+    let opts = deque_layouts("rust_deque_extend", RAW, &["Queue"]);
+    rust_source::check_fixture_configured("rust_deque_extend", 1, &opts, |image| {
+        let check = |src: &str, image: &Image| {
+            let program = parse_text("rust_deque_extend.rs", src, &opts).unwrap();
+            let report = verify(&program, image, &Default::default());
+            assert_eq!(report.funcs.len(), 1);
+            report.funcs.into_iter().next().unwrap()
+        };
+        let good = check(SRC, image);
+        assert!(good.assumes.iter().any(|a| a.contains("VecDeque extension")));
+        // A different maximum, a missing append or dropping all the
+        // data after appending must all lose the proof.
+        for changed in [
+            SRC.replace("> 3", "> 2"),
+            SRC.replace("q.items.extend(data.iter().copied());", ""),
+            SRC.replace("    true", "    q.items.clear(); true"),
+        ] {
+            let bad = check(&changed, image);
+            assert!(matches!(bad.status, Status::Mismatch(_)), "{bad:?}");
+        }
+
+        // On a full deque one byte needs growth. Keep that path open.
+        let grow = SRC.replace(" || data.len() > q.items.capacity() - q.items.len()", "");
+        let open = check(&grow, image);
+        assert!(
+            matches!(&open.status, Status::Bounded(m) if m.contains("VecDeque growth")),
+            "{open:?}"
+        );
+
+        // An outlined helper must be checked through its instructions.
+        let Some(helper) = image
+            .symbols
+            .iter()
+            .find(|s| s.name.contains("11spec_extend") && s.name.contains("10SpecExtend"))
+        else {
+            return;
+        };
+        let mut wrong = image.clone();
+        let segment = wrong
+            .segments
+            .iter_mut()
+            .find(|s| helper.addr >= s.addr && ((helper.addr - s.addr) as usize + 2) <= s.data.len())
+            .unwrap();
+        let at = (helper.addr - segment.addr) as usize;
+        segment.data[at..at + 2].copy_from_slice(&0x4770u16.to_le_bytes()); // bx lr
+        let bad = check(SRC, &wrong);
+        assert!(matches!(bad.status, Status::Mismatch(_)), "{bad:?}");
+    });
+}
