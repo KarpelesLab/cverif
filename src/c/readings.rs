@@ -114,7 +114,7 @@ fn global_asm(text: &str) -> bool {
 /// The parser records consecutive spans in token order. The first
 /// reading can therefore borrow the shared runs directly, without
 /// rebuilding a whole unit's token buffer for each reader.
-fn view<'a>(pre: &Pre, decls: &UnitDecls, len: usize, mut tokens: impl Iterator<Item = &'a super::lex::Token>) -> View {
+fn view<'a>(pre: &Pre, decls: &UnitDecls, len: usize, mut tokens: impl Iterator<Item = (&'a Tok, Dep)>) -> View {
     let n = decls.spans.len();
     let mut v = View {
         texts: Vec::with_capacity(n),
@@ -152,8 +152,8 @@ fn view<'a>(pre: &Pre, decls: &UnitDecls, len: usize, mut tokens: impl Iterator<
         }
         for (part, range) in [(0, a.min(b)..body), (1, body..b)] {
             let mut seen: HashSet<&Rc<str>> = HashSet::new();
-            for (i, t) in tokens.by_ref().take(range.len()).enumerate() {
-                own[part] |= t.dep();
+            for (i, (tok, dep)) in tokens.by_ref().take(range.len()).enumerate() {
+                own[part] |= dep;
                 let text = &mut texts[part];
                 text.push(' ');
                 // (A structure laid out under a `#pragma pack` is another one than the
@@ -162,12 +162,12 @@ fn view<'a>(pre: &Pre, decls: &UnitDecls, len: usize, mut tokens: impl Iterator<
                     text.push_str(&format!("#pack({n}) "));
                 }
                 // (Every literal in full: `Token::text` abridges wide strings.)
-                match &t.tok {
+                match tok {
                     Tok::Ident(x) | Tok::Num(x) => text.push_str(x),
                     Tok::Punct(p) => text.push_str(p),
                     other => text.push_str(&format!("{other:?}")),
                 }
-                if let Tok::Ident(s) = &t.tok
+                if let Tok::Ident(s) = tok
                     && seen.insert(s)
                 {
                     mentions[part].push(s.clone());
@@ -416,7 +416,7 @@ pub(super) fn explore(
     shared: &Refutations,
     group: Option<&String>,
 ) -> Explored {
-    let bv = view(base, &base_decls.0, base_decls.1.len(), base_decls.1.without_file_ids());
+    let bv = view(base, &base_decls.0, base_decls.1.len(), base_decls.1.contents());
     drop(base_decls);
     let bd = name_deps(&bv);
     let mut atoms = base.atoms.clone();
@@ -524,7 +524,12 @@ pub(super) fn explore(
                 continue;
             }
         };
-        let v = view(&pre, &decls, decls.toks.len(), decls.toks.iter());
+        let v = view(
+            &pre,
+            &decls,
+            decls.toks.len(),
+            decls.toks.iter().map(|t| (&t.tok, t.dep())),
+        );
         drop(decls);
         let deps = name_deps(&v);
         // A reading the image's bytes refute: no build of it was linked into the image.

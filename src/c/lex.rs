@@ -4383,7 +4383,7 @@ pub fn parse_int(s: &str) -> Option<(u64, bool, u8)> {
 /// stored.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Toks {
-    runs: Vec<(u16, Rc<[Token]>)>,
+    runs: Vec<(u16, Rc<Run>)>,
     len: usize,
 }
 
@@ -4393,7 +4393,73 @@ const RUN_LINES: u32 = 32;
 /// The runs of the token streams stored in it (see [`Toks`]), by a hash of their tokens.
 #[derive(Default)]
 pub(crate) struct TokPool {
-    runs: std::sync::Mutex<HashMap<u64, Vec<Rc<[Token]>>>>,
+    runs: std::sync::Mutex<HashMap<u64, Vec<Rc<Run>>>>,
+}
+
+/// After preprocessing, a run usually has no macro marks or literal
+/// spellings left, and all its tokens depend on the same answers.
+/// Keep that mask once. A mixed run keeps the full tokens.
+#[derive(Debug)]
+enum Run {
+    Uniform(Dep, Box<[Plain]>),
+    Full(Box<[Token]>),
+}
+
+#[derive(Debug)]
+struct Plain {
+    tok: Tok,
+    line: u32,
+    bol: bool,
+    space: bool,
+}
+
+impl Run {
+    fn matches(&self, run: &[Token]) -> bool {
+        match self {
+            Self::Full(ts) => ts.len() == run.len() && ts.iter().zip(run).all(|(a, b)| same_token(a, b)),
+            Self::Uniform(dep, ts) => {
+                ts.len() == run.len()
+                    && ts.iter().zip(run).all(|(a, b)| {
+                        b.dep == *dep
+                            && b.hide.is_none()
+                            && b.literal.is_none()
+                            && a.tok == b.tok
+                            && a.line == b.loc.line
+                            && a.bol == b.bol
+                            && a.space == b.space
+                    })
+            }
+        }
+    }
+
+    fn take(it: &mut std::vec::IntoIter<Token>, count: usize) -> Self {
+        let run = &it.as_slice()[..count];
+        let dep = run[0].dep;
+        if run
+            .iter()
+            .all(|t| t.dep == dep && t.hide.is_none() && t.literal.is_none())
+        {
+            let ts = it
+                .take(count)
+                .map(|t| Plain {
+                    tok: t.tok,
+                    line: t.loc.line,
+                    bol: t.bol,
+                    space: t.space,
+                })
+                .collect();
+            Self::Uniform(dep, ts)
+        } else {
+            Self::Full(it.take(count).collect())
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Uniform(_, ts) => ts.len(),
+            Self::Full(ts) => ts.len(),
+        }
+    }
 }
 
 /// Whether two tokens are the same in everything (their file aside, which a run keeps for
@@ -4501,18 +4567,17 @@ impl TokPool {
         for (file, hash, count) in made {
             let run = &it.as_slice()[..count];
             let known = table.entry(hash).or_default();
-            let shared =
-                match (known.iter()).find(|k| k.len() == count && k.iter().zip(run).all(|(a, b)| same_token(a, b))) {
-                    Some(k) => {
-                        it.nth(count - 1);
-                        k.clone()
-                    }
-                    None => {
-                        let k: Rc<[Token]> = it.by_ref().take(count).collect();
-                        known.push(k.clone());
-                        k
-                    }
-                };
+            let shared = match known.iter().find(|k| k.matches(run)) {
+                Some(k) => {
+                    it.nth(count - 1);
+                    k.clone()
+                }
+                None => {
+                    let k = Rc::new(Run::take(&mut it, count));
+                    known.push(k.clone());
+                    k
+                }
+            };
             runs.push((file, shared));
         }
         Toks { runs, len }
@@ -4524,19 +4589,40 @@ impl Toks {
         self.len
     }
 
-    /// Borrow the tokens in order where only their contents matter. The
-    /// file number is stored on the run, so these tokens have file zero.
-    pub(super) fn without_file_ids(&self) -> impl Iterator<Item = &Token> {
-        self.runs.iter().flat_map(|(_, run)| run.iter())
+    /// Borrow just what comparing declarations needs.
+    pub(super) fn contents(&self) -> impl Iterator<Item = (&Tok, Dep)> {
+        self.runs.iter().flat_map(|(_, run)| {
+            (0..run.len()).map(|i| match &**run {
+                Run::Uniform(dep, ts) => (&ts[i].tok, *dep),
+                Run::Full(ts) => (&ts[i].tok, ts[i].dep),
+            })
+        })
     }
 
     /// The tokens, as they were stored.
     pub(crate) fn iter(&self) -> impl Iterator<Item = Token> + '_ {
         self.runs.iter().flat_map(|(file, run)| {
-            run.iter().map(move |t| {
-                let mut t = t.clone();
-                t.loc.file = *file;
-                t
+            (0..run.len()).map(move |i| match &**run {
+                Run::Uniform(dep, ts) => {
+                    let t = &ts[i];
+                    Token {
+                        tok: t.tok.clone(),
+                        loc: Loc {
+                            file: *file,
+                            line: t.line,
+                        },
+                        bol: t.bol,
+                        space: t.space,
+                        hide: None,
+                        literal: None,
+                        dep: *dep,
+                    }
+                }
+                Run::Full(ts) => {
+                    let mut t = ts[i].clone();
+                    t.loc.file = *file;
+                    t
+                }
             })
         })
     }
@@ -4684,6 +4770,33 @@ mod tests {
             assert!(Rc::ptr_eq(&x.1, &y.1), "the same tokens are held once");
         }
         assert_eq!((sb.runs[0].0, sb.runs[1].0), (3, 7));
+    }
+
+    /// The dependency hash folds both halves of the mask together.
+    /// Even when hashes coincide, keep every bit in both representations.
+    #[test]
+    fn shared_masks_and_mixed_runs_keep_exact_dependencies() {
+        let pool = TokPool::default();
+        let store = |d: Dep, mixed: bool| {
+            let mut toks = tokenize("unsigned x;", 17).unwrap();
+            for t in &mut toks {
+                t.dep = d;
+            }
+            if mixed {
+                toks[1].dep = DEP_MANY;
+            }
+            let stored = pool.store(toks.clone());
+            assert!(same_streams(&stored.to_vec(), &toks));
+            assert!(stored.contents().eq(toks.iter().map(|t| (&t.tok, t.dep))));
+            stored
+        };
+        let low = store(1, false);
+        let high = store(1 << 64, false);
+        let mixed = store(1, true);
+        assert!(matches!(&*low.runs[0].1, Run::Uniform(1, _)));
+        assert!(matches!(&*mixed.runs[0].1, Run::Full(_)));
+        assert!(!Rc::ptr_eq(&low.runs[0].1, &high.runs[0].1));
+        assert!(Rc::ptr_eq(&low.runs[0].1, &store(1, false).runs[0].1));
     }
 
     #[test]
