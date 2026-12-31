@@ -1076,14 +1076,17 @@ impl Image {
     /// a caller may be using either result.
     pub fn func_at(&self, addr: u32) -> Option<&Symbol> {
         let mut at = (self.symbols.iter()).filter(|s| s.kind == SymKind::Func && s.addr == addr);
-        let first = at.next()?;
+        Some(Self::preferred_func(at.next()?, at))
+    }
+
+    /// Select the name used for calls among the function symbols at one address, in
+    /// symbol-table order. Once selected, a divmod name wins over every later alias.
+    pub(crate) fn preferred_func<'a>(first: &'a Symbol, mut rest: impl Iterator<Item = &'a Symbol>) -> &'a Symbol {
         if first.name.ends_with("divmod") {
-            return Some(first);
+            return first;
         }
-        Some(
-            at.find(|s| s.name.starts_with("__aeabi_") && s.name.ends_with("divmod"))
-                .unwrap_or(first),
-        )
+        rest.find(|s| s.name.starts_with("__aeabi_") && s.name.ends_with("divmod"))
+            .unwrap_or(first)
     }
 
     /// Built for a processor with the 16-bit Thumb instruction set only (ARMv6-M), by the

@@ -1513,28 +1513,30 @@ impl Job<'_> {
 /// A function the source only declares, whose symbol is where a function the source defines
 /// was placed, is that definition under another name (`__attribute__((alias))`, an alias made
 /// by the linker): calls to it are calls to the definition.  Where no definition is known,
-/// every name of the address stands for the first one in the symbol table, which is how the
-/// binary's side of a call is named.  A weak symbol is left alone: the linker may still put
-/// other code behind that name.
+/// every name of the address stands for the one chosen by `Image::func_at` on the binary
+/// side of a call. A weak symbol is left alone because the linker may still put other code
+/// behind that name.
 fn aliases(prog: &Program, image: &Image, env: &mut CEnv) {
     let funcs = || image.symbols.iter().filter(|s| s.kind == SymKind::Func);
-    let weak = |n: &str| image.meta.weak_funcs.iter().any(|w| w == n);
-    let mut count: HashMap<&str, u32> = HashMap::new();
-    let mut first: HashMap<u32, &str> = HashMap::new();
+    let weak: HashSet<&str> = image.meta.weak_funcs.iter().map(String::as_str).collect();
+    // A name occurring more than once cannot identify an alias, even at one address.
+    let mut unique: HashMap<&str, Option<u32>> = HashMap::new();
+    let mut first: HashMap<u32, &crate::image::Symbol> = HashMap::new();
     for s in funcs() {
-        *count.entry(s.name.as_str()).or_default() += 1;
-        // (The name `Image::func_at` gives: the one the binary's side of a call gets.)
-        if let Some(f) = image.func_at(s.addr) {
-            first.entry(s.addr).or_insert(f.name.as_str());
-        }
+        unique.entry(&s.name).and_modify(|a| *a = None).or_insert(Some(s.addr));
+        // Keep the same name as Image::func_at without scanning the image per function.
+        first
+            .entry(s.addr)
+            .and_modify(|f| *f = Image::preferred_func(f, std::iter::once(s)))
+            .or_insert(s);
     }
     for s in funcs() {
-        let to = first[&s.addr];
+        let to = first[&s.addr].name.as_str();
         // (Code the source defines is known by the function placed there, not by a name.)
         if env.addr_to_func.contains_key(&s.addr) || env.copies.contains_key(&s.addr) {
             continue;
         }
-        if to != s.name && count[s.name.as_str()] == 1 && !weak(&s.name) && !weak(to) {
+        if to != s.name && unique[s.name.as_str()].is_some() && !weak.contains(s.name.as_str()) && !weak.contains(to) {
             env.canon.insert(s.name.clone(), to.to_string());
         }
     }
@@ -1542,13 +1544,10 @@ fn aliases(prog: &Program, image: &Image, env: &mut CEnv) {
     for (fid, f) in prog.funcs.iter().enumerate() {
         // (Nor the compiler's built-in: a call of it is never a call of the function the
         // program defines under its name, see `c::ast::Func::builtin`.)
-        if f.body.is_some() || f.is_static || f.builtin || weak(&f.name) {
+        if f.body.is_some() || f.is_static || f.builtin || weak.contains(&*f.name) {
             continue;
         }
-        if count.get(&*f.name) != Some(&1) {
-            continue;
-        }
-        let Some(addr) = image.func(&f.name).map(|s| s.addr) else {
+        let Some(&Some(addr)) = unique.get(&*f.name) else {
             continue;
         };
         // (Also where a further copy of the definition was placed: see `resolve_ambiguous`.)
@@ -1560,6 +1559,28 @@ fn aliases(prog: &Program, image: &Image, env: &mut CEnv) {
             env.alias_of[fid] = Some(def);
         }
     }
+}
+
+/// A function with internal linkage can be called from anywhere when a global symbol
+/// names its code, including any further copy. Several definitions can share an address.
+fn exported_functions(image: &Image, env: &CEnv) -> Vec<bool> {
+    let global: HashSet<u32> = image
+        .symbols
+        .iter()
+        .filter(|s| s.global && s.kind == SymKind::Func)
+        .map(|s| s.addr)
+        .collect();
+    let mut exported: Vec<_> = env
+        .func_addr
+        .iter()
+        .map(|a| a.is_some_and(|a| global.contains(&a)))
+        .collect();
+    for (&addr, &fid) in &env.copies {
+        if global.contains(&addr) && env.func_addr.get(fid as usize).is_some_and(Option::is_some) {
+            exported[fid as usize] = true;
+        }
+    }
+    exported
 }
 
 /// For each function, the first function of the program whose definition is the same as its
@@ -22702,19 +22723,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     }
     env.aliasing = opts.aliasing;
     crate::timing::mark("same definitions");
-    // A function with internal linkage that another, global symbol names as well (an alias)
-    // can be called from anywhere.
-    let exported: Vec<bool> = (env.func_addr.iter().enumerate())
-        .map(|(fid, a)| {
-            a.is_some_and(|a| {
-                image.symbols.iter().any(|s| {
-                    s.global
-                        && s.kind == crate::image::SymKind::Func
-                        && (s.addr == a || env.copies.get(&s.addr) == Some(&(fid as u32)))
-                })
-            })
-        })
-        .collect();
+    let exported = exported_functions(image, &env);
     // (What the callers pass is read from the calls the sources write.  A call read as
     // the library's function, of a function the program defines, is one the binary may
     // not make: the calls its body makes are then among those counted, never beyond them.)
@@ -24849,6 +24858,65 @@ fn private_conventions(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn global_function_names_export_aliases_and_copies() {
+        use super::{CEnv, Image, exported_functions};
+        let image = Image::from_raw(
+            &[0; 16],
+            0x1000,
+            "1000 t local\n1000 T also_global\n1002 t private\n1004 D data\n1006 T copy\n1008 t other_copy\n",
+        )
+        .unwrap();
+        let prog = crate::c::parse_text("app.c", "void entry(void) {}", &Default::default()).unwrap();
+        let mut env = CEnv::new(&prog, &image);
+        // The first two functions share code. Only the third has a global copy.
+        env.func_addr = vec![
+            Some(0x1000),
+            Some(0x1000),
+            Some(0x1002),
+            Some(0x1004),
+            Some(0x1008),
+            None,
+        ];
+        env.copies = [(0x1006, 2), (0x1008, 3), (0x1000, 5)].into();
+        assert_eq!(
+            exported_functions(&image, &env),
+            [true, true, true, false, false, false]
+        );
+    }
+
+    #[test]
+    fn indexed_aliases_follow_image_names_and_unique_declarations() {
+        use super::{CEnv, Image, aliases};
+        let mut image = Image::from_raw(
+            &[0; 16],
+            0x1000,
+            "1000 T __aeabi_uidiv\n1000 T __aeabi_uidivmod\n1000 T quotient\n\
+             1002 T Adivmod\n1002 T __aeabi_idivmod\n1004 T body\n1006 T through_copy\n\
+             1004 T weak_alias\n1004 T repeated\n1006 T repeated\n1008 T old\n1008 T second\n",
+        )
+        .unwrap();
+        image.meta.weak_funcs.push("weak_alias".into());
+        let src = "void body(void) {} void through_copy(void); void weak_alias(void); void repeated(void);";
+        let prog = crate::c::parse_text("app.c", src, &Default::default()).unwrap();
+        let mut env = CEnv::new(&prog, &image);
+        let fid = |name: &str| prog.funcs.iter().position(|f| &*f.name == name).unwrap();
+        let body = fid("body") as u32;
+        env.copies.insert(0x1006, body);
+        aliases(&prog, &image, &mut env);
+        assert_eq!(env.alias_of[fid("through_copy")], Some(body));
+        assert_eq!(env.alias_of[fid("weak_alias")], None);
+        assert_eq!(env.alias_of[fid("repeated")], None);
+        assert_eq!(env.canon["__aeabi_uidiv"], "__aeabi_uidivmod");
+        assert_eq!(env.canon["quotient"], "__aeabi_uidivmod");
+        assert_eq!(env.canon["__aeabi_idivmod"], "Adivmod");
+        assert_eq!(env.canon["second"], "old");
+        for (name, canonical) in &env.canon {
+            let addr = image.func(name).unwrap().addr;
+            assert_eq!(canonical, &image.func_at(addr).unwrap().name);
+        }
+    }
+
     /// Every `thread_local` of the sources is in `THREAD_LOCALS`, and nothing else is: one
     /// that is added has to be given a place there, which is where it is asked what a
     /// verification that unwinds leaves in it (see `ThreadState`).
