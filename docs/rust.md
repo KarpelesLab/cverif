@@ -2383,9 +2383,14 @@ requirements.
   byte slice or byte array. `as_bytes` and `as_bytes_mut` expose the
   bytes of a string in place. Unsafe callers must supply valid UTF-8
   and restore validity after mutable byte access before using the
-  string again. Checked `core::str::from_utf8` and `from_utf8_mut` validate borrowed byte
-  arrays and slices up to 1,024 bytes when the length is known, or
-  16 bytes when it varies along a path. The local `Result` preserves
+  string again. Checked `core::str::from_utf8` and `from_utf8_mut` validate
+  borrowed byte arrays and slices. The checker can validate the whole
+  input in one expression for a known length up to 1,024 bytes or a
+  variable length up to 16 bytes. For other lengths it scans one UTF-8
+  scalar at a time until the first error or the end. A bad prefix can
+  therefore decide the result regardless of the length of the tail.
+  A scan that reaches an exploration limit leaves the proof open.
+  The local `Result` preserves
   the original view on success, so writes through the mutable string
   update the input bytes. On failure, `valid_up_to()` counts the
   valid prefix and `error_len()` returns the malformed sequence length

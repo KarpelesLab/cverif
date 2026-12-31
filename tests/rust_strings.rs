@@ -620,7 +620,6 @@ fn checked_utf8_preserves_views_and_panic_obligations() {
         assert_eq!(zero(&src), Status::Proved, "{src}");
     }
     for body in [
-        "core::str::from_utf8(s).is_ok() as usize",
         "core::str::from_utf8(words).is_ok() as usize",
         r#"core::str::from_utf8("hello").is_ok() as usize"#,
         r#"core::str::from_utf8(b"\xff").unwrap().len()"#,
@@ -654,6 +653,41 @@ fn checked_utf8_preserves_views_and_panic_obligations() {
 }
 
 #[test]
+fn checked_utf8_scans_past_the_old_slice_bound() {
+    // The tail is arbitrary and can have any length. The first invalid
+    // scalar still fully determines the result, including both offsets.
+    for (bytes, valid, bad) in [
+        (b"\xff".as_slice(), 0, 1),
+        (b"\xc2\x80\xe0\x9f", 2, 1),
+        (b"\xed\xa0", 0, 1),
+        (b"\xf0\x8f", 0, 1),
+        (b"\xf4\x90", 0, 1),
+        (b"\xf4\x8f\xbf\xbf\xe2\x82!", 4, 2),
+        (b"a\xf0\x90\x80!", 1, 3),
+    ] {
+        let mut guard = "s.len() < 1025".to_string();
+        for (i, byte) in bytes.iter().enumerate() {
+            guard.push_str(&format!(" || s[{i}] != {byte}"));
+        }
+        let src = format!(
+            "#[no_mangle] fn f(s: &[u8]) -> usize {{
+                if {guard} {{ return 0; }}
+                match core::str::from_utf8(s) {{
+                    Ok(_) => 1,
+                    Err(e) => (e.valid_up_to() ^ {valid}) | (e.error_len().unwrap_or(0) ^ {bad}),
+                }}
+            }}"
+        );
+        assert_eq!(zero(&src), Status::Proved, "{src}");
+        let wrong = src.replace(&format!("^ {bad})"), "^ 0)");
+        assert!(matches!(zero(&wrong), Status::Mismatch(_)), "{wrong}");
+    }
+    // Even before a complete proof, an empty slice refutes this binary.
+    let src = "#[no_mangle] fn f(s: &[u8]) -> usize { core::str::from_utf8(s).is_ok() as usize }";
+    assert!(matches!(zero(src), Status::Mismatch(_)));
+}
+
+#[test]
 fn rustc_linked_checked_utf8() {
     use std::{path::Path, process::Command};
     const SOURCE: &str = include_str!("corpus/rust_checked_utf8.rs");
@@ -677,6 +711,7 @@ fn rustc_linked_checked_utf8() {
                 "-Clink-arg=--undefined=text",
                 "-Clink-arg=--undefined=short",
                 "-Clink-arg=--undefined=upper",
+                "-Clink-arg=--undefined=invalid_prefix",
             ]);
         } else {
             rustc.args(["--crate-type=lib", "--emit=obj"]);
@@ -692,7 +727,7 @@ fn rustc_linked_checked_utf8() {
         let mut image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
         std::fs::remove_file(obj).unwrap();
         let report = run(SOURCE, &image);
-        assert_eq!(report.funcs.len(), 4);
+        assert_eq!(report.funcs.len(), 5);
         for f in report.funcs {
             let helper = if f.name == "upper" {
                 "13from_utf8_mut"
@@ -709,12 +744,16 @@ fn rustc_linked_checked_utf8() {
             }
         }
         if linked {
-            for wrong in [
-                SOURCE.replace("make_ascii_uppercase", "make_ascii_lowercase"),
-                SOURCE.replace("Err(e) => e.valid_up_to()", "Err(e) => 2"),
+            for (name, wrong) in [
+                ("invalid_prefix", SOURCE.replace("e.valid_up_to() +", "e.valid_up_to() ^")),
+                ("upper", SOURCE.replace("make_ascii_uppercase", "make_ascii_lowercase")),
+                ("upper", SOURCE.replace("Err(e) => e.valid_up_to(),", "Err(e) => 2,")),
             ] {
-                let report = run(&wrong, &image);
-                let f = report.funcs.iter().find(|f| f.name == "upper").unwrap();
+                let prog = cverif::rust::parse_text("changed.rs", &wrong).unwrap();
+                let mut opts = cverif::verify::Options::default();
+                opts.only.push(name.to_string());
+                let report = verify(&prog, &image, &opts);
+                let f = report.funcs.iter().find(|f| f.name == name).unwrap();
                 assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
             }
         }

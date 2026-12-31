@@ -36,3 +36,15 @@ pub fn upper(bytes: &mut [u8; 2]) -> usize {
         Err(e) => e.valid_up_to(),
     }
 }
+
+// The length has no upper bound beyond the usual Rust slice rules.
+#[unsafe(no_mangle)]
+pub fn invalid_prefix(bytes: &[u8]) -> usize {
+    if bytes.len() < 3 || bytes[0] != b'a' || bytes[1] != 0xf0 || bytes[2] != 0x8f {
+        return 0;
+    }
+    match from_utf8(bytes) {
+        Ok(_) => 1,
+        Err(e) => e.valid_up_to() + e.error_len().unwrap_or(0),
+    }
+}

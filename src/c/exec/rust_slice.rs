@@ -599,19 +599,72 @@ impl CExec<'_> {
         valid
     }
 
+    /// For slices with no short upper bound, advance one complete
+    /// scalar or return its first error. Each continuation must be
+    /// present and valid before testing for the next one.
+    fn utf8_advance(&mut self, ctx: &mut Ctx, base: T, len: T, index: T) -> R<T> {
+        if ctx.tm.as_const(index) == Some(0)
+            && let Some(count) = inline_bytes(ctx, len, 1)?
+        {
+            return self.utf8_suffixes(ctx, base, len, count);
+        }
+        self.range_in_object(ctx, base, len)?;
+        let error = |ctx: &mut Ctx, n: u64| {
+            let tag = ctx.tm.konst(32, 4 | n);
+            ctx.tm.concat(tag, index)
+        };
+        let addr = ctx.tm.add(base, index);
+        let lead = self.read(ctx, addr, 1);
+        let below = |ctx: &mut Ctx, threshold| {
+            let limit = ctx.tm.konst(8, threshold);
+            let yes = ctx.tm.ult(lead, limit);
+            ctx.branch(yes)
+        };
+        let width = if below(ctx, 0x80)? {
+            1
+        } else if below(ctx, 0xc2)? {
+            return Ok(error(ctx, 1));
+        } else if below(ctx, 0xe0)? {
+            2
+        } else if below(ctx, 0xf0)? {
+            3
+        } else if below(ctx, 0xf5)? {
+            4
+        } else {
+            return Ok(error(ctx, 1));
+        };
+        for n in 1..width {
+            let next = ctx.tm.add_const(index, n);
+            let missing = ctx.tm.eq(next, len);
+            if ctx.branch(missing)? {
+                return Ok(error(ctx, 0));
+            }
+            let addr = ctx.tm.add(base, next);
+            let byte = self.read(ctx, addr, 1);
+            let valid = if n == 1 {
+                Self::utf8_second(ctx, lead, byte)
+            } else {
+                Self::utf8_continuation(ctx, byte)
+            };
+            if !ctx.branch(valid)? {
+                return Ok(error(ctx, n));
+            }
+        }
+        let next = ctx.tm.add_const(index, width);
+        Ok(ctx.tm.zext(next, 64))
+    }
+
     /// Compute the first error of each suffix from right to left. An
     /// accepted scalar forwards the next suffix's result. No paths split
     /// on byte values, and an invalid earlier byte overrides truncation.
-    fn rust_from_utf8(&mut self, ctx: &mut Ctx, base: T, len: T) -> R<T> {
-        let count = byte_count(ctx, len, 1)?;
+    fn utf8_suffixes(&mut self, ctx: &mut Ctx, base: T, len: T, count: u32) -> R<T> {
         self.range_in_object(ctx, base, len)?;
-        const { assert!(MAX_MEM_INLINE < (1 << 30)) }
-        let mut suffix = [ctx.tm.konst(32, u32::MAX.into()); 4];
+        let mut suffix = [ctx.tm.konst(64, count.into()); 4];
         let mut window = [None; 3];
         for i in (0..u64::from(count)).rev() {
             let addr = ctx.tm.add_const(base, i);
             let lead = self.read(ctx, addr, 1);
-            let error = |ctx: &mut Ctx, n| ctx.tm.konst(32, (i << 2) | n);
+            let error = |ctx: &mut Ctx, n| ctx.tm.konst(64, ((4 | n) << 32) | i);
             let mut status = suffix[3];
             for n in (1..=3).rev() {
                 status = if let Some(byte) = window[n - 1] {
@@ -687,7 +740,11 @@ impl CExec<'_> {
                 }
                 return Ok(ctx.tm.add(base, lo));
             }
-            ("from_utf8", []) => return self.rust_from_utf8(ctx, base, len),
+            ("from_utf8", []) => {
+                let count = byte_count(ctx, len, 1)?;
+                return self.utf8_suffixes(ctx, base, len, count);
+            }
+            ("utf8_advance", &[(index, _)]) => return self.utf8_advance(ctx, base, len, index),
             ("is_ascii", []) => (None, len),
             ("eq" | "ne" | "eq_ignore_ascii_case" | "starts_with" | "ends_with", &[(other, _), (n, _)]) => {
                 let fits = if matches!(method, "starts_with" | "ends_with") {

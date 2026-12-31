@@ -789,7 +789,7 @@ impl Parser<'_, '_> {
             let (view, status) = if error {
                 (self.absent_payload(loc, ok), value)
             } else {
-                let success = expr(loc, UINT, EK::Const(u32::MAX.into()));
+                let success = expr(loc, ULLONG, EK::Const(0));
                 (value, self.aggregate(loc, err, vec![(0, success)]))
             };
             return Ok(self.aggregate(loc, ty, vec![(0, view), (8, status)]));

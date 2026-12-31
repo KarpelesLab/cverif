@@ -131,16 +131,17 @@ impl<'a> Parser<'_, 'a> {
     }
 
     /// The local Result keeps the input view and a validation status.
-    /// The latter is u32::MAX on success and (valid_up_to << 2) | len
-    /// otherwise, with len zero for an incomplete final character. This
-    /// is private storage, never an assumption about rustc's layout.
+    /// The low word counts validated bytes. An error sets bit 34 and
+    /// stores its length in bits 32..33 (zero for an incomplete scalar).
+    /// This private encoding preserves every possible slice offset and
+    /// makes no assumption about rustc's layout.
     pub(super) fn checked_utf8(&mut self, loc: Loc, data: Expr, len: Expr) -> Result<Expr> {
         let ok = memory::str_type(self.prog);
         let (ty, err) =
             if let Some((&ty, &(_, err))) = self.prog.rust_results.iter().find(|(t, _)| utf8_result(self.prog, **t)) {
                 (ty, err)
             } else {
-                let err = types::layout(self.prog, UTF8_ERROR.into(), vec![("<status>".into(), UINT)])?;
+                let err = types::layout(self.prog, UTF8_ERROR.into(), vec![("<status>".into(), ULLONG)])?;
                 let ty = types::layout(
                     self.prog,
                     "<Rust Result>".into(),
@@ -149,13 +150,32 @@ impl<'a> Parser<'_, 'a> {
                 self.prog.rust_results.insert(ty, (ok, err));
                 (ty, err)
             };
+        let fixed = matches!(len.kind, EK::Const(n) if n <= crate::c::exec::MAX_MEM_INLINE);
         let (save_data, data) = self.save("<bytes>", data);
         let (save_len, len) = self.save("<length>", len);
-        let check = self.builtin(
-            "__builtin_rust.bytes.from_utf8".into(),
-            UINT,
-            vec![data.clone(), len.clone()],
-        );
+        let check = if fixed {
+            self.builtin(
+                "__builtin_rust.bytes.from_utf8".into(),
+                ULLONG,
+                vec![data.clone(), len.clone()],
+            )
+        } else {
+            // Validate until the first error or the end. Use ordinary
+            // source control flow, so pending iterations count against
+            // the same exploration limits as an explicit scan.
+            let (init, state) = self.save("<utf8 state>", expr(loc, ULLONG, EK::Const(0)));
+            let more = self.binary("<", state.clone(), expr::cast(len.clone(), ULLONG))?;
+            let next = self.builtin(
+                "__builtin_rust.bytes.utf8_advance".into(),
+                ULLONG,
+                vec![data.clone(), len.clone(), expr::cast(state.clone(), UINT)],
+            );
+            let EK::Load(place) = &state.kind else { unreachable!() };
+            let update = expr(loc, ULLONG, EK::Assign(place.clone(), Box::new(next)));
+            let stmt = |kind| Stmt { loc, kind };
+            let scan = stmt(SK::While(more, Box::new(stmt(SK::Expr(update)))));
+            self.control_value(vec![stmt(SK::Expr(init)), scan], state)
+        };
         let error = self.aggregate(loc, err, vec![(0, check)]);
         let view = self.aggregate(loc, ok, vec![(0, data), (4, len)]);
         let result = self.aggregate(loc, ty, vec![(0, view), (8, error)]);
@@ -167,12 +187,13 @@ impl<'a> Parser<'_, 'a> {
         let loc = x.loc;
         let (save, error) = self.save("<utf8 error>", x);
         let EK::Load(place) = &error.kind else { unreachable!() };
-        let code = variant::member(place, UINT, 0);
+        let code = variant::member(place, ULLONG, 0);
         let word = |n| expr(loc, UINT, EK::Const(n));
         let value = match name {
-            "valid_up_to" => self.binary(">>", code, word(2))?,
+            "valid_up_to" => expr::cast(code, UINT),
             "error_len" => {
-                let len = self.binary("&", code, word(3))?;
+                let high = self.binary(">>", code, word(32))?;
+                let len = self.binary("&", expr::cast(high, UINT), word(3))?;
                 let present = self.binary("!=", len.clone(), word(0))?;
                 self.wrap_option(len, present)?
             }

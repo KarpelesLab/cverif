@@ -358,8 +358,8 @@ impl<'a> Parser<'_, 'a> {
         let (save, local) = self.save("<receiver>", x);
         if string::utf8_result(self.prog, local.ty) {
             let EK::Load(place) = &local.kind else { unreachable!() };
-            let status = variant::member(place, UINT, 8);
-            let failed = self.binary("!=", status, expr(loc, UINT, EK::Const(u32::MAX.into())))?;
+            let status = variant::member(place, ULLONG, 8);
+            let failed = self.binary(">", status, expr(loc, ULLONG, EK::Const(u32::MAX.into())))?;
             return Ok((save, local, failed));
         }
         if let Some(ok) = char_result::ok_tag(self.prog, local.ty) {
