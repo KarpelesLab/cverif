@@ -7,16 +7,6 @@ pub(super) fn assign(target: &Expr, value: Expr) -> Expr {
     expr(target.loc, target.ty, EK::Assign(place.clone(), Box::new(value)))
 }
 
-// A filter_map may itself produce a tuple. Preserve the same shape
-// restriction as the enumerate and zip adapters.
-fn lookup_pair(prog: &Program, ty: TypeId) -> bool {
-    let Some(Type::Record(id)) = prog.types.get(ty as usize) else {
-        return false;
-    };
-    let fields = &prog.records[*id as usize].fields;
-    types::is_tuple(prog, ty) && fields.len() == 2 && fields.iter().all(|field| prog.is_scalar(field.ty))
-}
-
 fn slice_method(name: &str) -> bool {
     matches!(name, "is_sorted" | "is_sorted_by" | "is_sorted_by_key" | "contains") || search::method(name)
 }
@@ -110,7 +100,7 @@ impl<'a> Parser<'_, 'a> {
             // Construct both fields only in the present arm. In particular,
             // a short zip must not read either input past the common end.
             let value = pair.tuple(self, pos, value)?;
-            if !lookup_pair(self.prog, value.ty) {
+            if !scalar_pair(self.prog, value.ty) {
                 return Err("unsupported nested Rust iterator lookup".into());
             }
             let none = self.make_option(loc, value.ty, None)?;
@@ -148,7 +138,7 @@ impl<'a> Parser<'_, 'a> {
             name,
             "next" | "next_back" | "nth" | "nth_back" | "last" | "find" | "rfind" | "find_map"
         );
-        let pair = lookup && lookup_pair(self.prog, ty);
+        let pair = lookup && scalar_pair(self.prog, ty);
         if self.prog.types.get(ty as usize).is_none()
             || !(pair || self.prog.is_arith(ty) || memory::is_ref(self.prog, ty))
         {

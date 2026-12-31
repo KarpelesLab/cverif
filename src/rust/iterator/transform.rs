@@ -25,7 +25,7 @@ pub(super) enum Predicate {
     SkipWhile(Expr),
 }
 
-impl Transform<'_> {
+impl<'a> Transform<'a> {
     pub(super) fn filters(&self) -> bool {
         !matches!(
             self,
@@ -43,6 +43,24 @@ impl Transform<'_> {
                 | Self::Predicate(Predicate::TakeWhile | Predicate::SkipWhile(_), _)
         )
     }
+
+    // Constructing the private pair does not itself have an effect.
+    // If the pair is an input to another zip, keep the discard check
+    // from the two callbacks that supplied its fields.
+    pub(super) fn paired_item(
+        self,
+        parser: &mut Parser<'_, 'a>,
+        pos: Expr,
+        item: Expr,
+        iter: &mut Iteration<'_>,
+    ) -> Result<(Expr, bool)> {
+        let (tuple, pure) = match self {
+            Self::Zip(zip) => zip.tuple(parser, pos, item, iter)?,
+            Self::Pair(pair) => (pair.tuple(parser, pos, item)?, true),
+            _ => unreachable!(),
+        };
+        Ok((parser.iter_binding(iter.body, "<iterator pair>", tuple), pure))
+    }
 }
 
 impl<'a> Parser<'_, 'a> {
@@ -51,11 +69,11 @@ impl<'a> Parser<'_, 'a> {
         suffix: &mut Cursor<'a>,
         setup: &mut Vec<Stmt>,
         span: &mut Span,
-        mut allow_pair: bool,
+        pairing: Pairing,
         pair: &mut Option<Pair<'a>>,
         stages: &mut Vec<Transform<'a>>,
     ) -> Result<()> {
-        allow_pair &= pair.is_none() && stages.is_empty();
+        let mut allow_pair = pairing != Pairing::Single && pair.is_none() && stages.is_empty();
         while let [dot, name, ..] = suffix.t {
             if dot.text != "."
                 || !matches!(
@@ -97,7 +115,7 @@ impl<'a> Parser<'_, 'a> {
                         return Err("unsupported nested iterator pair".into());
                     }
                     allow_pair = false;
-                    *pair = self.zip_input(args, setup, span, stages, false)?;
+                    *pair = self.zip_input(args, setup, span, stages, pairing == Pairing::Nested)?;
                     continue;
                 }
                 "enumerate" => {
@@ -230,13 +248,8 @@ impl<'a> Parser<'_, 'a> {
         for stage in stages {
             let stop = matches!(stage, Transform::MapWhile(_));
             match stage {
-                Transform::Zip(zip) => {
-                    let tuple = zip.tuple(self, pos.clone(), item, iter)?;
-                    item = self.iter_binding(iter.body, "<iterator pair>", tuple);
-                }
-                Transform::Pair(pair) => {
-                    let tuple = pair.tuple(self, pos.clone(), item)?;
-                    item = self.iter_binding(iter.body, "<iterator pair>", tuple);
+                Transform::Zip(_) | Transform::Pair(_) => {
+                    item = stage.paired_item(self, pos.clone(), item, iter)?.0;
                 }
                 Transform::Map(call) => {
                     let value = self.invoke(call, vec![item], depth)?;

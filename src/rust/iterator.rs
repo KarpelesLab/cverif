@@ -127,11 +127,8 @@ impl Pair<'_> {
                 let other = right.span.position(before.ordinal(pos));
                 let value = right.element(parser, other.clone(), false)?;
                 if let Some(pair) = &right.pair {
-                    if parser.prog.types.get(item.ty as usize).is_none() || !parser.prog.is_scalar(item.ty) {
-                        return Err("expected a scalar left input for a nested Rust zip".into());
-                    }
                     let inner = pair.tuple(parser, other, value)?;
-                    return parser.tuple(item.loc, vec![item, inner]);
+                    return parser.nested_pair(item, inner);
                 }
                 (item, value)
             }
@@ -140,7 +137,27 @@ impl Pair<'_> {
     }
 }
 
+// A lookup (including one after filter_map) and the inner pair of a
+// nested zip each require two scalar fields.
+fn scalar_pair(prog: &Program, ty: TypeId) -> bool {
+    let Some(Type::Record(id)) = prog.types.get(ty as usize) else {
+        return false;
+    };
+    let fields = &prog.records[*id as usize].fields;
+    types::is_tuple(prog, ty) && fields.len() == 2 && fields.iter().all(|field| prog.is_scalar(field.ty))
+}
+
 impl Parser<'_, '_> {
+    fn nested_pair(&mut self, left: Expr, right: Expr) -> Result<Expr> {
+        if self.prog.types.get(left.ty as usize).is_none()
+            || !self.prog.is_scalar(left.ty)
+            || !scalar_pair(self.prog, right.ty)
+        {
+            return Err("expected a scalar and a pair for a nested Rust zip".into());
+        }
+        self.tuple(left.loc, vec![left, right])
+    }
+
     fn iterator_pair(&mut self, left: Expr, right: Expr) -> Result<Expr> {
         if [&left, &right]
             .iter()
@@ -433,17 +450,8 @@ impl<'a> Parser<'_, 'a> {
 
     /// Evaluate the source and every adapter argument once, in order,
     /// before introducing either of the loop's pattern bindings.
-    pub(super) fn loop_iterator(
-        &mut self,
-        src: Cursor<'a>,
-        setup: &mut Vec<Stmt>,
-        nested: bool,
-    ) -> Result<Collection<'a>> {
-        let iter = self.iterator(src, setup, Pairing::Nested)?;
-        if nested != matches!(&iter.pair, Some(Pair::Zip(_, right)) if right.pair.is_some()) {
-            return Err("expected a nested Rust zip and matching pair pattern".into());
-        }
-        Ok(iter)
+    pub(super) fn loop_iterator(&mut self, src: Cursor<'a>, setup: &mut Vec<Stmt>) -> Result<Collection<'a>> {
+        self.iterator(src, setup, Pairing::Nested)
     }
 
     fn iterator(&mut self, src: Cursor<'a>, setup: &mut Vec<Stmt>, pairing: Pairing) -> Result<Collection<'a>> {
@@ -522,7 +530,7 @@ impl<'a> Parser<'_, 'a> {
             }
             args.done()?;
         }
-        self.transforms(&mut suffix, setup, &mut span, allow_pair, &mut pair, &mut stages)?;
+        self.transforms(&mut suffix, setup, &mut span, pairing, &mut pair, &mut stages)?;
         Ok((
             Collection {
                 source,

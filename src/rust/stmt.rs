@@ -286,7 +286,7 @@ impl<'a> Parser<'_, 'a> {
             let mut src = *c;
             src.t = &src.t[..src.t.len() - scan.t.len()];
             *c = scan;
-            let iter = self.loop_iterator(src, &mut setup, nested)?;
+            let iter = self.loop_iterator(src, &mut setup)?;
             // Always parse the full body below, including all type and
             // trait checks. This only annotates the loop's private bound.
             let mut look = *c;
@@ -332,6 +332,11 @@ impl<'a> Parser<'_, 'a> {
                 depth + 1,
             )?;
             if let (Some((name, _)), Some(left)) = (first, left) {
+                // A mapper after the inner zip may have reduced the pair
+                // to one scalar. Match the value after the callbacks.
+                if nested != types::is_tuple(self.prog, item.ty) {
+                    return Err("expected a nested Rust zip and matching pair pattern".into());
+                }
                 body.push(stmt(self.binding(name, left)));
             }
             item

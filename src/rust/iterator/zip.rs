@@ -61,21 +61,11 @@ impl<'a> Parser<'_, 'a> {
         {
             args.t = rest;
         }
-        let other = if nested {
+        let mut other = if nested {
             self.pair_input(args, setup)?
         } else {
             self.iterator(args, setup, Pairing::Single)?
         };
-        // Nested pairing relies on the inner span alone. In particular,
-        // never discard effects from an unmatched input to the inner zip.
-        if other.pair.is_some() && !(stages.is_empty() && other.stages.is_empty())
-            || other
-                .stages
-                .iter()
-                .any(|s| matches!(s, Transform::Pair(_) | Transform::Zip(_)))
-        {
-            return Err("unsupported callback in a nested Rust zip input".into());
-        }
         // Both streams must produce exactly one item for each ordinal.
         if stages.iter().chain(&other.stages).any(Transform::filters) {
             return Err("zip needs one output per input before pairing".into());
@@ -85,6 +75,10 @@ impl<'a> Parser<'_, 'a> {
         if stages.is_empty() && other.stages.is_empty() {
             return Ok(Some(Pair::Zip(before, Box::new(other))));
         }
+        // The mapped path pulls each input through its entire pipeline.
+        // Materialize the inner pair at its own ordinal, after any mapper
+        // on that input and before callbacks consuming the outer pair.
+        other.materialize_pair();
         let left = std::mem::take(stages);
         stages.push(Transform::Zip(Box::new(Mapped {
             before,
@@ -96,13 +90,18 @@ impl<'a> Parser<'_, 'a> {
 
     fn zip_item(
         &mut self,
-        stages: Vec<Transform<'a>>,
+        mut stages: Vec<Transform<'a>>,
         pos: Expr,
         item: Expr,
         iter: &mut Iteration<'_>,
     ) -> Result<(Expr, bool)> {
         if self.prog.types.get(item.ty as usize).is_none() {
             return Err("expected a typed Rust zip input".into());
+        }
+        if stages.len() == 1
+            && let Some(pair) = stages.pop_if(|s| matches!(s, Transform::Zip(_) | Transform::Pair(_)))
+        {
+            return pair.paired_item(self, pos, item, iter);
         }
         // Save even a copied left operand before invoking a right mapper.
         let item = self.iter_binding(iter.body, "<zip input>", item);
@@ -146,11 +145,21 @@ impl<'a> Mapped<'a> {
         pos: Expr,
         item: Expr,
         iter: &mut Iteration<'_>,
-    ) -> Result<Expr> {
+    ) -> Result<(Expr, bool)> {
         let right_pos = self.right.span.position(self.before.ordinal(pos.clone()));
         let (left, discard_left) = parser.zip_item(self.left, pos, item, iter)?;
         let right = self.right.element(parser, right_pos.clone(), false)?;
-        let (right, discard_right) = parser.zip_item(self.right.stages, right_pos, right, iter)?;
+        // The right input may have its own rev() before or after an
+        // inner zip. Pass the direction in that input's coordinates so
+        // the inner zip checks the correct discarded suffix.
+        let backwards = iter.reversed != self.before.reversed;
+        let mut inner = Iteration {
+            setup: iter.setup,
+            body: iter.body,
+            depth: iter.depth,
+            reversed: self.right.span.reversed ^ backwards,
+        };
+        let (right, discard_right) = parser.zip_item(self.right.stages, right_pos, right, &mut inner)?;
         // Older core versions and non-random-access iterators can pull a
         // final left item before discovering that the right side is empty.
         // next_back can also discard the longer input's suffix. Prove that
@@ -158,9 +167,14 @@ impl<'a> Mapped<'a> {
         if !discard_left {
             parser.zip_bound(self.before.len(), self.right.span.len(), iter.setup)?;
         }
-        if iter.reversed != self.before.reversed && !discard_right {
+        if backwards && !discard_right {
             parser.zip_bound(self.right.span.len(), self.before.len(), iter.setup)?;
         }
-        parser.iterator_pair(left, right)
+        let tuple = if types::is_tuple(parser.prog, right.ty) {
+            parser.nested_pair(left, right)?
+        } else {
+            parser.iterator_pair(left, right)?
+        };
+        Ok((tuple, discard_left && discard_right))
     }
 }

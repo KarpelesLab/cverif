@@ -5228,6 +5228,8 @@ fn nested_zip_callbacks_keep_evaluation_order_and_require_scalar_fields() {
     let code = &[52, 0x20, 0x70, 0x47];
     assert_eq!(raw(src, code), Status::Proved);
     assert!(matches!(raw(&src.replace("n * x", "n + x"), code), Status::Mismatch(_)));
+    let inspected = src.replace(".zip([8usize", ".inspect(|_| {}).zip([8usize");
+    assert_eq!(raw(&inspected, code), Status::Proved);
     for (limit, expected) in [(0, 2), (1, 23)] {
         let limited = src.replace(".sum", &format!(".take({limit}).sum"));
         assert_eq!(raw(&limited, &[expected, 0x20, 0x70, 0x47]), Status::Proved);
@@ -5236,7 +5238,7 @@ fn nested_zip_callbacks_keep_evaluation_order_and_require_scalar_fields() {
         src.replace("(&y, &z)", "(&y, &z, _)"),
         src.replace("(&y, &z)", "&(&y, &z)"),
         src.replace("(&y, &z)", "(&y, (&z, _))"),
-        src.replace(".zip([8usize", ".inspect(|_| {}).zip([8usize"),
+        src.replace(".zip([8usize", ".filter(|_| true).zip([8usize"),
         src.replace(".map(|(&x", ".map(|value| value).map(|(&x"),
         src.replace(".skip(", ".map(|v| v).skip("),
         src.replace(".take(bump(&mut n))", ".zip([1usize,2,3].iter())"),
@@ -5261,4 +5263,72 @@ fn nested_zip_reverses_after_clipping_both_inputs() {
     let code = &[31, 0x20, 0x70, 0x47];
     assert_eq!(raw(src, code), Status::Proved);
     assert!(matches!(raw(&src.replace(".rev()", ""), code), Status::Mismatch(_)));
+}
+
+#[test]
+fn thumb_nested_zip_inputs() {
+    thumb_mutants(
+        "rust_nested_inputs.rs",
+        &[
+            ("nested_order", "rotate_left(7)", "rotate_left(8)"),
+            ("nested_back", ".rfold(1u32", ".fold(1u32"),
+            ("nested_loop", "rotate_left(5)", "rotate_left(4)"),
+            ("nested_enumerate", ".enumerate().rev()", ".rev().enumerate()"),
+            ("nested_flat", "z * 41", "z * 43"),
+            ("nested_take", ".take(1)", ".take(2)"),
+        ],
+    );
+}
+
+#[test]
+fn nested_zip_checks_unmatched_callbacks_in_each_direction() {
+    let src = r#"
+        #[no_mangle] fn f()->u32 {
+            let mut n = 0u32;
+            let _ = [1u32,2].iter()
+                .zip([3u32,4].iter().zip([5u32,6,7].iter().inspect(|_| { n += 1; })))
+                .count();
+            n
+        }
+    "#;
+    let two = &[2, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, two), Status::Proved);
+    let simple_inner = src
+        .replace("1u32,2].iter()", "1u32,2].iter().map(|&x| { n += 1; x })")
+        .replace("3u32,4", "3u32,4,8")
+        .replace(".inspect(|_| { n += 1; })", "")
+        .replace(".count()", ".rev().count()");
+    assert_eq!(raw(&simple_inner, two), Status::Proved);
+    let rev_inner = src.replace("})))", "})).rev())");
+    let rev_outer = src.replace(".count()", ".rev().count()");
+    // In each of these the inner zip is visited forwards. Its rightmost
+    // item is never requested, even when the outer left input is reversed.
+    for forward in [
+        src.replace("1u32,2].iter()", "1u32,2].iter().rev()"),
+        rev_inner.replace(".count()", ".rev().count()"),
+    ] {
+        assert_eq!(raw(&forward, two), Status::Proved, "{forward}");
+    }
+    // A backwards pull can discard the inner right suffix. The test
+    // must also hold when the outer left input is itself reversed.
+    for rejected in [
+        rev_inner,
+        rev_outer.clone(),
+        rev_outer.replace("1u32,2].iter()", "1u32,2].iter().rev()"),
+        src.replace("3u32,4].iter()", "3u32,4].iter().rev()")
+            .replace(".count()", ".rev().count()"),
+        // A longer inner left input can be pulled once too often.
+        src.replace("3u32,4].iter()", "3u32,4,8].iter().inspect(|_| { n += 1; })")
+            .replace("5u32,6,7].iter().inspect(|_| { n += 1; })", "5u32,6].iter()"),
+        // The inner lengths agree, but the outer right input is longer.
+        rev_outer.replace("3u32,4", "3u32,4,8"),
+    ] {
+        for n in [2, 3] {
+            let status = raw(&rejected, &[n, 0x20, 0x70, 0x47]);
+            assert!(
+                matches!(status, Status::Unsupported(ref why) if why.contains("unmatched item")),
+                "{rejected}: {status:?}"
+            );
+        }
+    }
 }
