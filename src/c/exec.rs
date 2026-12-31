@@ -10793,11 +10793,12 @@ impl<'a> CExec<'a> {
     ///
     /// None where nothing is said: two addresses of a linked image (their values tell), a
     /// function, a weak symbol or an object of unknown size (not in `placeless`, or without
-    /// an end), an end against anything but a start, a pointer of another form, and
-    /// everything in a Rust body.  Relational comparisons of two objects are undefined
-    /// (6.5.8p5) and do not come here.
+    /// an end), an end against anything but a start, a pointer of another form.
+    /// Rust only uses the rule about overlapping bytes of two literals.
+    /// Relational comparisons of two C objects are undefined (6.5.8p5) and do not come here.
     fn by_layout(&self, ctx: &Ctx, x: T, y: T) -> Option<Layout> {
-        if self.rust_body() {
+        let rust = self.rust_body();
+        if rust && ctx.literals.len() < 2 {
             return None;
         }
         let quoted = |lit: &[u8]| {
@@ -10823,7 +10824,16 @@ impl<'a> CExec<'a> {
                 format!("`{}`", name.rsplit_once('#').map_or(name, |n| n.0))
             }
         };
-        match (self.pointed(ctx, x)?, self.pointed(ctx, y)?) {
+        let pair = (self.pointed(ctx, x)?, self.pointed(ctx, y)?);
+        if rust
+            && !matches!(
+                &pair,
+                (Pointed::In { lit: Some(_), .. }, Pointed::In { lit: Some(_), .. })
+            )
+        {
+            return None;
+        }
+        match pair {
             // Two addresses of the image: their values tell, unless the image is an object
             // file and the link may make two that differ here the same.
             (Pointed::At(a), Pointed::At(b)) if a != b => Some(Layout::Link(self.env.link.as_ref()?.may_meet(a, b)?)),
@@ -10853,6 +10863,11 @@ impl<'a> CExec<'a> {
                     });
                     if clash {
                         return Some(Layout::Apart);
+                    }
+                    if rust {
+                        return Some(Layout::Open(
+                            "whether the Rust literals share storage, which the image does not show".into(),
+                        ));
                     }
                     return Some(match (i == n && j == 0, j == m && i == 0) {
                         (true, _) => follows(named(ctx, a, Some(la)), named(ctx, b, Some(lb))),
@@ -10954,13 +10969,8 @@ impl<'a> CExec<'a> {
         // each literal the source writes.  Whether two literals with the same bytes are one
         // array is unspecified (C11 6.4.5p7), and nothing in the image says which the
         // build made them, so their addresses are two symbols of which neither answer is
-        // known (`by_layout`).  (In a Rust body, as before: one for all literals with the
-        // same bytes.)
-        let strings = &self.prog().strings;
-        let s = match self.rust_body() {
-            true => (strings.iter().position(|x| *x == strings[s as usize])).map_or(s, |c| c as u32),
-            false => s,
-        };
+        // known (`by_layout`).  In Rust, repeated uses of a constant need not
+        // share storage either.
         let base = ctx.private_base(&format!("&str#{s}"));
         self.str_bases.insert(base, s);
         // Its bytes are what the object holds where nothing was stored (`Ctx::literal_initial`),

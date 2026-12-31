@@ -786,3 +786,22 @@ fn rustc_linked_checked_utf8() {
     }
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn folded_literals_do_not_presume_an_address() {
+    for op in ["==", "!="] {
+        let src = format!(r#"#[no_mangle] fn f()->u32 {{ (b"abc".as_ptr() {op} b"abc".as_ptr()) as u32 }}"#);
+        let status = zero(&src);
+        assert!(
+            matches!(&status, Status::Unsupported(s) if s.contains("share storage")),
+            "{status:?}"
+        );
+    }
+    for expr in [
+        r#"b"abc".as_ptr() == b"abd".as_ptr()"#,
+        r#"{let x = b"abc"; x.as_ptr() != x.as_ptr()}"#,
+    ] {
+        let src = format!("#[no_mangle] fn f()->u32 {{ ({expr}) as u32 }}");
+        assert_eq!(zero(&src), Status::Proved);
+    }
+}
