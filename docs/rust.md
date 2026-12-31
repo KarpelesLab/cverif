@@ -2490,7 +2490,16 @@ requirements.
   incomplete sequence. If rustc emits a separate validator, the checker
   needs its linked code. Passing the validation result itself across
   a native ABI boundary remains unsupported.
-  The methods `make_ascii_uppercase` and `make_ascii_lowercase` modify
+- `core::ffi::CStr::from_bytes_until_nul` scans a borrowed byte array or
+  slice up to its first zero byte. Empty inputs and inputs without a
+  terminator give `Err`. The local `&CStr` supports `is_empty()`,
+  `count_bytes()`, `to_bytes()`, `to_bytes_with_nul()` and `to_str()`.
+  Only `to_bytes_with_nul()` includes the terminator. For example,
+  `b"x\0\xff"` gives the string `"x"` because `to_str()` validates
+  only the prefix. Include the linked code for any conversion that
+  rustc leaves out of line. Passing `&CStr` across a function boundary
+  and scanning an unbounded pointer with `CStr::from_ptr` remain unsupported.
+- The methods `make_ascii_uppercase` and `make_ascii_lowercase` modify
   a mutable string, byte slice, byte array, `u8` or `char` in place.
   They leave non-ASCII values unchanged. For example, uppercasing
   `"café"` gives `"CAFé"` and preserves the original UTF-8 length.

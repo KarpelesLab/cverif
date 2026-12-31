@@ -846,7 +846,11 @@ impl Names {
         (matches!(item.split("::").next()?, "mem" | "ptr" | "slice")
             || matches!(
                 item,
-                "str::from_utf8" | "str::from_utf8_mut" | "str::from_utf8_unchecked" | "str::from_utf8_unchecked_mut"
+                "ffi::CStr::from_bytes_until_nul"
+                    | "str::from_utf8"
+                    | "str::from_utf8_mut"
+                    | "str::from_utf8_unchecked"
+                    | "str::from_utf8_unchecked_mut"
             ))
         .then_some(item)
     }

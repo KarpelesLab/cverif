@@ -582,6 +582,7 @@ pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Fi
 pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
     if [ok, err].iter().any(|&t| prog.types.get(t as usize).is_none())
         || ok != err
+            && !(cstr::view(prog, ok) && err == VOID)
             && !char_result::supported(prog, ok, err)
             && !explicit_tag_arms(prog, ok, err)
             && niche_arms(prog, ok, err).is_none()

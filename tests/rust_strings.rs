@@ -690,10 +690,8 @@ fn checked_utf8_scans_past_the_old_slice_bound() {
     assert!(matches!(zero(src), Status::Mismatch(_)));
 }
 
-#[test]
-fn rustc_linked_checked_utf8() {
+fn linked_fixture(fixture: &str, names: &[&str], check: impl Fn(bool, Image)) {
     use std::{path::Path, process::Command};
-    const SOURCE: &str = include_str!("corpus/rust_checked_utf8.rs");
     let target = "thumbv7em-none-eabi";
     let lib = Command::new("rustc")
         .args(["--target", target, "--print", "target-libdir"])
@@ -702,33 +700,41 @@ fn rustc_linked_checked_utf8() {
     if !Path::new(String::from_utf8_lossy(&lib.stdout).trim()).is_dir() {
         return;
     }
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("checked-utf8-{}", std::process::id()));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{fixture}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for linked in [false, true] {
         let mut rustc = Command::new("rustc");
-        let obj = dir.join(if linked { "utf8.elf" } else { "utf8.o" });
+        let obj = dir.join(if linked { "linked.elf" } else { "input.o" });
         if linked {
-            rustc.args([
-                "--crate-type=bin",
-                "-Clink-arg=--entry=inspect",
-                "-Clink-arg=--undefined=text",
-                "-Clink-arg=--undefined=short",
-                "-Clink-arg=--undefined=upper",
-                "-Clink-arg=--undefined=invalid_prefix",
-            ]);
+            rustc
+                .arg("--crate-type=bin")
+                .arg(format!("-Clink-arg=--entry={}", names[0]));
+            for name in &names[1..] {
+                rustc.arg(format!("-Clink-arg=--undefined={name}"));
+            }
         } else {
             rustc.args(["--crate-type=lib", "--emit=obj"]);
         }
         let result = rustc
             .args(["--edition=2024", "--target", target, "-O", "-Cpanic=abort"])
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/rust_checked_utf8.rs"))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/corpus/{fixture}.rs")))
             .arg("-o")
             .arg(&obj)
             .output()
             .unwrap();
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-        let mut image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
+        let image = Image::from_elf(&std::fs::read(&obj).unwrap()).unwrap();
         std::fs::remove_file(obj).unwrap();
+        check(linked, image);
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn rustc_linked_checked_utf8() {
+    const SOURCE: &str = include_str!("corpus/rust_checked_utf8.rs");
+    let names = ["inspect", "text", "short", "upper", "invalid_prefix"];
+    linked_fixture("rust_checked_utf8", &names, |linked, mut image| {
         let report = run(SOURCE, &image);
         assert_eq!(report.funcs.len(), 5);
         for f in report.funcs {
@@ -783,8 +789,7 @@ fn rustc_linked_checked_utf8() {
             let f = report.funcs.iter().find(|f| f.name == "short").unwrap();
             assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
         }
-    }
-    std::fs::remove_dir(dir).unwrap();
+    });
 }
 
 #[test]
@@ -804,4 +809,87 @@ fn folded_literals_do_not_presume_an_address() {
         let src = format!("#[no_mangle] fn f()->u32 {{ ({expr}) as u32 }}");
         assert_eq!(zero(&src), Status::Proved);
     }
+}
+
+#[test]
+fn cstr_stops_at_the_first_nul_and_validates_only_the_prefix() {
+    for body in [
+        r#"CStr::from_bytes_until_nul(b"").is_ok() as usize"#,
+        r#"CStr::from_bytes_until_nul(b"abc").is_ok() as usize"#,
+        r#"CStr::from_bytes_until_nul(b"abc").or(Err(())).is_ok() as usize"#,
+        r#"CStr::from_bytes_until_nul(b"\0").or(CStr::from_bytes_until_nul(b"x")).is_err() as usize"#,
+        r#"CStr::from_bytes_until_nul(b"\0a").unwrap().count_bytes()"#,
+        r#"CStr::from_bytes_until_nul(b"\0").unwrap().to_bytes_with_nul().len() ^ 1"#,
+        r#"CStr::from_bytes_until_nul(b"x\0abc\0").unwrap().to_bytes().len() ^ 1"#,
+        r#"CStr::from_bytes_until_nul(b"x\0abc\0").unwrap().to_bytes_with_nul()[1] as usize"#,
+        r#"CStr::from_bytes_until_nul(b"x\0\xff").ok().unwrap().to_str().unwrap().len() ^ 1"#,
+        r#"CStr::from_bytes_until_nul(b"a\xe2\0").unwrap().to_str().unwrap_err().valid_up_to() ^ 1"#,
+        r#"CStr::from_bytes_until_nul(b"\xff\0").unwrap().is_empty() as usize"#,
+        r#"let mut n = 0; let c = CStr::from_bytes_until_nul({ n += 1; b"a\0" }); c.unwrap().count_bytes() ^ n"#,
+    ] {
+        let src = format!("use core::ffi::CStr; #[no_mangle] fn f() -> usize {{ {body} }}");
+        assert_eq!(zero(&src), Status::Proved, "{body}");
+    }
+    for body in [
+        r#"CStr::from_bytes_until_nul(b"bad").unwrap().count_bytes()"#,
+        r#"CStr::from_bytes_until_nul(b"\0").unwrap().to_bytes()[0] as usize"#,
+        r#"CStr::from_bytes_until_nul(b"\xff\0").unwrap().to_str().unwrap().len()"#,
+        r#"CStr::from_bytes_until_nul("abc").is_ok() as usize"#,
+        r#"CStr::from_bytes_until_nul(words).is_ok() as usize"#,
+        r#"CStr::from_bytes_until_nul(b"x\0").unwrap().len()"#,
+    ] {
+        let src = format!("use std::ffi::CStr; #[no_mangle] fn f(words: &[u32]) -> usize {{ {body} }}");
+        let status = zero(&src);
+        assert!(matches!(status, Status::Unsupported(_)), "{body}: {status:?}");
+    }
+    let shadow = r#"
+        mod local {pub fn from_bytes_until_nul(_: &[u8]) -> usize { 1 }}
+        use local as CStr;
+        #[no_mangle] fn f(bytes: &[u8]) -> usize { CStr::from_bytes_until_nul(bytes) }
+    "#;
+    assert!(matches!(zero(shadow), Status::Mismatch(_)));
+}
+
+#[test]
+fn rustc_linked_cstr_checks_the_validator() {
+    const SOURCE: &str = include_str!("corpus/rust_cstr.rs");
+    let helper = "20from_bytes_until_nul";
+    linked_fixture("rust_cstr", &["first", "prefix", "title"], |linked, mut image| {
+        let report = run(SOURCE, &image);
+        assert_eq!(report.funcs.len(), 3);
+        for f in report.funcs {
+            if !linked && image.externals.values().any(|n| n.contains(helper)) {
+                assert!(
+                    matches!(&f.status, Status::Unsupported(s) if s.contains(helper)),
+                    "{f:?}"
+                );
+            } else {
+                assert_eq!(f.status, Status::Proved, "{f:?}");
+            }
+        }
+        if !linked {
+            return;
+        }
+        let wrong = SOURCE.replace("c.to_bytes()", "c.to_bytes_with_nul()");
+        let prog = cverif::rust::parse_text("changed.rs", &wrong).unwrap();
+        let mut opts = cverif::verify::Options::default();
+        opts.only.push("first".into());
+        let status = verify(&prog, &image, &opts).funcs.remove(0).status;
+        assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+
+        // Replace the linked scan with an unconditional error.
+        if let Some(symbol) = image.symbols.iter().find(|s| s.size >= 4 && s.name.contains(helper)) {
+            let addr = symbol.addr;
+            let seg = image
+                .segments
+                .iter_mut()
+                .find(|s| s.addr <= addr && addr - s.addr < s.data.len() as u32)
+                .unwrap();
+            let i = (addr - seg.addr) as usize;
+            seg.data[i..i + 4].copy_from_slice(&[0, 0x20, 0x70, 0x47]);
+            let prog = cverif::rust::parse_text("cstr.rs", SOURCE).unwrap();
+            let status = verify(&prog, &image, &opts).funcs.remove(0).status;
+            assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+        }
+    });
 }

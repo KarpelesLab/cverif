@@ -760,6 +760,10 @@ impl<'a> Parser<'_, 'a> {
         if matches!(name, "ok_or" | "ok_or_else") && option::payload(self.prog, ty).is_some() {
             return self.option_result(a, name == "ok_or_else", args, depth);
         }
+        if cstr::view(self.prog, ty) {
+            args.done()?;
+            return self.cstr_method(a, name);
+        }
         if string::utf8_error(self.prog, ty) {
             args.done()?;
             return self.utf8_error_method(a, name);

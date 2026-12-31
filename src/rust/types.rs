@@ -258,6 +258,7 @@ pub(super) fn is_tuple(prog: &Program, ty: TypeId) -> bool {
 // field offsets, size or alignment in Rust memory.
 pub(super) fn private_layout(prog: &Program, ty: TypeId) -> bool {
     is_tuple(prog, ty)
+        || cstr::view(prog, ty)
         || string::utf8_error(prog, ty)
         || memory::slice_elem(prog, ty).is_some()
         || non_null::slice_pointer(prog, ty).is_some()

@@ -23,7 +23,7 @@ pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
 // These local payloads have private layouts. Scalars and borrowed
 // slices in a tuple cannot hide an owned guard.
 fn local_payload(prog: &Program, ty: TypeId) -> bool {
-    if string::utf8_error(prog, ty) {
+    if string::utf8_error(prog, ty) || cstr::view(prog, ty) {
         return true;
     }
     if let Some(inner) = payload(prog, ty) {

@@ -443,7 +443,11 @@ impl<'a> Parser<'_, 'a> {
         }
         if matches!(
             path,
-            "str::from_utf8" | "str::from_utf8_mut" | "str::from_utf8_unchecked" | "str::from_utf8_unchecked_mut"
+            "ffi::CStr::from_bytes_until_nul"
+                | "str::from_utf8"
+                | "str::from_utf8_mut"
+                | "str::from_utf8_unchecked"
+                | "str::from_utf8_unchecked_mut"
         ) {
             let mut args = c.group("(")?;
             let bytes = self.parse_expr(&mut args, 1, depth + 1)?;
@@ -455,6 +459,9 @@ impl<'a> Parser<'_, 'a> {
             let loc = bytes.loc;
             let (data, len) = self.array_parts(bytes)?;
             self.prog.strict_aliasing_off = true;
+            if path == "ffi::CStr::from_bytes_until_nul" {
+                return self.cstr_until_nul(loc, data, len);
+            }
             if matches!(path, "str::from_utf8" | "str::from_utf8_mut") {
                 return self.checked_utf8(loc, data, len);
             }

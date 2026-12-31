@@ -960,6 +960,11 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
                 method != Some(true)
                     && matches!(name.as_str(), "core::str::converts::from_utf8" | "core::str::converts::from_utf8_mut")
             }))
+        || (symbol.contains("4core3ffi5c_str")
+            && decode(symbol).is_some_and(|(name, method)| {
+                method != Some(false)
+                    && matches!(name.as_str(), "core::ffi::c_str::CStr::from_bytes_until_nul" | "core::ffi::c_str::CStr::to_str")
+            }))
         || deque_helper(symbol)
         || iterator::legacy(symbol)
         // A local Arm memmove wrapper can tail-call this implementation.
@@ -1500,6 +1505,21 @@ mod tests {
             assert!(runtime_helper(name), "{name}");
             assert!(!runtime_helper(&name.replace("4core", "4user")));
             assert!(!runtime_helper(&name.replace("converts", "convertx")));
+            assert!(!runtime_helper(&format!("{name}.llvm")));
+        }
+    }
+
+    #[test]
+    fn outlined_cstr_validation_requires_the_complete_core_path() {
+        for name in [
+            "_RNvMs3_NtNtCsa1AXmk2theO_4core3ffi5c_strNtB5_4CStr20from_bytes_until_nul",
+            "_ZN4core3ffi5c_str4CStr20from_bytes_until_nul17h48f9885a9f082700E",
+        ] {
+            assert!(runtime_helper(name), "{name}");
+            assert!(runtime_helper(&name.replace("20from_bytes_until_nul", "6to_str")));
+            assert!(!runtime_helper(&name.replace("4core", "4user")));
+            assert!(!runtime_helper(&name.replace("CStr", "Test")));
+            assert!(!runtime_helper(&name.replace("until", "after")));
             assert!(!runtime_helper(&format!("{name}.llvm")));
         }
     }
