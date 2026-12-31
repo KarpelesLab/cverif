@@ -122,7 +122,7 @@ pub(super) fn optional(
     module: &str,
     outer: usize,
 ) -> Option<TypeId> {
-    if !c.t.get(1).is_some_and(|t| matches!(t.text, "<" | "::")) {
+    if c.peek() != "::" && !c.t.get(1).is_some_and(|t| matches!(t.text, "<" | "::")) {
         return None;
     }
     let mut scan = *c;
@@ -134,6 +134,21 @@ pub(super) fn optional(
     if !prelude && names.standard_item(&path) != Some("option::Option") {
         return None;
     }
+    let ty = optional_argument(&mut scan, prog, names, module, outer)?;
+    *c = scan;
+    Some(ty)
+}
+
+/// The caller has resolved the Option name. Consume its argument only
+/// when it is one of the pointer or integer types with a zero niche.
+pub(super) fn optional_argument(
+    c: &mut Tokens<'_, '_>,
+    prog: &mut Program,
+    names: &Names,
+    module: &str,
+    outer: usize,
+) -> Option<TypeId> {
+    let mut scan = *c;
     scan.expect("<").ok()?;
     let inner = word(&mut scan, names, module, outer + 1)
         .or_else(|| non_null::word(&mut scan, prog, names, module, outer + 1))?;

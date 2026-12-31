@@ -14,21 +14,6 @@ pub(super) const DEFAULT: &str = "core::default::Default";
 pub(super) const DEFAULT_METHOD: &str = "core::default::Default::default";
 pub(super) const COPY: &str = "core::marker::Copy";
 
-/// rustc's expanded Default impl and its field initializers name the
-/// standard trait absolutely. Recognize that complete path only where
-/// the library name cannot stand for another crate or a local binding.
-pub(super) fn absolute_default(path: &str, names: &Names) -> Option<&'static str> {
-    let (root, item) = path.split_once("::")?;
-    if !matches!(root, "core" | "std") || names.core_shadowed || names.standard_item(path) != Some(item) {
-        return None;
-    }
-    match item {
-        "default::Default" => Some(DEFAULT),
-        "default::Default::default" => Some(DEFAULT_METHOD),
-        _ => None,
-    }
-}
-
 pub(super) fn standard(path: &str) -> bool {
     matches!(path, PARTIAL_EQ | EQ | CLONE | COPY | DEFAULT)
 }

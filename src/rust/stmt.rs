@@ -368,11 +368,19 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn local_type(&mut self, c: &mut Cursor<'_>) -> Result<TypeId> {
         let mut path = *c;
-        if let Ok(name) = methods::qualified(&mut path, &self.names, self.module)
-            && self.names.standard_item(&name) == Some("task::Poll")
-        {
-            *c = path;
-            return self.poll_annotation(c);
+        if let Ok(name) = methods::qualified(&mut path, &self.names, self.module) {
+            match self.names.standard_item(&name) {
+                Some("task::Poll") => {
+                    *c = path;
+                    return self.poll_annotation(c);
+                }
+                Some("option::Option") => {
+                    self.core_paths = true;
+                    *c = path;
+                    return self.option_argument(c, false);
+                }
+                _ => {}
+            }
         }
         if c.peek() == "Option" && c.t.get(1).is_some_and(|t| t.text == "<") {
             self.option_annotation(c)

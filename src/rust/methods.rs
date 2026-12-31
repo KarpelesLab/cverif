@@ -67,14 +67,32 @@ pub(super) fn trait_name(c: &mut Tokens<'_, '_>, names: &Names, module: &str) ->
     Ok(names.derive_trait(module, first, &path).map_or(path, str::to_string))
 }
 
+/// Expanded code often names library items absolutely. Only recognize
+/// complete paths where the root cannot name another crate or a local
+/// binding. Canonicalize std re-exports to their core definitions.
+fn absolute(path: &str, names: &Names) -> Option<&'static str> {
+    let (root, item) = path.split_once("::")?;
+    if !matches!(root, "core" | "std") || names.core_shadowed || names.standard_item(path) != Some(item) {
+        return None;
+    }
+    match item {
+        "default::Default" => Some(derive::DEFAULT),
+        "default::Default::default" => Some(derive::DEFAULT_METHOD),
+        "option::Option" => Some("core::option::Option"),
+        "option::Option::Some" => Some("core::option::Option::Some"),
+        "option::Option::None" => Some("core::option::Option::None"),
+        _ => None,
+    }
+}
+
 pub(super) fn qualified(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<String> {
-    let absolute = c.eat("::");
+    let rooted = c.eat("::");
     let mut path = c.ident()?.to_owned();
     while c.eat("::") {
         path = modules::join(&path, c.ident()?);
     }
-    if absolute {
-        return derive::absolute_default(&path, names)
+    if rooted {
+        return absolute(&path, names)
             .map(str::to_owned)
             .ok_or_else(|| format!("unsupported absolute Rust path '::{path}'"));
     }

@@ -126,10 +126,14 @@ impl<'a> Parser<'_, 'a> {
         if !self.unshadowed_prelude("Option") {
             return Err("ambiguous Rust Option type".into());
         }
-        if let Some(ty) = nonzero::optional(c, self.prog, &self.names, self.module, 0) {
+        c.expect("Option")?;
+        self.option_argument(c, nested)
+    }
+
+    pub(super) fn option_argument(&mut self, c: &mut Cursor<'_>, nested: bool) -> Result<TypeId> {
+        if let Some(ty) = nonzero::optional_argument(c, self.prog, &self.names, self.module, 0) {
             return Ok(ty);
         }
-        c.expect("Option")?;
         if !nested && c.t.get(1).is_some_and(|t| t.text == "Option") {
             let inner = future::parse_type_argument(c, |arg| self.option_annotation_at(arg, true))?;
             return option_type(self.prog, inner);
@@ -201,6 +205,16 @@ impl<'a> Parser<'_, 'a> {
             None => self.absent_payload(loc, inner),
         };
         self.wrap_option(value, flag)
+    }
+
+    pub(super) fn option_variant(&mut self, path: &str) -> Option<&'static str> {
+        let name = match self.names.standard_item(path)? {
+            "option::Option::Some" => "Some",
+            "option::Option::None" => "None",
+            _ => return None,
+        };
+        self.core_paths = true;
+        Some(name)
     }
 
     pub(super) fn option_constructor(
@@ -905,10 +919,13 @@ impl<'a> Parser<'_, 'a> {
                 None => return Err("expected a Rust Poll variant".into()),
             }
         } else {
-            let name = c.next()?;
-            if !self.unshadowed_prelude(name) {
-                return Err(format!("ambiguous Rust variant '{name}'"));
-            }
+            let name = if matches!(c.peek(), "Some" | "None" | "Ok" | "Err") && self.unshadowed_prelude(c.peek()) {
+                c.next()?
+            } else {
+                let path = methods::qualified(c, &self.names, self.module)?;
+                self.option_variant(&path)
+                    .ok_or_else(|| format!("ambiguous Rust variant '{path}'"))?
+            };
             match (name, payload(self.prog, ty), self.prog.rust_results.get(&ty)) {
                 ("Some", Some(inner), _) => (true, inner),
                 ("None", Some(_), _) => return Ok(Pattern::Tag(false)),

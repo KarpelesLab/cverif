@@ -618,10 +618,9 @@ pub(super) fn signature_type(
     c_abi: bool,
 ) -> Result<TypeId> {
     let mut path = *c;
-    if !c_abi
-        && let Ok(name) = methods::qualified(&mut path, names, module)
-        && names.standard_item(&name) == Some("task::Poll")
-    {
+    let name = methods::qualified(&mut path, names, module).ok();
+    let item = name.as_deref().and_then(|s| names.standard_item(s));
+    if !c_abi && item == Some("task::Poll") {
         path.expect("<")?;
         let inner = last_payload(&mut path, prog, names, module)?;
         if !numeric_scalar(inner)
@@ -654,13 +653,23 @@ pub(super) fn signature_type(
         }
         return Ok(ty);
     }
-    if matches!(c.peek(), "Option" | "Result") && c.t.get(1).is_some_and(|t| t.text == "<") {
-        if let Some(ty) = nonzero::optional(c, prog, names, module, 0) {
+    if item == Some("option::Option")
+        || matches!(c.peek(), "Option" | "Result") && c.t.get(1).is_some_and(|t| t.text == "<")
+    {
+        let name = if item == Some("option::Option") {
+            *c = path;
+            "Option"
+        } else {
+            let name = c.ident()?;
+            if names.may_be_pattern(module, name) || names.prelude_shadows.contains(&modules::join(module, name)) {
+                return Err(format!("expected an unshadowed native Rust {name}"));
+            }
+            name
+        };
+        if name == "Option"
+            && let Some(ty) = nonzero::optional_argument(c, prog, names, module, 0)
+        {
             return Ok(ty);
-        }
-        let name = c.ident()?;
-        if names.may_be_pattern(module, name) || names.prelude_shadows.contains(&modules::join(module, name)) {
-            return Err(format!("expected an unshadowed native Rust {name}"));
         }
         c.expect("<")?;
         let inner = payload_type(c, prog, names, module)?;

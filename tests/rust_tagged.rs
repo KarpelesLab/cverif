@@ -1048,6 +1048,73 @@ fn rustc_fieldless_variants_from_an_independent_layout_probe() {
 }
 
 #[test]
+fn rustc_qualified_option_enum_conversions() {
+    let Some(ir) = probe_variant(
+        "mode",
+        "#[repr(i32)] pub enum Mode { Slow = 0, Fast = 1 }
+         #[no_mangle] pub fn missing()->Option<Mode> { None }",
+    ) else {
+        return;
+    };
+    let word = ir
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("ret i32 "))
+        .unwrap()
+        .parse::<i32>()
+        .unwrap() as u32;
+    let mut opts = cverif::c::Options::default();
+    opts.rust
+        .add_enum_empty(&format!("rust_qualified_option::Mode={word}"))
+        .unwrap();
+    let source = include_str!("corpus/rust_qualified_option.rs");
+    let unknown_layout = cverif::rust::parse_text("rust_qualified_option.rs", source).unwrap();
+    let changed = source
+        .replace("Some(Mode::Fast)", "Some(Mode::Slow)")
+        .replace("Some(Self::Slow)", "Some(Self::Fast)")
+        .replace("=> 99", "=> 98");
+    let wrong = cverif::c::parse_text("rust_qualified_option.rs", &changed, &opts).unwrap();
+    rust_source::check_fixture_configured("rust_qualified_option", 3, &opts, |image| {
+        let unknown = verify(&unknown_layout, image, &Default::default());
+        let changed = verify(&wrong, image, &Default::default());
+        assert_eq!(unknown.funcs.len(), 3);
+        assert_eq!(changed.funcs.len(), 3);
+        for f in unknown.funcs {
+            assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+        }
+        for f in changed.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn qualified_option_paths_must_resolve_to_the_library() {
+    let none = [0, 0x20, 0x70, 0x47];
+    for root in ["core", "std"] {
+        let path = format!("::{root}::option::Option");
+        let src = format!("#[no_mangle] fn f()->{path}<u32>{{{path}::None}}");
+        assert_eq!(status(&src, &none), Status::Proved);
+        assert_eq!(
+            status(&format!("struct Option; struct None; {src}"), &none),
+            Status::Proved
+        );
+        let nonzero = format!(
+            r#"#[no_mangle] extern "C" fn f(x: {path}<core::num::NonZero<u32>>)->{path}<core::num::NonZero<u32>>{{x}}"#
+        );
+        assert_eq!(status(&nonzero, &[0x70, 0x47]), Status::Proved);
+        for changed in [
+            format!("mod {root} {{}} {src}"),
+            format!("use other as {root}; {src}"),
+            src.replace(&path, &format!("::other{path}")),
+            src.replace(&format!("{path}::None"), "::other::option::Option::None"),
+            src.replace("fn f", "extern \"C\" fn f"),
+        ] {
+            assert!(matches!(status(&changed, &none), Status::Unsupported(_)), "{changed}");
+        }
+    }
+}
+
+#[test]
 fn fieldless_empty_patterns_are_build_facts() {
     let mut opts = cverif::c::Options::default();
     for fact in [

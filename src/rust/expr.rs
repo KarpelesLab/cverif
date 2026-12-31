@@ -1255,8 +1255,11 @@ impl<'a> Parser<'_, 'a> {
         match c.peek() {
             "::" => {
                 let path = methods::qualified(c, &self.names, self.module)?;
+                if let Some(name) = self.option_variant(&path) {
+                    return self.option_constructor(name, None, loc, c, depth);
+                }
                 if path != derive::DEFAULT_METHOD {
-                    return Err("expected an absolute Rust Default call".into());
+                    return Err("expected an absolute Rust call or constructor".into());
                 }
                 self.direct_call(loc, &path, None, c.group("(")?, depth)
             }
@@ -1661,6 +1664,9 @@ impl<'a> Parser<'_, 'a> {
                 {
                     self.check_memory_method("from")?;
                     return self.convert_call(c, None, Some(target), depth);
+                }
+                if let Some(variant) = self.option_variant(&path) {
+                    return self.option_constructor(variant, None, loc, c, depth);
                 }
                 if let Some(item @ ("task::Poll::Ready" | "task::Poll::Pending")) = self.names.standard_item(&path) {
                     return self.poll_constructor(loc, item == "task::Poll::Ready", c, depth);
