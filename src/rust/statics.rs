@@ -15,30 +15,31 @@ fn scalar<'a>(prog: &mut Program, names: &Names, module: &'a str, ty: TypeId, sr
 /// array reference or a slice. A string literal always carries a byte count.
 fn literal(prog: &mut Program, ty: TypeId, mut src: Cursor<'_>) -> Result<Init> {
     let copy = src.eat("*");
-    let (bytes, binary) = string::literal(src.next()?)?;
+    let token = src.next()?;
     src.done()?;
-    let n = u32::try_from(bytes.len()).map_err(|_| "string is too long")?;
-    if copy && binary && memory::fixed(prog, ty) == Some((UCHAR, n)) {
+    if copy {
+        let (bytes, binary) = string::literal(token)?;
+        let n = u32::try_from(bytes.len()).map_err(|_| "string is too long")?;
+        if !binary || memory::fixed(prog, ty) != Some((UCHAR, n)) {
+            return Err("incompatible static string type".into());
+        }
         return Ok(Init {
             bytes,
             relocs: Vec::new(),
         });
     }
-    let slice = memory::slice_elem(prog, ty) == Some(UCHAR);
-    let fixed = memory::is_ref(prog, ty) && prog.pointee(ty).and_then(|t| memory::fixed(prog, t)) == Some((UCHAR, n));
-    if copy || !(slice || fixed) || memory::is_str(prog, ty) == binary {
-        return Err("incompatible static string type".into());
-    }
-    if bytes.is_empty() {
+    let bytes = string::borrowed_literal(prog, ty, token)?;
+    let n = bytes.len() as u32;
+    if n == 0 {
         return Err("address of an empty static string".into());
     }
     let id = prog.strings.len() as u32;
-    prog.strings.push(bytes.into());
+    prog.strings.push(bytes);
     let mut init = Init {
         bytes: vec![0; 4],
         relocs: vec![(0, SymRef::Str(id), 0)],
     };
-    if slice {
+    if memory::slice_elem(prog, ty).is_some() {
         init.bytes.extend(n.to_le_bytes());
     }
     Ok(init)

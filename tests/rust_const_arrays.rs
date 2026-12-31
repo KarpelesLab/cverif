@@ -324,3 +324,45 @@ fn cli_checks_data_only_crates_and_rejects_empty_comparisons() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("no Rust function definitions"));
     }
 }
+
+#[test]
+fn rustc_reads_borrowed_literal_constants() {
+    rust_source::check_fixture_with("rust_const_strings", 3, |image| {
+        let changed = include_str!("corpus/rust_const_strings.rs")
+            .replace("9abcdef", "9abcdeF")
+            .replace(r"\xFF", r"\x00")
+            .replace("μs", "βs");
+        let p = cverif::rust::parse_text("rust_const_strings.rs", &changed).unwrap();
+        let report = verify(&p, image, &Default::default());
+        for name in ["digit", "escaped", "label"] {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn borrowed_literals_keep_their_type_and_bounds() {
+    for declaration in [
+        r#"const A:&[u8;2]=b"a";"#,
+        r#"const A:&[i8;1]=b"a";"#,
+        r#"const A:&[u8;1]="a";"#,
+        r#"const A:&[u8]="a";"#,
+        r#"const A:&str=b"a";"#,
+        r#"const A:&[u8;1]=b"\xzz";"#,
+        r#"const A:&[u8;1]=b"a".unknown();"#,
+    ] {
+        let src = format!("{declaration} #[no_mangle] fn f()->usize {{ A.len() }}");
+        assert!(matches!(result(&src, 1), Status::Unsupported(_)), "{src}");
+    }
+    let src = r#"const A:&[u8;2]=br"aa"; #[no_mangle] fn f(i:usize)->u32 { A[i & 1] as u32 }"#;
+    assert_eq!(result(src, b'a'), Status::Proved);
+    assert!(matches!(
+        result(&src.replace("i & 1", "i"), b'a'),
+        Status::Unsupported(_)
+    ));
+    let ptrs = src.replace("A[i & 1] as u32", "(A.as_ptr() == A.as_ptr()) as u32");
+    for bit in [0, 1] {
+        assert!(matches!(result(&ptrs, bit), Status::Unsupported(_)));
+    }
+}

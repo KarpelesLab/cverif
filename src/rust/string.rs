@@ -86,6 +86,19 @@ pub(super) fn literal(spelling: &str) -> Result<(Vec<u8>, bool)> {
     Ok((out, bytes))
 }
 
+/// Validate the declared reference before recording the literal. An array
+/// reference retains its exact extent, even when it is only used as a slice.
+pub(super) fn borrowed_literal(prog: &Program, ty: TypeId, token: &str) -> Result<Arc<[u8]>> {
+    let (data, bytes) = literal(token)?;
+    let len = u32::try_from(data.len()).map_err(|_| "string is too long")?;
+    let slice = memory::slice_elem(prog, ty) == Some(UCHAR);
+    let fixed = memory::is_ref(prog, ty) && prog.pointee(ty).and_then(|t| memory::fixed(prog, t)) == Some((UCHAR, len));
+    if !(slice || fixed) || memory::is_str(prog, ty) == bytes {
+        return Err("incompatible Rust string type".into());
+    }
+    Ok(data.into())
+}
+
 pub(super) fn byte_view(prog: &Program, ty: TypeId) -> bool {
     memory::slice_elem(prog, ty) == Some(UCHAR)
         || memory::is_ref(prog, ty)
@@ -113,11 +126,12 @@ impl<'a> Parser<'_, 'a> {
         self.string_data(loc, data, bytes)
     }
 
-    pub(super) fn string_data(&mut self, loc: Loc, data: Vec<u8>, bytes: bool) -> Result<Expr> {
+    pub(super) fn string_data(&mut self, loc: Loc, data: impl Into<Arc<[u8]>>, bytes: bool) -> Result<Expr> {
+        let data = data.into();
         let n = u32::try_from(data.len()).map_err(|_| "string is too long")?;
         let array = memory::array_type(self.prog, UCHAR, n)?;
         let id = self.prog.strings.len() as u32;
-        self.prog.strings.push(data.into());
+        self.prog.strings.push(data);
         let place = Box::new(expr(loc, array, EK::Str(id)));
         let reference = memory::reference(self.prog, array);
         let address = expr(loc, reference, EK::Addr(place));

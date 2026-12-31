@@ -298,6 +298,7 @@ pub(super) struct Value<T = u64> {
 pub(super) enum Data {
     Scalar(u64),
     Array(Arc<[u64]>),
+    Literal(Arc<[u8]>),
 }
 
 pub(super) type Item = Value<Data>;
@@ -345,6 +346,14 @@ pub(super) fn item<'a>(
     ty: TypeId,
     src: &mut Cursor<'a>,
 ) -> Result<Item> {
+    if string::byte_view(prog, ty) && string::is_literal(src.peek()) {
+        let data = string::borrowed_literal(prog, ty, src.next()?)?;
+        return Ok(Item {
+            ty,
+            bits: Data::Literal(data),
+            core_paths: false,
+        });
+    }
     if ty != VOID && !supported(prog, ty) {
         return Err("unsupported Rust constant type".into());
     }
@@ -536,6 +545,12 @@ impl<'a> Parser<'_, 'a> {
         self.core_paths |= value.core_paths;
         match value.bits {
             Data::Scalar(n) => Ok(expr::expr(loc, value.ty, EK::Const(n))),
+            Data::Literal(data) => {
+                // Each use is a new literal occurrence. Share the bytes, but
+                // never presume that rustc will reuse one address.
+                let literal = self.string_data(loc, data, !memory::is_str(self.prog, value.ty))?;
+                self.resolve(literal, value.ty)
+            }
             Data::Array(values) if self.generics.is_none() => {
                 // A loop may index a named table on every iteration. Keep
                 // its evaluated value instead of rebuilding every element.
