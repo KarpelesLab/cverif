@@ -448,7 +448,7 @@ impl<'s> V0<'s> {
         }
 
         // SpecExtend takes the iterator as a trait argument. Extend and
-        // write_iter_wrapping take it as a method argument instead.
+        // the two write_iter helpers take it as a method argument.
         if !byte {
             return None;
         }
@@ -472,7 +472,7 @@ impl<'s> V0<'s> {
                 {
                     return None;
                 }
-            } else if core.ident()? != "write_iter_wrapping" {
+            } else if !matches!(core.ident()?, "write_iter" | "write_iter_wrapping") {
                 return None;
             }
         }
@@ -1256,7 +1256,8 @@ fn deque_helper(symbol: &str) -> bool {
     }
     if let Some(rest) = symbol.strip_prefix("_ZN5alloc11collections9vec_deque21VecDeque$LT$T$C$A$GT$") {
         return ident(rest, false).is_some_and(|(name, suffix)| {
-            (deque_method(name) || matches!(name, "reserve" | "write_iter_wrapping")) && legacy_hash(suffix)
+            (deque_method(name) || matches!(name, "reserve" | "write_iter" | "write_iter_wrapping"))
+                && legacy_hash(suffix)
         });
     }
     symbol
@@ -2180,7 +2181,14 @@ mod tests {
             "_RNvXs_NtNtNtCsa1AXmk2theO_4core4iter8adapters6copiedINtB4_6CopiedINtNtNtBa_5slice4iter4IterhEE",
             "NtNtNtB8_6traits8iterator8Iterator9size_hintCsfZd5WRcm8oH_1e"
         );
-        for name in legacy.into_iter().chain(v0).chain([hint]) {
+        // BitBox bytequeue's put_slice calls write_iter directly.
+        let write = concat!(
+            "_RINvMs1_NtNtCsjxqYSIFMDVj_5alloc11collections9vec_dequeINtB6_8VecDequehE10write_iter",
+            "INtNtNtNtCs5vsvttNGqS8_4core4iter8adapters6copied6CopiedINtNtNtB1t_5slice4iter4IterhEEE",
+            "CsbrpRRvN2FcU_16bitbox_bytequeue"
+        );
+        let old_write = legacy[1].replace("19write_iter_wrapping", "10write_iter");
+        for name in legacy.into_iter().chain(v0).chain([hint, write, &old_write]) {
             assert!(runtime_helper(name), "{name}");
             assert!(!runtime_helper(&format!("{name}.extra")));
             for (from, to) in [
@@ -2218,6 +2226,7 @@ mod tests {
             v0[3].replace("B4_", "B6_"),
             v0[3].replace("Extendh", "Extendm"),
             hint.replace("Iterator", "Iterated"),
+            write.replace("B1t_", "B1u_"),
         ] {
             assert!(!runtime_helper(&other), "{other}");
         }
