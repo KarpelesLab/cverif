@@ -21,8 +21,10 @@ types, calling conventions, overflow assumptions and source constructs.
   eight threads, each with one unit's tokens (a hundred megabytes or more for such
   headers) while it works. When planning checks under alternative compiler
   settings, callers share the text of the declarations they depend on.
-  The 8 GiB scheduling target affects how many proofs start together.
-  The process memory limit described below also applies to running proofs. During verification each thread (`-j`) holds what the
+  The pool starts only as many proofs together as it estimates will fit
+  under both its 8 GiB scheduling target and the threshold where the process
+  memory limit can stop a running proof. One proof can always start.
+  During verification each thread (`-j`) holds what the
   function it verifies needs, up to the cap on terms (see
   [Speed and limits](usage.md#speed-and-limits), which also says what a run out of
   memory does).

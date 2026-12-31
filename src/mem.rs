@@ -1845,17 +1845,31 @@ pub fn set_parallel_budget(bytes: usize) {
 // running. This is an allowance for growth, not a per-function limit.
 const PROOF_GROWTH: usize = 384 << 20;
 
-fn capacity(budget: usize, used: usize) -> usize {
+fn capacity(budget: usize, limit: usize, used: usize) -> usize {
     if budget == 0 {
-        usize::MAX
-    } else {
-        (budget.saturating_sub(used) / PROOF_GROWTH).max(1)
+        return usize::MAX;
     }
+    let mut workers = budget.saturating_sub(used) / PROOF_GROWTH;
+    if limit != 0 {
+        // Leave the margin for work already running. Starting a batch that
+        // fits only above the second mark can make the watch stop a proof
+        // before the allocator returns the memory its peers have freed.
+        let high = marks(limit).1;
+        // A small limit can be less than one large proof's allowance.
+        // Leave room for several smaller proofs to run together there.
+        let growth = (high / 8).clamp(1, PROOF_GROWTH);
+        workers = workers.min(high.saturating_sub(used) / growth);
+    }
+    workers.max(1)
 }
 
 /// Called under the worker pool lock before a job starts its clock.
 pub(crate) fn parallel_capacity() -> usize {
-    capacity(PARALLEL_BUDGET.load(Relaxed), USED.load(Relaxed).max(live_bytes()))
+    capacity(
+        PARALLEL_BUDGET.load(Relaxed),
+        limit(),
+        USED.load(Relaxed).max(live_bytes()),
+    )
 }
 
 fn start_watch() {
@@ -2825,11 +2839,45 @@ mod tests {
     fn worker_budget_leaves_room_for_growth_and_always_admits_one() {
         use super::{PROOF_GROWTH, capacity};
         let budget = 5 * PROOF_GROWTH;
-        assert_eq!(capacity(0, budget), usize::MAX);
-        assert_eq!(capacity(budget, 0), 5);
-        assert_eq!(capacity(budget, PROOF_GROWTH + 1), 3);
-        assert_eq!(capacity(budget, budget), 1);
-        assert_eq!(capacity(budget, usize::MAX), 1);
+        assert_eq!(capacity(0, 0, budget), usize::MAX);
+        assert_eq!(capacity(budget, 0, 0), 5);
+        assert_eq!(capacity(budget, 0, PROOF_GROWTH + 1), 3);
+        assert_eq!(capacity(budget, 0, budget), 1);
+        assert_eq!(capacity(budget, 0, usize::MAX), 1);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn parallel_proofs_leave_the_margin_below_the_memory_limit() {
+        use super::capacity;
+        let budget = 8192 << 20;
+        let used = 4563 << 20;
+        // Nine workers each adding 384 MiB would pass the second mark
+        // (7168 MiB), although the run would still fit in the budget.
+        assert_eq!(capacity(budget, budget, used), 6);
+        assert_eq!(capacity(budget, budget, 7168 << 20), 1);
+        assert_eq!(capacity(budget, budget, usize::MAX), 1);
+        assert_eq!(capacity(budget, 2 * budget, used), 9);
+        assert_eq!(capacity(budget, 0, used), 9);
+        assert_eq!(capacity(0, budget, used), usize::MAX);
+        assert_eq!(capacity(0, 0, used), usize::MAX);
+    }
+
+    #[test]
+    fn small_limits_allow_small_proofs_to_share_the_room_left() {
+        use super::{PROOF_GROWTH, capacity, marks};
+        let budget = 8 * PROOF_GROWTH;
+        let limit = 100 << 20;
+        let (gate, high) = marks(limit);
+        assert_eq!(capacity(budget, limit, 0), 8);
+        assert_eq!(capacity(budget, limit, high / 2), 4);
+        assert_eq!(capacity(budget, limit, gate), 3);
+        assert_eq!(capacity(budget, limit, high), 1);
+        assert_eq!(capacity(budget, limit, usize::MAX), 1);
+        // A smaller scheduling budget still applies independently.
+        assert_eq!(capacity(2 * PROOF_GROWTH, limit, 0), 2);
+        assert_eq!(capacity(budget, 1, 0), 1);
+        assert_eq!(capacity(budget, 1, 1), 1);
     }
 
     #[test]

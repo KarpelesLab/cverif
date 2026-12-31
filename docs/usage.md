@@ -764,9 +764,13 @@ by default, lowered if Linux reports a smaller process or control group
 limit. It watches memory during proofs as well as when scheduling them.
 Before starting a job, the pool allows for another 384 MiB of growth per
 active worker, including the new one, against an 8 GiB scheduling target.
-One worker can always proceed. Raising `--memory-limit` lets active proofs
-grow further while keeping that scheduling target. `--memory-limit 0`
-disables both.
+It also checks how many workers fit below the threshold where a proof may
+be stopped for memory (normally ⅞ of the limit, or 7 GiB by default).
+For this second check the growth allowance is the smaller of 384 MiB and
+one eighth of that threshold, so small proofs can still run together
+under a small limit. One worker can always proceed. Raising `--memory-limit`
+leaves the 8 GiB scheduling target in place. `--memory-limit 0` disables
+both checks and the process memory limit.
 
 Each function has an effort budget, `--work-limit`, counted in work units
 (terms built plus thousands of solver propagations) rather than seconds, so

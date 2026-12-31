@@ -132,8 +132,8 @@ OPTIONS:
                            as far as it can: fewer functions verified at once as memory
                            runs short, and a function that needs more than is left given up
                            (BOUNDED, out of memory). Default 8 GiB, or a lower Linux
-                           cgroup or ulimit -v / -d limit. Parallel proofs target 8 GiB
-                           even with a higher limit. Set 0 to disable both limits.
+                           cgroup or ulimit -v / -d limit. Parallel proofs target at most
+                           8 GiB and leave room below the limit. Set 0 to disable both.
     --no-modular           Follow every callee on both sides instead of comparing calls to
                            functions that are verified on their own as calls
     --no-merge             Never explore with small conditional regions merged into
