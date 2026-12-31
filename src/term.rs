@@ -78,6 +78,9 @@ pub struct Terms {
     /// constant `d` that is not a power of two.  Used to turn tests of the remainder into
     /// the multiply-and-compare form compilers emit.
     rem_facts: FxHashMap<T, (T, u64, bool)>,
+    /// For a remainder with a nonzero constant term, map its linear part back
+    /// to the whole remainder. Only the whole value has the bound used by ubound.
+    rem_offsets: FxHashMap<T, T>,
     in_rem_test: bool,
     /// Extracts already pushed into their operand (`(term, lo, width)` to the result): a
     /// term shared many times over (the state of a hash after many rounds, both branches of
@@ -226,6 +229,7 @@ impl Terms {
             map: Interner::default(),
             syms: Vec::new(),
             rem_facts: FxHashMap::default(),
+            rem_offsets: FxHashMap::default(),
             in_rem_test: false,
             extracts: FxHashMap::default(),
             shifted: FxHashMap::default(),
@@ -2109,6 +2113,24 @@ impl Terms {
             return;
         }
         self.rem_facts.insert(r, (x, d, signed));
+        if let Node::Sum(ts, k) = self.node(r)
+            && *k != 0
+        {
+            let linear = self.mk_sum(w, ts.to_vec(), 0);
+            self.rem_offsets.insert(linear, r);
+        }
+    }
+
+    /// Match `lhs == rhs` after equality moved the constant to the right.
+    /// For example, if `lhs + 1` is the recorded remainder, compare it to
+    /// `rhs + 1` at the original width. The dividend still wraps before division.
+    fn remainder_eq(&self, lhs: T, rhs: u64) -> Option<((T, u64, bool), u64)> {
+        if let Some(&fact) = self.rem_facts.get(&lhs) {
+            return Some((fact, rhs));
+        }
+        let &rem = self.rem_offsets.get(&lhs)?;
+        let r = rhs.wrapping_add(self.offset(rem)) & mask(self.width(rem));
+        Some((self.rem_facts[&rem], r))
     }
 
     /// For an odd divisor d >= 3, the largest b in 17..=32 with 2^b == 1 (mod d): a
@@ -3430,10 +3452,10 @@ impl Terms {
         }
         if !self.rem_facts.is_empty() && !self.in_rem_test {
             // A test of a remainder (possibly negated by the canonical sign above).
-            let mut found = self.rem_facts.get(&lhs).map(|&f| (f, rv));
+            let mut found = self.remainder_eq(lhs, rv);
             if found.is_none() {
                 let neg = self.mk_sum(w, ts.iter().map(|&(t, c)| (t, c.wrapping_neg())).collect(), 0);
-                found = self.rem_facts.get(&neg).map(|&f| (f, rv.wrapping_neg() & mask(w)));
+                found = self.remainder_eq(neg, rv.wrapping_neg() & mask(w));
             }
             if let Some(((x, d, signed), r)) = found {
                 // The test is built from comparisons, which must not be rewritten in turn.
@@ -4425,6 +4447,61 @@ impl Env {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn divisibility_of_increment_matches_multiply_add() {
+        let mut tm = Terms::new();
+        let n = tm.sym("n", 32);
+        let next = tm.add_const(n, 1);
+        let three = tm.konst(32, 3);
+        let rem = tm.urem(next, three);
+        let zero = tm.konst(32, 0);
+        let product = tm.mk_sum(32, vec![(n, 0xaaaa_aaab)], 0xaaaa_aaab);
+        let limit = tm.konst(32, 0x5555_5555);
+        let expected = tm.ule(product, limit);
+        assert_eq!(tm.eq(rem, zero), expected);
+        assert_eq!(tm.eq(zero, rem), expected);
+
+        // GCC -O1 compares the dividend to three times the quotient.
+        let q = tm.udiv(next, three);
+        let multiple = tm.mul(q, three);
+        assert_eq!(tm.eq(next, multiple), expected);
+        assert_eq!(tm.eq(multiple, next), expected);
+        let shifted = tm.sub(n, multiple);
+        assert_eq!(tm.ubound(shifted, 0), u32::MAX as u64);
+    }
+
+    #[test]
+    fn remainder_tests_wrap_before_division() {
+        let mut tm = Terms::new();
+        let n = tm.sym("n", 8);
+        for offset in [1, 17, 255] {
+            let x = tm.add_const(n, offset);
+            for d in [3, 6] {
+                let divisor = tm.konst(8, d);
+                let unsigned = tm.urem(x, divisor);
+                let signed = tm.srem(x, divisor);
+                for r in [0, 1, d - 1, d, 255] {
+                    let rhs = tm.konst(8, r);
+                    let u = tm.eq(unsigned, rhs);
+                    let s = tm.eq(rhs, signed);
+                    for v in 0..=255 {
+                        let env = Env {
+                            syms: [(0, v)].into_iter().collect(),
+                            ..Default::default()
+                        };
+                        let value = (v + offset) as u8;
+                        let mut cache = HashMap::new();
+                        assert_eq!(tm.eval(u, &env, &mut cache), u64::from(value % d as u8 == r as u8));
+                        assert_eq!(
+                            tm.eval(s, &env, &mut cache),
+                            u64::from(value as i8 % d as i8 == r as i8)
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn arithmetic_shift_of_a_bounded_index() {

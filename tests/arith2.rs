@@ -3,7 +3,7 @@
 //! clang for every supported target at every optimisation level and proved equivalent to
 //! the source; and a set of arithmetic miscompilations that must all be rejected.
 //!
-//! The tests skip themselves when a compiler is not installed.
+//! Tests that need a compiler skip themselves when it is not installed.
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
@@ -370,4 +370,86 @@ fn div64_clang_m0plus() {
 #[test]
 fn div64_clang_m3() {
     CLANG_M3.expect_div64();
+}
+
+const PERIOD: &str = "
+unsigned current(unsigned n) { return n % 3u == 0; }
+unsigned next(unsigned n) { return (n + 1u) % 3u == 0; }
+unsigned gated(unsigned n) {
+    ++n;
+    return n >= 8 && n % 3u == 0;
+}";
+
+/// GCC 16.2.1 -mthumb -mcpu=cortex-m35p+nodsp (#292). Keep the exact
+/// instruction sequences and their literal pools independently of the host compiler.
+const PERIOD_OS: &[u16] = &[
+    // current: MUL, compare with 0x55555555
+    0x4b03, 0x4358, 0xf1b0, 0x3f55, 0xbf8c, 0x2000, 0x2001, 0x4770, 0xaaab, 0xaaaa,
+    // next: MLA with the same multiplier and addend
+    0x4b04, 0xfb00, 0x3303, 0xf1b3, 0x3f55, 0xbf8c, 0x2000, 0x2001, 0x4770, 0xbf00, 0xaaab, 0xaaaa,
+    // gated: increment before the branch and MUL
+    0x3001, 0x2807, 0xd907, 0x4b05, 0x4358, 0xf1b0, 0x3f55, 0xbf8c, 0x2000, 0x2001, 0x4770, 0x2000, 0x4770, 0xbf00,
+    0xaaab, 0xaaaa,
+];
+
+/// -O1 uses UMULL to compute n / 3, then compares 3 * (n / 3) with n.
+/// The increment must be preserved in both occurrences of n.
+const PERIOD_O1: &[u16] = &[
+    // current: compare the original input
+    0x4b05, 0xfba3, 0x2300, 0xf023, 0x0201, 0xeb02, 0x0353, 0x4298, 0xbf14, 0x2000, 0x2001, 0x4770, 0xaaab, 0xaaaa,
+    // next: compare the incremented input
+    0x3001, 0x4b06, 0xfba3, 0x2300, 0xf023, 0x0201, 0xeb02, 0x0353, 0x4298, 0xbf14, 0x2000, 0x2001, 0x4770, 0xbf00,
+    0xaaab, 0xaaaa, // next literal pool
+    // gated: compare the incremented input above the threshold
+    0x3001, 0x2807, 0xd90b, 0x4b07, 0xfba3, 0x2300, 0xf023, 0x0201, 0xeb02, 0x0353, 0x4298, 0xbf14, 0x2000, 0x2001,
+    0x4770, 0x2000, 0x4770, 0xbf00, 0xaaab, 0xaaaa,
+];
+
+const PERIOD_IMAGES: &[(&str, &[u16], &str)] = &[
+    ("-Os", PERIOD_OS, "1000 14 T current\n1014 18 T next\n102c 20 T gated\n"),
+    ("-O1", PERIOD_O1, "1000 1c T current\n101c 20 T next\n103c 28 T gated\n"),
+];
+
+fn period(source: &str, code: &[u16], symbols: &str) -> Report {
+    let bytes: Vec<_> = code.iter().copied().flat_map(u16::to_le_bytes).collect();
+    let mut image = Image::from_raw(&bytes, 0x1000, symbols).unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m35p+nodsp").unwrap();
+    let p = cverif::c::parse_text("period.c", source, &cverif::c::Options::for_image(&image)).unwrap();
+    let mut opts = Options::default();
+    opts.jobs = 1;
+    opts.work_limit = 30_000;
+    verify(&p, &image, &opts)
+}
+
+#[test]
+fn gcc_divisibility_after_increment() {
+    for &(level, code, symbols) in PERIOD_IMAGES {
+        let r = period(PERIOD, code, symbols);
+        assert_eq!(r.funcs.len(), 3, "{level}: {:?}", r.absent);
+        assert!(
+            r.funcs.iter().all(|f| f.status == Status::Proved),
+            "{level}: {}",
+            describe(&r)
+        );
+    }
+}
+
+#[test]
+fn gcc_divisibility_after_increment_rejects_wrong_wraparound() {
+    // Both changes affect only UINT_MAX. The increment wraps to zero, which
+    // is divisible by three but below the threshold in gated.
+    let wrong = PERIOD
+        .replace("return (n + 1u)", "return n != 0xffffffffu && (n + 1u)")
+        .replace("n >= 8", "n - 1u >= 7");
+    for &(level, code, symbols) in PERIOD_IMAGES {
+        let r = period(&wrong, code, symbols);
+        for name in ["next", "gated"] {
+            let f = r.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(
+                matches!(&f.status, Status::Mismatch(m) if m.contains("r0=0xffffffff")),
+                "{level} {name}: {:?}",
+                f.status
+            );
+        }
+    }
 }
