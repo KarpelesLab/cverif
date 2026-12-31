@@ -2,7 +2,7 @@
 //! identity for calls even if its linker symbol is different.
 
 mod globs;
-use super::{Cursor, Result, primitive, primitive_name};
+use super::{Cursor, Result, primitive, primitive_name, statics::Storage};
 pub(super) use globs::{ImportPass, Visibility, visibility};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -110,7 +110,7 @@ pub(super) struct Names {
     pub const_functions: HashMap<String, super::constant::Function>,
     pub const_names: HashSet<String>,
     pub block: super::constant::Scope,
-    pub statics: HashMap<String, Result<(u32, super::TypeId)>>,
+    pub statics: HashMap<String, Result<Storage>>,
     pub current_impl: Option<super::TypeId>,
     pub associated: super::associated::Scope,
     pub interfaces: HashMap<super::TypeId, Vec<String>>,
@@ -709,10 +709,12 @@ impl Names {
         } else {
             self.statics.get(path)
         };
-        result
-            .cloned()
-            .transpose()
-            .map_err(|why| format!("Rust static '{path}': {why}"))
+        match result {
+            None => Ok(None),
+            Some(Ok(Storage::Object(id, ty))) => Ok(Some((*id, *ty))),
+            Some(Ok(Storage::Unit)) => Err(format!("access to zero-sized Rust static '{path}'")),
+            Some(Err(why)) => Err(format!("Rust static '{path}': {why}")),
+        }
     }
 
     /// Each compile-time call resolves its own nested calls against the

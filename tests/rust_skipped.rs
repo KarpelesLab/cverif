@@ -141,6 +141,54 @@ fn global_allocator_registers_a_static_and_the_crate_is_read() {
     }
 }
 
+/// Registering a unit-struct allocator needs no bytes. Keep comparing real
+/// data and keep refusing a use that would need the unit's address (#264).
+#[test]
+fn unit_struct_static_has_no_initializer_bytes() {
+    let image = Image::from_raw(
+        &[1, 0x20, 0x70, 0x47, 7, 0, 0, 0], // movs r0, #1; bx lr; .word 7
+        0x1000,
+        "1000 4 T f\n1004 4 D WORD\n",
+    )
+    .unwrap();
+    let check = |items: &str, body: &str| {
+        let src = format!("{items}\n#[no_mangle] static WORD: u32 = 7; #[no_mangle] fn f() -> u32 {{ {body} }}");
+        let program = cverif::rust::parse_text("input.rs", &src).unwrap();
+        assert_eq!(program.globals.len(), 1, "{items}");
+        let report = verify(&program, &image, &Default::default());
+        assert_eq!(report.data_checked, 1, "{items}");
+        assert!(report.data_issues.is_empty(), "{items}");
+        report
+    };
+    let report = check(&text_of(corpus("ga.rs")), "1");
+    assert_eq!(status(&report, "f"), &Status::Proved);
+    assert!(report.data_unverified.is_empty(), "{:?}", report.data_unverified);
+
+    let report = check(
+        "mod inner { pub struct Tag; } static G: inner::Tag = inner::Tag;",
+        "&G as *const inner::Tag as u32",
+    );
+    assert!(report.data_unverified.is_empty(), "{:?}", report.data_unverified);
+    assert!(matches!(status(&report, "f"), Status::Unsupported(why) if why.contains("zero-sized Rust static")));
+
+    for items in [
+        "struct Tag; static mut G: Tag = Tag;",
+        "struct Tag; #[no_mangle] static G: Tag = Tag;",
+        "struct Tag; const fn make() -> Tag { Tag } static G: Tag = make();",
+        "struct Tag; static G: Tag = { Tag };",
+        "struct Tag; const OTHER: Tag = Tag; static G: Tag = OTHER;",
+        "struct Tag; impl Drop for Tag { fn drop(&mut self) {} } static G: Tag = Tag;",
+        "#[repr(align(8))] struct Tag; static G: Tag = Tag;",
+        "#[repr(C)] struct Tag(u8); static G: Tag = Tag(7);",
+    ] {
+        let report = check(items, "1");
+        assert!(
+            report.data_unverified.iter().any(|s| s.contains("input::G:")),
+            "{items}"
+        );
+    }
+}
+
 const ALLOC: &str = "standard alloc library";
 
 #[test]

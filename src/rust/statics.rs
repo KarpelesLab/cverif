@@ -4,6 +4,24 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum Storage {
+    Object(u32, TypeId),
+    Unit,
+}
+
+/// Only the constructor of the declared unit struct itself. A call, a
+/// block, or a different value of this type still needs normal evaluation.
+fn unit_constructor(prog: &Program, names: &Names, module: &str, ty: TypeId, mut src: Cursor<'_>) -> bool {
+    if ty == VOID || !tagged::unit(prog, ty) {
+        return false;
+    }
+    let Ok(path) = methods::qualified(&mut src, names, module) else {
+        return false;
+    };
+    src.t.is_empty() && names.types.paths.get(&ty) == Some(&path) && names.types.named.get(&path) == Some(&ty)
+}
+
 fn scalar<'a>(prog: &mut Program, names: &Names, module: &'a str, ty: TypeId, src: &mut Cursor<'a>) -> Result<u64> {
     if prog.is_atomic(ty) {
         return atomic::initializer(prog, names, module, ty, src);
@@ -156,6 +174,13 @@ pub(super) fn collect(prog: &mut Program, externs: &mut Externs, krate: &mut Cra
     // References may name arrays or scalars defined later in the file.
     pending.sort_by_key(|item| item.0);
     for (_, d, name, path, write, ty, src) in pending {
+        // A unit struct has no bytes to compare. Keep its name reserved
+        // without creating a global, since the C model gives our Type::Void
+        // placeholder one byte of storage and an address.
+        if !write && d.export.symbol.is_none() && unit_constructor(prog, names, &d.module, ty, src) {
+            names.statics.insert(path, Ok(Storage::Unit));
+            continue;
+        }
         let init = match initializer(prog, names, &d.module, ty, src) {
             Ok(init) => init,
             Err(why) => {
@@ -177,7 +202,7 @@ pub(super) fn collect(prog: &mut Program, externs: &mut Externs, krate: &mut Cra
             prog.rust_statics.insert(id);
             id
         };
-        names.statics.insert(path, Ok((id, ty)));
+        names.statics.insert(path, Ok(Storage::Object(id, ty)));
     }
     let mut missing: Vec<_> = names
         .statics
@@ -219,6 +244,6 @@ pub(super) fn external(
     let storage = !write && types::ffi_storage(prog, names, ty);
     let global = object(link.unwrap_or(name).into(), ty, write, loc, None);
     let id = externs.rust_import(prog, global, storage)?;
-    names.statics.insert(path, Ok((id, ty)));
+    names.statics.insert(path, Ok(Storage::Object(id, ty)));
     Ok(())
 }
