@@ -7,6 +7,148 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.11](https://github.com/KarpelesLab/cverif/compare/v0.2.10...v0.2.11) - 2026-12-31
+
+### Added
+
+- *(rust)* verify short copied byte slices appended to VecDeque ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* follow linked byte deque extension helpers ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* follow concrete byte slice AsRef methods across Cargo crates ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* resolve qualified and renamed alloc::vec! initializers ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* match expression fragments by the macro definition edition ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* infer integer elements of local vec! initializers ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* accept borrowed tuple struct layouts for queue wrappers ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* check integer locals in elided Vec initializers ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* verify local literal Vec length after allocation elision ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* decode CStr arguments and constrain bytes at entry ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* check native CStr and optional CStr returns through the NUL ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* infer raw pointer casts from their expected pointee ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* verify CStr::from_ptr with a folded literal or a checked strlen ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* verify C string literals, raw delimiters and CStr pointers ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* resolve standard Result paths in conversions and patterns ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* bind concrete and caller-identified legacy impl methods ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* resolve qualified Option paths in generated enum conversions ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* preserve exact CStr errors across Result map payload changes ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* match erased generic symbols by disjoint source and object callers ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* verify trailing take and skip on mapped zip inputs ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* lend CStr views to inspect callbacks without exposing layout ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* bind opaque static addresses to checked C definitions in either input order ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* verify exact CStr terminators and match interior NUL positions ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* verify mapped inputs at both levels of a nested zip ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* coerce thin references to matching raw pointers ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* import concrete repr(C) array wrappers from Cargo dependencies ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* check borrowed fieldless enums against a supplied tag layout ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* decode UTF-8 scalars for character predicates and report validity assumptions ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* short-circuit string character predicates one scalar at a time ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* verify byte-bounded CStr conversion and linked UTF-8 checks ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* follow linked Chars::next through the standard iterator impl ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* destructure nested zip pairs in iterator callbacks ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* verify VecDeque truncation and follow its outlined helper ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* preserve literal types and UTF-8 bytes for generic AsRef calls ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* check borrowed constant aliases and UTF-8 byte views in static data ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* evaluate bounded byte literal lookups in constant expressions
+- *(rust)* verify borrowed byte arrays, slices and strings from literal constants
+- *(rust)* bind a nested pair in a zipped for loop ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* resolve absolute Default paths in expanded implementations ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* verify VecDeque pushes into spare capacity
+- *(rust)* verify unit results with a character and index error ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* specialize generic functions in their defining Cargo crate ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* read saved expansions with Rust 2015 and older prelude forms ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* validate UTF-8 one scalar at a time for variable-length slices ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* match casts in competing expression macro arms ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+
+### Documentation
+
+- *(rust)* explain lookups for imported byte slice conversions ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* describe qualified and renamed vector macros ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* show numbered layout fields and clarify macro edition limits ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- describe qualified Option paths, mapped C string errors and typed alignment
+- *(rust)* describe borrowed CStr callbacks and invalidate old results ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* describe exact C string validation and nested zip callbacks ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* explain truncation and mixed-profile overflow checks ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+
+### Fixed
+
+- *(rust)* follow the byte deque write_iter helper used by BitBox ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(mem)* leave room below the stop threshold when admitting parallel proofs
+- *(c)* retry private statics across hosted free under its library contract
+- *(c)* track -fno-builtin-free independently of allocator alignment ([#293](https://github.com/KarpelesLab/cverif/pull/293))
+- *(cache)* invalidate results before Rust ownership and macro edition fixes
+- *(rust)* keep block and closure results separate from their source places
+- *(rust)* account for nested moves in unused closures
+- *(sym)* keep alias checks for duplicated input bytes
+- *(cache)* invalidate results predating Rust capture and Vec checks
+- *(timing)* separate function work from library routines ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(rust)* account for guard moves hidden by raw names and formatting
+- *(rust)* check implicit captures of local Vec values in unused closures ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* refuse ownership transfer of a length-only Vec into a closure ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* follow linked rustc allocation shim instructions ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* recognize storage-free unit struct statics ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(term)* recognize remainders after a wrapping increment
+- *(sym)* keep disjointness checks for byte copies
+- *(sat)* refuse mutations before preparing a focused call after unwind ([#254](https://github.com/KarpelesLab/cverif/pull/254))
+- *(sat)* identify missing propagation reasons in state reports ([#287](https://github.com/KarpelesLab/cverif/pull/287))
+- *(sym)* preserve overlap choices across packed byte stores
+- *(rust)* record the CStr pointer contract at the unsafe call ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* preserve raw extern crate identifiers during path resolution ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* reserve literal function exports before matching Rust symbols
+- *(rust)* check ambiguous parents inside escaped legacy impl paths
+- *(cache)* invalidate results after address formation and Rust path corrections
+- *(rust)* require module bindings for explicit library variant and FFI paths ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(c)* keep address formation separate from pointer accesses
+- *(rust)* reject legacy symbols beneath ambiguous value and type paths ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(c)* reject known misalignment on the path of a typed access
+- *(rust)* follow legacy closure and Ready poll code in Thumb executors ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* identify legacy Future poll methods on local records ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* bind complete legacy method symbols and guard erased trait defaults ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* preserve whole CStr views through eager Result fallbacks ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* follow linked core byte search helpers in CStr scans ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* resolve shared methods with unrelated imports in scope ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* verify local Cargo specializations through all direct callers ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- exclude null and wrapping string literal addresses from image matching ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* preserve AsRef and borrowed range types through generic calls ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* bound VecDeque capacity reads and the length at push ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* resolve re-exported standard trait impls across Cargo dependencies ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* keep prelude re-exports and raw trait paths in method lookup ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* follow outlined StepBy calls and nested iterator nth helpers ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* bind outlined Cargo generics to their instantiating crates
+- *(rust)* follow linked Range::nth through the iterator implementation module ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* keep address comparisons of folded literals undecided when storage may overlap
+- *(rust)* compare both byte extents of exclusive numeric array arguments ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* distinguish generic arguments with identical paths from different crates ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* keep shared module specializations in their own crate root ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+
+### Other
+
+- Resolve CStr::as_ptr callbacks with inferred null defaults ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- Show the number of unproved functions in the CLI verdict
+- Return the inserted VecDeque slot for mutable Rust pushes
+
+### Performance
+
+- *(progress)* estimate check durations only for logged rounds ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(c)* store common dependencies once per preprocessed token run
+- *(c)* index named object ranges during literal placement
+- *(ct)* index nonreturning declarations and possible address aliases ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(c)* share the unique code binding index for literals and split objects
+- *(c)* index candidate string terminators during literal placement
+- *(c)* reuse incoming edges for caller eligibility
+- *(c)* skip retokenizing unchanged, fully guarded headers
+- *(ct)* share immutable program metadata across checks and rounds ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(c)* index exact addresses for declared functions during environment setup
+- *(image)* infer missing symbol sizes by walking distinct addresses once
+- *(verify)* index function aliases and exported addresses during setup
+- *(verify)* index clone symbols and definitions when scheduling large builds ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(cache)* hash the running executable once in bounded blocks
+- *(verify)* explore guarded Rust scans before guessing loop relations ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+
+### Testing
+
+- *(rust)* normalize CStr fixture line endings before mutation on Windows
+- *(mem)* admit all four workers before simulating pressure
+- *(sat)* exercise deep focused backtracking and watch movement across interruptions
+- *(rust)* catch signalling NaN differences in rustc 1.95 Cortex-M7 code
+
 ## [0.2.10](https://github.com/KarpelesLab/cverif/compare/v0.2.9...v0.2.10) - 2026-12-30
 
 ### Added
