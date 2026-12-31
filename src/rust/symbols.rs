@@ -960,6 +960,11 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
                 method != Some(true)
                     && matches!(name.as_str(), "core::str::converts::from_utf8" | "core::str::converts::from_utf8_mut")
             }))
+        || (symbol.contains("4core5slice6memchr")
+            && decode(symbol).is_some_and(|(name, method)| {
+                method != Some(true)
+                    && matches!(name.as_str(), "core::slice::memchr::memchr_naive" | "core::slice::memchr::memchr_aligned")
+            }))
         || (symbol.contains("4core3ffi5c_str")
             && decode(symbol).is_some_and(|(name, method)| {
                 method != Some(false)
@@ -1505,6 +1510,21 @@ mod tests {
             assert!(runtime_helper(name), "{name}");
             assert!(!runtime_helper(&name.replace("4core", "4user")));
             assert!(!runtime_helper(&name.replace("converts", "convertx")));
+            assert!(!runtime_helper(&format!("{name}.llvm")));
+        }
+    }
+
+    #[test]
+    fn follow_the_byte_search_helpers_of_cstr() {
+        for name in [
+            "_RNvNtNtCs5vsvttNGqS8_4core5slice6memchr14memchr_aligned",
+            "_ZN4core5slice6memchr14memchr_aligned17h48f9885a9f082700E",
+        ] {
+            assert!(runtime_helper(name), "{name}");
+            assert!(runtime_helper(&name.replace("14memchr_aligned", "12memchr_naive")));
+            assert!(!runtime_helper(&name.replace("4core", "4user")));
+            assert!(!runtime_helper(&name.replace("5slice", "5other")));
+            assert!(!runtime_helper(&name.replace("aligned", "alignof")));
             assert!(!runtime_helper(&format!("{name}.llvm")));
         }
     }
