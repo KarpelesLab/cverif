@@ -6,6 +6,7 @@ use super::*;
 pub(in crate::rust) const TRAIT: &str = "core::future::future::Future";
 
 pub(in crate::rust) struct Implementation<'a> {
+    standalone: Option<u32>,
     loc: Loc,
     module: String,
     bindings: impls::Bindings<'a>,
@@ -130,6 +131,7 @@ fn implementation<'a>(
         return Err("method lookup in a generic Rust Future".into());
     }
     Ok(Implementation {
+        standalone: None,
         loc,
         output,
         context,
@@ -176,7 +178,7 @@ pub(in crate::rust) fn collect(
 /// of the states reached in an executor. It additionally needs the
 /// receiver's memory layout and the native calling convention of Poll.
 pub(in crate::rust) fn install(prog: &mut Program, krate: &mut Crate<'_>) {
-    let mut methods: Vec<_> = krate.poll_methods.iter().collect();
+    let mut methods: Vec<_> = krate.poll_methods.iter_mut().collect();
     methods.sort_unstable_by_key(|&(ty, _)| *ty);
     for (&owner, method) in methods {
         let item = krate.names.item_path(Some(owner), Some(TRAIT), "", "poll");
@@ -215,11 +217,20 @@ pub(in crate::rust) fn install(prog: &mut Program, krate: &mut Crate<'_>) {
         prog.funcs.push(f);
         register_function(prog, id, Abi::Native, true, true, Signature::default());
         prog.rust.get_mut(&id).unwrap().pin_poll = true;
-        if method.bindings.is_empty()
-            && krate.opts.instance.is_none()
-            && let Some(prefix) = symbols::legacy_poll(&krate.name, &method.module, &krate.names.types.paths[&owner])
+        if krate.opts.instance.is_none()
+            && let Some(prefix) = symbols::legacy_poll(
+                &krate.name,
+                &method.module,
+                &krate.names.types.paths[&owner],
+                &method.bindings,
+            )
         {
-            prog.rust_legacy_methods.insert(id, (prefix, false));
+            if method.bindings.is_empty() {
+                prog.rust_legacy_methods.insert(id, (prefix, false));
+            } else {
+                prog.rust_legacy_instances.insert(id, (prefix, Default::default()));
+                method.standalone = Some(id);
+            }
         }
         krate.items.push(Item {
             bindings: method.bindings.clone(),
@@ -313,7 +324,13 @@ impl<'a> Parser<'_, 'a> {
             scope.push(id);
         }
 
-        let root = self.generics.as_ref().ok_or("poll in constant")?.names;
+        let calls = self.generics.as_ref().ok_or("poll in constant")?;
+        if let Some(id) = method.standalone
+            && let Some((_, callers)) = self.prog.rust_legacy_instances.get_mut(&id)
+        {
+            callers.insert(calls.caller);
+        }
+        let root = calls.names;
         let mut names = impls::bind(root, &method.module, &method.bindings)?;
         names.current_impl = Some(owner);
         names.associated.context = None;

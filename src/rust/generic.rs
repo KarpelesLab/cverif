@@ -1077,6 +1077,11 @@ impl<'a> Calls<'_, 'a> {
         let id = prog.funcs.len() as u32;
         prog.funcs.push(f);
         register_function(prog, id, def.abi, true, false, signature);
+        if library.is_none()
+            && let Some(prefix) = symbols::legacy_free(krate, path)
+        {
+            prog.rust_legacy_instances.insert(id, (prefix, Default::default()));
+        }
         self.instances.pending.push(Instance {
             library: library.cloned(),
             path: path.to_owned(),
@@ -1397,6 +1402,9 @@ impl<'a> Parser<'_, 'a> {
         let calls = self.generics.as_mut().unwrap();
         let root = library.map_or(calls.root_file, |lib| lib.root_file);
         calls.instances.calls.entry(calls.caller).or_default().push((id, root));
+        if let Some((_, callers)) = self.prog.rust_legacy_instances.get_mut(&id) {
+            callers.insert(calls.caller);
+        }
         // A single lexical reference in another template could be
         // instantiated by several callers. Only accept ordinary free
         // functions passing at least one constant directly.

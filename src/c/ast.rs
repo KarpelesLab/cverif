@@ -1054,6 +1054,9 @@ pub struct Program {
     /// Exact legacy method symbol prefixes reconstructed from local
     /// non-generic impls. A default body erases the owner in this format.
     pub(crate) rust_legacy_methods: std::collections::BTreeMap<u32, (String, bool)>,
+    /// Legacy symbols erase type arguments. Keep each specialization's
+    /// expected prefix and the functions that requested it in this crate.
+    pub(crate) rust_legacy_instances: std::collections::BTreeMap<u32, (String, std::collections::BTreeSet<u32>)>,
     /// Rust generic free functions instantiated by other Cargo crates.
     /// A v0 symbol can end with one of these observed caller crate names.
     pub(crate) rust_instantiators: std::collections::BTreeMap<Rc<str>, std::collections::BTreeSet<Rc<str>>>,

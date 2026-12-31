@@ -1554,6 +1554,16 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   with one source crate, all trait implementations accounted for, one
   implementation of that trait and a unique address. Rust v0 symbols
   include the implementing type.
+- Legacy symbols for generic functions omit concrete arguments. For
+  local free functions and `Future::poll`, the verifier can distinguish
+  specializations in a single crate's relocatable object. Each must have
+  a distinct set of callers with unmangled global names, and no caller
+  can use two specializations of that item. Direct Thumb branch
+  relocations must account for exactly those callers. Each caller and
+  target must occupy its own section without aliases. If any symbol or
+  caller is missing or ambiguous, the whole group stays unbound.
+  These relocations identify the code to check. The verifier still checks
+  the instructions and their effects.
 - An `impl` inside a block can give a type of the crate a destructor or
   a method that takes precedence over a trait method throughout the crate.
   An anonymous unit constant such as
@@ -3099,8 +3109,9 @@ requirements.
   and `Delay::<u16, 2> { value: y, tick: 0 }.await` can use the same
   implementation with different output types and suspension counts.
   Calls on a type parameter and futures with destructors are unsupported.
-  If rustc emits a separate `poll` method, its Rust v0 symbol must name
-  the concrete owner and `core::future::future::Future`. Checking that
+  If rustc emits a separate `poll` method, its symbol must name the
+  owner and `core::future::future::Future`. A legacy symbol for a generic
+  owner also needs the caller evidence described above. Checking that
   entry point requires a known owner layout and a supported native
   `Poll` return type. The verifier assumes two pointer arguments for the
   pinned receiver and the context. It checks the return value and changes

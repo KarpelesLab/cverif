@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 944;
+const FORMAT: u32 = 945;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -755,6 +755,7 @@ fn source_as_a_whole(d: &mut Digest, prog: &Program) {
     // among: the names alone do not say.
     d.debug(&prog.rust_instances);
     d.debug(&prog.rust_legacy_methods);
+    d.debug(&prog.rust_legacy_instances);
     if !prog.rust_instantiators.is_empty() {
         d.debug(&prog.rust_instantiators);
     }

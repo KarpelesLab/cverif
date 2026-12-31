@@ -818,6 +818,18 @@ fn plain(path: &str) -> bool {
         .all(|part| !part.is_empty() && part.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric()))
 }
 
+pub(super) fn legacy_free(krate: &str, path: &str) -> Option<String> {
+    use std::fmt::Write;
+    if !plain(krate) || !plain(path) {
+        return None;
+    }
+    let mut prefix = format!("_ZN{}{krate}", krate.len());
+    for part in path.split("::") {
+        write!(prefix, "{}{part}", part.len()).unwrap();
+    }
+    Some(prefix)
+}
+
 /// Rust's legacy mangler sometimes puts the entire impl in one escaped
 /// identifier. Its spelling depends on where the impl was written. Build
 /// the exact path from source rather than discarding the lexical module.
@@ -873,11 +885,40 @@ pub(super) fn legacy_method(
 
 /// A Future implementation names the standard trait in core, even
 /// when the source imported it under another name.
-pub(super) fn legacy_poll(krate: &str, module: &str, owner: &str) -> Option<String> {
+pub(super) fn legacy_poll(
+    krate: &str,
+    module: &str,
+    owner: &str,
+    bindings: &super::impls::Bindings<'_>,
+) -> Option<String> {
+    let (owner, params) = if bindings.is_empty() {
+        (owner, String::new())
+    } else {
+        // Only direct parameters of the owner, in the order of its
+        // declaration. The legacy spelling uses _ for a const parameter.
+        let (base, concrete) = owner.split_once('<')?;
+        let mut arguments = Vec::new();
+        let mut names = Vec::new();
+        for (i, (param, arg)) in bindings.iter().enumerate() {
+            if param.positions != [i] || !plain(param.param.name) {
+                return None;
+            }
+            arguments.push(arg.text.as_str());
+            names.push(if param.param.constant.is_some() {
+                "_"
+            } else {
+                param.param.name
+            });
+        }
+        if concrete.strip_suffix('>')? != arguments.join(",") {
+            return None;
+        }
+        (base, format!("$LT${}$GT$", names.join("$C$")))
+    };
     if !plain(krate) || !plain(owner) || !module.is_empty() && !plain(module) {
         return None;
     }
-    let path = format!("{krate}..{}", owner.replace("::", ".."));
+    let path = format!("{krate}..{}{params}", owner.replace("::", ".."));
     let (scope, item) = if owner.rsplit_once("::").map_or("", |(m, _)| m) == module {
         (
             String::new(),
@@ -1225,7 +1266,77 @@ pub(crate) fn roots(prog: &Program, image: &Image) -> Bound {
         .iter()
         .filter(|(_, a)| a.mangled)
         .map(|(&id, a)| (&*prog.funcs[id as usize].name, a.method));
-    bind(prog, image, functions, true)
+    let mut bound = bind(prog, image, functions, true);
+    if image.relocatable && prog.units.len() == 1 && !prog.rust_legacy_instances.is_empty() {
+        bind_legacy_instances(prog, image, &mut bound);
+    }
+    bound
+}
+
+/// Legacy mangling does not say which concrete arguments a symbol has.
+/// Require a bijection between the specializations of the entire item
+/// and its symbols, witnessed by disjoint sets of named source callers
+/// and direct branch relocations. No trial of the code chooses a type.
+fn bind_legacy_instances(prog: &Program, image: &Image, bound: &mut Bound) {
+    use std::collections::{BTreeSet, HashSet};
+    let mut groups: HashMap<&str, Vec<_>> = HashMap::new();
+    for (&id, (prefix, callers)) in &prog.rust_legacy_instances {
+        groups.entry(prefix).or_default().push((id, callers));
+    }
+    let mut symbols: HashMap<&str, Vec<_>> = HashMap::new();
+    let mut exports: HashMap<&str, Option<u32>> = HashMap::new();
+    let weak: HashSet<_> = image.meta.weak_funcs.iter().map(String::as_str).collect();
+    for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
+        if let Some((prefix, hash)) = s.name.split_at_checked(s.name.len().saturating_sub(20))
+            && legacy_hash(hash)
+            && groups.contains_key(prefix)
+        {
+            symbols.entry(prefix).or_default().push(s);
+        }
+        if s.global {
+            exports.entry(&s.name).and_modify(|v| *v = None).or_insert(Some(s.addr));
+        }
+    }
+    let caller = |id: u32| {
+        let f = &prog.funcs[id as usize];
+        if prog.rust.get(&id)?.mangled || f.unsupported.is_some() || weak.contains(&*f.name) {
+            return None;
+        }
+        *exports.get(&*f.name)?
+    };
+    'group: for (prefix, targets) in symbols {
+        let items = &groups[prefix];
+        if targets.len() != items.len() {
+            continue;
+        }
+        let mut sources = HashMap::new();
+        let mut seen = HashSet::new();
+        for &(id, callers) in items {
+            let name = &*prog.funcs[id as usize].name;
+            let Some(addrs) = callers.iter().copied().map(caller).collect::<Option<BTreeSet<_>>>() else {
+                continue 'group;
+            };
+            if bound.addr.contains_key(name)
+                || callers.is_empty()
+                || addrs.len() != callers.len()
+                || !addrs.iter().all(|&a| seen.insert(a))
+            {
+                continue 'group;
+            }
+            sources.insert(addrs, name);
+        }
+        let mut matches = Vec::new();
+        for s in targets {
+            if weak.contains(s.name.as_str()) || bound.addr.values().any(|&a| a == Some(s.addr)) {
+                continue 'group;
+            }
+            let Some(name) = image.relocated_callers(s.addr).and_then(|a| sources.remove(&a)) else {
+                continue 'group;
+            };
+            matches.push((name.to_owned(), Some(s.addr)));
+        }
+        bound.addr.extend(matches);
+    }
 }
 
 pub(crate) fn objects(prog: &Program, image: &Image) -> HashMap<String, Option<u32>> {

@@ -1948,6 +1948,59 @@ impl Image {
         Some(&pl.weak_calls[i].1)
     }
 
+    /// A function occupying its entire section, with no interior symbols or aliases.
+    fn function_section(&self, entry: u32) -> Option<u32> {
+        let s = self.segment_at(entry)?;
+        let f = self.func_at(entry)?;
+        let end = entry.checked_add(f.size)?;
+        (s.exec
+            && !s.writable
+            && s.addr == entry
+            && s.data.len() == f.size as usize
+            && f.size != 0
+            && self
+                .symbols
+                .iter()
+                .filter(|sym| (entry..end).contains(&sym.addr))
+                .count()
+                == 1)
+            .then_some(f.size)
+    }
+
+    /// The named functions with direct branch relocations to a standalone
+    /// function. Only for disambiguating erased Rust symbols. A call can
+    /// be skipped or repeated, so this says nothing about coverage.
+    pub(crate) fn relocated_callers(&self, addr: u32) -> Option<std::collections::BTreeSet<u32>> {
+        use crate::thumb::decode::{Cond, Op, decode};
+        let pl = self.placement.as_ref()?;
+        let size = self.function_section(addr)?;
+        let first = pl.second.as_ref().map_or(addr, |m| m.back(addr));
+        let mut callers = std::collections::BTreeSet::new();
+        for r in &pl.relocs {
+            if r.sv.wrapping_sub(first) >= size {
+                continue;
+            }
+            if r.sv != (first | 1) || !r.is_func || r.weak.is_some() {
+                return None;
+            }
+            let pc = pl.second.as_ref().map_or(r.p, |m| m.there(r.p));
+            let caller = self.segment_at(pc)?.addr;
+            self.function_section(caller)?;
+            if caller == addr || self.is_data_in_code(pc) {
+                return None;
+            }
+            // Check the original addend and the applied instruction.
+            match (r.rty, r.orig, decode(self.read_const(pc, 4)?, pc, false)?.op) {
+                (10, [0xff, 0xf7, 0xfe, 0xff], Op::Bl { target })
+                | (30, [0xff, 0xf7, 0xfe, 0xbf], Op::B { cond: Cond::Al, target })
+                    if target == addr => {}
+                _ => return None,
+            }
+            callers.insert(caller);
+        }
+        (!callers.is_empty()).then_some(callers)
+    }
+
     /// One direct Thumb call per referring function, with each function
     /// occupying its own complete section. A reference to any part of the
     /// target section via data, a section symbol or an alias rules this out.
@@ -1958,24 +2011,7 @@ impl Image {
             exec::plain_op,
         };
         let pl = self.placement.as_ref()?;
-        let section = |entry| {
-            let s = self.segment_at(entry)?;
-            let f = self.func_at(entry)?;
-            let end = entry.checked_add(f.size)?;
-            (s.exec
-                && !s.writable
-                && s.addr == entry
-                && s.data.len() == f.size as usize
-                && f.size != 0
-                && self
-                    .symbols
-                    .iter()
-                    .filter(|sym| (entry..end).contains(&sym.addr))
-                    .count()
-                    == 1)
-                .then_some(f.size)
-        };
-        let size = section(addr)?;
+        let size = self.function_section(addr)?;
         let first = pl.second.as_ref().map_or(addr, |m| m.back(addr));
         let mut calls = HashMap::new();
         for r in &pl.relocs {
@@ -1989,7 +2025,7 @@ impl Image {
             }
             let pc = pl.second.as_ref().map_or(r.p, |m| m.there(r.p));
             let caller = self.segment_at(pc)?.addr;
-            section(caller)?;
+            self.function_section(caller)?;
             if caller == addr
                 || calls.insert(caller, pc).is_some()
                 || self.is_data_in_code(pc)
@@ -2709,6 +2745,82 @@ mod tests {
         file[48..50].copy_from_slice(&(headers.len() as u16 + 1).to_le_bytes());
         file[50..52].copy_from_slice(&(headers.len() as u16).to_le_bytes());
         file
+    }
+
+    #[test]
+    fn erased_generic_symbols_need_disjoint_complete_sets_of_relocated_callers() {
+        const CODE: u32 = SHF_ALLOC | SHF_EXEC;
+        let mut image = Image::from_elf(&object(&[
+            (".text.wide", CODE, &[0xff, 0xf7, 0xfe, 0xbf]),
+            (".text.small", CODE, &[0xff, 0xf7, 0xfe, 0xff, 0x70, 0x47]),
+            (".text.one", CODE, &[0x70, 0x47]),
+            (".text.two", CODE, &[0x70, 0x47]),
+        ]))
+        .unwrap();
+        for (i, name) in [
+            "wide",
+            "small",
+            "_ZN3app2id17h0123456789abcdefE",
+            "_ZN3app2id17hfedcba9876543210E",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seg = &image.segments[i];
+            image.symbols.push(Symbol {
+                name: name.into(),
+                addr: seg.addr,
+                size: seg.data.len() as u32,
+                kind: SymKind::Func,
+                global: i < 2,
+                file: None,
+            });
+        }
+        for (i, j, rty) in [(0, 3, 30), (1, 2, 10)] {
+            let sv = image.segments[j].addr | 1;
+            let seg = &mut image.segments[i];
+            let orig = seg.data[..4].try_into().unwrap();
+            place_reloc(&mut seg.data, 0, rty, sv, true, seg.addr).unwrap();
+            image.placement.as_mut().unwrap().relocs.push(Reloc {
+                p: seg.addr,
+                rty,
+                sv,
+                is_func: true,
+                orig,
+                width: 4,
+                weak: None,
+            });
+        }
+        let source = "fn id<T>(x:T)->T { x }
+            #[no_mangle] pub fn wide(x:u32)->u32 { id(x) }
+            #[no_mangle] pub fn small(x:u16)->u16 { id(x) }";
+        let p = crate::rust::parse_text("app.rs", source).unwrap();
+        let bind = |im: &Image| crate::rust::symbols::roots(&p, im).addr;
+        let (moved, _) = image.relaid().unwrap().unwrap();
+        for im in [&image, &moved] {
+            let found = bind(im);
+            assert_eq!(
+                found["app::id::<u32>"],
+                Some(im.func("_ZN3app2id17hfedcba9876543210E").unwrap().addr)
+            );
+            assert_eq!(
+                found["app::id::<u16>"],
+                Some(im.func("_ZN3app2id17h0123456789abcdefE").unwrap().addr)
+            );
+            // A tail branch is not an unconditional call for a retry.
+            assert!(im.isolated_calls(found["app::id::<u32>"].unwrap()).is_none());
+        }
+        let shared = source.replace("u32 { id(x)", "u32 { let _ = id(1u16); id(x)");
+        let shared = crate::rust::parse_text("app.rs", &shared).unwrap();
+        assert!(crate::rust::symbols::roots(&shared, &image).addr.is_empty());
+        let mut indirect = image.clone();
+        indirect.placement.as_mut().unwrap().relocs[0].rty = 2;
+        assert!(bind(&indirect).is_empty());
+        let mut incomplete = image.clone();
+        incomplete.placement.as_mut().unwrap().relocs.pop();
+        assert!(bind(&incomplete).is_empty());
+        image.meta.weak_funcs.push("small".into());
+        assert!(bind(&image).is_empty());
     }
 
     #[test]
