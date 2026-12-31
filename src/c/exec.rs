@@ -3098,6 +3098,37 @@ enum Layout {
     Link(String),
 }
 
+/// Addresses for functions the source only declares. Index just those names, since
+/// the image can contain many more functions than this program refers to.
+fn declared_functions<'a>(prog: &'a Program, image: &Image) -> HashMap<&'a str, Option<u32>> {
+    let mut declared: HashMap<_, _> = prog
+        .funcs
+        .iter()
+        .filter(|f| f.body.is_none())
+        .map(|f| (&*f.name, None))
+        .collect();
+    if declared.is_empty() {
+        return declared;
+    }
+    // An undefined symbol of an object file has an address only if it is unique.
+    let mut seen = HashSet::new();
+    for (&addr, name) in &image.externals {
+        if let Some(slot) = declared.get_mut(name.as_str()) {
+            *slot = seen.insert(name).then_some(addr & !1);
+        }
+    }
+    // Image::func takes the first exact function symbol in table order, even a local
+    // one, in preference to any external of that name.
+    for s in image.symbols.iter().rev() {
+        if s.kind == SymKind::Func
+            && let Some(slot) = declared.get_mut(s.name.as_str())
+        {
+            *slot = Some(s.addr);
+        }
+    }
+    declared
+}
+
 impl<'a> CEnv<'a> {
     /// `holds_literal` with this environment's foreign ranges.
     pub(crate) fn holds_literal(&self, image: &Image, at: u32, lit: &[u8]) -> bool {
@@ -3111,18 +3142,12 @@ impl<'a> CEnv<'a> {
         let mut func_addr = Vec::new();
         let mut addr_to_func = HashMap::new();
         let mut ext_funcs = HashMap::new();
+        let declared = declared_functions(prog, image);
         for (i, f) in prog.funcs.iter().enumerate() {
             let a = if f.body.is_some() {
                 binding.funcs[i]
             } else {
-                // Defined elsewhere: a function of a linked image, or an undefined symbol of an object file.
-                let a = image.func(&f.name).map(|s| s.addr).or_else(|| {
-                    let mut it = image.externals.iter().filter(|(_, n)| **n == *f.name);
-                    match (it.next(), it.next()) {
-                        (Some((a, _)), None) => Some(*a & !1),
-                        _ => None,
-                    }
-                });
+                let a = declared[&*f.name];
                 if let Some(a) = a {
                     ext_funcs.insert(a | 1, i as u32);
                 }
@@ -3135,6 +3160,7 @@ impl<'a> CEnv<'a> {
             }
             func_addr.push(a);
         }
+        drop(declared);
         let mut targets: Vec<(u32, u32)> = addr_to_func.iter().map(|(a, f)| (*a, *f)).collect();
         targets.sort_unstable();
         let mut ghost_funcs = HashMap::new();
@@ -19763,6 +19789,66 @@ mod tests {
             .filter_map(|(g, addr)| g.is_local_static.then_some(addr))
             .collect();
         assert_eq!(locals, [Some(0x1004), Some(0x1000), Some(0x100c), None]);
+    }
+
+    #[test]
+    fn declarations_use_the_first_exact_function_or_a_unique_external() {
+        use crate::image::{Image, SymKind, Symbol};
+        let mut prog = crate::c::parse_text(
+            "screen.c",
+            "void draw(void); void clear(void); void same(void); void missing(void);
+             void refresh(void); void busy(void); void local(void) {}",
+            &Default::default(),
+        )
+        .unwrap();
+        // Keep two separate declarations, as for a builtin and a declaration with the
+        // same spelling. The later declaration wins the reverse address lookup.
+        let draw = prog.funcs.iter().position(|f| &*f.name == "draw").unwrap();
+        prog.funcs.push(prog.funcs[draw].clone());
+        prog.func_unit.push(0);
+        let sym = |name: &str, addr, kind, global| Symbol {
+            name: name.into(),
+            addr,
+            size: 2,
+            kind,
+            global,
+            file: None,
+        };
+        let image = Image {
+            symbols: vec![
+                sym("draw", 4, SymKind::Object, true),
+                sym("draw.1", 6, SymKind::Func, true),
+                sym("draw", 24, SymKind::Func, false),
+                sym("draw", 12, SymKind::Func, true),
+                sym("same", 24, SymKind::Func, true),
+                sym("missing", 8, SymKind::Object, true),
+                sym("missing.llvm.42", 10, SymKind::Func, true),
+            ],
+            externals: [
+                (41, "draw".into()),
+                (43, "clear".into()),
+                (45, "refresh".into()),
+                (47, "refresh".into()),
+                (48, "busy".into()),
+                (49, "busy".into()),
+                (51, "local".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let env = super::CEnv::new(&prog, &image);
+        let fid = |name: &str| prog.funcs.iter().position(|f| &*f.name == name).unwrap();
+        let addr = |name: &str| env.func_addr[fid(name)];
+        assert_eq!(addr("draw"), Some(24));
+        assert_eq!(addr("same"), Some(24));
+        assert_eq!(addr("clear"), Some(42));
+        assert_eq!(addr("missing"), None);
+        assert_eq!(addr("refresh"), None);
+        assert_eq!(addr("busy"), None);
+        assert_eq!(addr("local"), None);
+        let last = prog.funcs.len() - 1;
+        assert_eq!(env.func_addr[last], Some(24));
+        assert_eq!(env.ext_funcs, [(25, last as u32), (43, fid("clear") as u32)].into());
     }
 
     #[test]
