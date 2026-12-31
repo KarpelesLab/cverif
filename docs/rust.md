@@ -185,6 +185,10 @@ renames and inherited workspace dependencies. Calls can use direct paths,
 Each generic call supplies its concrete types and const arguments. Its
 expanded body uses the defining crate’s imports, helpers and overflow
 settings. Multiple callers of the same instance share one definition.
+When rustc emits a separate function, the Rust v0 symbol can also name
+the crate that instantiated it. cverif checks that the named crate calls
+that exact specialization, directly or through another generic body.
+An unrelated crate or an ambiguous source path cannot supply the match.
 The report lists the source root chosen for each dependency.
 
 A build can link several packages under one crate name: two versions of a

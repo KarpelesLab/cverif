@@ -1048,6 +1048,9 @@ pub struct Program {
     /// Rust crates that share their name with another crate of the build: the name
     /// their items go by here, and the crate name their symbols have.
     pub(crate) rust_instances: std::collections::BTreeMap<String, String>,
+    /// Rust generic free functions instantiated by other Cargo crates.
+    /// A v0 symbol can end with one of these observed caller crate names.
+    pub(crate) rust_instantiators: std::collections::BTreeMap<Rc<str>, std::collections::BTreeSet<Rc<str>>>,
     /// Static objects with a Rust-mangled symbol (crate and module path).
     pub(crate) rust_statics: std::collections::BTreeSet<u32>,
     /// Explicit Rust record references, primitive slices and str by function id.

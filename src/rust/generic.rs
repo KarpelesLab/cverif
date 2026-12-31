@@ -101,6 +101,31 @@ pub(crate) struct Instances {
     pub(super) constructors: std::collections::BTreeMap<String, (Loc, Vec<Local>)>,
     known: HashMap<InstanceKey, u32>,
     pub(super) pending: Vec<Instance>,
+    // Source caller -> (specialized function, defining crate root).
+    calls: HashMap<u32, Vec<(u32, u16)>>,
+}
+
+impl Instances {
+    /// A shared generic body is lowered only once. Follow its calls from
+    /// each crate that actually requested it, including nested instances
+    /// requested earlier by a different crate.
+    pub(super) fn instantiators(&self, prog: &mut Program, root: u16, krate: &str, mut callers: Vec<u32>) {
+        let krate: Arc<str> = prog.rust_instances.get(krate).map_or(krate, String::as_str).into();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = callers.pop() {
+            let Some(calls) = self.calls.get(&id) else { continue };
+            if !seen.insert(id) || prog.funcs[id as usize].unsupported.is_some() {
+                continue;
+            }
+            for &(callee, defining) in calls {
+                if defining != root {
+                    let name = prog.funcs[callee as usize].name.clone();
+                    prog.rust_instantiators.entry(name).or_default().insert(krate.clone());
+                }
+                callers.push(callee);
+            }
+        }
+    }
 }
 
 pub(super) struct Calls<'p, 'a> {
@@ -1285,6 +1310,9 @@ impl<'a> Parser<'_, 'a> {
         for (value, ty) in values.into_iter().zip(&ft.params) {
             resolved.push(self.resolve(value, *ty)?);
         }
+        let calls = self.generics.as_mut().unwrap();
+        let root = library.map_or(calls.root_file, |lib| lib.root_file);
+        calls.instances.calls.entry(calls.caller).or_default().push((id, root));
         // A single lexical reference in another template could be
         // instantiated by several callers. Only accept ordinary free
         // functions passing at least one constant directly.

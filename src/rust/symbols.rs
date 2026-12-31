@@ -750,7 +750,7 @@ impl<'s> V0<'s> {
         owner.rest.is_empty().then_some(())
     }
 
-    fn function(mut self) -> Option<(String, Option<bool>)> {
+    fn function(mut self, instantiates: impl FnOnce(&str, &str) -> bool) -> Option<(String, Option<bool>)> {
         let generic = self.eat("I");
         if !self.eat("Nv") {
             return None;
@@ -786,10 +786,18 @@ impl<'s> V0<'s> {
             name.push_str("::");
             name.push_str(&self.arguments(true)?);
         }
-        // rustc may append the instantiating crate even for an inline
-        // non-generic function. Require a backreference to this crate's
-        // root, never a nested module or a second crate.
-        if !self.rest.is_empty() && self.namespace()? != self.root.as_deref()? {
+        // An out-of-line generic free function can be instantiated in
+        // another crate. Accept only a complete crate root recorded for
+        // this exact specialization by the Cargo source. Otherwise
+        // require a backreference to the defining root.
+        if generic && !method && self.eat("C") {
+            if self.eat("s") {
+                self.number()?;
+            }
+            if !instantiates(&name, self.ident()?) {
+                return None;
+            }
+        } else if !self.rest.is_empty() && self.namespace()? != self.root.as_deref()? {
             return None;
         }
         self.rest.is_empty().then_some((name, Some(method)))
@@ -804,8 +812,12 @@ fn legacy_hash(suffix: &str) -> bool {
 }
 
 fn decode(s: &str) -> Option<(String, Option<bool>)> {
+    decode_with(s, |_, _| false)
+}
+
+fn decode_with(s: &str, instantiates: impl FnOnce(&str, &str) -> bool) -> Option<(String, Option<bool>)> {
     if let Some(rest) = s.strip_prefix("_R") {
-        return V0::new(rest).function();
+        return V0::new(rest).function(instantiates);
     }
     // Legacy: _ZN <crate> [<module> ...] <function> 17h <16 hex digits> E.
     let (krate, mut s) = ident(s.strip_prefix("_ZN")?, false)?;
@@ -1142,10 +1154,19 @@ fn bind<'a>(prog: &Program, image: &Image, source: impl Iterator<Item = (&'a str
     if paths.is_empty() {
         return bound;
     }
+    let instantiates = |path: &str, caller: &str| {
+        let Some(&[(name, false)]) = paths.get(path).map(Vec::as_slice) else {
+            return false;
+        };
+        code && prog
+            .rust_instantiators
+            .get(name)
+            .is_some_and(|crates| crates.contains(caller))
+    };
     let mut found: HashMap<&str, Vec<(u32, Option<bool>)>> = HashMap::new();
     for s in &image.symbols {
         if (s.kind == SymKind::Func) == code
-            && let Some((path, method)) = decode(&s.name)
+            && let Some((path, method)) = decode_with(&s.name, instantiates)
             && let Some((path, _)) = paths.get_key_value(path.as_str())
         {
             let at = found.entry(path).or_default();
@@ -1871,6 +1892,39 @@ mod tests {
             "_RNvMC3appINtB2_4PairlmE3getB1_",
         ] {
             assert_eq!(decode(bad), None);
+        }
+    }
+
+    #[test]
+    fn only_the_observed_cargo_instantiator_can_supply_a_generic_symbol() {
+        let mut prog = Program::default();
+        let callee = "helper::peek::<&[u8]>";
+        let other = "helper::peek::<&mut [u8]>";
+        prog.rust_instantiators
+            .entry(callee.into())
+            .or_default()
+            .insert("app".into());
+        prog.rust_instantiators
+            .entry(other.into())
+            .or_default()
+            .insert("dep".into());
+        let bind_symbol = |symbol: &str, code| {
+            let kind = if code { "T" } else { "D" };
+            let image = Image::from_raw(&[0; 4], 0x1000, &format!("00001000 {kind} {symbol}\n")).unwrap();
+            bind(&prog, &image, [(callee, false), (other, false)].into_iter(), code).addr
+        };
+        let good = "_RINvC6helper4peekRShECs2_3app";
+        assert_eq!(bind_symbol(good, true)[callee], Some(0x1000));
+        assert!(bind_symbol(good, false).is_empty());
+        assert!(decode(good).is_none());
+        for bad in [
+            good.replace("3app", "3dep"),
+            good.replace("RSh", "QSh"),
+            good.replace("Cs2_3app", "NtCs2_3app3sub"),
+            good.replace("Cs2_3app", "Cs2_3appC3app"),
+            good.replace("Cs2_3app", "Cs2_4app"),
+        ] {
+            assert!(bind_symbol(&bad, true).is_empty(), "{bad}");
         }
     }
 

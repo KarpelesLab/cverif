@@ -2456,6 +2456,7 @@ pub(crate) fn parse_unit(
             declared == trait_count && !unfinished.contains(module),
         )
     };
+    let mut callers = Vec::new();
     let mut items = krate.items.into_iter();
     loop {
         let scoped;
@@ -2475,6 +2476,9 @@ pub(crate) fn parse_unit(
             krate.names.current_impl = owner;
             krate.names.associated.context = interface.map(|path| (path, trait_default));
             let Some(body) = body else { continue };
+            if opts.cargo {
+                callers.push(id);
+            }
             if bindings.is_empty() {
                 (module, id, body, &krate.names)
             } else {
@@ -2622,6 +2626,7 @@ pub(crate) fn parse_unit(
         ));
     }
     if opts.cargo {
+        instances.instantiators(prog, ids[0], &krate.name, callers);
         if let Some(root) = &opts.expanded_from {
             prog.rust_expansions.push((
                 format!("Rust expansion {}", krate.name),

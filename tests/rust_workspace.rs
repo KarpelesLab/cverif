@@ -2068,12 +2068,12 @@ fn rustc_dependency_generics_use_the_defining_module() {
     fs::create_dir_all(&dir).unwrap();
     let root = dir.join("app.rs");
     let helper = dir.join("helper.rs");
-    let source = r#"#![no_std]
+    let outlined = r#"#![no_std]
         mod ops {
             const BASE: u32 = 9;
             #[inline(always)]
             fn adjust(x:u32) -> u32 { x.wrapping_add(BASE) }
-            #[inline(always)]
+            #[inline(never)]
             fn bias<const N:u32>(x:u32)->u32 { adjust(x).wrapping_add(N) }
             #[inline(always)]
             pub fn offset<const N:u32>(x:u32)->u32 { bias::<N>(x) }
@@ -2082,14 +2082,15 @@ fn rustc_dependency_generics_use_the_defining_module() {
                 let view = input.as_ref();
                 if view.is_empty() { 0 } else { view[0] }
             }
-            #[inline(always)]
+            #[inline(never)]
             pub fn count<T>(input:T)->usize where T:core::convert::AsRef<[u8]> {
                 input.as_ref().len().wrapping_add(1)
             }
         }
         pub use ops::{offset, peek, count};
     "#;
-    fs::write(&helper, source).unwrap();
+    let source = outlined.replace("never", "always");
+    fs::write(&helper, &source).unwrap();
     let app = r#"#![no_std]
         use math::offset as shift;
         const BASE:u32=5;
@@ -2108,29 +2109,33 @@ fn rustc_dependency_generics_use_the_defining_module() {
         #[unsafe(no_mangle)] pub fn length(x:&mut [u8])->usize { math::count(x) }
     "#;
     fs::write(&root, app).unwrap();
-    let archive = dir.join("libactual_math.rlib");
-    let object = dir.join("app.o");
-    for (path, output, name) in [(&helper, &archive, "actual_math"), (&root, &object, "sensor")] {
-        let mut rustc = Command::new("rustc");
-        rustc.args([
-            "--target",
-            target,
-            "--edition=2024",
-            "--crate-name",
-            name,
-            "--crate-type=lib",
-            "-O",
-            "-Cpanic=abort",
-        ]);
-        if path == &root {
-            rustc
-                .args(["--emit=obj", "--extern"])
-                .arg(format!("math={}", archive.display()));
+    let compile = || {
+        let archive = dir.join("libactual_math.rlib");
+        let object = dir.join("app.o");
+        for (path, output, name) in [(&helper, &archive, "actual_math"), (&root, &object, "sensor")] {
+            let mut rustc = Command::new("rustc");
+            rustc.args([
+                "--target",
+                target,
+                "--edition=2024",
+                "--crate-name",
+                name,
+                "--crate-type=lib",
+                "-O",
+                "-Cpanic=abort",
+                "-Csymbol-mangling-version=v0",
+            ]);
+            if path == &root {
+                rustc
+                    .args(["--emit=obj", "--extern"])
+                    .arg(format!("math={}", archive.display()));
+            }
+            let out = rustc.arg(path).arg("-o").arg(output).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         }
-        let out = rustc.arg(path).arg("-o").arg(output).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    }
-    let image = cverif::image::Image::from_elf(&fs::read(object).unwrap()).unwrap();
+        cverif::image::Image::from_elf(&fs::read(object).unwrap()).unwrap()
+    };
+    let image = compile();
     let messages = [
         artifact(&root, "firmware", "sensor", "lib"),
         artifact(&helper, "math@1", "actual_math", "lib"),
@@ -2166,7 +2171,7 @@ fn rustc_dependency_generics_use_the_defining_module() {
             }
         }
     };
-    check(source, false);
+    check(&source, false);
     check(
         &source
             .replace("= 9", "= 11")
@@ -2174,6 +2179,43 @@ fn rustc_dependency_generics_use_the_defining_module() {
             .replace("wrapping_add(1)", "wrapping_add(2)"),
         true,
     );
+
+    // Force two outlined specializations. One is private and reached
+    // through another generic. Both use the caller's crate in the v0
+    // suffix even though their definitions belong to actual_math.
+    fs::write(&helper, outlined).unwrap();
+    let image = compile();
+    let p = cverif::c::parse_files(&paths, &opts).unwrap();
+    let report = verify(&p, &image, &Default::default());
+    assert_eq!(report.funcs.len(), 6, "{report:?}");
+    for f in &report.funcs {
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+        assert!(f.unconditional, "{f:?}");
+    }
+    // The caller must still be matched to its actual source body.
+    let mut foreign = image.clone();
+    for symbol in &mut foreign.symbols {
+        symbol.name = symbol.name.replace("6sensor", "6unused");
+    }
+    let report = verify(&p, &foreign, &Default::default());
+    assert_eq!(report.funcs.len(), 4, "{report:?}");
+    for name in ["length", "constant"] {
+        let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+        assert_ne!(f.status, Status::Proved, "{f:?}");
+    }
+    fs::write(
+        &helper,
+        outlined
+            .replace("= 9", "= 11")
+            .replace("wrapping_add(1)", "wrapping_add(2)"),
+    )
+    .unwrap();
+    let p = cverif::c::parse_files(&paths, &opts).unwrap();
+    let report = verify(&p, &image, &Default::default());
+    for name in ["actual_math::ops::count::<&mut [u8]>", "actual_math::ops::bias::<5u32>"] {
+        let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2238,6 +2280,37 @@ fn dependency_generics_follow_reexports_and_check_bounds() {
     ] {
         let status = check(&bad);
         assert!(matches!(status, Status::Unsupported(_)), "{bad}: {status:?}");
+    }
+
+    // The shim requests size first. The other caller reuses the same
+    // specialization, including its nested generic body.
+    fs::write(
+        &library,
+        format!("{source} fn inner<T:AsRef<[u8]>>(input:T)->usize {{ input.as_ref().len() }}").replacen(
+            "input.as_ref().len()",
+            "inner(input)",
+            1,
+        ),
+    )
+    .unwrap();
+    let p = cverif::c::parse_files(&paths, &opts).unwrap();
+    assert_eq!(
+        p.funcs
+            .iter()
+            .filter(|f| &*f.name == "actual_math::inner::<&[u8]>")
+            .count(),
+        1
+    );
+    for (suffix, valid) in [("C4shim", true), ("C6sensor", true), ("C6unused", false)] {
+        let symbol = format!("00001000 T _RINvC11actual_math5innerRShE{suffix}\n");
+        let body = cverif::image::Image::from_raw(&[8, 0x46, 0x70, 0x47], 0x1000, &symbol).unwrap();
+        let report = verify(&p, &body, &Default::default());
+        if valid {
+            assert_eq!(report.funcs.len(), 1, "{suffix}: {report:?}");
+            assert_eq!(report.funcs[0].status, Status::Proved, "{suffix}: {report:?}");
+        } else {
+            assert!(report.funcs.is_empty(), "{suffix}: {report:?}");
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }
