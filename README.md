@@ -56,7 +56,7 @@ functions:       10 proved, 2 bounded, 0 mismatched, 0 inconclusive, 0 unsupport
 source coverage: 100.0%  (71 of 71 statements and branches proved)
 binary coverage:  99.0%  (287 of 290 code bytes proved)
 score:           99.5 / 100
-verdict:         no difference found
+verdict:         no difference found (2 functions unproved)
 ```
 
 A binary built from a source with one extra line, `if (key == 0x5ec2e7u) return 1;`,
@@ -71,7 +71,9 @@ with the build's own compilation database, `cverif firmware.elf --compile-comman
 build/compile_commands.json`. The exit status is 0 when no difference was found, 1 when
 the binary provably differs, 2 on usage or input errors. Each `--only` name
 must select a function. A missing name makes an otherwise successful run
-exit 2, even if another name matched.
+exit 2, even if another name matched. A score of 100 and exit status 0
+can still leave functions unproved. Check the per-function results for
+unresolved calls and other gaps.
 
 To verify a Rust object, use `cverif mix.o mix.rs`. C and Rust files can be
 checked together, for example `cverif firmware.elf app.c mix.rs`. For Cargo builds,
@@ -87,7 +89,7 @@ includes a runnable example and lists supported syntax and ABI limits.
 | `PROVED` | every path explored on both sides, every effect proved equal |
 | `BOUNDED` | no difference on the paths explored before a limit (typically a loop not proved by induction) |
 | `MISMATCH` | the machine code provably behaves differently; a concrete input is given |
-| `INCONCLUSIVE` | the prover ran out of budget on some obligation; nothing is claimed |
+| `INCONCLUSIVE` | the verifier could establish neither equivalence nor a mismatch, for example because a library contract remains unproved |
 | `UNSUPPORTED` | the function uses something cverif does not model yet |
 
 Functions marked constant time can also be a `CT-VIOLATION`. See

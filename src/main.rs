@@ -286,6 +286,7 @@ OPTIONS:
 
 EXIT STATUS:
     0  no difference found    1  the binary provably differs from the source    2  usage or input error
+    Status 0 can include bounded, inconclusive or unsupported functions.
 ";
 
 struct Args {
@@ -1575,12 +1576,12 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
         println!("{line}");
     }
     let count = |p: fn(&Status) -> bool| r.funcs.iter().filter(|f| p(&f.status)).count();
+    let proved = count(|s| matches!(s, Status::Proved));
+    let mismatched = count(|s| matches!(s, Status::Mismatch(_)));
     println!();
     println!(
-        "functions:       {} proved, {} bounded, {} mismatched, {} inconclusive, {} unsupported",
-        count(|s| matches!(s, Status::Proved)),
+        "functions:       {proved} proved, {} bounded, {mismatched} mismatched, {} inconclusive, {} unsupported",
         count(|s| matches!(s, Status::Bounded(_))),
-        count(|s| matches!(s, Status::Mismatch(_))),
         count(|s| matches!(s, Status::Inconclusive(_))),
         count(|s| matches!(s, Status::Unsupported(_))),
     );
@@ -1657,7 +1658,6 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
             "hazards:         {hazards} function(s) access memory below the stack pointer: unsafe if an exception is taken there (-v lists them, --strict-stack makes them mismatches)"
         );
     }
-    let proved = count(|s| matches!(s, Status::Proved));
     let solid = r.funcs.iter().filter(|f| f.unconditional).count();
     if r.funcs.iter().any(|f| !f.modulo.is_empty()) {
         println!(
@@ -1881,18 +1881,21 @@ fn print_report(r: &Report, image: &Image, verbose: bool, explain_flags: bool, r
         println!("unmatched --only {name:?}: no function selected");
     }
     println!("score:           {:.1} / 100", r.score());
-    println!(
-        "verdict:         {}",
-        if r.has_mismatch() && (!r.data_issues.is_empty() || count(|s| matches!(s, Status::Mismatch(_))) > 0) {
-            "MISMATCH - the binary does not match the source"
-        } else if r.has_mismatch() {
-            "CT-VIOLATION - a function marked constant time is not"
-        } else if !r.unmatched_only.is_empty() {
-            "INCOMPLETE - some --only names matched no function"
-        } else {
-            "no difference found"
+    let verdict = if !r.data_issues.is_empty() || mismatched != 0 {
+        "MISMATCH - the binary does not match the source".into()
+    } else if r.has_mismatch() {
+        "CT-VIOLATION - a function marked constant time is not".into()
+    } else if !r.unmatched_only.is_empty() {
+        "INCOMPLETE - some --only names matched no function".into()
+    } else {
+        // The score measures coverage. A caller can cover every byte while its library contract remains unproved.
+        match r.funcs.len() - proved {
+            0 => "no difference found".into(),
+            1 => "no difference found (1 function unproved)".into(),
+            n => format!("no difference found ({n} functions unproved)"),
         }
-    );
+    };
+    println!("verdict:         {verdict}");
     if !r.absent.is_empty() && !verbose {
         println!(
             "not in binary:   {} source functions ({} statements and branches) have no code in this image: not verified, not counted (-v lists them)",

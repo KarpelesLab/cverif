@@ -84,6 +84,55 @@ fn empty_partial_and_cached_selections() {
 }
 
 #[test]
+fn full_coverage_can_leave_a_library_call_unproved() {
+    // Both callers branch to strlen, which returns zero.
+    let code = [0, 0xe0, 0xff, 0xe7, 0, 0x20, 0x70, 0x47];
+    let dir = fixture("contract", &code, "1000 2 T chars\n1002 2 T size\n1004 4 T strlen\n");
+    let src = "unsigned strlen(const char *p) {return 0;}
+               unsigned chars(const char *p) {return __builtin_strlen(p);}
+               unsigned size(const char *p) {return __builtin_strlen(p);}";
+    let args = &["contract.c", "-ffreestanding"];
+    fs::write(dir.join("contract.c"), src).unwrap();
+    let (out, json) = run(&dir, args, &[], 0, "");
+    assert!(
+        out.contains("INCONCLUSIVE chars") && out.contains("score:           100.0 / 100"),
+        "{out}"
+    );
+    assert!(
+        out.contains("verdict:         no difference found (2 functions unproved)"),
+        "{out}"
+    );
+    assert!(
+        json.contains(r#""score": 100.0"#) && json.contains(r#""verdict": "no difference found""#),
+        "{json}"
+    );
+    assert!(json.contains(r#""status":"inconclusive""#), "{json}");
+    let (out, _) = run(&dir, args, &["chars"], 0, "");
+    assert!(
+        out.contains("verdict:         no difference found (1 function unproved)"),
+        "{out}"
+    );
+    run(&dir, args, &["chars", "missing"], 2, r#""missing""#);
+
+    // A freestanding call to the program's own function needs no library contract.
+    fs::write(dir.join("contract.c"), src.replace("__builtin_strlen", "strlen")).unwrap();
+    let (out, _) = run(&dir, args, &[], 0, "");
+    assert!(
+        out.lines().any(|l| l == "verdict:         no difference found"),
+        "{out}"
+    );
+
+    // A difference in the definition itself still takes precedence.
+    fs::write(dir.join("contract.c"), src.replace("return 0", "return 1")).unwrap();
+    let (out, _) = run(&dir, args, &[], 1, "");
+    assert!(
+        out.contains("verdict:         MISMATCH") && !out.contains("no difference found"),
+        "{out}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn named_definitions_and_aliases_must_have_code() {
     let dir = fixture(
         "names",

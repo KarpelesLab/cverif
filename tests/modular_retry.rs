@@ -140,6 +140,10 @@ fn cli_names_the_conditional_coverage_and_dependency() {
         text.contains("Earlier modular attempt before following helper proved 1 path conditionally"),
         "{text}"
     );
+    assert!(
+        text.contains("verdict:         no difference found (1 function unproved)"),
+        "{text}"
+    );
     assert!(text.contains("6 binary bytes, excluded from totals") && text.contains("modulo helper: NOT VERIFIED"));
     let json = fs::read_to_string(dir.join("report.json")).unwrap();
     assert!(json.contains(r#""paths":0,"undefined_paths":0"#));
