@@ -1554,6 +1554,10 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   with one source crate, all trait implementations accounted for, one
   implementation of that trait and a unique address. Rust v0 symbols
   include the implementing type.
+- A module, type or trait can share its name with a function, constant
+  or static. Legacy symbols cannot distinguish an item nested in that
+  value from an item under the same module, type or trait, so the
+  verifier leaves those paths unbound. Rust v0 preserves the distinction.
 - Legacy symbols for generic functions omit concrete arguments. For
   local free functions and `Future::poll`, the verifier can distinguish
   specializations in a single crate's relocatable object. Each must have

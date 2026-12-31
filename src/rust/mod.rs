@@ -2325,6 +2325,14 @@ pub(crate) fn parse_unit(
         }
     }
     items(&mut krate, "", Cursor::new(&tokens[0], ids[0]), 0)?;
+    // Use the declared crate name before any Cargo instance renaming.
+    prog.rust_legacy_ambiguous.extend(
+        krate
+            .names
+            .legacy_ambiguous()
+            .iter()
+            .filter_map(|path| symbols::legacy_free(&krate.name, path)),
+    );
     // The standard prelude supplies this attribute, so an import of the
     // name comes first. Only an attribute of another crate can be imported.
     if krate.decls.iter().any(|d| d.export.allocator) && krate.names.may_import_macro("global_allocator") {

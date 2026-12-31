@@ -1051,6 +1051,9 @@ pub struct Program {
     /// Rust crates that share their name with another crate of the build: the name
     /// their items go by here, and the crate name their symbols have.
     pub(crate) rust_instances: std::collections::BTreeMap<String, String>,
+    /// Legacy paths where a value and a module, type or trait share a
+    /// name. Items nested inside the value have the same symbol prefix.
+    pub(crate) rust_legacy_ambiguous: std::collections::BTreeSet<String>,
     /// Exact legacy method symbol prefixes reconstructed from local
     /// non-generic impls. A default body erases the owner in this format.
     pub(crate) rust_legacy_methods: std::collections::BTreeMap<u32, (String, bool)>,

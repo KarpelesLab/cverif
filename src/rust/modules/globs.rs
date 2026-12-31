@@ -133,6 +133,9 @@ pub(super) struct Globs {
     // path -> the kinds that the declarations of the name are for sure,
     // and those that they may be. A named import is of no known kind.
     kinds: HashMap<String, (u8, u8)>,
+    // A type and a value declared separately, unlike a tuple struct
+    // whose constructor cannot contain nested items.
+    legacy_ambiguous: Vec<String>,
     enums: HashSet<String>,
     pub(super) opaque: HashSet<String>,
     // Modules with an item whose own text is read in the module's scope:
@@ -246,9 +249,11 @@ impl Globs {
             return;
         }
         self.declare_as(module, name, visibility, may);
-        let kinds = (self.kinds)
-            .entry(join(module, name.strip_prefix("r#").unwrap_or(name)))
-            .or_default();
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        let kinds = self.kinds.entry(join(module, name)).or_default();
+        if matches!((kinds.0, sure), (TYPE, VALUE) | (VALUE, TYPE)) {
+            self.legacy_ambiguous.push(join(module, name));
+        }
         kinds.0 |= sure;
         kinds.1 |= may;
     }
@@ -428,6 +433,10 @@ impl Library {
 }
 
 impl Names {
+    pub(in crate::rust) fn legacy_ambiguous(&self) -> &[String] {
+        &self.globs.legacy_ambiguous
+    }
+
     fn dependency_glob(&self, path: &str) -> Result<ExportedMembers> {
         let (name, rest) = path.split_once("::").unwrap_or((path, ""));
         let lib = self

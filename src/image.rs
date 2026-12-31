@@ -2821,6 +2821,23 @@ mod tests {
         assert!(bind(&incomplete).is_empty());
         image.meta.weak_funcs.push("small".into());
         assert!(bind(&image).is_empty());
+
+        // Even disjoint callers cannot distinguish a generic in a module
+        // from an item nested in a value of the same name.
+        image.meta.weak_funcs.clear();
+        for s in &mut image.symbols {
+            s.name = s.name.replace("3app2id", "3app5tools2id");
+        }
+        let module = "mod tools { pub fn id<T>(x:T)->T { x } }
+            #[no_mangle] pub fn wide(x:u32)->u32 { tools::id(x) }
+            #[no_mangle] pub fn small(x:u16)->u16 { tools::id(x) }";
+        let found = |src| {
+            let p = crate::rust::parse_text("app.rs", src).unwrap();
+            crate::rust::symbols::roots(&p, &image).addr
+        };
+        assert_eq!(found(module).len(), 2);
+        let ambiguous = format!("{module} fn tools() {{ fn id<T>(x:T)->T {{ x }} }}");
+        assert!(found(&ambiguous).is_empty());
     }
 
     #[test]

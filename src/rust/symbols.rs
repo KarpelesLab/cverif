@@ -830,6 +830,31 @@ pub(super) fn legacy_free(krate: &str, path: &str) -> Option<String> {
     Some(prefix)
 }
 
+/// A nested item in a function, constant or static can have exactly the
+/// legacy spelling of a module item or method. Check every parent, but
+/// leave the value itself eligible. Rust v0 identifies each namespace.
+fn ambiguous_legacy(prog: &Program, symbol: &str) -> bool {
+    if prog.rust_legacy_ambiguous.is_empty() {
+        return false;
+    }
+    let Some(mut tail) = symbol.strip_prefix("_ZN") else {
+        return false;
+    };
+    while let Some((_, rest)) = ident(tail, false) {
+        if legacy_hash(rest) {
+            break;
+        }
+        if prog
+            .rust_legacy_ambiguous
+            .contains(&symbol[..symbol.len() - rest.len()])
+        {
+            return true;
+        }
+        tail = rest;
+    }
+    false
+}
+
 /// Rust's legacy mangler sometimes puts the entire impl in one escaped
 /// identifier. Its spelling depends on where the impl was written. Build
 /// the exact path from source rather than discarding the lexical module.
@@ -1290,6 +1315,7 @@ fn bind_legacy_instances(prog: &Program, image: &Image, bound: &mut Bound) {
         if let Some((prefix, hash)) = s.name.split_at_checked(s.name.len().saturating_sub(20))
             && legacy_hash(hash)
             && groups.contains_key(prefix)
+            && !ambiguous_legacy(prog, &s.name)
         {
             symbols.entry(prefix).or_default().push(s);
         }
@@ -1424,7 +1450,7 @@ fn bind<'a>(prog: &Program, image: &Image, source: impl Iterator<Item = (&'a str
         }
     }
     for s in &image.symbols {
-        if (s.kind == SymKind::Func) != code {
+        if (s.kind == SymKind::Func) != code || ambiguous_legacy(prog, &s.name) {
             continue;
         }
         let mut candidate = decode_with(&s.name, instantiates);
@@ -1508,6 +1534,56 @@ mod tests {
         ] {
             assert!(bind(&wrong).is_empty(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn legacy_nested_items_cannot_claim_another_namespace() {
+        // Rust 1.95 gives the nested read this same legacy name for
+        // all three values. The intended method can be entirely inlined.
+        let legacy = "_ZN3app5Bench4read17heb499b99361c1d38E";
+        let bind = |src: &str, symbol: &str| {
+            let p = crate::rust::parse_text("app.rs", src).unwrap();
+            let mut image = Image::from_raw(&[0x70, 0x47], 0x1000, &format!("1000 T {symbol}\n")).unwrap();
+            image.relocatable = true;
+            roots(&p, &image).addr
+        };
+        for (decl, target, v0) in [
+            (
+                "#[repr(C)] pub struct A(pub u32);
+                 pub trait Bench { fn read(x:u32)->u32 {x^7} } impl Bench for A {}",
+                "app::<A as Bench>::read",
+                "_RNvYNtCsli3NGoEiSOP_3app1ANtB4_5Bench4readB4_",
+            ),
+            (
+                "#[repr(C)] pub struct Bench { pub x:u32 } impl Bench { fn read(x:u32)->u32 {x^7} }",
+                "app::Bench::read",
+                "_RNvMCsli3NGoEiSOP_3appNtB2_5Bench4read",
+            ),
+            (
+                "mod Bench { pub fn read(x:u32)->u32 {x^7} }",
+                "app::Bench::read",
+                "_RNvNtCsli3NGoEiSOP_3app5Bench4read",
+            ),
+        ] {
+            assert_eq!(bind(decl, legacy)[target], Some(0x1000));
+            for src in [
+                format!("{decl} fn Bench(x:u32)->u32 {{ fn read(x:u32)->u32 {{x^55}} read(x) }}"),
+                format!("const Bench:fn(u32)->u32 = {{ fn read(x:u32)->u32 {{x^55}} read }}; {decl}"),
+                format!("{decl} #[used] static Bench:fn(u32)->u32 = {{ fn read(x:u32)->u32 {{x^55}} read }};"),
+            ] {
+                assert!(bind(&src, legacy).is_empty(), "{src}");
+                assert_eq!(bind(&src, v0)[target], Some(0x1000));
+            }
+        }
+        // A constructor does not introduce another scope. Nor does a
+        // namesake module make the value's own path ambiguous.
+        let tuple = "#[repr(C)] struct Bench(u32); impl Bench { fn read(x:u32)->u32 {x^7} }";
+        assert_eq!(bind(tuple, legacy)["app::Bench::read"], Some(0x1000));
+        let src = "mod Bench {} fn Bench() {}";
+        assert_eq!(
+            bind(src, "_ZN3app5Bench17h5926a19c85f2d084E")["app::Bench"],
+            Some(0x1000)
+        );
     }
 
     #[test]
