@@ -768,7 +768,17 @@ fn facts(prog: &Program, exported: &[bool], sources: bool, noreturn: &[bool]) ->
     for (i, t) in scan.taken.iter_mut().enumerate() {
         *t |= exported.get(i).copied().unwrap_or(false);
     }
-    let mentioned = |i: usize| scan.taken[i] || scan.calls.iter().any(|c| c.1 == i as u32);
+    // Index the incoming edges once, also for the eligibility checks below.
+    // We scan one function at a time, so all its calls to a given function
+    // are consecutive in that function's list of callers.
+    let mut callers = vec![Vec::new(); n];
+    for (caller, callee, _, _) in &scan.calls {
+        let incoming = &mut callers[*callee as usize];
+        if incoming.last() != Some(caller) {
+            incoming.push(*caller);
+        }
+    }
+    let mentioned = |i: usize| scan.taken[i] || !callers[i].is_empty();
     // The units such a function's body may be in: the one that defines it, where that is
     // recorded, and the one that first declared it.  For a function with internal linkage
     // these are one unit.  One with external linkage whose body was skipped has no unit
@@ -821,7 +831,7 @@ fn facts(prog: &Program, exported: &[bool], sources: bool, noreturn: &[bool]) ->
                 && !scan.taken[i]
                 && !((unread_anywhere || unread.contains(&prog.func_unit[i])) && named(i))
                 && !by_text(i)
-                && scan.calls.iter().any(|c| c.1 == i as u32)
+                && !callers[i].is_empty()
         })
         .collect();
     // With `sources`, the functions with external linkage all of whose calls in the sources
@@ -844,7 +854,7 @@ fn facts(prog: &Program, exported: &[bool], sources: bool, noreturn: &[bool]) ->
             && !prog.may_be_weak(&f.name)
             && names.get(&*f.name) == Some(&1)
             && !scan.retyped[i]
-            && scan.calls.iter().any(|c| c.1 == i as u32)
+            && !callers[i].is_empty()
     };
     let fitted: Vec<bool> = (0..n).map(|i| eligible[i] || external(i)).collect();
     // Start from "no value at all" and add what each call passes until nothing changes; a
@@ -1028,16 +1038,12 @@ fn facts(prog: &Program, exported: &[bool], sources: bool, noreturn: &[bool]) ->
     let mut alignment: Vec<Vec<u32>> = (0..n)
         .map(|i| vec![if fitted[i] { 8 } else { 1 }; prog.funcs[i].ty.params.len()])
         .collect();
-    let mut callers = vec![Vec::new(); n];
-    for (caller, callee, args, _) in &scan.calls {
+    for (_, callee, args, _) in &scan.calls {
         for (k, a) in alignment[*callee as usize].iter_mut().enumerate() {
             *a = match args.get(k) {
                 Some(Arg::LocalAddress(n)) => (*a).min(*n),
                 _ => 1,
             };
-        }
-        if !callers[*callee as usize].contains(caller) {
-            callers[*callee as usize].push(*caller);
         }
     }
     let void = |i: usize| prog.funcs[i].ty.ret == super::ast::VOID;
@@ -1080,6 +1086,30 @@ fn facts(prog: &Program, exported: &[bool], sources: bool, noreturn: &[bool]) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn incoming_edges_are_unique_but_every_call_contributes_facts() {
+        let src = r#"
+            static int leaf(int x) { return x; }
+            static int unused(int x) { return x; }
+            int visible(int x) { return x; }
+            int first(void) { leaf(1); visible(2); return leaf(3); }
+            int second(void) { visible(4); leaf(5); return visible(6); }
+        "#;
+        let prog = crate::c::parse_text("t.c", src, &crate::c::Options::default()).unwrap();
+        let index = |name: &str| prog.funcs.iter().position(|f| &*f.name == name).unwrap();
+        let both = [index("first") as u32, index("second") as u32];
+        let c = super::callers(&prog);
+        assert_eq!(c.callers[index("leaf")], both);
+        assert_eq!(c.callers[index("visible")], both);
+        assert!(c.callers[index("unused")].is_empty());
+        assert!(c.private[index("leaf")]);
+        assert!(!c.private[index("unused")]);
+        assert_eq!(c.given[index("leaf")][0], Some([1, 3, 5].into()));
+        assert_eq!(c.given[index("visible")][0], None);
+        let sources = super::source_calls(&prog, &[], &[]);
+        assert_eq!(sources.given[index("visible")][0], Some([2, 4, 6].into()));
+    }
+
     #[test]
     fn alignment_requires_a_local_at_every_call() {
         let src = r#"
