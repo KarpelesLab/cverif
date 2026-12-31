@@ -361,9 +361,9 @@ impl<'a> Parser<'_, 'a> {
             })
             .ok_or("expected Option, Poll or Result")?;
         let (save, local) = self.save("<receiver>", x);
-        if cstr::with_nul_result(self.prog, local.ty) {
+        if let Some((_, flag_at)) = cstr::with_nul_offsets(self.prog, local.ty) {
             let EK::Load(place) = &local.kind else { unreachable!() };
-            let failed = variant::member(place, BOOL, 16);
+            let failed = variant::member(place, BOOL, flag_at);
             return Ok((save, local, failed));
         }
         if string::utf8_result(self.prog, local.ty) {

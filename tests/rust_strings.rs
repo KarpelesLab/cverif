@@ -913,6 +913,82 @@ fn cstr_exact_nul_distinguishes_the_errors_and_the_shared_view() {
 }
 
 #[test]
+fn cstr_map_keeps_the_error_and_runs_only_on_success() {
+    let check = |body: &str| {
+        zero(&format!(
+            "use core::ffi::{{CStr, FromBytesWithNulError as E}};
+             #[no_mangle] fn f() -> usize {{ {body} }}"
+        ))
+    };
+    for body in [
+        r#"let mut n=0usize;
+            let r=CStr::from_bytes_with_nul({ n += 1; b"ab\0" })
+                .map(|s| { n += 2; s.count_bytes() as u64 }).map(|v| v as u8);
+            (n ^ 3) | (r.unwrap() as usize ^ 2)"#,
+        r#"let r=CStr::from_bytes_with_nul(b"\0x").map(|s| s.to_bytes()[0]);
+            match r.unwrap_err() { E::InteriorNul { position } => position, _ => 1 }"#,
+        r#"let r=CStr::from_bytes_with_nul(b"xx\0\0").map(|s| s.is_empty()).map(|b| b as u16);
+            match r.err() { Some(E::InteriorNul { position }) => position ^ 2, _ => 1 }"#,
+        r#"let r=CStr::from_bytes_with_nul(b"").map(|s| s.to_bytes());
+            match r { Err(E::NotNulTerminated) => 0, _ => 1 }"#,
+        r#"let r=CStr::from_bytes_with_nul(b"ab\0").map(|s| s.to_bytes());
+            r.unwrap()[1] as usize ^ 98"#,
+        r#"let mut n=0usize;
+            let r=CStr::from_bytes_with_nul(b"x\0").map(|s| n += s.count_bytes());
+            (n ^ 1) | r.is_err() as usize"#,
+        r#"let mut n=0usize;
+            let r=CStr::from_bytes_with_nul(b"x\0y").map(|_| n += 1);
+            match r {Err(E::InteriorNul { position }) => n | (position ^ 1), _ => 1}"#,
+        r#"let r=CStr::from_bytes_with_nul(b"z\0").map(|s| s.to_bytes()[0] as char);
+            r.unwrap() as usize ^ 122"#,
+        r#"let r=CStr::from_bytes_with_nul(b"x\0").map(|_| 1.5f32);
+            r.unwrap().to_bits() as usize ^ 0x3fc00000"#,
+    ] {
+        assert_eq!(check(body), Status::Proved, "{body}");
+    }
+    for (body, reason) in [
+        (
+            r#"CStr::from_bytes_with_nul(b"\0").map(|s| s.to_bytes()[0]).unwrap() as usize"#,
+            "out of bounds",
+        ),
+        (
+            r#"CStr::from_bytes_with_nul(b"x").map(|s| s.count_bytes()).unwrap()"#,
+            "unwrap or expect may panic",
+        ),
+    ] {
+        let status = check(body);
+        assert!(
+            matches!(status, Status::Unsupported(ref why) if why.contains(reason)),
+            "{body}: {status:?}"
+        );
+    }
+}
+
+#[test]
+fn rustc_linked_cstr_map_preserves_the_first_nul_position() {
+    const SOURCE: &str = include_str!("corpus/rust_cstr_map.rs");
+    let names = ["map_len", "map_first"];
+    linked_fixture("rust_cstr_map", &names, "-O", |linked, image| {
+        if !linked {
+            return;
+        }
+        let report = run(SOURCE, &image);
+        assert_eq!(report.funcs.len(), names.len());
+        for f in report.funcs {
+            assert_eq!(f.status, Status::Proved, "{f:?}");
+        }
+        let wrong = SOURCE
+            .replace("s.count_bytes()", "s.to_bytes_with_nul().len()")
+            .replace("position + 10", "position + 11");
+        let report = run(&wrong, &image);
+        assert_eq!(report.funcs.len(), names.len());
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
 fn cstr_inspect_borrows_only_the_success_and_returns_the_original_result() {
     for method in ["from_bytes_with_nul", "from_bytes_until_nul"] {
         let check = |body: &str| {

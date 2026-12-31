@@ -580,9 +580,15 @@ pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Fi
 /// A private Result record can use narrower fields than the ABI pair.
 /// Its payload slot must preserve all bits of either variant.
 pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
+    let exact = cstr::with_nul_error(prog, err)
+        && (numeric_scalar(ok)
+            || matches!(ok, BOOL | RUST_CHAR | VOID)
+            || memory::slice_elem(prog, ok).is_some()
+            || cstr::view(prog, ok));
     if [ok, err].iter().any(|&t| prog.types.get(t as usize).is_none())
         || ok != err
-            && !(cstr::view(prog, ok) && (err == VOID || cstr::with_nul_error(prog, err)))
+            && !exact
+            && !(cstr::view(prog, ok) && err == VOID)
             && !char_result::supported(prog, ok, err)
             && !explicit_tag_arms(prog, ok, err)
             && niche_arms(prog, ok, err).is_none()
@@ -593,7 +599,9 @@ pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result
     if let Some((&ty, _)) = prog.rust_results.iter().find(|(_, pair)| **pair == (ok, err)) {
         return Ok(ty);
     }
-    let ty = if char_result::supported(prog, ok, err) {
+    let ty = if exact && ok != VOID {
+        cstr::with_nul_layout(prog, ok, err)?
+    } else if char_result::supported(prog, ok, err) {
         char_result::layout(prog, ok, err)?
     } else {
         layout(prog, "<Rust Result>", [ok, err], "error")?
@@ -699,12 +707,17 @@ impl Parser<'_, '_> {
     /// A mixed Result holds integer bits in its logical slot. Recover
     /// the selected value without rounding a float or quieting a NaN.
     pub(super) fn project_result(&mut self, slot: Expr, ty: TypeId) -> Expr {
-        if slot.ty != ty && (cstr::with_nul_result(self.prog, slot.ty) || string::utf8_result(self.prog, slot.ty)) {
-            // These private results store an eight-byte view before
-            // the error, forwarding the whole record until projection.
+        let error_offset = cstr::with_nul_offsets(self.prog, slot.ty)
+            .map(|(offset, _)| offset)
+            .or_else(|| string::utf8_result(self.prog, slot.ty).then_some(8));
+        if slot.ty != ty
+            && let Some(offset) = error_offset
+        {
+            // Private results with separate fields forward the whole
+            // record until the active payload is selected.
             let EK::Load(place) = &slot.kind else { unreachable!() };
             let err = self.prog.rust_results[&slot.ty].1;
-            variant::member(place, ty, if ty == err { 8 } else { 0 })
+            variant::member(place, ty, if ty == err { offset } else { 0 })
         } else if slot.ty != ty && char_result::ok_tag(self.prog, slot.ty).is_some() {
             self.project_char_result(slot, ty)
         } else if unit(self.prog, ty) {
@@ -789,14 +802,14 @@ impl Parser<'_, '_> {
         let &(ok, err) = self.prog.rust_results.get(&ty).ok_or("expected a Result type")?;
         let loc = x.loc;
         let value = self.resolve(x, if error { err } else { ok })?;
-        if cstr::with_nul_result(self.prog, ty) {
-            let (view, payload) = if error {
+        if let Some((err_at, flag_at)) = cstr::with_nul_offsets(self.prog, ty) {
+            let (success, payload) = if error {
                 (self.absent_payload(loc, ok), value)
             } else {
                 (value, self.absent_payload(loc, err))
             };
             let failed = expr(loc, BOOL, EK::Const(u64::from(error)));
-            return Ok(self.aggregate(loc, ty, vec![(0, view), (8, payload), (16, failed)]));
+            return Ok(self.aggregate(loc, ty, vec![(0, success), (err_at, payload), (flag_at, failed)]));
         }
         if string::utf8_result(self.prog, ty) {
             let (view, status) = if error {

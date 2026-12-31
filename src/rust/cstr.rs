@@ -24,10 +24,28 @@ pub(super) fn with_nul_error(p: &Program, ty: TypeId) -> bool {
     matches!(p.types.get(ty as usize), Some(Type::Record(id)) if p.records[*id as usize].name.as_deref() == Some(ERROR))
 }
 
-pub(super) fn with_nul_result(p: &Program, ty: TypeId) -> bool {
-    p.rust_results
-        .get(&ty)
-        .is_some_and(|&(ok, err)| view(p, ok) && with_nul_error(p, err))
+// Keep the two payloads separate. A map can change the size and
+// alignment of the Ok field without changing the error or its position.
+pub(super) fn with_nul_layout(p: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
+    let name = if view(p, ok) { EXACT } else { "<Rust Result>" };
+    types::layout(
+        p,
+        name.into(),
+        vec![("<ok>".into(), ok), ("<error>".into(), err), ("<failed>".into(), BOOL)],
+    )
+}
+
+pub(super) fn with_nul_offsets(p: &Program, ty: TypeId) -> Option<(u32, u32)> {
+    let &(_, err) = p.rust_results.get(&ty)?;
+    if !with_nul_error(p, err) {
+        return None;
+    }
+    // A unit success or identical arms use the ordinary single slot.
+    let Type::Record(id) = *p.ty(ty) else { return None };
+    let [_, error, failed] = p.records[id as usize].fields.as_slice() else {
+        return None;
+    };
+    Some((error.offset, failed.offset))
 }
 
 /// Resolve the variant in the caller's namespace, including aliased
@@ -59,23 +77,13 @@ fn result_type(p: &mut Program, exact: bool) -> Result<(TypeId, TypeId)> {
         types::layout(p, VIEW.into(), vec![("data".into(), ptr), ("length".into(), UINT)])?
     };
     let (result, err) = if exact {
-        // Keep both private payloads so a position can never be read as
-        // part of the view. Only InteriorNul (tag 0) exposes the offset.
+        // Only InteriorNul (tag 0) exposes the offset.
         let err = types::layout(
             p,
             ERROR.into(),
             vec![("<missing>".into(), BOOL), ("position".into(), UINT)],
         )?;
-        let result = types::layout(
-            p,
-            name.into(),
-            vec![
-                ("<view>".into(), ok),
-                ("<error>".into(), err),
-                ("<failed>".into(), BOOL),
-            ],
-        )?;
-        (result, err)
+        (with_nul_layout(p, ok, err)?, err)
     } else {
         let err = p.distinct_copy(VOID);
         (tagged::layout(p, name, [ok, err], "error")?, err)
@@ -147,7 +155,8 @@ impl Parser<'_, '_> {
             let failed = self.binary("||", missing.clone(), trailing)?;
             let err = self.prog.rust_results[&ty].1;
             let error = self.aggregate(loc, err, vec![(0, missing), (4, index)]);
-            self.aggregate(loc, ty, vec![(0, view), (8, error), (16, failed)])
+            let (err_at, flag_at) = with_nul_offsets(self.prog, ty).unwrap();
+            self.aggregate(loc, ty, vec![(0, view), (err_at, error), (flag_at, failed)])
         } else {
             self.aggregate(loc, ty, vec![(0, view), (8, missing)])
         };
