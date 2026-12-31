@@ -123,6 +123,52 @@ fn rests_on(r: &Report, name: &str, on: &str) -> String {
         .clone()
 }
 
+/// A field read only after memcpy in C can be loaded before the call by
+/// the compiler (#294). The copy may also reach just part of that field.
+#[test]
+fn global_field_loaded_before_memcpy() {
+    let check = |dst: &str, load: u16, offset: u16| {
+        let src = format!(
+            "void *memcpy(void *, const void *, unsigned);
+             struct msg {{ unsigned received, len; }};
+             struct core {{ unsigned char pad[1396]; struct msg msg; }} g;
+             unsigned char heap[32];
+             unsigned get(unsigned char *dst, const unsigned char *src, unsigned n) {{
+                 if (n > 2) return 0;
+                 memcpy({dst}, src, n);
+                 return g.msg.len;
+             }}"
+        );
+        let code = [
+            0x2a02, 0xd901, 0x2000, 0x4770, // return 0 if n > 2
+            0xb510, 0x4c04, 0xf8d4, 0x4578, // push {r4,lr}; r4 = g.msg.len
+            load, 0xf000, 0xf807, 0x4620, 0xbd10, 0xbf00, // load dst; bl memcpy; return r4
+            0x0000, 0x2000, offset, 0x2000, // addresses of g and dst
+            0x2300, 0xb510, 0x4293, 0xd100, 0xbd10, 0x5ccc, 0x54c4, 0x3301, 0xe7f8, // memcpy byte loop
+        ];
+        let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+        let symbols = "1000 24 T get\n1024 12 T memcpy\n20000000 57c B g\n20001000 20 B heap\n";
+        let mut image = cverif::image::Image::from_raw(&bytes, 0x1000, symbols).unwrap();
+        image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
+        let mut opts = cverif::c::Options::for_image(&image);
+        opts.hosted = Some(true);
+        let program = cverif::c::parse_text("get.c", &src, &opts).unwrap();
+        let report = verify(&program, &image, &Options::default());
+        assert_eq!(func(&report, "memcpy").status, Status::Proved, "{}", describe(&report));
+        func(&report, "get").status.clone()
+    };
+    assert_eq!(check("heap", 0x4803, 0x1000), Status::Proved);
+    for status in [
+        check("dst", 0xbf00, 0), // nop leaves the caller's pointer in r0
+        check("(unsigned char *)&g.msg.len + 1", 0x4803, 0x0579),
+    ] {
+        assert!(
+            matches!(&status, Status::Mismatch(why) if why.contains("return value")),
+            "{status:?}"
+        );
+    }
+}
+
 /// A byte stored through memcpy's return value cannot land in a live local
 /// when its address is inside the linked static array (issue #152).
 #[test]
