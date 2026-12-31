@@ -811,6 +811,11 @@ fn legacy_hash(suffix: &str) -> bool {
         .is_some_and(|h| h.len() == 16 && h.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
+fn plain(path: &str) -> bool {
+    path.split("::")
+        .all(|part| !part.is_empty() && part.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric()))
+}
+
 /// Rust's legacy mangler sometimes puts the entire impl in one escaped
 /// identifier. Its spelling depends on where the impl was written. Build
 /// the exact path from source rather than discarding the lexical module.
@@ -824,10 +829,6 @@ pub(super) fn legacy_method(
 ) -> Option<String> {
     use std::fmt::Write;
 
-    let plain = |path: &str| {
-        path.split("::")
-            .all(|part| !part.is_empty() && part.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric()))
-    };
     if !plain(krate)
         || !plain(owner)
         || !plain(method)
@@ -866,6 +867,31 @@ pub(super) fn legacy_method(
     }
     component(method);
     Some(prefix)
+}
+
+/// A Future implementation names the standard trait in core, even
+/// when the source imported it under another name.
+pub(super) fn legacy_poll(krate: &str, module: &str, owner: &str) -> Option<String> {
+    if !plain(krate) || !plain(owner) || !module.is_empty() && !plain(module) {
+        return None;
+    }
+    let path = format!("{krate}..{}", owner.replace("::", ".."));
+    let (scope, item) = if owner.rsplit_once("::").map_or("", |(m, _)| m) == module {
+        (
+            String::new(),
+            format!("_$LT${path}$u20$as$u20$core..future..future..Future$GT$"),
+        )
+    } else {
+        let mut scope = format!("{}{krate}", krate.len());
+        for part in module.split("::").filter(|s| !s.is_empty()) {
+            scope.push_str(&format!("{}{part}", part.len()));
+        }
+        (
+            scope,
+            format!("_$LT$impl$u20$core..future..future..Future$u20$for$u20${path}$GT$"),
+        )
+    };
+    Some(format!("_ZN{scope}{}{item}4poll", item.len()))
 }
 
 fn decode(s: &str) -> Option<(String, Option<bool>)> {
@@ -1329,6 +1355,28 @@ fn bind<'a>(prog: &Program, image: &Image, source: impl Iterator<Item = (&'a str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_future_requires_the_standard_trait_and_the_concrete_owner() {
+        let source = include_str!("../../tests/corpus/rust_custom_future.rs");
+        let p = crate::rust::parse_text("rust_custom_future.rs", source).unwrap();
+        let symbol = "_ZN80_$LT$rust_custom_future..steps..Once$u20$as$u20$core..future..future..Future$GT$4poll17hb3c883bd2f3a25d2E";
+        let bind = |symbol: &str| {
+            let image = Image::from_raw(&[0x70, 0x47], 0x1000, &format!("1000 T {symbol}\n")).unwrap();
+            roots(&p, &image).addr
+        };
+        let name = "rust_custom_future::<steps::Once as core::future::future::Future>::poll";
+        assert_eq!(bind(symbol)[name], Some(0x1000));
+        for wrong in [
+            symbol.replace("core", "user"),
+            symbol.replace("steps", "other"),
+            symbol.replace("Once", "Next"),
+            symbol.replace("poll", "call"),
+            symbol.replace("80_", "81_"),
+        ] {
+            assert!(bind(&wrong).is_empty(), "{wrong}");
+        }
+    }
 
     #[test]
     fn legacy_impls_keep_the_lexical_module_type_trait_and_method() {

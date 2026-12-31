@@ -215,6 +215,12 @@ pub(in crate::rust) fn install(prog: &mut Program, krate: &mut Crate<'_>) {
         prog.funcs.push(f);
         register_function(prog, id, Abi::Native, true, true, Signature::default());
         prog.rust.get_mut(&id).unwrap().pin_poll = true;
+        if method.bindings.is_empty()
+            && krate.opts.instance.is_none()
+            && let Some(prefix) = symbols::legacy_poll(&krate.name, &method.module, &krate.names.types.paths[&owner])
+        {
+            prog.rust_legacy_methods.insert(id, (prefix, false));
+        }
         krate.items.push(Item {
             bindings: method.bindings.clone(),
             trait_default: false,
