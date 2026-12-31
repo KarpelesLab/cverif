@@ -1244,6 +1244,12 @@ fn a_type_or_a_path_is_taken_in_an_arm_that_a_later_arm_could_replace() {
     for call in [
         "first!(x)",
         "first!(x + 1)",
+        "first!(|a, b| a as u32)",
+        "first!(x as u32)",
+        "first!(ops::call(x) as u32)",
+        "first!(x as *const Pair<A, B>, y as u16)",
+        "first!((x as u16) as u32)",
+        "first!(p.cast::<Pair<u8, u16>>() as usize)",
         "first!(|a, b| a + b)",
         "first!(ops::call::<u32>(x))",
         "first!(|a: Pair<u8, u16>| a.lo, ops::call::<u8, u16>(x))",
@@ -1252,20 +1258,25 @@ fn a_type_or_a_path_is_taken_in_an_arm_that_a_later_arm_could_replace() {
         let program = cverif::rust::parse_text("arms.rs", &format!("{text}\n{other}")).unwrap();
         assert!(!unsupported(&program, "exprs"), "{call}");
     }
-    // An edition-dependent name, an incomplete expression or a cast can
+    // An edition-dependent name, incomplete cast or stray operand can
     // still leave the arm uncertain.
     for call in [
         "first!(x + gen)",
+        "first!(x as)",
+        "first!(x as u16 y)",
+        "first!(x as *const)",
+        "first!(x as Foo<A, B)",
+        "first!(x as gen)",
+        "first!(x as Foo<gen>)",
+        "first!(x as u32 < 2)",
+        "first!(p.cast::<gen>())",
         "first!(x +)",
         "first!(gen)",
         "first!(async)",
         "first!(_)",
         "first!(|a, b| a + b c)",
-        "first!(|a, b| a as u32)",
         "first!(|a, b)",
         "first!(move ||)",
-        "first!(x as u32)",
-        "first!(ops::call(x) as u32)",
         "first!(async::call(x))",
         "first!(ops::gen(x))",
         "first!(ops::call::<gen>(x))",

@@ -1028,7 +1028,12 @@ from the first arm to the second.
 A closure such as `|x, y| x ^ y` or `move || x.rotate_left(3)` counts
 as one argument in competing arms. Its body can be a block or a simple
 expression. Simple operands can be joined by `+`, `-`, `*`, `/`, `%`,
-`&`, `|` or `^`. A cast can still leave the choice of arm uncertain.
+`&`, `|` or `^`. An operand can include parentheses, indexing, calls
+with explicit type arguments and casts, as in `(x as u8) as u32` or
+`p.cast::<u8>() as usize`. Commas in a cast target such as
+`*const Pair<A, B>` stay with the type. An incomplete cast, a split
+closing angle or an edition-dependent name in the type can still
+prevent choosing an arm.
 
 Lint attributes on statements,
 expressions and match arms leave evaluation unchanged. A `meta` capture

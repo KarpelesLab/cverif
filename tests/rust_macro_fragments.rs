@@ -58,14 +58,18 @@ fn competing_macro_arms_take_one_closure_or_generic_call() {
         ("(x, 0), 17", "(x, 0), 18"),
         ("NonZero<u32>", "NonZero<u16>"),
         ("arity!(|a, b| a + b)", "arity!(|a, b| a + b, x)"),
+        ("x as u8 as u32", "x as u16 as u32"),
+        ("rotate_right(1)", "rotate_right(2)"),
+        ("wrapping_add(11)", "wrapping_add(12)"),
+        ("arity!(p as *const Pair<A, B>)", "arity!(p as *const Pair<A, B>, x)"),
     ] {
         assert_eq!(changed.matches(from).count(), 1);
         changed = changed.replace(from, to);
     }
     let p = cverif::rust::parse_text("changed.rs", &changed).unwrap();
-    rust_source::check_fixture_with("rust_macro_competing", 6, |image| {
+    rust_source::check_fixture_with("rust_macro_competing", 10, |image| {
         let r = verify(&p, image, &Default::default());
-        assert_eq!(r.funcs.len(), 6);
+        assert_eq!(r.funcs.len(), 10);
         for f in r.funcs {
             assert!(matches!(f.status, Status::Mismatch(_)), "{}: {:?}", f.name, f.status);
         }

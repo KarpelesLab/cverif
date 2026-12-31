@@ -66,3 +66,26 @@ macro_rules! arity {
 pub fn count(x: u32) -> u32 {
     x ^ (arity!(|a, b| a + b) | arity!(foo::<A, B>(1, 2), |x, y| x ^ y) << 2 | arity!(x + 1) << 4)
 }
+
+#[unsafe(no_mangle)]
+pub fn cast_chain(x: u32, y: u32) -> u32 {
+    select!(x as u8 as u32, y.rotate_left(7) as u16 as u32)
+}
+
+#[unsafe(no_mangle)]
+pub fn cast_closure(x: u32) -> u32 {
+    invoke!(|v: u32| (v as u16).rotate_right(1) as u32, x)
+}
+
+#[unsafe(no_mangle)]
+pub fn cast_method(p: *const u32, y: usize) -> usize {
+    select!(p.cast::<u8>() as usize, y.wrapping_add(11))
+}
+
+#[unsafe(no_mangle)]
+pub fn cast_boundary(x: u32) -> u32 {
+    x ^ (arity!(p as *const Pair<A, B>)
+        | arity!(y as <T as Trait<A, B>>::Item, v) << 2
+        | arity!(p.cast::<Pair<A, B>>(), q as fn(u8, u16) -> u32) << 4
+        | arity!([1u32, 2][0] as u16 + 1) << 6)
+}

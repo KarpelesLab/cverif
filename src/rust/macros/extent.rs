@@ -384,7 +384,21 @@ fn simple_angles(input: &mut Tokens<'_, '_>) -> bool {
             .any(|t| BY_EDITION.contains(&t.text))
 }
 
-/// One operand of a known extent, possibly followed by fields and calls.
+/// The same type grammar used when taking the expression, without a
+/// following `+` bound. A cast may be followed by addition or another
+/// cast. Keep commas inside type arguments, including in pointer types.
+fn simple_cast(input: &mut Tokens<'_, '_>) -> bool {
+    let before = input.t;
+    matches!(ty(input, 0, false), Ok(Some(End::Whole)))
+        && before[..before.len() - input.t.len()].iter().all(|t| {
+            !BY_EDITION.contains(&t.text)
+                && t.fragment
+                    .is_none_or(|f| matches!(f.kind, FragmentKind::Type | FragmentKind::Path))
+        })
+}
+
+/// One operand of a known extent, possibly followed by fields, calls
+/// and indexing. The commas inside a group belong to this operand.
 fn simple_operand(input: &mut Tokens<'_, '_>) -> bool {
     let name = |s: &str| segment(s) && !BY_EDITION.contains(&s) && !matches!(s, "crate" | "super");
     let Some(first) = input.t.first() else { return false };
@@ -415,12 +429,14 @@ fn simple_operand(input: &mut Tokens<'_, '_>) -> bool {
         }
     } else if literal(first.text) {
         input.t = &input.t[1..];
-    } else {
+    } else if !matches!(first.text, "(" | "[") || tree(input).is_err() {
         return false;
     }
     loop {
-        if input.peek() == "(" && (input.t[0].fragment.is_some() || input.group("(").is_err()) {
-            return false;
+        while matches!(input.peek(), "(" | "[") {
+            if input.t[0].fragment.is_some() || tree(input).is_err() {
+                return false;
+            }
         }
         if !input.eat(".") {
             return true;
@@ -430,6 +446,9 @@ fn simple_operand(input: &mut Tokens<'_, '_>) -> bool {
             return false;
         }
         input.t = &input.t[1..];
+        if input.eat("::") && (!name(field.text) || !simple_angles(input) || input.peek() != "(") {
+            return false;
+        }
     }
 }
 
@@ -447,6 +466,11 @@ pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
         }
     }
     while simple_operand(&mut input) {
+        while input.t.first().is_some_and(|t| t.fragment.is_none()) && input.eat("as") {
+            if !simple_cast(&mut input) {
+                return false;
+            }
+        }
         match input.peek() {
             "" | "," | ";" | "=>" => return true,
             "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => input.t = &input.t[1..],
