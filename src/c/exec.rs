@@ -3116,6 +3116,32 @@ pub(crate) fn holds_literal(image: &Image, foreign: &[(u32, u32)], at: u32, lit:
         && !(foreign.iter()).any(|&(s, e)| (s as u64) < end && (at as u64) < e as u64)
 }
 
+/// The code (address, size) of each source function whose address is its own.
+/// Count source bindings, including declarations, separately from symbol
+/// aliases. For aliases at a unique binding, use the size `Image::func_at`
+/// would choose, in symbol-table order.
+fn unique_code(image: &Image, func_addr: &[Option<u32>]) -> Vec<Option<(u32, u32)>> {
+    let mut bindings: HashMap<u32, (usize, Option<&crate::image::Symbol>)> = HashMap::new();
+    for &a in func_addr.iter().flatten() {
+        bindings.entry(a).or_default().0 += 1;
+    }
+    for s in &image.symbols {
+        if s.kind == SymKind::Func
+            && let Some((1, chosen)) = bindings.get_mut(&s.addr)
+        {
+            *chosen = Some(chosen.map_or(s, |first| Image::preferred_func(first, std::iter::once(s))));
+        }
+    }
+    func_addr
+        .iter()
+        .map(|&a| {
+            let a = a?;
+            let (1, sym) = bindings[&a] else { return None };
+            Some((a, sym.map_or(0, |s| s.size)))
+        })
+        .collect()
+}
+
 /// The source functions whose bodies name a string literal, by the literal's bytes; and
 /// those that name each literal of the source, by the literal.
 #[allow(clippy::type_complexity)]
@@ -3338,6 +3364,13 @@ impl<'a> CEnv<'a> {
             alike.entry(&lit[..]).or_default().push(i);
         }
         alike.retain(|_, v| v.len() > 1);
+        // Both literals and split objects need the code at unique bindings.
+        // Build the index only once either needs a bound function's code.
+        let unique = std::cell::OnceCell::new();
+        let code_for = |k: usize| {
+            func_addr.get(k).copied().flatten()?;
+            unique.get_or_init(|| unique_code(image, &func_addr))[k]
+        };
         // The constant addresses each function's code forms (`constant_accesses`), for the
         // functions bound to code no other source function is bound to (identical code
         // folding: whose literals those are is not known); computed when first needed.
@@ -3369,14 +3402,8 @@ impl<'a> CEnv<'a> {
             let mut copies = |ks: &[usize]| {
                 let mut hits: Vec<u32> = Vec::new();
                 for &k in ks {
-                    let Some(fa) = func_addr.get(k).copied().flatten() else {
-                        continue;
-                    };
-                    if func_addr.iter().filter(|x| **x == Some(fa)).count() > 1 {
-                        continue;
-                    }
+                    let Some((fa, len)) = code_for(k) else { continue };
                     let consts = formed.entry(k).or_insert_with(|| {
-                        let len = image.func_at(fa).map_or(0, |s| s.size);
                         let (seen, passed, made) = constant_accesses(image, fa & !1, len);
                         let mut v: Vec<u32> = seen.into_iter().chain(passed).chain(made).collect();
                         v.sort_unstable();
@@ -3636,7 +3663,8 @@ impl<'a> CEnv<'a> {
             })
             .collect();
         let unobservable: HashSet<u32> = ghosts.intersection(&write_only).copied().collect();
-        let (split, split_unsure) = split_globals(prog, image, &global_addr, &func_addr);
+        let (split, split_unsure) = split_globals(prog, image, &global_addr, code_for);
+        drop(unique);
         // A guard supplied by a linker script or a relocatable object's
         // synthetic extern slot need not designate a separate word. Nor
         // does a word-sized alias inside a larger object.
@@ -19548,7 +19576,7 @@ fn element_slots(prog: &Program) -> HashMap<u32, Option<std::collections::BTreeS
 fn unit_evidence(
     prog: &Program,
     image: &Image,
-    func_addr: &[Option<u32>],
+    code_for: impl Fn(usize) -> Option<(u32, u32)>,
     unit: usize,
     g: u32,
     fields: &[(u32, u32, Vec<u8>)],
@@ -19601,12 +19629,7 @@ fn unit_evidence(
     }
     let mut out = Vec::new();
     for k in (0..prog.funcs.len()).filter(|&k| in_unit(k)) {
-        let Some(fa) = func_addr.get(k).copied().flatten() else {
-            continue;
-        };
-        if func_addr.iter().filter(|x| **x == Some(fa)).count() > 1 {
-            continue;
-        }
+        let Some((fa, len)) = code_for(k) else { continue };
         let mut reach: HashSet<usize> = HashSet::new();
         let mut seen: HashSet<u32> = HashSet::new();
         let mut todo = vec![k as u32];
@@ -19617,7 +19640,6 @@ fn unit_evidence(
             reach.extend(direct[f as usize].iter().copied());
             todo.extend(callees[f as usize].iter().copied());
         }
-        let len = image.func_at(fa).map_or(0, |s| s.size);
         let (loads, passed, _) = constant_accesses(image, fa & !1, len);
         let parts: HashSet<usize> = (0..syms.len())
             .filter(|&m| {
@@ -19648,7 +19670,7 @@ fn split_globals(
     prog: &Program,
     image: &Image,
     global_addr: &[Option<u32>],
-    func_addr: &[Option<u32>],
+    code_for: impl Fn(usize) -> Option<(u32, u32)>,
 ) -> (Split, Vec<u32>) {
     let mut out = HashMap::new();
     let mut unsure = Vec::new();
@@ -19758,7 +19780,7 @@ fn split_globals(
         // (When the code contradicts every member for some part, a function's code is not
         // what its source says, and the code decides nothing: the sizes and contents stay.)
         if !unique(&cands) && cands.iter().all(|c| !c.is_empty()) {
-            let users = unit_evidence(prog, image, func_addr, unit, i as u32, &fields, &syms);
+            let users = unit_evidence(prog, image, &code_for, unit, i as u32, &fields, &syms);
             let mut told = cands.clone();
             for (k, c) in told.iter_mut().enumerate() {
                 c.retain(|&m| {
@@ -19817,6 +19839,47 @@ fn split_globals(
 mod tests {
     use super::exclude_read_only;
     use crate::sym::{Ctx, Limits};
+
+    #[test]
+    fn unique_code_distinguishes_folded_sources_from_symbol_aliases() {
+        let image = crate::image::Image::from_raw(
+            &[0; 32],
+            0x1000,
+            "00001000 4 T folded
+             00001004 2 T A
+             00001004 8 T __aeabi_uidivmod
+             00001010 4 T Adivmod
+             00001010 6 T __aeabi_idivmod
+             00001018 4 D data",
+        )
+        .unwrap();
+        let addrs = [
+            Some(0x1000),
+            None,
+            Some(0x1004),
+            Some(0x1010),
+            Some(0x1018),
+            Some(0x1000),
+        ];
+        let code = super::unique_code(&image, &addrs);
+        assert_eq!(
+            code,
+            [
+                None,
+                None,
+                Some((0x1004, 8)),
+                Some((0x1010, 4)),
+                Some((0x1018, 0)),
+                None
+            ]
+        );
+        for (i, &a) in addrs.iter().enumerate() {
+            let expected = a
+                .filter(|a| addrs.iter().filter(|&&x| x == Some(*a)).count() == 1)
+                .map(|a| (a, image.func_at(a).map_or(0, |s| s.size)));
+            assert_eq!(code[i], expected);
+        }
+    }
 
     #[test]
     fn literal_search_preserves_all_candidates_in_segment_order() {
