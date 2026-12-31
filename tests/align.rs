@@ -400,3 +400,50 @@ fn known_misaligned_fallback() {
     let changed = check(&source.replace("x + 1", "x + 2"));
     assert!(matches!(changed.status, Status::Mismatch(m) if m.contains("memory at return")));
 }
+
+/// C11 6.5.3.2p3 cancels the dereference in &*p and &p[i]. Forming
+/// those addresses cannot justify assuming the result is aligned.
+#[test]
+fn forming_a_pointer_is_not_an_access() {
+    // movs r0, #0; bx lr
+    let mut image = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x10000, "10000 4 T f\n").unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m4").unwrap();
+    let check = |body: &str| {
+        let source = format!("unsigned f(unsigned x) {{ if (!x) return 0; {body} }}");
+        let prog = cverif::c::parse_text("f.c", &source, &cverif::c::Options::for_image(&image)).unwrap();
+        let mut r = verify(&prog, &image, &Options::default());
+        assert_eq!(r.funcs.len(), 1, "{}", describe(&r));
+        r.funcs.pop().unwrap()
+    };
+    for expr in ["&*p", "&p[0]"] {
+        let f = check(&format!("unsigned *p = (unsigned *)(x | 1u); return (unsigned){expr};"));
+        assert!(
+            matches!(&f.status, Status::Mismatch(m) if m.contains("return value")),
+            "{expr}: {:?}",
+            f.status
+        );
+    }
+
+    // The addresses may also overlap. Forming them alone cannot justify
+    // assuming a pair of disjoint or identical structure reads.
+    let f = check(
+        "struct S { unsigned a, b; };
+         struct S *p = (struct S *)x, *q = (struct S *)(x + 4 + (x & 8));
+         return (unsigned)&*q - (unsigned)&*p == 4;",
+    );
+    assert!(matches!(f.status, Status::Mismatch(m) if m.contains("return value")));
+
+    // A load used to compute the pointer, index or initializer still
+    // requires alignment. Only the x == 0 path has a defined result.
+    for body in [
+        "unsigned **pp = (unsigned **)0x20001001u; return (unsigned)&**pp;",
+        "unsigned *p = (unsigned *)0x20003000u, *i = (unsigned *)0x20001001u; return (unsigned)&p[*i];",
+        "unsigned *p = (unsigned *)0x20001001u; return (unsigned[]){*p}[0];",
+        "unsigned *p = (unsigned *)0x20001001u; return *&p[0];",
+    ] {
+        let f = check(body);
+        assert_eq!(f.status, Status::Proved, "{body}");
+        assert_eq!(f.paths, 1, "{body}");
+        assert!(f.undefined_paths > 0, "{body}");
+    }
+}

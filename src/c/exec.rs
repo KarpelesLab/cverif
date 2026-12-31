@@ -6616,6 +6616,15 @@ pub(crate) fn division_kind(w: u8, signed: bool) -> u8 {
     }
 }
 
+/// Follow only the projections of this place. Loads in its operands
+/// (including the initializer of a compound literal) are separate accesses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaceUse {
+    Access,
+    Address,
+    RawAddress,
+}
+
 #[derive(Clone)]
 pub struct CExec<'a> {
     pub env: &'a CEnv<'a>,
@@ -6846,16 +6855,9 @@ pub struct CExec<'a> {
     /// The pointer that the last pointer-valued expression `pointer` evaluated was computed
     /// from by pointer arithmetic (its base operand, through casts and additions).
     ptr_root: Option<T>,
-    /// The pointer `pointer` evaluates next is formed as a value (`&a[i]`, `p + i`), not
-    /// only dereferenced: see the count with a sign in `pointer`.  Taken by `pointer`.
-    forming: bool,
     /// The floating-point product or quotient evaluated last, where it is a product of
     /// its own operands: its value without the sign and the operands (see `note_product`).
     last_product: Option<Product>,
-    /// The pointer `pointer` evaluates next is the operand of a `*` whose lvalue is accessed
-    /// (not under `&`): a subscript of an inner array stays within it (see
-    /// `inner_array_size`).  Taken by `pointer`.
-    subscript: bool,
     /// The address of the lvalue `*p` (or a member of it) evaluated last and the value `p` was
     /// computed from by pointer arithmetic: the access about to be made lies in the object that
     /// value points into (see `whole_object_access`).  Taken by the access.
@@ -7731,9 +7733,7 @@ impl<'a> CExec<'a> {
             spans: Vec::new(),
             deref_roots: Vec::new(),
             ptr_root: None,
-            forming: false,
             last_product: None,
-            subscript: false,
             access_root: None,
             noted: None,
             derefs: Vec::new(),
@@ -11124,15 +11124,20 @@ impl<'a> CExec<'a> {
 
     fn lvalue(&mut self, ctx: &mut Ctx, e: &Expr) -> R<(T, Bounds)> {
         self.access_root = None;
-        self.place_address(ctx, e, false)
+        self.place_address(ctx, e, PlaceUse::Access)
     }
 
-    // Rust raw borrows and references have distinct pointer types. A raw
-    // borrow can project a field or element from an unaligned base. Keep
-    // this distinction only along the place, never in a load used to
-    // compute the pointer or index.
     fn borrowed_place(&mut self, ctx: &mut Ctx, lv: &Expr, ty: TypeId) -> R<(T, Bounds)> {
-        let raw = self.rust_body() && self.prog().rust_refs.get(&lv.ty) != Some(&ty);
+        let raw = if self.rust_body() {
+            // A Rust raw borrow can project a field or element from an
+            // unaligned base. A reference still requires alignment.
+            self.prog().rust_refs.get(&lv.ty) != Some(&ty)
+        } else {
+            // C11 6.5.3.2p3: &*p is p, and &p[i] is p + i. Neither
+            // requires alignment or reads an object of the pointed-to type.
+            matches!(lv.kind, EK::Deref(_))
+        };
+        let usage = if raw { PlaceUse::RawAddress } else { PlaceUse::Address };
         // An opaque Rust import shares the address and extent of the C
         // definition. Forming its address does not read any of its bytes.
         if let EK::Global(id) = lv.kind
@@ -11144,12 +11149,12 @@ impl<'a> CExec<'a> {
                 loc: lv.loc,
                 ty: self.prog().globals[id as usize].ty,
             };
-            return self.place_address(ctx, &object, raw);
+            return self.place_address(ctx, &object, usage);
         }
-        self.place_address(ctx, lv, raw)
+        self.place_address(ctx, lv, usage)
     }
 
-    fn place_address(&mut self, ctx: &mut Ctx, e: &Expr, raw: bool) -> R<(T, Bounds)> {
+    fn place_address(&mut self, ctx: &mut Ctx, e: &Expr, usage: PlaceUse) -> R<(T, Bounds)> {
         let p = self.prog();
         // Also catches projections through temporary references, e.g. get().field.
         if !p.rust_layouts.is_empty() && p.rust_layouts.contains_key(&e.ty) {
@@ -11274,9 +11279,8 @@ impl<'a> CExec<'a> {
                 }
                 self.ptr_root = None;
                 // (Under `&` the lvalue is not accessed: `&s.a[n]` is one past the end.)
-                let formed = self.forming;
-                self.subscript = !formed;
-                let (a, bounds) = self.pointer(ctx, ptr)?;
+                let formed = usage != PlaceUse::Access;
+                let (a, bounds) = self.pointer(ctx, ptr, formed, !formed)?;
                 let root = self.ptr_root.take();
                 let a = ctx.settle(a)?;
                 self.access_root = root.map(|r| (a, r));
@@ -11284,7 +11288,7 @@ impl<'a> CExec<'a> {
                     Some((base, size)) => Some((ctx.settle(base)?, size)),
                     None => None,
                 };
-                if raw {
+                if usage == PlaceUse::RawAddress {
                     // Forming a raw address evaluates the pointer, but
                     // makes no typed access to the pointed-to object.
                     return Ok((a, bounds));
@@ -11460,7 +11464,7 @@ impl<'a> CExec<'a> {
                     let base = ctx.tm.konst(32, addr as u64);
                     return Ok((ctx.tm.add_const(base, (total - o) as u64), Some((base, n))));
                 }
-                let (a, bounds) = self.place_address(ctx, b, raw)?;
+                let (a, bounds) = self.place_address(ctx, b, usage)?;
                 let m = ctx.tm.add_const(a, *off as u64);
                 // (A member of `*p` is in the object `p` points into.)
                 self.access_root = match self.access_root {
@@ -11484,17 +11488,16 @@ impl<'a> CExec<'a> {
     }
 
     /// Evaluate a pointer-valued expression, tracking the object it points into when that is syntactically evident.
-    fn pointer(&mut self, ctx: &mut Ctx, e: &Expr) -> R<(T, Bounds)> {
-        let forming = std::mem::take(&mut self.forming);
-        let subscript = std::mem::take(&mut self.subscript);
+    /// `forming` records that this pointer is formed as a value (`&a[i]`, `p + i`), see the
+    /// count with a sign below. `subscript` marks the immediate operand of an accessed
+    /// dereference, so a subscript of an inner array stays within it (see `inner_array_size`).
+    fn pointer(&mut self, ctx: &mut Ctx, e: &Expr, forming: bool, subscript: bool) -> R<(T, Bounds)> {
         match &e.kind {
             EK::Addr(lv) => {
                 // Taking an address does not access the object.
                 let n = self.deref_roots.len();
-                self.forming = true;
                 self.access_root = None;
                 let r = self.borrowed_place(ctx, lv, e.ty);
-                self.forming = false;
                 self.deref_roots.truncate(n);
                 // The address of a member of `*p` (an array member decays to it: `p->a[i]`)
                 // is in the object `p` points into, and so is what pointer arithmetic on it
@@ -11531,9 +11534,7 @@ impl<'a> CExec<'a> {
                 }
                 let counted = self.activity();
                 // (`(p + i) + j` forms `p + i` too.)
-                self.forming = forming;
-                let (pv, mut bounds) = self.pointer(ctx, ptr)?;
-                self.forming = false;
+                let (pv, mut bounds) = self.pointer(ctx, ptr, forming, false)?;
                 // An element of an array that is a member of a structure, accessed: the
                 // access lies within that array, not merely within the structure.
                 if subscript
@@ -11676,8 +11677,7 @@ impl<'a> CExec<'a> {
             }
             EK::Cast(x) if self.prog().is_ptr(x.ty) && self.prog().is_ptr(e.ty) => {
                 // A cast to another pointer type keeps the object but not the element type; keep the bounds.
-                self.forming = forming;
-                self.pointer(ctx, x)
+                self.pointer(ctx, x, forming, false)
             }
             _ => {
                 let v = self.eval(ctx, e)?;
@@ -12129,10 +12129,8 @@ impl<'a> CExec<'a> {
             EK::LabelAddr(_) => self.unsupported("computed goto (address of a label) is not modelled", e),
             EK::Addr(lv) => {
                 let n = self.deref_roots.len();
-                self.forming = true;
                 self.access_root = None;
                 let r = self.borrowed_place(ctx, lv, e.ty);
-                self.forming = false;
                 self.deref_roots.truncate(n);
                 // The address of a member of `*p` past its first lies above `p` (as in
                 // `pointer`, see `forward`): `&p->m` is not null.
@@ -12353,10 +12351,7 @@ impl<'a> CExec<'a> {
                 }
                 self.binop(ctx, *op, va, vb, p.is_signed(a.ty))
             }
-            EK::PtrAdd(..) => {
-                self.forming = true;
-                Ok(self.pointer(ctx, e)?.0)
-            }
+            EK::PtrAdd(..) => Ok(self.pointer(ctx, e, true, false)?.0),
             EK::PtrDiff(a, b, es) => {
                 // (In either order where one of the two does something, as `EK::PtrAdd`.)
                 let t0 = self.activity();
@@ -18688,7 +18683,6 @@ impl<'a> CExec<'a> {
             && a.escaped == b.escaped
             && a.temps == b.temps
             && a.deref_roots == b.deref_roots
-            && a.forming == b.forming
             && a.access_root == b.access_root
             && a.pending_masks == b.pending_masks
             && a.pending_borrow == b.pending_borrow
