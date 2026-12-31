@@ -1782,7 +1782,10 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   call such as `<Buffer as AsRef<[u8]>>::as_ref(buf)` selects that
   particular implementation.
 - A parameter such as `T: AsRef<[u8]>` can receive a numeric array or
-  a borrowed slice. A call to `input.as_ref()` uses the original buffer
+  a borrowed slice. For `[u8]` the standard implementation on `&str` and
+  `&mut str` exposes the UTF-8 bytes. String and byte string literals
+  retain distinct types such as `&str` and `&[u8; 4]` when passed directly
+  or copied through a local. A call to `input.as_ref()` uses the original buffer
   and length when the standard bound matches its element type. The same
   applies to a `where` clause. Forwarding `input.as_ref()` to a generic
   helper preserves the shared slice type, even when the input is mutable

@@ -42,10 +42,13 @@ pub(super) fn type_tokens<'a>(c: &mut Cursor<'a>, outer: bool) -> Result<(Cursor
     Ok((Cursor::new(&start[..start.len() - c.t.len()], c.file), joint))
 }
 
-/// The element spelling of a concrete numeric slice or array, including
+/// The element of the standard AsRef slice view, including
 /// the reference forwarding impls. The current target gives u32 and usize
 /// the same type ID, so check the spelling as well as the representation.
 pub(super) fn slice_element(arg: &str) -> Option<&str> {
+    if matches!(arg, "&str" | "&mut str") {
+        return Some("u8");
+    }
     let arg = arg
         .strip_prefix("&mut ")
         .or_else(|| arg.strip_prefix('&'))

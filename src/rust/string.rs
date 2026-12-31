@@ -280,6 +280,7 @@ impl<'a> Parser<'_, 'a> {
             }
             name if ascii_method(name) => self.array_method(x, name, args, depth),
             "get"
+            | "as_ref"
             | "len"
             | "is_empty"
             | "as_ptr"

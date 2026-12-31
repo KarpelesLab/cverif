@@ -571,11 +571,11 @@ impl<'a> Parser<'_, 'a> {
             if name == "_" {
                 return Ok(SK::Expr(value));
             }
-            if memory::slice_elem(self.prog, value.ty).is_some()
+            if (memory::slice_elem(self.prog, value.ty).is_some() || string::byte_view(self.prog, value.ty))
                 && let Some(calls) = &mut self.generics
                 && let Some(source) = spelling
                     .map(generic::Spelling::Written)
-                    .or_else(|| calls.spelling(&value))
+                    .or_else(|| calls.spelling(self.prog, &value))
             {
                 calls.slices.insert(self.locals.len() as u32, source);
             }

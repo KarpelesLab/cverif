@@ -1553,3 +1553,39 @@ fn unresolved_impl_bounds_cannot_select_inherent_or_primitive_fallbacks() {
         assert!(matches!(check(&bad, builtin), Status::Unsupported(_)), "{bad}");
     }
 }
+
+#[test]
+fn rustc_distinguishes_text_and_byte_literals_in_slice_bounds() {
+    rust_source::check_fixture_with("rust_generic_text", 5, |image| {
+        let src = include_str!("corpus/rust_generic_text.rs");
+        let changed = src.replace(".len()", ".len() ^ 1").replace("[1]", "[0]");
+        let p = cverif::rust::parse_text("rust_generic_text.rs", &changed).unwrap();
+        for name in [
+            "bytes::<&str>",
+            "bytes::<&mut str>",
+            "second::<&str>",
+            "second::<&[u8;3]>",
+        ] {
+            assert_eq!(p.funcs.iter().filter(|f| f.name.ends_with(name)).count(), 1, "{name}");
+        }
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 5);
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+    let source = r#"fn n<T: AsRef<[u8]>>(s:T)->usize { s.as_ref().len() }
+        #[no_mangle] pub fn f()->usize { n("λ") }"#;
+    let code = [2, 0x20, 0x70, 0x47];
+    assert_eq!(check(source, &code), Status::Proved);
+    for other in [
+        source.replace("[u8]", "[i8]"),
+        source.replace("[u8]", "str"),
+        source.replace("AsRef", "AsMut"),
+        source.replace(": AsRef<[u8]>", ""),
+        format!("trait AsRef<T:?Sized> {{ fn as_ref(&self) -> &T; }} {source}"),
+    ] {
+        let status = check(&other, &code);
+        assert!(matches!(status, Status::Unsupported(_)), "{other}: {status:?}");
+    }
+}
