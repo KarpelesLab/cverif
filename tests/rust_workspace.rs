@@ -2296,3 +2296,59 @@ fn shared_generic_module_keeps_each_cargo_root() {
     assert!(matches!(check(6), Status::Mismatch(_)));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn dependency_generics_distinguish_different_callers_types() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    use std::fs;
+
+    let dir = fixture("cargo-generic-type-identity");
+    fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    let mid = dir.join("mid.rs");
+    let lib = dir.join("lib.rs");
+    let messages = [
+        artifact(&main, "app", "app", "bin"),
+        artifact(&mid, "mid", "mid", "lib"),
+        artifact(&lib, "measure", "measure", "lib"),
+    ]
+    .join("\n")
+    .replace(r#""kind":["#, r#""edition":"2024","kind":["#);
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"app","deps":[{"name":"measure","pkg":"measure","dep_kinds":[{"kind":null}]},
+                            {"name":"mid","pkg":"mid","dep_kinds":[{"kind":null}]}]},
+        {"id":"mid","deps":[{"name":"measure","pkg":"measure","dep_kinds":[{"kind":null}]}]},
+        {"id":"measure","deps":[]}
+    ]}}"#;
+    fs::write(&lib, "pub fn width<T>() -> usize { core::mem::size_of::<T>() }").unwrap();
+    for (path, name, ty) in [(&mid, "small", "u8"), (&main, "big", "u32")] {
+        fs::write(
+            path,
+            format!(
+                "#[repr(C)] struct Word {{ x: {ty} }}
+             #[unsafe(no_mangle)] pub fn {name}() -> usize {{ measure::width::<Word>() }}"
+            ),
+        )
+        .unwrap();
+    }
+    let mut opts = c::Options::default();
+    opts.rust_targets = parse_with_metadata(&messages, Some(graph), &opts.rust, Some("app")).unwrap();
+    let paths: Vec<_> = opts.rust_targets.iter().map(|t| t.path.clone()).collect();
+    let p = c::parse_files(&paths, &opts).unwrap();
+    let image = Image::from_raw(
+        &[1, 0x20, 0x70, 0x47, 4, 0x20, 0x70, 0x47],
+        0x1000,
+        "00001000 T small\n00001004 T big\n",
+    )
+    .unwrap();
+    let report = verify(&p, &image, &Default::default());
+    assert_eq!(report.funcs.len(), 2);
+    for f in report.funcs {
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

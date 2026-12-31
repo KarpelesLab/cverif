@@ -39,7 +39,7 @@ pub(super) struct Param<'a> {
     pub constant: Option<&'a str>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Argument {
     pub text: String,
     pub ty: TypeId,
@@ -84,12 +84,22 @@ pub(super) struct Instance {
     pub args: Vec<Argument>,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct InstanceKey {
+    // lib.rs and main.rs can give a shared module file different
+    // imports and constants, even when their crate names agree.
+    root_file: u16,
+    path: String,
+    // Different callers can define different types with the same path.
+    // Conversely, usize and u32 have the same IR type on Thumb. Keep
+    // both identity and spelling along with each constant's value.
+    args: Vec<Argument>,
+}
+
 #[derive(Default)]
 pub(crate) struct Instances {
     pub(super) constructors: std::collections::BTreeMap<String, (Loc, Vec<Local>)>,
-    // lib.rs and main.rs can give a shared module file different
-    // imports and constants, even when their crate names agree.
-    known: HashMap<(u16, String), u32>,
+    known: HashMap<InstanceKey, u32>,
     pub(super) pending: Vec<Instance>,
 }
 
@@ -942,14 +952,18 @@ impl<'a> Calls<'_, 'a> {
         args: Vec<Argument>,
     ) -> Result<u32> {
         let (krate, root) = library.map_or((self.krate, self.names), |lib| (lib.krate.as_str(), &lib.names));
-        let name = Self::symbol(krate, path, &args);
-        let key = (library.map_or(self.root_file, |lib| lib.root_file), name.clone());
+        let key = InstanceKey {
+            root_file: library.map_or(self.root_file, |lib| lib.root_file),
+            path: path.to_owned(),
+            args,
+        };
         if let Some(&id) = self.instances.known.get(&key) {
             return Ok(id);
         }
         if self.instances.known.len() >= 4096 {
             return Err("Rust generic instantiation limit".into());
         }
+        let args = &key.args;
         if def.abi == Abi::C
             && args.iter().any(|a| {
                 types::is_tuple(prog, a.ty)
@@ -960,7 +974,8 @@ impl<'a> Calls<'_, 'a> {
         {
             return Err("passing a Rust tuple or variant through the C ABI".into());
         }
-        let names = def.bind(root, &args)?;
+        let name = Self::symbol(krate, path, args);
+        let names = def.bind(root, args)?;
         let mut head = def.signature;
         let mut f = declaration(Arc::from(name.as_str()), def.loc);
         let signature = signature(prog, &mut f, &mut head, def.abi == Abi::C, &names, &def.module)?;
@@ -969,13 +984,13 @@ impl<'a> Calls<'_, 'a> {
         let id = prog.funcs.len() as u32;
         prog.funcs.push(f);
         register_function(prog, id, def.abi, true, false, signature);
-        self.instances.known.insert(key, id);
         self.instances.pending.push(Instance {
             library: library.cloned(),
             path: path.to_owned(),
             id,
-            args,
+            args: args.clone(),
         });
+        self.instances.known.insert(key, id);
         Ok(id)
     }
 }
