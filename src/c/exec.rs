@@ -3012,6 +3012,39 @@ fn exclude_read_only(ctx: &mut Ctx, addr: T, size: u32, mut ranges: &[(u32, u32)
 /// Addresses given to frozen objects the binary has no symbol for (the compiler folded every use).
 const FROZEN_BASE: u32 = 0xf7f0_0000;
 
+/// Addresses inside named objects, where the literal search cannot take a
+/// copy. Store inclusive ends so an object reaching the last address cannot
+/// wrap around or exclude that byte.
+struct NamedObjectRanges(Box<[(u32, u32)]>);
+
+impl NamedObjectRanges {
+    fn new(image: &Image) -> Self {
+        // Labels the compiler makes up for literals (`.L.str.12`, for example)
+        // do not name objects of the program.
+        let mut ranges: Vec<_> = image
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymKind::Object && s.size != 0 && !s.name.starts_with(".L"))
+            .map(|s| (s.addr, s.addr.saturating_add(s.size - 1)))
+            .collect();
+        ranges.sort_unstable();
+        // A nested object or a shorter alias cannot hide the outer object.
+        ranges.dedup_by(|next, prev| {
+            if next.0 > prev.1.saturating_add(1) {
+                return false;
+            }
+            prev.1 = prev.1.max(next.1);
+            true
+        });
+        Self(ranges.into_boxed_slice())
+    }
+
+    fn contains(&self, a: u32) -> bool {
+        let i = self.0.partition_point(|&(_, end)| end < a);
+        self.0.get(i).is_some_and(|&(start, _)| start <= a)
+    }
+}
+
 /// Search read-only segments in image order. For a long series of searches,
 /// index possible ends of literals by the two bytes before the terminator.
 /// Every candidate still has to match the full literal and pass `accept`.
@@ -3331,17 +3364,7 @@ impl<'a> CEnv<'a> {
                 }
             }
         }
-        // Labels the compiler made up for literals (`.L.str.12`, which clang keeps in the
-        // symbol table of position-independent objects) do not name objects of the program.
-        let in_object = |a: u32| {
-            (image.symbols.iter()).any(|s| {
-                s.kind == SymKind::Object
-                    && s.size > 0
-                    && a >= s.addr
-                    && a - s.addr < s.size
-                    && !s.name.starts_with(".L")
-            })
-        };
+        let named_objects = std::cell::LazyCell::new(|| NamedObjectRanges::new(image));
         // (The same literal occurs once per translation unit that includes its header.)
         let mut placed: HashMap<&[u8], Option<u32>> = HashMap::new();
         // The copies taken so far, by start: their ends.
@@ -3392,7 +3415,7 @@ impl<'a> CEnv<'a> {
                 (spans.range(a.saturating_sub(longest)..end))
                     .all(|(&s, ends)| ends.iter().all(|&e| e <= a || s >= end || e == end))
             };
-            let fits = |a: u32| holds_literal(image, &foreign, a, lit) && !in_object(a) && apart(a);
+            let fits = |a: u32| holds_literal(image, &foreign, a, lit) && !named_objects.contains(a) && apart(a);
             // Is the copy at `a` one of its own: not the tail of a longer literal's copy?
             let own = |a: u32| !(spans.range(a.saturating_sub(longest)..a)).any(|(_, ends)| ends.contains(&(a + n)));
             // The copies the code of the functions that use the literal forms the address of.
@@ -3475,7 +3498,7 @@ impl<'a> CEnv<'a> {
             placed.insert(&lit[..], any);
         }
         // Release the placement indices before analysing globals and calls.
-        drop((search, formed, alike, users, owners, placed, spans));
+        drop((search, formed, alike, users, owners, placed, spans, named_objects));
         crate::timing::mark("environment: string literals");
         let mut global_addr = global_addr;
         // An object whose symbol is smaller than the source's object is stored in a
@@ -19839,6 +19862,64 @@ fn split_globals(
 mod tests {
     use super::exclude_read_only;
     use crate::sym::{Ctx, Limits};
+
+    #[test]
+    fn named_object_ranges_match_symbol_membership() {
+        use crate::image::{Image, SymKind, Symbol};
+        let sym = |name: &str, addr, size, kind| Symbol {
+            name: name.into(),
+            addr,
+            size,
+            kind,
+            global: false,
+            file: None,
+        };
+        let image = Image {
+            symbols: vec![
+                sym("inside", 12, 1, SymKind::Object),
+                sym("prefix", 8, 4, SymKind::Object),
+                sym("whole", 8, 10, SymKind::Object),
+                sym("overlap", 16, 7, SymKind::Object),
+                sym("next", 23, 2, SymKind::Object),
+                sym("empty", 25, 0, SymKind::Object),
+                sym("isolated", 26, 1, SymKind::Object),
+                sym(".L.str.1", 0, 32, SymKind::Object),
+                sym("function", 0, 32, SymKind::Func),
+                sym("other", 0, 32, SymKind::Other),
+                sym("top", u32::MAX - 3, 8, SymKind::Object),
+            ],
+            ..Default::default()
+        };
+        let ranges = super::NamedObjectRanges::new(&image);
+        for a in (0..=32).chain(u32::MAX - 8..=u32::MAX) {
+            let inside = image
+                .symbols
+                .iter()
+                .any(|s| s.kind == SymKind::Object && a >= s.addr && a - s.addr < s.size && !s.name.starts_with(".L"));
+            assert_eq!(ranges.contains(a), inside, "{a:#x}");
+        }
+    }
+
+    #[test]
+    fn literal_placement_checks_only_the_start_against_named_objects() {
+        let prog = crate::c::parse_text(
+            "app.c",
+            r#"const char *msg(void) { return "abc"; }"#,
+            &Default::default(),
+        )
+        .unwrap();
+        let image = crate::image::Image::from_raw(
+            b"abc\0abc\0abc\0",
+            0x1000,
+            "00001000 8 R outer
+             00001000 2 R alias
+             00001002 1 r nested
+             00001008 4 r .L.str.1
+             00001009 3 R later",
+        )
+        .unwrap();
+        assert_eq!(super::CEnv::new(&prog, &image).str_addr, [Some(0x1008)]);
+    }
 
     #[test]
     fn unique_code_distinguishes_folded_sources_from_symbol_aliases() {
