@@ -12284,7 +12284,11 @@ impl<'a> CExec<'a> {
                         return Ok(self.bool_to_int(ctx, r));
                     }
                 }
-                ctx.fork_kind = if self.frames.len() > 1 { 6 } else { 1 };
+                ctx.fork_kind = if self.frames.len() > 1 {
+                    6
+                } else {
+                    crate::sym::SRC_LOGICAL
+                };
                 if !ctx.merge && mergeable(b) {
                     ctx.fork_why = Some(MERGEABLE);
                 }

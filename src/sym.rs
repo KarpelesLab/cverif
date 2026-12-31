@@ -291,6 +291,9 @@ pub const FORK_KINDS: [&str; 12] = [
     "bin-in-callee",
 ];
 
+/// Index in `FORK_KINDS` for short-circuit source operands.
+pub(crate) const SRC_LOGICAL: usize = 1;
+
 /// Index in `FORK_KINDS` for a forward branch of the machine code.
 pub(crate) const BIN_FORWARD: usize = 7;
 

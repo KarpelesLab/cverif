@@ -241,7 +241,7 @@ fn borrowed_views_check_argument_types_and_name_resolution() {
         "unsafe { core::str::from_utf8_unchecked(words) }.len()",
         "core::slice::from_ref(p).len()",
         "core::slice::from_ref::<u8>(word).len()",
-        "core::str::from_utf8(bytes).unwrap().len()",
+        "if !bytes.is_empty() && bytes[0] == 255 { core::str::from_utf8(bytes).unwrap().len() } else { 0 }",
     ] {
         let src =
             format!("#[no_mangle] fn f(words: &[u16], p: *const u8, word: &u16, bytes: &[u8]) -> usize {{ {body} }}");
@@ -685,6 +685,9 @@ fn checked_utf8_scans_past_the_old_slice_bound() {
     // Even before a complete proof, an empty slice refutes this binary.
     let src = "#[no_mangle] fn f(s: &[u8]) -> usize { core::str::from_utf8(s).is_ok() as usize }";
     assert!(matches!(zero(src), Status::Mismatch(_)));
+    // A one-byte ASCII input refutes zero even though other inputs panic.
+    let src = "#[no_mangle] fn f(s: &[u8]) -> usize { core::str::from_utf8(s).unwrap().len() }";
+    assert!(matches!(zero(src), Status::Mismatch(_)));
 }
 
 #[test]
@@ -745,7 +748,10 @@ fn rustc_linked_checked_utf8() {
         }
         if linked {
             for (name, wrong) in [
-                ("invalid_prefix", SOURCE.replace("e.valid_up_to() +", "e.valid_up_to() ^")),
+                (
+                    "invalid_prefix",
+                    SOURCE.replace("e.valid_up_to() +", "e.valid_up_to() ^"),
+                ),
                 ("upper", SOURCE.replace("make_ascii_uppercase", "make_ascii_lowercase")),
                 ("upper", SOURCE.replace("Err(e) => e.valid_up_to(),", "Err(e) => 2,")),
             ] {

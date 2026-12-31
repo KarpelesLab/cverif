@@ -16429,6 +16429,16 @@ fn verify_attempt(
             // alone can be alignment prefixes and tails around a
             // fixed-count loop. A missing second Rust scan can also
             // take two more decisions to expose than the first scan.
+            // A short-circuit guard before a Rust scan can consume all
+            // three decisions before the first byte is inspected. Give
+            // the guarded paths one more round for alignment and
+            // end-of-slice tests in the machine code.
+            let guarded_scan = depth == 3
+                && prog.rust.contains_key(&fid)
+                && out.report.paths > 0
+                && ctx.forks[crate::sym::SRC_LOGICAL] != 0
+                && opts.limits.max_paths.saturating_sub(explored) > (1 << 4) + (1 << 6) + (1 << 8)
+                && prog.funcs[fid as usize].body.as_ref().is_some_and(loops::has_loop);
             let forward_only = out.report.paths > 0
                 && ctx.forks[crate::sym::BIN_FORWARD] != 0
                 && ctx
@@ -16441,9 +16451,11 @@ fn verify_attempt(
                 && !ctx.merge
                 && job.ct.is_none()
                 && opts.limits.max_paths.saturating_sub(explored) > (1 << 4) + (1 << 6)
-                && (forward_only || (prog.rust.contains_key(&fid) && loops::extra_machine_loop(&job, sym)))
+                && (forward_only
+                    || guarded_scan
+                    || (prog.rust.contains_key(&fid) && loops::extra_machine_loop(&job, sym)))
             {
-                induction_depth = 6;
+                induction_depth = if guarded_scan { 8 } else { 6 };
                 continue;
             }
             tried_induction = true;
