@@ -270,9 +270,16 @@ for `#[repr(C)] pub struct Storage<T: Copy, const N: usize>(pub [T; N])`.
 Pointer arithmetic uses the size of the entire array. For a zero-length
 array such as `#[repr(C)] pub struct Queue { private: [u8; 0] }`,
 only raw pointers to the handle can cross the function boundary.
-The usual calling convention restrictions still apply. This support
-excludes other generic records, custom alignment, packing, Drop and
-method lookup on the imported struct.
+The usual calling convention restrictions still apply. Other generic
+records, custom alignment, packing and Drop remain unsupported.
+
+With `--cargo-metadata`, an owned record from a dependency can call
+`buf.as_ref()` when the defining crate supplies a unique, concrete
+`AsRef<[u8]>` implementation. The verifier follows its body to obtain
+the pointer and length. It checks the dependency graph for other
+possible implementations. A competing method, a temporary or borrowed
+receiver, or incomplete dependency information leaves the call
+unsupported. Other methods on imported structs remain unsupported.
 
 An immutable Rust `extern "C"` static of this array-wrapper type
 can name a `const` struct defined in the C sources. For example,
