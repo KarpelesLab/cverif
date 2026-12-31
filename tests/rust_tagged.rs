@@ -1328,3 +1328,58 @@ fn result_layout_applies_to_one_cargo_crate() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn rustc_unit_result_with_character_error() {
+    let Some(ir) = probe_variant(
+        "unit_result",
+        "pub enum E{Bad(char,usize),Empty,Long}
+        #[no_mangle] pub fn success()->Result<(),E>{Ok(())}",
+    ) else {
+        return;
+    };
+    let word = if ir.contains("ret { i32, i32 } { i32 1114114,") {
+        "0x110002"
+    } else {
+        assert!(ir.contains("ret { i32, i32 } { i32 -1,"), "{ir}");
+        "0xffffffff"
+    };
+    let mut opts = cverif::c::Options::default();
+    opts.rust
+        .add_layout(&format!("Result<(),rust_unit_result::Fault> ok={word}"))
+        .unwrap();
+    let changed = include_str!("corpus/rust_unit_result.rs")
+        .replacen("    Ok(())", "    Err(Fault::Long)", 1)
+        .replace("if long", "if !long")
+        .replace("Err(Fault::Bad(c, i))", "Err(Fault::Bad(c, i ^ 1))")
+        .replace("Ok(()) => 3,", "Ok(()) => 4,")
+        .replace("x.is_err()", "x.is_ok()");
+    let p = cverif::c::parse_text("rust_unit_result.rs", &changed, &opts).unwrap();
+    rust_source::check_fixture_configured("rust_unit_result", 5, &opts, |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 5);
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+            assert!(f.assumes.iter().any(|s| s.contains(word)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn result_layout_keeps_unit_and_byte_success_distinct() {
+    let mut opts = char_result_options();
+    let src = format!("{INDEX_ERROR} #[no_mangle] fn f()->Result<(),E>{{Ok(())}}");
+    let run = |opts: &cverif::c::Options| {
+        let p = cverif::c::parse_text("app.rs", &src, opts).unwrap();
+        // movs r0,#0; mvns r0,r0; movs r1,#20; bx lr
+        let img = Image::from_raw(&[0, 0x20, 0xc0, 0x43, 20, 0x21, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+        verify(&p, &img, &Default::default()).funcs.remove(0).status
+    };
+    assert!(matches!(run(&opts), Status::Unsupported(_)));
+    opts.rust.add_layout("Result<(),app::E> ok=0xffffffff").unwrap();
+    assert_eq!(run(&opts), Status::Proved);
+    assert!(opts.rust.add_layout("Result<(),app::E> ok=0x110002").is_err());
+    let mut wrong = char_result_options();
+    wrong.rust.add_layout("Result<(),app::E> ok=0x110002").unwrap();
+    assert!(matches!(run(&wrong), Status::Mismatch(_)));
+}

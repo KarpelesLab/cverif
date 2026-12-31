@@ -1,7 +1,7 @@
 //! Conditional compilation on source items. A missing answer remains
 //! unknown unless the caller supplied a complete configuration.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Build inputs for a Rust crate. Unspecified flags are unknown by default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub struct Options {
     pub(crate) char_empty: Option<u32>,
     pub(crate) enum_empty: std::collections::BTreeMap<String, u64>,
     pub(crate) option_arrays: BTreeSet<u32>,
-    pub(crate) result_niches: std::collections::BTreeMap<String, u32>,
+    pub(crate) result_niches: BTreeMap<String, BTreeMap<TypeId, u32>>,
     pub(crate) layouts: std::collections::BTreeMap<String, layout::Layout>,
     pub(crate) returns: std::collections::BTreeMap<String, tagged::ReturnVariant>,
     pub(crate) rust_src: Option<standard::Sources>,

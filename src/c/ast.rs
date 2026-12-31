@@ -1020,8 +1020,8 @@ pub struct Program {
     pub(crate) rust_enum_empty: std::collections::BTreeMap<TypeId, (u64, String)>,
     /// Byte counts with an explicit native Option<[u8; N]> layout.
     pub(crate) rust_option_arrays: std::collections::BTreeSet<u32>,
-    /// Build-specific Ok tag and defining path of the error enum in Result<u8, E>.
-    pub(crate) rust_result_niches: std::collections::BTreeMap<TypeId, (u32, String)>,
+    /// Build-specific Ok tag and defining path of the error enum by (Ok, Err) payload types.
+    pub(crate) rust_result_niches: std::collections::BTreeMap<(TypeId, TypeId), (u32, String)>,
     /// Explicit build facts and inferred layout assumptions by Rust type.
     pub(crate) rust_layouts: std::collections::BTreeMap<TypeId, String>,
     /// Rust crate expansions supplied as source, for the verification report.

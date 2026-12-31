@@ -1,4 +1,4 @@
-//! A native `Result<u8, E>` can use invalid Unicode values in E's first
+//! Native `Result<u8, E>` and `Result<(), E>` can use invalid Unicode values in E's first
 //! word to encode three other variants. E itself stays a private enum.
 //! Only an explicit build layout enables this representation.
 
@@ -13,37 +13,50 @@ const FIRST: u64 = 0x110000;
 const SECOND: u64 = FIRST + 1;
 
 pub(super) fn supported(p: &Program, ok: TypeId, err: TypeId) -> bool {
-    ok == UCHAR && p.rust_result_niches.contains_key(&err)
+    p.rust_result_niches.contains_key(&(ok, err))
 }
 
 pub(super) fn ok_tag(p: &Program, ty: TypeId) -> Option<u64> {
-    let &(UCHAR, err) = p.rust_results.get(&ty)? else {
-        return None;
-    };
-    Some(p.rust_result_niches.get(&err)?.0.into())
+    Some(p.rust_result_niches.get(p.rust_results.get(&ty)?)?.0.into())
 }
 
-pub(super) fn layout(p: &mut Program, err: TypeId) -> Result<TypeId> {
+pub(super) fn layout(p: &mut Program, payload: TypeId, err: TypeId) -> Result<TypeId> {
     let mut record = types::fields_layout(p, vec![("<variant>".into(), UINT)], 0, None)?;
-    let byte = types::fields_layout(p, vec![("value".into(), UCHAR)], 4, None)?;
+    // A unit success leaves just one nonempty arm with a full word
+    // index. Rust passes that pair in registers. With a success byte the
+    // second field has different widths and the ABI uses a private buffer.
+    let (success, abi, fields) = if payload == VOID {
+        ("()", "register pair", Vec::new())
+    } else {
+        (
+            "u8",
+            "private buffer, u8@4 on success",
+            types::fields_layout(p, vec![("value".into(), UCHAR)], 4, None)?.fields,
+        )
+    };
     let index = types::fields_layout(p, vec![("index".into(), UINT)], 4, None)?;
     record.size = index.size;
+    let pair = variant::scalar_pair(
+        p,
+        record.fields[0].clone(),
+        [fields.as_slice(), index.fields.as_slice()].into_iter(),
+    );
     let ty = types::install_record(p, "<Rust Result>".into(), record);
-    let (ok, path) = &p.rust_result_niches[&err];
+    let (ok, path) = &p.rust_result_niches[&(payload, err)];
     p.rust_layouts.insert(ty, format!(
-        "Rust layout Result<u8,{path}> size=8 align=4, Ok={ok:#x} and u8@4, Err=char@0 and u32@4 or unit tags {FIRST:#x}, {SECOND:#x} in declaration order"
+        "Rust layout Result<{success},{path}> size=8 align=4, {abi}, Ok={ok:#x}, Err=char@0 and u32@4 or unit tags {FIRST:#x}, {SECOND:#x} in declaration order"
     ));
     p.rust_data_enums.insert(
         ty,
         variant::Layout {
             tag_ty: UINT,
             variants: vec![
-                (Selector::Exact(u64::from(*ok)), byte.fields),
+                (Selector::Exact(u64::from(*ok)), fields),
                 (Selector::Exact(FIRST), vec![]),
                 (Selector::Exact(SECOND), vec![]),
                 (Selector::Character, index.fields),
             ],
-            pair: None,
+            pair,
             core_paths: false,
         },
     );
@@ -61,6 +74,9 @@ impl Parser<'_, '_> {
     pub(super) fn make_char_result(&mut self, ty: TypeId, ok: u64, value: Expr) -> Expr {
         let loc = value.loc;
         let word = |n| expr(loc, UINT, EK::Const(n));
+        if value.ty == VOID {
+            return self.aggregate(loc, ty, vec![(0, sequence(value, word(ok)))]);
+        }
         if value.ty == UCHAR {
             return self.aggregate(loc, ty, vec![(4, value), (0, word(ok))]);
         }
@@ -78,6 +94,9 @@ impl Parser<'_, '_> {
 
     pub(super) fn project_char_result(&mut self, slot: Expr, ty: TypeId) -> Expr {
         let EK::Load(place) = &slot.kind else { unreachable!() };
+        if ty == VOID {
+            return expr(slot.loc, VOID, EK::Const(0));
+        }
         if ty == UCHAR {
             return member(place, UCHAR, 4);
         }

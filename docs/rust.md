@@ -2069,6 +2069,14 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   A function returning `Ok(byte)` stores `i32 1114114` for the tag
   above, or `i32 -1` for `ok=0xffffffff` (observed with rustc 1.101).
   Without this layout input the signature stays unsupported.
+- For `Result<(), E>` with the same three error variants, supply a
+  separate layout such as
+  `--rust-layout 'Result<(),hex::error::FromHexError> ok=0x110002'`.
+  The native Thumb result must use two registers. Only a character
+  error has an observable second word, its index. Verify the first
+  word of `Ok(())` with a separate build probe. Rustc 1.96 used
+  `0x110002` and rustc 1.101 used `0xffffffff` on Thumb. Supplying
+  one result layout leaves the other signature unsupported.
 - A fieldless enum with an explicit integer representation can also
   have a spare bit pattern for an empty arm. If the build uses this
   representation, supply the fully qualified defining path and the

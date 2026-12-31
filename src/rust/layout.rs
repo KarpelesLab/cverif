@@ -68,7 +68,16 @@ impl Options {
             }
             return Ok(());
         }
-        if let Some(error) = path.strip_prefix("Result<u8,").and_then(|s| s.strip_suffix('>')) {
+        if let Some((ok, error)) = path
+            .strip_prefix("Result<")
+            .and_then(|s| s.strip_suffix('>'))
+            .and_then(|s| s.split_once(','))
+        {
+            let payload = match ok {
+                "u8" => UCHAR,
+                "()" => VOID,
+                _ => return Err(format!("unsupported Rust Result layout '{path}'")),
+            };
             if !error.contains("::") || !error.split("::").all(identifier) {
                 return Err(format!("expected a crate-qualified Rust enum path, found '{error}'"));
             }
@@ -77,10 +86,11 @@ impl Options {
                 (Some("ok=0xffffffff"), None) => u32::MAX,
                 _ => return Err("expected ok=0x110002 or ok=0xffffffff for a Rust Result layout".into()),
             };
-            if self.result_niches.contains_key(error) {
+            let tags = self.result_niches.entry(error.into()).or_default();
+            if tags.contains_key(&payload) {
                 return Err(format!("duplicate Rust layout for '{path}'"));
             }
-            self.result_niches.insert(error.into(), tag);
+            tags.insert(payload, tag);
             return Ok(());
         }
         if self.cargo && path.ends_with(future::SUFFIX) {
@@ -283,7 +293,7 @@ impl Layout {
 /// A struct layout only permits borrowing the record. An empty discriminant
 /// enables native scalar variant arguments and results.
 pub(super) fn apply(prog: &mut Program, krate: &Crate<'_>, opts: &Options) -> Result<()> {
-    for (full, &tag) in &opts.result_niches {
+    for (full, tags) in &opts.result_niches {
         let (root, path) = full.split_once("::").unwrap();
         let types = &krate.names.types;
         if root != krate.name || !types.named.contains_key(path) {
@@ -307,7 +317,9 @@ pub(super) fn apply(prog: &mut Program, krate: &Crate<'_>, opts: &Options) -> Re
                 "expected a Rust enum with (char, u32) fields then two unit variants at '{full}'"
             ));
         }
-        prog.rust_result_niches.insert(ty, (tag, full.clone()));
+        for (&payload, &tag) in tags {
+            prog.rust_result_niches.insert((payload, ty), (tag, full.clone()));
+        }
     }
     for (full, &bits) in &opts.enum_empty {
         let types = &krate.names.types;

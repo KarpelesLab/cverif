@@ -593,7 +593,7 @@ pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result
         return Ok(ty);
     }
     let ty = if char_result::supported(prog, ok, err) {
-        char_result::layout(prog, err)?
+        char_result::layout(prog, ok, err)?
     } else {
         layout(prog, "<Rust Result>", [ok, err], "error")?
     };
