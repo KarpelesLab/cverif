@@ -3012,11 +3012,90 @@ fn exclude_read_only(ctx: &mut Ctx, addr: T, size: u32, mut ranges: &[(u32, u32)
 /// Addresses given to frozen objects the binary has no symbol for (the compiler folded every use).
 const FROZEN_BASE: u32 = 0xf7f0_0000;
 
-fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
+/// Search read-only segments in image order. For a long series of searches,
+/// index possible ends of literals by the two bytes before the terminator.
+/// Every candidate still has to match the full literal and pass `accept`.
+struct LiteralSearch<'a> {
+    image: &'a Image,
+    scans: usize,
+    // (Segment index, one past the terminator), or None for a full bucket.
+    ends: Vec<Option<Vec<(usize, usize)>>>,
+}
+
+impl<'a> LiteralSearch<'a> {
+    fn new(image: &'a Image) -> Self {
+        Self {
+            image,
+            scans: 0,
+            ends: Vec::new(),
+        }
     }
-    hay.windows(needle.len()).position(|w| w == needle)
+
+    // Fold the two bytes into a little under 1024 buckets. Keep at most
+    // 256 positions per bucket (under 4 MiB of positions on a 64-bit host).
+    const BUCKETS: usize = 1021;
+    const LIMIT: usize = 256;
+
+    fn bucket(a: u8, b: u8) -> usize {
+        u16::from_be_bytes([a, b]) as usize % Self::BUCKETS
+    }
+
+    fn index(&mut self) {
+        self.ends = vec![Some(Vec::new()); Self::BUCKETS];
+        for (k, seg) in self.image.segments.iter().enumerate() {
+            if seg.writable {
+                continue;
+            }
+            for (i, &[a, b, c]) in seg.data.array_windows().enumerate() {
+                if c != 0 {
+                    continue;
+                }
+                let slot = &mut self.ends[Self::bucket(a, b)];
+                if let Some(ends) = slot {
+                    if ends.len() == Self::LIMIT {
+                        // Never rely on a partial list, e.g. in a run of zeroes.
+                        *slot = None;
+                    } else {
+                        ends.push((k, i + 3));
+                    }
+                }
+            }
+        }
+    }
+
+    fn find(&mut self, lit: &[u8], mut accept: impl FnMut(u32) -> bool) -> Option<u32> {
+        if lit.is_empty() {
+            return None;
+        }
+        let mut check = |seg: &crate::image::Segment, off: usize, bytes: &[u8]| {
+            // Avoid a variable-length comparison at every byte of a direct scan.
+            if bytes[0] != lit[0] || bytes != lit {
+                return None;
+            }
+            let addr = seg.addr + off as u32;
+            accept(addr).then_some(addr)
+        };
+        if let [.., a, b, 0] = *lit {
+            self.scans += 1;
+            // A handful of lookups need no index.
+            if self.scans == 8 {
+                self.index();
+            }
+            if let Some(Some(ends)) = self.ends.get(Self::bucket(a, b)) {
+                return ends.iter().find_map(|&(k, end)| {
+                    let off = end.checked_sub(lit.len())?;
+                    let seg = &self.image.segments[k];
+                    check(seg, off, &seg.data[off..end])
+                });
+            }
+        }
+        self.image.segments.iter().filter(|seg| !seg.writable).find_map(|seg| {
+            seg.data
+                .windows(lit.len())
+                .enumerate()
+                .find_map(|(off, w)| check(seg, off, w))
+        })
+    }
 }
 
 /// Do the bytes at `at` make a copy of string literal `lit` (its bytes, terminator included,
@@ -3263,6 +3342,7 @@ impl<'a> CEnv<'a> {
         // functions bound to code no other source function is bound to (identical code
         // folding: whose literals those are is not known); computed when first needed.
         let mut formed: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut search = LiteralSearch::new(image);
         for i in order {
             let lit = &prog.strings[i];
             if str_addr[i].is_some() || lit.is_empty() {
@@ -3342,19 +3422,15 @@ impl<'a> CEnv<'a> {
                 // literal's (an image that holds "a tail" and "tail" apart has them apart).
                 _ => {
                     let mut tail = None;
-                    let found = image.segments.iter().filter(|seg| !seg.writable).find_map(|seg| {
-                        let mut from = 0;
-                        while let Some(o) = find_bytes(&seg.data[from..], lit) {
-                            let a = seg.addr + (from + o) as u32;
-                            if fits(a) {
-                                if own(a) {
-                                    return Some(a);
-                                }
-                                tail.get_or_insert(a);
-                            }
-                            from += o + 1;
+                    let found = search.find(lit, |a| {
+                        if !fits(a) {
+                            return false;
                         }
-                        None
+                        if own(a) {
+                            return true;
+                        }
+                        tail.get_or_insert(a);
+                        false
                     });
                     found.or(tail)
                 }
@@ -3371,6 +3447,8 @@ impl<'a> CEnv<'a> {
             }
             placed.insert(&lit[..], any);
         }
+        // Release the placement indices before analysing globals and calls.
+        drop((search, formed, alike, users, owners, placed, spans));
         crate::timing::mark("environment: string literals");
         let mut global_addr = global_addr;
         // An object whose symbol is smaller than the source's object is stored in a
@@ -19739,6 +19817,56 @@ fn split_globals(
 mod tests {
     use super::exclude_read_only;
     use crate::sym::{Ctx, Limits};
+
+    #[test]
+    fn literal_search_preserves_all_candidates_in_segment_order() {
+        let mut image = crate::image::Image::from_raw(b"ab\0xyab\0ab\0ab\0", 0x3000, "00003000 T entry").unwrap();
+        let mut seg = image.segments[0].clone();
+        seg.addr = 0x2000;
+        seg.writable = true;
+        image.segments.push(seg.clone());
+        seg.addr = 0x1000;
+        seg.writable = false;
+        seg.data.extend(b"zz\0".repeat(super::LiteralSearch::LIMIT + 1));
+        seg.data.extend(b"lastzz\0");
+        image.segments.push(seg);
+
+        let mut search = super::LiteralSearch::new(&image);
+        // A run of distinct misses builds the index.
+        for i in 1..=10 {
+            assert_eq!(search.find(&[i, i, 0], |_| true), None);
+        }
+        assert!(!search.ends.is_empty());
+        let matches = |search: &mut super::LiteralSearch<'_>, lit: &[u8]| {
+            let mut hits = Vec::new();
+            assert_eq!(
+                search.find(lit, |a| {
+                    hits.push(a);
+                    false
+                }),
+                None
+            );
+            hits
+        };
+        // An end too early for the full match, identical suffixes, embedded
+        // zeroes and overlapping matches, a full bucket, and short literals.
+        for lit in [
+            b"xyab\0" as &[u8],
+            b"ab\0",
+            b"ab\0ab\0",
+            b"lastzz\0",
+            b"b\0",
+            b"ab",
+            b"\0",
+            b"",
+        ] {
+            let expected = matches(&mut super::LiteralSearch::new(&image), lit);
+            assert_eq!(matches(&mut search, lit), expected, "{lit:?}");
+        }
+        assert_eq!(matches(&mut search, b"ab\0ab\0"), [0x3005, 0x3008, 0x1005, 0x1008]);
+        assert_eq!(search.find(b"ab\0", |a| a != 0x3000), Some(0x3005));
+        assert!(search.find(b"lastzz\0", |_| true).is_some());
+    }
 
     #[test]
     fn assembly_names_reach_statics_and_functions_once() {
