@@ -573,7 +573,9 @@ impl<'a> Parser<'_, 'a> {
             }
             if memory::slice_elem(self.prog, value.ty).is_some()
                 && let Some(calls) = &mut self.generics
-                && let Some(source) = spelling.or_else(|| calls.spelling(&value))
+                && let Some(source) = spelling
+                    .map(generic::Spelling::Written)
+                    .or_else(|| calls.spelling(&value))
             {
                 calls.slices.insert(self.locals.len() as u32, source);
             }
@@ -734,13 +736,13 @@ impl<'a> Parser<'_, 'a> {
                 return self.guard_match(input, inner, end, last, depth);
             }
             let value = self.match_value(input, 0)?;
-            self.expression_tail(c, (saved, value), 1, 0, false, tail.then_some(self.ret))?
+            self.expression_tail(c, (saved, value), 1, 0, None, tail.then_some(self.ret))?
         } else if tail && let Some(literal) = self.expected_array(c, self.ret, 0, true)? {
             literal
         } else if tail && let Some(record) = self.contextual_record(c, self.ret, 0, true)? {
             record
         } else {
-            self.expression(c, 1, 0, false, tail.then(|| self.result_type(self.ret, true)))?
+            self.expression(c, 1, 0, None, tail.then(|| self.result_type(self.ret, true)))?
         };
         if Self::assignment_op(c) {
             return self.assignment(c, left, saved.loc());

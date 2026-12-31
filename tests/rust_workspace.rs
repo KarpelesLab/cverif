@@ -2082,9 +2082,14 @@ fn rustc_dependency_generics_use_the_defining_module() {
                 let view = input.as_ref();
                 if view.is_empty() { 0 } else { view[0] }
             }
+            #[inline(always)]
+            fn length<T:AsRef<[u8]>>(bytes:T)->usize {
+                bytes.as_ref().len()
+            }
             #[inline(never)]
             pub fn count<T>(input:T)->usize where T:core::convert::AsRef<[u8]> {
-                input.as_ref().len().wrapping_add(1)
+                let shared = input.as_ref();
+                length(shared).wrapping_add(1)
             }
         }
         pub use ops::{offset, peek, count};
@@ -2161,6 +2166,8 @@ fn rustc_dependency_generics_use_the_defining_module() {
                 .count(),
             1
         );
+        // AsRef on &mut [u8] returns a shared slice, even through a local.
+        assert!(p.funcs.iter().any(|f| &*f.name == "actual_math::ops::length::<&[u8]>"));
         let report = verify(&p, &image, &Default::default());
         assert_eq!(report.funcs.len(), 4, "{report:?}");
         for f in report.funcs {

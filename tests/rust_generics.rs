@@ -88,6 +88,91 @@ fn word_aliases_keep_their_rust_identity() {
 }
 
 #[test]
+fn as_ref_forwarding_preserves_slice_and_element_spelling() {
+    let source = r#"
+        fn size<T>(x:&[T])->usize { x.len() }
+        fn view<T:AsRef<[usize]>>(x:T)->usize { size(x.as_ref()) }
+        fn words<T:AsRef<[u32]>>(x:T)->usize {
+            let bytes=x.as_ref();
+            let alias=bytes;
+            size(alias)
+        }
+        #[no_mangle] pub fn f(x:&mut [usize])->usize { view(x) }
+        #[no_mangle] pub fn g(x:&[u32;4])->usize { words(x) }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", source).unwrap();
+    for f in &p.funcs {
+        assert!(f.unsupported.is_none(), "{}: {:?}", f.name, f.unsupported);
+    }
+    for name in ["app::size::<usize>", "app::size::<u32>"] {
+        assert_eq!(p.funcs.iter().filter(|f| &*f.name == name).count(), 1, "{name}");
+    }
+    // mov r0, r1 for a slice, movs r0, #4 for the fixed array.
+    let image = Image::from_raw(
+        &[8, 0x46, 0x70, 0x47, 4, 0x20, 0x70, 0x47],
+        0x1000,
+        "00001000 T f\n00001004 T g\n",
+    )
+    .unwrap();
+    let verify_both = |source: &str| {
+        let p = cverif::rust::parse_text("app.rs", source).unwrap();
+        let report = verify(&p, &image, &Default::default());
+        assert_eq!(report.funcs.len(), 2);
+        report.funcs
+    };
+    for f in verify_both(source) {
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+    }
+    for f in verify_both(&source.replace("x.len()", "x.len() ^ 1")) {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+    // The word width alone cannot satisfy either mismatched bound.
+    let wrong = source
+        .replace("AsRef<[usize]>", "AsRef<[i32]>")
+        .replace("AsRef<[u32]>", "AsRef<[usize]>");
+    for f in verify_both(&wrong) {
+        assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+    }
+}
+
+#[test]
+fn borrowed_ranges_preserve_mutability_in_generic_calls() {
+    let source = r#"
+        fn encode<T:AsRef<[u8]>>(x:T,o:&mut [u8])->usize { x.as_ref().len() }
+        #[no_mangle] pub fn f(x:&[u8;2],o:&mut [u8;4])->usize {
+            encode(&x[..],o)
+        }
+        #[no_mangle] pub fn g(x:&mut [u8;4],o:&mut [u8;4])->usize {
+            let part=&mut x[1..];
+            encode(part,o)
+        }
+    "#;
+    let p = cverif::rust::parse_text("app.rs", source).unwrap();
+    for f in &p.funcs {
+        assert!(f.unsupported.is_none(), "{}: {:?}", f.name, f.unsupported);
+    }
+    for name in ["app::encode::<&[u8]>", "app::encode::<&mut [u8]>"] {
+        assert_eq!(p.funcs.iter().filter(|f| &*f.name == name).count(), 1, "{name}");
+    }
+    let image = Image::from_raw(
+        &[2, 0x20, 0x70, 0x47, 3, 0x20, 0x70, 0x47],
+        0x1000,
+        "00001000 T f\n00001004 T g\n",
+    )
+    .unwrap();
+    let report = verify(&p, &image, &Default::default());
+    assert_eq!(report.funcs.len(), 2);
+    for f in report.funcs {
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+    }
+    let wrong =
+        cverif::rust::parse_text("app.rs", &source.replace("x.as_ref().len()", "x.as_ref().len() ^ 1")).unwrap();
+    for f in verify(&wrong, &image, &Default::default()).funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+    }
+}
+
+#[test]
 fn nested_instances_propagate_the_type_and_const_arguments() {
     let src = r#"
         fn sum<T:core::ops::Add<Output=T>>(x:T,y:T)->T{x+y}

@@ -633,7 +633,13 @@ impl<'a> Parser<'_, 'a> {
 
     /// A range denotes a slice place. Its representation already includes
     /// the reference, so a surrounding & or &mut must not borrow it twice.
-    pub(super) fn subscript(&mut self, x: Expr, mut sub: Cursor<'a>, depth: usize) -> Result<(Expr, bool)> {
+    pub(super) fn subscript(
+        &mut self,
+        x: Expr,
+        mut sub: Cursor<'a>,
+        depth: usize,
+        borrow: Option<bool>,
+    ) -> Result<(Expr, bool)> {
         let string = is_str(self.prog, x.ty);
         let loc = sub.loc();
         let range = |s: &str| matches!(s, ".." | "..=");
@@ -647,6 +653,7 @@ impl<'a> Parser<'_, 'a> {
             }
             self.resolve(value, UINT)?
         };
+        let element = borrow.and_then(|_| self.borrowed_element(&x));
         let (base, len) = self.array_parts(x)?;
         let end = self.range_end(&mut sub, len.clone(), depth)?;
         sub.done()?;
@@ -673,7 +680,11 @@ impl<'a> Parser<'_, 'a> {
         let stride = self.prog.size_of(elem).ok_or("unknown slice stride")?;
         let data = self.offset(loc, base, index, stride);
         let count = expr(loc, UINT, EK::Bin(BinOp::Sub, Box::new(end), Box::new(start)));
-        Ok((self.slice_value(data, count), true))
+        let view = self.slice_value(data, count);
+        if let (Some(mutable), Some(element)) = (borrow, element) {
+            self.remember_slice(&view, mutable, element);
+        }
+        Ok((view, true))
     }
 
     fn const_array(&self, x: &Expr) -> Option<(TypeId, u32)> {
@@ -1112,7 +1123,7 @@ impl<'a> Parser<'_, 'a> {
         let ty = array_type(self.prog, elem, shape.len)?;
         let array = self.resolve(array, ty)?;
         let Some(bounds) = range else { return Ok(array) };
-        let (view, sliced) = self.subscript(array, bounds, depth)?;
+        let (view, sliced) = self.subscript(array, bounds, depth, None)?;
         if !sliced {
             return Err("expected a Rust array range".into());
         }
@@ -1295,15 +1306,23 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn array_method(&mut self, x: Expr, name: &str, mut args: Cursor<'a>, depth: usize) -> Result<Expr> {
         self.check_memory_method(name)?;
         if name == "as_ref"
-            && self.generic_receiver(&x).is_some_and(|param| {
-                self.names.associated.bounds[param]
-                    .iter()
-                    .any(|path| path == methods::AS_REF)
-            })
+            && let Some(param) = self.generic_receiver(&x)
+            && self.names.associated.bounds[param]
+                .iter()
+                .any(|path| path == methods::AS_REF)
         {
             args.done()?;
+            let element = self
+                .names
+                .primitive_names
+                .get(&modules::join(self.module, param))
+                .and_then(|ty| bounds::slice_element(ty))
+                .ok_or("unknown Rust AsRef slice element")?
+                .to_owned();
             self.core_paths = true;
-            return self.as_slice_value(x);
+            let view = self.as_slice_value(x)?;
+            self.remember_slice(&view, false, element);
+            return Ok(view);
         }
         if self.generics.is_none()
             && matches!(name, "len" | "is_empty")

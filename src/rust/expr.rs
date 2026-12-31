@@ -1343,11 +1343,11 @@ impl<'a> Parser<'_, 'a> {
                     c.next()?;
                     return self.raw_address(c, 11, depth + 1);
                 }
-                c.eat("mut");
+                let mutable = c.eat("mut");
                 if let Some(borrow) = self.borrow_layout_cast(c, depth + 1)? {
                     return Ok(borrow);
                 }
-                self.expression(c, 11, depth + 1, true, None)
+                self.expression(c, 11, depth + 1, Some(mutable), None)
             }
             "-" | "!" | "*" => {
                 let op = c.next()?;
@@ -1775,7 +1775,7 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn parse_expr(&mut self, c: &mut Cursor<'a>, min: u8, depth: usize) -> Result<Expr> {
-        self.expression(c, min, depth, false, None)
+        self.expression(c, min, depth, None, None)
     }
 
     pub(super) fn expression(
@@ -1783,7 +1783,7 @@ impl<'a> Parser<'_, 'a> {
         c: &mut Cursor<'a>,
         min: u8,
         depth: usize,
-        borrowing: bool,
+        borrowing: Option<bool>,
         expected: Option<generic::Expected<'_>>,
     ) -> Result<Expr> {
         check_depth(depth)?;
@@ -1807,7 +1807,7 @@ impl<'a> Parser<'_, 'a> {
         (mut operand, mut x): (Cursor<'a>, Expr),
         min: u8,
         depth: usize,
-        borrowing: bool,
+        borrowing: Option<bool>,
         want: Option<TypeId>,
     ) -> Result<Expr> {
         let mut nesting = depth;
@@ -1837,8 +1837,11 @@ impl<'a> Parser<'_, 'a> {
                     let place = expr(x.loc, INFER_ARRAY, EK::PtrAdd(Box::new(x), Box::new(i), 0));
                     return Ok(expr(place.loc, INFER_ARRAY, EK::Load(Box::new(place))));
                 }
-                let (value, slice) = self.subscript(x, sub, nesting)?;
-                if borrowing && slice && precedence(c.peek()) < min {
+                // Only the terminal range receives the mutability of
+                // the enclosing borrow. An earlier projection does not.
+                let borrow = borrowing.filter(|_| precedence(c.peek()) < min);
+                let (value, slice) = self.subscript(x, sub, nesting, borrow)?;
+                if slice && borrow.is_some() {
                     return Ok(value);
                 }
                 x = value;
@@ -1958,7 +1961,7 @@ impl<'a> Parser<'_, 'a> {
                 }
             };
         }
-        if borrowing {
+        if borrowing.is_some() {
             operand.t = &operand.t[..operand.t.len() - c.t.len()];
             self.borrow_operand(x, operand)
         } else {
@@ -1991,7 +1994,7 @@ impl<'a> Parser<'_, 'a> {
         {
             value
         } else {
-            self.expression(c, 1, depth, false, expected)?
+            self.expression(c, 1, depth, None, expected)?
         };
         let ty = want.unwrap_or(x.ty);
         self.resolve(x, ty)

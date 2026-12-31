@@ -1784,9 +1784,12 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
 - A parameter such as `T: AsRef<[u8]>` can receive a numeric array or
   a borrowed slice. A call to `input.as_ref()` uses the original buffer
   and length when the standard bound matches its element type. The same
-  applies to a `where` clause. A method returning a slice can supply its
-  mutability through a local such as `let bytes = buf.as_ref();`.
-  Unknown mutability and competing trait definitions can prevent this check.
+  applies to a `where` clause. Forwarding `input.as_ref()` to a generic
+  helper preserves the shared slice type, even when the input is mutable
+  or the result passes through a local. Explicit range borrows such as
+  `&x[..]` and `&mut x[1..]` also supply their mutability when the element
+  type is known. Unknown mutability and competing trait definitions can
+  prevent this check.
 - A generic function can borrow a concrete record through a local trait
   bound, such as `fn read<T: Input>(x: &T) -> T::Word { x.read() }`.
   Direct parameter calls, associated items and qualified calls use the

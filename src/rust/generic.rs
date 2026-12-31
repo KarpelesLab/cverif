@@ -140,7 +140,16 @@ pub(super) struct Calls<'p, 'a> {
     // parameter a simple copy or borrow came from, even if several
     // parameters have the same concrete type.
     pub receivers: HashMap<u32, String>,
-    pub slices: HashMap<u32, Cursor<'a>>,
+    pub slices: HashMap<u32, Spelling<'a>>,
+}
+
+/// A range borrow or standard AsRef conversion produces a slice with
+/// no written result signature. Its element spelling still matters
+/// because usize and u32 can have the same IR type.
+#[derive(Clone)]
+pub(super) enum Spelling<'a> {
+    Written(Cursor<'a>),
+    Slice { mutable: bool, element: String },
 }
 
 pub(super) fn parameters<'a>(head: &mut Cursor<'a>) -> Result<Vec<Param<'a>>> {
@@ -580,10 +589,32 @@ impl<'a> Expected<'a> {
 
 /// The type ID describes the layout, and a directly passed parameter
 /// also retains the spelling from the caller's signature.
-#[derive(Clone, Copy)]
 struct Actual<'a> {
     ty: TypeId,
     spelling: Option<Cursor<'a>>,
+    slice: Option<(bool, String)>,
+}
+
+impl<'a> Actual<'a> {
+    fn written(ty: TypeId, spelling: Option<Cursor<'a>>) -> Self {
+        Self {
+            ty,
+            spelling,
+            slice: None,
+        }
+    }
+
+    fn inferred(ty: TypeId, spelling: Option<Spelling<'a>>) -> Self {
+        match spelling {
+            Some(Spelling::Slice { mutable, element }) => Self {
+                ty,
+                spelling: None,
+                slice: Some((mutable, element)),
+            },
+            Some(Spelling::Written(tokens)) => Self::written(ty, Some(tokens)),
+            None => Self::written(ty, None),
+        }
+    }
 }
 
 fn borrow(c: &mut Cursor<'_>) -> Result<bool> {
@@ -629,7 +660,23 @@ impl Actual<'_> {
     /// Generic arguments must agree with the linker on every element.
     /// A pointer's layout alone cannot supply its mutability.
     fn argument(self, prog: &Program, names: &Names, module: &str) -> Result<Argument> {
-        let Self { ty, spelling } = self;
+        let Self { ty, spelling, slice } = self;
+        if let Some((mutable, name)) = slice {
+            let elem = primitive(&name).ok_or("unknown Rust slice element")?;
+            if ty == elem {
+                // The parameter was &[T] and inference stripped the slice.
+                return inferred_type(ty, &name);
+            }
+            if memory::slice_elem(prog, ty) != Some(elem) || memory::is_str(prog, ty) {
+                return Err("inconsistent Rust slice element".into());
+            }
+            let prefix = if mutable { "&mut " } else { "&" };
+            return Ok(Argument {
+                text: format!("{prefix}[{name}]"),
+                ty,
+                value: None,
+            });
+        }
         if let Some(c) = spelling
             && c.t.len() == 1
         {
@@ -926,7 +973,7 @@ impl Inference<'_, '_> {
         for ty in fields {
             let field = bounds::take_type(&mut formal)?;
             let spelling = next_field(&mut spelled);
-            self.infer(field, Actual { ty, spelling })?;
+            self.infer(field, Actual::written(ty, spelling))?;
             formal.eat(",");
         }
         Ok(())
@@ -934,14 +981,17 @@ impl Inference<'_, '_> {
 }
 
 impl<'a> Calls<'_, 'a> {
-    pub fn spelling(&self, value: &Expr) -> Option<Cursor<'a>> {
-        if let EK::Load(lv) = &value.kind
-            && let EK::Local(id) = lv.kind
-        {
-            return self
-                .templates
-                .parameter(self.caller, id)
-                .or_else(|| self.slices.get(&id).copied());
+    pub fn spelling(&self, value: &Expr) -> Option<Spelling<'a>> {
+        if let EK::Load(lv) = &value.kind {
+            return match lv.kind {
+                EK::Local(id) => self
+                    .templates
+                    .parameter(self.caller, id)
+                    .map(Spelling::Written)
+                    .or_else(|| self.slices.get(&id).cloned()),
+                EK::Compound { var, .. } => self.slices.get(&var).cloned(),
+                _ => None,
+            };
         }
         // A method returning a slice supplies its mutability even after
         // `let bytes = buf.as_ref()`. Never look up an alias from the
@@ -956,7 +1006,7 @@ impl<'a> Calls<'_, 'a> {
         primitive(element.ident().ok()?)?;
         element.done().ok()?;
         check.done().ok()?;
-        Some(result)
+        Some(Spelling::Written(result))
     }
 
     pub fn instance_name(&self, path: &str, args: &[Argument]) -> String {
@@ -1096,6 +1146,25 @@ impl Parser<'_, '_> {
 }
 
 impl<'a> Parser<'_, 'a> {
+    pub(super) fn borrowed_element(&self, source: &Expr) -> Option<String> {
+        let calls = self.generics.as_ref()?;
+        if !self.is_array(source.ty) {
+            return None;
+        }
+        let actual = Actual::inferred(source.ty, calls.spelling(source));
+        let argument = actual.argument(self.prog, &self.names, self.module).ok()?;
+        bounds::slice_element(&argument.text).map(str::to_owned)
+    }
+
+    pub(super) fn remember_slice(&mut self, view: &Expr, mutable: bool, element: String) {
+        if let EK::Load(place) = &view.kind
+            && let EK::Compound { var, .. } = place.kind
+            && let Some(calls) = &mut self.generics
+        {
+            calls.slices.insert(var, Spelling::Slice { mutable, element });
+        }
+    }
+
     pub(super) fn result_type(&self, ty: TypeId, tail: bool) -> Expected<'a> {
         let spelling = self
             .generics
@@ -1178,7 +1247,7 @@ impl<'a> Parser<'_, 'a> {
                         let spelling = Some(target);
                         let ty = tagged::signature_type(&mut target, self.prog, &self.names, self.module, false)?;
                         target.done()?;
-                        Actual { ty, spelling }.argument(self.prog, &self.names, self.module)?
+                        Actual::written(ty, spelling).argument(self.prog, &self.names, self.module)?
                     });
                 }
                 if joint {
@@ -1215,10 +1284,7 @@ impl<'a> Parser<'_, 'a> {
                 params.eat("mut");
                 params.ident()?;
                 params.expect(":")?;
-                let actual = Actual {
-                    ty: value.ty,
-                    spelling: calls.and_then(|calls| calls.spelling(value)),
-                };
+                let actual = Actual::inferred(value.ty, calls.and_then(|calls| calls.spelling(value)));
                 inference.infer(bounds::take_type(&mut params)?, actual)?;
                 params.eat(",");
             }
@@ -1239,7 +1305,7 @@ impl<'a> Parser<'_, 'a> {
                     inference.caller = calls.map_or(&self.names, |calls| calls.names);
                     inference.module = module;
                 }
-                inference.infer(signature, Actual { ty, spelling })?;
+                inference.infer(signature, Actual::written(ty, spelling))?;
             }
             inference.associated_types()?;
         }
