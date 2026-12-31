@@ -36,27 +36,14 @@ impl<'a> Parser<'_, 'a> {
         } else {
             return Ok(None);
         };
-        // Textual macros have already expanded. The itemless macro check
-        // permits other library macros, including aliases of panic macros.
-        // A named import must resolve to the specific macro we model.
-        let spelling = if init.eat("alloc") {
-            if !init.eat("::") {
-                return Ok(None);
-            }
-            "alloc::vec"
-        } else {
-            "vec"
+        let rooted = init.eat("::");
+        let Some(spelling) = macros::invocation(&mut init) else {
+            return Ok(None);
         };
-        if !init.eat("vec") || !init.eat("!") {
+        if !self.names.literal_vec_macro(self.module, &spelling, rooted)? {
             return Ok(None);
         }
-        let key = modules::join(self.module, "vec");
-        if self.names.imported_macro(self.module, spelling)?
-            || (spelling.contains("::") || self.names.is_imported(&key))
-                && self.names.alloc_path(&self.names.resolve(self.module, spelling)?) != Some("vec")
-        {
-            return Err("unknown Rust vec! macro".into());
-        }
+        init.expect("!")?;
         let mut args = init.group("[")?;
         init.expect(";")?;
         let mut len = 0u32;

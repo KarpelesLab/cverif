@@ -5518,3 +5518,66 @@ fn rust_literal_vec_only_exposes_the_length() {
         assert!(matches!(s, Status::Unsupported(_)), "{source}: {s:?}");
     }
 }
+
+#[test]
+fn rust_literal_vec_macro_follows_named_imports_and_absolute_paths() {
+    let two = &[2, 0x20, 0x70, 0x47];
+    let source = |items: &str, init: &str| {
+        VEC_LENGTH
+            .replace(
+                "#[macro_use] extern crate alloc;",
+                &format!("extern crate alloc; {items}"),
+            )
+            .replace("vec![1, 2]", init)
+    };
+    let alias = source("use alloc::vec as bytes;", "bytes![1, 2]");
+    for src in [
+        source("", "::alloc::vec![1, 2]"),
+        alias.clone(),
+        source("use alloc::{vec as bytes};", "bytes![0; 2]"),
+        source("use alloc::vec as bytes;", "self::bytes![1, 2]"),
+        source("use alloc as heap;", "heap::vec![1, 2]"),
+        source("", "bytes![1, 2]").replace("let x", "use alloc::vec as bytes; let x"),
+    ] {
+        for src in [&src, &src.replace(": alloc::vec::Vec<u8>", "")] {
+            assert_eq!(raw(src, two), Status::Proved, "{src}");
+            assert!(matches!(raw(src, &[1, 0x20, 0x70, 0x47]), Status::Mismatch(_)), "{src}");
+        }
+    }
+
+    // A textual definition takes precedence over the imported macro.
+    let shadow = alias.replace(": alloc::vec::Vec<u8>", "").replace(
+        "#[no_mangle]",
+        "macro_rules! bytes { ($a:expr, $b:expr) => { [1u8, 2, 3] }; } #[no_mangle]",
+    );
+    assert_eq!(raw(&shadow, &[3, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(&shadow, two), Status::Mismatch(_)));
+
+    // A grouped self import brings only the module, and other library
+    // macros and unmodelled uses must never be interpreted as lists.
+    for src in [
+        alias.replace(
+            "#[no_mangle]",
+            "macro_rules! bytes { ($a:expr, $b:expr) => { alloc::vec![1] }; } #[no_mangle]",
+        ),
+        alias.replace("alloc::vec as bytes", "alloc::vec::{self as bytes}"),
+        alias
+            .replace("alloc::vec as", "core::stringify as")
+            .replace(": alloc::vec::Vec<u8>", ""),
+        source("use core::unimplemented as bytes;", "bytes![]"),
+        alias
+            .replace("#[no_mangle]", "extern \"C\" { fn tick() -> u8; } #[no_mangle]")
+            .replace("1, 2", "unsafe { tick() }; 0"),
+        alias.replace("x.len()", "x.capacity()"),
+        alias.replace("x.len()", "let g = move || x.len(); 2"),
+    ] {
+        let result = raw(&src, two);
+        assert!(matches!(result, Status::Unsupported(_)), "{src}: {result:?}");
+    }
+
+    // Neither path may name the library when alloc is a different crate.
+    for src in [alias, source("", "::alloc::vec![1, 2]")] {
+        let foreign = src.replace("extern crate alloc;", "extern crate dep as alloc;");
+        assert!(cverif::rust::parse_text("foreign.rs", &foreign).is_err(), "{foreign}");
+    }
+}

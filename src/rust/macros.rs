@@ -224,7 +224,7 @@ impl<'s> Sources<'s> {
 
 // Consume the entire path or nothing. In particular a missing qualified
 // definition must never fall back to a textual macro of the same name.
-fn invocation(src: &mut Tokens<'_, '_>) -> Option<String> {
+pub(super) fn invocation(src: &mut Tokens<'_, '_>) -> Option<String> {
     if !src.t.get(1).is_some_and(|t| matches!(t.text, "!" | "::")) {
         return None;
     }

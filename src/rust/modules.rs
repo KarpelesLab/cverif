@@ -278,7 +278,11 @@ impl super::Parser<'_, '_> {
         for (key, alias) in Arc::unwrap_or_clone(items.aliases) {
             let name = key.rsplit("::").next().unwrap();
             let root = alias.path.split("::").next().unwrap();
-            if !matches!(root, "core" | "std" | "crate" | "self" | "super")
+            // A block may import the standard vec! macro under another name.
+            let vec_macro = !alias.type_only
+                && alias.path == "alloc::vec"
+                && self.names.literal_vec_macro(self.module, &alias.path, false)?;
+            if !vec_macro && !matches!(root, "core" | "std" | "crate" | "self" | "super")
                 || matches!(name, "core" | "std" | "Self" | "self" | "super" | "crate")
                 || self.names.block.constants.contains_key(name)
                 || self.names.primitive_params.contains(name)
@@ -296,7 +300,8 @@ impl super::Parser<'_, '_> {
                 self.names.resolve(self.module, &alias.path)?
             };
             self.names.check_primitive_import(name, &path)?;
-            if !self.names.known_import(&path)
+            if !vec_macro
+                && !self.names.known_import(&path)
                 && !(self.names.modules.contains(&path) && leading.get(name) == Some(&alias.path))
                 && !self.functions.contains_key(&path)
                 && !self.names.constants.contains_key(&path)

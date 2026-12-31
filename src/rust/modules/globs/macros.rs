@@ -146,6 +146,22 @@ impl Names {
         Ok(self.macro_binding(&key).is_some())
     }
 
+    /// Textual definitions have already expanded. Resolve a named
+    /// import all the way to alloc::vec, stopping at a macro binding or
+    /// a grouped self import (which brings only the module).
+    pub(in crate::rust) fn literal_vec_macro(&self, module: &str, spelling: &str, rooted: bool) -> Result<bool> {
+        if rooted {
+            return Ok(spelling == "alloc::vec" && !self.alloc_shadowed);
+        }
+        if spelling == "vec" && !self.is_imported(&join(module, spelling)) {
+            return Ok(!self.imported_macro(module, spelling)?);
+        }
+        let path = self.resolve_until(module, spelling, &|key| {
+            self.macro_binding(key).is_some() || self.aliases.get(key).is_some_and(|alias| alias.type_only)
+        })?;
+        Ok(self.alloc_path(&path) == Some("vec"))
+    }
+
     fn external_macro(&self, path: &str) -> Option<MacroBinding> {
         let (name, item) = path.strip_prefix('@')?.split_once("::")?;
         let lib = self.dependencies.get(name)?.as_deref()?;
