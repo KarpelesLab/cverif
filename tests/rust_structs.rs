@@ -385,3 +385,17 @@ fn rustc_concrete_and_erased_impls_keep_their_owners() {
         }
     });
 }
+
+#[test]
+fn literal_exports_cannot_supply_inlined_methods() {
+    // The exported helpers have the legacy spellings of two inlined
+    // methods. Even the direct caller of the erased method matches.
+    rust_source::check_fixture_with("rust_legacy_exports", 3, |image| {
+        let source = include_str!("corpus/rust_legacy_exports.rs").replace("^ 31", "^ 30");
+        let prog = cverif::rust::parse_text("rust_legacy_exports.rs", &source).unwrap();
+        let report = verify(&prog, image, &Default::default());
+        let old = report.funcs.iter().find(|f| f.name.contains("4load17h")).unwrap();
+        assert!(matches!(old.status, Status::Mismatch(_)), "{:?}", old.status);
+        assert!(!report.funcs.iter().any(|f| f.name.contains("::Item<")));
+    });
+}

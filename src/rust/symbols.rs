@@ -5,7 +5,7 @@ mod iterator;
 
 use crate::c::ast::Program;
 use crate::image::{Image, SymKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn ident(s: &str, v0: bool) -> Option<(&str, &str)> {
     let i = s.bytes().take_while(u8::is_ascii_digit).count();
@@ -1372,19 +1372,15 @@ pub(crate) fn roots(prog: &Program, image: &Image) -> Bound {
         .iter()
         .filter(|(_, a)| a.mangled)
         .map(|(&id, a)| (&*prog.funcs[id as usize].name, a.method));
-    let mut bound = bind(prog, image, functions, true);
-    if image.relocatable && prog.units.len() == 1 && !prog.rust_legacy_instances.is_empty() {
-        bind_legacy_instances(prog, image, &mut bound);
-    }
-    bound
+    bind(prog, image, functions, true)
 }
 
 /// Legacy mangling does not say which concrete arguments a symbol has.
 /// Require a bijection between the specializations of the entire item
 /// and its symbols, witnessed by disjoint sets of named source callers
 /// and direct branch relocations. No trial of the code chooses a type.
-fn bind_legacy_instances(prog: &Program, image: &Image, bound: &mut Bound) {
-    use std::collections::{BTreeSet, HashSet};
+fn bind_legacy_instances(prog: &Program, image: &Image, bound: &mut Bound, literal: &HashSet<&str>) {
+    use std::collections::BTreeSet;
     let mut groups: HashMap<&str, Vec<_>> = HashMap::new();
     for (&id, (prefix, callers)) in &prog.rust_legacy_instances {
         groups.entry(prefix).or_default().push((id, callers));
@@ -1396,6 +1392,7 @@ fn bind_legacy_instances(prog: &Program, image: &Image, bound: &mut Bound) {
         if let Some((prefix, hash)) = s.name.split_at_checked(s.name.len().saturating_sub(20))
             && legacy_hash(hash)
             && groups.contains_key(prefix)
+            && !literal.contains(s.name.as_str())
             && !ambiguous_legacy(prog, &s.name)
         {
             symbols.entry(prefix).or_default().push(s);
@@ -1518,7 +1515,19 @@ fn bind<'a>(prog: &Program, image: &Image, source: impl Iterator<Item = (&'a str
     // the unique impl checked during method collection. Never redirect a
     // symbol already claimed by an ordinary source path.
     let mut legacy = HashMap::new();
+    let mut literal = HashSet::new();
     if code {
+        // An explicit export_name can itself look like a Rust symbol.
+        // The linker name already identifies that definition, even if
+        // a method with the same spelling was completely inlined.
+        for (&id, info) in &prog.rust {
+            if !info.mangled {
+                let name = &*prog.funcs[id as usize].name;
+                if name.starts_with("_ZN") || name.starts_with("_R") {
+                    literal.insert(name);
+                }
+            }
+        }
         for (&id, (prefix, default)) in &prog.rust_legacy_methods {
             if *default && (!image.relocatable || prog.units.len() != 1) {
                 continue;
@@ -1531,7 +1540,7 @@ fn bind<'a>(prog: &Program, image: &Image, source: impl Iterator<Item = (&'a str
         }
     }
     for s in &image.symbols {
-        if (s.kind == SymKind::Func) != code || ambiguous_legacy(prog, &s.name) {
+        if (s.kind == SymKind::Func) != code || literal.contains(s.name.as_str()) || ambiguous_legacy(prog, &s.name) {
             continue;
         }
         let mut candidate = decode_with(&s.name, instantiates);
@@ -1587,6 +1596,9 @@ fn bind<'a>(prog: &Program, image: &Image, source: impl Iterator<Item = (&'a str
                 bound.candidates.insert(name.to_string(), addrs);
             }
         }
+    }
+    if code && image.relocatable && prog.units.len() == 1 && !prog.rust_legacy_instances.is_empty() {
+        bind_legacy_instances(prog, image, &mut bound, &literal);
     }
     bound
 }
@@ -1665,6 +1677,27 @@ mod tests {
             bind(src, "_ZN3app5Bench17h5926a19c85f2d084E")["app::Bench"],
             Some(0x1000)
         );
+    }
+
+    #[test]
+    fn explicit_export_names_take_precedence_over_decoding() {
+        for symbol in ["_ZN3app3get17h8a15169957b323ccE", "_RNvC3app3get"] {
+            let source = format!(
+                r#"fn get(x: u32) -> u32 {{ x ^ 7 }}
+                   #[unsafe(export_name = "{symbol}")] pub fn old_get(x: u32) -> u32 {{ x ^ 19 }}"#
+            );
+            let prog = crate::rust::parse_text("app.rs", &source).unwrap();
+            let image = Image::from_raw(&[0x70, 0x47], 0x1000, &format!("1000 T {symbol}\n")).unwrap();
+            assert!(roots(&prog, &image).addr.is_empty(), "{symbol}");
+            let other = "_ZN3app3get17hfc08da52d51239c3E";
+            let pair = Image::from_raw(
+                &[0x70, 0x47, 0x70, 0x47],
+                0x1000,
+                &format!("1000 T {symbol}\n1002 T {other}\n"),
+            )
+            .unwrap();
+            assert_eq!(roots(&prog, &pair).addr["app::get"], Some(0x1002));
+        }
     }
 
     #[test]
