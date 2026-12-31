@@ -1820,7 +1820,7 @@ rust_memory	layout_queries_require_a_known_representation	0.0
 rust_memory	let_patterns_evaluate_effectful_places_and_ignored_fields_once	0.0
 rust_memory	limiting_callbacks_do_not_pull_extra_items	0.0
 rust_memory	linked_alignment_helper_requires_the_correct_inverse	0.0
-rust_memory	linked_range_nth_requires_the_code_and_checks_its_answer	0.0
+rust_memory	linked_iterator_nth_requires_the_code_and_checks_its_answer	0.0
 rust_memory	nested_zip_evaluates_the_length_once	0.0
 rust_memory	nested_zip_keeps_both_index_ranges	0.3
 rust_memory	named_array_rest_requires_one_known_length	0.0
@@ -2683,6 +2683,7 @@ lib	rust::symbols::iterator::v0::tests::advance_helpers_belong_to_the_method_and
 lib	rust::symbols::iterator::v0::tests::partition_helpers_require_a_slice_and_a_complete_callback	0.0
 lib	rust::symbols::iterator::v0::tests::range_nth_checks_both_modules_and_the_trait	0.0
 lib	rust::symbols::iterator::v0::tests::reverse_and_zip_helpers_require_the_correct_trait_and_inputs	0.0
+lib	rust::symbols::iterator::v0::tests::step_by_checks_the_impl_and_nested_receiver	0.0
 lib	rust::symbols::tests::crates_that_share_a_name_get_candidates_not_addresses	0.0
 lib	rust::symbols::tests::follow_the_mangled_memmove_implementation	0.0
 lib	rust::symbols::tests::only_the_root_of_a_path_is_a_crate_that_shares_its_name	0.0

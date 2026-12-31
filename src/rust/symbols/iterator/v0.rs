@@ -179,6 +179,7 @@ impl<'s> Graph<'s> {
                         "Rev" => "core::iter::adapters::rev",
                         "Copied" => "core::iter::adapters::copied",
                         "Skip" => "core::iter::adapters::skip",
+                        "StepBy" => "core::iter::adapters::step_by",
                         "Take" => "core::iter::adapters::take",
                         "Enumerate" => "core::iter::adapters::enumerate",
                         _ => return false,
@@ -404,6 +405,27 @@ mod tests {
         }
         assert!(!runtime_helper(&spec.replace("8spec_nth", "3nth")));
         assert!(!runtime_helper(&nth.replace("3nth", "8spec_nth")));
+    }
+
+    #[test]
+    fn step_by_checks_the_impl_and_nested_receiver() {
+        let nth = concat!(
+            "_RNvXs_NtNtNtCsa1AXmk2theO_4core4iter8adapters7step_byINtB4_6StepBy",
+            "INtNtB6_3rev3RevINtNtB6_4take4TakeINtNtNtBa_3ops5range5RangejEEEE",
+            "NtNtNtB8_6traits8iterator8Iterator3nthCseSOMhucOxPv_5probe"
+        );
+        assert!(runtime_helper(nth));
+        assert!(runtime_helper(&nth.replace("3nth", "4next")));
+        for bad in [
+            nth.replace("7step_by", "7take_by"),
+            nth.replace("6StepBy", "6TakeBy"),
+            nth.replace("4Take", "4Fake"),
+            nth.replace("5Range", "5Other"),
+            nth.replace("3nth", "3add"),
+            format!("{nth}.bad"),
+        ] {
+            assert!(!runtime_helper(&bad), "{bad}");
+        }
     }
 
     #[test]

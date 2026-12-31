@@ -21,6 +21,8 @@ pub(super) fn legacy(symbol: &str) -> bool {
         const COPIED: &str = "core..iter..adapters..copied..Copied$LT$I$GT$";
         const MAP: &str = "core..iter..adapters..map..Map$LT$I$C$F$GT$";
         const REV: &str = "core..iter..adapters..rev..Rev$LT$I$GT$";
+        const STEP: &str = "core..iter..adapters..step_by..StepBy$LT$I$GT$";
+        const TAKE: &str = "core..iter..adapters..take..Take$LT$I$GT$";
         const SKIP: &str = "core..iter..adapters..skip..Skip$LT$I$GT$";
         const ZIP: &str = "core..iter..adapters..zip..Zip$LT$A$C$B$GT$";
         return match interface {
@@ -28,8 +30,8 @@ pub(super) fn legacy(symbol: &str) -> bool {
                 (owner, method),
                 (ITER, "12is_sorted_by")
                     | (COPIED | MAP | REV, "4fold" | "8try_fold")
-                    | (COPIED | ZIP, "4next")
-                    | (ITER | COPIED, "3nth")
+                    | (COPIED | STEP | ZIP, "4next")
+                    | (ITER | COPIED | STEP | REV | TAKE | SKIP, "3nth")
                     | (COPIED, "9size_hint")
                     | (COPIED | SKIP | CHUNKS | CHUNKS_MUT, "24__iterator_get_unchecked")
             ),
@@ -128,6 +130,8 @@ mod tests {
     fn legacy_reverse_and_zip_helpers_require_complete_paths() {
         let copied = "core..iter..adapters..copied..Copied$LT$I$GT$";
         let rev = "core..iter..adapters..rev..Rev$LT$I$GT$";
+        let step = "core..iter..adapters..step_by..StepBy$LT$I$GT$";
+        let take = "core..iter..adapters..take..Take$LT$I$GT$";
         let skip = "core..iter..adapters..skip..Skip$LT$I$GT$";
         let map = "core..iter..adapters..map..Map$LT$I$C$F$GT$";
         let zip = "core..iter..adapters..zip..Zip$LT$A$C$B$GT$";
@@ -144,6 +148,11 @@ mod tests {
                 "spec_nth",
             ),
             (copied, forward, "nth"),
+            (rev, forward, "nth"),
+            (skip, forward, "nth"),
+            (take, forward, "nth"),
+            (step, forward, "nth"),
+            (step, forward, "next"),
             (copied, forward, "size_hint"),
             (copied, forward, "__iterator_get_unchecked"),
             (skip, forward, "__iterator_get_unchecked"),
@@ -215,7 +224,7 @@ mod tests {
                     "is_sorted_by" => ty == iter,
                     "fold" | "try_fold" => ty != iter,
                     "next" => ty == copied,
-                    "nth" => ty == iter || ty == copied,
+                    "nth" => ty == iter || ty == copied || ty == rev,
                     _ => false,
                 };
                 assert_eq!(runtime_helper(&name), expected, "{name}");

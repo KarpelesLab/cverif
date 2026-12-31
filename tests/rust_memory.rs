@@ -5154,7 +5154,7 @@ fn nested_zip_evaluates_the_length_once() {
 }
 
 #[test]
-fn linked_range_nth_requires_the_code_and_checks_its_answer() {
+fn linked_iterator_nth_requires_the_code_and_checks_its_answer() {
     let src = "#[no_mangle] fn f()->usize {
         for i in (0usize..6).step_by(2).skip(1) { return i; } 0
     }";
@@ -5169,6 +5169,12 @@ fn linked_range_nth_requires_the_code_and_checks_its_answer() {
     };
     for symbol in [
         "_RNvXs4_NtNtCs5vsvttNGqS8_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtNtNtB7_6traits8iterator8Iterator3nthC3app",
+        concat!(
+            "_RNvXs_NtNtNtCsa1AXmk2theO_4core4iter8adapters7step_byINtB4_6StepBy",
+            "INtNtB6_3rev3RevINtNtB6_4take4TakeINtNtNtBa_3ops5range5RangejEEEE",
+            "NtNtNtB8_6traits8iterator8Iterator3nthCseSOMhucOxPv_5probe"
+        ),
+        "_ZN105_$LT$core..iter..adapters..step_by..StepBy$LT$I$GT$$u20$as$u20$core..iter..traits..iterator..Iterator$GT$3nth17h0790eaadd3daa0b6E",
         "_ZN4core4iter5range101_$LT$impl$u20$core..iter..traits..iterator..Iterator$u20$for$u20$core..ops..range..Range$LT$A$GT$$GT$3nth17ha74ab2564cc49927E",
     ] {
         // Call an outlined helper and return its index from r1.
