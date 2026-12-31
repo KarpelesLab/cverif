@@ -512,6 +512,37 @@ fn check_non_null_mutations(name: &str, source: &str, edits: &[(&str, &str)]) {
 }
 
 #[test]
+fn raw_pointer_cast_uses_the_expected_pointee() {
+    let source = "#[no_mangle] fn f(p: *const u8) -> *const u32 { BODY }";
+    for body in [
+        "p.cast()",
+        "let q = p.cast(); q",
+        "let q: *const u32 = p.cast(); q",
+        "if p.is_null() { p.cast() } else { p.cast::<u32>() }",
+    ] {
+        let src = source.replace("BODY", body);
+        assert_eq!(status(&src, &[0x70, 0x47]), Status::Proved, "{body}");
+        // adds r0, #4; bx lr
+        assert!(
+            matches!(status(&src, &[4, 0x30, 0x70, 0x47]), Status::Mismatch(_)),
+            "{body}"
+        );
+    }
+    for body in [
+        "p.cast(1)",
+        "let q = p.cast(); let _x: *const u16 = q; q",
+        "let _x: &u32 = p.cast(); p.cast()",
+        "let _x: usize = p.cast(); p.cast()",
+        "let _x: core::ptr::NonNull<u8> = p.cast(); p.cast()",
+        "let _x: *const bool = p.cast(); p.cast()",
+        "let _x = p.cast(); p.cast()",
+    ] {
+        let result = status(&source.replace("BODY", body), &[0x70, 0x47]);
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+    }
+}
+
+#[test]
 fn rustc_non_null_raw_pointer_inference() {
     check_non_null_mutations(
         "rust_non_null_raw",

@@ -292,7 +292,7 @@ impl<'a> Parser<'_, 'a> {
                 | expr::INFER_RESULT
                 | expr::INFER_DEFAULT
                 | expr::INFER_NON_NULL
-                | expr::INFER_NON_NULL_PTR
+                | expr::INFER_RAW_PTR
         ) {
             // Keep the payload until an annotation or the other arm
             // provides its numeric type or the missing Result variant.

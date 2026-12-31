@@ -196,6 +196,9 @@ impl Parser<'_, '_> {
                 let low = self.binary("&", cast(ptr, UINT), mask)?;
                 self.binary("==", low, expr(loc, UINT, EK::Const(0)))
             }
+            ("cast", None) if tagged::raw_pointer(self.prog, ptr.ty) => {
+                Ok(expr(loc, expr::INFER_RAW_PTR, EK::Cast(Box::new(ptr))))
+            }
             ("cast_mut" | "cast_const", None) => Ok(ptr),
             ("addr" | "expose_provenance", None) => Ok(cast(ptr, UINT)),
             ("is_null", None) => self.binary("==", cast(ptr, UINT), expr(loc, UINT, EK::Const(0))),

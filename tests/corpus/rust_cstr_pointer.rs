@@ -6,8 +6,8 @@ pub unsafe fn chars(input: *const c_char) -> usize {
     unsafe { CStr::from_ptr(input) }.count_bytes()
 }
 #[unsafe(no_mangle)]
-pub unsafe fn size(input: *const c_char) -> usize {
-    let name = unsafe { CStr::from_ptr(input) };
+pub unsafe fn size(input: *const i8) -> usize {
+    let name = unsafe { CStr::from_ptr(input.cast()) };
     name.to_bytes_with_nul().len()
 }
 #[unsafe(no_mangle)]

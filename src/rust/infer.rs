@@ -18,7 +18,7 @@ pub(super) fn tagged(ty: TypeId) -> bool {
 pub(super) fn deferred_local(ty: TypeId) -> bool {
     matches!(
         ty,
-        expr::INFER_ARRAY | expr::INFER_DEFAULT | expr::INFER_NON_NULL | expr::INFER_NON_NULL_PTR
+        expr::INFER_ARRAY | expr::INFER_DEFAULT | expr::INFER_NON_NULL | expr::INFER_RAW_PTR
     )
 }
 
@@ -89,7 +89,7 @@ impl Parser<'_, '_> {
             || (*current == INFER_FLOAT && matches!(ty, FLOAT | DOUBLE))
             || (*current == expr::INFER_NON_NULL
                 && (self.prog.rust_non_null.contains_key(&ty) || non_null::slice_pointer(self.prog, ty).is_some()))
-            || (*current == expr::INFER_NON_NULL_PTR && tagged::raw_pointer(self.prog, ty))
+            || (*current == expr::INFER_RAW_PTR && tagged::raw_pointer(self.prog, ty))
             || (*current == expr::INFER_DEFAULT && self.prog.types.get(ty as usize).is_some())
             || (*current == expr::INFER_ARRAY && memory::fixed(self.prog, ty).is_some())
             || (*current == expr::INFER_OPTION && option::payload(self.prog, ty).is_some())

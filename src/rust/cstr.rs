@@ -113,6 +113,12 @@ impl Parser<'_, '_> {
     /// A binary call still needs the routine's code checked against that
     /// contract, just like a C call to __builtin_strlen.
     pub(super) fn cstr_from_ptr(&mut self, ptr: Expr) -> Result<Expr> {
+        let ptr = if ptr.ty == expr::INFER_RAW_PTR && self.names.types.arm_eabi {
+            let target = self.prog.ptr_to(UCHAR);
+            self.resolve(ptr, target)?
+        } else {
+            ptr
+        };
         if !self.names.types.arm_eabi
             || !tagged::raw_pointer(self.prog, ptr.ty)
             || self.prog.pointee(ptr.ty) != Some(UCHAR)

@@ -3199,7 +3199,10 @@ requirements.
   example when a Rust wrapper returns `&FONT` as `*const Font` or
   passes `&mut width` to a C function expecting `*mut u16`.
   Thin raw pointers support casts, address comparisons, offsets, wrapping
-  arithmetic and distances. `map_addr` applies a closure once to the byte
+  arithmetic and distances. A raw pointer cast can take its target from
+  a return type, an annotation or a later use of a local. For example,
+  `let q: *const u32 = p.cast();` preserves the address of `p` and
+  gives `q` a four-byte stride. `map_addr` applies a closure once to the byte
   address, after evaluating the pointer. `align_offset` returns the number
   of elements to the next aligned address or `usize::MAX` if no such
   offset exists. The requested alignment must be a power of two on

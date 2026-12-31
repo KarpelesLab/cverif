@@ -18,7 +18,9 @@ pub(super) const INFER_POLL: TypeId = TypeId::MAX - 8;
 pub(super) const INFER_INTO: TypeId = TypeId::MAX - 9;
 pub(super) const INFER_DEFAULT: TypeId = TypeId::MAX - 10;
 pub(super) const INFER_NON_NULL: TypeId = TypeId::MAX - 11;
-pub(super) const INFER_NON_NULL_PTR: TypeId = TypeId::MAX - 12;
+// A raw pointer whose pointee follows from the surrounding type, from
+// either NonNull::as_ptr on an inferred NonNull or a raw pointer cast.
+pub(super) const INFER_RAW_PTR: TypeId = TypeId::MAX - 12;
 
 fn inferred(ty: TypeId) -> bool {
     matches!(
@@ -35,7 +37,7 @@ fn inferred(ty: TypeId) -> bool {
             | INFER_INTO
             | INFER_DEFAULT
             | INFER_NON_NULL
-            | INFER_NON_NULL_PTR
+            | INFER_RAW_PTR
     )
 }
 
@@ -174,7 +176,7 @@ impl<'a> Parser<'_, 'a> {
         }
         if matches!(
             x.ty,
-            INFER_TRANSMUTE | INFER_INTO | INFER_DEFAULT | INFER_NON_NULL | INFER_NON_NULL_PTR
+            INFER_TRANSMUTE | INFER_INTO | INFER_DEFAULT | INFER_NON_NULL | INFER_RAW_PTR
         ) {
             if inferred(ty) {
                 return Err(if x.ty == INFER_DEFAULT {
@@ -192,8 +194,18 @@ impl<'a> Parser<'_, 'a> {
                 }
                 EK::Const(0) if x.ty == INFER_NON_NULL => self.non_null_address(x.loc, ty, None),
                 EK::Cast(address) if x.ty == INFER_NON_NULL => self.non_null_address(x.loc, ty, Some(*address)),
-                EK::Cast(value) if x.ty == INFER_NON_NULL_PTR => self.inferred_non_null_ptr(*value, ty),
-                EK::Load(mut place) if matches!(x.ty, INFER_DEFAULT | INFER_NON_NULL | INFER_NON_NULL_PTR) => {
+                EK::Cast(value) if x.ty == INFER_RAW_PTR && value.ty == INFER_NON_NULL => {
+                    self.inferred_non_null_ptr(*value, ty)
+                }
+                EK::Cast(value) if x.ty == INFER_RAW_PTR && tagged::raw_pointer(self.prog, ty) => {
+                    let elem = self.prog.pointee(ty).unwrap();
+                    let ptr = self.cast_pointee(*value, elem)?;
+                    if ptr.ty != ty {
+                        return Err("expected a raw pointer cast target".into());
+                    }
+                    Ok(ptr)
+                }
+                EK::Load(mut place) if matches!(x.ty, INFER_DEFAULT | INFER_NON_NULL | INFER_RAW_PTR) => {
                     self.constrain(&mut place, ty)?;
                     Ok(expr(x.loc, ty, EK::Load(place)))
                 }
@@ -678,7 +690,7 @@ impl<'a> Parser<'_, 'a> {
             args.done()?;
             // In `if empty { NonNull::dangling().as_ptr() } else { p }`,
             // the other arm determines the pointee and its alignment.
-            return Ok(expr(loc, INFER_NON_NULL_PTR, EK::Cast(Box::new(a))));
+            return Ok(expr(loc, INFER_RAW_PTR, EK::Cast(Box::new(a))));
         }
         if inferred(ty) {
             return Err("method on a number of unknown type".into());
