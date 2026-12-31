@@ -5472,6 +5472,8 @@ fn rust_literal_vec_only_exposes_the_length() {
             .replace("x.len()", "x.push(3); x.len()"),
         VEC_LENGTH.replace("x.len()", "let y = x; y.len()"),
         VEC_LENGTH.replace("x.len()", "let g = move || x.len(); g()"),
+        VEC_LENGTH.replace("x.len()", "let g = || drop(x); 2"),
+        VEC_LENGTH.replace("x.len()", "let g = async move { x.len() }; 2"),
         VEC_LENGTH.replace("x.len()", "x.as_ptr() as usize"),
         VEC_LENGTH.replace("x.len()", "x.capacity()"),
         tick.replace("1, 2", "1, unsafe {tick()}"),
