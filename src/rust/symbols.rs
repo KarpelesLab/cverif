@@ -804,6 +804,8 @@ impl<'s> V0<'s> {
     }
 }
 
+const LEGACY_CLOSURE: &str = "28_$u7b$$u7b$closure$u7d$$u7d$";
+
 fn legacy_hash(suffix: &str) -> bool {
     suffix
         .strip_prefix("17h")
@@ -968,8 +970,7 @@ fn legacy_slice_helper(symbol: &str) -> bool {
         return false;
     };
     if name == "partition_point" {
-        let closure = "28_$u7b$$u7b$closure$u7d$$u7d$";
-        return legacy_hash(suffix.strip_prefix(closure).unwrap_or(suffix));
+        return legacy_hash(suffix.strip_prefix(LEGACY_CLOSURE).unwrap_or(suffix));
     }
     matches!(
         name,
@@ -1083,6 +1084,11 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
 pub(crate) fn follow_code(symbol: &str) -> bool {
     runtime_helper(symbol)
         || closure(symbol)
+        || symbol
+            .strip_prefix(
+                "_ZN84_$LT$core..future..ready..Ready$LT$T$GT$$u20$as$u20$core..future..future..Future$GT$4poll",
+            )
+            .is_some_and(legacy_hash)
         || symbol.strip_prefix("_R").is_some_and(|s| {
             V0::new(s).ready_poll().is_some()
                 || V0::new(s).reference_eq().is_some()
@@ -1091,6 +1097,21 @@ pub(crate) fn follow_code(symbol: &str) -> bool {
 }
 
 fn closure(symbol: &str) -> bool {
+    // Legacy closure paths erase generic arguments and closure numbers.
+    // Require a crate and function before one or more closure components.
+    fn legacy(symbol: &str) -> Option<()> {
+        let (mut path, suffix) = symbol.strip_prefix("_ZN")?.split_once(LEGACY_CLOSURE)?;
+        let mut components = 0;
+        while !path.is_empty() {
+            if path.starts_with('0') {
+                return None;
+            }
+            (_, path) = ident(path, false)?;
+            components += 1;
+        }
+        (components >= 2 && legacy_hash(suffix.trim_start_matches(LEGACY_CLOSURE))).then_some(())
+    }
+
     fn path(symbol: &str) -> Option<()> {
         let mut v = V0::new(symbol.strip_prefix("_R")?);
         let mut depth = 0;
@@ -1119,7 +1140,7 @@ fn closure(symbol: &str) -> bool {
         }
         v.rest.is_empty().then_some(())
     }
-    path(symbol).is_some()
+    path(symbol).is_some() || legacy(symbol).is_some()
 }
 
 /// The panic handler symbol used by rustc, including the older unmangled spelling.
@@ -1993,6 +2014,21 @@ mod tests {
 
     #[test]
     fn follow_only_complete_ready_poll_paths() {
+        let legacy = "_ZN84_$LT$core..future..ready..Ready$LT$T$GT$$u20$as$u20$core..future..future..Future$GT$4poll17hf8cdb31fc4b3b6bdE";
+        assert!(follow_code(legacy));
+        assert!(decode(legacy).is_none());
+        for bad in [
+            legacy.replace("84_", "83_"),
+            legacy.replace("core..future..ready", "user..future..ready"),
+            legacy.replace("Ready$LT$T", "Ready$LT$U"),
+            legacy.replace("future..Future", "future..Either"),
+            legacy.replace("4poll", "4push"),
+            legacy.replace("17hf", "17hx"),
+            format!("{legacy}.llvm"),
+        ] {
+            assert!(!follow_code(&bad), "{bad}");
+        }
+
         let base = "_RNvXs_NtNtCs77lLW6x7EPN_4core6future5readyINtB4_5ReadymENtNtB6_6future6Future4poll";
         assert!(follow_code(base));
         assert!(follow_code(&format!("{base}CskxrpofaJB94_8executor")));
@@ -2013,7 +2049,22 @@ mod tests {
 
     #[test]
     fn recognize_only_complete_closure_symbols() {
+        let legacy = "_ZN18rust_async_generic4work7combine28_$u7b$$u7b$closure$u7d$$u7d$17hd3631e0dfc6c4860E";
+        for bad in [
+            legacy.replace("18rust", "17rust"),
+            legacy.replace("4work", "04work"),
+            legacy.replace("4work7combine", ""),
+            legacy.replace("28_", "27_"),
+            legacy.replace("closure", "closure2"),
+            legacy.replace("17h", "3foo17h"),
+            legacy.replace("17hd", "17hx"),
+        ] {
+            assert!(!follow_code(&bad), "{bad}");
+        }
         for name in [
+            legacy,
+            "_ZN10rust_async10two_pauses28_$u7b$$u7b$closure$u7d$$u7d$17hce984d3f6a3cfff3E",
+            "_ZN4demo4poll28_$u7b$$u7b$closure$u7d$$u7d$28_$u7b$$u7b$closure$u7d$$u7d$17h0123456789abcdefE",
             "_RNCNvCs5PBkOBGtXDR_10rust_async10two_pauses0B3_",
             "_RNCINvNtCsiVfo4bpqSfp_18rust_async_generic4work7combinetE0B6_",
             "_RNCNCINvC4demo4pollmKj2_E00B6_",

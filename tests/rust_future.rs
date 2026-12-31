@@ -678,17 +678,22 @@ fn an_out_of_line_ready_poll_must_execute_the_actual_helper() {
             match pin!(ready(x)).poll(&mut cx) {Poll::Ready(v)=>v, _=>0}
         }";
     let prog = cverif::rust::parse_text("app.rs", source).unwrap();
-    let helper = "_RNvXs_NtNtCs77lLW6x7EPN_4core6future5readyINtB4_5ReadymENtNtB6_6future6Future4pollC3app";
-    let symbols = format!("00001000 T f\n00001008 t {helper}\n");
-    // push {r4,lr}; bl helper; pop {r4,pc}. The helper returns its
-    // input in r0, as permitted by the optimizer's private convention.
-    let check = |delta: u8| {
-        let bytes = [0x10, 0xb5, 0, 0xf0, 1, 0xf8, 0x10, 0xbd, delta, 0x30, 0x70, 0x47];
-        let image = Image::from_raw(&bytes, 0x1000, &symbols).unwrap();
-        verify(&prog, &image, &Default::default()).funcs.remove(0).status
-    };
-    assert_eq!(check(0), Status::Proved);
-    assert!(matches!(check(1), Status::Mismatch(_)));
+    for helper in [
+        "_RNvXs_NtNtCs77lLW6x7EPN_4core6future5readyINtB4_5ReadymENtNtB6_6future6Future4pollC3app",
+        "_ZN84_$LT$core..future..ready..Ready$LT$T$GT$$u20$as$u20$core..future..future..Future$GT$4poll17hf8cdb31fc4b3b6bdE",
+        "_ZN3app1f28_$u7b$$u7b$closure$u7d$$u7d$17h0123456789abcdefE",
+    ] {
+        let symbols = format!("00001000 T f\n00001008 t {helper}\n");
+        // The caller saves LR, calls the helper and returns its result.
+        // The helper can return its input in r0 under its private convention.
+        let check = |delta: u8| {
+            let bytes = [0x10, 0xb5, 0, 0xf0, 1, 0xf8, 0x10, 0xbd, delta, 0x30, 0x70, 0x47];
+            let image = Image::from_raw(&bytes, 0x1000, &symbols).unwrap();
+            verify(&prog, &image, &Default::default()).funcs.remove(0).status
+        };
+        assert_eq!(check(0), Status::Proved, "{helper}");
+        assert!(matches!(check(1), Status::Mismatch(_)), "{helper}");
+    }
 }
 
 #[test]
