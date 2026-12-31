@@ -4141,13 +4141,6 @@ fn ct_rounds(
             let share_of = (limit < opts.time_limit && !whole.contains(job)).then_some(opts.time_limit);
             (limit, share_of)
         };
-        // (How long the slowest check of the round took the last time its function was
-        // verified or checked: what the round is expected to last, for the progress log.)
-        let expected = (jobs.iter())
-            .filter_map(|job| (0..fids.len()).find(|&i| fids[i] == job.0 && ats[i] == job.1))
-            .map(|i| outs[i].report.millis as u64)
-            .max()
-            .unwrap_or(0);
         // (The checks of this round that were given up for memory: see `cut_by_clock`.)
         let given_up: std::sync::Mutex<HashSet<(u32, Option<u32>)>> = Default::default();
         // (Those made now that memory did not give up, each with whether it got to its end:
@@ -4279,7 +4272,15 @@ fn ct_rounds(
             }
             Rounds::Made(ahead) => {
                 if !jobs.is_empty() {
-                    progress.round(rounds, jobs.len(), expected);
+                    // Looking up each check in the previous results is only
+                    // needed for a logged round, never for a forecast.
+                    progress.round(rounds, jobs.len(), || {
+                        jobs.iter()
+                            .filter_map(|job| (0..fids.len()).find(|&i| fids[i] == job.0 && ats[i] == job.1))
+                            .map(|i| outs[i].report.millis as u64)
+                            .max()
+                            .unwrap_or(0)
+                    });
                 }
                 if let Some(ahead) = ahead {
                     ahead.round_starts(made, &jobs);

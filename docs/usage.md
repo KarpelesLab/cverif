@@ -939,13 +939,13 @@ Callers can then use those proofs even if the deadline cuts the run short.
 
 Under `--timeout`, application functions start in order of increasing code size
 (or of the time the cache recorded for them), so the deadline cuts the most
-expensive work. Without `--timeout` the longest start first. With constant-time
-marks there are two queues. The first holds the marked functions and their
-copies, and no other function starts before they are done. Then come the checks
-of every function they give secrets to, which are made in rounds. These checks
-have priority, but they do not hold the other workers back. A round ends with
-its slowest check, so the workers it leaves idle start the functions of the
-second queue, which holds every other function. The same `-j` workers make the
+expensive work. Without `--timeout` the longest start first, and checks of
+callees run after the functions. With `--timeout` and both marked and unmarked
+application functions to verify, there are two queues. The first holds the
+marked functions and their copies. Once those finish, workers begin the
+rounds of checks for callees that receive secrets from marked functions.
+Checks have priority. Idle workers can take functions from the second queue,
+which holds every other function. The same `-j` workers make the
 checks and verify the functions of the second queue, so never more than `-j`
 functions are verified at once (`-j` is also what bounds the memory of a run),
 and the memory a worker's function frees serves its next one, whichever queue
@@ -1060,25 +1060,24 @@ each other is made one after the other, as it must be: a function, then the
 callees it gives its secrets to, then the function again once what they do with
 them is known.
 
-To choose `--timeout` for a program with constant-time marks, count three
-parts: the marked functions; every other function, as without marks; and the
-rounds of checks. A check of a function costs about what its verification
-does, more where it is given much (the `ms` of its `done` lines in the
-progress log say both). The rounds cost at least the longest chain of checks
-that depend on each other (a function, then the callee it gives its secrets
-to, then that one's callee), about twice that where they are made again from
-the start, and at most the slowest check of each round added up (with `-j 1`,
-every check of every round). `--progress` shows where a run is: each round says
-how many checks it has and how long the slowest took the last time
-(`"event":"round"`, see [output.md](output.md#progress-log)), and each check
-says when it starts and ends; with the environment variable `CVERIF_TIMING=1`
-the run also prints the time of each round on the standard error as it ends
-(`constant-time checks: round N, K to make`, and how many of the `K` were found
-made). The first part of the run has half of the time, so a
-deadline that is to let the checks end in it is at least twice what the marked
-functions and the rounds take; with less, the checks go on after the other
-functions, with what is left. A run without `--timeout` has no such parts, and
-`--time-limit` alone bounds each check.
+To size `--timeout` for a program with constant-time marks, measure a run
+with the same `-j` and memory limit. Set `CVERIF_TIMING=1` to see the elapsed
+time of each round on standard error. With [`--progress`](output.md#progress-log),
+the log shows how many checks the round needs and the longest previous check
+or verification time among them (`expected_ms`). Reused results can shorten
+a round, and waiting for workers can make it longer. For example,
+eight checks that each need 10 seconds on two available workers take about
+40 seconds, even with `expected_ms` of 10000. The number of rounds depends on
+what each round finds.
+
+With two queues, allow for setup and then at least twice the time the first
+queue and its rounds need. Check that this also covers the remaining functions
+and final checks. Count work the queues do together only once. For example,
+suppose setup takes 60 seconds, the first part takes 300 seconds and the rest
+takes 90 seconds. With `--timeout 720`, the first part gets half of the 660
+seconds left after setup, leaving it 30 seconds to spare. Allow extra time for
+variation and retries, especially if a check hit its share of the time.
+Without `--timeout`, each check has its own `--time-limit`.
 
 A function that `--timeout` left no time to start is `BOUNDED` with
 `time limit; not started: run deadline reached`, 0 paths and 0 ms, and the

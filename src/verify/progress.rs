@@ -145,11 +145,11 @@ impl Progress {
 
     /// A round of the checks of constant time starts (`"event":"round"`): its number, as on
     /// the lines of its checks, how many checks it has to make, and how long the slowest of
-    /// them took the last time its function was verified or checked (`expected_ms`: what
-    /// the round is expected to last, a round ending with its slowest check; one made ahead
-    /// of the round costs it nothing).
-    pub(super) fn round(&self, round: usize, checks: usize, expected_ms: u64) {
+    /// them took the last time its function was verified or checked. Only look up
+    /// those times when the log is on.
+    pub(super) fn round(&self, round: usize, checks: usize, expected_ms: impl FnOnce() -> u64) {
         if self.on() {
+            let expected_ms = expected_ms();
             let text = format!(
                 "{{\"event\":\"round\",\"phase\":\"ct\",\"round\":{round},\"checks\":{checks},\"expected_ms\":{expected_ms}}}\n"
             );
@@ -338,6 +338,11 @@ mod tests {
         assert_eq!(text.lines().collect::<Vec<_>>(), lines);
     }
 
+    #[test]
+    fn a_round_without_a_progress_log_skips_the_estimate() {
+        Progress(None).round(3, 2, || panic!("looking up times without a log"));
+    }
+
     /// A result that no worker verified has its two lines once, without a worker: not again
     /// where the log has its `done` line, whoever wrote it.  The same name at another address
     /// is another result (a further copy of the function), and has its own (#237).
@@ -356,7 +361,7 @@ mod tests {
             ahead: false,
             dropped: false,
         };
-        log.round(3, 2, 1500);
+        log.round(3, 2, || 1500);
         log.check_start("f", 0x40, check, Some("cverif-worker-2"));
         log.check_done(&r, check, Some("cverif-worker-2"));
         let ahead = Check { ahead: true, ..check };

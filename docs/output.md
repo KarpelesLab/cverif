@@ -208,10 +208,11 @@ checked for the secrets its callers give it, in rounds: see
 said above: a reader that wants the results passes over every line that has a `phase`.
 
 - `{"event":"round","phase":"ct","round":N,"checks":K,"expected_ms":M}` as round `N`
-  starts: it has `K` checks to make, and the slowest of them took `M` ms the last time
-  its function was verified or checked. A round ends with its slowest check, so `M` is
-  about what the round lasts where that check is not made already (below). The rounds
-  are numbered from 1, and again from 1 where they are made again from the start (see
+  starts. It has `K` checks to make. For each function or copy in the round, cverif
+  looks up its previous verification or check time. `M` is the largest of those times
+  in milliseconds, or zero if none is available. Reusing a result can shorten the
+  round, and waiting for workers can make it longer. Rounds are numbered from 1.
+  Numbering starts over when the checks restart (see
   [usage.md](usage.md#speed-and-limits)).
 - Each check has a `start` line as a thread takes it and a `done` line as it ends, with
   the fields of a function's lines and, after `cached` (after `address` on a `start`
