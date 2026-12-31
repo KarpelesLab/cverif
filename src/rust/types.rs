@@ -547,7 +547,8 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
         .iter()
         .filter_map(|(full, layout)| {
             let (root, path) = full.split_once("::")?;
-            (root == krate.name && !layout.deques.is_empty()).then_some((path, layout))
+            (root == krate.name && !opts.reexport_only && (!layout.deques.is_empty() || layout.enum_tag().is_some()))
+                .then_some((path, layout))
         })
         .collect();
     let mut pending = impls::requests(&krate.decls, names)?;
@@ -601,9 +602,10 @@ pub(super) fn collect(prog: &mut Program, krate: &mut Crate<'_>, opts: &Options)
                     return true;
                 }
                 let short_tag = short_tags && d.export.repr == Some("C");
+                let borrowed_tag = layouts.get(path.as_str()).and_then(|l| l.enum_tag());
                 if let Ok(ty) = enumeration(prog, names, d, path) {
                     ty
-                } else if let Ok(ty) = variant::collect(prog, names, d, path, short_tag) {
+                } else if let Ok(ty) = variant::collect(prog, names, d, path, short_tag, borrowed_tag) {
                     if !short_tag && d.export.repr.and_then(enum_repr).is_none() {
                         names.types.local_only.insert(ty);
                     }

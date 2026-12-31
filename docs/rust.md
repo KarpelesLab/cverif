@@ -1319,6 +1319,23 @@ supplies the layout of `Header`. The cast must be dereferenced and
 borrowed immediately. The layout does not enable raw pointer arithmetic
 or passing or returning `Header` or a raw pointer to it.
 
+A borrowed fieldless enum without `#[repr]` can also use an explicit
+layout. For example, for a build where `Font` uses one byte to store
+its discriminant, supply
+
+```sh
+--rust-layout 'app::ui::Font size=1 align=1 <variant>@0'
+```
+
+Check the enum's size, alignment and discriminant width with the matching
+rustc build, for example with `-Zprint-type-sizes`. This fact says that
+the tag occupies the entire object and uses declaration order starting
+at zero. Size and alignment must agree and be 1, 2 or 4 bytes. The
+definition must have 2 to 96 unit variants with implicit discriminants.
+The checker can match a value through `&Font` and replace it through
+`&mut Font`. A function that takes or returns the enum by value still
+requires a supported calling convention.
+
 ## Standard-library sources
 
 A binary can contain an instantiation of a default method whose body

@@ -244,7 +244,8 @@ OPTIONS:
     --rust-src <LIBRARY>   Matching rust-src library directory (currently only the
                            default core::ops::Drop::pin_drop method)
     --rust-layout <SPEC>   Option layout, e.g. 'Option<[u8;64]> size=65 align=1 tag@0 some@1',
-                           Result layout, e.g. 'Result<u8,app::Error> ok=0x110002', or
+                           Result layout, e.g. 'Result<u8,app::Error> ok=0x110002',
+                           borrowed enum, e.g. 'app::Font size=1 align=1 <variant>@0', or
                            borrowed struct or standalone async constructor layout, e.g.
                            'app::Guard size=8 align=4 target@0 len@4' (repeatable)
     --rust-char-empty <N>  Empty variant beside a Rust char (0x110000 or 0xffffffff)

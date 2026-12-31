@@ -12,6 +12,8 @@ pub(crate) struct Layout {
     pub(super) deques: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
+pub(super) const TAG: &str = "<variant>";
+
 fn identifier(s: &str) -> bool {
     s != "_"
         && s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -46,7 +48,7 @@ impl Options {
         Ok(())
     }
 
-    /// Record an Option, Result or borrowed struct layout for a standalone
+    /// Record an Option, Result or borrowed type layout for a standalone
     /// or Cargo build, e.g. `Option<[u8;64]> size=65 align=1 tag@0 some@1`
     /// or `Result<u8,app::Error> ok=0x110002`. Standalone builds can also
     /// provide async constructor layouts. For structs and futures,
@@ -150,11 +152,17 @@ impl Options {
                 continue;
             }
             let state = path.ends_with(future::SUFFIX) && field == future::STATE;
-            if !(identifier(field) || state) || fields.insert(field.to_owned(), bytes(off)?).is_some() {
+            let tag = !path.ends_with(future::SUFFIX) && field == TAG;
+            if !(identifier(field) || state || tag) || fields.insert(field.to_owned(), bytes(off)?).is_some() {
                 return Err(format!(
                     "invalid or duplicate field '{field}' in Rust layout for '{path}'"
                 ));
             }
+        }
+        if let Some(&off) = fields.get(TAG)
+            && (fields.len() != 1 || off != 0 || size != align || !matches!(size, 1 | 2 | 4))
+        {
+            return Err(format!("invalid Rust fieldless enum layout for '{path}'"));
         }
         if fields.is_empty() {
             return Err(format!("missing field offsets in Rust layout for '{path}'"));
@@ -232,6 +240,15 @@ impl Options {
 }
 
 impl Layout {
+    pub(super) fn enum_tag(&self) -> Option<TypeId> {
+        self.fields.contains_key(TAG).then(|| match self.size {
+            1 => UCHAR,
+            2 => USHORT,
+            4 => UINT,
+            _ => unreachable!(),
+        })
+    }
+
     pub(super) fn install(&self, prog: &mut Program, ty: TypeId, path: &str) -> Result<()> {
         let Type::Record(id) = *prog.ty(ty) else {
             return Err("expected a Rust record".into());
@@ -364,12 +381,18 @@ pub(super) fn apply(prog: &mut Program, krate: &Crate<'_>, opts: &Options) -> Re
                 && matches!(d.head.peek(), "struct" | "enum" | "type" | "union")
                 && d.head.t.get(1).is_some_and(|t| t.text == name)
         });
-        let invalid = || format!("Rust layout '{full}' needs one plain named-field struct in this crate");
+        let tag = layout.enum_tag();
+        let (kind, expected) = if tag.is_some() {
+            ("enum", "plain fieldless enum with implicit discriminants")
+        } else {
+            ("struct", "plain named-field struct")
+        };
+        let invalid = || format!("Rust layout '{full}' needs one {expected} in this crate");
         let d = matching.next().ok_or_else(invalid)?;
         let mut head = d.head;
         if root != krate.name
             || matching.next().is_some()
-            || !head.eat("struct")
+            || !head.eat(kind)
             || d.export.repr.is_some()
             || d.export.repr_align.is_some()
             || d.export.unsupported.is_some()
@@ -381,7 +404,12 @@ pub(super) fn apply(prog: &mut Program, krate: &Crate<'_>, opts: &Options) -> Re
         generic::erase_lifetimes(&mut head);
         let types = &krate.names.types;
         let &ty = types.named.get(path).ok_or_else(invalid)?;
-        if !head.t.is_empty() || !types.is_struct(ty) || types.paths.get(&ty).map(String::as_str) != Some(path) {
+        let supported = if tag.is_some() {
+            types.variant_count.contains_key(&ty)
+        } else {
+            types.is_struct(ty)
+        };
+        if !head.t.is_empty() || !supported || types.paths.get(&ty).map(String::as_str) != Some(path) {
             return Err(invalid());
         }
         layout

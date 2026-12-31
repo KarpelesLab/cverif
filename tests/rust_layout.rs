@@ -563,3 +563,85 @@ fn a_supplied_borrow_layout_does_not_expose_a_cast_pointer() {
         );
     }
 }
+
+#[test]
+fn borrowed_fieldless_enum_checks_tag_reads_and_replacement() {
+    const TAG: &str = "rust_borrowed_enum::Mode size=1 align=1 <variant>@0";
+    let source = include_str!("corpus/rust_borrowed_enum.rs");
+    let opts = options(TAG);
+    rust_source::check_fixture_configured("rust_borrowed_enum", 2, &opts, |image| {
+        let check = |text: &str, opts: &SourceOptions| {
+            let p = parse_text("rust_borrowed_enum.rs", text, opts).unwrap();
+            verify(&p, image, &Default::default()).funcs
+        };
+        for f in check(source, &opts) {
+            assert!(f.assumes.iter().any(|a| a == &format!("Rust layout {TAG}")), "{f:?}");
+        }
+        for f in check(source, &Default::default()) {
+            assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+        }
+        let changed = source
+            .replace("=> 23", "=> 24")
+            .replace("else { Mode::Loud }", "else { Mode::Normal }");
+        for f in check(&changed, &opts) {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn borrowed_enum_layout_requires_implicit_unit_variants() {
+    let tag = options("app::Mode size=1 align=1 <variant>@0");
+    for declaration in [
+        "enum Mode { A }",
+        "enum Mode { A, B(u8) }",
+        "enum Mode { A, B() }",
+        "enum Mode { A, B {} }",
+        "enum Mode { A, B = 4 }",
+        "#[repr(u8)] enum Mode { A, B }",
+        "struct Mode { tag: u8 }",
+        "enum Other { A, B } type Mode = Other;",
+    ] {
+        let src = format!("{declaration} #[no_mangle] fn load() -> u32 {{ 1 }}");
+        assert!(parse_text("app.rs", &src, &tag).is_err(), "{declaration}");
+    }
+    for spec in [
+        "size=8 align=8 <variant>@0",
+        "size=2 align=1 <variant>@0",
+        "size=1 align=1 <variant>@1",
+        "size=2 align=2 <variant>@0 x@1",
+        "size=1 align=1 <variant>@0 <variant>@0",
+    ] {
+        assert!(
+            SourceOptions::default()
+                .rust
+                .add_layout(&format!("app::Mode {spec}"))
+                .is_err(),
+            "{spec}"
+        );
+    }
+    // No calling convention follows from a tag in memory.
+    let by_value = "enum Mode { A, B } #[no_mangle] fn load(x: Mode) -> u32 { 0 }";
+    let p = parse_text("app.rs", by_value, &tag).unwrap();
+    let image = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, SYMBOL).unwrap();
+    let f = verify(&p, &image, &Default::default()).funcs.remove(0);
+    assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+}
+
+#[test]
+fn supplied_enum_width_controls_the_store() {
+    const SOURCE: &str = "enum Mode { A, B, C } #[no_mangle] fn load(x: &mut Mode) { *x = Mode::B; }";
+    for (size, store) in [(1, 0x70), (2, 0x80), (4, 0x60)] {
+        let fact = format!("app::Mode size={size} align={size} <variant>@0");
+        let p = parse_text("app.rs", SOURCE, &options(&fact)).unwrap();
+        let check = |value| {
+            // movs r1,#value; strb/strh/str r1,[r0]; bx lr
+            let image = Image::from_raw(&[value, 0x21, 1, store, 0x70, 0x47], 0x1000, SYMBOL).unwrap();
+            verify(&p, &image, &Default::default()).funcs.remove(0)
+        };
+        let f = check(1);
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+        assert!(f.assumes.iter().any(|a| a == &format!("Rust layout {fact}")), "{f:?}");
+        assert!(matches!(check(2).status, Status::Mismatch(_)));
+    }
+}

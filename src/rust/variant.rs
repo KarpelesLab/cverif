@@ -319,6 +319,7 @@ pub(super) fn collect(
     d: &Decl<'_>,
     path: &str,
     short_tag: bool,
+    borrowed_tag: Option<TypeId>,
 ) -> Result<TypeId> {
     let mut src = d.body.ok_or("missing Rust enum definition")?;
     // Plain repr(C) data enums have implicit discriminants. The variant
@@ -330,7 +331,10 @@ pub(super) fn collect(
         d.export.repr.and_then(types::enum_repr)
     };
     let shared = short_tag || d.export.repr_c_tag;
-    let tag_ty = repr.unwrap_or(UINT);
+    // A supplied layout fixes the width of a borrowed tag only. Keep
+    // repr absent so this never enables a by-value calling convention
+    // or an explicit discriminant interpreted at a guessed width.
+    let tag_ty = repr.or(borrowed_tag).unwrap_or(UINT);
     let tag_size = prog.size_of(tag_ty).unwrap();
     let max = u64::MAX >> (64 - prog.bits(tag_ty) + u8::from(prog.is_signed(tag_ty)));
     let mut variants = vec![];
@@ -398,6 +402,9 @@ pub(super) fn collect(
     if variants.is_empty() || variants.len() > 96 {
         return Err("unsupported number of Rust variants".into());
     }
+    if borrowed_tag.is_some() && (variants.len() < 2 || variants.iter().any(|v| !v.1.is_empty())) {
+        return Err("expected two or more unit variants in a borrowed Rust enum".into());
+    }
     if short_tag && field_count == 0 {
         return Err("expected a Rust data enum with fields".into());
     }
@@ -426,7 +433,7 @@ pub(super) fn collect(
             }
         }
     }
-    let tag_ty = if let Some(repr) = repr {
+    let tag_ty = if let Some(repr) = repr.or(borrowed_tag) {
         let ty = prog.distinct_copy(repr);
         prog.rust_enums.insert(ty, variants.iter().map(|v| v.2).collect());
         ty
@@ -435,7 +442,7 @@ pub(super) fn collect(
     };
     // Only the tag has a type common to all variants. Keep overlapping
     // payload fields on the individual variants, including their offsets.
-    let mut record = types::fields_layout(prog, vec![("<variant>".into(), tag_ty)], 0, None)?;
+    let mut record = types::fields_layout(prog, vec![(layout::TAG.into(), tag_ty)], 0, None)?;
     record.align = record.align.max(payload_align);
     record.size = types::align(size + offset, record.align)?;
     let tag_field = record.fields[0].clone();
@@ -686,7 +693,7 @@ impl<'a> Parser<'_, 'a> {
         if !memory::is_ref(self.prog, pointer.ty) || self.names.destructors.contains_key(&ty) {
             return Err("unsupported Rust enum replacement".into());
         }
-        self.names.types.require_layout(ty)?;
+        self.names.types.require_borrow(self.prog, ty)?;
         // A direct scalar or array constructor already has fresh storage.
         // An embedded struct or enum can still contain copied padding or
         // inactive fields from its source.
