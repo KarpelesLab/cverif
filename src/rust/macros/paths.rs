@@ -303,16 +303,16 @@ impl<'s> Paths<'s> {
             let Some(lib) = self.deps.get(dep) else {
                 return Ok(None);
             };
-            let Some((lib, name, body)) = lib.exported_macro(item) else {
+            let Some((_, name, export)) = lib.exported_macro(item) else {
                 return Ok(None);
             };
-            let (home, body) = imports.get(body, remaining)?;
+            let (home, body) = imports.get(&export.tokens, remaining)?;
             Definition {
                 name,
                 prelude: None,
                 home,
                 site: Site::Module,
-                foreign: Some(lib.edition().tokens),
+                foreign: Some(export.edition),
                 body,
             }
         } else if let Some((def, visible)) = self.private.get(&target) {

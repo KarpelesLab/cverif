@@ -3825,6 +3825,18 @@ fn what_a_macro_of_another_crate_writes_keeps_the_edition_of_that_crate() {
             assert_eq!(status(&told, "widths"), &Status::Proved);
         }
     }
+    // An expr fragment uses the definition's edition even when the
+    // caller uses the other edition. Swapping their roles changes the arm.
+    for (theirs, ours) in [("2024", "2021"), ("2021", "2024")] {
+        let flag = format!("words={}", words(&dir, theirs).display());
+        let image = compile_edition(&root, &dir.join(format!("expr-{theirs}.o")), ours, &["--extern", &flag]);
+        let chosen = |year| {
+            let r = verify(&read(&root, Some(year), ours).unwrap(), &image, &Default::default());
+            status(&r, "chosen").clone()
+        };
+        assert_eq!(chosen(theirs), Status::Proved);
+        assert!(matches!(chosen(ours), Status::Mismatch(_)));
+    }
     // The 2015 dependency writes a call operand, but no use statement.
     // The import in inner still names inner::unit in the 2021 caller.
     let flag = format!("words={}", words(&dir, "2015").display());
@@ -3858,10 +3870,116 @@ fn what_a_macro_of_another_crate_writes_keeps_the_edition_of_that_crate() {
 }
 
 #[test]
+fn reexporting_an_expression_matcher_preserves_its_edition() {
+    let dir = scratch("reexport-edition");
+    let main = dir.join("main.rs");
+    let bridge = dir.join("bridge.rs");
+    let origin = dir.join("origin.rs");
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[{"name":"bridge","pkg":"bridge","dep_kinds":[{"kind":null}]}]},
+        {"id":"bridge","deps":[{"name":"origin","pkg":"origin","dep_kinds":[{"kind":null}]}]},
+        {"id":"origin","deps":[]}
+    ]}}"#;
+    let message = |path: &Path, name, year| {
+        artifact(path, name, name, "lib").replace(r#""kind":["lib"]"#, &format!(r#""kind":["lib"],"edition":"{year}""#))
+    };
+    let rules = "#[macro_export] macro_rules! which { ($e:expr) => { 3 }; ($($t:tt)*) => { 4 }; }";
+    for (theirs, ours) in [("2021", "2024"), ("2024", "2021")] {
+        let stream = [
+            message(&origin, "origin", theirs),
+            message(&bridge, "bridge", ours),
+            message(&main, "firmware", ours),
+        ];
+        for import in [
+            "use bridge::select;",
+            "#[macro_use] extern crate bridge;",
+            "use bridge::*;",
+        ] {
+            let caller =
+                format!("{import} #[unsafe(no_mangle)] pub fn f(x: u32) -> u32 {{ x.wrapping_add(select!(_)) }}");
+            let sources = [
+                (main.as_path(), caller.as_str()),
+                (&bridge, "pub use origin::which as select;"),
+                (&origin, rules),
+            ];
+            let found = cargo_status("reexport-edition", &stream, graph, &sources).unwrap();
+            if theirs == "2024" {
+                assert_eq!(found, Status::Proved, "{import}");
+            } else {
+                assert!(matches!(found, Status::Mismatch(_)), "{import}: {found:?}");
+            }
+        }
+        // Expansion spans decide the edition of a generated definition.
+        // Even an interpolated fragment name need not use the caller's.
+        let sources = [
+            (
+                main.as_path(),
+                "bridge::make!($ expr); #[unsafe(no_mangle)] pub fn f(x: u32) -> u32 { x.wrapping_add(select!(_)) }",
+            ),
+            (&bridge, "pub use origin::make;"),
+            (
+                &origin,
+                "#[macro_export] macro_rules! make { ($d:tt $kind:ident) => {
+                macro_rules! select { ($d inner:$kind) => {3}; ($d ($d t:tt)*) => {4}; }
+            } }",
+            ),
+        ];
+        let found = cargo_status("generated-edition", &stream, graph, &sources).unwrap();
+        assert!(matches!(found, Status::Unsupported(_)), "{found:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn expression_fragments_follow_the_macro_definition_edition() {
+    let path = corpus("edition/expr.rs");
+    let years = ["2018", "2021", "2024"];
+    let functions = ["underscore", "inline_const", "repeated", "old_syntax"];
+    let programs = readings(&path, &years);
+    for (year, program) in &programs {
+        for function in functions {
+            let f = program.funcs.iter().find(|f| &*f.name == function).unwrap();
+            if year.is_none() && function != "old_syntax" {
+                assert!(
+                    f.unsupported.as_deref().is_some_and(|s| s.contains("--edition")),
+                    "{function}: {:?}",
+                    f.unsupported
+                );
+            } else {
+                assert_eq!(f.unsupported, None, "{function} read as {year:?}");
+            }
+        }
+    }
+    if !target_ready() {
+        return;
+    }
+    let dir = scratch("edition-expr");
+    for compiled in years {
+        let image = compile_edition(&path, &dir.join(format!("{compiled}.o")), compiled, &[]);
+        for (year, program) in &programs {
+            let report = verify(program, &image, &Default::default());
+            for function in functions {
+                let found = status(&report, function);
+                let what = format!("{function} read as {year:?} against {compiled}: {found:?}");
+                match year {
+                    _ if function == "old_syntax" => assert_eq!(found, &Status::Proved, "{what}"),
+                    None => assert!(matches!(found, Status::Unsupported(_)), "{what}"),
+                    Some(year) if (*year == "2024") == (compiled == "2024") => {
+                        assert_eq!(found, &Status::Proved, "{what}")
+                    }
+                    _ => assert!(matches!(found, Status::Mismatch(_)), "{what}"),
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_rule_of_an_edition_that_is_not_read_leaves_its_function_unread_in_each() {
     let path = corpus("edition/unread.rs");
     let years = ["2018", "2021", "2024"];
-    let functions = ["alternatives", "underscore", "captured", "scrutinee"];
+    let functions = ["alternatives", "captured", "scrutinee"];
     let programs = readings(&path, &years);
     for (year, program) in &programs {
         for function in functions {

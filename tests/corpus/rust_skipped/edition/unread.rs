@@ -30,21 +30,6 @@ pub fn alternatives(x: u32) -> u32 {
     x.wrapping_add(pattern!(1 | 2))
 }
 
-macro_rules! expression {
-    ($e:expr) => {
-        1
-    };
-    (_) => {
-        2
-    };
-}
-
-/// An `expr` capture takes `_` from Rust 2024 on.
-#[unsafe(no_mangle)]
-pub fn underscore(x: u32) -> u32 {
-    x.wrapping_add(expression!(_))
-}
-
 /// A closure captures `first` whole before Rust 2021, and from then on
 /// only what its body uses of it, which is nothing here.
 #[unsafe(no_mangle)]

@@ -3,7 +3,7 @@
 //! but a named import need not introduce anything in the other namespace.
 
 use super::*;
-use crate::rust::macros::Prelude;
+use crate::rust::macros::{Export, Prelude};
 
 pub(in crate::rust::modules) type MacroMembers = BTreeMap<String, BTreeMap<String, MacroBinding>>;
 
@@ -12,11 +12,11 @@ pub(in crate::rust::modules) struct MacroBinding {
     target: String,
     visible: Visibility,
     glob: bool,
-    body: Option<Arc<[String]>>,
+    body: Option<Export>,
 }
 
 impl MacroBinding {
-    pub(super) fn external(lib: &Library, item: &str, body: &Arc<[String]>) -> Self {
+    pub(super) fn external(lib: &Library, item: &str, body: &Export) -> Self {
         Self {
             target: format!("@${}::{item}", lib.macro_root),
             visible: Visibility::Public,
@@ -26,7 +26,8 @@ impl MacroBinding {
     }
 
     fn same(&self, other: &Self) -> bool {
-        self.target == other.target || matches!((&self.body, &other.body), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+        self.target == other.target
+            || matches!((&self.body, &other.body), (Some(a), Some(b)) if Arc::ptr_eq(&a.tokens, &b.tokens))
     }
 }
 
@@ -80,8 +81,8 @@ impl Library {
 
     /// An exported macro can invoke another dependency through a
     /// public module or crate re-export, as in `$crate::helpers::m!`.
-    /// Keep the defining library for its edition and further $crate paths.
-    pub(in crate::rust) fn exported_macro(&self, item: &str) -> Option<(&Library, &str, &Arc<[String]>)> {
+    /// Keep the library for further $crate paths. The export carries its edition.
+    pub(in crate::rust) fn exported_macro(&self, item: &str) -> Option<(&Library, &str, &Export)> {
         if let Some((name, body)) = self.macros.get_key_value(item) {
             return Some((self, name, body));
         }
@@ -115,7 +116,7 @@ impl Names {
         let key = join(module, name);
         if let Some(binding) = self.macro_binding(&key) {
             return resolved && !binding.glob
-                || matches!((origin, &binding.body), (Prelude::Library(a), Some(b)) if Arc::ptr_eq(a, b));
+                || matches!((origin, &binding.body), (Prelude::Library(a), Some(b)) if Arc::ptr_eq(a, &b.tokens));
         }
         // An explicit `use alloc::vec` brings both a module and the
         // very same macro as `#[macro_use] extern crate alloc`. Resolve

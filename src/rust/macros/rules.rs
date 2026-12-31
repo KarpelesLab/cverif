@@ -43,11 +43,16 @@ fn same(argument: &str, expected: &str) -> bool {
 struct Input<'a, 's> {
     tokens: Tokens<'a, 's>,
     suffix: Option<&'static str>,
+    edition: Option<u16>,
 }
 
 impl<'a, 's> Input<'a, 's> {
-    fn new(tokens: Tokens<'a, 's>) -> Self {
-        Self { tokens, suffix: None }
+    fn new(tokens: Tokens<'a, 's>, edition: Option<u16>) -> Self {
+        Self {
+            tokens,
+            suffix: None,
+            edition,
+        }
     }
 
     fn len(&self) -> usize {
@@ -217,6 +222,7 @@ pub(super) fn independent(mut arms: Tokens<'_, '_>) -> bool {
 pub(super) fn expand<'s>(
     mut arms: Tokens<'_, 's>,
     args: Tokens<'_, 's>,
+    edition: Option<u16>,
     line: u32,
     context: u32,
     remaining: &mut usize,
@@ -240,7 +246,7 @@ pub(super) fn expand<'s>(
             arms.expect(";")?;
         }
         let mut vars = Bindings::new();
-        let mut input = Input::new(args);
+        let mut input = Input::new(args, edition);
         let unique = !alternative(arms, args)?;
         // An older edition can interpret a bar after pat as a matcher
         // separator. Without the definition's edition, do not guess how
@@ -315,6 +321,23 @@ fn matches<'s>(
             if input.suffix.is_some() {
                 return Ok(false);
             }
+            // Only the start of a fresh expression is edition-sensitive.
+            // An expr forwarded by an outer macro already parsed as one
+            // expression, even when the receiving arm uses expr_2021.
+            if matches!(kind, "expr" | "expr_2021")
+                && input
+                    .tokens
+                    .t
+                    .first()
+                    .is_some_and(|t| t.fragment.is_none() && matches!(t.text, "_" | "const"))
+            {
+                if kind == "expr_2021" || input.edition.is_some_and(|year| year < 2024) {
+                    return Ok(false);
+                }
+                if input.edition.is_none() && !last {
+                    return Err(super::UNTOLD_EXPR.into());
+                }
+            }
             let Some(value) = capture(kind, &mut input.tokens, last, &mut input.suffix)? else {
                 return Ok(false);
             };
@@ -336,7 +359,7 @@ fn matches<'s>(
             if input.suffix.is_some() || input.tokens.peek() != token {
                 return Ok(false);
             }
-            let mut inner = Input::new(input.tokens.group(token)?);
+            let mut inner = Input::new(input.tokens.group(token)?, input.edition);
             if !matches(pattern.group(token)?, &mut inner, vars, last, depth + 1, remaining)? || inner.len() != 0 {
                 return Ok(false);
             }
@@ -788,7 +811,7 @@ mod tests {
         ] {
             let def = lex(matcher).unwrap();
             let args = lex(args).unwrap();
-            let out = expand(cursor(&def), cursor(&args), 1, 1, &mut 100).unwrap();
+            let out = expand(cursor(&def), cursor(&args), None, 1, 1, &mut 100).unwrap();
             assert_eq!(out.iter().map(|t| t.text).collect::<String>(), result);
             let end = out.iter().position(|t| t.text == ";").unwrap();
             assert_eq!(out[0].fragment.unwrap().len as usize, end);
@@ -805,7 +828,7 @@ mod tests {
             "a >>= 2",
         ] {
             let args = lex(text).unwrap();
-            let out = expand(cursor(&def), cursor(&args), 1, 1, &mut 100).unwrap();
+            let out = expand(cursor(&def), cursor(&args), None, 1, 1, &mut 100).unwrap();
             assert!(out.iter().map(|t| t.text).eq(args.iter().map(|t| t.text)), "{text}");
         }
     }
@@ -826,7 +849,7 @@ mod tests {
         ] {
             let text = format!("($arg:ident) => {{ {body} }}");
             let def = lex(&text).unwrap();
-            let tokens = expand(cursor(&def), cursor(&args), 1, 1, &mut 100).unwrap();
+            let tokens = expand(cursor(&def), cursor(&args), None, 1, 1, &mut 100).unwrap();
             let locals = tokens
                 .iter()
                 .filter(|t| t.text == "x")
@@ -842,7 +865,7 @@ mod tests {
         ] {
             let text = format!("($arg:ident) => {{ {body} }}");
             let def = lex(&text).unwrap();
-            expand(cursor(&def), cursor(&args), 1, 1, &mut 100).unwrap();
+            expand(cursor(&def), cursor(&args), None, 1, 1, &mut 100).unwrap();
         }
     }
 }

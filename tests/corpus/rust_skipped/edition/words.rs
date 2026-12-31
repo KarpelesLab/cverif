@@ -42,3 +42,9 @@ macro_rules! pieces {
         $crate::count!(c"x")
     };
 }
+
+#[macro_export]
+macro_rules! expression {
+    ($e:expr) => { 1 };
+    ($($t:tt)*) => { 2 };
+}

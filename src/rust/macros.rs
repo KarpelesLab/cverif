@@ -54,6 +54,7 @@ enum ExpressionContext {
 #[derive(Clone, Copy)]
 enum Site {
     Module,
+    Generated,
     Block,
     // An attribute could remove this definition, or its tokens came
     // from another expansion whose hygiene we cannot reconstruct.
@@ -93,7 +94,14 @@ impl Definition<'_> {
 pub(super) type Scope<'s> = Vec<Definition<'s>>;
 /// Exported bodies retain token boundaries independently of the defining
 /// file's lifetime. No source text is spliced into the importing crate.
-pub(super) type Exports = HashMap<String, Arc<[String]>>;
+#[derive(Clone)]
+pub(super) struct Export {
+    pub tokens: Arc<[String]>,
+    // Re-exporting a macro under another name preserves its definition.
+    pub edition: Option<u16>,
+}
+
+pub(super) type Exports = HashMap<String, Export>;
 
 pub(super) struct Sources<'s> {
     paths: paths::Paths<'s>,
@@ -276,10 +284,13 @@ const UNTOLD_TOKENS: &str = "a C string literal or a raw lifetime in a macro is 
                              several before, and the edition is not known: give --edition, or the messages of the \
                              Cargo build";
 
+const UNTOLD_EXPR: &str = "an expr fragment matches _ or a const block from Rust 2024 on, and the edition is not \
+                           known: give --edition, or the messages of the Cargo build";
+
 /// An invocation whose original arguments are no longer present in the
 /// expression token stream. It may have captured local variables.
 pub(super) fn opaque_invocation(text: &str) -> bool {
-    matches!(text, "<unexpanded>" | UNTOLD_TOKENS)
+    matches!(text, "<unexpanded>" | UNTOLD_TOKENS | UNTOLD_EXPR)
 }
 
 pub(super) fn expand<'s>(
@@ -541,7 +552,11 @@ impl<'s> Expander<'_, 's> {
                     name,
                     prelude: None,
                     home: local_inner.then_some("crate"),
-                    site: Site::Module,
+                    site: if self.generated == 0 {
+                        Site::Module
+                    } else {
+                        Site::Generated
+                    },
                     foreign: None,
                     body: group.t.into(),
                 });
@@ -977,7 +992,21 @@ impl<'s> Expander<'_, 's> {
         if untold(def.foreign.unwrap_or(ours).is_some(), &def.body) || untold(ours.is_some(), args.t) {
             return Err(UNTOLD_TOKENS.into());
         }
-        rules::expand(cursor(&def.body), args, line, self.context, &mut self.remaining)
+        // Generated definitions can mix captured tokens with the
+        // generator's own tokens. Their spans are unavailable here.
+        let edition = match def.site {
+            Site::Generated => None,
+            Site::Block if self.calls.mixed => None,
+            _ => def.foreign.unwrap_or(ours),
+        };
+        rules::expand(
+            cursor(&def.body),
+            args,
+            edition,
+            line,
+            self.context,
+            &mut self.remaining,
+        )
     }
 
     fn expressions(&mut self, src: Tokens<'_, 's>, out: &mut Vec<Token<'s>>, depth: usize) -> Result<()> {
@@ -1120,10 +1149,16 @@ impl<'s> Expander<'_, 's> {
                     // A textual definition has precedence over every
                     // imported and prelude macro. Never let a failed
                     // expansion be recognized later as a builtin.
-                    let untold = matches!(&expansion, Err(why) if why == UNTOLD_TOKENS);
-                    self.unread(home, path, args, line)
-                        .map_err(|why| if untold { format!("{why}: {UNTOLD_TOKENS}") } else { why })?;
-                    let text = if untold { UNTOLD_TOKENS } else { "<unexpanded>" };
+                    let untold = match expansion.as_ref().err().map(String::as_str) {
+                        Some(UNTOLD_TOKENS) => Some(UNTOLD_TOKENS),
+                        Some(UNTOLD_EXPR) => Some(UNTOLD_EXPR),
+                        _ => None,
+                    };
+                    self.unread(home, path, args, line).map_err(|why| match untold {
+                        Some(rule) => format!("{why}: {rule}"),
+                        None => why,
+                    })?;
+                    let text = untold.unwrap_or("<unexpanded>");
                     out.push(Token {
                         text,
                         ..start[0].clone()

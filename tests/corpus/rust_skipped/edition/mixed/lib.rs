@@ -51,3 +51,8 @@ pub mod inner {
         x.wrapping_add(SIZE).wrapping_add(words::count!(x))
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn chosen(x: u32) -> u32 {
+    x.wrapping_add(words::expression!(_))
+}

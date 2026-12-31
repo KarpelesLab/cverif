@@ -398,7 +398,15 @@ impl Library {
             exports,
             macros: derives
                 .iter()
-                .map(|n| (n.clone(), Arc::from([crate::rust::macros::DERIVE.to_owned()])))
+                .map(|n| {
+                    (
+                        n.clone(),
+                        crate::rust::macros::Export {
+                            tokens: Arc::from([crate::rust::macros::DERIVE.to_owned()]),
+                            edition: None,
+                        },
+                    )
+                })
                 .collect(),
             names: Names::default(),
             functions: HashMap::new(),

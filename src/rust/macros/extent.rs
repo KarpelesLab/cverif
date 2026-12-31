@@ -456,6 +456,15 @@ fn simple_operand(input: &mut Tokens<'_, '_>) -> bool {
 /// operand before it could select another arm. Require a whole expression
 /// of known operands and operators, also for a closure's expression body.
 pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
+    // The matcher already checked the edition of the fragment.
+    if input.t.first().is_some_and(|t| t.fragment.is_none()) {
+        if input.eat("_") {
+            return matches!(input.peek(), "" | "," | ";" | "=>");
+        }
+        if input.eat("const") {
+            return input.peek() == "{" && tree(&mut input).is_ok() && matches!(input.peek(), "" | "," | ";" | "=>");
+        }
+    }
     if input.t.first().is_some_and(|t| t.fragment.is_none()) && matches!(input.peek(), "move" | "|" | "||") {
         input.eat("move");
         if input.t.first().is_none_or(|t| t.fragment.is_some()) || closure_head(&mut input).is_err() {

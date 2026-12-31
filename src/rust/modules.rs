@@ -26,13 +26,6 @@ pub(crate) struct Library {
     pub(super) standard_alloc: bool,
 }
 
-impl Library {
-    /// What is known of the edition of the crate and of its tokens.
-    pub(super) fn edition(&self) -> super::cfg::Edition {
-        self.names.edition
-    }
-}
-
 #[derive(Clone)]
 struct Alias {
     glob: bool,

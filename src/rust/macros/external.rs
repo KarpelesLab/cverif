@@ -39,7 +39,11 @@ impl<'s> Expander<'_, 's> {
                 body.push(text.to_owned());
             }
         }
-        if self.exports.insert(name.to_owned(), body.into()).is_some() {
+        let def = Export {
+            tokens: body.into(),
+            edition: self.opts.edition,
+        };
+        if self.exports.insert(name.to_owned(), def).is_some() {
             return Err(format!("duplicate exported Rust macro '{name}'"));
         }
         Ok(())
@@ -90,14 +94,14 @@ impl<'s> Expander<'_, 's> {
             if name == "cfg" || builtin::standard(name) || self.defs.iter().any(|d| d.name == name) {
                 return Err(format!("ambiguous Rust macro import '{name}'"));
             }
-            let (home, arms) = self.imports.get(body, &mut self.remaining)?;
+            let (home, arms) = self.imports.get(&body.tokens, &mut self.remaining)?;
             self.defs.push(Definition {
                 name,
                 body: arms,
-                prelude: Some(Prelude::Library(body.clone())),
+                prelude: Some(Prelude::Library(body.tokens.clone())),
                 home,
                 site: Site::Module,
-                foreign: Some(lib.edition().tokens),
+                foreign: Some(body.edition),
             });
         }
         Ok(())
