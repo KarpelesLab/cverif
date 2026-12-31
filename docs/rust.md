@@ -948,8 +948,11 @@ macro crate) prevents reading the crate. So does `#[macro_use]` on `std`,
 
 An immutable local such as `let v: alloc::vec::Vec<u8> = vec![1, 2];`
 can be queried with `v.len()` and `v.is_empty()`. An imported or
-renamed `Vec` works too. Elements can be integer literals, parameters
-or local variables, up to 64 bits wide. The type annotation can be
+renamed `Vec` works too. The macro can be qualified as `::alloc::vec!`
+or imported under another name with `use alloc::vec as bytes;`.
+A local macro with the same name still takes precedence.
+Elements can be integer literals, parameters or local variables, up
+to 64 bits wide. The type annotation can be
 omitted when an element gives the type, as in `let v = vec![x, 2u8];`.
 A list of unsuffixed literals defaults to `i32`. An empty list or a
 list with locals whose type is still unknown needs an annotation.
