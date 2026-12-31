@@ -270,6 +270,14 @@ impl<'s> Graph<'s> {
         if module.is_some_and(|m| self.path(m, "core::iter::traits::accum")) {
             return self.accumulator(owner, interface, name, args);
         }
+        // Chars is a concrete type. Only follow its forward step.
+        if let Node::Module(parent, "Chars") = self.nodes[owner] {
+            return Some(parent) == module
+                && self.path(parent, "core::str::iter")
+                && self.path(interface, "core::iter::traits::iterator::Iterator")
+                && name == "next"
+                && args.is_empty();
+        }
         // The trait a default method specializes through is local to that
         // method: advance_by from the start, and since Rust 1.101
         // advance_back_by from the end. Each belongs to its own trait.
@@ -379,6 +387,39 @@ pub(in crate::rust::symbols) fn matches(symbol: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::rust::symbols::runtime_helper;
+
+    #[test]
+    fn chars_next_requires_the_string_iterator_impl() {
+        let next = "_RNvXNtNtCsa1AXmk2theO_4core3str4iterNtB2_5CharsNtNtNtNtB6_4iter6traits8iterator8Iterator4next";
+        let local = format!("{next}Cs31NBDOruuO6_7example");
+        let legacy = "_ZN81_$LT$core..str..iter..Chars$u20$as$u20$core..iter..traits..iterator..Iterator$GT$4next17h0557458b05ccd2e3E";
+        for name in [next, &local, legacy] {
+            assert!(runtime_helper(name), "{name}");
+            for bad in [
+                name.replace("core", "user"),
+                name.replace("str", "app"),
+                name.replace("Chars", "Bytes"),
+                name.replace("traits", "others"),
+                name.replace("Iterator", "Consumer"),
+                name.replace("4next", "3nth"),
+                format!("{name}.llvm"),
+            ] {
+                assert!(!runtime_helper(&bad), "{bad}");
+            }
+        }
+        for bad in [
+            next.replace("B2_", "B4_"),
+            next.replace("B6_", "B2_"),
+            next.replace("NtB2_5Chars", "INtB2_5CharshE"),
+            // Adding the generic marker shifts both backreferences.
+            format!("_RI{}hE", next[2..].replace("B2_", "B3_").replace("B6_", "B7_")),
+            format!("{next}B2_"),
+            legacy.replace("_ZN81", "_ZN80"),
+            legacy.replace("17h0", "17hx"),
+        ] {
+            assert!(!runtime_helper(&bad), "{bad}");
+        }
+    }
 
     #[test]
     fn range_nth_checks_both_modules_and_the_trait() {

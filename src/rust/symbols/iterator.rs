@@ -15,6 +15,7 @@ pub(super) fn legacy(symbol: &str) -> bool {
         return false;
     }
     if let Some((owner, interface, method)) = implementation(path) {
+        const CHARS: &str = "core..str..iter..Chars";
         const ITER: &str = "core..slice..iter..Iter$LT$T$GT$";
         const CHUNKS: &str = "core..slice..iter..ChunksExact$LT$T$GT$";
         const CHUNKS_MUT: &str = "core..slice..iter..ChunksExactMut$LT$T$GT$";
@@ -30,7 +31,7 @@ pub(super) fn legacy(symbol: &str) -> bool {
                 (owner, method),
                 (ITER, "12is_sorted_by")
                     | (COPIED | MAP | REV, "4fold" | "8try_fold")
-                    | (COPIED | STEP | ZIP, "4next")
+                    | (CHARS | COPIED | STEP | ZIP, "4next")
                     | (ITER | COPIED | STEP | REV | TAKE | SKIP, "3nth")
                     | (COPIED, "9size_hint")
                     | (COPIED | SKIP | CHUNKS | CHUNKS_MUT, "24__iterator_get_unchecked")
