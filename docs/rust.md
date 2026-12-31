@@ -1546,6 +1546,14 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Only complete paths in Rust v0 or legacy mangling match. A nested item
   with the same final name does not count. Ambiguous paths are left unbound.
   Use `--crate-name` for a custom build name.
+- For non-generic methods of local types, legacy Rust symbols can
+  include the module containing the `impl`, the path of the type and
+  the path of the trait. The verifier checks the complete spelling.
+  A legacy symbol for a trait's default method omits the implementing
+  type. The verifier only matches this form in a relocatable object
+  with one source crate, all trait implementations accounted for, one
+  implementation of that trait and a unique address. Rust v0 symbols
+  include the implementing type.
 - An `impl` inside a block can give a type of the crate a destructor or
   a method that takes precedence over a trait method throughout the crate.
   An anonymous unit constant such as

@@ -56,7 +56,28 @@ fn thin_reference_coercions_preserve_the_pointee_and_direction() {
 
 #[test]
 fn rustc_record_layout_and_values() {
-    rust_source::check_fixture("rust_structs", 23);
+    rust_source::check_fixture_with("rust_structs", 23, |image| {
+        // The inherent method, explicit impl and trait default are
+        // out of line, with different spellings on older rustc builds.
+        let changed = include_str!("corpus/rust_structs.rs")
+            .replace("0x7fff", "0x7ffe")
+            .replace("total ^ 9", "total ^ 8")
+            .replace("wrapping_add(extra)", "wrapping_sub(extra)");
+        let p = cverif::rust::parse_text("rust_structs.rs", &changed).unwrap();
+        let report = verify(&p, image, &Default::default());
+        for name in [
+            "rust_structs::packet::Header::trim",
+            "rust_structs::<packet::Header as traits::Read>::delta",
+            "rust_structs::<packet::Header as traits::Read>::total",
+            "use_method",
+            "local_method",
+            "read_trait",
+            "qualified_trait",
+        ] {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
 }
 
 #[test]

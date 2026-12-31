@@ -1051,6 +1051,9 @@ pub struct Program {
     /// Rust crates that share their name with another crate of the build: the name
     /// their items go by here, and the crate name their symbols have.
     pub(crate) rust_instances: std::collections::BTreeMap<String, String>,
+    /// Exact legacy method symbol prefixes reconstructed from local
+    /// non-generic impls. A default body erases the owner in this format.
+    pub(crate) rust_legacy_methods: std::collections::BTreeMap<u32, (String, bool)>,
     /// Rust generic free functions instantiated by other Cargo crates.
     /// A v0 symbol can end with one of these observed caller crate names.
     pub(crate) rust_instantiators: std::collections::BTreeMap<Rc<str>, std::collections::BTreeSet<Rc<str>>>,

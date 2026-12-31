@@ -114,6 +114,7 @@ pub(super) struct Names {
     pub current_impl: Option<super::TypeId>,
     pub associated: super::associated::Scope,
     pub interfaces: HashMap<super::TypeId, Vec<String>>,
+    pub legacy_single_impl: HashSet<String>,
     // Keep Rust spellings of primitive aliases and generic substitutions.
     // Some distinct Rust types share a TypeId on Thumb.
     pub primitive_names: HashMap<String, String>,

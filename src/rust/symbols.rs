@@ -811,6 +811,63 @@ fn legacy_hash(suffix: &str) -> bool {
         .is_some_and(|h| h.len() == 16 && h.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
+/// Rust's legacy mangler sometimes puts the entire impl in one escaped
+/// identifier. Its spelling depends on where the impl was written. Build
+/// the exact path from source rather than discarding the lexical module.
+pub(super) fn legacy_method(
+    krate: &str,
+    module: &str,
+    owner: &str,
+    interface: Option<&str>,
+    method: &str,
+    default: bool,
+) -> Option<String> {
+    use std::fmt::Write;
+
+    let plain = |path: &str| {
+        path.split("::")
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric()))
+    };
+    if !plain(krate)
+        || !plain(owner)
+        || !plain(method)
+        || !module.is_empty() && !plain(module)
+        || interface.is_some_and(|t| !plain(t) || t.starts_with("core::") || t.starts_with("std::"))
+    {
+        return None;
+    }
+    let parent = |path: &str| path.rsplit_once("::").map_or("", |(m, _)| m) == module;
+    let escaped = |path: &str| format!("{krate}..{}", path.replace("::", ".."));
+    let mut prefix = String::from("_ZN");
+    let mut component = |part: &str| write!(prefix, "{}{}", part.len(), part).unwrap();
+    if default {
+        component(krate);
+        for part in interface?.split("::") {
+            component(part);
+        }
+    } else if let Some(t) = interface
+        && (parent(owner) || parent(t))
+    {
+        component(&format!("_$LT${}$u20$as$u20${}$GT$", escaped(owner), escaped(t)));
+    } else {
+        // Inherent methods in the owner's module already have ordinary
+        // legacy item paths, handled by decode_with.
+        if interface.is_none() && parent(owner) {
+            return None;
+        }
+        component(krate);
+        for part in module.split("::").filter(|s| !s.is_empty()) {
+            component(part);
+        }
+        let trait_part = interface
+            .map(|t| format!("{}$u20$for$u20$", escaped(t)))
+            .unwrap_or_default();
+        component(&format!("_$LT$impl$u20${trait_part}{}$GT$", escaped(owner)));
+    }
+    component(method);
+    Some(prefix)
+}
+
 fn decode(s: &str) -> Option<(String, Option<bool>)> {
     decode_with(s, |_, _| false)
 }
@@ -1191,10 +1248,38 @@ fn bind<'a>(prog: &Program, image: &Image, source: impl Iterator<Item = (&'a str
             .is_some_and(|crates| crates.contains(caller))
     };
     let mut found: HashMap<&str, Vec<(u32, Option<bool>)>> = HashMap::new();
+    // The legacy encoding of a trait default omits Self. Require a
+    // single source crate and its relocatable object, in addition to
+    // the unique impl checked during method collection. Never redirect a
+    // symbol already claimed by an ordinary source path.
+    let mut legacy = HashMap::new();
+    if code {
+        for (&id, (prefix, default)) in &prog.rust_legacy_methods {
+            if *default && (!image.relocatable || prog.units.len() != 1) {
+                continue;
+            }
+            let name = &*prog.funcs[id as usize].name;
+            legacy
+                .entry(prefix.as_str())
+                .and_modify(|v| *v = None)
+                .or_insert(Some(name));
+        }
+    }
     for s in &image.symbols {
-        if (s.kind == SymKind::Func) == code
-            && let Some((path, method)) = decode_with(&s.name, instantiates)
-            && let Some((path, _)) = paths.get_key_value(path.as_str())
+        if (s.kind == SymKind::Func) != code {
+            continue;
+        }
+        let mut candidate = decode_with(&s.name, instantiates);
+        if !legacy.is_empty()
+            && let Some((prefix, hash)) = s.name.split_at_checked(s.name.len().saturating_sub(20))
+            && legacy_hash(hash)
+            && let Some(&Some(name)) = legacy.get(prefix)
+            && !candidate.as_ref().is_some_and(|(path, _)| paths.contains_key(path))
+        {
+            candidate = Some((name.into(), Some(true)));
+        }
+        if let Some((path, method)) = candidate
+            && let Some((path, _)) = paths.get_key_value(&path)
         {
             let at = found.entry(path).or_default();
             if !at.contains(&(s.addr, method)) {
@@ -1244,6 +1329,60 @@ fn bind<'a>(prog: &Program, image: &Image, source: impl Iterator<Item = (&'a str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_impls_keep_the_lexical_module_type_trait_and_method() {
+        let source = r#"
+            pub mod packet { #[repr(C)] pub struct Header { pub x: u32 } }
+            mod traits { pub trait Read { fn delta(&self) -> u32; fn total(&self) -> u32 { self.delta() } } }
+            impl packet::Header { fn trim(x: u32) -> u32 { x & 7 } }
+            impl traits::Read for packet::Header { fn delta(&self) -> u32 { self.x } }
+        "#;
+        let bind = |text: &str, symbol: &str, relocatable| {
+            let p = crate::rust::parse_text("rust_structs.rs", text).unwrap();
+            let mut image = Image::from_raw(&[0x70, 0x47], 0x1000, &format!("1000 T {symbol}\n")).unwrap();
+            image.relocatable = relocatable;
+            roots(&p, &image).addr
+        };
+        let trim = "_ZN12rust_structs46_$LT$impl$u20$rust_structs..packet..Header$GT$4trim17h80c261ec448747a3E";
+        let delta = "_ZN12rust_structs85_$LT$impl$u20$rust_structs..traits..Read$u20$for$u20$rust_structs..packet..Header$GT$5delta17h965e7e6ea6a96d2bE";
+        let total = "_ZN12rust_structs6traits4Read5total17h89beccc362ccc94dE";
+        let inherent = "rust_structs::packet::Header::trim";
+        let concrete = "rust_structs::<packet::Header as traits::Read>::delta";
+        let default = "rust_structs::<packet::Header as traits::Read>::total";
+        assert_eq!(bind(source, trim, false)[inherent], Some(0x1000));
+        assert_eq!(bind(source, delta, true)[concrete], Some(0x1000));
+        assert_eq!(bind(source, total, true)[default], Some(0x1000));
+        assert!(bind(source, total, false).is_empty());
+        for wrong in [
+            trim.replace("46_", "45_"),
+            trim.replace("46_", "3sub46_"),
+            trim.replace("Header", "Footer"),
+            delta.replace("Read", "Save"),
+            delta.replace("delta", "count"),
+            delta.replace("17h9", "17hZ"),
+            format!("{delta}.extra"),
+        ] {
+            assert!(bind(source, &wrong, true).is_empty(), "{wrong}");
+        }
+        let other = format!(
+            "{source} #[repr(C)] struct Other(u32); impl traits::Read for Other {{fn delta(&self)->u32 {{0}}}}"
+        );
+        assert!(bind(&other, total, true).is_empty());
+        let hidden = format!("{source} impl traits::Read for u32 {{fn delta(&self)->u32 {{0}}}}");
+        assert!(bind(&hidden, total, true).is_empty());
+        let local_owner =
+            format!("{source} fn f() {{ struct Inner; impl traits::Read for Inner {{fn delta(&self)->u32 {{0}}}} }}");
+        assert!(bind(&local_owner, total, true).is_empty());
+        let two = format!("{total}\n1002 T {}", total.replace("89be", "98be"));
+        assert_eq!(bind(source, &two, true)[default], None);
+        let local = "#[repr(C)] struct A(u32); trait Val { fn read(&self)->u32; } impl Val for A { fn read(&self)->u32 { self.0 } }";
+        let direct = "_ZN53_$LT$rust_structs..A$u20$as$u20$rust_structs..Val$GT$4read17h3f61adb204870e5bE";
+        assert_eq!(
+            bind(local, direct, true)["rust_structs::<A as Val>::read"],
+            Some(0x1000)
+        );
+    }
 
     #[test]
     fn only_the_root_of_a_path_is_a_crate_that_shares_its_name() {

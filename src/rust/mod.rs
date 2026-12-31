@@ -1991,6 +1991,22 @@ fn functions<'a>(
             id
         };
         register_function(prog, id, abi, export.symbol.is_none(), owner.is_some(), signature);
+        if let Some(owner) = owner
+            && export.symbol.is_none()
+            && bindings.is_empty()
+            && krate.opts.instance.is_none()
+            && (!trait_default || interface.as_ref().is_some_and(|t| names.legacy_single_impl.contains(t)))
+            && let Some(prefix) = symbols::legacy_method(
+                &krate.name,
+                module,
+                &names.types.paths[&owner],
+                interface.as_deref(),
+                name,
+                trait_default,
+            )
+        {
+            prog.rust_legacy_methods.insert(id, (prefix, trait_default));
+        }
         if interface.as_deref().is_some_and(|path| {
             path == drops::TRAIT
                 || derive::standard(path)
@@ -2408,13 +2424,14 @@ pub(crate) fn parse_unit(
     // A trait inside a block or an unreadable module may never reach
     // method collection. Only use individual names for complete declarations.
     let trait_count = tokens.iter().flatten().filter(|t| t.text == "trait").count();
+    let impl_count = tokens.iter().flatten().filter(|t| t.text == "impl").count();
     krate.names.trait_count = trait_count;
     methods::record_trait_names(&mut krate);
     types::collect(prog, &mut krate, opts)?;
     layout::apply(prog, &krate, opts)?;
     dynamic::collect(prog, &mut krate)?;
     statics::collect(prog, externs, &mut krate)?;
-    let (declared, mut incomplete) = methods::collect(prog, &mut krate)?;
+    let (declared, mut incomplete) = methods::collect(prog, &mut krate, impl_count)?;
     let unfinished = incomplete.clone();
     krate.names.lookup = Arc::new(lookup::collect(&krate, declared == trait_count));
     conversion::collect(prog, &mut krate)?;

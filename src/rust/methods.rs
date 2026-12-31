@@ -624,11 +624,16 @@ fn method_names(body: Cursor<'_>) -> impl Iterator<Item = &str> + Clone {
 
 /// Count all trait declarations and record the modules where supertraits,
 /// attributes or unexpanded macros can introduce additional methods.
-pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, HashSet<String>)> {
+pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>, impl_count: usize) -> Result<(usize, HashSet<String>)> {
     let mut declared = 0;
     let mut incomplete = HashSet::new();
     let mut methods = Vec::new();
     let traits = traits(&krate.decls)?;
+    // A legacy symbol for a default method names the trait alone. If
+    // even one trait impl is unreadable it could supply another owner.
+    let mut complete_impls = true;
+    let mut impls_seen = 0;
+    let mut owners = HashMap::<String, usize>::new();
     let mut shadowed_drop = false;
     for d in &krate.decls {
         let mut head = d.head;
@@ -681,7 +686,13 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
         return Err("ambiguous Rust Drop trait".into());
     }
     for d in &krate.decls {
+        let mut header = d.head;
+        header.eat("unsafe");
+        let implementation = header.eat("impl");
+        impls_seen += usize::from(implementation);
+        let trait_impl = implementation && header.t.iter().any(|t| t.text == "for");
         let Some(items) = implementations(d, &krate.names, &traits) else {
+            complete_impls &= !trait_impl;
             // Even an unsupported alias application in an inherent impl
             // can hide a trait method on the original record. We cannot
             // narrow the owner, so reserve those names for implicit calls.
@@ -715,6 +726,18 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
             }
             continue;
         };
+        if trait_impl {
+            if let [item] = items.as_slice()
+                && !item.unresolved
+                && header.peek() != "<"
+                && d.export.left_out(krate.opts).is_none()
+                && let Some(path) = &item.interface
+            {
+                *owners.entry(base(path).to_owned()).or_default() += 1;
+            } else {
+                complete_impls = false;
+            }
+        }
         for Implementation {
             owner,
             bindings,
@@ -807,6 +830,11 @@ pub(super) fn collect(prog: &Program, krate: &mut Crate<'_>) -> Result<(usize, H
                 methods.push(item);
             }
         }
+    }
+    // A block-local type can implement an outer trait without ever
+    // reaching this pass. Count even `impl Trait` as a possible omission.
+    if complete_impls && impls_seen == impl_count && declared == krate.names.trait_count {
+        krate.names.legacy_single_impl = owners.into_iter().filter_map(|(k, n)| (n == 1).then_some(k)).collect();
     }
     krate.decls.extend(methods);
     Ok((declared, incomplete))
