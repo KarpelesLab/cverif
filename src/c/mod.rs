@@ -2104,6 +2104,9 @@ fn assemble(paths: &[PathBuf], opts: &Options, pres: &[&Pre], keep: Option<&lex:
         prog.func_unit.resize(prog.funcs.len(), unit);
         prog.global_unit.resize(prog.globals.len(), unit);
     }
+    externs
+        .check_rust_imports(&mut prog)
+        .map_err(|(unit, why)| vec![(Some(unit), why)])?;
     // Rust has no effective-type rule: where some Rust code of the program accesses memory
     // with no type of its own (`Program::strict_aliasing_off`, which a unit read later may
     // set, and whose body a function of another Rust unit may follow), the code of every

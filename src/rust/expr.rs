@@ -1719,8 +1719,7 @@ impl<'a> Parser<'_, 'a> {
                 {
                     return self.generic_call(loc, &path, target, c, depth, expected);
                 }
-                if let Some(id) = self.names.static_id(&path)? {
-                    let ty = self.prog.globals[id as usize].ty;
+                if let Some((id, ty)) = self.names.static_object(&path)? {
                     let place = expr(loc, ty, EK::Global(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(place))));
                 }

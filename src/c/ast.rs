@@ -1012,6 +1012,9 @@ pub struct Program {
     /// Rust references use a distinct id from the raw pointer with the
     /// same layout. The key is the target type of the reference.
     pub(crate) rust_refs: HashMap<TypeId, TypeId>,
+    /// Rust array wrappers used to name opaque C storage. The size and
+    /// alignment allow address operations, but not typed field accesses.
+    pub(crate) rust_opaque_storage: std::collections::BTreeSet<TypeId>,
     /// Element type of each thin Rust NonNull scalar.
     pub(crate) rust_non_null: std::collections::BTreeMap<TypeId, TypeId>,
     /// Build-specific empty word of a Rust char with a unit alternative.

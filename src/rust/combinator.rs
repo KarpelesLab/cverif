@@ -39,7 +39,8 @@ impl<'a> Parser<'_, 'a> {
             return Err(format!("Rust callback '{name}' names a local value"));
         }
         let path = self.names.resolve(self.module, &name)?;
-        if self.names.static_id(&path)?.is_some() || self.generics.as_ref().is_some_and(|g| g.templates.contains(&path))
+        if self.names.static_object(&path)?.is_some()
+            || self.generics.as_ref().is_some_and(|g| g.templates.contains(&path))
         {
             return Err(format!("expected a non-generic Rust function item '{name}'"));
         }

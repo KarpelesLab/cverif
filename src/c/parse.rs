@@ -746,13 +746,76 @@ fn fortified(name: &str) -> Option<(&'static str, std::ops::Range<usize>)> {
     PRINTF.iter().find(|p| p.0 == plain).map(|&(p, at)| (p, at..at + 2))
 }
 
+struct RustObject {
+    unit: usize,
+    id: u32,
+    ty: TypeId,
+    immutable: bool,
+    storage: bool,
+}
+
 #[derive(Default)]
-pub struct Externs(HashMap<Rc<str>, Sym>);
+pub struct Externs {
+    symbols: HashMap<Rc<str>, Sym>,
+    rust_objects: Vec<RustObject>,
+}
 
 impl Externs {
+    /// A C definition can precede or follow the Rust declaration. Keep the
+    /// declared type until the definition that owns the storage is known.
+    pub(crate) fn rust_import(&mut self, prog: &mut Program, g: Global, storage: bool) -> Result<u32, String> {
+        let ty = g.ty;
+        let immutable = g.is_const;
+        let id = match self.symbols.get(&g.name) {
+            Some(Sym::Global(id)) if storage => *id,
+            _ => self.object(prog, g)?,
+        };
+        self.rust_objects.push(RustObject {
+            unit: prog.units.len(),
+            id,
+            ty,
+            immutable,
+            storage,
+        });
+        Ok(id)
+    }
+
+    pub(super) fn check_rust_imports(&self, p: &mut Program) -> Result<(), (usize, String)> {
+        for view in &self.rust_objects {
+            let g = &p.globals[view.id as usize];
+            if g.is_const == view.immutable && !g.is_volatile {
+                if g.ty == view.ty {
+                    continue;
+                }
+                // A bindgen storage wrapper describes only the extent and
+                // alignment of an immutable C object, never its fields.
+                if view.storage
+                    && view.immutable
+                    && g.defined
+                    && !p.is_atomic(g.ty)
+                    && !p.is_volatile(g.ty)
+                    && let Type::Record(record) = *p.ty(g.ty)
+                    && let r = &p.records[record as usize]
+                    && r.complete
+                    && !r.is_union
+                    && !r.vector
+                    && r.size != 0
+                    && p.size_of(view.ty) == Some(r.size)
+                    && p.align_of(view.ty) == p.align_of(g.ty)
+                    && g.init.as_ref().is_none_or(|i| i.bytes.len() == r.size as usize)
+                {
+                    p.rust_opaque_storage.insert(view.ty);
+                    continue;
+                }
+            }
+            return Err((view.unit, format!("incompatible declarations of {}", g.name)));
+        }
+        Ok(())
+    }
+
     /// Share an exported static with C declarations of the same symbol.
     pub(crate) fn object(&mut self, prog: &mut Program, g: Global) -> Result<u32, String> {
-        match self.0.get(&g.name) {
+        match self.symbols.get(&g.name) {
             Some(Sym::Global(id)) => {
                 let prev = &mut prog.globals[*id as usize];
                 if prev.ty != g.ty || prev.is_const != g.is_const || prev.is_volatile != g.is_volatile {
@@ -769,7 +832,7 @@ impl Externs {
             Some(_) => Err(format!("multiple definitions of {}", g.name)),
             None => {
                 let id = prog.globals.len() as u32;
-                self.0.insert(g.name.clone(), Sym::Global(id));
+                self.symbols.insert(g.name.clone(), Sym::Global(id));
                 prog.globals.push(g);
                 Ok(id)
             }
@@ -778,7 +841,7 @@ impl Externs {
 
     /// Link a function from another front end with the C declarations already read.
     pub(crate) fn function(&mut self, prog: &mut Program, f: Func) -> Result<u32, String> {
-        match self.0.get(&f.name) {
+        match self.symbols.get(&f.name) {
             Some(Sym::Func(id)) if f.body.is_none() => {
                 check_declared_return(prog, *id, f.ty.ret, f.loc);
                 Ok(*id)
@@ -790,7 +853,7 @@ impl Externs {
             Some(_) => Err(format!("multiple definitions of {}", f.name)),
             None => {
                 let id = prog.funcs.len() as u32;
-                self.0.insert(f.name.clone(), Sym::Func(id));
+                self.symbols.insert(f.name.clone(), Sym::Func(id));
                 prog.funcs.push(f);
                 Ok(id)
             }
@@ -882,7 +945,7 @@ pub(crate) fn parse_unit_decls(
         pos: 0,
         scopes: vec![HashMap::new()],
         tags: vec![HashMap::new()],
-        externs: &mut externs.0,
+        externs: &mut externs.symbols,
         builtin_funcs: HashMap::new(),
         locals: Vec::new(),
         cur_ret: VOID,

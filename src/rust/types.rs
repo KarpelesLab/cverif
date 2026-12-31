@@ -414,31 +414,41 @@ fn enumeration(prog: &mut Program, names: &mut Names, d: &Decl<'_>, path: &str) 
     Ok(ty)
 }
 
+fn plain_record(prog: &Program, names: &Names, ty: TypeId) -> bool {
+    !names.types.local_only.contains(&ty)
+        && !names.types.modified_layout.contains(&ty)
+        && !prog.rust_transparent.contains_key(&ty)
+        && !names.destructors.contains_key(&ty)
+}
+
+fn numeric(ty: TypeId) -> bool {
+    expr::integer(ty) || matches!(ty, FLOAT | DOUBLE)
+}
+
+/// bindgen describes an opaque C object by its storage, including
+/// alignment. Only arrays whose elements accept any bit pattern qualify.
+pub(super) fn ffi_storage(prog: &Program, names: &Names, ty: TypeId) -> bool {
+    let Type::Record(id) = *prog.ty(ty) else { return false };
+    let [field] = prog.records[id as usize].fields.as_slice() else {
+        return false;
+    };
+    names.types.has_struct_fields(ty)
+        && plain_record(prog, names, ty)
+        && memory::fixed(prog, field.ty).is_some_and(|(elem, _)| numeric(elem))
+}
+
 /// Only plain repr(C) records whose fields need no crate-specific
 /// validity or ownership information. Raw pointers are not references.
 pub(super) fn ffi_records<'a>(prog: &'a Program, names: &'a Names) -> impl Iterator<Item = TypeId> + 'a {
-    let numeric = |ty| expr::integer(ty) || matches!(ty, FLOAT | DOUBLE);
     names.types.structs.iter().copied().filter(move |&ty| {
-        if names.types.local_only.contains(&ty)
-            || names.types.modified_layout.contains(&ty)
-            || prog.rust_transparent.contains_key(&ty)
-            || names.destructors.contains_key(&ty)
-        {
+        if ffi_storage(prog, names, ty) {
+            return true;
+        }
+        if !plain_record(prog, names, ty) || names.types.generic_fields.contains_key(&ty) {
             return false;
         }
         let Type::Record(id) = *prog.ty(ty) else { return false };
         let fields = &prog.records[id as usize].fields;
-        // This includes bindgen's opaque storage wrappers. Import only
-        // the concrete layout already resolved by the defining crate.
-        // Even a zero-length array retains its element's alignment.
-        if let [field] = fields.as_slice()
-            && let Some((elem, _)) = memory::fixed(prog, field.ty)
-        {
-            return numeric(elem);
-        }
-        if names.types.generic_fields.contains_key(&ty) {
-            return false;
-        }
         fields.iter().all(|field| {
             numeric(field.ty) || !memory::is_ref(prog, field.ty) && prog.pointee(field.ty).is_some_and(numeric)
         })

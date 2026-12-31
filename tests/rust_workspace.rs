@@ -684,6 +684,82 @@ fn dependency_array_statics_keep_their_addresses_across_pointer_coercions() {
 }
 
 #[test]
+fn opaque_static_addresses_retain_the_c_definition_in_either_input_order() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    let dir = fixture("rust-c-storage-imports");
+    std::fs::create_dir_all(&dir).unwrap();
+    let c = dir.join("table.c");
+    let rust = dir.join("bindings.rs");
+    let definition = "const struct Font { unsigned size, weight; } font = {11, 42};";
+    let source = r#"
+        #[repr(C)] pub struct Array<T: Copy, const N: usize>(pub [T; N]);
+        type Font = Array<u32, 2usize>;
+        unsafe extern "C" { #[link_name="font"] static REGULAR: Font; }
+        #[no_mangle] pub extern "C" fn f() -> *const Font { unsafe { &REGULAR } }
+    "#;
+    // ldr r0,[pc]; bx lr; .word font; .word 11,42
+    let image = Image::from_raw(
+        &[0, 0x48, 0x70, 0x47, 8, 16, 0, 0, 11, 0, 0, 0, 42, 0, 0, 0],
+        0x1000,
+        "00001000 T f\n00001008 R font\n",
+    )
+    .unwrap();
+    for paths in [[c.clone(), rust.clone()], [rust.clone(), c.clone()]] {
+        let parse = |text: &str, bindings: &str| {
+            std::fs::write(&c, text).unwrap();
+            std::fs::write(&rust, bindings).unwrap();
+            c::parse_files(&paths, &Default::default())
+        };
+        let p = parse(definition, source).unwrap();
+        assert_eq!(p.globals.len(), 1);
+        let r = verify(&p, &image, &Default::default());
+        assert_eq!(r.funcs[0].status, Status::Proved);
+        assert_eq!(r.data_checked, 1);
+        assert!(r.data_issues.is_empty(), "{:?}", r.data_issues);
+        let p = parse(&definition.replace("42", "41"), source).unwrap();
+        assert_eq!(verify(&p, &image, &Default::default()).data_issues.len(), 1);
+        let advanced = source.replace("&REGULAR", "(&REGULAR as *const Font).wrapping_add(1)");
+        let p = parse(definition, &advanced).unwrap();
+        assert!(matches!(
+            verify(&p, &image, &Default::default()).funcs[0].status,
+            Status::Mismatch(_)
+        ));
+        for access in ["REGULAR.0[0]", "(&REGULAR).0[0]", "let p = &REGULAR; p.0[0]"] {
+            let read = source.replace("*const Font", "u32").replace("&REGULAR", access);
+            let p = parse(definition, &read).unwrap();
+            let result = verify(&p, &image, &Default::default());
+            assert!(
+                matches!(result.funcs[0].status, Status::Unsupported(_)),
+                "{access}: {:?}",
+                result.funcs[0]
+            );
+        }
+        for other in [
+            definition.replace("const ", ""),
+            definition.replace("const ", "const volatile "),
+            definition.replace("weight;", "weight, flags;"),
+            definition.replace("unsigned size, weight;", "unsigned short size, weight, x, y;"),
+            definition.replace("struct", "union").replace("11, 42", "11"),
+        ] {
+            assert!(parse(&other, source).is_err(), "{paths:?} {other}");
+        }
+        for other in [
+            source.replace("static REGULAR", "static mut REGULAR"),
+            source.replace("2usize", "1usize"),
+            source.replace("#[repr(C)]", ""),
+            source.replace("repr(C)", "repr(C, packed)"),
+            source.replace("Array<u32, 2usize>", "Array<bool, 8usize>"),
+        ] {
+            assert!(parse(definition, &other).is_err(), "{paths:?} {other}");
+        }
+    }
+}
+
+#[test]
 fn borrowed_layouts_select_one_cargo_target_even_with_skipped_crates() {
     use cverif::{
         c,

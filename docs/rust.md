@@ -274,6 +274,15 @@ The usual calling convention restrictions still apply. This support
 excludes other generic records, custom alignment, packing, Drop and
 method lookup on the imported struct.
 
+An immutable Rust `extern "C"` static of this array-wrapper type
+can name a `const` struct defined in the C sources. For example,
+`&FONT` can supply the address of a font to a C function. The C
+definition must have the same nonzero size and alignment as the
+wrapper. The verifier compares its initializer using the C definition,
+regardless of the order of the input files. It leaves field reads and
+typed dereferences of that opaque wrapper unsupported. The C record can
+contain pointers, bit fields or padding that the array does not describe.
+
 Without `--cargo-metadata`, a binary can still call its own package's
 library. cverif also reads simple one-line entries in `[dependencies]` such
 as `math = { path = "../math" }` and

@@ -65,8 +65,7 @@ fn initializer<'a>(
             name = modules::join(&name, src.ident()?);
         }
         let path = names.resolve(module, &name)?;
-        let id = names.static_id(&path)?.ok_or("unknown referenced static")?;
-        let target = prog.globals[id as usize].ty;
+        let (id, target) = names.static_object(&path)?.ok_or("unknown referenced static")?;
         init.relocs.push((0, SymRef::Global(id), 0));
         init.bytes.resize(4, 0);
         if let Some(elem) = memory::slice_elem(prog, ty) {
@@ -178,7 +177,7 @@ pub(super) fn collect(prog: &mut Program, externs: &mut Externs, krate: &mut Cra
             prog.rust_statics.insert(id);
             id
         };
-        names.statics.insert(path, Ok(id));
+        names.statics.insert(path, Ok((id, ty)));
     }
     let mut missing: Vec<_> = names
         .statics
@@ -217,7 +216,9 @@ pub(super) fn external(
             return Ok(());
         }
     };
-    let id = externs.object(prog, object(link.unwrap_or(name).into(), ty, write, loc, None))?;
-    names.statics.insert(path, Ok(id));
+    let storage = !write && types::ffi_storage(prog, names, ty);
+    let global = object(link.unwrap_or(name).into(), ty, write, loc, None);
+    let id = externs.rust_import(prog, global, storage)?;
+    names.statics.insert(path, Ok((id, ty)));
     Ok(())
 }

@@ -110,7 +110,7 @@ pub(super) struct Names {
     pub const_functions: HashMap<String, super::constant::Function>,
     pub const_names: HashSet<String>,
     pub block: super::constant::Scope,
-    pub statics: HashMap<String, Result<u32>>,
+    pub statics: HashMap<String, Result<(u32, super::TypeId)>>,
     pub current_impl: Option<super::TypeId>,
     pub associated: super::associated::Scope,
     pub interfaces: HashMap<super::TypeId, Vec<String>>,
@@ -688,7 +688,7 @@ impl Names {
             .and_then(|(lib, item)| lib.functions.get(&item).cloned()))
     }
 
-    pub(super) fn static_id(&self, path: &str) -> Result<Option<u32>> {
+    pub(super) fn static_object(&self, path: &str) -> Result<Option<(u32, super::TypeId)>> {
         let result = if let Some((lib, item)) = self.dependency_item(path)? {
             lib.names.statics.get(&item)
         } else {

@@ -10998,6 +10998,19 @@ impl<'a> CExec<'a> {
     // compute the pointer or index.
     fn borrowed_place(&mut self, ctx: &mut Ctx, lv: &Expr, ty: TypeId) -> R<(T, Bounds)> {
         let raw = self.rust_body() && self.prog().rust_refs.get(&lv.ty) != Some(&ty);
+        // An opaque Rust import shares the address and extent of the C
+        // definition. Forming its address does not read any of its bytes.
+        if let EK::Global(id) = lv.kind
+            && self.rust_body()
+            && self.prog().globals[id as usize].ty != lv.ty
+        {
+            let object = Expr {
+                kind: EK::Global(id),
+                loc: lv.loc,
+                ty: self.prog().globals[id as usize].ty,
+            };
+            return self.place_address(ctx, &object, raw);
+        }
         self.place_address(ctx, lv, raw)
     }
 
@@ -11015,6 +11028,12 @@ impl<'a> CExec<'a> {
             EK::Global(g) => {
                 let object = &p.globals[*g as usize];
                 let gty = object.ty;
+                if self.rust_body() && e.ty != gty {
+                    return Err(Stop::Unsupported(format!(
+                        "access to opaque Rust static '{}'",
+                        object.name
+                    )));
+                }
                 // A bad literal relocation can leave init_bytes unresolved.
                 // Reading the image as the source initializer in that case
                 // could give a Rust reference an invalid address.
@@ -11112,6 +11131,12 @@ impl<'a> CExec<'a> {
                 Ok((ctx.tm.add_const(base, (off - o) as u64), Some((base, n))))
             }
             EK::Deref(ptr) => {
+                // A reference to an opaque C static may have passed
+                // through locals and calls. Its Rust storage type tells
+                // us neither the C fields nor which bytes are padding.
+                if p.rust_opaque_storage.contains(&e.ty) && self.rust_body() {
+                    return self.unsupported("dereference of opaque Rust storage", e);
+                }
                 self.ptr_root = None;
                 // (Under `&` the lvalue is not accessed: `&s.a[n]` is one past the end.)
                 let formed = self.forming;
