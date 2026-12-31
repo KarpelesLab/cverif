@@ -76,6 +76,7 @@ pub(super) enum Callback<'a> {
     Local(Closure<'a>),
     // Function items passed directly as callbacks have no captures.
     Function(Loc, u32, Arc<FuncType>),
+    CStrAsPtr,
     NonZero(nonzero::Item<'a>),
     From(TypeId),
 }
@@ -391,6 +392,10 @@ impl<'a> Parser<'_, 'a> {
                 }
                 return Ok(self.call(loc, id, ft, args));
             }
+            Callback::CStrAsPtr => {
+                let [arg] = args.try_into().map_err(|_| "expected one CStr callback argument")?;
+                return self.cstr_as_ptr(arg);
+            }
             Callback::NonZero(item) => {
                 let [arg] = args.try_into().map_err(|_| "expected one NonZero callback argument")?;
                 return self.convert_nonzero(item, arg);
@@ -561,12 +566,20 @@ impl<'a> Parser<'_, 'a> {
             args.t = &args.t[..args.t.len() - 1];
         }
         let mut args = ungroup(args)?;
+        let mut item = args;
         let (mut call, moved) = if literal(args) {
             let moved = args.eat("move");
             (self.closure(args)?, moved)
         } else if let Some(item) = self.nonzero_member(&mut args) {
             args.done()?;
             return Ok(Callback::NonZero(item));
+        } else if args.t.last().is_some_and(|t| t.text == "as_ptr")
+            && let Ok(path) = methods::qualified(&mut item, &self.names, self.module)
+            && item.t.is_empty()
+            && !self.functions.contains_key(&path)
+            && self.names.standard_item(&path) == Some("ffi::CStr::as_ptr")
+        {
+            return Ok(Callback::CStrAsPtr);
         } else if let [ty, separator, method] = args.t
             && separator.text == "::"
             && method.text == "from"

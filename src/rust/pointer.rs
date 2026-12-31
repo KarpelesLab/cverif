@@ -42,6 +42,19 @@ impl Parser<'_, '_> {
             || self.names.types.has_struct_fields(ty) && self.names.types.require_layout(ty).is_ok()
     }
 
+    // A null pointer needs a concrete, thin raw pointer type. References
+    // and NonNull can have the same representation but exclude zero.
+    pub(super) fn null_pointer(&mut self, loc: Loc, ty: TypeId) -> Result<Expr> {
+        if tagged::raw_pointer(self.prog, ty)
+            && let Some(elem) = self.prog.pointee(ty)
+            && self.address_target(elem)
+            && self.prog.ptr_to(elem) == ty
+        {
+            return Ok(expr(loc, ty, EK::Const(0)));
+        }
+        Err("expected a known raw pointer target".into())
+    }
+
     pub(super) fn cast_pointee(&mut self, x: Expr, to: TypeId) -> Result<Expr> {
         if self.prog.rust_non_null.contains_key(&x.ty) || non_null::slice_pointer(self.prog, x.ty).is_some() {
             return self.non_null_cast(x, to);
@@ -437,16 +450,28 @@ impl<'a> Parser<'_, 'a> {
         Ok(sequence([value], self.layout_value(loc, ty, align)?))
     }
 
+    pub(super) fn cstr_as_ptr(&mut self, value: Expr) -> Result<Expr> {
+        if !cstr::view(self.prog, value.ty) {
+            return Err("CStr::as_ptr requires a CStr reference".into());
+        }
+        self.core_paths = true;
+        self.cstr_method(value, "as_ptr")
+    }
+
     /// The ordinary resolver has already followed imports and checked for
     /// source definitions. Keep the standard-library assumption explicit.
     pub(super) fn core_memory_call(&mut self, path: &str, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
         self.core_paths = true;
-        if path == "ffi::CStr::from_ptr" {
+        if matches!(path, "ffi::CStr::from_ptr" | "ffi::CStr::as_ptr") {
             let mut args = c.group("(")?;
-            let ptr = self.parse_expr(&mut args, 1, depth + 1)?;
+            let value = self.parse_expr(&mut args, 1, depth + 1)?;
             args.eat(",");
             args.done()?;
-            return self.cstr_from_ptr(ptr);
+            return if path == "ffi::CStr::as_ptr" {
+                self.cstr_as_ptr(value)
+            } else {
+                self.cstr_from_ptr(value)
+            };
         }
         if matches!(path, "mem::transmute" | "mem::transmute_copy") {
             return self.transmute_call(c, path == "mem::transmute_copy", depth);
@@ -525,10 +550,12 @@ impl<'a> Parser<'_, 'a> {
         }
         if matches!(path, "ptr::null" | "ptr::null_mut") {
             args.done()?;
-            let ty = expected
-                .filter(|&t| self.address_target(t))
-                .ok_or("expected a known pointer target")?;
-            return Ok(expr(args.loc(), self.prog.ptr_to(ty), EK::Const(0)));
+            let Some(elem) = expected else {
+                // A map_or callback or the other branch can supply the pointee.
+                return Ok(expr(args.loc(), expr::INFER_RAW_PTR, EK::Const(0)));
+            };
+            let ty = self.prog.ptr_to(elem);
+            return self.null_pointer(args.loc(), ty);
         }
         let ptr = self.parse_expr(&mut args, 1, depth + 1)?;
         if matches!(

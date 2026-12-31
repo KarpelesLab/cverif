@@ -194,6 +194,7 @@ impl<'a> Parser<'_, 'a> {
                 }
                 EK::Const(0) if x.ty == INFER_NON_NULL => self.non_null_address(x.loc, ty, None),
                 EK::Cast(address) if x.ty == INFER_NON_NULL => self.non_null_address(x.loc, ty, Some(*address)),
+                EK::Const(0) if x.ty == INFER_RAW_PTR => self.null_pointer(x.loc, ty),
                 EK::Cast(value) if x.ty == INFER_RAW_PTR && value.ty == INFER_NON_NULL => {
                     self.inferred_non_null_ptr(*value, ty)
                 }

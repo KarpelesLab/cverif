@@ -862,6 +862,7 @@ impl Names {
             || matches!(
                 item,
                 "ffi::CStr::from_ptr"
+                    | "ffi::CStr::as_ptr"
                     | "ffi::CStr::from_bytes_until_nul"
                     | "ffi::CStr::from_bytes_with_nul"
                     | "str::from_utf8"
@@ -996,7 +997,8 @@ impl Names {
             || matches!(
                 self.standard_item(path),
                 Some(
-                    "hint"
+                    "ffi::CStr"
+                        | "hint"
                         | "hint::Locality"
                         | "sync::atomic::spin_loop_hint"
                         | "cmp"

@@ -427,3 +427,52 @@ fn and_then_does_not_fall_back_to_another_method() {
         );
     }
 }
+
+fn arm_options() -> cverif::c::Options {
+    let mut opts = cverif::c::Options::default();
+    for flag in ["target_arch=\"arm\"", "target_os=\"none\"", "target_abi=\"eabi\""] {
+        opts.rust.add_cfg(flag).unwrap();
+    }
+    opts
+}
+
+#[test]
+fn rustc_cstr_pointer_callbacks() {
+    let opts = arm_options();
+    rust_source::check_fixture_configured("rust_cstr_callbacks", 5, &opts, |image| {
+        let src = include_str!("corpus/rust_cstr_callbacks.rs")
+            .replace("if active", "if !active")
+            .replace("wrapping_add(1)", "wrapping_add(2)");
+        let p = cverif::c::parse_text("rust_cstr_callbacks.rs", &src, &opts).unwrap();
+        let report = verify(&p, image, &Default::default());
+        assert_eq!(report.funcs.len(), 5);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn cstr_callbacks_and_inferred_null_require_exact_types() {
+    let image = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    let status = |src: &str, opts: &cverif::c::Options| {
+        let p = cverif::c::parse_text("callback.rs", src, opts).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    let opts = arm_options();
+    let src = r#"use core::ffi::CStr;
+        #[no_mangle] fn f()->*const u8 { Some(c"X").map_or(core::ptr::null(), CStr::as_ptr) }"#;
+    assert!(matches!(status(src, &Default::default()), Status::Unsupported(_)));
+    for wrong in [
+        src.replace("CStr::as_ptr", "other::ffi::CStr::as_ptr"),
+        src.replace("use core::ffi::CStr;", "struct CStr;"),
+        src.replace(r#"Some(c"X")"#, "Some(1u8)"),
+        src.replace("null()", "null::<u16>()"),
+    ] {
+        assert!(matches!(status(&wrong, &opts), Status::Unsupported(_)), "{wrong}");
+    }
+    for ty in ["u32", "&'static u32", "core::ptr::NonNull<u32>"] {
+        let wrong = format!("#[no_mangle] fn f()->{ty} {{ core::ptr::null_mut() }}");
+        assert!(matches!(status(&wrong, &opts), Status::Unsupported(_)), "{wrong}");
+    }
+}
