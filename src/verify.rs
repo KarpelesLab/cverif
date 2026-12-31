@@ -11491,7 +11491,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     m.mem.epoch = ev.epoch;
                 } else {
                     // What the call cannot reach keeps the binary's own contents (equal to
-                    // the source's, which keeps its own: see `CExec::world_copy`).
+                    // the source's, which keeps its own: see `CExec::keep_statics`).
                     let kept: Vec<T> = (ev.kept.iter())
                         .map(|&(a, n)| {
                             let mut init = image_init(job.image, m.mem.epoch, None);
@@ -16950,7 +16950,8 @@ fn verify_attempt(
     {
         let mut as_library = env.clone();
         as_library.unlinked_as_library = true;
-        // Freshness is also a compiler-visible contract (#217). Keep a
+        // The freshness of a new block (#217) and the memory untouched
+        // by free (#293) are compiler-visible contracts. Keep a
         // successful comparison as ordinary matched calls whenever it
         // suffices. The trial can remove a spurious counterexample, never
         // prove the caller: we cannot yet verify the allocator itself.
@@ -16958,6 +16959,9 @@ fn verify_attempt(
         as_library.trial_calloc = ctx.calloc_fold;
         as_library.hosted = true;
         let again = verify_function(prog, image, &as_library, fid, opts);
+        if ctx.allocators.contains("free") && again.report.assumes.iter().any(|a| a == HOSTED_GUESS) {
+            ctx.hosted_guessed = true;
+        }
         let relied = again.report.assumes.iter().any(|a| a == HYPOTHETICAL);
         if let Status::Mismatch(_) = &again.report.status {
             out.report.status = again.report.status;
@@ -17954,7 +17958,7 @@ fn readings(
 }
 
 /// How the result of a comparison starts that needs what the C library promises of an
-/// allocation, which the allocator of the image is not proved to keep (#217, #261).
+/// allocation, which the allocator of the image is not proved to keep (#217, #261, #293).
 const ALLOCATION_CONTRACTS: &str = "the comparison relies on unverified C library allocation contracts for ";
 
 /// In such a result: the promise is the alignment of what the functions named return.
@@ -17971,8 +17975,8 @@ const C11_OPEN: &str = "found only where C11 leaves open the result of fabs, fma
 const ALIGNMENT_RELIED: &str = "(read with the alignment the C library promises of a new block)";
 
 /// The result of a comparison that needs what the library promises of the allocation
-/// functions `names` (that a new object is apart from the others and as large as asked
-/// for) or of the alignment of what the functions `aligned` return (with whether the
+/// functions `names` (a new object's size and disjointness or the statics `free` leaves
+/// alone) or of the alignment of what the functions `aligned` return (with whether the
 /// program defines each itself), and is `label` with it.
 fn allocation_contracts(names: &[&str], aligned: Option<&BTreeSet<(&'static str, bool)>>, label: &str) -> String {
     let mut of = names.join(", ");
@@ -17995,9 +17999,11 @@ fn allocation_contracts(names: &[&str], aligned: Option<&BTreeSet<(&'static str,
     format!("{ALLOCATION_CONTRACTS}{of} ({label} under those contracts)")
 }
 
-/// Is `s` such a result for an alignment?
-fn alignment_unverified(s: &Status) -> bool {
-    matches!(s, Status::Inconclusive(why) if why.starts_with(ALLOCATION_CONTRACTS) && why.contains(ALIGNMENT_OF))
+/// A result left open on a compiler-visible allocator promise that a
+/// freestanding reading does not make.
+fn allocator_unverified(s: &Status) -> bool {
+    matches!(s, Status::Inconclusive(why) if why.starts_with(ALLOCATION_CONTRACTS)
+        && (why.contains(ALIGNMENT_OF) || why.contains("free")))
 }
 
 /// The two readings of a program of which nothing says whether it is hosted, as the results
@@ -18078,9 +18084,9 @@ fn hosted_reading(env: &CEnv, image: &Image, opts: &Options, preset: &Preset, ou
 /// Takes `HOSTED_GUESS` out of what the result `o` names, and says whether the result is due
 /// its other reading (`hosted_reading`): it was read by whether the program is hosted, and
 /// is a proof or a difference.  (A result that is neither stays what it is: the other
-/// reading could not make it either.)  Also a comparison left open on the alignment the
-/// library promises of a new block (`alignment_unverified`), which is a hosted program's
-/// only: the result then says what the function is in the other build too.
+/// reading could not make it either.)  Also a comparison left open on a hosted allocator
+/// contract (`allocator_unverified`), so the result says what the function is in the
+/// other build too.
 fn hosted_guess_taken(o: &mut FuncOutcome) -> bool {
     let n = o.report.assumes.len();
     o.report.assumes.retain(|a| a != HOSTED_GUESS);
@@ -18088,7 +18094,7 @@ fn hosted_guess_taken(o: &mut FuncOutcome) -> bool {
         && (matches!(
             o.report.status,
             Status::Proved | Status::Bounded(_) | Status::Mismatch(_)
-        ) || alignment_unverified(&o.report.status))
+        ) || allocator_unverified(&o.report.status))
 }
 
 /// The result `o` of a function read as a hosted program's, made the weaker of that and
@@ -18098,9 +18104,8 @@ fn weaker_hosted_reading(o: &mut FuncOutcome, a: Option<&FuncReport>) {
     let ok = |s: &Status| matches!(s, Status::Proved | Status::Bounded(_));
     let (first, what) = (HOSTED_READ, FREESTANDING_READ);
     let status = match a.map(|a| &a.status) {
-        // (Open on an allocation's alignment where hosted, see `hosted_guess_taken`: it
-        // stays so.)
-        None if alignment_unverified(&o.report.status) => None,
+        // (Open on a hosted allocator contract, see `hosted_guess_taken`: it stays so.)
+        None if allocator_unverified(&o.report.status) => None,
         None if ok(&o.report.status) => Some(Status::Inconclusive(format!(
             "not_sure: proved where {first}, but not verified where {what}"
         ))),

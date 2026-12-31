@@ -594,7 +594,7 @@ pub struct Ctx {
     /// call because the input refers to the routine without having its code (see
     /// `c::exec::CEnv::unlinked_builtins`).
     pub(crate) unlinked_builtin: std::collections::BTreeSet<String>,
-    /// Hosted allocation calls, whose freshness the compiler may use.
+    /// Hosted allocation calls whose freshness or effects on memory the compiler may use.
     pub(crate) allocators: std::collections::BTreeSet<&'static str>,
     /// The allocation functions called where the alignment of what they return is the C
     /// library's promise (`c::exec::CExec::allocation_alignment`), and whether the program
@@ -4868,7 +4868,7 @@ pub struct Event {
     /// The source body returns the known result from the arguments alone on this path.
     pub(crate) can_elide: bool,
     /// World memory that a call which otherwise may change any of it leaves as it was
-    /// (`memcpy`, `memmove`, `memset` into memory of the world cannot reach a `static` whose
+    /// (a copy or fill, or `free` on an allocator trial, cannot reach a `static` whose
     /// address is never taken): (address, size) of each piece, which both sides hold after
     /// the call as they did before it.
     pub kept: Vec<(T, u8)>,

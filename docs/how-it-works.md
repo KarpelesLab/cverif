@@ -3436,6 +3436,41 @@ result says `malloc, which the program defines`. A function that only returns
 what `malloc` returned is not one of the library's: its callers have the
 alignment their own accesses give, no more.
 
+### A private static across `free`
+
+A compiler can keep the value of a file-private pointer in a register
+while freeing a node from a queue ([#293](https://github.com/KarpelesLab/cverif/issues/293)).
+
+```c
+static struct queue *q;
+void init(struct queue *p) { q = p; }
+
+void clear(void) {
+    while (q && q->count) {
+        struct node *n = q->front;
+        q->front = n->next;
+        q->count--;
+        free(n);
+    }
+}
+```
+
+An ordinary external function could call `init` and change `q`, even
+if the program never takes the address of `q`. The first comparison
+allows that change. If it finds a difference, cverif can try the
+comparison again under the contract of the C library's `free`.
+On this reading, each side keeps its own value of `q` across the call.
+The contents of the queue that `q` points to can still change. Both sides
+must still call `free` with matching arguments and memory.
+
+This reading requires a hosted build with the built-in enabled and a
+declaration of `void free(void *)` with external linkage and no definition
+in the supplied source. It excludes volatile objects and objects whose
+addresses may escape. A comparison that depends on this contract is
+`INCONCLUSIVE` because cverif has no independent proof that the linked
+allocator obeys it. If the build options are unknown, the report also
+gives the result with the built-in disabled.
+
 ## Endless loops and functions that do not return
 
 A loop that never ends and does nothing (`for (;;) {}`, the usual body of a

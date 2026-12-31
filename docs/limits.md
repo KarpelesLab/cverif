@@ -699,6 +699,12 @@ types, calling conventions, overflow assumptions and source constructs.
   the compiler aligned on their account must have its alignment from the
   source's own access (a store through a pointer to a structure, C11
   6.3.2.3p7), or is a MISMATCH.
+- A hosted call to [`free`](how-it-works.md#a-private-static-across-free)
+  may leave a private static unchanged when the program never takes its
+  address. A result that relies on this unverified library contract is
+  INCONCLUSIVE. The retry is disabled by `-ffreestanding`, `-fno-builtin`
+  or `-fno-builtin-free`. Turning off `free` alone leaves the four
+  allocation functions' alignment rules unchanged.
 - **Output calls the compiler replaces** (`puts` for `printf("text\n")`, see
   [how-it-works.md](how-it-works.md#output-calls-the-compiler-replaces)) are
   taken for the forms listed there only, and so are the calls they delete

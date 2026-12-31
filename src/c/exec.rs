@@ -6735,8 +6735,10 @@ pub struct CExec<'a> {
     /// The call being made has a meaning the C library gives its name (see
     /// `CEnv::library_here`): `Event::library`.
     pending_library: bool,
+    /// A call of the hosted `free`, with whether its build options are unknown (#293).
+    pending_free: Option<bool>,
     /// The next event is a call of `memcpy`, `memmove`, `memset` or `strncpy` whose
-    /// destination is not in a local (see `world_copy`): (destination, length).
+    /// destination is not in a local (see `keep_statics`): (destination, length).
     pending_world: Option<(T, T)>,
     /// The next event is a call of a string copy, concatenation or formatting function into
     /// memory of the world that writes only bytes of the range [start, start + length) (see
@@ -7709,6 +7711,7 @@ impl<'a> CExec<'a> {
             pending_pure: false,
             pending_locals: None,
             pending_library: false,
+            pending_free: None,
             pending_world: None,
             pending_string: None,
             loaded: Vec::new(),
@@ -15232,7 +15235,7 @@ impl<'a> CExec<'a> {
                     && self.library_call(ctx, f)
                 {
                     // Into memory of the world: what it cannot reach keeps its value (see
-                    // `world_copy`; `strncpy` writes exactly its `n` bytes, as above).
+                    // `keep_statics`; `strncpy` writes exactly its `n` bytes, as above).
                     self.pending_world = Some((vals[0].0, vals[2].0));
                     // A destination formed by a step forward lies above its operand (see
                     // `forward`): `memcpy(p + 3, s, n)` cannot reach `p[0]`.
@@ -15342,6 +15345,9 @@ impl<'a> CExec<'a> {
                     && !noreturn
                     && !self.env.replaceable.get(fid as usize).copied().unwrap_or(false)
                     && self.env.writes_no_memory(fid as usize);
+                if &*f.name == "free" && !indirect && !twice && !noreturn {
+                    self.pending_free = self.hosted_free(ctx, f, &pure_args);
+                }
                 let mut r = self.event(ctx, &f.name, vals, ret, noreturn);
                 let event = self.events.last_mut().expect("the call event");
                 event.copy_member = member;
@@ -16765,12 +16771,13 @@ impl<'a> CExec<'a> {
             self.pending_world = None;
             self.pending_string = None;
         }
-        // A copy or fill into memory of the world: the statics it cannot reach, with their
-        // values now (see `world_copy`).
-        let kept = match self.pending_world {
-            Some((dst, n)) => self.world_copy(ctx, dst, n),
-            None => Vec::new(),
+        // The statics a copy, fill or trial of `free` cannot reach, with their values now.
+        let kept = match (self.pending_world, self.pending_free.take()) {
+            (Some((dst, n)), _) => self.sealed_apart(ctx, dst, n),
+            (_, Some(unknown)) => self.free_statics(ctx, unknown),
+            _ => Vec::new(),
         };
+        let kept = self.keep_statics(ctx, kept);
         // The range of world memory a copy, fill or string call writes in.
         let range = self.pending_world.or(self.pending_string.take());
         // And what this path stored or loaded in world memory, with its values now (see
@@ -17406,14 +17413,10 @@ impl<'a> CExec<'a> {
         out
     }
 
-    /// A call of `memcpy`, `memmove` or `memset` with destination `dst` of the world and
-    /// length `n` (see `pending_world`): the statics it leaves as they were (see
-    /// `sealed_apart`), with their values now, in pieces of at most four bytes: (address,
-    /// size, value).  Only the statics the functions being run name: the others are read
-    /// from memory after the call as before, which is never wrong.
-    fn world_copy(&mut self, ctx: &mut Ctx, dst: T, n: T) -> Vec<(T, u8, T)> {
+    /// Values of the statics a call leaves unchanged, in pieces of at most four bytes.
+    fn keep_statics(&mut self, ctx: &mut Ctx, statics: Vec<(u32, u32)>) -> Vec<(T, u8, T)> {
         let mut out = Vec::new();
-        for (addr, size) in self.sealed_apart(ctx, dst, n) {
+        for (addr, size) in statics {
             let mut off = 0;
             while off < size {
                 let k: u8 = if size - off >= 4 && (addr + off) % 4 == 0 { 4 } else { 1 };
@@ -17447,25 +17450,10 @@ impl<'a> CExec<'a> {
         if ctx.region(dst).is_some() {
             return Vec::new();
         }
-        let p = self.prog();
-        let named = self.named_globals();
         let zero = ctx.tm.konst(32, 0);
         let empty = ctx.tm.eq(n, zero);
-        let mut out = Vec::new();
-        for g in named {
-            let Some(&(addr, size)) = self.env.sealed.get(&g) else {
-                continue;
-            };
-            let gl = &p.globals[g as usize];
-            // (A static some local pointer holds is reachable through it.)
-            if gl.is_volatile
-                || p.is_volatile(gl.ty)
-                || size > 256
-                || out.len() >= 32
-                || self.env.holders.values().any(|gs| gs.contains(&g))
-            {
-                continue;
-            }
+        let out = self.sealed_statics(false);
+        for &(addr, size) in &out {
             let base = ctx.tm.konst(32, addr as u64);
             let d1 = ctx.tm.sub(dst, base);
             let s1 = ctx.tm.konst(32, size as u64);
@@ -17477,6 +17465,31 @@ impl<'a> CExec<'a> {
             let ok = ctx.tm.or(empty, apart);
             if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
                 ctx.ub.push(ok);
+            }
+        }
+        out
+    }
+
+    /// Small nonvolatile statics named by the current functions whose
+    /// addresses escape neither through the program nor a local pointer.
+    fn sealed_statics(&self, placed_only: bool) -> Vec<(u32, u32)> {
+        let p = self.prog();
+        let named = self.named_globals();
+        let mut out = Vec::new();
+        for g in named {
+            let Some(&(addr, size)) = self.env.sealed.get(&g) else {
+                continue;
+            };
+            let gl = &p.globals[g as usize];
+            // (A static some local pointer holds is reachable through it.)
+            if gl.is_volatile
+                || p.is_volatile(gl.ty)
+                || size > 256
+                || out.len() >= 32
+                || (placed_only && (NO_BINARY_ADDRESS.contains(&addr) || self.env.split.contains_key(&g)))
+                || self.env.holders.values().any(|gs| gs.contains(&g))
+            {
+                continue;
             }
             out.push((addr, size));
         }

@@ -44,6 +44,47 @@ fn declared_allocator(p: &Program, f: &Func) -> Option<&'static str> {
 }
 
 impl CExec<'_> {
+    /// A direct call of `free` declared as in C11 7.22.3.3 in a unit where
+    /// it is a built-in, with whether the build options are known only by
+    /// trying both readings (as for `allocation_alignment`).
+    pub(super) fn hosted_free(&self, ctx: &Ctx, f: &Func, args: &[T]) -> Option<bool> {
+        if !self.env.hosted
+            || self.rust_body()
+            || f.body.is_some()
+            || f.opaque
+            || f.is_static
+            || !f.ty.proto
+            || f.ty.variadic
+            || f.ty.ret != VOID
+            || !matches!(f.ty.params.as_slice(), &[a] if matches!(self.prog().ty(a), Type::Ptr(VOID)))
+            || !matches!(args, &[a] if ctx.tm.width(a) == 32)
+            || self.env.canon.contains_key("free")
+            || self.env.sealed.is_empty()
+        {
+            return None;
+        }
+        let (off, unknown) = self.builtins_off();
+        (off & crate::c::ast::alloc_builtin("free") == 0).then_some(unknown || !self.env.hosted_known)
+    }
+
+    /// GCC keeps an unaddressed static in a register across a call of
+    /// `free` (#293). A replacement may call back into the program, so
+    /// use this contract only in the allocator trial. Keep the call,
+    /// its argument and the effects on all other memory.
+    pub(super) fn free_statics(&mut self, ctx: &mut Ctx, unknown: bool) -> Vec<(u32, u32)> {
+        let statics = self.sealed_statics(true);
+        if statics.is_empty() {
+            return Vec::new();
+        }
+        ctx.allocators.insert("free");
+        if !self.env.trial_allocations {
+            return Vec::new();
+        }
+        self.pending_library = true;
+        ctx.hosted_guessed |= unknown;
+        statics
+    }
+
     pub(super) fn allocation_call(&self, ctx: &mut Ctx, f: &Func, args: &[T]) -> Option<&'static str> {
         if !self.env.hosted
             || self.rust_body()

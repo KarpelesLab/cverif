@@ -318,3 +318,121 @@ fn a_null_test_after_a_fill_or_a_copy_is_the_built_ins_to_drop() {
         assert_eq!(s, Status::Proved, "__builtin_memset, hosted {hosted}");
     }
 }
+
+// GCC 16.2.1 -mcpu=cortex-m4 -mthumb -O2 (#293). The static pointer q
+// lives at 0x20000000. Its value stays in r4 across the call to free,
+// but the loop loads the count through r4 again after every call.
+// The linked free is only a stub, so its contract remains unverified.
+const CLEAR: &[u16] = &[
+    0x4b08, 0xb510, 0x681c, 0xb93c, 0xe009, 0x6820, 0x6802, 0x3b01, 0xe9c4, 0x2300, 0xf000, 0xf808, 0x6863, 0x2b00,
+    0xd1f5, 0x2001, 0xbd10, 0xbf00, 0x0000, 0x2000, 0x4770,
+];
+const CLEAR_NM: &str = "8000 28 T f\n8028 2 T free\n20000000 4 b q\n";
+const QUEUE: &str = "
+    void free(void *);
+    struct node { struct node *next; };
+    struct queue { struct node *front; int count; };
+    static struct queue *q;
+    void init(struct queue *x) { q = x; }
+    int f(void) {
+        while (q && q->count) {
+            struct node *n = q->front;
+            q->front = n->next;
+            q->count--;
+            free(n);
+        }
+        return 1;
+    }";
+
+#[test]
+fn retaining_a_private_queue_pointer_across_free_needs_the_library_contract() {
+    let check = |hosted, flags| compare_built(CLEAR, CLEAR_NM, QUEUE, hosted, flags, true);
+    let promise = "unverified C library allocation contracts for free (PROVED under those contracts)";
+    for flags in [None, Some("-O2 -fno-builtin-malloc")] {
+        let status = check(Some(true), flags);
+        assert!(
+            matches!(&status, Status::Inconclusive(m) if m.contains(promise)),
+            "{flags:?}: {status:?}"
+        );
+    }
+    let status = check(None, None);
+    assert!(
+        matches!(&status, Status::Inconclusive(m)
+            if m.starts_with("not_sure: ") && m.contains(promise) && m.contains("-ffreestanding") && m.contains("MISMATCH")),
+        "{status:?}"
+    );
+    for (hosted, flags) in [
+        (false, None),
+        (true, Some("-fno-builtin")),
+        (true, Some("-fno-builtin-free")),
+    ] {
+        let status = check(Some(hosted), flags);
+        assert!(matches!(status, Status::Mismatch(_)), "{hosted} {flags:?}: {status:?}");
+    }
+}
+
+#[test]
+fn free_does_not_hide_queue_changes_or_calls_to_other_functions() {
+    // With external linkage GCC reloads q after free. With either
+    // linkage this code agrees without any library contract.
+    let reload = [
+        0xb510, 0x4c09, 0x6823, 0xb943, 0xe00b, 0x6818, 0x6802, 0xe9c3, 0x2100, 0xf000, 0xf80b, 0x6823, 0xb11b, 0x685a,
+        0x1e51, 0x2a00, 0xd1f3, 0x2001, 0xbd10, 0xbf00, 0x0000, 0x2000, 0x4770,
+    ];
+    let nm = "8000 2c T f\n802c 2 T free\n20000000 4 B q\n";
+    let external = QUEUE.replace("static ", "");
+    assert_eq!(
+        compare_built(&reload, nm, &external, Some(true), None, true),
+        Status::Proved
+    );
+    let private = nm.replace(" B q", " b q");
+    assert_eq!(
+        compare_built(&reload, &private, QUEUE, Some(true), None, true),
+        Status::Proved
+    );
+
+    // Only the private slot can be kept. An ordinary external function
+    // can call init, and a user-defined free has its own effects.
+    for (src, nm) in [
+        (external, CLEAR_NM.replace(" b q", " B q")),
+        (QUEUE.replace("*q;", "*volatile q;"), CLEAR_NM.into()),
+        (QUEUE.replace("void free(", "int free("), CLEAR_NM.into()),
+        (QUEUE.replace("free(void *)", "free()"), CLEAR_NM.into()),
+        (QUEUE.replace("free(void *)", "free(char *)"), CLEAR_NM.into()),
+        (
+            format!("{QUEUE} struct queue **slot(void) {{ return &q; }}"),
+            CLEAR_NM.into(),
+        ),
+        (QUEUE.replace("free", "release"), CLEAR_NM.replace("free", "release")),
+        (format!("{QUEUE} void free(void *p) {{ q = 0; }}"), CLEAR_NM.into()),
+        (QUEUE.replace("q->count--", "q->count -= 2"), CLEAR_NM.into()),
+        (QUEUE.replace("free(n)", "free(q->front)"), CLEAR_NM.into()),
+    ] {
+        let status = compare_built(CLEAR, &nm, &src, Some(true), None, true);
+        assert!(matches!(status, Status::Mismatch(_)), "{src}: {status:?}");
+    }
+}
+
+#[test]
+fn free_can_change_what_the_private_pointer_points_to() {
+    // r4 saves *slot before the call. Keeping slot itself across free
+    // must still leave the value read through it after the call unknown.
+    let code = [
+        0xb510, 0x4c03, 0x6824, 0x6824, 0xf000, 0xf804, 0x4620, 0xbd10, 0x0000, 0x2000, 0x4770,
+    ];
+    let symbols = "8000 14 T f\n8014 2 T free\n20000000 4 b slot\n";
+    let check = |body| {
+        let src = format!(
+            "void free(void *);
+            static unsigned *slot;
+            void set(unsigned *x) {{ slot = x; }}
+            unsigned f(void *n) {{ {body} }}"
+        );
+        compare_built(&code, symbols, &src, Some(true), None, true)
+    };
+    assert_eq!(check("unsigned t = *slot; free(n); return t;"), Status::Proved);
+    for body in ["free(n); return *slot;", "unsigned *t = slot; free(n); return *t;"] {
+        let status = check(body);
+        assert!(matches!(status, Status::Mismatch(_)), "{body}: {status:?}");
+    }
+}
