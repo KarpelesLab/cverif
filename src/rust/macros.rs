@@ -276,6 +276,12 @@ const UNTOLD_TOKENS: &str = "a C string literal or a raw lifetime in a macro is 
                              several before, and the edition is not known: give --edition, or the messages of the \
                              Cargo build";
 
+/// An invocation whose original arguments are no longer present in the
+/// expression token stream. It may have captured local variables.
+pub(super) fn opaque_invocation(text: &str) -> bool {
+    matches!(text, "<unexpanded>" | UNTOLD_TOKENS)
+}
+
 pub(super) fn expand<'s>(
     tokens: Vec<Token<'s>>,
     opts: &Options,

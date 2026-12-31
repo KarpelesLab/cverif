@@ -280,6 +280,17 @@ impl<'a> Parser<'_, 'a> {
         if moved || !self.names.destructors.is_empty() || !self.vector_lengths.is_empty() {
             // Move closures snapshot captured scalar values at definition,
             // even if a Copy variable is assigned again before the call.
+            // A move closure can own a guard even if it is never called.
+            // Formatting macros can capture names from literal text alone,
+            // including escaped braces and names. An opaque invocation can
+            // hide the entire argument list, even without `move`.
+            let tokens = closure.body.t;
+            let hidden = tokens.iter().any(|t| macros::opaque_invocation(t.text))
+                || moved
+                    && tokens.iter().any(|t| t.text == "!")
+                    && tokens
+                        .iter()
+                        .any(|t| string::is_literal(t.text) && t.text.contains(['{', '\\']));
             let mut seen = std::collections::HashSet::new();
             for slot in closure.scope.iter_mut().rev() {
                 let local = self.locals[*slot as usize].clone();
@@ -292,8 +303,17 @@ impl<'a> Parser<'_, 'a> {
                     || !moved && !owner && !vector
                     || !vector && tagged::unit(self.prog, local.ty)
                     || closure.params.iter().any(|p| p.pattern.binds(captured))
-                    || !closure.body.t.iter().any(|t| t.local_name() == captured)
                 {
+                    continue;
+                }
+                if hidden && (owner || vector) {
+                    return Err("Rust macro may capture a value with a destructor".into());
+                }
+                let refers = |t: &Token<'_>| {
+                    let name = t.local_name();
+                    name.strip_prefix("r#").unwrap_or(name) == captured
+                };
+                if !tokens.iter().any(refers) {
                     continue;
                 }
                 // Even a closure without `move` can take ownership,
@@ -310,7 +330,7 @@ impl<'a> Parser<'_, 'a> {
                     }
                     let mut body = closure.body;
                     while !body.t.is_empty() {
-                        let used = body.local_name() == captured;
+                        let used = refers(&body.t[0]);
                         body.next()?;
                         if used {
                             self.literal_vec_method(loc, self.vector_lengths[slot], &mut body)?;

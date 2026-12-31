@@ -10,7 +10,7 @@ fn rustc_guard_drop_order() {
 
 fn status(body: &str) -> Status {
     let src = format!(
-        "#[repr(C)] struct Guard {{p:*mut u32,value:u32}}
+        "#[derive(Debug)] #[repr(C)] struct Guard {{p:*mut u32,value:u32}}
         impl Drop for Guard {{fn drop(&mut self) {{unsafe {{ *self.p = self.value; }} }} }}
         #[no_mangle] pub fn f(x:&mut u32){{let p=x as *mut u32; {body}}}"
     );
@@ -37,6 +37,22 @@ fn construction_order_controls_last_store() {
         status("let mut a=Guard{p,value:7}; a=Guard{p,value:8};"),
         Status::Mismatch(_)
     ));
+}
+
+#[test]
+fn uncalled_closures_may_own_guards_through_raw_names_and_format_strings() {
+    // The closure drops before b. If it owns a, the last store is 8,
+    // even though the closure body never runs. The binary stores 7.
+    let pair = "let a=Guard{p,value:7}; let b=Guard{p,value:8};";
+    assert_eq!(status(&format!("{pair} let c = move || ();")), Status::Proved);
+    for body in [
+        "drop(r#a)",
+        r#"{ let _ = core::format_args!("{a:?}"); }"#,
+        r#"{ let _ = core::format_args!("\u{7b}\x61:?}"); }"#,
+    ] {
+        let result = status(&format!("{pair} let c = move || {body};"));
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+    }
 }
 
 #[test]
