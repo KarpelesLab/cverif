@@ -774,6 +774,7 @@ impl Solver {
 
     /// Create a fresh variable and return its index.
     pub fn new_var(&mut self) -> u32 {
+        self.usable();
         if let Some(r) = &mut self.record {
             r.ops.push(Record::NEW_VAR);
         }
@@ -2178,6 +2179,7 @@ impl Solver {
     /// recorded as a [`Step`] (see [`crate::certify`]), and every `Unsat` answer names the
     /// clause that justifies it (`unsat_clause`).  Call before adding clauses.
     pub fn enable_proof(&mut self) {
+        self.usable();
         if let Some(r) = &mut self.record {
             r.ops.push(Record::PROOF);
         }
@@ -2190,6 +2192,7 @@ impl Solver {
 
     /// The proof steps recorded since the previous call.
     pub fn take_proof(&mut self) -> Trace {
+        self.usable();
         self.proof.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
@@ -2518,6 +2521,7 @@ impl Solver {
     /// starts from those clauses with the opposite phase preference and none of the learnt
     /// clauses.  Call before adding clauses.  Roughly doubles the cost; meant for tests.
     pub fn enable_checking(&mut self) {
+        self.usable();
         if let Some(r) = &mut self.record {
             r.ops.push(Record::CHECKING);
         }
@@ -2641,6 +2645,7 @@ impl Solver {
     /// The variable takes part in every focused solve (see `solve_focused`): for the
     /// variables of clauses added for no query in particular.
     pub fn pin(&mut self, var: u32) {
+        self.usable();
         if let Some(r) = &mut self.record {
             r.op(Record::PIN, &[], [var]);
         }
@@ -2660,6 +2665,7 @@ impl Solver {
     /// open (`model_has`); the caller must check it (the prover evaluates its query under it)
     /// and solve again with `solve` if it is not one.  With self-checking on, `solve`.
     pub fn solve_focused(&mut self, assumptions: &[Lit], max_conflicts: u64, vars: &[u32]) -> SatResult {
+        self.usable();
         if self.log.is_some() {
             return self.solve(assumptions, max_conflicts);
         }
@@ -4424,6 +4430,7 @@ mod tests {
         };
         let refused = |call: &dyn Fn(&mut Solver)| {
             let mut s = unwound();
+            s.record = Some(Box::default());
             let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&mut s)))
                 .expect_err("the solver is not used again");
             let e = e.downcast_ref::<String>().expect("a message");
@@ -4431,6 +4438,10 @@ mod tests {
                 e.contains("the solver is used after a call to it unwound") && e.contains("decision level 1"),
                 "{e}"
             );
+            // Refuse before recording another call or preparing a focus.
+            assert!(s.record.as_ref().unwrap().ops.is_empty());
+            assert_eq!(s.num_vars(), 4);
+            assert!(!s.focused && s.focus.heap.is_empty());
         };
         refused(&|s| {
             s.add_clause(&[neg(a)]);
@@ -4442,7 +4453,16 @@ mod tests {
             s.solve(&[], NO_LIMIT);
         });
         refused(&|s| {
-            s.solve_focused(&[pos(d)], NO_LIMIT, &[a, d, b, c]);
+            s.solve_focused(&[pos(d)], NO_LIMIT, &[a, d, b, c, 4]);
+        });
+        refused(&|s| {
+            s.new_var();
+        });
+        refused(&|s| s.pin(4));
+        refused(&Solver::enable_checking);
+        refused(&Solver::enable_proof);
+        refused(&|s| {
+            s.take_proof();
         });
         // What going on gave: `a` is false in a model of the clauses, and with `!a` added
         // (dropped: `a` is assigned, by the assumption of the solve that unwound) there is
