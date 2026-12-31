@@ -247,7 +247,8 @@ OPTIONS:
                            Result layout, e.g. 'Result<u8,app::Error> ok=0x110002',
                            borrowed enum, e.g. 'app::Font size=1 align=1 <variant>@0', or
                            borrowed struct or standalone async constructor layout, e.g.
-                           'app::Guard size=8 align=4 target@0 len@4' (repeatable)
+                           'app::Guard size=8 align=4 target@0 len@4' or
+                           'app::Pair size=8 align=4 0@4 1@0' for a tuple struct (repeatable)
     --rust-char-empty <N>  Empty variant beside a Rust char (0x110000 or 0xffffffff)
     --rust-enum-empty <SPEC>
                            Empty variant beside a fieldless Rust enum, e.g.

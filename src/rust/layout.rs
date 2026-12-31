@@ -55,6 +55,8 @@ impl Options {
     /// supply the full Rust path, size, alignment and each field offset in bytes, e.g.
     /// `app::buf::Guard size=8 align=4 target@0 len@4` or
     /// `app::task::<future> size=8 align=4 x@0 <state>@4`.
+    /// Tuple structs use declaration indices, as in
+    /// `app::Pair size=8 align=4 0@4 1@0`.
     pub fn add_layout(&mut self, fact: &str) -> Result<()> {
         let mut words = fact.split_ascii_whitespace();
         let path = words.next().ok_or("expected Rust layout path")?;
