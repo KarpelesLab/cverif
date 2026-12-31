@@ -5462,6 +5462,8 @@ fn rust_literal_vec_only_exposes_the_length() {
     assert_eq!(raw(&imported, two), Status::Proved);
     let shadow = VEC_LENGTH.replace("x.len()", "let x = 1usize; x");
     assert_eq!(raw(&shadow, one), Status::Proved);
+    let borrowed = VEC_LENGTH.replace("x.len()", "let g = || x.len(); g()");
+    assert_eq!(raw(&borrowed, two), Status::Proved);
 
     let tick = VEC_LENGTH.replace("#[no_mangle]", "extern \"C\" {fn tick() -> u8;} #[no_mangle]");
     for source in [
@@ -5469,6 +5471,7 @@ fn rust_literal_vec_only_exposes_the_length() {
             .replace("let x", "let mut x")
             .replace("x.len()", "x.push(3); x.len()"),
         VEC_LENGTH.replace("x.len()", "let y = x; y.len()"),
+        VEC_LENGTH.replace("x.len()", "let g = move || x.len(); g()"),
         VEC_LENGTH.replace("x.len()", "x.as_ptr() as usize"),
         VEC_LENGTH.replace("x.len()", "x.capacity()"),
         tick.replace("1, 2", "1, unsafe {tick()}"),

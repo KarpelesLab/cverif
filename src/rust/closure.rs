@@ -285,9 +285,12 @@ impl<'a> Parser<'_, 'a> {
                 let local = self.locals[*slot as usize].clone();
                 let captured = &*local.name;
                 let owner = drops::needs_drop(self.prog, &self.names, local.ty);
+                // A length-only Vec occupies a scope slot with type VOID.
+                // It still transfers ownership when captured by value.
+                let vector = self.vector_lengths.contains_key(slot);
                 if !seen.insert(local.name.clone())
                     || !moved && !owner
-                    || tagged::unit(self.prog, local.ty)
+                    || !vector && tagged::unit(self.prog, local.ty)
                     || closure.params.iter().any(|p| p.pattern.binds(captured))
                     || !closure.body.t.iter().any(|t| t.local_name() == captured)
                 {
@@ -300,7 +303,7 @@ impl<'a> Parser<'_, 'a> {
                     return Err("unsupported Rust guard capture".into());
                 }
                 if self.closures.contains_key(slot)
-                    || self.vector_lengths.contains_key(slot)
+                    || vector
                     || self.futures.marker(*slot)
                     || self.prog.types.get(local.ty as usize).is_none()
                 {
