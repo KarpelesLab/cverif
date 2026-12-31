@@ -6,7 +6,7 @@ fn indices(len: usize) -> impl Iterator<Item = (usize, usize)> {
 }
 
 #[unsafe(no_mangle)]
-pub fn expand(input: [u8; 3], output: &mut [u8; 6]) {
+pub fn expand(input: &[u8; 3], output: &mut [u8; 6]) {
     for (byte, (i, j)) in input.iter().zip(indices(6)) {
         output[i] = *byte >> 4;
         output[j] = *byte & 15;

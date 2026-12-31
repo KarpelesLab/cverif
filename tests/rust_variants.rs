@@ -612,6 +612,34 @@ fn exclusive_record_borrows_apply_only_to_explicit_inputs() {
 }
 
 #[test]
+fn exclusive_array_borrows_use_each_arguments_byte_length() {
+    let zero = &[0, 0x20, 0x70, 0x47];
+    let src = "#[no_mangle] pub fn f(a:&mut [u8;3], b:&[u16;3])->bool {
+        core::ptr::from_mut(a).addr().wrapping_sub(core::ptr::from_ref(b).addr()) == 5
+    }";
+    let reverse = src.replace("== 5", "== 0xfffffffe");
+    for source in [src, &reverse] {
+        let f = report(source, zero);
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+        assert!(f.assumes.iter().any(|s| s.contains("fixed numeric arrays")), "{f:?}");
+    }
+    // Exactly adjacent arrays, shared references, raw pointers and empty
+    // arrays must not lose possible inputs. A byte distance of three
+    // before the larger array is valid, as is six bytes after it.
+    for changed in [
+        src.replace("== 5", "== 6"),
+        reverse.replace("0xfffffffe", "0xfffffffd"),
+        src.replace("&mut ", "&").replace("from_mut", "from_ref"),
+        src.replace("b:&[u16;3]", "b:*const [u16;3]")
+            .replace("core::ptr::from_ref(b)", "b"),
+        "#[no_mangle] fn f(a:&mut [u8;0], b:&[u8;3])->bool { a.as_ptr() == b.as_ptr() }".into(),
+    ] {
+        let f = report(&changed, zero);
+        assert!(matches!(f.status, Status::Mismatch(_)), "{changed}: {f:?}");
+    }
+}
+
+#[test]
 fn enum_payloads_cannot_hide_a_destructor() {
     for repr in ["", "#[repr(u8)]"] {
         let src = format!(

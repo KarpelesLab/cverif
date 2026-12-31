@@ -69,7 +69,8 @@ impl CExec<'_> {
     }
 
     /// An explicit mutable borrow is exclusive on entry. Check record
-    /// references of the same type separately from primitive slices.
+    /// references of the same type and fixed numeric arrays separately
+    /// from primitive slices. Arrays can have different byte lengths.
     /// For slices, entry checks already bound each end, and either empty
     /// range may start anywhere inside the other one.
     pub(super) fn assume_input_borrows(
@@ -88,13 +89,22 @@ impl CExec<'_> {
             let view = locals[index];
             let start = self.read(ctx, view, 4);
             if let Some(size) = crate::rust::borrow_size(self.prog(), ty) {
-                for &(other_ty, other, exclusive) in &records {
-                    if ty == other_ty && size != 0 && (mutable || exclusive) {
-                        self.assume_disjoint(ctx, start, size, other, size)?;
-                        ctx.rust.record_disjoint = true;
+                for &(other_ty, other, other_size, exclusive) in &records {
+                    if size == 0 || other_size == 0 || !(mutable || exclusive) {
+                        continue;
                     }
+                    if ty == other_ty {
+                        ctx.rust.record_disjoint = true;
+                    } else if crate::rust::numeric_array_borrow(self.prog(), ty)
+                        && crate::rust::numeric_array_borrow(self.prog(), other_ty)
+                    {
+                        ctx.rust.array_disjoint = true;
+                    } else {
+                        continue;
+                    }
+                    self.assume_disjoint(ctx, start, size, other, other_size)?;
                 }
-                records.push((ty, start, mutable));
+                records.push((ty, start, size, mutable));
                 continue;
             }
             let Some(stride) = crate::rust::slice_stride(self.prog(), ty) else {

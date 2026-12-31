@@ -114,6 +114,7 @@ pub(crate) struct Assumptions {
     pub fixed_borrow_extent: bool,
     pub slice_disjoint: bool,
     pub record_disjoint: bool,
+    pub array_disjoint: bool,
     pub deque_slot: bool,
     pub deque_borrow: bool,
     pub array_abi: bool,
@@ -157,6 +158,11 @@ pub(crate) fn borrow_size(prog: &Program, ty: TypeId) -> Option<u32> {
 pub(crate) fn fixed_borrow_size(prog: &Program, ty: TypeId) -> Option<u32> {
     memory::fixed(prog, prog.pointee(ty)?)?;
     borrow_size(prog, ty)
+}
+
+/// A nonempty fixed array of scalar numbers has no interior mutability.
+pub(crate) fn numeric_array_borrow(prog: &Program, ty: TypeId) -> bool {
+    memory::is_ref(prog, ty) && prog.pointee(ty).is_some_and(|t| memory::numeric_array(prog, t))
 }
 
 /// A borrow of a record containing a VecDeque.
@@ -2200,6 +2206,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             fixed_borrow_extent: false,
             slice_disjoint: false,
             record_disjoint: false,
+            array_disjoint: false,
             deque_slot: false,
             deque_borrow: false,
             slice_variant_abi: !c_abi

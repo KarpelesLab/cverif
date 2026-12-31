@@ -17288,6 +17288,9 @@ fn verify_attempt(
     if ctx.rust.record_disjoint {
         out.report.assumes.push("Explicit Rust references to the same nonempty aggregate or 128-bit integer type have disjoint byte ranges on entry when either is mutable".into());
     }
+    if ctx.rust.array_disjoint {
+        out.report.assumes.push("Explicit Rust references to nonempty fixed numeric arrays have disjoint byte ranges on entry when either is mutable".into());
+    }
     if ctx.rust.deque_slot {
         out.report
             .assumes

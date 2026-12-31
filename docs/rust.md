@@ -2159,6 +2159,9 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
 - Two explicit reference parameters to the same nonempty aggregate or
   128-bit integer type have disjoint byte ranges on entry if either
   reference is mutable. This includes fixed arrays and data enums.
+  For nonempty numeric arrays this also applies across different lengths
+  and element widths. A three-byte input array and a six-byte mutable
+  output array may be adjacent. Neither may overlap the other.
   For example, `dst: &mut u128` and `src: &u128` must be at least 16 bytes
   apart. This assumption appears in the report. Shared references can
   still overlap each other, and raw pointers supply no such guarantee.
