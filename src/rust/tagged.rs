@@ -653,12 +653,15 @@ pub(super) fn signature_type(
         }
         return Ok(ty);
     }
-    if item == Some("option::Option")
-        || matches!(c.peek(), "Option" | "Result") && c.t.get(1).is_some_and(|t| t.text == "<")
-    {
-        let name = if item == Some("option::Option") {
+    let qualified = match item {
+        Some("option::Option") => Some("Option"),
+        Some("result::Result") => Some("Result"),
+        _ => None,
+    };
+    if qualified.is_some() || matches!(c.peek(), "Option" | "Result") && c.t.get(1).is_some_and(|t| t.text == "<") {
+        let name = if let Some(name) = qualified {
             *c = path;
-            "Option"
+            name
         } else {
             let name = c.ident()?;
             if names.may_be_pattern(module, name) || names.prelude_shadows.contains(&modules::join(module, name)) {

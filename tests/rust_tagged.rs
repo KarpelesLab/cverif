@@ -1115,6 +1115,57 @@ fn qualified_option_paths_must_resolve_to_the_library() {
 }
 
 #[test]
+fn rustc_qualified_result_constructors_and_patterns() {
+    let wrong = include_str!("corpus/rust_qualified_result.rs")
+        .replace("Err(value),", "Err(value ^ 2),")
+        .replace("code as u32 ^ 42", "code as u32 ^ 43")
+        .replace("Ok(7)", "Ok(9)")
+        .replace("value? ^ 5", "value? ^ 4")
+        .replace("code ^ 6", "code ^ 7")
+        .replace("e ^ 15", "e ^ 16");
+    let p = cverif::rust::parse_text("rust_qualified_result.rs", &wrong).unwrap();
+    rust_source::check_fixture_with("rust_qualified_result", 6, |image| {
+        let r = verify(&p, image, &Default::default());
+        assert_eq!(r.funcs.len(), 6);
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn qualified_results_require_the_standard_owner_and_supported_layout() {
+    let ok = [0, 0x20, 7, 0x21, 0x70, 0x47];
+    for root in ["core", "std"] {
+        let path = format!("::{root}::result::Result");
+        let src = format!("#[no_mangle] fn f()->{path}<u32,u32>{{{path}::Ok(7)}}");
+        assert_eq!(status(&src, &ok), Status::Proved);
+        assert_eq!(status(&format!("struct Ok; struct Result; {src}"), &ok), Status::Proved);
+        assert!(matches!(
+            status(&src.replace("::Ok(", "::Err("), &ok),
+            Status::Mismatch(_)
+        ));
+        for changed in [
+            format!("mod {root} {{}} {src}"),
+            format!("use other as {root}; {src}"),
+            src.replace(&path, &format!("::other{path}")),
+            src.replace(&format!("{path}::Ok"), "::foreign::result::Result::Ok"),
+            src.replace("fn f", "extern \"C\" fn f"),
+            src.replace("u32,u32", "u32,[u8; 3]"),
+        ] {
+            assert!(matches!(status(&changed, &ok), Status::Unsupported(_)), "{changed}");
+        }
+    }
+    let shadow = r#"
+        mod Result {
+            pub fn Ok(x:u32) -> ::core::result::Result<u32,u32> { Err(x) }
+        }
+        #[no_mangle] fn f()->::core::result::Result<u32,u32> { Result::Ok(7) }
+    "#;
+    assert!(matches!(status(shadow, &ok), Status::Mismatch(_)));
+}
+
+#[test]
 fn fieldless_empty_patterns_are_build_facts() {
     let mut opts = cverif::c::Options::default();
     for fact in [

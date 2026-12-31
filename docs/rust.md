@@ -2210,9 +2210,11 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   `Result<Code, ()>` and `Result<(), Code>` throughout the build.
   A value outside the declared width or equal to a discriminant is
   rejected. The report lists the assumed encoding.
-  Generated conversions can spell `Option` as `::core::option::Option`
-  or `::std::option::Option`, including the paths to `Some` and `None`
-  in constructors and patterns. The same layout facts are required.
+  Generated conversions can use `::core::option::Option` and
+  `::core::result::Result`, or their `std` re-exports. Constructors and
+  patterns can use qualified variant names such as `Option::None`,
+  `Result::Ok` and `::core::result::Result::Err`. The same layout facts
+  are required.
   For example, to check a function returning `a.partial_cmp(&b)`,
   first compile a separate function returning `None::<core::cmp::Ordering>`
   for the same target with the same toolchain. In LLVM IR, `ret i8 -2`

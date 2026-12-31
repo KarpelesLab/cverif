@@ -81,6 +81,9 @@ fn absolute(path: &str, names: &Names) -> Option<&'static str> {
         "option::Option" => Some("core::option::Option"),
         "option::Option::Some" => Some("core::option::Option::Some"),
         "option::Option::None" => Some("core::option::Option::None"),
+        "result::Result" => Some("core::result::Result"),
+        "result::Result::Ok" => Some("core::result::Result::Ok"),
+        "result::Result::Err" => Some("core::result::Result::Err"),
         _ => None,
     }
 }

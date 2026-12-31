@@ -138,7 +138,12 @@ impl<'a> Parser<'_, 'a> {
             let inner = future::parse_type_argument(c, |arg| self.option_annotation_at(arg, true))?;
             return option_type(self.prog, inner);
         }
-        if c.t.get(1).is_some_and(|t| t.text == "Result") {
+        let mut arg = *c;
+        let qualified_result = arg.eat("<")
+            && methods::qualified(&mut arg, &self.names, self.module)
+                .is_ok_and(|name| self.names.standard_item(&name) == Some("result::Result"));
+        if qualified_result || c.t.get(1).is_some_and(|t| t.text == "Result") {
+            self.core_paths |= qualified_result;
             let inner = self.output_argument(c)?;
             return option_type(self.prog, inner);
         }
@@ -207,13 +212,49 @@ impl<'a> Parser<'_, 'a> {
         self.wrap_option(value, flag)
     }
 
-    pub(super) fn option_variant(&mut self, path: &str) -> Option<&'static str> {
-        let name = match self.names.standard_item(path)? {
-            "option::Option::Some" => "Some",
-            "option::Option::None" => "None",
+    /// A type-qualified constructor names its owner, regardless of any
+    /// local declaration of the variant's short name. For prelude owners
+    /// require both the original spelling and an unshadowed resolved path.
+    pub(super) fn standard_variant(&mut self, first: &str, path: &str) -> Option<&'static str> {
+        let (owner, variant) = path.rsplit_once("::")?;
+        let ty = match self.names.standard_item(owner) {
+            Some("option::Option") => "Option",
+            Some("result::Result") => "Result",
+            None if matches!(first, "Option" | "Result")
+                && owner == modules::join(self.module, first)
+                && !self.names.types.named.contains_key(owner)
+                && self.unshadowed_prelude(first) =>
+            {
+                first
+            }
+            _ => return None,
+        };
+        let name = match (ty, variant) {
+            ("Option", "Some") => "Some",
+            ("Option", "None") => "None",
+            ("Result", "Ok") => "Ok",
+            ("Result", "Err") => "Err",
             _ => return None,
         };
         self.core_paths = true;
+        Some(name)
+    }
+
+    pub(super) fn standard_pattern<'b>(&mut self, c: &mut Cursor<'b>) -> Option<&'b str> {
+        let first = c.peek();
+        if matches!(first, "Some" | "None" | "Ok" | "Err") && self.unshadowed_prelude(first) {
+            return c.next().ok();
+        }
+        if first != "::"
+            && !c.t.get(1).is_some_and(|t| matches!(t.text, "::" | "("))
+            && !self.names.is_imported(&modules::join(self.module, first))
+        {
+            return None;
+        }
+        let mut scan = *c;
+        let path = methods::qualified(&mut scan, &self.names, self.module).ok()?;
+        let name = self.standard_variant(first, &path)?;
+        *c = scan;
         Some(name)
     }
 
@@ -919,13 +960,7 @@ impl<'a> Parser<'_, 'a> {
                 None => return Err("expected a Rust Poll variant".into()),
             }
         } else {
-            let name = if matches!(c.peek(), "Some" | "None" | "Ok" | "Err") && self.unshadowed_prelude(c.peek()) {
-                c.next()?
-            } else {
-                let path = methods::qualified(c, &self.names, self.module)?;
-                self.option_variant(&path)
-                    .ok_or_else(|| format!("ambiguous Rust variant '{path}'"))?
-            };
+            let name = self.standard_pattern(c).ok_or("expected an unambiguous Rust variant")?;
             match (name, payload(self.prog, ty), self.prog.rust_results.get(&ty)) {
                 ("Some", Some(inner), _) => (true, inner),
                 ("None", Some(_), _) => return Ok(Pattern::Tag(false)),
@@ -942,9 +977,7 @@ impl<'a> Parser<'_, 'a> {
         let nested = if cstr::with_nul_error(self.prog, inner_ty) {
             cstr::error_variant(&mut scan, &self.names, self.module).is_some()
         } else {
-            !self.prog.rust_results.contains_key(&ty)
-                && matches!(inner.peek(), "Some" | "None" | "Ok" | "Err")
-                && self.unshadowed_prelude(inner.peek())
+            !self.prog.rust_results.contains_key(&ty) && self.standard_pattern(&mut scan).is_some()
         };
         if positive && nested {
             let nested = self.tagged_pattern(&mut inner, inner_ty, depth + 1, budget)?;

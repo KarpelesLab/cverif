@@ -1242,6 +1242,22 @@ impl<'a> Parser<'_, 'a> {
         Ok(expr(loc, ty, EK::Const(n)))
     }
 
+    fn variant_constructor(&mut self, name: &str, loc: Loc, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
+        if matches!(name, "Some" | "None") {
+            return self.option_constructor(name, None, loc, c, depth);
+        }
+        let mut args = c.group("(")?;
+        let value = Box::new(self.parse_expr(&mut args, 1, depth + 1)?);
+        args.eat(",");
+        args.done()?;
+        let kind = match name {
+            "Ok" => EK::Cast(value),
+            "Err" => EK::BitNot(value),
+            _ => return Err("unsupported Rust Result constructor".into()),
+        };
+        Ok(expr(loc, INFER_RESULT, kind))
+    }
+
     pub(super) fn atom(
         &mut self,
         c: &mut Cursor<'a>,
@@ -1262,8 +1278,8 @@ impl<'a> Parser<'_, 'a> {
         match c.peek() {
             "::" => {
                 let path = methods::qualified(c, &self.names, self.module)?;
-                if let Some(name) = self.option_variant(&path) {
-                    return self.option_constructor(name, None, loc, c, depth);
+                if let Some(name) = self.standard_variant("::", &path) {
+                    return self.variant_constructor(name, loc, c, depth);
                 }
                 if path != derive::DEFAULT_METHOD {
                     return Err("expected an absolute Rust call or constructor".into());
@@ -1479,24 +1495,10 @@ impl<'a> Parser<'_, 'a> {
                     let lv = expr(loc, ty, EK::Local(id));
                     return Ok(expr(loc, ty, EK::Load(Box::new(lv))));
                 }
-                if c.peek() != "::" && matches!(name, "Ok" | "Err") && self.unshadowed_prelude(name) {
-                    let mut args = c.group("(")?;
-                    let value = Box::new(self.parse_expr(&mut args, 1, depth + 1)?);
-                    args.eat(",");
-                    args.done()?;
-                    return Ok(expr(
-                        loc,
-                        INFER_RESULT,
-                        if name == "Ok" {
-                            EK::Cast(value)
-                        } else {
-                            EK::BitNot(value)
-                        },
-                    ));
+                if c.peek() != "::" && matches!(name, "Ok" | "Err" | "Some" | "None") && self.unshadowed_prelude(name) {
+                    return self.variant_constructor(name, loc, c, depth);
                 }
-                if c.peek() != "::" && matches!(name, "Some" | "None") && self.unshadowed_prelude(name) {
-                    return self.option_constructor(name, None, loc, c, depth);
-                }
+                let first = name;
                 let mut name = name.to_owned();
                 while c.eat("::") {
                     if c.peek() == "<" {
@@ -1672,8 +1674,8 @@ impl<'a> Parser<'_, 'a> {
                     self.check_memory_method("from")?;
                     return self.convert_call(c, None, Some(target), depth);
                 }
-                if let Some(variant) = self.option_variant(&path) {
-                    return self.option_constructor(variant, None, loc, c, depth);
+                if let Some(variant) = self.standard_variant(first, &path) {
+                    return self.variant_constructor(variant, loc, c, depth);
                 }
                 if let Some(item @ ("task::Poll::Ready" | "task::Poll::Pending")) = self.names.standard_item(&path) {
                     return self.poll_constructor(loc, item == "task::Poll::Ready", c, depth);

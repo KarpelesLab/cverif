@@ -379,6 +379,10 @@ impl<'a> Parser<'_, 'a> {
                     *c = path;
                     return self.option_argument(c, false);
                 }
+                Some("result::Result") => {
+                    self.core_paths = true;
+                    return tagged::signature_type(c, self.prog, &self.names, self.module, false);
+                }
                 _ => {}
             }
         }
@@ -508,6 +512,7 @@ impl<'a> Parser<'_, 'a> {
         let mut scan = *c;
         if scan.eat("let")
             && (matches!(scan.peek(), "Some" | "None" | "Ok" | "Err")
+                || self.standard_pattern(&mut scan).is_some()
                 || self.poll_pattern(&mut scan).is_some()
                 || self.variant_path(&mut scan).is_some())
         {

@@ -2127,7 +2127,9 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             || tagged::non_null_slice_option(prog, stored);
         non_null_option |= non_null::niche(prog, stored);
         nonzero_option |= tagged::nonzero_niche(prog, stored);
-        enum_core_paths |= prog.rust_options.contains_key(&t) || tagged::enum_niche(prog, stored).is_some();
+        enum_core_paths |= prog.rust_options.contains_key(&t)
+            || prog.rust_results.contains_key(&t)
+            || tagged::enum_niche(prog, stored).is_some();
     }
     let mut integer_pair_abi = false;
     let mut float_pair_abi = false;
