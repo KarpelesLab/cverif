@@ -779,11 +779,55 @@ enum Piece {
     Empty,
 }
 
+/// Keep at most this much header text per active reader, only for files large
+/// enough for repeated tokenization to matter.
+const GUARD_BYTES: usize = 2 << 20;
+const MIN_HEADER_BYTES: usize = 4096;
+
+/// For an entire file guarded by `#ifndef NAME`, the opening and closing directives.
+/// Use the lexer's tokens to recognize logical lines, comments and digraphs exactly as
+/// `scan_tokens` does. A nested conditional must stay inside the guard, with no arm
+/// of the guard itself that might be taken when NAME is defined.
+fn header_guard(tokens: &[Token]) -> Option<[Token; 5]> {
+    let [open, test, name, body @ .., close, end] = tokens else {
+        return None;
+    };
+    if !open.bol
+        || !open.is_punct("#")
+        || test.bol
+        || test.ident()?.as_ref() != "ifndef"
+        || name.bol
+        || name.ident().is_none()
+        || body.first().is_some_and(|t| !t.bol)
+        || !close.bol
+        || !close.is_punct("#")
+        || end.bol
+        || end.ident()?.as_ref() != "endif"
+    {
+        return None;
+    }
+    let mut nested = 0usize;
+    for w in body.windows(2) {
+        if w[0].bol && w[0].is_punct("#") && !w[1].bol {
+            match w[1].ident().map(|n| &**n) {
+                Some("if" | "ifdef" | "ifndef") => nested += 1,
+                Some("endif") => nested = nested.checked_sub(1)?,
+                Some("else" | "elif") if nested == 0 => return None,
+                _ => {}
+            }
+        }
+    }
+    (nested == 0).then(|| [open.clone(), test.clone(), name.clone(), close.clone(), end.clone()])
+}
+
 pub struct Preprocessor {
     pub files: Vec<PathBuf>,
     macros: HashMap<Rc<str>, Rc<Macro>>,
     include_dirs: Vec<PathBuf>,
     once: Vec<PathBuf>,
+    /// Exact file text and the tokens enclosing a single guarded group.
+    guards: HashMap<PathBuf, (Vec<u8>, [Token; 5])>,
+    guard_bytes: usize,
     /// `#pragma STDC FP_CONTRACT OFF` was met (see `FpContract`).
     pub fp_contract_off: bool,
     /// A pragma that may give functions options of their own was met, in any reading
@@ -1567,6 +1611,8 @@ impl Preprocessor {
             macros: HashMap::new(),
             include_dirs,
             once: Vec::new(),
+            guards: HashMap::new(),
+            guard_bytes: 0,
             fp_contract_off: false,
             function_options: false,
             aliasing_unread: false,
@@ -1696,6 +1742,9 @@ impl Preprocessor {
             set.extend(more);
         }
         self.compiler_names = set;
+        // Mentions in skipped groups count, so check the full text again.
+        self.guards.clear();
+        self.guard_bytes = 0;
     }
 
     /// Whether the unit rests on its assumed compiler (see `set_compiler_names`).
@@ -1967,11 +2016,41 @@ impl Preprocessor {
     }
 
     fn load(&mut self, path: &Path, loc: Loc) -> Res<Vec<Token>> {
-        let src = match std::fs::read(self.real(path)) {
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        let bytes = match std::fs::read(self.real(path)) {
+            Ok(b) => b,
             Err(e) => return err(loc, format!("cannot read {}: {e}", path.display())),
         };
-        self.load_text(path.to_path_buf(), &src)
+        self.load_bytes(path, bytes)
+    }
+
+    fn load_bytes(&mut self, path: &Path, bytes: Vec<u8>) -> Res<Vec<Token>> {
+        // On a repeat, a guard macro defined in every reading makes the body
+        // inert. Still run both directives, including their normal bookkeeping.
+        // Check the bytes themselves: neither a path nor a timestamp identifies them.
+        if let Some((previous, guard)) = self.guards.get(path)
+            && *previous == bytes
+            && let Some(name) = guard[2].ident()
+            && self.macros.contains_key(name)
+            && !self.mdep.contains_key(name)
+        {
+            let id = self.files.len() as u16;
+            self.files.push(path.to_path_buf());
+            let mut pair = guard.to_vec();
+            for t in &mut pair {
+                t.loc.file = id;
+            }
+            return Ok(pair);
+        }
+        let toks = self.load_text(path.to_path_buf(), &String::from_utf8_lossy(&bytes))?;
+        if bytes.len() >= MIN_HEADER_BYTES
+            && self.guard_bytes + bytes.len() <= GUARD_BYTES
+            && !self.guards.contains_key(path)
+            && let Some(guard) = header_guard(&toks)
+        {
+            self.guard_bytes += bytes.len();
+            self.guards.insert(path.to_path_buf(), (bytes, guard));
+        }
+        Ok(toks)
     }
 
     fn load_text(&mut self, path: PathBuf, src: &str) -> Res<Vec<Token>> {
@@ -4497,6 +4576,73 @@ mod tests {
             && a.iter()
                 .zip(b)
                 .all(|(x, y)| same_token(x, y) && x.loc.file == y.loc.file)
+    }
+
+    #[test]
+    fn only_a_single_guarded_group_can_be_skipped() {
+        let guarded = |text| header_guard(&tokenize(text, 3).unwrap()).is_some();
+        assert!(guarded(
+            "/* before */\n%:ifndef H\n#define H\n#if 1\n#else\n#endif\n#endif // end"
+        ));
+        for text in [
+            "#ifndef H\nx\n#else\ny\n#endif",
+            "#ifndef H\nx\n#elif 1\ny\n#endif",
+            "#ifndef H\nx\n#endif\n#if 1\ny\n#endif",
+            "#ifndef H\n#if 1\nx\n#endif",
+            "#ifndef H\nx\n#endif\ny",
+            "x\n#ifndef H\ny\n#endif",
+            "#ifndef H\nx #endif",
+            "#ifndef H\n#if 0\n#endif\n%:else\ny\n#endif",
+        ] {
+            assert!(!guarded(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn repeated_headers_match_full_scans_including_dependencies() {
+        let path = Path::new("panel.h");
+        let src = format!(
+            "#ifndef PANEL_H\n#define PANEL_H\n#if 1\nint field = __COUNTER__;\n#endif\n\
+             int choice = TOOLCHAIN_GUESS;\n{}\n#endif\n",
+            "int line = __LINE__;\n".repeat(256)
+        );
+        let mut fast = Preprocessor::new(vec![], "", &[]).unwrap();
+        let mut full = Preprocessor::new(vec![], "", &[]).unwrap();
+        let compare = |fast: &mut Preprocessor, full: &mut Preprocessor, text: &str, shortened| {
+            let a = fast.load_bytes(path, text.as_bytes().to_vec()).unwrap();
+            let b = full.load_text(path.into(), text).unwrap();
+            assert_eq!(a.len() == 5, shortened);
+            if !shortened {
+                assert!(same_streams(&a, &b));
+            }
+            let a = fast.sub_run(a, Some(path.into()), Loc::default()).unwrap();
+            let b = full.sub_run(b, Some(path.into()), Loc::default()).unwrap();
+            assert!(same_streams(&a, &b));
+            assert_eq!(fast.files, full.files);
+            assert_eq!(fast.counter, full.counter);
+            assert_eq!(fast.compiler_consulted, full.compiler_consulted);
+            assert_eq!(fast.name_dep, full.name_dep);
+            assert_eq!(fast.unit_dep(), full.unit_dep());
+        };
+        compare(&mut fast, &mut full, &src, false);
+        compare(&mut fast, &mut full, &src, true);
+        // Same path and byte count, different file.
+        compare(&mut fast, &mut full, &src.replace("PANEL_H", "OTHER_H"), false);
+        compare(&mut fast, &mut full, "#undef PANEL_H\n", false);
+        compare(&mut fast, &mut full, &src, false);
+        for pp in [&mut fast, &mut full] {
+            pp.set_compiler_names(vec!["TOOLCHAIN_GUESS".into()]);
+        }
+        compare(&mut fast, &mut full, &src, false);
+        assert!(fast.compiler_consulted);
+        compare(&mut fast, &mut full, &src, true);
+        // A definition that differs between readings makes even the skipped text
+        // relevant. It may declare names that a later token depends on.
+        for pp in [&mut fast, &mut full] {
+            pp.mdep.insert("PANEL_H".into(), 1);
+        }
+        compare(&mut fast, &mut full, &src, false);
+        assert!(fast.name_dep.contains_key("field"));
     }
 
     #[test]
