@@ -1930,6 +1930,16 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   the caller. Public helpers, address-taken helpers, unread functions and
   assembly can prevent the retry. Selecting the helper alone with `--only`
   retains the standalone check.
+- A Cargo dependency can also supply a public generic whose machine code
+  is local to the object that instantiated it. The compiler can optimize
+  that copy for arguments shared by several callers. To retry a mismatch,
+  cverif requires a unique instantiating crate in the v0 symbol, separate
+  function sections, and one unconditional direct call from each selected
+  caller. The calling functions must account for every relocation to the
+  helper. The retry checks the helper inside each caller in both source
+  and machine code. An `as called from` result covers only the behavior
+  observable through those calls. Exporting the symbol, taking its address
+  or omitting a caller leaves the standalone check in place.
 - For native functions and methods with `#[track_caller]`, cverif assumes
   rustc passes the caller location in an extra word after the declared
   arguments. Its value remains unconstrained. Implementations inherit the

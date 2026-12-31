@@ -1913,8 +1913,10 @@ impl Image {
         }
         img.undef_relocs.0 = undef;
         if let Some(p) = &mut img.placement {
+            // Keep the original relocations for direct-call checks in
+            // both placements, just like weak_calls. They are applied
+            // only once (relaid refuses a second placement).
             p.second = Some(moved.clone());
-            p.relocs.clear();
         }
         img.finish();
         Some((img, moved))
@@ -1934,6 +1936,72 @@ impl Image {
         let at = pl.second.as_ref().map_or(at, |m| m.back(at));
         let i = pl.weak_calls.binary_search_by_key(&at, |c| c.0).ok()?;
         Some(&pl.weak_calls[i].1)
+    }
+
+    /// One direct Thumb call per referring function, with each function
+    /// occupying its own complete section. A reference to any part of the
+    /// target section via data, a section symbol or an alias rules this out.
+    /// Sites and keys (caller starts) are in the current placement.
+    pub(crate) fn isolated_calls(&self, addr: u32) -> Option<HashMap<u32, u32>> {
+        use crate::thumb::{
+            decode::{Op, decode},
+            exec::plain_op,
+        };
+        let pl = self.placement.as_ref()?;
+        let section = |entry| {
+            let s = self.segment_at(entry)?;
+            let f = self.func_at(entry)?;
+            let end = entry.checked_add(f.size)?;
+            (s.exec
+                && !s.writable
+                && s.addr == entry
+                && s.data.len() == f.size as usize
+                && f.size != 0
+                && self
+                    .symbols
+                    .iter()
+                    .filter(|sym| (entry..end).contains(&sym.addr))
+                    .count()
+                    == 1)
+                .then_some(f.size)
+        };
+        let size = section(addr)?;
+        let first = pl.second.as_ref().map_or(addr, |m| m.back(addr));
+        let mut calls = HashMap::new();
+        for r in &pl.relocs {
+            if r.sv.wrapping_sub(first) >= size {
+                continue;
+            }
+            // R_ARM_THM_CALL with the ordinary -4 addend. Check the
+            // applied instruction too, including any overlapping patches.
+            if r.sv != (first | 1) || !r.is_func || r.rty != 10 || r.orig != [0xff, 0xf7, 0xfe, 0xff] {
+                return None;
+            }
+            let pc = pl.second.as_ref().map_or(r.p, |m| m.there(r.p));
+            let caller = self.segment_at(pc)?.addr;
+            section(caller)?;
+            if caller == addr
+                || calls.insert(caller, pc).is_some()
+                || self.is_data_in_code(pc)
+                || !matches!(decode(self.read_const(pc, 4)?, pc, false)?.op, Op::Bl {target} if target == addr)
+            {
+                return None;
+            }
+            // A covered instruction can be predicated off. Require a
+            // straight-line prefix without IT or earlier control transfers.
+            let mut at = caller;
+            while at < pc {
+                let insn = decode(self.read_const(at, 4)?, at, false)?;
+                if self.is_data_in_code(at) || !plain_op(&insn.op) {
+                    return None;
+                }
+                at = at.checked_add(u32::from(insn.len))?;
+            }
+            if at != pc {
+                return None;
+            }
+        }
+        (!calls.is_empty()).then_some(calls)
     }
 
     /// Is `addr` where some branch of a relocatable object goes that the file binds to a
@@ -2594,6 +2662,67 @@ mod tests {
         file[48..50].copy_from_slice(&(headers.len() as u16 + 1).to_le_bytes());
         file[50..52].copy_from_slice(&(headers.len() as u16).to_le_bytes());
         file
+    }
+
+    #[test]
+    fn only_unconditional_isolated_calls_survive_both_placements() {
+        const CODE: u32 = SHF_ALLOC | SHF_EXEC;
+        let mut image = Image::from_elf(&object(&[
+            (".text.read", CODE, &[0, 0xbf, 0xff, 0xf7, 0xfe, 0xff, 0x70, 0x47]),
+            (".text.aux", CODE, &[1, 0x30, 0x70, 0x47]),
+            (".rodata", SHF_ALLOC, &[0; 4]),
+        ]))
+        .unwrap();
+        let caller = image.segments[0].addr;
+        let helper = image.segments[1].addr;
+        for (addr, size, name) in [(caller, 8, "read"), (helper, 4, "aux")] {
+            image.symbols.push(Symbol {
+                addr,
+                size,
+                name: name.into(),
+                global: addr == caller,
+                kind: SymKind::Func,
+                file: None,
+            });
+        }
+        let site = Reloc {
+            p: caller + 2,
+            rty: 10,
+            sv: helper | 1,
+            is_func: true,
+            orig: [0xff, 0xf7, 0xfe, 0xff],
+            width: 4,
+            weak: None,
+        };
+        place_reloc(&mut image.segments[0].data, 2, 10, site.sv, true, site.p).unwrap();
+        image.placement.as_mut().unwrap().relocs.push(site.clone());
+        let check = |im: &Image, pass| {
+            assert_eq!(im.isolated_calls(helper).is_some(), pass);
+            let (other, moved) = im.relaid().unwrap().unwrap();
+            assert_eq!(other.isolated_calls(moved.there(helper)).is_some(), pass);
+        };
+        check(&image, true);
+        let mut escaped = image.clone();
+        escaped.placement.as_mut().unwrap().relocs.push(Reloc {
+            p: image.segments[2].addr,
+            rty: 2,
+            orig: [0; 4],
+            ..site
+        });
+        check(&escaped, false);
+        let mut alias = image.clone();
+        alias.symbols.push(Symbol {
+            addr: helper + 1,
+            size: 0,
+            name: "alias".into(),
+            global: true,
+            kind: SymKind::Other,
+            file: None,
+        });
+        check(&alias, false);
+        // IT EQ instead of NOP. Coverage alone cannot establish execution.
+        image.segments[0].data[0] = 8;
+        check(&image, false);
     }
 
     /// What an image says of the byte at `a`, for the comparison of two placements: whether

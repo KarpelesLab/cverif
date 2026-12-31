@@ -815,6 +815,17 @@ fn decode(s: &str) -> Option<(String, Option<bool>)> {
     decode_with(s, |_, _| false)
 }
 
+/// Require an explicit instantiating crate, even if a symbol without
+/// that suffix would normally be a candidate for this generic body.
+pub(crate) fn instantiated_by(prog: &Program, symbol: &str, name: &str, krate: &str) -> bool {
+    let mut observed = false;
+    let decoded = decode_with(symbol, |_, caller| {
+        observed = caller == krate;
+        observed
+    });
+    observed && decoded.is_some_and(|(path, method)| method == Some(false) && path == symbol_path(prog, name))
+}
+
 fn decode_with(s: &str, instantiates: impl FnOnce(&str, &str) -> bool) -> Option<(String, Option<bool>)> {
     if let Some(rest) = s.strip_prefix("_R") {
         return V0::new(rest).function(instantiates);

@@ -24471,6 +24471,47 @@ fn private_rust_call(prog: &Program, env: &CEnv, fid: u32, todo: &[u32]) -> bool
         && !env.copies.values().any(|f| f == caller || *f == fid)
 }
 
+/// A public generic in a dependency can have an object-local instance
+/// compiled just for this crate. Only retry when the selected Rust callers
+/// account for every relocation to the local instance and vice versa.
+/// The proof will cover its effects in those callers, never its full ABI.
+fn cargo_rust_calls(prog: &Program, image: &Image, env: &CEnv, fid: u32, todo: &[u32]) -> Option<HashMap<u32, u32>> {
+    let i = fid as usize;
+    let f = &prog.funcs[i];
+    let addr = env.func_addr[i]?;
+    let crates = prog.rust_instantiators.get(&f.name)?;
+    let unique = |id: u32, at: u32| {
+        !env.replaceable.get(id as usize).copied().unwrap_or(false)
+            && !env.clones.contains_key(&id)
+            && !env.copies.values().any(|&copy| copy == id)
+            && !env.ambiguous.iter().any(|(other, _)| *other == id)
+            && env.func_addr.iter().filter(|&&a| a == Some(at)).count() == 1
+    };
+    if crates.len() != 1
+        || !env.callers.direct_in_read[i]
+        || !unique(fid, addr)
+        || !crate::rust::symbols::instantiated_by(prog, &image.func_at(addr)?.name, &f.name, crates.first()?)
+    {
+        return None;
+    }
+    let mut sites = image.isolated_calls(addr)?;
+    let mut calls = HashMap::new();
+    for &caller in &env.callers.callers[i] {
+        let j = caller as usize;
+        if caller == fid
+            || !todo.contains(&caller)
+            || !prog.rust.contains_key(&caller)
+            || !unique(caller, env.func_addr[j]?)
+            || env.callers.private[j]
+            || prog.funcs[j].unsupported.is_some()
+        {
+            return None;
+        }
+        calls.insert(caller, sites.remove(&env.func_addr[j]?)?);
+    }
+    sites.is_empty().then_some(calls)
+}
+
 /// The functions with external linkage that differ from their source on their own, each
 /// verified once more for the argument values that the calls of it in the C sources pass
 /// (issue #259).  Returns the proofs, each with the place in `outs` of the function it is of.
@@ -24644,7 +24685,10 @@ fn private_conventions(
             continue;
         };
         let local = image.func_at(addr).is_some_and(|s| !s.global);
-        let rust = local && private_rust_call(prog, env, fid, todo) && rust_entries.contains(&addr);
+        let cargo = (local && prog.rust.contains_key(&fid) && rust_entries.contains(&addr))
+            .then(|| cargo_rust_calls(prog, image, env, fid, todo))
+            .flatten();
+        let rust = cargo.is_some() || local && private_rust_call(prog, env, fid, todo) && rust_entries.contains(&addr);
         if !local || !(rust || info.private.get(fid as usize).copied().unwrap_or(false)) {
             continue;
         }
@@ -24692,13 +24736,16 @@ fn private_conventions(
         // Rust instance, require a successful replay that reached both
         // the helper's source body and its actual machine entry.
         let proved = again.iter().all(|o| o.report.status == Status::Proved);
-        let reached = |o: &FuncOutcome| {
-            o.bytes.contains(&addr)
+        let reached = |(o, caller): (&FuncOutcome, &u32)| {
+            cargo
+                .as_ref()
+                .is_none_or(|sites| sites.get(caller).is_some_and(|pc| o.bytes.contains(pc)))
+                && o.bytes.contains(&addr)
                 && o.cov
                     .iter()
                     .any(|&p| prog.cov_info.get(p as usize).is_some_and(|&(f, _)| f == fid))
         };
-        if (bounded || rust) && !proved || rust && !again.iter().all(reached) {
+        if (bounded || rust) && !proved || rust && !again.iter().zip(&callers).all(reached) {
             if struck {
                 time_limited(&mut outs[i].report, true);
             }

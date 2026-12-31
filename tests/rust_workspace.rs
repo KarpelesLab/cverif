@@ -2051,21 +2051,73 @@ fn expanded_roots_select_exactly_one_cargo_instance() {
     }
 }
 
-#[test]
-fn rustc_dependency_generics_use_the_defining_module() {
-    use cverif::verify::{Status, verify};
-    use std::{fs, process::Command};
-    let target = "thumbv7em-none-eabi";
-    let libdir = Command::new("rustc")
-        .args(["--target", target, "--print", "target-libdir"])
+const DEPENDENCY_TARGET: &str = "thumbv7em-none-eabi";
+
+fn rustc_dependency_dir(label: &str) -> Option<PathBuf> {
+    let libdir = std::process::Command::new("rustc")
+        .args(["--target", DEPENDENCY_TARGET, "--print", "target-libdir"])
         .output()
         .unwrap();
     if !Path::new(String::from_utf8_lossy(&libdir.stdout).trim()).is_dir() {
-        eprintln!("skipping generic dependency: install the {target} target");
-        return;
+        eprintln!("skipping generic dependency: install the {DEPENDENCY_TARGET} target");
+        return None;
     }
-    let dir = fixture(&format!("cargo-generic-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = fixture(&format!("cargo-{label}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    Some(dir)
+}
+
+fn rustc_dependency_image(dir: &Path, kind: &str) -> (cverif::image::Image, cverif::c::Options, Vec<PathBuf>) {
+    use std::{fs, process::Command};
+    let root = dir.join("app.rs");
+    let helper = dir.join("helper.rs");
+    let archive = dir.join("libactual_math.rlib");
+    let object = dir.join("app.o");
+    for (path, output, name, crate_type) in [
+        (&helper, &archive, "actual_math", "lib"),
+        (&root, &object, "sensor", kind),
+    ] {
+        let mut rustc = Command::new("rustc");
+        rustc.args([
+            "--target",
+            DEPENDENCY_TARGET,
+            "--edition=2024",
+            "--crate-name",
+            name,
+            "--crate-type",
+            crate_type,
+            "-O",
+            "-Cpanic=abort",
+            "-Csymbol-mangling-version=v0",
+        ]);
+        if path == &root {
+            rustc
+                .args(["--emit=obj", "--extern"])
+                .arg(format!("math={}", archive.display()));
+        }
+        let out = rustc.arg(path).arg("-o").arg(output).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let image = cverif::image::Image::from_elf(&fs::read(object).unwrap()).unwrap();
+    let messages = [
+        artifact(&root, "firmware", "sensor", kind),
+        artifact(&helper, "math@1", "actual_math", "lib"),
+    ]
+    .join("\n")
+    .replace(r#""kind":["#, r#""edition":"2024","kind":["#);
+    let mut opts = cverif::c::Options::default();
+    opts.rust_targets = parse_with_metadata(&messages, Some(GRAPH), &opts.rust, Some("sensor")).unwrap();
+    let paths: Vec<_> = opts.rust_targets.iter().map(|t| t.path.clone()).collect();
+    (image, opts, paths)
+}
+
+#[test]
+fn rustc_dependency_generics_use_the_defining_module() {
+    use cverif::verify::{Status, verify};
+    use std::fs;
+    let Some(dir) = rustc_dependency_dir("generic") else {
+        return;
+    };
     let root = dir.join("app.rs");
     let helper = dir.join("helper.rs");
     let outlined = r#"#![no_std]
@@ -2114,42 +2166,7 @@ fn rustc_dependency_generics_use_the_defining_module() {
         #[unsafe(no_mangle)] pub fn length(x:&mut [u8])->usize { math::count(x) }
     "#;
     fs::write(&root, app).unwrap();
-    let compile = || {
-        let archive = dir.join("libactual_math.rlib");
-        let object = dir.join("app.o");
-        for (path, output, name) in [(&helper, &archive, "actual_math"), (&root, &object, "sensor")] {
-            let mut rustc = Command::new("rustc");
-            rustc.args([
-                "--target",
-                target,
-                "--edition=2024",
-                "--crate-name",
-                name,
-                "--crate-type=lib",
-                "-O",
-                "-Cpanic=abort",
-                "-Csymbol-mangling-version=v0",
-            ]);
-            if path == &root {
-                rustc
-                    .args(["--emit=obj", "--extern"])
-                    .arg(format!("math={}", archive.display()));
-            }
-            let out = rustc.arg(path).arg("-o").arg(output).output().unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        }
-        cverif::image::Image::from_elf(&fs::read(object).unwrap()).unwrap()
-    };
-    let image = compile();
-    let messages = [
-        artifact(&root, "firmware", "sensor", "lib"),
-        artifact(&helper, "math@1", "actual_math", "lib"),
-    ]
-    .join("\n")
-    .replace(r#""kind":["#, r#""edition":"2024","kind":["#);
-    let mut opts = cverif::c::Options::default();
-    opts.rust_targets = parse_with_metadata(&messages, Some(GRAPH), &opts.rust, Some("sensor")).unwrap();
-    let paths: Vec<_> = opts.rust_targets.iter().map(|t| t.path.clone()).collect();
+    let (image, opts, paths) = rustc_dependency_image(&dir, "lib");
     let check = |lib: &str, changed: bool| {
         fs::write(&helper, lib).unwrap();
         let p = cverif::c::parse_files(&paths, &opts).unwrap();
@@ -2191,7 +2208,7 @@ fn rustc_dependency_generics_use_the_defining_module() {
     // through another generic. Both use the caller's crate in the v0
     // suffix even though their definitions belong to actual_math.
     fs::write(&helper, outlined).unwrap();
-    let image = compile();
+    let (image, _, _) = rustc_dependency_image(&dir, "lib");
     let p = cverif::c::parse_files(&paths, &opts).unwrap();
     let report = verify(&p, &image, &Default::default());
     assert_eq!(report.funcs.len(), 6, "{report:?}");
@@ -2224,6 +2241,112 @@ fn rustc_dependency_generics_use_the_defining_module() {
         assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rustc_local_dependency_specialization_requires_all_callers() {
+    use cverif::verify::{Options, Status, verify};
+    use std::fs;
+
+    let Some(dir) = rustc_dependency_dir("local-specialization") else {
+        return;
+    };
+    // A binary crate keeps the specialization local. Put the panic
+    // handler in the dependency so the object has only these three entries.
+    let helper = dir.join("helper.rs");
+    let library = r#"#![no_std]
+        #[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+        #[inline(never)]
+        pub fn aux<T: AsRef<[u8]>>(x:T, n:usize) -> usize {
+            x.as_ref().len().wrapping_add(n)
+        }
+    "#;
+    fs::write(&helper, library).unwrap();
+    let app = r#"#![no_std]
+        #![no_main]
+        #[unsafe(no_mangle)] pub fn first(x:&[u8])->usize { math::aux(x,7).wrapping_add(2) }
+        #[unsafe(no_mangle)] pub fn second(x:&[u8])->usize { math::aux(x,7) ^ 1 }
+    "#;
+    fs::write(dir.join("app.rs"), app).unwrap();
+    let (image, opts, paths) = rustc_dependency_image(&dir, "bin");
+    let program = cverif::c::parse_files(&paths, &opts).unwrap();
+    let name = "actual_math::aux::<&[u8]>";
+    let aux = image.symbols.iter().find(|s| s.name.contains("3aux")).unwrap();
+    assert!(image.relocatable && !aux.global);
+    assert_ne!(image.func("first").unwrap().addr, image.func("second").unwrap().addr);
+    assert_eq!(
+        image
+            .meta
+            .relocs
+            .iter()
+            .filter(|r| r.in_code && r.rtype == 10 && r.symbol == aux.name)
+            .count(),
+        2,
+        "expected two direct R_ARM_THM_CALL relocations to {aux:?}"
+    );
+
+    // rustc folds the constant 7 into the callee and passes just the
+    // length. Checking the source signature in isolation must still fail.
+    for caller in [None, Some("first"), Some("second")] {
+        let mut options = Options::default();
+        options.only.push(name.into());
+        options.only.extend(caller.map(String::from));
+        let report = verify(&program, &image, &options);
+        assert_eq!(report.funcs.len(), options.only.len(), "{report:?}");
+        let result = report.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(matches!(result.status, Status::Mismatch(_)), "{result:?}");
+        assert!(result.given.is_none());
+    }
+
+    let mut exported = image.clone();
+    exported.symbols.iter_mut().find(|s| s.name == aux.name).unwrap().global = true;
+    let report = verify(&program, &exported, &Default::default());
+    let result = report.funcs.iter().find(|f| f.name == name).unwrap();
+    assert!(matches!(result.status, Status::Mismatch(_)), "{result:?}");
+    assert!(result.given.is_none());
+
+    // The first caller still agrees when the second passes a different
+    // constant. One successful replay cannot establish the helper.
+    fs::write(dir.join("app.rs"), app.replace("x,7) ^", "x,8) ^")).unwrap();
+    let changed = cverif::c::parse_files(&paths, &opts).unwrap();
+    let report = verify(&changed, &image, &Default::default());
+    for entry in ["first", "second", name] {
+        let f = report.funcs.iter().find(|f| f.name == entry).unwrap();
+        if entry == "first" {
+            assert_eq!(f.status, Status::Proved, "{f:?}");
+        } else {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+            assert!(f.given.is_none());
+        }
+    }
+
+    fs::write(dir.join("app.rs"), app).unwrap();
+    fs::write(&helper, library.replace("wrapping_add", "wrapping_sub")).unwrap();
+    let changed = cverif::c::parse_files(&paths, &opts).unwrap();
+    let report = verify(&changed, &image, &Default::default());
+    assert_eq!(report.funcs.len(), 3);
+    for f in &report.funcs {
+        assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        assert!(f.given.is_none());
+    }
+    fs::remove_dir_all(dir).unwrap();
+
+    let report = verify(&program, &image, &Default::default());
+    assert_eq!(report.funcs.len(), 3);
+    for f in &report.funcs {
+        assert_eq!(f.status, Status::Proved, "{f:?}");
+    }
+    let result = report.funcs.iter().find(|f| f.name == name).unwrap();
+    assert!(
+        result
+            .given
+            .as_deref()
+            .is_some_and(|g| g.starts_with("as called from first, second:")),
+        "{result:?}"
+    );
+    for caller in ["first", "second"] {
+        assert!(result.modulo.iter().any(|(f, _)| f == caller), "{result:?}");
+    }
 }
 
 #[test]
