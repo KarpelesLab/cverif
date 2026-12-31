@@ -432,3 +432,44 @@ fn borrowed_constants_reject_unresolved_or_incompatible_aliases() {
     assert_eq!(result(literal, 0xbb), Status::Proved);
     assert!(matches!(result(literal, 0xbc), Status::Mismatch(_)));
 }
+
+#[test]
+fn bytes_mapped_at_zero_cannot_supply_a_rust_literal_reference() {
+    let src = r#"const LABEL:&str="ABCD";
+                 const TABLE:&[u8]=LABEL.as_bytes();
+                 #[no_mangle] static MESSAGE:&[u8]=TABLE;
+                 #[no_mangle] fn f()->u32 { MESSAGE.as_ptr().is_null() as u32 }"#;
+    let p = cverif::rust::parse_text("address.rs", src).unwrap();
+    let symbols = "00000004 00000008 D MESSAGE\n0000000c 00000004 T f\n";
+    for pointer in [0u8, 16] {
+        for result in [0, 1] {
+            let mut bytes = b"ABCD".to_vec();
+            bytes.extend([pointer, 0, 0, 0, 4, 0, 0, 0, result, 0x20, 0x70, 0x47]);
+            if pointer != 0 {
+                bytes.extend(b"ABCD");
+            }
+            let image = Image::from_raw(&bytes, 0, symbols).unwrap();
+            let report = verify(&p, &image, &Default::default());
+            let f = &report.funcs[0];
+            if pointer == 0 {
+                assert!(report.data_issues.iter().any(|s| s.starts_with("MESSAGE")));
+                assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+            } else {
+                assert!(report.data_issues.is_empty(), "{report:?}");
+                assert_eq!(report.data_checked, 1);
+                if result == 0 {
+                    assert_eq!(f.status, Status::Proved);
+                } else {
+                    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+                }
+            }
+        }
+    }
+
+    // With no static relocation the search by content must also skip zero.
+    let src = r#"#[no_mangle] fn f()->u32 { b"ABCD".as_ptr().is_null() as u32 }"#;
+    let p = cverif::rust::parse_text("address.rs", src).unwrap();
+    let image = Image::from_raw(b"ABCD\x01\x20\x70\x47", 0, "00000004 00000004 T f\n").unwrap();
+    let report = verify(&p, &image, &Default::default());
+    assert!(matches!(report.funcs[0].status, Status::Mismatch(_)), "{report:?}");
+}

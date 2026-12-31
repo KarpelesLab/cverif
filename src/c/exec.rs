@@ -3029,7 +3029,11 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// is not even allowed to read (an application's pointer into the kernel's flash).
 pub(crate) fn holds_literal(image: &Image, foreign: &[(u32, u32)], at: u32, lit: &[u8]) -> bool {
     let end = at as u64 + lit.len() as u64;
-    image.read_const(at, lit.len() as u32) == Some(lit)
+    // A literal denotes an object, even when the image also maps
+    // bytes at address zero. Its one-past pointer must not wrap.
+    at != 0
+        && end <= u64::from(u32::MAX)
+        && image.read_const(at, lit.len() as u32) == Some(lit)
         && !(foreign.iter()).any(|&(s, e)| (s as u64) < end && (at as u64) < e as u64)
 }
 
@@ -11011,6 +11015,15 @@ impl<'a> CExec<'a> {
             EK::Global(g) => {
                 let object = &p.globals[*g as usize];
                 let gty = object.ty;
+                // A bad literal relocation can leave init_bytes unresolved.
+                // Reading the image as the source initializer in that case
+                // could give a Rust reference an invalid address.
+                if object.is_const && self.env.data_note_objects.contains(&(*g as usize)) && self.rust_body() {
+                    return Err(Stop::Unsupported(format!(
+                        "invalid Rust literal reference in '{}'",
+                        object.name
+                    )));
+                }
                 // The declaration controls decay and indexing, while
                 // the definition controls storage. Relying on these
                 // distinct views is outside ISO C (6.2.7p2).
