@@ -215,7 +215,8 @@ fn macro_use_alloc_binds_vec_and_format_without_stopping_the_crate() {
             let function = report.funcs.iter().find(|f| f.name == name).unwrap();
             assert!(function.assumes.iter().any(|a| a.contains(ALLOC)), "{name}");
         }
-        // What allocates is not modelled: these two alone are left out.
+        // The object lacks the linked allocation shim or runtime needed
+        // by count. Formatting remains unsupported in text.
         for name in ["count", "text"] {
             assert!(
                 matches!(status(&report, name), Status::Unsupported(_)),
@@ -261,6 +262,50 @@ fn macro_use_alloc_binds_vec_and_format_without_stopping_the_crate() {
         assert!(read(&text.replace(old, new)).is_err(), "{new}");
     }
     assert!(read(&text.replace("#[macro_use]", "#[macro_use(vec)]")).is_ok());
+}
+
+#[test]
+fn local_vec_elements_keep_their_type_and_evaluation() {
+    let check = |source: &str, result: u8| {
+        let p = cverif::rust::parse_text("input.rs", source).unwrap();
+        let image = Image::from_raw(&[result, 0x20, 0x70, 0x47], 0x1000, "1000 4 T count\n").unwrap();
+        let r = verify(&p, &image, &Default::default());
+        status(&r, "count").clone()
+    };
+    let source = text_of(corpus("macro_use_alloc.rs"));
+    assert_eq!(check(&source, 2), Status::Proved);
+    let changed = source.replace("vec![x, 2]", "vec![x, x, 2]");
+    assert!(matches!(check(&changed, 2), Status::Mismatch(_)));
+
+    let function = |body: &str| {
+        format!(
+            r#"#![no_std]
+            #[macro_use] extern crate alloc;
+            extern "C" {{ fn tick() -> u8; }}
+            static GLOBAL: u32 = 7;
+            const CONSTANT: u32 = 3;
+            #[no_mangle] pub fn count(x: u32) -> usize {{ {body} }}"#
+        )
+    };
+    // The initializer reads the inner integer, before the Vec shadows it.
+    let shadow = function("let x = x as u8; let x: alloc::vec::Vec<u8> = vec![x, x]; x.len()");
+    assert_eq!(check(&shadow, 2), Status::Proved);
+    // Even an empty repeat constrains n to u8. Defaulting to i32 gives a different !n.
+    let inferred = function("let n = 1; let v: alloc::vec::Vec<u8> = vec![n; 0]; (!n) as usize + v.len()");
+    assert_eq!(check(&inferred, 254), Status::Proved);
+    let effect = function("let n = unsafe { tick() }; let v: alloc::vec::Vec<u8> = vec![n; 0]; v.len()");
+    assert!(matches!(check(&effect, 0), Status::Mismatch(m) if m.contains("tick")));
+
+    for item in [
+        "GLOBAL",
+        "CONSTANT",
+        "x.wrapping_add(1)",
+        "unsafe { tick() } as u32",
+        "{ x }",
+    ] {
+        let src = function(&format!("let v: alloc::vec::Vec<u32> = vec![{item}; 0]; v.len()"));
+        assert!(matches!(check(&src, 0), Status::Unsupported(_)), "{item}");
+    }
 }
 
 fn artifact(path: &Path, package: &str, name: &str, kind: &str) -> String {

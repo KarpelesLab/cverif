@@ -4,16 +4,16 @@
 use super::*;
 
 impl<'a> Parser<'_, 'a> {
-    pub(super) fn bind_literal_vec(&mut self, name: &str, c: &mut Cursor<'a>) -> Result<bool> {
+    pub(super) fn bind_literal_vec(&mut self, name: &str, c: &mut Cursor<'a>) -> Result<Option<SK>> {
         let mut init = *c;
         if self.generics.is_none() || !init.eat(":") || !matches!(init.peek(), "alloc" | "Vec") {
-            return Ok(false);
+            return Ok(None);
         }
         let Ok(path) = methods::qualified(&mut init, &self.names, self.module) else {
-            return Ok(false);
+            return Ok(None);
         };
         if self.names.alloc_path(&path) != Some("vec::Vec") || !init.eat("<") {
-            return Ok(false);
+            return Ok(None);
         }
         let element = init.scalar_type(&self.names, self.module)?;
         if !expr::integer(element) {
@@ -45,10 +45,26 @@ impl<'a> Parser<'_, 'a> {
         let mut args = init.group("[")?;
         init.expect(";")?;
         let mut len = 0u32;
+        let mut reads = Vec::new();
         while !args.t.is_empty() {
-            // Only literals: no evaluations, drops, or inferred locals can be lost.
-            let value = expr::literal(args.loc(), args.next()?, &self.names.types)?;
-            self.resolve(value, element)?;
+            // Parse each bare operand against the element type before the new
+            // binding enters scope. This constrains unsuffixed locals and keeps
+            // each read in order, including the one in vec![x; 0].
+            if args.t.get(1).is_some_and(|t| !matches!(t.text, "," | ";")) {
+                return Err("expected an integer literal or local in vec!".into());
+            }
+            let first = args.peek();
+            let value = self.value(&mut args, Some(element))?;
+            match &value.kind {
+                EK::Const(_) if first.starts_with(|c: char| c.is_ascii_digit()) => {}
+                EK::Load(place) if matches!(place.kind, EK::Local(_)) => {
+                    reads.push(Stmt {
+                        loc: value.loc,
+                        kind: SK::Expr(value),
+                    });
+                }
+                _ => return Err("expected an integer literal or local in vec!".into()),
+            }
             if len == 0 && args.eat(";") {
                 let count = expr::literal(args.loc(), args.next()?, &self.names.types)?;
                 let EK::Const(n) = self.resolve(count, UINT)?.kind else {
@@ -76,7 +92,7 @@ impl<'a> Parser<'_, 'a> {
         self.scope.push(id);
         self.vector_lengths.insert(id, len);
         *c = init;
-        Ok(true)
+        Ok(Some(if reads.is_empty() { SK::Empty } else { SK::Block(reads) }))
     }
 
     pub(super) fn literal_vec_method(&mut self, loc: Loc, len: u32, c: &mut Cursor<'a>) -> Result<Expr> {

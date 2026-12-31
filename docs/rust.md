@@ -948,9 +948,10 @@ macro crate) prevents reading the crate. So does `#[macro_use]` on `std`,
 
 An immutable local such as `let v: alloc::vec::Vec<u8> = vec![1, 2];`
 can be queried with `v.len()` and `v.is_empty()`. An imported `Vec`
-works too. The element type must be an integer up to 64 bits. Lists
-and repeats such as `vec![0; 8]` need integer literals, even when
-the count is zero. The proof records the assumption that Rust may
+works too. Elements can be integer literals, parameters or local
+variables, up to 64 bits wide. Repeats such as `vec![x; 8]` require
+a literal count. Even a zero count evaluates the element once and
+constrains its type. The proof records the assumption that Rust may
 elide the allocation and deallocation. When rustc keeps a call to
 `__rust_no_alloc_shim_is_unstable_v2`, the verifier executes the
 linked instructions. A missing shim or an unmatched call that may

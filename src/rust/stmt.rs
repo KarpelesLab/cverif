@@ -539,8 +539,8 @@ impl<'a> Parser<'_, 'a> {
             }
             let mutable = c.eat("mut");
             let name = c.binding_name()?;
-            if !mutable && self.bind_literal_vec(name, c)? {
-                return Ok(SK::Empty);
+            if !mutable && let Some(init) = self.bind_literal_vec(name, c)? {
+                return Ok(init);
             }
             let (ty, joint, spelling) = if c.eat(":") {
                 let mut annotation = *c;
