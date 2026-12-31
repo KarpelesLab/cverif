@@ -3352,7 +3352,11 @@ undefined where the pointer is not aligned for it, so `p->x` for an `int`
 member of an ordinary structure promises that `p + 4` is a multiple of 4,
 while a member of a packed structure (or an element of an array member of
 one, `s->v[i]`), of a structure of alignment 1 or a byte of a character buffer
-promises nothing; `va_arg` of a `va_list` received from the caller promises
+promises nothing. A C access through an ordinary typed pointer also
+requires alignment when an earlier store or branch has fixed the low bits
+of the address. A known misalignment ends the defined path at the access.
+The binary must still match earlier calls and volatile operations.
+The operation `va_arg` on a `va_list` received from the caller promises
 that it points at a word, as every `va_list` value does under the AAPCS. The answer is mostly found without the
 solver: the low bits of the address are a constant (a constant address, an
 offset from the 8-byte aligned entry stack pointer, a sum of multiples) or the

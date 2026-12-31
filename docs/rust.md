@@ -2203,6 +2203,9 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   `Result<Code, ()>` and `Result<(), Code>` throughout the build.
   A value outside the declared width or equal to a discriminant is
   rejected. The report lists the assumed encoding.
+  Generated conversions can spell `Option` as `::core::option::Option`
+  or `::std::option::Option`, including the paths to `Some` and `None`
+  in constructors and patterns. The same layout facts are required.
   For example, to check a function returning `a.partial_cmp(&b)`,
   first compile a separate function returning `None::<core::cmp::Ordering>`
   for the same target with the same toolchain. In LLVM IR, `ret i8 -2`
@@ -2559,6 +2562,9 @@ requirements.
   Both constructors return the same view on success and have distinct
   error types. On success, `inspect` and `ok().inspect` lend the
   callback a `&&CStr`. The callback can read or copy the shared view.
+  For `from_bytes_with_nul`, a `map` callback can return a supported
+  number, boolean, character, unit, borrowed slice or string. A failed
+  conversion keeps its exact error and the first interior zero's position.
   The local `&CStr` supports `is_empty()`,
   `count_bytes()`, `to_bytes()`, `to_bytes_with_nul()` and `to_str()`.
   Only `to_bytes_with_nul()` includes the terminator. For example,
