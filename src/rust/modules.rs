@@ -615,8 +615,20 @@ impl Names {
             return Ok(());
         }
         if head.eat("extern") && head.eat("crate") {
-            let name = head.ident()?;
-            let local = if head.eat("as") { head.ident()? } else { name };
+            // A raw alias such as r#core shadows the ordinary name too.
+            // Record its spelling just as shadows_root does, without
+            // treating a raw identifier as a keyword in other paths.
+            fn crate_name<'s>(head: &mut Cursor<'s>) -> Result<&'s str> {
+                if let Some(name) = head.peek().strip_prefix("r#")
+                    && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                {
+                    head.next()?;
+                    return Ok(name);
+                }
+                head.ident()
+            }
+            let name = crate_name(&mut head)?;
+            let local = if head.eat("as") { crate_name(&mut head)? } else { name };
             if local != "_" {
                 let key = join(module, local);
                 self.local_names.insert(key.clone());

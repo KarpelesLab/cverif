@@ -838,6 +838,7 @@ fn standard_trait_paths_must_be_unshadowed() {
             format!("mod {root} {{}}"),
             format!("use external as {root};"),
             format!("extern crate external as r#{root};"),
+            format!("extern crate r#external as {root};"),
         ] {
             let shadowed = format!("{prefix} {imports} {src}");
             assert!(matches!(raw(&shadowed, code), Status::Unsupported(_)), "{shadowed}");
