@@ -381,30 +381,106 @@ impl<'s> V0<'s> {
         self.end_of_core_helper()
     }
 
-    // Size optimization can leave the allocation library's method
-    // out of line, particularly when it copies a fixed-size array.
-    fn deque_helper(mut self) -> Option<()> {
-        if !self.eat("NvM") {
+    // The concrete iterator carried by the byte deque helpers.
+    fn copied_bytes(&mut self) -> Option<()> {
+        (self.eat("I")
+            && self.namespace()? == "core::iter::adapters::copied::Copied"
+            && self.eat("I")
+            && self.namespace()? == "core::slice::iter::Iter"
+            && self.eat("hEE"))
+        .then_some(())
+    }
+
+    fn copied_size_hint(mut self) -> Option<()> {
+        if !self.eat("NvX") {
             return None;
         }
         if self.eat("s") {
             self.number()?;
         }
-        if self.namespace()? != "alloc::collections::vec_deque"
+        if self.namespace()? != "core::iter::adapters::copied" {
+            return None;
+        }
+        self.copied_bytes()?;
+        if self.namespace()? != "core::iter::traits::iterator::Iterator" || self.ident()? != "size_hint" {
+            return None;
+        }
+        self.end_of_core_helper()
+    }
+
+    // Size optimization can leave the allocation library's method
+    // out of line, particularly when it copies a fixed-size array.
+    fn deque_helper(mut self) -> Option<()> {
+        let generic = self.eat("I");
+        let implementation = self.eat("NvX");
+        if !implementation && !self.eat("NvM") {
+            return None;
+        }
+        if self.eat("s") {
+            self.number()?;
+        }
+        let specialized = implementation && !generic;
+        let module = if specialized {
+            "alloc::collections::vec_deque::spec_extend"
+        } else {
+            "alloc::collections::vec_deque"
+        };
+        if self.namespace()? != module
             || !self.eat("I")
             || self.namespace()? != "alloc::collections::vec_deque::VecDeque"
         {
             return None;
         }
         let array = self.eat("A");
-        self.scalar(false)?;
+        let byte = self.scalar(false)? == "u8" && !array;
         if array {
             self.scalar(true)?.strip_suffix("usize")?;
         }
-        if !self.eat("E") || !deque_method(self.ident()?) {
+        if !self.eat("E") {
             return None;
         }
-        self.end_of_helper()
+        if !generic && !implementation {
+            let name = self.ident()?;
+            if !(deque_method(name) || byte && name == "reserve") {
+                return None;
+            }
+            return self.end_of_helper();
+        }
+
+        // SpecExtend takes the iterator as a trait argument. Extend and
+        // write_iter_wrapping take it as a method argument instead.
+        if !byte {
+            return None;
+        }
+        if specialized
+            && (!self.eat("I")
+                || self.namespace()? != "alloc::collections::vec_deque::spec_extend::SpecExtend"
+                || !self.eat("h"))
+        {
+            return None;
+        }
+        // Start a separate namespace for core, preserving offsets into
+        // the complete symbol for backreferences within the iterator.
+        let mut core = Self::new(self.rest);
+        core.size = self.size;
+        if generic {
+            if implementation {
+                if !core.eat("I")
+                    || core.namespace()? != "core::iter::traits::collect::Extend"
+                    || !core.eat("hE")
+                    || core.ident()? != "extend"
+                {
+                    return None;
+                }
+            } else if core.ident()? != "write_iter_wrapping" {
+                return None;
+            }
+        }
+        core.copied_bytes()?;
+        if !core.eat("E") || specialized && core.ident()? != "spec_extend" {
+            return None;
+        }
+        core.end_of_helper()
     }
 
     // An outlined copy_within can itself call core::slice::index::range.
@@ -1161,11 +1237,27 @@ fn deque_method(name: &str) -> bool {
 }
 
 fn deque_helper(symbol: &str) -> bool {
+    // The legacy trait paths omit the concrete iterator and item type.
+    // Check the full escaped impl and method before following the code.
+    if let Some(hash) = symbol.strip_prefix(concat!(
+        "_ZN117_$LT$alloc..collections..vec_deque..VecDeque$LT$T$C$A$GT$$u20$as$u20$",
+        "core..iter..traits..collect..Extend$LT$T$GT$$GT$6extend"
+    )) {
+        return legacy_hash(hash);
+    }
+    if let Some(hash) = symbol.strip_prefix(concat!(
+        "_ZN140_$LT$alloc..collections..vec_deque..VecDeque$LT$T$C$A$GT$$u20$as$u20$",
+        "alloc..collections..vec_deque..spec_extend..SpecExtend$LT$T$C$I$GT$$GT$11spec_extend"
+    )) {
+        return legacy_hash(hash);
+    }
     if !symbol.contains("5alloc11collections9vec_deque") {
         return false;
     }
     if let Some(rest) = symbol.strip_prefix("_ZN5alloc11collections9vec_deque21VecDeque$LT$T$C$A$GT$") {
-        return ident(rest, false).is_some_and(|(name, suffix)| deque_method(name) && legacy_hash(suffix));
+        return ident(rest, false).is_some_and(|(name, suffix)| {
+            (deque_method(name) || matches!(name, "reserve" | "write_iter_wrapping")) && legacy_hash(suffix)
+        });
     }
     symbol
         .strip_prefix("_R")
@@ -1227,6 +1319,7 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
                 || V0::new(s).variant_helper().is_some()
                 || V0::new(s).align_offset_helper().is_some()
                 || V0::new(s).ordering_helper().is_some()
+                || s.contains("9size_hint") && V0::new(s).copied_size_hint().is_some()
                 || iterator::v0::matches(s)
         })
 }
@@ -2047,6 +2140,87 @@ mod tests {
         assert!(runtime_helper(&v0.replace("Ahj40_", "m")));
         assert!(!runtime_helper(&v0.replace("Ahj40_", "Ahm40_")));
         assert!(!runtime_helper(&v0.replace("B5_", "B7_")));
+    }
+
+    #[test]
+    fn follow_only_the_copied_byte_deque_extension() {
+        // -C opt-level=s, thumbv7em-none-eabi. Rust 1.95's legacy
+        // mangling erases the concrete types, but keeps the exact impl.
+        let legacy = [
+            "_ZN5alloc11collections9vec_deque21VecDeque$LT$T$C$A$GT$7reserve17hac6c00de64e2a627E",
+            "_ZN5alloc11collections9vec_deque21VecDeque$LT$T$C$A$GT$19write_iter_wrapping17h8a2e442b683fab2dE",
+            concat!(
+                "_ZN117_$LT$alloc..collections..vec_deque..VecDeque$LT$T$C$A$GT$$u20$as$u20$core..iter..traits..",
+                "collect..Extend$LT$T$GT$$GT$6extend17h0a52a03442ea08f4E"
+            ),
+            concat!(
+                "_ZN140_$LT$alloc..collections..vec_deque..VecDeque$LT$T$C$A$GT$$u20$as$u20$alloc..collections..",
+                "vec_deque..spec_extend..SpecExtend$LT$T$C$I$GT$$GT$11spec_extend17hf475e12cf696e5c0E"
+            ),
+        ];
+        // Rust 1.101. The helper's instantiating crate may change.
+        let v0 = [
+            "_RNvMs4_NtNtCs8PWcLXHa5DW_5alloc11collections9vec_dequeINtB5_8VecDequehE7reserveCsfZd5WRcm8oH_1e",
+            concat!(
+                "_RINvMs2_NtNtCs8PWcLXHa5DW_5alloc11collections9vec_dequeINtB6_8VecDequehE19write_iter_wrapping",
+                "INtNtNtNtCsa1AXmk2theO_4core4iter8adapters6copied6CopiedINtNtNtB1C_5slice4iter4IterhEEECsfZd5WRcm8oH_1e"
+            ),
+            concat!(
+                "_RINvXsj_NtNtCs8PWcLXHa5DW_5alloc11collections9vec_dequeINtB6_8VecDequehEINtNtNtNtCsa1AXmk2theO_",
+                "4core4iter6traits7collect6ExtendhE6extendINtNtNtB1f_8adapters6copied6CopiedINtNtNtB1h_5slice4iter",
+                "4IterhEEECsfZd5WRcm8oH_1e"
+            ),
+            concat!(
+                "_RNvXs_NtNtNtCs8PWcLXHa5DW_5alloc11collections9vec_deque11spec_extendINtB6_8VecDequehEINtB4_",
+                "10SpecExtendhINtNtNtNtCsa1AXmk2theO_4core4iter8adapters6copied6CopiedINtNtNtB1N_5slice4iter4IterhEEE",
+                "11spec_extendCsfZd5WRcm8oH_1e"
+            ),
+        ];
+        let hint = concat!(
+            "_RNvXs_NtNtNtCsa1AXmk2theO_4core4iter8adapters6copiedINtB4_6CopiedINtNtNtBa_5slice4iter4IterhEE",
+            "NtNtNtB8_6traits8iterator8Iterator9size_hintCsfZd5WRcm8oH_1e"
+        );
+        for name in legacy.into_iter().chain(v0).chain([hint]) {
+            assert!(runtime_helper(name), "{name}");
+            assert!(!runtime_helper(&format!("{name}.extra")));
+            for (from, to) in [
+                ("alloc", "other"),
+                ("VecDeque", "MyBuffer"),
+                ("core", "user"),
+                ("Copied", "Custom"),
+                ("Iterh", "Iterm"),
+                ("VecDequeh", "VecDequem"),
+                ("Extend", "Custom"),
+                ("reserve", "customs"),
+                ("write_iter", "other_iter"),
+                ("size_hint", "size_with"),
+                ("17h", "16h"),
+            ] {
+                if name.contains(from) {
+                    let other = name.replace(from, to);
+                    assert!(!runtime_helper(&other), "{other}");
+                }
+            }
+        }
+        // Extending by &[u8] selects a separate borrowed implementation.
+        for other in [
+            legacy[2]
+                .replace("_ZN117", "_ZN121")
+                .replace("Extend$LT$T", "Extend$LT$$RF$T"),
+            v0[3].replace(
+                "ExtendhINtNtNtNtCsa1AXmk2theO_4core4iter8adapters6copied6CopiedINtNtNtB1N_5slice4iter4IterhEEE",
+                "ExtendRhINtNtNtCsa1AXmk2theO_4core5slice4iter4IterhEE",
+            ),
+            legacy[2].replace("_ZN117", "_ZN118"),
+            legacy[3].replace("T$C$I", "T$C$A"),
+            v0[1].replace("B1C_", "B1D_"),
+            v0[2].replace("B1f_", "B1h_"),
+            v0[3].replace("B4_", "B6_"),
+            v0[3].replace("Extendh", "Extendm"),
+            hint.replace("Iterator", "Iterated"),
+        ] {
+            assert!(!runtime_helper(&other), "{other}");
+        }
     }
 
     #[test]
