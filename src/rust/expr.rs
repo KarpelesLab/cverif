@@ -769,6 +769,11 @@ impl<'a> Parser<'_, 'a> {
         if matches!(name, "ok_or" | "ok_or_else") && option::payload(self.prog, ty).is_some() {
             return self.option_result(a, name == "ok_or_else", args, depth);
         }
+        if let Some(view) = cstr::borrowed_view(self.prog, ty) {
+            args.done()?;
+            let value = self.deref_cstr(a, view);
+            return self.cstr_method(value, name);
+        }
         if cstr::view(self.prog, ty) {
             args.done()?;
             return self.cstr_method(a, name);
@@ -1376,6 +1381,9 @@ impl<'a> Parser<'_, 'a> {
                     .all(|t| matches!(t.text, "(" | ")") || t.text.starts_with(|c: char| c.is_ascii_digit()));
                 match op {
                     "*" => {
+                        if let Some(view) = cstr::borrowed_view(self.prog, x.ty) {
+                            return Ok(self.deref_cstr(x, view));
+                        }
                         if inferred(x.ty) {
                             return Err("expected a pointer".into());
                         }

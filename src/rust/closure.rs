@@ -323,6 +323,10 @@ impl<'a> Parser<'_, 'a> {
 
     fn pattern_value(&mut self, mut value: Expr, refs: usize, tuple: bool) -> Result<Expr> {
         for _ in 0..refs {
+            if let Some(ty) = cstr::borrowed_view(self.prog, value.ty) {
+                value = self.deref_cstr(value, ty);
+                continue;
+            }
             if !memory::is_ref(self.prog, value.ty) {
                 return Err("expected a reference for a Rust closure pattern".into());
             }

@@ -138,13 +138,18 @@ impl<'a> Parser<'_, 'a> {
             (slot, flag)
         };
         let inner = value.ty;
-        if !self.prog.is_scalar(inner) {
-            return Err("expected a scalar Rust callback payload".into());
+        let cstr = name == "inspect" && cstr::view(self.prog, inner);
+        if !self.prog.is_scalar(inner) && !cstr {
+            return Err("unsupported Rust borrowed callback payload".into());
         }
         let mut setup = vec![];
         let call = self.callback(args, &mut setup)?;
         let (save, local) = self.save("<borrowed payload>", value);
-        let arg = self.borrow(local)?;
+        let arg = if cstr {
+            self.lend_cstr(local)?
+        } else {
+            self.borrow(local)?
+        };
         let result = self.invoke(call, vec![arg], depth)?;
         let selected = if name == "filter" {
             let test = self.resolve(result, BOOL)?;

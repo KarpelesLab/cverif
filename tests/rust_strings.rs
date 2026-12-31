@@ -913,6 +913,68 @@ fn cstr_exact_nul_distinguishes_the_errors_and_the_shared_view() {
 }
 
 #[test]
+fn cstr_inspect_borrows_only_the_success_and_returns_the_original_result() {
+    for method in ["from_bytes_with_nul", "from_bytes_until_nul"] {
+        let check = |body: &str| {
+            zero(
+                &format!("use core::ffi::CStr; #[no_mangle] fn f() -> usize {{ let mut n = 0usize; {body} }}")
+                    .replace("CStr::parse", &format!("CStr::{method}")),
+            )
+        };
+        for body in [
+            r#"let c = CStr::parse({ n += 1; b"ab\0" })
+                .inspect(|s| n += (*s).to_bytes()[1] as usize)
+                .inspect(|&s| n += s.to_bytes_with_nul().len());
+                (n ^ 102) | (c.unwrap().count_bytes() ^ 2)"#,
+            r#"let c = CStr::parse(b"abc\0").ok().inspect(|s| {
+                    let len = ({ n += 1; s }).count_bytes();
+                    n += len;
+                });
+                (n ^ 4) | c.is_none() as usize"#,
+            r#"let c = CStr::parse(b"").inspect(|s| n = s.to_bytes()[0] as usize);
+                n | c.is_ok() as usize"#,
+            r#"let c = CStr::parse(b"\0").inspect(|s| n += s.is_empty() as usize);
+                (n ^ 1) | c.is_err() as usize"#,
+        ] {
+            assert_eq!(check(body), Status::Proved, "{method} {body}");
+        }
+        let effect = r#"let _ = CStr::parse(b"x\0").inspect(|s| n += s.count_bytes()); n"#;
+        assert!(matches!(check(effect), Status::Mismatch(_)), "{method}");
+        for body in [
+            r#"let _ = CStr::parse(b"\0").inspect(|s| n = s.to_bytes()[0] as usize); n"#,
+            r#"let _ = CStr::parse(b"\0").inspect(|s| s.count_bytes()); n"#,
+            r#"let _ = CStr::parse(b"\0").inspect(|s| n = core::mem::size_of_val(s)); n"#,
+            r#"let _ = CStr::parse(b"\0").inspect(|s| { let _ = &raw const *s; }); n"#,
+        ] {
+            let status = check(body);
+            assert!(matches!(status, Status::Unsupported(_)), "{method} {body}: {status:?}");
+        }
+    }
+}
+
+#[test]
+fn rustc_linked_cstr_inspect_observes_the_callback() {
+    const SOURCE: &str = include_str!("corpus/rust_cstr_inspect.rs");
+    let names = ["inspect_exact", "inspect_prefix"];
+    linked_fixture("rust_cstr_inspect", &names, "-O", |linked, image| {
+        if !linked {
+            return;
+        }
+        let report = run(SOURCE, &image);
+        assert_eq!(report.funcs.len(), names.len());
+        for f in report.funcs {
+            assert_eq!(f.status, Status::Proved, "{f:?}");
+        }
+        let wrong = SOURCE.replace("s.count_bytes() + 1", "s.count_bytes() + 2");
+        let report = run(&wrong, &image);
+        assert_eq!(report.funcs.len(), names.len());
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
 fn cstr_unwrap_or_eagerly_selects_a_whole_view() {
     for method in ["from_bytes_with_nul", "from_bytes_until_nul"] {
         for (input, first, len) in [(r#"a\0"#, 97, 1), ("not terminated", 98, 2)] {

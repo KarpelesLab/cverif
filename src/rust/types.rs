@@ -259,6 +259,7 @@ pub(super) fn is_tuple(prog: &Program, ty: TypeId) -> bool {
 pub(super) fn private_layout(prog: &Program, ty: TypeId) -> bool {
     is_tuple(prog, ty)
         || cstr::view(prog, ty)
+        || cstr::borrowed_view(prog, ty).is_some()
         || cstr::with_nul_error(prog, ty)
         || string::utf8_error(prog, ty)
         || memory::slice_elem(prog, ty).is_some()

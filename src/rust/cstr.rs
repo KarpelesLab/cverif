@@ -3,12 +3,21 @@
 use super::{block_expr::sequence, expr::expr, *};
 
 const VIEW: &str = "<Rust &CStr>";
+const BORROWED: &str = "<Rust &&CStr>";
 const ERROR: &str = "<Rust FromBytesWithNulError>";
 const EXACT: &str = "<Rust Result<&CStr, FromBytesWithNulError>>";
 const UNTIL: &str = "<Rust Result<&CStr, FromBytesUntilNulError>>";
 
 pub(super) fn view(p: &Program, ty: TypeId) -> bool {
     matches!(p.types.get(ty as usize), Some(Type::Record(id)) if p.records[*id as usize].name.as_deref() == Some(VIEW))
+}
+
+pub(super) fn borrowed_view(p: &Program, ty: TypeId) -> Option<TypeId> {
+    let Type::Record(id) = *p.types.get(ty as usize)? else {
+        return None;
+    };
+    let record = &p.records[id as usize];
+    (record.name.as_deref() == Some(BORROWED)).then(|| record.fields[0].ty)
 }
 
 pub(super) fn with_nul_error(p: &Program, ty: TypeId) -> bool {
@@ -76,6 +85,32 @@ fn result_type(p: &mut Program, exact: bool) -> Result<(TypeId, TypeId)> {
 }
 
 impl Parser<'_, '_> {
+    // inspect lends &&CStr. Keep the shared view in a private wrapper
+    // so callbacks can copy it without observing a fictitious address
+    // or the internal representation of &CStr.
+    pub(super) fn lend_cstr(&mut self, view: Expr) -> Result<Expr> {
+        let ty = if let Some(id) = self
+            .prog
+            .records
+            .iter()
+            .position(|r| r.name.as_deref() == Some(BORROWED))
+        {
+            self.prog.intern(Type::Record(id as u32))
+        } else {
+            types::layout(self.prog, BORROWED.into(), vec![("<view>".into(), view.ty)])?
+        };
+        Ok(self.aggregate(view.loc, ty, vec![(0, view)]))
+    }
+
+    pub(super) fn deref_cstr(&mut self, borrow: Expr, ty: TypeId) -> Expr {
+        if let EK::Load(place) = &borrow.kind {
+            return variant::member(place, ty, 0);
+        }
+        let (save, read) = self.save("<CStr borrow>", borrow);
+        let EK::Load(place) = &read.kind else { unreachable!() };
+        sequence(save, variant::member(place, ty, 0))
+    }
+
     pub(super) fn cstr_from_bytes(&mut self, loc: Loc, data: Expr, len: Expr, exact: bool) -> Result<Expr> {
         let (ty, ok) = result_type(self.prog, exact)?;
         let (init_data, data) = self.save("<CStr data>", data);
