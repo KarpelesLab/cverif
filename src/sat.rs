@@ -2250,6 +2250,15 @@ impl Solver {
             let v = l.var() as usize;
             let r = self.vardata[v].reason;
             if r == NO_REF {
+                // Only the first assignment of a nonzero level is a
+                // decision. Level zero deliberately drops every reason.
+                let level = self.vardata[v].level as usize;
+                if level != 0 && self.trail_lim[level - 1] != i {
+                    return Some(format!(
+                        "trail literal {l:?} at {i} has no reason inside level {level} (starts at {})",
+                        self.trail_lim[level - 1]
+                    ));
+                }
                 continue;
             }
             let c = r as usize;
@@ -4122,11 +4131,14 @@ mod tests {
         assert_ne!(confl, NO_REF);
         assert_eq!(s.state_error(true), None);
         s.vardata[b as usize].reason = NO_REF;
+        let diagnostic = "trail literal Lit(2) at 1 has no reason inside level 1";
+        assert!(s.state_error(true).is_some_and(|e| e.contains(diagnostic)));
         let what = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.analyze(confl)))
             .expect_err("analysis notices the lost reason");
         let what = what.downcast_ref::<String>().expect("a message");
         assert!(what.contains("no reason before the first UIP"), "{what}");
         assert!(what.contains("left: [variable 0 value 0 level 1"), "{what}");
+        assert!(what.contains(diagnostic), "{what}");
     }
 
     #[test]
