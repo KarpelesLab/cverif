@@ -534,14 +534,18 @@ A constant can borrow a byte string literal as `&[u8; N]` or `&[u8]`,
 or a UTF-8 string literal as `&str`. For example, given
 `const DIGITS: &[u8; 16] = b"0123456789abcdef";`, a function can read
 `DIGITS[(x & 15) as usize]`. The array length must match the decoded byte
-count. The initializer must be a literal. Another constant can use
-`DIGITS[DIGITS.len() - 1]` with the same bounds checks as an array.
+count. Another constant can use `DIGITS[DIGITS.len() - 1]` with the same
+bounds checks as an array, or borrow the table as a slice with
+`const TABLE: &[u8] = DIGITS;`. A string constant also supports
+`.as_bytes()` in a constant expression, including UTF-8 text. All these
+views must resolve to a literal.
 When the compiler folds away two literals, a comparison that depends
 on whether they share storage stays unsupported.
 
-During constant evaluation, `.len()` and `.is_empty()` on arrays require
-complete local trait declarations, no competing trait method and no
-unresolved trait imports. Nested arrays and arrays of pointers, records or 128-bit
+During constant evaluation, `.len()` and `.is_empty()` on arrays and
+`.as_bytes()` on strings require complete local trait declarations,
+no competing trait method and no unresolved trait imports. Nested arrays
+and arrays of pointers, records or 128-bit
 integers remain unsupported in constants.
 
 For `f32` and `f64`, each arithmetic operation rounds to its own precision.
@@ -571,7 +575,9 @@ which may have changed since initialization. Initializers can use scalar
 constant expressions, arrays of scalars, and references
 to named scalars and arrays. A static slice can refer to an array in the
 same crate or a resolved Cargo dependency. Nonempty string and byte string
-literals can initialize borrowed strings, slices and byte arrays. An array
+literals can initialize borrowed strings, slices and byte arrays, directly
+or through a constant. The verifier checks the bytes at the address in
+each static and the byte count of each slice or string. An array
 can use `*b"RUST"` to copy the four bytes into its own storage. Use
 `&raw const` or `&raw mut` for raw addresses of scalars.
 

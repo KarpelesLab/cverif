@@ -99,17 +99,22 @@ pub(super) fn borrowed_literal(prog: &Program, ty: TypeId, token: &str) -> Resul
     Ok(data.into())
 }
 
+fn immediate_view(value: &Expr) -> Option<(&Expr, &Expr)> {
+    let EK::Load(place) = &value.kind else { return None };
+    let EK::Compound { zero: false, items, .. } = &place.kind else {
+        return None;
+    };
+    let [(0, data), (4, count)] = items.as_slice() else {
+        return None;
+    };
+    Some((data, count))
+}
+
 /// Recognize just the immediate address or view created by string_data
 /// and slice coercion. Neither field may hide an unevaluated expression.
 pub(super) fn literal_data<'p>(prog: &'p Program, value: &Expr) -> Option<&'p Arc<[u8]>> {
     let (ptr, len) = if memory::slice_elem(prog, value.ty) == Some(UCHAR) {
-        let EK::Load(place) = &value.kind else { return None };
-        let EK::Compound { zero: false, items, .. } = &place.kind else {
-            return None;
-        };
-        let [(0, data), (4, count)] = items.as_slice() else {
-            return None;
-        };
+        let (data, count) = immediate_view(value)?;
         let EK::Cast(ptr) = &data.kind else { return None };
         let EK::Const(len) = count.kind else { return None };
         (ptr.as_ref(), Some(len))
@@ -263,6 +268,14 @@ impl<'a> Parser<'_, 'a> {
             "as_bytes" | "as_bytes_mut" => {
                 self.check_memory_method(name)?;
                 args.done()?;
+                // Keep the immediate literal visible to constant evaluation.
+                // A str and a byte slice carry the same data and byte count.
+                if name == "as_bytes"
+                    && self.generics.is_none()
+                    && let Some((data, len)) = immediate_view(&x)
+                {
+                    return Ok(self.slice_value(data.clone(), len.clone()));
+                }
                 self.as_slice_value(x)
             }
             name if ascii_method(name) => self.array_method(x, name, args, depth),

@@ -1277,15 +1277,15 @@ impl<'a> Parser<'_, 'a> {
 
     pub(super) fn check_memory_method(&mut self, name: &str) -> Result<()> {
         self.check_builtin_method(name)?;
-        let const_length = self.generics.is_none()
-            && matches!(name, "len" | "is_empty")
+        let const_method = self.generics.is_none()
+            && matches!(name, "len" | "is_empty" | "as_bytes")
             // Complete declarations have already contributed all their
             // methods to builtin_shadows, including inherited local ones.
             && self.names.associated.complete_traits.len() == self.names.trait_count
             && !self.names.may_import_trait(self.module);
         // An import that may be a trait takes the call only where that
         // trait may have a method of the name.
-        if self.array_traits && !const_length && !(self.imports_alone && self.imports_lack(name)) {
+        if self.array_traits && !const_method && !(self.imports_alone && self.imports_lack(name)) {
             return Err(format!("possible trait method '{name}'"));
         }
         self.core_paths |= self.names.has_imports();

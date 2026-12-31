@@ -346,7 +346,8 @@ pub(super) fn item<'a>(
     ty: TypeId,
     src: &mut Cursor<'a>,
 ) -> Result<Item> {
-    if string::byte_view(prog, ty) && string::is_literal(src.peek()) {
+    let borrowed = string::byte_view(prog, ty);
+    if borrowed && src.t.len() == 1 && string::is_literal(src.peek()) {
         let data = string::borrowed_literal(prog, ty, src.next()?)?;
         return Ok(Item {
             ty,
@@ -354,7 +355,10 @@ pub(super) fn item<'a>(
             core_paths: false,
         });
     }
-    if ty != VOID && !supported(prog, ty) {
+    // Use normal type checking and name resolution for a borrowed
+    // constant, including array-to-slice coercions. The evaluator only
+    // accepts a reference whose bytes come directly from a literal.
+    if ty != VOID && !borrowed && !supported(prog, ty) {
         return Err("unsupported Rust constant type".into());
     }
     let mut parser = parser(prog, names, module, ty, vec![]);

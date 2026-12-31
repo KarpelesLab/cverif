@@ -380,3 +380,55 @@ fn borrowed_literals_keep_their_type_and_bounds() {
         assert!(matches!(result(&ptrs, bit), Status::Unsupported(_)));
     }
 }
+
+#[test]
+fn borrowed_constants_preserve_bytes_through_aliases_and_static_relocations() {
+    rust_source::check_fixture_with("rust_const_views", 2, |image| {
+        let src = include_str!("corpus/rust_const_views.rs");
+        for (source, changed) in [
+            (src.to_string(), false),
+            (src.replace("λOK", "μOK").replace(r"\x55", r"\x54"), true),
+        ] {
+            let p = cverif::rust::parse_text("rust_const_views.rs", &source).unwrap();
+            let r = verify(&p, image, &Default::default());
+            assert!(r.data_unverified.is_empty(), "{:?}", r.data_unverified);
+            assert_eq!(r.data_checked, if changed { 0 } else { 3 });
+            for name in ["MESSAGE", "NAME", "SIGNATURE"] {
+                assert_eq!(
+                    r.data_issues.iter().any(|s| s.starts_with(name)),
+                    changed,
+                    "{:?}",
+                    r.data_issues
+                );
+            }
+            for f in r.funcs {
+                if changed {
+                    assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+                } else {
+                    assert_eq!(f.status, Status::Proved, "{f:?}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn borrowed_constants_reject_unresolved_or_incompatible_aliases() {
+    for item in [
+        r#"const S:&str="x";const A:&[u8]=S;"#,
+        r#"const S:&[u8]=b"x";const A:&str=S;"#,
+        r#"const S:&[u8;1]=b"x";const A:&[u8;2]=S;"#,
+        r#"const A:&[u8]=B;const B:&[u8]=A;"#,
+        r#"const A:&[u8]="x".as_bytes_mut();"#,
+        r#"const A:&[u8]="x".as_bytes(0);"#,
+        r#"trait T {fn as_bytes(self)->&'static [u8];} const A:&[u8]="x".as_bytes();"#,
+        r#"use unknown::T; const A:&[u8]="x".as_bytes();"#,
+    ] {
+        let src = format!("{item} #[no_mangle] fn f()->usize {{ A.len() }}");
+        let status = result(&src, 1);
+        assert!(matches!(status, Status::Unsupported(_)), "{item}: {status:?}");
+    }
+    let literal = r#"const A:&[u8]="λ".as_bytes(); #[no_mangle] fn f()->u8 { A[1] }"#;
+    assert_eq!(result(literal, 0xbb), Status::Proved);
+    assert!(matches!(result(literal, 0xbc), Status::Mismatch(_)));
+}

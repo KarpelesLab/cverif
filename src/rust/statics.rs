@@ -11,24 +11,8 @@ fn scalar<'a>(prog: &mut Program, names: &Names, module: &'a str, ty: TypeId, sr
     constant::evaluate(prog, names, module, ty, src).map(|v| v.bits)
 }
 
-/// A byte string can be copied into an array or borrowed as a thin
-/// array reference or a slice. A string literal always carries a byte count.
-fn literal(prog: &mut Program, ty: TypeId, mut src: Cursor<'_>) -> Result<Init> {
-    let copy = src.eat("*");
-    let token = src.next()?;
-    src.done()?;
-    if copy {
-        let (bytes, binary) = string::literal(token)?;
-        let n = u32::try_from(bytes.len()).map_err(|_| "string is too long")?;
-        if !binary || memory::fixed(prog, ty) != Some((UCHAR, n)) {
-            return Err("incompatible static string type".into());
-        }
-        return Ok(Init {
-            bytes,
-            relocs: Vec::new(),
-        });
-    }
-    let bytes = string::borrowed_literal(prog, ty, token)?;
+/// Borrowed literals have a relocation and, for a slice, a byte count.
+fn borrowed(prog: &mut Program, ty: TypeId, bytes: Arc<[u8]>) -> Result<Init> {
     let n = bytes.len() as u32;
     if n == 0 {
         return Err("address of an empty static string".into());
@@ -52,8 +36,26 @@ fn initializer<'a>(
     ty: TypeId,
     mut src: Cursor<'a>,
 ) -> Result<Init> {
-    if string::is_literal(src.peek()) || src.peek() == "*" && src.t.get(1).is_some_and(|t| string::is_literal(t.text)) {
-        return literal(prog, ty, src);
+    if src.peek() == "*" && src.t.get(1).is_some_and(|t| string::is_literal(t.text)) {
+        src.expect("*")?;
+        let token = src.next()?;
+        src.done()?;
+        let (bytes, binary) = string::literal(token)?;
+        let n = u32::try_from(bytes.len()).map_err(|_| "string is too long")?;
+        if !binary || memory::fixed(prog, ty) != Some((UCHAR, n)) {
+            return Err("incompatible static string type".into());
+        }
+        return Ok(Init {
+            bytes,
+            relocs: Vec::new(),
+        });
+    }
+    if string::byte_view(prog, ty) && src.peek() != "&" {
+        let constant::Data::Literal(bytes) = constant::item(prog, names, module, ty, &mut src)?.bits else {
+            return Err("expected a borrowed literal".into());
+        };
+        src.done()?;
+        return borrowed(prog, ty, bytes);
     }
     let mut init = Init::default();
     if memory::is_ref(prog, ty) || memory::slice_elem(prog, ty).is_some() {
