@@ -51,6 +51,9 @@ pub(super) fn legacy(symbol: &str) -> bool {
             "core..iter..traits..double_ended..DoubleEndedIterator..advance_back_by..SpecAdvanceBackBy" => {
                 owner == "I" && method == "20spec_advance_back_by"
             }
+            "core..iter..range..RangeIteratorImpl" => {
+                owner == "core..ops..range..Range$LT$T$GT$" && method == "8spec_nth"
+            }
             "core..iter..traits..accum..Sum" | "core..iter..traits..accum..Sum$LT$$RF$u32$GT$" => {
                 owner == "u32" && method == "3sum"
             }
@@ -60,7 +63,8 @@ pub(super) fn legacy(symbol: &str) -> bool {
     }
     matches!(
         path,
-        "4core4iter6traits8iterator8Iterator12is_sorted_by"
+        "4core4iter5range101_$LT$impl$u20$core..iter..traits..iterator..Iterator$u20$for$u20$core..ops..range..Range$LT$A$GT$$GT$3nth"
+            | "4core4iter6traits8iterator8Iterator12is_sorted_by"
             | "4core4iter6traits8iterator8Iterator3sum"
             | "4core4iter6traits8iterator8Iterator7product"
             | "4core4iter8adapters3zip16Zip$LT$A$C$B$GT$9super_nth"
@@ -134,6 +138,11 @@ mod tests {
         let advance = "core..iter..traits..iterator..Iterator..advance_by..SpecAdvanceBy";
         let advance_back = "core..iter..traits..double_ended..DoubleEndedIterator..advance_back_by..SpecAdvanceBackBy";
         for (ty, interface, op) in [
+            (
+                "core..ops..range..Range$LT$T$GT$",
+                "core..iter..range..RangeIteratorImpl",
+                "spec_nth",
+            ),
             (copied, forward, "nth"),
             (copied, forward, "size_hint"),
             (copied, forward, "__iterator_get_unchecked"),

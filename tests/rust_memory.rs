@@ -5152,3 +5152,42 @@ fn nested_zip_evaluates_the_length_once() {
         assert!(matches!(status, Status::Unsupported(_)), "{bad}: {status:?}");
     }
 }
+
+#[test]
+fn linked_range_nth_requires_the_code_and_checks_its_answer() {
+    let src = "#[no_mangle] fn f()->usize {
+        for i in (0usize..6).step_by(2).skip(1) { return i; } 0
+    }";
+    let p = cverif::rust::parse_text("indices.rs", src).unwrap();
+    let check = |i: &Image| {
+        verify(&p, i, &Options::default())
+            .funcs
+            .into_iter()
+            .find(|f| f.name == "f")
+            .unwrap()
+            .status
+    };
+    for symbol in [
+        "_RNvXs4_NtNtCs5vsvttNGqS8_4core4iter5rangeINtNtNtB9_3ops5range5RangejENtNtNtB7_6traits8iterator8Iterator3nthC3app",
+        "_ZN4core4iter5range101_$LT$impl$u20$core..iter..traits..iterator..Iterator$u20$for$u20$core..ops..range..Range$LT$A$GT$$GT$3nth17ha74ab2564cc49927E",
+    ] {
+        // Call an outlined helper and return its index from r1.
+        let mut bytes: Vec<_> = [0xb510u16, 0xf000, 0xf802, 0x4608, 0xbd10]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut missing = Image::from_raw(&bytes, 0x1000, "00001000 T f\n").unwrap();
+        missing.externals.insert(0x100a, symbol.into());
+        let status = check(&missing);
+        assert!(matches!(status, Status::Unsupported(_)), "{status:?}");
+        let symbols = format!("00001000 T f\n0000100a t {symbol}\n");
+        bytes.extend([1, 0x20, 2, 0x21, 0x70, 0x47]);
+        assert_eq!(
+            check(&Image::from_raw(&bytes, 0x1000, &symbols).unwrap()),
+            Status::Proved
+        );
+        bytes[12] = 3;
+        let status = check(&Image::from_raw(&bytes, 0x1000, &symbols).unwrap());
+        assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    }
+}

@@ -289,6 +289,20 @@ impl<'s> Graph<'s> {
                     if of == method && self.path(tr, path)))
                 && self.iterator(owner, None);
         }
+        // The range itself lives under ops, while its iterator impls
+        // live under iter. Check both modules and the exact trait
+        // method. The usual adapter check requires a common module.
+        if module.is_some_and(|m| self.path(m, "core::iter::range")) {
+            let (range, params) = self.instance(owner);
+            return args.is_empty()
+                && self.path(range, "core::ops::range::Range")
+                && matches!(params, [ty] if matches!(self.nodes[*ty], Node::Scalar(b'j')))
+                && match name {
+                    "nth" => self.path(interface, "core::iter::traits::iterator::Iterator"),
+                    "spec_nth" => self.path(interface, "core::iter::range::RangeIteratorImpl"),
+                    _ => false,
+                };
+        }
         if !self.iterator(owner, module) {
             return false;
         }
@@ -364,6 +378,33 @@ pub(in crate::rust::symbols) fn matches(symbol: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::rust::symbols::runtime_helper;
+
+    #[test]
+    fn range_nth_checks_both_modules_and_the_trait() {
+        let nth = concat!(
+            "_RNvXs4_NtNtCsa1AXmk2theO_4core4iter5rangeINtNtNtB9_3ops5range5RangejE",
+            "NtNtNtB7_6traits8iterator8Iterator3nthC3app"
+        );
+        let spec = concat!(
+            "_RNvXs3_NtNtCsa1AXmk2theO_4core4iter5rangeINtNtNtB9_3ops5range5RangejE",
+            "NtB5_17RangeIteratorImpl8spec_nthC3app"
+        );
+        for name in [nth, spec] {
+            assert!(runtime_helper(name), "{name}");
+            for bad in [
+                name.replace("4iter5range", "4iter5other"),
+                name.replace("3ops5range", "3ops5other"),
+                name.replace("5Rangej", "5Rangeb"),
+                name.replace("Iterator", "NotAType"),
+                name.replace("4core", "4user"),
+                format!("{name}.bad"),
+            ] {
+                assert!(!runtime_helper(&bad), "{bad}");
+            }
+        }
+        assert!(!runtime_helper(&spec.replace("8spec_nth", "3nth")));
+        assert!(!runtime_helper(&nth.replace("3nth", "8spec_nth")));
+    }
 
     #[test]
     fn fill_with_helpers_require_a_slice_and_a_complete_callback() {

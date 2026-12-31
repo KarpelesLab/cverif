@@ -1546,6 +1546,8 @@ rust_combinators	rustc_eager_combinators_and_borrowed_callbacks	1.0
 rust_combinators	rustc_nested_and_zipped_options	0.8
 rust_combinators	rustc_option_and_result_callbacks	0.7
 rust_combinators	rustc_option_exchanges	0.5
+rust_const_arrays	borrowed_literals_keep_their_type_and_bounds	0.0
+rust_const_arrays	rustc_reads_borrowed_literal_constants	0.1
 rust_constants	alias_defaults_need_braces_around_compound_counts	0.0
 rust_constants	block_const_functions_resolve_forward_references_and_keep_their_scope	0.0
 rust_constants	braced_lengths_and_inline_values_are_checked_against_the_image	0.0
@@ -1817,6 +1819,7 @@ rust_memory	layout_queries_require_a_known_representation	0.0
 rust_memory	let_patterns_evaluate_effectful_places_and_ignored_fields_once	0.0
 rust_memory	limiting_callbacks_do_not_pull_extra_items	0.0
 rust_memory	linked_alignment_helper_requires_the_correct_inverse	0.0
+rust_memory	linked_range_nth_requires_the_code_and_checks_its_answer	0.0
 rust_memory	nested_zip_evaluates_the_length_once	0.0
 rust_memory	nested_zip_keeps_both_index_ranges	0.3
 rust_memory	named_array_rest_requires_one_known_length	0.0
@@ -2112,6 +2115,7 @@ rust_strings	checked_utf8_preserves_views_and_panic_obligations	0.1
 rust_strings	checked_utf8_scans_past_the_old_slice_bound	0.1
 rust_strings	checked_utf8_validates_scalars_and_reports_the_first_error	0.1
 rust_strings	continuation_limit_is_for_four_adjacent_bytes_of_one_string	0.1
+rust_strings	folded_literals_do_not_presume_an_address	0.0
 rust_strings	in_place_ascii_preserves_non_letters_and_evaluates_the_place_once	0.0
 rust_strings	invalid_literals_and_unchecked_string_access_fail_closed	0.1
 rust_strings	optional_str_views_preserve_panics_and_none	0.1
@@ -2676,6 +2680,7 @@ lib	rust::number::tests::powers_cover_symbolic_exponents	0.1
 lib	rust::symbols::iterator::v0::tests::accumulators_check_method_trait_and_borrowed_item	0.0
 lib	rust::symbols::iterator::v0::tests::advance_helpers_belong_to_the_method_and_trait_of_their_direction	0.0
 lib	rust::symbols::iterator::v0::tests::partition_helpers_require_a_slice_and_a_complete_callback	0.0
+lib	rust::symbols::iterator::v0::tests::range_nth_checks_both_modules_and_the_trait	0.0
 lib	rust::symbols::iterator::v0::tests::reverse_and_zip_helpers_require_the_correct_trait_and_inputs	0.0
 lib	rust::symbols::tests::crates_that_share_a_name_get_candidates_not_addresses	0.0
 lib	rust::symbols::tests::follow_the_mangled_memmove_implementation	0.0
