@@ -3117,7 +3117,10 @@ requirements.
   does where C makes them undefined on one object. In
   `*p = { *q += 1; 5 }` with two raw pointers, the binary must store
   through `q` first, also where `p == q`.
-- Thin raw pointers support casts, address comparisons, offsets, wrapping
+- A thin reference can supply a raw pointer to the same type, for
+  example when a Rust wrapper returns `&FONT` as `*const Font` or
+  passes `&mut width` to a C function expecting `*mut u16`.
+  Thin raw pointers support casts, address comparisons, offsets, wrapping
   arithmetic and distances. `map_addr` applies a closure once to the byte
   address, after evaluating the pointer. `align_offset` returns the number
   of elements to the next aligned address or `usize::MAX` if no such

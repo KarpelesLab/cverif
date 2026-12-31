@@ -22,6 +22,39 @@ fn layout_must_be_known_at_external_boundaries() {
 }
 
 #[test]
+fn thin_reference_coercions_preserve_the_pointee_and_direction() {
+    let run = |body: &str, bytes: &[u8]| {
+        let src = format!(
+            r#"
+            #[repr(C)] struct One {{ v: u32 }}
+            #[repr(C)] struct Two {{ v: u32 }}
+            fn inc(p: *mut u32) {{ unsafe {{ *p = (*p).wrapping_add(1); }} }}
+            #[no_mangle] {body}
+            "#
+        );
+        let p = cverif::rust::parse_text("refs.rs", &src).unwrap();
+        let image = Image::from_raw(bytes, 0x1000, "00001000 T f\n").unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0).status
+    };
+    let identity = &[0x70, 0x47];
+    let plus_one = &[1, 0x30, 0x70, 0x47];
+    let call = "fn f(mut x: u32) -> u32 { inc(&mut x); x }";
+    assert_eq!(run(call, plus_one), Status::Proved);
+    assert!(matches!(run(call, identity), Status::Mismatch(_)));
+    let assign = "fn f(x: &One) -> *const One { let p: *const One = x; p }";
+    assert_eq!(run(assign, identity), Status::Proved);
+    for other in [
+        "fn f(x: &One) -> *const Two { x }",
+        "fn f(x: *const One) -> &'static One { x }",
+        "fn f(x: &[u32]) -> *const u32 { x }",
+        "fn f(x: &u32) -> core::ptr::NonNull<u32> { x }",
+    ] {
+        let status = run(other, identity);
+        assert!(matches!(status, Status::Unsupported(_)), "{other}: {status:?}");
+    }
+}
+
+#[test]
 fn rustc_record_layout_and_values() {
     rust_source::check_fixture("rust_structs", 23);
 }

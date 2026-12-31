@@ -629,6 +629,61 @@ fn dependency_records_keep_the_defining_crates_layout() {
 }
 
 #[test]
+fn dependency_array_statics_keep_their_addresses_across_pointer_coercions() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    let dir = fixture("cargo-ffi-static-array");
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    let helper = dir.join("types.rs");
+    let stream = [
+        artifact(&main, "firmware", "sensor", "bin"),
+        artifact(&helper, "math@1", "actual_math", "lib"),
+    ]
+    .join("\n");
+    let mut opts = c::Options::default();
+    opts.rust_targets = parse_with_metadata(&stream, Some(GRAPH), &opts.rust, Some("sensor")).unwrap();
+    std::fs::write(
+        &helper,
+        r#"
+        #[derive(Copy, Clone)]
+        #[repr(C)] pub struct Storage<T: Copy, const N: usize>(pub [T; N]);
+        pub type Font = Storage<u32, 11usize>;
+        pub type UiFont = Font;
+        unsafe extern "C" { pub static REGULAR: UiFont; pub static SMALL: UiFont; }
+    "#,
+    )
+    .unwrap();
+    // ldr r0,[pc]; bx lr; .word REGULAR
+    let mut bytes = vec![0, 0x48, 0x70, 0x47, 8, 16, 0, 0];
+    bytes.resize(8 + 2 * 44, 0);
+    let image = Image::from_raw(&bytes, 0x1000, "00001000 T f\n00001008 R REGULAR\n00001034 R SMALL\n").unwrap();
+    let check = |src: &str| {
+        std::fs::write(&main, src).unwrap();
+        let p = c::parse_files(&[main.clone(), helper.clone()], &opts).unwrap();
+        let r = verify(&p, &image, &Default::default());
+        r.funcs.iter().find(|f| f.name == "f").unwrap().status.clone()
+    };
+    let source = r#"
+        #[no_mangle] pub extern "C" fn f() -> *const math::UiFont {
+            unsafe { &math::REGULAR }
+        }
+    "#;
+    assert_eq!(check(source), Status::Proved);
+    assert!(matches!(
+        check(&source.replace("REGULAR", "SMALL")),
+        Status::Mismatch(_)
+    ));
+    assert!(matches!(
+        check(&source.replace("math::UiFont", "u32")),
+        Status::Unsupported(_)
+    ));
+}
+
+#[test]
 fn borrowed_layouts_select_one_cargo_target_even_with_skipped_crates() {
     use cverif::{
         c,

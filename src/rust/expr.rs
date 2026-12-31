@@ -331,6 +331,15 @@ impl<'a> Parser<'_, 'a> {
         {
             x = self.as_slice_value(x)?;
         }
+        // A thin reference can supply a raw pointer to that same
+        // pointee. Check the canonical pointer ID: other Rust types
+        // such as NonNull can have the same machine representation.
+        if memory::is_ref(self.prog, x.ty)
+            && let Some(elem) = self.prog.pointee(x.ty)
+            && self.prog.ptr_to(elem) == ty
+        {
+            return Ok(cast(x, ty));
+        }
         if super::memory::fixed(self.prog, x.ty).is_some_and(|(_, n)| n > super::memory::MAX_ELEMENTS) {
             return Err("Rust array copy exceeds expansion limit".into());
         }
