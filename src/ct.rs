@@ -891,7 +891,18 @@ pub struct Spec {
     /// Functions with code in the image that a call giving them secrets has checked as constant
     /// time (see [`Spec::with_callees`]), by name, with their number of parameters; `None` with
     /// `--no-ct-callees`.
-    bodies: Option<HashMap<String, usize>>,
+    bodies: Option<Arc<HashMap<String, usize>>>,
+    /// The immutable declarations and image ranges are shared by every
+    /// watched check and every round. A single large image can have
+    /// megabytes of pointer slots in its public declarations (#267).
+    program: Arc<ProgramInfo>,
+    /// Functions of the image declared `_Noreturn` / `noreturn`, by address
+    /// (Thumb bit clear), with their names.
+    noreturn: Arc<HashMap<u32, String>>,
+}
+
+#[derive(Debug)]
+struct ProgramInfo {
     /// Secret objects: (start, end, name).
     objects: Vec<(u32, u32, String)>,
     /// Other objects of the program and the image: (start, end).
@@ -900,16 +911,13 @@ pub struct Spec {
     image: Vec<(u32, u32)>,
     /// Loaded parts of the image that are not writable (flash).
     rom: Vec<(u32, u32)>,
-    /// Functions of the image declared `_Noreturn` / `noreturn`, by address (Thumb bit
-    /// clear), with their names.
-    noreturn: HashMap<u32, String>,
     /// Secret objects whose contents the analysis cannot treat as unknown.
     readonly: Vec<String>,
     /// What is declared public.
     declared: Public,
     /// The functions marked constant time whose marks are not read (see [`Spec::refused`]):
     /// by function, with the reason.
-    refused: Arc<(BTreeMap<u32, String>, BTreeSet<String>)>,
+    refused: (BTreeMap<u32, String>, BTreeSet<String>),
 }
 
 /// The function code built with a stack protector calls when the canary it saved in its
@@ -1753,14 +1761,16 @@ impl Spec {
                 ..Default::default()
             }),
             bodies: None,
-            objects,
-            public,
-            image: image_ranges,
-            rom,
-            noreturn,
-            readonly,
-            declared: Public::new(prog, global_addr, opts),
-            refused: Arc::new((refused, mixed)),
+            program: Arc::new(ProgramInfo {
+                objects,
+                public,
+                image: image_ranges,
+                rom,
+                readonly,
+                declared: Public::new(prog, global_addr, opts),
+                refused: (refused, mixed),
+            }),
+            noreturn: Arc::new(noreturn),
         })
     }
 
@@ -1769,20 +1779,20 @@ impl Spec {
     /// a name that do not carry the same marks (see [`Spec::new`]).  None of them is
     /// checked; each has a result that says so (`verify::ct_hooks::ct_unclaimed`).
     pub(crate) fn refused(&self) -> &BTreeMap<u32, String> {
-        &self.refused.0
+        &self.program.refused.0
     }
 
     /// The pointer parameters (by position) of function `fid` whose memory its own
     /// declarations (or the command line, of its name) declare public: what its check
     /// assumes, so what every call that reaches its code has to show.
     pub(crate) fn own_public_params(&self, fid: u32) -> Vec<usize> {
-        (self.declared.own.get(&fid)).map_or_else(Vec::new, |s| s.iter().copied().collect())
+        (self.program.declared.own.get(&fid)).map_or_else(Vec::new, |s| s.iter().copied().collect())
     }
 
     /// The pointer parameters (by position) of `name` whose memory is declared public, as a
     /// parameter's or as a record's as a whole.
     pub fn public_params(&self, name: &str) -> Vec<usize> {
-        let d = &self.declared;
+        let d = &self.program.declared;
         let all: BTreeSet<usize> = (d.params.get(name).into_iter().chain(d.typed.get(name)))
             .flatten()
             .copied()
@@ -1900,7 +1910,7 @@ impl Spec {
     /// [`Spec::new`] could tell without knowing where each function's code is: the names
     /// under which no function of the source returns.
     pub(crate) fn set_noreturn(&mut self, at: HashMap<u32, String>) {
-        self.noreturn = at;
+        self.noreturn = Arc::new(at);
     }
 
     /// The functions whose code is in the image, by name with their number of parameters:
@@ -1909,8 +1919,8 @@ impl Spec {
     /// Not a name whose functions do not carry the same marks ([`Spec::refused`]): nothing
     /// is read under such a name, the code of its functions included.
     pub fn set_bodies(&mut self, mut bodies: HashMap<String, usize>) {
-        bodies.retain(|n, _| !self.refused.1.contains(n));
-        self.bodies = Some(bodies);
+        bodies.retain(|n, _| !self.program.refused.1.contains(n));
+        self.bodies = Some(Arc::new(bodies));
     }
 
     /// The number of parameters of `name` if it is a function a call giving it secrets checks
@@ -2237,10 +2247,10 @@ impl Spec {
             facts: Vec::new(),
             spans: HashMap::new(),
         };
-        if !self.readonly.is_empty() {
+        if !self.program.readonly.is_empty() {
             c.unsupported = Some(format!(
                 "secret object {} is in read-only memory: the analysis reads its contents as constants",
-                self.readonly.join(", ")
+                self.program.readonly.join(", ")
             ));
         }
         let names = param_names(f);
@@ -2347,8 +2357,8 @@ impl Spec {
             };
             // (What this function's own declarations say: never those of another function
             // of its name, which are no assumption about this one's callers.)
-            let all = (self.declared.own.get(&fid)).is_some_and(|s| s.contains(&i));
-            if mark.pointee && (all || rec.is_some_and(|r| self.declared.whole.contains_key(&r))) {
+            let all = (self.program.declared.own.get(&fid)).is_some_and(|s| s.contains(&i));
+            if mark.pointee && (all || rec.is_some_and(|r| self.program.declared.whole.contains_key(&r))) {
                 c.unsupported = Some(format!(
                     "the memory {name} points to is checked as secret, and declared public"
                 ));
@@ -3179,13 +3189,13 @@ impl Checker {
         if !self.declares_public() {
             return None;
         }
-        let p = &self.spec.declared;
+        let p = &self.spec.program.declared;
         let (terms, k) = ctx.tm.linear(a);
         let k = k as u32;
         if terms.is_empty() {
             let end = k.checked_add(size)?;
             if let Some(o) = (p.objects.iter()).find(|o| o.0 <= k && end <= o.1) {
-                return (!self.spec.objects.iter().any(|s| k < s.1 && end > s.0)).then(|| o.2.clone());
+                return (!self.spec.program.objects.iter().any(|s| k < s.1 && end > s.0)).then(|| o.2.clone());
             }
             // A member of an object of a structure type.
             let o = (p.typed_objects.iter()).find(|o| o.0 <= k && end <= o.1)?;
@@ -3256,7 +3266,7 @@ impl Checker {
         if depth >= 8 || ctx.tm.width(t) != 32 {
             return None;
         }
-        let p = &self.spec.declared;
+        let p = &self.spec.program.declared;
         let (terms, k) = ctx.tm.linear(pa);
         let k = k as u32;
         if terms.is_empty() {
@@ -3274,10 +3284,10 @@ impl Checker {
     /// of records) declared public (see `Checker::public_at`)?  Then they do not depend on
     /// the secrets, whatever a call did to them; the declaration is recorded as relied on.
     pub fn public_in_object(&mut self, ty: Option<u32>, off: u32, size: u32) -> bool {
-        let Some(&r) = ty.and_then(|t| self.spec.declared.types.get(&t)) else {
+        let Some(&r) = ty.and_then(|t| self.spec.program.declared.types.get(&t)) else {
             return false;
         };
-        match self.spec.declared.member(r, off, size) {
+        match self.spec.program.declared.member(r, off, size) {
             Some(l) => {
                 self.assumed_public.insert(l.to_string());
                 true
@@ -3290,7 +3300,7 @@ impl Checker {
     /// `at` may read: a value that depends on the secrets in a part declared public is a
     /// violation (see [`Checker::store_declared_public`]).
     pub fn object_declared_public(&mut self, ctx: &mut Ctx, ty: Option<u32>, pre: &[(u32, u8, Option<T>)], at: u32) {
-        let Some(&r) = ty.and_then(|t| self.spec.declared.types.get(&t)) else {
+        let Some(&r) = ty.and_then(|t| self.spec.program.declared.types.get(&t)) else {
             return;
         };
         for &(off, size, v) in pre {
@@ -3298,7 +3308,13 @@ impl Checker {
             if !self.mentions(ctx, v) || self.stopped(at) {
                 continue;
             }
-            if let Some(label) = self.spec.declared.member(r, off, size as u32).map(str::to_string) {
+            if let Some(label) = self
+                .spec
+                .program
+                .declared
+                .member(r, off, size as u32)
+                .map(str::to_string)
+            {
                 self.require(ctx, v, at, Show::Value, &|| {
                     format!("the value in {label}, declared public, depends on secrets")
                 });
@@ -3308,7 +3324,7 @@ impl Checker {
 
     /// Is anything declared public (see `Checker::public_at`)?
     pub fn declares_public(&self) -> bool {
-        let p = &self.spec.declared;
+        let p = &self.spec.program.declared;
         !(p.objects.is_empty() && p.members.is_empty() && p.whole.is_empty() && p.params.is_empty() && !p.pointees)
     }
 
@@ -3368,8 +3384,8 @@ impl Checker {
         if let Some(k) = ctx.tm.as_const(a) {
             let (k, end) = (k as u32, (k as u32).wrapping_add(size));
             if end > k
-                && self.spec.rom.iter().any(|&(lo, hi)| k >= lo && end <= hi)
-                && !self.spec.objects.iter().any(|o| k < o.1 && end > o.0)
+                && self.spec.program.rom.iter().any(|&(lo, hi)| k >= lo && end <= hi)
+                && !self.spec.program.objects.iter().any(|o| k < o.1 && end > o.0)
             {
                 return false;
             }
@@ -3406,17 +3422,17 @@ impl Checker {
         if self.mentions_base(ctx, a) {
             // A store to a secret global is also absent from a helper's
             // summary and could overlap the word behind this pointer.
-            let initialized = self.spec.objects.is_empty() && fresh.is_some_and(|(e, _)| e == m);
+            let initialized = self.spec.program.objects.is_empty() && fresh.is_some_and(|(e, _)| e == m);
             if !initialized && !(m == 0 && self.entry_public_at(ctx, m, a, size)) {
                 return true;
             }
         }
-        if self.spec.objects.is_empty() {
+        if self.spec.program.objects.is_empty() {
             return false;
         }
         let (terms, k) = ctx.tm.linear(a);
         let k = k as u32;
-        let secret: Vec<(u32, u32)> = self.spec.objects.iter().map(|o| (o.0, o.1)).collect();
+        let secret: Vec<(u32, u32)> = self.spec.program.objects.iter().map(|o| (o.0, o.1)).collect();
         if terms.is_empty() {
             let end = k.wrapping_add(size);
             return secret.iter().any(|&(lo, hi)| k < hi && end > lo);
@@ -3424,12 +3440,12 @@ impl Checker {
         if Self::in_ranges(&secret, k) {
             return true;
         }
-        if Self::in_ranges(&self.spec.public, k) {
+        if Self::in_ranges(&self.spec.program.public, k) {
             return false;
         }
         // An index into something of the image that is not a known object: it may be the secret
         // one.  Anything else is an offset from a pointer, which is not one into secret memory.
-        Self::in_ranges(&self.spec.image, k)
+        Self::in_ranges(&self.spec.program.image, k)
     }
 
     /// Does `t` (syntactically) depend on a secret?
@@ -3480,7 +3496,7 @@ impl Checker {
             return true;
         }
         let k = ctx.tm.linear(t).1 as u32;
-        self.spec.objects.iter().any(|o| k >= o.0 && k < o.1)
+        self.spec.program.objects.iter().any(|o| k >= o.0 && k < o.1)
     }
 
     fn shadow_mem_of(&mut self, m: u32) -> u32 {
@@ -4465,7 +4481,7 @@ impl Checker {
             .map(|(i, m)| m.pointee && !borrowed.get(i).copied().unwrap_or(false))
             .collect();
         // (With secret objects, the callee may read them whatever it is given.)
-        if need.is_empty() && self.spec.objects.is_empty() {
+        if need.is_empty() && self.spec.program.objects.is_empty() {
             return false;
         }
         self.record_need(callee, &need);
@@ -5189,6 +5205,7 @@ impl Checker {
         let (lo, hi) = enclose(ctx, addr, base, size, 4 * PLACE_WORDS as u64)?;
         if !self
             .spec
+            .program
             .public
             .iter()
             .any(|&(a, b)| a as u64 <= k + lo && k + hi <= b as u64)
@@ -5239,7 +5256,7 @@ impl Checker {
             // A fixed offset into a secret object (and nothing else that is a pointer).
             let (terms, k) = ctx.tm.linear(addr);
             let k = k as u32;
-            return (terms.is_empty() && self.spec.objects.iter().any(|o| k >= o.0 && k < o.1)).then_some(None);
+            return (terms.is_empty() && self.spec.program.objects.iter().any(|o| k >= o.0 && k < o.1)).then_some(None);
         }
         let params: BTreeSet<usize> = based.iter().filter_map(|l| self.base_params.get(l).copied()).collect();
         // (Exactly one parameter's memory, the address otherwise built of public values.)
@@ -5812,6 +5829,7 @@ impl Checker {
         let addr = ctx.tm.eval(a, env, &mut HashMap::new());
         if let Some(o) = self
             .spec
+            .program
             .objects
             .iter()
             .find(|o| addr as u32 >= o.0 && (addr as u32) < o.1)
@@ -6131,6 +6149,32 @@ pub struct Outcome {
 #[cfg(test)]
 mod tests {
     use super::{Mark, Need, store_runs, word_mask};
+
+    #[test]
+    fn watched_checks_share_the_program_but_have_independent_reads() {
+        use super::{Arc, Image, Options, Spec};
+        let prog = crate::c::parse_text("a.c", "void helper(unsigned *p) {}", &Default::default()).unwrap();
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n").unwrap();
+        let mut marks = Options::default();
+        marks.funcs.push(("helper".into(), vec!["0".into()]));
+        let mut spec = Spec::new(&prog, &image, &[], &marks).unwrap();
+        spec.set_bodies([("helper".into(), 1)].into());
+        let (first, reads) = spec.watched();
+        let (second, other) = spec.watched();
+        assert!(Arc::ptr_eq(&first.program, &second.program));
+        assert!(Arc::ptr_eq(
+            first.bodies.as_ref().unwrap(),
+            second.bodies.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&first.noreturn, &second.noreturn));
+        assert!(!first.is_dirty("helper"));
+        let changed = spec.with_dirty(&["helper".into()].into());
+        assert!(!first.agrees(&changed, &reads));
+        assert!(second.agrees(&changed, &other));
+        spec.set_bodies(Default::default());
+        assert_eq!(first.body("helper"), Some(1));
+        assert_eq!(spec.body("helper"), None);
+    }
 
     /// GCC can keep a pointer one word before a buffer and increment
     /// before the first access. Check a loop step with a nonzero index,
