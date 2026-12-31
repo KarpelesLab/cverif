@@ -2561,6 +2561,12 @@ requirements.
   visited bytes of a `str` encode complete, valid UTF-8 scalars. A checked
   conversion from bytes still has to handle malformed inputs. If rustc
   emits `Chars::next` separately, include its code in the image.
+- A C string literal such as `c"é\xff"` or `cr#"a"b"#` gives a borrowed
+  `CStr`. The bytes include exactly one final zero. The first example
+  has three bytes before the terminator, two for `é` and one for `\xff`.
+  An interior zero is rejected, including one written with an escape.
+  The method `as_ptr()` requires the bare-metal ARM EABI target cfg
+  that establishes the signedness of `core::ffi::c_char`.
 - `core::ffi::CStr::from_bytes_until_nul` scans a borrowed byte array or
   slice up to its first zero byte. Empty inputs and inputs without a
   terminator give `Err`. The constructor `CStr::from_bytes_with_nul`

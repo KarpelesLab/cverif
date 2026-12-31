@@ -1429,6 +1429,7 @@ impl<'a> Parser<'_, 'a> {
                     _ => Err(format!("unsupported unary '{op}'")),
                 }
             }
+            s if s.starts_with('c') && lex::split_before_2021(s) => self.cstr_literal(loc, c.next()?),
             s if string::is_literal(s) => self.string_literal(loc, c.next()?),
             s if s.starts_with("b'") => constant::byte(loc, c.next()?),
             s if s.starts_with('\'') => character::literal(loc, c.next()?),

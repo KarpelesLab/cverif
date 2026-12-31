@@ -1227,3 +1227,43 @@ fn rustc_chars_predicates_check_inline_and_outlined_steps() {
         });
     }
 }
+
+#[test]
+fn rustc_c_string_literals_and_pointer() {
+    let mut opts = cverif::c::Options::default();
+    for flag in ["target_arch=\"arm\"", "target_os=\"none\"", "target_abi=\"eabi\""] {
+        opts.rust.add_cfg(flag).unwrap();
+    }
+    rust_source::check_fixture_configured("rust_cstr_literals", 5, &opts, |image| {
+        let src = include_str!("corpus/rust_cstr_literals.rs")
+            .replace(r"\xff", r"\xf0")
+            .replace("c\"A\"", "c\"AB\"")
+            .replace("to_bytes()[2]", "to_bytes()[3]")
+            .replace("c\"\".", "c\"x\".")
+            .replace(r"\xfe", r"\xfd");
+        let prog = cverif::c::parse_text("literals.rs", &src, &opts).unwrap();
+        let report = verify(&prog, image, &Default::default());
+        assert_eq!(report.funcs.len(), 5);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn c_strings_reject_interior_nuls_and_unknown_char_sign() {
+    for body in [
+        r#"c"\0".count_bytes()"#,
+        r#"c"a\x00".count_bytes()"#,
+        r#"c"\u{0}x".count_bytes()"#,
+        "cr\"a\0b\".count_bytes()",
+        r#"unsafe { *c"\xff".as_ptr() as usize }"#,
+    ] {
+        let src = format!("#[no_mangle] fn f() -> usize {{ {body} }}");
+        assert!(matches!(zero(&src), Status::Unsupported(_)), "{body}");
+    }
+    assert_eq!(
+        zero(r#"#[no_mangle] fn f()->usize {c"".to_bytes_with_nul()[0] as usize}"#),
+        Status::Proved
+    );
+}

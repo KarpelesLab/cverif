@@ -59,6 +59,14 @@ pub(super) fn error_variant(c: &mut Cursor<'_>, names: &Names, module: &str) -> 
     }
 }
 
+fn view_type(p: &mut Program) -> Result<TypeId> {
+    if let Some(id) = p.records.iter().position(|r| r.name.as_deref() == Some(VIEW)) {
+        return Ok(p.intern(Type::Record(id as u32)));
+    }
+    let ptr = p.ptr_to(UCHAR);
+    types::layout(p, VIEW.into(), vec![("data".into(), ptr), ("length".into(), UINT)])
+}
+
 fn result_type(p: &mut Program, exact: bool) -> Result<(TypeId, TypeId)> {
     let name = if exact { EXACT } else { UNTIL };
     if let Some((&result, &(ok, _))) = p
@@ -70,12 +78,7 @@ fn result_type(p: &mut Program, exact: bool) -> Result<(TypeId, TypeId)> {
     }
     // Both constructors return the same view. Their error types differ,
     // even when a caller inspects only the Result discriminant.
-    let ok = if let Some(&(ok, _)) = p.rust_results.values().find(|&&(ok, _)| view(p, ok)) {
-        ok
-    } else {
-        let ptr = p.ptr_to(UCHAR);
-        types::layout(p, VIEW.into(), vec![("data".into(), ptr), ("length".into(), UINT)])?
-    };
+    let ok = view_type(p)?;
     let (result, err) = if exact {
         // Only InteriorNul (tag 0) exposes the offset.
         let err = types::layout(
@@ -93,6 +96,17 @@ fn result_type(p: &mut Program, exact: bool) -> Result<(TypeId, TypeId)> {
 }
 
 impl Parser<'_, '_> {
+    pub(super) fn cstr_literal(&mut self, loc: Loc, token: &str) -> Result<Expr> {
+        let bytes = string::c_literal(token)?;
+        // Store the terminator in the literal itself. The logical view
+        // counts only the bytes before it, as for a checked conversion.
+        let len = expr(loc, UINT, EK::Const((bytes.len() - 1) as u64));
+        let literal = self.string_data(loc, bytes, true)?;
+        let ptr = expr::cast(literal, self.prog.ptr_to(UCHAR));
+        let view = view_type(self.prog)?;
+        Ok(self.aggregate(loc, view, vec![(0, ptr), (4, len)]))
+    }
+
     // inspect lends &&CStr. Keep the shared view in a private wrapper
     // so callbacks can copy it without observing a fictitious address
     // or the internal representation of &CStr.
@@ -178,6 +192,12 @@ impl Parser<'_, '_> {
         let len = variant::member(place, UINT, 4);
         let result = match name {
             "count_bytes" => len,
+            // c_char has the sign of the compilation target, which is
+            // independent of the flags used for any C translation unit.
+            "as_ptr" if self.names.types.arm_eabi => {
+                self.prog.strict_aliasing_off = true;
+                data
+            }
             "is_empty" => self.binary("==", len, expr(loc, UINT, EK::Const(0)))?,
             "to_bytes" => self.slice_value(data, len),
             "to_bytes_with_nul" => {

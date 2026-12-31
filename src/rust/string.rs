@@ -34,6 +34,21 @@ pub(super) fn is_literal(token: &str) -> bool {
 pub(super) fn literal(spelling: &str) -> Result<(Vec<u8>, bool)> {
     let bytes = spelling.starts_with('b');
     let token = spelling.strip_prefix('b').unwrap_or(spelling);
+    Ok((decode(token, bytes, bytes)?, bytes))
+}
+
+// A C string permits both Unicode characters and non-ASCII byte
+// escapes. An ordinary string or byte string permits just one of them.
+pub(super) fn c_literal(token: &str) -> Result<Vec<u8>> {
+    let mut data = decode(token.strip_prefix('c').ok_or("expected C string")?, false, true)?;
+    if data.contains(&0) {
+        return Err("interior NUL in Rust C string".into());
+    }
+    data.push(0);
+    Ok(data)
+}
+
+fn decode(token: &str, bytes: bool, byte_escapes: bool) -> Result<Vec<u8>> {
     let (raw, inner) = if let Some(doc) = lex::doc(token) {
         (true, doc)
     } else if let Some(raw) = token.strip_prefix('r') {
@@ -54,7 +69,7 @@ pub(super) fn literal(spelling: &str) -> Result<(Vec<u8>, bool)> {
         return Err("invalid character in string literal".into());
     }
     if raw {
-        return Ok((inner.into_bytes(), bytes));
+        return Ok(inner.into_bytes());
     }
     let mut out = Vec::with_capacity(inner.len());
     let mut rest = inner.as_str();
@@ -75,7 +90,7 @@ pub(super) fn literal(spelling: &str) -> Result<(Vec<u8>, bool)> {
             let start = prefix.len();
             let escaped = rest.get(start..start + n).ok_or("invalid string escape")?;
             let value = constant::escape(escaped)?;
-            if !bytes && !value.is_ascii() {
+            if !byte_escapes && !value.is_ascii() {
                 return Err("non-ASCII string escape".into());
             }
             out.push(value);
@@ -83,7 +98,7 @@ pub(super) fn literal(spelling: &str) -> Result<(Vec<u8>, bool)> {
         }
     }
     out.extend_from_slice(rest.as_bytes());
-    Ok((out, bytes))
+    Ok(out)
 }
 
 /// Validate the declared reference before recording the literal. An array
