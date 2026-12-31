@@ -108,6 +108,7 @@ pub(crate) struct Assumptions {
     pub str_continuations: bool,
     pub str_scalars: bool,
     pub cstr_ptr: bool,
+    pub cstr_return: bool,
     pub native_abi: bool,
     pub track_caller: bool,
     pub slice_abi: bool,
@@ -143,6 +144,10 @@ type Result<T> = std::result::Result<T, String>;
 /// Rust references to slices and str must fit in one allocation. Even a
 /// 32-bit usize length cannot describe more than isize::MAX bytes.
 pub(crate) fn slice_max_len(prog: &Program, ty: TypeId) -> Option<u32> {
+    if cstr::view(prog, ty) {
+        // The logical length excludes the byte occupied by the NUL.
+        return Some(i32::MAX as u32 - 1);
+    }
     (i32::MAX as u32).checked_div(slice_stride(prog, ty)?)
 }
 
@@ -181,9 +186,13 @@ pub(crate) fn byte_array_borrow(prog: &Program, ty: TypeId) -> Option<u32> {
     (n != 0 && matches!(elem, UCHAR | SCHAR) && memory::is_ref(prog, ty)).then_some(n)
 }
 
-/// Native slice and str results pass both words in core registers.
+/// Native slice, str and CStr results pass both words in core registers.
 pub(crate) fn native_slice_result(prog: &Program, fid: u32) -> bool {
     prog.rust.get(&fid).is_some_and(|a| a.slice_return_abi)
+}
+
+pub(crate) fn cstr_result(prog: &Program, ty: TypeId) -> bool {
+    cstr::view(prog, option::payload(prog, ty).unwrap_or(ty))
 }
 
 /// A repr(transparent) wrapper has the ABI of its only field. Other
@@ -720,7 +729,7 @@ fn signature(
             nonreturning = true;
             VOID
         } else {
-            tagged::signature_type(head, prog, names, module, c_abi)?
+            tagged::signature_slot(head, prog, names, module, c_abi, true)?
         }
     } else {
         VOID
@@ -2176,6 +2185,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             non_null_values,
             non_null_dangling: false,
             cstr_ptr: false,
+            cstr_return: false,
             poll_abi,
             return_variant: None,
             nonzero_values,
@@ -2245,7 +2255,9 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
                 .iter()
                 .any(|&t| memory::slice_elem(prog, t).is_some() || tagged::slice_variant(prog, t).is_some()),
             slice_return_abi: !c_abi
-                && (memory::slice_elem(prog, ty.ret).is_some() || tagged::slice_variant(prog, ty.ret).is_some()),
+                && (memory::slice_elem(prog, ty.ret).is_some()
+                    || tagged::slice_variant(prog, ty.ret).is_some()
+                    || cstr::view(prog, ty.ret)),
             fixed_borrow_extent: false,
             slice_disjoint: false,
             record_disjoint: false,
@@ -2259,7 +2271,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
                     .params
                     .iter()
                     .chain([&ty.ret])
-                    .any(|&t| tagged::slice_variant(prog, t).is_some()),
+                    .any(|&t| tagged::slice_variant(prog, t).is_some() && !cstr_result(prog, t)),
             thin_variant_abi: !c_abi
                 && ty
                     .params

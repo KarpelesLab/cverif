@@ -1,5 +1,5 @@
 //! A local CStr view remembers the original pointer and the length
-//! *excluding* its first NUL. It has no public ABI or slice indexing.
+//! *excluding* its first NUL. A native return adds the terminator back.
 use super::{block_expr::sequence, expr::expr, *};
 
 const VIEW: &str = "<Rust &CStr>";
@@ -10,6 +10,26 @@ const UNTIL: &str = "<Rust Result<&CStr, FromBytesUntilNulError>>";
 
 pub(super) fn view(p: &Program, ty: TypeId) -> bool {
     matches!(p.types.get(ty as usize), Some(Type::Record(id)) if p.records[*id as usize].name.as_deref() == Some(VIEW))
+}
+
+/// Recognize a shared CStr reference in a native result. Accepting it
+/// as an input would require validating every byte through the NUL.
+pub(super) fn reference(c: &mut Cursor<'_>, p: &mut Program, names: &Names, module: &str) -> Result<Option<TypeId>> {
+    let mut tail = *c;
+    if !tail.eat("&") {
+        return Ok(None);
+    }
+    if tail.peek().starts_with('\'') {
+        tail.next()?;
+    }
+    let Ok(path) = methods::qualified(&mut tail, names, module) else {
+        return Ok(None);
+    };
+    if names.standard_item(&path) != Some("ffi::CStr") {
+        return Ok(None);
+    }
+    *c = tail;
+    Ok(Some(view_type(p)?))
 }
 
 pub(super) fn borrowed_view(p: &Program, ty: TypeId) -> Option<TypeId> {

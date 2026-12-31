@@ -1370,3 +1370,64 @@ fn rustc_cstr_pointer_checks_the_linked_scan() {
         }
     });
 }
+
+#[test]
+fn rustc_cstr_results_check_the_pointer_and_terminated_length() {
+    const SOURCE: &str = include_str!("corpus/rust_cstr_return.rs");
+    let names = ["direct", "optional", "literal", "found"];
+    let mut opts = cverif::c::Options::default();
+    for flag in ["target_arch=\"arm\"", "target_os=\"none\"", "target_abi=\"eabi\""] {
+        opts.rust.add_cfg(flag).unwrap();
+    }
+    linked_fixture("rust_cstr_return", &names, "-Copt-level=s", |linked, image| {
+        if !linked {
+            return;
+        }
+        let compare = |src: &str| {
+            let p = cverif::c::parse_text("return.rs", src, &opts).unwrap();
+            verify(&p, &image, &Default::default())
+        };
+        let report = compare(SOURCE);
+        for name in names {
+            let f = report.funcs.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(f.status, Status::Proved, "{f:?}");
+            assert!(f.assumes.iter().any(|a| a.contains("length including NUL")), "{f:?}");
+        }
+
+        let changed = SOURCE
+            .replace("Some(unsafe { CStr::from_ptr(p) })", "None")
+            .replace("unsafe { CStr::from_ptr(p) }", r#"c"other""#)
+            .replace(r#"c"cat""#, r#"c"cab""#)
+            .replace("from_bytes_until_nul", "from_bytes_with_nul");
+        let wrong = compare(&changed);
+        for name in names {
+            let f = wrong.funcs.iter().find(|f| f.name == name).unwrap();
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+        let longer = compare(&SOURCE.replace(r#"c"cat""#, r#"c"cats""#));
+        let literal = longer.funcs.iter().find(|f| f.name == "literal").unwrap();
+        assert!(
+            matches!(&literal.status, Status::Mismatch(s) if s.contains("return length")),
+            "{literal:?}"
+        );
+    });
+}
+
+#[test]
+fn cstr_returns_require_a_native_result_and_the_standard_type() {
+    let none = "#[no_mangle] fn f()->core::option::Option<&'static core::ffi::CStr> { None }";
+    // movs r0, #0; bx lr leaves r1 unconstrained.
+    assert_eq!(zero(none), Status::Proved);
+    let image = Image::from_raw(&[1, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    assert!(matches!(run(none, &image).funcs[0].status, Status::Mismatch(_)));
+    for src in [
+        r#"#[no_mangle] extern "C" fn f()->&'static core::ffi::CStr { c"x" }"#,
+        r#"#[no_mangle] extern "C" fn f()->Option<&'static core::ffi::CStr> { None }"#,
+        "#[no_mangle] fn f(_s:&core::ffi::CStr)->u32 { 0 }",
+        "#[no_mangle] fn f(_s:Option<&core::ffi::CStr>)->u32 { 0 }",
+        "struct CStr; #[no_mangle] fn f()->Option<&'static CStr> { None }",
+    ] {
+        let status = zero(src);
+        assert!(matches!(status, Status::Unsupported(_)), "{src}: {status:?}");
+    }
+}

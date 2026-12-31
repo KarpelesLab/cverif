@@ -392,6 +392,11 @@ pub(crate) fn borrow_variant(p: &Program, ty: TypeId) -> Option<(TypeId, bool)> 
 }
 
 pub(crate) fn slice_variant(p: &Program, ty: TypeId) -> Option<(TypeId, bool)> {
+    if let Some(inner) = option::payload(p, ty)
+        && cstr::view(p, inner)
+    {
+        return Some((inner, true));
+    }
     borrow_variant(p, ty).filter(|&(inner, _)| memory::slice_elem(p, inner).is_some())
 }
 
@@ -617,6 +622,21 @@ pub(super) fn signature_type(
     module: &str,
     c_abi: bool,
 ) -> Result<TypeId> {
+    signature_slot(c, prog, names, module, c_abi, false)
+}
+
+pub(super) fn signature_slot(
+    c: &mut Cursor<'_>,
+    prog: &mut Program,
+    names: &Names,
+    module: &str,
+    c_abi: bool,
+    result: bool,
+) -> Result<TypeId> {
+    let native_result = result && !c_abi;
+    if native_result && let Some(view) = cstr::reference(c, prog, names, module)? {
+        return Ok(view);
+    }
     let mut path = *c;
     let name = methods::qualified(&mut path, names, module).ok();
     let item = name.as_deref().and_then(|s| names.standard_item(s));
@@ -675,6 +695,14 @@ pub(super) fn signature_type(
             return Ok(ty);
         }
         c.expect("<")?;
+        if native_result
+            && name == "Option"
+            && let Some(view) = cstr::reference(c, prog, names, module)?
+        {
+            c.eat(",");
+            c.expect(">")?;
+            return option::option_type(prog, view);
+        }
         let inner = payload_type(c, prog, names, module)?;
         if c_abi && (name != "Option" || nonzero::base(inner).is_none()) {
             return Err("unsupported Rust variant in C calling convention".into());

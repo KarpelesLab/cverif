@@ -11891,6 +11891,14 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     // Check both words, including the observable pointer
                     // of an empty subslice. There is no hidden result slot.
                     let (ptr, len, active) = cx.slice_result_words(ctx, v, ret_ty);
+                    // Logical CStr views count only bytes before NUL.
+                    // The checked isize bound leaves room for this byte.
+                    let len = if crate::rust::cstr_result(p, ret_ty) {
+                        ctx.rust.cstr_return = true;
+                        ctx.tm.add_const(len, 1)
+                    } else {
+                        len
+                    };
                     let expected = active.map_or(len, |has_view| ctx.tm.ite(has_view, len, m.regs[1]));
                     prove_eq(ctx, expected, m.regs[1], "Rust slice return length")?;
                     // An unlocated literal has a private source address.
@@ -17351,7 +17359,11 @@ fn verify_attempt(
     if ctx.rust.slice_variant_abi {
         out.report.assumes.push("Rust native Option, Poll and unit Result slice or str variants use a null pointer for the absent view, with an unspecified length".into());
     }
-    if ctx.rust.slice_return_abi {
+    if ctx.rust.cstr_return {
+        out.report.assumes.push(
+            "Rust native &CStr results use r0 for the pointer and r1 for the length including NUL. None uses a null pointer and an unspecified length".into(),
+        );
+    } else if ctx.rust.slice_return_abi {
         out.report.assumes.push(
             "Rust native slice and str results use r0 for the data pointer and r1 for the element count or byte length"
                 .into(),
