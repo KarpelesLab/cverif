@@ -429,6 +429,32 @@ fn what_the_type_implements_decides() {
         );
         assert!(refusal(&text).is_some(), "{interface}");
     }
+    // Prelude re-exports and raw components name the same trait. Do
+    // not rely on an unresolved import to reject the conflicting call.
+    for path in [
+        "core::prelude::v1::Iterator",
+        "std::prelude::rust_2015::Iterator",
+        "core::prelude::rust_2018::Iterator",
+        "core::prelude::rust_2021::Iterator",
+        "core::prelude::rust_2024::Iterator",
+        "core::iter::r#Iterator",
+        "core::r#iter::Iterator",
+        "core::prelude::r#v1::r#Iterator",
+    ] {
+        let declaration = ITERATOR.replace("impl Iterator", &format!("impl {path}"));
+        for (name, result, body) in [("count", "usize", "7"), ("last", "Option<u32>", "Some(7)")] {
+            refused(
+                &format!(
+                    "{declaration} impl It {{ fn {name}(&self) -> {result} {{ {body} }} }} \
+                     pub fn f(x: It) -> {result} {{ x.{name}() }}"
+                ),
+                &format!("`Iterator::{name}` of the prelude is found before it"),
+            );
+        }
+        read(&format!(
+            "{declaration} impl It {{ fn peek(&self) -> u32 {{ 7 }} }} pub fn f(x: It) -> u32 {{ x.peek() }}"
+        ));
+    }
     // An impl for another type says nothing of this one.
     read(&format!(
         "{ITERATOR} #[repr(C)] pub struct P(u32); impl P {{ fn count(&self) -> u32 {{ 7 }} }} \

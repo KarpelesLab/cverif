@@ -239,7 +239,24 @@ const ITEMS: &[&str] = &[
     "borrow::Cow", "collections::VecDeque", "format", "vec",
 ];
 
+fn prelude(name: &str) -> Option<usize> {
+    STANDARD
+        .iter()
+        .position(|s| short(s.item) == name && (s.prelude != NEVER || PRELUDE_MARKERS.contains(&s.item)))
+}
+
 fn standard(item: &str) -> Option<usize> {
+    // Only normalize a path already known to belong to the library. A
+    // local trait called Iterator has its own declaration and methods.
+    let plain = item.contains("r#").then(|| item.replace("r#", ""));
+    let item = plain.as_deref().unwrap_or(item);
+    // The prelude modules re-export the traits, so an impl spelled this
+    // way applies even when the call site uses a different edition.
+    if let Some(("v1" | "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024" | "rust_future", name)) =
+        item.strip_prefix("prelude::").and_then(|path| path.split_once("::"))
+    {
+        return prelude(name);
+    }
     STANDARD.iter().position(|s| s.item == item)
 }
 
@@ -499,9 +516,7 @@ impl Facts {
             && !names.core_shadowed
             && !names.prelude_shadows.contains(&resolved)
             && !names.is_imported(&resolved)
-            && let Some(i) = STANDARD
-                .iter()
-                .position(|s| short(s.item) == spelled && (s.prelude != NEVER || PRELUDE_MARKERS.contains(&s.item)))
+            && let Some(i) = prelude(&spelled)
         {
             return Interface::Standard(i);
         }

@@ -1818,6 +1818,9 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   behind every method of that name that a trait in scope has at an
   earlier step. For an iterator `it` with a `count(&self)` of its own,
   `it.count()` is `Iterator::count`, which takes the iterator as it is.
+  This also holds when the implementation names the trait through a
+  prelude module such as `core::prelude::v1::Iterator` or uses a raw
+  identifier such as `core::iter::r#Iterator`.
 
   A call is read as the method of the crate only where no trait in scope
   can have one before it, and is unsupported otherwise ("the method

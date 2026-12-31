@@ -62,12 +62,12 @@ pub fn peek_value(x: It) -> u32 { x.peek() }
 #[unsafe(no_mangle)]
 pub fn iter_value(x: It) -> u32 { x.into_iter().n }
 
-// An impl of `Iterator` that has the method itself.
+// A prelude re-export of `Iterator`, with a count method in the impl.
 #[repr(C)]
 pub struct Counted {
     n: u32,
 }
-impl Iterator for Counted {
+impl core::prelude::v1::Iterator for Counted {
     type Item = u32;
     fn next(&mut self) -> Option<u32> {
         None
