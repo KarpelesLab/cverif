@@ -1206,6 +1206,12 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
                             | "core::ffi::c_str::CStr::to_str"
                     )
             }))
+        // rustc can retain this call after optimizing away a local allocation.
+        // The linked shim's instructions determine its effects.
+        || (symbol.ends_with("7___rustc35___rust_no_alloc_shim_is_unstable_v2")
+            && decode(symbol).is_some_and(|(name, method)| {
+                method == Some(false) && name == "__rustc::__rust_no_alloc_shim_is_unstable_v2"
+            }))
         || deque_helper(symbol)
         || iterator::legacy(symbol)
         // A local Arm memmove wrapper can tail-call this implementation.
@@ -1984,6 +1990,33 @@ mod tests {
         assert!(!follow_code(&array.replace("Amj", "Amm")));
         assert!(!follow_code(&ptr.replace("Ph", "Oh")));
         assert!(!follow_code(&local.replace("B2_", "B4_")));
+    }
+
+    #[test]
+    fn follow_only_the_rustc_allocation_shim() {
+        // thumbv7em-none-eabi, rustc 1.96 and 1.101 respectively.
+        for name in [
+            "_RNvCsGIExRX8pES_7___rustc35___rust_no_alloc_shim_is_unstable_v2",
+            "_RNvCs3G7pDRQHpOl_7___rustc35___rust_no_alloc_shim_is_unstable_v2",
+        ] {
+            assert!(runtime_helper(name));
+            for bad in [
+                name.replace("__rustc", "__other"),
+                name.replace("NvCs", "NvCs!"),
+                name.replace("35___rust_no_alloc_shim_is_unstable_v2", "12___rust_alloc"),
+                name.replace("35___rust_no_alloc_shim_is_unstable_v2", "14___rust_dealloc"),
+                name.replace("_v2", "_v3"),
+                name.replace("35_", "34_"),
+                format!("{name}.llvm"),
+            ] {
+                assert!(!runtime_helper(&bad), "{bad}");
+            }
+        }
+        assert!(!runtime_helper("__rust_no_alloc_shim_is_unstable_v2"));
+        // A local module named __rustc has the same suffix.
+        assert!(!runtime_helper(
+            "_RNvNtC3app7___rustc35___rust_no_alloc_shim_is_unstable_v2"
+        ));
     }
 
     #[test]
