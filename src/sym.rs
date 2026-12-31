@@ -4216,16 +4216,19 @@ impl Ctx {
                             return Ok(e.val);
                         }
                     }
-                    // A packed word store can become a run of consecutive STRBs (#291).
+                    // Clearing a packed word can become consecutive STRBs (#291).
                     // A later path fact can exclude one of these bytes from a read
                     // without excluding the whole word. Keep the same byte choices as
                     // the word store. Proving individual bytes apart can leave
                     // very different address expressions for the prover to compare.
+                    // Require the same byte value. A copy loop stores distinct bytes
+                    // and benefits from proving its reads apart from the writes.
                     let follows = |a: &Write, b: &Write| {
                         a.havoc.is_none()
                             && b.havoc.is_none()
                             && a.size == 1
                             && b.size == 1
+                            && a.val == b.val
                             && self.tm.const_diff_by_forms(a.addr, b.addr) == Ok(Some(1))
                     };
                     let consecutive =
@@ -5329,14 +5332,16 @@ mod tests {
         let q = ctx.tm.sym("q", 32);
         let r = ctx.tm.sym("r", 32);
         let cond = ctx.tm.sym("write", 1);
-        let word = ctx.tm.konst(32, 0x44332211);
+        let word = ctx.tm.konst(32, 0x33332211);
         ctx.mem_write(&mut mem, p, 4, word);
         for i in 1..=4 {
             let at = ctx.tm.add_const(p, i);
             let mut byte = ctx.tm.konst(8, 0xa0 + i);
-            if i == 2 {
-                let old = ctx.tm.extract(word, 16, 8);
-                byte = ctx.tm.ite(cond, byte, old);
+            if i == 2 || i == 3 {
+                // Equal conditional bytes, with a different byte on each side.
+                let old = ctx.tm.extract(word, 8 * i as u8, 8);
+                let new = ctx.tm.konst(8, 0xaa);
+                byte = ctx.tm.ite(cond, new, old);
             }
             ctx.mem_write(&mut mem, at, 1, byte);
         }
@@ -5347,7 +5352,8 @@ mod tests {
             for base in [0x1000_u32, 0xffff_fffe] {
                 for enabled in [false, true] {
                     for last in [1, 3, 5] {
-                        let mut bytes = [0x11u8, 0xa1, if enabled { 0xa2 } else { 0x33 }, 0xa3, 0xa4, 0, 0];
+                        let byte = if enabled { 0xaa } else { 0x33 };
+                        let mut bytes = [0x11u8, 0xa1, byte, byte, 0xa4, 0, 0];
                         bytes[last..last + 2].copy_from_slice(&[0xee, 0xff]);
                         for off in -3..=7 {
                             let mut env = Env::default();
