@@ -1442,6 +1442,7 @@ fn rustc_cstr_arguments_preserve_pointer_length_and_absence() {
     rust_source::check_fixture_configured("rust_cstr_input", 9, &opts, |image| {
         let source = include_str!("corpus/rust_cstr_input.rs");
         let changed = source
+            .replace("\r\n", "\n")
             .replace("s.count_bytes()\n", "s.count_bytes() + 1\n")
             .replace("    s.to_bytes_with_nul()\n", "    s.to_bytes()\n")
             .replace("nul()[0]", "nul()[0] ^ 1")
