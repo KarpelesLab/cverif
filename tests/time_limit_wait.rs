@@ -262,7 +262,7 @@ fn a_wait_before_a_function_starts_is_not_taken_from_its_time_limit() {
     let Some(image) = link(&source, "-O1", "quick") else {
         return;
     };
-    let waited = [("CVERIF_TEST_ADMIT_WAIT", "quick:2500")];
+    let waited = [("CVERIF_TEST_ADMIT_WAIT", "quick:2500"), ("CVERIF_TIMING", "1")];
     let plain = run(&image, &source, &["--time-limit", "2"], &[]);
     let held = run(&image, &source, &["--time-limit", "2"], &waited);
     assert!(plain.line("quick").starts_with("PROVED"), "{}", plain.out);
@@ -272,6 +272,17 @@ fn a_wait_before_a_function_starts_is_not_taken_from_its_time_limit() {
         "the function did wait: {:?}",
         held.took
     );
+    // The wait belongs to the verification phase in wall-clock timings,
+    // even though it is excluded from quick's own time limit.
+    let timed = held.err.lines().any(|line| {
+        line.contains(" s  verify functions ")
+            && line
+                .strip_prefix("timing:")
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse::<f64>().ok())
+                .is_some_and(|s| s >= 2.5)
+    });
+    assert!(timed, "{}", held.err);
     // The same wait, and a source that says something else.
     let other = d.join("differs.c");
     std::fs::write(&other, QUICK.replace("(a & 3)", "(a & 5)")).unwrap();

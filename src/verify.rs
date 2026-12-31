@@ -23151,6 +23151,13 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         (outs, contracts.or(first))
     });
     share_again(&now, &mut outs, &one);
+    // Phase times run from the previous mark. Close the initial queue
+    // before work on its results and any rounds of callee checks.
+    crate::timing::mark(if later.is_empty() {
+        "verify functions"
+    } else {
+        "verify marked functions"
+    });
     if !later.is_empty() {
         let mut ran = std::mem::take(&mut outs).into_iter();
         outs = (todo.iter())
@@ -23587,6 +23594,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         }
     }
     report.veneers = env.veneers.len();
+    crate::timing::mark("finish function results");
     let relied: BTreeSet<String> = (report.funcs.iter())
         .flat_map(|f| f.modulo.iter().map(|m| m.0.clone()))
         .filter(|n| library_code(image, &env, n))
@@ -23621,7 +23629,6 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     }
     report.unmatched_only = selection.unmatched();
     crate::timing::mark("library routines");
-    crate::timing::mark("verify functions");
     // (The proofs for the calls of the sources are held to what every proof is: they are
     // looked at with the results, and taken out again.  Before the results, so that what
     // is looked up by a function's name there is the function's own result, not its proof.)
