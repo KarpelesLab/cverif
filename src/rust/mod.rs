@@ -1914,6 +1914,19 @@ fn functions<'a>(
             f.opaque = true;
             prog.naked.insert(f.name.clone());
         }
+        if owner.is_none()
+            && abi == Abi::Native
+            && !export.naked
+            && export.symbol.is_none()
+            && export.unsupported.is_none()
+            && head.t.iter().any(|t| t.text == "impl")
+            && let Ok(ranges) = iterator::Ranges::read(head, body, &krate.names, module)
+        {
+            krate
+                .names
+                .iterator_ranges
+                .insert(modules::join(module, name), Arc::new(ranges));
+        }
         let original = head;
         let scoped;
         let names = if bindings.is_empty() {

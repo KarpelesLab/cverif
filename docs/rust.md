@@ -2628,6 +2628,15 @@ requirements.
   iterator runs in reverse. Adapter order matters for numbering too.
   `a.iter().enumerate().rev()` retains the original indices while
   `a.iter().rev().enumerate()` counts from zero at the last element.
+  A loop can bind the right input as another pair, as in
+  `for (x, (i, j)) in a.iter().zip(indices(n))`. Both inputs must
+  be free of callbacks. The pair can come from a second `zip` or
+  `enumerate`, or from a helper in the same module with one `usize`
+  parameter and return type `impl Iterator<Item = (usize, usize)>`.
+  For the helper, cverif reads the single expression that zips two
+  ranges ending at that parameter. The ranges may use `rev`, `skip`,
+  `take` and `step_by` with literal counts. This checks the inlined
+  expression and leaves the opaque iterator ABI unsupported.
   A forward zip that assigns `*dst = *src` between numeric slices can
   match a linked `memcpy`. Either input can supply the destination.
   An integer cast of the same width, such as `*dst = *src as u8` for
@@ -2709,7 +2718,7 @@ requirements.
   A callback can consume a pair of scalar values or references from
   `enumerate` or `zip`, as in `a.iter().zip(b).map(|(&x, &y)| x ^ y)`.
   Predicates that borrow the pair need an explicit pattern such as
-  `filter(|&(i, &x)| x > i as u32)`. Nested pairs remain unsupported.
+  `filter(|&(i, &x)| x > i as u32)`. Nested pairs in callbacks remain unsupported.
 - Either input to `zip` can use `map` or `inspect`, as in
   `a.iter().map(|&x| x + 1).zip(b.iter().copied())`. For each pair,
   callbacks run on the left input first. Unequal lengths work when

@@ -220,7 +220,12 @@ impl<'a> Parser<'_, 'a> {
         };
         let mut pattern = *c;
         let by_ref = c.eat("&");
-        let (name, by_ref, array_pattern) = if first.is_none() && c.peek() == "[" {
+        let nested = first.is_some() && !by_ref && c.peek() == "(";
+        let (name, by_ref, array_pattern) = if nested {
+            c.group("(")?;
+            pattern.t = &pattern.t[..pattern.t.len() - c.t.len()];
+            ("<pair pattern>", false, Some(pattern))
+        } else if first.is_none() && c.peek() == "[" {
             c.group("[")?;
             pattern.t = &pattern.t[..pattern.t.len() - c.t.len()];
             // Pass the reference intact. The pattern decides whether
@@ -281,13 +286,17 @@ impl<'a> Parser<'_, 'a> {
             let mut src = *c;
             src.t = &src.t[..src.t.len() - scan.t.len()];
             *c = scan;
-            let iter = self.iterator(src, &mut setup, true)?;
+            let iter = if nested {
+                self.nested_zip(src, &mut setup)?
+            } else {
+                self.iterator(src, &mut setup, true)?
+            };
             // Always parse the full body below, including all type and
             // trait checks. This only annotates the loop's private bound.
             let mut look = *c;
             let body = look.group("{")?;
             let len = match first {
-                Some((left, false)) if !by_ref => iter.copy_bound(self, left, name, body),
+                Some((left, false)) if !by_ref && !nested => iter.copy_bound(self, left, name, body),
                 _ => None,
             }
             .unwrap_or_else(|| iter.len());
@@ -334,8 +343,9 @@ impl<'a> Parser<'_, 'a> {
             read(id, ty)
         };
         let binding = if let Some(pat) = array_pattern {
-            if !memory::is_ref(self.prog, value.ty)
-                || !memory::numeric_array(self.prog, self.prog.pointee(value.ty).unwrap())
+            if !nested
+                && (!memory::is_ref(self.prog, value.ty)
+                    || !memory::numeric_array(self.prog, self.prog.pointee(value.ty).unwrap()))
             {
                 return Err("expected a borrowed numeric Rust array in a loop pattern".into());
             }

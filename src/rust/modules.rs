@@ -100,6 +100,7 @@ const HINT_FUNCTIONS: &[&str] = &[
 #[derive(Clone, Default)]
 pub(super) struct Names {
     pub constants: HashMap<String, super::constant::Item>,
+    pub iterator_ranges: HashMap<String, Arc<super::iterator::Ranges>>,
     pub trait_count: usize,
     pub const_depth: usize,
     pub const_templates: HashMap<String, Arc<super::constant::Template>>,

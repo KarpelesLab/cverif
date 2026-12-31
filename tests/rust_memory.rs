@@ -5109,3 +5109,46 @@ fn array_windows_require_valid_widths_and_positions() {
         "trait T { fn array_windows(self); } #[no_mangle] fn f(a:&[u32;4])->usize { a.array_windows::<5>().count() }";
     assert!(matches!(raw(src, zero), Status::Unsupported(_)));
 }
+
+#[test]
+fn nested_zip_keeps_both_index_ranges() {
+    thumb_fixture("rust_nested_zip.rs", |level, src, image, report| {
+        assert_eq!(report.funcs.len(), 2, "{:?}", report.absent);
+        for f in &report.funcs {
+            assert_eq!(f.status, Status::Proved, "{level}: {f:?}");
+        }
+        let changed = src.replace("skip(1)", "skip(0)").replace("3usize..6", "4usize..6");
+        let p = cverif::rust::parse_text("rust_nested_zip.rs", &changed).unwrap();
+        let r = verify(&p, image, &Options::default());
+        assert_eq!(r.funcs.len(), 2);
+        for f in &r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{level}: {f:?}");
+        }
+    });
+}
+
+#[test]
+fn nested_zip_evaluates_the_length_once() {
+    let src = r#"
+        fn bump(n:&mut usize)->usize { *n=(*n).wrapping_add(1); *n }
+        fn offsets(n:usize)->impl Iterator<Item=(usize,usize)> {
+            (0..n).step_by(2).zip((1..n).rev().take(3))
+        }
+        #[no_mangle] fn f(a:&[u8;2])->usize {
+            let mut count=0usize;
+            for (_, (i,j)) in a.iter().zip(offsets(bump(&mut count))) { return i+j; }
+            count
+        }
+    "#;
+    let code = &[1, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    for bad in [
+        src.replace("step_by(2)", "step_by(0)"),
+        src.replace("(0..n)", "(0..bump(&mut n))"),
+        format!("trait Iterator {{type Item;}} {src}"),
+        format!("trait Other {{fn step_by(self,n:usize);}} {src}"),
+    ] {
+        let status = raw(&bad, code);
+        assert!(matches!(status, Status::Unsupported(_)), "{bad}: {status:?}");
+    }
+}

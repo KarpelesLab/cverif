@@ -2,6 +2,8 @@
 
 mod copy;
 mod groups;
+mod nested;
+pub(super) use nested::Ranges;
 mod range;
 mod search;
 mod terminal;
@@ -107,10 +109,10 @@ enum Pair<'a> {
 impl Pair<'_> {
     /// Build a private tuple only when a callback or binding consumes
     /// the pair as one value. Direct for-loop destructuring uses fields.
-    fn tuple(self, parser: &mut Parser<'_, '_>, pos: Expr, item: Expr) -> Result<Expr> {
+    fn tuple(&self, parser: &mut Parser<'_, '_>, pos: Expr, item: Expr) -> Result<Expr> {
         let (left, right) = match self {
             Self::Enumerate(before) => (before.ordinal(pos), item),
-            Self::Counted(index) => (index, item),
+            Self::Counted(index) => (index.clone(), item),
             Self::Zip(before, right) => {
                 let other = right.span.position(before.ordinal(pos));
                 (item, right.element(parser, other, false)?)
@@ -180,10 +182,13 @@ impl<'a> Collection<'a> {
             (Some(Pair::Counted(index)), Some(false)) => Some(index.clone()),
             (Some(Pair::Zip(before, right)), Some(first)) => {
                 let other = right.span.position(before.ordinal(pos.clone()));
-                return Ok((
-                    Some(self.element(parser, pos, first)?),
-                    right.element(parser, other, last)?,
-                ));
+                let left = self.element(parser, pos, first)?;
+                let item = right.element(parser, other.clone(), last)?;
+                let item = match &right.pair {
+                    Some(pair) => pair.tuple(parser, other, item)?,
+                    None => item,
+                };
+                return Ok((Some(left), item));
             }
             _ => return Err("loop binding does not match Rust iterator items".into()),
         };
