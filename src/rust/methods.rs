@@ -68,9 +68,15 @@ pub(super) fn trait_name(c: &mut Tokens<'_, '_>, names: &Names, module: &str) ->
 }
 
 pub(super) fn qualified(c: &mut Tokens<'_, '_>, names: &Names, module: &str) -> Result<String> {
+    let absolute = c.eat("::");
     let mut path = c.ident()?.to_owned();
     while c.eat("::") {
         path = modules::join(&path, c.ident()?);
+    }
+    if absolute {
+        return derive::absolute_default(&path, names)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("unsupported absolute Rust path '::{path}'"));
     }
     names.resolve(module, &path)
 }
@@ -1053,7 +1059,7 @@ impl<'a> Parser<'_, 'a> {
             return self.const_call(loc, path, function.ty.clone(), args, depth);
         }
         if receiver.is_none() && !self.names.core_shadowed {
-            if path == "core::default::Default::default" {
+            if path == derive::DEFAULT_METHOD {
                 args.done()?;
                 // No receiver supplies the type. Wait until the enclosing
                 // return, annotation, argument or record field is known.

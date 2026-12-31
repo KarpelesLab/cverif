@@ -432,6 +432,8 @@ impl Names {
                     .insert(name.clone(), Some(Arc::new(Library::derive_exports(name, exports))));
             }
         }
+        self.core_shadowed |= opts.opaque_dependencies.contains("core");
+        self.std_shadowed |= opts.opaque_dependencies.contains("std");
         self.alloc_shadowed |= opts.opaque_dependencies.contains("alloc");
         // The path of an import goes by the edition of its tokens: a macro
         // of a Rust 2015 crate writes an import that starts at the root of

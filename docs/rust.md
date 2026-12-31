@@ -1606,6 +1606,10 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   nested field can use its own derive or a supported handwritten
   `impl Default`. This includes calls such as `Header::default()`,
   `<Header as Default>::default()` and `T::default()` with `T: Default`.
+  The absolute paths `::core::default::Default` and
+  `::std::default::Default` work in implementations and calls where
+  the library name is unambiguous. In a saved expansion, cverif reads
+  the implementation body, including the default call for each field.
   A return type, argument, annotation or later use of a local can supply
   the type of `Default::default()`. Struct updates such as
   `Header { tag, ..Default::default() }` evaluate the base once after

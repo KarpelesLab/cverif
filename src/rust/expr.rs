@@ -1235,6 +1235,13 @@ impl<'a> Parser<'_, 'a> {
             return self.nonzero_item(loc, item, c, depth);
         }
         match c.peek() {
+            "::" => {
+                let path = methods::qualified(c, &self.names, self.module)?;
+                if path != derive::DEFAULT_METHOD {
+                    return Err("expected an absolute Rust Default call".into());
+                }
+                self.direct_call(loc, &path, None, c.group("(")?, depth)
+            }
             "<" if c.t.get(1).is_some_and(|t| t.text == "dyn") => self.qualified_dynamic_call(c, depth),
             "<" if c.t.get(1).is_some_and(|t| matches!(t.text, "[" | "&")) => self.qualified_array_conversion(c, depth),
             "<" => {

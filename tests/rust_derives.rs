@@ -456,6 +456,48 @@ fn rustc_defaults_call_field_implementations_and_respect_inherent_methods() {
 }
 
 #[test]
+fn absolute_defaults_use_the_written_impl_and_its_field_initializers() {
+    let src = r#"
+        #[repr(C)] struct Field(u32);
+        impl ::core::default::Default for Field { fn default()->Self { Field(7) } }
+        impl Field { fn default()->Self { Field(42) } }
+        #[repr(C)] struct Record { id:u32, n:u32 }
+        #[automatically_derived]
+        impl ::core::default::Default for Record {
+            fn default()->Self {
+                Record {
+                    id: <Field as ::core::default::Default>::default().0,
+                    n: ::core::default::Default::default(),
+                }
+            }
+        }
+        #[no_mangle] fn f()->u32 {
+            let a = <Record as ::core::default::Default>::default();
+            a.id + a.n
+        }
+    "#;
+    let code = [7, 0x20, 0x70, 0x47];
+    for library in ["core", "std"] {
+        let src = src.replace("::core::", &format!("::{library}::"));
+        assert_eq!(status(&src, &code), Status::Proved);
+        for changed in [
+            src.replace("Field(7)", "Field(9)"),
+            src.replace(&format!("n: ::{library}::default::Default::default()"), "n: 3"),
+            src.replace(
+                &format!("<Field as ::{library}::default::Default>::default()"),
+                "Field::default()",
+            ),
+        ] {
+            assert!(matches!(status(&changed, &code), Status::Mismatch(_)), "{changed}");
+        }
+        for prefix in [format!("mod {library} {{}}"), format!("use other as {library};")] {
+            let shadowed = format!("{prefix} {src}");
+            assert!(matches!(status(&shadowed, &code), Status::Unsupported(_)), "{shadowed}");
+        }
+    }
+}
+
+#[test]
 fn unknown_defaults_are_never_assumed_zero() {
     let zero = [0, 0x20, 0x70, 0x47];
     for body in [
