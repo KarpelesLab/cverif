@@ -921,27 +921,34 @@ impl Image {
     }
 
     pub(crate) fn finish(&mut self) {
-        self.symbols
-            .sort_by_key(|s| (s.addr, s.kind != SymKind::Func, s.name.clone()));
-        // Infer missing function sizes from the next symbol or the end of the segment.
-        let addrs: Vec<u32> = self.symbols.iter().map(|s| s.addr).collect();
-        for i in 0..self.symbols.len() {
-            if self.symbols[i].size != 0 || self.symbols[i].kind == SymKind::Other {
+        fn key(s: &Symbol) -> (u32, bool, &str) {
+            (s.addr, s.kind != SymKind::Func, &s.name)
+        }
+        self.symbols.sort_by(|a, b| key(a).cmp(&key(b)));
+        // Infer missing sizes up to the next distinct symbol address or the segment end.
+        // Walk backwards so aliases share a limit. Even a symbol whose size is known or
+        // never inferred (Other) sets the limit for the previous address.
+        let mut next = None;
+        for group in self.symbols.chunk_by_mut(|s, t| s.addr == t.addr).rev() {
+            let a = group[0].addr;
+            let limit = next.replace(a);
+            let mut missing = group
+                .iter_mut()
+                .filter(|s| s.size == 0 && s.kind != SymKind::Other)
+                .peekable();
+            if missing.peek().is_none() {
                 continue;
             }
-            let a = self.symbols[i].addr;
-            let seg_end = self
+            if let Some(seg) = self
                 .segments
                 .iter()
                 .find(|s| a >= s.addr && a < s.addr + s.data.len() as u32)
-                .map(|s| s.addr + s.data.len() as u32);
-            let next = addrs.iter().copied().filter(|&x| x > a).min();
-            if let Some(end) = match (seg_end, next) {
-                (Some(e), Some(n)) => Some(e.min(n)),
-                (Some(e), None) => Some(e),
-                _ => None,
-            } {
-                self.symbols[i].size = end - a;
+            {
+                let end = seg.addr + seg.data.len() as u32;
+                let size = end.min(limit.unwrap_or(end)) - a;
+                for s in missing {
+                    s.size = size;
+                }
             }
         }
         self.data_ranges.sort();
@@ -2512,6 +2519,43 @@ impl ElfMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inferred_sizes_stop_at_the_next_distinct_symbol_or_segment_end() {
+        let segment = |addr, size| Segment {
+            addr,
+            name: String::new(),
+            data: vec![0; size],
+            writable: false,
+            exec: true,
+            load_addr: None,
+        };
+        let symbol = |addr, kind, size| Symbol {
+            name: String::new(),
+            addr,
+            kind,
+            size,
+            global: false,
+            file: None,
+        };
+        let mut image = Image {
+            segments: vec![segment(0x1000, 16), segment(0x1020, 16), segment(0x1020, 32)],
+            symbols: vec![
+                symbol(0x1020, SymKind::Object, 0), // last address, first containing segment
+                symbol(0x1000, SymKind::Object, 0),
+                symbol(0x1004, SymKind::Func, 7), // explicit size, even beyond the next symbol
+                symbol(0x1006, SymKind::Func, 0),
+                symbol(0x1008, SymKind::Other, 0), // bounds the previous symbol, keeps zero
+                symbol(0x1000, SymKind::Func, 0),
+                symbol(0x100c, SymKind::Func, 0),   // next symbol is beyond the segment
+                symbol(0x1018, SymKind::Object, 0), // outside every segment
+            ],
+            ..Default::default()
+        };
+        image.finish();
+        let sizes: Vec<_> = image.symbols.iter().map(|s| s.size).collect();
+        assert_eq!(sizes, [4, 4, 7, 2, 0, 4, 0, 16]);
+    }
 
     /// `code_span` answers for every address in its span what `segment_at` and
     /// `is_data_in_code` answer, on images of overlapping segments and data ranges.
