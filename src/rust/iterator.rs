@@ -1,5 +1,6 @@
-//! Array and slice iteration in for loops.
+//! Iteration over arrays, slices, ranges and strings.
 
+mod chars;
 mod copy;
 mod groups;
 mod nested;

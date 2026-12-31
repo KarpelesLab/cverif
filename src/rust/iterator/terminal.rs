@@ -27,14 +27,17 @@ impl<'a> Parser<'_, 'a> {
             return false;
         };
         dot.text == "."
-            && ((name.text == "bytes" && open.text == "(" && memory::is_str(self.prog, ty))
+            && ((matches!(name.text, "bytes" | "chars") && open.text == "(" && memory::is_str(self.prog, ty))
                 || ((array_source_method(name.text, open.text) || open.text == "(" && slice_method(name.text))
                     && self.is_array(ty)))
     }
 
     pub(in crate::rust) fn iterator_terminal(&mut self, value: Expr, c: &mut Cursor<'a>, depth: usize) -> Result<Expr> {
-        self.reduce(c, depth, |parser, suffix, setup| {
-            if suffix.t.get(1).is_some_and(|name| slice_method(name.text)) {
+        self.reduce(|parser, setup| {
+            if c.t.get(1).is_some_and(|name| name.text == "chars") {
+                return parser.chars_predicate(value, c, depth, setup);
+            }
+            let input = if c.t.get(1).is_some_and(|name| slice_method(name.text)) {
                 let value = if memory::fixed(parser.prog, value.ty).is_some() {
                     parser.borrow(value)?
                 } else {
@@ -42,9 +45,11 @@ impl<'a> Parser<'_, 'a> {
                 };
                 let source = parser.iter_binding(setup, "<slice>", value);
                 let (_, hi) = parser.array_parts(source.clone())?;
-                return Ok((source, Item::SliceElement, hi, suffix));
-            }
-            parser.array_receiver(value, suffix, setup)
+                (source, Item::SliceElement, hi, *c)
+            } else {
+                parser.array_receiver(value, *c, setup)?
+            };
+            parser.consume(input, c, depth, setup)
         })
     }
 
@@ -57,33 +62,25 @@ impl<'a> Parser<'_, 'a> {
         if c.peek() != "." || range::operator(range)?.is_none() {
             return Ok(None);
         }
-        self.reduce(c, depth, |parser, suffix, setup| {
+        self.reduce(|parser, setup| {
             let (lo, ty, hi, end) = parser.range_source(range, setup)?.ok_or("expected a range")?;
             end.done()?;
-            Ok((lo, Item::Range(ty), hi, suffix))
+            parser.consume((lo, Item::Range(ty), hi, *c), c, depth, setup)
         })
         .map(Some)
     }
 
-    fn reduce(
-        &mut self,
-        c: &mut Cursor<'a>,
-        depth: usize,
-        source: impl FnOnce(&mut Self, Cursor<'a>, &mut Vec<Stmt>) -> Result<(Expr, Item, Expr, Cursor<'a>)>,
-    ) -> Result<Expr> {
+    fn reduce(&mut self, build: impl FnOnce(&mut Self, &mut Vec<Stmt>) -> Result<Expr>) -> Result<Expr> {
         if self.control.value_depth >= 24 {
             return Err("iterator expression nesting limit".into());
         }
         self.control.value_depth += 1;
         let start = self.scope.len();
         let mut setup = Vec::new();
-        let input = source(self, *c, &mut setup)?;
-        let (collection, suffix) = self.adapters(input, &mut setup, Pairing::Nested)?;
-        *c = suffix;
-        let result = self.consume(collection, c, depth, &mut setup)?;
+        let result = build(self, &mut setup);
         self.scope.truncate(start);
         self.control.value_depth -= 1;
-        Ok(self.control_value(setup, result))
+        Ok(self.control_value(setup, result?))
     }
 
     /// The supported chains can skip items without running user code.
@@ -295,13 +292,50 @@ impl<'a> Parser<'_, 'a> {
         Ok((SK::Block(body), sorted))
     }
 
+    pub(super) fn iter_predicate(
+        &mut self,
+        loc: Loc,
+        name: &str,
+        mut args: Cursor<'a>,
+        item: Expr,
+        setup: &mut Vec<Stmt>,
+        depth: usize,
+    ) -> Result<(SK, Expr)> {
+        let stmt = |kind| Stmt { loc, kind };
+        let all = name == "all";
+        let init = expr(loc, BOOL, EK::Const(u64::from(all)));
+        let acc = self.iter_binding(setup, "<iterator result>", init);
+        let cond = if name == "contains" {
+            let value = self.copy_item(item, false)?;
+            let needle = self.comparison_operand(&mut args, Some(value.ty), depth)?;
+            args.eat(",");
+            args.done()?;
+            let needle = self.iter_binding(setup, "<needle>", needle);
+            self.binary("==", value, needle)?
+        } else {
+            let call = self.callback(args, setup)?;
+            let cond = self.invoke(call, vec![item], depth)?;
+            self.resolve(cond, BOOL)?
+        };
+        let stop = if all {
+            Self::boolean(loc, EK::LogNot(Box::new(cond)))
+        } else {
+            cond
+        };
+        let done = expr(loc, BOOL, EK::Const(u64::from(!all)));
+        let body = stmt(SK::Block(vec![stmt(SK::Expr(assign(&acc, done))), stmt(SK::Break)]));
+        Ok((SK::If(stop, Box::new(body), None), acc))
+    }
+
     fn consume(
         &mut self,
-        mut iter: Collection<'a>,
+        input: (Expr, Item, Expr, Cursor<'a>),
         c: &mut Cursor<'a>,
         depth: usize,
         setup: &mut Vec<Stmt>,
     ) -> Result<Expr> {
+        let (mut iter, suffix) = self.adapters(input, setup, Pairing::Nested)?;
+        *c = suffix;
         let loc = c.loc();
         let stmt = |kind| Stmt { loc, kind };
         c.expect(".")?;
@@ -458,32 +492,10 @@ impl<'a> Parser<'_, 'a> {
                 (SK::If(cond, Box::new(body), None), self.wrap_option(pos, found)?)
             }
             "any" | "all" | "contains" => {
-                let all = name == "all";
-                let init = expr(loc, BOOL, EK::Const(u64::from(all)));
-                let acc = self.iter_binding(setup, "<iterator result>", init);
-                let cond = if name == "contains" {
-                    if !matches!(iter.item, Item::SliceElement) {
-                        return Err("expected an array or slice for contains".into());
-                    }
-                    let value = self.copy_item(item, false)?;
-                    let needle = self.comparison_operand(&mut args, Some(value.ty), depth)?;
-                    args.eat(",");
-                    args.done()?;
-                    let needle = self.iter_binding(setup, "<needle>", needle);
-                    self.binary("==", value, needle)?
-                } else {
-                    let call = self.callback(args, setup)?;
-                    let cond = self.invoke(call, vec![item], depth)?;
-                    self.resolve(cond, BOOL)?
-                };
-                let stop = if all {
-                    Self::boolean(loc, EK::LogNot(Box::new(cond)))
-                } else {
-                    cond
-                };
-                let done = expr(loc, BOOL, EK::Const(u64::from(!all)));
-                let body = stmt(SK::Block(vec![stmt(SK::Expr(assign(&acc, done))), stmt(SK::Break)]));
-                (SK::If(stop, Box::new(body), None), acc)
+                if name == "contains" && !matches!(iter.item, Item::SliceElement) {
+                    return Err("expected an array or slice for contains".into());
+                }
+                self.iter_predicate(loc, name, args, item, setup, depth)?
             }
             "for_each" => {
                 let call = self.callback(args, setup)?;
