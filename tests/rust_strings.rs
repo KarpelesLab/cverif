@@ -913,9 +913,31 @@ fn cstr_exact_nul_distinguishes_the_errors_and_the_shared_view() {
 }
 
 #[test]
+fn cstr_unwrap_or_eagerly_selects_a_whole_view() {
+    for method in ["from_bytes_with_nul", "from_bytes_until_nul"] {
+        for (input, first, len) in [(r#"a\0"#, 97, 1), ("not terminated", 98, 2)] {
+            let source = format!(
+                r#"use core::ffi::CStr;
+                #[no_mangle] fn f() -> usize {{
+                    let mut n = 0;
+                    let c = CStr::{method}(b"{input}").unwrap_or({{
+                        n += 1;
+                        CStr::{method}(b"bc\0").unwrap()
+                    }});
+                    (n ^ 1) | (c.count_bytes() ^ {len}) | (c.to_bytes()[0] as usize ^ {first})
+                }}"#
+            );
+            assert_eq!(zero(&source), Status::Proved, "{source}");
+            let wrong = source.replace("n += 1", "n += 2");
+            assert!(matches!(zero(&wrong), Status::Mismatch(_)), "{wrong}");
+        }
+    }
+}
+
+#[test]
 fn rustc_linked_cstr_exact_nul_preserves_the_first_position() {
     const SOURCE: &str = include_str!("corpus/rust_cstr_exact.rs");
-    let names = ["exact", "classify", "inspect_error"];
+    let names = ["exact", "classify", "inspect_error", "fallback"];
     let helper = "19from_bytes_with_nul";
     linked_fixture("rust_cstr_exact", &names, "-O", |linked, mut image| {
         let report = run(SOURCE, &image);
@@ -935,6 +957,7 @@ fn rustc_linked_cstr_exact_nul_preserves_the_first_position() {
         }
         let wrong = SOURCE
             .replacen("from_bytes_with_nul", "from_bytes_until_nul", 1)
+            .replace(r#"b"n\0""#, r#"b"nn\0""#)
             .replace("=> position,", "=> position + 1,")
             .replace("=> 17,", "=> 18,");
         let report = run(&wrong, &image);

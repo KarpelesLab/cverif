@@ -868,7 +868,9 @@ impl Parser<'_, '_> {
                 let fallback = expr(loc, ok, EK::Const(0));
                 self.builtin("__builtin_rust.unwrap_or".into(), ok, vec![payload, passed, fallback])
             }
-            ("unwrap_or", Some(fallback)) if memory::slice_elem(self.prog, ok).is_some() => {
+            ("unwrap_or", Some(fallback)) if matches!(self.prog.ty(ok), Type::Record(_)) => {
+                // Like Option, evaluate the fallback even for success,
+                // then select the whole record, including both words of &CStr.
                 let v = self.resolve(fallback, ok)?;
                 let (init, fallback) = self.save("<fallback>", v);
                 block_expr::sequence(init, self.branch(loc, passed, payload, fallback)?)

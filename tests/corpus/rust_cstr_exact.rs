@@ -8,6 +8,12 @@ pub fn exact(bytes: &[u8]) -> bool {
 }
 
 #[unsafe(no_mangle)]
+pub fn fallback(bytes: &[u8; 3]) -> usize {
+    let c = CStr::from_bytes_with_nul(bytes);
+    c.unwrap_or(CStr::from_bytes_with_nul(b"n\0").unwrap()).count_bytes()
+}
+
+#[unsafe(no_mangle)]
 pub fn classify(bytes: &[u8; 4]) -> usize {
     match core::ffi::CStr::from_bytes_with_nul(bytes) {
         Ok(s) => s.to_bytes_with_nul().len(),
