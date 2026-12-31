@@ -4202,17 +4202,33 @@ impl Ctx {
                             return Ok(e.val);
                         }
                     }
-                    // (Not asked again of a pair of accesses the path condition has twice
-                    // been found to let overlap: the same reads meet the same stores on path
-                    // after path, and the answer was the same at most of them.  Skipping the
-                    // question only keeps the choice below, which is right whether or not the
-                    // two overlap: what the read yields is the same either way.)
-                    let dis = self.disjoint(addr, size, e);
-                    if self.dis_refuted.get(&dis).copied().unwrap_or(0) < DIS_ASKS {
-                        if self.implied_briefly(dis) {
-                            continue;
+                    // A packed word store can become a run of consecutive STRBs (#291).
+                    // A later path fact can exclude one of these bytes from a read
+                    // without excluding the whole word. Keep the same byte choices as
+                    // the word store. Proving individual bytes apart can leave
+                    // very different address expressions for the prover to compare.
+                    let follows = |a: &Write, b: &Write| {
+                        a.havoc.is_none()
+                            && b.havoc.is_none()
+                            && a.size == 1
+                            && b.size == 1
+                            && self.tm.const_diff_by_forms(a.addr, b.addr) == Ok(Some(1))
+                    };
+                    let consecutive =
+                        i > 0 && follows(e, &log[i - 1]) || log.get(i + 1).is_some_and(|next| follows(next, e));
+                    if !consecutive {
+                        // (Not asked again of a pair of accesses the path condition has twice
+                        // been found to let overlap: the same reads meet the same stores on path
+                        // after path, and the answer was the same at most of them.  Skipping the
+                        // question only keeps the choice below, which is right whether or not the
+                        // two overlap: what the read yields is the same either way.)
+                        let dis = self.disjoint(addr, size, e);
+                        if self.dis_refuted.get(&dis).copied().unwrap_or(0) < DIS_ASKS {
+                            if self.implied_briefly(dis) {
+                                continue;
+                            }
+                            *self.dis_refuted.entry(dis).or_default() += 1;
                         }
-                        *self.dis_refuted.entry(dis).or_default() += 1;
                     }
                     // Accesses of the same power-of-two size whose addresses differ by a
                     // multiple of it (both aligned, typically) either coincide or are disjoint:
@@ -5285,6 +5301,61 @@ mod tests {
                 assert_eq!(taken.len(), 1, "case {case}: the input takes {} paths", taken.len());
                 let got = ctx.tm.eval(taken[0].1, &env, &mut memo);
                 assert_eq!(got, want, "case {case}: read {rsize}@{raddr:#x} after {ops:?}");
+            }
+        }
+    }
+
+    /// Read across a run of byte stores between two wider writes. The write
+    /// and read addresses can alias in any alignment, including across zero.
+    #[test]
+    fn consecutive_byte_stores() {
+        let mut ctx = Ctx::new(Limits::default());
+        let mut mem = Mem::default();
+        let p = ctx.tm.sym("p", 32);
+        let q = ctx.tm.sym("q", 32);
+        let r = ctx.tm.sym("r", 32);
+        let cond = ctx.tm.sym("write", 1);
+        let word = ctx.tm.konst(32, 0x44332211);
+        ctx.mem_write(&mut mem, p, 4, word);
+        for i in 1..=4 {
+            let at = ctx.tm.add_const(p, i);
+            let mut byte = ctx.tm.konst(8, 0xa0 + i);
+            if i == 2 {
+                let old = ctx.tm.extract(word, 16, 8);
+                byte = ctx.tm.ite(cond, byte, old);
+            }
+            ctx.mem_write(&mut mem, at, 1, byte);
+        }
+        let half = ctx.tm.konst(16, 0xffee);
+        ctx.mem_write(&mut mem, q, 2, half);
+        for size in [1, 2, 4] {
+            let read = ctx.mem_read(&mem, r, size, &mut |ctx, _, s| ctx.tm.konst(s * 8, 0));
+            for base in [0x1000_u32, 0xffff_fffe] {
+                for enabled in [false, true] {
+                    for last in [1, 3, 5] {
+                        let mut bytes = [0x11u8, 0xa1, if enabled { 0xa2 } else { 0x33 }, 0xa3, 0xa4, 0, 0];
+                        bytes[last..last + 2].copy_from_slice(&[0xee, 0xff]);
+                        for off in -3..=7 {
+                            let mut env = Env::default();
+                            for (term, value) in [
+                                (p, base),
+                                (q, base.wrapping_add(last as u32)),
+                                (r, base.wrapping_add_signed(off)),
+                                (cond, enabled as u32),
+                            ] {
+                                let Node::Sym(id) = *ctx.tm.node(term) else {
+                                    unreachable!()
+                                };
+                                env.syms.insert(id, value as u64);
+                            }
+                            let want = (0..size).fold(0u64, |v, i| {
+                                let b = bytes.get((off + i as i32) as usize).copied().unwrap_or(0);
+                                v | (b as u64) << (8 * i)
+                            });
+                            assert_eq!(ctx.tm.eval(read, &env, &mut HashMap::new()), want);
+                        }
+                    }
+                }
             }
         }
     }

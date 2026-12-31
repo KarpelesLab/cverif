@@ -447,3 +447,54 @@ fn forming_a_pointer_is_not_an_access() {
         assert!(f.undefined_paths > 0, "{body}");
     }
 }
+
+/// A pointer stored via memcpy is indexed by one read through the packed
+/// stores and based on another. Both reads can overlap those stores (#291).
+#[test]
+fn packed_byte_readback() {
+    // arm-none-eabi-gcc 16.2.1 -mcpu=cortex-m33 -mthumb -Os -ffreestanding.
+    // Keep this exact image even where GCC no longer emits byte stores.
+    let code = [
+        0x2300, 0x71cb, 0x720b, 0x724b, 0x728b, 0x72cb, 0x730b, 0x734b, 0x738b, 0x700b, 0x704b, 0x708b, 0x70cb, 0x2301,
+        0x718b, 0x7a03, 0x6842, 0xf842, 0x1023, 0x68c2, 0x3301, 0x7203, 0x8893, 0x8889, 0x440b, 0x8093, 0x7800, 0x4770,
+    ];
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    let mut image = Image::from_raw(&bytes, 0x8000, "8000 38 T append\n").unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m33").unwrap();
+    image.profile.unaligned = true;
+    let mut c = cverif::c::Options::for_image(&image);
+    c.compiler = Some(cverif::c::target::Compiler::Gcc(16, 2, 1));
+    c.command_line = Some(vec!["-fstrict-aliasing".into()]);
+    c.hosted = Some(false);
+    let mut opts = Options::default();
+    opts.jobs = 1;
+    opts.aliasing = cverif::c::exec::Aliasing::Standard;
+    opts.merge = false;
+    opts.joins = false;
+    opts.limits.strict_stack = true;
+    opts.work_limit = 30_000;
+    let check = |source: &str| {
+        let prog = cverif::c::parse_text("readback.c", source, &c).unwrap();
+        let mut r = verify(&prog, &image, &opts);
+        assert_eq!(r.funcs.len(), 1, "{}", describe(&r));
+        r.funcs.pop().unwrap()
+    };
+    let source = include_str!("corpus/align/readback.c");
+    let f = check(source);
+    assert_eq!(f.status, Status::Proved);
+    assert_eq!(f.paths, 1);
+    assert_eq!(f.size, 56);
+    let f = check(&source.replace("return s->meter", "return s->cursor"));
+    assert!(
+        matches!(&f.status, Status::Mismatch(m) if m.contains("return value")),
+        "{:?}",
+        f.status
+    );
+    // Save the byte before changing the packed word. Only the final memory differs.
+    let f = check(&source.replace("return s->meter;", "unsigned v = s->meter; item->serial = 1; return v;"));
+    assert!(
+        matches!(&f.status, Status::Mismatch(m) if m.contains("memory at return")),
+        "{:?}",
+        f.status
+    );
+}
