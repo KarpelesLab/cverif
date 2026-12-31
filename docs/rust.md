@@ -2543,7 +2543,9 @@ requirements.
   An earlier zero, including one followed by another zero, yields
   `InteriorNul { position }` with the index of the first zero.
   Both constructors return the same view on success and have distinct
-  error types. The local `&CStr` supports `is_empty()`,
+  error types. On success, `inspect` and `ok().inspect` lend the
+  callback a `&&CStr`. The callback can read or copy the shared view.
+  The local `&CStr` supports `is_empty()`,
   `count_bytes()`, `to_bytes()`, `to_bytes_with_nul()` and `to_str()`.
   Only `to_bytes_with_nul()` includes the terminator. For example,
   `b"x\0\xff"` gives the string `"x"` because `to_str()` validates
