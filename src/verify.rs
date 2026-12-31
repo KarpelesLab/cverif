@@ -21022,30 +21022,47 @@ fn library_contract_as(
 /// definition of that name and one clone of it in the image; not for the pieces of a
 /// function (`.part`, `.cold`), which are not functions.
 fn bind_clones(prog: &Program, image: &Image, env: &mut CEnv) {
+    // Most functions of a large build are inlined or unused. Index the
+    // few possible clone symbols once, including those of nested functions
+    // such as put.0.isra.0. Still check the entire source name and suffix.
+    let mut symbols: HashMap<&str, Vec<_>> = HashMap::new();
+    for s in &image.symbols {
+        if s.kind == SymKind::Func
+            && s.size > 0
+            && let Some((base, _)) = s.name.split_once('.')
+        {
+            symbols.entry(base).or_default().push(s);
+        }
+    }
+    if symbols.is_empty() {
+        return;
+    }
+    fn base(name: &str) -> &str {
+        name.split_once('.').map_or(name, |(prefix, _)| prefix)
+    }
+    let mut counts = HashMap::new();
+    for f in &prog.funcs {
+        if f.body.is_some() && symbols.contains_key(base(&f.name)) {
+            *counts.entry(&*f.name).or_insert(0usize) += 1;
+        }
+    }
     for (fid, f) in prog.funcs.iter().enumerate() {
         if f.body.is_none()
             || env.func_addr[fid].is_some()
             || !env.callers.private.get(fid).copied().unwrap_or(false)
             || f.variadic_def
             || !f.asm_blocks.is_empty()
-            || prog
-                .funcs
-                .iter()
-                .filter(|g| g.body.is_some() && g.name == f.name)
-                .count()
-                != 1
+            || counts.get(&*f.name) != Some(&1)
         {
             continue;
         }
-        let mut clones = image.symbols.iter().filter(|s| {
-            s.kind == SymKind::Func
-                && s.size > 0
-                && s.name.strip_prefix(&*f.name).is_some_and(|rest| {
-                    let mut parts = rest.split('.');
-                    parts.next() == Some("")
-                        && rest.len() > 1
-                        && parts.all(|p| p == "isra" || p == "constprop" || p.bytes().all(|b| b.is_ascii_digit()))
-                })
+        let mut clones = symbols[base(&f.name)].iter().copied().filter(|s| {
+            s.name.strip_prefix(&*f.name).is_some_and(|rest| {
+                let mut parts = rest.split('.');
+                parts.next() == Some("")
+                    && rest.len() > 1
+                    && parts.all(|p| p == "isra" || p == "constprop" || p.bytes().all(|b| b.is_ascii_digit()))
+            })
         });
         let (Some(c), None) = (clones.next(), clones.next()) else {
             continue;
@@ -25260,6 +25277,32 @@ mod tests {
             "{:?}",
             caller.modulo
         );
+    }
+
+    #[test]
+    fn clone_lookup_requires_one_definition_and_one_full_symbol() {
+        use super::{CEnv, Image, bind_clones};
+        let src = "unsigned f(void) { return 1; } unsigned g(void) { return 2; }";
+        let mut prog = crate::c::parse_text("clones.c", src, &Default::default()).unwrap();
+        let named = |name: &str| prog.funcs.iter().position(|f| &*f.name == name).unwrap();
+        let f = named("f");
+        let g = named("g");
+        prog.funcs[f].name = "put.0".into();
+        let bind = |prog: &super::Program, extra: &str| {
+            let names = format!(
+                "1000 2 t put.0.isra.7\n1002 2 t put.1.isra.1\n1004 2 t put.0.part.0\n1006 2 t put.01.constprop.0\n{extra}"
+            );
+            let image = Image::from_raw(&[0; 10], 0x1000, &names).unwrap();
+            let mut env = CEnv::new(prog, &image);
+            env.callers.private = vec![false; prog.funcs.len()];
+            env.callers.private[f] = true;
+            bind_clones(prog, &image, &mut env);
+            env.func_addr[f]
+        };
+        assert_eq!(bind(&prog, ""), Some(0x1000));
+        assert_eq!(bind(&prog, "1008 2 t put.0.constprop.3\n"), None);
+        prog.funcs[g].name = "put.0".into();
+        assert_eq!(bind(&prog, ""), None);
     }
 
     #[test]

@@ -2473,55 +2473,54 @@ pub(super) fn ct_unsettled(r: &mut FuncReport) {
 /// the name must tell that code: every function symbol of the image with that name is the
 /// remaining definition's code or one of its copies (otherwise the name stays shared).
 pub(super) fn ct_bodies(prog: &Program, image: &Image, env: &CEnv) -> HashMap<String, usize> {
-    let mut out: HashMap<String, usize> = HashMap::new();
-    let mut shared: HashSet<String> = HashSet::new();
-    let has_code = |i: usize| env.func_addr[i].is_some() || env.copies.values().any(|&c| c as usize == i);
-    let mut codeless: HashSet<String> = HashSet::new();
+    // Index the definitions that have code first. On a firmware build
+    // most definitions can be unused copies from a shared header. Looking
+    // for a namesake by rescanning the program for each one is quadratic.
+    let copied: HashSet<_> = env.copies.values().copied().collect();
+    let has_code = |i: usize| env.func_addr[i].is_some() || copied.contains(&(i as u32));
+    let mut bodies = HashMap::new();
     for (i, f) in prog.funcs.iter().enumerate() {
-        if f.body.is_none() {
-            continue;
-        }
-        let name = f.name.to_string();
-        if !has_code(i)
-            && prog
-                .funcs
-                .iter()
-                .enumerate()
-                .any(|(j, g)| j != i && g.name == f.name && g.body.is_some() && has_code(j))
-        {
-            codeless.insert(name);
+        if f.body.is_none() || !has_code(i) {
             continue;
         }
         let ok = env.func_addr[i].is_some()
             && !f.opaque
             && f.asm.is_none()
             && !env.replaceable.get(i).copied().unwrap_or(false);
-        if !ok || out.insert(name.clone(), f.ty.params.len()).is_some() {
-            shared.insert(name);
+        // An ineligible definition with code also disqualifies its name.
+        bodies
+            .entry(&*f.name)
+            .and_modify(|v| *v = None)
+            .or_insert(ok.then_some(i));
+    }
+    let mut codeless = HashSet::new();
+    for (i, f) in prog.funcs.iter().enumerate() {
+        if f.body.is_none() {
+            // A separate declaration can denote an external function
+            // sharing the name of a static definition in another unit.
+            if !f.builtin {
+                bodies.remove(&*f.name);
+            }
+        } else if !has_code(i) && matches!(bodies.get(&*f.name), Some(Some(_))) {
+            codeless.insert(&*f.name);
         }
     }
-    // A function of the name that the sources only declare is another function than the
-    // one they define (a declaration of the defined one is that function's own): the
-    // external function, where the definition is a static one of another unit.  Which of
-    // the two a call under the name is of, the name does not tell.
-    for f in prog.funcs.iter().filter(|f| f.body.is_none() && !f.builtin) {
-        if out.contains_key(&*f.name) {
-            shared.insert(f.name.to_string());
+    if !codeless.is_empty() {
+        for s in &image.symbols {
+            if s.kind == SymKind::Func
+                && codeless.contains(s.name.as_str())
+                && let Some(&Some(i)) = bodies.get(s.name.as_str())
+                && env.func_addr[i] != Some(s.addr)
+                && env.copies.get(&s.addr) != Some(&(i as u32))
+            {
+                bodies.remove(s.name.as_str());
+            }
         }
     }
-    for n in shared {
-        out.remove(&n);
-    }
-    for n in codeless {
-        let Some(fid) = body_of(prog, env, &n) else { continue };
-        let all_its_own = (image.symbols.iter())
-            .filter(|s| s.kind == SymKind::Func && s.name == n)
-            .all(|s| env.func_addr[fid as usize] == Some(s.addr) || env.copies.get(&s.addr) == Some(&fid));
-        if !all_its_own {
-            out.remove(&n);
-        }
-    }
-    out
+    bodies
+        .into_iter()
+        .filter_map(|(name, id)| Some((name.to_owned(), prog.funcs[id?].ty.params.len())))
+        .collect()
 }
 
 /// The code of the image that does not return to its caller, for
@@ -4569,6 +4568,37 @@ fn ct_rounds(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn body_index_accounts_for_all_copies_and_declarations() {
+        use super::{CEnv, ct_bodies};
+        let src = "unsigned x(unsigned a) { return a; } unsigned y(void) { return 0; } unsigned z(void);";
+        let mut p = crate::c::parse_text("bodies.c", src, &Default::default()).unwrap();
+        let id = |name: &str| p.funcs.iter().position(|f| &*f.name == name).unwrap();
+        let x = id("x");
+        let y = id("y");
+        let z = id("z");
+        let image = Image::from_raw(&[0; 4], 0x1000, "1000 2 t x\n1002 2 t x\n").unwrap();
+        p.funcs[y].name = "x".into();
+        for (live, other) in [(x, y), (y, x)] {
+            let mut env = CEnv::new(&p, &image);
+            env.func_addr[live] = Some(0x1000);
+            env.func_addr[other] = None;
+            assert!(!ct_bodies(&p, &image, &env).contains_key("x"));
+            env.copies.insert(0x1002, live as u32);
+            assert_eq!(ct_bodies(&p, &image, &env)["x"], p.funcs[live].ty.params.len());
+            env.copies.insert(0x1002, other as u32);
+            assert!(!ct_bodies(&p, &image, &env).contains_key("x"));
+            env.func_addr[other] = Some(0x1002);
+            assert!(!ct_bodies(&p, &image, &env).contains_key("x"));
+        }
+        p.funcs[z].name = "x".into();
+        let mut env = CEnv::new(&p, &image);
+        env.func_addr[x] = Some(0x1000);
+        env.func_addr[y] = None;
+        env.copies.insert(0x1002, x as u32);
+        assert!(!ct_bodies(&p, &image, &env).contains_key("x"));
+    }
+
     /// Under a run deadline a check of a callee has a share of the time left, a smaller
     /// one after the clock cut it short once; without a deadline nothing changes.
     #[test]
