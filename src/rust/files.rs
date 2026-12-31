@@ -115,10 +115,20 @@ fn compiler_prelude(tokens: &mut Vec<Token<'_>>, opts: &Options) -> Result<()> {
     for token in ["#", "!", "[", "feature", "(", "prelude_import", ")", "]"] {
         c.expect(token)?;
     }
+    // In 2015 rustc also prints an injected no_std marker before the
+    // crate's own attributes, even for a crate that uses std. Only the
+    // crate's own no_std selects core.
+    let rust_2015 = opts.edition == Some(2015);
+    if rust_2015 {
+        for token in ["#", "!", "[", "no_std", "]"] {
+            c.expect(token)?;
+        }
+    }
     let first = tokens.len() - c.t.len();
     let mut library = "std";
-    while c.eat("#") {
-        c.expect("!")?;
+    while c.peek() == "#" && c.t.get(1).is_some_and(|t| t.text == "!") {
+        c.next()?;
+        c.next()?;
         let mut attr = c.group("[")?;
         if attr.eat("no_std") {
             attr.done()?;
@@ -130,26 +140,29 @@ fn compiler_prelude(tokens: &mut Vec<Token<'_>>, opts: &Options) -> Result<()> {
     }
     let start = tokens.len() - c.t.len();
     let edition = format!("rust_{}", opts.edition.ok_or("unknown Cargo edition")?);
-    for token in [
-        "extern",
-        "crate",
-        library,
-        ";",
-        "#",
-        "[",
-        "prelude_import",
-        "]",
-        "use",
-        library,
-        "::",
-        "prelude",
-        "::",
-        &edition,
-        "::",
-        "*",
-        ";",
-    ] {
+    // Older rustc prints the prelude first and marks the extern crate
+    // with macro_use. Accept the two complete headers, with both names
+    // agreeing, before removing either item.
+    let prelude_first = c.peek() == "#";
+    let external = ["extern", "crate", library, ";"];
+    if !prelude_first {
+        for token in external {
+            c.expect(token)?;
+        }
+    }
+    for token in ["#", "[", "prelude_import", "]", "use"] {
         c.expect(token)?;
+    }
+    if rust_2015 {
+        c.expect("::")?;
+    }
+    for token in [library, "::", "prelude", "::", &edition, "::", "*", ";"] {
+        c.expect(token)?;
+    }
+    if prelude_first {
+        for token in ["#", "[", "macro_use", "]"].into_iter().chain(external) {
+            c.expect(token)?;
+        }
     }
     let end = tokens.len() - c.t.len();
     tokens.drain(start..end);

@@ -66,8 +66,8 @@ pub fn use_expanded(targets: &mut [Target], name: &str, file: &Path) -> Result<(
     if target.options.expanded_from.is_some() {
         return Err(format!("duplicate expansion for Cargo crate '{name}'"));
     }
-    if !matches!(target.options.edition, Some(2018 | 2021 | 2024)) {
-        return Err(format!("expected Cargo edition 2018, 2021 or 2024 for '{name}'"));
+    if !matches!(target.options.edition, Some(2015 | 2018 | 2021 | 2024)) {
+        return Err(format!("expected Cargo edition 2015, 2018, 2021 or 2024 for '{name}'"));
     }
     let path = file.canonicalize().map_err(|e| format!("{}: {e}", file.display()))?;
     if !path.is_file() || !path.extension().is_some_and(|ext| ext == "rs") {

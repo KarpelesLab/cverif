@@ -1711,6 +1711,81 @@ use core::prelude::rust_2024::*;
 ";
 
 #[test]
+fn expanded_preludes_follow_the_cargo_edition() {
+    use cverif::{
+        c,
+        image::Image,
+        rust::project::use_expanded,
+        verify::{Status, verify},
+    };
+    use std::fs;
+    let dir = fixture("rust-expanded-prelude");
+    fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("lib.rs");
+    let printed = dir.join("lib.expanded.rs");
+    fs::write(&lib, "#[derive(Generated)] struct Sensor;").unwrap();
+    fs::write(&printed, "").unwrap();
+    let message = artifact(&lib, "sensor", "sensor", "lib");
+    let image = Image::from_raw(&[7, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    // A bare import in a module starts at the crate root in 2015,
+    // and in the module in later editions.
+    let body = r#"
+        mod values { pub fn word() -> u32 { 7 } }
+        mod client {
+            mod values { pub fn word() -> u32 { 8 } }
+            use values::word;
+            #[unsafe(no_mangle)] pub fn f() -> u32 { word() }
+        }
+    "#;
+    for edition in ["2015", "2018", "2021", "2024"] {
+        let mut opts = c::Options::default();
+        let message = message.replace(r#""kind":["#, &format!(r#""edition":"{edition}","kind":["#));
+        opts.rust_targets = parse(&message, &opts.rust, None).unwrap();
+        use_expanded(&mut opts.rust_targets, "sensor", &printed).unwrap();
+        let paths = [opts.rust_targets[0].path.clone()];
+        let read = |header: &str| {
+            fs::write(&printed, format!("{header}\n{body}")).unwrap();
+            c::parse_files(&paths, &opts)
+        };
+        let (marker, root) = if edition == "2015" {
+            ("#![no_std]\n", "::")
+        } else {
+            ("", "")
+        };
+        for (lib, attrs) in [("std", ""), ("core", "#![no_std]\n")] {
+            let prefix = format!("#![feature(prelude_import)]\n{marker}#![crate_name = \"sensor\"]\n{attrs}");
+            let prelude = format!("#[prelude_import]\nuse {root}{lib}::prelude::rust_{edition}::*;");
+            let external = format!("extern crate {lib};");
+            let old = format!("{prefix}{prelude}\n#[macro_use]\n{external}");
+            let new = format!("{prefix}{external}\n{prelude}");
+            for header in [&old, &new] {
+                let p = read(header).unwrap();
+                let r = verify(&p, &image, &Default::default());
+                assert_eq!(r.funcs.len(), 1);
+                let s = &r.funcs[0].status;
+                if edition == "2015" {
+                    assert_eq!(s, &Status::Proved, "{header}");
+                } else {
+                    assert!(matches!(s, Status::Mismatch(_)), "{header}: {s:?}");
+                }
+                assert!(read(&header.replace("crate_name = \"sensor\"", "crate_name = \"other\"")).is_err());
+                assert!(read(&header.replace(&external, "extern crate other;")).is_err());
+                assert!(read(&header.replace("::prelude", "::other")).is_err());
+                assert!(
+                    read(&header.replace(&format!("use {root}"), if root.is_empty() { "use ::" } else { "use " }))
+                        .is_err()
+                );
+                if edition == "2015" {
+                    assert!(read(&header.replacen(marker, "", 1)).is_err());
+                }
+            }
+            assert!(read(&old.replace("#[macro_use]", "#[macro_use(other)]")).is_err());
+            assert!(read(&old.replace("#[macro_use]", "")).is_err());
+        }
+    }
+}
+
+#[test]
 fn expanded_package_binary_and_library_can_share_a_crate_name() {
     use cverif::rust::project::use_expanded;
     use std::fs;

@@ -305,10 +305,14 @@ reads generated methods and destructors under the usual Rust restrictions.
 Reported locations are in the supplied file.
 
 Use a self-contained `.rs` file with rustc's injected `std` or `core`
-prelude for the recorded Cargo edition (2018, 2021 or 2024). Keep the
-original Cargo records unchanged and omit both the original crate and
-the expansion from positional sources. An unreadable expansion stops
-the run. This option is unavailable with `--compare`.
+prelude for the recorded Cargo edition (2015, 2018, 2021 or 2024).
+cverif accepts the prelude import after `extern crate` and the older
+form with the prelude before `#[macro_use] extern crate`. For edition
+2015, keep rustc's extra `#![no_std]` at the top even if the crate
+uses `std`. Keep the original Cargo records unchanged and omit both
+the original crate and the expansion from positional sources.
+An unreadable expansion stops the run. This option is unavailable
+with `--compare`.
 
 ## Attributes for tools and tests
 
