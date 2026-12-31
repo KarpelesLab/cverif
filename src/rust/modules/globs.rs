@@ -399,6 +399,7 @@ impl Library {
             functions: HashMap::new(),
             templates: HashMap::new(),
             krate: name.into(),
+            root_file: u16::MAX, // No source root or callable templates.
             overflow_checks: false,
             standard_alloc: false,
         }

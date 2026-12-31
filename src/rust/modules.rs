@@ -21,6 +21,7 @@ pub(crate) struct Library {
     pub(super) functions: HashMap<String, Function>,
     pub(super) templates: super::generic::Saved,
     pub(super) krate: String,
+    pub(super) root_file: u16,
     pub(super) overflow_checks: bool,
     pub(super) standard_alloc: bool,
 }

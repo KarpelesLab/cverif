@@ -2241,3 +2241,58 @@ fn dependency_generics_follow_reexports_and_check_bounds() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn shared_generic_module_keeps_each_cargo_root() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    use std::fs;
+
+    let dir = fixture("cargo-shared-generic");
+    fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    let lib = dir.join("lib.rs");
+    let messages = [
+        artifact(&main, "sensor", "sensor", "bin"),
+        artifact(&lib, "sensor", "sensor", "lib"),
+    ]
+    .join("\n")
+    .replace(r#""kind":["#, r#""edition":"2024","kind":["#);
+    fs::write(
+        dir.join("shared.rs"),
+        "pub fn read<const ADD:u32>() -> u32 { crate::BASE.wrapping_add(ADD) }",
+    )
+    .unwrap();
+    for (path, name, base) in [(&lib, "from_lib", 1), (&main, "from_bin", 2)] {
+        fs::write(
+            path,
+            format!(
+                "mod shared; const BASE:u32={base};
+             #[unsafe(no_mangle)] pub fn {name}() -> u32 {{ shared::read::<5>() }}"
+            ),
+        )
+        .unwrap();
+    }
+    let mut opts = c::Options::default();
+    opts.rust_targets = parse(&messages, &opts.rust, Some("sensor")).unwrap();
+    let paths: Vec<_> = opts.rust_targets.iter().map(|t| t.path.clone()).collect();
+    let p = c::parse_files(&paths, &opts).unwrap();
+    let check = |b| {
+        let image = Image::from_raw(
+            &[6, 0x20, 0x70, 0x47, b, 0x20, 0x70, 0x47],
+            0x1000,
+            "00001000 T from_lib\n00001004 T from_bin\n",
+        )
+        .unwrap();
+        let report = verify(&p, &image, &Default::default());
+        let status = |name| report.funcs.iter().find(|f| f.name == name).unwrap().status.clone();
+        assert_eq!(status("from_lib"), Status::Proved);
+        status("from_bin")
+    };
+    assert_eq!(check(7), Status::Proved);
+    assert!(matches!(check(6), Status::Mismatch(_)));
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -87,7 +87,9 @@ pub(super) struct Instance {
 #[derive(Default)]
 pub(crate) struct Instances {
     pub(super) constructors: std::collections::BTreeMap<String, (Loc, Vec<Local>)>,
-    known: HashMap<(Loc, String), u32>,
+    // lib.rs and main.rs can give a shared module file different
+    // imports and constants, even when their crate names agree.
+    known: HashMap<(u16, String), u32>,
     pub(super) pending: Vec<Instance>,
 }
 
@@ -97,6 +99,7 @@ pub(super) struct Calls<'p, 'a> {
     pub instances: &'p mut Instances,
     pub names: &'p Names,
     pub krate: &'p str,
+    pub root_file: u16,
     pub caller: u32,
     // Local IDs are stable across shadowing. Remember which declared
     // parameter a simple copy or borrow came from, even if several
@@ -940,7 +943,7 @@ impl<'a> Calls<'_, 'a> {
     ) -> Result<u32> {
         let (krate, root) = library.map_or((self.krate, self.names), |lib| (lib.krate.as_str(), &lib.names));
         let name = Self::symbol(krate, path, &args);
-        let key = (def.loc, name.clone());
+        let key = (library.map_or(self.root_file, |lib| lib.root_file), name.clone());
         if let Some(&id) = self.instances.known.get(&key) {
             return Ok(id);
         }
