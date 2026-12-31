@@ -1732,12 +1732,23 @@ impl Spec {
         // taken not to return only where no function of that name in the source returns
         // (whichever of them the code is, it is one declared so): two units may each have a
         // static function of one name, of which one returns.
+        // Index the few names that can qualify. A returning namesake,
+        // including a declaration, rules one out in either source order.
+        let mut never: HashSet<&str> = prog
+            .funcs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| prog.is_noreturn(*i as u32))
+            .map(|(_, f)| &*f.name)
+            .collect();
+        for (i, f) in prog.funcs.iter().enumerate() {
+            if !prog.is_noreturn(i as u32) {
+                never.remove(&*f.name);
+            }
+        }
         let mut noreturn: HashMap<u32, String> = HashMap::new();
         for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
-            let mut named = (prog.funcs.iter().enumerate())
-                .filter(|(_, f)| *f.name == *s.name)
-                .peekable();
-            if named.peek().is_some() && named.all(|(i, _)| prog.is_noreturn(i as u32)) {
+            if never.contains(s.name.as_str()) {
                 noreturn.entry(s.addr & !1).or_insert_with(|| s.name.clone());
             }
         }
@@ -6149,6 +6160,30 @@ pub struct Outcome {
 #[cfg(test)]
 mod tests {
     use super::{Mark, Need, store_runs, word_mask};
+
+    #[test]
+    fn a_noreturn_name_requires_every_namesake_to_be_declared_so() {
+        use super::{Image, Options, Spec};
+        let image = Image::from_raw(&[0; 8], 0x1000, "1000 T end\n1002 T absent\n1004 T stop\n").unwrap();
+        let mut marks = Options::default();
+        marks.funcs.push(("helper".into(), vec![]));
+        for (first, second) in [
+            ("_Noreturn void end(void);", "void other(void);"),
+            ("void other(void);", "_Noreturn void end(void);"),
+        ] {
+            let source = format!("void helper(void) {{}} {first} {second} _Noreturn void stop(void);");
+            let mut prog = crate::c::parse_text("a.c", &source, &Default::default()).unwrap();
+            let spec = Spec::new(&prog, &image, &[], &marks).unwrap();
+            assert!(spec.noreturn.contains_key(&0x1000));
+            assert!(!spec.noreturn.contains_key(&0x1002));
+            assert!(spec.noreturn.contains_key(&0x1004));
+            // Model a second unit with a different declaration of this name.
+            prog.funcs.iter_mut().find(|f| &*f.name == "other").unwrap().name = "end".into();
+            let mixed = Spec::new(&prog, &image, &[], &marks).unwrap();
+            assert!(!mixed.noreturn.contains_key(&0x1000));
+            assert!(mixed.noreturn.contains_key(&0x1004));
+        }
+    }
 
     #[test]
     fn watched_checks_share_the_program_but_have_independent_reads() {

@@ -2561,21 +2561,26 @@ pub(super) fn ct_noreturn(
     let defined = |a: u32| env.addr_to_func.get(&a).or_else(|| env.copies.get(&a)).copied();
     let returns = (prog.funcs.iter().enumerate())
         .any(|(i, f)| *f.name == *STACK_CHK_FAIL && f.body.is_some() && !prog.is_noreturn(i as u32));
-    // (Every function the code at `a` may be, beyond the one it was taken for.)
-    let all_noreturn = |a: u32| {
-        (uncertain.iter())
-            .filter(|(_, at)| at.iter().any(|&x| x & !1 == a & !1))
-            .all(|(&g, _)| prog.is_noreturn(g))
-    };
+    // A function that can return rules out all addresses it could
+    // denote, including a copy with the Thumb bit set.
+    let may_return: HashSet<u32> = uncertain
+        .iter()
+        .filter(|(g, _)| !prog.is_noreturn(**g))
+        .flat_map(|(_, addresses)| addresses.iter().map(|a| a & !1))
+        .collect();
+    // For symbols without a definition, index external declarations
+    // once instead of searching every unit for every symbol.
+    let declared: HashSet<&str> = prog
+        .funcs
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| f.body.is_none() && !f.is_static && prog.is_noreturn(*i as u32))
+        .map(|(_, f)| &*f.name)
+        .collect();
     for s in image.symbols.iter().filter(|s| s.kind == SymKind::Func) {
         let noreturn = match defined(s.addr).or_else(|| defined(s.addr & !1)) {
-            Some(fid) => prog.is_noreturn(fid) && all_noreturn(s.addr),
-            None => {
-                (s.name == STACK_CHK_FAIL && !returns)
-                    || (prog.funcs.iter().enumerate()).any(|(i, f)| {
-                        *f.name == *s.name && f.body.is_none() && !f.is_static && prog.is_noreturn(i as u32)
-                    })
-            }
+            Some(fid) => prog.is_noreturn(fid) && !may_return.contains(&(s.addr & !1)),
+            None => (s.name == STACK_CHK_FAIL && !returns) || declared.contains(s.name.as_str()),
         };
         if noreturn {
             out.entry(s.addr & !1).or_insert_with(|| s.name.clone());
