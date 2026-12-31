@@ -28,10 +28,12 @@ use crate::verify::{FuncReport, Options, Status};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::hash::Hasher;
+use std::io::{self, Read};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 940;
+const FORMAT: u32 = 941;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -621,13 +623,58 @@ impl<'a> Cache<'a> {
     }
 }
 
-/// The part of every key that names the tool and the options that bear on a result (not:
-/// which functions, how many threads).
-fn tool(opts: &Options) -> std::io::Result<Digest> {
+/// Feed the executable as one length-prefixed field, as in Digest::bytes.
+/// Fill each block even on short reads so the hash is independent of I/O.
+fn executable_digest(mut file: impl Read, len: u64) -> io::Result<Digest> {
+    if len == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty executable"));
+    }
     let mut base = Digest::new();
     base.bytes(format!("cverif {} format {FORMAT}", env!("CARGO_PKG_VERSION")).as_bytes());
-    // The tool as built: a development build with the same version number is another tool.
-    base.bytes(&std::env::current_exe().and_then(std::fs::read)?);
+    base.0.write_u64(len);
+    base.1.write_u64(len);
+    let mut block = vec![0; 64 * 1024];
+    let mut left = len;
+    while left != 0 {
+        let n = left.min(block.len() as u64) as usize;
+        file.read_exact(&mut block[..n])?;
+        base.0.write(&block[..n]);
+        base.1.write(&block[..n]);
+        left -= n as u64;
+    }
+    block.clear();
+    if file.take(1).read_to_end(&mut block)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "executable grew while hashing",
+        ));
+    }
+    Ok(base)
+}
+
+/// Share the executable prefix across all cache opens in this process.
+/// Serialize the first read and let a later open retry after an I/O error.
+fn executable() -> io::Result<Digest> {
+    static PREFIX: Mutex<Option<Digest>> = Mutex::new(None);
+    let mut prefix = PREFIX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(d) = prefix.as_ref() {
+        return Ok(d.clone());
+    }
+    // Cargo may have replaced the executable since launch. On Linux
+    // opening this link still reads the running file after unlink.
+    #[cfg(target_os = "linux")]
+    let file = std::fs::File::open("/proc/self/exe")?;
+    #[cfg(not(target_os = "linux"))]
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let len = file.metadata()?.len();
+    let d = executable_digest(file, len)?;
+    *prefix = Some(d.clone());
+    Ok(d)
+}
+
+/// Include options and solver environment afresh for each cache open.
+fn tool(opts: &Options) -> io::Result<Digest> {
+    let mut base = executable()?;
     base.debug(&(
         &opts.limits,
         opts.time_limit,
@@ -1207,4 +1254,63 @@ fn parse(text: &str) -> Option<Entry> {
     }
     // (A file cut short is no result.)
     complete.then_some(Entry { report: r, cov, bytes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ShortReads<'a>(&'a [u8]);
+
+    impl Read for ShortReads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = 13.min(buf.len());
+            self.0.read(&mut buf[..n])
+        }
+    }
+
+    #[test]
+    fn executable_is_one_field_even_across_short_reads() {
+        let data: Vec<_> = (0..=u8::MAX).cycle().take(131_073).collect();
+        for n in [1, 65_535, 65_536, 65_537, data.len()] {
+            let bytes = &data[..n];
+            let mut expected = Digest::new();
+            expected.bytes(format!("cverif {} format {FORMAT}", env!("CARGO_PKG_VERSION")).as_bytes());
+            expected.bytes(bytes);
+            let mut actual = executable_digest(ShortReads(bytes), n as u64).unwrap();
+            expected.bytes(b"options");
+            actual.bytes(b"options");
+            assert_eq!(actual.sum(), expected.sum());
+        }
+        assert!(executable_digest(&[][..], 0).is_err());
+        assert!(executable_digest(&data[..], data.len() as u64 - 1).is_err());
+        assert!(executable_digest(&data[..], data.len() as u64 + 1).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cache_key_survives_executable_replacement() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        const KEY: &str = "CVERIF_TEST_EXECUTABLE_KEY";
+        if let Ok(key) = std::env::var(KEY) {
+            // Wait for the parent to unlink our executable before opening the cache.
+            io::stdin().read_exact(&mut [0]).unwrap();
+            assert_eq!(tool(&Options::default()).unwrap().hex(), key);
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let link = exe.with_file_name(format!("cache-test-{}", std::process::id()));
+        std::fs::hard_link(&exe, &link).unwrap();
+        let mut child = Command::new(&link)
+            .args(["--exact", "cache::tests::cache_key_survives_executable_replacement"])
+            .env(KEY, tool(&Options::default()).unwrap().hex())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::fs::remove_file(&link).unwrap();
+        child.stdin.take().unwrap().write_all(&[1]).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
 }
