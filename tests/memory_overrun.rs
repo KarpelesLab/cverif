@@ -115,7 +115,12 @@ fn status_kb(pid: u32, key: &str) -> Option<u64> {
 
 /// The hooks of the executable that these tests set: none is taken from the environment
 /// of the test.
-const HOOKS: [&str; 3] = ["CVERIF_TEST_PAUSE", "CVERIF_TEST_PAUSE_HELD", "CVERIF_TEST_PAUSE_UNTIL"];
+const HOOKS: [&str; 4] = [
+    "CVERIF_TEST_PAUSE",
+    "CVERIF_TEST_PAUSE_HELD",
+    "CVERIF_TEST_PAUSE_UNTIL",
+    "CVERIF_TEST_PAUSE_WORKERS",
+];
 
 /// Run the executable on the unit with four threads and `args`, and `env` set.
 fn run(object: &Path, source: &Path, args: &[&str], env: &[(&str, String)]) -> Run {
@@ -306,6 +311,9 @@ fn the_watch_does_not_wait_for_a_function_that_does_not_answer() {
     let args = ["--max-paths", "8000", "--memory-limit", "100M"];
     let env = [
         ("CVERIF_TEST_PAUSE", "small0:60000".to_string()),
+        // 40 MiB alone is above the 36 MiB admission threshold. The
+        // three heavy functions must enter before the pause takes it.
+        ("CVERIF_TEST_PAUSE_WORKERS", "4".to_string()),
         ("CVERIF_TEST_PAUSE_HELD", (40 * MB).to_string()),
         ("CVERIF_TEST_PAUSE_UNTIL", "3".to_string()),
     ];

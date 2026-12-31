@@ -1702,6 +1702,21 @@ fn pause(own: usize) {
         return;
     }
     let until = TEST_PAUSE_UNTIL.load(SeqCst);
+    // A test block can by itself close the admission gate. Let the
+    // requested number of workers enter before allocating it, or the
+    // test would wait for a worker it had prevented from starting.
+    if let Some(workers) = std::env::var("CVERIF_TEST_PAUSE_WORKERS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        let start = std::time::Instant::now();
+        while IN_PROGRESS.load(Relaxed) < workers
+            && start.elapsed() < std::time::Duration::from_millis(ms)
+            && !crate::timing::wall_reached()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
     // (Written to, so that it is memory the process has; and counted now, not when the
     // thread next says what it allocated.)
     let block = vec![1u8; TEST_PAUSE_HELD.load(SeqCst)];
