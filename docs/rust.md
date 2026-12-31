@@ -1820,7 +1820,9 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   `it.count()` is `Iterator::count`, which takes the iterator as it is.
   This also holds when the implementation names the trait through a
   prelude module such as `core::prelude::v1::Iterator` or uses a raw
-  identifier such as `core::iter::r#Iterator`.
+  identifier such as `core::iter::r#Iterator`. A path through a Cargo
+  dependency can name the same trait under an alias, as in
+  `pub use core::iter::Iterator as Steps;`.
 
   A call is read as the method of the crate only where no trait in scope
   can have one before it, and is unsupported otherwise ("the method

@@ -505,7 +505,19 @@ impl Facts {
             return Interface::Local(resolved);
         }
         if resolved.starts_with('@') {
-            return Interface::Foreign;
+            // A dependency can re-export a prelude trait under any name.
+            // Only its own declarations are known to be distinct traits.
+            let Ok(Some((lib, path))) = names.dependency_item(&resolved) else {
+                return Interface::Unknown;
+            };
+            if lib.names.lookup.traits.contains_key(&path) {
+                return Interface::Foreign;
+            }
+            return lib
+                .names
+                .library_item(&path)
+                .and_then(standard)
+                .map_or(Interface::Unknown, Interface::Standard);
         }
         if let Some(item) = names.library_item(&resolved) {
             return standard(item).map_or(Interface::Foreign, Interface::Standard);

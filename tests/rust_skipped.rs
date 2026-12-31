@@ -4091,6 +4091,49 @@ fn with_dependency(dir: &Path, library: &str, read: &str, built: &str) -> Result
     Ok(verify(&program, &image, &Default::default()))
 }
 
+#[test]
+fn a_dependency_can_reexport_iterator_under_another_name() {
+    if !target_ready() {
+        return;
+    }
+    let dir = scratch("reexported-iterator");
+    let library = "#![no_std] pub use core::iter::Iterator as Steps;";
+    let text = r#"#![no_std]
+        #[repr(C)] pub struct Counter(u32);
+        impl helpers::Steps for Counter {
+            type Item = u32;
+            fn next(&mut self) -> Option<u32> { None }
+            fn count(self) -> usize { 40 }
+        }
+        impl Counter { pub fn count(&self) -> usize { 41 } }
+        #[unsafe(no_mangle)] pub fn f(x: Counter) -> usize { x.count() }
+        #[unsafe(no_mangle)] pub fn explicit(x: Counter) -> usize { Counter::count(&x) }
+    "#;
+    let other = text.replace("x.count()", "Counter::count(&x)");
+    for built in [text, &other] {
+        let report = with_dependency(&dir, library, text, built).unwrap();
+        let f = status(&report, "f");
+        assert!(
+            matches!(f, Status::Unsupported(why) if why.contains("Iterator::count")),
+            "{f:?}"
+        );
+        assert_eq!(status(&report, "explicit"), &Status::Proved);
+    }
+    // The same spelling can name the dependency's own trait. The
+    // qualified impl alone does not bring its methods into scope.
+    let local = r#"#![no_std]
+        pub trait Iterator {
+            type Item;
+            fn next(&mut self) -> Option<Self::Item>;
+            fn count(self) -> usize;
+        }
+        pub use Iterator as Steps;
+    "#;
+    let report = with_dependency(&dir, local, text, text).unwrap();
+    assert_eq!(status(&report, "f"), &Status::Proved);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A variant of a dependency's enum under a name of the prelude. Its
 /// constructor is a value wherever the variant is visible, unless the
 /// variant has named fields or is `#[non_exhaustive]` itself: then the
