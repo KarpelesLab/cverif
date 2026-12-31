@@ -361,3 +361,42 @@ fn raw_mainline_unalign_trp_clear() {
     assert!(run("record.c", &["--cpu", "cortex-m3", flag], 2).contains("requires a raw binary"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A store can make a previously symbolic address a known, misaligned
+/// constant on one path (#261). Keep checking all defined paths and the
+/// observable events before that store.
+#[test]
+fn known_misaligned_fallback() {
+    // Thumb gcc -O2: ldr r3, literal; adds r2, r1, #1; cmp r0, #0;
+    // it ne; movne r3, r0; strd r1, r2, [r3]; bx lr; .word 0x12345679.
+    let code = [
+        0x03, 0x4b, 0x4a, 0x1c, 0x00, 0x28, 0x18, 0xbf, 0x03, 0x46, 0xc3, 0xe9, 0x00, 0x12, 0x70, 0x47, 0x79, 0x56,
+        0x34, 0x12,
+    ];
+    let mut image = Image::from_raw(&code, 0x10000, "10000 14 T fallback\n").unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m4").unwrap();
+    let check = |source: &str| {
+        let prog = cverif::c::parse_text("fallback.c", source, &cverif::c::Options::for_image(&image)).unwrap();
+        let mut r = verify(&prog, &image, &Options::default());
+        assert_eq!(r.funcs.len(), 1, "{}", describe(&r));
+        r.funcs.pop().unwrap()
+    };
+    let source = "
+        typedef struct { unsigned a, b; } Pair;
+        void note(void);
+        void fallback(Pair *p, unsigned x) {
+            if (!p) { p = (Pair *)0x12345679u; }
+            p->a = x;
+            p->b = x + 1;
+        }";
+    let f = check(source);
+    assert_eq!(f.status, Status::Proved);
+    assert_eq!(f.paths, 1);
+    assert!(f.undefined_paths > 0);
+    let packed = check(&source.replace("struct {", "struct __attribute__((packed)) {"));
+    assert!(matches!(packed.status, Status::Mismatch(m) if m.contains("traps")));
+    let call = check(&source.replace("if (!p) {", "if (!p) { note();"));
+    assert!(matches!(call.status, Status::Mismatch(m) if m.contains("note")));
+    let changed = check(&source.replace("x + 1", "x + 2"));
+    assert!(matches!(changed.status, Status::Mismatch(m) if m.contains("memory at return")));
+}

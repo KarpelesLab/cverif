@@ -4529,7 +4529,8 @@ pub(crate) const PRINTF_INTO_LOCAL: &str = "sprintf and snprintf with a format w
 
 /// Typed accesses require natural alignment, including when a Rust
 /// slice operation is lowered directly to memory effects.
-fn typed_alignment(ctx: &mut Ctx, a: T, align: u32) {
+/// Return false if the address is certainly misaligned.
+fn typed_alignment(ctx: &mut Ctx, a: T, align: u32) -> bool {
     if align > 1 && align.is_power_of_two() {
         let low = ctx.tm.extract(a, 0, align.trailing_zeros() as u8);
         let zero = ctx.tm.konst(align.trailing_zeros() as u8, 0);
@@ -4537,7 +4538,9 @@ fn typed_alignment(ctx: &mut Ctx, a: T, align: u32) {
         if ctx.tm.as_const(ok).is_none() && !ctx.ub.contains(&ok) {
             ctx.ub.push(ok);
         }
+        return !ctx.tm.is_false(ok);
     }
+    true
 }
 
 /// A C assignment (C11 6.5.16.1p3) or memcpy requires no partial overlap.
@@ -11225,7 +11228,13 @@ impl<'a> CExec<'a> {
                 // Accessing an object through a pointer that is not suitably aligned for its
                 // type is undefined (C11 6.3.2.3p7); compilers rely on it.
                 let align = p.align_of(e.ty).min(packed_bound(p, ptr).unwrap_or(u32::MAX));
-                typed_alignment(ctx, a, align);
+                // A path can settle the address to a constant (for example, after
+                // reloading a pointer whose bytes a previous store overwrote). A
+                // false alignment condition still rules out this C access. Merely
+                // forming an address need not access the object.
+                if !typed_alignment(ctx, a, align) && !rust && !formed {
+                    return Err(Stop::Undefined);
+                }
                 // A Rust raw pointer or shared borrow can view part of
                 // another value, including one of the same type. A record
                 // can also represent a wide integer or a fixed array.
