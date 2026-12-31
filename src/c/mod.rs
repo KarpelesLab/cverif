@@ -584,7 +584,7 @@ struct Semantics {
     /// The output functions of the C library that are not the compiler's built-ins in the
     /// unit (`ast::output_builtin` bits; all of them under `-ffreestanding` or
     /// `-fno-builtin`); None where its options are not known.
-    output_off: Option<u8>,
+    output_off: Option<ast::BuiltinMask>,
 }
 
 /// Where a fact about a unit's build was read: its own records in the image, or what cverif
@@ -1032,8 +1032,8 @@ fn semantics(t: &target::Target, recorded: &target::Target, facts: &GccFacts) ->
     // options are known (its own records, `--options`), what they say, each option being the
     // build's; of one cverif was only told is hosted or freestanding, that.
     let output_off = match (t.stdc_hosted, &t.flags) {
-        (Some(false), _) => Some(u8::MAX),
-        (_, Some(f)) if f.no_builtin => Some(u8::MAX),
+        (Some(false), _) => Some(ast::BuiltinMask::MAX),
+        (_, Some(f)) if f.no_builtin => Some(ast::BuiltinMask::MAX),
         (_, Some(f)) => Some((f.no_builtins.iter()).fold(0, |m, n| {
             m | ast::output_builtin(n) | ast::string_builtin(n) | ast::alloc_builtin(n) | ast::memory_builtin(n)
         })),

@@ -4907,11 +4907,11 @@ pub struct Event {
     /// before the call, and only those, are the source's conditions of definedness up to it
     /// (see `Ctx::ub_held`).
     pub(crate) ub_len: usize,
-    /// The output functions of the C library that are not the compiler's built-ins in the
+    /// The functions of the C library that are not the compiler's built-ins in the
     /// code that made the call (`c::ast::output_builtin` bits, of the units of every
     /// function the call was made or inlined from), and whether the options of one of those
     /// units are not known (see `verify::output_call`).
-    pub(crate) builtins_off: (u8, bool),
+    pub(crate) builtins_off: (crate::c::ast::BuiltinMask, bool),
     /// For a call of one of those functions: the arguments that point, at a constant
     /// address, to a string of constants of the program that is no string literal (a
     /// `const` array), with the string as it is when the call is made, without its

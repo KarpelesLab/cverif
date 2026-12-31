@@ -18056,7 +18056,7 @@ fn hosted_reading(env: &CEnv, image: &Image, opts: &Options, preset: &Preset, ou
         other.hosted = Some(false);
     }
     for off in &mut other.unit_output_off {
-        off.get_or_insert(u8::MAX);
+        off.get_or_insert(crate::c::ast::BuiltinMask::MAX);
     }
     let names: BTreeSet<String> = due.iter().map(|&i| outs[i].report.name.clone()).collect();
     let other_opts = Options {

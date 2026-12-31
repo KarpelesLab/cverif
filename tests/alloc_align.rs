@@ -198,7 +198,12 @@ fn a_comparison_that_needs_the_promise_is_open() {
         return;
     };
     let image = load(&obj);
-    for said in [Said::Hosted(true), Said::Line(&["-Os"])] {
+    // Disabling free alone leaves every allocator's alignment unchanged.
+    for said in [
+        Said::Hosted(true),
+        Said::Line(&["-Os"]),
+        Said::Line(&["-Os", "-fno-builtin-free"]),
+    ] {
         let what = format!("{said:?}");
         let r = check(&image, &[&src], said);
         for (name, allocator) in RELY {

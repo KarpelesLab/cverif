@@ -868,10 +868,14 @@ pub(crate) enum Untyped {
     Rust,
 }
 
+/// Per-unit switches for the library functions whose built-in semantics
+/// the compiler may use. MAX disables all built-ins, even unlisted ones.
+pub(crate) type BuiltinMask = u16;
+
 /// The bit of an output function of the C library in the per-unit record of those that are
 /// not the compiler's built-ins (`Program::unit_output_off`): the functions whose calls the
 /// compilers turn into calls of simpler ones (see `verify::output_call`).  0 for any other.
-pub(crate) fn output_builtin(name: &str) -> u8 {
+pub(crate) fn output_builtin(name: &str) -> BuiltinMask {
     match name {
         "printf" => 1,
         "fprintf" => 2,
@@ -886,7 +890,7 @@ pub(crate) fn output_builtin(name: &str) -> u8 {
 /// so a unit that turns the built-in of one of them off (`-fno-builtin-strcmp`) is read as
 /// turning off all four, which asks no less of the binary (see `c::exec::CEnv::is_library`).
 /// 0 for any other.
-pub(crate) fn string_builtin(name: &str) -> u8 {
+pub(crate) fn string_builtin(name: &str) -> BuiltinMask {
     match name {
         "memcmp" | "strcmp" | "strcpy" | "strchr" => 32,
         _ => 0,
@@ -896,10 +900,12 @@ pub(crate) fn string_builtin(name: &str) -> u8 {
 /// The bit of `malloc`, `calloc`, `realloc` and `aligned_alloc` in the same record: one for
 /// the four, like the one above, so a unit that turns the built-in of one of them off
 /// (`-fno-builtin-malloc`) is read as turning off all four, which asks no less of the binary
-/// (see `c::exec::CExec::allocation_alignment`).  0 for any other.
-pub(crate) fn alloc_builtin(name: &str) -> u8 {
+/// (see `c::exec::CExec::allocation_alignment`). The effect of `free`
+/// on private statics is independent of alignment and has its own bit.
+pub(crate) fn alloc_builtin(name: &str) -> BuiltinMask {
     match name {
         "malloc" | "calloc" | "realloc" | "aligned_alloc" => 64,
+        "free" => 256,
         _ => 0,
     }
 }
@@ -908,7 +914,7 @@ pub(crate) fn alloc_builtin(name: &str) -> u8 {
 /// the two above, so a unit that turns the built-in of one of them off
 /// (`-fno-builtin-memset`) is read as turning off all three, which asks no less of the
 /// binary (see `c::exec::CExec::memory_builtin_on`).  0 for any other.
-pub(crate) fn memory_builtin(name: &str) -> u8 {
+pub(crate) fn memory_builtin(name: &str) -> BuiltinMask {
     match name {
         "memcpy" | "memmove" | "memset" => 128,
         _ => 0,
@@ -1075,11 +1081,11 @@ pub struct Program {
     /// `-explicit` (see `target::Flags::stack_protector`); None where the options are not
     /// known (see `verify::Protector`).
     pub(crate) unit_ssp: Vec<Option<u8>>,
-    /// For each translation unit, the output functions of the C library that are not the
+    /// For each translation unit, the functions of the C library that are not the
     /// compiler's built-ins there ([`output_builtin`] bits, with [`string_builtin`]'s,
     /// [`alloc_builtin`]'s and [`memory_builtin`]'s; all of them under `-ffreestanding` or
     /// `-fno-builtin`); None where the unit's options are not known.
-    pub(crate) unit_output_off: Vec<Option<u8>>,
+    pub(crate) unit_output_off: Vec<Option<BuiltinMask>>,
     /// The other readings of the program: for units whose source depends on what only the
     /// compiler knows (not_sure answers), the program read with each other answer that
     /// changes something (see [`Reading`]).  Empty in those programs.

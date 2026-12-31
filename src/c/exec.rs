@@ -8011,7 +8011,7 @@ impl<'a> CExec<'a> {
         } else {
             self.builtins_off()
         };
-        if if bit == 0 { off == u8::MAX } else { off & bit != 0 } {
+        if off == BuiltinMask::MAX || off & bit != 0 {
             return false;
         }
         // (Where nothing says that the program is hosted, or how the unit was built, this is
@@ -8118,18 +8118,18 @@ impl<'a> CExec<'a> {
         true
     }
 
-    /// The output functions of the C library that are not the compiler's built-ins in the
+    /// The functions of the C library that are not the compiler's built-ins in the
     /// code that is running (`Program::unit_output_off` of the unit of every frame's
     /// function: a call the compiler rewrites is rewritten in the unit it is written in, or
     /// in one it was inlined into), and whether the options of one of those units are not
     /// known.  All of them in Rust code, whose calls are no C compiler's.
-    fn builtins_off(&self) -> (u8, bool) {
+    fn builtins_off(&self) -> (BuiltinMask, bool) {
         let p = self.prog();
         let (mut off, mut unknown) = (0, false);
         for f in &self.frames {
             let fid = f.func as usize;
             if p.rust.contains_key(&f.func) {
-                off = u8::MAX;
+                off = BuiltinMask::MAX;
                 continue;
             }
             let unit = (p.func_def_unit.get(fid).copied().flatten()).or_else(|| p.func_unit.get(fid).copied());
@@ -13017,7 +13017,7 @@ impl<'a> CExec<'a> {
                         builtin: false,
                         ret_at: None,
                         ub_len: ctx.ub.len(),
-                        builtins_off: (u8::MAX, false),
+                        builtins_off: (BuiltinMask::MAX, false),
                         strings: Vec::new(),
                         appends_at: None,
                         appends: None,
@@ -13085,7 +13085,7 @@ impl<'a> CExec<'a> {
                 builtin: false,
                 ret_at: None,
                 ub_len: ctx.ub.len(),
-                builtins_off: (u8::MAX, false),
+                builtins_off: (BuiltinMask::MAX, false),
                 strings: Vec::new(),
                 appends_at: None,
                 appends: None,
