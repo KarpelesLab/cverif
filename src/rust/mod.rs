@@ -115,6 +115,8 @@ pub(crate) struct Assumptions {
     pub slice_disjoint: bool,
     pub record_disjoint: bool,
     pub array_disjoint: bool,
+    pub deque_capacity: bool,
+    pub deque_push_len: bool,
     pub deque_slot: bool,
     pub deque_borrow: bool,
     pub array_abi: bool,
@@ -2207,6 +2209,8 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
             slice_disjoint: false,
             record_disjoint: false,
             array_disjoint: false,
+            deque_capacity: false,
+            deque_push_len: false,
             deque_slot: false,
             deque_borrow: false,
             slice_variant_abi: !c_abi

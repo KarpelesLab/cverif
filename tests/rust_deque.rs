@@ -160,6 +160,59 @@ fn thumb_push(code: &[u16]) -> Image {
 }
 
 #[test]
+fn deque_capacity_and_push_length_bounds() {
+    // rustc can fold this entire push to returning false. Even on a
+    // build which leaves the test in place the high bit is invalid.
+    let src = r#"extern crate alloc;
+        use alloc::collections::VecDeque;
+        pub struct Bytes { items: VecDeque<u8> }
+        #[no_mangle] fn f(q: &mut Bytes) -> bool {
+            if q.items.capacity() > 0x7fff_ffff && q.items.len() < q.items.capacity() {
+                q.items.push_front(1);
+                true
+            } else { false }
+        }"#;
+    let opts = push_layouts(RAW, &["Bytes"]);
+    let check = |src: &str| {
+        let program = parse_text("rust_deque_push.rs", src, &opts).unwrap();
+        let image = thumb_push(&[0x2000, 0x4770]); // movs r0, #0; bx lr
+        verify(&program, &image, &Default::default()).funcs.remove(0)
+    };
+    let f = check(src);
+    assert_eq!(f.status, Status::Proved, "{f:?}");
+    assert!(f.assumes.iter().any(|a| a.contains("RawVec capacity")));
+    // The largest representable capacity can still have a spare slot,
+    // and at zero capacity a push still needs to grow.
+    let max = check(&src.replace("> 0x7fff_ffff", "== 0x7fff_ffff"));
+    assert!(matches!(max.status, Status::Mismatch(_)), "{max:?}");
+    let zero = check(&src.replace(" > 0x7fff_ffff && q.items.len() < q.items.capacity()", " == 0"));
+    assert!(
+        matches!(&zero.status, Status::Bounded(why) if why.contains("VecDeque growth")),
+        "{zero:?}"
+    );
+    assert!(zero.assumes.iter().any(|a| a.contains("length does not exceed")));
+    // Neither a previous update to the descriptor nor a write through
+    // a raw pointer may disappear when the subsequent guard folds.
+    let clear = src.replace("if q.", "q.items.clear(); if q.");
+    let raw = src
+        .replace("fn f(q: &mut Bytes)", "unsafe fn f(q: *mut u32, out: *mut u32)")
+        .replace("if q.", "*out = 1; let q = &mut *q.cast::<Bytes>(); if q.");
+    for changed in [clear, raw] {
+        let f = check(&changed);
+        assert!(
+            matches!(&f.status, Status::Mismatch(why) if why.contains("memory")),
+            "{f:?}"
+        );
+    }
+    for (zst, value) in [("()", "()"), ("[u8; 0]", "[]")] {
+        let src = src
+            .replace("VecDeque<u8>", &format!("VecDeque<{zst}>"))
+            .replace("push_front(1)", &format!("push_front({value})"));
+        assert!(parse_text("rust_deque_push.rs", &src, &opts).is_err());
+    }
+}
+
+#[test]
 fn deque_push_respects_the_lifetime_of_a_shared_argument() {
     // Thumb code for try_frame at -O2. The final byte is loaded after
     // the first two stores and the head/length update. An overlapping

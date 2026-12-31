@@ -14138,9 +14138,27 @@ impl<'a> CExec<'a> {
                 if let Some(op) = method.strip_prefix("bytes.") {
                     return self.rust_bytes_test(ctx, e, op, &vals);
                 }
+                if method == "deque_capacity"
+                    && let &[(cap, _)] = vals.as_slice()
+                {
+                    // RawVec stores a UsizeNoHighBit. A zero-sized
+                    // element would give capacity() a different meaning,
+                    // so the Rust front end rejects those deques.
+                    ctx.rust.deque_capacity = true;
+                    let max = ctx.tm.konst(32, i32::MAX as u64);
+                    let valid = ctx.tm.ule(cap, max);
+                    ctx.assume(valid)?;
+                    return Ok(cap);
+                }
                 if method == "deque_room"
                     && let &[(len, _), (cap, _)] = vals.as_slice()
                 {
+                    // Read the current descriptor, after the argument's
+                    // effects. A valid deque cannot hold more elements
+                    // than fit in its allocation.
+                    ctx.rust.deque_push_len = true;
+                    let fits = ctx.tm.ule(len, cap);
+                    ctx.assume(fits)?;
                     // A full queue can reallocate and move elements. Keep
                     // this path open even with Rust panic=abort, and
                     // continue checking other paths for differences.

@@ -155,15 +155,16 @@ impl<'a> Parser<'_, 'a> {
             }
             "capacity" | "front" | "front_mut" | "back" | "back_mut" | "get" | "get_mut" | "pop_front" | "pop_back"
             | "push_front" | "push_back" => {
-                let buffer = Buffer {
-                    base: variant::member(&queue, ptr_ty, data),
-                    capacity: variant::member(&queue, UINT, cap),
-                    head: variant::member(&queue, UINT, head),
-                    len: count,
-                };
                 if self.prog.pointee(ptr_ty).is_none() {
                     return Err("VecDeque access requires buf.cap and buf.ptr offsets".into());
                 }
+                let capacity = variant::member(&queue, UINT, cap);
+                let buffer = Buffer {
+                    base: variant::member(&queue, ptr_ty, data),
+                    capacity: self.builtin("__builtin_rust.deque_capacity".into(), UINT, vec![capacity]),
+                    head: variant::member(&queue, UINT, head),
+                    len: count,
+                };
                 let argument = arg.as_ref().map(|(_, value)| value.clone());
                 match name {
                     "capacity" => buffer.capacity,

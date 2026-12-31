@@ -1263,7 +1263,10 @@ For `capacity()`, `front()`, `back()`, `get(i)`, `front_mut()`,
 `back_mut()`, `get_mut(i)`, `pop_front()`, `pop_back()`, `push_front(x)`
 or `push_back(x)`, also supply both four-byte word offsets **relative
 to the buffer descriptor**. Check the `RawVec` and `RawVecInner` fields
-for the same build.
+for the same build. When reading capacity, the verifier assumes the
+stored `RawVec` capacity has its high bit clear (at most `isize::MAX`).
+Zero-sized elements, whose reported capacity is `usize::MAX`, are
+unsupported.
 
 ```sh
 --rust-layout 'app::Queue size=20 align=4 limit@0 items@4 items.buf@0 items.buf.cap@0 items.buf.ptr@4 items.head@8 items.len@12'
@@ -1278,8 +1281,9 @@ that returns the resulting `Option<[u8; N]>`, supply its native layout
 too. When the compiler leaves a deque method or memory copy out of
 line, include the linked code so the verifier can check the helper.
 
-A push evaluates the value once, then checks whether the length equals
-the buffer capacity. With space available, it writes the element into
+A push evaluates the value once. The verifier then assumes the current
+length does not exceed the capacity and checks whether the two are
+equal. With space available, it writes the element into
 the wrapped slot and increments the length. A front push also moves
 the head back one slot. The verifier reports the assumption that the
 destination slot lies outside the deque descriptor. In a function

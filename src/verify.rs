@@ -17291,6 +17291,16 @@ fn verify_attempt(
     if ctx.rust.array_disjoint {
         out.report.assumes.push("Explicit Rust references to nonempty fixed numeric arrays have disjoint byte ranges on entry when either is mutable".into());
     }
+    if ctx.rust.deque_capacity {
+        out.report
+            .assumes
+            .push("Rust VecDeque RawVec capacity has its high bit clear (at most isize::MAX)".into());
+    }
+    if ctx.rust.deque_push_len {
+        out.report
+            .assumes
+            .push("A Rust VecDeque length does not exceed its capacity when a push begins".into());
+    }
     if ctx.rust.deque_slot {
         out.report
             .assumes
