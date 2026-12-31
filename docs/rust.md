@@ -1261,9 +1261,11 @@ byte 16 of the enclosing record.
 Check both types against the same compiler build, for example with
 rustc's `-Zprint-type-sizes`. This accepts a 16-byte deque aligned to
 four bytes with an eight-byte buffer descriptor and two four-byte
-indices. The verifier models `len()`, `is_empty()` and `clear()`. It
-assumes that clearing the deque zeroes the length and head and leaves
-the buffer unchanged.
+indices. The verifier models `len()`, `is_empty()`, `truncate(n)` and
+`clear()`. For these element types, `truncate(n)` reduces the length to
+the smaller of its previous value and `n`. It leaves the head unchanged
+even when `n` is zero. Clearing the deque zeroes both length and head.
+Both operations leave the buffer unchanged.
 
 For `capacity()`, `front()`, `back()`, `get(i)`, `front_mut()`,
 `back_mut()`, `get_mut(i)`, `pop_front()`, `pop_back()`, `push_front(x)`
@@ -2518,6 +2520,13 @@ requirements.
   and shifts likewise require proof when enabled. The optional
   [panic check](#checking-panic-paths) can compare failures in aborting builds.
   Unwinding remains unsupported.
+  When Cargo profiles differ across crates, the verifier checks a body
+  with the settings of the crate that defines it. In a build where a
+  dependency enables overflow checks and its caller disables them,
+  rustc can omit checks from an inlined copy while keeping them in a
+  shared instance of the same generic. This can produce a mismatch even
+  on an unmodified build. Compare the profiles in the report before
+  interpreting a difference on an overflow path.
 - Integer methods `strict_add`, `strict_sub`, `strict_mul`, `strict_div`,
   `strict_rem`, `strict_neg`, `strict_shl`, `strict_shr` and signed `strict_abs`
   always check for overflow, even with `-C overflow-checks=off`. This
