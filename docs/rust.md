@@ -3542,6 +3542,9 @@ requirements.
   Even an unused closure can change when a guard is dropped. The check
   includes raw identifiers and conservatively refuses a macro that may
   hide a capture, including a format string in a move closure.
+  An inner `move` closure or `async move` block can force the outer
+  closure to take ownership too. The verifier conservatively rejects
+  a possible guard or vector move even if the outer closure never runs.
   A cleanup can visit up to 128 owners across 32 levels of nesting.
   The array itself and each element count toward that limit.
 - General generic instantiation, arbitrary enum layouts and procedural

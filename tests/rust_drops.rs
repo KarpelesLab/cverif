@@ -56,6 +56,22 @@ fn uncalled_closures_may_own_guards_through_raw_names_and_format_strings() {
 }
 
 #[test]
+fn an_unused_outer_closure_can_own_a_guard_for_a_nested_move() {
+    // Creating c moves a into it so that a subsequent call could
+    // move a into the inner closure or future. Dropping c before b
+    // leaves 8 in memory. The test image stores 7.
+    let pair = "let a=Guard{p,value:7}; let b=Guard{p,value:8};";
+    assert_eq!(status(&format!("{pair} let c = || move || ();")), Status::Proved);
+    for body in [
+        r#"move || { let _ = core::format_args!("{a:?}"); }"#,
+        r#"async move { let _ = core::format_args!("\u{7b}\x61:?}"); }"#,
+    ] {
+        let result = status(&format!("{pair} let c = || {body};"));
+        assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+    }
+}
+
+#[test]
 fn generic_destructors_are_never_lost() {
     let src = r#"
         struct Unused<'a, T>(&'a mut T);

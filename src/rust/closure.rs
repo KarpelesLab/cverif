@@ -285,8 +285,14 @@ impl<'a> Parser<'_, 'a> {
             // including escaped braces and names. An opaque invocation can
             // hide the entire argument list, even without `move`.
             let tokens = closure.body.t;
+            // A nested move closure or async move block can force this
+            // closure to own a capture even without an outer `move`. The
+            // body of an unused closure is not parsed, so conservatively
+            // include nested moves when checking owners. A Copy local
+            // still follows the capture mode of this closure.
+            let may_move = moved || tokens.iter().any(|t| t.text == "move");
             let hidden = tokens.iter().any(|t| macros::opaque_invocation(t.text))
-                || moved
+                || may_move
                     && tokens.iter().any(|t| t.text == "!")
                     && tokens
                         .iter()
@@ -325,7 +331,7 @@ impl<'a> Parser<'_, 'a> {
                 if vector {
                     // An uncalled closure is not otherwise parsed. Only a
                     // direct length query guarantees a shared borrow here.
-                    if moved {
+                    if may_move {
                         return Err("unsupported Rust Vec move capture".into());
                     }
                     let mut body = closure.body;

@@ -5446,6 +5446,25 @@ fn rust_literal_vec_length_follows_the_linked_shim() {
 }
 
 #[test]
+fn rust_vec_length_in_a_nested_move_requires_ownership() {
+    let two = &[2, 0x20, 0x70, 0x47];
+    for source in [VEC_LENGTH, &VEC_LENGTH.replace(": alloc::vec::Vec<u8>", "")] {
+        let borrowed = source.replace("x.len()", "let g = || || x.len(); 2");
+        assert_eq!(raw(&borrowed, two), Status::Proved);
+        for body in [
+            "move || x.len()",
+            "{ let inner = move || r#x.len(); inner() }",
+            "async move { x.is_empty() }",
+            r#"move || alloc::format!("{x:?}")"#,
+        ] {
+            let src = source.replace("x.len()", &format!("let g = || {body}; 2"));
+            let result = raw(&src, two);
+            assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
+        }
+    }
+}
+
+#[test]
 fn rust_literal_vec_only_exposes_the_length() {
     let two = &[2, 0x20, 0x70, 0x47];
     let one = &[1, 0x20, 0x70, 0x47];
