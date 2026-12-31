@@ -2520,7 +2520,13 @@ requirements.
   emits `Chars::next` separately, include its code in the image.
 - `core::ffi::CStr::from_bytes_until_nul` scans a borrowed byte array or
   slice up to its first zero byte. Empty inputs and inputs without a
-  terminator give `Err`. The local `&CStr` supports `is_empty()`,
+  terminator give `Err`. The constructor `CStr::from_bytes_with_nul`
+  requires exactly one zero byte in the final position. Empty inputs
+  and inputs with no zero byte yield `FromBytesWithNulError::NotNulTerminated`.
+  An earlier zero, including one followed by another zero, yields
+  `InteriorNul { position }` with the index of the first zero.
+  Both constructors return the same view on success and have distinct
+  error types. The local `&CStr` supports `is_empty()`,
   `count_bytes()`, `to_bytes()`, `to_bytes_with_nul()` and `to_str()`.
   Only `to_bytes_with_nul()` includes the terminator. For example,
   `b"x\0\xff"` gives the string `"x"` because `to_str()` validates
@@ -2722,8 +2728,8 @@ requirements.
   `a.iter().enumerate().rev()` retains the original indices while
   `a.iter().rev().enumerate()` counts from zero at the last element.
   A loop can bind the right input as another pair, as in
-  `for (x, (i, j)) in a.iter().zip(indices(n))`. Both inputs must
-  be free of callbacks. The pair can come from a second `zip` or
+  `for (x, (i, j)) in a.iter().zip(indices(n))`.
+  The pair can come from a second `zip` or
   `enumerate`, or from a helper in the same module with one `usize`
   parameter and return type `impl Iterator<Item = (usize, usize)>`.
   For the helper, cverif reads the single expression that zips two
@@ -2814,10 +2820,11 @@ requirements.
   `filter(|&(i, &x)| x > i as u32)`. As in a `for` loop, the right input
   can itself supply a pair. For example,
   `a.iter().zip(b.iter().zip(c)).map(|(&x, (&y, &z))| x ^ y ^ z)`
-  visits the common prefix of the three inputs. Both inputs of each
-  nested zip must be free of callbacks. Returning the nested pair from
-  a lookup such as `next()` remains unsupported.
-- Either input to a single `zip` can use `map` or `inspect`, as in
+  visits the common prefix of the three inputs. All three streams can
+  use `map` or `inspect`. An inner pair can also be mapped to a single
+  value before the outer zip. Deeper nesting and returning the nested
+  pair from a lookup such as `next()` remain unsupported.
+- Either input to a `zip` can use `map` or `inspect`, as in
   `a.iter().map(|&x| x + 1).zip(b.iter().copied())`. For each pair,
   callbacks run on the left input first. Unequal lengths work when
   discarding the extra items has no observable effects. For example,
@@ -2827,7 +2834,9 @@ requirements.
   the verifier requires proof that the left input is no longer than the
   right. Reverse traversal can also discard extra items on the right,
   so a right callback with effects requires proof that the right input
-  is no longer than the left. A filter or a length-changing adapter
+  is no longer than the left. Each nested zip checks this condition in
+  its own traversal direction. Discarding a whole inner pair must also
+  preserve the effects of its callbacks. A filter or a length-changing adapter
   after a callback and before `zip` remains unsupported.
 - `next`, `nth`, `last` and `find` can return a local optional pair
   from `enumerate` or `zip`. Double-ended iterators also support
