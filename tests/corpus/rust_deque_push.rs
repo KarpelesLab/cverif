@@ -58,3 +58,29 @@ pub fn try_frame(q: &mut Frames, v: &[u8; 3]) {
         q.items.push_front(*v);
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn mark_first(q: &mut Words, v: u32) -> u32 {
+    if q.items.len() >= q.items.capacity() {
+        return 0;
+    }
+    let slot = q.items.push_front_mut(v);
+    *slot |= 0x10;
+    *slot
+}
+
+#[unsafe(no_mangle)]
+pub fn enqueue_frame(q: &mut Frames, data: u8, kind: u8) {
+    if q.items.len() < q.items.capacity() {
+        let slot = q.items.push_back_mut([kind, 0, 0]);
+        slot[2] = data;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn tail_slot(q: &mut Bytes, v: u8) -> *mut u8 {
+    if q.items.len() >= q.items.capacity() {
+        return core::ptr::null_mut::<u8>();
+    }
+    q.items.push_back_mut(v) as *mut u8
+}

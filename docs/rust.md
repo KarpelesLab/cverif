@@ -1280,13 +1280,13 @@ even when `n` is zero. Clearing the deque zeroes both length and head.
 Both operations leave the buffer unchanged.
 
 For `capacity()`, `front()`, `back()`, `get(i)`, `front_mut()`,
-`back_mut()`, `get_mut(i)`, `pop_front()`, `pop_back()`, `push_front(x)`
-or `push_back(x)`, also supply both four-byte word offsets **relative
-to the buffer descriptor**. Check the `RawVec` and `RawVecInner` fields
-for the same build. When reading capacity, the verifier assumes the
-stored `RawVec` capacity has its high bit clear (at most `isize::MAX`).
-Zero-sized elements, whose reported capacity is `usize::MAX`, are
-unsupported.
+`back_mut()`, `get_mut(i)`, `pop_front()`, `pop_back()`, `push_front(x)`,
+`push_back(x)`, `push_front_mut(x)` or `push_back_mut(x)`, also supply
+both four-byte word offsets **relative to the buffer descriptor**.
+Check the `RawVec` and `RawVecInner` fields for the same build.
+When reading capacity, the verifier assumes the stored `RawVec` capacity
+has its high bit clear (at most `isize::MAX`). Zero-sized elements,
+whose reported capacity is `usize::MAX`, are unsupported.
 
 ```sh
 --rust-layout 'app::Queue size=20 align=4 limit@0 items@4 items.buf@0 items.buf.cap@0 items.buf.ptr@4 items.head@8 items.len@12'
@@ -1305,7 +1305,9 @@ A push evaluates the value once. The verifier then assumes the current
 length does not exceed the capacity and checks whether the two are
 equal. With space available, it writes the element into
 the wrapped slot and increments the length. A front push also moves
-the head back one slot. The verifier reports the assumption that the
+the head back one slot. The `push_front_mut` and `push_back_mut` methods
+return a mutable reference to the newly written element, so the caller
+can fill a frame in place. The verifier reports the assumption that the
 destination slot lies outside the deque descriptor. In a function
 taking the deque holder by mutable reference, it also assumes that
 shared byte-array parameters stay disjoint from the slot and the

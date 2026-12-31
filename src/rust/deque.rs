@@ -117,6 +117,11 @@ impl<'a> Parser<'_, 'a> {
         let fields = &self.prog.records[id as usize].fields;
         let (head, len) = (fields[0].offset, fields[1].offset);
         let (cap, data, ptr_ty) = (fields[2].offset, fields[3].offset, fields[3].ty);
+        let (name, return_slot) = match name {
+            "push_front_mut" => ("push_front", true),
+            "push_back_mut" => ("push_back", true),
+            _ => (name, false),
+        };
         let arg = match name {
             "get" | "get_mut" | "truncate" => Some(UINT),
             "push_front" | "push_back" => Some(
@@ -177,9 +182,14 @@ impl<'a> Parser<'_, 'a> {
                 match name {
                     "capacity" => buffer.capacity,
                     "pop_front" | "pop_back" => self.deque_pop(buffer, &queue, head, len, name == "pop_front")?,
-                    "push_front" | "push_back" => {
-                        self.deque_push(buffer, &queue, (head, len), name == "push_front", argument.unwrap())?
-                    }
+                    "push_front" | "push_back" => self.deque_push(
+                        buffer,
+                        &queue,
+                        (head, len),
+                        name == "push_front",
+                        argument.unwrap(),
+                        return_slot,
+                    )?,
                     _ => self.deque_get(buffer, name, argument)?,
                 }
             }
@@ -238,6 +248,7 @@ impl<'a> Parser<'_, 'a> {
         (head, len): (u32, u32),
         front: bool,
         value: Expr,
+        return_slot: bool,
     ) -> Result<Expr> {
         let loc = queue.loc;
         let one = expr(loc, UINT, EK::Const(1));
@@ -268,13 +279,19 @@ impl<'a> Parser<'_, 'a> {
             written.push(address_of(head));
         }
         let slot = self.builtin("__builtin_rust.deque_slot".into(), VOID, written);
+        // The mutable result borrows exactly the slot just written, even
+        // if the head moved or the new tail wrapped around.
+        let result = if return_slot {
+            expr::cast(address.clone(), memory::reference(self.prog, elem))
+        } else {
+            expr(loc, VOID, EK::Const(0))
+        };
         let place = expr(loc, elem, EK::Deref(Box::new(address)));
         let write = expr(loc, elem, EK::Assign(Box::new(place), Box::new(value)));
-        let done = expr(loc, VOID, EK::Const(0));
         Ok([room, update, destination, slot, write]
             .into_iter()
             .rev()
-            .fold(done, |tail, effect| sequence(effect, tail)))
+            .fold(result, |tail, effect| sequence(effect, tail)))
     }
 
     fn deque_address(&mut self, base: Expr, position: Expr) -> Result<(TypeId, Expr)> {

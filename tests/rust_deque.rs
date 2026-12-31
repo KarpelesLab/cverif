@@ -163,13 +163,13 @@ fn rustc_deque_push_with_spare_capacity() {
     const SRC: &str = include_str!("corpus/rust_deque_push.rs");
     let types = &["Bytes", "Words", "Frames"];
     let opts = push_layouts(RAW, types);
-    rust_source::check_fixture_configured("rust_deque_push", 4, &opts, |image| {
+    rust_source::check_fixture_configured("rust_deque_push", 7, &opts, |image| {
         let check = |src: &str, layouts: &Options| {
             let program = parse_text("rust_deque_push.rs", src, layouts).unwrap();
             let mut settings = cverif::verify::Options::default();
             settings.rust_panic_abort = true;
             let report = verify(&program, image, &settings);
-            assert_eq!(report.funcs.len(), 4);
+            assert_eq!(report.funcs.len(), 7);
             report.funcs
         };
         // Let an exactly full queue reach the push. Even with
@@ -187,7 +187,13 @@ fn rustc_deque_push_with_spare_capacity() {
         let changed = full
             .replacen("return false;", "return true;", 1)
             .replace("push_front(v)", "push_back(v)")
-            .replace("(*v)", "([0u8; 3])");
+            .replace("(*v)", "([0u8; 3])")
+            .replace("|= 0x10", "|= 0x20")
+            .replace("slot[2]", "slot[1]")
+            .replace(
+                "q.items.push_back_mut(v) as *mut u8",
+                "(q.items.push_back_mut(v) as *mut u8).wrapping_add(1)",
+            );
         for f in check(&changed, &opts) {
             assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
         }
