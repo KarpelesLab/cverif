@@ -922,7 +922,11 @@ impl<'a> Parser<'_, 'a> {
         // concrete inherent method wins when all competing receivers
         // use exactly the same shared borrow. Keep generic Self
         // conservative: a more specialized impl might not apply there.
-        if !self.array_traits
+        // When only imports make the scope uncertain, check each for
+        // this name. An unrelated import cannot make a trait from a
+        // different module visible. Earlier auto-borrow steps are still
+        // checked by earlier_method at the call.
+        if (!self.array_traits || self.imports_alone && self.imports_lack(name))
             && self.names.shared_methods.contains(&inherent)
             && (!on_self || self.names.associated.bounds.is_empty() || candidates.clone().next().is_none())
             && candidates

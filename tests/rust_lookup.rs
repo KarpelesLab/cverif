@@ -602,6 +602,19 @@ fn a_trait_has_to_be_in_scope() {
     let found = "the method 'zap' of the trait 't::Zap' of the crate is found before it | \
                  potentially competing Rust trait method 'zap'";
     read(&format!("{zapped} pub fn f(x: P) -> u32 {{ x.zap() }}"));
+    // A trait outside this module does not compete just because
+    // an unrelated type or trait is imported here.
+    for import in ["use core::ffi::CStr;", "use core::ops::Add;"] {
+        read(&format!("{import} {zapped} pub fn f(x: P) -> u32 {{ x.zap() }}"));
+        refused(
+            &format!("{import} use t::Zap; {zapped} pub fn f(x: P) -> u32 {{ x.zap() }}"),
+            found,
+        );
+    }
+    refused(
+        &format!("use unknown::Candidate; {zapped} pub fn f(x: P) -> u32 {{ x.zap() }}"),
+        "potentially competing Rust trait method 'zap'",
+    );
     refused(
         &format!("use t::Zap; {zapped} pub fn f(x: P) -> u32 {{ x.zap() }}"),
         found,
