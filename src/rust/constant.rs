@@ -269,6 +269,7 @@ fn parser<'p, 'a>(
         poll_methods: None,
         closures: HashMap::new(),
         inferred_arrays: HashMap::new(),
+        vector_lengths: HashMap::new(),
         generics: None,
         module,
         names: std::borrow::Cow::Borrowed(names),

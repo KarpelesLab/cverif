@@ -300,6 +300,7 @@ impl<'a> Parser<'_, 'a> {
                     return Err("unsupported Rust guard capture".into());
                 }
                 if self.closures.contains_key(slot)
+                    || self.vector_lengths.contains_key(slot)
                     || self.futures.marker(*slot)
                     || self.prog.types.get(local.ty as usize).is_none()
                 {

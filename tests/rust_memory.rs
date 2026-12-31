@@ -5393,3 +5393,100 @@ fn nested_zip_limits_preserve_count_evaluation_and_reject_discarded_effects() {
         );
     }
 }
+
+const VEC_LENGTH: &str = r#"
+#![no_std]
+#[macro_use] extern crate alloc;
+#[no_mangle] pub fn f() -> usize {
+    let x: alloc::vec::Vec<u8> = vec![1, 2];
+    x.len()
+}
+"#;
+
+#[test]
+fn rust_literal_vec_length_follows_the_linked_shim() {
+    // rustc 1.96 -Copt-level=2, thumbv7em-none-eabi. The shim precedes f.
+    let shim = "_RNvCsGIExRX8pES_7___rustc35___rust_no_alloc_shim_is_unstable_v2";
+    let code = [
+        0xb580u16, 0x466f, 0xbd80, 0xb580, 0x466f, 0xf7ff, 0xfff9, 0x2002, 0xbd80,
+    ];
+    let check = |source: &str, code: &[u16], callee: &str| {
+        let bytes: Vec<_> = code.iter().copied().flat_map(u16::to_le_bytes).collect();
+        let symbols = format!("1000 6 T {callee}\n1006 c T f\n");
+        let image = Image::from_raw(&bytes, 0x1000, &symbols).unwrap();
+        let program = cverif::rust::parse_text("vec.rs", source).unwrap();
+        let r = verify(&program, &image, &Options::default());
+        r.funcs.into_iter().find(|f| f.name == "f").unwrap()
+    };
+    let f = check(VEC_LENGTH, &code, shim);
+    assert_eq!(f.status, Status::Proved);
+    assert!(f.assumes.iter().any(|s| s.contains("elide allocation")));
+    let wrong = VEC_LENGTH.replace("1, 2", "1, 2, 3");
+    assert!(matches!(check(&wrong, &code, shim).status, Status::Mismatch(_)));
+
+    // A different shim body must be executed, even under the same symbol.
+    let mut trap = code;
+    trap[0] = 0xde00; // udf #0
+    assert_ne!(check(VEC_LENGTH, &trap, shim).status, Status::Proved);
+    // An unresolved shim is no evidence of what it does.
+    let import = [0x10, 0xb5, 0x00, 0xf0, 0x01, 0xf8, 0x10, 0xbd];
+    let mut missing = Image::from_raw(&import, 0x1000, "00001000 T f\n").unwrap();
+    missing.externals.insert(0x1008, shim.into());
+    let r = memory_report(VEC_LENGTH, &missing);
+    assert!(
+        r.funcs
+            .iter()
+            .any(|f| f.name == "f" && matches!(&f.status, Status::Unsupported(why) if why.contains(shim)))
+    );
+
+    let alloc = "_RNvCsGIExRX8pES_7___rustc12___rust_alloc";
+    assert!(matches!(check(VEC_LENGTH, &code, alloc).status, Status::Unsupported(_)));
+}
+
+#[test]
+fn rust_literal_vec_only_exposes_the_length() {
+    let two = &[2, 0x20, 0x70, 0x47];
+    let one = &[1, 0x20, 0x70, 0x47];
+    for init in ["vec![1, 2,]", "alloc::vec![0; 2]", "vec![42u8; 2usize]"] {
+        let source = VEC_LENGTH.replace("vec![1, 2]", init);
+        assert_eq!(raw(&source, two), Status::Proved);
+        assert!(matches!(raw(&source, one), Status::Mismatch(_)));
+    }
+    let empty = VEC_LENGTH
+        .replace("1, 2", "")
+        .replace("x.len()", "x.is_empty() as usize");
+    assert_eq!(raw(&empty, one), Status::Proved);
+    let imported = VEC_LENGTH
+        .replace("alloc::vec::Vec<u8>", "Vec<u8>")
+        .replace("#[no_mangle]", "use alloc::{vec, vec::Vec}; #[no_mangle]");
+    assert_eq!(raw(&imported, two), Status::Proved);
+    let shadow = VEC_LENGTH.replace("x.len()", "let x = 1usize; x");
+    assert_eq!(raw(&shadow, one), Status::Proved);
+
+    let tick = VEC_LENGTH.replace("#[no_mangle]", "extern \"C\" {fn tick() -> u8;} #[no_mangle]");
+    for source in [
+        VEC_LENGTH
+            .replace("let x", "let mut x")
+            .replace("x.len()", "x.push(3); x.len()"),
+        VEC_LENGTH.replace("x.len()", "let y = x; y.len()"),
+        VEC_LENGTH.replace("x.len()", "x.as_ptr() as usize"),
+        VEC_LENGTH.replace("x.len()", "x.capacity()"),
+        tick.replace("1, 2", "1, unsafe {tick()}"),
+        tick.replace("1, 2", "unsafe {tick()}; 0"),
+        empty.replace(
+            "#[macro_use] extern crate alloc;",
+            "extern crate alloc; use core::unimplemented as vec;",
+        ),
+        VEC_LENGTH.replace(
+            "#[no_mangle]",
+            "macro_rules! vec { ($a:expr, $b:expr) => { alloc::vec![1] }; } #[no_mangle]",
+        ),
+        VEC_LENGTH.replace(
+            "#[no_mangle]",
+            "trait L {fn len(self) -> usize;} impl L for alloc::vec::Vec<u8> {fn len(self) -> usize {7}} #[no_mangle]",
+        ),
+    ] {
+        let s = raw(&source, two);
+        assert!(matches!(s, Status::Unsupported(_)), "{source}: {s:?}");
+    }
+}

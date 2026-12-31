@@ -537,8 +537,11 @@ impl<'a> Parser<'_, 'a> {
             if destructure::starts(*c) {
                 return self.destructure(c, depth);
             }
-            c.eat("mut");
+            let mutable = c.eat("mut");
             let name = c.binding_name()?;
+            if !mutable && self.bind_literal_vec(name, c)? {
+                return Ok(SK::Empty);
+            }
             let (ty, joint, spelling) = if c.eat(":") {
                 let mut annotation = *c;
                 let (ty, joint) = self.binding_type(c)?;

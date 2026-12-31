@@ -18199,6 +18199,7 @@ impl<'a> CExec<'a> {
             ctx.rust.char_values |= a.char_values;
             ctx.rust.core_paths |= a.core_paths;
             ctx.rust.standard_alloc |= a.standard_alloc;
+            ctx.rust.elided_vec |= a.elided_vec;
             ctx.rust.pin_drop |= a.pin_drop;
             ctx.rust.pin_poll |= a.pin_poll;
             ctx.rust.nonzero_values |= a.nonzero_values;

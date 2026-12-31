@@ -602,7 +602,11 @@ that uses that static stays unsupported.
 A static marked `#[global_allocator]` is read as the static it declares.
 The attribute registers that static as the allocator of the program and
 changes nothing else in the crate, so its other functions are checked as
-usual. The entry points rustc generates for the registration
+usual. An immutable static declared with a unit struct and initialized
+by that struct's constructor has no bytes to compare. Its name stays
+reserved. Accesses that require its address remain unsupported, as do
+explicitly exported zero-sized statics.
+The entry points rustc generates for the registration
 (`__rust_alloc` and its siblings) have no source and stay unmatched. The
 attribute on any other item, with arguments, or beside an import of the
 name `global_allocator` still prevents reading the crate.
@@ -934,15 +938,25 @@ macro has their names; when one has, this is "cyclic Rust glob imports".
 
 `#[macro_use] extern crate alloc;` names the standard alloc library
 when the build has no dependency called `alloc`. It brings `vec!` and
-`format!` into scope. Neither is expanded, since what they build needs
-the allocator: a function that uses one is `UNSUPPORTED` on its own and
-the rest of the crate is read. A definition of the same name in the
-textual scope or a named import still comes first, as it does in rustc.
+`format!` into scope. A definition of the same name in the textual
+scope or a named import still comes first, as it does in rustc.
 Every verdict of such a crate names the assumption that `alloc` is the
 standard library, which adds no other macro. A dependency named `alloc`
 supplies its own macros instead, and one that was not read (a procedural
 macro crate) prevents reading the crate. So does `#[macro_use]` on `std`,
 `core` or any crate that is not a dependency of the build.
+
+An immutable local such as `let v: alloc::vec::Vec<u8> = vec![1, 2];`
+can be queried with `v.len()` and `v.is_empty()`. An imported `Vec`
+works too. The element type must be an integer up to 64 bits. Lists
+and repeats such as `vec![0; 8]` need integer literals, even when
+the count is zero. The proof records the assumption that Rust may
+elide the allocation and deallocation. When rustc keeps a call to
+`__rust_no_alloc_shim_is_unstable_v2`, the verifier executes the
+linked instructions. A missing shim or an unmatched call that may
+construct or drop the vector leaves the function `UNSUPPORTED`.
+Access to the buffer, moves, mutation and `format!` also leave that
+function unsupported. The rest of the crate is still read.
 
 `include!("tables.rs");` in item position reads that file as items of the
 module that invokes it. A relative path starts at the directory of the

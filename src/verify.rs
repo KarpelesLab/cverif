@@ -11195,6 +11195,15 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     break;
                 }
                 crate::explain::report::note_call(&m, &name, cx.events.get(k).map(|e| e.args.len()));
+                // A local literal Vec has no allocation events in the source
+                // model. An extra binary call can be part of constructing or
+                // dropping it, even for length zero. Without an allocator
+                // model that call alone cannot establish a difference.
+                if ctx.rust.elided_vec && cx.events.get(k).is_none_or(|ev| ev.name != name) {
+                    return Err(Stop::Unsupported(format!(
+                        "unmatched call {name} while checking a Rust Vec that requires allocation elision"
+                    )));
+                }
                 // A call the source does not make here, on a path where the source divides:
                 // the division, where the code it reaches is proved to divide (see
                 // `stray_division`).  Asked only where the call is otherwise a difference (just
@@ -17276,6 +17285,11 @@ fn verify_attempt(
         out.report.assumes.push(
             "Rust #[macro_use] extern crate alloc names the standard alloc library: it brings vec! and format! into scope and no other macro".into(),
         );
+    }
+    if ctx.rust.elided_vec {
+        out.report
+            .assumes
+            .push("Rust may elide allocation and deallocation of a local integer Vec used only for its length".into());
     }
     if ctx.rust.native_tagged_abi {
         out.report.assumes.push(

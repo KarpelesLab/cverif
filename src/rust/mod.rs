@@ -59,6 +59,7 @@ pub(crate) mod symbols;
 pub(crate) mod tagged;
 mod types;
 pub(crate) mod variant;
+mod vector;
 mod wide;
 
 use crate::c::{ast::*, lex::Loc, lower, parse::Externs};
@@ -81,6 +82,7 @@ pub(crate) struct Assumptions {
     /// The crate takes `#[macro_use] extern crate alloc` for the standard
     /// alloc library, which leaves the macros of the prelude as they are.
     pub standard_alloc: bool,
+    pub elided_vec: bool,
     pub pair_abi: bool,
     pub poll_abi: bool,
     pub return_variant: Option<tagged::ReturnVariant>,
@@ -2185,6 +2187,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
                 || poll_abi
                 || enum_core_paths,
             standard_alloc: false,
+            elided_vec: false,
             non_null_values,
             non_null_dangling: false,
             cstr_ptr: false,
@@ -2299,6 +2302,7 @@ struct Parser<'p, 'a> {
     poll_methods: Option<&'a HashMap<TypeId, future::custom::Implementation<'a>>>,
     closures: HashMap<u32, closure::Closure<'a>>,
     inferred_arrays: HashMap<u32, infer::Array>,
+    vector_lengths: HashMap<u32, u32>,
     generics: Option<generic::Calls<'p, 'a>>,
     prog: &'p mut Program,
     module: &'a str,
@@ -2596,6 +2600,7 @@ pub(crate) fn parse_unit(
                 poll_methods: library.is_none().then_some(&krate.poll_methods),
                 closures: HashMap::new(),
                 inferred_arrays: HashMap::new(),
+                vector_lengths: HashMap::new(),
                 module: &module,
                 names: std::borrow::Cow::Borrowed(names),
                 generics: Some(generic::Calls {
@@ -2646,6 +2651,9 @@ pub(crate) fn parse_unit(
                 }
                 if library.map_or(macro_calls.standard_alloc, |lib| lib.standard_alloc) {
                     parser.prog.rust.get_mut(&id).unwrap().standard_alloc = true;
+                }
+                if !parser.vector_lengths.is_empty() {
+                    parser.prog.rust.get_mut(&id).unwrap().elided_vec = true;
                 }
                 if parser.unchecked {
                     parser.prog.rust.get_mut(&id).unwrap().unchecked = true;
