@@ -1166,6 +1166,62 @@ fn qualified_results_require_the_standard_owner_and_supported_layout() {
 }
 
 #[test]
+fn qualified_variants_need_a_binding_through_an_explicit_module() {
+    let ok = [0, 0x20, 7, 0x21, 0x70, 0x47];
+    let some = [1, 0x20, 7, 0x21, 0x70, 0x47];
+    for (ty, variant, code) in [
+        ("result::Result<u32,u32>", "result::Result::Ok", ok),
+        ("option::Option<u32>", "option::Option::Some", some),
+    ] {
+        let src = format!("#[no_mangle] pub fn f()->core::{ty} {{core::{variant}(7)}}");
+        assert_eq!(status(&format!("mod child {{ {src} }}"), &code), Status::Proved);
+        let through_alias = format!("mod child {{ pub use core::{variant} as Build; }} {src}")
+            .replace(&format!("{{core::{variant}(7)}}"), "{child::Build(7)}");
+        assert_eq!(status(&through_alias, &code), Status::Proved);
+        let explicit = src.replace("core::", "other::core::");
+        for item in ["pub extern crate core;", "pub use core;"] {
+            let source = format!("mod other {{ {item} }} {explicit}");
+            assert_eq!(status(&source, &code), Status::Proved, "{source}");
+        }
+        for root in ["core", "std"] {
+            let source = format!("mod other {{}} {src}").replace("core::", &format!("{root}::"));
+            let local = if root == "core" { "std" } else { "core" };
+            for invalid in [
+                format!("mod {local} {{}} {src}").replace("core::", &format!("{local}::{root}::")),
+                source.replacen(&format!("{root}::"), &format!("other::{root}::"), 1),
+                source.replace(&format!("{root}::"), &format!("crate::{root}::")),
+                source.replace(
+                    &format!("{root}::{variant}"),
+                    &format!("crate::other::{root}::{variant}"),
+                ),
+                format!(
+                    "mod other {{}} use other::{root}::{variant} as Build; #[no_mangle] fn f()->{root}::{ty} {{Build(7)}}"
+                ),
+            ] {
+                assert!(matches!(status(&invalid, &code), Status::Unsupported(_)), "{invalid}");
+            }
+        }
+    }
+}
+
+#[test]
+fn qualified_core_through_the_root_respects_the_edition() {
+    let src = "#![no_std] #[unsafe(no_mangle)] pub fn f()->crate::core::option::Option<u32> {None}";
+    let image = Image::from_raw(&[0, 0x20, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap();
+    for year in ["2015", "2024"] {
+        let mut opts = cverif::c::Options::default();
+        opts.rust.set_edition(year).unwrap();
+        let p = cverif::c::parse_text("root.rs", src, &opts).unwrap();
+        let f = verify(&p, &image, &Default::default()).funcs.remove(0);
+        if year == "2015" {
+            assert_eq!(f.status, Status::Proved);
+        } else {
+            assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
+        }
+    }
+}
+
+#[test]
 fn fieldless_empty_patterns_are_build_facts() {
     let mut opts = cverif::c::Options::default();
     for fact in [

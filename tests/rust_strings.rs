@@ -965,6 +965,22 @@ fn cstr_map_keeps_the_error_and_runs_only_on_success() {
 }
 
 #[test]
+fn mapped_cstr_requires_an_explicit_library_reexport() {
+    let src = r#"
+        mod other {}
+        #[no_mangle] fn f() -> usize {
+            other::core::ffi::CStr::from_bytes_with_nul(b"ab\0")
+                .map(|s| s.count_bytes()).unwrap_or(9) ^ 2
+        }
+    "#;
+    assert!(matches!(zero(src), Status::Unsupported(_)));
+    assert_eq!(
+        zero(&src.replace("other {}", "other { pub use core; }")),
+        Status::Proved
+    );
+}
+
+#[test]
 fn rustc_linked_cstr_map_preserves_the_first_nul_position() {
     const SOURCE: &str = include_str!("corpus/rust_cstr_map.rs");
     let names = ["map_len", "map_first"];

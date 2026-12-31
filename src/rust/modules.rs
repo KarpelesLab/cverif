@@ -609,7 +609,9 @@ impl Names {
         } else {
             self.std_shadowed |= shadows_root(head, "std");
         }
-        if self.dependencies.is_empty() {
+        // An explicit extern crate also gives a library a name through
+        // this module, even when there are no Cargo dependencies.
+        if self.dependencies.is_empty() && head.peek() != "extern" {
             return Ok(());
         }
         if head.eat("extern") && head.eat("crate") {
@@ -1227,9 +1229,19 @@ impl Names {
         // A block import applies only to a bare first segment. A path
         // through crate, self or super still names the module item.
         let first = path.split("::").next().unwrap();
+        // Resolving bare core in module m prefixes it with m, just as
+        // writing m::core at the root does. Only the latter requires
+        // m to bind core. Keep that distinction through aliases.
+        let library = |first: &str| match first {
+            "core" => !self.core_shadowed,
+            "std" => !self.std_shadowed,
+            _ => false,
+        };
+        let mut bare_library = library(first);
         let mut full = if !self.block.imports.is_empty()
             && let Some(target) = self.block.imports.get(&join(module, first))
         {
+            bare_library = self.standard_item(target).is_some();
             format!("{}{}", target, &path[first.len()..])
         } else if let Some(ty) = self.current_impl
             && (path == "Self" || path.starts_with("Self::"))
@@ -1248,6 +1260,21 @@ impl Names {
                     prefix.push_str("::");
                 }
                 prefix.push_str(segment);
+                // Generated variant and FFI paths can name the library
+                // through a module only if it imported the library. In
+                // Rust 2015 the root can have an implicit extern crate.
+                // Standard globs (hint, Ordering and integer modules)
+                // build their own absolute paths after resolution.
+                if !bare_library
+                    && matches!(segment, "core" | "std")
+                    && (prefix != segment || self.edition.krate != Some(2015))
+                    && !self.local_names.contains(&prefix)
+                    && let Some(rest) = full[prefix.len()..].strip_prefix("::")
+                    && matches!(rest.split("::").next(), Some("option" | "result" | "ffi"))
+                    && self.standard_item(&full) == Some(rest)
+                {
+                    return Err(format!("unresolved Rust library path '{prefix}'"));
+                }
                 if let Some(alias) = self.aliases.get(&prefix) {
                     // A module and an imported value can share a name.
                     // Only the last segment can refer to the value.
@@ -1265,6 +1292,7 @@ impl Names {
                         return Err(format!("cyclic Rust import of '{prefix}'"));
                     }
                     let target = self.qualify(&alias.module, &alias.path, Some(&prefix))?;
+                    bare_library = library(alias.path.split("::").next().unwrap());
                     next = Some(match full[prefix.len()..].strip_prefix("::") {
                         Some(rest) => join(&target, rest),
                         None => target,
@@ -1272,6 +1300,7 @@ impl Names {
                     break;
                 }
                 if let Some(rest) = self.core_reexport(&prefix) {
+                    bare_library = true;
                     next = Some(format!("core::{rest}{}", &full[prefix.len()..]));
                     break;
                 }
@@ -1426,6 +1455,9 @@ impl Names {
         // is declared. Anything else that binds the name, in this module
         // or elsewhere, marks the library as shadowed on its own.
         if path == local && matches!(local, "core" | "std") {
+            if !self.dependencies.contains_key(local) {
+                self.local_names.insert(join(module, local));
+            }
             return Ok(());
         }
         self.core_shadowed |= local == "core";
