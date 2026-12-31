@@ -5418,11 +5418,13 @@ fn rust_literal_vec_length_follows_the_linked_shim() {
         let r = verify(&program, &image, &Options::default());
         r.funcs.into_iter().find(|f| f.name == "f").unwrap()
     };
-    let f = check(VEC_LENGTH, &code, shim);
-    assert_eq!(f.status, Status::Proved);
-    assert!(f.assumes.iter().any(|s| s.contains("elide allocation")));
-    let wrong = VEC_LENGTH.replace("1, 2", "1, 2, 3");
-    assert!(matches!(check(&wrong, &code, shim).status, Status::Mismatch(_)));
+    for source in [VEC_LENGTH, &VEC_LENGTH.replace(": alloc::vec::Vec<u8>", "")] {
+        let f = check(source, &code, shim);
+        assert_eq!(f.status, Status::Proved);
+        assert!(f.assumes.iter().any(|s| s.contains("elide allocation")));
+        let wrong = source.replace("1, 2", "1, 2, 3");
+        assert!(matches!(check(&wrong, &code, shim).status, Status::Mismatch(_)));
+    }
 
     // A different shim body must be executed, even under the same symbol.
     let mut trap = code;

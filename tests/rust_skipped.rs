@@ -296,6 +296,41 @@ fn local_vec_elements_keep_their_type_and_evaluation() {
     let effect = function("let n = unsafe { tick() }; let v: alloc::vec::Vec<u8> = vec![n; 0]; v.len()");
     assert!(matches!(check(&effect, 0), Status::Mismatch(m) if m.contains("tick")));
 
+    // The type may come from any element. A later suffix or parameter
+    // must constrain earlier locals before numeric fallback applies.
+    for (body, n) in [
+        ("let v = vec![1, 2]; v.len()", 2),
+        ("let v = alloc::vec![x; 0]; v.is_empty() as usize", 1),
+        ("let v = vec![1, x, 3]; v.len()", 3),
+        ("let n = 1; let v = vec![n, 9u8]; (!n) as usize + v.len() - 2", 254),
+        ("let x = x as u8; let x = vec![x, x]; x.len()", 2),
+    ] {
+        let src = function(body);
+        assert_eq!(check(&src, n), Status::Proved, "{body}");
+        assert!(matches!(check(&src, n + 1), Status::Mismatch(_)), "{body}");
+    }
+    let imported = source
+        .replace("vec::Vec", "vec::Vec as Buffer")
+        .replace(": Vec<", ": Buffer<");
+    assert_eq!(check(&imported, 2), Status::Proved);
+    let inferred_effect = effect.replace(": alloc::vec::Vec<u8>", "");
+    assert!(matches!(check(&inferred_effect, 0), Status::Mismatch(m) if m.contains("tick")));
+    // A named import of a different standard macro must not count tokens.
+    let other = function("let v = vec![1, 2]; v.len()")
+        .replace("#[macro_use] extern crate alloc;", "use core::stringify as vec;");
+    assert!(matches!(check(&other, 2), Status::Unsupported(_)));
+    for body in [
+        "let n = 1; let v = vec![n]; let m: u8 = n; v.len() + m as usize",
+        "let v = vec![1u64; 268435456]; v.len()",
+        "let v = vec![1; 536870912]; v.len()",
+        "let v = vec![unsafe { tick() }; 0]; v.len()",
+        "let v = vec![true]; v.len()",
+        "let v = vec![x]; v.capacity()",
+        "let v = vec![x]; let g = move || v.len(); g()",
+    ] {
+        assert!(matches!(check(&function(body), 0), Status::Unsupported(_)), "{body}");
+    }
+
     for item in [
         "GLOBAL",
         "CONSTANT",
