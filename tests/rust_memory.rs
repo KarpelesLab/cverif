@@ -5230,6 +5230,8 @@ fn nested_zip_callbacks_keep_evaluation_order_and_require_scalar_fields() {
     assert!(matches!(raw(&src.replace("n * x", "n + x"), code), Status::Mismatch(_)));
     let inspected = src.replace(".zip([8usize", ".inspect(|_| {}).zip([8usize");
     assert_eq!(raw(&inspected, code), Status::Proved);
+    let clipped = src.replace(".skip(", ".map(|v| v).skip(");
+    assert_eq!(raw(&clipped, code), Status::Proved);
     for (limit, expected) in [(0, 2), (1, 23)] {
         let limited = src.replace(".sum", &format!(".take({limit}).sum"));
         assert_eq!(raw(&limited, &[expected, 0x20, 0x70, 0x47]), Status::Proved);
@@ -5240,7 +5242,7 @@ fn nested_zip_callbacks_keep_evaluation_order_and_require_scalar_fields() {
         src.replace("(&y, &z)", "(&y, (&z, _))"),
         src.replace(".zip([8usize", ".filter(|_| true).zip([8usize"),
         src.replace(".map(|(&x", ".map(|value| value).map(|(&x"),
-        src.replace(".skip(", ".map(|v| v).skip("),
+        src.replace(".skip(", ".map(|v| v).step_by(2).skip("),
         src.replace(".take(bump(&mut n))", ".zip([1usize,2,3].iter())"),
         "#[no_mangle] fn f(a:&[u8;2])->usize { a.iter().zip(a.iter().zip(a)).next().is_some() as usize }".into(),
         format!("trait Shadow {{ fn zip(self); }} {src}"),
@@ -5330,5 +5332,63 @@ fn nested_zip_checks_unmatched_callbacks_in_each_direction() {
                 "{rejected}: {status:?}"
             );
         }
+    }
+}
+
+#[test]
+fn thumb_nested_zip_limits() {
+    thumb_mutants(
+        "rust_nested_limits.rs",
+        &[
+            ("nested_limited", "y ^ 7", "y ^ 6"),
+            ("nested_back", ".take(4)", ".take(3)"),
+            ("nested_enum", ".skip(2)", ".skip(1)"),
+            ("nested_dynamic", "total += x", "total += x + 1"),
+        ],
+    );
+}
+
+#[test]
+fn nested_zip_limits_preserve_count_evaluation_and_reject_discarded_effects() {
+    let src = r#"
+        fn bump(n: &mut usize) -> usize { *n += 1; *n }
+        #[no_mangle] fn f()->usize {
+            let mut n = 0usize;
+            let mut total = 0usize;
+            let _ = [1usize,2,3].iter().take(bump(&mut n))
+                .zip([4usize,5,6].iter().inspect(|&&y| { total += y; }).take(bump(&mut n))
+                    .zip([7usize,8,9].iter().map(|&z| z + 3).take(bump(&mut n))).take(1))
+                .count();
+            total + n
+        }
+    "#;
+    let seven = &[7, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, seven), Status::Proved);
+    for forward in [
+        src.replace(".take(1)", ".take(1).skip(0)"),
+        src.replace("4usize,5,6].iter()", "6usize,5,4].iter().rev()")
+            .replace("}).take(bump", "}).skip(0).take(bump"),
+    ] {
+        assert_eq!(raw(&forward, seven), Status::Proved, "{forward}");
+    }
+    let empty = src.replace(".take(1)", ".take(0)");
+    assert_eq!(raw(&empty, &[3, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(&empty, seven), Status::Mismatch(_)));
+
+    // Each reversal can pull a discarded suffix through Inspect. Skipping
+    // a prefix can also run callbacks, even in the forward direction.
+    for rejected in [
+        src.replace(".count()", ".rev().count()"),
+        src.replace(".take(1)", ".rev().take(1)"),
+        src.replace(".take(1)", ".skip(1)"),
+        src.replace("}).take(bump", "}).skip(1).take(bump"),
+        src.replace("4usize,5,6].iter()", "4usize,5,6].iter().rev()")
+            .replace("}).take(bump", "}).skip(1).take(bump"),
+    ] {
+        let status = raw(&rejected, seven);
+        assert!(
+            matches!(status, Status::Unsupported(ref why) if why.contains("unmatched item")),
+            "{rejected}: {status:?}"
+        );
     }
 }

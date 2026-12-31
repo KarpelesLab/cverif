@@ -6,6 +6,15 @@ pub(super) struct Mapped<'a> {
     before: Span,
     left: Vec<Transform<'a>>,
     right: Collection<'a>,
+    limits: [Option<Box<Limit>>; 2],
+}
+
+// The span of an input before trailing take and skip adapters. A
+// backwards pull through take can run callbacks on the discarded
+// suffix. Skip can run callbacks on the prefix even going forwards.
+struct Limit {
+    original: Expr,
+    start: Option<Expr>,
 }
 
 // A Zip can run a callback even for a discarded item. Only ignore an
@@ -48,6 +57,41 @@ fn discardable(parser: &Parser<'_, '_>, first: u32, x: &Expr) -> bool {
 }
 
 impl<'a> Parser<'_, 'a> {
+    // Counts were saved once at construction. Clip in adapter order
+    // before pairing the two streams, preserving the original ordinals
+    // for any earlier enumerate or zip. Filters have no such fixed span.
+    fn zip_limit(
+        &mut self,
+        stages: &mut Vec<Transform<'a>>,
+        span: &mut Span,
+        setup: &mut Vec<Stmt>,
+    ) -> Result<Option<Box<Limit>>> {
+        let Some(first) = stages.iter().position(Transform::filters) else {
+            return Ok(None);
+        };
+        let original = span.len();
+        let mut start = None;
+        for stage in stages.drain(first..) {
+            let (count, skip) = match stage {
+                Transform::Take(n) => (n, false),
+                Transform::Skip {
+                    remaining,
+                    repeat: None,
+                } => (remaining, true),
+                _ => return Err("zip needs one output per input before trailing skip or take".into()),
+            };
+            if skip && start.is_none() {
+                start = Some(if span.reversed {
+                    span.hi.clone()
+                } else {
+                    span.lo.clone()
+                });
+            }
+            self.limit_span(span, count, skip, setup)?;
+        }
+        Ok(Some(Box::new(Limit { original, start })))
+    }
+
     pub(super) fn zip_input(
         &mut self,
         mut args: Cursor<'a>,
@@ -66,10 +110,10 @@ impl<'a> Parser<'_, 'a> {
         } else {
             self.iterator(args, setup, Pairing::Single)?
         };
-        // Both streams must produce exactly one item for each ordinal.
-        if stages.iter().chain(&other.stages).any(Transform::filters) {
-            return Err("zip needs one output per input before pairing".into());
-        }
+        let limits = [
+            self.zip_limit(stages, span, setup)?,
+            self.zip_limit(&mut other.stages, &mut other.span, setup)?,
+        ];
         let before = span.clone();
         self.limit_span(span, other.len(), false, setup)?;
         if stages.is_empty() && other.stages.is_empty() {
@@ -84,6 +128,7 @@ impl<'a> Parser<'_, 'a> {
             before,
             left,
             right: other,
+            limits,
         })));
         Ok(None)
     }
@@ -98,10 +143,16 @@ impl<'a> Parser<'_, 'a> {
         if self.prog.types.get(item.ty as usize).is_none() {
             return Err("expected a typed Rust zip input".into());
         }
-        if stages.len() == 1
-            && let Some(pair) = stages.pop_if(|s| matches!(s, Transform::Zip(_) | Transform::Pair(_)))
-        {
-            return pair.paired_item(self, pos, item, iter);
+        if let Some(pair) = stages.pop_if(|s| matches!(s, Transform::Zip(_) | Transform::Pair(_))) {
+            // An enumerate following a map only records an ordinal. Check
+            // the mapper separately from the private tuple it supplies.
+            let (item, pure) = if stages.is_empty() {
+                (item, true)
+            } else {
+                self.zip_item(stages, pos.clone(), item, iter)?
+            };
+            let (pair, pair_pure) = pair.paired_item(self, pos, item, iter)?;
+            return Ok((pair, pure && pair_pure));
         }
         // Save even a copied left operand before invoking a right mapper.
         let item = self.iter_binding(iter.body, "<zip input>", item);
@@ -160,6 +211,27 @@ impl<'a> Mapped<'a> {
             reversed: self.right.span.reversed ^ backwards,
         };
         let (right, discard_right) = parser.zip_item(self.right.stages, right_pos, right, &mut inner)?;
+        // A shortened span can hide a call to a mapper even when both
+        // sides of the zip have exactly the same length. A forward pull
+        // can run skipped callbacks only at the front. For a backwards
+        // pull require that neither end has lost any items.
+        let [a, b] = self.limits;
+        for (limit, pure, span) in [(a, discard_left, &self.before), (b, discard_right, &self.right.span)] {
+            if pure {
+                continue;
+            }
+            if let Some(limit) = limit {
+                if backwards {
+                    parser.zip_bound(limit.original, span.len(), iter.setup)?;
+                } else if let Some(start) = limit.start {
+                    if span.reversed {
+                        parser.zip_bound(start, span.hi.clone(), iter.setup)?;
+                    } else {
+                        parser.zip_bound(span.lo.clone(), start, iter.setup)?;
+                    }
+                }
+            }
+        }
         // Older core versions and non-random-access iterators can pull a
         // final left item before discovering that the right side is empty.
         // next_back can also discard the longer input's suffix. Prove that

@@ -2855,8 +2855,14 @@ requirements.
   so a right callback with effects requires proof that the right input
   is no longer than the left. Each nested zip checks this condition in
   its own traversal direction. Discarding a whole inner pair must also
-  preserve the effects of its callbacks. A filter or a length-changing adapter
-  after a callback and before `zip` remains unsupported.
+  preserve the effects of its callbacks.
+  A zip input can end in `take` and `skip` after a callback, as in
+  `a.iter().map(|&x| x ^ 3).take(5).skip(1).zip(b)`. Each count is
+  evaluated once. A forward traversal can run callbacks on a skipped
+  prefix. Traversing the zip backwards can also run them on the suffix
+  excluded by `take`. If these calls could have effects, the verifier
+  requires proof that the corresponding items were never excluded.
+  Filters and `step_by` after a callback and before `zip` remain unsupported.
 - `next`, `nth`, `last` and `find` can return a local optional pair
   from `enumerate` or `zip`. Double-ended iterators also support
   `next_back`, `nth_back` and `rfind`. For example, match
