@@ -852,6 +852,28 @@ fn ambiguous_legacy(prog: &Program, symbol: &str) -> bool {
         }
         tail = rest;
     }
+    // An escaped impl component can hold entire paths (including
+    // generic arguments). Rust uses the same app..Scope..A for an A
+    // inside fn Scope and an A in mod Scope. Check each parent of
+    // each path against the same length-prefixed names as above.
+    if tail.contains("..") {
+        use std::fmt::Write;
+        for part in tail.split('$') {
+            let Some((krate, path)) = part.split_once("..") else {
+                continue;
+            };
+            let Some((parents, _)) = path.rsplit_once("..") else {
+                continue;
+            };
+            let mut prefix = format!("_ZN{}{krate}", krate.len());
+            for parent in parents.split("..") {
+                write!(prefix, "{}{parent}", parent.len()).unwrap();
+                if prog.rust_legacy_ambiguous.contains(&prefix) {
+                    return true;
+                }
+            }
+        }
+    }
     false
 }
 
@@ -1643,6 +1665,45 @@ mod tests {
             bind(src, "_ZN3app5Bench17h5926a19c85f2d084E")["app::Bench"],
             Some(0x1000)
         );
+    }
+
+    #[test]
+    fn legacy_impl_components_keep_namespace_ambiguities() {
+        // Rust 1.95 emits only the nested impl if the outer one is
+        // inlined. Its legacy path still spells Scope::A<u16>.
+        let source = r#"
+            pub trait Read { fn get(&self) -> u32; }
+            pub mod Scope {
+                #[repr(C)] pub struct A<T>(pub T);
+                impl super::Read for A<u16> {
+                    #[inline(always)] fn get(&self) -> u32 { self.0 as u32 ^ 7 }
+                }
+            }
+            fn Scope(x: u16) -> u32 {
+                #[repr(C)] struct A<T>(T);
+                impl Read for A<u16> {
+                    #[inline(never)] fn get(&self) -> u32 { self.0 as u32 ^ 19 }
+                }
+                A(x).get()
+            }
+        "#;
+        let legacy = "_ZN54_$LT$app..Scope..A$LT$u16$GT$$u20$as$u20$app..Read$GT$3get17hfc08da52d51239c3E";
+        let target = "app::<Scope::A<u16> as Read>::get";
+        let bind = |source: &str, symbol: &str| {
+            let prog = crate::rust::parse_text("app.rs", source).unwrap();
+            let image = Image::from_raw(&[0x70, 0x47], 0x1000, &format!("1000 T {symbol}\n")).unwrap();
+            roots(&prog, &image).addr
+        };
+        assert!(bind(source, legacy).is_empty());
+        assert_eq!(
+            bind(&source.replace("fn Scope(", "fn Scope2("), legacy)[target],
+            Some(0x1000)
+        );
+        // v0 distinguishes the module from the function.
+        let module = "_RNvXNtCsli3NGoEiSOP_3app5ScopeINtB2_1AtENtB4_4Read3get";
+        let function = "_RNvXNvCsli3NGoEiSOP_3app5ScopeINtB2_1AtENtB4_4Read3get";
+        assert_eq!(bind(source, module)[target], Some(0x1000));
+        assert!(bind(source, function).is_empty());
     }
 
     #[test]
