@@ -382,7 +382,7 @@ pub(crate) fn non_null_slice_option(p: &Program, ty: TypeId) -> bool {
 /// says whether the reference is carried by tag one (Some or Err).
 pub(crate) fn borrow_variant(p: &Program, ty: TypeId) -> Option<(TypeId, bool)> {
     if let Some(inner) = option::payload(p, ty) {
-        return borrowed(p, inner).then_some((inner, true));
+        return (borrowed(p, inner) || cstr::view(p, inner)).then_some((inner, true));
     }
     if let Some(&inner) = p.rust_polls.get(&ty) {
         return borrowed(p, inner).then_some((inner, false));
@@ -392,12 +392,7 @@ pub(crate) fn borrow_variant(p: &Program, ty: TypeId) -> Option<(TypeId, bool)> 
 }
 
 pub(crate) fn slice_variant(p: &Program, ty: TypeId) -> Option<(TypeId, bool)> {
-    if let Some(inner) = option::payload(p, ty)
-        && cstr::view(p, inner)
-    {
-        return Some((inner, true));
-    }
-    borrow_variant(p, ty).filter(|&(inner, _)| memory::slice_elem(p, inner).is_some())
+    borrow_variant(p, ty).filter(|&(inner, _)| memory::slice_elem(p, inner).is_some() || cstr::view(p, inner))
 }
 
 pub(crate) fn thin_variant(p: &Program, ty: TypeId) -> Option<(TypeId, bool)> {
@@ -622,19 +617,7 @@ pub(super) fn signature_type(
     module: &str,
     c_abi: bool,
 ) -> Result<TypeId> {
-    signature_slot(c, prog, names, module, c_abi, false)
-}
-
-pub(super) fn signature_slot(
-    c: &mut Cursor<'_>,
-    prog: &mut Program,
-    names: &Names,
-    module: &str,
-    c_abi: bool,
-    result: bool,
-) -> Result<TypeId> {
-    let native_result = result && !c_abi;
-    if native_result && let Some(view) = cstr::reference(c, prog, names, module)? {
+    if !c_abi && let Some(view) = cstr::reference(c, prog, names, module)? {
         return Ok(view);
     }
     let mut path = *c;
@@ -695,7 +678,7 @@ pub(super) fn signature_slot(
             return Ok(ty);
         }
         c.expect("<")?;
-        if native_result
+        if !c_abi
             && name == "Option"
             && let Some(view) = cstr::reference(c, prog, names, module)?
         {

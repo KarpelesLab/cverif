@@ -1114,7 +1114,7 @@ pub fn image_init<'a>(
         {
             dc.push((a as u32, size));
         }
-        ctx.tm.load(epoch, addr, size)
+        ctx.input_load(epoch, addr, size)
     }
 }
 

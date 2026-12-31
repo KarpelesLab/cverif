@@ -4246,7 +4246,7 @@ impl<'a> CEnv<'a> {
             // again, and a wrong proof of one that kept the old value in a register).
             // Before any call the two readings are the same term.
             if epoch == 0 || self.surely_in(ctx, addr, size, lo, hi) {
-                return ctx.tm.load(0, addr, size);
+                return ctx.input_load(0, addr, size);
             }
         }
         // At a fixed address the image may supply the bytes even though
@@ -4261,7 +4261,7 @@ impl<'a> CEnv<'a> {
         {
             ctx.symbolic_rom_read = true;
         }
-        ctx.tm.load(epoch, addr, size)
+        ctx.input_load(epoch, addr, size)
     }
 }
 

@@ -426,6 +426,9 @@ pub struct Ctx {
     /// only once a path reads through a pointer that may point into a local (see
     /// `mem_read`): elsewhere they are only weight for the solver.
     pub stack_facts: Vec<T>,
+    /// External Rust C strings, as (data pointer, one-past address).
+    /// A null pointer denotes a missing optional argument.
+    pub(crate) cstr_inputs: Vec<(T, T)>,
     /// Conditions under which the C program has defined behaviour on this path.
     pub ub: Vec<T>,
     /// Conditions of `ub` the binary may not be compared under yet, each replaced in `ub` by
@@ -892,6 +895,7 @@ impl Ctx {
             prover: Prover::new(),
             pc: Vec::new(),
             stack_facts: Vec::new(),
+            cstr_inputs: Vec::new(),
             ub: Vec::new(),
             lazy: FxHashMap::default(),
             lazy_needed: TermBits::default(),
@@ -3626,6 +3630,16 @@ impl Ctx {
             }
         }
         Some(())
+    }
+
+    /// An initial load on either side of the comparison. Input validity
+    /// only describes the entry snapshot, never the results of writes.
+    pub(crate) fn input_load(&mut self, epoch: u32, addr: T, size: u8) -> T {
+        let value = self.tm.load(epoch, addr, size);
+        if epoch == 0 && !self.cstr_inputs.is_empty() {
+            crate::rust::cstr::assume_read(self, addr, size, value);
+        }
+        value
     }
 
     /// Read `size` bytes at `addr`.  `init` supplies the value of never-written memory.

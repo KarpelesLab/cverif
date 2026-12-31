@@ -148,7 +148,7 @@ impl<'a> Parser<'_, 'a> {
             return option_type(self.prog, inner);
         }
         c.expect("<")?;
-        let inner = if c.peek() == "(" {
+        let inner = if matches!(c.peek(), "(" | "&") {
             self.local_type(c)?
         } else {
             c.ty(self.prog, &self.names, self.module)?

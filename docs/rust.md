@@ -2594,11 +2594,17 @@ requirements.
   `b"x\0\xff"` gives the string `"x"` because `to_str()` validates
   only the prefix. Include the linked code for any conversion that
   rustc leaves out of line.
-- A native Rust function can return `&CStr` or `Option<&CStr>`. The
-  verifier checks the pointer in `r0` and the byte length **including**
-  the final zero in `r1`. For example, returning `c"cat"` gives a length
-  of four. For `None`, only the null pointer in `r0` is observable.
-  Arguments of these types and C ABI results remain unsupported.
+- Native Rust functions can take and return `&CStr` and
+  `Option<&CStr>`. The two words are the pointer and the byte length
+  **including** the final zero. Results use `r0` and `r1`. For example,
+  returning `c"cat"` gives a length of four. For `None`, only the null
+  pointer is observable. A present input must span one allocation,
+  fit in `isize::MAX` bytes and contain exactly one zero at the end.
+  Two inputs can share a suffix. The verifier applies these byte
+  requirements to the initial memory as the function reads it.
+  For an optional UI label, `text.map_or(core::ptr::null(), CStr::as_ptr)`
+  passes the data pointer or a null pointer. Passing the two-word
+  references themselves through the C ABI remains unsupported.
 - The methods `make_ascii_uppercase` and `make_ascii_lowercase` modify
   a mutable string, byte slice, byte array, `u8` or `char` in place.
   They leave non-ASCII values unchanged. For example, uppercasing

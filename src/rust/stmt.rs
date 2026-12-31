@@ -367,6 +367,10 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn local_type(&mut self, c: &mut Cursor<'_>) -> Result<TypeId> {
+        if let Some(view) = cstr::reference(c, self.prog, &self.names, self.module)? {
+            self.core_paths = true;
+            return Ok(view);
+        }
         let mut path = *c;
         if let Ok(name) = methods::qualified(&mut path, &self.names, self.module) {
             match self.names.standard_item(&name) {

@@ -1414,7 +1414,7 @@ fn rustc_cstr_results_check_the_pointer_and_terminated_length() {
 }
 
 #[test]
-fn cstr_returns_require_a_native_result_and_the_standard_type() {
+fn cstr_signatures_require_the_native_abi_and_standard_type() {
     let none = "#[no_mangle] fn f()->core::option::Option<&'static core::ffi::CStr> { None }";
     // movs r0, #0; bx lr leaves r1 unconstrained.
     assert_eq!(zero(none), Status::Proved);
@@ -1423,11 +1423,82 @@ fn cstr_returns_require_a_native_result_and_the_standard_type() {
     for src in [
         r#"#[no_mangle] extern "C" fn f()->&'static core::ffi::CStr { c"x" }"#,
         r#"#[no_mangle] extern "C" fn f()->Option<&'static core::ffi::CStr> { None }"#,
-        "#[no_mangle] fn f(_s:&core::ffi::CStr)->u32 { 0 }",
-        "#[no_mangle] fn f(_s:Option<&core::ffi::CStr>)->u32 { 0 }",
+        r#"#[no_mangle] extern "C" fn f(_s:&core::ffi::CStr)->u32 { 0 }"#,
+        r#"#[no_mangle] extern "C" fn f(_s:Option<&core::ffi::CStr>)->u32 { 0 }"#,
+        "#[no_mangle] fn f(_s:&mut core::ffi::CStr)->u32 { 0 }",
         "struct CStr; #[no_mangle] fn f()->Option<&'static CStr> { None }",
     ] {
         let status = zero(src);
         assert!(matches!(status, Status::Unsupported(_)), "{src}: {status:?}");
     }
+}
+
+#[test]
+fn rustc_cstr_arguments_preserve_pointer_length_and_absence() {
+    let mut opts = cverif::c::Options::default();
+    for flag in ["target_arch=\"arm\"", "target_os=\"none\"", "target_abi=\"eabi\""] {
+        opts.rust.add_cfg(flag).unwrap();
+    }
+    rust_source::check_fixture_configured("rust_cstr_input", 9, &opts, |image| {
+        let source = include_str!("corpus/rust_cstr_input.rs");
+        let changed = source
+            .replace("s.count_bytes()\n", "s.count_bytes() + 1\n")
+            .replace("    s.to_bytes_with_nul()\n", "    s.to_bytes()\n")
+            .replace("nul()[0]", "nul()[0] ^ 1")
+            .replace("] == 0", "] != 0")
+            .replace("s.is_empty()", "!s.is_empty()")
+            .replace("None => 99", "None => 98")
+            .replace("    s\n}", "    None\n}")
+            .replace(" ^ d\n", " ^ d ^ 1\n");
+        let changed = changed.replace("text.map_or(core::ptr::null(), CStr::as_ptr)", "core::ptr::null()");
+        let p = cverif::c::parse_text("changed.rs", &changed, &opts).unwrap();
+        let wrong = verify(&p, image, &Default::default());
+        assert_eq!(wrong.funcs.len(), 9);
+        for f in wrong.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+            assert!(f.assumes.iter().any(|s| s.contains("native &CStr arguments")), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn cstr_arguments_have_one_nul_at_the_end() {
+    for body in [
+        "s.to_bytes_with_nul()[s.count_bytes()] as usize",
+        "(i < s.count_bytes() && s.to_bytes()[i] == 0) as usize",
+        "let t: &CStr = s; let v: Option<&CStr> = Some(t); (v.unwrap().count_bytes() != s.count_bytes()) as usize",
+    ] {
+        let src = format!("use core::ffi::CStr; #[no_mangle] fn f(s:&CStr,i:usize)->usize {{ {body} }}");
+        assert_eq!(zero(&src), Status::Proved, "{body}");
+    }
+    for body in ["s.to_bytes_with_nul()[0] as usize", "s.is_empty() as usize"] {
+        let src = format!("use core::ffi::CStr; #[no_mangle] fn f(s:&CStr)->usize {{ {body} }}");
+        assert!(matches!(zero(&src), Status::Mismatch(_)), "{body}");
+    }
+}
+
+#[test]
+fn cstr_arguments_can_share_a_terminator() {
+    let compare = |body: &str| {
+        zero(&format!(
+            "use core::ffi::CStr; #[no_mangle] fn f(a:&CStr, b:&CStr)->usize {{
+                let pa = a.to_bytes_with_nul().as_ptr() as usize;
+                let pb = b.to_bytes_with_nul().as_ptr() as usize;
+                ({body}) as usize
+            }}"
+        ))
+    };
+    assert_eq!(
+        compare("pa == pb && a.count_bytes() != b.count_bytes()"),
+        Status::Proved
+    );
+    // The second string can be the empty suffix of a one-byte string.
+    assert!(matches!(
+        compare("pa + 1 == pb && a.count_bytes() == 1 && b.count_bytes() == 0"),
+        Status::Mismatch(_)
+    ));
+    assert_eq!(
+        compare("pa + 1 == pb && a.count_bytes() == 1 && b.count_bytes() == 1"),
+        Status::Proved
+    );
 }

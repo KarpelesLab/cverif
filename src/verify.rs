@@ -11893,7 +11893,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     let (ptr, len, active) = cx.slice_result_words(ctx, v, ret_ty);
                     // Logical CStr views count only bytes before NUL.
                     // The checked isize bound leaves room for this byte.
-                    let len = if crate::rust::cstr_result(p, ret_ty) {
+                    let len = if crate::rust::cstr_view(p, ret_ty) {
                         ctx.rust.cstr_return = true;
                         ctx.tm.add_const(len, 1)
                     } else {
@@ -15905,6 +15905,10 @@ fn verify_attempt(
                 words[0] = ctx.tm.concat(hi, lo);
                 words.pop();
             }
+            if crate::rust::cstr_view(prog, ty) {
+                let optional = crate::rust::tagged::slice_variant(prog, ty).is_some();
+                crate::rust::cstr::assume_input(&mut ctx, &mut words, optional, &mut pre);
+            }
             if let Some((inner, set)) = crate::rust::tagged::borrow_variant(prog, ty) {
                 // Only the pointer and (for a slice) length travel across
                 // the ABI. Rebuild the logical tag from the pointer.
@@ -17319,6 +17323,11 @@ fn verify_attempt(
         out.report.assumes.push(
             "Present Rust slice arguments use a non-null data pointer followed by a 32-bit length, span at most isize::MAX bytes and have a non-wrapping one-past address, including with the C ABI"
                 .into(),
+        );
+    }
+    if !ctx.cstr_inputs.is_empty() {
+        out.report.assumes.push(
+            "Rust native &CStr arguments include exactly one final NUL in their length. None has a null pointer and an unspecified length".into(),
         );
     }
     if ctx.rust.slice_disjoint {

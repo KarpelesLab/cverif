@@ -1,6 +1,7 @@
 //! A local CStr view remembers the original pointer and the length
 //! *excluding* its first NUL. A native return adds the terminator back.
 use super::{block_expr::sequence, expr::expr, *};
+use crate::{sym::Ctx, term::T};
 
 const VIEW: &str = "<Rust &CStr>";
 const BORROWED: &str = "<Rust &&CStr>";
@@ -12,8 +13,67 @@ pub(super) fn view(p: &Program, ty: TypeId) -> bool {
     matches!(p.types.get(ty as usize), Some(Type::Record(id)) if p.records[*id as usize].name.as_deref() == Some(VIEW))
 }
 
-/// Recognize a shared CStr reference in a native result. Accepting it
-/// as an input would require validating every byte through the NUL.
+/// Decode a native argument before rebuilding the private Option tag.
+/// The pointer and the ABI length include the terminator. Only the
+/// logical length stored in the source view excludes it.
+pub(crate) fn assume_input(ctx: &mut Ctx, words: &mut [T], optional: bool, pre: &mut Vec<T>) {
+    let (data, bytes) = (words[0], words[1]);
+    let tm = &mut ctx.tm;
+    let active = tm.nonzero(data);
+    if !optional {
+        pre.push(active);
+    }
+    let absent = tm.not(active);
+    let end = tm.add(data, bytes);
+    let forward = tm.ult(data, end);
+    let limit = tm.konst(32, i32::MAX as u64);
+    let fits = tm.ule(bytes, limit);
+    let valid = tm.and(forward, fits);
+    pre.push(tm.or(absent, valid));
+    // Two valid strings may overlap only if they end at the same NUL.
+    for &(other, next) in &ctx.cstr_inputs {
+        let before = tm.ule(end, other);
+        let after = tm.ule(next, data);
+        let disjoint = tm.or(before, after);
+        let shared = tm.eq(end, next);
+        let possible = tm.or(disjoint, shared);
+        let present = tm.nonzero(other);
+        let both = tm.and(active, present);
+        let missing = tm.not(both);
+        pre.push(tm.or(missing, possible));
+    }
+    ctx.cstr_inputs.push((data, end));
+    words[1] = tm.add_const(bytes, u64::MAX);
+}
+
+/// Instantiate the NUL invariant only at bytes actually read, without
+/// unrolling a scan or assuming anything about another memory snapshot.
+pub(crate) fn assume_read(ctx: &mut Ctx, addr: T, size: u8, value: T) {
+    let tm = &mut ctx.tm;
+    for &(data, end) in &ctx.cstr_inputs {
+        let active = tm.nonzero(data);
+        let last = tm.add_const(end, u64::MAX);
+        for i in 0..size {
+            let at = tm.add_const(addr, i.into());
+            let lower = tm.ule(data, at);
+            let upper = tm.ult(at, end);
+            let inside = tm.and(lower, upper);
+            let live = tm.and(active, inside);
+            let outside = tm.not(live);
+            let byte = tm.extract(value, i * 8, 8);
+            let nonzero = tm.nonzero(byte);
+            let nul = tm.not(nonzero);
+            let terminal = tm.eq(at, last);
+            let valid = tm.eq(nul, terminal);
+            let fact = tm.or(outside, valid);
+            if !tm.is_true(fact) && !ctx.pc.contains(&fact) {
+                ctx.pc.push(fact);
+            }
+        }
+    }
+}
+
+/// Recognize only a shared reference to the standard CStr type.
 pub(super) fn reference(c: &mut Cursor<'_>, p: &mut Program, names: &Names, module: &str) -> Result<Option<TypeId>> {
     let mut tail = *c;
     if !tail.eat("&") {
@@ -279,5 +339,35 @@ impl Parser<'_, '_> {
             _ => return Err(format!("unsupported Rust CStr method '{name}'")),
         };
         Ok(sequence(save, result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_bytes_only_constrain_the_initial_string() {
+        let mut ctx = Ctx::new(Default::default());
+        let start = ctx.tm.konst(32, 0x1001);
+        let n = ctx.tm.konst(32, 2);
+        let mut pre = Vec::new();
+        assume_input(&mut ctx, &mut [start, n], false, &mut pre);
+        ctx.restart(&pre);
+        // One wide load spans both ends of the input string.
+        let base = ctx.tm.konst(32, 0x1000);
+        let word = ctx.input_load(0, base, 4);
+        for off in 0..4 {
+            let byte = ctx.tm.extract(word, off * 8, 8);
+            let nonzero = ctx.tm.nonzero(byte);
+            let zero = ctx.tm.not(nonzero);
+            assert_eq!(ctx.implied(nonzero), off == 1);
+            assert_eq!(ctx.implied(zero), off == 2);
+        }
+        let later = ctx.input_load(1, start, 1);
+        let nonzero = ctx.tm.nonzero(later);
+        assert!(!ctx.implied(nonzero));
+        let zero = ctx.tm.not(nonzero);
+        assert!(!ctx.implied(zero));
     }
 }

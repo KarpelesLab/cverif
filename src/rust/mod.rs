@@ -18,7 +18,7 @@ mod cmp;
 mod combinator;
 mod constant;
 mod conversion;
-mod cstr;
+pub(crate) mod cstr;
 mod deque;
 mod derive;
 mod destructure;
@@ -191,7 +191,7 @@ pub(crate) fn native_slice_result(prog: &Program, fid: u32) -> bool {
     prog.rust.get(&fid).is_some_and(|a| a.slice_return_abi)
 }
 
-pub(crate) fn cstr_result(prog: &Program, ty: TypeId) -> bool {
+pub(crate) fn cstr_view(prog: &Program, ty: TypeId) -> bool {
     cstr::view(prog, option::payload(prog, ty).unwrap_or(ty))
 }
 
@@ -729,7 +729,7 @@ fn signature(
             nonreturning = true;
             VOID
         } else {
-            tagged::signature_slot(head, prog, names, module, c_abi, true)?
+            tagged::signature_type(head, prog, names, module, c_abi)?
         }
     } else {
         VOID
@@ -753,6 +753,9 @@ fn signature(
         }
         if memory::fixed(prog, ty).is_some_and(|(elem, _)| names.types.is_struct(elem)) {
             return Err("Rust array of structs passed by value".into());
+        }
+        if c_abi && cstr_view(prog, ty) {
+            return Err("passing a Rust CStr through the C ABI".into());
         }
         if c_abi
             && (types::is_tuple(prog, ty)
@@ -2250,10 +2253,9 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
                 .iter()
                 .chain([&ty.ret])
                 .any(|&t| t != BOOL && tagged::boolean_scalar(prog, t)),
-            slice_abi: ty
-                .params
-                .iter()
-                .any(|&t| memory::slice_elem(prog, t).is_some() || tagged::slice_variant(prog, t).is_some()),
+            slice_abi: ty.params.iter().any(|&t| {
+                memory::slice_elem(prog, t).is_some() || tagged::slice_variant(prog, t).is_some() || cstr::view(prog, t)
+            }),
             slice_return_abi: !c_abi
                 && (memory::slice_elem(prog, ty.ret).is_some()
                     || tagged::slice_variant(prog, ty.ret).is_some()
@@ -2271,7 +2273,7 @@ fn register_function(prog: &mut Program, id: u32, abi: Abi, mangled: bool, metho
                     .params
                     .iter()
                     .chain([&ty.ret])
-                    .any(|&t| tagged::slice_variant(prog, t).is_some() && !cstr_result(prog, t)),
+                    .any(|&t| tagged::slice_variant(prog, t).is_some() && !cstr_view(prog, t)),
             thin_variant_abi: !c_abi
                 && ty
                     .params
