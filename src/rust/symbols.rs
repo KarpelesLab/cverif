@@ -968,7 +968,12 @@ pub(crate) fn runtime_helper(symbol: &str) -> bool {
         || (symbol.contains("4core3ffi5c_str")
             && decode(symbol).is_some_and(|(name, method)| {
                 method != Some(false)
-                    && matches!(name.as_str(), "core::ffi::c_str::CStr::from_bytes_until_nul" | "core::ffi::c_str::CStr::to_str")
+                    && matches!(
+                        name.as_str(),
+                        "core::ffi::c_str::CStr::from_bytes_until_nul"
+                            | "core::ffi::c_str::CStr::from_bytes_with_nul"
+                            | "core::ffi::c_str::CStr::to_str"
+                    )
             }))
         || deque_helper(symbol)
         || iterator::legacy(symbol)
@@ -1537,6 +1542,9 @@ mod tests {
         ] {
             assert!(runtime_helper(name), "{name}");
             assert!(runtime_helper(&name.replace("20from_bytes_until_nul", "6to_str")));
+            assert!(runtime_helper(
+                &name.replace("20from_bytes_until_nul", "19from_bytes_with_nul")
+            ));
             assert!(!runtime_helper(&name.replace("4core", "4user")));
             assert!(!runtime_helper(&name.replace("CStr", "Test")));
             assert!(!runtime_helper(&name.replace("until", "after")));

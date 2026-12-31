@@ -158,6 +158,7 @@ impl<'a> Parser<'_, 'a> {
         if option::payload(self.prog, ty).is_some()
             || self.prog.rust_results.contains_key(&ty)
             || self.prog.rust_polls.contains_key(&ty)
+            || cstr::with_nul_error(self.prog, ty)
         {
             return self.option_match(test, arms, depth);
         }

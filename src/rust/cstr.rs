@@ -3,30 +3,81 @@
 use super::{block_expr::sequence, expr::expr, *};
 
 const VIEW: &str = "<Rust &CStr>";
+const ERROR: &str = "<Rust FromBytesWithNulError>";
+const EXACT: &str = "<Rust Result<&CStr, FromBytesWithNulError>>";
+const UNTIL: &str = "<Rust Result<&CStr, FromBytesUntilNulError>>";
 
 pub(super) fn view(p: &Program, ty: TypeId) -> bool {
     matches!(p.types.get(ty as usize), Some(Type::Record(id)) if p.records[*id as usize].name.as_deref() == Some(VIEW))
 }
 
-fn result_type(p: &mut Program) -> Result<(TypeId, TypeId)> {
-    const RESULT: &str = "<Rust Result<&CStr, FromBytesUntilNulError>>";
-    if let Some((&result, &(ok, _))) = p.rust_results.iter().find(
-        |(ty, _)| matches!(p.ty(**ty), Type::Record(id) if p.records[*id as usize].name.as_deref() == Some(RESULT)),
-    ) {
+pub(super) fn with_nul_error(p: &Program, ty: TypeId) -> bool {
+    matches!(p.types.get(ty as usize), Some(Type::Record(id)) if p.records[*id as usize].name.as_deref() == Some(ERROR))
+}
+
+pub(super) fn with_nul_result(p: &Program, ty: TypeId) -> bool {
+    p.rust_results
+        .get(&ty)
+        .is_some_and(|&(ok, err)| view(p, ok) && with_nul_error(p, err))
+}
+
+/// Resolve the variant in the caller's namespace, including aliased
+/// imports. The positive tag of this private enum denotes a missing NUL.
+pub(super) fn error_variant(c: &mut Cursor<'_>, names: &Names, module: &str) -> Option<bool> {
+    let path = methods::qualified(c, names, module).ok()?;
+    match names.standard_item(&path)? {
+        "ffi::FromBytesWithNulError::NotNulTerminated" => Some(true),
+        "ffi::FromBytesWithNulError::InteriorNul" => Some(false),
+        _ => None,
+    }
+}
+
+fn result_type(p: &mut Program, exact: bool) -> Result<(TypeId, TypeId)> {
+    let name = if exact { EXACT } else { UNTIL };
+    if let Some((&result, &(ok, _))) = p
+        .rust_results
+        .iter()
+        .find(|(ty, _)| matches!(p.ty(**ty), Type::Record(id) if p.records[*id as usize].name.as_deref() == Some(name)))
+    {
         return Ok((result, ok));
     }
-    let ptr = p.ptr_to(UCHAR);
-    let ok = types::layout(p, VIEW.into(), vec![("data".into(), ptr), ("length".into(), UINT)])?;
-    // FromBytesUntilNulError carries no payload but is not ().
-    let err = p.distinct_copy(VOID);
-    let result = tagged::layout(p, RESULT, [ok, err], "error")?;
+    // Both constructors return the same view. Their error types differ,
+    // even when a caller inspects only the Result discriminant.
+    let ok = if let Some(&(ok, _)) = p.rust_results.values().find(|&&(ok, _)| view(p, ok)) {
+        ok
+    } else {
+        let ptr = p.ptr_to(UCHAR);
+        types::layout(p, VIEW.into(), vec![("data".into(), ptr), ("length".into(), UINT)])?
+    };
+    let (result, err) = if exact {
+        // Keep both private payloads so a position can never be read as
+        // part of the view. Only InteriorNul (tag 0) exposes the offset.
+        let err = types::layout(
+            p,
+            ERROR.into(),
+            vec![("<missing>".into(), BOOL), ("position".into(), UINT)],
+        )?;
+        let result = types::layout(
+            p,
+            name.into(),
+            vec![
+                ("<view>".into(), ok),
+                ("<error>".into(), err),
+                ("<failed>".into(), BOOL),
+            ],
+        )?;
+        (result, err)
+    } else {
+        let err = p.distinct_copy(VOID);
+        (tagged::layout(p, name, [ok, err], "error")?, err)
+    };
     p.rust_results.insert(result, (ok, err));
     Ok((result, ok))
 }
 
 impl Parser<'_, '_> {
-    pub(super) fn cstr_until_nul(&mut self, loc: Loc, data: Expr, len: Expr) -> Result<Expr> {
-        let (ty, ok) = result_type(self.prog)?;
+    pub(super) fn cstr_from_bytes(&mut self, loc: Loc, data: Expr, len: Expr, exact: bool) -> Result<Expr> {
+        let (ty, ok) = result_type(self.prog, exact)?;
         let (init_data, data) = self.save("<CStr data>", data);
         let (init_len, len) = self.save("<CStr limit>", len);
         let (init_index, index) = self.save("<CStr index>", expr(loc, UINT, EK::Const(0)));
@@ -47,11 +98,24 @@ impl Parser<'_, '_> {
             ),
         );
         let EK::Load(place) = &index.kind else { unreachable!() };
-        let advance = stmt(SK::Expr(expr(loc, UINT, EK::Assign(place.clone(), Box::new(next)))));
+        let advance = stmt(SK::Expr(expr(
+            loc,
+            UINT,
+            EK::Assign(place.clone(), Box::new(next.clone())),
+        )));
         let scan = stmt(SK::While(more, Box::new(stmt(SK::Block(vec![stop, advance])))));
-        let missing = self.binary("==", index.clone(), len)?;
-        let view = self.aggregate(loc, ok, vec![(0, data), (4, index)]);
-        let result = self.aggregate(loc, ty, vec![(0, view), (8, missing)]);
+        let missing = self.binary("==", index.clone(), len.clone())?;
+        let view = self.aggregate(loc, ok, vec![(0, data), (4, index.clone())]);
+        let result = if exact {
+            // On the non-missing arm index < len, so index + 1 fits.
+            let trailing = self.binary("!=", next, len)?;
+            let failed = self.binary("||", missing.clone(), trailing)?;
+            let err = self.prog.rust_results[&ty].1;
+            let error = self.aggregate(loc, err, vec![(0, missing), (4, index)]);
+            self.aggregate(loc, ty, vec![(0, view), (8, error), (16, failed)])
+        } else {
+            self.aggregate(loc, ty, vec![(0, view), (8, missing)])
+        };
         let setup = vec![
             stmt(SK::Expr(init_data)),
             stmt(SK::Expr(init_len)),

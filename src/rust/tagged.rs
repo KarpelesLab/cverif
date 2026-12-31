@@ -582,7 +582,7 @@ pub(crate) fn native_word_pair(p: &Program, fid: u32, ty: TypeId) -> Option<&[Fi
 pub(super) fn result_type(prog: &mut Program, ok: TypeId, err: TypeId) -> Result<TypeId> {
     if [ok, err].iter().any(|&t| prog.types.get(t as usize).is_none())
         || ok != err
-            && !(cstr::view(prog, ok) && err == VOID)
+            && !(cstr::view(prog, ok) && (err == VOID || cstr::with_nul_error(prog, err)))
             && !char_result::supported(prog, ok, err)
             && !explicit_tag_arms(prog, ok, err)
             && niche_arms(prog, ok, err).is_none()
@@ -699,9 +699,12 @@ impl Parser<'_, '_> {
     /// A mixed Result holds integer bits in its logical slot. Recover
     /// the selected value without rounding a float or quieting a NaN.
     pub(super) fn project_result(&mut self, slot: Expr, ty: TypeId) -> Expr {
-        if slot.ty != ty && string::utf8_result(self.prog, slot.ty) {
+        if slot.ty != ty && (cstr::with_nul_result(self.prog, slot.ty) || string::utf8_result(self.prog, slot.ty)) {
+            // These private results store an eight-byte view before
+            // the error, forwarding the whole record until projection.
             let EK::Load(place) = &slot.kind else { unreachable!() };
-            variant::member(place, ty, if string::utf8_error(self.prog, ty) { 8 } else { 0 })
+            let err = self.prog.rust_results[&slot.ty].1;
+            variant::member(place, ty, if ty == err { 8 } else { 0 })
         } else if slot.ty != ty && char_result::ok_tag(self.prog, slot.ty).is_some() {
             self.project_char_result(slot, ty)
         } else if unit(self.prog, ty) {
@@ -786,6 +789,15 @@ impl Parser<'_, '_> {
         let &(ok, err) = self.prog.rust_results.get(&ty).ok_or("expected a Result type")?;
         let loc = x.loc;
         let value = self.resolve(x, if error { err } else { ok })?;
+        if cstr::with_nul_result(self.prog, ty) {
+            let (view, payload) = if error {
+                (self.absent_payload(loc, ok), value)
+            } else {
+                (value, self.absent_payload(loc, err))
+            };
+            let failed = expr(loc, BOOL, EK::Const(u64::from(error)));
+            return Ok(self.aggregate(loc, ty, vec![(0, view), (8, payload), (16, failed)]));
+        }
         if string::utf8_result(self.prog, ty) {
             let (view, status) = if error {
                 (self.absent_payload(loc, ok), value)

@@ -847,6 +847,7 @@ impl Names {
             || matches!(
                 item,
                 "ffi::CStr::from_bytes_until_nul"
+                    | "ffi::CStr::from_bytes_with_nul"
                     | "str::from_utf8"
                     | "str::from_utf8_mut"
                     | "str::from_utf8_unchecked"

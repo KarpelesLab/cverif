@@ -23,7 +23,7 @@ pub(super) fn payload(prog: &Program, ty: TypeId) -> Option<TypeId> {
 // These local payloads have private layouts. Scalars and borrowed
 // slices in a tuple cannot hide an owned guard.
 fn local_payload(prog: &Program, ty: TypeId) -> bool {
-    if string::utf8_error(prog, ty) || cstr::view(prog, ty) {
+    if string::utf8_error(prog, ty) || cstr::view(prog, ty) || cstr::with_nul_error(prog, ty) {
         return true;
     }
     if let Some(inner) = payload(prog, ty) {
@@ -346,6 +346,11 @@ impl<'a> Parser<'_, 'a> {
         }
         let loc = x.loc;
         let poll = self.prog.rust_polls.contains_key(&x.ty);
+        if cstr::with_nul_error(self.prog, x.ty) {
+            let (save, local) = self.save("<NUL error>", x);
+            let EK::Load(place) = &local.kind else { unreachable!() };
+            return Ok((save, variant::member(place, UINT, 4), variant::member(place, BOOL, 0)));
+        }
         let inner = payload(self.prog, x.ty)
             .or_else(|| self.prog.rust_polls.get(&x.ty).copied())
             .or_else(|| {
@@ -356,6 +361,11 @@ impl<'a> Parser<'_, 'a> {
             })
             .ok_or("expected Option, Poll or Result")?;
         let (save, local) = self.save("<receiver>", x);
+        if cstr::with_nul_result(self.prog, local.ty) {
+            let EK::Load(place) = &local.kind else { unreachable!() };
+            let failed = variant::member(place, BOOL, 16);
+            return Ok((save, local, failed));
+        }
         if string::utf8_result(self.prog, local.ty) {
             let EK::Load(place) = &local.kind else { unreachable!() };
             let status = variant::member(place, ULLONG, 8);
@@ -736,7 +746,7 @@ enum Pattern<'a> {
     Wildcard,
     Tag(bool),
     Tuple(bool, Cursor<'a>),
-    Nested(Box<Pattern<'a>>),
+    Nested(Box<Pattern<'a>>, TypeId),
     Alternatives(Vec<Pattern<'a>>),
     Payload {
         positive: bool,
@@ -789,15 +799,15 @@ impl Coverage {
 }
 
 impl Pattern<'_> {
-    // The deepest supported path is Ready(Some(Ok(v))) or
-    // Ready(Some(Err(e))). A shallower positive leaf spans every
+    // The deepest supported paths include Ready(Some(Ok(v))) and
+    // Some(Err(InteriorNul { position })). A shallower positive leaf spans every
     // remaining slot, independently of how many nested arms preceded it.
     fn cover(&self, cases: &mut [Coverage]) {
         match self {
             Self::Wildcard => cases.iter_mut().for_each(|case| case.full = true),
             Self::Tag(false) | Self::Tuple(false, _) => cases[0].full = true,
             Self::Tag(true) | Self::Tuple(true, _) => cases[1..].iter_mut().for_each(|case| case.full = true),
-            Self::Nested(inner) => inner.cover(&mut cases[1..]),
+            Self::Nested(inner, _) => inner.cover(&mut cases[1..]),
             Self::Alternatives(arms) => arms.iter().for_each(|arm| arm.cover(cases)),
             Self::Payload {
                 positive, ty, ranges, ..
@@ -870,6 +880,24 @@ impl<'a> Parser<'_, 'a> {
         if c.eat("_") {
             return Ok(Pattern::Wildcard);
         }
+        if cstr::with_nul_error(self.prog, ty) {
+            let missing =
+                cstr::error_variant(c, &self.names, self.module).ok_or("expected a FromBytesWithNulError variant")?;
+            if missing {
+                return Ok(Pattern::Tag(true));
+            }
+            let mut field = c.group("{")?;
+            if field.t.last().is_some_and(|t| t.text == ",") {
+                field.t = &field.t[..field.t.len() - 1];
+            }
+            let mut scan = field;
+            if scan.eat("position") && scan.eat(":") {
+                field = scan;
+            } else if !matches!(field.peek(), "position" | "..") {
+                return Err("expected the InteriorNul position".into());
+            }
+            return self.tagged_payload(false, UINT, field, depth, budget);
+        }
         let (positive, inner_ty) = if let Some(&inner) = self.prog.rust_polls.get(&ty) {
             match self.poll_pattern(c) {
                 Some(true) => (true, inner),
@@ -893,15 +921,30 @@ impl<'a> Parser<'_, 'a> {
         if inner.t.last().is_some_and(|t| t.text == ",") {
             inner.t = &inner.t[..inner.t.len() - 1];
         }
-        if positive
-            && !self.prog.rust_results.contains_key(&ty)
-            && matches!(inner.peek(), "Some" | "None" | "Ok" | "Err")
-            && self.unshadowed_prelude(inner.peek())
-        {
+        let mut scan = inner;
+        let nested = if cstr::with_nul_error(self.prog, inner_ty) {
+            cstr::error_variant(&mut scan, &self.names, self.module).is_some()
+        } else {
+            !self.prog.rust_results.contains_key(&ty)
+                && matches!(inner.peek(), "Some" | "None" | "Ok" | "Err")
+                && self.unshadowed_prelude(inner.peek())
+        };
+        if positive && nested {
             let nested = self.tagged_pattern(&mut inner, inner_ty, depth + 1, budget)?;
             inner.done()?;
-            return Ok(Pattern::Nested(Box::new(nested)));
+            return Ok(Pattern::Nested(Box::new(nested), inner_ty));
         }
+        self.tagged_payload(positive, inner_ty, inner, depth, budget)
+    }
+
+    fn tagged_payload(
+        &mut self,
+        positive: bool,
+        inner_ty: TypeId,
+        mut inner: Cursor<'a>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<Pattern<'a>> {
         if types::is_tuple(self.prog, inner_ty) && inner.peek() == "(" {
             *budget = budget
                 .checked_sub(inner.t.len())
@@ -999,7 +1042,10 @@ impl<'a> Parser<'_, 'a> {
                 }
                 return Ok((vec![test], scope));
             }
-            Pattern::Nested(inner) => {
+            Pattern::Nested(inner, ty) => {
+                // A Result can defer projecting its active payload,
+                // whereas an Option already supplies the inner value.
+                let value = self.project_result(value, *ty);
                 let (init, payload, present) = self.unpack(value)?;
                 let (tests, binding) = self.bind_tagged(inner, payload, present)?;
                 let tests = tests

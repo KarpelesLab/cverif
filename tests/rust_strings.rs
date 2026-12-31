@@ -851,6 +851,119 @@ fn cstr_stops_at_the_first_nul_and_validates_only_the_prefix() {
 }
 
 #[test]
+fn cstr_exact_nul_distinguishes_the_errors_and_the_shared_view() {
+    let check = |body: &str| {
+        zero(&format!(
+            "use std::ffi::{{CStr, FromBytesWithNulError as Error}};
+             #[no_mangle] fn f() -> usize {{ {body} }}"
+        ))
+    };
+    for body in [
+        r#"CStr::from_bytes_with_nul(b"").is_ok() as usize"#,
+        r#"CStr::from_bytes_with_nul(b"a").is_ok() as usize"#,
+        r#"CStr::from_bytes_with_nul(b"\0").unwrap().count_bytes()"#,
+        r#"CStr::from_bytes_with_nul(b"\0\0").is_ok() as usize"#,
+        r#"CStr::from_bytes_with_nul(b"x\0z").is_ok() as usize"#,
+        r#"CStr::from_bytes_with_nul(b"x\0z\0").is_ok() as usize"#,
+        r#"CStr::from_bytes_with_nul(b"\xff\0").ok().unwrap().to_str().is_ok() as usize"#,
+        r#"CStr::from_bytes_with_nul(b"abc\0").unwrap().to_bytes_with_nul()[3] as usize"#,
+        r#"let mut n = 0; let c = CStr::from_bytes_with_nul({ n += 1; b"x\0" }); c.unwrap().count_bytes() ^ n"#,
+        r#"CStr::from_bytes_with_nul(b"\0").or(CStr::from_bytes_until_nul(b"")).is_err() as usize"#,
+        r#"CStr::from_bytes_until_nul(b"x\0z").or(CStr::from_bytes_with_nul(b"")).unwrap().count_bytes() ^ 1"#,
+        r#"CStr::from_bytes_with_nul(b"x\0").or(Err(())).is_err() as usize"#,
+        r#"match CStr::from_bytes_with_nul(b"xx\0\0").unwrap_err() {
+            Error::InteriorNul { position } => position ^ 2, Error::NotNulTerminated => 1 }"#,
+        r#"if let Err(Error::InteriorNul { position: at, }) = CStr::from_bytes_with_nul(b"x\0z") {
+            at ^ 1 } else { 1 }"#,
+        r#"match CStr::from_bytes_with_nul(b"").err() {
+            Some(Error::NotNulTerminated) => 0, _ => 1 }"#,
+        r#"match CStr::from_bytes_with_nul(b"x\0z").and(CStr::from_bytes_with_nul(b"\0")) {
+            Err(Error::InteriorNul { position: 1 }) => 0, _ => 1 }"#,
+        r#"match Some(CStr::from_bytes_with_nul(b"\0z")) {
+            Some(Err(Error::InteriorNul { .. })) => 0, _ => 1 }"#,
+    ] {
+        assert_eq!(check(body), Status::Proved, "{body}");
+    }
+    for body in [
+        r#"CStr::from_bytes_with_nul(b"\0").is_ok() as usize"#,
+        r#"CStr::from_bytes_with_nul(b"abc").is_err() as usize"#,
+        r#"CStr::from_bytes_with_nul(b"x\0\0").is_err() as usize"#,
+        r#"CStr::from_bytes_with_nul(b"a\0").unwrap().to_bytes()[0] as usize"#,
+    ] {
+        assert!(matches!(check(body), Status::Mismatch(_)), "{body}");
+    }
+    for body in [
+        r#"CStr::from_bytes_with_nul(b"no").unwrap().count_bytes()"#,
+        r#"CStr::from_bytes_with_nul(b"a\0b").unwrap().count_bytes()"#,
+        r#"CStr::from_bytes_with_nul("str").is_ok() as usize"#,
+        r#"CStr::from_bytes_with_nul(b"x").and(CStr::from_bytes_until_nul(b"")).is_ok() as usize"#,
+        r#"CStr::from_bytes_until_nul(b"x").and(CStr::from_bytes_with_nul(b"")).is_ok() as usize"#,
+        r#"match CStr::from_bytes_until_nul(b"") { Err(Error::NotNulTerminated) => 0, _ => 1 }"#,
+        r#"match CStr::from_bytes_with_nul(b"") { Err(Error::InteriorNul { index }) => index, _ => 0 }"#,
+        r#"match CStr::from_bytes_with_nul(b"") { Err(Error::InteriorNul { .. }) => 0, Ok(_) => 1 }"#,
+    ] {
+        assert!(matches!(check(body), Status::Unsupported(_)), "{body}");
+    }
+    let shadow = r#"
+        mod local { pub fn from_bytes_with_nul(_: &[u8]) -> usize { 1 } }
+        use local as CStr;
+        #[no_mangle] fn f(bytes: &[u8]) -> usize { CStr::from_bytes_with_nul(bytes) }
+    "#;
+    assert!(matches!(zero(shadow), Status::Mismatch(_)));
+}
+
+#[test]
+fn rustc_linked_cstr_exact_nul_preserves_the_first_position() {
+    const SOURCE: &str = include_str!("corpus/rust_cstr_exact.rs");
+    let names = ["exact", "classify", "inspect_error"];
+    let helper = "19from_bytes_with_nul";
+    linked_fixture("rust_cstr_exact", &names, "-O", |linked, mut image| {
+        let report = run(SOURCE, &image);
+        assert_eq!(report.funcs.len(), names.len());
+        for f in report.funcs {
+            if !linked && image.externals.values().any(|n| n.contains(helper)) {
+                assert!(
+                    matches!(&f.status, Status::Unsupported(s) if s.contains(helper)),
+                    "{f:?}"
+                );
+            } else {
+                assert_eq!(f.status, Status::Proved, "{f:?}");
+            }
+        }
+        if !linked {
+            return;
+        }
+        let wrong = SOURCE
+            .replacen("from_bytes_with_nul", "from_bytes_until_nul", 1)
+            .replace("=> position,", "=> position + 1,")
+            .replace("=> 17,", "=> 18,");
+        let report = run(&wrong, &image);
+        assert_eq!(report.funcs.len(), names.len());
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+
+        // The helper's name alone cannot justify a successful scan.
+        if let Some(symbol) = image.symbols.iter().find(|s| s.size >= 6 && s.name.contains(helper)) {
+            let addr = symbol.addr;
+            let seg = image
+                .segments
+                .iter_mut()
+                .find(|s| s.addr <= addr && addr - s.addr < s.data.len() as u32)
+                .unwrap();
+            let i = (addr - seg.addr) as usize;
+            // movs r3, #0; str r3, [r0]; bx lr
+            seg.data[i..i + 6].copy_from_slice(&[0, 0x23, 3, 0x60, 0x70, 0x47]);
+            let program = cverif::rust::parse_text("cstr.rs", SOURCE).unwrap();
+            let mut opts = cverif::verify::Options::default();
+            opts.only.push("exact".into());
+            let status = verify(&program, &image, &opts).funcs.remove(0).status;
+            assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+        }
+    });
+}
+
+#[test]
 fn rustc_linked_cstr_checks_the_validator() {
     const SOURCE: &str = include_str!("corpus/rust_cstr.rs");
     let helper = "20from_bytes_until_nul";
