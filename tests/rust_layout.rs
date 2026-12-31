@@ -183,6 +183,53 @@ fn tuple_struct_layout_uses_declaration_indices() {
 }
 
 #[test]
+fn blocks_and_closure_calls_copy_a_place_before_mutation() {
+    // movs r1, #7; str r1, [r0]; movs r0, #7; bx lr
+    let store = &[7, 0x21, 1, 0x60, 7, 0x20, 0x70, 0x47];
+    let check = |decl: &str, body: &str, opts: &SourceOptions, writes_input: bool| {
+        let src = format!("{decl} #[unsafe(no_mangle)] fn load(p: &mut Pair) -> u32 {{ {body} }}");
+        let program = parse_text("app.rs", &src, opts).unwrap();
+        for (code, writes) in [(LOAD, false), (store.as_slice(), true)] {
+            let image = Image::from_raw(code, 0x1000, SYMBOL).unwrap();
+            let f = verify(&program, &image, &Default::default()).funcs.remove(0);
+            if writes == writes_input {
+                assert_eq!(f.status, Status::Proved, "{body}: {f:?}");
+            } else {
+                assert!(matches!(f.status, Status::Mismatch(_)), "{body}: {f:?}");
+            }
+        }
+    };
+    let pair = "#[derive(Copy, Clone)] struct Pair(u32, u32);";
+    let opts = options("app::Pair size=8 align=4 0@0 1@4");
+    for body in [
+        "{ *p }.0 = 7; p.0",
+        "let Pair(ref mut a, _) = { *p }; *a = 7; p.0",
+        "let a = &mut { *p }.0; *a = 7; p.0",
+        "let f = || *p; f().0 = 7; p.0",
+        "(|| *p)().0 = 7; p.0",
+    ] {
+        check(pair, body, &opts, false);
+    }
+    // Parentheses preserve the place. Copying a reference also keeps
+    // its referent, so a later dereference can still change the input.
+    check(pair, "(*p).0 = 7; p.0", &opts, true);
+    check(pair, "let Pair(ref mut a, _) = (*p); *a = 7; p.0", &opts, true);
+    check(pair, "let r = { p }; r.0 = 7; r.0", &opts, true);
+    check(
+        "type Pair = u32;",
+        "let ref mut a = { *p }; *a = 7; *p",
+        &Default::default(),
+        false,
+    );
+    check(
+        "type Pair = [u32; 2];",
+        "let a = &mut { *p }[0]; *a = 7; p[0]",
+        &Default::default(),
+        false,
+    );
+}
+
+#[test]
 fn nullable_handle_borrows_a_queue_and_checks_its_length() {
     let source = r#"
         extern crate alloc;

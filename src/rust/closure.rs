@@ -594,7 +594,8 @@ impl<'a> Parser<'_, 'a> {
                 args.done()?;
             }
         }
-        self.invoke(Callback::Local(call), values, depth)
+        let value = self.invoke(Callback::Local(call), values, depth)?;
+        Ok(self.by_value_result(value))
     }
 
     /// Evaluate a callback argument at the call site, before deciding

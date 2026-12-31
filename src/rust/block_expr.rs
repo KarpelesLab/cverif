@@ -166,6 +166,21 @@ impl<'a> Parser<'_, 'a> {
         Ok(())
     }
 
+    /// A block or a closure call yields a value even if inlining leaves
+    /// just a load. Give it a temporary so a projection or ref binding
+    /// cannot write through to the original place. An aggregate literal
+    /// already has its own storage. Owners use the drop elaboration path.
+    pub(super) fn by_value_result(&mut self, value: Expr) -> Expr {
+        if let EK::Load(place) = &value.kind
+            && !matches!(place.kind, EK::Compound { .. })
+            && self.prog.types.get(value.ty as usize).is_some()
+            && !drops::needs_drop(self.prog, &self.names, value.ty)
+        {
+            return self.aggregate(value.loc, value.ty, vec![(0, value)]);
+        }
+        value
+    }
+
     pub(super) fn value_block(&mut self, mut body: Cursor<'a>, depth: usize) -> Result<Expr> {
         if self.control.value_depth >= 24 || depth > 64 {
             return Err("Rust expression block nesting limit".into());

@@ -1345,7 +1345,8 @@ impl<'a> Parser<'_, 'a> {
             "[" => self.array_literal(c, None, depth),
             "{" | "unsafe" => {
                 c.eat("unsafe");
-                self.value_block(c.group("{")?, depth)
+                let value = self.value_block(c.group("{")?, depth)?;
+                Ok(self.by_value_result(value))
             }
             "(" => {
                 let mut inner = c.group("(")?;
