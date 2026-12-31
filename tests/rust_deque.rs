@@ -9,12 +9,12 @@ const SOURCE: &str = include_str!("corpus/rust_deque.rs");
 // rustc -Zprint-type-sizes for the library and this fixture on thumbv7em-none-eabi.
 const RAW: &str = "items.buf.cap@0 items.buf.ptr@4";
 
-fn layouts(buf: &str) -> Options {
+fn deque_layouts(krate: &str, buf: &str, types: &[&str]) -> Options {
     let mut opts = Options::default();
-    for ty in ["Queue", "Words"] {
+    for ty in types {
         opts.rust
             .add_layout(&format!(
-                "rust_deque::{ty} size=16 align=4 items@0 items.buf@0 {buf} items.head@8 items.len@12"
+                "{krate}::{ty} size=16 align=4 items@0 items.buf@0 {buf} items.head@8 items.len@12"
             ))
             .unwrap();
     }
@@ -23,6 +23,7 @@ fn layouts(buf: &str) -> Options {
 
 #[test]
 fn rustc_deque_access_and_removal() {
+    let layouts = |buf| deque_layouts("rust_deque", buf, &["Queue", "Words"]);
     let opts = layouts(RAW);
     rust_source::check_fixture_configured("rust_deque", 10, &opts, |image| {
         let changed = SOURCE
@@ -52,6 +53,59 @@ fn rustc_deque_access_and_removal() {
             assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
         }
     });
+}
+
+#[test]
+fn rustc_deque_truncate_preserves_the_head() {
+    const SRC: &str = include_str!("corpus/rust_deque_truncate.rs");
+    let opts = deque_layouts("rust_deque_truncate", "", &["Bytes", "Frames"]);
+    rust_source::check_fixture_configured("rust_deque_truncate", 4, &opts, |image| {
+        let changed = SRC
+            .replace("truncate(n)", "truncate(n.wrapping_add(1))")
+            .replace("saturating_sub(1)", "saturating_sub(2)")
+            .replace("truncate(0)", "RESET")
+            .replace("clear()", "truncate(0)")
+            .replace("RESET", "clear()");
+        let program = parse_text("rust_deque_truncate.rs", &changed, &opts).unwrap();
+        let report = verify(&program, image, &Default::default());
+        assert_eq!(report.funcs.len(), 4);
+        for f in report.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
+fn linked_deque_truncate_checks_the_length_guard() {
+    let src = r#"extern crate alloc;
+        use alloc::collections::VecDeque;
+        pub struct Frames { items: VecDeque<[u8; 64]> }
+        #[no_mangle] fn f(q: &mut Frames, n: usize) { q.items.truncate(n); }"#;
+    let opts = deque_layouts("rust_deque_truncate", "", &["Frames"]);
+    let program = parse_text("rust_deque_truncate.rs", src, &opts).unwrap();
+    let check = |image: &Image| {
+        verify(&program, image, &Default::default())
+            .funcs
+            .into_iter()
+            .find(|f| f.name == "f")
+            .unwrap()
+            .status
+    };
+    let name = "_ZN5alloc11collections9vec_deque21VecDeque$LT$T$C$A$GT$8truncate17hbf10924dd7e2285dE";
+    // push {r7,lr}; bl truncate; pop {r7,pc}
+    let mut code = vec![0xb580, 0xf000, 0xf801, 0xbd80];
+    let mut missing = thumb(&code);
+    missing.externals.insert(0x1008, name.into());
+    assert!(matches!(check(&missing), Status::Unsupported(_)));
+
+    // rustc 1.95 -Os: ldr r2,[r0,#12]; cmp r1,r2; it cc; strcc r1,[r0,#12].
+    code.extend([0x68c2, 0x4291, 0xbf38, 0x60c1, 0x4770]);
+    let linked = |code: &[u16]| thumb_image(code, &format!("00001000 T f\n00001008 t {name}\n"));
+    assert_eq!(check(&linked(&code)), Status::Proved);
+    code[6] = 0xbf00; // An unconditional store can grow the deque.
+    assert!(matches!(check(&linked(&code)), Status::Mismatch(_)));
+    code[4] = 0x4770; // Returning immediately skips the shrink.
+    assert!(matches!(check(&linked(&code)), Status::Mismatch(_)));
 }
 
 #[test]
@@ -101,15 +155,7 @@ fn rustc_deque_array_helpers() {
 }
 
 fn push_layouts(buf: &str, types: &[&str]) -> Options {
-    let mut opts = Options::default();
-    for ty in types {
-        opts.rust
-            .add_layout(&format!(
-                "rust_deque_push::{ty} size=16 align=4 items@0 items.buf@0 {buf} items.head@8 items.len@12"
-            ))
-            .unwrap();
-    }
-    opts
+    deque_layouts("rust_deque_push", buf, types)
 }
 
 #[test]
@@ -151,12 +197,16 @@ fn rustc_deque_push_with_spare_capacity() {
     });
 }
 
-fn thumb_push(code: &[u16]) -> Image {
+fn thumb_image(code: &[u16], symbols: &str) -> Image {
     let code: Vec<_> = code.iter().copied().flat_map(u16::to_le_bytes).collect();
-    let mut image = Image::from_raw(&code, 0x1000, "00001000 T f\n").unwrap();
+    let mut image = Image::from_raw(&code, 0x1000, symbols).unwrap();
     image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m4").unwrap();
     image.profile.unaligned = true;
     image
+}
+
+fn thumb(code: &[u16]) -> Image {
+    thumb_image(code, "00001000 T f\n")
 }
 
 #[test]
@@ -175,7 +225,7 @@ fn deque_capacity_and_push_length_bounds() {
     let opts = push_layouts(RAW, &["Bytes"]);
     let check = |src: &str| {
         let program = parse_text("rust_deque_push.rs", src, &opts).unwrap();
-        let image = thumb_push(&[0x2000, 0x4770]); // movs r0, #0; bx lr
+        let image = thumb(&[0x2000, 0x4770]); // movs r0, #0; bx lr
         verify(&program, &image, &Default::default()).funcs.remove(0)
     };
     let f = check(src);
@@ -221,7 +271,7 @@ fn deque_push_respects_the_lifetime_of_a_shared_argument() {
         0xb5d0, 0xaf02, 0x6803, 0xf8d0, 0xe00c, 0x459e, 0xbf28, 0xbdd0, 0xe9d0, 0xc201, 0x3a01, 0x189b, 0xbf38, 0x4613,
         0xeb03, 0x0243, 0x880c, 0xf82c, 0x4002, 0xf10e, 0x0401, 0xe9c0, 0x3402, 0xeb0c, 0x0002, 0x7889, 0x7081, 0xbdd0,
     ];
-    let image = thumb_push(&code);
+    let image = thumb(&code);
     let check = |src: &str| {
         let program = parse_text("rust_deque_push.rs", src, &push_layouts(RAW, &["Frames"])).unwrap();
         verify(&program, &image, &Default::default()).funcs.remove(0)
@@ -268,7 +318,7 @@ fn deque_push_copies_the_entire_report() {
         0xb580, 0x466f, 0xf8d0, 0xc000, 0x68c3, 0x4563, 0xbf28, 0xbd80, 0x1c5a, 0x60c2, 0xe9d0, 0x0201, 0x441a, 0xebb2,
         0x030c, 0xbf38, 0x4613, 0xeb00, 0x1083, 0x2240, 0xe8bd, 0x4080,
     ];
-    let mut missing = thumb_push(&[&code[..], &[0xe000, 0xbf00]].concat());
+    let mut missing = thumb(&[&code[..], &[0xe000, 0xbf00]].concat());
     missing.externals.insert(0x1030, "__aeabi_memcpy".into());
     let f = check(&missing);
     assert!(matches!(f.status, Status::Unsupported(_)), "{f:?}");
@@ -279,10 +329,10 @@ fn deque_push_copies_the_entire_report() {
         code.extend([0x680b | (word << 6), 0x6003 | (word << 6)]);
     }
     code.push(0x4770);
-    let f = check(&thumb_push(&code));
+    let f = check(&thumb(&code));
     assert_eq!(f.status, Status::Proved, "{f:?}");
     code.truncate(code.len() - 3);
     code.push(0x4770);
-    let f = check(&thumb_push(&code));
+    let f = check(&thumb(&code));
     assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
 }

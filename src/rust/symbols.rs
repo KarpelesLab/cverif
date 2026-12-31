@@ -912,6 +912,7 @@ fn deque_method(name: &str) -> bool {
         "len"
             | "is_empty"
             | "clear"
+            | "truncate"
             | "capacity"
             | "front"
             | "front_mut"
@@ -1395,6 +1396,7 @@ mod tests {
         for name in [v0, legacy] {
             assert!(runtime_helper(name));
             for method in [
+                "8truncate",
                 "8pop_back",
                 "9push_back",
                 "10push_front",

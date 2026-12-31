@@ -51,7 +51,7 @@ pub(super) fn read_type(
     let (cap, ptr, data) = if let Some(&cap) = offsets.get("buf.cap") {
         (buf + cap, buf + offsets["buf.ptr"], prog.ptr_to(elem))
     } else {
-        // Preserve the buffer as two opaque words for len and clear.
+        // Preserve the buffer as two opaque words for length-only operations.
         (buf, buf + 4, UINT)
     };
     let mut record = types::fields_layout(
@@ -118,7 +118,7 @@ impl<'a> Parser<'_, 'a> {
         let (head, len) = (fields[0].offset, fields[1].offset);
         let (cap, data, ptr_ty) = (fields[2].offset, fields[3].offset, fields[3].ty);
         let arg = match name {
-            "get" | "get_mut" => Some(UINT),
+            "get" | "get_mut" | "truncate" => Some(UINT),
             "push_front" | "push_back" => Some(
                 self.prog
                     .pointee(ptr_ty)
@@ -142,9 +142,18 @@ impl<'a> Parser<'_, 'a> {
         let (save, ptr) = self.save("<VecDeque address>", ptr);
         let queue = expr(loc, ty, EK::Deref(Box::new(ptr)));
         let count = variant::member(&queue, UINT, len);
+        let argument = arg.as_ref().map(|(_, value)| value.clone());
         let result = match name {
             "len" => count,
             "is_empty" => self.binary("==", count, zero)?,
+            "truncate" => {
+                // No elements need dropping. Even truncate(0) leaves the
+                // head in place, and a larger bound leaves the length alone.
+                let bound = argument.unwrap();
+                let shorter = self.binary("<", bound.clone(), count)?;
+                let done = expr(loc, VOID, EK::Const(0));
+                self.branch(loc, shorter, sequence(store(&queue, len, bound), done.clone()), done)?
+            }
             "clear" => {
                 // The supported element types have no drop glue.
                 let done = expr(loc, VOID, EK::Const(0));
@@ -165,7 +174,6 @@ impl<'a> Parser<'_, 'a> {
                     head: variant::member(&queue, UINT, head),
                     len: count,
                 };
-                let argument = arg.as_ref().map(|(_, value)| value.clone());
                 match name {
                     "capacity" => buffer.capacity,
                     "pop_front" | "pop_back" => self.deque_pop(buffer, &queue, head, len, name == "pop_front")?,
