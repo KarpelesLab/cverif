@@ -17100,6 +17100,11 @@ fn verify_attempt(
     if ctx.rust.unchecked {
         out.report.assumes.push("Rust -C overflow-checks=off".into());
     }
+    if ctx.rust.str_scalars {
+        out.report
+            .assumes
+            .push("Rust str character iteration reads complete, valid UTF-8 scalars".into());
+    }
     if ctx.rust.str_boundary {
         out.report
             .assumes

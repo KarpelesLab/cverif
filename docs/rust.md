@@ -2490,6 +2490,14 @@ requirements.
   incomplete sequence. If rustc emits a separate validator, the checker
   needs its linked code. Passing the validation result itself across
   a native ABI boundary remains unsupported.
+- `s.chars().any(predicate)` and `s.chars().all(predicate)` visit Unicode
+  scalar values from the start of a borrowed string. The receiver is
+  evaluated once. The callback runs once per scalar until the first
+  match for `any` or the first failure for `all`. Neither callback runs on
+  an empty string. The report records the Rust requirement that the
+  visited bytes of a `str` encode complete, valid UTF-8 scalars. A checked
+  conversion from bytes still has to handle malformed inputs. If rustc
+  emits `Chars::next` separately, include its code in the image.
 - `core::ffi::CStr::from_bytes_until_nul` scans a borrowed byte array or
   slice up to its first zero byte. Empty inputs and inputs without a
   terminator give `Err`. The local `&CStr` supports `is_empty()`,

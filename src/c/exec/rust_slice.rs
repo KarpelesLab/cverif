@@ -609,11 +609,13 @@ impl CExec<'_> {
         valid
     }
 
-    /// For slices with no short upper bound, advance one complete
-    /// scalar or return its first error. Each continuation must be
-    /// present and valid before testing for the next one.
-    fn utf8_advance(&mut self, ctx: &mut Ctx, base: T, len: T, index: T) -> R<T> {
-        if ctx.tm.as_const(index) == Some(0)
+    /// When validating bytes, return the next offset or the first error.
+    /// For chars() the input is already a str. Decode exactly one scalar
+    /// and return it below the next byte offset. The caller starts at zero
+    /// and advances only to those offsets, while the offset is below len.
+    fn utf8_step(&mut self, ctx: &mut Ctx, base: T, len: T, index: T, decode: bool) -> R<T> {
+        if !decode
+            && ctx.tm.as_const(index) == Some(0)
             && let Some(count) = inline_bytes(ctx, len, 1)?
         {
             return self.utf8_suffixes(ctx, base, len, count);
@@ -630,38 +632,70 @@ impl CExec<'_> {
             let yes = ctx.tm.ult(lead, limit);
             ctx.branch(yes)
         };
+        if decode {
+            ctx.rust.str_scalars = true;
+        }
+        // The checks are language preconditions only for a str. For a
+        // byte slice, every malformed prefix must produce a real Err.
+        let valid = |ctx: &mut Ctx, test: T| {
+            if decode {
+                ctx.assume(test)?;
+                Ok(true)
+            } else {
+                ctx.branch(test)
+            }
+        };
         let width = if below(ctx, 0x80)? {
             1
-        } else if below(ctx, 0xc2)? {
-            return Ok(error(ctx, 1));
-        } else if below(ctx, 0xe0)? {
-            2
-        } else if below(ctx, 0xf0)? {
-            3
-        } else if below(ctx, 0xf5)? {
-            4
         } else {
-            return Ok(error(ctx, 1));
+            let smallest = ctx.tm.konst(8, 0xc2);
+            let last = ctx.tm.konst(8, 0xf4);
+            let lo = ctx.tm.ule(smallest, lead);
+            let hi = ctx.tm.ule(lead, last);
+            let legal = ctx.tm.and(lo, hi);
+            if !valid(ctx, legal)? {
+                return Ok(error(ctx, 1));
+            }
+            if below(ctx, 0xe0)? {
+                2
+            } else if below(ctx, 0xf0)? {
+                3
+            } else {
+                4
+            }
         };
+        let mut scalar = decode.then(|| {
+            let bits = if width == 1 { 7 } else { 7 - width as u8 };
+            ctx.tm.extract(lead, 0, bits)
+        });
         for n in 1..width {
             let next = ctx.tm.add_const(index, n);
-            let missing = ctx.tm.eq(next, len);
-            if ctx.branch(missing)? {
+            let in_bounds = ctx.tm.ult(next, len);
+            if !valid(ctx, in_bounds)? {
                 return Ok(error(ctx, 0));
             }
             let addr = ctx.tm.add(base, next);
             let byte = self.read(ctx, addr, 1);
-            let valid = if n == 1 {
+            let ok = if n == 1 {
                 Self::utf8_second(ctx, lead, byte)
             } else {
                 Self::utf8_continuation(ctx, byte)
             };
-            if !ctx.branch(valid)? {
+            if !valid(ctx, ok)? {
                 return Ok(error(ctx, n));
+            }
+            if let Some(value) = &mut scalar {
+                let bits = ctx.tm.extract(byte, 0, 6);
+                *value = ctx.tm.concat(*value, bits);
             }
         }
         let next = ctx.tm.add_const(index, width);
-        Ok(ctx.tm.zext(next, 64))
+        if let Some(value) = scalar {
+            let ch = ctx.tm.zext(value, 32);
+            Ok(ctx.tm.concat(next, ch))
+        } else {
+            Ok(ctx.tm.zext(next, 64))
+        }
     }
 
     /// Compute the first error of each suffix from right to left. An
@@ -754,7 +788,8 @@ impl CExec<'_> {
                 let count = byte_count(ctx, len, 1)?;
                 return self.utf8_suffixes(ctx, base, len, count);
             }
-            ("utf8_advance", &[(index, _)]) => return self.utf8_advance(ctx, base, len, index),
+            ("utf8_advance", &[(index, _)]) => return self.utf8_step(ctx, base, len, index, false),
+            ("utf8_next", &[(index, _)]) => return self.utf8_step(ctx, base, len, index, true),
             ("is_ascii", []) => (None, len),
             ("eq" | "ne" | "eq_ignore_ascii_case" | "starts_with" | "ends_with", &[(other, _), (n, _)]) => {
                 let fits = if matches!(method, "starts_with" | "ends_with") {

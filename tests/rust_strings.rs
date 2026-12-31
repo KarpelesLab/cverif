@@ -690,7 +690,7 @@ fn checked_utf8_scans_past_the_old_slice_bound() {
     assert!(matches!(zero(src), Status::Mismatch(_)));
 }
 
-fn linked_fixture(fixture: &str, names: &[&str], check: impl Fn(bool, Image)) {
+fn linked_fixture(fixture: &str, names: &[&str], opt: &str, check: impl Fn(bool, Image)) {
     use std::{path::Path, process::Command};
     let target = "thumbv7em-none-eabi";
     let lib = Command::new("rustc")
@@ -716,7 +716,7 @@ fn linked_fixture(fixture: &str, names: &[&str], check: impl Fn(bool, Image)) {
             rustc.args(["--crate-type=lib", "--emit=obj"]);
         }
         let result = rustc
-            .args(["--edition=2024", "--target", target, "-O", "-Cpanic=abort"])
+            .args(["--edition=2024", "--target", target, opt, "-Cpanic=abort"])
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/corpus/{fixture}.rs")))
             .arg("-o")
             .arg(&obj)
@@ -734,7 +734,7 @@ fn linked_fixture(fixture: &str, names: &[&str], check: impl Fn(bool, Image)) {
 fn rustc_linked_checked_utf8() {
     const SOURCE: &str = include_str!("corpus/rust_checked_utf8.rs");
     let names = ["inspect", "text", "short", "upper", "invalid_prefix"];
-    linked_fixture("rust_checked_utf8", &names, |linked, mut image| {
+    linked_fixture("rust_checked_utf8", &names, "-O", |linked, mut image| {
         let report = run(SOURCE, &image);
         assert_eq!(report.funcs.len(), 5);
         for f in report.funcs {
@@ -854,7 +854,7 @@ fn cstr_stops_at_the_first_nul_and_validates_only_the_prefix() {
 fn rustc_linked_cstr_checks_the_validator() {
     const SOURCE: &str = include_str!("corpus/rust_cstr.rs");
     let helper = "20from_bytes_until_nul";
-    linked_fixture("rust_cstr", &["first", "prefix", "title"], |linked, mut image| {
+    linked_fixture("rust_cstr", &["first", "prefix", "title"], "-O", |linked, mut image| {
         let report = run(SOURCE, &image);
         assert_eq!(report.funcs.len(), 3);
         for f in report.funcs {
@@ -892,4 +892,64 @@ fn rustc_linked_cstr_checks_the_validator() {
             assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
         }
     });
+}
+
+#[test]
+fn chars_predicates_preserve_scalar_boundaries_and_effects() {
+    for body in [
+        r#"( !"".chars().all(|_| false) || "".chars().any(|_| true) ) as usize"#,
+        r#"let mut s = "0å9"; let seen = s.chars().any(|c| { s = ""; c == 'å' }); (!seen || !s.is_empty()) as usize"#,
+        r#"let mut n = 0; ({n += 10; "猫x🐍"}).chars().all(|c| { n += 1; c != 'x' }); n ^ 12"#,
+        r#"let target = '🐍'; let check = move |c| c == target; (!"x🐍".chars().any(check)) as usize"#,
+        r#"(" \u{85}\u{3000}".chars().any(|c| !c.is_whitespace())) as usize"#,
+        r#"let mut n = 0; "aå猫🐍".chars().all(|c| { n += c.len_utf8(); true }); n ^ 10"#,
+    ] {
+        let src = format!("#[no_mangle] fn f()->usize {{ {body} }}");
+        assert_eq!(zero(&src), Status::Proved, "{body}");
+    }
+    for body in [
+        r#""猫".chars().any(|x| x == '猫')"#,
+        r#""\u{10ffff}".chars().all(|x| x as u32 == 0x10ffff)"#,
+        r#"core::str::from_utf8(b"\xff").is_err()"#,
+    ] {
+        let src = format!("#[no_mangle] fn f()->bool {{ {body} }}");
+        assert!(matches!(zero(&src), Status::Mismatch(_)), "{body}");
+    }
+    let shadow = r#"
+        trait Other {fn chars(self) -> core::str::Chars<'static>;}
+        impl Other for &str {fn chars(self) -> core::str::Chars<'static> { loop {} }}
+        #[no_mangle] fn f(s:&str)->bool { s.chars().any(|x| x == 'a') }
+    "#;
+    assert!(matches!(zero(shadow), Status::Unsupported(_)));
+}
+
+#[test]
+fn rustc_chars_predicates_check_inline_and_outlined_steps() {
+    const SOURCE: &str = include_str!("corpus/rust_char_predicates.rs");
+    let names = ["contains", "clean", "visits"];
+    for opt in ["-O", "-Copt-level=z"] {
+        linked_fixture("rust_char_predicates", &names, opt, |linked, image| {
+            if !linked {
+                return;
+            }
+            let report = run(SOURCE, &image);
+            assert_eq!(report.funcs.len(), names.len());
+            for f in report.funcs {
+                assert_eq!(f.status, Status::Proved, "{f:?}");
+                assert!(f.assumes.iter().any(|a| a.contains("valid UTF-8 scalars")), "{f:?}");
+                if f.name != "visits" {
+                    assert!(!f.assumes.iter().any(|a| a.contains("overflow-checks")), "{f:?}");
+                }
+            }
+            let changed = SOURCE
+                .replace("x == c", "x != c")
+                .replace("!c.is_control()", "c.is_control()")
+                .replace("n += 1", "n += 2");
+            let report = run(&changed, &image);
+            assert_eq!(report.funcs.len(), names.len());
+            for f in report.funcs {
+                assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+            }
+        });
+    }
 }
