@@ -97,7 +97,7 @@ impl<'a> Parser<'_, 'a> {
                         return Err("unsupported nested iterator pair".into());
                     }
                     allow_pair = false;
-                    *pair = self.zip_input(args, setup, span, stages)?;
+                    *pair = self.zip_input(args, setup, span, stages, false)?;
                     continue;
                 }
                 "enumerate" => {

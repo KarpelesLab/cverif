@@ -78,7 +78,7 @@ impl<'a> Parser<'_, 'a> {
         let start = self.scope.len();
         let mut setup = Vec::new();
         let input = source(self, *c, &mut setup)?;
-        let (collection, suffix) = self.adapters(input, &mut setup, true)?;
+        let (collection, suffix) = self.adapters(input, &mut setup, Pairing::Nested)?;
         *c = suffix;
         let result = self.consume(collection, c, depth, &mut setup)?;
         self.scope.truncate(start);
@@ -113,6 +113,9 @@ impl<'a> Parser<'_, 'a> {
             // Construct both fields only in the present arm. In particular,
             // a short zip must not read either input past the common end.
             let value = pair.tuple(self, pos, value)?;
+            if !lookup_pair(self.prog, value.ty) {
+                return Err("unsupported nested Rust iterator lookup".into());
+            }
             let none = self.make_option(loc, value.ty, None)?;
             let some = self.make_option(loc, value.ty, Some(value))?;
             return self.branch(loc, present, some, none);

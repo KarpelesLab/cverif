@@ -2774,8 +2774,13 @@ requirements.
   A callback can consume a pair of scalar values or references from
   `enumerate` or `zip`, as in `a.iter().zip(b).map(|(&x, &y)| x ^ y)`.
   Predicates that borrow the pair need an explicit pattern such as
-  `filter(|&(i, &x)| x > i as u32)`. Nested pairs in callbacks remain unsupported.
-- Either input to `zip` can use `map` or `inspect`, as in
+  `filter(|&(i, &x)| x > i as u32)`. As in a `for` loop, the right input
+  can itself supply a pair. For example,
+  `a.iter().zip(b.iter().zip(c)).map(|(&x, (&y, &z))| x ^ y ^ z)`
+  visits the common prefix of the three inputs. Both inputs of each
+  nested zip must be free of callbacks. Returning the nested pair from
+  a lookup such as `next()` remains unsupported.
+- Either input to a single `zip` can use `map` or `inspect`, as in
   `a.iter().map(|&x| x + 1).zip(b.iter().copied())`. For each pair,
   callbacks run on the left input first. Unequal lengths work when
   discarding the extra items has no observable effects. For example,

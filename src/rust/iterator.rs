@@ -98,6 +98,15 @@ enum Item {
     Slice(groups::Kind, Expr),
 }
 
+// A zip may take a single zip or enumerate on its right. The innermost
+// input is a stream of single items, so parsing cannot recurse further.
+#[derive(Clone, Copy, PartialEq)]
+enum Pairing {
+    Single,
+    Flat,
+    Nested,
+}
+
 // Fix the mapping at the adapter, before a subsequent skip, take or rev.
 // When a filter can discard items, use a counter at that point instead.
 enum Pair<'a> {
@@ -115,7 +124,15 @@ impl Pair<'_> {
             Self::Counted(index) => (index.clone(), item),
             Self::Zip(before, right) => {
                 let other = right.span.position(before.ordinal(pos));
-                (item, right.element(parser, other, false)?)
+                let value = right.element(parser, other.clone(), false)?;
+                if let Some(pair) = &right.pair {
+                    if parser.prog.types.get(item.ty as usize).is_none() || !parser.prog.is_scalar(item.ty) {
+                        return Err("expected a scalar left input for a nested Rust zip".into());
+                    }
+                    let inner = pair.tuple(parser, other, value)?;
+                    return parser.tuple(item.loc, vec![item, inner]);
+                }
+                (item, value)
             }
         };
         parser.iterator_pair(left, right)
@@ -415,17 +432,25 @@ impl<'a> Parser<'_, 'a> {
 
     /// Evaluate the source and every adapter argument once, in order,
     /// before introducing either of the loop's pattern bindings.
-    pub(super) fn iterator(
+    pub(super) fn loop_iterator(
         &mut self,
         src: Cursor<'a>,
         setup: &mut Vec<Stmt>,
-        allow_pair: bool,
+        nested: bool,
     ) -> Result<Collection<'a>> {
+        let iter = self.iterator(src, setup, Pairing::Nested)?;
+        if nested != matches!(&iter.pair, Some(Pair::Zip(_, right)) if right.pair.is_some()) {
+            return Err("expected a nested Rust zip and matching pair pattern".into());
+        }
+        Ok(iter)
+    }
+
+    fn iterator(&mut self, src: Cursor<'a>, setup: &mut Vec<Stmt>, pairing: Pairing) -> Result<Collection<'a>> {
         let input = match self.range_source(src, setup)? {
             Some((lo, ty, hi, suffix)) => (lo, Item::Range(ty), hi, suffix),
             None => self.array_source(src, setup)?,
         };
-        let (collection, suffix) = self.adapters(input, setup, allow_pair)?;
+        let (collection, suffix) = self.adapters(input, setup, pairing)?;
         suffix.done()?;
         Ok(collection)
     }
@@ -434,8 +459,9 @@ impl<'a> Parser<'_, 'a> {
         &mut self,
         input: (Expr, Item, Expr, Cursor<'a>),
         setup: &mut Vec<Stmt>,
-        allow_pair: bool,
+        pairing: Pairing,
     ) -> Result<(Collection<'a>, Cursor<'a>)> {
+        let allow_pair = pairing != Pairing::Single;
         let (source, mut item, hi, mut suffix) = input;
         let lo = expr(source.loc, UINT, EK::Const(0));
         let mut span = Span {
@@ -467,7 +493,7 @@ impl<'a> Parser<'_, 'a> {
                 "rev" => span.reversed = !span.reversed,
                 "enumerate" if allow_pair && pair.is_none() => pair = Some(Pair::Enumerate(span.clone())),
                 "zip" if allow_pair && pair.is_none() => {
-                    pair = self.zip_input(args, setup, &mut span, &mut stages)?;
+                    pair = self.zip_input(args, setup, &mut span, &mut stages, pairing == Pairing::Nested)?;
                     if pair.is_none() {
                         // Later skips must still visit both callbacks.
                         break;

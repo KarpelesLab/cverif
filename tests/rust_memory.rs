@@ -5197,3 +5197,68 @@ fn linked_iterator_nth_requires_the_code_and_checks_its_answer() {
         assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
     }
 }
+
+#[test]
+fn thumb_nested_zip_callbacks() {
+    thumb_mutants(
+        "rust_nested_callbacks.rs",
+        &[
+            ("zip_sum", "11 * z", "13 * z"),
+            ("zip_back", ".rfold(7u32", ".fold(7u32"),
+            ("zip_filter", "x ^ y == z", "x ^ y != z"),
+            ("zip_indices", "(1..n)", "(2..n)"),
+        ],
+    );
+}
+
+#[test]
+fn nested_zip_callbacks_keep_evaluation_order_and_require_scalar_fields() {
+    let src = r#"
+        fn bump(n: &mut usize) -> usize { *n += 1; *n }
+        #[no_mangle] fn f()->usize {
+            let mut n = 0usize;
+            let total = [2usize,3,4].iter()
+                .zip([5usize,6,7].iter().skip(bump(&mut n)).zip([8usize,9,10].iter().take(bump(&mut n))))
+                .map(|(&x, (&y, &z))| { n += 1; n * x + y + z })
+                .sum::<usize>();
+            total + n
+        }
+    "#;
+    // The inner inputs skip one and take two. The mapper sees n = 3, 4.
+    let code = &[52, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    assert!(matches!(raw(&src.replace("n * x", "n + x"), code), Status::Mismatch(_)));
+    for (limit, expected) in [(0, 2), (1, 23)] {
+        let limited = src.replace(".sum", &format!(".take({limit}).sum"));
+        assert_eq!(raw(&limited, &[expected, 0x20, 0x70, 0x47]), Status::Proved);
+    }
+    for bad in [
+        src.replace("(&y, &z)", "(&y, &z, _)"),
+        src.replace("(&y, &z)", "&(&y, &z)"),
+        src.replace("(&y, &z)", "(&y, (&z, _))"),
+        src.replace(".zip([8usize", ".inspect(|_| {}).zip([8usize"),
+        src.replace(".map(|(&x", ".map(|value| value).map(|(&x"),
+        src.replace(".skip(", ".map(|v| v).skip("),
+        src.replace(".take(bump(&mut n))", ".zip([1usize,2,3].iter())"),
+        "#[no_mangle] fn f(a:&[u8;2])->usize { a.iter().zip(a.iter().zip(a)).next().is_some() as usize }".into(),
+        format!("trait Shadow {{ fn zip(self); }} {src}"),
+    ] {
+        let status = raw(&bad, code);
+        assert!(matches!(status, Status::Unsupported(_)), "{bad}: {status:?}");
+    }
+}
+
+#[test]
+fn nested_zip_reverses_after_clipping_both_inputs() {
+    let src = r#"
+        #[no_mangle] fn f()->u32 {
+            for (&x, (&y, &z)) in [3u32,7,11].iter().zip([2u32,5].iter().zip([17u32,19,23].iter())).rev() {
+                return x + y + z;
+            }
+            0
+        }
+    "#;
+    let code = &[31, 0x20, 0x70, 0x47];
+    assert_eq!(raw(src, code), Status::Proved);
+    assert!(matches!(raw(&src.replace(".rev()", ""), code), Status::Mismatch(_)));
+}

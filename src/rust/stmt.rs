@@ -286,11 +286,7 @@ impl<'a> Parser<'_, 'a> {
             let mut src = *c;
             src.t = &src.t[..src.t.len() - scan.t.len()];
             *c = scan;
-            let iter = if nested {
-                self.nested_zip(src, &mut setup)?
-            } else {
-                self.iterator(src, &mut setup, true)?
-            };
+            let iter = self.loop_iterator(src, &mut setup, nested)?;
             // Always parse the full body below, including all type and
             // trait checks. This only annotates the loop's private bound.
             let mut look = *c;

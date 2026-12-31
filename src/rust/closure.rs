@@ -16,14 +16,14 @@ struct Param<'a> {
 #[derive(Clone)]
 enum Pattern<'a> {
     Name(&'a str),
-    Tuple(Vec<(&'a str, usize)>),
+    Tuple(Vec<(Pattern<'a>, usize)>),
 }
 
 impl Pattern<'_> {
     fn binds(&self, captured: &str) -> bool {
         match self {
             Self::Name(name) => *name == captured,
-            Self::Tuple(fields) => fields.iter().any(|(name, _)| *name == captured),
+            Self::Tuple(fields) => fields.iter().any(|(pattern, _)| pattern.binds(captured)),
         }
     }
 }
@@ -38,7 +38,10 @@ fn references(c: &mut Cursor<'_>) -> usize {
     }
 }
 
-fn pattern<'a>(c: &mut Cursor<'a>) -> Result<Pattern<'a>> {
+fn pattern<'a>(c: &mut Cursor<'a>, depth: usize) -> Result<Pattern<'a>> {
+    if depth >= 32 {
+        return Err("Rust closure pattern nesting limit".into());
+    }
     if c.peek() != "(" {
         c.eat("mut");
         return Ok(Pattern::Name(c.binding_name()?));
@@ -47,8 +50,7 @@ fn pattern<'a>(c: &mut Cursor<'a>) -> Result<Pattern<'a>> {
     let mut fields = Vec::new();
     while !group.t.is_empty() {
         let refs = references(&mut group);
-        group.eat("mut");
-        fields.push((group.binding_name()?, refs));
+        fields.push((pattern(&mut group, depth + 1)?, refs));
         if !group.eat(",") {
             group.done()?;
         }
@@ -171,7 +173,7 @@ impl<'a> Parser<'_, 'a> {
             c.expect("|")?;
             while !c.eat("|") {
                 let refs = references(&mut c);
-                let pattern = pattern(&mut c)?;
+                let pattern = pattern(&mut c, 0)?;
                 let ty = if c.eat(":") {
                     Some(self.local_type(&mut c)?)
                 } else {
@@ -339,6 +341,44 @@ impl<'a> Parser<'_, 'a> {
         Ok(value)
     }
 
+    // Project every field from the same saved argument. A nested pair
+    // has a private logical layout and must itself be destructured.
+    fn bind_closure_pattern(
+        &mut self,
+        pattern: Pattern<'a>,
+        value: Expr,
+        refs: usize,
+        nested: &mut Vec<u32>,
+        patterns: &mut Vec<Expr>,
+    ) -> Result<()> {
+        let value = self.pattern_value(value, refs, matches!(pattern, Pattern::Tuple(_)))?;
+        match pattern {
+            Pattern::Name(name) => {
+                nested.push(self.locals.len() as u32);
+                patterns.push(self.save(name, value).0);
+            }
+            Pattern::Tuple(fields) => {
+                if !types::is_tuple(self.prog, value.ty) {
+                    return Err("expected a tuple for a Rust closure pattern".into());
+                }
+                let Type::Record(id) = *self.prog.ty(value.ty) else {
+                    unreachable!()
+                };
+                if self.prog.records[id as usize].fields.len() != fields.len() {
+                    return Err("Rust closure tuple pattern has different arity".into());
+                }
+                for (i, (part, refs)) in fields.into_iter().enumerate() {
+                    let field = self.field(value.clone(), &i.to_string())?;
+                    if matches!(part, Pattern::Name(_)) && !self.prog.is_scalar(field.ty) {
+                        return Err("expected a scalar Rust closure pattern field".into());
+                    }
+                    self.bind_closure_pattern(part, field, refs, nested, patterns)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn invoke(&mut self, call: Callback<'a>, args: Vec<Expr>, depth: usize) -> Result<Expr> {
         let call = match call {
             Callback::Function(loc, id, ft) => {
@@ -391,33 +431,7 @@ impl<'a> Parser<'_, 'a> {
             let arg = self.resolve(arg, ty)?;
             let (save, value) = self.save("<closure argument>", arg);
             before.push(save);
-            let value = self.pattern_value(value, param.refs, matches!(param.pattern, Pattern::Tuple(_)))?;
-            match param.pattern {
-                Pattern::Name(name) => {
-                    nested.push(self.locals.len() as u32);
-                    patterns.push(self.save(name, value).0);
-                }
-                Pattern::Tuple(fields) => {
-                    if !types::is_tuple(self.prog, value.ty) {
-                        return Err("expected a tuple for a Rust closure pattern".into());
-                    }
-                    let Type::Record(id) = *self.prog.ty(value.ty) else {
-                        unreachable!()
-                    };
-                    if self.prog.records[id as usize].fields.len() != fields.len() {
-                        return Err("Rust closure tuple pattern has different arity".into());
-                    }
-                    for (i, (name, refs)) in fields.into_iter().enumerate() {
-                        let field = self.field(value.clone(), &i.to_string())?;
-                        if !self.prog.is_scalar(field.ty) {
-                            return Err("expected a scalar Rust closure pattern field".into());
-                        }
-                        let field = self.pattern_value(field, refs, false)?;
-                        nested.push(self.locals.len() as u32);
-                        patterns.push(self.save(name, field).0);
-                    }
-                }
-            }
+            self.bind_closure_pattern(param.pattern, value, param.refs, &mut nested, &mut patterns)?;
         }
         before.extend(patterns);
         let previous = std::mem::replace(&mut self.scope, nested);

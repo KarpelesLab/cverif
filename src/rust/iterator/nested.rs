@@ -1,6 +1,5 @@
-//! A zip consumed as `for (x, (i, j))`. Keep the right-hand pair
-//! together until the loop body binds it. No stateful transforms are
-//! discarded when one input is shorter than the other.
+//! A pair of ranges can come from an inlined iterator helper on the
+//! right of a zip. Save its argument once before building either span.
 
 use super::*;
 
@@ -137,7 +136,7 @@ impl Ranges {
 }
 
 impl<'a> Parser<'_, 'a> {
-    fn pair_input(&mut self, mut src: Cursor<'a>, setup: &mut Vec<Stmt>) -> Result<Collection<'a>> {
+    pub(super) fn pair_input(&mut self, mut src: Cursor<'a>, setup: &mut Vec<Stmt>) -> Result<Collection<'a>> {
         // Restrict an opaque helper to its defining module: every method
         // on its ranges has to pass the same trait-shadow checks as here.
         if let [first, open, ..] = src.t
@@ -164,35 +163,6 @@ impl<'a> Parser<'_, 'a> {
             left.pair = Some(Pair::Zip(before, Box::new(right)));
             return Ok(left);
         }
-        self.iterator(src, setup, true)
-    }
-
-    pub(in crate::rust) fn nested_zip(&mut self, mut src: Cursor<'a>, setup: &mut Vec<Stmt>) -> Result<Collection<'a>> {
-        let mut suffix = src;
-        while !suffix.t.is_empty() && !matches!(suffix.t,[dot,zip,..] if dot.text=="." && zip.text=="zip") {
-            match suffix.peek() {
-                "(" | "[" | "{" => {
-                    suffix.group(suffix.peek())?;
-                }
-                _ => {
-                    suffix.next()?;
-                }
-            }
-        }
-        src.t = &src.t[..src.t.len() - suffix.t.len()];
-        suffix.expect(".")?;
-        suffix.expect("zip")?;
-        let args = suffix.group("(")?;
-        suffix.done()?;
-        self.check_memory_method("zip")?;
-        let mut left = self.iterator(src, setup, false)?;
-        let right = self.pair_input(args, setup)?;
-        if !left.stages.is_empty() || !right.stages.is_empty() || right.pair.is_none() {
-            return Err("expected a simple pair iterator as the right zip input".into());
-        }
-        let before = left.span.clone();
-        self.limit_span(&mut left.span, right.len(), false, setup)?;
-        left.pair = Some(Pair::Zip(before, Box::new(right)));
-        Ok(left)
+        self.iterator(src, setup, Pairing::Flat)
     }
 }

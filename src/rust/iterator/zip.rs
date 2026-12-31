@@ -54,13 +54,28 @@ impl<'a> Parser<'_, 'a> {
         setup: &mut Vec<Stmt>,
         span: &mut Span,
         stages: &mut Vec<Transform<'a>>,
+        nested: bool,
     ) -> Result<Option<Pair<'a>>> {
         if let [rest @ .., comma] = args.t
             && comma.text == ","
         {
             args.t = rest;
         }
-        let other = self.iterator(args, setup, false)?;
+        let other = if nested {
+            self.pair_input(args, setup)?
+        } else {
+            self.iterator(args, setup, Pairing::Single)?
+        };
+        // Nested pairing relies on the inner span alone. In particular,
+        // never discard effects from an unmatched input to the inner zip.
+        if other.pair.is_some() && !(stages.is_empty() && other.stages.is_empty())
+            || other
+                .stages
+                .iter()
+                .any(|s| matches!(s, Transform::Pair(_) | Transform::Zip(_)))
+        {
+            return Err("unsupported callback in a nested Rust zip input".into());
+        }
         // Both streams must produce exactly one item for each ordinal.
         if stages.iter().chain(&other.stages).any(Transform::filters) {
             return Err("zip needs one output per input before pairing".into());
