@@ -589,10 +589,41 @@ fn dependency_records_keep_the_defining_crates_layout() {
     for other in [
         handle.replace("#[repr(C)]", ""),
         handle.replace("repr(C)", "repr(C, align(8))"),
-        handle.replace("[u32; 0]", "[u32; 1]"),
+        handle.replace("[u32; 0]", "[bool; 1]"),
         format!("{handle} impl Drop for Handle {{ fn drop(&mut self) {{}} }}"),
     ] {
         let status = check(&other, alignment, four);
+        assert!(matches!(status, Status::Unsupported(_)), "{other}: {status:?}");
+    }
+
+    // bindgen represents an opaque object of known size and alignment
+    // with a concrete alias of a const-generic repr(C) array wrapper.
+    let array = r#"
+        #[repr(C)] pub struct Storage<T: Copy, const N: usize>(pub [T; N]);
+        pub type Font = Storage<u32, 11usize>;
+        pub type Queue = Font;
+    "#;
+    let stride = alignment
+        .replace("-> usize", "-> *const Handle")
+        .replace("core::mem::align_of::<Handle>()", "data.wrapping_add(1)");
+    let add = [44, 0x30]; // adds r0,#44
+    assert_eq!(check(array, alignment, four), Status::Proved);
+    assert_eq!(check(array, &stride, add), Status::Proved);
+    assert_eq!(
+        check(&handle.replace("[u32; 0]", "[u32; 1]"), alignment, four),
+        Status::Proved
+    );
+    for other in [array.replace("11usize", "10"), array.replace("u32", "u16")] {
+        assert!(matches!(check(&other, &stride, add), Status::Mismatch(_)));
+    }
+    for other in [
+        array.replace("#[repr(C)]", ""),
+        array.replace("repr(C)", "repr(C, packed)"),
+        array.replace("repr(C)", "repr(C, align(8))"),
+        array.replace("u32", "bool"),
+        format!("{array} impl<T: Copy, const N:usize> Drop for Storage<T,N> {{fn drop(&mut self) {{}}}}"),
+    ] {
+        let status = check(&other, &stride, add);
         assert!(matches!(status, Status::Unsupported(_)), "{other}: {status:?}");
     }
 }

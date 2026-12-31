@@ -420,7 +420,6 @@ pub(super) fn ffi_records<'a>(prog: &'a Program, names: &'a Names) -> impl Itera
     names.types.structs.iter().copied().filter(move |&ty| {
         if names.types.local_only.contains(&ty)
             || names.types.modified_layout.contains(&ty)
-            || names.types.generic_fields.contains_key(&ty)
             || prog.rust_transparent.contains_key(&ty)
             || names.destructors.contains_key(&ty)
         {
@@ -428,12 +427,16 @@ pub(super) fn ffi_records<'a>(prog: &'a Program, names: &'a Names) -> impl Itera
         }
         let Type::Record(id) = *prog.ty(ty) else { return false };
         let fields = &prog.records[id as usize].fields;
-        // An opaque handle has no array contents to pass across crates.
-        // Retain the defining element's alignment for raw pointer operations.
+        // This includes bindgen's opaque storage wrappers. Import only
+        // the concrete layout already resolved by the defining crate.
+        // Even a zero-length array retains its element's alignment.
         if let [field] = fields.as_slice()
-            && let Some((elem, 0)) = memory::fixed(prog, field.ty)
+            && let Some((elem, _)) = memory::fixed(prog, field.ty)
         {
             return numeric(elem);
+        }
+        if names.types.generic_fields.contains_key(&ty) {
+            return false;
         }
         fields.iter().all(|field| {
             numeric(field.ty) || !memory::is_ref(prog, field.ty) && prog.pointee(field.ty).is_some_and(numeric)

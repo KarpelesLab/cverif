@@ -263,13 +263,16 @@ integer or floating-point fields up to 64 bits, or raw pointers to
 those scalars. For example, a buffer descriptor can contain a
 `*const core::ffi::c_uchar` and a `usize`. Field access and
 `offset_of!` use the defining crate's layout, including through a
-renamed import. A dependency can also supply an opaque handle with a
-single zero-length array of these numeric types, such as
-`#[repr(C)] pub struct Queue { private: [u8; 0] }`. Only raw pointers
-to the handle can cross the function boundary. The usual calling
-convention restrictions still apply.
-This support excludes generic records, custom alignment, packing, Drop
-and method lookup on the imported struct.
+renamed import. A struct with a single fixed array of these numeric
+types can also come from a dependency. This includes concrete aliases
+that bindgen emits for opaque C objects, such as `type Font = Storage<u32, 11>`
+for `#[repr(C)] pub struct Storage<T: Copy, const N: usize>(pub [T; N])`.
+Pointer arithmetic uses the size of the entire array. For a zero-length
+array such as `#[repr(C)] pub struct Queue { private: [u8; 0] }`,
+only raw pointers to the handle can cross the function boundary.
+The usual calling convention restrictions still apply. This support
+excludes other generic records, custom alignment, packing, Drop and
+method lookup on the imported struct.
 
 Without `--cargo-metadata`, a binary can still call its own package's
 library. cverif also reads simple one-line entries in `[dependencies]` such
