@@ -1061,6 +1061,30 @@ impl<'a> Parser<'_, 'a> {
         }
     }
 
+    /// An owned record can borrow itself via the defining crate's
+    /// AsRef<[u8]>. Exclude a competing trait in the caller, in particular
+    /// one that takes the receiver by value before the shared borrow.
+    pub(super) fn imported_as_ref(
+        &mut self,
+        x: Expr,
+        source: Cursor<'_>,
+        args: Cursor<'a>,
+        depth: usize,
+    ) -> Result<Expr> {
+        if self.names.core_shadowed
+            || !self.names.generic_bindings.is_empty()
+            || !self.names.associated.bounds.is_empty()
+            || self.generics.is_none()
+            || !memory::place_operand(source)?
+        {
+            return Err("unsupported AsRef receiver from a Cargo dependency".into());
+        }
+        self.check_memory_method("as_ref")?;
+        let path = self.names.dependency_byte_view(x.ty)?;
+        self.core_paths = true;
+        self.direct_call(x.loc, &path, Some(x), args, depth)
+    }
+
     pub(super) fn direct_function(&self, path: &str) -> Result<(u32, Arc<FuncType>)> {
         let (id, ft) = if path.starts_with('@') {
             self.names.dependency_function(path)?

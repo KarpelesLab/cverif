@@ -1952,7 +1952,11 @@ impl<'a> Parser<'_, 'a> {
                             return Err("expected a Rust option place".into());
                         }
                     }
-                    if name == "try_into"
+                    if name == "as_ref" && c.peek() == "(" && self.names.types.imported.contains(&x.ty) {
+                        let mut receiver = operand;
+                        receiver.t = &receiver.t[..operand_len];
+                        self.imported_as_ref(x, receiver, c.group("(")?, nesting)?
+                    } else if name == "try_into"
                         && (self.is_array(x.ty) || self.integer_type(x.ty) || x.ty == INFER)
                         && let Some(target) = want
                     {

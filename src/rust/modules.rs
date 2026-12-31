@@ -160,6 +160,7 @@ pub(super) struct Names {
     core_globs: Arc<HashMap<String, HashSet<String>>>,
     macro_bindings: globs::MacroMembers,
     dependencies: HashMap<String, Option<Arc<Library>>>,
+    resolved_graph: bool,
     local_names: HashSet<String>,
     // The edition of the crate these are the names of, where the build
     // gave it, and the imports whose meaning depends on the edition.
@@ -414,6 +415,7 @@ impl Names {
                     .insert(format!("${}", lib.macro_root), Some(lib.clone()));
             }
         }
+        self.resolved_graph = opts.resolved_graph;
         for (name, path) in &opts.dependencies {
             if primitive_name(name) {
                 return Err(format!("Cargo dependency may shadow the primitive type '{name}'"));
@@ -699,6 +701,69 @@ impl Names {
         Ok(self
             .dependency_item(path)?
             .and_then(|(lib, item)| lib.functions.get(&item).cloned()))
+    }
+
+    /// Resolve an owned record by its defining type id. The caller may
+    /// have imported or renamed it through any number of re-exports.
+    pub(super) fn dependency_byte_view(&self, ty: super::TypeId) -> Result<String> {
+        if !self.resolved_graph {
+            return Err("AsRef on a Cargo record needs --cargo-metadata to exclude other implementations".into());
+        }
+        let (dep, lib) = self
+            .dependencies
+            .iter()
+            .filter_map(|(dep, lib)| Some((dep, lib.as_ref()?)))
+            .filter(|(_, lib)| lib.names.types.is_struct(ty))
+            .min_by_key(|(dep, _)| *dep)
+            .ok_or("missing Cargo record definition")?;
+        let names = &lib.names;
+        let owner = names.types.paths.get(&ty).ok_or("unknown Cargo record path")?;
+        let interface = "core::convert::AsRef<[u8]>";
+        let method = names.item_path(Some(ty), Some(interface), "", "as_ref");
+        if names.core_shadowed
+            || !names.shared_methods.contains(&method)
+            || names.associated.unresolved_alias_methods.contains("as_ref")
+            || names.method_candidates.contains(&join(owner, "as_ref"))
+        {
+            return Err(format!("unresolved AsRef<[u8]> for Cargo record '{owner}'"));
+        }
+        names.lookup.check_byte_view(owner)?;
+
+        let record = format!("@{dep}::{owner}");
+        self.check_other_views(ty, &record, &mut HashMap::new(), 0)?;
+        Ok(format!("@{dep}::{method}"))
+    }
+
+    // Another crate can implement AsRef<Local> for this record only if
+    // it can name the record. Include indirect dependencies through which
+    // the type may be re-exported. Inspect each crate at most once.
+    fn check_other_views(
+        &self,
+        ty: super::TypeId,
+        record: &str,
+        seen: &mut HashMap<*const Self, bool>,
+        depth: u8,
+    ) -> Result<bool> {
+        if self.types.is_struct(ty) {
+            return Ok(true);
+        }
+        let key = std::ptr::from_ref(self);
+        if let Some(&visible) = seen.get(&key) {
+            return Ok(visible);
+        }
+        if depth == 128 {
+            return Err("Rust dependency re-export limit".into());
+        }
+        let mut visible = false;
+        for lib in self.dependencies.values() {
+            let lib = lib.as_ref().ok_or("unknown Cargo dependency may implement AsRef")?;
+            visible |= lib.names.check_other_views(ty, record, seen, depth + 1)?;
+        }
+        if visible && self.lookup.foreign_as_ref(record) {
+            return Err(format!("ambiguous Rust conversion 'AsRef' for Cargo record '{record}'"));
+        }
+        seen.insert(key, visible);
+        Ok(visible)
     }
 
     pub(super) fn static_object(&self, path: &str) -> Result<Option<(u32, super::TypeId)>> {

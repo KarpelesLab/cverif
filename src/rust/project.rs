@@ -257,6 +257,7 @@ pub fn parse_with_metadata(
                 let mut options = base.clone();
                 options.crate_name = Some(name);
                 options.cargo = true;
+                options.resolved_graph = metadata.is_some();
                 // Each crate of a build has its own edition. One that
                 // the messages do not give, or give by a year that is
                 // not known here, is not known.

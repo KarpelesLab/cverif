@@ -23,6 +23,9 @@ pub struct Options {
     pub(crate) returns: std::collections::BTreeMap<String, tagged::ReturnVariant>,
     pub(crate) rust_src: Option<standard::Sources>,
     pub(crate) cargo: bool,
+    /// Cargo metadata gives all normal dependency edges. The manifest
+    /// fallback can only identify individual local path dependencies.
+    pub(crate) resolved_graph: bool,
     /// Original Cargo root when the checked text is a supplied rustc expansion.
     pub(crate) expanded_from: Option<std::path::PathBuf>,
     /// A same-named Cargo dependency supplies all runtime definitions.

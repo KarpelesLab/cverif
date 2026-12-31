@@ -628,6 +628,113 @@ fn dependency_records_keep_the_defining_crates_layout() {
     }
 }
 
+/// Imported records keep the method body of the crate that defines
+/// them. Another package can add an AsRef target, even for that record.
+#[test]
+fn dependency_byte_views_follow_one_concrete_as_ref() {
+    use cverif::{
+        c,
+        image::Image,
+        verify::{Status, verify},
+    };
+    let dir = fixture("cargo-byte-views");
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    let helper = dir.join("types.rs");
+    let extra = dir.join("other.rs");
+    let graph = r#"{"resolve":{"nodes":[
+        {"id":"firmware","deps":[
+            {"name":"math","pkg":"math@1","dep_kinds":[{"kind":null}]},
+            {"name":"other","pkg":"other","dep_kinds":[{"kind":null}]}
+        ]},
+        {"id":"math@1","deps":[]},
+        {"id":"other","deps":[{"name":"wire","pkg":"math@1","dep_kinds":[{"kind":null}]}]}
+    ]}}"#;
+    let image = Image::from_raw(&[0x08, 0x46, 0x70, 0x47], 0x1000, "00001000 T f\n").unwrap(); // mov r0,r1; bx lr
+    let run = |lib: &str, source: &str, third: Option<&str>| {
+        std::fs::write(&helper, lib).unwrap();
+        std::fs::write(&main, source).unwrap();
+        let mut paths = vec![main.clone(), helper.clone()];
+        let mut messages = vec![
+            artifact(&main, "firmware", "sensor", "bin"),
+            artifact(&helper, "math@1", "actual_math", "lib"),
+        ];
+        let metadata = if let Some(body) = third {
+            std::fs::write(&extra, body).unwrap();
+            paths.push(extra.clone());
+            messages.push(artifact(&extra, "other", "other", "lib"));
+            graph
+        } else {
+            GRAPH
+        };
+        let mut opts = c::Options::default();
+        opts.rust_targets =
+            parse_with_metadata(&messages.join("\n"), Some(metadata), &opts.rust, Some("sensor")).unwrap();
+        let p = c::parse_files(&paths, &opts).unwrap();
+        let report = verify(&p, &image, &Default::default());
+        report.funcs.into_iter().find(|f| f.name == "f").unwrap().status
+    };
+    let check = |lib: &str, source: &str| run(lib, source, None);
+    let view = r#"
+        pub mod bytes {
+            #[repr(C)] pub struct Bytes { pub buf:*const u8, pub len:usize }
+            impl AsRef<[u8]> for Bytes {
+                fn as_ref(&self) -> &[u8] {
+                    unsafe { core::slice::from_raw_parts(self.buf, self.len) }
+                }
+            }
+        }
+        pub use crate::bytes::Bytes as Buffer;
+    "#;
+    let call = r#"
+        use math::bytes::Bytes as Input;
+        #[no_mangle] pub extern "C" fn f(data:Input) -> usize { data.as_ref().len() }
+    "#;
+    assert_eq!(check(view, call), Status::Proved);
+    assert_eq!(check(view, &call.replace("bytes::Bytes", "Buffer")), Status::Proved);
+    let short = view.replace("self.len", "self.len / 2");
+    assert!(matches!(check(&short, call), Status::Mismatch(_)));
+
+    // Keep unsupported bodies, competing inherent methods, other targets
+    // (even an unread one) and by-value trait methods conservative.
+    for lib in [
+        view.replace("self.len", "unknown()"),
+        format!(r#"{view} impl Buffer {{ pub fn as_ref(&self)->&[u8] {{ b"" }} }}"#),
+        format!(r#"{view} impl Buffer {{ pub fn as_ref(self)->&'static [u8] {{ b"" }} }}"#),
+        format!(r#"{view} impl AsRef<str> for Buffer {{ fn as_ref(&self)->&str {{ "" }} }}"#),
+        format!("{view} impl AsRef<[u16]> for Buffer {{ fn as_ref(&self)->&[u16] {{ &[] }} }}"),
+    ] {
+        let status = check(&lib, call);
+        assert!(matches!(status, Status::Unsupported(_)), "{lib}: {status:?}");
+    }
+    let competing = r#"pub trait Other { fn as_ref(self) -> &'static [u8]; }
+        impl Other for Buffer { fn as_ref(self) -> &'static [u8] { b"" } }"#;
+    for (lib, caller) in [
+        (
+            view.to_owned(),
+            format!("{call} {}", competing.replace("Buffer", "Input")),
+        ),
+        (format!("{view} {competing}"), format!("use math::Other; {call}")),
+        (
+            view.to_owned(),
+            format!("{call} struct Local; impl AsRef<Local> for Input {{ fn as_ref(&self) -> &Local {{ &Local }} }}"),
+        ),
+        (view.to_owned(), call.replace("data:Input", "data:&Input")),
+        (view.to_owned(), call.replace("data.as_ref", "({ data }).as_ref")),
+    ] {
+        let status = check(&lib, &caller);
+        assert!(matches!(status, Status::Unsupported(_)), "{caller}: {status:?}");
+    }
+
+    let third = r#"
+        pub struct Local;
+        impl AsRef<Local> for wire::Buffer { fn as_ref(&self) -> &Local { &Local } }
+    "#;
+    assert!(matches!(run(view, call, Some(third)), Status::Unsupported(_)));
+    let unrelated = third.replace("wire::Buffer", "Local");
+    assert_eq!(run(view, call, Some(&unrelated)), Status::Proved);
+}
+
 #[test]
 fn dependency_array_statics_keep_their_addresses_across_pointer_coercions() {
     use cverif::{

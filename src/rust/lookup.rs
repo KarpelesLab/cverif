@@ -493,6 +493,25 @@ impl Facts {
         }
     }
 
+    /// An inherent method wins over a trait at the same borrow step.
+    /// Count aliases and unknown owners too, even for unread bodies.
+    pub(super) fn check_byte_view(&self, owner: &str) -> Result<()> {
+        if !self.nominal.contains(owner)
+            || self.inherent.contains_key(&(owner.into(), "as_ref".into()))
+            || self.inherent.contains_key(&(String::new(), "as_ref".into()))
+        {
+            return Err(format!("unresolved Rust method '{owner}::as_ref'"));
+        }
+        self.check_conversion(owner, methods::AS_REF)
+    }
+
+    /// An impl of AsRef<Local> is legal for a record from another
+    /// crate. Different dependency paths may designate the same record.
+    pub(super) fn foreign_as_ref(&self, record: &str) -> bool {
+        let index = standard("convert::AsRef").unwrap();
+        self.implements(&[], record, |i| matches!(i, Interface::Standard(n) if *n == index))
+    }
+
     fn interface(&self, names: &Names, module: &str, t: &[Token<'_>]) -> Interface {
         let Some((spelled, end)) = path(t) else {
             return Interface::Unknown;
