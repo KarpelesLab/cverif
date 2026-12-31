@@ -8361,9 +8361,12 @@ impl<'a> CExec<'a> {
         if ctx.region(addr).is_none() {
             self.world_loads += 1;
         }
-        let env = self.env;
-        let epoch = self.mem.epoch;
-        let mut init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
+        self.peek_raw(ctx, addr, size)
+    }
+
+    /// Inspect memory for a snapshot without recording a source load.
+    fn peek_raw(&self, ctx: &mut Ctx, addr: T, size: u8) -> T {
+        let mut init = |ctx: &mut Ctx, a, s| self.env.initial(ctx, a, s, self.mem.epoch);
         ctx.mem_read(&self.mem, addr, size, &mut init)
     }
 
@@ -16874,13 +16877,12 @@ impl<'a> CExec<'a> {
             self.mem.fill = fill.map(|(d, n, b)| (self.mem.epoch, d, n, b));
             // But for the bytes outside the range a copy, fill or string call writes.
             if let Some((dst, n)) = range {
-                let loads = self.loads;
                 for (a, size, v, float) in outside {
-                    let after = self.read(ctx, a, size);
+                    let after = self.peek_raw(ctx, a, size);
+                    let after = ctx.indet_read(after);
                     let v = outside_value(ctx, a, size, v, after, dst, n);
                     ctx.mem_write_typed(&mut self.mem, a, size, v, float);
                 }
-                self.loads = loads;
             }
             // But for what it cannot reach.
             for (a, n, v) in kept {
@@ -17363,6 +17365,38 @@ impl<'a> CExec<'a> {
         self.forward.push((from, to));
     }
 
+    /// A scalar load at a fixed offset within a named global. Follow
+    /// only direct members, never an address read through a pointer.
+    fn global_member_load(&self, e: &Expr) -> Option<(u32, u8)> {
+        let EK::Load(lv) = &e.kind else { return None };
+        let p = self.prog();
+        if !p.is_scalar(lv.ty) || p.is_volatile(lv.ty) || p.is_atomic(lv.ty) {
+            return None;
+        }
+        let size @ (1 | 2 | 4 | 8) = p.size_of(lv.ty)? else {
+            return None;
+        };
+        let EK::Member(base, start) = &lv.kind else { return None };
+        let mut off = *start;
+        let mut root = base.as_ref();
+        while let EK::Member(inner, at) = &root.kind {
+            off = off.checked_add(*at)?;
+            root = inner;
+        }
+        let EK::Global(g) = root.kind else { return None };
+        let addr = self.env.global_addr.get(g as usize).copied().flatten()?;
+        if NO_BINARY_ADDRESS.contains(&addr)
+            || self.env.split.contains_key(&g)
+            || p.globals[g as usize].is_volatile
+            || off.checked_add(size)? > p.size_of(root.ty)?
+        {
+            return None;
+        }
+        let field = addr.checked_add(off)?;
+        field.checked_add(size)?;
+        Some((field, size as u8))
+    }
+
     /// The pieces of world memory this path stored to or loaded since the last call that
     /// may have changed all of it, before a call of `memcpy`, `memmove`, `memset` or
     /// `strncpy` into memory of the world (see `pending_world`), or of a string copy,
@@ -17382,11 +17416,10 @@ impl<'a> CExec<'a> {
     /// them reads, for those, memory after the call, an unknown both sides share, as every
     /// byte did before this rule.  The binary keeps its own contents of the same pieces
     /// under the same test (`verify`), which is as true of its call as of the source's.
-    /// Only plain stores and loads of world memory are kept (not one through a pointer that may
-    /// point into a local made reachable from outside: the local's bytes are what `escapes`
-    /// says), and at most `MAX_OUTSIDE` of them, the most recent: the others are read from
-    /// memory after the call, which is never wrong.
-    fn world_outside(&mut self, ctx: &mut Ctx) -> Vec<(T, u8, T, bool)> {
+    /// Keep at most `MAX_OUTSIDE` pieces, preferring actual stores and loads over fields
+    /// the compiler might preload. Skip pointers that may point into an exposed local:
+    /// `escapes` handles the local's bytes.
+    fn world_outside(&self, ctx: &mut Ctx) -> Vec<(T, u8, T, bool)> {
         let mut pieces: Vec<(T, u8, bool)> = Vec::new();
         for w in self.mem.world.iter().rev() {
             if pieces.len() >= MAX_OUTSIDE {
@@ -17417,13 +17450,41 @@ impl<'a> CExec<'a> {
             }
             pieces.push((a, size, false));
         }
+        // A compiler may hoist a field load across the copy even if
+        // this path first names the field after the call (#294). Keep
+        // those bytes under the same overlap test, after actual accesses.
+        if self.pending_world.is_some() && !self.rust_body() && pieces.len() < MAX_OUTSIDE {
+            let p = self.prog();
+            let mut roots = self
+                .frames
+                .iter()
+                .rev()
+                .flat_map(|f| p.funcs[f.func as usize].body.iter().flat_map(Body::exprs));
+            let mut todo = Vec::new();
+            while let Some(e) = todo.pop().or_else(|| roots.next()) {
+                if let Some((at, size)) = self.global_member_load(e) {
+                    let a = ctx.tm.konst(32, u64::from(at));
+                    if !pieces.iter().any(|p| p.0 == a && p.1 == size)
+                        && !self.mem.exposed.iter().any(|x| ctx.may_point_into(a, x))
+                    {
+                        pieces.push((a, size, false));
+                        if pieces.len() == MAX_OUTSIDE {
+                            break;
+                        }
+                    }
+                } else {
+                    todo.extend(e.children());
+                }
+            }
+        }
         pieces.reverse();
-        let loads = self.loads;
-        let out = (pieces.into_iter())
-            .map(|(a, size, float)| (a, size, self.read(ctx, a, size), float))
-            .collect();
-        self.loads = loads;
-        out
+        pieces
+            .into_iter()
+            .map(|(a, size, float)| {
+                let before = self.peek_raw(ctx, a, size);
+                (a, size, ctx.indet_read(before), float)
+            })
+            .collect()
     }
 
     /// Values of the statics a call leaves unchanged, in pieces of at most four bytes.
