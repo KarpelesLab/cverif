@@ -148,6 +148,41 @@ fn borrowed_vecdeque_uses_relative_offsets_and_preserves_the_buffer() {
 }
 
 #[test]
+fn tuple_struct_layout_uses_declaration_indices() {
+    let source = "struct Pair(u32, u32); #[no_mangle] fn load(p: &Pair) -> u32 { p.1 }";
+    let layout = "app::Pair size=8 align=4 0@4 1@0";
+    let image = Image::from_raw(LOAD, 0x1000, SYMBOL).unwrap();
+    let check = |src: &str, fact| {
+        let p = parse_text("app.rs", src, &options(fact)).unwrap();
+        verify(&p, &image, &Default::default()).funcs.remove(0)
+    };
+    let f = check(source, layout);
+    assert_eq!(f.status, Status::Proved, "{f:?}");
+    assert!(f.assumes.iter().any(|a| a.contains(layout)));
+    let swapped = "app::Pair size=8 align=4 0@0 1@4";
+    assert!(matches!(check(source, swapped).status, Status::Mismatch(_)));
+    let owned = source.replace("&Pair", "Pair");
+    assert!(matches!(check(&owned, layout).status, Status::Unsupported(_)));
+    for invalid in ["00", "+0", "-1", "1.0", "0u8", "1"] {
+        let fact = layout.replace("0@4", &format!("{invalid}@4"));
+        assert!(SourceOptions::default().rust.add_layout(&fact).is_err(), "{fact}");
+    }
+    let future = "app::task::<future> size=8 align=4 0@4 <state>@0";
+    assert!(SourceOptions::default().rust.add_layout(future).is_err());
+    for decl in [
+        "struct Pair;",
+        "struct Pair<T>(T, u32);",
+        "#[repr(C)] struct Pair(u32, u32);",
+    ] {
+        assert!(parse_text("app.rs", decl, &options(layout)).is_err(), "{decl}");
+    }
+    for invalid in ["0@4 2@0", "0@4 x@0", "0@4 1@4", "0@4"] {
+        let fact = layout.replace("0@4 1@0", invalid);
+        assert!(parse_text("app.rs", source, &options(&fact)).is_err(), "{fact}");
+    }
+}
+
+#[test]
 fn nullable_handle_borrows_a_queue_and_checks_its_length() {
     let source = r#"
         extern crate alloc;

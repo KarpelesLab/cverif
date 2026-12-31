@@ -56,6 +56,32 @@ fn rustc_deque_access_and_removal() {
 }
 
 #[test]
+fn rustc_deque_tuple_structs() {
+    const SRC: &str = include_str!("corpus/rust_deque_tuple.rs");
+    let mut opts = Options::default();
+    // rustc places the deque before the scalar limit in Reports.
+    for layout in [
+        "rust_deque_tuple::Bytes size=16 align=4 0@0 0.buf@0 0.buf.cap@0 0.buf.ptr@4 0.head@8 0.len@12",
+        "rust_deque_tuple::Reports size=20 align=4 0@16 1@0 1.buf@0 1.buf.cap@0 1.buf.ptr@4 1.head@8 1.len@12",
+    ] {
+        opts.rust.add_layout(layout).unwrap();
+    }
+    rust_source::check_fixture_configured("rust_deque_tuple", 4, &opts, |image| {
+        let changed = SRC
+            .replace("unwrap_or(7)", "unwrap_or(6)")
+            .replace("len() < q", "len() <= q")
+            .replace("clear()", "truncate(0)")
+            .replace("report[0]", "report[1]");
+        let program = parse_text("rust_deque_tuple.rs", &changed, &opts).unwrap();
+        let r = verify(&program, image, &Default::default());
+        assert_eq!(r.funcs.len(), 4);
+        for f in r.funcs {
+            assert!(matches!(f.status, Status::Mismatch(_)), "{f:?}");
+        }
+    });
+}
+
+#[test]
 fn rustc_deque_truncate_preserves_the_head() {
     const SRC: &str = include_str!("corpus/rust_deque_truncate.rs");
     let opts = deque_layouts("rust_deque_truncate", "", &["Bytes", "Frames"]);

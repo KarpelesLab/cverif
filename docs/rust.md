@@ -1336,9 +1336,19 @@ A guard such as `q.len() < q.capacity()` rules out growth. A separate
 application limit alone does not establish spare capacity. Allocation,
 growth and dropping an owned deque remain unsupported.
 
-This option accepts plain structs with named scalar fields, including
-thin references. Lifetime parameters are allowed. Type and const
-parameters, tuple structs and explicit representations remain unsupported.
+For a tuple struct, use each field's zero-based declaration index.
+For example, in this build of
+`struct Reports(usize, VecDeque<[u8; 64]>);`, the deque in field
+`1` comes first in memory and field `0` starts at byte 16.
+
+```sh
+--rust-layout 'app::Reports size=20 align=4 0@16 1@0 1.buf@0 1.buf.cap@0 1.buf.ptr@4 1.head@8 1.len@12'
+```
+
+Alongside these collections, the option accepts scalar fields,
+including thin references, in named and tuple structs. Lifetime
+parameters are allowed. Type and const parameters and explicit
+representations remain unsupported.
 Without a layout, borrowing a struct with unspecified field order stays
 unsupported.
 
@@ -2344,7 +2354,7 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   floating-point arrays remain unsupported.
 - A named or tuple struct accessed through a reference needs a known
   representation such as `#[repr(C)]` or a single-field `#[repr(transparent)]`.
-  For named fields, see [borrowed struct layouts](#borrowed-struct-layouts).
+  For default representations, see [borrowed struct layouts](#borrowed-struct-layouts).
   A transparent wrapper with one field of type `bool`, `f32`, `f64` or
   an 8- to 64-bit integer uses that field's calling convention. Narrow
   integers follow the extension rules of the selected ABI, while `bool`

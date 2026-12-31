@@ -132,13 +132,17 @@ impl Options {
         if size == 0 || !align.is_power_of_two() || align > 1 << 29 || !size.is_multiple_of(align) {
             return Err(format!("invalid Rust layout size or alignment for '{path}'"));
         }
+        // Tuple structs use the canonical decimal field names assigned when
+        // reading the declaration. Async layouts still name parameters.
+        let future = path.ends_with(future::SUFFIX);
+        let field_name = |s: &str| identifier(s) || !future && s.parse::<u32>().is_ok_and(|i| i.to_string() == s);
         let mut fields = BTreeMap::new();
         let mut deques = BTreeMap::<String, BTreeMap<String, u32>>::new();
         for word in words {
             let (field, off) = word.split_once('@').ok_or("expected field@offset")?;
             if let Some((outer, inner)) = field.split_once('.')
-                && !path.ends_with(future::SUFFIX)
-                && identifier(outer)
+                && !future
+                && field_name(outer)
                 && matches!(inner, "buf" | "head" | "len" | "buf.cap" | "buf.ptr")
             {
                 if deques
@@ -151,9 +155,9 @@ impl Options {
                 }
                 continue;
             }
-            let state = path.ends_with(future::SUFFIX) && field == future::STATE;
-            let tag = !path.ends_with(future::SUFFIX) && field == TAG;
-            if !(identifier(field) || state || tag) || fields.insert(field.to_owned(), bytes(off)?).is_some() {
+            let state = future && field == future::STATE;
+            let tag = !future && field == TAG;
+            if !(field_name(field) || state || tag) || fields.insert(field.to_owned(), bytes(off)?).is_some() {
                 return Err(format!(
                     "invalid or duplicate field '{field}' in Rust layout for '{path}'"
                 ));
@@ -385,7 +389,7 @@ pub(super) fn apply(prog: &mut Program, krate: &Crate<'_>, opts: &Options) -> Re
         let (kind, expected) = if tag.is_some() {
             ("enum", "plain fieldless enum with implicit discriminants")
         } else {
-            ("struct", "plain named-field struct")
+            ("struct", "plain struct")
         };
         let invalid = || format!("Rust layout '{full}' needs one {expected} in this crate");
         let d = matching.next().ok_or_else(invalid)?;
@@ -396,12 +400,17 @@ pub(super) fn apply(prog: &mut Program, krate: &Crate<'_>, opts: &Options) -> Re
             || d.export.repr.is_some()
             || d.export.repr_align.is_some()
             || d.export.unsupported.is_some()
-            || d.body.is_none()
         {
             return Err(invalid());
         }
         head.ident()?;
         generic::erase_lifetimes(&mut head);
+        if d.body.is_none() {
+            if kind != "struct" || head.peek() != "(" {
+                return Err(invalid());
+            }
+            head.group("(")?;
+        }
         let types = &krate.names.types;
         let &ty = types.named.get(path).ok_or_else(invalid)?;
         let supported = if tag.is_some() {
