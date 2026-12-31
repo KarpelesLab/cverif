@@ -1793,6 +1793,18 @@ fn functions<'a>(
     krate: &mut Crate<'a>,
     layouts: &mut std::collections::BTreeMap<&String, &layout::Layout>,
 ) -> Result<()> {
+    // A generic parameter can itself be named u16, giving a blanket
+    // impl the legacy spelling of a concrete impl for u16. Such a
+    // parameter is rejected by generic::parameters. Keep unread impls
+    // from lending their symbols to an unrelated specialization.
+    let concrete_legacy = !krate.decls.iter().any(|d| {
+        let mut head = d.head;
+        head.eat("unsafe");
+        head.eat("impl")
+            && head.peek() == "<"
+            && d.head.t.iter().any(|t| primitive_name(t.text.trim_start_matches("r#")))
+            && generic::parameters(&mut head).is_err()
+    });
     for Decl {
         mut bindings,
         trait_default,
@@ -1993,8 +2005,9 @@ fn functions<'a>(
         register_function(prog, id, abi, export.symbol.is_none(), owner.is_some(), signature);
         if let Some(owner) = owner
             && export.symbol.is_none()
-            && bindings.is_empty()
             && krate.opts.instance.is_none()
+            && (concrete_legacy
+                || (!names.types.paths[&owner].contains('<') && !interface.as_ref().is_some_and(|t| t.contains('<'))))
             && (!trait_default || interface.as_ref().is_some_and(|t| names.legacy_single_impl.contains(t)))
             && let Some(prefix) = symbols::legacy_method(
                 &krate.name,
@@ -2003,9 +2016,14 @@ fn functions<'a>(
                 interface.as_deref(),
                 name,
                 trait_default,
+                &bindings,
             )
         {
-            prog.rust_legacy_methods.insert(id, (prefix, trait_default));
+            if bindings.is_empty() {
+                prog.rust_legacy_methods.insert(id, (prefix, trait_default));
+            } else {
+                prog.rust_legacy_instances.insert(id, (prefix, Default::default()));
+            }
         }
         if interface.as_deref().is_some_and(|path| {
             path == drops::TRAIT

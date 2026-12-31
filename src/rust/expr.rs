@@ -576,6 +576,13 @@ impl<'a> Parser<'_, 'a> {
     }
 
     pub(super) fn call(&mut self, loc: Loc, id: u32, ft: Arc<FuncType>, args: Vec<Expr>) -> Expr {
+        // Both free functions and methods can have erased legacy
+        // symbols. Record only resolved, direct source calls.
+        if let Some(calls) = &self.generics
+            && let Some((_, callers)) = self.prog.rust_legacy_instances.get_mut(&id)
+        {
+            callers.insert(calls.caller);
+        }
         let ret = ft.ret;
         let ty = self.prog.intern(Type::Func(ft));
         let f = expr(loc, ty, EK::Func(id));

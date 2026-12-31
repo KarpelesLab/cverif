@@ -1546,9 +1546,13 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   Only complete paths in Rust v0 or legacy mangling match. A nested item
   with the same final name does not count. Ambiguous paths are left unbound.
   Use `--crate-name` for a custom build name.
-- For non-generic methods of local types, legacy Rust symbols can
-  include the module containing the `impl`, the path of the type and
-  the path of the trait. The verifier checks the complete spelling.
+- For methods of local types, legacy Rust symbols can include the
+  module containing the `impl`, the path of the type and the path of
+  the trait. Concrete implementations such as `impl Pack<u16>` and
+  `impl Mix<u16> for Word<usize>` preserve the arguments. The verifier
+  checks the complete spelling, including local record paths and
+  `usize` constants. An unread generic impl with a possible primitive
+  parameter name can make these paths ambiguous.
   A legacy symbol for a trait's default method omits the implementing
   type. The verifier only matches this form in a relocatable object
   with one source crate, all trait implementations accounted for, one
@@ -1559,8 +1563,11 @@ leaves a requested constant-time check `INCONCLUSIVE`. Mangled or static
   value from an item under the same module, type or trait, so the
   verifier leaves those paths unbound. Rust v0 preserves the distinction.
 - Legacy symbols for generic functions omit concrete arguments. For
-  local free functions and `Future::poll`, the verifier can distinguish
-  specializations in a single crate's relocatable object. Each must have
+  local free functions, methods of generic impls and `Future::poll`,
+  the verifier can distinguish specializations in a single crate's
+  relocatable object. For methods it supports direct parameters of
+  the owner in declaration order, as in `impl<T> Pack<T>`, with an
+  optional non-generic local trait. Each specialization must have
   a distinct set of callers with unmangled global names, and no caller
   can use two specializations of that item. Direct Thumb branch
   relocations must account for exactly those callers. Each caller and

@@ -855,67 +855,37 @@ fn ambiguous_legacy(prog: &Program, symbol: &str) -> bool {
     false
 }
 
-/// Rust's legacy mangler sometimes puts the entire impl in one escaped
-/// identifier. Its spelling depends on where the impl was written. Build
-/// the exact path from source rather than discarding the lexical module.
-pub(super) fn legacy_method(
-    krate: &str,
-    module: &str,
-    owner: &str,
-    interface: Option<&str>,
-    method: &str,
-    default: bool,
-) -> Option<String> {
-    use std::fmt::Write;
-
-    if !plain(krate)
-        || !plain(owner)
-        || !plain(method)
-        || !module.is_empty() && !plain(module)
-        || interface.is_some_and(|t| !plain(t) || t.starts_with("core::") || t.starts_with("std::"))
-    {
+/// A concrete impl keeps the Rust arguments even in legacy symbols.
+/// Local records carry their full crate path. A usize is printed with
+/// an underscore before the suffix, distinct from a type parameter.
+fn legacy_concrete(krate: &str, path: &str) -> Option<String> {
+    let Some((base, args)) = path.split_once('<') else {
+        return plain(path).then(|| path.to_owned());
+    };
+    if !plain(base) {
         return None;
     }
-    let parent = |path: &str| path.rsplit_once("::").map_or("", |(m, _)| m) == module;
-    let escaped = |path: &str| format!("{krate}..{}", path.replace("::", ".."));
-    let mut prefix = String::from("_ZN");
-    let mut component = |part: &str| write!(prefix, "{}{}", part.len(), part).unwrap();
-    if default {
-        component(krate);
-        for part in interface?.split("::") {
-            component(part);
-        }
-    } else if let Some(t) = interface
-        && (parent(owner) || parent(t))
-    {
-        component(&format!("_$LT${}$u20$as$u20${}$GT$", escaped(owner), escaped(t)));
-    } else {
-        // Inherent methods in the owner's module already have ordinary
-        // legacy item paths, handled by decode_with.
-        if interface.is_none() && parent(owner) {
+    let mut params = Vec::new();
+    for arg in args.strip_suffix('>')?.split(',') {
+        if super::primitive_name(arg) {
+            params.push(arg.to_owned());
+        } else if let Some(n) = arg.strip_suffix("usize")
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+        {
+            params.push(format!("{n}_usize"));
+        } else if plain(arg) && arg.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            params.push(format!("{krate}..{}", arg.replace("::", "..")));
+        } else {
             return None;
         }
-        component(krate);
-        for part in module.split("::").filter(|s| !s.is_empty()) {
-            component(part);
-        }
-        let trait_part = interface
-            .map(|t| format!("{}$u20$for$u20$", escaped(t)))
-            .unwrap_or_default();
-        component(&format!("_$LT$impl$u20${trait_part}{}$GT$", escaped(owner)));
     }
-    component(method);
-    Some(prefix)
+    Some(format!("{base}$LT${}$GT$", params.join("$C$")))
 }
 
-/// A Future implementation names the standard trait in core, even
-/// when the source imported it under another name.
-pub(super) fn legacy_poll(
-    krate: &str,
-    module: &str,
-    owner: &str,
-    bindings: &super::impls::Bindings<'_>,
-) -> Option<String> {
+/// For a generic impl, the symbol carries the original parameter
+/// names. Matching it also requires the complete set of callers.
+fn legacy_generic<'a>(owner: &'a str, bindings: &super::impls::Bindings<'_>) -> Option<(&'a str, String)> {
     let (owner, params) = if bindings.is_empty() {
         (owner, String::new())
     } else {
@@ -940,6 +910,95 @@ pub(super) fn legacy_poll(
         }
         (base, format!("$LT${}$GT$", names.join("$C$")))
     };
+    Some((owner, params))
+}
+
+/// Rust's legacy mangler sometimes puts the entire impl in one escaped
+/// identifier. Its spelling depends on where the impl was written. Build
+/// the exact path from source rather than discarding the lexical module.
+pub(super) fn legacy_method(
+    krate: &str,
+    module: &str,
+    owner: &str,
+    interface: Option<&str>,
+    method: &str,
+    default: bool,
+    bindings: &super::impls::Bindings<'_>,
+) -> Option<String> {
+    use std::fmt::Write;
+
+    if !plain(krate)
+        || !plain(method)
+        || !module.is_empty() && !plain(module)
+        || interface.is_some_and(|t| t.starts_with("core::") || t.starts_with("std::"))
+    {
+        return None;
+    }
+    // An inherent method without arguments in its owner's module
+    // already has an ordinary path, handled by decode_with.
+    let parent = |path: &str| path.rsplit_once("::").map_or("", |(m, _)| m) == module;
+    if interface.is_none() && !owner.contains('<') && parent(owner) {
+        return None;
+    }
+    let owner = if bindings.is_empty() {
+        legacy_concrete(krate, owner)?
+    } else {
+        // The substituted trait path alone cannot tell a fixed argument
+        // from one that comes from a parameter of the owner.
+        if default || interface.is_some_and(|t| t.contains('<')) {
+            return None;
+        }
+        let (base, params) = legacy_generic(owner, bindings)?;
+        if !plain(base) {
+            return None;
+        }
+        format!("{base}{params}")
+    };
+    let owner = owner.as_str();
+    let interface = match interface {
+        Some(path) => Some(legacy_concrete(krate, path)?),
+        None => None,
+    };
+    let interface = interface.as_deref();
+    let escaped = |path: &str| format!("{krate}..{}", path.replace("::", ".."));
+    let mut prefix = String::from("_ZN");
+    let mut component = |part: &str| write!(prefix, "{}{}", part.len(), part).unwrap();
+    if default {
+        component(krate);
+        for part in interface?.split("::") {
+            component(part);
+        }
+    } else if let Some(t) = interface
+        && (parent(owner) || parent(t))
+    {
+        component(&format!("_$LT${}$u20$as$u20${}$GT$", escaped(owner), escaped(t)));
+    } else {
+        component(krate);
+        for part in module.split("::").filter(|s| !s.is_empty()) {
+            component(part);
+        }
+        if interface.is_none() && parent(owner) {
+            component(owner.rsplit("::").next()?);
+        } else {
+            let trait_part = interface
+                .map(|t| format!("{}$u20$for$u20$", escaped(t)))
+                .unwrap_or_default();
+            component(&format!("_$LT$impl$u20${trait_part}{}$GT$", escaped(owner)));
+        }
+    }
+    component(method);
+    Some(prefix)
+}
+
+/// A Future implementation names the standard trait in core, even
+/// when the source imported it under another name.
+pub(super) fn legacy_poll(
+    krate: &str,
+    module: &str,
+    owner: &str,
+    bindings: &super::impls::Bindings<'_>,
+) -> Option<String> {
+    let (owner, params) = legacy_generic(owner, bindings)?;
     if !plain(krate) || !plain(owner) || !module.is_empty() && !plain(module) {
         return None;
     }
@@ -1584,6 +1643,40 @@ mod tests {
             bind(src, "_ZN3app5Bench17h5926a19c85f2d084E")["app::Bench"],
             Some(0x1000)
         );
+    }
+
+    #[test]
+    fn legacy_specializations_use_complete_concrete_rust_types() {
+        let bind = |source: &str, symbol: &str| {
+            let p = crate::rust::parse_text("app.rs", source).unwrap();
+            let image = Image::from_raw(&[0x70, 0x47], 0x1000, &format!("1000 T {symbol}\n")).unwrap();
+            roots(&p, &image).addr
+        };
+        let source = "mod data {
+                #[repr(C)] pub struct Pack<T>(pub T);
+                #[repr(C)] pub struct Unit(pub u32);
+            }
+            impl data::Pack<data::Unit> { fn get(&self)->u32 {self.0.0 ^ 7} }";
+        let symbol = "_ZN3app56_$LT$impl$u20$app..data..Pack$LT$app..data..Unit$GT$$GT$3get17hf9179a325751445aE";
+        assert_eq!(bind(source, symbol)["app::data::Pack<data::Unit>::get"], Some(0x1000));
+        for wrong in [
+            symbol.replace("data..Unit", "else..Unit"),
+            symbol.replace("data..Pack", "else..Pack"),
+            symbol.replace("3app56_", "3app3sub56_"),
+            symbol.replace("Unit", "Byte"),
+        ] {
+            assert!(bind(source, &wrong).is_empty());
+        }
+        let concrete = "#[repr(C)] struct Pack<T>(T); impl Pack<u16> { fn get(&self)->u32 {7} }";
+        let get = "_ZN3app15Pack$LT$u16$GT$3get17h8a15169957b323ccE";
+        assert_eq!(bind(concrete, get)["app::Pack<u16>::get"], Some(0x1000));
+        // The out-of-line method on Pack<u32> can have the exact
+        // legacy spelling of the inlined one on Pack<u16>.
+        let hidden = format!(
+            "{concrete} trait Mark {{}} impl Mark for u32 {{}}
+            impl<u16: Mark> Pack<u16> {{ fn get(&self)->u32 {{23}} }}"
+        );
+        assert!(bind(&hidden, get).is_empty());
     }
 
     #[test]

@@ -334,3 +334,54 @@ fn lifetime_only_impl_resolves_the_original_record_and_field() {
     assert!(matches!(run(&src.replace("*self.1", "*self.0")), Status::Mismatch(_)));
     assert!(matches!(run(&src.replace("#[repr(C)]", "")), Status::Unsupported(_)));
 }
+
+#[test]
+fn rustc_concrete_and_erased_impls_keep_their_owners() {
+    rust_source::check_fixture_with("rust_concrete_methods", 16, |image| {
+        let source = include_str!("corpus/rust_concrete_methods.rs");
+        let changed = source
+            .replace("^ 7", "^ 8")
+            .replace("^ 17", "^ 18")
+            .replace("^ 31", "^ 30")
+            .replace("self.0[2]", "self.0[1]");
+        let parse = |s| cverif::rust::parse_text("rust_concrete_methods.rs", s).unwrap();
+        let report = verify(&parse(&changed), image, &Default::default());
+        let status = |name: &str| &report.funcs.iter().find(|f| f.name == name).unwrap().status;
+        for name in [
+            "small",
+            "combine",
+            "extra",
+            "narrow_table",
+            "wide_table",
+            "rust_concrete_methods::<Table<3usize> as Read>::read",
+            "rust_concrete_methods::<Table<8usize> as Read>::read",
+            "rust_concrete_methods::Word<u16>::bits",
+            "rust_concrete_methods::<Word<usize> as Mix<u16>>::mix",
+            "rust_concrete_methods::records::Block<u32,4usize>::extra",
+        ] {
+            assert!(
+                matches!(status(name), Status::Mismatch(_)),
+                "{name}: {:?}",
+                status(name)
+            );
+        }
+        assert_eq!(status("rust_concrete_methods::Word<usize>::bits"), &Status::Proved);
+        for ty in ["u16", "usize"] {
+            assert_eq!(
+                status(&format!("rust_concrete_methods::Word<{ty}>::fetch")),
+                &Status::Proved
+            );
+        }
+        if image.symbols.iter().any(|s| s.name.starts_with("_ZN")) {
+            // One caller using both widths is not evidence for either.
+            let also = source.replace(
+                "u16 { p.fetch()",
+                "u16 { let q: Word<usize> = Word(3usize); let _ = q.fetch(); p.fetch()",
+            );
+            let shared = parse(&also);
+            assert!(shared.funcs.iter().all(|f| f.unsupported.is_none()));
+            let unbound = verify(&shared, image, &Default::default());
+            assert!(!unbound.funcs.iter().any(|f| f.name.ends_with("::fetch")));
+        }
+    });
+}
