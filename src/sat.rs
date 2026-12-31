@@ -4033,6 +4033,78 @@ mod tests {
         }
     }
 
+    /// Interrupt a focused solve after a watch moved and a conflict left part of the
+    /// same list unvisited (#254). Repeat one assumption to reach level 506 (#287)
+    /// with only nine variables, so every answer after reuse can be checked exhaustively.
+    #[test]
+    fn interrupted_focused_solves_preserve_watches_and_trail_levels() {
+        let [a, b, gate, c, d, e, f, root, other] = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(pos);
+        let clauses = [
+            vec![root, b],
+            vec![root, !b],
+            vec![a, c, d], // moves the watch of a
+            vec![a, b, !gate],
+            vec![a, !b, !gate], // conflicts before the next watch
+            vec![a, e, f],
+            vec![!root, other],
+            vec![!root, gate, !c], // added while root awaits propagation
+        ];
+        let (later, initial) = clauses.split_last().unwrap();
+        let focus = [a.var(), b.var(), gate.var()];
+        for logged in [false, true] {
+            let mut s = Solver::new();
+            if logged {
+                s.enable_proof();
+            }
+            s.paranoid = true;
+            s.always_gc = true;
+            for clause in initial {
+                assert!(s.add_clause(clause));
+            }
+            // Learn (a or !gate), backjump over the empty levels to gate, then
+            // hit the conflict budget. The call must undo both assignments.
+            let mut assumptions = vec![gate; 505];
+            assumptions.push(!a);
+            assert_eq!(s.solve_focused(&assumptions, 1, &focus), SatResult::Unknown);
+            assert_eq!(s.state_error(true), None);
+            assert!(s.trail.is_empty());
+            assert_eq!(s.learnts.len(), 1);
+
+            // The clock stops the next solve just after it learns a unit at level 0.
+            s.clock_at = Some(s.conflicts + 1);
+            let (answer, late) = crate::timing::clocked(|| s.solve_focused(&[!root], NO_LIMIT, &[root.var(), b.var()]));
+            assert!(late);
+            assert_eq!(answer, SatResult::Unknown);
+            assert_eq!(s.trail, [root]);
+            assert_eq!(s.qhead, 0);
+            assert_eq!(s.state_error(true), None);
+            assert!(s.add_clause(later));
+
+            // Propagate `root` with `other` outside the focus, compact away the first
+            // two clauses, and stop again. Both moved and untouched watches survive.
+            s.prop_limit = s.propagations + 1;
+            assert_eq!(s.solve_focused(&[], NO_LIMIT, &focus), SatResult::Unknown);
+            assert!(s.compactions > 0);
+            assert_eq!(s.qhead, 1);
+            assert!(s.val(other) >= V_UNDEF);
+            assert_eq!(s.state_error(true), None);
+
+            s.prop_limit = NO_LIMIT;
+            for assumptions in [
+                &[!a, !c, !d][..],
+                &[!a, !e, !f],
+                &[gate, !a],
+                &[!other],
+                &[!gate, c],
+                &[!a, !c, !e],
+                &[],
+            ] {
+                check(&mut s, 9, &clauses, assumptions, "after interruption");
+                assert_eq!(s.state_error(true), None);
+            }
+        }
+    }
+
     /// A state conflict analysis cannot work from (here a reason lost, as memory that
     /// changed under the solver would lose it) is reported with what is wrong in it, and the
     /// state checker names the same defect.
