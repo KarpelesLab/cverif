@@ -244,6 +244,10 @@ pub struct Parser<'a> {
     /// Likewise the type each object is declared with in this unit: what an access
     /// here reads and writes, whatever the object is defined as elsewhere.
     gdecl_ty: HashMap<u32, TypeId>,
+    /// Element type and explicit bound declared at file scope in this
+    /// unit, by C identifier. The same linker symbol can have other
+    /// declarations in another unit or inside a block.
+    file_arrays: HashMap<Rc<str>, (TypeId, u32)>,
     /// Likewise the `naked` and `returns_twice` attributes.
     naked_seen: bool,
     /// Inside a `naked` function made of assembly statements only: the templates so far, or
@@ -996,6 +1000,7 @@ pub(crate) fn parse_unit_decls(
         local_inlines: HashMap::new(),
         decl_ty: HashMap::new(),
         gdecl_ty: HashMap::new(),
+        file_arrays: HashMap::new(),
         naked_seen: false,
         asm_text: None,
         asm_blocks: Vec::new(),
@@ -3752,6 +3757,22 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                     return self.expect(";");
+                }
+                // Form the composite type before reading the initializer
+                // (C11 6.2.7p3-4). A visible bound can leave a zero-filled
+                // tail or no room for a string terminator (#303).
+                match *self.prog.ty(d.ty) {
+                    Type::Array(elem, Some(n)) => {
+                        self.file_arrays.insert(name.clone(), (elem, n));
+                    }
+                    Type::Array(elem, None) => {
+                        if let Some(&(prev, n)) = self.file_arrays.get(&name)
+                            && self.prog.may_be_compatible_strict(elem, prev, 0)
+                        {
+                            d.ty = self.prog.intern(Type::Array(elem, Some(n)));
+                        }
+                    }
+                    _ => {}
                 }
                 self.global_var(&name, label.as_ref(), &d, &spec)?;
                 if let Some(Sym::Global(id)) = self.scopes[0].get(&name) {
@@ -9411,6 +9432,57 @@ mod tests {
             parse_unit(&mut prog, &mut Externs::default(), toks).unwrap();
             assert_eq!(prog.globals.len(), usize::from(!text.is_empty()));
         }
+    }
+
+    #[test]
+    fn file_arrays_keep_visible_bounds_before_initialization() {
+        let prog = through_tokens(
+            r#"
+            typedef const unsigned char Bytes[];
+            extern const unsigned char alpha[4];
+            extern const unsigned char alpha[];
+            Bytes alpha = { [1] = sizeof(alpha) }, beta = { 7, 8 };
+            extern const char fixed[3];
+            const char fixed[] = "abc";
+            extern unsigned short rows[3][2];
+            unsigned short rows[][2] = { { 1, 2 } };
+            static unsigned char local[4];
+            static unsigned char local[] = { 9 };
+            void f(void) { extern unsigned char outside[4]; }
+            unsigned char outside[] = { 1, 2, 3 };
+            "#,
+        );
+        let check = |name: &str, bytes: &[u8]| {
+            let g = prog.globals.iter().find(|g| &*g.name == name).unwrap();
+            assert_eq!(prog.size_of(g.ty), Some(bytes.len() as u32), "{name}");
+            assert_eq!(g.init.as_ref().unwrap().bytes, bytes, "{name}");
+        };
+        check("alpha", &[0, 4, 0, 0]);
+        check("beta", &[7, 8]);
+        check("fixed", b"abc");
+        check("rows", &[1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        check("local", &[9, 0, 0, 0]);
+        check("outside", &[1, 2, 3]);
+    }
+
+    #[test]
+    fn another_unit_cannot_supply_an_initializer_bound() {
+        let mut prog = Program::new();
+        let mut externs = Externs::default();
+        for (file, source) in [
+            ("user.c", "extern const unsigned char table[8];"),
+            (
+                "data.c",
+                "extern const unsigned char table[]; const unsigned char table[] = {1, 2};",
+            ),
+        ] {
+            let toks = super::super::lex::tokenize(source, prog.files.len() as u16).unwrap();
+            prog.files.push(file.into());
+            parse_unit(&mut prog, &mut externs, toks).unwrap();
+        }
+        let g = &prog.globals[0];
+        assert_eq!(prog.size_of(g.ty), Some(2));
+        assert_eq!(g.init.as_ref().unwrap().bytes, [1, 2]);
     }
 
     /// A program that no front end filled says of no symbol that it is not weak: nothing
