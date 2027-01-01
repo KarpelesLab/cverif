@@ -1105,8 +1105,12 @@ definitions after an expansion has mixed editions.
 A closure such as `|x, y| x ^ y` or `move || x.rotate_left(3)` counts
 as one argument in competing arms. Its body can be a block or a simple
 expression. Simple operands can be joined by `+`, `-`, `*`, `/`, `%`,
-`&`, `|` or `^`. An operand can include parentheses, indexing, calls
-with explicit type arguments and casts, as in `(x as u8) as u32` or
+`&`, `|`, `^`, `<<` or `>>`. Comparisons and the boolean operators
+`!`, `&&` and `||` work in predicates such as `check!(x < y && y != 0, x)`.
+A comparison with a qualified name such as `x < <T as Metric<A, B>>::SIZE`
+keeps the comma inside the type arguments. An operand can include
+parentheses, indexing, calls with explicit type arguments and casts,
+as in `(x as u8) as u32` or
 `p.cast::<u8>() as usize`. Commas in a cast target such as
 `*const Pair<A, B>` stay with the type. An incomplete cast, a split
 closing angle or an edition-dependent name in the type can still

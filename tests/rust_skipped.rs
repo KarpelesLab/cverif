@@ -4338,6 +4338,39 @@ fn with_dependency(dir: &Path, library: &str, read: &str, built: &str) -> Result
 }
 
 #[test]
+fn imported_macros_match_comparisons_and_boolean_operands() {
+    if !target_ready() {
+        return;
+    }
+    let dir = scratch("predicate-macros");
+    let library = r#"#![no_std]
+        #[macro_export] macro_rules! check {
+            ($p:expr) => { $p as u32 };
+            ($p:expr, $v:expr) => { if $p { $v } else { 17 } };
+            ($($rest:tt)*) => { 99 };
+        }
+        pub use check as test;
+    "#;
+    let src = r#"#![no_std]
+        use helpers::test as accept;
+        #[no_mangle] pub fn one(x: u32, y: u32) -> u32 { accept!(x <= y || !(x != 9)) }
+        #[no_mangle] pub fn two(x: u32, y: u32) -> u32 { accept!(x < y && y >= 5, x) }
+        #[no_mangle] pub fn shifted(x: u32, y: u32) -> u32 { accept!(x >> 3 > y << 2) }
+    "#;
+    let changed = src
+        .replace("x <= y", "x == y")
+        .replace("y >= 5", "y > 5")
+        .replace("x >> 3", "x >> 4");
+    let good = with_dependency(&dir, library, src, src).unwrap();
+    let bad = with_dependency(&dir, library, &changed, src).unwrap();
+    for name in ["one", "two", "shifted"] {
+        assert_eq!(status(&good, name), &Status::Proved, "{name}");
+        assert!(matches!(status(&bad, name), Status::Mismatch(_)), "{name}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_dependency_can_reexport_iterator_under_another_name() {
     if !target_ready() {
         return;

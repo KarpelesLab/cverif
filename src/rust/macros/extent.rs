@@ -400,6 +400,11 @@ fn simple_cast(input: &mut Tokens<'_, '_>) -> bool {
 /// One operand of a known extent, possibly followed by fields, calls
 /// and indexing. The commas inside a group belong to this operand.
 fn simple_operand(input: &mut Tokens<'_, '_>) -> bool {
+    // At the start of an operand, `!` negates the operand that follows.
+    // After a path it could introduce a macro, which this scan leaves out.
+    while input.t.first().is_some_and(|t| t.fragment.is_none() && t.text == "!") {
+        input.t = &input.t[1..];
+    }
     let name = |s: &str| segment(s) && !BY_EDITION.contains(&s) && !matches!(s, "crate" | "super");
     let Some(first) = input.t.first() else { return false };
     if let Some(fragment) = first.fragment {
@@ -474,17 +479,29 @@ pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
             return tree(&mut input).is_ok() && matches!(input.peek(), "" | "," | ";" | "=>");
         }
     }
+    let mut compared = false;
     while simple_operand(&mut input) {
         while input.t.first().is_some_and(|t| t.fragment.is_none()) && input.eat("as") {
             if !simple_cast(&mut input) {
                 return false;
             }
         }
+        // A forwarded fragment (such as a type starting with `<`) is
+        // opaque. Its first token cannot supply an infix operator.
+        if input.t.first().is_some_and(|t| t.fragment.is_some()) {
+            return false;
+        }
         match input.peek() {
             "" | "," | ";" | "=>" => return true,
-            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => input.t = &input.t[1..],
+            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {}
+            // After an operand these are infix operators. Only `&&` and
+            // `||` bind more loosely than a comparison, so they can start
+            // another comparison without parentheses.
+            "==" | "!=" | "<" | ">" | "<=" | ">=" if !compared => compared = true,
+            "&&" | "||" => compared = false,
             _ => break,
         }
+        input.t = &input.t[1..];
     }
     false
 }
@@ -842,6 +859,32 @@ mod tests {
             let mut input = cursor(&tokens);
             assert_eq!(type_fragment(&mut input, false), Ok(Some(End::Whole)), "{text}");
             assert_eq!(input.t.len(), rest, "{text}");
+        }
+    }
+
+    #[test]
+    fn predicates_in_competing_arms_require_complete_operands() {
+        let simple = |text: &str| super::simple_expression(cursor(&lex(text).unwrap()));
+        for (text, extent) in [
+            ("x < y, a > b", "x<y"),
+            ("x < <T as Metric<A, B>>::SIZE, x", "x<<TasMetric<A,B>>::SIZE"),
+            ("|a, b| a < b && flag, x", "|a,b|a<b&&flag"),
+            ("!(value >> 3 == limit), len > start", "!(value>>3==limit)"),
+            ("!x || x >= y && x != z, a", "!x||x>=y&&x!=z"),
+        ] {
+            assert!(simple(text), "{text}");
+            assert_eq!(taken("expr", text).as_deref(), Some(extent), "{text}");
+        }
+        for text in [
+            "a <, b",
+            "a && !",
+            "a < b < c",
+            "x as u8 < y",
+            "a == b c",
+            "x!()",
+            "x < async",
+        ] {
+            assert!(!simple(text), "{text}");
         }
     }
 
