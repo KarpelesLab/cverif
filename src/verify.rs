@@ -176,8 +176,8 @@ pub struct Options {
 /// does: an arena for each) otherwise holds what the threads of one kind freed while those
 /// of the other kind ask the system for more.
 ///
-/// So that a round of checks need not wait for the functions already started, those take at
-/// most half of the workers while the first part runs, and the checks have the others.
+/// Until the planner knows which checks can run ahead, at least half of the available
+/// workers are kept for checks. A settled forecast can lend the unused workers as well.
 pub(crate) struct Spare {
     /// The process-wide cap on functions in progress (see `Permit`), for the checks.
     cap: usize,
@@ -227,7 +227,7 @@ impl SpareState {
         if let Some(ahead) = self.forecast {
             reserve = reserve.min(self.pending.max(1).saturating_add(ahead));
         }
-        (self.threads / 2).min(usable - reserve)
+        usable - reserve
     }
 
     fn room(&self, slots: usize) -> usize {
@@ -25960,8 +25960,7 @@ mod tests {
             n
         };
         let spare = Spare::new(8, 100);
-        // (Between its rounds the first part keeps half of the workers, for the checks of
-        // its next round: those never wait for a function already started.)
+        // Before there is a forecast the first part keeps half of the workers.
         assert_eq!(taken(&spare), 4);
         spare.state().pending = 6;
         assert_eq!(taken(&spare), 2);
@@ -25974,6 +25973,15 @@ mod tests {
         assert_eq!(taken(&spare), 0);
         spare.state().pending = 5;
         assert_eq!(taken(&spare), 3);
+        // With all eight workers available and one current check,
+        // only actual work ahead needs a second slot (#267).
+        spare.state().pending = 1;
+        spare.forecast(Some(0));
+        assert_eq!(taken(&spare), 7);
+        spare.forecast(Some(1));
+        assert_eq!(taken(&spare), 6);
+        spare.forecast(None);
+        assert_eq!(taken(&spare), 4);
         spare.state().pending = 0;
         spare.release();
         assert_eq!(taken(&spare), 8);
@@ -26021,7 +26029,8 @@ mod tests {
             assert_eq!(s.room(7), 6);
             assert_eq!(s.check_capacity(7), 1);
             assert_eq!(s.room(1), 0);
-            assert_eq!(s.room(usize::MAX), 32);
+            assert_eq!(s.room(usize::MAX), 63);
+            assert_eq!(s.check_capacity(usize::MAX), 1);
             s.pending = 5;
             assert_eq!(s.room(7), 2);
             s.pending = 1;

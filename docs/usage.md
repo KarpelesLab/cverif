@@ -979,14 +979,14 @@ callees that receive secrets from marked functions.
 Checks have priority. Idle workers can take functions from the second queue,
 which holds every other function. The same pool of up to `-j` workers
 handles the current round and the second queue. A worker can reuse memory
-from either kind of job. Until the checks finish, the second queue can use at most half
-the workers that actually started. When memory allows fewer simultaneous
-proofs than there are workers, the pool initially reserves half the available
-slots for checks, rounding up. For example, seven memory slots allow three
+from either kind of job. The pool initially reserves half the available
+slots for checks, rounding up. It counts only workers that actually started
+and that fit in memory. For example, seven memory slots allow three
 ordinary functions and four checks to run together, even with `-j 64`.
 Once the planner counts the checks it can make ahead, ordinary functions can
 use any slots left over. With one check left in the round and one to make
-ahead, five ordinary functions can use the remaining slots. The pool still
+ahead, five ordinary functions can use the remaining slots. With room for
+all 64 workers, the same two checks leave 62 workers free. The pool still
 keeps at least one slot between rounds. When the next round starts or the
 planner finds more work, checks get those slots back as ordinary functions
 finish.
