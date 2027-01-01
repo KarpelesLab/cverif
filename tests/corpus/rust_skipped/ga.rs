@@ -17,3 +17,9 @@ static GLOBAL: Bump = Bump;
 pub extern "C" fn checksum(x: u32, y: u32) -> u32 {
     x.rotate_left(5) ^ y.wrapping_mul(3)
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn array_len() -> usize {
+    let x = [1u8, 2, 3];
+    x.len()
+}

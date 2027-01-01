@@ -117,7 +117,15 @@ fn proved_and_each_changed(test: &str, file: &str, proved: &[&str], changes: &[(
 
 #[test]
 fn global_allocator_registers_a_static_and_the_crate_is_read() {
-    proved_and_changed("ga", "ga.rs", "checksum", "rotate_left(5)", "rotate_left(6)");
+    proved_and_each_changed(
+        "ga",
+        "ga.rs",
+        &["checksum", "array_len"],
+        &[
+            ("checksum", "rotate_left(5)", "rotate_left(6)"),
+            ("array_len", "[1u8, 2, 3]", "[1u8, 2]"),
+        ],
+    );
     let text = text_of(corpus("ga.rs"));
     assert!(cverif::rust::parse_text("ga.rs", &text).is_ok());
     // Only a static can be the allocator. On another item the attribute is

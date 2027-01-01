@@ -609,7 +609,10 @@ that uses that static stays unsupported.
 A static marked `#[global_allocator]` is read as the static it declares.
 The attribute registers that static as the allocator of the program and
 changes nothing else in the crate, so its other functions are checked as
-usual. An immutable static declared with a unit struct and initialized
+usual. Importing `core::alloc::GlobalAlloc` makes its four allocation
+methods available for method lookup. It does not prevent checking
+unrelated methods such as `len` on an array.
+An immutable static declared with a unit struct and initialized
 by that struct's constructor has no bytes to compare. Its name stays
 reserved. Accesses that require its address remain unsupported, as do
 explicitly exported zero-sized statics.

@@ -94,6 +94,7 @@ static STANDARD: &[Standard] = &[
     Standard { item: "borrow::Borrow", prelude: NEVER, methods: &[("borrow", S, 1)] },
     Standard { item: "borrow::BorrowMut", prelude: NEVER, methods: &[("borrow_mut", M, 1)] },
     Standard { item: "clone::CloneToUninit", prelude: NEVER, methods: &[("clone_to_uninit", S, 2)] },
+    Standard { item: "alloc::GlobalAlloc", prelude: NEVER, methods: &[("alloc", S, 2), ("dealloc", S, 3), ("alloc_zeroed", S, 2), ("realloc", S, 4)] },
     Standard { item: "fmt::Debug", prelude: NEVER, methods: &[("fmt", S, 2)] },
     Standard { item: "fmt::Display", prelude: NEVER, methods: &[("fmt", S, 2)] },
     Standard { item: "fmt::Binary", prelude: NEVER, methods: &[("fmt", S, 2)] },
