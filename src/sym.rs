@@ -1918,11 +1918,10 @@ impl Ctx {
         self.check_settled(goal, model)
     }
 
-    /// Prove `a == b` (true) by cases on the conditions of the choices the two share: for
-    /// a condition `k` of a choice at the top of `b` that is also the condition of a choice
-    /// in `a`, each of `k` and `!k` is assumed in turn (each side with its choices on `k`
-    /// made, `Terms::resolve`) and the two values compared again, down to values that are
-    /// the same term or that the prover compares.  The cases cover every input, so
+    /// Prove `a == b` by cases on tests shared by their choices. For each
+    /// test `k` found by `shared_choice`, assume `k` and `!k` in turn.
+    /// Simplify both sides with `Terms::resolve` and compare again until
+    /// the terms match or the prover compares them. The cases cover every input, so
     /// equality in each is equality.  False when not proved so (`budget` questions at
     /// most): nothing is concluded, the caller asks the prover the whole question.
     ///
@@ -1971,8 +1970,10 @@ impl Ctx {
         true
     }
 
-    /// The condition of a choice in `t`, nearest its top, that is also the condition of a
-    /// choice in `other`.
+    /// Prefer the nearest choice in `t` with the same condition as a choice
+    /// in `other`. A short-circuit guard can be one test on the source side
+    /// and two nested tests in the binary (#302). In that case split on
+    /// a shared operand. Both outcomes still have to prove equal.
     fn shared_choice(&mut self, t: T, other: T) -> Option<T> {
         let mut conds: FxHashSet<T> = FxHashSet::default();
         let mut seen = FxHashSet::default();
@@ -1988,18 +1989,31 @@ impl Ctx {
         }
         let mut seen = FxHashSet::default();
         let mut queue: std::collections::VecDeque<T> = [t].into();
+        let mut part = None;
         while let Some(x) = queue.pop_front() {
             if !seen.insert(x) || seen.len() > 20_000 {
                 continue;
             }
-            if let Node::Ite(c, ..) = *self.tm.node(x)
-                && conds.contains(&c)
-            {
-                return Some(c);
+            if let Node::Ite(c, ..) = *self.tm.node(x) {
+                if conds.contains(&c) {
+                    return Some(c);
+                }
+                if part.is_none()
+                    && let Node::Or(a, b) | Node::And(a, b) = *self.tm.node(c)
+                {
+                    // Terms::ite moves a negation into the order of its arms.
+                    part = [a, b].into_iter().find_map(|x| {
+                        let test = match *self.tm.node(x) {
+                            Node::Not(k) => k,
+                            _ => x,
+                        };
+                        conds.contains(&test).then_some(test)
+                    });
+                }
             }
             queue.extend(Prover::children_of(self.tm.node(x)));
         }
-        None
+        part
     }
 
     /// Does `t` hold a choice (`Ite`)?  (A term too large to look through counts as one.)

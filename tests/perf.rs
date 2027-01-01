@@ -327,7 +327,7 @@ const HEADROOM_CODE: [u16; 27] = [
     0xeb03, 0x0341, 0xb29b, 0xf5c3, 0x737a, 0x1c50, 0xfb93, 0xf0f0, 0xbd30,
 ];
 
-fn check_headroom(code: &[u16], source: &str) -> cverif::verify::FuncReport {
+fn check_headroom(code: &[u16], source: &str, merged: bool) -> cverif::verify::FuncReport {
     let bytes: Vec<_> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
     let mut image = Image::from_raw(&bytes, 0x10000, "10000 36 T headroom\n").unwrap();
     image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
@@ -339,7 +339,8 @@ fn check_headroom(code: &[u16], source: &str) -> cverif::verify::FuncReport {
     let mut opts = budgeted(1);
     opts.aliasing = cverif::c::exec::Aliasing::Standard;
     opts.limits.strict_stack = true;
-    opts.merge = false;
+    opts.merge = merged;
+    opts.merge_only = merged;
     opts.joins = false;
     // Failed induction used to consume most of its share of the work
     // limit (#302). Give it room to exceed the regression threshold.
@@ -351,7 +352,7 @@ fn check_headroom(code: &[u16], source: &str) -> cverif::verify::FuncReport {
 fn halving_a_short_or_an_int_explores_all_81_paths() {
     for ty in ["int", "short"] {
         let source = HEADROOM_SOURCE.replace("short level", &format!("{ty} level"));
-        let f = check_headroom(&HEADROOM_CODE, &source);
+        let f = check_headroom(&HEADROOM_CODE, &source, false);
         assert_eq!(f.status, Status::Proved, "{ty}: {} work, {} paths", f.work, f.paths);
         // Each task is unready, ready with no units, or processed.
         assert_eq!(f.paths, 81, "{ty}");
@@ -365,17 +366,34 @@ fn a_longer_halving_loop_can_prove_the_quotient_by_induction() {
     let source = HEADROOM_SOURCE.replace("i < 4", "i < 16");
     let mut code = HEADROOM_CODE;
     code[5] = 0x05c0; // add.w r5, r0, #192 sets the end to jobs + 16
-    let f = check_headroom(&code, &source);
+    let f = check_headroom(&code, &source, false);
     // Enumerating all 3^16 paths would exceed the path limit.
     assert_eq!(f.status, Status::Proved);
     assert!(f.work < 10_000, "used {} work", f.work);
 }
 
 #[test]
+fn merged_headroom_splits_on_the_nested_machine_tests() {
+    // Either spelling of the source guard matches two separate zero tests.
+    let conjunction = HEADROOM_SOURCE.replace("!jobs[i].ready || !jobs[i].units", "!(jobs[i].ready && jobs[i].units)");
+    for source in [HEADROOM_SOURCE, &conjunction] {
+        let f = check_headroom(&HEADROOM_CODE, source, true);
+        assert_eq!(f.status, Status::Proved);
+        assert_eq!(f.paths, 1);
+        assert!(f.work < 10_000, "used {} work", f.work);
+        let changed = source.replace("count + 1", "count + 2");
+        assert!(matches!(
+            check_headroom(&HEADROOM_CODE, &changed, true).status,
+            Status::Mismatch(_)
+        ));
+    }
+}
+
+#[test]
 fn a_wrong_progress_store_with_a_halved_short_is_a_mismatch() {
     let mut code = HEADROOM_CODE;
     code[14] = 0x8102; // strh r2, [r0, #8] stores the count in place of the level
-    let f = check_headroom(&code, HEADROOM_SOURCE);
+    let f = check_headroom(&code, HEADROOM_SOURCE, false);
     assert!(
         matches!(&f.status, Status::Mismatch(s) if s.contains("memory at return")),
         "{:?}, {} work",
