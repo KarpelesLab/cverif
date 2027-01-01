@@ -1383,6 +1383,27 @@ pub(super) fn has_loop(body: &Body) -> bool {
     !c_loops(body).is_empty()
 }
 
+/// A single loop with a test like `i < 4`. This is only a hint to
+/// explore a few deeper paths before induction. The counter can start
+/// anywhere or change in the body, so never assume a trip count.
+pub(super) fn small_counter_test(body: &Body) -> bool {
+    let loops = c_loops(body);
+    let [l] = loops.as_slice() else { return false };
+    let Term::Br(test, yes, no) = &body.blocks[l.head].term else {
+        return false;
+    };
+    let EK::Bin(op @ (BinOp::Lt | BinOp::Le), i, bound) = &test.kind else {
+        return false;
+    };
+    l.inside.contains(yes)
+        && !l.inside.contains(no)
+        && matches!(&i.kind, EK::Load(x) if matches!(x.kind, EK::Local(_)))
+        && matches!(
+            (op, const_operand(bound)),
+            (BinOp::Lt, Some(1..=4)) | (BinOp::Le, Some(0..=3))
+        )
+}
+
 /// A single source scan with a conditional exit, but multiple loop
 /// heads in the binary. This only schedules the induction attempt.
 pub(super) fn extra_machine_loop(job: &Job, sym: &crate::image::Symbol) -> bool {

@@ -361,6 +361,17 @@ fn halving_a_short_or_an_int_explores_all_81_paths() {
 }
 
 #[test]
+fn a_longer_halving_loop_can_prove_the_quotient_by_induction() {
+    let source = HEADROOM_SOURCE.replace("i < 4", "i < 16");
+    let mut code = HEADROOM_CODE;
+    code[5] = 0x05c0; // add.w r5, r0, #192 sets the end to jobs + 16
+    let f = check_headroom(&code, &source);
+    // Enumerating all 3^16 paths would exceed the path limit.
+    assert_eq!(f.status, Status::Proved);
+    assert!(f.work < 10_000, "used {} work", f.work);
+}
+
+#[test]
 fn a_wrong_progress_store_with_a_halved_short_is_a_mismatch() {
     let mut code = HEADROOM_CODE;
     code[14] = 0x8102; // strh r2, [r0, #8] stores the count in place of the level

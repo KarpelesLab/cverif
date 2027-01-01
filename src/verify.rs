@@ -3631,12 +3631,24 @@ fn same_nonnegative_quotient(ctx: &mut Ctx, c: T, b: T) -> bool {
     ctx.check(valid).is_ok()
 }
 
-/// Before comparing two divisions bit by bit, try proving the one differing
-/// read equal. The replacement must make the terms identical, the reads must
-/// be the same size in the same memory, and this path must prove their
-/// addresses equal. Otherwise leave the original comparison to the solver.
+/// Before comparing two divisions bit by bit, try proving their inputs equal.
+/// For a single differing read, require that substituting it makes the terms
+/// identical, the reads have the same size and memory, and their addresses
+/// are equal on this path. Otherwise keep the original comparison.
 fn same_quotient_inputs(ctx: &mut Ctx, c: T, b: T) -> bool {
     use crate::term::Node;
+    // A loop invariant can make two dividends equal even when their
+    // extensions differ (#302). With the same operation and divisor,
+    // a proof of that equality avoids reasoning through both divisions.
+    if let (Node::SDiv(x, d), Node::SDiv(y, e)) | (Node::UDiv(x, d), Node::UDiv(y, e)) =
+        (ctx.tm.node(c), ctx.tm.node(b))
+        && d == e
+    {
+        let same = ctx.tm.eq(*x, *y);
+        if ctx.implied_briefly(same) {
+            return true;
+        }
+    }
     let reads = |t| {
         let q = match *ctx.tm.node(t) {
             Node::Extract(q, 0) => q,
@@ -16600,13 +16612,21 @@ fn verify_attempt(
             // A short-circuit guard before a Rust scan can consume all
             // three decisions before the first byte is inspected. Give
             // the guarded paths one more round for alignment and
-            // end-of-slice tests in the machine code.
-            let guarded_scan = depth == 3
-                && prog.rust.contains_key(&fid)
-                && out.report.paths > 0
+            // end-of-slice tests in the machine code. A short-circuit
+            // test in a small counted loop can use two decisions per
+            // iteration without completing even one path at depth 3 (#302).
+            let remaining = opts.limits.max_paths.saturating_sub(explored);
+            let can_defer = depth == 3 && !last && !ctx.merge && job.ct.is_none() && remaining > (1 << 4) + (1 << 6);
+            let guarded_loop = can_defer
                 && ctx.forks[crate::sym::SRC_LOGICAL] != 0
-                && opts.limits.max_paths.saturating_sub(explored) > (1 << 4) + (1 << 6) + (1 << 8)
-                && prog.funcs[fid as usize].body.as_ref().is_some_and(loops::has_loop);
+                && remaining > (1 << 4) + (1 << 6) + (1 << 8)
+                && prog.funcs[fid as usize].body.as_ref().is_some_and(|body| {
+                    if prog.rust.contains_key(&fid) {
+                        out.report.paths > 0 && loops::has_loop(body)
+                    } else {
+                        loops::small_counter_test(body)
+                    }
+                });
             let forward_only = out.report.paths > 0
                 && ctx.forks[crate::sym::BIN_FORWARD] != 0
                 && ctx
@@ -16614,16 +16634,12 @@ fn verify_attempt(
                     .iter()
                     .enumerate()
                     .all(|(i, &n)| i == crate::sym::BIN_FORWARD || n == 0);
-            if depth == 3
-                && !last
-                && !ctx.merge
-                && job.ct.is_none()
-                && opts.limits.max_paths.saturating_sub(explored) > (1 << 4) + (1 << 6)
+            if can_defer
                 && (forward_only
-                    || guarded_scan
+                    || guarded_loop
                     || (prog.rust.contains_key(&fid) && loops::extra_machine_loop(&job, sym)))
             {
-                induction_depth = if guarded_scan { 8 } else { 6 };
+                induction_depth = if guarded_loop { 8 } else { 6 };
                 continue;
             }
             tried_induction = true;
@@ -26321,6 +26337,31 @@ mod tests {
                 result.unwrap();
             }
         }
+    }
+
+    #[test]
+    fn common_divisor_needs_the_same_operation_and_equal_dividends() {
+        use super::{Ctx, Limits, same_quotient_inputs};
+
+        let mut ctx = Ctx::new(Limits::default());
+        let x = ctx.tm.sym("x", 32);
+        let y = ctx.tm.sym("y", 32);
+        let d = ctx.tm.sym("d", 32);
+        let e = ctx.tm.sym("e", 32);
+        let sx = ctx.tm.sdiv(x, d);
+        let sy = ctx.tm.sdiv(y, d);
+        let ux = ctx.tm.udiv(x, d);
+        let uy = ctx.tm.udiv(y, d);
+        let other = ctx.tm.sdiv(y, e);
+
+        assert!(!same_quotient_inputs(&mut ctx, sx, sy));
+        assert!(!same_quotient_inputs(&mut ctx, ux, uy));
+        let equal = ctx.tm.eq(x, y);
+        ctx.assume(equal).unwrap();
+        assert!(same_quotient_inputs(&mut ctx, sx, sy));
+        assert!(same_quotient_inputs(&mut ctx, ux, uy));
+        assert!(!same_quotient_inputs(&mut ctx, sx, uy));
+        assert!(!same_quotient_inputs(&mut ctx, sx, other));
     }
 
     #[test]
