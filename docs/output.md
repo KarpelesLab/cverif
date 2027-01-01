@@ -191,6 +191,17 @@ sequence, even with `-j` greater than one. Parallel trials for different
 definitions include the `worker` name. Serial trials on the main thread
 omit it. Candidates skipped without a trial produce no lines.
 
+Checks of compiler-generated clones use `"phase":"clone"`. Before the
+main queue starts, each interface tried has a separate pair of lines
+with the source function's name and the clone's address. Several workers
+can try different interfaces at the same address.
+
+When an internal function appears to use a different calling convention,
+cverif can verify its callers again while following the call. Each such
+check uses `"phase":"caller"` and names the caller. Its two lines show
+how long the worker spent on the check, including any wait for memory.
+A successful check can also settle the caller's ordinary result.
+
 Every result of the report has its two lines before that `end`, under the name and the
 address the report gives it: a function, each further copy of a function that the image
 has more than once (`name @ 0x...`), a routine of an assembly file. So the `done` lines

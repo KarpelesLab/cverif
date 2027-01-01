@@ -1294,7 +1294,9 @@ process's memory is counted).
 
 `--progress <file>` logs each function's start and completion as JSON lines
 (`-` for standard error). Trials of candidate addresses for ambiguous symbols
-appear first with `"phase":"resolve"`. Count only `done` events without a
+appear first with `"phase":"resolve"`. Clone interface trials use
+`"phase":"clone"` and rechecks of callers to resolve private calling
+conventions use `"phase":"caller"`. Count only `done` events without a
 `phase` field for function results. The `elapsed_ms` timestamp uses one monotonic clock
 across workers and placements. If a run stops early, the log shows which
 functions finished and which were still running. See the

@@ -24,9 +24,10 @@
 //! its round, also one that no worker verified as a function: see [`Progress::settled`]
 //! (#237).
 //!
-//! Trials of ambiguous symbols precede verification. Their lines carry
-//! `"phase":"resolve"` so even a successful trial leaves the final
-//! result's lines to be written (#309).
+//! Trials of ambiguous symbols and clone interfaces precede verification.
+//! Rechecking callers can also change a private function's result. Each
+//! has a separate phase so a successful trial still leaves the final
+//! result's lines to be written (#309, #267).
 //!
 //! The checks of constant time that are made once the functions are verified (the rounds of
 //! `ct_hooks::ct_pass`: a function checked for the secrets its callers give it) have two
@@ -39,7 +40,7 @@
 //! stopped because no round came to need it ends `dropped`.  Each round has a line as it
 //! starts, with how many checks it has to make ([`Progress::round`]).
 
-use super::FuncReport;
+use super::{FuncOutcome, FuncReport};
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Mutex;
@@ -143,13 +144,16 @@ impl Progress {
         self.start_of(name, addr, Phase::Ct(check), worker);
     }
 
-    /// A trial of one possible address for a function, before binding it.
-    pub(super) fn trial_start(&self, name: &str, addr: u32, worker: Option<&str>) {
-        self.start_of(name, addr, Phase::Resolve, worker);
-    }
-
-    pub(super) fn trial_done(&self, r: &FuncReport, worker: Option<&str>) {
-        self.done_of(r, Phase::Resolve, worker);
+    /// Record a trial without settling the function at this address.
+    pub(super) fn trial(&self, phase: Phase, name: &str, addr: u32, run: impl FnOnce() -> FuncOutcome) -> FuncOutcome {
+        if !self.on() {
+            return run();
+        }
+        let worker = self.worker();
+        self.start_of(name, addr, phase, worker.as_deref());
+        let o = run();
+        self.done_of(&o.report, phase, worker.as_deref());
+        o
     }
 
     fn start_of(&self, name: &str, addr: u32, phase: Phase, worker: Option<&str>) {
@@ -265,9 +269,11 @@ const DROPPED: &str = "made ahead of its round, which did not come to need it";
 
 /// Only ordinary function results contribute to `Log::done`.
 #[derive(Clone, Copy)]
-enum Phase {
+pub(super) enum Phase {
     Function,
     Resolve,
+    Clone,
+    Caller,
     Ct(Check),
 }
 
@@ -276,6 +282,8 @@ impl Phase {
         match self {
             Self::Function => String::new(),
             Self::Resolve => r#","phase":"resolve""#.into(),
+            Self::Clone => r#","phase":"clone""#.into(),
+            Self::Caller => r#","phase":"caller""#.into(),
             Self::Ct(c) => {
                 let ahead = if c.ahead { ",\"ahead\":true" } else { "" };
                 format!(",\"phase\":\"ct\",\"round\":{}{ahead}", c.round)
@@ -433,9 +441,11 @@ mod tests {
     fn a_trial_does_not_settle_a_result_at_the_same_address() {
         let kept = Kept::default();
         let log = Progress::to(Box::new(kept.clone()));
-        let r = assembly_report(&Default::default(), "advance", 64, Status::Proved, &[]).report;
-        log.trial_start(&r.name, r.addr, None);
-        log.trial_done(&r, None);
+        let r = log
+            .trial(super::Phase::Resolve, "advance", 64, || {
+                assembly_report(&Default::default(), "advance", 64, Status::Proved, &[])
+            })
+            .report;
         log.settled(&r);
         log.settled(&r);
         log.end();

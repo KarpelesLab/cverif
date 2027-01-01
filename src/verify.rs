@@ -13130,10 +13130,25 @@ const CONTRACTION_GUESS: &str = "floating-point contraction allowed";
 /// Verify a function: see `verify_aligned`.  An outcome that a wall-clock deadline may have
 /// decided says `time limit` (see `clock_labelled`).
 fn verify_function(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
+    timed_function(prog, image, env, fid, opts, |budget| {
+        verify_aligned(prog, image, env, fid, budget)
+    })
+}
+
+/// All attempts at one function share its time limit. Waiting for
+/// memory can extend that limit only up to the current queue's deadline.
+fn timed_function(
+    prog: &Program,
+    image: &Image,
+    env: &CEnv,
+    fid: u32,
+    opts: &Options,
+    run: impl FnOnce(&Options) -> FuncOutcome,
+) -> FuncOutcome {
     // (The time limit counts the function's own work, not what it waits for: its clock.)
     let clock = crate::timing::function_clock(opts.deadline);
     let budget = opts.for_function(Instant::now());
-    let o = clock_labelled(|| verify_aligned(prog, image, env, fid, &budget));
+    let o = clock_labelled(|| run(&budget));
     clock_said(prog, image, env, fid, opts, &clock, o)
 }
 
@@ -21345,10 +21360,9 @@ fn clone_trial_deadline(now: Instant, end: Instant, clones: usize, functions: us
 fn verify_clone(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts: &Options) -> FuncOutcome {
     // (Which interface is kept depends on how the trials ended: one a deadline decided
     // makes the choice depend on the clock.)
-    let clock = crate::timing::function_clock(opts.deadline);
-    let budget = opts.for_function(Instant::now());
-    let o = clock_labelled(|| verify_clone_trials(prog, image, env, fid, &budget));
-    clock_said(prog, image, env, fid, opts, &clock, o)
+    timed_function(prog, image, env, fid, opts, |budget| {
+        verify_clone_trials(prog, image, env, fid, budget)
+    })
 }
 
 /// The interfaces a clone of `fid` is tried under, in the order of preference: every
@@ -21403,6 +21417,7 @@ fn rejected_clones(
     bound: &[u32],
     trial: &Options,
     end: Option<Instant>,
+    progress: &progress::Progress,
 ) -> Vec<bool> {
     let interfaces: Vec<Vec<Option<u32>>> = bound.iter().map(|&f| clone_interfaces(prog, f)).collect();
     let trial = Options {
@@ -21417,7 +21432,14 @@ fn rejected_clones(
             dropped,
             ..trial.clone()
         };
-        let (o, clocked) = crate::timing::clocked(|| verify_function(prog, image, env, bound[i], &one));
+        let fid = bound[i];
+        let name = &prog.funcs[fid as usize].name;
+        let addr = env.func_addr[fid as usize].expect("bound clone");
+        let (o, clocked) = crate::timing::clocked(|| {
+            progress.trial(progress::Phase::Clone, name, addr, || {
+                verify_function(prog, image, env, fid, &one)
+            })
+        });
         match clone_fits(&o) {
             true => Trial::Fits,
             false if clocked => Trial::Open,
@@ -21586,7 +21608,6 @@ fn resolve_ambiguous(
         // A single assembly definition names every exact copy. A changed
         // instruction must get a verdict too, as with a standalone .s file.
         let all_asm = f.asm.is_some() && unique(*fid);
-        let worker = progress.worker();
         for &a in cands {
             if all_asm
                 && image
@@ -21597,14 +21618,14 @@ fn resolve_ambiguous(
                 open.push(a);
                 continue;
             }
-            progress.trial_start(&f.name, a, worker.as_deref());
-            let o = if let Some(text) = &f.asm {
-                assembly_body(image, &f.name, a, text)
-            } else {
-                env.func_addr[*fid as usize] = Some(a);
-                verify_function(prog, image, env, *fid, &trial)
-            };
-            progress.trial_done(&o.report, worker.as_deref());
+            let o = progress.trial(progress::Phase::Resolve, &f.name, a, || {
+                if let Some(text) = &f.asm {
+                    assembly_body(image, &f.name, a, text)
+                } else {
+                    env.func_addr[*fid as usize] = Some(a);
+                    verify_function(prog, image, env, *fid, &trial)
+                }
+            });
             match o.report.status {
                 Status::Proved => ok.push(a),
                 Status::Bounded(_) if o.report.paths > 0 => ok.push(a),
@@ -23086,7 +23107,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         let functions = env.func_addr.iter().flatten().count();
         clone_trial_deadline(Instant::now(), end, bound.len(), functions, jobs)
     });
-    let rejected = rejected_clones(prog, image, &env, &bound, &trial, trials_end);
+    let rejected = rejected_clones(prog, image, &env, &bound, &trial, trials_end, &progress);
     // (Those that fit no interface, for the results of the functions marked constant time
     // that then have no code of their own: see `ct_hooks::ct_without_code`.)
     let mut no_interface: Vec<(u32, String)> = Vec::new();
@@ -23548,7 +23569,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     }
     let env = env;
     report.library_differs = env.library_differs.iter().map(|d| d.1.clone()).collect();
-    private_conventions(prog, image, &env, opts, &todo, &mut outs, None);
+    private_conventions(prog, image, &env, &ct_opts, &todo, &mut outs, None, &progress);
     // A function verified for what its callers pass (or without its result) is only as good
     // as the proofs that the binary's callers pass what the source passes: it rests on them.
     // The further copies of functions the image has more than once, each against the source.
@@ -23745,7 +23766,16 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             settle_library(&mut o.report, &env);
             outs[i as usize] = o;
         }
-        private_conventions(prog, image, &env, opts, &todo, &mut outs[..todo.len()], Some(&rest_set));
+        private_conventions(
+            prog,
+            image,
+            &env,
+            opts,
+            &todo,
+            &mut outs[..todo.len()],
+            Some(&rest_set),
+            &progress,
+        );
         // (A copy the first part had no time to start is tried again with the others.)
         let n = todo.len();
         for k in (n..outs.len()).rev() {
@@ -23822,7 +23852,16 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 settle_library(&mut o.report, &env);
                 outs[i as usize] = o;
             }
-            private_conventions(prog, image, &env, opts, &todo, &mut outs[..n], Some(&helpers));
+            private_conventions(
+                prog,
+                image,
+                &env,
+                opts,
+                &todo,
+                &mut outs[..n],
+                Some(&helpers),
+                &progress,
+            );
             // (Their copies: those that neither queue verified.)
             let copies: Vec<usize> = (n..outs.len())
                 .filter(|&k| later.contains(&fids[k]) && !more.iter().any(|c| Some(c.0) == ats[k]))
@@ -25069,6 +25108,7 @@ fn source_calls_again(
 /// becomes proved: if a caller is not proved it keeps its own result.  (Whatever the trigger,
 /// the result comes from proofs of the callers with the function's code followed on both
 /// sides, which rest on nothing the function's own attempt found.)
+#[allow(clippy::too_many_arguments)]
 fn private_conventions(
     prog: &Program,
     image: &Image,
@@ -25077,6 +25117,7 @@ fn private_conventions(
     todo: &[u32],
     outs: &mut [FuncOutcome],
     only: Option<&[u32]>,
+    progress: &progress::Progress,
 ) {
     let rust_entries = std::cell::LazyCell::new(|| private_rust_entries(prog, image, env, opts));
     let info = &env.callers;
@@ -25143,9 +25184,18 @@ fn private_conventions(
         }
         callers.sort_unstable();
         let again = run_jobs(&callers, opts.jobs, |c| {
+            if run_deadline_reached(opts) {
+                return (not_started(prog, image, env, c, None, opts), true);
+            }
+            let name = &prog.funcs[c as usize].name;
+            let addr = env.func_addr[c as usize].expect("verified caller");
             crate::timing::clocked(|| {
-                guarded(prog, image, env, c, opts, || {
-                    verify_following(prog, image, env, c, opts, &follow)
+                progress.trial(progress::Phase::Caller, name, addr, || {
+                    timed_function(prog, image, env, c, opts, |budget| {
+                        guarded(prog, image, env, c, budget, || {
+                            verify_following(prog, image, env, c, budget, &follow)
+                        })
+                    })
                 })
             })
         });
