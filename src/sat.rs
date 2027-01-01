@@ -572,6 +572,28 @@ impl Record {
     fn save_with_counter(&mut self, counter: &std::sync::atomic::AtomicU32) -> Option<std::path::PathBuf> {
         use std::io::Write;
         let dir = self.dir.take()?;
+        match self.write_record(&dir, counter) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                // This may run during unwinding. A bad destination or a
+                // closed stderr must not replace the original solver error.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "sat: cannot save SAT record in {}: {error}",
+                    dir.display()
+                );
+                None
+            }
+        }
+    }
+
+    fn write_record(
+        &self,
+        dir: &std::path::Path,
+        counter: &std::sync::atomic::AtomicU32,
+    ) -> std::io::Result<std::path::PathBuf> {
+        use std::io::Write;
+        std::fs::create_dir_all(dir)?;
         // Another run with this PID may already have saved a failure here.
         let (path, file) = loop {
             let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -579,16 +601,23 @@ impl Record {
             match std::fs::File::create_new(&path) {
                 Ok(file) => break (path, file),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return None,
+                Err(error) => return Err(error),
             }
         };
         // A record can be large. Avoid allocating a second copy during unwinding.
         let mut file = std::io::BufWriter::new(file);
-        for word in &self.ops {
-            file.write_all(&word.to_le_bytes()).ok()?;
+        let result = self
+            .ops
+            .iter()
+            .try_for_each(|word| file.write_all(&word.to_le_bytes()))
+            .and_then(|()| file.flush());
+        if let Err(error) = result {
+            // Do not leave a partial sequence of calls for replay.
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
         }
-        file.flush().ok()?;
-        Some(path)
+        Ok(path)
     }
 
     /// Make the recorded calls (the words of a file `save` wrote) on a new solver, and return
@@ -1495,7 +1524,12 @@ impl Solver {
     #[cold]
     fn save_record(&mut self) {
         if let Some(path) = self.record.as_mut().and_then(|r| r.save()) {
-            eprintln!("sat: the calls made to the solver are recorded in {}", path.display());
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "sat: the calls made to the solver are recorded in {}",
+                path.display()
+            );
         }
     }
 
@@ -5099,8 +5133,9 @@ mod tests {
     /// A panic outside conflict analysis still leaves a replayable sequence of calls.
     #[test]
     fn invalid_watch_saves_a_record_even_if_the_solver_outlives_the_panic() {
-        let dir = std::env::temp_dir().join(format!("cverif-sat-watch-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let root = std::env::temp_dir().join(format!("cverif-sat-watch-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("new").join("records");
         let mut s = Solver::new();
         // Exercise propagation even under CVERIF_SAT_CHECK. The optional
         // preflight check would catch the injected watch before the call.
@@ -5122,7 +5157,26 @@ mod tests {
         drop(s);
         assert!(files.next().is_none());
         drop(files);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn record_write_failure_preserves_the_original_error() {
+        // A regular file cannot hold a directory, even as an administrator.
+        // Run the caught panic in its own process to set CVERIF_SAT_RECORD
+        // before the first solver and capture its stderr.
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.join("sat-records");
+        let output = std::process::Command::new(&exe)
+            .args(["--exact", "sat::tests::broken_state_is_described", "--nocapture"])
+            .env("CVERIF_SAT_RECORD", &dir)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{err}");
+        assert!(err.contains("no reason before the first UIP"), "{err}");
+        assert!(err.contains("cannot save SAT record"), "{err}");
+        assert!(err.contains(&*dir.to_string_lossy()), "{err}");
     }
 
     #[test]

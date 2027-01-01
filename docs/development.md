@@ -138,7 +138,9 @@ that triggers a failed state check. It saves them in `<dir>` when a check fails
 or when the solver is dropped during panic unwinding. If the caller catches
 a panic in a search or unit propagation, dropping the solver later also saves
 the record. With `CVERIF_SAT_RECORD_ALL` as well, every solver saves its
-record on drop.
+record on drop. The first save creates the directory and any missing parents.
+If saving fails, cverif reports the directory and the error on standard error
+and keeps the original solver diagnostic.
 `CVERIF_SAT_REPLAY=<file> cargo test --release --lib replay_a_record` replays a record
 with the solver's whole state checked at every step. The solver is deterministic
 given its calls: a failure the replay does not reproduce did not come from the calls.
