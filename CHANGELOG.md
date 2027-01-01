@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.13](https://github.com/KarpelesLab/cverif/compare/v0.2.12...v0.2.13) - 2027-01-01
+
+### Added
+
+- *(progress)* log ambiguous symbol trials before function verification
+
+### Documentation
+
+- *(usage)* clarify how the planner shares workers under memory limits ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+
+### Fixed
+
+- *(asm)* skip C suggestions for implicit register inputs
+- *(c)* model an initial inline copy of a saved register as an entry input ([#310](https://github.com/KarpelesLab/cverif/pull/310))
+- *(sat)* verify blockers of longer clauses at compaction ([#254](https://github.com/KarpelesLab/cverif/pull/254))
+- *(sat)* check each decision level while backtracking ([#287](https://github.com/KarpelesLab/cverif/pull/287))
+- *(verify)* reserve later queue time during early runtime checks ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* bound caller rechecks and log them alongside clone trials ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(c)* limit the large-copy bound to reads into private locals ([#308](https://github.com/KarpelesLab/cverif/pull/308))
+- reuse read-only calls after swapping path-equal arguments
+- *(c)* keep expired block locals out of later calls
+- *(c)* preserve caller memory across polling and checking helpers
+- *(c)* keep whole-object bounds for copies larger than an exposed local
+- *(c)* apply visible array bounds before reading initializers
+- *(c)* terminate token streams passed directly to parse_unit
+- *(timing)* keep runtime checks in the phase that runs them ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(sat)* create replay directories and report recording failures
+
+### Performance
+
+- *(sat)* share repeated variable lists in diagnostic recordings (#254, #287)
+- *(verify)* fill short initial queues before overlapping independent work ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* lend every worker a settled check forecast leaves free ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* keep coverage and diagnostics out of round forecasts ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* overlap rounds at available capacity and trim restart state ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* lend slots a small forecast leaves unused ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* share available memory slots between rounds and ordinary jobs ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+
+### Testing
+
+- *(sat)* stream recordings and replay large traces with release checks (#254, #287)
+- *(asm)* cover inline reads of the incoming r9 on Cortex-M0 and M3 ([#310](https://github.com/KarpelesLab/cverif/pull/310))
+- *(progress)* cover clone trials and caller waits under a deadline ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(progress)* check ambiguous candidate trials before final verdicts ([#309](https://github.com/KarpelesLab/cverif/pull/309))
+- *(data)* check zero-filled array tails with inherited bounds ([#303](https://github.com/KarpelesLab/cverif/pull/303))
+
 ## [0.2.12](https://github.com/KarpelesLab/cverif/compare/v0.2.11...v0.2.12) - 2027-01-01
 
 ### Added
