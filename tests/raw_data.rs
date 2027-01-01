@@ -27,8 +27,8 @@
 //!   does not hold, whose initialiser is not zero, left uncompared as in an image without
 //!   RAM (a follow-up of issue #240).
 //!
-//! Each comes with wrong binaries that must be rejected.  Needs the `arm-none-eabi` toolchain;
-//! skipped without.
+//! Each comes with wrong binaries that must be rejected. Tests that compile C skip
+//! themselves without the `arm-none-eabi` toolchain.
 
 use cverif::image::Image;
 use cverif::verify::{Options, Report, Status, verify};
@@ -652,6 +652,70 @@ fn a_range_of_unknown_bytes_over_ram_changes_nothing_in_the_initial_values() {
             assert_eq!(r.data_issues, none.data_issues, "{what}");
             assert_eq!(r.data_checked, none.data_checked, "{what}");
         }
+    }
+}
+
+/// GCC 16.2.1 emits the same bytes and symbols with either spelling of
+/// the definition (#303). Only the initialiser can account for the array,
+/// since the selected function never reads it.
+fn alphabet(bound: &str, tail: u8, exit: i32) -> String {
+    let d = dir(&format!("alphabet-{bound}-{tail}"));
+    let src = format!(
+        "extern const unsigned char alphabet[4];\n\
+         const unsigned char alphabet[{bound}] = {{'A', 'B', 'C'}};\n\
+         unsigned value(void) {{ return 1; }}\n"
+    );
+    let symbols = "00010004 00000004 R alphabet\n00010000 00000004 T value\n";
+    // movs r0, #1; bx lr; alphabet
+    let bytes = [0x01, 0x20, 0x70, 0x47, b'A', b'B', b'C', tail];
+    std::fs::write(d.join("app.c"), src).unwrap();
+    std::fs::write(d.join("app.nm"), symbols).unwrap();
+    std::fs::write(d.join("app.bin"), bytes).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cverif"))
+        .current_dir(&d)
+        .args(["--compiler", "gcc-16.2.1", "-ffreestanding", "--cpu", "cortex-m3"])
+        .args(["--base", "0x10000", "--symbols", "app.nm", "-j", "1", "--only", "value"])
+        .args(["--json", "report.json", "app.bin", "app.c"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(exit), "alphabet[{bound}], tail {tail}: {out:?}");
+    let json = std::fs::read_to_string(d.join("report.json")).unwrap();
+    assert!(
+        json.contains(r#""name":"value","address":65536,"size":4,"status":"proved""#),
+        "{json}"
+    );
+    json
+}
+
+#[test]
+fn a_prior_array_bound_includes_the_zero_filled_tail_in_coverage() {
+    for bound in ["4", ""] {
+        let json = alphabet(bound, 0, 0);
+        assert!(
+            json.contains(r#""compared": 1, "issues": [], "unverified": []"#),
+            "{json}"
+        );
+        assert!(json.contains(r#""constants": 4"#), "{json}");
+        assert!(
+            json.contains(r#""start":65540,"end":65544,"size":4,"state":"proved""#),
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn a_prior_array_bound_exposes_a_wrong_tail_byte() {
+    for bound in ["4", ""] {
+        let json = alphabet(bound, 0x7d, 1);
+        assert!(
+            json.contains("alphabet: initial value differs at offset 3: source has 0x00, binary has 0x7d"),
+            "{json}"
+        );
+        assert!(json.contains(r#""constants": 0"#), "{json}");
+        assert!(
+            json.contains(r#""start":65540,"end":65544,"size":4,"state":"unproved""#),
+            "{json}"
+        );
     }
 }
 
