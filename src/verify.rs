@@ -12436,13 +12436,14 @@ impl FuncOutcome {
     }
 }
 
-fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges: &[(u32, u32)]) -> FuncOutcome {
-    FuncOutcome {
-        report: FuncReport {
-            name: name.to_string(),
+impl FuncReport {
+    /// A report with no paths, coverage evidence or diagnostics yet.
+    fn empty(name: String, addr: u32, size: u32, status: Status) -> Self {
+        Self {
+            name,
             addr,
-            size: image.func_at(addr & !1).map_or(0, |s| s.size),
-            paths: matches!(status, Status::Proved) as usize,
+            size,
+            paths: 0,
             status,
             undefined_paths: 0,
             millis: 0,
@@ -12456,7 +12457,7 @@ fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges:
             assumes: Vec::new(),
             given: None,
             hazards: Vec::new(),
-            assembly: true,
+            assembly: false,
             library: None,
             library_pending: None,
             given_align: 1,
@@ -12469,7 +12470,17 @@ fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges:
             no_snan: false,
             constant_time: None,
             cert: Default::default(),
-        },
+        }
+    }
+}
+
+fn assembly_report(image: &Image, name: &str, addr: u32, status: Status, ranges: &[(u32, u32)]) -> FuncOutcome {
+    let size = image.func_at(addr & !1).map_or(0, |s| s.size);
+    let mut report = FuncReport::empty(name.to_string(), addr, size, status);
+    report.assembly = true;
+    report.paths = usize::from(matches!(report.status, Status::Proved));
+    FuncOutcome {
+        report,
         cov: BTreeSet::new(),
         bytes: ranges.iter().flat_map(|&(a, b)| a..b).collect(),
     }

@@ -3235,10 +3235,16 @@ pub(super) fn earlier_stands(old: &FuncReport, new: &FuncReport) -> bool {
 }
 
 impl Made {
-    /// A copy of what is kept now: for the rounds foreseen (`ct_ahead`), which find in it
-    /// what the rounds of the run find, and so do not have it made ahead.
-    fn copy(&self) -> Made {
-        let copy = |ended: &Ended| (ended.iter().map(|(job, (o, whole))| (*job, (o.copy(), *whole)))).collect();
+    /// The planner only replays completed checks. Keep the full reports,
+    /// including the interrupted checks, in the original for the real rounds.
+    fn for_forecast(&self) -> Made {
+        let copy = |ended: &Ended| {
+            ended
+                .iter()
+                .filter(|(_, (_, whole))| *whole)
+                .map(|(job, (o, _))| (*job, (ct_ahead::Forecast::from(o).into_outcome(), true)))
+                .collect()
+        };
         Made {
             rounds: (self.rounds.iter())
                 .map(|(inputs, ended)| (inputs.clone(), copy(ended)))
@@ -3541,18 +3547,18 @@ fn ct_pass(
     if !ahead.plans() || opts.ct_spec.is_none() {
         return ct_rounds(&run, outs, fids, ats, late, kept, Rounds::Made(Some(&ahead)));
     }
-    let first: Vec<FuncOutcome> = outs.iter().map(FuncOutcome::copy).collect();
+    let first: Vec<_> = outs.iter().map(ct_ahead::Forecast::from).collect();
     let (first_fids, first_ats) = (fids.clone(), ats.clone());
     // (What the first part of a run under a deadline made, as it is when the pass starts:
     // what the rounds find there, the rounds foreseen find too.  What the pass adds to it,
     // it made itself: that is in what `ahead` keeps.)
-    let mut before = kept.as_deref().map(Made::copy);
+    let mut before = kept.as_deref().map(Made::for_forecast);
     let ahead = &ahead;
     let no_time = std::thread::scope(|s| {
         // (The threads started here end with the pass, on whatever way out.)
         let _over = ahead.until_over();
         let foresee = move |look: &mut ct_ahead::Look| {
-            let mut outs: Vec<FuncOutcome> = first.iter().map(FuncOutcome::copy).collect();
+            let mut outs = first.iter().cloned().map(ct_ahead::Forecast::into_outcome).collect();
             let (mut fids, mut ats) = (first_fids.clone(), first_ats.clone());
             let rounds = Rounds::Foreseen(ahead, look);
             ct_rounds(&run, &mut outs, &mut fids, &mut ats, late, before.as_mut(), rounds);
@@ -4343,7 +4349,7 @@ fn ct_rounds(
                 false => unmade.remove(job),
             };
         }
-        if let Some(k) = kept.as_deref_mut() {
+        if !sim && let Some(k) = kept.as_deref_mut() {
             // (What the clock cut is kept of the first part only: see `Made`.)
             let ended = ended.into_inner().unwrap_or_else(|e| e.into_inner());
             let made_now = (jobs.iter().zip(&results))
@@ -4790,6 +4796,29 @@ mod tests {
         assert_eq!(found[&(10, Some(0x2000))].0.report.status, leak);
         let other = made.of(&given(&["g"], Some(4))).unwrap();
         assert_eq!(other[&(10, None)].0.report.status, leak);
+    }
+
+    #[test]
+    fn only_completed_checks_enter_the_forecast_for_a_resumed_pass() {
+        use super::super::{Status, assembly_report};
+        use super::{Inputs, Made};
+        let image = Image::from_raw(&[0x70, 0x47], 0x1000, "1000 T helper\n").unwrap();
+        let out = assembly_report(&image, "helper", 0x1000, Status::Proved, &[(0x1000, 0x1002)]);
+        let (whole, cut) = ((0, None), (0, Some(0x2000)));
+        let mut made = Made::default();
+        let inputs = Inputs::default();
+        made.keep(
+            inputs.clone(),
+            [(whole, (out.copy(), true)), (cut, (out, false))].into(),
+        );
+        let forecast = made.for_forecast();
+        let before = forecast.of(&inputs).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(before[&whole].0.bytes.is_empty());
+        let actual = made.of(&inputs).unwrap();
+        for job in [whole, cut] {
+            assert_eq!(actual[&job].0.bytes, [0x1000, 0x1001].into());
+        }
     }
 
     /// A check that the clock cut and that is made again in the same run keeps what it had

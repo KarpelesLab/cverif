@@ -258,11 +258,50 @@ struct Kept {
     out: FuncOutcome,
 }
 
+/// The fields that drive the forecast of later rounds. The planner repeatedly
+/// replays these snapshots, so carrying the coverage trees and path details
+/// through each replay can cost more than planning the checks (#267).
+/// Only the simulator takes a snapshot. A real round gets the full result
+/// of a check made ahead from `Kept` through `State::take`.
+#[derive(Clone)]
+pub(super) struct Forecast {
+    name: String,
+    status: Status,
+    paths: usize,
+    constant_time: Option<crate::ct::Outcome>,
+}
+
+impl From<&FuncOutcome> for Forecast {
+    fn from(out: &FuncOutcome) -> Self {
+        let r = &out.report;
+        Self {
+            name: r.name.clone(),
+            status: r.status.clone(),
+            paths: r.paths,
+            constant_time: r.constant_time.clone(),
+        }
+    }
+}
+
+impl Forecast {
+    /// Scratch input for the shared round loop in `Rounds::Foreseen`.
+    pub(super) fn into_outcome(self) -> FuncOutcome {
+        let mut report = FuncReport::empty(self.name, 0, 0, self.status);
+        report.paths = self.paths;
+        report.constant_time = self.constant_time;
+        FuncOutcome {
+            report,
+            cov: BTreeSet::new(),
+            bytes: BTreeSet::new(),
+        }
+    }
+}
+
 /// A round of the pass that has ended: its checks, and the result of each as the round
 /// took it, with whether the clock cut it short (`ct_hooks::cut_by_clock`).
 struct Round {
     jobs: Vec<Job>,
-    found: Vec<(FuncOutcome, bool)>,
+    found: Vec<(Forecast, bool)>,
 }
 
 /// The round in progress: its number in the pass (from 0), its checks, and the results
@@ -270,7 +309,7 @@ struct Round {
 struct Now {
     index: usize,
     jobs: Vec<Job>,
-    found: HashMap<Job, (FuncOutcome, bool)>,
+    found: HashMap<Job, (Forecast, bool)>,
     /// How many of its checks a thread of the round has taken up ([`Ahead::begins`]).
     begun: usize,
 }
@@ -780,7 +819,7 @@ impl<'a> Ahead<'a> {
         }
         let mut st = self.lock();
         if let Some(now) = &mut st.now {
-            now.found.insert(job, (out.copy(), slow));
+            now.found.insert(job, (Forecast::from(out), slow));
         }
         st.news += 1;
         drop(st);
@@ -796,7 +835,7 @@ impl<'a> Ahead<'a> {
         match st.now.take() {
             Some(now) if plain && !st.troubled && now.index == st.log.len() && self.plans => {
                 let found = (found.iter())
-                    .map(|(out, slow)| (out.expect("a plain round").copy(), *slow))
+                    .map(|(out, slow)| (Forecast::from(out.expect("a plain round")), *slow))
                     .collect();
                 st.log.push(Round { jobs: now.jobs, found });
             }
@@ -845,7 +884,7 @@ impl<'a> Ahead<'a> {
                 ended
                     .found
                     .iter()
-                    .map(|(out, slow)| (Some(out.copy()), *slow))
+                    .map(|(out, slow)| (Some(out.clone().into_outcome()), *slow))
                     .collect(),
             );
         }
@@ -860,7 +899,7 @@ impl<'a> Ahead<'a> {
             };
             let found = (jobs.iter())
                 .map(|job| match now.found.get(job) {
-                    Some((out, slow)) => (Some(out.copy()), *slow),
+                    Some((out, slow)) => (Some(out.clone().into_outcome()), *slow),
                     None => {
                         waits(look, job);
                         (None, false)
@@ -885,9 +924,9 @@ impl<'a> Ahead<'a> {
             }
             // (One that the clock cut short is made: its round takes it, or makes its own.
             // What it found is not what the next rounds go by.)
-            let kept = st.kept_for(*job, cur, None).map(|k| (k.cut.is_none(), k.out.copy()));
-            if let Some((true, out)) = kept {
-                found.push((Some(out), false));
+            let kept = st.kept_for(*job, cur, None);
+            if let Some(k) = kept.filter(|k| k.cut.is_none()) {
+                found.push((Some(Forecast::from(&k.out).into_outcome()), false));
                 continue;
             }
             found.push((None, false));
@@ -1366,6 +1405,57 @@ mod tests {
         assert!(st.take(JOB, &round(&["f1", "callee"]), None, secs(300)).is_some());
         assert!(st.take(JOB, &round(&["f1"]), None, secs(300)).is_none());
         assert!(st.take(JOB, &round(&[names[KEPT].as_str()]), None, secs(300)).is_some());
+    }
+
+    #[test]
+    fn forecasts_skip_coverage_and_details_but_the_round_keeps_them() {
+        pass(None, |pool| {
+            let cur = Arc::new(round(&[]));
+            let (order, reads) = ahead(&cur, 300);
+            let mut result = answer(Status::Proved, false, false);
+            result.out.bytes = [0x1000, 0x1001].into();
+            result.out.cov.insert(42);
+            result.out.report.detail = Some(Default::default());
+            result.out.report.paths = 7;
+            let mut summary = ct_hooks::ct_unchecked("helper");
+            summary.return_word = Some(4);
+            result.out.report.constant_time = Some(summary);
+            pool.made(&order, reads, &result);
+            pool.round_starts(0, &[JOB]);
+            pool.settled(JOB, &result.out, false);
+
+            let replay = |ended, index| {
+                let mut look = Look {
+                    ended,
+                    waits: HashSet::new(),
+                    wanted: HashSet::new(),
+                    stale: false,
+                };
+                let given = Given {
+                    cur: &cur,
+                    limit: &|_| (order.limit, None),
+                    before: &|_| None,
+                };
+                let found = pool.foresee(&mut look, &mut HashSet::new(), index, index + 1, &[JOB], given);
+                let (out, slow) = found.unwrap().pop().unwrap();
+                let out = out.unwrap();
+                assert!(!slow);
+                assert_eq!(out.report.name, "helper");
+                assert_eq!(out.report.status, Status::Proved);
+                assert_eq!(out.report.paths, 7);
+                assert_eq!(out.report.constant_time.unwrap().return_word, Some(4));
+                assert!(out.report.detail.is_none() && out.cov.is_empty() && out.bytes.is_empty());
+            };
+            replay(0, 0); // The current round.
+            replay(0, 1); // An answer available for a future round.
+            pool.round_ends(&[(Some(&result.out), false)], true);
+            replay(1, 0); // The log of a completed round.
+
+            let taken = pool.find(JOB, &cur, order.limit).expect("actual check");
+            assert!(taken.out.report.detail.is_some());
+            assert_eq!(taken.out.bytes, result.out.bytes);
+            assert_eq!(taken.out.cov, result.out.cov);
+        });
     }
 
     /// The rounds foreseen: a round after the one in progress takes the results that are
