@@ -1102,10 +1102,13 @@ verified or cached for them. See
 [constant-time.md](constant-time.md#results) for what their constant-time
 claim says.
 
-For application functions under `--timeout`, one started while n functions of its queue
-(itself included) are still to start, on j threads, gets at most j/n of the time left
-(what it leaves unused goes to the functions after it), so a few slow functions cannot
-take the whole run. Such a share can be much less than `--time-limit`. A result that the
+For application functions under `--timeout`, the verifier divides the remaining
+time by the number of turns needed to finish the queue, counting functions
+in progress. If seven of sixteen requested workers can
+run together under the memory budget and sixteen functions are waiting,
+the first function gets up to a third of the time left. The verifier
+recalculates each share as work finishes or memory becomes available.
+Such a share can be much less than `--time-limit`. A result that the
 share cut short, and not the function's own limit, names both: `time limit (a share of the
 time left under --timeout: 18 s of the 1800 s of --time-limit); 0 paths proved; ...`. When
 its queue is over, a function with such a result is verified once more, with its share of

@@ -443,6 +443,35 @@ fn a_function_its_share_of_the_run_cut_short_is_verified_once_more() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Once the run has ended, an empty retry used to leave the progress log
+/// saying "not started" for a function that had used its first share.
+#[test]
+fn a_queue_finishing_at_the_deadline_does_not_log_empty_retries() {
+    let d = dir("empty-retries");
+    let source = d.join("quick.c");
+    std::fs::write(&source, QUICK).unwrap();
+    let Some(image) = link(&source, "-O1", "quick") else {
+        return;
+    };
+    let log = d.join("progress");
+    let result = run(
+        &image,
+        &source,
+        &["--timeout", "2", "--progress", log.to_str().unwrap()],
+        &[
+            ("CVERIF_TEST_SHARE_MS", "0"),
+            ("CVERIF_TEST_ADMIT_WAIT", "quick:600000"),
+        ],
+    );
+    assert!(result.line("quick").contains("not started"), "{}", result.out);
+    assert!(result.line("other").contains("a share of"), "{}", result.out);
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines = done(&text, "other");
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("a share of"), "{text}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The time `entry`, the entry of a function in the JSON report, says the function took.
 fn millis(entry: &str) -> u64 {
     let (_, ms) = entry.split_once("\"ms\":").expect("a time");

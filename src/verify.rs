@@ -21979,6 +21979,16 @@ fn schedule(items: &[u32], cheap_first: bool, size: impl Fn(u32) -> u64) -> Vec<
     order
 }
 
+/// A function starting now must leave time for the functions still queued.
+/// Count whole turns of the workers that memory permits (#267). For example,
+/// with three functions on two workers, the first worker needs a second turn.
+/// Giving its first function two thirds, then the second the entire remaining
+/// time, leaves only a third for the last one.
+fn queue_share(remaining: Duration, left: usize, threads: usize, memory_slots: usize) -> Duration {
+    let workers = threads.min(memory_slots).max(1);
+    remaining / left.div_ceil(workers).max(1) as u32
+}
+
 /// Put runtime proofs at the front of the same queue, shortest code
 /// first. A worker can start the next application job as soon as
 /// these checks have started, without waiting for them all to finish.
@@ -23006,12 +23016,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         defer_library,
         ..opts.clone()
     };
-    // Under `--timeout`, a function started with n functions still to start (itself
-    // included) on j threads gets at most j/n of the time left, so that every function is
-    // tried before the deadline instead of the first ones taking all of it; what a function
-    // leaves unused goes to those started after it.
-    // (`queued`: the functions of the current queue not started yet.)
-    let queued = std::sync::atomic::AtomicIsize::new(todo.len() as isize);
+    // Under `--timeout`, divide the time left between the turns of the workers.
+    // Recheck memory at each start, so the share grows when the queue can run
+    // more functions together again. Unused time goes to later functions.
+    // Count each running function until its worker is free again.
+    let unfinished = std::sync::atomic::AtomicIsize::new(todo.len() as isize);
     let threads = jobs.min(todo.len().max(1));
     // (`queue_end`: when the current queue has to stop, see `ct_end` below.)
     let queue_end = std::sync::Mutex::new(opts.deadline);
@@ -23024,12 +23033,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let share_until = |deadline: Option<Instant>| -> Option<Options> {
         use std::sync::atomic::Ordering::Relaxed;
         let deadline = deadline?;
-        let left = queued.fetch_sub(1, Relaxed).max(1) as usize;
+        let left = unfinished.load(Relaxed).max(1) as usize;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let share = remaining.checked_mul(threads as u32).map_or_else(
-            || remaining / left as u32 * threads.min(left) as u32,
-            |scaled| scaled / left as u32,
-        );
+        let share = queue_share(remaining, left, threads, crate::mem::parallel_capacity());
         let share = test_share.filter(|_| !again.load(Relaxed)).unwrap_or(share);
         (share < fopts.time_limit || Some(deadline) != fopts.deadline).then(|| Options {
             time_limit: share.min(fopts.time_limit),
@@ -23061,7 +23067,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         long_as_int_unsettles_outcome(prog, fid, &mut o);
         o
     };
-    let one = |fid: u32| {
+    let run_one = |fid: u32| {
         let shared = fair_share();
         let fopts = shared.as_ref().unwrap_or(&fopts);
         let f = &prog.funcs[fid as usize];
@@ -23130,6 +23136,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         progress.done(&o.report, worker.as_deref());
         o
     };
+    let one = |fid| {
+        let result = run_one(fid);
+        unfinished.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        result
+    };
     // The time each function is expected to take, so that the long ones are started first
     // (last with a run deadline, see `schedule`):
     // what it took in the last run that kept its results in the cache, or else in proportion
@@ -23157,6 +23168,14 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // `ct_hooks::whole_again`.)
     let share_again = |fids: &[u32], outs: &mut [FuncOutcome], verify: &(dyn Fn(u32) -> FuncOutcome + Sync)| {
         use std::sync::atomic::Ordering::Relaxed;
+        // After the deadline a retry would only add a second pair of
+        // progress lines reporting an already attempted function as
+        // "not started". Keep the first attempt and its explanation.
+        let end = *queue_end.lock().unwrap();
+        let expired = || end.is_some_and(|d| Instant::now() >= d);
+        if expired() {
+            return;
+        }
         let settled_later = |r: &FuncReport| r.constant_time.is_some() && !opts.ct.no_callees;
         let short: Vec<u32> = (0..outs.len() as u32)
             .filter(|&i| cut_by_share(&outs[i as usize].report) && !settled_later(&outs[i as usize].report))
@@ -23165,9 +23184,10 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             return;
         }
         again.store(true, Relaxed);
-        queued.store(short.len() as isize, Relaxed);
-        let results = run_jobs(&short, opts.jobs, |i| verify(fids[i as usize]));
+        unfinished.store(short.len() as isize, Relaxed);
+        let results = run_jobs(&short, opts.jobs, |i| (!expired()).then(|| verify(fids[i as usize])));
         for (i, o) in short.into_iter().zip(results) {
+            let Some(o) = o else { continue };
             let old = &outs[i as usize].report;
             let cut = crate::timing::of_the_run(o.report.status.detail());
             if !cut || (!o.report.not_started() && o.report.paths >= old.paths) {
@@ -23203,7 +23223,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         Some(_) if todo.iter().any(|&f| marked(f)) => todo.iter().partition(|&&f| marked(f)),
         _ => (todo.clone(), Vec::new()),
     };
-    queued.store(now.len() as isize, std::sync::atomic::Ordering::Relaxed);
+    unfinished.store(now.len() as isize, std::sync::atomic::Ordering::Relaxed);
     // The marked functions and the checks of their callees get at most half of the
     // time left: the other functions keep the rest, and what the first leave unused.
     // (For tests: `CVERIF_TEST_FIRST_PART_MS=n` ends this first part `n` milliseconds after
@@ -23374,7 +23394,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         let mut order: Vec<u32> = (0..todo.len() as u32).filter(|&i| waiting(&outs[i as usize])).collect();
         order.sort_by_key(|&i| code_size(image, &env, todo[i as usize]));
-        queued.store(order.len() as isize, Relaxed);
+        unfinished.store(order.len() as isize, Relaxed);
         let spare = std::sync::Arc::new(Spare::new(jobs, order.len()));
         let stage = Options {
             spare: Some(spare.clone()),
@@ -23395,12 +23415,13 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             let fopts = shared.as_ref().unwrap_or(&fopts);
             let o = assembly(&env, fid).unwrap_or_else(|| attempt(&env, fid, fopts));
             progress.done(&o.report, worker.as_deref());
+            unfinished.fetch_sub(1, Relaxed);
             o
         };
         let other = |k: usize| {
             let i = order[k];
             if settled[i as usize].load(Relaxed) {
-                queued.fetch_sub(1, Relaxed);
+                unfinished.fetch_sub(1, Relaxed);
                 return;
             }
             let fid = todo[i as usize];
@@ -23559,7 +23580,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 .filter(|h| !twice.contains_key(h.0))
                 .map(|(&i, &fid)| (i, fid))
                 .unzip();
-            queued.store(rest.len() as isize, Relaxed);
+            unfinished.store(rest.len() as isize, Relaxed);
             let mut verified: HashMap<u32, FuncOutcome> = (rest.iter().copied())
                 .zip(run_jobs(&rest_fids, opts.jobs, late))
                 .collect();
@@ -25773,6 +25794,24 @@ mod tests {
         });
         let r = quiet(&mut || spare.finish());
         assert_eq!(*r.unwrap_err().downcast::<&str>().unwrap(), "other");
+    }
+
+    #[test]
+    fn deadline_shares_count_the_turns_that_memory_allows() {
+        use super::{Duration, queue_share};
+        let remaining = Duration::from_secs(12);
+        // All sixteen workers were requested, but only seven may start.
+        // Two of them need three turns each, even if none finishes early.
+        let share = |left, slots| queue_share(remaining, left, 16, slots).as_secs();
+        assert_eq!(share(16, 7), 4);
+        assert_eq!(share(15, 7), 4);
+        assert_eq!(share(14, 7), 6);
+        assert_eq!(share(7, 7), 12);
+        // Memory can return while the first functions are running.
+        assert_eq!(share(15, 15), 12);
+        assert_eq!(share(4, 1), 3);
+        assert_eq!(share(32, usize::MAX), 6);
+        assert_eq!(share(1, usize::MAX), 12);
     }
 
     #[test]
