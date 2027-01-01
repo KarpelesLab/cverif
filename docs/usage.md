@@ -1071,13 +1071,11 @@ meanwhile, and the check of the round does not wait for it. The two can
 briefly overlap while the stopped check exits. Nothing is made ahead with
 `-j 1` or once the deadline of the run is reached.
 
-A check can also start ahead while workers verify other
-functions. The planner reserves the second queue's share of the workers,
-up to half, even between jobs. It uses only the capacity left under both
-the worker count and the memory budget. With eight workers and six memory
-slots, for example, four slots stay available for other functions. If one
-check is still running, one more can start ahead. Once the other functions
-finish, all six slots are available for checks.
+The planner accounts for the second queue even between jobs. With eight
+workers and six memory slots, for example, the queues initially have three
+slots each. If the planner finds just one check to make ahead while one
+check is running, four slots are available for other functions. Once those
+functions finish, all six slots are available for checks.
 
 A check made ahead is work that nothing may come to need: its round makes the
 check itself if it is not there. So memory goes to what the run needs. While
