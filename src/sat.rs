@@ -645,60 +645,69 @@ impl Record {
     /// it with the answers it gave.
     #[cfg(test)]
     fn replay(ops: &[u32], paranoid: bool) -> (Solver, Vec<SatResult>) {
+        Self::replay_words(ops.iter().copied(), paranoid)
+    }
+
+    /// Replay a record one call at a time. A file can be much larger than
+    /// the solver itself, especially on runs with many focused solves.
+    #[cfg(test)]
+    fn replay_words(words: impl Iterator<Item = u32>, paranoid: bool) -> (Solver, Vec<SatResult>) {
+        fn word(words: &mut impl Iterator<Item = u32>) -> u32 {
+            words.next().expect("truncated SAT record")
+        }
+        fn num(words: &mut impl Iterator<Item = u32>) -> u64 {
+            u64::from(word(words)) | u64::from(word(words)) << 32
+        }
+        fn items<T>(words: &mut impl Iterator<Item = u32>, buf: &mut Vec<T>, f: impl Fn(u32) -> T) {
+            buf.clear();
+            for _ in 0..word(words) {
+                buf.push(f(word(words)));
+            }
+        }
         let mut s = Solver::new();
         s.record = None;
         s.paranoid = paranoid;
         let mut out = Vec::new();
         let mut focus = None;
-        let mut i = 0;
-        let num = |i: &mut usize| {
-            let n = ops[*i] as u64 | (ops[*i + 1] as u64) << 32;
-            *i += 2;
-            n
-        };
-        let items = |i: &mut usize| {
-            let n = ops[*i] as usize;
-            *i += 1 + n;
-            &ops[*i - n..*i]
-        };
-        let lits = |w: &[u32]| w.iter().map(|&x| Lit(x)).collect::<Vec<Lit>>();
-        while i < ops.len() {
-            let tag = ops[i];
-            i += 1;
+        let mut lits = Vec::new();
+        let mut words = words.peekable();
+        while let Some(tag) = words.next() {
             match tag {
                 Self::NEW_VAR => {
                     s.new_var();
                 }
                 Self::ADD => {
-                    let c = lits(items(&mut i));
-                    s.add_clause(&c);
+                    items(&mut words, &mut lits, Lit);
+                    s.add_clause(&lits);
                 }
                 Self::PIN => {
-                    let v = items(&mut i)[0];
-                    s.pin(v);
+                    assert_eq!(word(&mut words), 1);
+                    s.pin(word(&mut words));
                 }
                 Self::SOLVE | Self::FOCUSED | Self::SAME_FOCUS => {
-                    let max = num(&mut i);
-                    s.prop_limit = num(&mut i);
-                    let a = lits(items(&mut i));
+                    let max = num(&mut words);
+                    s.prop_limit = num(&mut words);
+                    items(&mut words, &mut lits, Lit);
                     if tag == Self::FOCUSED {
-                        focus = Some(items(&mut i));
+                        items(&mut words, focus.get_or_insert_with(Vec::new), |v| v);
                     }
                     // (Where the clock stopped this solve, its record follows.)
                     s.clock_at = None;
-                    if ops.get(i) == Some(&Self::CLOCK) {
-                        i += 1;
-                        s.clock_at = Some(num(&mut i));
-                        i += 1;
+                    if words.next_if_eq(&Self::CLOCK).is_some() {
+                        s.clock_at = Some(num(&mut words));
+                        assert_eq!(word(&mut words), 0);
                     }
                     out.push(if tag == Self::SOLVE {
-                        s.solve(&a, max)
+                        s.solve(&lits, max)
                     } else {
-                        s.solve_focused(&a, max, focus.expect("missing recorded focus"))
+                        s.solve_focused(&lits, max, focus.as_deref().expect("missing recorded focus"))
                     });
                 }
                 Self::CHECKING => s.enable_checking(),
-                Self::CHECK_VARS => s.add_check_vars(items(&mut i)[0]),
+                Self::CHECK_VARS => {
+                    assert_eq!(word(&mut words), 1);
+                    s.add_check_vars(word(&mut words));
+                }
                 Self::PROOF => s.enable_proof(),
                 Self::TAKE_PROOF => {
                     s.take_proof();
@@ -5368,24 +5377,45 @@ mod tests {
     }
 
     /// Replay the record `CVERIF_SAT_REPLAY` names (written by a solver run with
-    /// `CVERIF_SAT_RECORD`), with the state checked at every step; nothing without it.
+    /// `CVERIF_SAT_RECORD`). By default check the whole state at every step.
     #[test]
     fn replay_a_record() {
         let Some(path) = std::env::var_os("CVERIF_SAT_REPLAY") else {
             return;
         };
-        let answers = replay_file(path);
-        eprintln!("replayed {} solves: {answers:?}", answers.len());
+        let paranoid = std::env::var_os("CVERIF_SAT_REPLAY_FAST").is_none();
+        let (solver, answers) = replay_reader(std::fs::File::open(path).expect("open the record"), paranoid);
+        let (conflicts, decisions, propagations) = solver.stats();
+        eprintln!(
+            "replayed {} solves: {conflicts} conflicts, {decisions} decisions, {propagations} propagations",
+            answers.len()
+        );
+        if answers.len() <= 100 {
+            eprintln!("{answers:?}");
+        }
     }
 
     fn replay_file(path: impl AsRef<std::path::Path>) -> Vec<SatResult> {
-        let bytes = std::fs::read(path).expect("read the record");
-        let ops: Vec<u32> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|w| u32::from_le_bytes(*w))
-            .collect();
-        Record::replay(&ops, true).1
+        replay_reader(std::fs::File::open(path).expect("open the record"), true).1
+    }
+
+    fn replay_reader(reader: impl std::io::Read, paranoid: bool) -> (Solver, Vec<SatResult>) {
+        use std::io::{BufRead, BufReader, Read};
+        let mut reader = BufReader::new(reader);
+        let words = std::iter::from_fn(|| {
+            if reader.fill_buf().expect("read the record").is_empty() {
+                return None;
+            }
+            let mut buf = [0; 4];
+            reader.read_exact(&mut buf).expect("truncated SAT record word");
+            Some(u32::from_le_bytes(buf))
+        });
+        Record::replay_words(words, paranoid)
+    }
+
+    #[test]
+    #[should_panic(expected = "truncated SAT record word")]
+    fn replay_rejects_a_partial_final_word() {
+        replay_reader(&[0u8; 7][..], true);
     }
 }

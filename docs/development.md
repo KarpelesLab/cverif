@@ -146,9 +146,12 @@ the second records a reference to that list. Use the current replay code for
 these records. It also reads older records with a full list per call.
 If saving fails, cverif reports the directory and the error on standard error
 and keeps the original solver diagnostic.
-`CVERIF_SAT_REPLAY=<file> cargo test --release --lib replay_a_record` replays a record
-with the solver's whole state checked at every step. The solver is deterministic
-given its calls: a failure the replay does not reproduce did not come from the calls.
+`CVERIF_SAT_REPLAY=<file> cargo test --release --lib replay_a_record -- --nocapture`
+reads one call at a time and checks the solver's whole state at every step.
+For a large record, set `CVERIF_SAT_REPLAY_FAST=1` as well to try the ordinary
+release checks first. Both modes report counts of solves, conflicts, decisions
+and propagations. The solver is deterministic given its calls. If the failure
+recurs, replay with the full checks to locate the first inconsistent state.
 At every compaction of the clause arena the solver checks that each clause is
 watched by exactly its first two literals and that each watcher refers to a
 retained clause. Each blocker's literal must belong to that clause and
