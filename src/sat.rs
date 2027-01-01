@@ -534,6 +534,8 @@ impl Record {
     /// The wall-clock deadline stopped the solve just recorded, at this count of conflicts
     /// (the one input that is not a call: with it, a replay stops where the run stopped).
     const CLOCK: u32 = 7;
+    /// The number of variables created with the opposite phase by the independent checker.
+    const CHECK_VARS: u32 = 8;
 
     fn start() -> Option<Box<Record>> {
         static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
@@ -628,6 +630,7 @@ impl Record {
                     });
                 }
                 Self::CHECKING => s.enable_checking(),
+                Self::CHECK_VARS => s.add_check_vars(items(&mut i)[0]),
                 Self::PROOF => s.enable_proof(),
                 _ => panic!("bad record"),
             }
@@ -2528,6 +2531,18 @@ impl Solver {
         self.log.get_or_insert_with(Vec::new);
     }
 
+    /// The independent checker's variables start positive. Its record may be
+    /// replayed on its own, so ordinary NEW_VAR calls would repeat a different search.
+    fn add_check_vars(&mut self, count: u32) {
+        if let Some(r) = &mut self.record {
+            r.op(Record::CHECK_VARS, &[], [count]);
+        }
+        for _ in 0..count {
+            let v = self.add_var();
+            self.assigns[v as usize] = V_UNDEF;
+        }
+    }
+
     fn check_answer(&self, assumptions: &[Lit], r: SatResult) {
         let log = self.log.as_ref().expect("checking is on");
         match r {
@@ -2540,10 +2555,7 @@ impl Solver {
             }
             SatResult::Unsat => {
                 let mut fresh = Solver::new();
-                for _ in 0..self.num_vars() {
-                    let v = fresh.new_var();
-                    fresh.assigns[v as usize] = V_UNDEF;
-                }
+                fresh.add_check_vars(self.num_vars());
                 for c in log {
                     fresh.add_clause(c);
                 }
@@ -4961,6 +4973,29 @@ mod tests {
             assert_eq!(answers, replayed, "seed {seed}");
             assert_eq!(s.stats(), r.stats(), "seed {seed}");
         }
+    }
+
+    #[test]
+    fn independent_checker_replays_its_initial_phase() {
+        let mut s = Solver::new();
+        s.record = Some(Box::default());
+        s.add_check_vars(4);
+        assert_eq!(s.assigns, [V_UNDEF; 4]);
+        // Choosing a first gives an immediate conflict. Choosing !a first
+        // requires another decision before the first conflict.
+        let (a, b, c, d) = (pos(0), pos(1), pos(2), pos(3));
+        s.add_clause(&[!a, b]);
+        s.add_clause(&[!a, !b]);
+        for x in [c, !c] {
+            for y in [d, !d] {
+                s.add_clause(&[a, x, y]);
+            }
+        }
+        assert_eq!(s.solve(&[], NO_LIMIT), SatResult::Unsat);
+        let (replayed, answers) = Record::replay(&s.record.as_ref().unwrap().ops, true);
+        assert_eq!(answers, [SatResult::Unsat]);
+        assert_eq!(s.stats(), replayed.stats());
+        assert_eq!(s.trail, replayed.trail);
     }
 
     /// A panic outside conflict analysis still leaves a replayable sequence of calls.
