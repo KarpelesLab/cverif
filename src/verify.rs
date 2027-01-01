@@ -6374,6 +6374,7 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
         _ => vec![false; ev.args.len()],
     };
     let callee = called_private(job, ev);
+    let mut unresolved = None;
     for (i, (&(val, signed), loc)) in ev.args.iter().zip(locs).enumerate() {
         if dropped[i] {
             // (Checked where the entry point was chosen: see `CallMap::beyond_literal`.)
@@ -6426,6 +6427,40 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
             }
             None => (expect, got),
         };
+        // A pairing chosen to check equally good bodies can make either
+        // equality or inequality here an accident of source order (#301).
+        // Check the whole Thumb pointer against every possible address,
+        // then keep checking the other arguments and memory for differences.
+        if !ctx.no_compare
+            && let Some(&(_, fid)) = ev.callbacks.iter().find(|a| a.0 == i)
+        {
+            let name = &job.prog.funcs[fid as usize].name;
+            let addresses = &job.env.shared_callbacks[&fid];
+            if let Some(ptr) = ctx.tm.as_const(got) {
+                if !addresses.iter().any(|a| u64::from(a | 1) == ptr) {
+                    return Err(Stop::Mismatch(
+                        format!("{what}: binary gives {ptr:#x}, outside the candidate addresses for `{name}`"),
+                        None,
+                    ));
+                }
+            } else {
+                let mut possible = ctx.tm.fals();
+                for &addr in addresses {
+                    let ptr = ctx.tm.konst(32, u64::from(addr | 1));
+                    let same = ctx.tm.eq(got, ptr);
+                    possible = ctx.tm.or(possible, same);
+                }
+                let yes = ctx.tm.tru();
+                prove_eq(
+                    ctx,
+                    yes,
+                    possible,
+                    &format!("{what}: membership in the candidate addresses for `{name}`"),
+                )?;
+            }
+            unresolved.get_or_insert_with(|| format!("{what}: cannot determine the function address for `{name}`"));
+            continue;
+        }
         let checked = if float_arg(ctx, ev, i) && ctx.tm.width(expect) == ctx.tm.width(val) {
             // A floating-point argument: which NaN is passed is left open.
             prove_eq_as(ctx, expect, got, &what, true)
@@ -6460,7 +6495,8 @@ fn match_call(ctx: &mut Ctx, job: &Job, cx: &CExec, esc: &mut Escapes, m: &mut M
     };
     let matched = match_memory(ctx, job, cx, esc, m, ev, k);
     esc.unseen = None;
-    matched
+    matched?;
+    unresolved.map_or(Ok(()), |why| Err(Stop::Unsupported(why)))
 }
 
 /// The bytes of a local that the call `ev` writes without reading them: (the local's
@@ -21522,7 +21558,20 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
     };
     // Most constrained first; identical bodies may fit several symbols, any pairing will do.
     fits.sort_by_key(|f| (f.1.len(), f.2.len()));
-    let mut taken: HashSet<u32> = HashSet::new();
+    // A preset may name just one of several local definitions. Keep its
+    // address for that body, and count it as a possible owner below.
+    let mut taken = HashSet::new();
+    for (fid, ok, open) in &fits {
+        for &addr in ok.iter().chain(open) {
+            if let Some(&other) = env.addr_to_func.get(&addr)
+                && other != *fid
+                && prog.funcs[other as usize].name == prog.funcs[*fid as usize].name
+            {
+                taken.insert(addr);
+            }
+        }
+    }
+    let mut seen = taken.clone();
     for (fid, ok, _) in &fits {
         if let Some(&a) = ok.iter().find(|a| !taken.contains(a)) {
             taken.insert(a);
@@ -21562,7 +21611,6 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
     // The same address can fit several definitions even when no definition
     // has a second copy. Keep undecided candidates, too. The absence of a
     // counterexample in a short trial does not establish ownership (#168).
-    let mut seen = HashSet::new();
     let mut shared = HashSet::new();
     for (_, ok, open) in &fits {
         for &addr in ok.iter().chain(open) {
@@ -21577,6 +21625,9 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
             continue;
         }
         ok.extend(open);
+        if ok.iter().any(|a| shared.contains(a)) {
+            env.shared_callbacks.insert(fid, ok.clone());
+        }
         if !ok.is_empty() {
             unresolved.insert(fid, ok);
         }

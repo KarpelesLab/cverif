@@ -128,6 +128,11 @@ check their bodies does not establish the initial value of a function
 pointer. A pointer that could name the right function is reported as
 `DATA-UNVERIF`. A pointer outside the possible addresses, or conflicting
 pointers to one function, is a difference. Other fields are still checked.
+For a callback passed directly to an external function, an unresolved
+address leaves the caller `UNSUPPORTED` in either source order. An address
+outside the candidates, including one missing the Thumb bit, still gives
+`MISMATCH`. An ELF or map that identifies each local function by file
+allows the verifier to check the exact address.
 
 A function defined `__attribute__((weak))` in one source (a library's default
 callback, or a definition after a weak declaration) and without it in another

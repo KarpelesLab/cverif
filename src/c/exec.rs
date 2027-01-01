@@ -102,6 +102,9 @@ pub struct CEnv<'a> {
     pub targets: Vec<(u32, u32)>,
     /// Source functions that several symbols of the image could be: (function, candidate addresses).
     pub ambiguous: Vec<(u32, Vec<u32>)>,
+    /// Addresses still possible for a function when at least one also fits
+    /// another definition. A pairing of bodies does not identify a callback.
+    pub(crate) shared_callbacks: std::collections::BTreeMap<u32, Vec<u32>>,
     /// Further addresses at which the image has the code of a source function under the
     /// function's own name, beyond `func_addr` (filled in by the verifier, see
     /// `verify::resolve_ambiguous`): address -> function.  Each is verified against the
@@ -574,6 +577,7 @@ impl CEnv<'_> {
             ext_funcs,
             targets,
             ambiguous,
+            shared_callbacks,
             copies,
             one_name,
             several,
@@ -652,7 +656,7 @@ impl CEnv<'_> {
         write!(out, "{:?};{:?};", sorted(addr_to_func), sorted(ext_funcs))?;
         write!(
             out,
-            "{targets:?};{ambiguous:?};{:?};{:?};",
+            "{targets:?};{ambiguous:?};{shared_callbacks:?};{:?};{:?};",
             sorted(copies),
             sorted(one_name)
         )?;
@@ -3740,6 +3744,7 @@ impl<'a> CEnv<'a> {
             frozen: Vec::new(),
             proof_rom: None,
             ambiguous: binding.ambiguous,
+            shared_callbacks: Default::default(),
             ghost_funcs,
             null_funcs: (prog.funcs.iter().enumerate())
                 .filter(|(_, f)| !f.is_static && image.weak_null.iter().any(|n| **n == *f.name))
@@ -3998,6 +4003,7 @@ impl<'a> CEnv<'a> {
             self.targets.retain(|t| t.1 != fid);
         }
         self.ambiguous.retain(|a| a.0 != fid);
+        self.shared_callbacks.remove(&fid);
         if let Some(a) = addr {
             self.bind_func(fid, a);
         }
@@ -13018,6 +13024,7 @@ impl<'a> CExec<'a> {
                         name,
                         args,
                         arg_masks: Vec::new(),
+                        callbacks: Vec::new(),
                         writes: Vec::new(),
                         epoch: self.mem.epoch,
                         ret,
@@ -13087,6 +13094,7 @@ impl<'a> CExec<'a> {
                 name,
                 args,
                 arg_masks: Vec::new(),
+                callbacks: Vec::new(),
                 writes: Vec::new(),
                 epoch: self.mem.epoch,
                 ret,
@@ -15068,6 +15076,7 @@ impl<'a> CExec<'a> {
             self.pending_pure = true;
             self.pending_borrow = vec![true; vals.len()];
             self.event(ctx, &f.name, vals, None, false);
+            self.note_callbacks(args, 0);
             let event = self.events.last_mut().expect("the call event");
             event.can_elide = true;
             event.ret = Some((value, p.is_signed(ret_ty)));
@@ -15092,6 +15101,7 @@ impl<'a> CExec<'a> {
             self.pending_fp.groups.insert(0, (1, None));
             self.pending_borrow.insert(0, true);
             self.event(ctx, &f.name, vals, None, false);
+            self.note_callbacks(args, 1);
             self.events.last_mut().expect("the call event").builtin = f.builtin;
             self.escaped.retain(|&b| b != t);
             self.objs.remove(&t);
@@ -15386,6 +15396,7 @@ impl<'a> CExec<'a> {
                     && self.builtins_off().0 & alloc_builtin("malloc") == 0;
                 let block = self.private_block(ctx, malloc, &pure_args);
                 let mut r = self.event(ctx, &f.name, vals, ret, noreturn);
+                self.note_callbacks(args, 0);
                 if let Some(block) = block {
                     self.defer_heap_stores(ctx, malloc, block);
                 } else if malloc
@@ -16485,6 +16496,33 @@ impl<'a> CExec<'a> {
         Some((base, size))
     }
 
+    /// Keep the function's identity for a directly passed callback (#301).
+    /// A numeric constant equal to the chosen address carries no such identity.
+    /// Walk the completed event's groups so nested calls, structure arguments
+    /// and the hidden result pointer all leave the right argument index.
+    fn note_callbacks(&mut self, args: &[Expr], hidden: usize) {
+        if self.env.shared_callbacks.is_empty() {
+            return;
+        }
+        let p = self.prog();
+        let ev = self.events.last_mut().expect("the call event");
+        let mut index = hidden;
+        for (mut arg, &(words, _)) in args.iter().zip(ev.fp.groups.iter().skip(hidden)) {
+            while let EK::Cast(inner) | EK::Addr(inner) = &arg.kind
+                && p.is_ptr(arg.ty)
+            {
+                arg = inner;
+            }
+            if words == 1
+                && let EK::Func(fid) = arg.kind
+                && self.env.shared_callbacks.contains_key(&fid)
+            {
+                ev.callbacks.push((index, fid));
+            }
+            index += words;
+        }
+    }
+
     /// Argument values of a call to unknown code, as the sequence of integers the AAPCS passes.
     fn event_args(&mut self, ctx: &mut Ctx, args: &[Expr]) -> R<Vec<(T, bool)>> {
         let p = self.prog();
@@ -16687,6 +16725,7 @@ impl<'a> CExec<'a> {
         };
         self.indirect.push((self.events.len(), target));
         let r = self.event(ctx, name, vals, ret, false);
+        self.note_callbacks(args, 0);
         let had = r.is_some();
         let r = self.event_result(ctx, ft.ret, r)?;
         if had && self.prog().unqual(ft.ret) == BOOL {
@@ -16873,6 +16912,7 @@ impl<'a> CExec<'a> {
             name: name.to_string(),
             args,
             arg_masks: std::mem::take(&mut self.pending_masks),
+            callbacks: Vec::new(),
             writes,
             epoch: self.mem.epoch,
             ret,

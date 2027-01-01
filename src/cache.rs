@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 961;
+const FORMAT: u32 = 962;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
@@ -222,6 +222,7 @@ impl<'a> Cache<'a> {
             v
         });
         // Names that stand for several addresses: which code a call may reach.
+        base.debug(&env.shared_callbacks);
         base.debug(&(
             {
                 let mut c: Vec<_> = env.copies.iter().collect();

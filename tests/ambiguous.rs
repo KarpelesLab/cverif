@@ -699,6 +699,52 @@ fn a_callback_argument_outside_the_thumb_candidates_is_still_a_mismatch() {
 }
 
 #[test]
+fn a_partial_preset_only_identifies_its_own_local_callback() {
+    use cverif::verify::{Preset, verify_with};
+
+    let image = raw_callbacks(0x10001, 0x10001);
+    for files in [["callback_a.c", "callback_b.c"], ["callback_b.c", "callback_a.c"]] {
+        let prog = cverif::c::parse_files(&files.map(corpus), &Default::default()).unwrap();
+        let step = |file: &str| {
+            let unit = files.iter().position(|&f| f == file).unwrap();
+            prog.funcs
+                .iter()
+                .enumerate()
+                .find(|(i, f)| *f.name == *"step" && usize::from(prog.func_unit[*i]) == unit)
+                .unwrap()
+                .0 as u32
+        };
+        let mut preset = Preset::default();
+        preset.funcs.push((step("callback_a.c"), 0x10000));
+        let r = verify_with(&prog, &image, &Options::default(), &preset);
+        assert_eq!(func(&r, "first").status, Status::Proved);
+        assert!(matches!(&func(&r, "second").status, Status::Unsupported(s) if s.contains("step")));
+        preset.funcs.push((step("callback_b.c"), 0x10010));
+        let r = verify_with(&prog, &image, &Options::default(), &preset);
+        assert_eq!(func(&r, "first").status, Status::Proved);
+        assert!(matches!(&func(&r, "second").status, Status::Mismatch(_)));
+    }
+}
+
+#[test]
+fn a_callback_does_not_hide_a_wrong_argument_or_change_a_numeric_literal() {
+    let prog = cverif::c::parse_files(&["callback_extra.c", "callback_b.c"].map(corpus), &Default::default()).unwrap();
+    let mut image = raw_callbacks(0x10001, 0x10011);
+    // ldr r0, [pc, #4]; movs r1, #9; b.n tagged; nop
+    image.segments[0].data[4..12].copy_from_slice(&[1, 0x48, 9, 0x21, 10, 0xe0, 0, 0xbf]);
+    for symbol in &mut image.symbols {
+        match symbol.name.as_str() {
+            "apply" => symbol.name = "tagged".into(),
+            "second" => symbol.name = "numeric".into(),
+            _ => {}
+        }
+    }
+    let r = verify(&prog, &image, &Options::default());
+    assert!(matches!(&func(&r, "first").status, Status::Mismatch(s) if s.contains("argument 2")));
+    assert_eq!(func(&r, "numeric").status, Status::Proved);
+}
+
+#[test]
 fn elf_identifies_the_local_callback_of_each_caller_in_either_source_order() {
     let elf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("callbacks-{}.elf", std::process::id()));
     let built = run(Command::new("arm-none-eabi-gcc")
