@@ -129,7 +129,9 @@ given up and the ones after it must still be verified).
 independent reference evaluator. `tests/certify.rs` verifies part of the corpus
 with `--certify`; `CVERIF_CERTIFY=1 cargo test --release` certifies every proof
 of the whole suite.
-The SAT solver checks both sides of the trail cut before backtracking. Conflict
+The SAT solver checks both sides of the trail cut before backtracking.
+As it removes each decision level, it checks every assignment against
+that level and requires a reason after the first assignment. Conflict
 analysis stops if a clause uses a level above the current one or if it would
 resolve past the start of that level. These checks run in release builds too.
 The function becomes INCONCLUSIVE with a description of the broken state.

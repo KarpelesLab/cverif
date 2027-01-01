@@ -1449,25 +1449,35 @@ impl Solver {
         {
             self.bad_trail_cut(level, lim);
         }
-        for i in (lim..self.trail.len()).rev() {
-            let l = self.trail[i];
-            let v = l.var();
-            // The cut's neighbours can agree while an interior assignment
-            // claims to be a retained fact. Analysis may have omitted it
-            // from the learnt clause. Stop before asserting that clause.
-            if !(level + 1..=dl).contains(&self.vardata[v as usize].level) {
+        // A backjump can cross several levels, including empty ones.
+        // An assignment can claim a level within the discarded range
+        // and still be in the wrong segment (#287). Check each segment
+        // while its assignments and reasons are still available.
+        let mut end = self.trail.len();
+        for d in (level..dl).rev() {
+            let start = self.trail_lim[d as usize];
+            if start < lim || start > end {
                 self.bad_trail_cut(level, lim);
             }
-            // Unassigned, with the value it had as its saved phase.
-            self.assigns[v as usize] = V_UNDEF | l.is_neg() as u8;
-            let VarAct { act, pos, fpos } = self.vars[v as usize];
-            if pos == ABSENT {
-                self.heap.push(&mut Main(&mut self.vars), v, act);
+            for i in (start..end).rev() {
+                let l = self.trail[i];
+                let v = l.var();
+                let data = self.vardata[v as usize];
+                if data.level != d + 1 || (i != start && data.reason == NO_REF) {
+                    self.bad_trail_cut(level, lim);
+                }
+                // Unassigned, with the value it had as its saved phase.
+                self.assigns[v as usize] = V_UNDEF | l.is_neg() as u8;
+                let VarAct { act, pos, fpos } = self.vars[v as usize];
+                if pos == ABSENT {
+                    self.heap.push(&mut Main(&mut self.vars), v, act);
+                }
+                // (Only a variable of a focused solve is ever `ABSENT` from `focus`.)
+                if fpos == ABSENT {
+                    self.focus.push(&mut Focus(&mut self.vars), v, act);
+                }
             }
-            // (Only a variable of a focused solve is ever `ABSENT` from `focus`.)
-            if fpos == ABSENT {
-                self.focus.push(&mut Focus(&mut self.vars), v, act);
-            }
+            end = start;
         }
         self.trail.truncate(lim);
         self.trail_lim.truncate(level as usize);
@@ -4310,6 +4320,17 @@ mod tests {
                 s.cancel_until(bt);
             });
             assert!(msg.contains("at 1 has level 0 where its position says 1"), "{msg}");
+
+            // Both levels will be discarded. A plausible but misplaced
+            // level must still be diagnosed before the trail disappears.
+            let (mut s, _) = conflict();
+            s.vardata[2].level = 1;
+            let msg = fail(&mut || s.cancel_until(0));
+            assert!(msg.contains("at 2 has level 1 where its position says 2"), "{msg}");
+            let (mut s, _) = conflict();
+            s.vardata[2].reason = NO_REF;
+            let msg = fail(&mut || s.cancel_until(0));
+            assert!(msg.contains("at 2 has no reason inside level 2"), "{msg}");
 
             for cut in [0, 2, 4] {
                 let (mut s, _) = conflict();
