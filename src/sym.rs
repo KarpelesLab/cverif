@@ -158,6 +158,16 @@ impl LogIndex {
     }
 }
 
+/// An expression can spend most of its time in one load. Check the clock
+/// inside that load, keeping the work budget at the same instruction
+/// boundaries. The final memory comparison checks both within the log.
+#[derive(Clone, Copy)]
+enum ReadLimit {
+    None,
+    Time,
+    Budget,
+}
+
 /// Times `read_log` asks whether two accesses are apart before it takes them as overlapping
 /// without asking.
 const DIS_ASKS: u8 = 2;
@@ -1566,6 +1576,10 @@ impl Ctx {
         if self.work_limit != u64::MAX && self.work() > self.work_limit {
             return Err(Stop::Truncated("work limit".into()));
         }
+        self.check_time()
+    }
+
+    fn check_time(&self) -> R<()> {
         if crate::timing::deadline_reached(self.deadline) {
             return Err(Stop::Truncated("time limit".into()));
         }
@@ -3645,15 +3659,44 @@ impl Ctx {
     /// Read `size` bytes at `addr`.  `init` supplies the value of never-written memory.
     #[track_caller]
     pub fn mem_read(&mut self, mem: &Mem, addr: T, size: u8, init: &mut dyn FnMut(&mut Ctx, T, u8) -> T) -> T {
+        self.mem_read_with(mem, addr, size, init, ReadLimit::None)
+            .expect("an ordinary read cannot be interrupted")
+    }
+
+    /// A source load can stop the current path. Never return part of a
+    /// read when the clock runs out while walking the stores (#267).
+    #[track_caller]
+    pub(crate) fn try_mem_read(
+        &mut self,
+        mem: &Mem,
+        addr: T,
+        size: u8,
+        init: &mut dyn FnMut(&mut Ctx, T, u8) -> T,
+    ) -> R<T> {
+        self.mem_read_with(mem, addr, size, init, ReadLimit::Time)
+    }
+
+    #[track_caller]
+    fn mem_read_with(
+        &mut self,
+        mem: &Mem,
+        addr: T,
+        size: u8,
+        init: &mut dyn FnMut(&mut Ctx, T, u8) -> T,
+        limit: ReadLimit,
+    ) -> R<T> {
         let prof = crate::workprof::enabled();
         if prof {
             let at = std::panic::Location::caller();
             self.prof_enter(|| format!("read@{}:{}", at.file().trim_start_matches("src/"), at.line()));
         }
         let t0 = self.tm.len();
-        let v = self.mem_read_unchecked(mem, addr, size, init);
+        let result = self.mem_read_inner(mem, addr, size, init, limit);
         if prof {
             self.prof_exit();
+        }
+        let v = result?;
+        if prof {
             let made = self.tm.len() - t0;
             if made > 200 {
                 eprintln!(
@@ -3672,10 +3715,17 @@ impl Ctx {
             "ill-formed load: {size} bytes read as a {}-bit value",
             self.tm.width(v)
         );
-        v
+        Ok(v)
     }
 
-    fn mem_read_unchecked(&mut self, mem: &Mem, addr: T, size: u8, init: &mut dyn FnMut(&mut Ctx, T, u8) -> T) -> T {
+    fn mem_read_inner(
+        &mut self,
+        mem: &Mem,
+        addr: T,
+        size: u8,
+        init: &mut dyn FnMut(&mut Ctx, T, u8) -> T,
+        limit: ReadLimit,
+    ) -> R<T> {
         static EMPTY: Vec<Write> = Vec::new();
         let Some(r) = self.region(addr) else {
             let mut v = match mem.fill {
@@ -3686,10 +3736,10 @@ impl Ctx {
                         let raw = init(ctx, a, s);
                         ctx.filled(f, a, s, raw)
                     };
-                    self.read_log(&mem.world, mem.world.len(), addr, size, &mut init)
+                    self.read_log_inner(limit, &mem.world, mem.world.len(), addr, size, &mut init)
                 }
-                _ => self.read_log(&mem.world, mem.world.len(), addr, size, init),
-            };
+                _ => self.read_log_inner(limit, &mem.world, mem.world.len(), addr, size, init),
+            }?;
             // A load through a pointer of unknown target may read an exposed private object.
             for e in &mem.exposed {
                 if !self.may_point_into(addr, e) {
@@ -3769,16 +3819,16 @@ impl Ctx {
                         .collect(),
                     _ => log,
                 };
-                let inner = self.read_log(&log, log.len(), addr, size, init);
+                let inner = self.read_log_inner(limit, &log, log.len(), addr, size, init)?;
                 v = self.tm.ite(inside, inner, v);
             }
-            return v;
+            return Ok(v);
         };
         if mem.exposed.iter().any(|e| e.base == r) {
             self.exposed_accesses += 1;
         }
         let log = mem.private.get(&r).unwrap_or(&EMPTY);
-        self.read_log(log, log.len(), addr, size, init)
+        self.read_log_inner(limit, log, log.len(), addr, size, init)
     }
 
     /// What `size` bytes at `addr` of the snapshot of world memory after a call of the
@@ -4053,7 +4103,7 @@ impl Ctx {
         init: &mut dyn FnMut(&mut Ctx, T, u8) -> T,
     ) -> R<T> {
         let n = self.log_start(idx, addr, size).unwrap_or(log.len());
-        self.read_log_inner::<true>(log, n, addr, size, init)
+        self.read_log_inner(ReadLimit::Budget, log, n, addr, size, init)
     }
 
     /// `alias_split` of `log`, with an index of it (`LogIndex::new(log)`): nothing to do,
@@ -4090,16 +4140,17 @@ impl Ctx {
         size: u8,
         init: &mut dyn FnMut(&mut Ctx, T, u8) -> T,
     ) -> T {
-        self.read_log_inner::<false>(log, n, addr, size, init)
+        self.read_log_inner(ReadLimit::None, log, n, addr, size, init)
             .expect("an ordinary read cannot be interrupted")
     }
 
     /// Comparing memory can read through the whole log for a single
     /// byte, asking the prover about each possibly overlapping store.
     /// Stop those reads within the log. Never supply a partial value.
-    /// Ordinary expression reads retain their infallible interface.
-    fn read_log_inner<const CHECK: bool>(
+    /// Snapshots and other infallible reads still require a complete value.
+    fn read_log_inner(
         &mut self,
+        limit: ReadLimit,
         log: &[Write],
         n: usize,
         addr: T,
@@ -4113,8 +4164,12 @@ impl Ctx {
         // than one that partly overlaps it at a known offset, or a havocked range.)
         let mut unplaced = false;
         for i in (0..n).rev() {
-            if CHECK && i % 8 == 0 {
-                self.check_deadline()?;
+            if i % 8 == 0 {
+                match limit {
+                    ReadLimit::None => {}
+                    ReadLimit::Time => self.check_time()?,
+                    ReadLimit::Budget => self.check_deadline()?,
+                }
             }
             self.log_scans += 1;
             let e = &log[i];
@@ -4140,7 +4195,7 @@ impl Ctx {
                     break;
                 }
                 let fresh = self.tm.load(h.mem, ca, 1);
-                let rest = self.read_log_inner::<CHECK>(log, i, addr, 1, init)?;
+                let rest = self.read_log_inner(limit, log, i, addr, 1, init)?;
                 return Ok(self.tm.ite(inside, fresh, rest));
             }
             // A store that can only have landed in another object.
@@ -4174,7 +4229,7 @@ impl Ctx {
                     // Part of the read, at a known offset: those bytes from the store, the
                     // others from the older entries, read once for the whole access.
                     let (ev, esize) = (e.val, e.size as i64);
-                    let rest = self.read_log_inner::<CHECK>(log, i, addr, size, init)?;
+                    let rest = self.read_log_inner(limit, log, i, addr, size, init)?;
                     // (Taken a run of bytes at a time, from the store or from the older
                     // entries: the pieces are words where the accesses are, which is what
                     // the normal forms of terms built in words meet.)
@@ -4261,7 +4316,7 @@ impl Ctx {
                         let aligned = self.tm.eq(low, zero);
                         if (self.aligned(addr, size) && self.aligned(ea, size)) || self.implied(aligned) {
                             let same = self.tm.eq(addr, ea);
-                            let rest = self.read_log_inner::<CHECK>(log, i, addr, size, init)?;
+                            let rest = self.read_log_inner(limit, log, i, addr, size, init)?;
                             return Ok(self.tm.ite(same, ev, rest));
                         }
                     }
@@ -4288,7 +4343,7 @@ impl Ctx {
                 }
                 None => e,
             };
-            let rest = self.read_log_inner::<CHECK>(log, i, addr, size, init)?;
+            let rest = self.read_log_inner(limit, log, i, addr, size, init)?;
             let mut acc: Option<T> = None;
             for k in 0..size {
                 let a = self.tm.add_const(addr, k as u64);
@@ -4306,7 +4361,7 @@ impl Ctx {
             let mut acc: Option<T> = None;
             for k in 0..size {
                 let a = self.tm.add_const(addr, k as u64);
-                let b = self.read_log_inner::<CHECK>(log, i + 1, a, 1, init)?;
+                let b = self.read_log_inner(limit, log, i + 1, a, 1, init)?;
                 acc = Some(match acc {
                     None => b,
                     Some(lo) => self.tm.concat(b, lo),
@@ -4346,7 +4401,7 @@ impl Ctx {
             let (mut acc, top) = if self.implied(inside) {
                 (byte(&mut self.tm, esize - 1), esize - 1)
             } else {
-                (self.read_log_inner::<CHECK>(log, i, addr, 1, init)?, esize)
+                (self.read_log_inner(limit, log, i, addr, 1, init)?, esize)
             };
             for j in (0..top).rev() {
                 let k = self.tm.konst(w, j);
@@ -4376,7 +4431,7 @@ impl Ctx {
         if self.implied(inside) {
             return Ok(sel);
         }
-        let rest = self.read_log_inner::<CHECK>(log, i, addr, 1, init)?;
+        let rest = self.read_log_inner(limit, log, i, addr, 1, init)?;
         Ok(self.tm.ite(inside, sel, rest))
     }
 
@@ -5151,6 +5206,42 @@ mod tests {
         let g = ctx.tm.eq(c, one);
         assert!(!ctx.under_equalities(g));
         assert!(matches!(ctx.check(g), Err(Some(_))));
+    }
+
+    #[test]
+    fn a_source_load_can_expire_while_finding_the_rest_of_a_partial_store() {
+        for private in [false, true] {
+            let mut ctx = Ctx::new(Limits::default());
+            let mut mem = Mem::default();
+            let base = if private {
+                ctx.private_base("local")
+            } else {
+                ctx.tm.konst(32, 0x2000_0000)
+            };
+            let word = ctx.tm.konst(32, 0x1234_5678);
+            let next = ctx.tm.add_const(base, 1);
+            let byte = ctx.tm.konst(8, 0xab);
+            ctx.mem_write(&mut mem, base, 4, word);
+            ctx.mem_write(&mut mem, next, 1, byte);
+            let mut init = |_: &mut Ctx, _, _| panic!("the stores supply every byte");
+
+            // The outer read finds the byte. The recursive read for the
+            // other three bytes reaches the clock check at entry zero.
+            ctx.deadline = Some(std::time::Instant::now());
+            let before = ctx.log_scans;
+            let (read, struck) = crate::timing::clocked(|| ctx.try_mem_read(&mem, base, 4, &mut init));
+            assert!(struck && matches!(read, Err(Stop::Truncated(why)) if why == "time limit"));
+            assert_eq!(ctx.log_scans - before, 1);
+
+            // A snapshot still gets all the bytes. Without a deadline the
+            // instruction's work limit is checked at its usual boundary.
+            let snapshot = ctx.mem_read(&mem, base, 4, &mut init);
+            assert_eq!(ctx.tm.as_const(snapshot), Some(0x1234_ab78));
+            ctx.deadline = None;
+            ctx.work_limit = 0;
+            assert_eq!(ctx.try_mem_read(&mem, base, 4, &mut init).unwrap(), snapshot);
+            assert!(matches!(ctx.check_deadline(), Err(Stop::Truncated(why)) if why == "work limit"));
+        }
     }
 
     /// A source-side fact excludes a pointer from the exposed stack slot.

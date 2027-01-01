@@ -8360,12 +8360,16 @@ impl<'a> CExec<'a> {
     /// What memory holds at `addr`, the indeterminate contents a merged region left on one
     /// of its ways kept apart (see `Ctx::indet_join`).
     fn read_raw(&mut self, ctx: &mut Ctx, addr: T, size: u8) -> T {
+        self.note_load(ctx, addr, size);
+        self.peek_raw(ctx, addr, size)
+    }
+
+    fn note_load(&mut self, ctx: &mut Ctx, addr: T, size: u8) {
         self.loads += 1;
         self.rw.push((addr, size as u32, false));
         if ctx.region(addr).is_none() {
             self.world_loads += 1;
         }
-        self.peek_raw(ctx, addr, size)
     }
 
     /// Inspect memory for a snapshot without recording a source load.
@@ -9755,7 +9759,10 @@ impl<'a> CExec<'a> {
         let noted = self.noted.take().filter(|x| x.addr == addr && x.size == size);
         self.whole_object_access(ctx, addr, size, (ty, noted.as_ref()), root)?;
         ctx.alias_split(&self.mem.world, addr, size as u8)?;
-        let v = self.read(ctx, addr, size as u8);
+        self.note_load(ctx, addr, size as u8);
+        let mut init = |ctx: &mut Ctx, a, s| self.env.initial(ctx, a, s, self.mem.epoch);
+        let raw = ctx.try_mem_read(&self.mem, addr, size as u8, &mut init)?;
+        let v = ctx.indet_read(raw);
         if self.prog().rust_non_null.contains_key(&ty) && self.rust_body() && ctx.region(addr).is_none() {
             let valid = ctx.tm.nonzero(v);
             ctx.assume(valid)?;
