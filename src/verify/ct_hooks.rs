@@ -3512,9 +3512,9 @@ enum Rounds<'r, 'a> {
 /// later calls give secrets to).  Whether its checks did not get the time they are to have
 /// (see `ct_auto`): its time ran out before they had settled, or on one of them.
 ///
-/// The rounds are those of `ct_rounds`.  With more than one thread, and no other function
-/// for the idle ones to verify, the same rounds are foreseen beside them, from the results
-/// the pass starts from, and the checks they will ask for are made ahead: see `ct_ahead`.
+/// The rounds are those of `ct_rounds`. With spare capacity, the same rounds
+/// are foreseen beside them from the results the pass starts from, and the
+/// checks they will ask for are made ahead. See `ct_ahead`.
 #[allow(clippy::too_many_arguments)]
 fn ct_pass(
     prog: &Program,

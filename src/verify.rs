@@ -224,6 +224,15 @@ impl SpareState {
         }
     }
 
+    /// Capacity for checks, including those made ahead. Reserve the
+    /// second queue's full share even between jobs, so a worker taking
+    /// its next function cannot race a check starting on another thread.
+    /// Release the reservation as the queue drains.
+    fn check_capacity(&self, slots: usize) -> usize {
+        let other = (self.running + self.others).min(self.threads / 2);
+        self.threads.min(slots).saturating_sub(other)
+    }
+
     fn has_check(&self) -> bool {
         self.round.is_some_and(|r| r.next < r.count)
     }
@@ -25787,6 +25796,30 @@ mod tests {
         s.first = false;
         // After release only the process-wide permit limits jobs for memory.
         assert_eq!(s.room(3), 64);
+    }
+
+    #[test]
+    fn checks_made_ahead_leave_the_second_queue_its_slots_until_it_drains() {
+        let pool = super::Spare::new(64, 20);
+        pool.start(|| vec![(); 8]);
+        let mut s = pool.state();
+        assert_eq!(s.check_capacity(usize::MAX), 4);
+        assert_eq!(s.check_capacity(5), 1);
+        assert_eq!(s.check_capacity(3), 0);
+        s.pending = 8;
+        // A full round leaves no room for other work now. A forecast
+        // must still leave room for it when the round gets smaller.
+        assert_eq!(s.room(8), 0);
+        assert_eq!(s.check_capacity(8), 4);
+        s.pending = 1;
+        s.others = 1;
+        s.running = 2;
+        assert_eq!(s.check_capacity(8), 5);
+        s.others -= 1;
+        s.running += 1;
+        assert_eq!(s.check_capacity(8), 5);
+        s.running = 0;
+        assert_eq!(s.check_capacity(8), 8);
     }
 
     #[test]

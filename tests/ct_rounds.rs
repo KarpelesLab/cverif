@@ -411,8 +411,9 @@ fn every_check_has_its_two_lines() {
 fn checks_are_made_while_a_slow_check_of_an_earlier_round_is_in_progress() {
     let dir = dir("overlap");
     let Some(obj) = build(&dir, false) else { return };
-    for jobs in [2, 4] {
-        let r = run(&obj, false, jobs, &[], &[("CVERIF_CT_HOLD", "h_slow")]);
+    // Under a deadline, other workers also take ordinary functions.
+    for (jobs, args) in [(2, &[][..]), (4, &[]), (4, &["--timeout", "3600"])] {
+        let r = run(&obj, false, jobs, args, &[("CVERIF_CT_HOLD", "h_slow")]);
         for lines in &r.checks {
             well_formed(lines, jobs);
             let text = || lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");

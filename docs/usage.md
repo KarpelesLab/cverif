@@ -964,11 +964,9 @@ application functions to verify, there are two queues. The first holds the
 marked functions and their copies. Once those finish, workers begin the
 rounds of checks for callees that receive secrets from marked functions.
 Checks have priority. Idle workers can take functions from the second queue,
-which holds every other function. The same `-j` workers make the
-checks and verify the functions of the second queue, so never more than `-j`
-functions are verified at once (`-j` is also what bounds the memory of a run),
-and the memory a worker's function frees serves its next one, whichever queue
-that is from. Until the checks finish, the second queue can use at most half
+which holds every other function. The same pool of up to `-j` workers
+handles the current round and the second queue. A worker can reuse memory
+from either kind of job. Until the checks finish, the second queue can use at most half
 the workers that actually started. Before starting another function, the pool
 also leaves room under the current memory budget for pending checks, or for
 one check between rounds. A worker waiting for memory chooses its job once
@@ -1047,10 +1045,17 @@ of a check made ahead, and so does one that finds as many checks in progress as
 the memory of the run allows functions at once, where that is fewer than `-j`. A
 check made ahead that was stopped counts until its thread has ended it, which
 is where it next looks at its clock: nothing is started ahead in its place
-meanwhile, and the check of the round does not wait for it. Nothing is made
-ahead with `-j 1`, once the deadline of the run is reached, or in the first
-part of a run under `--timeout`, where the idle workers verify the functions of
-the second queue.
+meanwhile, and the check of the round does not wait for it. The two can
+briefly overlap while the stopped check exits. Nothing is made ahead with
+`-j 1` or once the deadline of the run is reached.
+
+Under `--timeout`, a check can also start ahead while workers verify other
+functions. The planner reserves the second queue's share of the workers,
+up to half, even between jobs. It uses only the capacity left under both
+the worker count and the memory budget. With eight workers and six memory
+slots, for example, four slots stay available for other functions. If one
+check is still running, one more can start ahead. Once the other functions
+finish, all six slots are available for checks.
 
 A check made ahead is work that nothing may come to need: its round makes the
 check itself if it is not there. So memory goes to what the run needs. While

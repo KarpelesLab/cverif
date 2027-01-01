@@ -45,10 +45,9 @@
 //! the pass ends.
 //!
 //! The checks of a round go first: one that finds every thread busy stops a check made
-//! ahead to have its place.  Nothing is made ahead once the run's deadline is reached,
-//! with one thread, or where the idle threads have other functions to verify (the first
-//! part of a run under `--timeout`, see `Spare`); the results that are not made again are
-//! taken there too.
+//! ahead to have its place. Nothing is made ahead once the run's deadline is reached
+//! or with one thread. When workers also verify other functions under `--timeout`,
+//! those functions keep their share of the pool (see `SpareState::check_capacity`).
 //!
 //! A check made ahead is work that nothing may come to need, and memory is for what the run
 //! needs (`mem::spare`).  While the run is short of memory (above the first mark of a limit
@@ -580,14 +579,15 @@ impl<'a> Ahead<'a> {
         if std::env::var("CVERIF_CT_AHEAD").is_ok_and(|v| v == "0") {
             return None;
         }
-        let cap = match run.opts.jobs {
-            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
-            n => n,
+        let cap = match (&run.opts.spare, run.opts.jobs) {
+            (Some(pool), _) => pool.state().threads,
+            (None, 0) => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            (None, n) => n,
         };
         Some(Ahead {
             run,
             cap,
-            plans: cap > 1 && run.opts.spare.is_none(),
+            plans: cap > 1,
             hold: std::env::var("CVERIF_CT_HOLD").ok(),
             state: Mutex::default(),
             wake: Condvar::new(),
@@ -597,8 +597,7 @@ impl<'a> Ahead<'a> {
         })
     }
 
-    /// Whether checks are made ahead of their round: with more than one thread, where
-    /// those the round leaves idle have nothing else to verify.
+    /// Whether the pass can make checks ahead of their round.
     pub(super) fn plans(&self) -> bool {
         self.plans
     }
@@ -687,7 +686,11 @@ impl<'a> Ahead<'a> {
     /// functions at once (`mem::parallel_capacity`, which the workers of a pool go by as
     /// they take their permits).
     fn most(&self) -> usize {
-        self.cap.min(crate::mem::parallel_capacity())
+        let slots = crate::mem::parallel_capacity();
+        match &self.run.opts.spare {
+            Some(pool) => pool.state().check_capacity(slots),
+            None => self.cap.min(slots),
+        }
     }
 
     /// A thread of the round makes a check itself, until the value returned is dropped.
@@ -966,7 +969,10 @@ impl<'a> Ahead<'a> {
             }
             // (No room now: the rounds are foreseen once there is, whether or not something
             // changes meanwhile.  Nothing may: the checks of the round can all be waiting.)
-            if self.make_no_more(&mut st) {
+            // The second queue can occupy every slot except the one
+            // needed for the current round. Recheck as it drains, even
+            // when a long-running check supplies no news to the planner.
+            if self.make_no_more(&mut st) || self.run.opts.spare.is_some() && self.most() < 2 {
                 drop(self.wake.wait_timeout(st, TICK));
                 continue;
             }
