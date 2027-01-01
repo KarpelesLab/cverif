@@ -637,6 +637,121 @@ fn ambiguous_symbol_trials_precede_the_results() {
     }
 }
 
+/// In this image the private helper takes x in r0. Its first argument
+/// disappeared. With an .isra suffix the verifier tries clone interfaces.
+/// With the original name it verifies the caller again, following helper.
+fn changed_interface(dir: &Path, symbol: &str) -> Command {
+    // adds r0, #1; bx lr / b helper / subs r0, #1; bx lr
+    let code = [0x3001u16, 0x4770, 0xe7fc, 0x3801, 0x4770];
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(dir.join("app.bin"), bytes).unwrap();
+    std::fs::write(
+        dir.join("app.nm"),
+        format!("10000 4 t {symbol}\n10004 2 T caller\n10006 4 T dec\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.c"),
+        "static unsigned helper(unsigned ignore, unsigned x) { (void)ignore; return x + 1; }\n\
+         unsigned caller(unsigned x) { return helper(7, x); }\n\
+         unsigned dec(unsigned x) { return x - 1; }\n",
+    )
+    .unwrap();
+    let mut c = cverif();
+    c.current_dir(dir)
+        .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "app.nm"])
+        .args(["-j", "1", "app.bin", "app.c"]);
+    c
+}
+
+/// With one worker the lines of each attempt are consecutive. The same
+/// function can have several attempts at the same address.
+fn attempts(log: &Path, phase: &str, name: &str, address: u32) -> Vec<Line> {
+    let text = std::fs::read_to_string(log).unwrap();
+    let mut lines: Vec<_> = text
+        .lines()
+        .map(Line::parse)
+        .filter(|l| l.get("phase") == Some(phase))
+        .collect();
+    assert!(!lines.is_empty(), "{text}");
+    for pair in lines.chunks_mut(2) {
+        for line in &mut *pair {
+            line.fields.retain(|(key, _)| key != "phase");
+        }
+        let by = workers(pair, 1);
+        assert_eq!(
+            by[&(name.to_string(), address.to_string())].as_deref(),
+            Some("cverif-worker-1"),
+            "{text}"
+        );
+    }
+    lines
+}
+
+#[test]
+fn clone_interface_trials_precede_function_results() {
+    let dir = dir("clone");
+    let log = dir.join("app.progress");
+    let (out, rounds) = run(&mut changed_interface(&dir, "helper.isra.0"), &log);
+    assert_eq!(verdicts(&out), ["PROVED helper", "PROVED caller", "PROVED dec"]);
+    assert_eq!(workers(&rounds[0], 1).len(), 3);
+    let trials = attempts(&log, "clone", "helper", 0x10000);
+    // All arguments, then dropping x, then dropping ignore.
+    assert_eq!(trials.len(), 6, "{trials:?}");
+    assert_eq!(trials[1].get("status"), Some("mismatch"));
+    assert_ne!(trials[3].get("status"), Some("proved"));
+    assert_eq!(trials[5].get("status"), Some("proved"));
+    let text = std::fs::read_to_string(log).unwrap();
+    assert!(
+        text.lines()
+            .take(6)
+            .all(|l| Line::parse(l).get("phase") == Some("clone")),
+        "{text}"
+    );
+}
+
+/// A successful caller check can settle the caller before its turn
+/// in the later queue. Its result still needs both ordinary lines.
+#[test]
+fn private_caller_check_has_its_own_progress_lines() {
+    let dir = dir("caller");
+    let log = dir.join("app.progress");
+    let (out, rounds) = run(
+        changed_interface(&dir, "helper").args(["--constant-time", "helper", "--timeout", "60"]),
+        &log,
+    );
+    assert_eq!(verdicts(&out), ["INCONCLUSIVE helper", "PROVED caller", "PROVED dec"]);
+    let results = workers(&rounds[0], 1);
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[&("caller".into(), 0x10004.to_string())], None);
+    let check = attempts(&log, "caller", "caller", 0x10004);
+    assert_eq!(check.len(), 2, "{check:?}");
+    assert_eq!(check[1].get("status"), Some("proved"));
+}
+
+/// A wait before rechecking a caller used to outlast the entire run,
+/// costing even dec its turn in the later queue (#267).
+#[test]
+fn private_caller_check_obeys_the_first_part_deadline() {
+    let dir = dir("caller-deadline");
+    let log = dir.join("app.progress");
+    let (out, rounds) = run(
+        changed_interface(&dir, "helper")
+            .args(["--constant-time", "helper", "--timeout", "2"])
+            .env("CVERIF_TEST_FIRST_PART_MS", "250")
+            .env("CVERIF_TEST_ADMIT_WAIT", "caller:2500")
+            .env("CVERIF_TEST_ADMIT_WAITS", "1"),
+        &log,
+    );
+    assert_eq!(verdicts(&out), ["INCONCLUSIVE helper", "PROVED caller", "PROVED dec"]);
+    let results = workers(&rounds[0], 1);
+    assert_eq!(results.len(), 3);
+    assert!(results.values().all(Option::is_some));
+    let check = attempts(&log, "caller", "caller", 0x10004);
+    assert_eq!(check[1].get("status"), Some("bounded"), "{check:?}");
+    assert!(check[1].get("detail").unwrap().contains("time limit"), "{check:?}");
+}
+
 /// The lines of the report, without the times.
 fn verdicts(out: &Output) -> Vec<String> {
     (String::from_utf8_lossy(&out.stdout).lines())
