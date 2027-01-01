@@ -216,9 +216,15 @@ fn run(obj: &Path, leaks: bool, jobs: usize, args: &[&str], hooks: &[(&str, &str
     let _ = std::fs::remove_file(&log);
     let mut checks = vec![Vec::new()];
     let mut initial = vec![0];
+    let mut ordinary = HashMap::new();
     let mut previous = 0;
     for line in written.lines().map(Line::parse) {
         if line.is("event", "end") {
+            // The worker and the callee checks can finish together.
+            // Each of the 16 functions still gets one ordinary pair.
+            assert_eq!(ordinary.len(), 16, "{written}");
+            assert!(ordinary.values().all(|v| *v == (1, 1)), "{written}");
+            ordinary.clear();
             checks.push(Vec::new());
             initial.push(0);
         } else {
@@ -234,8 +240,16 @@ fn run(obj: &Path, leaks: bool, jobs: usize, args: &[&str], hooks: &[(&str, &str
             previous = elapsed;
             if line.is("phase", "ct") {
                 checks.last_mut().unwrap().push(line);
-            } else if line.is("event", "start") && checks.last().unwrap().is_empty() {
-                *initial.last_mut().unwrap() += 1;
+            } else {
+                let pair = ordinary.entry(line.get("name").unwrap().to_owned()).or_insert((0, 0));
+                if line.is("event", "start") {
+                    pair.0 += 1;
+                    if checks.last().unwrap().is_empty() {
+                        *initial.last_mut().unwrap() += 1;
+                    }
+                } else if line.is("event", "done") {
+                    pair.1 += 1;
+                }
             }
         }
     }

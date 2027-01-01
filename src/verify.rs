@@ -23559,10 +23559,13 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             spare: Some(spare.clone()),
             ..ct_opts.clone()
         };
-        // (`settled[i]`: the first part gave function `i` a result; `logged[i]`: the
-        // progress log has it.)
-        let flags = || -> Vec<AtomicBool> { todo.iter().map(|_| AtomicBool::new(false)).collect() };
-        let (settled, logged) = (flags(), flags());
+        // Either the worker starts a function or the checks settle it first.
+        // Claim both progress lines in a single operation. Separate tests
+        // could let both sides start the same function (#267). The results
+        // themselves are collected after joining the workers.
+        let claimed: Vec<_> = todo.iter().map(|_| AtomicBool::new(false)).collect();
+        let claim = |i: usize| !claimed[i].swap(true, Relaxed);
+        let mut settled = Vec::new();
         let found: std::sync::Mutex<Vec<(u32, FuncOutcome)>> = std::sync::Mutex::new(Vec::new());
         let late = |fid: u32| {
             let worker = progress.worker();
@@ -23579,12 +23582,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         };
         let other = |k: usize| {
             let i = order[k];
-            if settled[i as usize].load(Relaxed) {
+            if !claim(i as usize) {
                 unfinished.fetch_sub(1, Relaxed);
                 return;
             }
             let fid = todo[i as usize];
-            logged[i as usize].store(true, Relaxed);
             run_late(&found, i, || late(fid));
         };
         // (The checks of callees that got the time to end, for where they are made again
@@ -23633,8 +23635,8 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             // Written here once they are, not by a worker at work on them: it names none.)
             for (i, (o, &fid)) in outs.iter().zip(&todo).enumerate() {
                 if later.contains(&fid) && !waiting(o) {
-                    settled[i].store(true, Relaxed);
-                    if progress.on() && !logged[i].load(Relaxed) {
+                    settled.push(i as u32);
+                    if claim(i) && progress.on() {
                         progress.start(&o.report.name, o.report.addr, None);
                         progress.done(&o.report, None);
                     }
@@ -23735,7 +23737,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                     outs[k] = o;
                 }
             }
-            let helpers: Vec<u32> = (0..n as u32).filter(|&i| settled[i as usize].load(Relaxed)).collect();
+            let helpers = settled;
             let helper_fids: Vec<u32> = helpers.iter().map(|&i| todo[i as usize]).collect();
             let mut twice: HashMap<u32, FuncOutcome> = twice.into_iter().collect();
             let (rest, rest_fids): (Vec<u32>, Vec<u32>) = (helpers.iter().zip(&helper_fids))
