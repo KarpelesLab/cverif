@@ -148,8 +148,9 @@ with the solver's whole state checked at every step. The solver is deterministic
 given its calls: a failure the replay does not reproduce did not come from the calls.
 At every compaction of the clause arena the solver checks that each clause is
 watched by exactly its first two literals and that each watcher refers to a
-retained clause. For binary clauses it also checks that the blocker is the
-other literal. If propagation detects an invalid watch, the solver saves the
+retained clause. Each blocker's literal must belong to that clause and
+differ from the watched literal. A blocker can remain valid after the
+other watch moves. If propagation detects an invalid watch, the solver saves the
 record before raising the internal error. The diagnostic identifies the
 clause, the lists watching it and the number of compactions. The solver
 refuses further calls after a panic. With `CVERIF_SAT_CHECK`

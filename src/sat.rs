@@ -137,6 +137,22 @@ impl Watcher {
             && len <= arena.len().saturating_sub(c + HDR)
             && arena[c + 1] & F_DELETED == 0
             && arena[c + HDR..c + HDR + 2].contains(&watched.0)
+            && self.blocker != watched
+            && arena[c + HDR..c + HDR + len].contains(&self.blocker.0)
+    }
+
+    /// During compaction the old length is a forwarding address. A
+    /// blocker is usually the other watch. If that watch has moved,
+    /// fetch the length from the copy and check the rest of the clause.
+    fn valid_moved_blocker(self, words: &[u32], new: &[u32], watched: usize) -> bool {
+        if self.blocker.0 == words[HDR + watched] {
+            return false;
+        }
+        if self.blocker.0 == words[HDR + (1 - watched)] {
+            return true;
+        }
+        let len = new[words[0] as usize] as usize;
+        words[HDR + 2..HDR + len].contains(&self.blocker.0)
     }
 }
 
@@ -1965,9 +1981,8 @@ impl Solver {
                 if self.arena[c + HDR + k] != l
                     || marks & (MOVED_SEEN << k) != 0
                     || (marks & MOVED_BIN != 0) != (w.cref & BIN != 0)
-                    // Binary propagation uses the blocker as the other
-                    // literal without fetching the clause from the arena.
-                    || (marks & MOVED_BIN != 0 && self.arena[c + HDR + (1 - k)] != w.blocker.0)
+                    // A true blocker skips propagation of this clause (#254).
+                    || !w.valid_moved_blocker(&self.arena[c..], &new, k)
                 {
                     bad = Some((i, *w));
                     break 'lists;
@@ -2056,8 +2071,13 @@ impl Solver {
             )
         } else if (words[1] & MOVED_BIN != 0) != (w.cref & BIN != 0) {
             "is marked binary where the clause is not, or the reverse".to_string()
-        } else if words[1] & MOVED_BIN != 0 && (w.blocker == l || !words[HDR..HDR + 2].contains(&w.blocker.0)) {
-            format!("has the wrong blocker for the binary clause {:?}", &words[HDR..HDR + 2])
+        } else if !w.valid_moved_blocker(words, new, usize::from(words[HDR] != l.0)) {
+            let len = new[words[0] as usize];
+            if len == 2 {
+                format!("has the wrong blocker for the binary clause {:?}", &words[HDR..HDR + 2])
+            } else {
+                format!("has the wrong blocker for the clause of length {len}")
+            }
         } else {
             "is the second watcher of that literal for its clause".to_string()
         };
@@ -4521,6 +4541,13 @@ mod tests {
         for (lit, blocker) in [(pos(6), pos(6)), (pos(7), neg(6)), (pos(7), pos(0))] {
             let what = compact(&|s| s.watches[list(lit)][0].blocker = blocker);
             assert!(what.contains("wrong blocker for the binary clause [12, 14]"), "{what}");
+        }
+        // When the other watch moves, its old literal is still a valid
+        // blocker. A literal outside the clause could skip propagation.
+        assert_eq!(compact(&|s| s.watches[list(pos(0))][0].blocker = pos(2)), "");
+        for blocker in [pos(0), neg(2), pos(3)] {
+            let what = compact(&|s| s.watches[list(pos(0))][0].blocker = blocker);
+            assert!(what.contains("wrong blocker for the clause of length 3"), "{what}");
         }
         let what = compact(&|s| s.watches[list(pos(3))][0].cref = 8);
         assert!(
