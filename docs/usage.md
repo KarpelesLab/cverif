@@ -1104,8 +1104,8 @@ claim says.
 
 For application functions under `--timeout`, the verifier divides the remaining
 time by the number of turns needed to finish the queue, counting functions
-in progress. If seven of sixteen requested workers can
-run together under the memory budget and sixteen functions are waiting,
+in progress. It counts the workers the system could start and applies the
+current memory budget. If seven workers can run together and sixteen functions are waiting,
 the first function gets up to a third of the time left. The verifier
 recalculates each share as work finishes or memory becomes available.
 Such a share can be much less than `--time-limit`. A result that the

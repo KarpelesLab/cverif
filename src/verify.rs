@@ -21319,7 +21319,7 @@ fn clone_trials(
     let run = |items: &[(usize, Option<u32>)]| {
         run_jobs_with_state(
             items,
-            jobs,
+            &QueueWorkers::new(jobs),
             true,
             || (),
             |_, &(i, dropped)| {
@@ -21489,7 +21489,7 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
     let mut fits = if pending.len() == 1 || opts.jobs == 1 || opts.deadline.is_some() {
         pending.iter().map(|group| check(env, group)).collect()
     } else {
-        run_jobs_with_state(&pending, opts.jobs, true, || env.clone(), check)
+        run_jobs_with_state(&pending, &QueueWorkers::new(opts.jobs), true, || env.clone(), check)
     };
     // Most constrained first; identical bodies may fit several symbols, any pairing will do.
     fits.sort_by_key(|f| (f.1.len(), f.2.len()));
@@ -21903,14 +21903,44 @@ pub(crate) fn run_jobs<R: Send>(items: &[u32], jobs: usize, work: impl Fn(u32) -
 
 /// [`run_jobs`], with each call holding a `Permit` while it runs if `permits` is set.
 fn run_jobs_with<R: Send>(items: &[u32], jobs: usize, permits: bool, work: impl Fn(u32) -> R + Sync) -> Vec<R> {
-    run_jobs_with_state(items, jobs, permits, || (), |_, &item| work(item))
+    run_jobs_with_state(items, &QueueWorkers::new(jobs), permits, || (), |_, &item| work(item))
+}
+
+/// The number of workers available to the current queue. A system may
+/// refuse some of the requested threads, even on a later queue of the
+/// same run. Wait for the count only when deciding a deadline share.
+struct QueueWorkers {
+    jobs: usize,
+    started: std::sync::Mutex<usize>,
+}
+
+impl QueueWorkers {
+    fn new(jobs: usize) -> Self {
+        Self {
+            jobs,
+            started: std::sync::Mutex::new(0),
+        }
+    }
+
+    fn start<H>(&self, wanted: usize, start: impl Fn(usize) -> std::io::Result<H>) -> Vec<H> {
+        // Take the lock before spawning the first worker. Otherwise that
+        // worker could take the whole deadline before a refusal is known.
+        let mut count = self.started.lock().unwrap();
+        let workers = start_workers(wanted, start);
+        *count = workers.len();
+        workers
+    }
+
+    fn run<R: Send>(&self, items: &[u32], work: impl Fn(u32) -> R + Sync) -> Vec<R> {
+        run_jobs_with_state(items, self, true, || (), |_, &item| work(item))
+    }
 }
 
 /// A worker that needs private scratch space can reuse it for all its jobs.
 /// Initialize it only once the worker has an item and permission to start.
 fn run_jobs_with_state<I: Sync, S, R: Send>(
     items: &[I],
-    jobs: usize,
+    workers: &QueueWorkers,
     permits: bool,
     init: impl Fn() -> S + Sync,
     work: impl Fn(&mut S, &I) -> R + Sync,
@@ -21918,7 +21948,7 @@ fn run_jobs_with_state<I: Sync, S, R: Send>(
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let jobs = match jobs {
+    let jobs = match workers.jobs {
         0 => cpus,
         n => n,
     }
@@ -21929,7 +21959,7 @@ fn run_jobs_with_state<I: Sync, S, R: Send>(
     // (A pool that holds no permits is one that runs beside the queue of functions.)
     let name = if permits { WORKER } else { LIBRARY_WORKER };
     std::thread::scope(|s| {
-        let handles = start_workers(jobs, |i| {
+        let handles = workers.start(jobs, |i| {
             verification_thread(format!("{name}{}", i + 1), WORKER_STACK).spawn_scoped(s, || {
                 let mut state = None;
                 loop {
@@ -21995,7 +22025,7 @@ fn queue_share(remaining: Duration, left: usize, threads: usize, memory_slots: u
 /// Keep source outcomes in their original order.
 fn run_scheduled<R: Send>(
     items: &[u32],
-    jobs: usize,
+    workers: &QueueWorkers,
     cheap_first: bool,
     size: impl Fn(u32) -> u64,
     work: impl Fn(u32) -> R + Sync,
@@ -22004,7 +22034,7 @@ fn run_scheduled<R: Send>(
 ) -> (Vec<R>, HashMap<LibraryJob, Option<R>>) {
     let order = schedule(items, cheap_first, size);
     let queue: Vec<u32> = (0..(first.len() + items.len()) as u32).collect();
-    let mut outs = run_jobs(&queue, jobs, |i| {
+    let mut outs = workers.run(&queue, |i| {
         let i = i as usize;
         if let Some(&job) = first.get(i) {
             runtime(job)
@@ -23021,7 +23051,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // more functions together again. Unused time goes to later functions.
     // Count each running function until its worker is free again.
     let unfinished = std::sync::atomic::AtomicIsize::new(todo.len() as isize);
-    let threads = jobs.min(todo.len().max(1));
+    let workers = QueueWorkers::new(jobs);
     // (`queue_end`: when the current queue has to stop, see `ct_end` below.)
     let queue_end = std::sync::Mutex::new(opts.deadline);
     // (For tests: `CVERIF_TEST_SHARE_MS=n` makes the share of a function `n` milliseconds,
@@ -23033,6 +23063,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     let share_until = |deadline: Option<Instant>| -> Option<Options> {
         use std::sync::atomic::Ordering::Relaxed;
         let deadline = deadline?;
+        let threads = *workers.started.lock().unwrap();
         let left = unfinished.load(Relaxed).max(1) as usize;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let share = queue_share(remaining, left, threads, crate::mem::parallel_capacity());
@@ -23185,7 +23216,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         }
         again.store(true, Relaxed);
         unfinished.store(short.len() as isize, Relaxed);
-        let results = run_jobs(&short, opts.jobs, |i| (!expired()).then(|| verify(fids[i as usize])));
+        let results = workers.run(&short, |i| (!expired()).then(|| verify(fids[i as usize])));
         for (i, o) in short.into_iter().zip(results) {
             let Some(o) = o else { continue };
             let old = &outs[i as usize].report;
@@ -23254,7 +23285,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, false)
             })
         });
-        let outs = run_scheduled(&now, opts.jobs, cheap_first, estimate, one, &priority, runtime);
+        let outs = run_scheduled(&now, &workers, cheap_first, estimate, one, &priority, runtime);
         let contracts = contracts.map(|started| match started {
             Ok(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
             Err(_) => library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, true),
@@ -23432,7 +23463,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         // below: see `resume`.)
         let mut made = ct_hooks::Made::default();
         let (rest_set, resume) = std::thread::scope(|s| {
-            let workers = start_workers(jobs, |k| {
+            let workers = workers.start(jobs, |k| {
                 verification_thread(format!("{WORKER}{}", k + 1), WORKER_STACK).spawn_scoped(s, || spare.serve(other))
             });
             // (The other functions get every worker when the first part ends, however it
@@ -23581,9 +23612,8 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 .map(|(&i, &fid)| (i, fid))
                 .unzip();
             unfinished.store(rest.len() as isize, Relaxed);
-            let mut verified: HashMap<u32, FuncOutcome> = (rest.iter().copied())
-                .zip(run_jobs(&rest_fids, opts.jobs, late))
-                .collect();
+            let mut verified: HashMap<u32, FuncOutcome> =
+                (rest.iter().copied()).zip(workers.run(&rest_fids, late)).collect();
             let mut plain: Vec<FuncOutcome> = (helpers.iter())
                 .map(|i| twice.remove(i).or_else(|| verified.remove(i)).expect("verified above"))
                 .collect();
@@ -25797,6 +25827,28 @@ mod tests {
     }
 
     #[test]
+    fn every_queue_uses_the_number_of_workers_it_could_start() {
+        use super::QueueWorkers;
+        let pool = QueueWorkers::new(4);
+        for accepted in [1, 3, 4, 2] {
+            std::thread::scope(|s| {
+                let workers = pool.start(pool.jobs, |i| {
+                    if i == accepted {
+                        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                    }
+                    Ok(s.spawn(|| *pool.started.lock().unwrap()))
+                });
+                assert_eq!(workers.len(), accepted);
+                for worker in workers {
+                    // Even the first worker sees how many others can
+                    // help with this queue, including after a retry.
+                    assert_eq!(worker.join().unwrap(), accepted);
+                }
+            });
+        }
+    }
+
+    #[test]
     fn deadline_shares_count_the_turns_that_memory_allows() {
         use super::{Duration, queue_share};
         let remaining = Duration::from_secs(12);
@@ -25816,7 +25868,8 @@ mod tests {
 
     #[test]
     fn runtime_proofs_start_before_application_work() {
-        use super::{LibraryJob, run_scheduled};
+        use super::{LibraryJob, QueueWorkers, run_scheduled};
+        let workers = QueueWorkers::new(1);
         let order = std::sync::Mutex::new(Vec::new());
         let record = |id| {
             order.lock().unwrap().push(id);
@@ -25826,13 +25879,13 @@ mod tests {
             symbol: 1,
             timing: false,
         };
-        let (source, early) = run_scheduled(&[2, 4, 3], 1, false, u64::from, record, &[routine], |job| {
+        let (source, early) = run_scheduled(&[2, 4, 3], &workers, false, u64::from, record, &[routine], |job| {
             Some(record(job.symbol))
         });
         assert_eq!(std::mem::take(&mut *order.lock().unwrap()), [1, 4, 3, 2]);
         assert_eq!(source, [2, 4, 3]);
         // With a run deadline the cheapest application work starts first (#181).
-        let (source, _) = run_scheduled(&[2, 4, 3], 1, true, u64::from, record, &[routine], |job| {
+        let (source, _) = run_scheduled(&[2, 4, 3], &workers, true, u64::from, record, &[routine], |job| {
             Some(record(job.symbol))
         });
         assert_eq!(order.into_inner().unwrap(), [1, 2, 3, 4]);
