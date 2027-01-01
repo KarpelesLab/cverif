@@ -1727,6 +1727,32 @@ fn same_code_call(job: &Job, want: &str, called: &str) -> Option<u32> {
     (f != t && class(f).is_some() && class(f) == class(t) && !replaceable(f) && !replaceable(t)).then_some(t)
 }
 
+/// Only one definition at a shared address is compared as a call (see
+/// `callable`). If the source already followed another one on this path,
+/// try following the code there before expanding the next source event,
+/// which may be an unrelated call that must stay opaque (#297). Coverage
+/// only selects a retry. The instructions must still match the body the
+/// source actually followed, even where the definitions differ.
+fn followed_folded_call(job: &Job, cx: &CExec, called: Option<u32>) -> Option<u32> {
+    if job.calls != CallMode::Retry {
+        return None;
+    }
+    let at = call_target(job, called)?;
+    let &owner = job.env.addr_to_func.get(&at)?;
+    if !job.opaque[owner as usize] {
+        return None;
+    }
+    cx.cov
+        .iter()
+        .rev()
+        .any(|&point| {
+            job.prog.cov_info.get(point as usize).is_some_and(|&(f, _)| {
+                f != job.fid && !job.opaque[f as usize] && job.env.func_addr[f as usize] == Some(at)
+            })
+        })
+        .then_some(owner)
+}
+
 /// Functions a caller may treat as an observable call instead of following their code: the
 /// source defines them, the binary has their code under a symbol of exactly that name (not
 /// a clone the compiler specialised, whose interface differs), and no other function symbol
@@ -11303,6 +11329,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 {
                     if ev.builtin || !job.opaque_names.contains_key(ev.name.as_str()) {
                         job.stray.set(job.opaque_names.get(name.as_str()).copied());
+                    } else if let Some(f) = followed_folded_call(job, &cx, called) {
+                        job.stray.set(Some(f));
                     }
                     if name.starts_with("__") && name.ends_with("_chk") {
                         return Err(Stop::Unsupported(format!(

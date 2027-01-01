@@ -163,6 +163,68 @@ fn mixed_units_resolve_the_same_symbol_in_either_order() {
     }
 }
 
+// Two Rust constructors folded into one Thumb function. The C caller's
+// next call has to stay a call even while the constructor is followed (#297).
+#[test]
+fn folded_rust_struct_return_before_an_opaque_call() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-folded");
+    std::fs::create_dir_all(&dir).unwrap();
+    let c = dir.join("caller.c");
+    let rust = dir.join("views.rs");
+    std::fs::write(
+        &c,
+        "typedef struct { const unsigned char *buf; unsigned len; } Bytes;
+         extern Bytes view(const unsigned char *buf, unsigned len);
+         extern unsigned consume(Bytes b);
+         unsigned caller(const unsigned char *p, unsigned n) { return consume(view(p, n)); }",
+    )
+    .unwrap();
+    let src = r#"
+        #[repr(C)] pub struct Bytes { buf: *const u8, len: usize }
+        #[repr(C)] pub struct BytesMut { buf: *mut u8, len: usize }
+        #[no_mangle] pub extern "C" fn view(buf: *const u8, len: usize) -> Bytes { Bytes { buf, len } }
+        #[no_mangle] pub extern "C" fn view_mut(buf: *mut u8, len: usize) -> BytesMut { BytesMut { buf, len } }
+        #[no_mangle] pub extern "C" fn consume(b: Bytes) -> u32 { b.len as u32 }
+    "#;
+    let code = [
+        0x07, 0xb5, 0x0a, 0x46, 0x01, 0x46, 0x68, 0x46, // push {r0-r2,lr}; r2=r1; r1=r0; r0=sp
+        0x00, 0xf0, 0x06, 0xf8, 0x00, 0x98, 0x01, 0x99, // bl view; reload the result in r0,r1
+        0x00, 0xf0, 0x05, 0xf8, 0x03, 0xb0, 0x00, 0xbd, // bl consume; add sp,#12; pop {pc}
+        0x01, 0x60, 0x42, 0x60, 0x70, 0x47, // view, view_mut: str r1,[r0]; str r2,[r0,#4]; bx lr
+        0x08, 0x46, 0x70, 0x47, // consume: mov r0,r1; bx lr
+    ];
+    let symbols = "1000 T caller\n1018 T view\n1018 T view_mut\n101e T consume\n";
+    let run = |files: &[std::path::PathBuf], src: &str, bytes: &[u8]| {
+        std::fs::write(&rust, src).unwrap();
+        let mut p = cverif::c::parse_files(files, &Default::default()).unwrap();
+        // Keep the later call opaque independently of Rust front-end support.
+        let consume = p.funcs.iter_mut().find(|f| &*f.name == "consume").unwrap();
+        consume.unsupported = Some("unsupported consumer".into());
+        let image = Image::from_raw(bytes, 0x1000, symbols).unwrap();
+        let report = verify(&p, &image, &Options::default());
+        report.funcs.into_iter().find(|f| f.name == "caller").unwrap()
+    };
+    let mut files = [c, rust.clone()];
+    for _ in 0..2 {
+        let f = run(&files, src, &code);
+        assert_eq!(f.status, Status::Proved);
+        assert!(!f.unconditional);
+        assert_eq!(f.modulo, [("consume".into(), "UNSUPPORTED".into())]);
+        // A shared address says nothing about agreement with either body.
+        let changed = src.replace("Bytes { buf, len }", "Bytes { buf, len: len.wrapping_add(1) }");
+        let mut bad = code;
+        bad[0x1a] = 0x41; // str r1,[r0,#4]
+        for (text, bytes) in [(changed.as_str(), &code), (src, &bad)] {
+            let f = run(&files, text, bytes);
+            assert!(
+                matches!(&f.status, Status::Mismatch(why) if why.contains("argument 2 of call #1 to consume")),
+                "{f:?}"
+            );
+        }
+        files.reverse();
+    }
+}
+
 #[test]
 fn rustc_thumb_objects_and_cli() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustc-objects");

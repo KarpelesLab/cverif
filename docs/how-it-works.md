@@ -3600,6 +3600,15 @@ the one the source names). Definitions that differ in anything else (another
 constant, another literal, another global) are different functions, and such
 a call is a difference; so is a call to a function the linker may replace.
 
+Two definitions can also share a single address. For example, Rust can emit
+the same instructions for constructors of two different `#[repr(C)]` structs.
+Only one definition represents that address when comparing calls. When the
+source has followed the other constructor, cverif can retry the caller by
+executing the shared instructions and comparing their effects with the
+constructor the source used. The address alone proves no agreement between
+the bodies. A later call that consumes the result can still be compared as a
+call and listed under `modulo`.
+
 ## Library routines without source
 
 A division on a core without a divide instruction is a call to `__aeabi_uidiv`; a struct
