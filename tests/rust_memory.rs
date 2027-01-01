@@ -5465,6 +5465,37 @@ fn rust_vec_length_in_a_nested_move_requires_ownership() {
 }
 
 #[test]
+fn rust_vec_repeat_count_resolves_usize_constants() {
+    let two = &[2, 0x20, 0x70, 0x47];
+    let one = &[1, 0x20, 0x70, 0x47];
+    let repeat = |items: &str, count: &str| {
+        VEC_LENGTH
+            .replace("#[no_mangle]", &format!("{items} #[no_mangle]"))
+            .replace("1, 2", &format!("0; {count}"))
+    };
+    for s in [
+        repeat("const N: usize = 2;", "N"),
+        repeat("mod m { pub const N: usize = 2; }", "m::N"),
+        repeat("mod m { pub const N: usize = 2; } use m::N as WIDTH;", "WIDTH"),
+        repeat("struct Packet; impl Packet { const N: usize = 2; }", "Packet::N"),
+        repeat("const N: usize = 1;", "N").replace("x.len()", "const N: usize = 2; x.len()"),
+    ] {
+        assert_eq!(raw(&s, two), Status::Proved, "{s}");
+        assert!(matches!(raw(&s, one), Status::Mismatch(_)), "{s}");
+        let changed = s.replace("usize = 2", "usize = 1");
+        assert!(matches!(raw(&changed, two), Status::Mismatch(_)), "{changed}");
+    }
+    for s in [
+        repeat("", "n").replace("f()", "f(n: usize)"),
+        repeat("static N: usize = 2;", "N"),
+        repeat("extern \"C\" { fn count() -> usize; }", "unsafe { count() }"),
+        repeat("const N: usize = 2147483648;", "N"),
+    ] {
+        assert!(matches!(raw(&s, two), Status::Unsupported(_)), "{s}");
+    }
+}
+
+#[test]
 fn rust_literal_vec_only_exposes_the_length() {
     let two = &[2, 0x20, 0x70, 0x47];
     let one = &[1, 0x20, 0x70, 0x47];

@@ -68,12 +68,15 @@ impl<'a> Parser<'_, 'a> {
                 _ => return Err("expected an integer literal or local in vec!".into()),
             }
             if len == 0 && args.eat(";") {
-                let count = expr::literal(args.loc(), args.next()?, &self.names.types)?;
-                let EK::Const(n) = self.resolve(count, UINT)?.kind else {
-                    return Err("expected a literal Vec repeat count".into());
-                };
+                // Unlike an array length, the repeat count is a runtime
+                // expression. A local cannot be read as an outer constant.
+                if args.t.len() == 1 && self.scoped_id(args.local_name()).is_some() {
+                    return Err("expected a constant Vec repeat count".into());
+                }
+                let (n, core) = memory::simple_length(&mut args, &self.names, self.module)?;
                 args.done()?;
-                len = u32::try_from(n).map_err(|_| "Vec repeat count exceeds usize")?;
+                self.core_paths |= core;
+                len = n;
                 break;
             }
             len = len.checked_add(1).ok_or("Vec length exceeds usize")?;

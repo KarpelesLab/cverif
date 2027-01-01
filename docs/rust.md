@@ -995,8 +995,9 @@ to 64 bits wide. The type annotation can be
 omitted when an element gives the type, as in `let v = vec![x, 2u8];`.
 A list of unsuffixed literals defaults to `i32`. An empty list or a
 list with locals whose type is still unknown needs an annotation.
-Repeats such as `vec![x; 8]` require a literal count. Even a zero
-count evaluates the element once and constrains its type. The proof
+Repeats such as `vec![x; 8]` and `vec![x; Packet::WIDTH]` accept an
+integer literal or a named `usize` constant as the count. Even a
+zero count evaluates the element once and constrains its type. The proof
 records the assumption that Rust may elide the allocation and
 deallocation. When rustc keeps a call to
 `__rust_no_alloc_shim_is_unstable_v2`, the verifier executes the
