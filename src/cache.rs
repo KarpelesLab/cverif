@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Bump when the stored format or the meaning of a key changes.
-const FORMAT: u32 = 960;
+const FORMAT: u32 = 961;
 
 /// A 128-bit digest: two differently seeded 64-bit hashes over the same input.
 #[derive(Clone)]
