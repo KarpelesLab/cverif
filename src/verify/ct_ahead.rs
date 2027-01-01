@@ -745,7 +745,7 @@ impl<'a> Ahead<'a> {
     pub(super) fn round_starts(&self, index: usize, jobs: &[Job]) {
         let mut st = self.lock();
         if let Some(pool) = &self.run.opts.spare {
-            pool.forecast_idle(false);
+            pool.forecast(None);
         }
         st.now = Some(Now {
             index,
@@ -1005,7 +1005,7 @@ impl<'a> Ahead<'a> {
                     st.released = true;
                 }
                 if let Some(pool) = &self.run.opts.spare {
-                    pool.forecast_idle(st.tasks.is_empty() && st.news == seen);
+                    pool.forecast((st.news == seen).then_some(st.tasks.len()));
                 }
             }
             // A thread for each check that waits for one, up to as many as `-j` allows.

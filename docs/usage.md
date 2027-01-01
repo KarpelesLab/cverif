@@ -979,10 +979,12 @@ the workers that actually started. When memory allows fewer simultaneous
 proofs than there are workers, the pool initially reserves half the available
 slots for checks, rounding up. For example, seven memory slots allow three
 ordinary functions and four checks to run together, even with `-j 64`.
-If the planner finds no checks to make ahead, ordinary functions can use the
-unused slots. The pool still leaves room for pending checks and at least one
-slot between rounds. When the next round starts or the planner finds more
-work, checks get those slots back as ordinary functions finish.
+Once the planner counts the checks it can make ahead, ordinary functions can
+use any slots left over. With one check left in the round and one to make
+ahead, five ordinary functions can use the remaining slots. The pool still
+keeps at least one slot between rounds. When the next round starts or the
+planner finds more work, checks get those slots back as ordinary functions
+finish.
 A worker waiting for memory chooses its job once
 memory is available, so a newly queued check takes priority. Jobs already in
 progress keep running if the budget shrinks. With just one worker or memory

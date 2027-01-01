@@ -196,8 +196,9 @@ struct SpareState {
     threads: usize,
     /// The first part is not over.
     first: bool,
-    /// The planner has no work to make ahead of the current round.
-    forecast_idle: bool,
+    /// Checks the planner wants to make ahead, once it has a forecast
+    /// for the current round. Includes those already running.
+    forecast: Option<usize>,
     /// The round of checks the first part is waiting for.
     round: Option<Round>,
     /// Checks of that round not finished yet.
@@ -219,13 +220,14 @@ impl SpareState {
     /// With 64 workers but seven memory slots, letting six ordinary jobs
     /// start can serialize a whole round and prevent any work ahead (#267).
     fn other_share(&self, usable: usize) -> usize {
-        if self.forecast_idle {
-            // A slow check can be all that is left. Lend unused memory
-            // slots to ordinary work, keeping one for the next round.
-            (self.threads / 2).min(usable.saturating_sub(1))
-        } else {
-            usable / 2
+        // Once the planner knows the demand, lend unused slots even
+        // while a few long checks are running ahead. Keep room for the
+        // current round (one between rounds) as well as the forecast.
+        let mut reserve = usable.div_ceil(2);
+        if let Some(ahead) = self.forecast {
+            reserve = reserve.min(self.pending.max(1).saturating_add(ahead));
         }
+        (self.threads / 2).min(usable - reserve)
     }
 
     fn room(&self, slots: usize) -> usize {
@@ -292,7 +294,7 @@ impl Spare {
             state: std::sync::Mutex::new(SpareState {
                 threads,
                 first: true,
-                forecast_idle: false,
+                forecast: None,
                 round: None,
                 pending: 0,
                 checks: 0,
@@ -309,10 +311,10 @@ impl Spare {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn forecast_idle(&self, idle: bool) {
+    fn forecast(&self, ahead: Option<usize>) {
         let mut s = self.state();
-        if s.forecast_idle != idle {
-            s.forecast_idle = idle;
+        if s.forecast != ahead {
+            s.forecast = ahead;
             self.changed.notify_all();
         }
     }
@@ -25890,7 +25892,7 @@ mod tests {
         // to leave no space for a second check, even before any started.
         assert_eq!(pool.state().room(7), 3);
         assert_eq!(pool.state().check_capacity(7), 4);
-        pool.forecast_idle(true);
+        pool.forecast(Some(0));
         {
             let mut s = pool.state();
             assert_eq!(s.room(7), 6);
@@ -25904,7 +25906,7 @@ mod tests {
         }
         // No new ordinary job may take a returned slot until both
         // queues once again fit. Running work stays accounted for.
-        pool.forecast_idle(false);
+        pool.forecast(None);
         let mut s = pool.state();
         for running in (3..=6).rev() {
             s.running = running;
@@ -25914,6 +25916,33 @@ mod tests {
         s.running = 2;
         assert!(s.has_other(7));
         assert_eq!(s.check_capacity(7), 4);
+    }
+
+    #[test]
+    fn a_small_forecast_lends_only_slots_neither_round_needs() {
+        let pool = super::Spare::new(64, 100);
+        pool.state().pending = 1;
+        pool.forecast(Some(1));
+        {
+            let mut s = pool.state();
+            // One long check now, another already running ahead.
+            assert_eq!(s.room(18), 16);
+            assert_eq!(s.check_capacity(18), 2);
+            s.pending = 3;
+            assert_eq!(s.room(18), 14);
+            assert_eq!(s.check_capacity(18), 4);
+            // A shrinking budget still leaves the ordinary queue its
+            // share once the current round is small enough.
+            assert_eq!(s.room(5), 2);
+            assert_eq!(s.room(3), 0);
+            s.pending = 0;
+            assert_eq!(s.room(18), 16);
+            assert_eq!(s.room(1), 0);
+        }
+        pool.forecast(Some(20));
+        assert_eq!(pool.state().room(18), 9);
+        pool.forecast(None);
+        assert_eq!(pool.state().room(18), 9);
     }
 
     #[test]
