@@ -776,7 +776,9 @@ It also checks how many workers fit below the threshold where a proof may
 be stopped for memory (normally ⅞ of the limit, or 7 GiB by default).
 For this second check the growth allowance is the smaller of 384 MiB and
 one eighth of that threshold, so small proofs can still run together
-under a small limit. One worker can always proceed. Raising `--memory-limit`
+under a small limit. One worker can always proceed. Workers waiting for
+memory recheck the budget every 100 ms, so they can resume when another
+proof releases memory partway through a job. Raising `--memory-limit`
 leaves the 8 GiB scheduling target in place. `--memory-limit 0` disables
 both checks and the process memory limit.
 

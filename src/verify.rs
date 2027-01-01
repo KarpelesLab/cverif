@@ -21855,12 +21855,34 @@ static FREED: std::sync::Condvar = std::sync::Condvar::new();
 
 impl Permit {
     fn acquire(cap: usize) -> Permit {
-        let mut n = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        while *n >= cap.min(crate::mem::parallel_capacity()) {
-            n = FREED.wait(n).unwrap_or_else(|e| e.into_inner());
-        }
-        *n += 1;
+        Self::reserve(&RUNNING, &FREED, cap, crate::mem::parallel_capacity);
         Permit
+    }
+
+    fn reserve(
+        running: &std::sync::Mutex<usize>,
+        freed: &std::sync::Condvar,
+        cap: usize,
+        mut memory_slots: impl FnMut() -> usize,
+    ) {
+        let mut n = running.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if *n >= cap {
+                n = freed.wait(n).unwrap_or_else(|e| e.into_inner());
+            } else if *n >= memory_slots() {
+                // A proof may release a large allocation long before it
+                // finishes. The memory watch can also return idle pages.
+                // Neither drops a permit. Recheck the budget even when
+                // no worker finishes, always under the same lock (#267).
+                n = freed
+                    .wait_timeout(n, std::time::Duration::from_millis(100))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            } else {
+                *n += 1;
+                return;
+            }
+        }
     }
 }
 
@@ -25608,6 +25630,30 @@ mod tests {
         assert_eq!(taken(&one), 0);
         one.release();
         assert_eq!(taken(&one), 1);
+    }
+
+    #[test]
+    fn worker_resumes_when_memory_returns_without_a_job_ending() {
+        use std::sync::{Condvar, Mutex, mpsc};
+        let running = Mutex::new(1);
+        let freed = Condvar::new();
+        let (send, recv) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // All slots taken at the first sample, then one free.
+                // The first job stays active and sends no notification.
+                let mut capacity = 1;
+                super::Permit::reserve(&running, &freed, 2, || std::mem::replace(&mut capacity, 2));
+                send.send(()).unwrap();
+            });
+            if recv.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
+                // Release the worker even if it waited indefinitely.
+                *running.lock().unwrap() = 0;
+                freed.notify_one();
+                panic!("worker waited for a job to finish after memory became available");
+            }
+            assert_eq!(*running.lock().unwrap(), 2);
+        });
     }
 
     #[test]
