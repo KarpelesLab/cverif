@@ -1405,7 +1405,8 @@ impl Solver {
     }
 
     fn cancel_until(&mut self, level: u32) {
-        if self.decision_level() <= level {
+        let dl = self.decision_level();
+        if dl <= level {
             return;
         }
         let lim = self.trail_lim[level as usize];
@@ -1422,6 +1423,12 @@ impl Solver {
         for i in (lim..self.trail.len()).rev() {
             let l = self.trail[i];
             let v = l.var();
+            // The cut's neighbours can agree while an interior assignment
+            // claims to be a retained fact. Analysis may have omitted it
+            // from the learnt clause. Stop before asserting that clause.
+            if !(level + 1..=dl).contains(&self.vardata[v as usize].level) {
+                self.bad_trail_cut(level, lim);
+            }
             // Unassigned, with the value it had as its saved phase.
             self.assigns[v as usize] = V_UNDEF | l.is_neg() as u8;
             let VarAct { act, pos, fpos } = self.vars[v as usize];
@@ -4240,6 +4247,35 @@ mod tests {
                 s.analyze(cr);
             });
             assert!(msg.contains("exhausted level 2"), "{msg}");
+
+            // a implies q, and q conflicts with b. If q looks like a root
+            // fact, analysis can learn !b, even though b is possible with
+            // a and q false. Neither neighbour of the cut at zero is q.
+            let [a, q, b, c] = [0, 1, 2, 3].map(pos);
+            let clauses = [vec![!a, q], vec![!q, !b, c], vec![!q, !b, !c]];
+            assert!(brute_force(4, &clauses, &[b]));
+            let mut s = Solver::new();
+            if logged {
+                s.enable_proof();
+            }
+            for clause in &clauses {
+                s.add_clause(clause);
+            }
+            s.trail_lim.push(0);
+            s.enqueue(a, NO_REF);
+            assert_eq!(s.propagate(), NO_REF);
+            s.trail_lim.push(s.trail.len());
+            s.enqueue(b, NO_REF);
+            let cr = s.propagate();
+            assert_ne!(cr, NO_REF);
+            assert_eq!(s.trail, [a, q, b, c]);
+            assert_eq!(s.state_error(true), None);
+            s.vardata[q.var() as usize].level = 0;
+            let msg = fail(&mut || {
+                let (bt, _) = s.analyze(cr);
+                s.cancel_until(bt);
+            });
+            assert!(msg.contains("at 1 has level 0 where its position says 1"), "{msg}");
 
             for cut in [0, 2, 4] {
                 let (mut s, _) = conflict();
