@@ -6758,6 +6758,9 @@ pub struct CExec<'a> {
     /// In a trial under the allocator contracts: fresh objects and the
     /// incoming pointers whose accesses must be apart from them.
     allocations: Vec<alloc::Allocation>,
+    /// The fixed-size malloc block being initialized in an allocator
+    /// trial. Every event ends this tracking unless explicitly renewed.
+    private_malloc: Option<(T, u32)>,
     pointer_inputs: Vec<T>,
     /// Memory and call counts immediately after a malloc that the binary
     /// may have combined with a memset. See fold_zero_fill.
@@ -7722,6 +7725,7 @@ impl<'a> CExec<'a> {
             pending_string: None,
             loaded: Vec::new(),
             allocations: Vec::new(),
+            private_malloc: None,
             pointer_inputs: Vec::new(),
             pending_malloc: None,
             forward: Vec::new(),
@@ -13019,6 +13023,7 @@ impl<'a> CExec<'a> {
                         keeps_world: false,
                         can_elide: false,
                         ret_high: None,
+                        private_heap: false,
                         kept: Vec::new(),
                         outside: Vec::new(),
                         range: None,
@@ -13087,6 +13092,7 @@ impl<'a> CExec<'a> {
                 keeps_world: false,
                 can_elide: false,
                 ret_high: None,
+                private_heap: false,
                 kept: Vec::new(),
                 outside: Vec::new(),
                 range: None,
@@ -15364,7 +15370,23 @@ impl<'a> CExec<'a> {
                 if &*f.name == "free" && !indirect && !twice && !noreturn {
                     self.pending_free = self.hosted_free(ctx, f, &pure_args);
                 }
+                let malloc = allocator == Some("malloc")
+                    && !indirect
+                    && !f.opaque
+                    && !twice
+                    && !noreturn
+                    && !self.env.canon.contains_key("malloc")
+                    && self.builtins_off().0 & alloc_builtin("malloc") == 0;
+                let block = self.private_block(ctx, malloc, &pure_args);
                 let mut r = self.event(ctx, &f.name, vals, ret, noreturn);
+                if let Some(block) = block {
+                    self.defer_heap_stores(ctx, malloc, block);
+                } else if malloc
+                    && let Some(base) = r
+                    && let Some(size) = ctx.tm.as_const(pure_args[0])
+                {
+                    self.private_malloc = Some((base, size as u32));
+                }
                 let event = self.events.last_mut().expect("the call event");
                 event.copy_member = member;
                 event.can_elide |= silent;
@@ -16754,6 +16776,7 @@ impl<'a> CExec<'a> {
     ) -> Option<T> {
         let name = self.env.canon.get(name).map_or(name, |n| n.as_str());
         let k = self.events.len();
+        self.private_malloc = None;
         // An arbitrary callee may release storage. Do not carry the
         // disjointness of a live allocation across such a call.
         if !self.allocations.is_empty()
@@ -16855,6 +16878,7 @@ impl<'a> CExec<'a> {
             keeps_world,
             can_elide: false,
             ret_high: None,
+            private_heap: false,
             kept: kept.iter().map(|&(a, n, _)| (a, n)).collect(),
             outside: outside.iter().map(|&(a, n, _, _)| (a, n)).collect(),
             range: range.filter(|_| !keeps_world),

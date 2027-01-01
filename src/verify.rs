@@ -6465,10 +6465,16 @@ fn match_memory(
     esc.sp = Some(sp);
     // (The terminator a `strcpy` to the end of a string overwrites, see `appended_at`: here
     // for a string in world memory, below for one in a local.)
-    let end: Vec<Cell> = (appended_at(job, ev).filter(|_| ctx.region(ev.args[0].0).is_none()))
+    let mut unobserved: Vec<Cell> = (appended_at(job, ev).filter(|_| ctx.region(ev.args[0].0).is_none()))
         .map(|end| (ctx.tm.add_const(ev.args[0].0, end), 1))
         .into_iter()
         .collect();
+    // Only the source's exact private cells may differ during the
+    // allocator trial. Compare all other stores, including binary-only
+    // stores, as usual. See CExec::defer_heap_stores.
+    if ev.private_heap {
+        unobserved.extend(ev.writes.iter().map(|w| (w.addr, w.size)));
+    }
     // World memory first: a pointer to a local stored there tells where the binary keeps the local.
     compare_world_besides(
         ctx,
@@ -6477,7 +6483,7 @@ fn match_memory(
         ev.epoch,
         &ev.exposed,
         m,
-        (&end, &mut None),
+        (&unobserved, &mut None),
         &format!("memory at {}", call_desc(ev, k)),
         &mut |ctx, c, b, what| match_value(ctx, job, cx, esc, ev, (c, b), what),
     )?;
@@ -11508,7 +11514,8 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     m.mem.epoch = ev.epoch;
                 } else {
                     // What the call cannot reach keeps the binary's own contents (equal to
-                    // the source's, which keeps its own: see `CExec::keep_statics`).
+                    // the source's for statics, possibly different for a private
+                    // allocation pending comparison: see CExec::defer_heap_stores).
                     let kept: Vec<T> = (ev.kept.iter())
                         .map(|&(a, n)| {
                             let mut init = image_init(job.image, m.mem.epoch, None);
@@ -16976,6 +16983,11 @@ fn verify_attempt(
         as_library.trial_calloc = ctx.calloc_fold;
         as_library.hosted = true;
         let again = verify_function(prog, image, &as_library, fid, opts);
+        // The first mismatch may precede the failure path that frees the
+        // partly initialized block. Report any reliance on free there too.
+        if again.report.assumes.iter().any(|a| a == FREE_RELIED) {
+            ctx.allocators.insert("free");
+        }
         if ctx.allocators.contains("free") && again.report.assumes.iter().any(|a| a == HOSTED_GUESS) {
             ctx.hosted_guessed = true;
         }
@@ -17460,6 +17472,9 @@ fn verify_attempt(
     // it.  See `CExec::allocation_alignment`.)
     if ctx.alignment_assumed && has_progress && !out.report.assumes.iter().any(|a| a == ALIGNMENT_RELIED) {
         out.report.assumes.push(ALIGNMENT_RELIED.into());
+    }
+    if env.trial_allocations && ctx.allocators.contains("free") && has_progress {
+        out.report.assumes.push(FREE_RELIED.into());
     }
     if ctx.output_rewritten && has_progress {
         out.report.assumes.push(OUTPUT_AS_LIBRARY.into());
@@ -17989,9 +18004,9 @@ const ALIGNMENT_OF: &str = "the alignment of the result of ";
 const C11_OPEN: &str = "found only where C11 leaves open the result of fabs, fmax or fmin \
                         (a NaN argument of fabs, two NaNs, a signalling NaN or zeros of opposite signs)";
 
-/// What a reading made with that promise (`CEnv::allocation_alignment`) names where it gave
-/// a call the promise and found no difference.  It is read by the attempt that asked for
-/// the reading (`verify_attempt`), which reports the comparison open; no result shows it.
+/// Internal markers for the caller of an allocator trial. The outer
+/// attempt names the relevant contracts and leaves the result open.
+const FREE_RELIED: &str = "(read with the C library contract for free)";
 const ALIGNMENT_RELIED: &str = "(read with the alignment the C library promises of a new block)";
 
 /// The result of a comparison that needs what the library promises of the allocation

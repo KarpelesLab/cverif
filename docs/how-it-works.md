@@ -3436,6 +3436,24 @@ result says `malloc, which the program defines`. A function that only returns
 what `malloc` returned is not one of the library's: its callers have the
 alignment their own accesses give, no more.
 
+### Initializing a block across another `malloc`
+
+GCC can omit the first word of a zero fill when the caller immediately
+overwrites it with the result of another `malloc`
+([#296](https://github.com/KarpelesLab/cverif/issues/296)).
+For example, after `memset(p, 0, sizeof *p)`, a call in
+`p->child = malloc(4)` cannot observe the old value of `p->child` if
+the caller still has the only pointer to the block.
+
+The allocator trial tracks one fixed-size block across direct calls to
+the hosted `malloc`. It checks that the block exists and that every store
+to shared memory is inside it. A store publishing the pointer, an intervening
+unknown call or a volatile access prevents this treatment. Each side keeps
+its own bytes until they are compared again, for example at return. An
+error path that frees the block can discard its contents. The calls and
+their arguments still have to match. A comparison that needs these
+contracts stays `INCONCLUSIVE` because the allocator remains unverified.
+
 ### A private static across `free`
 
 A compiler can keep the value of a file-private pointer in a register

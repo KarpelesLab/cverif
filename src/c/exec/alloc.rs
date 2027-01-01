@@ -59,12 +59,55 @@ impl CExec<'_> {
             || !matches!(f.ty.params.as_slice(), &[a] if matches!(self.prog().ty(a), Type::Ptr(VOID)))
             || !matches!(args, &[a] if ctx.tm.width(a) == 32)
             || self.env.canon.contains_key("free")
-            || self.env.sealed.is_empty()
+            || (self.env.sealed.is_empty() && self.private_malloc.is_none())
         {
             return None;
         }
         let (off, unknown) = self.builtins_off();
         (off & crate::c::ast::alloc_builtin("free") == 0).then_some(unknown || !self.env.hosted_known)
+    }
+
+    /// Only defer stores while initializing one fixed-size block (#296).
+    /// The address cannot have escaped: since the allocation the only
+    /// calls were direct mallocs and every world store was inside the
+    /// block itself. Reject even a possible store to an exposed local.
+    pub(super) fn private_block(&self, ctx: &mut Ctx, malloc: bool, args: &[T]) -> Option<(T, u32)> {
+        let (base, size) = self.private_malloc?;
+        if !malloc && (self.pending_free.is_none() || args != [base]) {
+            return None;
+        }
+        if !self.mem.exposed.is_empty()
+            || !self.volatile.is_empty()
+            || self.mem.world.len() > MAX_OUTSIDE
+            || self.mem.world.is_empty()
+        {
+            return None;
+        }
+        for w in &self.mem.world {
+            let off = ctx.tm.const_diff(w.addr, base)?;
+            if off.checked_add(u64::from(w.size))? > u64::from(size) || w.guard.is_some() || w.havoc.is_some() {
+                return None;
+            }
+        }
+        let nonnull = ctx.tm.nonzero(base);
+        ctx.implied_briefly(nonnull).then_some((base, size))
+    }
+
+    /// The allocator cannot observe the block. For malloc carry the
+    /// actual stores forward on the source side and snapshot the same
+    /// cells independently on the binary side. A difference still
+    /// matters when the caller returns or passes the block on.
+    pub(super) fn defer_heap_stores(&mut self, ctx: &mut Ctx, malloc: bool, block: (T, u32)) {
+        let ev = self.events.last_mut().expect("allocator event");
+        ev.private_heap = true;
+        ctx.hosted_guessed |= ev.builtins_off.1 || !self.env.hosted_known;
+        if malloc {
+            self.private_malloc = Some(block);
+            self.mem.world.extend_from_slice(&ev.writes);
+            ev.kept.extend(ev.writes.iter().map(|w| (w.addr, w.size)));
+        } else {
+            ctx.allocators.insert("free");
+        }
     }
 
     /// GCC keeps an unaddressed static in a register across a call of

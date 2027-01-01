@@ -436,3 +436,118 @@ fn free_can_change_what_the_private_pointer_points_to() {
         assert!(matches!(status, Status::Mismatch(_)), "{body}: {status:?}");
     }
 }
+
+/// GCC initializes only the last 16 bytes. The first two words are
+/// overwritten by the next two malloc results, or the block is freed
+/// before the second word is assigned (#296).
+#[test]
+fn private_heap_stores_across_malloc_are_checked_when_observable() {
+    let code = [
+        0xb570, 0x2018, 0xf000, 0xf823, 0x4604, 0xb170, // d = malloc(24)
+        0x2210, 0x2100, 0x3008, 0xf000, 0xf81f, // memset(d + 8, 0, 16)
+        0x2004, 0xf000, 0xf819, 0x4605, 0x6020, 0xb928, // d->cmds = malloc(4)
+        0x4620, 0xf000, 0xf815, 0x462c, 0x4620, 0xbd70, // free(d); return 0
+        0x2004, 0xf000, 0xf80d, 0x4606, 0x6060, 0x2800, 0xd1f6, // d->iface = malloc(4)
+        0x4628, 0xf000, 0xf808, 0x4620, 0xf000, 0xf805, 0x4634, 0xe7ee, // free both
+        0xe7fe, 0x2000, 0x4770, 0x4770, // _start, malloc, free
+        0x4402, 0x4603, 0x4293, 0xd100, 0x4770, 0xf803, 0x1b01, 0xe7f9, // memset
+    ];
+    let nm = "8000 4c T f\n804c 2 T _start\n804e 4 T malloc\n8052 2 T free\n8054 10 T memset\n";
+    let src = "
+        void *malloc(unsigned);
+        void *memset(void *, int, unsigned);
+        void free(void *);
+        struct dev {int *cmds, *iface; int a, b, c, d;};
+        struct dev *f(void) {
+            struct dev *d = malloc(sizeof *d);
+            if (!d) return 0;
+            memset(d, 0, sizeof *d);
+            d->cmds = malloc(4);
+            if (!d->cmds) { free(d); return 0; }
+            d->iface = malloc(4);
+            if (!d->iface) { free(d->cmds); free(d); return 0; }
+            return d;
+        }";
+    let check = |code: &[u16], src: &str, flags| compare_built(code, nm, src, Some(true), Some(flags), true);
+    let status = check(&code, src, "-Os");
+    assert!(
+        matches!(&status, Status::Inconclusive(m)
+        if m.contains("free") && m.contains("malloc") && m.contains("PROVED under those contracts")),
+        "{status:?}"
+    );
+
+    for flags in ["-Os -fno-builtin-free", "-Os -fno-builtin-malloc"] {
+        let s = check(&code, src, flags);
+        assert!(matches!(s, Status::Mismatch(_)), "{flags}: {s:?}");
+    }
+    for changed in [
+        src.replace("memset(d, 0", "memset(d, 1"),
+        src.replace("d->cmds =", "d->a = 7; d->cmds ="),
+        src.replace("d->iface = malloc(4)", "d->iface = malloc(8)"),
+        src.replace("free(d);", ""),
+    ] {
+        let s = check(&code, &changed, "-Os");
+        assert!(matches!(s, Status::Mismatch(_)), "{changed}: {s:?}");
+    }
+    // Lose the store of a successful result. The two snapshots may
+    // differ at the allocator but must be compared again at return.
+    let mut missing = code;
+    missing[26] = 0x2600; // movs r6, #0
+    missing[27] = 0x6066; // str r6, [r4, #4]
+    let s = check(&missing, src, "-Os");
+    assert!(
+        matches!(&s, Status::Mismatch(m) if m.contains("memory at return")),
+        "{s:?}"
+    );
+}
+
+#[test]
+fn publishing_an_allocation_before_malloc_exposes_its_contents() {
+    let code = [
+        0xb510, 0x2008, 0xf000, 0xf80e, 0x4604, 0xb138, // p = malloc(8)
+        0x2303, 0x6043, 0x4b03, 0x6018, // p->tag = 3; published = p
+        0x2004, 0xf000, 0xf805, 0x6020, // p->child = malloc(4)
+        0x4620, 0xbd10, 0x903c, 0x0000, 0x2000, 0x4770,
+    ];
+    let nm = "8000 24 T f\n8024 4 T malloc\n903c 4 B published\n";
+    let src = "
+        void *malloc(unsigned);
+        struct block { void *child; unsigned tag; };
+        struct block *published;
+        struct block *f(void) {
+            struct block *p = malloc(8);
+            if (p) {
+                p->child = 0;
+                p->tag = 3;
+                published = p;
+                p->child = malloc(4);
+            }
+            return p;
+        }";
+    let check = |code: &[u16], src: &str| compare_built(code, nm, src, Some(true), Some("-Os"), true);
+    let status = check(&code, src);
+    assert!(
+        matches!(&status, Status::Mismatch(m) if m.contains("memory at call #2")),
+        "{status:?}"
+    );
+    let mut private = code;
+    private[8..10].fill(0xbf00);
+    let local = src.replace("published = p;", "");
+    let status = check(&private, &local);
+    assert!(
+        matches!(&status, Status::Inconclusive(m) if m.contains("PROVED under those contracts")),
+        "{status:?}"
+    );
+    // Both sides must still have their own values when p is returned.
+    let status = check(&private, &local.replace("tag = 3", "tag = 4"));
+    assert!(
+        matches!(&status, Status::Mismatch(m) if m.contains("memory at return")),
+        "{status:?}"
+    );
+    // Only the binary publishes the pointer.
+    let status = check(&code, &local);
+    assert!(
+        matches!(&status, Status::Mismatch(m) if m.contains("memory at call #2")),
+        "{status:?}"
+    );
+}

@@ -4834,6 +4834,10 @@ pub struct Event {
     pub arg_masks: Vec<(usize, u64)>,
     /// World memory at the time of the call.
     pub writes: Vec<Write>,
+    /// In an allocator trial, all these stores are to a block that has
+    /// not escaped. A later malloc preserves each side's own bytes in
+    /// `kept`. The free of that block ends their lifetime (#296).
+    pub(crate) private_heap: bool,
     pub epoch: u32,
     /// Symbol standing for the returned value, and its signedness.
     pub ret: Option<(T, bool)>,
@@ -4870,7 +4874,8 @@ pub struct Event {
     /// World memory that a call which otherwise may change any of it leaves as it was
     /// (a copy or fill, or `free` on an allocator trial, cannot reach a `static` whose
     /// address is never taken): (address, size) of each piece, which both sides hold after
-    /// the call as they did before it.
+    /// the call as they did before it. Also the private heap cells held
+    /// across malloc during an allocator trial (see `private_heap`).
     pub kept: Vec<(T, u8)>,
     /// World memory the source stored to or loaded before a call of `memcpy`, `memmove`,
     /// `memset`, `strncpy` or a string copy, concatenation or formatting call into memory of
