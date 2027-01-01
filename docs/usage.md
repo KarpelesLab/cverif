@@ -968,11 +968,12 @@ When both marked and unmarked application functions need verification,
 Without a deadline, the first queue also includes callers, callees,
 functions whose addresses are taken and functions with copies or aliases.
 This gives the callee checks the results they need to explain a mismatch.
-Independent functions can run alongside the checks when callee checking
-is enabled and the first queue can fill at least two workers and all
-available slots. The number of slots is the smaller of the requested
-worker count and the current memory allowance for concurrent proofs.
-Otherwise the workers start on all functions together.
+The number of available slots is the smaller of the requested worker
+count and the current memory allowance for concurrent proofs. With at
+least two slots and callee checking enabled, cverif fills any empty slots
+in the first queue with the longest independent functions. The remaining
+functions can run alongside the callee checks. Otherwise all functions
+start in the same queue.
 
 Once the first queue finishes, workers begin the rounds of checks for
 callees that receive secrets from marked functions.

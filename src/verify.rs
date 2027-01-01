@@ -23455,11 +23455,12 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             .as_ref()
             .is_some_and(|s| s.is_ct(&prog.funcs[fid as usize].name))
     };
-    let (now, later): (Vec<u32>, Vec<u32>) = if !todo.iter().any(|&f| marked(f)) {
-        (todo.clone(), Vec::new())
+    let slots = jobs.min(crate::mem::parallel_capacity());
+    let later: HashSet<u32> = if !todo.iter().any(|&f| marked(f)) {
+        HashSet::new()
     } else if opts.deadline.is_some() {
-        todo.iter().partition(|&&f| marked(f))
-    } else if jobs > 1 && !opts.ct.no_callees {
+        todo.iter().copied().filter(|&f| !marked(f)).collect()
+    } else if slots > 1 && slots < todo.len() && !opts.ct.no_callees {
         let linked: HashSet<u32> = env
             .callers
             .callers
@@ -23469,26 +23470,30 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             .chain(env.copies.values())
             .copied()
             .collect();
-        let (now, later): (Vec<_>, _) = todo.iter().copied().partition(|&fid| {
-            let i = fid as usize;
-            marked(fid)
-                || !env.callers.direct_in_read[i]
-                || !env.callers.callers[i].is_empty()
-                || linked.contains(&fid)
-                || env.clones.contains_key(&fid)
-        });
-        // Fill the slots available to the first queue. Workers beyond
-        // the memory budget would wait even with every function queued.
-        let slots = jobs.min(crate::mem::parallel_capacity());
-        if slots > 1 && now.len() >= slots {
-            (now, later)
-        } else {
-            (todo.clone(), Vec::new())
+        let mut independent: Vec<_> = todo
+            .iter()
+            .copied()
+            .filter(|&fid| {
+                let i = fid as usize;
+                !marked(fid)
+                    && env.callers.direct_in_read[i]
+                    && env.callers.callers[i].is_empty()
+                    && !linked.contains(&fid)
+                    && !env.clones.contains_key(&fid)
+            })
+            .collect();
+        // Fill any empty slots in the first queue with the longest
+        // independent jobs. Leave the rest to run beside the rounds.
+        let fill = slots.saturating_sub(todo.len() - independent.len());
+        if fill > 0 {
+            independent.sort_by_cached_key(|&f| std::cmp::Reverse(estimate(f)));
         }
+        independent.into_iter().skip(fill).collect()
     } else {
-        (todo.clone(), Vec::new())
+        HashSet::new()
     };
-    let later: HashSet<u32> = later.into_iter().collect();
+    // Reassemble the first queue in the order the report expects below.
+    let now: Vec<u32> = todo.iter().copied().filter(|f| !later.contains(f)).collect();
     unfinished.store(now.len() as isize, std::sync::atomic::Ordering::Relaxed);
     // The marked functions and the checks of their callees get at most half of the
     // time left: the other functions keep the rest, and what the first leave unused.

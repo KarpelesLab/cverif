@@ -379,6 +379,72 @@ fn rounds_and_workers_sample_the_memory_budget() {
     }
 }
 
+/// A caller and callee leave one of three initial slots free. Start the
+/// largest independent function there and leave the smaller ones for later.
+#[test]
+fn a_short_initial_queue_takes_only_the_largest_independent_jobs_it_can_fit() {
+    let dir = dir("short-initial");
+    let src = dir.join("add.c");
+    let obj = dir.join("add.o");
+    std::fs::write(
+        &src,
+        r#"
+        unsigned small(unsigned x) { return x + 1; }
+        unsigned plus(unsigned x) { return x + 3; }
+        unsigned large(unsigned x) { x += 4; x *= 7; x += 5; x *= 3; return x + 6; }
+        unsigned caller(unsigned x) { return plus(x); }
+        unsigned last(unsigned x) { return x + 2; }
+    "#,
+    )
+    .unwrap();
+    let mut cc = Command::new("arm-none-eabi-gcc");
+    cc.args(["-mcpu=cortex-m3", "-mthumb", "-O0", "-ffreestanding", "-c"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj);
+    if toolchain::compile_or_skip(&mut cc, "arm-none-eabi-gcc").is_none() {
+        return;
+    }
+
+    let verify = |jobs: &str, one_worker: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cverif"));
+        for hook in HOOKS {
+            cmd.env_remove(hook);
+        }
+        // A single worker keeps ordinary jobs from racing the first round.
+        if one_worker {
+            cmd.env("CVERIF_TEST_SPAWN_FAIL", "2");
+        }
+        let out = cmd
+            .arg(&obj)
+            .arg(&src)
+            .args(["--cpu", "cortex-m3", "--constant-time", "caller:x", "-j", jobs])
+            .args(["--progress", "-", "--memory-limit", "0"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}\n{log}");
+        let mut initial = Vec::new();
+        for line in log.lines().filter(|l| l.starts_with('{')).map(Line::parse) {
+            if line.is("event", "round") {
+                initial.sort();
+                return (timeless(&text), initial);
+            }
+            if line.is("event", "start") && line.get("phase").is_none() {
+                initial.push(line.get("name").unwrap().to_owned());
+            }
+        }
+        panic!("no round in {log}");
+    };
+    let (serial, all) = verify("1", false);
+    assert_eq!(all, ["caller", "large", "last", "plus", "small"]);
+    let (split, initial) = verify("3", true);
+    assert_eq!(initial, ["caller", "large", "plus"]);
+    assert_eq!(split, serial);
+    assert_eq!(verify("3", false).0, serial);
+}
+
 #[test]
 fn independent_functions_can_overlap_rounds_without_a_run_deadline() {
     let dir = dir("no-deadline");
