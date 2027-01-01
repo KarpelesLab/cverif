@@ -614,6 +614,117 @@ fn a_copy_per_translation_unit() {
     }
 }
 
+/// #301. Both files include step.h, taking the address of their own
+/// static step. The binary includes apply, but its source is external.
+fn callback_orders(image: &cverif::image::Image, check: impl Fn(&str, &Report)) {
+    let mut copts = cverif::c::Options::for_image(image);
+    copts.hosted = Some(false);
+    copts.std = Some(201112);
+    if image.soft_bounds {
+        copts.compiler = Some(cverif::c::target::Compiler::Gcc(16, 2, 1));
+    }
+    for files in [["callback_b.c", "callback_a.c"], ["callback_a.c", "callback_b.c"]] {
+        let prog = cverif::c::parse_files(&files.map(corpus), &copts).expect("parse C");
+        for jobs in [1, 4] {
+            let mut opts = Options::default();
+            opts.jobs = jobs;
+            let report = verify(&prog, image, &opts);
+            let what = format!("{files:?}, -j {jobs}");
+            let steps: Vec<_> = report.funcs.iter().filter(|f| f.name == "step").collect();
+            assert_eq!(steps.len(), 2, "{what}");
+            assert_ne!(steps[0].addr, steps[1].addr, "{what}");
+            for step in steps {
+                assert_eq!(step.status, Status::Proved, "{what}");
+            }
+            check(&what, &report);
+        }
+    }
+}
+
+/// The GCC 16.2.1 Cortex-M3 -Os build, with its two Thumb literals
+/// supplied separately so these cases need no installed cross compiler.
+fn raw_callbacks(first: u32, second: u32) -> cverif::image::Image {
+    let mut code = Vec::new();
+    for (target, ptr) in [(0x0b, first), (0x03, second)] {
+        code.extend([1, 0x30, 0x70, 0x47]); // step: adds r0, #1; bx lr
+        code.extend([1, 0x49, 0, 0xf0, target, 0xb8, 0, 0xbf]); // ldr r1, [pc, #4]; b.w apply; nop
+        code.extend(ptr.to_le_bytes());
+    }
+    code.extend([8, 0x47]); // apply: bx r1
+    let symbols = "00010000 00000004 t step\n00010004 0000000c T first\n\
+                   00010010 00000004 t step\n00010014 0000000c T second\n00010020 00000002 T apply\n";
+    let mut image = cverif::image::Image::from_raw(&code, 0x10000, symbols).unwrap();
+    image.profile = image.profile.declared(Some("cortex-m3"), None).unwrap();
+    image
+}
+
+#[test]
+fn raw_callback_arguments_do_not_depend_on_the_order_of_identical_local_functions() {
+    // The two bodies prove at either address. Neither caller can use an
+    // arbitrary pairing as the identity of its callback. This also rules
+    // out proving both callers when the binary passes the same address twice.
+    for (first, second) in [
+        (0x10001, 0x10011),
+        (0x10011, 0x10001),
+        (0x10001, 0x10001),
+        (0x10011, 0x10011),
+    ] {
+        callback_orders(&raw_callbacks(first, second), |what, report| {
+            for name in ["first", "second"] {
+                let status = &func(report, name).status;
+                assert!(
+                    matches!(status, Status::Inconclusive(s) | Status::Unsupported(s)
+                        if s.contains("step") && s.contains("address")),
+                    "{what}, {first:#x}, {second:#x}, {name}: {status:?}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn a_callback_argument_outside_the_thumb_candidates_is_still_a_mismatch() {
+    // A missing Thumb bit, a different function, and an unrelated address.
+    for bad in [0x10000, 0x10010, 0x10021, 0x20001] {
+        callback_orders(&raw_callbacks(bad, bad), |what, report| {
+            for name in ["first", "second"] {
+                let status = &func(report, name).status;
+                assert!(
+                    matches!(status, Status::Mismatch(s) if s.contains("argument 2") && s.contains("apply")),
+                    "{what}, {bad:#x}, {name}: {status:?}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn elf_identifies_the_local_callback_of_each_caller_in_either_source_order() {
+    let elf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("callbacks-{}.elf", std::process::id()));
+    let built = run(Command::new("arm-none-eabi-gcc")
+        .args([
+            "-mcpu=cortex-m3",
+            "-mthumb",
+            "-ffreestanding",
+            "-nostdlib",
+            "-std=gnu11",
+            "-Os",
+            "-Wl,-Ttext=0x10000,-e,first",
+        ])
+        .args(["callback_a.c", "callback_b.c", "callback_library.c"].map(corpus))
+        .arg("-o")
+        .arg(&elf));
+    if built.is_none() {
+        return;
+    }
+    let image = cverif::image::Image::from_elf(&std::fs::read(&elf).unwrap()).unwrap();
+    callback_orders(&image, |what, report| {
+        for name in ["first", "second"] {
+            assert_eq!(func(report, name).status, Status::Proved, "{what}, {name}");
+        }
+    });
+}
+
 /// #168. Two definitions, two distinct addresses, and no file names in
 /// nm. A pairing chosen to prove the bodies cannot identify the pointer.
 #[test]
