@@ -349,6 +349,48 @@ fn phase_timings_include_early_runtime_checks() {
     }
 }
 
+/// A runtime proof can wait for memory too. It must leave the later
+/// queue its time, and get another turn if the report needs it (#267).
+#[test]
+fn early_runtime_wait_respects_the_first_part_deadline() {
+    let dir = dir("runtime-wait");
+    // inc, dec, abs (the same as in phase_timings_include_early_runtime_checks).
+    let code = [0x3001u16, 0x4770, 0x3801, 0x4770, 0x2800, 0xbfb8, 0x4240, 0x4770];
+    std::fs::write(
+        dir.join("app.bin"),
+        code.into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("app.nm"), "10000 4 T inc\n10004 4 T dec\n10008 8 T abs\n").unwrap();
+    std::fs::write(
+        dir.join("app.c"),
+        "unsigned inc(unsigned x){return x+1;} unsigned dec(unsigned x){return x-1;}",
+    )
+    .unwrap();
+    for jobs in ["1", "3"] {
+        let (out, _) = run(
+            cverif()
+                .current_dir(&dir)
+                .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "app.nm"])
+                .args([
+                    "-j",
+                    jobs,
+                    "--timeout",
+                    "2",
+                    "--constant-time",
+                    "inc",
+                    "app.bin",
+                    "app.c",
+                ])
+                .env("CVERIF_TEST_FIRST_PART_MS", "250")
+                .env("CVERIF_TEST_ADMIT_WAIT", "abs:2500")
+                .env("CVERIF_TEST_ADMIT_WAITS", "1"),
+            &dir.join(format!("{jobs}.log")),
+        );
+        assert_eq!(verdicts(&out), ["PROVED inc", "PROVED dec", "PROVED abs"], "{out:?}");
+    }
+}
+
 /// The use the field is for: the thread the run time reports a failure on is the worker
 /// that the `start` line of the function it was verifying names.  (A panic, which the run
 /// survives; a stack overflow is reported under the same name and ends the process, leaving

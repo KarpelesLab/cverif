@@ -955,6 +955,9 @@ With constant-time marks, workers also run the separate
 timing checks that callers may need for memory and absolute-value routines.
 Only the checks requested by the marks and actual dependencies enter the report.
 Callers can then use those proofs even if the deadline cuts the run short.
+When there are two queues, these early checks share the first queue's
+deadline. If it interrupts a check the report needs, cverif tries that
+check again after the application functions, using the remaining time.
 
 Under `--timeout`, application functions start in order of increasing code size
 (or of the time the cache recorded for them), so the deadline cuts the most

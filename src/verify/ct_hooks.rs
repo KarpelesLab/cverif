@@ -3229,7 +3229,7 @@ type Ended = HashMap<(u32, Option<u32>), (FuncOutcome, bool)>;
 /// `new`: where the run decided that one (the clock, or memory: `timing::of_the_run`), and
 /// either `old` is a verdict, which such a result never replaces, or `new` explored less.
 /// As for a function that is verified once more: see `share_again` in `verify_placed`.
-fn earlier_stands(old: &FuncReport, new: &FuncReport) -> bool {
+pub(super) fn earlier_stands(old: &FuncReport, new: &FuncReport) -> bool {
     let of_the_run = |r: &FuncReport| crate::timing::of_the_run(r.status.detail());
     of_the_run(new) && (!of_the_run(old) || new.not_started() || new.paths < old.paths)
 }

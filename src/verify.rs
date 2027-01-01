@@ -23404,14 +23404,33 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // (Whether the program is hosted, if anything says: its routines are read as it is.)
     let said = (library_aliasing, crate::c::exec::hosted_said(prog, image));
     let kept = std::sync::OnceLock::new();
-    let runtime = |job: LibraryJob| {
+    let interrupted = std::sync::Mutex::new(HashSet::new());
+    let runtime = |job: LibraryJob, end: Option<Instant>| {
         let sym = &image.symbols[job.symbol as usize];
         let store = kept.get_or_init(|| qualified_store(image, opts));
         let opts = if job.timing { opts } else { &plain };
+        // Early runtime proofs share the marked queue's deadline. They
+        // cannot spend the time reserved for the other functions (#267).
+        let shortened = (end != opts.deadline).then(|| Options {
+            deadline: end,
+            ..opts.clone()
+        });
+        let opts = shortened.as_ref().unwrap_or(opts);
+        if shortened.is_some() && run_deadline_reached(opts) {
+            interrupted.lock().unwrap().insert(job);
+            return None;
+        }
         let (mut outcome, clocked) =
             crate::timing::clocked(|| library_routine(image, said, opts, &copts, sym, store.as_ref()));
         if clocked && let Some(o) = &mut outcome {
             time_limited(&mut o.report, false);
+        }
+        if shortened.is_some()
+            && run_deadline_reached(opts)
+            && let Some(o) = &outcome
+            && crate::timing::of_the_run(o.report.status.detail())
+        {
+            interrupted.lock().unwrap().insert(job);
         }
         outcome
     };
@@ -23490,7 +23509,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, false)
             })
         });
-        let outs = run_scheduled(&now, &workers, cheap_first, estimate, one, &priority, runtime);
+        let outs = run_scheduled(&now, &workers, cheap_first, estimate, one, &priority, |job| {
+            runtime(job, ct_opts.deadline)
+        });
         let contracts = contracts.map(|started| match started {
             Ok(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
             Err(_) => library_outcomes(prog, image, &library_code_at, &library, library_aliasing, opts, true),
@@ -23987,12 +24008,29 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // Keep only the checks the actual dependencies call for. Reuse
     // only exact jobs, including the timing obligation.
     let routines = library_jobs(prog, image, &env, opts, Some(&relied), &ct_relied);
+    // Retry only work the shorter deadline interrupted and that an
+    // actual dependency still needs. Keep evidence already established.
+    let interrupted = std::mem::take(&mut *interrupted.lock().unwrap());
     let remaining: Vec<u32> = (0..routines.len() as u32)
-        .filter(|&i| !early.contains_key(&routines[i as usize]))
+        .filter(|&i| {
+            let job = &routines[i as usize];
+            !early.contains_key(job)
+                || (interrupted.contains(job) && (early[job].is_none() || !run_deadline_reached(opts)))
+        })
         .collect();
     if !remaining.is_empty() {
-        let late = run_jobs(&remaining, opts.jobs, |i| runtime(routines[i as usize]));
-        early.extend(remaining.into_iter().map(|i| routines[i as usize]).zip(late));
+        let late = run_jobs(&remaining, opts.jobs, |i| runtime(routines[i as usize], opts.deadline));
+        for (i, result) in remaining.into_iter().zip(late) {
+            let job = routines[i as usize];
+            if let Some(Some(old)) = early.get(&job)
+                && result
+                    .as_ref()
+                    .is_none_or(|new| ct_hooks::earlier_stands(&old.report, &new.report))
+            {
+                continue;
+            }
+            early.insert(job, result);
+        }
     }
     for o in routines
         .into_iter()
