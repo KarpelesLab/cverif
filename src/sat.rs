@@ -563,13 +563,25 @@ impl Record {
 
     /// Write the record to a new file of the directory; its path.
     fn save(&mut self) -> Option<std::path::PathBuf> {
-        use std::io::Write;
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        self.save_with_counter(&N)
+    }
+
+    fn save_with_counter(&mut self, counter: &std::sync::atomic::AtomicU32) -> Option<std::path::PathBuf> {
+        use std::io::Write;
         let dir = self.dir.take()?;
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = dir.join(format!("sat-{}-{n}.rec", std::process::id()));
+        // Another run with this PID may already have saved a failure here.
+        let (path, file) = loop {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = dir.join(format!("sat-{}-{n}.rec", std::process::id()));
+            match std::fs::File::create_new(&path) {
+                Ok(file) => break (path, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        };
         // A record can be large. Avoid allocating a second copy during unwinding.
-        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
+        let mut file = std::io::BufWriter::new(file);
         for word in &self.ops {
             file.write_all(&word.to_le_bytes()).ok()?;
         }
@@ -5025,6 +5037,27 @@ mod tests {
         assert!(files.next().is_none());
         drop(files);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn record_survives_process_id_reuse() {
+        let dir = std::env::temp_dir().join(format!("cverif-sat-pid-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let save = |assumption: Lit| {
+            let mut record = Record {
+                dir: Some(dir.clone()),
+                ops: Vec::new(),
+            };
+            record.op(Record::ADD, &[], [pos(0).0]);
+            record.op(Record::SOLVE, &[NO_LIMIT, NO_LIMIT], [assumption.0]);
+            // Each run with this PID starts numbering files from zero.
+            record.save_with_counter(&std::sync::atomic::AtomicU32::new(0)).unwrap()
+        };
+        let first = save(neg(0));
+        let second = save(pos(0));
+        let answers = (replay_file(first), replay_file(second));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(answers, (vec![SatResult::Unsat], vec![SatResult::Sat]));
     }
 
     #[test]
