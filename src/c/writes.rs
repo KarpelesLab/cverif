@@ -9,11 +9,10 @@
 //! the call is compared as a call, the source side has to know the same thing, or it takes
 //! the call to change every byte the callee could reach.
 //!
-//! The analysis is syntactic and errs towards "may write anything".  What it says of a
-//! function is a set of its parameters, each a pointer: on every execution of the function
-//! that the C standard defines, every store the function makes, itself or in what it calls,
-//! is to an object with automatic storage of one of those activations (which no longer
-//! exists when the call returns), or to the object that one of these parameters pointed
+//! The analysis is syntactic and errs towards "may write anything". It identifies a set
+//! of pointer parameters for each function. On every defined execution that returns,
+//! the function and its callees store only in their own automatic objects (which no
+//! longer exist when the function returns) or in the objects these parameters pointed
 //! into when the function was entered.
 //!
 //! A store is to an own object when its lvalue is a local of the function or a member of
@@ -38,15 +37,18 @@
 //! Every other value may point anywhere: a pointer loaded from memory or from a local that
 //! is not followed, an integer converted to a pointer (a pointer taken through an integer
 //! included), a constant, the address of an object with static storage or of a string
-//! literal, the result of a call.  A store through one makes the function one that may
-//! write anything, as does: a store to an object with static storage by name; an access to
-//! a volatile object (a device may do anything on one); inline assembly; a variable-length
-//! array, `alloca`, a compound literal or variable arguments (as for
-//! `results::writes_nothing`); a call through a pointer; a call of a function that is not
-//! read here in full, that the linker may replace, or that callers may take for the C
-//! library's of its name (whose call then stores what the library's function does, not what
-//! its body says: whoever asks marks these); and a call of a function that may write
-//! anything itself.
+//! literal, the result of a call. A function may write anything if it stores through such
+//! a pointer, stores to an object with static storage by name, writes a volatile object,
+//! uses inline assembly, a variable-length array, `alloca`, a compound literal or variable
+//! arguments, or calls through a pointer. The same holds for a call of a function that
+//! may write anything, that is not read here in full, that the linker may replace, or
+//! that callers may take for the C library's of its name (whose call then stores what
+//! the library's function does).
+//!
+//! A volatile read observes a fresh value and leaves ordinary memory unchanged, just as
+//! when the body is followed (`CExec::volatile_read`). A direct call declared `noreturn`
+//! cannot occur on a path that returns (C11 6.7.4p8). In either case we still compare
+//! every call of the helper with its own result (#306).
 //!
 //! A call of a function that stores only through some of its parameters stores where the
 //! arguments passed for those point: each must be formed as above, and the parameters of
@@ -98,9 +100,9 @@ struct Own {
 }
 
 /// For every function: the pointer parameters its source may store through (bit `i` for
-/// parameter `i`), where every store it makes is to an own object or through one of them
-/// (see above); `None` for a function that may write anything.  Nothing is said of the
-/// functions marked in `unknown`, nor of those the front end could not read in full.
+/// parameter `i`), where every store on a returning path is to an own object or through
+/// one of them (see above); `None` for a function that may write anything. Nothing is said
+/// of the functions marked in `unknown`, nor of those the front end could not read in full.
 pub(crate) fn written_params(prog: &Program, unknown: &[bool]) -> Vec<Option<u32>> {
     let own: Vec<Option<Own>> = (0..prog.funcs.len())
         .map(|fid| {
@@ -273,17 +275,17 @@ impl Walk<'_> {
         Ok(())
     }
 
-    /// Where the lvalue `lv` is: `OWN` for a local of the function or a part of one.  The
-    /// lvalue is not accessed here, but one that is volatile is refused all the same.
-    fn place(&mut self, lv: &Expr, prev: Roots) -> Result<Roots, Anything> {
-        if self.prog.is_volatile(lv.ty) {
+    /// Where the lvalue `lv` is: `OWN` for a local of the function or a part of one.
+    /// Accept a volatile lvalue only for a load. Its address may itself involve stores.
+    fn place(&mut self, lv: &Expr, prev: Roots, load: bool) -> Result<Roots, Anything> {
+        if !load && self.prog.is_volatile(lv.ty) {
             return Err(Anything);
         }
         match &lv.kind {
-            EK::Local(j) if self.prog.is_volatile(self.f.locals[*j as usize].ty) => Err(Anything),
+            EK::Local(j) if !load && self.prog.is_volatile(self.f.locals[*j as usize].ty) => Err(Anything),
             EK::Local(_) => Ok(OWN),
             EK::Deref(p) => self.value(p, prev),
-            EK::Member(l, _) | EK::BitField(l, ..) => self.place(l, prev),
+            EK::Member(l, _) | EK::BitField(l, ..) => self.place(l, prev, load),
             EK::Global(_) | EK::Str(_) | EK::Func(_) => Ok(ANYWHERE),
             _ => Err(Anything),
         }
@@ -297,19 +299,16 @@ impl Walk<'_> {
         Ok(match &e.kind {
             EK::Const(_) | EK::FConst(_) | EK::VlaLive(_) | EK::ScopeEnd(_) | EK::RoundEnd(_) => ANYWHERE,
             EK::Prev => prev,
-            EK::Load(lv) => {
-                if p.is_volatile(e.ty) {
-                    return Err(Anything);
+            EK::Load(lv) => match &lv.kind {
+                EK::Local(j) if self.plain[*j as usize] && !p.is_volatile(e.ty) && !p.is_volatile(lv.ty) => {
+                    self.held[*j as usize]
                 }
-                match &lv.kind {
-                    EK::Local(j) if self.plain[*j as usize] => self.held[*j as usize],
-                    _ => {
-                        self.place(lv, prev)?;
-                        ANYWHERE
-                    }
+                _ => {
+                    self.place(lv, prev, true)?;
+                    ANYWHERE
                 }
-            }
-            EK::Addr(lv) => self.place(lv, prev)?,
+            },
+            EK::Addr(lv) => self.place(lv, prev, false)?,
             EK::Cast(a) => {
                 let r = self.value(a, prev)?;
                 if pointer(e.ty) && pointer(a.ty) { r } else { ANYWHERE }
@@ -359,7 +358,10 @@ impl Walk<'_> {
                 for a in args {
                     at.push(self.value(a, prev)?);
                 }
-                self.calls.push((g, at));
+                // Only stores on a path that returns can reach the caller after its call.
+                if !p.is_noreturn(g) {
+                    self.calls.push((g, at));
+                }
                 ANYWHERE
             }
             // (An lvalue where a value is expected: a structure, designated by where it is.)
@@ -370,7 +372,7 @@ impl Walk<'_> {
             | EK::Deref(_)
             | EK::Member(..)
             | EK::BitField(..) => {
-                self.place(e, prev)?;
+                self.place(e, prev, false)?;
                 ANYWHERE
             }
             EK::EntryReg(_)
@@ -392,7 +394,7 @@ impl Walk<'_> {
             self.hold(*j, r);
             return Ok(());
         }
-        let at = self.place(lv, prev)?;
+        let at = self.place(lv, prev, false)?;
         if at.other {
             return Err(Anything);
         }
@@ -501,6 +503,7 @@ mod tests {
             ("pointer", 0b01),
             ("own", 0),
             ("reads", 0),
+            ("status", 0b01),
             ("makes", 0),
             ("assigns", 0b01),
             ("recurses", 0b01),
@@ -524,7 +527,6 @@ mod tests {
             "integer",
             "taken",
             "device",
-            "status",
             "through",
             "fixed",
             "statics",
@@ -540,6 +542,42 @@ mod tests {
             "memcpy",
         ] {
             assert_eq!(m(name), None, "{name}");
+        }
+    }
+
+    /// Memory preserved across a call does not imply purity. Keep every store in
+    /// the address of a volatile load and every call that might return (#306).
+    #[test]
+    fn stores_on_returning_paths() {
+        let source = r#"
+            extern _Noreturn void stop(void);
+            extern void report(void);
+            unsigned count;
+            static unsigned sample(volatile unsigned *p) { return *p; }
+            static void check(unsigned x) { if (!x) stop(); }
+            static void both(volatile unsigned *p) { check(sample(p)); }
+            static void store(unsigned *out, volatile unsigned *p) { check(*p); *out = 1; }
+            static unsigned index(volatile unsigned *p) { return p[count++]; }
+            static void indirect(unsigned *volatile *p) { **p = 1; }
+            static void counted(unsigned x) { if (!x) stop(); ++count; }
+            static void returns(unsigned x) { if (!x) report(); }
+        "#;
+        let prog = crate::c::parse_text("t.c", source, &crate::c::Options::default()).unwrap();
+        let masks = super::written_params(&prog, &[]);
+        let pure = crate::c::results::writes_nothing(&prog, &[]);
+        for (name, want) in [
+            ("sample", Some(0)),
+            ("check", Some(0)),
+            ("both", Some(0)),
+            ("store", Some(1)),
+            ("index", None),
+            ("indirect", None),
+            ("counted", None),
+            ("returns", None),
+        ] {
+            let i = prog.funcs.iter().position(|f| &*f.name == name).unwrap();
+            assert_eq!(masks[i], want, "{name}");
+            assert!(!pure[i], "{name}");
         }
     }
 

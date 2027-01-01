@@ -921,8 +921,8 @@ element reached through one; a conversion to another pointer type; the address
 of a local of the callee. Anything else may point anywhere: a pointer loaded
 from memory, an integer made a pointer, the result of a call, the address of
 an object with static storage. A callee that stores through one of those, or
-to an object with static storage by name, that reads or writes a volatile
-object, has inline assembly, a variable-length array, `alloca`, a compound
+to an object with static storage by name, that writes a volatile object,
+has inline assembly, a variable-length array, `alloca`, a compound
 literal or variable arguments, that calls through a pointer, or calls a
 function whose source is not read in full, that the linker may replace, or
 that callers may take for the C library's of its name (the program's own
@@ -932,6 +932,16 @@ way, and stores where that one does: the sets of parameters are the least
 ones that fit every function at once, which covers recursion (by induction on
 the depth of the calls an execution makes, every store is where the sets
 say).
+
+Only the stores that can reach the caller when the helper returns matter
+here (#306). A direct call to a function declared `noreturn` ends that path
+(C11 6.7.4p8). A helper can therefore check a condition and call an error
+handler on failure while preserving the caller's memory on success. A
+volatile read also leaves ordinary memory unchanged. For example, a caller
+can keep a device pointer in a register across a helper that polls the
+device. Each call still has to match, and the helper's own verification
+checks each volatile access. A volatile read supplies a fresh value each
+time.
 
 Nothing new is assumed of the program. That a store through a pointer into an
 object stays in that object is what the C standard says (an access outside it

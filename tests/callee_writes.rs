@@ -252,6 +252,101 @@ fn with(text: &str, from: &str, to: &str) -> String {
     changed
 }
 
+/// GCC 16 -O2 -fno-ipa-sra for Cortex-M4. The first load of h->device in
+/// clear stays in r4 across both calls. Each poll still observes the device,
+/// even though it cannot replace the pointer in the handle (#306).
+#[test]
+fn a_volatile_read_keeps_the_handle_but_is_still_observable() {
+    let source = r#"
+        typedef struct { volatile unsigned status, reset; } Device;
+        typedef struct { Device *device; } Handle;
+        static __attribute__((noinline)) unsigned poll(Handle *h, unsigned mask) {
+            unsigned n = 50;
+            while (--n && !(h->device->status & mask)) { }
+            return n;
+        }
+        void clear(Handle *h) {
+            h->device->reset = 1;
+            if (!poll(h, 2) || !poll(h, 4)) h->device->reset = 2;
+        }
+    "#;
+    let mut poll = [
+        0x6802, 0x2031, 0xe001, 0x3801, 0xd002, 0x6813, 0x420b, 0xd0fa, 0x4770, 0xbf00,
+    ];
+    let clear = [
+        0xb538, 0x6804, 0x2301, 0x2102, 0x6063, 0x4605, 0xf7ff, 0xffee, 0xb910, 0x2302, 0x6063, 0xbd38, 0x2104, 0x4628,
+        0xf7ff, 0xffe6, 0x2800, 0xd0f6, 0xbd38,
+    ];
+    let image = |poll: &[u16]| raw(&[("poll", true, poll), ("clear", false, &clear)]);
+    let r = verify_text(&image(&poll), source, None);
+    let caller = func(&r, "clear");
+    assert_eq!(caller.status, Status::Proved, "{}", describe(&r));
+    assert!(caller.modulo.iter().any(|m| m.0 == "poll"), "{}", describe(&r));
+    assert_eq!(func(&r, "poll").status, Status::Proved, "{}", describe(&r));
+
+    // movs r3, #0 in place of ldr r3, [r2] drops the volatile read.
+    poll[5] = 0x2300;
+    let r = verify_text(&image(&poll), source, None);
+    assert!(
+        matches!(func(&r, "poll").status, Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+    assert!(!func(&r, "clear").unconditional, "{}", describe(&r));
+}
+
+/// GCC loads args[1] into r5 before either check. Neither check writes on
+/// return. The arguments of consume are evaluated left to right, so the load
+/// of args[1] also precedes convert, which may change either pointer (#306).
+#[test]
+fn a_call_that_never_returns_does_not_clobber_the_returning_path() {
+    let source = r#"
+        typedef struct { unsigned tag, value; } Item;
+        extern void stop(void) __attribute__((noreturn));
+        extern unsigned convert(Item *);
+        extern unsigned consume(Item *, unsigned *, unsigned, unsigned *);
+        static __attribute__((noinline)) void check(Item *p) {
+            if (p->tag != 7) stop();
+        }
+        unsigned apply(Item **args) {
+            Item *out = args[0];
+            check(args[1]);
+            check(args[3]);
+            return consume(out, &args[1]->value, convert(args[2]), &args[3]->value);
+        }
+    "#;
+    let check = [0xb508, 0x6803, 0x2b07, 0xd100, 0xbd08, 0xf000, 0xf817, 0xbf00];
+    let apply = [
+        0xb570, 0xe9d0, 0x6500, 0x4604, 0x4628, 0xf7ff, 0xfff1, 0x68e0, 0xf7ff, 0xffee, 0x68a0, 0xf000, 0xf80b, 0x68e3,
+        0x4602, 0x1d29, 0x4630, 0x3304, 0xe8bd, 0x4070, 0xf000, 0xb804,
+    ];
+    let image = raw(&[
+        ("check", true, &check),
+        ("apply", false, &apply),
+        ("stop", false, &[0xe7fe, 0xbf00]),
+        ("convert", false, &[0x6800, 0x4770]),
+        ("consume", false, &[0x4610, 0x4770]),
+    ]);
+    let r = verify_text(&image, source, None);
+    let caller = func(&r, "apply");
+    assert_eq!(caller.status, Status::Proved, "{}", describe(&r));
+    assert!(caller.modulo.iter().any(|m| m.0 == "check"), "{}", describe(&r));
+    assert_eq!(func(&r, "check").status, Status::Proved, "{}", describe(&r));
+
+    // A full expression forces the load after convert. Keeping r5 is then wrong.
+    let later = with(
+        source,
+        "return consume(out, &args[1]->value, convert(args[2]),",
+        "unsigned n = convert(args[2]); return consume(out, &args[1]->value, n,",
+    );
+    let r = verify_text(&image, &later, Some("apply"));
+    assert!(
+        matches!(func(&r, "apply").status, Status::Mismatch(_)),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// The issue's shape, on the bytes GCC emits for it: proved, every function of it, and
 /// `parse` with its call of `set_limit` compared as a call (it is among what the result
 /// rests on), which is where the byte read before the call has to be known unchanged.
